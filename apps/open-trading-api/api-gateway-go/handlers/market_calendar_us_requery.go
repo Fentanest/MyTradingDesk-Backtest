@@ -24,7 +24,8 @@ package handlers
 //   - at least 2h since the date's latest LS attempt;
 //   - at most 2 dates per collection cycle (30 min), i.e. 2 LS requests.
 // A date therefore costs at most 5 re-query requests over its lifetime and a
-// cycle at most 2. Dates without any first attempt are left to collectUS.
+// cycle at most 2. Missing first attempts on past weekdays share this budget
+// and use the original marker/pointer writer; weekends need no catch-up query.
 // Durable pointer repair runs for every date in the window before the
 // canonical-ledger skip, so a recorded attempt is never hidden by a ledger
 // entry derived from an older pointer.
@@ -339,7 +340,7 @@ func (s *MarketCalendarService) usRequeryCandidates(now time.Time) ([]usRequeryC
 		}
 		// Repair (inside usProviderAttemptState) has already run; only now may
 		// an already-confirmed canonical ledger entry skip the date.
-		if readFailed || !anyOriginal || confirmed[date] {
+		if readFailed || confirmed[date] {
 			continue
 		}
 		// Historical KIS evidence can prove open, but must remain untouched.
@@ -349,6 +350,12 @@ func (s *MarketCalendarService) usRequeryCandidates(now time.Time) ([]usRequeryC
 			continue
 		}
 		reason := usRequeryReason(kis, state["ls-us"].record)
+		if !anyOriginal && classifyUSCalendar(nil, kis) == calendarUnverified {
+			day := settled.AddDate(0, 0, -offset).Weekday()
+			if offset > 0 && day != time.Saturday && day != time.Sunday {
+				reason = "ls-us:first_attempt_missing"
+			}
+		}
 		if reason == "" {
 			continue
 		}

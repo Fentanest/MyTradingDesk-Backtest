@@ -213,6 +213,7 @@ func TestCAL0eRequeryTurnsUnverifiedIntoConfirmedOpenAndKeepsHistory(t *testing.
 	})
 	date := "20260924"
 	first := cal0eET(t, 2026, 9, 24, 20, 13)
+	seedUSCalendarOtherWeekdays(t, f.service, first, date)
 	_ = f.service.CollectDue(context.Background(), first)
 	if kisCalls, lsCalls := f.counts(date); kisCalls != 0 || lsCalls != 1 {
 		t.Fatalf("first attempt calls kis=%d ls=%d", kisCalls, lsCalls)
@@ -282,6 +283,7 @@ func TestCAL0eRequeryClosesOnlyOnValidLSZeroRows(t *testing.T) {
 	})
 	date := "20260925"
 	first := cal0eET(t, 2026, 9, 25, 20, 13)
+	seedUSCalendarOtherWeekdays(t, f.service, first, date)
 	_ = f.service.collectUS(context.Background(), date, first)
 	if got := f.state(date); got != calendarUnverified {
 		t.Fatalf("first attempt: %s", got)
@@ -368,6 +370,7 @@ func TestCAL0eRequeryQueueFindsPastDatesAndRespectsCaps(t *testing.T) {
 	}
 
 	now := cal0eET(t, 2026, 9, 27, 21, 0)
+	seedUSCalendarOtherWeekdays(t, s, now, "20260915", "20260916", "20260917", "20260918", "20260922", "20260923")
 	_ = s.requeryUS(context.Background(), now)
 	kisTotal, lsTotal := f.totals()
 	if kisTotal != 0 || lsTotal != usRequeryMaxDatesPerCycle {
@@ -424,6 +427,7 @@ func TestCAL0eRequeryCrashRecovery(t *testing.T) {
 	s := f.service
 	date := "20260924"
 	first := cal0eET(t, 2026, 9, 24, 20, 13)
+	seedUSCalendarOtherWeekdays(t, f.service, first, date)
 	_ = s.collectUS(context.Background(), date, first)
 	crashAt := first.Add(2*time.Hour + time.Minute)
 	if claimed, err := s.claimUSRequery("ls-us", date, 2, "crash-fixture", "crash-round", crashAt); err != nil || !claimed {
