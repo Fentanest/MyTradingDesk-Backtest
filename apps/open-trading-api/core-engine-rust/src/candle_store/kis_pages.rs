@@ -921,7 +921,11 @@ pub(crate) async fn fetch_queue(
         crate::candle_ingestion_fetch::MarketClock::Kst,
     );
     let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, venue, &task.period, &task.code))?;
-    if super::period_reset::receiving(&state.data_root, &coordinate)? { start = FLOOR_DATE.into(); }
+    if super::period_reset::receiving(&state.data_root, &coordinate)?
+        && request.required_start_ts.is_none()
+    {
+        start = FLOOR_DATE.into();
+    }
     let cursor = if request.checkpoint.cursor.is_empty() {
         Cursor::new(&task.period, &start, &end)?
     } else {
