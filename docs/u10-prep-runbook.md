@@ -56,7 +56,23 @@ python3 scripts/u10-prep.py <phase> --input <고정입력.json> --state <작업�
 {"observed_unix":0,"rps":0,"error_rate":0,"calendar_ready":false,"alarm":null}
 ```
 
-위 값은 **의도적으로 실행 불가인 형식 예시**다. 관측 시각(UTC epoch seconds), 해당 관측 구간 실제 물리 호출/초, 오류율, 관련 축 달력/기간 계획 준비 여부, 원본·후보·보관 hash/binding 경보를 실제 GET/관측으로 채워야 한다. 60초 넘는 자료·미래 시각·미확인 달력·경보·정책 초과·디스크 여유 부족은 다음 action을 막는다. 현재 공개 API만으로 키 전체 물리 유량을 얻는 자동 sampler는 이 변경에 포함하지 않았다. **신뢰할 최신 관측 공급자가 없으면 execute 불가**이며 값을 0으로 꾸며 통과시키지 않는다. 보관 볼륨과 canonical 볼륨이 다르면 두 볼륨 모두 사전 용량 점검하고 더 엄격한 예약을 적용한다.
+위 값은 **의도적으로 실행 불가인 형식 예시**다. 관측 시각(UTC epoch seconds), 해당 관측 구간 실제 물리 호출/초, 오류율, 입력 target의 해당 축 확정 개장일·닫힌 날짜 여부, 실제 관측 실패와 run별 GET 경보를 채워야 한다. 60초 넘는 자료·미래 시각·미확인 달력·경보·정책 초과·디스크 여유 부족은 다음 action을 막는다. **신뢰할 최신 관측 공급자가 없으면 execute 불가**이며 값을 0으로 꾸며 통과시키지 않는다. 보관 볼륨과 canonical 볼륨이 다르면 두 볼륨 모두 사전 용량 점검하고 더 엄격한 예약을 적용한다.
+
+P8-U10-OBS 전경 관측 도구(배포된 gateway의 확장 `/metrics` 필요):
+
+```text
+python3 scripts/u10-health-sampler.py --gateway <gateway-origin>
+  --auth-config <기존-운영자-curl-config> --input <고정입력.json>
+  --state <작업진행.json> --health-file <관측.json>
+```
+
+출력 부모 디렉터리는 미리 준비한다. 별도 터미널에서 전경으로 실행하며 서비스·타이머를 설치하지 않는다. `--once`는 한 번의 실행 불가 기준 표본만 저장한다. 기본 5초 주기, GET당 최대 3초·한 회차 10초 예산이며, 느린 조회는 회차 실패로 남긴다. 같은 출력은 파일 잠금으로 단독 갱신하고 임시 파일 fsync→원자 교체→부모 fsync로 저장한다. Ctrl-C/SIGTERM은 `sampler_stopped`를 기록한다. 강제 종료·출력 쓰기 실패 시 마지막 파일은 최대 60초 뒤 실행기의 stale 가드에 걸리며, 파일 존재만으로 sampler 생존을 판단하지 않는다. 조회 실패 뒤 다음 회차에 재조회하고, 유량은 연속 두 표본이 확보된 뒤 다시 계산한다. 프로세스 자동 재시작은 제공하지 않는다.
+
+- `open_trading_api_kis_business_send_*`: gateway의 모든 KIS **business HTTP Do 시도**(키 풀 전체 포함), 완료 결과 6종, inflight, 계측 세대 UUID·단조 uptime을 한 잠금 안에서 노출한다. 인증/송신 승인/유량 대기 실패는 시도에 넣지 않는다. 완료는 본문 판독·HTTP/브로커/schema 판정 이후다. tokenP·다른 프로세스·LS 호출은 이 범위가 아니다. 비밀·요청 URL·본문·종목·키 라벨은 새 지표에 없다.
+- `rps=Δ송신시도/Δuptime`, `error_rate=Δ실패완료/Δ전체완료`다. 완료율을 송신율로 쓰지 않는다. 수집 풀의 기존 단일 송신 transport만 물리 시도와 대응한다. redirect/내부 재시도가 가능한 일반 transport의 시도가 섞인 구간은 `physical_send_scope_unverified`로 보류한다. 최초 표본·세대 변경·카운터 감소/누락·관측 실패는 `-1`과 경보를 쓴다. 무송신 구간의 RPS 0은 실측 delta이며, 완료가 없는 구간 오류율은 `-1`(미확인)이다. 누적 counters와 interval/delta는 별도 필드다.
+- `calendar_ready`는 모든 입력 target이 해당 축 달력 GET에서 `confirmed_open`이고 **Asia/Seoul의 오늘보다 이전 날짜**일 때만 true다. 서버 `reimport/operator.rs::closed`와 같이 당일 D는 장 종료 후에도 다음 KST 날짜 전까지 허용하지 않는다. 확정 휴장·미확인·당일/미래·날짜 누락·조회 실패는 실행을 막는다. U10 좌표 target, U30 최상위 target을 사용하고 index/krx는 KRX 달력, unified는 KRX/NXT 양쪽을 확인한다. `calendars[].confirmed`는 확정 개장, `closed`는 닫힌 target 날짜 판정이다. 전체 과거 범위의 날짜별 준비나 W/M/Y 완전성 증명은 health 책임이 아니다.
+- state에 생성된 run ID가 있으면 인증 GET으로 failed/interrupted·미정산·고정 artifact와의 불일치를 확인한다. 아직 생성 전인 계획 batch는 조회할 run이 없으므로 경보가 아니며 첫 inspect를 막지 않는다. 입력/state/GET 누락·관측 실패, 세대 변경·카운터 감소 등 실제 관측 이상은 계속 차단한다. 관측 JSON에는 원문 응답/오류/인증 자료를 저장하지 않는다.
+- **역할 분담:** health는 유량·오류율·target 달력·run 상태를 관측한다. 서버 U10 inspect/apply는 원본·후보·proof/hash·닫힌 D·기존 날짜 전체 포함 여부를 재검증하고 실패하면 교체를 거부한다(`kis_reimport.rs:332,490,863`, `kis_reimport/operator.rs:69,82,350`). U30은 별도 period-reset의 artifact/좌표·보관 검증과 수신 경로를 따른다. 실행 전 일관 snapshot manifest가 보관 범위와 파일 해시를 증명한다. live 원본/후보/보관 전체의 주기적 재해시는 health 범위 밖이므로 상시 `live_hash_binding_unverified` 경보를 만들지 않는다. health 통과가 snapshot 검증·서버 검사·출고 검수를 대신하지 않는다.
 
 phase 순서:
 

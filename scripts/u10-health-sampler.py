@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Foreground GET-only U10/U30 observer; unknown evidence always blocks execution."""
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
+
+PREFIX = "open_trading_api_kis_business_send_"
+RESULTS = ("success", "transport_failure", "read_failure", "http_failure", "broker_failure", "schema_failure")
+INTERVAL = 5
+
+
+class Unavailable(Exception):
+    pass
+
+
+def parse_metrics(raw):
+    values = {}
+    for line in raw.splitlines():
+        if line.startswith(PREFIX):
+            key, value = line[len(PREFIX):].split()
+            if key in values:
+                raise Unavailable("duplicate_metric")
+            values[key] = value
+    generations = [k for k in values if re.fullmatch(r'generation_info\{generation="[a-f0-9-]{36}"\}', k)]
+    if len(generations) != 1 or values[generations[0]] != "1":
+        raise Unavailable("generation_missing")
+    result = {"generation": generations[0].split('"')[1]}
+    result["uptime"] = float(values["uptime_seconds"])
+    if not math.isfinite(result["uptime"]) or result["uptime"] < 0:
+        raise Unavailable("invalid_uptime")
+    for name in ("attempts_total", "inflight", "unbounded_attempts_total"):
+        result[name] = int(values[name])
+    for name in RESULTS:
+        result[name] = int(values['results_total{result="' + name + '"}'])
+    if any(result[k] < 0 for k in (*RESULTS, "attempts_total", "inflight", "unbounded_attempts_total")):
+        raise Unavailable("negative_counter")
+    if (result["attempts_total"] != result["inflight"] + sum(result[k] for k in RESULTS)
+            or result["unbounded_attempts_total"] > result["attempts_total"]):
+        raise Unavailable("inconsistent_counters")
+    return result
+
+
+def flow(previous, current):
+    if previous is None:
+        raise Unavailable("baseline_required")
+    if previous["generation"] != current["generation"]:
+        raise Unavailable("generation_changed")
+    elapsed = current["uptime"] - previous["uptime"]
+    if not 0 < elapsed <= 60:
+        raise Unavailable("invalid_observation_interval")
+    keys = (*RESULTS, "attempts_total", "unbounded_attempts_total")
+    delta = {k: current[k] - previous[k] for k in keys}
+    if any(v < 0 for v in delta.values()):
+        raise Unavailable("counter_decreased")
+    # A pre-existing non-hardened Do could still redirect/retry in this window.
+    if delta["unbounded_attempts_total"] or (previous["inflight"] and previous["unbounded_attempts_total"]):
+        raise Unavailable("physical_send_scope_unverified")
+    completed = sum(delta[k] for k in RESULTS)
+    return dict(rps=delta["attempts_total"] / elapsed,
+                error_rate=(completed - delta["success"]) / completed if completed else -1,
+                interval_seconds=elapsed, attempts_delta=delta["attempts_total"], completed_delta=completed)
+
+
+class HTTP:
+    def __init__(self, base, config):
+        self.base = base.rstrip("/")
+        self.config = config
+        if not re.fullmatch(r"https?://[^/?#@]+", self.base):
+            raise Unavailable("invalid_gateway_origin")
+        if config and Path(config).stat().st_mode & 0o077:
+            raise Unavailable("auth_config_permissions")
+
+    def get(self, path, deadline, authenticated=False):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Unavailable("cycle_deadline")
+        cmd = ["curl", "--disable"]
+        if authenticated:
+            if not self.config:
+                raise Unavailable("run_auth_missing")
+            cmd += ["--config", self.config]
+        cmd += ["--silent", "--max-time", str(min(3, remaining)), "--max-redirs", "0",
+                "--retry", "0", "--request", "GET", "--header", "Cache-Control: no-cache",
+                "--url", self.base + path, "--write-out", "\n%{http_code}"]
+        try:
+            response = subprocess.run(cmd, capture_output=True, text=True, timeout=remaining + 1)
+        except subprocess.TimeoutExpired:
+            raise Unavailable("get_timeout") from None
+        if response.returncode:
+            raise Unavailable("get_transport_failed")
+        raw, status = response.stdout.rsplit("\n", 1)
+        if status != "200":
+            raise Unavailable("get_status_failed")
+        return raw
+
+
+def calendar_targets(document):
+    """Only target-day probes, never an assertion about the entire date range."""
+    targets = set()
+    for coordinate in document["coordinates"]:
+        if document["family"] == "reimport":
+            venue, date = coordinate["venue"], coordinate["target"]
+        else:
+            parts = coordinate.split("/")
+            venue, date = parts[-3], document.get("target")
+            if date is None:
+                continue
+        dt.datetime.strptime(date, "%Y%m%d")
+        if not re.fullmatch(r"[0-9]{8}", date):
+            raise Unavailable("invalid_calendar_date")
+        axes = ("krx", "nxt") if venue == "unified" else ("krx" if venue == "index/krx" else venue,)
+        if any(axis not in ("krx", "nxt") for axis in axes):
+            raise Unavailable("invalid_calendar_axis")
+        targets.update((axis, date) for axis in axes)
+    return sorted(targets)
+
+
+def run_alarms(status, batch, family):
+    reasons = []
+    if status["run_id"] != batch["run_id"] or status["coordinate_count"] != len(batch["coordinates"]):
+        reasons.append("run_identity_mismatch")
+    for key in (("unsettled_count", "failed_count") if family == "reimport" else ("unsettled_count",)):
+        if type(status[key]) is not int or status[key] < 0:
+            raise Unavailable("invalid_run_count")
+        if status[key]:
+            reasons.append(key)
+    for phase in ("inspection", "application"):
+        saved = status.get(phase + "_result") or {}
+        if saved.get(phase) in ("failed", "interrupted") or saved.get("error"):
+            reasons.append(phase + "_failed")
+    artifact = status.get("artifact_sha256")
+    if not isinstance(artifact, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact):
+        reasons.append("artifact_unavailable")
+    elif batch.get("artifact_sha256") and artifact != batch["artifact_sha256"]:
+        reasons.append("artifact_changed")
+    return reasons
+
+
+def observe(http, previous, input_path, state_path):
+    sample = dict(observed_unix=time.time(), rps=-1, error_rate=-1, calendar_ready=False,
+                  alarm=[],
+                  flow_scope="gateway_kis_business_http_do", calendars=[], runs=[])
+    deadline = time.monotonic() + 10
+    current = None
+    try:
+        current = parse_metrics(http.get("/metrics", deadline))
+        sample["counters"] = current
+        try:
+            sample.update(flow(previous, current))
+            if sample["error_rate"] < 0:
+                sample["alarm"].append("no_completed_requests")
+        except Unavailable as error:
+            sample["alarm"].append(str(error))
+    except (Unavailable, KeyError, ValueError, OSError, TypeError):
+        sample["alarm"].append("metrics_unavailable")
+    try:
+        raw = Path(input_path).read_bytes()
+        document = json.loads(raw)
+        if document["family"] not in ("reimport", "period-reset") or not document["coordinates"]:
+            raise Unavailable("invalid_input")
+        sample["input_sha256"] = hashlib.sha256(raw).hexdigest()
+        targets = calendar_targets(document)
+        if not targets:
+            sample["alarm"].append("calendar_target_missing")
+        # Match reimport/operator.rs::closed: today's D is still forming,
+        # even after the regular session. Historical range/proofs are server checks.
+        today = dt.datetime.fromtimestamp(sample["observed_unix"], ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
+        for venue, date in targets:
+            status = json.loads(http.get("/api/market-calendar?" + urlencode(dict(market="kr", venue=venue, date=date)), deadline))
+            state = status["state"]
+            confirmed = state == "confirmed_open"
+            closed = date < today
+            sample["calendars"].append(dict(venue=venue, date=date, confirmed=confirmed, closed=closed))
+            if not confirmed:
+                sample["alarm"].append("calendar_target_not_confirmed_open")
+            if not closed:
+                sample["alarm"].append("calendar_target_not_closed")
+        sample["calendar_ready"] = bool(targets) and all(c["confirmed"] and c["closed"] for c in sample["calendars"])
+        state = json.loads(Path(state_path).read_text())
+        batches = state["batches"]
+        # The state is a run inventory, not evidence of current binding validity.
+        if not batches:
+            raise Unavailable("empty_state")
+        for batch in batches:
+            if not batch.get("run_id"):
+                # Planned batches have no server run to observe yet.
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", batch["run_id"]):
+                raise Unavailable("invalid_run_id")
+            status = json.loads(http.get("/api/system/ops/candle-ingestion/" + document["family"] + "/" + batch["run_id"], deadline, True))
+            reasons = run_alarms(status, batch, document["family"])
+            sample["runs"].append(dict(run_id=batch["run_id"], alarms=reasons))
+            sample["alarm"].extend(reasons)
+    except (Unavailable, KeyError, ValueError, OSError, TypeError, AttributeError, IndexError):
+        sample["alarm"].append("calendar_or_run_observation_unavailable")
+    return sample, current
+
+
+def save(path, sample):
+    path = Path(path)
+    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump(sample, stream, allow_nan=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gateway", required=True)
+    parser.add_argument("--auth-config")
+    parser.add_argument("--input", required=True)
+    parser.add_argument("--state", required=True)
+    parser.add_argument("--health-file", required=True)
+    parser.add_argument("--once", action="store_true", help="write one blocked baseline sample and exit")
+    args = parser.parse_args()
+    # Do not replace the runner's input/state or operator-managed config.
+    output = Path(args.health_file).resolve()
+    if output in {Path(p).resolve() for p in (args.input, args.state, args.auth_config) if p}:
+        raise Unavailable("output_is_input")
+    with output.with_suffix(output.suffix + ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        save(output, dict(observed_unix=time.time(), rps=-1, error_rate=-1,
+                          calendar_ready=False, alarm=["sampler_starting"]))
+        http = HTTP(args.gateway, args.auth_config)
+        previous = None
+        def stop(_signal, _frame):
+            raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, stop)
+        try:
+            while True:
+                started = time.monotonic()
+                sample, previous = observe(http, previous, args.input, args.state)
+                save(output, sample)
+                print("health updated; calendar_ready=" + str(sample["calendar_ready"]).lower()
+                      + "; alarms=" + ",".join(sorted(set(sample["alarm"]))), flush=True)
+                if args.once:
+                    return
+                time.sleep(max(0, INTERVAL - (time.monotonic() - started)))
+        except KeyboardInterrupt:
+            save(output, dict(observed_unix=time.time(), rps=-1, error_rate=-1,
+                              calendar_ready=False, alarm=["sampler_stopped"]))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Unavailable, OSError, ValueError):
+        # No response bodies, raw exceptions, URLs or credential contents.
+        print("STOP: sampler configuration or output unavailable", flush=True)
+        raise SystemExit(1)

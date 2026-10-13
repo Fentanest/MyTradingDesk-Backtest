@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 var requestDurationBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10}
@@ -40,21 +42,49 @@ type histogramValue struct {
 type credentialMetricKey struct{ label, operation, result string }
 
 type metricsCollector struct {
-	credentials  map[credentialMetricKey]uint64
-	mu           sync.RWMutex
-	requests     map[counterKey]uint64
-	failures     map[counterKey]uint64
-	durations    map[histogramKey]*histogramValue
-	lastObserved time.Time
+	generation        string
+	started           time.Time
+	sendAttempts      uint64
+	sendInflight      uint64
+	unboundedAttempts uint64
+	sendResults       map[string]uint64
+	credentials       map[credentialMetricKey]uint64
+	mu                sync.RWMutex
+	requests          map[counterKey]uint64
+	failures          map[counterKey]uint64
+	durations         map[histogramKey]*histogramValue
+	lastObserved      time.Time
 }
 
 func newMetricsCollector() *metricsCollector {
 	return &metricsCollector{
+		generation:  uuid.NewString(),
+		started:     time.Now(),
+		sendResults: make(map[string]uint64),
 		requests:    make(map[counterKey]uint64),
 		credentials: make(map[credentialMetricKey]uint64),
 		failures:    make(map[counterKey]uint64),
 		durations:   make(map[histogramKey]*histogramValue),
 	}
+}
+
+// This is the business HTTP Do boundary, after authentication/admission and
+// pacing. Reservation counts and pre-send failures are deliberately excluded.
+func (m *metricsCollector) beginSend(singleSend bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sendAttempts++
+	m.sendInflight++
+	if !singleSend {
+		m.unboundedAttempts++
+	}
+}
+
+func (m *metricsCollector) finishSend(result string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sendInflight--
+	m.sendResults[result]++
 }
 
 // Credential attribution is additive; mode="prod" remains the environment
@@ -150,6 +180,16 @@ func (m *metricsCollector) render() string {
 	defer m.mu.RUnlock()
 
 	var out bytes.Buffer
+	// One locked snapshot, including zeros, so an idle process is distinguishable
+	// from an old gateway without this instrumentation. No credential labels.
+	fmt.Fprintf(&out, "open_trading_api_kis_business_send_generation_info{generation=%q} 1\n", m.generation)
+	fmt.Fprintf(&out, "open_trading_api_kis_business_send_uptime_seconds %.9f\n", time.Since(m.started).Seconds())
+	fmt.Fprintf(&out, "open_trading_api_kis_business_send_attempts_total %d\n", m.sendAttempts)
+	fmt.Fprintf(&out, "open_trading_api_kis_business_send_inflight %d\n", m.sendInflight)
+	fmt.Fprintf(&out, "open_trading_api_kis_business_send_unbounded_attempts_total %d\n", m.unboundedAttempts)
+	for _, result := range []string{"success", "transport_failure", "read_failure", "http_failure", "broker_failure", "schema_failure"} {
+		fmt.Fprintf(&out, "open_trading_api_kis_business_send_results_total{result=%q} %d\n", result, m.sendResults[result])
+	}
 	out.WriteString("# HELP open_trading_api_kis_credential_results_total KIS outcomes by actual credential and operation.\n# TYPE open_trading_api_kis_credential_results_total counter\n")
 	rows := make([]string, 0, len(m.credentials))
 	for key, count := range m.credentials {

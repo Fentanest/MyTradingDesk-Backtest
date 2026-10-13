@@ -1,0 +1,196 @@
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+
+ROOT = Path(__file__).resolve().parents[2]
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+sampler = load("sampler", ROOT / "scripts/u10-health-sampler.py")
+runner = load("runner", ROOT / "scripts/u10-prep.py")
+
+
+def metrics(attempts=10, success=8, failed=1, uptime=10, generation="11111111-1111-1111-1111-111111111111"):
+    values = {"generation_info{generation=\"" + generation + "\"}": 1,
+              "uptime_seconds": uptime, "attempts_total": attempts, "inflight": attempts-success-failed,
+              "unbounded_attempts_total": 0}
+    values.update({'results_total{result="' + name + '"}': success if name == "success" else failed if name == "http_failure" else 0 for name in sampler.RESULTS})
+    return "\n".join(sampler.PREFIX + k + " " + str(v) for k, v in values.items())
+
+
+class HealthSamplerTests(unittest.TestCase):
+    def test_send_deltas_and_fail_closed_boundaries(self):
+        before = sampler.parse_metrics(metrics())
+        after = sampler.parse_metrics(metrics(15, 11, 2, 15))
+        result = sampler.flow(before, after)
+        self.assertEqual((result["rps"], result["error_rate"], after["inflight"]), (1, .25, 2))
+        for key, value in (("generation", "new"), ("attempts_total", 9), ("success", 7), ("uptime", 10), ("unbounded_attempts_total", 1)):
+            with self.subTest(key=key), self.assertRaises(sampler.Unavailable):
+                sampler.flow(before, dict(after, **{key:value}))
+        with self.assertRaises(sampler.Unavailable):
+            sampler.flow(None, after)
+        idle = sampler.flow(before, dict(before, uptime=15))
+        self.assertEqual((idle["rps"], idle["error_rate"]), (0, -1))
+        with self.assertRaises(KeyError):
+            sampler.parse_metrics(metrics().replace(sampler.PREFIX + "inflight 1", ""))
+
+    def test_get_observation_alarm_and_outage_recovery(self):
+        with tempfile.TemporaryDirectory() as folder:
+            input_path, state_path = Path(folder)/"input.json", Path(folder)/"state.json"
+            coordinate = dict(venue="krx", period="D", code="005930", start="20260102", target="20261013")
+            input_path.write_text(json.dumps(dict(family="reimport", coordinates=[coordinate])))
+            batch = dict(run_id="fixture", coordinates=[coordinate], artifact_sha256="a"*64)
+            state_path.write_text(json.dumps(dict(batches=[batch])))
+            class Fake:
+                raw = metrics()
+                failed = False
+                def get(self, path, deadline, authenticated=False):
+                    if self.failed:
+                        raise sampler.Unavailable("get_transport_failed")
+                    if path == "/metrics": return self.raw
+                    if path.startswith("/api/market-calendar?"):
+                        return '{"state":"confirmed_open"}'
+                    self_case.assertTrue(authenticated)
+                    return json.dumps(dict(run_id="fixture", coordinate_count=1, unsettled_count=1,
+                                           failed_count=0, artifact_sha256="b"*64))
+            self_case, http = self, Fake()
+            sample, previous = sampler.observe(http, None, input_path, state_path)
+            self.assertTrue(sample["calendars"][0]["confirmed"])
+            self.assertIn("artifact_changed", sample["alarm"])
+            self.assertIn("unsettled_count", sample["alarm"])
+            http.failed = True
+            sample, previous = sampler.observe(http, previous, input_path, state_path)
+            self.assertEqual(sample["rps"], -1)
+            self.assertIsNone(previous)
+            http.failed = False
+            sample, previous = sampler.observe(http, previous, input_path, state_path)
+            self.assertIn("baseline_required", sample["alarm"])
+            http.raw = metrics(15, 13, 1, 15)
+            sample, previous = sampler.observe(http, previous, input_path, state_path)
+            self.assertEqual((sample["rps"], sample["error_rate"]), (1, 0))
+            self.assertTrue(sample["calendar_ready"])
+            health_path = Path(folder)/"health.json"
+            sampler.save(health_path, sample)
+            with self.assertRaises(runner.Stop):
+                runner.health(health_path, folder, 1, 100, 1)
+            reset = dict(family="period-reset", coordinates=["candle-store/krx/W/005930.csv"])
+            self.assertEqual(sampler.calendar_targets(reset), [])
+            reset["target"] = "20261013"
+            self.assertEqual(sampler.calendar_targets(reset), [("krx", "20261013")])
+            self.assertIn("application_failed", sampler.run_alarms(dict(run_id="fixture", coordinate_count=1,
+                unsettled_count=0, artifact_sha256="a"*64, application_result={"application":"interrupted"}), batch, "period-reset"))
+
+    def test_target_calendar_and_healthy_runner_gate(self):
+        # 2026-10-14 00:00 KST: still 2026-10-13 in UTC.
+        now = sampler.dt.datetime(2026, 10, 13, 15, tzinfo=sampler.dt.timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as folder, patch.object(sampler.time, "time", return_value=now):
+            input_path, state_path, health_path = (Path(folder)/n for n in ("input.json", "state.json", "health.json"))
+            class Fake:
+                calendar_state = "confirmed_open"
+                paths = []
+                def get(self, path, deadline, authenticated=False):
+                    self.paths.append(path)
+                    if path == "/metrics": return metrics(15, 13, 1, 15)
+                    if path.startswith("/api/market-calendar?"):
+                        return json.dumps(dict(state=self.calendar_state))
+                    return json.dumps(dict(run_id="fixture", coordinate_count=1, unsettled_count=0,
+                                           failed_count=0, artifact_sha256="a"*64))
+            http = Fake()
+            previous = sampler.parse_metrics(metrics())
+            for family, venue, date, state, ready in (
+                ("reimport", "krx", "20261013", "confirmed_open", True),
+                ("reimport", "nxt", "20261013", "confirmed_open", True),
+                ("reimport", "index/krx", "20261013", "confirmed_open", True),
+                ("period-reset", "unified", "20261013", "confirmed_open", True),
+                ("period-reset", "index/krx", "20261013", "confirmed_open", True),
+                ("reimport", "krx", "20261014", "confirmed_open", False),
+                ("reimport", "krx", "20261015", "confirmed_open", False),
+                ("reimport", "krx", "20261013", "confirmed_closed", False),
+                ("reimport", "krx", "20261013", "unverified", False),
+            ):
+                with self.subTest(family=family, venue=venue, date=date, state=state):
+                    coordinate = dict(venue=venue, target=date) if family == "reimport" else f"candle-store/{venue}/W/005930.csv"
+                    input_path.write_text(json.dumps(dict(family=family, target=date, coordinates=[coordinate])))
+                    batch = dict(run_id="fixture", coordinates=[coordinate], artifact_sha256="a"*64)
+                    state_path.write_text(json.dumps(dict(batches=[batch])))
+                    http.calendar_state, http.paths = state, []
+                    sample, _ = sampler.observe(http, previous, input_path, state_path)
+                    self.assertEqual(sample["calendar_ready"], ready)
+                    self.assertEqual({c["venue"] for c in sample["calendars"]}, {"krx", "nxt"} if venue == "unified" else {"krx" if venue == "index/krx" else venue})
+                    sampler.save(health_path, sample)
+                    if ready:
+                        self.assertEqual(sample["alarm"], [])
+                        runner.health(health_path, folder, 1, 100, 1)
+                    else:
+                        with self.assertRaises(runner.Stop):
+                            runner.health(health_path, folder, 1, 100, 1)
+            # A planned batch must allow the first inspect, before any run exists.
+            http.calendar_state = "confirmed_open"
+            state_path.write_text(json.dumps(dict(batches=[dict(coordinates=[coordinate])])))
+            sample, _ = sampler.observe(http, previous, input_path, state_path)
+            self.assertEqual(sample["runs"], [])
+            self.assertEqual(sample["alarm"], [])
+            sampler.save(health_path, sample)
+            runner.health(health_path, folder, 1, 100, 1)
+
+    def test_foreground_get_only_atomic_output_and_stop(self):
+        methods = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+            def do_GET(self):
+                methods.append(("GET", self.path))
+                body = metrics() if self.path == "/metrics" else '{"state":"confirmed_open"}'
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body.encode())
+            def do_POST(self):
+                methods.append(("POST", self.path))
+                self.send_error(405)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                folder = Path(folder)
+                input_path, state_path, output = (folder/n for n in ("input.json", "state.json", "health.json"))
+                input_path.write_text(json.dumps(dict(family="reimport", coordinates=[dict(venue="krx", target="20261013")])))
+                state_path.write_text('{"batches":[{"coordinates":[]}]}')
+                proc = subprocess.Popen([sys.executable, "-B", str(ROOT/"scripts/u10-health-sampler.py"),
+                    "--gateway", "http://127.0.0.1:"+str(server.server_port), "--input", str(input_path),
+                    "--state", str(state_path), "--health-file", str(output)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic()+10
+                    while time.monotonic() < deadline:
+                        if output.exists() and "counters" in json.loads(output.read_text()): break
+                        time.sleep(.02)
+                    self.assertIn("counters", json.loads(output.read_text()))
+                    proc.terminate()
+                    stdout, stderr = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 0, stderr)
+                    self.assertEqual(json.loads(output.read_text())["alarm"], ["sampler_stopped"])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
+                self.assertTrue(any(path == "/metrics" for _, path in methods))
+                self.assertTrue(any(path.startswith("/api/market-calendar?") for _, path in methods))
+                self.assertTrue(all(method == "GET" for method, _ in methods))
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

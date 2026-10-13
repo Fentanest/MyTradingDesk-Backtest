@@ -346,8 +346,11 @@ func (c *Client) callWithHeadersLimitHook(ctx context.Context, user, mode, metho
 				return nil, nil, err
 			}
 		}
+		// The collection transport prohibits redirects and implicit retries.
+		c.metrics.beginSend(collection != nil)
 		resp, err := httpClient.Do(req)
 		if err != nil {
+			c.metrics.finishSend("transport_failure")
 			c.metrics.observeFailure(origin, mode, method, path, trID, "transport", time.Since(startedAt))
 			c.observeCredential(owner.CredentialLabel(), "business", "transport_failure")
 			return nil, nil, fmt.Errorf("kis call: %w", err)
@@ -356,6 +359,7 @@ func (c *Client) callWithHeadersLimitHook(ctx context.Context, user, mode, metho
 		respBody, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if readErr != nil {
+			c.metrics.finishSend("read_failure")
 			c.metrics.observeFailure(origin, mode, method, path, trID, "read", time.Since(startedAt))
 			c.observeCredential(owner.CredentialLabel(), "business", "read_failure")
 			return nil, nil, readErr
@@ -376,6 +380,7 @@ func (c *Client) callWithHeadersLimitHook(ctx context.Context, user, mode, metho
 		} else if providerErr != nil {
 			resultClass = "schema_failure"
 		}
+		c.metrics.finishSend(resultClass)
 		c.observeCredential(owner.CredentialLabel(), "business", resultClass)
 
 		if attempt < maxAttempts && shouldRetryRateLimit(method, attempt, resp.StatusCode, respBody) {
