@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "selected": 7,
+  "tests": [
+    "c1_preparation::tests::c1_actual_ast_revision_binding_is_non_circular_and_ordered",
+    "c1_preparation::tests::c1_actual_ast_unknown_inversion_and_backward_hit",
+    "c1_preparation::tests::c1_bars_since_cap_and_nested_requirement",
+    "c1_preparation::tests::c1_q2_original_cases_on_actual_checked_ast",
+    "c1_preparation::tests::c1_registry_missing_preserves_dependency_order_and_unsupported",
+    "c1_preparation::tests::review_c1_missing_cached_indicator_requirement_is_not_one_bar",
+    "graph_runtime::interpreter::c1_preparation::c1_actual_graph_false_edge_empty_merge_state_and_protection"
+  ],
+  "reason": "R1 cached requirement lookup and actual AST/Q2/graph consumers; unchanged STORE/capacity/observation results reused"
+}

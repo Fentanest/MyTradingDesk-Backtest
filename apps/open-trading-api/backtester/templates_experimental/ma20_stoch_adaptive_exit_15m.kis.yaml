@@ -1,0 +1,194 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 MA20 스토캐스틱 적응형 청산"
+  description: "15분봉에서 20EMA 위 복귀와 스토캐스틱 골든크로스를 보되, 청산은 adaptive trailing과 20EMA 지지 이탈 중심으로 관리하는 intraday 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - pullback
+    - stochastic
+    - ema
+    - adaptive-exit
+    - regime
+    - trailing
+
+strategy:
+  id: ma20_stoch_adaptive_exit_15m
+  category: intraday
+
+  params:
+    pullback_period:
+      default: 20
+      min: 10
+      max: 80
+      type: int
+      description: "15분봉 눌림 구간에서 가격이 다시 올라타야 할 지지 EMA 기간"
+    trend_period:
+      default: 60
+      min: 20
+      max: 200
+      type: int
+      description: "15분봉 기준 큰 추세가 살아있는지 확인할 장기 EMA 기간"
+    k_period:
+      default: 14
+      min: 5
+      max: 30
+      type: int
+      description: "단기 되돌림 이후 반등 타이밍을 읽을 스토캐스틱 %K 기간"
+    d_period:
+      default: 3
+      min: 2
+      max: 10
+      type: int
+      description: "%K 신호를 완만하게 확인할 스토캐스틱 %D 기간"
+    rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "레짐 판별과 과열 청산 판단에 함께 쓰는 RSI 기간"
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "최근 몇 개의 15분봉 동안 강세 레짐이 이어졌는지 확인하는 길이"
+    bull_floor:
+      default: 42.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "RSI가 이 값 아래로 쉽게 꺾이지 않으면 강세 보호 모드로 봅니다"
+    lookback_bars:
+      default: 12
+      min: 4
+      max: 80
+      type: int
+      description: "adaptive trailing 기준을 만들 때 참고할 최근 최고가 탐색 봉 수"
+    offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다"
+    base_trail_pct:
+      default: 2.3
+      min: 0.5
+      max: 12.0
+      type: float
+      description: "일반 추세 구간에서 최근 고점 대비 허용할 기본 되돌림 비율"
+    bull_trail_pct:
+      default: 4.0
+      min: 0.5
+      max: 20.0
+      type: float
+      description: "강세 보호 구간에서 허용할 더 넓은 되돌림 비율"
+    overheat_rsi:
+      default: 74.0
+      min: 50.0
+      max: 95.0
+      type: float
+      description: "강세 보호 모드가 아닐 때 이 RSI 이상이면 과열 청산 후보로 봅니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 930
+        allow_entry_before_hhmm: 1445
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: ema
+      alias: pullback_ema
+      params:
+        period: $pullback_period
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: stochastic
+      alias: stoch_signal
+      params:
+        k_period: $k_period
+        d_period: $d_period
+    - id: rsi_regime
+      alias: regime_guard
+      params:
+        period: $rsi_period
+        lookback_bars: $regime_lookback
+        bull_floor: $bull_floor
+        bear_ceiling: 60.0
+    - id: adaptive_exit
+      alias: adaptive_guard
+      params:
+        lookback_bars: $lookback_bars
+        offset_bars: $offset_bars
+        trend_period: $trend_period
+        rsi_period: $rsi_period
+        regime_lookback: $regime_lookback
+        bull_floor: $bull_floor
+        base_trail_pct: $base_trail_pct
+        bull_trail_pct: $bull_trail_pct
+        overheat_rsi: $overheat_rsi
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: close
+        operator: greater_than
+        compare_to: pullback_ema
+      - indicator: regime_guard
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: stoch_signal
+        output: k
+        operator: cross_above
+        compare_to: stoch_signal
+        compare_output: d
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: pullback_ema
+      - indicator: close
+        operator: cross_below
+        compare_to: adaptive_guard
+        compare_output: trail_level
+      - indicator: adaptive_guard
+        indicator_output: overheat_exit
+        operator: greater_than
+        value: 0.5
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.8
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:30"
+    allow_entry_before_hhmm: "14:45"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "15분 눌림 재가속을 쓰되 단순 스토캐스틱 데드크로스보다 adaptive trailing과 20EMA 지지 이탈을 중심으로 청산하고 싶을 때 적합한 중간형 전략입니다."

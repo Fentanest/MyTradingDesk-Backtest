@@ -1,0 +1,16 @@
+{
+  "synthetic": true,
+  "reader_id": "23",
+  "scenarios": [
+    "active_and_candidate",
+    "candidate_only",
+    "unknown_active",
+    "unknown_transient",
+    "symlink",
+    "hardlink",
+    "wrong_uid",
+    "missing_root",
+    "protected_tmp"
+  ],
+  "full_m2_id_complete": false
+}

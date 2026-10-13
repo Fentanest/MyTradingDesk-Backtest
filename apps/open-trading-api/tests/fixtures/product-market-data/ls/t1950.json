@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"t1950","broker_egress":false},
+  "rsp_cd":"00000",
+  "t1950OutBlock":{"hname":"ELW 공식 replay","price":10,"change":0,"diff":"0.00","volume":1000,"open":10,"high":15,"low":10,"bcode":"KOSPI200","elwexec":"400.00","elwtype":"CALL","theoryprice":"274.12","impv":"19.01","delt":"0.12","gama":"0.01","vega":"0.03","ceta":"-0.02","rhox":"0.01","convrate":"100.0000","lastdate":"20241216","listdate":"20240124","opcom_nmk":"LS증권"}
+}

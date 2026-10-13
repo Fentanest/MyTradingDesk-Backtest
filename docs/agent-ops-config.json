@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "project": "MyTradingDesk",
+  "policy_version": "2026-09-24",
+  "models": {
+    "gemini": "gemini-3.8-flash",
+    "implementation": "gpt-6.1-sol",
+    "review": "gpt-6-astra",
+    "research": "gpt-5.6-terra"
+  },
+  "jev": {
+    "model": "jev-latest",
+    "support_probability_floor": 0.8
+  },
+  "review": {
+    "max_tasks": 5,
+    "max_lines": 800,
+    "elapsed_time_trigger": false
+  },
+  "line_count_exclude_globs": [
+    "dist/**",
+    "vendor/**",
+    "public/vendor/**",
+    "**/vendor/**"
+  ],
+  "high_risk_paths": [
+    {
+      "glob": "AGENTS.md",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "CLAUDE.md",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "GEMINI.md",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "PROJECT_RULES.md",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "docs/agent-ops-config.json",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "docs/agent-dispatch-runbook.md",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "scripts/agent_ops.py",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "scripts/codex_direct.py",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "scripts/jev_client.py",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "scripts/gemini_research.py",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "**/*scoped-verification/**",
+      "reason": "agent_authority_or_review_control"
+    },
+    {
+      "glob": "**/*order*",
+      "reason": "order_safety"
+    },
+    {
+      "glob": "**/*ledger*",
+      "reason": "stored_data"
+    },
+    {
+      "glob": "**/*candle*",
+      "reason": "stored_data"
+    },
+    {
+      "glob": "**/*session*",
+      "reason": "market_session"
+    },
+    {
+      "glob": "**/*calendar*",
+      "reason": "market_time"
+    },
+    {
+      "glob": "**/*timezone*",
+      "reason": "market_time"
+    },
+    {
+      "glob": "**/*credential*",
+      "reason": "credentials"
+    },
+    {
+      "glob": "**/*auth*",
+      "reason": "credentials"
+    },
+    {
+      "glob": "docker-compose*.yml",
+      "reason": "deployment_contract"
+    },
+    {
+      "glob": "**/contracts/**",
+      "reason": "shared_contract"
+    }
+  ],
+  "implementation_routing": {
+    "decided_by": "claude",
+    "tiers": {
+      "standard": "gpt-6.1-sol",
+      "moderate": "claude-opus-5-5 (subagent)",
+      "hard": "gpt-6-astra"
+    },
+    "review_of": {
+      "standard": "gpt-6-astra",
+      "moderate": "gpt-6-astra",
+      "hard": "claude-opus-5-5"
+    },
+    "jev_shadow_record": {
+      "required": true,
+      "until": "user_stops",
+      "scope": "product code, tests, config, ops tooling; docs-only excluded",
+      "log": "docs/jobs/todo/jev-routing-log.md",
+      "raw": "<git-common-dir>/agent-ops/routing/"
+    }
+  }
+}

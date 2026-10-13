@@ -1,0 +1,10 @@
+version: '1.1'
+metadata: {name: F07 U10D three_line_strike closed offset}
+strategy:
+  id: f07_u10d
+  candlesticks:
+    - {id: three_line_strike, alias: reversal}
+  entry:
+    logic: AND
+    conditions:
+      - {candlestick: reversal, signal: bullish, series_target: self, series_timeframe: 1d, candle_reference: closed_offset, candle_offset_bars: 1}

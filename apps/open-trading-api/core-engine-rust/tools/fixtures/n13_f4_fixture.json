@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "bars_per_symbol": 16384,
+  "base_timestamp": 1767225600,
+  "timestamp_step_seconds": 60,
+  "base_price": 100.0,
+  "symbol_price_step": 0.01,
+  "bar_price_step": 0.0001,
+  "volume": 1000.0,
+  "warm_iterations": 20,
+  "allocation_split": "even symbols legacy CandleStore; odd symbols HistoricalCandleCache load_required with real CSV/proof"
+}

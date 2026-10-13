@@ -1,0 +1,7 @@
+# Codex 프로젝트 설정 (mytradingdesk) — 2026-08-31 Claude
+# workspace-write 샌드박스에서 Go httptest 등 로컬 소켓 바인드를 허용한다.
+# (기본값이 네트워크 전면 차단이라 gateway·ls-coordinator 테스트가 실행 불가였음)
+[sandbox_workspace_write]
+network_access = true
+# .git 쓰기(커밋) 허용 실험 — 동작하지 않으면 커밋은 비샌드박스 마무리 패스로 수행
+writable_roots = ["/home/better0101/projects/mytradingdesk/.git"]

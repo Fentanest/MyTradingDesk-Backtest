@@ -1,0 +1,510 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mytradingdesk:intraday-evidence:1",
+  "$comment": "N16-0a preparation only. Additional fields survive decoding; semantic enums remain closed. UTF-8 evidence size <=2097152 bytes is enforced before schema decoding. UTC market-date/range, trusted proof and generation checks are pure semantic validation. No production routes are connected.",
+  "$defs": {
+    "identity": {
+      "type": "object",
+      "required": [
+        "provider",
+        "market",
+        "listing_exchange",
+        "symbol",
+        "venue",
+        "price_basis",
+        "source_period",
+        "label_version",
+        "trading_date",
+        "from_ts",
+        "to_ts"
+      ],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "market": {
+          "type": "string",
+          "enum": [
+            "KR",
+            "US"
+          ]
+        },
+        "listing_exchange": {
+          "type": "string",
+          "minLength": 1
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "venue": {
+          "type": "string",
+          "minLength": 1
+        },
+        "price_basis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_period": {
+          "type": "string",
+          "minLength": 1
+        },
+        "label_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "trading_date": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "from_ts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "to_ts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": true
+    },
+    "generation": {
+      "type": "object",
+      "required": [
+        "response",
+        "calendar",
+        "slot_contract",
+        "source",
+        "evidence",
+        "policy"
+      ],
+      "properties": {
+        "response": {
+          "type": "string",
+          "minLength": 1
+        },
+        "calendar": {
+          "type": "string",
+          "minLength": 1
+        },
+        "slot_contract": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "evidence": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "policy": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "fetch": {
+      "type": "object",
+      "required": [
+        "state",
+        "stop_reason",
+        "page_chain_hash"
+      ],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "not_attempted",
+            "returned",
+            "failed",
+            "unknown"
+          ]
+        },
+        "stop_reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "page_chain_hash": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "additionalProperties": true
+    },
+    "observation": {
+      "type": "object",
+      "required": [
+        "job_epoch_id",
+        "effective_start_ms",
+        "capture_generation",
+        "state",
+        "reason"
+      ],
+      "properties": {
+        "job_epoch_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "effective_start_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "capture_generation": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "observed_unverified",
+            "verified",
+            "unavailable"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "slot": {
+      "type": "object",
+      "required": [
+        "slot_id",
+        "ts",
+        "ts_end",
+        "settled_at",
+        "kind",
+        "state",
+        "row_ts",
+        "reason",
+        "proof_ids",
+        "finality"
+      ],
+      "properties": {
+        "slot_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "ts_end": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "settled_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "continuous",
+            "partial",
+            "single_print"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "verified_trade",
+            "verified_no_trade",
+            "missing",
+            "unverified",
+            "conflict",
+            "supply_unavailable",
+            "before_capture",
+            "not_yet_expected",
+            "known_closed",
+            "calendar_unknown"
+          ]
+        },
+        "row_ts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proof_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "finality": {
+          "type": "string",
+          "enum": [
+            "forming",
+            "provisional",
+            "final",
+            "unknown"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "proof": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "from_ts",
+        "to_ts",
+        "source_generation",
+        "payload_sha256",
+        "contract_sha256",
+        "source_id",
+        "price_basis",
+        "expires_at_ts"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "provider_row",
+            "verified_no_trade",
+            "receiver_window"
+          ]
+        },
+        "from_ts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "to_ts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "source_generation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "payload_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "contract_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "price_basis": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expires_at_ts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "type": "object",
+  "required": [
+    "schema_version",
+    "capabilities",
+    "status",
+    "reason",
+    "identity",
+    "as_of_ts",
+    "data_as_of_ts",
+    "fetched_at_ts",
+    "fresh_until_ts",
+    "retry_after_ts",
+    "generation",
+    "observation",
+    "fetch",
+    "slots",
+    "proofs",
+    "coverage",
+    "truncated",
+    "next_from_ts"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "available",
+        "partial",
+        "unavailable",
+        "conflict"
+      ]
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "identity": {
+      "$ref": "#/$defs/identity"
+    },
+    "as_of_ts": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "data_as_of_ts": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "fetched_at_ts": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "fresh_until_ts": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "retry_after_ts": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "generation": {
+      "$ref": "#/$defs/generation"
+    },
+    "observation": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/observation"
+        }
+      ]
+    },
+    "fetch": {
+      "$ref": "#/$defs/fetch"
+    },
+    "slots": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/slot"
+      },
+      "maxItems": 4096
+    },
+    "proofs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/proof"
+      },
+      "maxItems": 1024
+    },
+    "coverage": {
+      "type": "object",
+      "required": [
+        "window_complete",
+        "verified_prefix_end_ts"
+      ],
+      "properties": {
+        "window_complete": {
+          "type": "boolean"
+        },
+        "verified_prefix_end_ts": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": true
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "next_from_ts": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "maximum": 9007199254740991
+    }
+  },
+  "additionalProperties": true
+}

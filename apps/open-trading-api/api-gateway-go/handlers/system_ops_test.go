@@ -1,0 +1,375 @@
+package handlers
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/gofiber/fiber/v2"
+)
+
+const testOperatorToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func systemOpsTestApp(control *OperatorControl, deps *Deps) *fiber.App {
+	app := fiber.New()
+	deps.Operator = control
+	RegisterSystemOps(app.Group("/api/system/ops", control.RequireOperator), deps)
+	return app
+}
+
+func operatorJSONRequest(t *testing.T, app *fiber.App, method, path string, payload any, spoofedUser string) (*http.Response, map[string]any) {
+	t.Helper()
+	body, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(method, path, bytes.NewReader(body))
+	request.Header.Set(fiber.HeaderAuthorization, "Bearer "+testOperatorToken)
+	request.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	if spoofedUser != "" {
+		request.Header.Set("X-User-Id", spoofedUser)
+	}
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&decoded); err != nil {
+		_ = response.Body.Close()
+		t.Fatalf("decode response: %v", err)
+	}
+	_ = response.Body.Close()
+	return response, decoded
+}
+
+func issueHTTPChallenge(t *testing.T, app *fiber.App, binding OperatorBinding, spoofedUser string) string {
+	t.Helper()
+	response, decoded := operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/challenges", binding, spoofedUser)
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("challenge status=%d body=%#v", response.StatusCode, decoded)
+	}
+	challengeID, _ := decoded["challenge_id"].(string)
+	if challengeID == "" {
+		t.Fatalf("challenge id missing: %#v", decoded)
+	}
+	return challengeID
+}
+
+func TestSystemOpsMutationFsyncsIntentBeforeECTLAndDeduplicates(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var upstreamCalls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		upstreamCalls.Add(1)
+		paths, _ := filepath.Glob(filepath.Join(control.dataRoot, "audit", "operator-ledger-*.jsonl"))
+		if len(paths) != 1 {
+			t.Errorf("upstream crossed before ledger intent existed: %v", paths)
+		} else {
+			body, err := os.ReadFile(paths[0])
+			if err != nil || !bytes.Contains(body, []byte(`"phase":"intent"`)) {
+				t.Errorf("upstream crossed before fsynced intent: err=%v body=%s", err, body)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"operation":"pause","affected":1,"request_ids":[],"state_authority":"e_ctl"}`)
+	}))
+	defer core.Close()
+	app := systemOpsTestApp(control, &Deps{RustEngine: core.URL})
+	binding := validOperatorBinding()
+
+	for attempt := 0; attempt < 2; attempt++ {
+		challengeID := issueHTTPChallenge(t, app, binding, fmt.Sprintf("spoof-%d", attempt))
+		response, decoded := operatorJSONRequest(t, app, http.MethodPost,
+			"/api/system/ops/candle-ingestion/pause",
+			operatorActionBody{Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: challengeID},
+			fmt.Sprintf("spoof-%d", attempt),
+		)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("mutation status=%d body=%#v", response.StatusCode, decoded)
+		}
+		if attempt == 1 && decoded["deduplicated"] != true {
+			t.Fatalf("second request was not durably deduplicated: %#v", decoded)
+		}
+	}
+	if upstreamCalls.Load() != 1 {
+		t.Fatalf("idempotent replay made %d upstream calls", upstreamCalls.Load())
+	}
+}
+
+func TestSystemOpsLedgerFailurePreventsMutation(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var upstreamCalls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	defer core.Close()
+	app := systemOpsTestApp(control, &Deps{RustEngine: core.URL})
+	binding := validOperatorBinding()
+	challengeID := issueHTTPChallenge(t, app, binding, "alice")
+
+	blockedRoot := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blockedRoot, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	control.dataRoot = blockedRoot
+	response, decoded := operatorJSONRequest(t, app, http.MethodPost,
+		"/api/system/ops/candle-ingestion/pause",
+		operatorActionBody{Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: challengeID}, "root")
+	if response.StatusCode != http.StatusServiceUnavailable || upstreamCalls.Load() != 0 {
+		t.Fatalf("ledger failure did not fail before mutation: status=%d calls=%d body=%#v", response.StatusCode, upstreamCalls.Load(), decoded)
+	}
+}
+
+func TestSystemOpsXUserCannotSplitMutationRateOrLedgerPrincipal(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"operation":"start","affected":0,"request_ids":[],"state_authority":"e_ctl"}`)
+	}))
+	defer core.Close()
+	app := systemOpsTestApp(control, &Deps{RustEngine: core.URL})
+
+	for index := 0; index < 7; index++ {
+		binding := OperatorBinding{
+			OperationClass: "ingestion_start",
+			Scope:          OperatorScope{Asset: "equity_kr"},
+			IdempotencyKey: fmt.Sprintf("rate-test-%03d", index),
+		}
+		spoofed := fmt.Sprintf("spoofed-user-%d", index)
+		challengeID := issueHTTPChallenge(t, app, binding, spoofed)
+		response, decoded := operatorJSONRequest(t, app, http.MethodPost,
+			"/api/system/ops/candle-ingestion/start",
+			operatorActionBody{Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: challengeID}, spoofed)
+		if index < 6 && response.StatusCode != http.StatusOK {
+			t.Fatalf("allowed mutation %d failed: status=%d body=%#v", index, response.StatusCode, decoded)
+		}
+		if index == 6 && response.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("spoofed X-User-Id split the rate bucket: status=%d body=%#v", response.StatusCode, decoded)
+		}
+		if index == 6 && (response.Header.Get("Retry-After") == "" || decoded["retry_after"] == nil) {
+			t.Fatalf("rate response omitted retry_after: headers=%v body=%#v", response.Header, decoded)
+		}
+	}
+
+	paths, _ := filepath.Glob(filepath.Join(control.dataRoot, "audit", "operator-ledger-*.jsonl"))
+	if len(paths) != 1 {
+		t.Fatalf("unexpected ledgers: %v", paths)
+	}
+	file, err := os.Open(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		var event OperatorLedgerEvent
+		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.AuthenticatedPrincipal != operatorPrincipal || strings.Contains(string(scanner.Bytes()), "spoofed-user") {
+			t.Fatalf("request identity reached operator ledger: %s", scanner.Bytes())
+		}
+	}
+}
+
+func TestSystemOpsManualValidationIsProtectedAndExcludesKiwoom(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var validations atomic.Int32
+	deps := &Deps{OperatorCredentialValidator: func(_ context.Context, _ string) string {
+		validations.Add(1)
+		return "success"
+	}}
+	app := systemOpsTestApp(control, deps)
+
+	unauthenticated, err := app.Test(httptest.NewRequest(http.MethodPost, "/api/system/ops/credentials/kis/validate", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauthenticated.Body.Close()
+	if unauthenticated.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("manual validation was not protected: %d", unauthenticated.StatusCode)
+	}
+
+	kiwoomResponse, _ := operatorJSONRequest(t, app, http.MethodPost,
+		"/api/system/ops/credentials/kiwoom/validate", operatorActionBody{}, "operator-spoof")
+	if kiwoomResponse.StatusCode != http.StatusBadRequest || validations.Load() != 0 {
+		t.Fatalf("Kiwoom validation was not excluded: status=%d calls=%d", kiwoomResponse.StatusCode, validations.Load())
+	}
+
+	binding := OperatorBinding{
+		OperationClass: "credential_validation",
+		Scope:          OperatorScope{RequestID: "kis"},
+		IdempotencyKey: "validate-kis-001",
+	}
+	challengeID := issueHTTPChallenge(t, app, binding, "alice")
+	response, decoded := operatorJSONRequest(t, app, http.MethodPost,
+		"/api/system/ops/credentials/kis/validate",
+		operatorActionBody{IdempotencyKey: binding.IdempotencyKey, ChallengeID: challengeID}, "bob")
+	if response.StatusCode != http.StatusOK || validations.Load() != 1 || decoded["result_class"] != "success" {
+		t.Fatalf("safe manual validation failed: status=%d calls=%d body=%#v", response.StatusCode, validations.Load(), decoded)
+	}
+}
+
+func TestP5F3ReimportOperatorBindingAndReplay(t *testing.T) {
+	var posts atomic.Int32
+	var detailGets atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			var internal map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&internal); err != nil {
+				t.Error(err)
+			}
+			if internal["scope_ref"] != "reimport1:"+digestString(internal["intent_json"]) {
+				t.Error("unbound intent")
+			}
+		}
+		if r.Method == http.MethodGet && r.URL.Query().Get("coordinate_index") == "100" && r.URL.Query().Get("page_index") == "49" {
+			detailGets.Add(1)
+		}
+		fmt.Fprint(w, `{"run_id":"fixed-run","inspection":"accepted"}`)
+	}))
+	defer upstream.Close()
+	control, _ := newTestOperatorControl(t)
+	app := systemOpsTestApp(control, &Deps{RustEngine: upstream.URL})
+	body := reimportBody{Intent: reimportIntent{RunID: "fixed-run", ArtifactSHA256: strings.Repeat("a", 64)}, IdempotencyKey: "p5f3-apply-0001"}
+	binding, _ := reimportBinding(body, "apply")
+	body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+	changed := body
+	changed.Intent.ArtifactSHA256 = strings.Repeat("b", 64)
+	response, _ := operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/reimport/apply", changed, "")
+	if response.StatusCode < 400 || posts.Load() != 0 {
+		t.Fatal("changed hash crossed challenge")
+	}
+	changed = body
+	changed.Intent.RunID = "wrong-run"
+	response, _ = operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/reimport/apply", changed, "")
+	if response.StatusCode < 400 || posts.Load() != 0 {
+		t.Fatal("changed run crossed challenge")
+	}
+	raw, _ := json.Marshal(body)
+	request := httptest.NewRequest(http.MethodPost, "/api/system/ops/candle-ingestion/reimport/apply", bytes.NewReader(raw))
+	request.Header.Set("Content-Type", "application/json")
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized || posts.Load() != 0 {
+		t.Fatal("unauthorized apply")
+	}
+	response, decoded := operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/reimport/apply", body, "")
+	if response.StatusCode != 200 || posts.Load() != 1 {
+		t.Fatalf("apply rejected: %v", decoded)
+	}
+	inspect := reimportBody{Intent: reimportIntent{Coordinates: []reimportCoordinate{{Venue: "krx", Period: "D", Code: "005930", Start: "20260901", Target: "20260918"}}}, IdempotencyKey: "p5f3-inspect-0001"}
+	binding, _ = reimportBinding(inspect, "inspect")
+	inspect.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+	for i := 0; i < 2; i++ {
+		if i > 0 {
+			inspect.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+		}
+		response, decoded = operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/reimport/inspect", inspect, "")
+		if response.StatusCode != 200 {
+			t.Fatalf("inspect/replay: %v", decoded)
+		}
+	}
+	if posts.Load() != 2 {
+		t.Fatal("inspect replay resent start")
+	}
+	response, _ = operatorJSONRequest(t, app, http.MethodGet, "/api/system/ops/candle-ingestion/reimport/fixed-run?coordinate_index=100&page_index=49", nil, "")
+	if response.StatusCode != 200 || detailGets.Load() != 1 {
+		t.Fatal("authenticated coordinate/page detail query was not forwarded")
+	}
+}
+
+func TestSystemOpsPeriodResetBindingAuthorizationAndActions(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var calls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var internal map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&internal); err != nil {
+			t.Error(err)
+		}
+		if internal["scope_ref"] != "reset1:"+digestString(internal["intent_json"]) {
+			t.Error("unbound reset intent")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"application":"accepted"}`)
+	}))
+	defer core.Close()
+	app := systemOpsTestApp(control, &Deps{RustEngine: core.URL})
+	body := periodResetBody{Intent: periodResetIntent{RunID: "fixed-reset", ArtifactSHA256: strings.Repeat("a", 64)}, IdempotencyKey: "u28e-apply-0001"}
+	binding, _ := periodResetBinding(body, "apply")
+	body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+	changed := body
+	changed.Intent.ArtifactSHA256 = strings.Repeat("b", 64)
+	response, _ := operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/period-reset/apply", changed, "")
+	if response.StatusCode != http.StatusConflict || calls.Load() != 0 {
+		t.Fatal("changed artifact crossed challenge")
+	}
+	changed = body
+	changed.Intent.RunID = "other-reset"
+	response, _ = operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/period-reset/apply", changed, "")
+	if response.StatusCode != http.StatusConflict || calls.Load() != 0 {
+		t.Fatal("changed execution crossed challenge")
+	}
+	changed = body
+	changed.Intent.Coordinates = []string{"candle-store/krx/W/005930.csv"}
+	response, _ = operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/period-reset/apply", changed, "")
+	if response.StatusCode != http.StatusConflict || calls.Load() != 0 {
+		t.Fatal("changed coordinates crossed challenge")
+	}
+	// The explicit unreceived exception list is part of the challenged intent.
+	changed = body
+	changed.Intent.ConfirmedUnreceived = []string{"candle-store/krx/W/005930.csv"}
+	response, _ = operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/period-reset/apply", changed, "")
+	if response.StatusCode != http.StatusConflict || calls.Load() != 0 {
+		t.Fatal("changed unreceived confirmation crossed challenge")
+	}
+	raw, _ := json.Marshal(body)
+	request := httptest.NewRequest(http.MethodPost, "/api/system/ops/candle-ingestion/period-reset/apply", bytes.NewReader(raw))
+	request.Header.Set("Content-Type", "application/json")
+	denied, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = denied.Body.Close()
+	if denied.StatusCode != http.StatusUnauthorized || calls.Load() != 0 {
+		t.Fatal("missing authentication crossed boundary")
+	}
+	for _, action := range []string{"inspect", "apply", "acknowledge", "confirm-release", "cleanup"} {
+		c, _ := newTestOperatorControl(t)
+		a := systemOpsTestApp(c, &Deps{RustEngine: core.URL})
+		b := body
+		b.IdempotencyKey = "u28e-" + action + "-0001"
+		bind, _ := periodResetBinding(b, action)
+		b.ChallengeID = issueHTTPChallenge(t, a, bind, "")
+		response, decoded := operatorJSONRequest(t, a, http.MethodPost, "/api/system/ops/candle-ingestion/period-reset/"+action, b, "")
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %v", action, response.StatusCode, decoded)
+		}
+	}
+	for _, family := range []string{"reimport", "period-reset"} {
+		changed = body
+		changed.Intent.RunID = "period-reset"
+		before := calls.Load()
+		response, _ = operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/"+family+"/apply", changed, "")
+		if response.StatusCode != http.StatusBadRequest || calls.Load() != before {
+			t.Fatal("reserved execution accepted")
+		}
+	}
+}

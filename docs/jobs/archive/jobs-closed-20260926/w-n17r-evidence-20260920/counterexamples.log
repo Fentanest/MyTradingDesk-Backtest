@@ -1,0 +1,50 @@
+TARGET_SHA=967d15a4aaa77f2eacc3aed4e89b3913b7d9a7be COMMAND=['cargo', 'test', '--offline', '--manifest-path', '/tmp/mtd-astra-a1-4-review/harness/Cargo.toml', 'astra_tests', '--', '--nocapture', '--test-threads=1'] EXIT=101
+warning: constant `N17_WRITER_RECEIPT_ROOT` is never used
+  --> src/adapter.rs:18:18
+   |
+18 | pub(crate) const N17_WRITER_RECEIPT_ROOT: &str = "/app/data/shared/writer-authority";
+   |                  ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `consume_runtime_writer_receipt` is never used
+   --> src/adapter.rs:214:15
+    |
+214 | pub(crate) fn consume_runtime_writer_receipt(
+    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `astra-a1-4-review` (lib test) generated 2 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (/tmp/mtd-astra-a1-4-target/debug/deps/astra_a1_4_review-3060fa49d91829d3)
+
+running 4 tests
+test astra_tests::astra_failure_inside_five_minute_input_must_block ... 5m slot [1758326400,1758326700); failed minute=1758326520; blocks=false
+
+thread 'astra_tests::astra_failure_inside_five_minute_input_must_block' (35) panicked at src/lib.rs:47:1:
+assertion failed: series.has_store_failure_through(start)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test astra_tests::astra_foreign_owner_failure_must_not_block_new_owner ... new owner receipt=ReceiptBacked; old owner failure blocks=true
+
+thread 'astra_tests::astra_foreign_owner_failure_must_not_block_new_owner' (36) panicked at src/lib.rs:39:1:
+assertion failed: !series.has_store_failure_through(bar().bucket_ts)
+FAILED
+test astra_tests::astra_heartbeat_120_second_boundary ... ok
+test astra_tests::astra_runtime_none_cursor_readopts_regressed_snapshot ... retained cursor=AuthorityUnverified; runtime None cursor=ReceiptBacked
+
+thread 'astra_tests::astra_runtime_none_cursor_readopts_regressed_snapshot' (38) panicked at src/lib.rs:58:1:
+assertion `left == right` failed
+  left: ReceiptBacked
+ right: AuthorityUnverified
+FAILED
+
+failures:
+
+failures:
+    astra_tests::astra_failure_inside_five_minute_input_must_block
+    astra_tests::astra_foreign_owner_failure_must_not_block_new_owner
+    astra_tests::astra_runtime_none_cursor_readopts_regressed_snapshot
+
+test result: FAILED. 1 passed; 3 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

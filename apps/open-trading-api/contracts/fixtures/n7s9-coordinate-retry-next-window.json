@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "operator_request_id": "operator-fixture",
+  "retry_id": "retry-fixture",
+  "owner": "us_incremental",
+  "coordinate_id": "coord1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "coordinate_revision": "rev1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "state": "queued_for_next_window",
+  "reason": "queued_for_next_window",
+  "not_before": "2026-09-05T00:10:00Z",
+  "attempts": {"ls": 2, "kis": 1},
+  "attempts_scope": "current_persisted_retry_cycle",
+  "request_binding": {"state": "none", "request_ids": [], "reason": "native_campaign_has_no_ectl_request"},
+  "deduplicated": false
+}

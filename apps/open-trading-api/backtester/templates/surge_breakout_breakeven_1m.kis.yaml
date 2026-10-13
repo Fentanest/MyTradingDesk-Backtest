@@ -1,0 +1,61 @@
+version: "1.0"
+
+metadata:
+  name: "급등주 1분봉 돌파 — 본전이동 이익보호"
+  description: "1분봉 기준. 현재 분봉이 직전 분봉을 x% 이상 초과(급등)하면 매수하고, 수익이 y% 이상 나면 손절선을 진입가(본전)로 올려 되돌림 시 본전 청산한다. 손절/익절도 병행한다."
+  author: "Claude"
+  tags:
+    - 급등주
+    - momentum
+    - breakout
+    - intraday
+    - break_even
+
+strategy:
+  id: surge_breakout_breakeven_1m
+  category: intraday
+  builder_mode: stage_builder
+
+  params:
+    surge_pct:
+      default: 2.0
+      min: 0.3
+      max: 15.0
+      step: 0.1
+      type: float
+      description: "직전 1분봉 대비 급등 임계 % (roc 1봉). 이 이상 오른 1분봉에서 매수."
+
+  indicators:
+    - id: roc
+      alias: bar_change
+      params:
+        period: 1
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: bar_change
+        operator: greater_equal
+        value: $surge_pct
+        candle_reference: last_closed
+
+  # 청산은 아래 risk(손절·익절·본전이동)가 담당한다.
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 2.0
+  take_profit:
+    enabled: true
+    percent: 8.0
+  break_even:
+    enabled: true
+    percent: 1.5
+
+watch_bot:
+  signal_timeframe: 1m
+  time_window:
+    allow_entry_after_hhmm: "09:00"
+    allow_entry_before_hhmm: "15:20"
+    allow_overnight: false
+  note: "본전이동: 고점이 진입가 +1.5% 도달 후 진입가까지 되돌아오면 본전 청산. 1분봉 급등 포착."

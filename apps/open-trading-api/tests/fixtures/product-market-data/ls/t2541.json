@@ -1,0 +1,7 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"t2541","broker_egress":false},
+  "rsp_cd":"00000",
+  "rsp_msg":"정상적으로 조회가 완료되었습니다.",
+  "t2541OutBlock":{"eitem":"07","sgubun":"0","cts_time":"14300000","ms_08":6567,"md_08":664,"svolume_08":5903,"ms_17":43574,"md_17":47217,"svolume_17":-3643,"ms_18":66259,"md_18":68469,"svolume_18":-2210,"ms_01":46738,"md_01":55704,"svolume_01":-8966,"ms_03":2931,"md_03":2466,"svolume_03":465,"ms_04":14002,"md_04":8194,"svolume_04":5808,"ms_02":1664,"md_02":430,"svolume_02":1234,"ms_05":640,"md_05":520,"svolume_05":120,"ms_06":284,"md_06":1155,"svolume_06":-871,"ms_07":27,"md_07":77,"svolume_07":-50,"ms_11":0,"md_11":0,"svolume_11":0,"ms_00":0,"md_00":0,"svolume_00":0},
+  "t2541OutBlock1":[{"time":"14300000","sv_08":5903,"sv_17":-3643,"sv_18":-2210}]
+}

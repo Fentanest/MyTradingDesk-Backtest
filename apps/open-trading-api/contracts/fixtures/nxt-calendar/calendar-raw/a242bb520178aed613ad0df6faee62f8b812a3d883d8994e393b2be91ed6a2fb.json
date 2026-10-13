@@ -1,0 +1,1236 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<!doctype html>
+<html lang="ko">
+<head>
+	<meta charset="UTF-8">
+	<meta http-equiv="X-UA-Compatible" content="IE=edge, chrome=1">
+	<title>넥스트레이드</title>
+	<link rel="shortcut icon" href="/images/favicon.ico;jsessionid=E81DC5B78E2302F63D07DDD7C8406604" type="image/x-icon">
+
+	
+
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="format-detection" content="telephone=no, address=no, email=no">
+<link rel="stylesheet" type="text/css" href="/css/daterangepicker.css" />
+<link rel="stylesheet" href="/css/ui.jqgrid.css">
+<link rel="stylesheet" href="/css/common.css?v=1.0">
+<link rel="stylesheet" href="/css/sub.css?v=1.0122" />
+<link rel="stylesheet" href="/css/breakpoint.css?v=1.011" />
+
+<script src="/js/lib/jquery-3.6.1.min.js"></script>
+<script src="/js/lib/jquery-migrate-3.3.2.min.js"></script>
+<script src="/js/include-html.js?v=1.01"></script>
+
+<title>넥스트레이드</title>
+</head>
+
+
+<body>
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<header id="header" class="header">
+	<!-- S : 헤더 상단-->
+	<div class="header-wrap">
+	   <div class="container">
+			<!-- S : 표준 gnb-->
+			<div class="inner default">
+				<!-- S : 로고-->
+				<h1 class="logo">
+					<a href="/main.do" title="홈으로 가기">
+						<img src="/images/main/logo.svg" alt="넥스트레이드" class="white">
+						<img src="/images/main/header_logo_color.svg" alt="넥스트레이드" class="color">
+					</a>
+				</h1>
+				<!-- E : 로고-->
+				<!-- S : gnb nav-->
+				<nav class="gnb">
+					<!-- S : NXT 시장-->
+					<div class="depth-1" data-dp1="2">
+						<a href="/marketOverview/content.do" class="depth-1-tit"><img src="/images/main/nxt_txt.svg" alt="nxt" class="nxt-txt"> 시장</a>
+						<ul>
+							<li data-dp2="1">
+								<a href="/marketOverview/content.do" title="시장개요 및 거래제도">시장개요 및 거래제도</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/regulation01/menuList.do" title="규정 및 법규">규정 및 법규</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/stockFirm/content.do" title="거래참가 증권사">거래참가 증권사</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : NXT 시장-->
+					<!-- S : NXT 시장정보-->
+					<div class="depth-1" data-dp1="3">
+						<a href="/menu/marketData/menuList.do" class="depth-1-tit">시장정보</a>
+						<ul>
+							<!-- <li data-dp2="1">
+								<a href="/menu/marketData/menuList.do" target="_blank" title="시장정보">시장정보</a>
+							</li> -->
+							<li data-dp2="1">
+								<a href="/menu/transactionStatusMain/menuList.do" title="거래현황">거래현황</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/marketInfo/menuList.do" title="시장안내">시장안내</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/transactionSys/content.do" title="거래제도">거래제도</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : NXT 시장정보-->
+					<!-- S : 공지사항-->
+					<div class="depth-1" data-dp1="4">
+						<a href="/menu/notice/menuList.do" class="depth-1-tit">공지사항</a>
+						<ul>
+							<li data-dp2="1">
+								<a href="/menu/notice/menuList.do" title="공지사항">공지사항</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/manageDisclosure/menuList.do" title="경영공시">경영공시</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/menu/ir/menuList.do" title="재무정보&IR">재무정보&IR</a>
+							</li>
+							<li data-dp2="4">
+								<a href="/menu/recruitInfo/menuList.do" title="채용정보">채용정보</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : 공지사항-->
+					<!-- S : 회사소식-->
+					<div class="depth-1" data-dp1="5">
+						<a href="/menu/reportData/menuList.do" class="depth-1-tit">회사소식</a>
+						<ul>
+							<li data-dp2="1">
+								<a href="/menu/reportData/menuList.do" title="보도자료">보도자료</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/promotionData/menuList.do" title="홍보자료">홍보자료</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/menu/mediaData/menuList.do" title="자료실">자료실</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : 회사소식-->
+					<!-- S : NXT 소개-->
+					<div class="depth-1" data-dp1="1">
+						<a href="/ceo/content.do" class="depth-1-tit"><img src="/images/main/nxt_txt.svg" alt="nxt" class="nxt-txt"> 소개</a>
+						<ul>
+							<li data-dp2="1">
+								<a href="/ceo/content.do" title="CEO 인사말">CEO 인사말</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/company/menuList.do" title="회사소개">회사소개</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/menu/history/menuList.do" title="연혁">연혁</a>
+							</li>
+							<li data-dp2="4">
+								<a href="/vision/content.do" title="비전 및 목표">비전 및 목표</a>
+							</li>
+							<li data-dp2="5">
+								<a href="/ci/content.do" title="CI">CI</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : NXT 소개-->
+					<!-- S : 정보포털 -->
+					<div class="depth-1 info-portal-menu">
+						<a href="https://portal.nextrade.co.kr/mdclient/" target="_blank" class="depth-1-tit outlink info-portal-link">
+							<img src="/images/icon/icon_portal.svg" alt="정보포털" class="portal-icon">
+							정보포털
+							<span class="info-portal-tooltip">정보이용사 전용 서비스 포털입니다</span>
+						</a>
+					</div>
+					<!-- E : 정보포털 -->
+					<!-- S : 푸터 링크-->
+					<div class="depth-1 d-none" data-dp1="6">
+						<a href="" class="depth-1-tit"></a>
+						<ul>
+							<li data-dp2="3">
+								<a href="" title="시장참여/정보이용">시장참여/정보이용</a>
+							</li>
+							<li data-dp2="5">
+								<a href="" title="오시는 길">오시는 길</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : 푸터 링크-->
+				</nav>
+				<!-- E : gnb nav-->
+				<!-- S : util-->
+				<div class="util-wrap">
+					<!-- S : 회원사 업무포털 링크 3월 4일 오픈예정-->
+					<!-- <a href="javascript:void(0)" onclick="alert('3월 4일 시장 오픈 예정')" class="outlink">
+						<img src="/images/icon/icon_outlink.svg" alt="회원사 업무포털">
+						회원사 업무포털
+					</a> -->
+					<!-- E : 회원사 업무포털 링크 3월 4일 오픈예정-->
+					<!-- S : 언어선택-->
+					<div class="select-lang">
+						<button type="button" class="current-lang">KR</button>
+						<ul>
+                            <li><a class="krUrl" href="">KR</a></li>
+                            <li><a class="enUrl" href="">EN</a></li>
+                        </ul>
+					</div>
+					<!-- E : 언어선택-->
+					<!-- S : 사이트맵 버튼-->
+					<button type="button" class="ham-btn">
+						<svg class="overpath" xmlns="http://www.w3.org/2000/svg"  viewBox="0 0 32 32" fill="none">
+							<path class="path_a path" fill-rule="evenodd" clip-rule="evenodd" d="M6.7037 5.18628L3 3V29.4605L6.7037 26.3772L6.7037 5.18628Z" fill="white"/>
+							<path class="path_b path" d="M24.2963 27.4073L28 29.4114V16.2057L28 3L24.2963 6.36351L24.2963 27.4073Z" fill="white"/>
+							<path class="path_c path" d="M12.0483 21.2163L13.7037 22.1121V9.18628L10 7V22.9215L12.0483 21.2163Z" fill="white"/>
+							<path class="path_d path" d="M17 23.6721L20.7037 25.6762L20.7037 10L18.6554 11.8601L17 10.8829V23.6721Z" fill="white"/>
+						</svg>
+					</button>
+					<!-- E : 사이트맵 버튼-->
+				</div>
+				<!-- E : util-->
+			</div>
+            <!-- E : 표준 gnb-->
+			<!-- S : 회원사 포털용 gnb-->
+            <div class="inner login">
+                <!-- S : 로고-->
+                <h1 class="logo">
+                    <a href="/index.html" title="홈으로 가기">
+                        <img src="/images/main/logo_login.svg" alt="넥스트레이드" class="white">
+                        <img src="/images/main/logo_login_color.svg" alt="넥스트레이드" class="color">
+                    </a>
+                </h1>
+                <!-- E : 로고-->
+                <div class="util-wrap">
+                    <nav></nav>
+                    <!-- S : 로그아웃 버튼-->
+                    <button type="button" class="logout">
+                        로그아웃
+                    </button>
+                    <!-- E : 로그아웃 버튼-->
+                </div>
+            </div>
+            <!-- E : 회원사 포털용 gnb-->
+			<!-- S : 시장정보 gnb-->
+            <div class="inner market">
+				<div class="left">
+                    <h1 class="logo">
+                        <a href="/main.do" title="홈으로 가기">
+                            <img src="/images/main/header_logo_color.svg" alt="넥스트레이드" class="">
+                        </a>
+                    </h1>
+                    <a href="/menu/marketData/menuList.do" class="market-logo">
+                        시장정보
+                    </a>
+                </div>
+                <div class="util-wrap">
+                    <nav>
+                        <ul data-dp1="1">
+                            <li data-dp2="1">
+                                <a href="/menu/transactionStatusMain/menuList.do">
+                                    거래현황
+                                </a>
+								<ul class="depth-2">
+                                    <li data-dp2="1">
+                                        <a href="/menu/transactionStatusMain/menuList.do" title="정규시장">정규시장</a>
+                                    </li>
+                                    <li data-dp2="2">
+                                        <a href="/menu/transactionStatusClosing/menuList.do" title="종가매매">종가매매</a>
+                                    </li>
+                                    <li data-dp2="3">
+                                        <a href="/menu/transactionStatusBasket/menuList.do" title="대량·바스켓매매">대량&middot;바스켓매매</a>
+                                    </li>
+                                    <li data-dp2="4">
+                                        <a href="/menu/transactionStatusConclusion/menuList.do" title="매매체결대상종목(정규시장)">매매체결대상종목(정규시장)</a>
+                                    </li>
+                                    <li data-dp2="5">
+                                        <a href="/menu/transactionStatusDaily/menuList.do" title="일별거래현황(정규시장)">일별거래현황(정규시장)</a>
+                                    </li>
+                                </ul>
+                            </li>
+                            <li data-dp2="2">
+                                <a href="/menu/marketInfo/menuList.do">
+                                    시장안내
+                                </a>
+                            </li>
+                            <li data-dp2="3">
+                                <a href="/transactionSys/content.do">
+                                    거래제도
+                                </a>
+								<ul class="depth-2">
+                                    <li data-dp2="1">
+                                        <a href="/transactionSys/content.do#1" title="시장구조">시장구조</a>
+                                    </li>
+                                    <li data-dp2="2">
+                                        <a href="/transactionSys/content.do#2" title="매매체결대상종목">매매체결대상종목</a>
+                                    </li>
+                                    <li data-dp2="3">
+                                        <a href="/transactionSys/content.do#3" title="호가유형">호가유형</a>
+                                    </li>
+                                    <li data-dp2="4">
+                                        <a href="/transactionSys/content.do#4" title="시장관리">시장관리</a>
+                                    </li>
+                                </ul>
+                            </li>
+                        </ul>
+                    </nav>
+
+                    <!-- S : 사이트맵 버튼-->
+                    <button type="button" class="ham-btn">
+                        <svg class="overpath" xmlns="http://www.w3.org/2000/svg"  viewBox="0 0 32 32" fill="none">
+                            <path class="path_a path" fill-rule="evenodd" clip-rule="evenodd" d="M6.7037 5.18628L3 3V29.4605L6.7037 26.3772L6.7037 5.18628Z" fill="#222222"/>
+                            <path class="path_b path" d="M24.2963 27.4073L28 29.4114V16.2057L28 3L24.2963 6.36351L24.2963 27.4073Z" fill="#222222"/>
+                            <path class="path_c path" d="M12.0483 21.2163L13.7037 22.1121V9.18628L10 7V22.9215L12.0483 21.2163Z" fill="#222222"/>
+                            <path class="path_d path" d="M17 23.6721L20.7037 25.6762L20.7037 10L18.6554 11.8601L17 10.8829V23.6721Z" fill="#222222"/>
+                        </svg>
+                    </button>
+                    <!-- E : 사이트맵 버튼-->
+                </div>
+
+				<div class="right util-wrap">
+					<!-- S : 언어선택-->
+                    <div class="select-lang">
+                        <button type="button" class="current-lang">KR</button>
+                        <ul>
+                            <li><a class="krUrl" href="">KR</a></li>
+                            <li><a class="enUrl" href="">EN</a></li>
+                        </ul>
+                    </div>
+                    <!-- E : 언어선택-->
+				</div>
+            </div>
+            <!-- E : 시장정보 gnb-->
+	   </div>
+	</div>
+	<!-- E : 헤더 상단-->
+</header>
+<div class="sitemap">
+	<button type="button" class="close-sitemap">
+		<img src="/images/main/close_sitemap.svg" alt="닫기">
+	</button>
+	<div class="inner">
+		<div class="top">
+			<a href="/main.do">
+				<img src="/images/main/logo_color.svg" alt="넥스트레이드">
+			</a>
+			<h1 class="logo d-block d-lg-none">
+                <a href="/main.do" title="홈으로 가기">
+                    <img src="/images/main/header_logo_color.svg" alt="넥스트레이드" class="">
+                </a>
+            </h1>
+            <a href="/menu/marketData/menuList.do" class="market-logo d-block d-lg-none">
+                시장정보
+            </a>
+            <!-- <a href="/html/dashboard.html" class="market-logo">
+                <img src="/images/sub/market/market_logo.svg" alt="시장정보">
+            </a> -->
+			<!-- <a href="/menu/marketData/menuList.do" class="market-logo">
+                <picture>
+					<source media="(min-width: 768px)" srcset="/images/sub/market/market_logo.svg">
+					<source media="(min-width: 0px)" srcset="/images/sub/market/market_logo_m.svg">
+					<img src="" alt="시장정보">
+				</picture>
+            </a> -->
+		</div>
+		<div class="util-wrap">
+            <!-- <a href="javascript:void(0)" onclick="alert('3월 4일 시장 오픈 예정')" class="outlink">
+                <img src="/images/icon/icon_outlink.svg" alt="회원사 업무포털">
+                회원사 업무포털
+            </a> -->
+            <!-- E : 회원사 업무포털 링크 3월 4일 오픈예정-->
+            <!-- S : 언어선택-->
+            <div class="select-lang">
+                <button type="button" class="current-lang">KR</button>
+                <ul>
+                    <li><a class="krUrl" href="">KR</a></li>
+                    <li><a class="enUrl" href="">EN</a></li>
+                </ul>
+            </div>
+        </div>
+		<div class="list-bx"></div>
+	</div>
+</div>
+<script>
+$(document).ready(function(){
+	var url = window.location.pathname;
+
+	url = url.replace("/view.do", "/menuList.do");
+	$(".krUrl").attr("href", url);
+
+	url = url.replace("/menu", "/menu/en");
+	if (!url.includes("/en")) {
+		url = "/en" + url;
+	}
+	$(".enUrl").attr("href", url);
+
+	$(document).on('click','.popup-link, .ham-btn',function(){
+		$('body').addClass('body-fixed');
+	  });
+	  $(document).on('click','.mfp-close, .mobile-nav-close',function(){
+		$('body').removeClass('body-fixed');
+	  });
+	  // ESC 키 눌렀을 때 팝업이 열려있는 경우
+	  $(document).keyup(function(e) {
+		if (e.key === "Escape" && $.magnificPopup.instance.isOpen) {
+			closePopup();
+		  	$('body').removeClass('body-fixed'); // ESC 키 눌렀을 때 body-fixed 클래스 제거
+		}
+	  });
+	  $(document).on('click', '.ham-btn',function() {
+		  $(this).addClass('active');
+		  $('.sitemap').addClass('active');
+		  $('body').addClass('body-fixed');
+	  });
+	  $(document).on('click', '.close-sitemap',function() {
+		$('.ham-btn').removeClass('active');
+		$('.sitemap').removeClass('active');
+		$('body').removeClass('body-fixed');
+	  });
+	  $(document).on('click', '.select-lang', function(e) {
+		  $(this).toggleClass('active');
+		  $(this).children('ul').slideToggle();
+	  });
+});
+</script>
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<script>
+	const bodyType = 1;
+	var P_dp1 = null; /*depth1*/
+	var P_dp2 = null; /*depth2*/
+</script>
+<body class="market-info">
+	<!-- S : 메인-->
+	<main id="contents">
+		<form action="">
+			<div class="policy-info-tab">
+				<aside class="lnb wow fadeInUp">
+					<p class="tit">거래현황</p>
+					<ul class="swiper-container">
+						<div class="swiper-wrapper">
+							<li class="swiper-slide">
+								<a href="/menu/transactionStatusMain/menuList.do">
+									정규시장
+								</a>
+							</li>
+							<li class="swiper-slide">
+								<a href="/menu/transactionStatusClosing/menuList.do">
+									종가매매
+								</a>
+							</li>
+							<li class="swiper-slide">
+								<a href="/menu/transactionStatusBasket/menuList.do">
+									대량&middot;바스켓매매
+								</a>
+							</li>
+							<li class="swiper-slide">
+								<a href="/menu/transactionStatusConclusion/menuList.do">
+									매매체결종목 변동내역(정규시장)
+								</a>
+							</li>
+							<li class="swiper-slide">
+								<a href="/menu/transactionStatusDaily/menuList.do" class="active">
+									일별거래현황(정규시장)
+								</a>
+							</li>
+							
+						</div>
+					</ul>
+				</aside>
+				<div class="con-wrap type-c wow fadeInUp">
+					<p class="wrap-tit">일별거래현황(정규시장)</p>
+					<div class="inner">
+						<div class="search-wrap">
+							<button type="button" class="close-option">
+								<img src="/images/icon/icon_close.svg" alt="닫기">
+							</button>
+							<div class="search-area type-a">
+								<div class="inner">
+									<div class="input-bx calendar">
+										<strong class="tit">조회일자</strong>
+
+										<input type="text" name="scBeginDe" class="datepicker" value=""><br />
+										<input type="text" name="scEndDe" class="datepicker" value="">
+									</div>
+								</div>
+								<button type="button" id="serachBtn" class="inquiry-btn">조회</button>
+								<p style="font-size:small; max-width:210px;">※ 조회 기간은 최대 3개월까지 선택할 수 있습니다.</p>
+							</div>
+						</div>
+						<div class="table-wrap">
+							<!-- S : 리스트 영역-->
+							<div class="table-bx table-fixed">
+								<div class="select-bx">
+									<div class="bx-1">
+										<select name="tdQty">
+											<option value="1">주</option>
+											<option value="1000" selected>천주</option>
+											<option value="1000000">백만주</option>
+										</select> <select name="trval">
+											<option value="1">원</option>
+											<option value="1000">천원</option>
+											<option value="1000000" selected>백만원</option>
+											<option value="1000000000">십억원</option>
+										</select>
+									</div>
+									<div class="bx-2">
+										<button type="button" class="option-btn"></button>
+									</div>
+								</div>
+								<div class="grid-top">
+									<p>
+										<!-- <img src="/images/icon/icon_warn.svg" alt="경고"><span id="setTime"></span>&nbsp; 기준 정보입니다. (20분 지연) -->
+									</p>
+									<p>
+										<em class="warn-txt"> </em>
+										<a href="javascript:void();" class="popup-link btn" id="popupBtn">
+											<img src="/images/icon/icon_popup.svg" alt="팝업">
+										</a>
+									</p>
+								</div>
+								<div class="grid-bx">
+									<div class="inner">
+										<table id="trade5"></table>
+									</div>
+								</div>
+								<p class="mt-2">* NXT거래량 / (NXT거래량 + KRX거래량)</p>
+							</div>
+							<!-- E : 리스트 영역-->
+						</div>
+					</div>
+				</div>
+			</div>
+		</form>
+	</main>
+	<!-- E : 메인-->
+	<script type="text/javascript" src="/js/lib/moment.js"></script>
+	<script type="text/javascript" src="/js/lib/daterangepicker.min.js"></script>
+	<script src="/js/lib/grid.locale-kr.js"></script>
+	<script src="/js/lib/jquery.jqGrid.min.js"></script>
+	<script>
+	var currentPage;
+	var rowsPerPage;
+	var totalPage;
+
+	$(document).ready(function(){
+	   	$(document).on("click", "#serachBtn", function(e){
+		   fn_searchGrid();
+		   return false;
+		});
+		$('input[name="searchKeyword"]').on('keypress', function(event) {
+			if (event.key === 'Enter') {
+			  event.preventDefault();
+			  fn_searchGrid();
+			  return false;
+			}
+		});
+
+		$("#popupBtn").click(function(event){
+	        var scBeginDe = $("input[name='scBeginDe']").val().replaceAll("-", "");
+	   		var scEndDe = $("input[name='scEndDe']").val().replaceAll("-", "");
+
+	        var newUrl = "/menu/transactionStatusDailyPopup/popup.do?scBeginDe=" + scBeginDe + "&scEndDe=" + scEndDe; // 변경할 URL
+	        $(this).attr("href", newUrl); // href 변경
+	    });
+
+		$('.header .header-wrap .inner.market nav >ul >li >a').eq(0).addClass('active');
+       	// 등락 클래스 추가를 위한 커스텀 포맷터
+		function differenceFormatter(cellValue, options, rowObject) {
+		    // cellValue가 undefined인 경우 기본값 설정
+		    cellValue = cellValue || 0;
+		    var className = cellValue > 0 ? 'up' : cellValue < 0 ? 'down' : '';
+		    return '<span class="status ' + className + '">' + formatNumber(parseFloat(String(cellValue).replace(/-/g, ""))) + '</span>';
+		}
+
+		function changeRateFormatter(cellValue, options, rowObject) {
+		    // cellValue가 undefined인 경우 기본값 설정
+		    cellValue = cellValue || 0;
+		    var className = cellValue > 0 ? 'up' : cellValue < 0 ? 'down' : '';
+		    return '<span class="status ' + className + '">' + formatNumber(parseFloat(String(cellValue).replace(/-/g, ""))) + '%</span>';
+		}
+
+		// 콤마로 숫자 포맷팅 함수
+		function formatNumber(num) {
+			// num이 undefined인 경우 0으로 설정
+		    if (num === undefined || num === null) return '0';
+		    const [integerPart, decimalPart] = num.toString().split('.');
+		    const formattedInteger = integerPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+		    let result = formattedInteger;
+		    if (decimalPart) {
+		        result = formattedInteger + '.' + decimalPart;  // 소수점이 있으면 정수와 소수점을 + 연산자로 합침
+		    }
+
+		    return result;
+		}
+
+		// 콤마로 숫자 포맷팅 함수
+		function formatNumberTrval(num) {
+			// num이 undefined인 경우 0으로 설정
+		    if (num === undefined || num === null) return '0';
+		    const [integerPart, decimalPart] = num.toString().split('.');
+		    const formattedInteger = integerPart.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+		    let result = formattedInteger;
+
+		    return result;
+		}
+
+		$('select[name="tdQty"], select[name="trval"]').change(function() {
+			var tdQty = $('select[name="tdQty"]').val();
+			var trval = $('select[name="trval"]').val();
+			var isExpanded = (tdQty === '1' || trval === '1');
+			
+			var $container = $('#trade5').closest('.inner');
+			if (isExpanded) {
+				$container.addClass('px-1823');
+			} else {
+				$container.removeClass('px-1823');
+			}
+			
+			// 1. 컬럼 너비 설정
+			var trvalWidth = isExpanded ? 180 : 115;
+			var qtyWidth = isExpanded ? 150 : 85; 
+
+			// 2. 그리드 전체 너비 조정
+			// 기본 너비(1303)에서 늘어난 만큼 더하기
+			// Trval: (180-115) * 4 = 260
+			// Qty: (150-85) * 4 = 260
+			// 1303 + 260 + 260 = 1823
+			var gridWidth = isExpanded ? 1823 : 1303;
+			$("#trade5").jqGrid('setGridWidth', gridWidth);
+
+			var trvalCols = ['preAccTrval', 'mainAccTrval', 'aftAccTrval', 'totalAccTrval'];
+			var qtyCols = ['preAccTdQty', 'mainAccTdQty', 'aftAccTdQty', 'totalAccTdQty'];
+			
+			// colModel 업데이트 (reloadGrid 시 반영)
+			var colModel = $("#trade5").jqGrid('getGridParam', 'colModel');
+			$.each(colModel, function(i, col) {
+				if (trvalCols.indexOf(col.name) > -1) {
+					col.width = trvalWidth;
+				}
+				if (qtyCols.indexOf(col.name) > -1) {
+					col.width = qtyWidth;
+				}
+			});
+
+			// 그리드 리로드
+	        $("#trade5").trigger("reloadGrid"); 
+	    });
+
+	    function fn_changeTdQty(cellValue) {
+	        const unit = parseInt($('select[name="tdQty"]').val());
+	        // 변환된 값에 쉼표 추가
+	        return formatNumberTrval(cellValue/unit);
+	    }
+
+	    function fn_changeTrval(cellValue) {
+	        const unit = parseInt($('select[name="trval"]').val());
+	        // 변환된 값에 쉼표 추가
+	        return formatNumberTrval(cellValue/unit);
+	    }
+
+	    /*날짜선택*/
+		$(function() {
+			var currentYear = moment().year()+1;
+			var minYear = 2025;
+
+		    // 오늘 날짜와 10일 전 날짜를 계산
+		    var today = moment().format('YYYY-MM-DD');
+		    var tenDaysAgo = moment().subtract(14, 'days').format('YYYY-MM-DD');
+
+		    // scBeginDe에 10일 전 날짜, scEndDe에 오늘 날짜 기본값 설정
+		    $("input[name='scBeginDe']").val(tenDaysAgo);
+		    $("input[name='scEndDe']").val(today);
+
+		    // 날짜 선택기 초기화
+		    $('.datepicker').daterangepicker({
+		        singleDatePicker: true,
+		        showDropdowns: true,
+		        minYear: minYear,
+		        maxYear: currentYear,
+		        locale: {
+		            format: 'YYYY-MM-DD',
+		            applyLabel: 'OK', // Apply 버튼 텍스트 변경
+		            cancelLabel: 'Cancel', // Cancel 버튼 텍스트 변경 (필요시)
+		            monthNames: [
+		                'January', 'February', 'March', 'April', 'May', 'June',
+		                'July', 'August', 'September', 'October', 'November', 'December'
+		            ],
+		        },
+		    });
+		});
+
+        // jqGrid 초기화 및 설정
+     	currentPage = 1;
+     	rowsPerPage = 20;
+     	totalPage = 0;
+
+		$("#trade5").jqGrid({
+			url: "/dailyInfo/dailyInfoList.do",
+			width: 1303, // 테이블 전체 너비
+		    datatype: "json",
+		    mtype: "POST",
+			colNames: ["일자", "거래</br>종목수", "거래량", "거래대금",
+	               "거래</br>종목수", "거래량", "거래대금",
+	               "거래</br>종목수", "거래량", "거래대금",
+	               "거래</br>종목수", "거래량", "거래대금", "거래량 기준</br>시장 점유율(%)*"],
+			colModel: [
+				{ name: 'aggDd', index: 'AGG_DD', width: "115px", align: 'center' },
+				{
+					name: 'preIsuCnt', index: 'PRE_ISU_CNT', width: "67px", align: 'center', sorttype: 'number',
+					formatter: function (cellValue) {
+						return formatNumber(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'preAccTdQty', index: 'PRE_ACC_TD_QTY', width: "85px",  align: 'right', sorttype: 'number',
+					formatter: function (cellValue) {
+						return fn_changeTdQty(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'preAccTrval', index: 'PRE_ACC_TRVAL', width: "115px",  align: 'right', sorttype: 'number',
+					formatter: function (cellValue) {
+						return fn_changeTrval(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'mainIsuCnt', index: 'MAIN_ISU_CNT', width: "67px", align: 'center', sorttype: 'number',
+					formatter: function (cellValue) {
+						return formatNumber(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'mainAccTdQty', index: 'MAIN_ACC_TD_QTY', width: "85px",  align: 'right', sorttype: 'number',
+					formatter: function (cellValue) {
+						return fn_changeTdQty(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'mainAccTrval', index: 'MAIN_ACC_TRVAL', width: "115px",  align: 'right', sorttype: 'number',
+					formatter: function (cellValue) {
+						return fn_changeTrval(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'aftIsuCnt', index: 'AFT_ISU_CNT',  width: "67px", align: 'center', sorttype: 'number',
+					formatter: function (cellValue) {
+						return formatNumber(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'aftAccTdQty', index: 'AFT_ACC_TD_QTY', width: "85px",  align: 'right', sorttype: 'number',
+					formatter: function (cellValue) {
+						return fn_changeTdQty(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'aftAccTrval', index: 'AFT_ACC_TRVAL', width: "115px",  align: 'right', sorttype: 'number',
+					formatter: function (cellValue) {
+						return fn_changeTrval(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'totalIsuCnt', index: 'TOTAL_ISU_CNT', width: "67px", align: 'center', sorttype: 'number',
+					formatter: function (cellValue) {
+						return formatNumber(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'totalAccTdQty', index: 'TOTAL_ACC_TD_QTY', width: "85px",  align: 'right', sorttype: 'number',
+					formatter: function (cellValue) {
+						return fn_changeTdQty(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'totalAccTrval', index: 'TOTAL_ACC_TRVAL', width: "115px",  align: 'right', sorttype: 'number',
+					formatter: function (cellValue) {
+						return fn_changeTrval(cellValue);
+					},
+					sortable: false
+				},
+				{
+					name: 'mktShr', index: 'MKT_SHR', width: "120px", align: 'center', sorttype: 'number',
+					formatter: function (cellValue) {
+						return formatNumber(parseFloat(String(cellValue).replace(/-/g, "")).toFixed(2));
+					},
+					sortable: false
+				}
+			],
+			caption: "일별거래현황 테이블",
+		    height: "auto", // 초기 높이 설정
+            shrinkToFit: true, // 열 너비 고정
+            autowidth: true,    // 부모 컨테이너 크기에 맞추기
+		    viewrecords: true,
+		    rowNum: rowsPerPage, // 한 페이지에 표시할 행의 수
+		    pager: "#pager",
+		    loadonce: false, // true로 하면 데이터를 한 번만 불러오고, 클라이언트 측에서 처리
+		    jsonReader: {
+		        repeatitems: false,
+		        root: "dailyInfoList",
+		        page: "page",
+		        total: "total",
+		        records: "records"
+		    },
+		    prmNames: {
+		        page: "pageIndex",
+		        rows: "pageUnit"
+		    },
+		    postData: {
+   	            pageUnit: rowsPerPage, // 페이지당 데이터 수
+   	         	scBeginDe: moment().subtract(14, 'days').format('YYYYMMDD'),
+   	         	scEndDe: moment().format('YYYYMMDD'),
+   	        },
+		    loadComplete: function (data) {
+		    	var colModel = $("#trade5").jqGrid('getGridParam', 'colModel');
+		    	$.each(colModel, function(index, col) {
+		            // sortable: false인 컬럼의 정렬 버튼 숨기기
+		            if (col.sortable === false) {
+		            	$("#trade5_" + col.name).find(".s-ico").css('visibility', 'hidden');
+		            }
+		        });
+
+		    	totalPage = data.total; // 전체 페이지 수를 저장
+
+		        // 헤더 색상 적용
+		        $(".ui-jqgrid-labels th:contains('프리마켓')").css("background", "#fff7f7"); // 아주 연한 붉은 계열
+		        $(".ui-jqgrid-labels th:contains('메인마켓')").css("background", "#fffbee"); // 아주 연한 노란 계열
+		        $(".ui-jqgrid-labels th:contains('애프터마켓')").css("background", "#f2f9ff"); // 아주 연한 네이비 계열
+		        $(".ui-jqgrid-labels th:contains('합계')").css("background", "#e6ffe6");  // 아주 연한 초록색 계열
+
+		     	// 서브 헤드 색상 적용 (프리마켓 아래의 "거래 종목수", "거래량", "거래대금")
+		        $("th#trade5_preIsuCnt").css("background", "#fff7f7"); // 프리마켓 - 거래 종목수
+		        $("th#trade5_preAccTdQty").css("background", "#fff7f7"); // 프리마켓 - 거래량
+		        $("th#trade5_preAccTrval").css("background", "#fff7f7"); // 프리마켓 - 거래대금
+
+		        // 서브 헤드 색상 적용 (메인마켓 아래의 "거래 종목수", "거래량", "거래대금")
+		        $("th#trade5_mainIsuCnt").css("background", "#fffbee"); // 메인마켓 - 거래 종목수
+		        $("th#trade5_mainAccTdQty").css("background", "#fffbee"); // 메인마켓 - 거래량
+		        $("th#trade5_mainAccTrval").css("background", "#fffbee"); // 메인마켓 - 거래대금
+
+		        // 서브 헤드 색상 적용 (애프터마켓 아래의 "거래 종목수", "거래량", "거래대금")
+		        $("th#trade5_aftIsuCnt").css("background", "#f2f9ff"); // 애프터마켓 - 거래 종목수
+		        $("th#trade5_aftAccTdQty").css("background", "#f2f9ff"); // 애프터마켓 - 거래량
+		        $("th#trade5_aftAccTrval").css("background", "#f2f9ff"); // 애프터마켓 - 거래대금
+
+		     	// 서브 헤드 색상 적용 (토탈 아래의 "거래 종목수", "거래량", "거래대금")
+		        $("th#trade5_totalIsuCnt").css("background", "#e6ffe6"); // total - 거래 종목수
+		        $("th#trade5_totalAccTdQty").css("background", "#e6ffe6"); // total - 거래량
+		        $("th#trade5_totalAccTrval").css("background", "#e6ffe6"); // total - 거래대금
+
+		       /*  // 프리마켓 컬럼
+		        $("#trade5 tr.jqgrow:even td:nth-child(2), #trade5 tr.jqgrow:even td:nth-child(3), #trade5 tr.jqgrow:even td:nth-child(4)").css("background", "#fff7f7"); // 아주 연한 붉은 계열
+		        $("#trade5 tr.jqgrow:odd td:nth-child(2), #trade5 tr.jqgrow:odd td:nth-child(3), #trade5 tr.jqgrow:odd td:nth-child(4)").css("background", "#ffebeb"); // 살짝 붉은 계열
+
+		        // 메인마켓 컬럼
+		        $("#trade5 tr.jqgrow:even td:nth-child(5), #trade5 tr.jqgrow:even td:nth-child(6), #trade5 tr.jqgrow:even td:nth-child(7)").css("background", "#fffbee"); // 아주 연한 노란 계열
+		        $("#trade5 tr.jqgrow:odd td:nth-child(5), #trade5 tr.jqgrow:odd td:nth-child(6), #trade5 tr.jqgrow:odd td:nth-child(7)").css("background", "#fff4b8"); // 살짝 노란 계열
+
+		        // 애프터마켓 컬럼
+		        $("#trade5 tr.jqgrow:even td:nth-child(8), #trade5 tr.jqgrow:even td:nth-child(9), #trade5 tr.jqgrow:even td:nth-child(10)").css("background", "#f2f9ff"); // 아주 연한 네이비 계열
+		        $("#trade5 tr.jqgrow:odd td:nth-child(8), #trade5 tr.jqgrow:odd td:nth-child(9), #trade5 tr.jqgrow:odd td:nth-child(10)").css("background", "#e6f0ff"); // 살짝 네이비 계열
+
+		        // total 컬럼
+		        $("#trade5 tr.jqgrow:even td:nth-child(11), #trade5 tr.jqgrow:even td:nth-child(12), #trade5 tr.jqgrow:even td:nth-child(13)").css("background", "#e6ffe6"); // 아주 연한 초록 계열
+		        $("#trade5 tr.jqgrow:odd td:nth-child(11), #trade5 tr.jqgrow:odd td:nth-child(12), #trade5 tr.jqgrow:odd td:nth-child(13)").css("background", "#d1f7d1"); // 살짝 초록 계열
+		    	 */
+		    	 if (currentPage < totalPage) {
+		    	    const $container = $('#trade5').closest('.grid-bx .inner');
+
+		    	    // 기존 이벤트 제거 후 재바인딩
+		    	    $container.off('scroll').on('scroll', function () {
+		    	    	const scrollTop = $(this).scrollTop();
+		    	    	const scrollHeight = this.scrollHeight;
+		    	    	const innerHeight = $(this).innerHeight();
+
+		    	    	// 비율 기반 비교로 전환
+		    	    	if ((scrollTop + innerHeight) / scrollHeight >= 0.95) {
+		    	            if (currentPage < totalPage) {
+		    	                rowsPerPage += 20;
+		    	                $("#trade5").jqGrid('setGridParam', {
+		    	                    page: currentPage,
+		    	                    rowNum: rowsPerPage,
+		    	                    datatype: 'json'
+		    	                }).trigger('reloadGrid');
+		    	            }
+		    	        }
+		    	    });
+		    	    tryLoadMoreDataIfNoScroll($container);
+	            }
+			},
+			onSortCol: function (index, iCol, sortOrder) {
+				var sortKey = $("#trade5").jqGrid('getGridParam', 'colModel')[iCol].index;
+
+			    $("#trade5").jqGrid('setGridParam', {
+			        page: currentPage, // 현재 페이지
+			        rowNum: rowsPerPage, // 페이지당 데이터 수
+			        datatype: 'json', // 데이터 형식을 JSON으로 설정
+			        postData: {
+			            pageIndex: currentPage, // 현재 페이지
+			            pageUnit: rowsPerPage, // 페이지당 데이터 수
+			            sortKey: sortKey, // 정렬할 컬럼
+			            sortType: sortOrder // 정렬 방식 (asc 또는 desc)
+			        }
+			    }).trigger('reloadGrid'); // 그리드 새로고침
+			},
+		});
+
+		$('#trade5').jqGrid('setGroupHeaders', {
+			useColSpanStyle: true,
+			groupHeaders: [
+                                {startColumnName:'aggDd', numberOfColumns: 1, titleText: '구분' },
+                                {startColumnName:'preIsuCnt', numberOfColumns: 3, titleText: '프리마켓(08:00 ~ 08:50)' },
+                                {startColumnName:'mainIsuCnt', numberOfColumns: 3, titleText: '메인마켓(09:00:30 ~ 15:20)' },
+                                {startColumnName:'aftIsuCnt', numberOfColumns: 3, titleText: '애프터마켓(15:40 ~ 20:00)' },
+                                {startColumnName:'totalIsuCnt', numberOfColumns: 3, titleText: '합계' },
+                              ]
+		});
+
+		$('.option-btn').on('click',function(){
+			$('.search-wrap, .inner').addClass('active');
+		});
+		$('.close-option').on('click',function(){
+			$('.search-wrap, .inner').removeClass('active');
+		});
+	});
+
+   	function fn_searchGrid() {
+   		var scBeginDe = $("input[name='scBeginDe']").val();
+   		var scEndDe = $("input[name='scEndDe']").val();
+
+	   	if (scBeginDe != '' && scBeginDe != null && scBeginDe !== undefined) {
+	   		scBeginDe = scBeginDe.replaceAll('-', '');
+	   	}
+
+	   	if (scEndDe != '' && scEndDe != null && scEndDe !== undefined) {
+	   		scEndDe = scEndDe.replaceAll('-', '');
+	   	}
+
+	 	// 3개월 차이 확인
+	    if (scBeginDe && scEndDe) {
+	        var beginDate = new Date(scBeginDe.substring(0, 4), scBeginDe.substring(4, 6) - 1, scBeginDe.substring(6, 8));
+	        var endDate = new Date(scEndDe.substring(0, 4), scEndDe.substring(4, 6) - 1, scEndDe.substring(6, 8));
+
+	        var diffTime = endDate - beginDate;
+	        var diffDays = diffTime / (1000 * 3600 * 24); // 날짜 차이 계산
+
+	        // 날짜 차이가 3개월(93일)을 초과하면 경고 메시지 출력
+	        if (diffDays > 93) {
+	            alert("날짜 기간은 최대 3개월까지 선택할 수 있습니다.");
+	            return; // 검색을 진행하지 않음
+	        }
+	    }
+
+   		rowsPerPage = 20;
+
+   		$("#trade5").jqGrid('setGridParam', {
+   			page: 1, // 현재 페이지
+   	        rowNum: rowsPerPage, // 페이지당 데이터 수
+   	        datatype: 'json', // 데이터 형식을 JSON으로 설정
+   	        postData: {
+   	            pageUnit: rowsPerPage, // 페이지당 데이터 수
+   	         	scBeginDe: scBeginDe,
+   	         	scEndDe: scEndDe,
+   	        }
+   	    }).trigger('reloadGrid'); // 그리드 새로고침
+   	}
+   	
+   	function tryLoadMoreDataIfNoScroll(container) {
+   	    const el = container.get(0);
+   	    if (!el) return;
+
+   	    const scrollHeight = el.scrollHeight;
+   	    const clientHeight = el.clientHeight;
+
+   	    if (scrollHeight <= clientHeight && currentPage < totalPage) {
+   	        rowsPerPage += 20;
+
+   	        $("#trade5").jqGrid('setGridParam', {
+   	            page: currentPage,
+   	            rowNum: rowsPerPage,
+   	            datatype: 'json'
+   	        }).trigger('reloadGrid');
+   	    } else {
+   	        // 더 이상 불러올 게 없거나 스크롤이 생기면 중지
+   	        return;
+   	    }
+
+   	    // 300ms 후 다시 검사
+   	    setTimeout(function () {
+   	        tryLoadMoreDataIfNoScroll(container);
+   	    }, 300);
+   	}
+</script>
+<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v31edd6df95cf4e85bb4c19e7a9bdbcba1788362987495" integrity="sha512-iIg7k2xntmwu6/uSb5tpc/hySgZc4eoL31yB29W6tJFo2akwjPWcEqnCEdJvGexCL0KEQwVYv5BlowfhVz26hg==" data-cf-beacon='{"version":"2024.11.0","token":"59243a41fa5e40d8a1a74fdbb9f67bca","spa":2}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a367608efa3defdd',t:'MTc4ODYzMzc4MQ=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<script src="/js/lib/wow.min.js"></script>
+<script src="/js/lib/jquery.magnific-popup.min.js"></script>
+<script src="/js/lib/swiper.min.js"></script>
+<script src="/js/lib/jquery.scrollbar.min.js"></script>
+
+<!-- 부드러운 스크롤 사용시 주석 해제 -->
+<script src="/js/lib/SmoothScroll.js"></script>
+
+<!-- COMMON -->
+<script src="/js/common.js?v=1.01"></script>
+
+<div id="footer" class="footer">
+    <button type="button" class="top-btn">
+        <picture>
+            <source media="(min-width: 1024px)" srcset="/images/icon/top_btn.svg">
+            <source media="(min-width: 0px)" srcset="/images/icon/top_btn_m.svg">
+            <img src="" alt="탑 버튼">
+        </picture>
+    </button>
+    <div class="container">
+        <div class="footer-inner">
+            <!-- S : footer 상단-->
+            <div class="footer-top">
+                <!-- S : NXT 시장-->
+                <ul>
+                    <li>
+                        <a href="/marketOverview/content.do" title="NXT 시장">NXT 시장</a>
+                    </li>
+                    <li>
+                        <a href="/marketOverview/content.do" title="시장개요 및 거래제도">시장개요 및 거래제도</a>
+                    </li>
+                    <li>
+                        <a href="/menu/regulation01/menuList.do" title="규정 및 법규">규정 및 법규</a>
+                    </li>
+                    <li>
+                        <a href="/stockFirm/content.do" title="거래참가 증권사">거래참가 증권사</a>
+                    </li>
+                </ul>
+                <!-- E : NXT 시장-->
+                <!-- S : NXT 시장정보-->
+                <ul>
+					<li>
+                        <a href="/menu/marketData/menuList.do" title="시장정보">시장정보</a>
+                    </li>
+                    <li>
+                        <a href="/menu/transactionStatusMain/menuList.do" title="거래현황">거래현황</a>
+                    </li>
+                    <li>
+                        <a href="/menu/marketInfo/menuList.do" title="시장안내">시장안내</a>
+                    </li>
+                    <li>
+                        <a href="/transactionSys/content.do" title="거래제도">거래제도</a>
+                    </li>
+                </ul>
+                <!-- E : NXT 시장정보-->
+                <!-- S : 공지사항-->
+                <ul>
+                    <li>
+                        <a href="/menu/notice/menuList.do" title="공지사항">공지사항</a>
+                    </li>
+                    <li>
+                        <a href="/menu/notice/menuList.do" title="공지사항">공지사항</a>
+                    </li>
+                    <li>
+                        <a href="/menu/manageDisclosure/menuList.do" title="경영공시">경영공시</a>
+                    </li>
+                    <li>
+                        <a href="/menu/ir/menuList.do" title="재무정보&IR">재무정보&IR</a>
+                    </li>
+                    <li>
+                        <a href="/menu/recruitInfo/menuList.do" title="채용정보">채용정보</a>
+                    </li>
+                </ul>
+                <!-- E : 공지사항-->
+                <!-- S : 회사소식-->
+                <ul>
+                    <li>
+                        <a href="/menu/reportData/menuList.do" title="회사소식">회사소식</a>
+                    </li>
+                    <li>
+                        <a href="/menu/reportData/menuList.do" title="보도자료">보도자료</a>
+                    </li>
+                    <li>
+                        <a href="/menu/promotionData/menuList.do" title="홍보자료">홍보자료</a>
+                    </li>
+                    <li>
+                        <a href="/menu/mediaData/menuList.do" title="자료실">자료실</a>
+                    </li>
+                </ul>
+                <!-- E : 회사소식-->
+                <!-- S : NXT 소개-->
+                <ul>
+                    <li>
+                        <a href="/ceo/content.do" title="NXT 소개">NXT 소개</a>
+                    </li>
+                    <li>
+                        <a href="/ceo/content.do" title="CEO 인사말">CEO 인사말</a>
+                    </li>
+                    <li>
+                        <a href="/menu/company/menuList.do" title="회사소개">회사소개</a>
+                    </li>
+                    <li>
+                        <a href="/menu/history/menuList.do" title="연혁">연혁</a>
+                    </li>
+                    <li>
+                        <a href="/vision/content.do" title="비전 및 목표">비전 및 목표</a>
+                    </li>
+                    <li>
+                        <a href="/ci/content.do" title="CI">CI</a>
+                    </li>
+                </ul>
+                <!-- E : NXT 소개-->
+            </div>
+            <!-- E : footer 상단-->
+            <!-- S : footer 하단-->
+            <div class="footer-bottom">
+                <div class="util-wrap">
+                    <a href="/main.do">
+						<img src="/images/main/logo_color.svg" alt="넥스트레이드" class="logo">
+                    </a>
+                    <ul>
+                    	<li class="privacyPolicy">
+                            <a href="/menu/manageDisclosure/view.do?pageIndex=1&scNttNo=30&scBbsKndCode=manageDisclosure&scNttCl=general&scTopViewYn=&searchKeyword=" title="개인정보처리방침">개인정보처리방침</a>
+                        </li>
+                        <li>
+                            <a href="/html/charge-info.html" title="수수료 안내" class="popup-link">수수료 안내</a>
+                        </li>
+                        <li>
+                            <a href="/siteMap/content.do" title="오시는길">오시는길</a>
+                        </li>
+                        <!-- S : Contact Us 연락처 팝업 링크 -->
+                        <li>
+                            <a href="/html/contact-us.html" title="Contact Us" class="popup-link">Contact Us</a>
+                        </li>
+                        <!-- E : Contact Us 연락처 팝업 링크 -->
+                        <!-- S : 정보포털 새창 링크 -->
+                        <li class="footer-portal-link">
+                            <a href="https://portal.nextrade.co.kr/mdclient/" title="정보포털" target="_blank">
+                                정보포털
+                                <img src="/images/icon/icon_link_ext.svg" alt="외부링크" class="footer-portal-icon">
+                            </a>
+                        </li>
+                        <!-- E : 정보포털 새창 링크 -->
+                    </ul>
+                </div>
+                <address>
+                    <p>서울특별시 영등포구 의사당대로 143, 금투센터</p>
+                    <p class="copyright">© 2024. <span>NEXTRADE</span>. All Right Reserved.</p>
+                </address>
+            </div>
+            <!-- E : footer 하단-->
+        </div>
+    </div>
+</div>
+<div class="login-bottom">
+    <p>© 2024. <span>NEXTRADE</span>. All Right Reserved.</p>
+</div>
+<div class="footer-bottom market-footer">
+	<div class="copyright">
+		<p>© 2024. <strong>NEXTRADE</strong>. All Right Reserved.</p>
+	</div>
+</div>
+
+<style>
+/* S : footer 정보포털 링크 강조 스타일 */
+.footer .container .footer-bottom .util-wrap ul li.footer-portal-link a {
+    color: #E7013A;
+    font-weight: 700;
+}
+.footer .container .footer-bottom .util-wrap ul li.footer-portal-link a:hover {
+    opacity: 0.8;
+}
+/* footer 입력창 아이콘 크기 조정 */
+.footer-portal-icon {
+    width: 14px;
+    vertical-align: middle;
+    margin-left: 3px;
+    filter: invert(9%) sepia(91%) saturate(6175%) hue-rotate(335deg) brightness(88%) contrast(116%);
+}
+/* E : footer 정보포털 링크 강조 스타일 */
+</style>
+
+
+
+<!-- // header_top -->
+
+</body>
+</html>

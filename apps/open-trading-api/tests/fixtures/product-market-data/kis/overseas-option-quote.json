@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/overseas_futureoption/opt_price/chk_opt_price.py","selector":"HHDFO55010000","broker_egress":false},
+  "rt_cd":"0",
+  "output":{"proc_date":"20260901","proc_time":"143012","open_price":"132.25","high_price":"140.50","low_price":"128.75","last_price":"138.00","vol":"8421","prev_diff_price":"5.50","prev_diff_rate":"4.15","exch_cd":"ICE","crc_cd":"USD","trd_fr_date":"20260601","expr_date":"20260918","trd_to_date":"20260918","tick_size":"0.25","sttl_price":"136.75"}
+}

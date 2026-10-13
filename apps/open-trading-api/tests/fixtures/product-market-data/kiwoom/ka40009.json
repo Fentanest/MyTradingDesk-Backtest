@@ -1,0 +1,4 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/kiwoom-rest-api.xlsx","selector":"ka40009","broker_egress":false},
+  "etfnavarray":[{"nav":"4450.25","navpred_pre":"-10.20","navflu_rt":"-0.23","trace_eor_rt":"0.08","dispty_rt":"0.02","stkcnt":"133100","base_pric":"4450"}],"return_code":0,"return_msg":"정상적으로 처리되었습니다"
+}

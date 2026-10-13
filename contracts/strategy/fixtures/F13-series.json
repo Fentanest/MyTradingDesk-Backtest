@@ -1,0 +1,299 @@
+{
+  "strategy": {
+    "version": "1.1",
+    "metadata": {
+      "name": "U9 auxiliary visibility"
+    },
+    "strategy": {
+      "id": "u9_aux",
+      "indicators": [
+        {
+          "id": "volume_sma",
+          "alias": "aux_volume",
+          "params": {
+            "period": 2
+          }
+        }
+      ],
+      "entry": {
+        "logic": "AND",
+        "conditions": [
+          {
+            "indicator": "aux_volume",
+            "operator": "greater_than",
+            "value": 25,
+            "series_target": "kospi",
+            "series_timeframe": "1d",
+            "candle_reference": "last_closed"
+          }
+        ]
+      },
+      "exit": {
+        "logic": "OR",
+        "conditions": [
+          {
+            "indicator": "close",
+            "operator": "greater_than",
+            "value": 110,
+            "series_target": "kospi",
+            "series_timeframe": "1d",
+            "candle_reference": "closed_offset",
+            "candle_offset_bars": 1
+          }
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "domestic_daily",
+      "target": "kospi",
+      "timeframe": "1d",
+      "bars": [
+        {
+          "ts": 1767312000,
+          "visible_at": 1767369600,
+          "ohlcv": [
+            100,
+            105,
+            95,
+            100,
+            10
+          ]
+        },
+        {
+          "ts": 1767571200,
+          "visible_at": 1767628800,
+          "ohlcv": [
+            120,
+            125,
+            115,
+            120,
+            30
+          ]
+        },
+        {
+          "ts": 1767657600,
+          "visible_at": 1767715200,
+          "ohlcv": [
+            90,
+            95,
+            85,
+            90,
+            50
+          ]
+        }
+      ],
+      "probes": [
+        1767369599,
+        1767369600,
+        1767369601,
+        1767628799,
+        1767628800,
+        1767628801,
+        1767715199,
+        1767715200,
+        1767715201
+      ],
+      "expected": [
+        {
+          "source_ts": null,
+          "value": null,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1767369600,
+          "value": null,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1767369600,
+          "value": null,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1767369600,
+          "value": null,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1767628800,
+          "value": 20.0,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1767628800,
+          "value": 20.0,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1767628800,
+          "value": 20.0,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1767715200,
+          "value": 40.0,
+          "signals": [
+            true,
+            true
+          ]
+        },
+        {
+          "source_ts": 1767715200,
+          "value": 40.0,
+          "signals": [
+            true,
+            true
+          ]
+        }
+      ]
+    },
+    {
+      "id": "overseas_month",
+      "target": "spx",
+      "timeframe": "1mo",
+      "bars": [
+        {
+          "ts": 1735689600,
+          "visible_at": 1738386000,
+          "ohlcv": [
+            100,
+            105,
+            95,
+            100,
+            10
+          ]
+        },
+        {
+          "ts": 1738368000,
+          "visible_at": 1740805200,
+          "ohlcv": [
+            120,
+            125,
+            115,
+            120,
+            30
+          ]
+        },
+        {
+          "ts": 1740787200,
+          "visible_at": 1743480000,
+          "ohlcv": [
+            90,
+            95,
+            85,
+            90,
+            50
+          ]
+        }
+      ],
+      "probes": [
+        1738385999,
+        1738386000,
+        1738386001,
+        1740805199,
+        1740805200,
+        1740805201,
+        1743479999,
+        1743480000,
+        1743480001
+      ],
+      "expected": [
+        {
+          "source_ts": null,
+          "value": null,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1738386000,
+          "value": null,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1738386000,
+          "value": null,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1738386000,
+          "value": null,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1740805200,
+          "value": 20.0,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1740805200,
+          "value": 20.0,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1740805200,
+          "value": 20.0,
+          "signals": [
+            false,
+            false
+          ]
+        },
+        {
+          "source_ts": 1743480000,
+          "value": 40.0,
+          "signals": [
+            true,
+            true
+          ]
+        },
+        {
+          "source_ts": 1743480000,
+          "value": 40.0,
+          "signals": [
+            true,
+            true
+          ]
+        }
+      ]
+    }
+  ]
+}

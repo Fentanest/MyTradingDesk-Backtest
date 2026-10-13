@@ -1,0 +1,170 @@
+[
+  {
+    "@id": "1",
+    "id": "76ebc67c-ca11-45f2-b3ae-d8114dd7be90",
+    "title": "[EXCEL] 인증과 주식일봉차트 조회",
+    "content": "<p><br><img src=\"/files/download/public/image/1ecd0319-3472-4f9a-aa5a-d0427e8587df\"></p>",
+    "isPrivate": false,
+    "writer": {
+      "id": "1399ef28-63eb-4e90-9696-e22abc11e35f",
+      "login": "160415",
+      "fullName": null,
+      "email": "",
+      "organization": {
+        "id": "10000000-0000-0000-0000-000000000001",
+        "name": "DB증권",
+        "type": "PROVIDER"
+      }
+    },
+    "forum": {
+      "id": "10000000-0000-0011-0000-000000000004",
+      "title": "자료실",
+      "description": "자료실"
+    },
+    "organization": null,
+    "replyList": null,
+    "viewCount": 317,
+    "createdDate": "2025-01-06T12:17:52.075104+09:00",
+    "questionType": null,
+    "popupMenu": "intro",
+    "popupStartDate": null,
+    "popupEndDate": null,
+    "replyCount": null,
+    "password": null,
+    "attachFileList": [
+      {
+        "id": "2cd47870-1183-4e5d-b145-3367112bb6e7",
+        "fileName": "인증_주식일봉차트.zip"
+      }
+    ],
+    "sendDate": null,
+    "sendType": null,
+    "isSent": false
+  },
+  {
+    "@id": "1",
+    "id": "f3518535-d4f4-466b-aee7-dc21f2342072",
+    "title": "[EXCEL]  인증과 주식현재가 조회",
+    "content": "<p><span style=\"font-size: 0.875rem; letter-spacing: -0.6px;\">Open API 신청 페이지에서 앱키와 시크릿키를 복사해서</span><br></p><p><span style=\"font-size: 0.875rem; letter-spacing: -0.6px;\">각각 B2 B3 에 복사하고</span></p><p>토큰 값 가져오는 토큰 호출 1번하고 (매일 1번)</p><p><span style=\"font-size: 0.875rem; letter-spacing: -0.6px;\">그후 B6에 종목코드 입력된 값에 따라서 현재가를 조회하는&nbsp; 예제입니다.</span></p><p><br></p><p><img src=\"/files/download/public/image/8dea0839-ac51-4222-a1fd-a5521e1d0a00\"><span style=\"font-size: 0.875rem; letter-spacing: -0.6px;\"><br></span></p><p><br></p><p><span style=\"font-size: 0.875rem; letter-spacing: -0.6px;\"><br></span></p><p><img src=\"/files/download/public/image/3af83f9a-c560-4703-8249-13dbb92f1042\"></p><p><br></p><p><br></p>",
+    "isPrivate": false,
+    "writer": {
+      "id": "1399ef28-63eb-4e90-9696-e22abc11e35f",
+      "login": "160415",
+      "fullName": null,
+      "email": "",
+      "organization": {
+        "id": "10000000-0000-0000-0000-000000000001",
+        "name": "DB증권",
+        "type": "PROVIDER"
+      }
+    },
+    "forum": {
+      "id": "10000000-0000-0011-0000-000000000004",
+      "title": "자료실",
+      "description": "자료실"
+    },
+    "organization": null,
+    "replyList": null,
+    "viewCount": 249,
+    "createdDate": "2025-01-02T13:21:47.110471+09:00",
+    "questionType": null,
+    "popupMenu": "intro",
+    "popupStartDate": null,
+    "popupEndDate": null,
+    "replyCount": null,
+    "password": null,
+    "attachFileList": [
+      {
+        "id": "4198f754-98aa-44ae-8046-2c9692dae17c",
+        "fileName": "인증_주식현재가.zip"
+      }
+    ],
+    "sendDate": null,
+    "sendType": null,
+    "isSent": false
+  },
+  {
+    "@id": "1",
+    "id": "dd5438c0-8917-4c40-9c58-434921cb4e6f",
+    "title": "[LINUX-C] 인증과 선물현재가 조회",
+    "content": "<p class=\"MsoNormal\" style=\"text-align: left;\"><br></p><p class=\"MsoNormal\" style=\"text-align: left;\">LINUX 상에서 C언어로 인증과 선물 현재가 조회하는 예제 및 설명서</p><p><b><br></b></p><p><b>&lt; 실행화면 캡쳐 &gt;</b></p><p><br></p><p><img src=\"/files/download/public/image/21f8ab09-a4c8-4049-b1d2-bb5dbb3ad8be\"></p><p><br></p>",
+    "isPrivate": false,
+    "writer": {
+      "id": "1399ef28-63eb-4e90-9696-e22abc11e35f",
+      "login": "160415",
+      "fullName": null,
+      "email": "",
+      "organization": {
+        "id": "10000000-0000-0000-0000-000000000001",
+        "name": "DB증권",
+        "type": "PROVIDER"
+      }
+    },
+    "forum": {
+      "id": "10000000-0000-0011-0000-000000000004",
+      "title": "자료실",
+      "description": "자료실"
+    },
+    "organization": null,
+    "replyList": null,
+    "viewCount": 208,
+    "createdDate": "2025-01-02T15:02:37.257286+09:00",
+    "questionType": null,
+    "popupMenu": "intro",
+    "popupStartDate": null,
+    "popupEndDate": null,
+    "replyCount": null,
+    "password": null,
+    "attachFileList": [
+      {
+        "id": "11035c93-dc5a-483b-b5f3-9e4e41078c6d",
+        "fileName": "인증_선물현재가조회.zip"
+      }
+    ],
+    "sendDate": null,
+    "sendType": null,
+    "isSent": false
+  },
+  {
+    "@id": "1",
+    "id": "e1a392ec-6b5c-4e66-a69a-4d37ce3daf77",
+    "title": "[파이썬] TradingView 와 주문 연동",
+    "content": "<p>TradingView 에서 시그널을 받아서 Open API 통해서 주문연동</p><p>결과는 디스코드에 출력하는 시스템입니다.</p><p><br></p><p><br></p><p><img src=\"/files/download/public/image/a58ed8c4-cb52-45bf-b35d-5b2ee39f6b84\"><br></p>",
+    "isPrivate": false,
+    "writer": {
+      "id": "1399ef28-63eb-4e90-9696-e22abc11e35f",
+      "login": "160415",
+      "fullName": null,
+      "email": "",
+      "organization": {
+        "id": "10000000-0000-0000-0000-000000000001",
+        "name": "DB증권",
+        "type": "PROVIDER"
+      }
+    },
+    "forum": {
+      "id": "10000000-0000-0011-0000-000000000004",
+      "title": "자료실",
+      "description": "자료실"
+    },
+    "organization": null,
+    "replyList": null,
+    "viewCount": 511,
+    "createdDate": "2025-01-03T13:46:46.10549+09:00",
+    "questionType": null,
+    "popupMenu": "intro",
+    "popupStartDate": null,
+    "popupEndDate": null,
+    "replyCount": null,
+    "password": null,
+    "attachFileList": [
+      {
+        "id": "aa6929f6-2efb-4584-ad58-f2f1b4b4c5a5",
+        "fileName": "db-trading-bot 소스 및 가이드.zip"
+      }
+    ],
+    "sendDate": null,
+    "sendType": null,
+    "isSent": false
+  }
+]

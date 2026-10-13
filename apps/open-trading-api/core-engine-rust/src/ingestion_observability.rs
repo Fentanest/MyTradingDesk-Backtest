@@ -1,0 +1,2290 @@
+//! N7-§9-O reads bounded checkpoint bytes and the E-CTL lock snapshot only.
+//! A settled request is not bucket evidence; sparse exception rows cannot be
+//! expanded into successful coordinates. Default-filled campaign getters, live
+//! CSV/proof/WAL scans, retry transitions and mutable pagination were rejected.
+//! Snapshot memory is charged until the final reader drops it; a timed-out
+//! blocking refresh retains the singleton permit until it actually finishes.
+use crate::{
+    candle_ingestion::{CandleIngestionService, IngestionRequest, RequestState},
+    state::EngineState,
+};
+use axum::{
+    extract::{RawQuery, State},
+    http::StatusCode,
+    Json,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::File,
+    io::{Read, Write},
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+const CHECKPOINT_CAP: usize = 8 << 20;
+const MANIFEST_CAP: usize = 16 << 20;
+const ROW_CAP: usize = 100_000;
+const SUMMARY_CAP: usize = 256 << 10;
+const PAGE_CAP: usize = 1 << 20;
+const CACHE_CAP: usize = 64 << 20;
+const REFRESH: Duration = Duration::from_secs(5);
+const RETENTION: Duration = Duration::from_secs(60);
+static RETAINED: AtomicUsize = AtomicUsize::new(0);
+const OWNERS: [&str; 4] = [
+    "ectl",
+    "kr_incremental",
+    "us_incremental",
+    "us_period_incremental",
+];
+const EXECUTIONS: &[&str] = &[
+    "queued",
+    "ls_inflight",
+    "ls_retry_wait",
+    "kis_queued",
+    "kis_inflight",
+    "kis_retry_wait",
+    "settled",
+];
+const COVERAGES: &[&str] = &[
+    "complete_ls",
+    "complete_kis",
+    "no_trade_proved",
+    "not_expected",
+    "missing_retryable",
+    "fallback_unsupported",
+    "quarantined",
+    "recovery_conflict",
+    "missing_terminal",
+    "supply_unavailable",
+];
+const ERRORS: &[&str] = &[
+    "none",
+    "recovery_conflict",
+    "basis_mismatch",
+    "provider_global",
+    "provider_response_invalid",
+    "provider_transient",
+    "generation_busy",
+    "credential_unavailable",
+    "nonpositive_price",
+    "provider_empty",
+    "integrity_rejected",
+    "fallback_unsupported",
+    "retry_exhausted",
+    "supply_unavailable",
+    "label_unverified",
+];
+#[cfg(test)]
+static READS: std::sync::LazyLock<Mutex<BTreeMap<std::path::PathBuf, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Failure(pub &'static str, pub &'static str);
+type Result<T> = std::result::Result<T, Failure>;
+impl Failure {
+    fn response(self) -> (StatusCode, Json<Value>) {
+        let status = match self.1 {
+            "invalid_query" => StatusCode::BAD_REQUEST,
+            "snapshot_expired" => StatusCode::GONE,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        (
+            status,
+            Json(json!({"error":{"code":self.1,"availability":self.0}})),
+        )
+    }
+}
+fn invalid() -> Failure {
+    Failure("invalid", "inconsistent_checkpoint")
+}
+fn hash(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+fn sensitive_json(encoded: &str) -> bool {
+    let lower = encoded.to_ascii_lowercase();
+    lower.contains("://")
+        || lower.contains("bearer ")
+        || lower.contains("appsecret")
+        || lower.contains("authorization=")
+        || lower.contains("\"/")
+}
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+fn utc(v: &Value) -> Result<Value> {
+    if v.is_null() {
+        return Ok(Value::Null);
+    }
+    let s = v.as_str().ok_or_else(invalid)?;
+    DateTime::parse_from_rfc3339(s)
+        .map(|d| {
+            json!(d
+                .with_timezone(&Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        })
+        .map_err(|_| invalid())
+}
+fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v.get(key).and_then(Value::as_str).ok_or_else(invalid)
+}
+fn count(v: &Value, key: &str) -> Result<u64> {
+    v.get(key).and_then(Value::as_u64).ok_or_else(invalid)
+}
+fn boolean(v: &Value, key: &str) -> Result<bool> {
+    v.get(key).and_then(Value::as_bool).ok_or_else(invalid)
+}
+fn rate(n: u64, d: u64) -> Value {
+    if d == 0 {
+        Value::Null
+    } else {
+        json!(n as f64 * 100.0 / d as f64)
+    }
+}
+
+/// Serializer counts before allocating: a huge field is rejected under the
+/// ledger lock, rather than cloned first and checked after releasing the lock.
+struct CountWriter(usize, usize);
+impl Write for CountWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        if self.0 > self.1 {
+            return Err(std::io::Error::other("too_large"));
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+pub(crate) fn bounded_requests(requests: &[IngestionRequest]) -> Result<Vec<IngestionRequest>> {
+    if requests.len() > ROW_CAP {
+        return Err(Failure("too_large", "too_large"));
+    }
+    serde_json::to_writer(CountWriter(0, MANIFEST_CAP), requests)
+        .map_err(|_| Failure("too_large", "too_large"))?;
+    Ok(requests.to_vec())
+}
+
+pub(crate) struct Charge(usize);
+impl Charge {
+    fn reserve(bytes: usize) -> Result<Self> {
+        RETAINED
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                n.checked_add(bytes).filter(|n| *n <= CACHE_CAP)
+            })
+            .map(|_| Self(bytes))
+            .map_err(|_| Failure("too_large", "snapshot_memory_limit"))
+    }
+}
+pub(crate) fn reserve_shared_snapshot(bytes: usize) -> std::result::Result<Charge, ()> {
+    Charge::reserve(bytes).map_err(|_| ())
+}
+impl Drop for Charge {
+    fn drop(&mut self) {
+        RETAINED.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
+struct Row {
+    key: Box<str>,
+    json: Box<str>,
+    filters: Box<[(Box<str>, Box<str>)]>,
+}
+impl Row {
+    fn new(key: String, body: Value, filters: BTreeMap<String, String>) -> Self {
+        Self {
+            key: key.into_boxed_str(),
+            json: body.to_string().into_boxed_str(),
+            filters: filters
+                .into_iter()
+                .map(|(k, v)| (k.into_boxed_str(), v.into_boxed_str()))
+                .collect(),
+        }
+    }
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.key.len()
+            + self.json.len()
+            + self.filters.len() * std::mem::size_of::<(Box<str>, Box<str>)>()
+            + self
+                .filters
+                .iter()
+                .map(|(k, v)| k.len() + v.len())
+                .sum::<usize>()
+    }
+    fn matches(&self, filters: &BTreeMap<String, String>) -> bool {
+        filters.iter().all(|(k, v)| {
+            self.filters
+                .iter()
+                .any(|(rk, rv)| rk.as_ref() == k && rv.as_ref() == v)
+        })
+    }
+}
+struct Block {
+    id: String,
+    observed: String,
+    created: Instant,
+    acquired: Mutex<Option<Instant>>,
+    summary: Box<str>,
+    rows: Box<[Row]>,
+    _charge: Charge,
+}
+impl Block {
+    fn new(mut summary: Value, mut rows: Vec<Row>, generation: String) -> Result<Arc<Self>> {
+        rows.sort_by(|a, b| a.key.cmp(&b.key));
+        if rows.len() > ROW_CAP || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
+            return Err(invalid());
+        }
+        let id = format!(
+            "{generation}-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let observed = now();
+        summary["source_generation"] = json!(generation);
+        summary["snapshot_id"] = json!(id);
+        summary["observed_at"] = json!(observed);
+        let encoded = summary.to_string().into_boxed_str();
+        if sensitive_json(&encoded) || rows.iter().any(|row| sensitive_json(&row.json)) {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+        if encoded.len() > SUMMARY_CAP / 3 {
+            return Err(Failure("too_large", "summary_too_large"));
+        }
+        let bytes = std::mem::size_of::<Self>()
+            + id.capacity()
+            + observed.capacity()
+            + encoded.len()
+            + rows.iter().map(Row::bytes).sum::<usize>()
+            + 128;
+        let charge = Charge::reserve(bytes)?;
+        Ok(Arc::new(Self {
+            id,
+            observed,
+            created: Instant::now(),
+            acquired: Mutex::new(None),
+            summary: encoded,
+            rows: rows.into_boxed_slice(),
+            _charge: charge,
+        }))
+    }
+    fn retained(&self) -> bool {
+        self.acquired
+            .lock()
+            .unwrap()
+            .unwrap_or(self.created)
+            .elapsed()
+            < RETENTION
+    }
+    fn summary(&self, failure: Option<Failure>) -> Value {
+        let mut value: Value = serde_json::from_str(&self.summary).expect("encoded projection");
+        let age = self.created.elapsed().as_millis() as u64;
+        value["projection_age_ms"] = json!(age);
+        value["projection_stale"] = json!(age > 15_000);
+        value["degraded_reason"] = failure.map(|e| json!(e.1)).unwrap_or(Value::Null);
+        value
+    }
+}
+fn base(owner: &str) -> Value {
+    let (authority, scope, unit, zone) = match owner {
+        "ectl" => (
+            "ectl_request_ledger",
+            "retained_request_history",
+            "request",
+            Value::Null,
+        ),
+        "kr_incremental" => (
+            "kr_update_checkpoint",
+            "frozen_campaign",
+            "planned_task",
+            json!("Asia/Seoul"),
+        ),
+        _ => (
+            "us_update_checkpoint",
+            "frozen_run_with_retained_isolation",
+            "planned_leg",
+            json!("America/New_York"),
+        ),
+    };
+    json!({"authority":authority,"scope":scope,"unit":unit,"snapshot_id":null,"observed_at":null,
+        "source_updated_at":null,"availability":"available","reason":null,"target":null,"market_timezone":zone,
+        "target_freshness":"not_evaluated","evidence_level":if owner=="ectl" {"request_state_reported"} else {"checkpoint_reported"},
+        "current_store_verification":"not_performed","coverage_complete":false,"coverage_state":"unavailable",
+        "total":null,"processed_count":null,"processing_rate_percent":null,"coverage_rate_percent":null,
+        "reported_coverage_complete":null,"blocker_count":null})
+}
+fn unavailable(owner: &str, failure: Failure) -> Value {
+    let mut v = base(owner);
+    v["availability"] = json!(failure.0);
+    v["reason"] = json!(failure.1);
+    v["projection_age_ms"] = Value::Null;
+    v["projection_stale"] = json!(true);
+    v
+}
+fn ectl(service: &CandleIngestionService) -> Result<Arc<Block>> {
+    let requests = service.observation_requests()?;
+    let mut rows = Vec::with_capacity(requests.len());
+    let mut cohorts: BTreeMap<String, Vec<&IngestionRequest>> = BTreeMap::new();
+    cohorts.insert("consumer_store_miss".into(), Vec::new());
+    cohorts.insert("integrity_recollection".into(), Vec::new());
+    let mut terminal = 0u64;
+    let mut source_time = Value::Null;
+    for r in &requests {
+        let updated = utc(&json!(r.updated_at))?;
+        if source_time.as_str() < updated.as_str() {
+            source_time = updated;
+        }
+        terminal += u64::from(matches!(
+            r.state,
+            RequestState::Completed | RequestState::Failed
+        ));
+        cohorts.entry(r.request_source.clone()).or_default().push(r);
+        let state = serde_json::to_value(r.state).map_err(|_| invalid())?;
+        let mut filters = BTreeMap::new();
+        for (k, v) in [
+            ("asset", r.key.asset.as_str()),
+            ("market", &r.key.market),
+            ("symbol", &r.key.symbol),
+            ("timeframe", &r.key.timeframe),
+            ("request_source", &r.request_source),
+            ("state", state.as_str().ok_or_else(invalid)?),
+        ] {
+            filters.insert(k.into(), v.into());
+        }
+        rows.push(Row::new(r.request_id.clone(),json!({"row_id":r.request_id,"request_id":r.request_id,"key":r.key,
+            "request_source":r.request_source,"source":r.source,"state":r.state,"attempt":r.attempt,
+            "durable_rows_written":r.checkpoint.rows_written,"last_timestamp":r.checkpoint.last_timestamp,
+            "created_at":utc(&json!(r.created_at))?,"updated_at":utc(&json!(r.updated_at))?,
+            "last_error_class":r.error.as_ref().map(|e| e.error_class.as_str()),
+            "last_error_summary":r.error.as_ref().map(|_|"Request processing failed; inspect private diagnostics")}),filters));
+    }
+    let mut summary = base("ectl");
+    summary["source_updated_at"] = source_time;
+    summary["total"] = json!(requests.len());
+    summary["processed_count"] = json!(terminal);
+    summary["terminal"] = json!(terminal);
+    summary["terminal_complete"] = json!(!requests.is_empty() && terminal == requests.len() as u64);
+    summary["processing_rate_percent"] = rate(terminal, requests.len() as u64);
+    summary["reason"] = json!("expected_bucket_evidence_not_projected");
+    let mut groups = serde_json::Map::new();
+    for (source, mut group) in cohorts {
+        group.sort_by(|a, b| a.request_id.cmp(&b.request_id));
+        let ids: Vec<_> = group.iter().map(|r| r.request_id.as_str()).collect();
+        let terminal = group
+            .iter()
+            .filter(|r| matches!(r.state, RequestState::Completed | RequestState::Failed))
+            .count();
+        groups.insert(source,json!({"cohort_id":hash(&serde_json::to_vec(&ids).unwrap()),"total":group.len(),"terminal":terminal,
+            "terminal_complete":!group.is_empty()&&terminal==group.len(),"processing_rate_percent":rate(terminal as u64,group.len() as u64),
+            "coverage_complete":false,"coverage_state":"unavailable","coverage_rate_percent":null,"reason":"expected_bucket_evidence_not_projected"}));
+    }
+    summary["cohorts"] = Value::Object(groups);
+    let mut digest = Sha256::new();
+    for row in &rows {
+        digest.update(row.json.as_bytes());
+    }
+    Block::new(
+        summary,
+        rows,
+        format!("ectl-{}", hex::encode(digest.finalize())),
+    )
+}
+
+fn read_file(path: &Path, cap: usize) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    {
+        *READS.lock().unwrap().entry(path.to_path_buf()).or_default() += 1;
+    }
+    let mut file = File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Failure("absent", "checkpoint_absent")
+        } else {
+            Failure("io_error", "checkpoint_io_error")
+        }
+    })?;
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure("io_error", "checkpoint_io_error"))?;
+    if bytes.len() > cap {
+        return Err(Failure("too_large", "too_large"));
+    }
+    Ok(bytes)
+}
+fn required(value: &Value, keys: &[&str]) -> Result<()> {
+    if !value.is_object() {
+        return Err(Failure("invalid", "malformed_checkpoint"));
+    }
+    if keys.iter().any(|key| value.get(*key).is_none()) {
+        return Err(Failure("legacy", "required_checkpoint_field_missing"));
+    }
+    Ok(())
+}
+fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Result<Row> {
+    required(
+        raw,
+        &[
+            "campaign_id",
+            "asset",
+            "market",
+            "venue",
+            "symbol",
+            "timeframe",
+            "bucket_id",
+            "execution_state",
+            "coverage_state",
+            "ls_attempts",
+            "kis_attempts",
+            "source",
+            "next_retry_at",
+            "last_error_class",
+            "proof_ids",
+            "resolved_at",
+            "was_isolated",
+        ],
+    )?;
+    let mut identity = vec![owner.to_string()];
+    for field in [
+        "campaign_id",
+        "asset",
+        "market",
+        "venue",
+        "symbol",
+        "timeframe",
+        "bucket_id",
+    ] {
+        let value = string(raw, field)?;
+        if value.is_empty()
+            || value.len() > 128
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+        {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+        identity.push(value.to_string());
+    }
+    let state: crate::candle_store::UpdateCoordinateState =
+        serde_json::from_value(raw.clone()).map_err(|_| Failure("invalid", "invalid_source"))?;
+    if state.proof_ids.iter().any(|id| {
+        id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+    }) {
+        return Err(Failure("invalid", "invalid_source"));
+    }
+    if let Some(key) = key {
+        let expected = if owner == "kr_incremental" {
+            format!(
+                "{}:equity:kr:{}:{}:{}:{}",
+                state.campaign_id, state.venue, state.symbol, state.timeframe, state.bucket_id
+            )
+        } else {
+            format!(
+                "us:regular:{}:{}:{}",
+                state.symbol, state.timeframe, state.bucket_id
+            )
+        };
+        if key != expected {
+            return Err(Failure("invalid", "invalid_source"));
+        }
+    }
+    if (owner == "kr_incremental" && (state.asset != "equity" || state.market != "kr"))
+        || (matches!(owner, "us_incremental" | "us_period_incremental")
+            && (state.asset != "equity" || state.market != "us" || state.venue != "regular"))
+    {
+        return Err(Failure("invalid", "invalid_source"));
+    }
+    if !matches!(state.source.as_str(), "" | "ls" | "kis")
+        || (!state.last_error_class.is_empty()
+            && !ERRORS.contains(&state.last_error_class.as_str()))
+    {
+        return Err(Failure("invalid", "invalid_source"));
+    }
+    let execution = string(raw, "execution_state")?;
+    let coverage = string(raw, "coverage_state")?;
+    let mut filters = BTreeMap::new();
+    for (key, value) in [
+        ("origin_campaign_id", state.campaign_id.as_str()),
+        ("market", &state.market),
+        ("venue", &state.venue),
+        ("symbol", &state.symbol),
+        ("timeframe", &state.timeframe),
+        ("execution_state", execution),
+        ("coverage_state", coverage),
+        (
+            "source",
+            if state.source.is_empty() {
+                "none"
+            } else {
+                &state.source
+            },
+        ),
+        (
+            "error_class",
+            if state.last_error_class.is_empty() {
+                "none"
+            } else {
+                &state.last_error_class
+            },
+        ),
+        (
+            "was_isolated",
+            if state.was_isolated { "true" } else { "false" },
+        ),
+    ] {
+        filters.insert(key.into(), value.into());
+    }
+    let tuple = serde_json::to_string(&identity).unwrap();
+    let row_id = URL_SAFE_NO_PAD.encode(tuple.as_bytes());
+    Ok(Row::new(
+        tuple,
+        json!({"row_id":row_id,"owner":owner,"snapshot_campaign_id":campaign,"origin_campaign_id":state.campaign_id,
+        "asset":state.asset,"market":state.market,"venue":state.venue,"symbol":state.symbol,"timeframe":state.timeframe,"bucket_id":state.bucket_id,
+        "execution_state":state.execution_state,"coverage_state":state.coverage_state,"was_isolated":state.was_isolated,
+        "resolved_at":utc(&raw["resolved_at"])?,"next_retry_at":utc(&raw["next_retry_at"])?,
+        "attempts":{"ls":state.ls_attempts,"kis":state.kis_attempts},"attempts_scope":"current_persisted_retry_cycle",
+        "source":if state.source.is_empty(){Value::Null}else{json!(state.source)},"source_reason":if state.source.is_empty(){json!("not_recorded")}else{Value::Null},
+        "proof_ids":state.proof_ids,"proof_validation":"not_performed","tx_id":null,"tx_id_reason":"not_recorded_in_checkpoint",
+        "last_error_class":if state.last_error_class.is_empty(){Value::Null}else{json!(state.last_error_class)},
+        "last_error_summary":if state.last_error_class.is_empty(){Value::Null}else{json!("Campaign recorded a typed failure; inspect private diagnostics")}}),
+        filters,
+    ))
+}
+
+// Borrow simple manifest strings from the bounded input. Materializing a Value
+// tree for every task exceeded the 2s cold budget on the maximum fixture.
+struct BoundedRows<T>(Vec<T>);
+impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for BoundedRows<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = BoundedRows<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("bounded task array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut rows = Vec::new();
+                loop {
+                    if rows.len() == ROW_CAP {
+                        if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                            return Err(serde::de::Error::custom("too_large"));
+                        }
+                        break;
+                    }
+                    match seq.next_element()? {
+                        Some(row) => rows.push(row),
+                        None => break,
+                    }
+                }
+                Ok(BoundedRows(rows))
+            }
+        }
+        deserializer.deserialize_seq(Visitor(std::marker::PhantomData))
+    }
+}
+#[derive(serde::Deserialize)]
+struct KrManifestTask<'a> {
+    #[serde(borrow)]
+    venue: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    code: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    period: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    key: std::borrow::Cow<'a, str>,
+}
+#[derive(serde::Deserialize)]
+struct UsManifestLeg {
+    symbol: crate::us_candle_store::UsSymbol,
+    period: String,
+    tier: String,
+    daily_back_days: i64,
+    target_date: String,
+    bucket_id: String,
+}
+fn manifest_count(bytes: &[u8], kr: bool) -> Result<usize> {
+    let error = |e: serde_json::Error| {
+        if e.to_string().contains("too_large") {
+            Failure("too_large", "too_large")
+        } else {
+            invalid()
+        }
+    };
+    if kr {
+        let tasks: BoundedRows<KrManifestTask<'_>> =
+            serde_json::from_slice(bytes).map_err(error)?;
+        for task in &tasks.0 {
+            if task.venue.is_empty()
+                || task.code.is_empty()
+                || task.period.is_empty()
+                || task.key != format!("{}:{}:{}", task.venue, task.code, task.period)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(tasks.0.len())
+    } else {
+        let (_, tasks): (serde::de::IgnoredAny, BoundedRows<UsManifestLeg>) =
+            serde_json::from_slice(bytes).map_err(error)?;
+        for task in &tasks.0 {
+            if task.symbol.symbol.is_empty()
+                || task.period.is_empty()
+                || task.tier.is_empty()
+                || task.daily_back_days < 0
+                || task.target_date.is_empty()
+                || task.bucket_id.is_empty()
+            {
+                return Err(Failure("invalid", "invalid_source"));
+            }
+        }
+        Ok(tasks.0.len())
+    }
+}
+
+struct Manifest {
+    hash: String,
+    count: usize,
+    signature: (u64, u64, u64, std::time::SystemTime),
+    _charge: Charge,
+}
+fn signature(path: &Path) -> Result<(u64, u64, u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).map_err(|_| Failure("io_error", "manifest_io_error"))?;
+    Ok((
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.modified()
+            .map_err(|_| Failure("io_error", "manifest_io_error"))?,
+    ))
+}
+fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Result<Arc<Block>> {
+    let kr = owner == "kr_incremental";
+    let path = Path::new(root).join("candle-store").join(if kr {
+        "_update.json"
+    } else if owner == "us_period_incremental" {
+        "_us_period_update.json"
+    } else {
+        "_us_update.json"
+    });
+    let bytes = read_file(
+        &path,
+        if kr {
+            crate::candle_store::UPDATE_CHECKPOINT_READ_CAP
+        } else {
+            CHECKPOINT_CAP
+        },
+    )?;
+    let raw: Value =
+        serde_json::from_slice(&bytes).map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
+    required(
+        &raw,
+        &[
+            "campaign_id",
+            "target_date",
+            "updated_at",
+            "execution_settled",
+            "coverage_complete",
+            "done",
+            "unresolved_count",
+            "denominator",
+            "frozen_work_ref",
+        ],
+    )?;
+    required(
+        &raw,
+        if kr {
+            &[
+                "total",
+                "settled_count",
+                "coverage_counts",
+                "scope_blocks",
+                "coordinates",
+                "boundary_plans",
+            ]
+        } else {
+            &[
+                "legs_total",
+                "next_leg",
+                "isolated",
+                "inflight",
+                "boundary_plan",
+            ]
+        },
+    )?;
+    let campaign_id = string(&raw, "campaign_id")?;
+    if campaign_id.is_empty() || campaign_id.len() > 128 {
+        return Err(invalid());
+    }
+    let target = string(&raw, "target_date")?;
+    if chrono::NaiveDate::parse_from_str(target, "%Y-%m-%d").is_err()
+        && chrono::NaiveDate::parse_from_str(target, "%Y%m%d").is_err()
+    {
+        return Err(invalid());
+    }
+    let updated = utc(&raw["updated_at"])?;
+    if updated.is_null() {
+        return Err(invalid());
+    }
+    let execution = boolean(&raw, "execution_settled")?;
+    let reported = boolean(&raw, "coverage_complete")?;
+    let total = count(&raw, if kr { "total" } else { "legs_total" })?;
+    let done = count(&raw, "done")?;
+    let processed = count(&raw, if kr { "settled_count" } else { "next_leg" })?;
+    let unresolved = count(&raw, "unresolved_count")?;
+    if total > ROW_CAP as u64 {
+        return Err(Failure("too_large", "too_large"));
+    }
+    let blocked = if kr {
+        raw["scope_blocks"].as_object().ok_or_else(invalid)?.len()
+    } else {
+        let plan: crate::candle_due::BoundaryPlan =
+            serde_json::from_value(raw["boundary_plan"].clone()).map_err(|_| invalid())?;
+        plan.decisions
+            .values()
+            .filter(|v| matches!(v, crate::candle_due::Decision::BoundaryWaitCalendar { .. }))
+            .count()
+    };
+    let complete = if kr {
+        let counts = raw["coverage_counts"].as_object().ok_or_else(invalid)?;
+        if counts.values().any(|v| v.as_u64().is_none()) {
+            return Err(invalid());
+        }
+        [
+            "complete_ls",
+            "complete_kis",
+            "no_trade_proved",
+            "not_expected",
+        ]
+        .iter()
+        .try_fold(0u64, |sum, k| {
+            sum.checked_add(counts.get(*k).and_then(Value::as_u64).unwrap_or(0))
+                .ok_or_else(invalid)
+        })?
+    } else {
+        done
+    };
+    if done > total
+        || processed > total
+        || complete > total
+        || (execution && processed != total)
+        || (reported
+            && (total == 0 || !execution || complete != total || blocked != 0 || unresolved != 0))
+    {
+        return Err(invalid());
+    }
+    if kr && unresolved != total - complete + blocked as u64 {
+        return Err(invalid());
+    }
+    let reference = string(&raw, "frozen_work_ref")?;
+    let no_manifest = blocked > 0 && reference.is_empty();
+    if !no_manifest {
+        if raw["denominator"].is_null() || reference.is_empty() {
+            return Err(Failure("legacy", "required_checkpoint_field_missing"));
+        }
+        required(
+            &raw["denominator"],
+            &[
+                "frozen_at",
+                "universe_hash",
+                "roster_hashes",
+                "listing_validity_hash",
+                "coordinates_hash",
+                "coordinates_count",
+            ],
+        )?;
+        let denominator: crate::candle_due::Denominator =
+            serde_json::from_value(raw["denominator"].clone()).map_err(|_| invalid())?;
+        if reference.len() != 64
+            || !reference.bytes().all(|b| b.is_ascii_hexdigit())
+            || denominator.coordinates_count as u64 != total
+        {
+            return Err(invalid());
+        }
+        let manifest_path = Path::new(root)
+            .join("candle-store/update-campaigns")
+            .join(format!("{reference}.json"));
+        let sig = signature(&manifest_path)?;
+        if !manifests
+            .iter()
+            .any(|m| m.hash == reference && m.count as u64 == total && m.signature == sig)
+        {
+            let bytes = read_file(&manifest_path, MANIFEST_CAP)?;
+            if hash(&bytes) != reference {
+                return Err(Failure("invalid", "manifest_hash_mismatch"));
+            }
+            let task_count = manifest_count(&bytes, kr)?;
+            if task_count as u64 != total {
+                return Err(invalid());
+            }
+            if manifests.len() >= 2 {
+                manifests.pop_front();
+            }
+            manifests.push_back(Manifest {
+                hash: reference.into(),
+                count: task_count,
+                signature: sig,
+                _charge: Charge::reserve(256)?,
+            });
+        }
+    }
+    let mut rows = Vec::new();
+    if kr {
+        let coordinates = raw["coordinates"].as_object().ok_or_else(invalid)?;
+        if coordinates.len() > ROW_CAP {
+            return Err(Failure("too_large", "too_large"));
+        }
+        for (key, value) in coordinates {
+            rows.push(coordinate(owner, campaign_id, value, Some(key))?);
+        }
+    } else {
+        let isolated = raw["isolated"].as_object().ok_or_else(invalid)?;
+        if isolated.len() > ROW_CAP {
+            return Err(Failure("too_large", "too_large"));
+        }
+        let mut states: BTreeMap<String, &Value> = BTreeMap::new();
+        let mut retained_unresolved = 0;
+        for (key, value) in isolated {
+            let s = &value["state"];
+            let leg = &value["leg"];
+            if leg["symbol"]["symbol"] != s["symbol"]
+                || leg["period"] != s["timeframe"]
+                || leg["bucket_id"] != s["bucket_id"]
+            {
+                return Err(Failure("invalid", "invalid_source"));
+            }
+            if ![
+                "complete_ls",
+                "complete_kis",
+                "no_trade_proved",
+                "not_expected",
+            ]
+            .contains(&string(s, "coverage_state")?)
+            {
+                retained_unresolved += 1;
+            }
+            states.insert(key.clone(), s);
+        }
+        if retained_unresolved != unresolved {
+            return Err(invalid());
+        }
+        if !raw["inflight"].is_null() {
+            let i = &raw["inflight"];
+            let s = &i["state"];
+            let key = format!(
+                "us:regular:{}:{}:{}",
+                string(s, "symbol")?,
+                string(s, "timeframe")?,
+                string(s, "bucket_id")?
+            );
+            if i["leg"]["symbol"]["symbol"] != s["symbol"]
+                || i["leg"]["period"] != s["timeframe"]
+                || i["leg"]["bucket_id"] != s["bucket_id"]
+            {
+                return Err(Failure("invalid", "invalid_source"));
+            }
+            states.insert(key, s);
+        }
+        for (key, value) in states {
+            rows.push(coordinate(owner, campaign_id, value, Some(&key))?);
+        }
+    }
+    let mut summary = base(owner);
+    summary["source_updated_at"] = updated;
+    summary["campaign_id"] = json!(campaign_id);
+    if !kr {
+        summary["superseded_count"] = raw.get("superseded_count").cloned().unwrap_or(json!(0));
+        let superseded: Option<crate::us_candle_store::CampaignSupersession> =
+            serde_json::from_value(raw.get("last_superseded").cloned().unwrap_or(Value::Null))
+                .map_err(|_| invalid())?;
+        summary["last_superseded"] = json!(superseded);
+    }
+    summary["target"] = json!({"target_date":target,"boundary_plans":if kr{&raw["boundary_plans"]}else{&raw["boundary_plan"]}});
+    summary["denominator"] = raw["denominator"].clone();
+    summary["frozen_work_ref"] = json!(reference);
+    summary["total"] = if no_manifest {
+        Value::Null
+    } else {
+        json!(total)
+    };
+    summary["processed_count"] = json!(processed);
+    summary["done"] = json!(done);
+    summary["execution_settled"] = json!(execution);
+    summary["reported_coverage_complete"] = json!(reported);
+    summary["blocker_count"] = json!(blocked);
+    summary["retained_coordinate_count"] = json!(rows.len());
+    summary[if kr {
+        "unresolved_count"
+    } else {
+        "retained_unresolved_count"
+    }] = json!(unresolved);
+    summary["processing_rate_percent"] = if no_manifest {
+        Value::Null
+    } else {
+        rate(processed, total)
+    };
+    summary["coverage_rate_percent"] = if no_manifest {
+        Value::Null
+    } else {
+        rate(complete, total)
+    };
+    summary["coverage_complete"] = json!(reported && total > 0 && blocked == 0);
+    summary["coverage_state"] = json!(if blocked > 0 {
+        "blocked"
+    } else if total == 0 {
+        "empty"
+    } else if reported {
+        "reported_complete"
+    } else {
+        "reported_incomplete"
+    });
+    let calendar_wait = if kr {
+        serde_json::from_value::<BTreeMap<String, crate::candle_store::CalendarWait>>(
+            raw.get("calendar_wait")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        )
+        .map_err(|_| invalid())?
+    } else {
+        BTreeMap::new()
+    };
+    if kr {
+        summary["calendar_wait"] = json!(calendar_wait);
+    }
+    summary["reason"] = if calendar_wait.values().any(|wait| wait.open_days >= 1) {
+        json!("calendar_wait_stalled")
+    } else if blocked > 0 {
+        json!("campaign_scope_blocked")
+    } else {
+        Value::Null
+    };
+    Block::new(summary, rows, format!("{owner}-{}", hash(&bytes)))
+}
+
+struct Cached {
+    block: Option<Arc<Block>>,
+    failure: Option<Failure>,
+}
+#[derive(Default)]
+struct CacheState {
+    current: BTreeMap<&'static str, Cached>,
+    snapshots: VecDeque<Arc<Block>>,
+    manifests: VecDeque<Manifest>,
+    refreshed: Option<Instant>,
+}
+/// 테스트 전용 워커 게이트. 실시간 sleep(지연 ms) 대신 워커가 시작했음을 신호로
+/// 알리고, 테스트가 열어 줄 때까지 워커를 세워 둔다 — 호출자 마감과 워커 완료의
+/// 순서가 스레드 기동 지연·부하와 무관해진다.
+#[cfg(test)]
+#[derive(Default)]
+struct WorkerGate {
+    held: std::sync::Mutex<bool>,
+    released: std::sync::Condvar,
+    /// 워커가 `workers_started` 를 올린 직후 보내는 신호(permit 저장형).
+    started: tokio::sync::Notify,
+}
+#[cfg(test)]
+impl WorkerGate {
+    /// 다음 워커를 시작 직후 멈춰 세운다. 반환 가드가 drop 되면(단언 실패로 되감길
+    /// 때 포함) 게이트가 열려 blocking 스레드가 남지 않는다.
+    fn hold(&self) -> WorkerHold<'_> {
+        *self.held.lock().unwrap() = true;
+        WorkerHold(self)
+    }
+    fn release(&self) {
+        *self.held.lock().unwrap() = false;
+        self.released.notify_all();
+    }
+    fn wait_released(&self) {
+        let mut held = self.held.lock().unwrap();
+        while *held {
+            held = self.released.wait(held).unwrap();
+        }
+    }
+}
+#[cfg(test)]
+struct WorkerHold<'a>(&'a WorkerGate);
+#[cfg(test)]
+impl Drop for WorkerHold<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+pub(crate) struct ProjectionCache {
+    state: Mutex<CacheState>,
+    refresh: Arc<tokio::sync::Mutex<()>>,
+    notify: tokio::sync::Notify,
+    #[cfg(test)]
+    test_freshness_now: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    worker_gate: WorkerGate,
+    #[cfg(test)]
+    deadline_ms: AtomicUsize,
+    #[cfg(test)]
+    workers_started: AtomicUsize,
+}
+impl Default for ProjectionCache {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(CacheState::default()),
+            refresh: Arc::new(tokio::sync::Mutex::new(())),
+            notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            test_freshness_now: Mutex::new(None),
+            #[cfg(test)]
+            worker_gate: WorkerGate::default(),
+            #[cfg(test)]
+            deadline_ms: AtomicUsize::new(2000),
+            #[cfg(test)]
+            workers_started: AtomicUsize::new(0),
+        }
+    }
+}
+impl ProjectionCache {
+    fn freshness_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.test_freshness_now.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
+    }
+
+    async fn ensure(self: &Arc<Self>, engine: Arc<EngineState>) -> Result<()> {
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .refreshed
+            .is_some_and(|at| self.freshness_now().saturating_duration_since(at) < REFRESH)
+        {
+            return Ok(());
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Ok(permit) = self.refresh.clone().try_lock_owned() {
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                #[cfg(test)]
+                {
+                    this.workers_started.fetch_add(1, Ordering::SeqCst);
+                    this.worker_gate.started.notify_one();
+                    this.worker_gate.wait_released();
+                }
+                // Parsing/hashing stays off the async executor. The state lock
+                // is released during I/O so cached pages remain serviceable.
+                let mut manifests = {
+                    let mut cache = this.state.lock().unwrap();
+                    std::mem::take(&mut cache.manifests)
+                };
+                let blocks = [
+                    ectl(&engine.candle_ingestion),
+                    campaign(&engine.data_root, OWNERS[1], &mut manifests),
+                    campaign(&engine.data_root, OWNERS[2], &mut manifests),
+                ];
+                let mut cache = this.state.lock().unwrap();
+                cache.snapshots.retain(|b| b.retained());
+                for (owner, result) in OWNERS.into_iter().zip(blocks) {
+                    match result {
+                        Ok(block) => {
+                            if let Some(old) = cache.current.remove(owner).and_then(|c| c.block) {
+                                if old.retained() {
+                                    cache.snapshots.push_back(old);
+                                }
+                            }
+                            cache.current.insert(
+                                owner,
+                                Cached {
+                                    block: Some(block),
+                                    failure: None,
+                                },
+                            );
+                        }
+                        Err(failure) => {
+                            let old = cache.current.remove(owner).and_then(|c| c.block);
+                            cache.current.insert(
+                                owner,
+                                Cached {
+                                    block: old,
+                                    failure: Some(failure),
+                                },
+                            );
+                        }
+                    }
+                }
+                cache.manifests = manifests;
+                cache.refreshed = Some(this.freshness_now());
+                drop(cache);
+                this.notify.notify_waiters();
+            });
+        }
+        if !self.state.lock().unwrap().current.is_empty() {
+            return Ok(());
+        }
+        #[cfg(not(test))]
+        let deadline = Duration::from_secs(2);
+        #[cfg(test)]
+        let deadline = Duration::from_millis(self.deadline_ms.load(Ordering::SeqCst) as u64);
+        tokio::time::timeout(deadline, notified)
+            .await
+            .map_err(|_| Failure("unavailable", "projection_timeout"))?;
+        Ok(())
+    }
+    fn summary(&self) -> Result<Value> {
+        let cache = self.state.lock().unwrap();
+        if cache.current.is_empty() {
+            return Err(Failure("unavailable", "projection_unavailable"));
+        }
+        if cache.current.values().all(|c| c.block.is_none()) {
+            return Err(Failure("unavailable", "projection_unavailable"));
+        }
+        let mut obs = json!({"schema_version":1,"served_at":now()});
+        for owner in OWNERS {
+            obs[owner] = match cache.current.get(owner) {
+                Some(Cached {
+                    block: Some(block),
+                    failure,
+                }) => block.summary(*failure),
+                Some(Cached {
+                    failure: Some(failure),
+                    ..
+                }) => unavailable(owner, *failure),
+                _ => unavailable(owner, Failure("unavailable", "projection_unavailable")),
+            };
+        }
+        let result = json!({"schema_version":3,"ingestion_observability":obs});
+        if result.to_string().len() > SUMMARY_CAP {
+            return Err(Failure("too_large", "summary_too_large"));
+        }
+        Ok(result)
+    }
+}
+
+pub async fn summary_handler(
+    State(engine): State<Arc<EngineState>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let cache = engine.candle_ingestion.observations.clone();
+    cache.ensure(engine).await.map_err(Failure::response)?;
+    cache.summary().map(Json).map_err(Failure::response)
+}
+
+pub async fn summary_http_handler(
+    State(engine): State<Arc<EngineState>>,
+    RawQuery(query): RawQuery,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if query.is_some_and(|q| !q.is_empty()) {
+        return Err(Failure("invalid", "invalid_query").response());
+    }
+    summary_handler(State(engine)).await
+}
+
+#[derive(Clone, Debug)]
+struct PageQuery {
+    owner: String,
+    limit: usize,
+    snapshot: Option<String>,
+    cursor: Option<String>,
+    filters: BTreeMap<String, String>,
+}
+impl PageQuery {
+    fn parse(raw: Option<&str>, coordinates: bool) -> Result<Self> {
+        let raw = raw.unwrap_or("");
+        if raw.len() > 16_384 {
+            return Err(Failure("invalid", "invalid_query"));
+        }
+        let url = reqwest::Url::parse(&format!("http://projection.invalid/?{raw}"))
+            .map_err(|_| Failure("invalid", "invalid_query"))?;
+        let mut pairs = BTreeMap::new();
+        for (key, value) in url.query_pairs() {
+            if pairs.insert(key.into_owned(), value.into_owned()).is_some() {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+        }
+        let owner = if coordinates {
+            pairs
+                .remove("owner")
+                .filter(|v| {
+                    matches!(
+                        v.as_str(),
+                        "kr_incremental" | "us_incremental" | "us_period_incremental"
+                    )
+                })
+                .ok_or(Failure("invalid", "invalid_query"))?
+        } else {
+            "ectl".into()
+        };
+        let limit = match pairs.remove("limit") {
+            None => 100,
+            Some(s) => {
+                if !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(Failure("invalid", "invalid_query"));
+                }
+                s.parse::<usize>()
+                    .map_err(|_| Failure("invalid", "invalid_query"))?
+            }
+        };
+        if !(1..=200).contains(&limit) {
+            return Err(Failure("invalid", "invalid_query"));
+        }
+        let snapshot = pairs.remove("snapshot_id");
+        let cursor = pairs.remove("cursor");
+        if snapshot
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.len() > 128)
+            || cursor
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > 4096)
+        {
+            return Err(Failure("invalid", "invalid_query"));
+        }
+        let allowed = if coordinates {
+            &[
+                "origin_campaign_id",
+                "market",
+                "venue",
+                "symbol",
+                "timeframe",
+                "execution_state",
+                "coverage_state",
+                "source",
+                "error_class",
+                "was_isolated",
+            ][..]
+        } else {
+            &[
+                "asset",
+                "market",
+                "symbol",
+                "timeframe",
+                "request_source",
+                "state",
+            ][..]
+        };
+        for (key, value) in &pairs {
+            if !allowed.contains(&key.as_str())
+                || value.is_empty()
+                || value.len() > 128
+                || value.chars().any(char::is_control)
+            {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+            let enums: Option<&[&str]> = match key.as_str() {
+                "execution_state" => Some(EXECUTIONS),
+                "coverage_state" => Some(COVERAGES),
+                "source" => Some(&["ls", "kis", "none"]),
+                "error_class" => Some(ERRORS),
+                "was_isolated" => Some(&["true", "false"]),
+                "state" => Some(&[
+                    "new",
+                    "queued",
+                    "running",
+                    "pausing",
+                    "paused",
+                    "completed",
+                    "failed",
+                ]),
+                "request_source" => Some(&[
+                    "seed_manifest",
+                    "consumer_store_miss",
+                    "user_registration",
+                    "contract_roll",
+                    "integrity_recollection",
+                ]),
+                "asset" => Some(&[
+                    "equity_kr",
+                    "equity_us",
+                    "index_kr",
+                    "index_us",
+                    "derivative_kr",
+                    "derivative_overseas",
+                    "bond_security",
+                    "bond_yield_indicator",
+                ]),
+                _ => None,
+            };
+            if enums.is_some_and(|e| !e.contains(&value.as_str())) {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+        }
+        Ok(Self {
+            owner,
+            limit,
+            snapshot,
+            cursor,
+            filters: pairs,
+        })
+    }
+    fn binding(&self) -> String {
+        hash(&serde_json::to_vec(&(&self.owner, self.limit, &self.filters)).unwrap())
+    }
+}
+static CURSOR_KEY: std::sync::LazyLock<std::result::Result<[u8; 32], ()>> =
+    std::sync::LazyLock::new(|| {
+        let mut key = [0; 32];
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut key))
+            .map_err(|_| ())?;
+        Ok(key)
+    });
+fn mac(bytes: &[u8]) -> Result<Vec<u8>> {
+    use hmac::{Hmac, Mac};
+    let key = CURSOR_KEY
+        .as_ref()
+        .map_err(|_| Failure("unavailable", "cursor_unavailable"))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid())?;
+    mac.update(bytes);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+/// L uses the same process-local cursor authority and retained-memory account as
+/// O.  Keeping this seam byte-only prevents either projection from learning the
+/// other's cursor payload while still enforcing the shared 64 MiB contract.
+pub(crate) fn shared_cursor_mac(bytes: &[u8]) -> std::result::Result<Vec<u8>, ()> {
+    mac(bytes).map_err(|_| ())
+}
+fn issue_cursor(block: &Block, query: &PageQuery, last: &str) -> Result<String> {
+    let body =
+        serde_json::to_vec(&json!({"snapshot_id":block.id,"binding":query.binding(),"last":last}))
+            .unwrap();
+    let token = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(&body),
+        URL_SAFE_NO_PAD.encode(mac(&body)?)
+    );
+    if token.len() > 4096 {
+        return Err(Failure("too_large", "detail_too_large"));
+    }
+    Ok(token)
+}
+impl ProjectionCache {
+    fn page(&self, query: PageQuery) -> Result<Value> {
+        let mut last = None;
+        let mut id = query.snapshot.clone();
+        let mut encoded = None;
+        if let Some(cursor) = &query.cursor {
+            let (body, signature) = cursor
+                .split_once('.')
+                .ok_or(Failure("invalid", "invalid_query"))?;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(body)
+                .map_err(|_| Failure("invalid", "invalid_query"))?;
+            let payload: Value =
+                serde_json::from_slice(&bytes).map_err(|_| Failure("invalid", "invalid_query"))?;
+            let snapshot = payload["snapshot_id"]
+                .as_str()
+                .ok_or(Failure("invalid", "invalid_query"))?;
+            if id.as_ref().is_some_and(|id| id != snapshot) || payload["binding"] != query.binding()
+            {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+            id = Some(snapshot.to_string());
+            last = Some(
+                payload["last"]
+                    .as_str()
+                    .ok_or(Failure("invalid", "invalid_query"))?
+                    .to_string(),
+            );
+            encoded = Some((bytes, signature));
+        }
+        let block = {
+            let mut cache = self.state.lock().unwrap();
+            cache.snapshots.retain(|b| b.retained());
+            if let Some(id) = id {
+                cache
+                    .current
+                    .get(query.owner.as_str())
+                    .and_then(|c| c.block.as_ref())
+                    .into_iter()
+                    .chain(cache.snapshots.iter())
+                    .find(|b| {
+                        b.id == id && b.retained() && id.starts_with(&format!("{}-", query.owner))
+                    })
+                    .cloned()
+                    .ok_or(Failure("unavailable", "snapshot_expired"))?
+            } else {
+                let current = cache
+                    .current
+                    .get(query.owner.as_str())
+                    .ok_or(Failure("unavailable", "projection_unavailable"))?;
+                current.block.clone().ok_or(
+                    current
+                        .failure
+                        .unwrap_or(Failure("unavailable", "projection_unavailable")),
+                )?
+            }
+        };
+        block
+            .acquired
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
+        if let Some((bytes, signature)) = encoded {
+            use hmac::{Hmac, Mac};
+            let key = CURSOR_KEY
+                .as_ref()
+                .map_err(|_| Failure("unavailable", "cursor_unavailable"))?;
+            let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid())?;
+            mac.update(&bytes);
+            mac.verify_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(signature)
+                    .map_err(|_| Failure("invalid", "invalid_query"))?,
+            )
+            .map_err(|_| Failure("invalid", "invalid_query"))?;
+        }
+        if last.as_ref().is_some_and(|last| {
+            !block
+                .rows
+                .iter()
+                .any(|r| r.key.as_ref() == last && r.matches(&query.filters))
+        }) {
+            return Err(Failure("invalid", "invalid_query"));
+        }
+        let total = block
+            .rows
+            .iter()
+            .filter(|r| r.matches(&query.filters))
+            .count();
+        let mut page = Vec::new();
+        let mut page_bytes = 0;
+        let mut last_key = None;
+        let mut has_more = false;
+        for row in block.rows.iter().filter(|r| {
+            r.matches(&query.filters)
+                && last
+                    .as_ref()
+                    .is_none_or(|last| r.key.as_ref() > last.as_str())
+        }) {
+            // Reserve the complete envelope and maximum legal cursor. Arrays
+            // may shorten a page, but a single row is never partially returned.
+            if row.json.len() + 8192 > PAGE_CAP {
+                return Err(Failure("too_large", "detail_too_large"));
+            }
+            if page.len() == query.limit || page_bytes + row.json.len() + 8192 > PAGE_CAP {
+                has_more = true;
+                break;
+            }
+            page_bytes += row.json.len() + 1;
+            page.push(serde_json::from_str::<Value>(&row.json).expect("encoded row"));
+            last_key = Some(row.key.as_ref());
+        }
+        let next = if has_more {
+            Some(issue_cursor(
+                &block,
+                &query,
+                last_key.ok_or(Failure("too_large", "detail_too_large"))?,
+            )?)
+        } else {
+            None
+        };
+        let result = json!({"schema_version":1,"population":if query.owner=="ectl"{"retained_request_history"}else{"retained_coordinate_states"},
+            "owner":query.owner,"snapshot_id":block.id,"observed_at":block.observed,"total":total,"returned_count":page.len(),"next_cursor":next,"rows":page});
+        if result.to_string().len() > PAGE_CAP {
+            return Err(Failure("too_large", "detail_too_large"));
+        }
+        Ok(result)
+    }
+}
+async fn detail(
+    engine: Arc<EngineState>,
+    raw: Option<String>,
+    coordinates: bool,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let query = PageQuery::parse(raw.as_deref(), coordinates).map_err(Failure::response)?;
+    let cache = engine.candle_ingestion.observations.clone();
+    if query.snapshot.is_none() && query.cursor.is_none() {
+        cache.ensure(engine).await.map_err(Failure::response)?;
+    }
+    cache.page(query).map(Json).map_err(Failure::response)
+}
+pub async fn requests_handler(
+    State(engine): State<Arc<EngineState>>,
+    RawQuery(query): RawQuery,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    detail(engine, query, false).await
+}
+pub async fn coordinates_handler(
+    State(engine): State<Arc<EngineState>>,
+    RawQuery(query): RawQuery,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    detail(engine, query, true).await
+}
+
+#[cfg(test)]
+mod n7s9 {
+    use super::*;
+    struct Root(std::path::PathBuf);
+    impl Root {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "n7s9-{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_nanos_opt().unwrap()
+            ));
+            std::fs::create_dir_all(path.join("candle-store/update-campaigns")).unwrap();
+            Self(path)
+        }
+        fn str(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn fixture(root: &Root, kr: bool) -> Value {
+        let manifest = if kr {
+            json!([{"venue":"krx","code":"a","period":"D","key":"krx:a:D"},{"venue":"krx","code":"b","period":"D","key":"krx:b:D"}])
+        } else {
+            json!([{},[{"symbol":{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":true,"source":[]},"period":"D","tier":"Hot","daily_back_days":1,"target_date":"2026-09-04","bucket_id":"D:2026-09-04"},{"symbol":{"symbol":"MSFT","exchcd":"82","exchange":"NAS","active":true,"source":[]},"period":"D","tier":"Hot","daily_back_days":1,"target_date":"2026-09-04","bucket_id":"D:2026-09-04"}]])
+        };
+        let bytes = manifest.to_string();
+        let reference = hash(bytes.as_bytes());
+        std::fs::write(
+            root.0
+                .join("candle-store/update-campaigns")
+                .join(format!("{reference}.json")),
+            bytes,
+        )
+        .unwrap();
+        let mut v = if kr {
+            serde_json::to_value(crate::candle_store::UpdateProgress::default()).unwrap()
+        } else {
+            serde_json::to_value(crate::us_candle_store::UsUpdateState::default()).unwrap()
+        };
+        v["campaign_id"] = json!("campaign-current");
+        v["target_date"] = json!("2026-09-04");
+        v["updated_at"] = json!("2026-09-04T10:00:00+09:00");
+        v["denominator"] = json!({"frozen_at":"2026-09-04T01:00:00Z","universe_hash":"a".repeat(64),"roster_hashes":{},"listing_validity_hash":"b".repeat(64),"coordinates_hash":"c".repeat(64),"coordinates_count":2});
+        v["frozen_work_ref"] = json!(reference);
+        v[if kr { "total" } else { "legs_total" }] = json!(2);
+        v["unresolved_count"] = json!(2);
+        v
+    }
+    fn save(root: &Root, kr: bool, v: &Value) {
+        std::fs::write(
+            root.0.join("candle-store").join(if kr {
+                "_update.json"
+            } else {
+                "_us_update.json"
+            }),
+            v.to_string(),
+        )
+        .unwrap();
+    }
+    #[test]
+    fn cal0j_observation_summary_exposes_supersession_without_changing_denominator() {
+        let root = Root::new();
+        let mut v = fixture(&root, false);
+        let denominator = v["denominator"].clone();
+        v["unresolved_count"] = json!(0); // no retained isolation in this fixture
+        v["superseded_count"] = json!(1);
+        v["last_superseded"] = json!({
+            "campaign_id":"old", "target_date":"2026-09-01",
+            "replacement_campaign_id":"campaign-current", "replacement_target_date":"2026-09-04",
+            "reason":"target_behind_latest_settled", "settled_at":"2026-09-04T01:00:00Z",
+            "next_leg":1, "done":1, "errors":0, "legs_total":2, "archive_ref":"a".repeat(64)
+        });
+        save(&root, false, &v);
+        let summary = campaign(root.str(), OWNERS[2], &mut VecDeque::new())
+            .unwrap()
+            .summary(None);
+        assert_eq!(summary["last_superseded"], v["last_superseded"]);
+        assert_eq!(summary["superseded_count"], 1);
+        assert_eq!(summary["denominator"], denominator);
+        assert_eq!(summary["total"], 2);
+        v.as_object_mut().unwrap().remove("last_superseded");
+        v.as_object_mut().unwrap().remove("superseded_count");
+        save(&root, false, &v);
+        let legacy = campaign(root.str(), OWNERS[2], &mut VecDeque::new())
+            .unwrap()
+            .summary(None);
+        assert_eq!(legacy["superseded_count"], 0);
+        assert!(legacy["last_superseded"].is_null());
+    }
+
+    fn row(symbol: &str, kr: bool) -> Value {
+        json!({"campaign_id":"campaign-old","asset":"equity","market":if kr{"kr"}else{"us"},"venue":if kr{"krx"}else{"regular"},"symbol":symbol,"timeframe":"D","bucket_id":"D:2026-09-04","execution_state":"settled","coverage_state":"missing_retryable","ls_attempts":3,"kis_attempts":1,"source":"","first_seen_at":"2026-09-04T01:00:00Z","last_seen_at":"2026-09-04T01:00:00Z","next_retry_at":null,"last_error_class":"provider_transient","last_error":"https://private/?appsecret=SECRET","proof_ids":["p1","p2"],"resolved_at":null,"was_isolated":true})
+    }
+    fn engine(root: &Root) -> Arc<EngineState> {
+        Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+
+            ls_auth: None,
+            candle_ingestion: Arc::new(CandleIngestionService::open(root.str()).unwrap()),
+            data_root: root.str().into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+
+            backtest_jobs: crate::backtester::JobStore::new(),
+
+        })
+    }
+    #[test]
+    fn raw_failures_and_kr_blockers_are_distinct() {
+        let root = Root::new();
+        let mut manifests = VecDeque::new();
+        assert_eq!(
+            campaign(root.str(), OWNERS[1], &mut manifests)
+                .err()
+                .unwrap()
+                .0,
+            "absent"
+        );
+        std::fs::write(root.0.join("candle-store/_update.json"), "{").unwrap();
+        assert_eq!(
+            campaign(root.str(), OWNERS[1], &mut manifests)
+                .err()
+                .unwrap()
+                .1,
+            "malformed_checkpoint"
+        );
+        let mut v = fixture(&root, true);
+        v.as_object_mut().unwrap().remove("coverage_complete");
+        save(&root, true, &v);
+        assert_eq!(
+            campaign(root.str(), OWNERS[1], &mut manifests)
+                .err()
+                .unwrap()
+                .0,
+            "legacy"
+        );
+        v = fixture(&root, true);
+        v["scope_blocks"] = json!({"a":{},"b":{},"c":{}});
+        v["unresolved_count"] = json!(5);
+        save(&root, true, &v);
+        let b = campaign(root.str(), OWNERS[1], &mut manifests).unwrap();
+        let s = b.summary(None);
+        assert_eq!(s["coverage_state"], "blocked");
+        assert_eq!(s["coverage_rate_percent"], 0.0);
+        assert_eq!(s["unresolved_count"], 5);
+        assert_eq!(s["source_updated_at"], "2026-09-04T01:00:00.000Z");
+        assert_eq!(s["target_freshness"], "not_evaluated");
+        v["calendar_wait"] = json!({"krx":{"since_target_date":"2026-09-04","open_days":2}});
+        save(&root, true, &v);
+        let waiting = campaign(root.str(), OWNERS[1], &mut manifests)
+            .unwrap()
+            .summary(None);
+        assert_eq!(waiting["calendar_wait"]["krx"]["open_days"], 2);
+        assert_eq!(waiting["reason"], "calendar_wait_stalled");
+        assert_eq!(waiting["blocker_count"], s["blocker_count"]);
+        v["coverage_complete"] = json!(true);
+        save(&root, true, &v);
+        assert_eq!(
+            campaign(root.str(), OWNERS[1], &mut manifests)
+                .err()
+                .unwrap()
+                .1,
+            "inconsistent_checkpoint"
+        );
+        v["coverage_complete"] = json!(false);
+        v["frozen_work_ref"] = json!("0".repeat(64));
+        save(&root, true, &v);
+        assert!(campaign(root.str(), OWNERS[1], &mut manifests).is_err());
+    }
+    #[test]
+    fn mk2_large_kr_checkpoint_keeps_reader_available_and_us_limit_unchanged() {
+        let root = Root::new();
+        let v = fixture(&root, true);
+        let mut bytes = serde_json::to_vec(&v).unwrap();
+        bytes.resize(CHECKPOINT_CAP + 1024, b' ');
+        std::fs::write(root.0.join("candle-store/_update.json"), &bytes).unwrap();
+        assert!(campaign(root.str(), OWNERS[1], &mut VecDeque::new()).is_ok());
+        std::fs::write(root.0.join("candle-store/_us_update.json"), bytes).unwrap();
+        assert!(campaign(root.str(), OWNERS[2], &mut VecDeque::new()).is_err());
+    }
+
+    #[test]
+    fn kr_generation_busy_coordinate_keeps_summary_and_page_available() {
+        let root = Root::new();
+        let mut checkpoint = fixture(&root, true);
+        let mut busy = row("a", true);
+        busy["campaign_id"] = json!("campaign-current");
+        busy["source"] = json!("");
+        busy["ls_attempts"] = json!(0);
+        busy["kis_attempts"] = json!(0);
+        busy["last_error_class"] = json!("generation_busy");
+        busy["last_error"] = json!("GenerationBusy: parser occupied");
+        let mut complete = row("b", true);
+        complete["campaign_id"] = json!("campaign-current");
+        complete["coverage_state"] = json!("complete_ls");
+        complete["source"] = json!("ls");
+        complete["last_error_class"] = json!("");
+        complete["last_error"] = json!("");
+        complete["was_isolated"] = json!(false);
+        checkpoint["coordinates"] = json!({
+            "campaign-current:equity:kr:krx:a:D:D:2026-09-04": busy,
+            "campaign-current:equity:kr:krx:b:D:D:2026-09-04": complete,
+        });
+        save(&root, true, &checkpoint);
+
+        let block = campaign(root.str(), OWNERS[1], &mut VecDeque::new()).unwrap();
+        let summary = block.summary(None);
+        assert_eq!(summary["availability"], "available");
+        assert_eq!(summary["coverage_complete"], false);
+        assert_eq!(block.rows.len(), 2);
+        let rows: Vec<Value> = block
+            .rows
+            .iter()
+            .map(|row| serde_json::from_str(&row.json).unwrap())
+            .collect();
+        let busy = rows.iter().find(|row| row["symbol"] == "a").unwrap();
+        assert_eq!(busy["source"], Value::Null);
+        assert_eq!(busy["source_reason"], "not_recorded");
+        assert_eq!(busy["last_error_class"], "generation_busy");
+        assert_eq!(busy["coverage_state"], "missing_retryable");
+        assert!(!busy.to_string().contains("parser occupied"));
+        assert_eq!(
+            rows.iter().find(|row| row["symbol"] == "b").unwrap()["source"],
+            "ls"
+        );
+        let cache = ProjectionCache::default();
+        cache.state.lock().unwrap().current.insert(
+            OWNERS[1],
+            Cached {
+                block: Some(block),
+                failure: None,
+            },
+        );
+        let page = cache
+            .page(
+                PageQuery::parse(
+                    Some("owner=kr_incremental&error_class=generation_busy&source=none"),
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["rows"][0]["last_error_class"], "generation_busy");
+    }
+    #[test]
+    fn p5f4_label_unverified_coordinate_keeps_summary_and_page_available() {
+        let root = Root::new();
+        let mut checkpoint = fixture(&root, true);
+        let mut held = row("a", true);
+        held["campaign_id"] = json!("campaign-current");
+        held["source"] = json!("kis");
+        held["last_error_class"] = json!("label_unverified");
+        held["last_error"] = json!("label_unverified: unverified minute label");
+        checkpoint["coordinates"] = json!({
+            "campaign-current:equity:kr:krx:a:D:D:2026-09-04": held,
+        });
+        save(&root, true, &checkpoint);
+
+        let block = campaign(root.str(), OWNERS[1], &mut VecDeque::new()).unwrap();
+        let summary = block.summary(None);
+        assert_eq!(summary["availability"], "available");
+        assert_eq!(summary["coverage_complete"], false);
+        let cache = ProjectionCache::default();
+        cache.state.lock().unwrap().current.insert(
+            OWNERS[1],
+            Cached {
+                block: Some(block),
+                failure: None,
+            },
+        );
+        let page = cache
+            .page(
+                PageQuery::parse(
+                    Some("owner=kr_incremental&error_class=label_unverified&source=kis"),
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["rows"][0]["last_error_class"], "label_unverified");
+        assert_eq!(page["rows"][0]["coverage_state"], "missing_retryable");
+        assert_eq!(page["rows"][0]["source"], "kis");
+        assert!(!page.to_string().contains("unverified minute label"));
+    }
+    #[test]
+    fn us_retained_origin_inflight_precedence_and_proofs() {
+        let root = Root::new();
+        let mut v = fixture(&root, false);
+        v["next_leg"] = json!(2);
+        v["done"] = json!(2);
+        v["execution_settled"] = json!(true);
+        v["unresolved_count"] = json!(1);
+        let old = row("AAPL", false);
+        let key = "us:regular:AAPL:D:D:2026-09-04";
+        v["isolated"] = json!({key:{"state":old,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}}});
+        let mut current = old.clone();
+        current["ls_attempts"] = json!(1);
+        v["inflight"] = json!({"state":current,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}});
+        save(&root, false, &v);
+        let b = campaign(root.str(), OWNERS[2], &mut VecDeque::new()).unwrap();
+        let s = b.summary(None);
+        assert_eq!(s["coverage_rate_percent"], 100.0);
+        assert_eq!(s["coverage_complete"], false);
+        assert_eq!(s["retained_unresolved_count"], 1);
+        assert_eq!(b.rows.len(), 1);
+        let row: Value = serde_json::from_str(&b.rows[0].json).unwrap();
+        assert_eq!(row["origin_campaign_id"], "campaign-old");
+        assert_eq!(row["snapshot_campaign_id"], "campaign-current");
+        assert_eq!(row["attempts"]["ls"], 1);
+        assert_eq!(row["proof_ids"], json!(["p1", "p2"]));
+        assert!(row["tx_id"].is_null());
+        assert!(!row.to_string().contains("SECRET"));
+    }
+    #[test]
+    fn n15_e_supply_unavailable_retained_us_coordinate_projects_and_filters() {
+        let root = Root::new();
+        let mut checkpoint = fixture(&root, false);
+        checkpoint["next_leg"] = json!(2);
+        checkpoint["done"] = json!(2);
+        checkpoint["execution_settled"] = json!(true);
+        checkpoint["unresolved_count"] = json!(1);
+        let key = "us:regular:AAPL:D:D:2026-09-04";
+        let mut state = row("AAPL", false);
+        state["coverage_state"] = json!("supply_unavailable");
+        state["last_error_class"] = json!("supply_unavailable");
+        let state = serde_json::to_value(
+            serde_json::from_value::<crate::candle_store::UpdateCoordinateState>(state).unwrap(),
+        )
+        .unwrap();
+        checkpoint["isolated"] = json!({key:{"state":state,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}}});
+        save(&root, false, &checkpoint);
+        let block = campaign(root.str(), OWNERS[2], &mut VecDeque::new()).unwrap();
+        let summary = block.summary(None);
+        assert_eq!(summary["retained_unresolved_count"], 1);
+        assert_eq!(summary["coverage_complete"], false);
+        let coordinate: Value = serde_json::from_str(&block.rows[0].json).unwrap();
+        assert_eq!(coordinate["coverage_state"], "supply_unavailable");
+        assert_eq!(coordinate["last_error_class"], "supply_unavailable");
+        assert!(PageQuery::parse(Some("owner=us_incremental&coverage_state=supply_unavailable&error_class=supply_unavailable"), true).is_ok());
+    }
+    #[tokio::test]
+    async fn mk1_fix1_credential_unavailable_coordinates_remain_queryable() {
+        for kr in [true, false] {
+            let root = Root::new();
+            let mut checkpoint = fixture(&root, kr);
+            let symbol = if kr { "a" } else { "AAPL" };
+            let mut failed = row(symbol, kr);
+            failed["last_error_class"] = json!("credential_unavailable");
+            if kr {
+                checkpoint["coordinates"] = json!({
+                    "campaign-old:equity:kr:krx:a:D:D:2026-09-04":failed,
+                    "campaign-old:equity:kr:krx:b:D:D:2026-09-04":row("b", true)
+                });
+            } else {
+                checkpoint["isolated"] = json!({
+                    "us:regular:AAPL:D:D:2026-09-04":{"state":failed,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}},
+                    "us:regular:MSFT:D:D:2026-09-04":{"state":row("MSFT", false),"leg":{"symbol":{"symbol":"MSFT"},"period":"D","bucket_id":"D:2026-09-04"}}
+                });
+            }
+            save(&root, kr, &checkpoint);
+            let state = engine(&root);
+            let owner = if kr { OWNERS[1] } else { OWNERS[2] };
+            let Json(page) = coordinates_handler(
+                State(state.clone()),
+                RawQuery(Some(format!("owner={owner}"))),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page["total"], 2);
+            assert!(page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["last_error_class"] == "credential_unavailable"));
+            let Json(filtered) = coordinates_handler(
+                State(state),
+                RawQuery(Some(format!(
+                    "owner={owner}&error_class=credential_unavailable"
+                ))),
+            )
+            .await
+            .unwrap();
+            assert_eq!(filtered["total"], 1);
+        }
+    }
+    #[test]
+    fn query_and_immutable_cursor_boundaries() {
+        for q in [
+            "limit=0",
+            "limit=-1",
+            "limit=201",
+            "limit=1&limit=2",
+            "state=bogus",
+            "path=/tmp",
+            "cursor=x&cursor=y",
+        ] {
+            assert_eq!(
+                PageQuery::parse(Some(q), false).err().unwrap().1,
+                "invalid_query"
+            );
+        }
+        let cache = ProjectionCache::default();
+        let mut rows = Vec::new();
+        for i in 0..201 {
+            rows.push(Row::new(
+                format!("r{i:03}"),
+                json!({"request_id":i}),
+                BTreeMap::new(),
+            ));
+        }
+        let block = Block::new(base("ectl"), rows, "ectl-first".into()).unwrap();
+        cache.state.lock().unwrap().current.insert(
+            "ectl",
+            Cached {
+                block: Some(block.clone()),
+                failure: None,
+            },
+        );
+        let first = cache
+            .page(PageQuery::parse(Some("limit=200"), false).unwrap())
+            .unwrap();
+        assert_eq!(first["total"], 201);
+        assert_eq!(first["returned_count"], 200);
+        cache.state.lock().unwrap().snapshots.push_back(block);
+        cache.state.lock().unwrap().current.clear();
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let second = cache
+            .page(PageQuery::parse(Some(&format!("limit=200&cursor={cursor}")), false).unwrap())
+            .unwrap();
+        assert_eq!(second["total"], 201);
+        assert_eq!(second["returned_count"], 1);
+        assert!(cache
+            .page(PageQuery::parse(Some(&format!("limit=100&cursor={cursor}")), false).unwrap())
+            .is_err());
+        cache.state.lock().unwrap().snapshots.clear();
+        assert_eq!(
+            cache
+                .page(PageQuery::parse(Some(&format!("limit=200&cursor={cursor}")), false).unwrap())
+                .err()
+                .unwrap()
+                .1,
+            "snapshot_expired"
+        );
+    }
+    #[tokio::test]
+    async fn actual_handlers_preserve_failed_terminal_and_do_not_write() {
+        let root = Root::new();
+        std::fs::create_dir_all(root.0.join("candle-ingestion")).unwrap();
+        let req = json!({"request_id":"failed-1","key":{"asset":"equity_kr","market":"krx","symbol":"005930","timeframe":"D"},"source":"ls","request_source":"consumer_store_miss","seed_depth_days":1,"resolver":null,"state":"failed","attempt":1,"progress_percent":0,"checkpoint":{"cursor":"","resolved_symbol":"005930","rows_written":17,"last_timestamp":null},"error":null,"restarted_from":null,"created_at":"2026-09-04T00:00:00Z","updated_at":"2026-09-04T00:00:00Z"});
+        let path = root.0.join("candle-ingestion/requests.json");
+        std::fs::write(
+            &path,
+            json!({"schema_version":2,"requests":[req]}).to_string(),
+        )
+        .unwrap();
+        let state = engine(&root);
+        // Service startup is allowed to migrate the durable request ledger.
+        // The read-only guarantee begins after that recovery boundary and
+        // covers the actual summary/page/status GET handlers below.
+        let before = std::fs::read(&path).unwrap();
+        let Json(summary) = summary_handler(State(state.clone())).await.unwrap();
+        assert_eq!(
+            summary["ingestion_observability"]["ectl"]["terminal_complete"],
+            true
+        );
+        assert_eq!(
+            summary["ingestion_observability"]["ectl"]["coverage_complete"],
+            false
+        );
+        let Json(page) = requests_handler(State(state.clone()), RawQuery(None))
+            .await
+            .unwrap();
+        assert_eq!(page["rows"][0]["durable_rows_written"], 17);
+        let Json(status) = crate::candle_ingestion::status_handler(State(state.clone())).await;
+        assert_eq!(status["schema_version"], 3);
+        assert_eq!(status["consumer_store_miss_cohort"]["complete"], true);
+        assert_eq!(
+            status["consumer_store_miss_cohort"]["terminal_complete"],
+            true
+        );
+        assert_eq!(
+            status["consumer_store_miss_cohort"]["coverage_state"],
+            "unavailable"
+        );
+        assert_eq!(status["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        assert!(state.ls_auth.is_none());
+        let state_source = include_str!("state.rs");
+        assert!(!state_source.contains("pub auth:"));
+        assert!(!state_source.contains("AuthManager"));
+        assert!(!root.0.join("candle-store/_update.json").exists());
+    }
+    #[test]
+    fn maximum_fixture_cost_and_caps() {
+        let started = Instant::now();
+        let mut rows = Vec::new();
+        for i in 0..ROW_CAP {
+            rows.push(Row::new(
+                format!("r{i:06}"),
+                json!({"request_id":format!("r{i:06}")}),
+                BTreeMap::new(),
+            ));
+        }
+        let block = Block::new(base("ectl"), rows, "ectl-cost".into()).unwrap();
+        let cold = started.elapsed();
+        let cache = ProjectionCache::default();
+        cache.state.lock().unwrap().current.insert(
+            "ectl",
+            Cached {
+                block: Some(block.clone()),
+                failure: None,
+            },
+        );
+        let mut times = Vec::new();
+        let mut bytes = 0;
+        for _ in 0..20 {
+            let at = Instant::now();
+            let page = cache.page(PageQuery::parse(None, false).unwrap()).unwrap();
+            bytes = page.to_string().len();
+            times.push(at.elapsed().as_millis());
+        }
+        times.sort();
+        println!("n7s9 maximum rows={} cold_ms={} detail_p95_ms={} payload_bytes={} retained_snapshot_bytes={} csv_reads=0 proof_reads=0 global_ledger_reads=0",ROW_CAP,cold.as_millis(),times[18],bytes,block._charge.0);
+        assert!(bytes < PAGE_CAP);
+        assert!(block._charge.0 < CACHE_CAP);
+        let root = Root::new();
+        let path = root.0.join("oversized");
+        let file = File::create(&path).unwrap();
+        file.set_len(CHECKPOINT_CAP as u64 + 1).unwrap();
+        assert_eq!(
+            read_file(&path, CHECKPOINT_CAP).err().unwrap().0,
+            "too_large"
+        );
+        let giant = Row::new(
+            "large".into(),
+            json!({"proof_ids":["x".repeat(PAGE_CAP)]}),
+            BTreeMap::new(),
+        );
+        let large = Block::new(base("ectl"), vec![giant], "ectl-large".into()).unwrap();
+        cache.state.lock().unwrap().current.insert(
+            "ectl",
+            Cached {
+                block: Some(large),
+                failure: None,
+            },
+        );
+        assert_eq!(
+            cache
+                .page(PageQuery::parse(None, false).unwrap())
+                .err()
+                .unwrap()
+                .1,
+            "detail_too_large"
+        );
+    }
+    #[tokio::test]
+    async fn timeout_singleflight_and_warm_gets_do_not_start_new_reads() {
+        let root = Root::new();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        let frozen = Instant::now();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen);
+        // 벽시계 경쟁 없음: 워커는 시작 직후 게이트에서 멈추므로 호출자들의 10ms
+        // 마감은 부하와 무관하게 반드시 projection_timeout 으로 끝나고, 워커 시작·완료는
+        // sleep 이 아니라 신호(started / notify_waiters)로 기다린다.
+        let hold = cache.worker_gate.hold();
+        cache.deadline_ms.store(10, Ordering::SeqCst);
+        let mut pending = Vec::new();
+        for _ in 0..8 {
+            let state = state.clone();
+            pending.push(tokio::spawn(
+                async move { summary_handler(State(state)).await },
+            ));
+        }
+        for task in pending {
+            assert_eq!(
+                task.await.unwrap().unwrap_err().1 .0["error"]["code"],
+                "projection_timeout"
+            );
+        }
+        cache.worker_gate.started.notified().await;
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        assert!(summary_handler(State(state.clone())).await.is_err());
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        let done = cache.notify.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        drop(hold);
+        done.await;
+        // The external wait exceeds the real TTL, but it must not advance the
+        // cache's freshness clock. A warm GET still observes the first worker.
+        std::thread::sleep(REFRESH + Duration::from_millis(20));
+        for _ in 0..8 {
+            assert!(summary_handler(State(state.clone())).await.is_ok());
+            assert!(requests_handler(State(state.clone()), RawQuery(None))
+                .await
+                .is_ok());
+        }
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        let reads = READS.lock().unwrap();
+        let counts: Vec<_> = reads
+            .iter()
+            .filter(|(path, _)| path.starts_with(&root.0))
+            .collect();
+        assert_eq!(counts.len(), 2);
+        assert!(counts.iter().all(|(_, count)| **count == 1));
+        println!("n7s9 repeated GET file_reads={counts:?} singleton_workers=1");
+    }
+    #[tokio::test]
+    async fn freshness_ttl_boundary_starts_exactly_one_new_worker() {
+        let root = Root::new();
+        let state = engine(&root);
+        let cache = state.candle_ingestion.observations.clone();
+        let frozen = Instant::now();
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen);
+        assert!(summary_handler(State(state.clone())).await.is_ok());
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+        // A notified GET can return before the blocking worker drops its permit.
+        // Acquiring the same lock proves the first refresh has fully ended.
+        drop(cache.refresh.lock().await);
+
+        *cache.test_freshness_now.lock().unwrap() =
+            Some(frozen + REFRESH - Duration::from_nanos(1));
+        assert!(summary_handler(State(state.clone())).await.is_ok());
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 1);
+
+        *cache.test_freshness_now.lock().unwrap() = Some(frozen + REFRESH);
+        let done = cache.notify.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        assert!(summary_handler(State(state.clone())).await.is_ok());
+        done.await;
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 2);
+        for _ in 0..8 {
+            assert!(summary_handler(State(state.clone())).await.is_ok());
+        }
+        assert_eq!(cache.workers_started.load(Ordering::SeqCst), 2);
+    }
+    #[test]
+    fn immutable_manifest_cache_detects_changed_file_and_byte_cap() {
+        let root = Root::new();
+        let v = fixture(&root, true);
+        save(&root, true, &v);
+        let mut manifests = VecDeque::new();
+        let b = campaign(root.str(), OWNERS[1], &mut manifests).unwrap();
+        let id = b.id.clone();
+        let b2 = campaign(root.str(), OWNERS[1], &mut manifests).unwrap();
+        assert_ne!(id, b2.id);
+        let path = root
+            .0
+            .join("candle-store/update-campaigns")
+            .join(format!("{}.json", v["frozen_work_ref"].as_str().unwrap()));
+        assert_eq!(READS.lock().unwrap().get(&path), Some(&1));
+        std::fs::write(&path, "[]").unwrap();
+        assert_eq!(
+            campaign(root.str(), OWNERS[1], &mut manifests)
+                .err()
+                .unwrap()
+                .1,
+            "manifest_hash_mismatch"
+        );
+        let file = File::create(path).unwrap();
+        file.set_len(MANIFEST_CAP as u64 + 1).unwrap();
+        assert_eq!(
+            campaign(root.str(), OWNERS[1], &mut manifests)
+                .err()
+                .unwrap()
+                .0,
+            "too_large"
+        );
+    }
+    #[test]
+    fn maximum_checkpoint_manifest_projection_cost() {
+        let root = Root::new();
+        let mut v = fixture(&root, true);
+        let tasks:Vec<_>=(0..ROW_CAP).map(|i|json!({"venue":"krx","code":format!("{i:06}"),"period":"D","key":format!("krx:{i:06}:D")})).collect();
+        let mut manifest = serde_json::to_vec(&tasks).unwrap();
+        assert!(manifest.len() <= MANIFEST_CAP);
+        manifest.resize(MANIFEST_CAP, b' ');
+        let reference = hash(&manifest);
+        std::fs::write(
+            root.0
+                .join("candle-store/update-campaigns")
+                .join(format!("{reference}.json")),
+            &manifest,
+        )
+        .unwrap();
+        v["frozen_work_ref"] = json!(reference);
+        v["total"] = json!(ROW_CAP);
+        v["unresolved_count"] = json!(ROW_CAP);
+        v["denominator"]["coordinates_count"] = json!(ROW_CAP);
+        let mut checkpoint = serde_json::to_vec(&v).unwrap();
+        checkpoint.resize(CHECKPOINT_CAP, b' ');
+        std::fs::write(root.0.join("candle-store/_update.json"), checkpoint).unwrap();
+        let at = Instant::now();
+        let block = campaign(root.str(), OWNERS[1], &mut VecDeque::new()).unwrap();
+        let cold = at.elapsed();
+        println!("n7s9 max_input checkpoint_bytes={} manifest_bytes={} tasks={} cold_ms={} summary_bytes={} retained_bytes={}",CHECKPOINT_CAP,MANIFEST_CAP,ROW_CAP,cold.as_millis(),block.summary.len(),block._charge.0);
+        assert!(block.summary.len() < SUMMARY_CAP);
+    }
+    #[test]
+    fn combined_maximum_input_projection_cost() {
+        let root = Root::new();
+        for kr in [true, false] {
+            let mut value = fixture(&root, kr);
+            let original = root.0.join("candle-store/update-campaigns").join(format!(
+                "{}.json",
+                value["frozen_work_ref"].as_str().unwrap()
+            ));
+            let mut manifest = if kr {
+                let tasks:Vec<_>=(0..ROW_CAP).map(|i|json!({"venue":"krx","code":format!("{i:06}"),"period":"D","key":format!("krx:{i:06}:D")})).collect();
+                value["total"] = json!(ROW_CAP);
+                value["unresolved_count"] = json!(ROW_CAP);
+                value["denominator"]["coordinates_count"] = json!(ROW_CAP);
+                serde_json::to_vec(&tasks).unwrap()
+            } else {
+                value["unresolved_count"] = json!(0);
+                std::fs::read(original).unwrap()
+            };
+            manifest.resize(MANIFEST_CAP, b' ');
+            let reference = hash(&manifest);
+            value["frozen_work_ref"] = json!(reference);
+            std::fs::write(
+                root.0
+                    .join("candle-store/update-campaigns")
+                    .join(format!("{reference}.json")),
+                manifest,
+            )
+            .unwrap();
+            let mut bytes = serde_json::to_vec(&value).unwrap();
+            bytes.resize(CHECKPOINT_CAP, b' ');
+            std::fs::write(
+                root.0.join("candle-store").join(if kr {
+                    "_update.json"
+                } else {
+                    "_us_update.json"
+                }),
+                bytes,
+            )
+            .unwrap();
+        }
+        let service = CandleIngestionService::open(root.str()).unwrap();
+        let mut manifests = VecDeque::new();
+        let started = Instant::now();
+        let blocks = [
+            ectl(&service).unwrap(),
+            campaign(root.str(), OWNERS[1], &mut manifests).unwrap(),
+            campaign(root.str(), OWNERS[2], &mut manifests).unwrap(),
+        ];
+        println!("n7s9 combined_max_input cold_ms={} checkpoint_bytes_each={} manifest_bytes_each={} kr_tasks={} us_tasks=2 ectl_requests=0 retained_bytes={}",started.elapsed().as_millis(),CHECKPOINT_CAP,MANIFEST_CAP,ROW_CAP,blocks.iter().map(|b|b._charge.0).sum::<usize>());
+        // The coordinator records this whole-worker measurement separately;
+        // parallel correctness tests must not enforce a CPU scheduling target.
+    }
+}

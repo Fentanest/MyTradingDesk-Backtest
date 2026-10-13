@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/etfetn/inquire_price/chk_inquire_price.py","selector":"FHPST02400000","broker_egress":false},
+  "rt_cd":"0",
+  "output":{"stck_prpr":"35210","prdy_vrss":"-120","prdy_ctrt":"-0.34","acml_vol":"1234567","stck_prdy_clpr":"35330","stck_oprc":"35400","stck_hgpr":"35500","stck_lwpr":"35100","nav":"35202.31","prdy_last_nav":"35320.10","trc_errt":"0.08","dprt":"0.02","etf_trc_ert_mltp":"1.00","crcd":"KRW"}
+}

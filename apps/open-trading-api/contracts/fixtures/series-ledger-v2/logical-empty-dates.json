@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "reconciled_at": "2026-09-09T03:04:05Z",
+  "window_start": "20260805",
+  "window_end": "20260909",
+  "scan_complete": false,
+  "stats": {
+    "files_discovered": 9,
+    "series_scanned": 8,
+    "bytes_read": 123456,
+    "entries_written": 40,
+    "limits": {
+      "max_series": 100,
+      "max_bytes": 1000000,
+      "max_entries": 1000,
+      "max_wall_seconds": 30
+    }
+  },
+  "series": [
+    {
+      "asset": "equity_kr",
+      "market": "kr",
+      "venue": "nxt",
+      "symbol": "005930",
+      "timeframe": "1m",
+      "eligibility": {
+        "listing_start_date": null,
+        "listing_start_proof": "",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "",
+        "eligibility_start_proof": "",
+        "eligibility_end_date": null,
+        "eligibility_end_proof": ""
+      },
+      "store_ref": "candle-store/nxt/1m/005930.csv",
+      "dates": []
+    }
+  ]
+}

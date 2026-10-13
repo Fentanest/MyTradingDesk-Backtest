@@ -1,0 +1,106 @@
+"""U8 effective WTS job policy. Unbound WTS exits are explicit refusals."""
+import math
+from copy import deepcopy
+
+
+def apply_request(document, request=None):
+    document = deepcopy(document)
+    request = request or {}
+    if request.get("risk") is not None:
+        risk = document.get("risk") or {}
+        for key, value in request["risk"].items():
+            if isinstance(risk.get(key), dict) and isinstance(value, dict):
+                risk[key].update(deepcopy(value))
+            else:
+                risk[key] = deepcopy(value)
+        document["risk"] = risk
+    return document
+
+
+def resolve_policy(document, request=None):
+    request = request or {}
+    document = apply_request(document, request)
+    risk = document.get("risk") or {}
+    window = (document.get("watch_bot") or {}).get("time_window") or {}
+    entry = risk.get("entry_window") or {}
+    entry = entry if entry.get("enabled") is True else {}
+    stop = risk.get("time_stop") or {}
+    stop = stop if stop.get("enabled") is True else {}
+    out = dict(auto_sell=request.get("auto_sell", True),
+               protective_stop_price=request.get("protective_stop_price"),
+               protective_take_profit_price=request.get("protective_take_profit_price"), entry_after=None, entry_before=None, force_exit=None,
+               allow_overnight=True, max_position_size=risk.get("max_position_size"),
+               snapshot=deepcopy(risk), sources={f"risk.{key}": "risk" for key in risk}, unresolved=[])
+    for key, value in risk.items():
+        if isinstance(value, dict):
+            out["sources"].update({f"risk.{key}.{field}": "risk" for field in value})
+    for target, key, risk_key, block in [
+        ("entry_after", "entry_allowed_after_hhmm", "allow_entry_after_hhmm", entry),
+        ("entry_before", "entry_allowed_before_hhmm", "allow_entry_before_hhmm", entry),
+        ("force_exit", "force_exit_at_hhmm", "force_exit_at_hhmm", stop),
+        ("allow_overnight", "allow_overnight", "allow_overnight", entry),
+    ]:
+        a, b = block.get(risk_key), window.get(risk_key)
+        if request.get(key) is not None:
+            value, source = request[key], "request"
+        elif a is not None and risk_key in ((request.get("risk") or {}).get("time_stop" if target == "force_exit" else "entry_window") or {}):
+            value, source = a, "request"
+        elif a is not None and b is not None and a != b:
+            out["unresolved"].append(f"{key}: risk/watch_bot defaults conflict")
+            continue
+        else:
+            value, source = (a, "risk") if a is not None else (b, "watch_bot")
+        if value is None:
+            continue
+        out["sources"][key] = source
+        if target == "allow_overnight":
+            out[target] = value
+            continue
+        digits = str(value).strip().replace(":", "")
+        if not digits:
+            continue
+        if len(digits) != 4 or not digits.isascii() or not digits.isdigit() or int(digits[:2]) >= 24 or int(digits[2:]) >= 60:
+            out["unresolved"].append(f"invalid HHMM: {value}")
+        else:
+            out[target] = int(digits[:2]) * 60 + int(digits[2:])
+    out["protect_ledger"] = lean_protect_ledger_path(risk)
+    for key, value in (request.get("risk") or {}).items():
+        out["sources"][f"risk.{key}"] = "request_overlay" if isinstance(value, dict) else "request"
+        if isinstance(value, dict):
+            out["sources"].update({f"risk.{key}.{field}": "request" for field in value})
+    return out
+
+
+def lean_protect_ledger_path(risk):
+    """Contract 1.2 LEAN: first path using the new protect/ledger semantics, else None."""
+    risk = risk if isinstance(risk, dict) else {}
+    trailing = risk.get("trailing_stop") if isinstance(risk.get("trailing_stop"), dict) else {}
+    for key in ("activation_profit_pct", "bull_percent"):
+        if trailing.get("enabled") is True and trailing.get(key) is not None:
+            return f"risk.trailing_stop.{key}"
+    for name in ("profit_protect", "regime_guard"):
+        if isinstance(risk.get(name), dict) and risk[name].get("enabled") is True:
+            return f"risk.{name}"
+    if risk.get("max_daily_buys_per_symbol") is not None:
+        return "risk.max_daily_buys_per_symbol"
+    return None
+
+
+def protect_ledger_refusal(path):
+    return (f"LEAN_PROTECT_LEDGER_UNSUPPORTED: {path}; 고점 추적 청산 확장·수익 보호·강세장 판정·"
+            "종목별 하루 매수 횟수는 LEAN 에서 같은 수량·횟수를 보장하지 못합니다. "
+            "이 전략은 Rust 재생 엔진으로 실행하세요.")
+
+
+def validate_policy(policy, interval):
+    if policy.get("protect_ledger"):
+        raise ValueError(protect_ledger_refusal(policy["protect_ledger"]))
+    reasons = list(policy.get("unresolved", []))
+    cap = policy.get("max_position_size")
+    if cap is not None and (not isinstance(cap, (int, float)) or not math.isfinite(cap) or not 0 <= cap <= 1):
+        reasons.append("risk.max_position_size must be within 0..=1")
+    if interval in ("1d", "1w", "1mo", "1y") and (any(policy.get(k) is not None for k in ("entry_after", "entry_before")) or (not policy.get("allow_overnight", True) and policy.get("force_exit") is not None)):
+        reasons.append("time policy requires intraday market wall-clock bars")
+    if reasons:
+        raise ValueError("LEAN_RISK_POLICY_UNSUPPORTED: " + "; ".join(reasons)
+                         + "; Rust 재생을 사용하세요. RISK_POLICY_UNRESOLVED 항목은 WTS 정책 확정 후 실행할 수 있습니다.")

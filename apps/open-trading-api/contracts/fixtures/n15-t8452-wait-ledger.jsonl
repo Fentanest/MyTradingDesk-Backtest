@@ -1,0 +1,7 @@
+{"kind":"send_terminal","tr":"t8452","caller":"chart","lane":"interactive","response":{"result":"success","queue_wait_ms":0,"broker_wait_ms":12}}
+{"kind":"send_terminal","tr":"t8452","caller":"chart","lane":"interactive","response":{"result":"success","queue_wait_ms":1100,"broker_wait_ms":16}}
+{"kind":"send_terminal","tr":"t8452","caller":"chart","lane":"interactive","response":{"result":"success","queue_wait_ms":2200,"broker_wait_ms":10}}
+{"kind":"send_terminal","tr":"t8452","caller":"repair","lane":"background-repair/backfill","response":{"result":"success","queue_wait_ms":3300,"broker_wait_ms":25}}
+{"kind":"send_terminal","tr":"t8452","caller":"repair","lane":"background-repair/backfill","response":{"result":"success","queue_wait_ms":4400,"broker_wait_ms":31}}
+{"kind":"send_terminal","tr":"t8452","caller":"chart","lane":"interactive","response":{"result":"transport_error","queue_wait_ms":5500,"broker_wait_ms":6000}}
+{"kind":"send_terminal","tr":"g3203","caller":"chart","lane":"interactive","response":{"result":"success","queue_wait_ms":100,"broker_wait_ms":12}}

@@ -1,0 +1,14 @@
+# 레거시 YAML 샘플입니다. 실사용은 루트 `.env` 사용을 권장합니다.
+APP_KEY: "YOUR_KIS_APP_KEY"
+APP_SECRET: "YOUR_KIS_APP_SECRET"
+
+# 계좌번호 앞 8자리
+CANO: "12345678"
+# 계좌번호 뒤 2자리
+ACNT_PRDT_CD: "01"
+
+# 도메인
+URL_BASE: "https://openapi.koreainvestment.com:9443"
+
+# HTS ID
+HTS_ID: "your_hts_id"

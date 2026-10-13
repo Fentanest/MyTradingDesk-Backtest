@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# 결론: 소스 이미지 이름은 docker-compose.yml의 x-source-images만 소유하고,
+# 배포는 coordinator를 먼저 교체해 현 identity의 firewall ready를 확정한 다음
+# 전체 의존 서비스를 교체한다.
+# 기각: ambient IMAGE_NAMESPACE/IMAGE_TAG는 실행자마다 조용히 다른 이미지를 고르고,
+# coordinator·core를 동시 교체하면 60초 refresh 전 자동 ingestion이 구 identity
+# state를 보고 실패한다. 일회성 namespace/tag 변경은 아래 명시적 CLI와 임시
+# Compose override만 쓴다.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ALLOWLIST_PATH="${REPO_ROOT}/scripts/source-build-images.tsv"
+MODE="deploy"
+MODE_WAS_SET=0
+IMAGE_NAMESPACE_OVERRIDE=""
+IMAGE_TAG_OVERRIDE=""
+NO_CACHE_REQUESTED=0
+OVERRIDE_FILE=""
+
+usage() {
+  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache]" >&2
+}
+
+set_mode() {
+  if [[ "${MODE_WAS_SET}" == "1" ]]; then
+    echo "실행 모드는 하나만 지정할 수 있습니다" >&2
+    usage
+    exit 2
+  fi
+  MODE="$1"
+  MODE_WAS_SET=1
+}
+
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --check) set_mode check; shift ;;
+    --build-only) set_mode build; shift ;;
+    --verify) set_mode verify; shift ;;
+    --list-images) set_mode list; shift ;;
+    --namespace)
+      [[ "$#" -ge 2 ]] || { usage; exit 2; }
+      IMAGE_NAMESPACE_OVERRIDE="$2"
+      shift 2
+      ;;
+    --tag)
+      [[ "$#" -ge 2 ]] || { usage; exit 2; }
+      [[ -z "${IMAGE_TAG_OVERRIDE}" ]] || { echo "이미지 태그를 중복 지정했습니다" >&2; exit 2; }
+      IMAGE_TAG_OVERRIDE="$2"
+      shift 2
+      ;;
+    --dev)
+      [[ -z "${IMAGE_TAG_OVERRIDE}" ]] || { echo "--dev와 --tag를 함께 쓸 수 없습니다" >&2; exit 2; }
+      IMAGE_TAG_OVERRIDE="dev"
+      shift
+      ;;
+    --no-cache) NO_CACHE_REQUESTED=1; shift ;;
+    *) usage; exit 2 ;;
+  esac
+done
+
+if [[ -n "${IMAGE_NAMESPACE_OVERRIDE}" ]]; then
+  if [[ ! "${IMAGE_NAMESPACE_OVERRIDE}" =~ ^[A-Za-z0-9._/-]+$ || "${IMAGE_NAMESPACE_OVERRIDE}" == /* || "${IMAGE_NAMESPACE_OVERRIDE}" == */ || "${IMAGE_NAMESPACE_OVERRIDE}" == *//* ]]; then
+    echo "잘못된 이미지 namespace입니다: ${IMAGE_NAMESPACE_OVERRIDE}" >&2
+    exit 2
+  fi
+fi
+if [[ -n "${IMAGE_TAG_OVERRIDE}" && ! "${IMAGE_TAG_OVERRIDE}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+  echo "잘못된 이미지 tag입니다: ${IMAGE_TAG_OVERRIDE}" >&2
+  exit 2
+fi
+if [[ "${NO_CACHE_REQUESTED}" == "1" && "${MODE}" != "build" && "${MODE}" != "deploy" ]]; then
+  echo "--no-cache는 build/deploy 모드에서만 쓸 수 있습니다" >&2
+  exit 2
+fi
+
+for legacy_key in IMAGE_NAMESPACE IMAGE_TAG IMAGE_PULL_POLICY NO_CACHE; do
+  if [[ -n "${!legacy_key:-}" ]]; then
+    echo "${legacy_key} 환경변수 override는 지원하지 않습니다. 명시적 CLI 인자를 사용하세요." >&2
+    exit 2
+  fi
+done
+
+for command_name in git docker jq; do
+  if ! command -v "${command_name}" >/dev/null 2>&1; then
+    echo "필수 명령을 찾을 수 없습니다: ${command_name}" >&2
+    exit 2
+  fi
+done
+if [[ ! -f "${ALLOWLIST_PATH}" ]]; then
+  echo "source-build 허용목록을 찾을 수 없습니다: ${ALLOWLIST_PATH}" >&2
+  exit 2
+fi
+
+cleanup() {
+  if [[ -n "${OVERRIDE_FILE}" && -f "${OVERRIDE_FILE}" ]]; then
+    rm -f -- "${OVERRIDE_FILE}"
+  fi
+}
+trap cleanup EXIT
+
+cd "${REPO_ROOT}"
+EXPECTED_REVISION="$(git rev-parse --verify HEAD)"
+git cat-file -e "${EXPECTED_REVISION}^{commit}"
+if [[ -n "${IMAGE_REVISION:-}" && "${IMAGE_REVISION}" != "${EXPECTED_REVISION}" ]]; then
+  echo "외부 IMAGE_REVISION이 actual HEAD와 다릅니다: ${IMAGE_REVISION} != ${EXPECTED_REVISION}" >&2
+  exit 2
+fi
+export IMAGE_REVISION="${EXPECTED_REVISION}"
+
+declare -a SOURCE_SERVICES=()
+declare -a BUILD_SERVICES=()
+declare -A EXPECTED_ROLES=()
+declare -A IMAGE_OWNERS=()
+while IFS=$'\t' read -r service image_owner role; do
+  if [[ -z "${service}" || -z "${image_owner}" || -z "${role}" ]]; then
+    echo "잘못된 source-build 허용목록 행입니다" >&2
+    exit 2
+  fi
+  if [[ -n "${EXPECTED_ROLES[${service}]:-}" ]]; then
+    echo "source-build 허용목록에 중복 서비스가 있습니다: ${service}" >&2
+    exit 2
+  fi
+  case "${role}" in
+    build) BUILD_SERVICES+=("${service}") ;;
+    shared) ;;
+    *) echo "지원하지 않는 source-build 역할입니다: ${service}=${role}" >&2; exit 2 ;;
+  esac
+  SOURCE_SERVICES+=("${service}")
+  EXPECTED_ROLES["${service}"]="${role}"
+  IMAGE_OWNERS["${service}"]="${image_owner}"
+done < "${ALLOWLIST_PATH}"
+
+if [[ "${#SOURCE_SERVICES[@]}" -ne 7 || "${#BUILD_SERVICES[@]}" -ne 7 ]]; then
+  echo "source-build 허용목록 수가 계약과 다릅니다: services=${#SOURCE_SERVICES[@]} build=${#BUILD_SERVICES[@]}" >&2
+  exit 2
+fi
+for service in "${SOURCE_SERVICES[@]}"; do
+  owner="${IMAGE_OWNERS[${service}]}"
+  if [[ -z "${EXPECTED_ROLES[${owner}]:-}" || "${EXPECTED_ROLES[${owner}]}" != "build" ]]; then
+    echo "source image 정본 key가 build 소유자를 가리키지 않습니다: ${service}=${owner}" >&2
+    exit 2
+  fi
+done
+
+BASE_COMPOSE_JSON="$(docker compose -p mtd-backtest -f docker-compose.yml --profile '*' config --format json)"
+mapfile -t ACTUAL_BUILD_SERVICES < <(
+  jq -r '.services | to_entries[] | select(.value.build != null) | .key' <<<"${BASE_COMPOSE_JSON}" | sort
+)
+mapfile -t EXPECTED_BUILD_SERVICES < <(printf '%s\n' "${SOURCE_SERVICES[@]}" | sort)
+if [[ "${ACTUAL_BUILD_SERVICES[*]}" != "${EXPECTED_BUILD_SERVICES[*]}" ]]; then
+  echo "Compose source-build 서비스가 명시적 허용목록과 다릅니다" >&2
+  printf 'actual: %s\n' "${ACTUAL_BUILD_SERVICES[*]}" >&2
+  printf 'expected: %s\n' "${EXPECTED_BUILD_SERVICES[*]}" >&2
+  exit 2
+fi
+
+for service in "${SOURCE_SERVICES[@]}"; do
+  owner="${IMAGE_OWNERS[${service}]}"
+  service_image="$(jq -r --arg service "${service}" '.services[$service].image // empty' <<<"${BASE_COMPOSE_JSON}")"
+  owner_image="$(jq -r --arg service "${owner}" '.services[$service].image // empty' <<<"${BASE_COMPOSE_JSON}")"
+  if [[ -z "${service_image}" || "${service_image}" != "${owner_image}" ]]; then
+    echo "Compose image와 정본 key가 다릅니다: ${service}=${owner}" >&2
+    exit 2
+  fi
+done
+
+declare -a COMPOSE_FILES=(-f docker-compose.yml)
+if [[ -n "${IMAGE_NAMESPACE_OVERRIDE}" || -n "${IMAGE_TAG_OVERRIDE}" ]]; then
+  override_json='{"services":{}}'
+  for service in "${SOURCE_SERVICES[@]}"; do
+    base_image="$(jq -r --arg service "${service}" '.services[$service].image' <<<"${BASE_COMPOSE_JSON}")"
+    repository="${base_image%:*}"
+    resolved_tag="${base_image##*:}"
+    if [[ -n "${IMAGE_NAMESPACE_OVERRIDE}" ]]; then
+      repository="${IMAGE_NAMESPACE_OVERRIDE}/${repository##*/}"
+    fi
+    if [[ -n "${IMAGE_TAG_OVERRIDE}" ]]; then
+      resolved_tag="${IMAGE_TAG_OVERRIDE}"
+    fi
+    resolved_image="${repository}:${resolved_tag}"
+    override_json="$(jq -c --arg service "${service}" --arg image "${resolved_image}" '.services[$service].image = $image' <<<"${override_json}")"
+  done
+  OVERRIDE_FILE="$(mktemp /tmp/mtd-backtest-compose-images.XXXXXX.json)"
+  printf '%s\n' "${override_json}" > "${OVERRIDE_FILE}"
+  COMPOSE_FILES+=(-f "${OVERRIDE_FILE}")
+fi
+
+compose() {
+  docker compose -p mtd-backtest "${COMPOSE_FILES[@]}" "$@"
+}
+
+COMPOSE_JSON="$(compose --profile '*' config --format json)"
+declare -A RESOLVED_IMAGES=()
+declare -A UNIQUE_IMAGES=()
+for service in "${SOURCE_SERVICES[@]}"; do
+  resolved_image="$(jq -r --arg service "${service}" '.services[$service].image // empty' <<<"${COMPOSE_JSON}")"
+  resolved_revision="$(jq -r --arg service "${service}" '.services[$service].build.args.VCS_REF // empty' <<<"${COMPOSE_JSON}")"
+  if [[ -z "${resolved_image}" || "${resolved_revision}" != "${EXPECTED_REVISION}" ]]; then
+    echo "Compose source-build 매핑 또는 revision이 잘못됐습니다: ${service}" >&2
+    exit 2
+  fi
+  RESOLVED_IMAGES["${service}"]="${resolved_image}"
+  UNIQUE_IMAGES["${resolved_image}"]=1
+done
+if [[ "${#UNIQUE_IMAGES[@]}" -ne 7 ]]; then
+  echo "고유 source image 수가 계약과 다릅니다: ${#UNIQUE_IMAGES[@]}" >&2
+  exit 2
+fi
+for service in "${SOURCE_SERVICES[@]}"; do
+  owner="${IMAGE_OWNERS[${service}]}"
+  if [[ "${RESOLVED_IMAGES[${service}]}" != "${RESOLVED_IMAGES[${owner}]}" ]]; then
+    echo "override 뒤 공유 image가 갈라졌습니다: ${service}=${owner}" >&2
+    exit 2
+  fi
+done
+
+verify_images() {
+  local image label
+  for image in "${!UNIQUE_IMAGES[@]}"; do
+    label="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${image}")"
+    if [[ "${label}" != "${EXPECTED_REVISION}" ]]; then
+      echo "source image revision 불일치: ${image}: ${label:-<empty>} != ${EXPECTED_REVISION}" >&2
+      exit 1
+    fi
+  done
+}
+
+verify_running_containers() {
+  local service container_id label state
+  for service in "${BUILD_SERVICES[@]}"; do
+    container_id="$(compose ps --all --quiet "${service}")"
+    if [[ -z "${container_id}" || "${container_id}" == *$'\n'* ]]; then
+      echo "실행 source container를 하나로 확정할 수 없습니다: ${service}" >&2
+      exit 1
+    fi
+    state="$(docker inspect --format '{{.State.Status}}' "${container_id}")"
+    label="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${container_id}")"
+    if [[ "${state}" != "running" || "${label}" != "${EXPECTED_REVISION}" ]]; then
+      echo "실행 source container 검증 실패: ${service}: state=${state} revision=${label:-<empty>}" >&2
+      exit 1
+    fi
+  done
+}
+
+wait_for_coordinator_firewall_ready() {
+  local container_id health deadline
+  deadline=$((SECONDS + ${COMPOSE_WAIT_TIMEOUT:-600}))
+  while (( SECONDS < deadline )); do
+    container_id="$(compose ps --all --quiet ls-coordinator)"
+    if [[ -n "${container_id}" && "${container_id}" != *$'\n'* ]]; then
+      health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${container_id}")"
+      if [[ "${health}" == "healthy" ]]; then
+        echo "LS coordinator firewall identity 확인 완료: container=${container_id:0:12}"
+        return 0
+      fi
+      if [[ "${health}" == "exited" || "${health}" == "dead" ]]; then
+        echo "LS coordinator가 firewall ready 전 종료됐습니다: state=${health}" >&2
+        return 1
+      fi
+    fi
+    sleep 2
+  done
+  echo "LS coordinator firewall identity ready 대기가 제한 시간을 넘었습니다" >&2
+  return 1
+}
+
+case "${MODE}" in
+  check)
+    echo "source-build 계약 확인 완료: revision=${EXPECTED_REVISION} services=7 images=7"
+    ;;
+  list)
+    printf '%s\n' "${!UNIQUE_IMAGES[@]}" | sort
+    ;;
+  build)
+    build_args=(build)
+    [[ "${NO_CACHE_REQUESTED}" == "0" ]] || build_args+=(--no-cache)
+    compose "${build_args[@]}" "${BUILD_SERVICES[@]}"
+    verify_images
+    echo "source image 빌드 확인 완료: revision=${EXPECTED_REVISION} images=7"
+    ;;
+  verify)
+    verify_images
+    verify_running_containers
+    echo "배포 revision 확인 완료: revision=${EXPECTED_REVISION} images=7 containers=7"
+    ;;
+  deploy)
+    build_args=(build)
+    [[ "${NO_CACHE_REQUESTED}" == "0" ]] || build_args+=(--no-cache)
+    compose "${build_args[@]}" "${BUILD_SERVICES[@]}"
+    # core 자동 승격이 재시작된 coordinator의 구 firewall identity를 보지
+    # 않도록 coordinator를 먼저 교체한다. core도 먼저 시작하여 host refresh가
+    # 필요로 하는 source identity를 콜드 기동에서도 제공한다.
+    compose up -d --no-deps ls-coordinator core-engine
+    wait_for_coordinator_firewall_ready
+    compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-600}"
+    verify_images
+    verify_running_containers
+    echo "Compose 배포 완료: revision=${EXPECTED_REVISION} images=7 containers=7"
+    ;;
+esac

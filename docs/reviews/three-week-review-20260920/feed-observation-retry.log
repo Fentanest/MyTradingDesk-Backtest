@@ -1,0 +1,104 @@
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/wire_uses_exact_utc_nanos_and_nulls
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/GSH
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/GSC
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/H1_
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/HA_
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/K3_
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/S3_
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/NS3
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/NH1
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/US3
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/UH1
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/write_receive_order_and_keyless_ack_quote_only
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=6b40b4e6-0bed-4837-9085-a0760fb4cae0 shard_id=0 socket_generation=1 registration_revision=2 market=kospi code=005930 tr=UH1 channel=quote at=2026-09-05T01:00:00.123456791Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=6b40b4e6-0bed-4837-9085-a0760fb4cae0 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456792Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=first_candle_persist_accepted process_boot_id=6b40b4e6-0bed-4837-9085-a0760fb4cae0 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456793Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=registration_write_completed process_boot_id=6b40b4e6-0bed-4837-9085-a0760fb4cae0 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456794Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=registration_write_completed process_boot_id=6b40b4e6-0bed-4837-9085-a0760fb4cae0 shard_id=0 socket_generation=1 registration_revision=2 market=kospi code=005930 tr=UH1 channel=quote at=2026-09-05T01:00:00.123456794Z evidence_grade=diagnostic_only
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/pipeline_failure_candle_append
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=912d2e5f-c43c-4345-8343-976085552fa8 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=first_candle_persist_accepted process_boot_id=912d2e5f-c43c-4345-8343-976085552fa8 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.123456791Z evidence_grade=diagnostic_only
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/pipeline_success_candle_update
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=3bf90272-bfc4-489d-aad6-ecc4bfaebf76 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=first_candle_persist_accepted process_boot_id=3bf90272-bfc4-489d-aad6-ecc4bfaebf76 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.123456791Z evidence_grade=diagnostic_only
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/pipeline_success_candle_timeout
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=b12d82a7-759f-4b11-b2b5-ee1822db3a79 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 candle flush failed (SOXL): context deadline exceeded
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/redis_nil_even_with_success_shape
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=31d93d0c-bbda-4fc3-aff1-750e29efef5b shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/stale
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=113501e8-8e0c-4aca-8294-e2173ca0b156 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 candle bar rejected as stale (SOXL): ts=1745916120 <= tail=0 (tail-now=-1789864890s)
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/malformed
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=e3d9455d-0803-45db-921b-352404592cce shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+=== RUN   TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/unknown_mode
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=ea124bac-4b5f-4455-9465-c71945d68d16 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+--- PASS: TestObservationFactsSeparateSentReceivedPersisted (0.01s)
+    --- PASS: TestObservationFactsSeparateSentReceivedPersisted/wire_uses_exact_utc_nanos_and_nulls (0.00s)
+    --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/GSH (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/GSC (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/H1_ (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/HA_ (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/K3_ (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/S3_ (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/NS3 (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/NH1 (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/US3 (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/original_payload_families_and_malformed_frames/UH1 (0.00s)
+    --- PASS: TestObservationFactsSeparateSentReceivedPersisted/write_receive_order_and_keyless_ack_quote_only (0.01s)
+    --- PASS: TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/pipeline_failure_candle_append (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/pipeline_success_candle_update (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/pipeline_success_candle_timeout (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/redis_nil_even_with_success_shape (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/stale (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/malformed (0.00s)
+        --- PASS: TestObservationFactsSeparateSentReceivedPersisted/pipeline_and_lua_outcomes_are_independent/unknown_mode (0.00s)
+=== RUN   TestObservationGenerationLifecycle
+=== RUN   TestObservationGenerationLifecycle/late_old_callbacks_and_boot_reset
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=fe5fb707-139d-4e58-b4da-18d789c94d64 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=generation_ended:context_canceled process_boot_id=fe5fb707-139d-4e58-b4da-18d789c94d64 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456791Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=first_candle_persist_accepted process_boot_id=fe5fb707-139d-4e58-b4da-18d789c94d64 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456792Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=registration_write_completed process_boot_id=fe5fb707-139d-4e58-b4da-18d789c94d64 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456793Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=generation_ended:read_error process_boot_id=fe5fb707-139d-4e58-b4da-18d789c94d64 shard_id=0 socket_generation=2 registration_revision=2 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456794Z evidence_grade=diagnostic_only
+=== RUN   TestObservationGenerationLifecycle/AddSymbols_preserves_existing_registration
+2026/09/20 09:41:30 observation fact=registration_write_completed process_boot_id=fdd6d1bb-889c-44d0-893a-c7612ab25376 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456791Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=first_valid_received process_boot_id=fdd6d1bb-889c-44d0-893a-c7612ab25376 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456792Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=registration_write_completed process_boot_id=fdd6d1bb-889c-44d0-893a-c7612ab25376 shard_id=0 socket_generation=1 registration_revision=2 market=kospi code=000660 tr=US3 channel=trade at=2026-09-05T01:00:00.123456794Z evidence_grade=diagnostic_only
+=== RUN   TestObservationGenerationLifecycle/writer_failure_terminates_reader_with_typed_error
+=== RUN   TestObservationGenerationLifecycle/writer_failure_terminates_reader_with_typed_error/false
+=== RUN   TestObservationGenerationLifecycle/writer_failure_terminates_reader_with_typed_error/true
+2026/09/20 09:41:30 observation fact=registration_write_error:websocket_write_error process_boot_id=b19b5b70-837d-4a16-9ba1-560d81913853 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456791Z evidence_grade=diagnostic_only
+=== RUN   TestObservationGenerationLifecycle/serve_context_cancel_closes_generation
+2026/09/20 09:41:30 observation fact=registration_write_completed process_boot_id=346d648d-9f03-4af8-90ea-72040542db00 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456791Z evidence_grade=diagnostic_only
+2026/09/20 09:41:30 observation fact=generation_ended:context_canceled process_boot_id=346d648d-9f03-4af8-90ea-72040542db00 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.123456792Z evidence_grade=diagnostic_only
+=== RUN   TestObservationGenerationLifecycle/ambiguous_and_unverified_intents
+=== RUN   TestObservationGenerationLifecycle/retention_delta_and_late_callback
+2026/09/20 09:41:30 observation fact=generation_ended:read_error process_boot_id=d875e732-eda9-4471-a349-fe622333de60 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=005930 tr=US3 channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+=== RUN   TestObservationGenerationLifecycle/bounded_payload_sorted_health_and_http_envelope
+    observation_test.go:649: record_payload=8388191 health_added_area=261987 matched=16020 returned=502 unavailable=3981 map_bucket_alloc_bytes=630808 (Go runtime sample; record structs and string backing allocations excluded)
+--- PASS: TestObservationGenerationLifecycle (2.06s)
+    --- PASS: TestObservationGenerationLifecycle/late_old_callbacks_and_boot_reset (0.00s)
+    --- PASS: TestObservationGenerationLifecycle/AddSymbols_preserves_existing_registration (0.03s)
+    --- PASS: TestObservationGenerationLifecycle/writer_failure_terminates_reader_with_typed_error (0.00s)
+        --- PASS: TestObservationGenerationLifecycle/writer_failure_terminates_reader_with_typed_error/false (0.00s)
+        --- PASS: TestObservationGenerationLifecycle/writer_failure_terminates_reader_with_typed_error/true (0.00s)
+    --- PASS: TestObservationGenerationLifecycle/serve_context_cancel_closes_generation (0.00s)
+    --- PASS: TestObservationGenerationLifecycle/ambiguous_and_unverified_intents (0.00s)
+    --- PASS: TestObservationGenerationLifecycle/retention_delta_and_late_callback (0.00s)
+    --- PASS: TestObservationGenerationLifecycle/bounded_payload_sorted_health_and_http_envelope (2.02s)
+=== RUN   TestObservationLeavesCandleAndCorrectionUnchanged
+=== RUN   TestObservationLeavesCandleAndCorrectionUnchanged/same_fixture_same_lua_and_candle_payload
+2026/09/20 09:41:32 observation fact=first_valid_received process_boot_id=fa6beca8-b8f3-4f5c-a049-afd7bffeb9a8 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.12345679Z evidence_grade=diagnostic_only
+2026/09/20 09:41:32 observation fact=first_candle_persist_accepted process_boot_id=fa6beca8-b8f3-4f5c-a049-afd7bffeb9a8 shard_id=0 socket_generation=1 registration_revision=1 market=kospi code=SOXL tr=GSC channel=trade at=2026-09-05T01:00:00.123456791Z evidence_grade=diagnostic_only
+    observation_test.go:745: unchanged Lua key=md:candle:SOXL:1m args=9 candle={"ts":1745916120,"o":12.21,"h":12.21,"l":12.21,"c":12.21,"v":16,"s":"premarket","capture_coverage":"partial","finality":"forming","source":"ls_realtime_capture"}; gateway correction fixture is executed separately by the canonical regression command
+=== RUN   TestObservationLeavesCandleAndCorrectionUnchanged/previous_owner_mixed_unknown_and_fillers
+--- PASS: TestObservationLeavesCandleAndCorrectionUnchanged (0.00s)
+    --- PASS: TestObservationLeavesCandleAndCorrectionUnchanged/same_fixture_same_lua_and_candle_payload (0.00s)
+    --- PASS: TestObservationLeavesCandleAndCorrectionUnchanged/previous_owner_mixed_unknown_and_fillers (0.00s)
+PASS
+ok  	github.com/koreainvestment/open-trading-api/ls-market-feed	2.076s

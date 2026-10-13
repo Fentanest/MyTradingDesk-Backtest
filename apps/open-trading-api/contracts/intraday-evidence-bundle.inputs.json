@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "inputs": [
+    "contracts/intraday-evidence-v1.schema.json",
+    "contracts/us-session-contract.json",
+    "core-engine-rust/src/intraday_evidence.rs",
+    "core-engine-rust/src/intraday_json.rs",
+    "api-gateway-go/intraday/evidence.go",
+    "api-gateway-go/intraday/wire.go",
+    "strategy_builder/frontend/src/lib/api/intraday-evidence.ts",
+    "strategy_builder/frontend/src/lib/api/intraday-json.ts",
+    "core-engine-rust/src/intraday_generation.rs",
+    "api-gateway-go/intraday/generation.go",
+    "strategy_builder/frontend/src/lib/api/intraday-generation.ts",
+    "core-engine-rust/src/intraday_adapter.rs",
+    "api-gateway-go/intraday/transport.go",
+    "strategy_builder/frontend/src/lib/api/intraday-http.ts",
+    "contracts/intraday-evidence-bundle.inputs.json",
+    "tools/codegen/gen_intraday_evidence_bundle.py"
+  ],
+  "outputs": [
+    "contracts/generated/intraday-evidence-policy-v1.json",
+    "core-engine-rust/src/generated_intraday_bundle.rs",
+    "api-gateway-go/intraday/generated_bundle.go",
+    "strategy_builder/frontend/src/generated/intraday-evidence/intraday-evidence-v1.schema.json",
+    "strategy_builder/frontend/src/generated/intraday-evidence/us-session-contract.json",
+    "strategy_builder/frontend/src/generated/intraday-evidence/policy-v1.json"
+  ]
+}

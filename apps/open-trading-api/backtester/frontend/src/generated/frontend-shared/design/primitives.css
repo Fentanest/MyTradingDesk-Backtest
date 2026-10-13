@@ -1,0 +1,1016 @@
+/* ============================================================================
+ * mytradingdesk 공용 프리미티브 — `tokens.css` 위에 얹는 컴포넌트 클래스
+ *
+ * 여러 Next.js 앱이 **같은 클래스명**을 쓴다.
+ * Tailwind 설정과 무관하게 동작하며, 같은 마크업을 같은 디자인 언어로
+ * 렌더링하는 공용 기반이다.
+ * ==========================================================================*/
+
+/* ── 기반 ──────────────────────────────────────────────────────────────── */
+.ds-root {
+  --ds-mobile-nav-h: 62px;
+  --ds-mobile-cta-h: 64px;
+  background: var(--ds-canvas);
+  color: var(--ds-ink);
+  font-family: var(--ds-font-sans);
+  font-size: var(--ds-prose-md-size);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ── 타이포 트랙 ───────────────────────────────────────────────────────── */
+.ds-prose-h1 { font-size: var(--ds-prose-h1-size); font-weight: 700; line-height: 1.1; letter-spacing: var(--ds-prose-h1-track); }
+.ds-prose-h2 { font-size: var(--ds-prose-h2-size); font-weight: 700; line-height: 1.23; letter-spacing: var(--ds-prose-h2-track); }
+.ds-prose-h3 { font-size: var(--ds-prose-h3-size); font-weight: 700; line-height: 1.27; letter-spacing: var(--ds-prose-h3-track); }
+.ds-prose-title { font-size: var(--ds-prose-title-size); font-weight: 600; line-height: 1.4; letter-spacing: var(--ds-prose-title-track); }
+.ds-prose-body { font-size: var(--ds-prose-md-size); font-weight: 400; line-height: 1.5; }
+.ds-prose-sm { font-size: var(--ds-prose-sm-size); font-weight: 400; line-height: 1.33; }
+.ds-caption { font-size: var(--ds-prose-caption-size); color: var(--ds-ink-muted); line-height: 1.43; }
+
+/* 수치는 자릿수가 흔들리면 비교가 안 되므로 tabular-nums 를 강제한다 */
+.ds-data-lg, .ds-data-md, .ds-data-sm {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+.ds-data-lg { font-size: var(--ds-data-lg-size); line-height: 1.45; }
+.ds-data-md { font-size: var(--ds-data-md-size); line-height: 1.45; }
+.ds-data-sm { font-size: var(--ds-data-sm-size); line-height: 1.4; }
+.ds-num { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1; }
+
+.ds-eyebrow {
+  font-size: var(--ds-eyebrow-size);
+  font-weight: 600;
+  letter-spacing: var(--ds-eyebrow-track);
+  line-height: 1.33;
+  color: var(--ds-ink-muted);
+}
+
+/* ── 방향색 ────────────────────────────────────────────────────────────── */
+.ds-up { color: var(--ds-up); }
+.ds-down { color: var(--ds-down); }
+.ds-flat { color: var(--ds-flat); }
+
+/* ── 표면 ──────────────────────────────────────────────────────────────── */
+.ds-card {
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-lg);
+  padding: var(--ds-space-lg);
+  box-shadow: var(--ds-elev-0);
+}
+.ds-card--raised { box-shadow: var(--ds-elev-1); }
+.ds-card--flush { padding: 0; overflow: hidden; }
+.ds-card--sunken { background: var(--ds-surface-sunken); border-color: transparent; }
+
+.ds-card-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: var(--ds-space-sm);
+  padding: var(--ds-space-md) var(--ds-space-lg);
+  border-bottom: 1px solid var(--ds-hairline);
+}
+.ds-card-body { padding: var(--ds-space-lg); }
+
+/* ── 버튼 ──────────────────────────────────────────────────────────────── */
+.ds-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  gap: var(--ds-space-xs);
+  font-family: inherit;
+  font-size: var(--ds-prose-md-size);
+  font-weight: 500;
+  line-height: 1.5;
+  padding: 8px 16px;
+  border-radius: var(--ds-radius-md);
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color .12s ease, border-color .12s ease, transform .06s ease;
+  white-space: nowrap;
+}
+.ds-btn:active { transform: scale(.98); }
+.ds-btn:focus-visible { outline: 2px solid var(--ds-primary); outline-offset: 2px; }
+
+.ds-btn--primary { background: var(--ds-primary); color: var(--ds-on-primary); }
+.ds-btn--primary:hover { background: var(--ds-primary-active); }
+
+.ds-btn--danger { background: var(--ds-danger); color: var(--ds-on-primary); }
+.ds-btn--danger:hover { filter: brightness(.94); }
+
+.ds-btn--secondary {
+  background: var(--ds-surface); color: var(--ds-ink);
+  border-color: var(--ds-hairline-strong); box-shadow: var(--ds-elev-1);
+}
+.ds-btn--secondary:hover { background: var(--ds-canvas); }
+
+/* utility = nav/툴바용. DESIGN.md 가 말한 "필 CTA vs 8px 유틸리티" 대비 */
+.ds-btn--utility {
+  background: var(--ds-surface); color: var(--ds-ink);
+  border-color: var(--ds-hairline);
+  font-size: var(--ds-data-lg-size); padding: 4px 14px;
+}
+.ds-btn--utility:hover { background: var(--ds-canvas); }
+
+.ds-btn--ghost { background: transparent; color: var(--ds-ink-secondary); }
+.ds-btn--ghost:hover { background: var(--ds-primary-soft); color: var(--ds-primary); }
+
+.ds-btn--pill { border-radius: var(--ds-radius-full); }
+.ds-btn--sm { padding: 4px 10px; font-size: var(--ds-data-md-size); }
+.ds-btn[disabled] { opacity: .45; cursor: not-allowed; }
+
+/* 아이콘 버튼 — 히트박스는 크게, 글리프는 규격대로 */
+.ds-icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 36px; height: 36px;
+  border-radius: var(--ds-radius-md);
+  border: 1px solid transparent;
+  background: transparent; color: var(--ds-ink-secondary);
+  cursor: pointer;
+}
+.ds-icon-btn:hover { background: var(--ds-primary-soft); color: var(--ds-primary); }
+
+/* ── 아이콘 3단 — 이 외 크기 금지 ──────────────────────────────────────── */
+.ds-icon { display: inline-block; flex: none; vertical-align: -0.125em; stroke-width: var(--ds-icon-stroke); }
+.ds-icon--sm { width: var(--ds-icon-sm); height: var(--ds-icon-sm); }
+.ds-icon--md { width: var(--ds-icon-md); height: var(--ds-icon-md); }
+.ds-icon--lg { width: var(--ds-icon-lg); height: var(--ds-icon-lg); }
+
+/* 상태 점 — 아이콘 스케일과 분리한다(예전 h-2/h-3 용도) */
+.ds-dot { display: inline-block; width: 8px; height: 8px; border-radius: var(--ds-radius-full); flex: none; }
+.ds-dot--live { background: var(--ds-success); box-shadow: 0 0 0 3px rgba(26,174,57,.16); }
+.ds-dot--warn { background: var(--ds-warning); box-shadow: 0 0 0 3px rgba(221,91,0,.16); }
+.ds-dot--idle { background: var(--ds-ink-faint); }
+.ds-dot--danger { background: var(--ds-danger); box-shadow: 0 0 0 3px rgba(229,72,77,.16); }
+
+/* ── 뱃지 ──────────────────────────────────────────────────────────────── */
+.ds-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: var(--ds-eyebrow-size); font-weight: 600;
+  letter-spacing: var(--ds-eyebrow-track);
+  padding: 4px 8px; border-radius: var(--ds-radius-full);
+  background: var(--ds-surface); color: var(--ds-primary);
+  border: 1px solid var(--ds-hairline);
+}
+.ds-badge--solid { background: var(--ds-primary); color: var(--ds-on-primary); border-color: transparent; }
+.ds-badge--up { background: var(--ds-up-soft); color: var(--ds-up); border-color: transparent; }
+.ds-badge--down { background: var(--ds-down-soft); color: var(--ds-down); border-color: transparent; }
+.ds-badge--muted { color: var(--ds-ink-muted); }
+
+/* 스티커 뱃지 — 장식 전용(카테고리 구분). 액션에 쓰지 말 것. */
+.ds-sticker { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
+
+/* ── 입력 ──────────────────────────────────────────────────────────────── */
+/* DESIGN.md: 입력은 필(full)이 아니라 타이트한 4px 로 둔다 */
+.ds-input, .ds-select {
+  width: 100%;
+  background: var(--ds-surface);
+  color: var(--ds-ink);
+  border: 1px solid var(--ds-hairline-strong);
+  border-radius: var(--ds-radius-xs);
+  padding: 7px 10px;
+  font-family: inherit;
+  font-size: var(--ds-prose-sm-size);
+  line-height: 1.33;
+}
+.ds-input:focus, .ds-select:focus {
+  outline: none; border-color: var(--ds-primary); box-shadow: var(--ds-elev-1);
+}
+.ds-input::placeholder { color: var(--ds-ink-faint); }
+.ds-field { display: flex; flex-direction: column; gap: 6px; }
+.ds-label { font-size: var(--ds-data-lg-size); font-weight: 500; color: var(--ds-ink-secondary); }
+.ds-hint { font-size: var(--ds-data-md-size); color: var(--ds-ink-muted); }
+
+/* ── 테이블 (data 트랙) ────────────────────────────────────────────────── */
+.ds-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.ds-table th {
+  background: var(--ds-surface-sunken);
+  font-size: var(--ds-eyebrow-size); font-weight: 600;
+  letter-spacing: var(--ds-eyebrow-track);
+  color: var(--ds-ink-muted);
+  text-align: left;
+  padding: var(--ds-space-xs) var(--ds-space-sm);
+  border-bottom: 1px solid var(--ds-hairline);
+  white-space: nowrap;
+}
+.ds-table td {
+  font-size: var(--ds-data-lg-size);
+  padding: 9px var(--ds-space-sm);
+  border-bottom: 1px solid var(--ds-hairline);
+  white-space: nowrap;
+}
+.ds-table tbody tr:last-child td { border-bottom: none; }
+.ds-table tbody tr:hover td { background: var(--ds-primary-soft); }
+.ds-table .ds-t-right { text-align: right; }
+
+/* ── 셸 ────────────────────────────────────────────────────────────────── */
+.ds-shell { display: flex; min-height: 100%; background: var(--ds-canvas); }
+
+.ds-sidebar {
+  width: var(--ds-sidebar-w);
+  flex: none;
+  background: var(--ds-surface);
+  border-right: 1px solid var(--ds-hairline);
+  display: flex; flex-direction: column;
+  padding: var(--ds-space-sm);
+  gap: 2px;
+}
+.ds-sidebar--collapsed { width: var(--ds-sidebar-w-collapsed); align-items: center; }
+
+.ds-sidebar-brand {
+  display: flex; align-items: center; gap: var(--ds-space-xs);
+  height: var(--ds-topbar-h);
+  padding: 0 var(--ds-space-sm);
+  font-weight: 700; letter-spacing: -0.25px;
+}
+.ds-sidebar-group {
+  font-size: var(--ds-eyebrow-size); font-weight: 600;
+  letter-spacing: var(--ds-eyebrow-track);
+  color: var(--ds-ink-faint);
+  padding: var(--ds-space-sm) var(--ds-space-sm) var(--ds-space-xxs);
+}
+
+/* DESIGN.md ex-app-shell-row: active 인디케이터 = primary */
+.ds-nav-row {
+  display: flex; align-items: center; gap: var(--ds-space-sm);
+  padding: var(--ds-space-sm) var(--ds-space-md);
+  border-radius: var(--ds-radius-sm);
+  color: var(--ds-ink-secondary);
+  font-size: var(--ds-data-lg-size); font-weight: 500;
+  text-decoration: none;
+  position: relative;
+  cursor: pointer;
+}
+.ds-nav-row:hover { background: var(--ds-canvas); color: var(--ds-ink); }
+.ds-nav-row--active { background: var(--ds-primary-soft); color: var(--ds-primary); font-weight: 600; }
+.ds-nav-row--active::before {
+  content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%);
+  width: 3px; height: 18px; border-radius: var(--ds-radius-full);
+  background: var(--ds-primary);
+}
+
+.ds-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+
+.ds-topbar {
+  height: var(--ds-topbar-h);
+  flex: none;
+  display: flex; align-items: center; gap: var(--ds-space-sm);
+  padding: 0 var(--ds-space-lg);
+  background: var(--ds-surface);
+  border-bottom: 1px solid var(--ds-hairline);
+}
+.ds-topbar-title { font-size: var(--ds-prose-sm-size); font-weight: 600; letter-spacing: -0.125px; }
+.ds-topbar-spacer { flex: 1; }
+
+.ds-content { flex: 1; padding: var(--ds-space-lg); overflow: auto; }
+
+/* ── P5 전역 아이콘 레일 ─────────────────────────────────────────────── */
+/* fixed overlay는 데스크 본문·모바일 주문 CTA와 겹치므로 프레임의 독립 sibling이다. */
+.ds-global-frame {
+  width: 100%;
+  height: 100vh;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  background: var(--ds-canvas);
+}
+
+.ds-global-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ds-global-rail {
+  width: var(--ds-sidebar-w-collapsed);
+  height: 100%;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  overflow: hidden;
+  border-right: 1px solid var(--ds-hairline-strong);
+  background: var(--ds-surface);
+  color: var(--ds-ink-muted);
+}
+
+.ds-global-rail-home {
+  height: var(--ds-topbar-h);
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  color: var(--ds-primary);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: .08em;
+  text-decoration: none;
+  border-bottom: 1px solid var(--ds-hairline);
+}
+
+.ds-global-rail-items {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: var(--ds-space-xxs);
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.ds-global-rail-items::-webkit-scrollbar { display: none; }
+
+.ds-global-rail-link {
+  position: relative;
+  width: 54px;
+  min-height: 48px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: var(--ds-radius-md);
+  color: var(--ds-ink-muted);
+  font-size: 9px;
+  font-weight: 650;
+  line-height: 1;
+  text-decoration: none;
+}
+.ds-global-rail-link:hover { color: var(--ds-ink); background: var(--ds-surface-sunken); }
+.ds-global-rail-link.is-active { color: var(--ds-primary); background: var(--ds-primary-soft); }
+.ds-global-rail-link.is-active::before {
+  content: "";
+  position: absolute;
+  top: 9px;
+  bottom: 9px;
+  left: -4px;
+  width: 3px;
+  border-radius: var(--ds-radius-full);
+  background: var(--ds-primary);
+}
+.ds-global-rail-link.is-danger { color: var(--ds-danger); }
+.ds-global-rail-link:focus-visible {
+  outline: 2px solid var(--ds-primary);
+  outline-offset: -2px;
+}
+
+@media (max-width: 900px) {
+  .ds-global-frame {
+    height: 100dvh;
+    flex-direction: column;
+  }
+  .ds-global-rail {
+    width: 100%;
+    height: var(--ds-topbar-h);
+    flex-direction: row;
+    border-right: 0;
+    border-bottom: 1px solid var(--ds-hairline-strong);
+  }
+  .ds-global-rail-home {
+    width: var(--ds-topbar-h);
+    height: 100%;
+    border-right: 1px solid var(--ds-hairline);
+    border-bottom: 0;
+  }
+  .ds-global-rail-items {
+    min-width: 0;
+    min-height: auto;
+    flex-direction: row;
+    align-items: stretch;
+    padding: 3px var(--ds-space-xxs);
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+  }
+  .ds-global-rail-link {
+    width: 56px;
+    min-height: 48px;
+  }
+  .ds-global-rail-link.is-active::before {
+    top: auto;
+    right: 10px;
+    bottom: -3px;
+    left: 10px;
+    width: auto;
+    height: 3px;
+  }
+}
+
+/* ── 유틸 ──────────────────────────────────────────────────────────────── */
+.ds-stack { display: flex; flex-direction: column; gap: var(--ds-space-md); }
+.ds-row { display: flex; align-items: center; gap: var(--ds-space-sm); }
+.ds-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ds-space-md); }
+.ds-grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--ds-space-md); }
+.ds-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--ds-space-md); }
+@media (max-width: 900px) {
+  .ds-grid-3, .ds-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .ds-grid-2, .ds-grid-3, .ds-grid-4 { grid-template-columns: minmax(0, 1fr); }
+  .ds-sidebar { display: none; }
+}
+
+/* 통계 타일 */
+.ds-stat { display: flex; flex-direction: column; gap: var(--ds-space-xxs); }
+.ds-stat-label { font-size: var(--ds-eyebrow-size); font-weight: 600; letter-spacing: var(--ds-eyebrow-track); color: var(--ds-ink-muted); }
+.ds-stat-value { font-size: 24px; font-weight: 700; letter-spacing: -0.4px; font-variant-numeric: tabular-nums; }
+
+/* 빈 상태 */
+.ds-empty {
+  background: var(--ds-surface-sunken);
+  border-radius: var(--ds-radius-xl);
+  padding: var(--ds-space-xxl);
+  text-align: center;
+  color: var(--ds-ink-muted);
+}
+
+/* 토스트 */
+.ds-toast {
+  display: flex; align-items: center; gap: var(--ds-space-sm);
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-xl);
+  padding: var(--ds-space-sm) var(--ds-space-md);
+  font-size: var(--ds-prose-sm-size);
+  box-shadow: var(--ds-elev-2);
+}
+
+/* 모달 */
+.ds-modal {
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-xl);
+  padding: var(--ds-space-lg);
+  box-shadow: var(--ds-elev-2);
+  max-width: 460px;
+}
+
+/* 진행 바 */
+.ds-progress { height: 6px; border-radius: var(--ds-radius-full); background: var(--ds-surface-sunken); overflow: hidden; }
+.ds-progress > span { display: block; height: 100%; background: var(--ds-primary); border-radius: inherit; }
+
+.ds-divider { height: 1px; background: var(--ds-hairline); border: 0; margin: var(--ds-space-md) 0; }
+
+/* 원본 링크 — 공시·리포트·커뮤니티는 전부 원문으로 갈 수 있어야 한다 */
+.ds-link { color: var(--ds-primary); text-decoration: none; }
+.ds-link:hover { text-decoration: underline; }
+.ds-card--link { transition: border-color .12s ease, box-shadow .12s ease; }
+.ds-card--link:hover { border-color: var(--ds-primary); box-shadow: var(--ds-elev-1); }
+
+/* 종목 상단 요약 — 항목이 10개 안팎이라 고정 열보다 자동 줄바꿈이 낫다 */
+.ds-hero-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: var(--ds-space-sm) var(--ds-space-md);
+}
+
+/* 넓은 표(투자자 12구분 등)는 표만 가로 스크롤시킨다 — 페이지가 밀리면 안 된다 */
+.ds-table-scroll { overflow-x: auto; }
+.ds-table-scroll > .ds-table { min-width: 720px; }
+
+/* 수급 방향 막대 — 라벨 / 차트 / 스케일 3열 고정.
+   0선이 보여야 순매수·순매도가 갈리고, 스케일이 항목별이라 최대치를 함께 적는다. */
+.ds-flow-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) 76px;
+  align-items: center;
+  gap: var(--ds-space-sm);
+}
+.ds-flow-label { color: var(--ds-ink-muted); white-space: nowrap; }
+.ds-flow-chart { width: 100%; height: 40px; display: block; }
+.ds-flow-peak { color: var(--ds-ink-faint); text-align: right; white-space: nowrap; }
+@media (max-width: 600px) {
+  .ds-flow-row { grid-template-columns: 64px minmax(0, 1fr) 60px; }
+}
+
+/* 계열 범례 칩 — 눌러서 켜고 끈다 */
+.ds-legend-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 3px 8px; border-radius: var(--ds-radius-full);
+  border: 1px solid var(--ds-hairline);
+  background: var(--ds-surface); color: var(--ds-ink-secondary);
+  font-size: var(--ds-data-sm-size); font-family: inherit;
+  cursor: pointer;
+}
+.ds-legend-chip:hover { border-color: var(--ds-primary); }
+
+/* 꺾은선 날짜축 — 데이터 포인트 x 위치에 맞춰 절대 배치(좌측 쏠림 방지) */
+.ds-flow-axis { position: relative; height: 16px; }
+.ds-flow-axis > span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+
+/* 5개년 재무 막대 */
+.ds-fin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(72px, 1fr));
+  gap: var(--ds-space-sm);
+  align-items: end;
+}
+
+/* 727행처럼 긴 표는 표만 세로 스크롤 — 페이지가 끝없이 길어지면 안 된다 */
+.ds-table-tall { max-height: 420px; overflow-y: auto; }
+.ds-table-tall thead th { position: sticky; top: 0; z-index: 1; }
+
+/* ── 차트 호버 툴팁 ────────────────────────────────────────────────────── */
+.ds-chart-tip {
+  position: absolute; z-index: 5; pointer-events: none;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-md);
+  box-shadow: var(--ds-elev-2);
+  padding: var(--ds-space-xs) var(--ds-space-sm);
+  min-width: 180px;
+  font-size: var(--ds-data-md-size);
+  font-variant-numeric: tabular-nums;
+}
+.ds-tip-head {
+  font-weight: 700; margin-bottom: 4px;
+  padding-bottom: 4px; border-bottom: 1px solid var(--ds-hairline);
+}
+.ds-tip-row { display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-md); padding: 2px 0; }
+.ds-chart-cursor {
+  position: absolute; top: 0; width: 1px;
+  background: var(--ds-ink-faint); opacity: .5; pointer-events: none; z-index: 2;
+}
+
+/* ── 5개년 재무 차트 (y축 포함) ────────────────────────────────────────── */
+.ds-fin-chart { position: relative; display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: var(--ds-space-xs); }
+.ds-fin-axis { display: flex; flex-direction: column; justify-content: space-between; text-align: right; }
+.ds-fin-plot { position: relative; }
+.ds-fin-gridline { position: absolute; left: 0; right: 0; height: 1px; background: var(--ds-hairline); }
+.ds-fin-bars { position: absolute; inset: 0; display: flex; align-items: flex-end; }
+.ds-fin-col { flex: 1; height: 100%; display: flex; justify-content: center; align-items: flex-end; border-radius: var(--ds-radius-sm); }
+.ds-fin-col.is-active { background: var(--ds-primary-soft); }
+.ds-fin-xaxis { display: grid; grid-template-columns: 72px minmax(0, 1fr); }
+.ds-fin-xaxis > span { grid-column: 2; }
+.ds-fin-xaxis { display: flex; padding-left: 78px; justify-content: space-around; }
+
+/* 종목 기본 정보 접기 */
+.ds-hero-toggle {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--ds-space-sm);
+  width: 100%; background: none; border: none; padding: 4px 0; cursor: pointer; font-family: inherit;
+}
+
+/* ── 크기 조절 가능한 패널 ─────────────────────────────────────────────── */
+/* 보드의 큰 표는 사용자가 세로를 직접 늘릴 수 있어야 한다 */
+.ds-resizable {
+  resize: vertical; overflow: auto;
+  min-height: 200px; max-height: 90vh;
+  border-radius: var(--ds-radius-lg);
+}
+.ds-resizable::-webkit-resizer { background: var(--ds-hairline-strong); }
+
+/* ── 호가창 부가 정보 ─────────────────────────────────────────────────── */
+/* 체결강도·호가강도·예상체결가/량·스프레드. 사다리만으로는 알 수 없는 값들. */
+.ds-ob-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: var(--ds-space-xs) var(--ds-space-sm);
+  padding: var(--ds-space-xs) var(--ds-space-md);
+  border-bottom: 1px solid var(--ds-hairline);
+  background: var(--ds-surface-sunken);
+}
+
+/* 단일가 구간 안내·에러 등 한 줄 주석 */
+.ds-ob-note {
+  padding: var(--ds-space-xs) var(--ds-space-md);
+  font-size: var(--ds-text-sm);
+  color: var(--ds-ink-muted);
+  border-bottom: 1px solid var(--ds-hairline);
+}
+
+/* 가격 셀 — 눌러서 주문 가격으로 넣는다 */
+.ds-ob-price {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.ds-ob-price:hover { text-decoration: underline; }
+
+/*
+ * 호가창 컴팩트 밀도.
+ *
+ * 10호가(20행) + 체결가 + 메타 + 총잔량을 스크롤 없이 한 눈에 봐야 한다.
+ * 기본 표 행 높이(9px 패딩 + 15px 글자)로는 20행만 480px 를 먹어서 반드시
+ * 스크롤이 생긴다. 호가는 분포를 한 번에 읽는 화면이라 스크롤이 곧 실패다.
+ */
+.ds-ob-table {
+  /*
+   * 고정 레이아웃 — 잔량 자릿수가 바뀌어도 열 폭이 흔들리지 않는다.
+   * `tabular-nums`(아래 .ds-ob-qty)와 짝이다: 하나만으로는 부족하다.
+   *   - tabular-nums 는 **글자 폭**을 고정하고
+   *   - table-layout: fixed 는 **열 폭**을 내용에서 떼어 낸다
+   * 자동 레이아웃이면 1,000 → 10,000 한 번에 표 전체가 밀린다.
+   */
+  table-layout: fixed;
+  width: 100%;
+}
+/*
+ * 행 높이 16px = 13px 글자 × line-height 1.15(≈15px 줄상자) + 세로 패딩 0.
+ * 종전은 1px 패딩 + 1.25 줄상자 ≈ 18.25px 였다 — 20행에서 45px 를 줄인다.
+ * 13px 미만으로 내리면 잔량 숫자가 읽히지 않으므로 글자는 그대로 두고
+ * 줄상자만 조인다. 모바일은 터치 표적이 필요해 globals.css 가 32px 로 되돌린다.
+ */
+.ds-ob-table td {
+  padding: 0 var(--ds-space-xs);
+  height: 16px;
+  font-size: var(--ds-data-md-size);
+  line-height: 1.15;
+  border-bottom: none;
+}
+/* 매도잔량 | 호가 | 매수잔량. 잔량 열을 넓게 둬야 막대의 길이 차가 읽힌다. */
+.ds-ob-table td:nth-child(1),
+.ds-ob-table td:nth-child(3) { width: 38%; }
+.ds-ob-table td:nth-child(2) { width: 24%; }
+/* 반대쪽 잔량이 없는 칸. 내용 없이 자리만 지켜 가격 열을 가운데 고정한다. */
+.ds-ob-void { padding: 0; }
+.ds-ob-price-cell { text-align: right; }
+
+/*
+ * 잔량 셀 — 막대는 **셀 배경**이고 숫자가 그 위에 올라간다.
+ *
+ * 종전에는 막대가 별도 열의 `<div>` 였다. 그러면 (a) 가로를 한 열 더 먹고
+ * (b) 숫자와 막대가 떨어져 있어 눈이 두 번 움직인다. 배경으로 옮기면 열이
+ * 하나 줄고 숫자·막대가 같은 자리에서 읽힌다.
+ *
+ * 막대는 `position: absolute` 다 — 폭이 변해도 **행 높이·열 폭·표 전체
+ * 레이아웃에 관여할 수 없다.** transition 이 애니메이션하는 것은 흐름 밖
+ * 요소의 width 뿐이라 리플로우가 셀 밖으로 번지지 않는다.
+ */
+.ds-ob-qty {
+  position: relative;
+  overflow: hidden;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--ds-ink-muted);
+}
+.ds-ob-qty-bar {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  z-index: 0;
+  /* 잔량이 있는데 막대가 안 보이면 "0 과 같다"고 읽힌다. 0 인 행은 이 요소를
+     아예 렌더하지 않으므로(DeskPanels) 최소폭이 0 을 부풀리지 않는다. */
+  min-width: 2px;
+  border-radius: 2px;
+  /* 투명도를 여기서 또 곱하지 않는다 — `--ds-*-soft` 토큰이 이미 알파를 품고
+     있다(라이트 0.10 / 다크 0.16). `opacity: .35` 를 얹으면 실효 알파가 0.035
+     가 되어 막대가 사실상 사라진다. 숫자 가독성은 토큰 쪽에서 이미 확보돼 있다. */
+  transition: width 150ms ease-out;
+}
+/* 막대는 **가격 열 쪽으로** 차오른다 — 바깥 모서리에 고정하고 안쪽으로 자란다.
+   반대(바깥으로 뻗는 HTS 도 있다)로 바꾸려면 left/right 를 맞바꾸면 된다. */
+.ds-ob-qty--ask .ds-ob-qty-bar { left: 0; background: var(--ds-down-soft); }
+.ds-ob-qty--bid .ds-ob-qty-bar { right: 0; background: var(--ds-up-soft); }
+/* 숫자는 막대 위 — z-index 를 주지 않으면 배경에 깔려 대비가 깎인다. */
+.ds-ob-qty-num { position: relative; z-index: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-ob-qty-bar { transition: none; }
+}
+.ds-ob-table .ds-ob-price { font-size: var(--ds-data-md-size); }
+.ds-ob-last td {
+  padding: 3px var(--ds-space-xs) !important;
+  font-size: var(--ds-data-lg-size) !important;
+}
+.ds-ob-meta {
+  gap: 0 var(--ds-space-sm);
+  padding: 4px var(--ds-space-sm);
+}
+.ds-ob-meta .ds-stat-label { font-size: 10px; }
+.ds-ob-meta .ds-data-lg { font-size: var(--ds-data-md-size); }
+.ds-ob-total {
+  display: flex;
+  justify-content: space-between;
+  padding: 3px var(--ds-space-sm);
+  border-top: 1px solid var(--ds-hairline);
+  background: var(--ds-surface-sunken);
+}
+
+/* ── 페이지 최하단 띠 ─────────────────────────────────────────────────── */
+/* 면책 문구 푸터가 있던 자리. 차트 컬럼이 아니라 레일까지 덮는 가로 전체다. */
+.ds-page-footer {
+  flex: none;
+  border-top: 1px solid var(--ds-hairline);
+  background: var(--ds-surface-sunken);
+  padding: var(--ds-space-xs) var(--ds-space-md) var(--ds-space-sm);
+  max-height: 34vh;
+  overflow: auto;
+}
+
+/* 기본 정보 | 내 포지션 — 가로가 넓으니 좌우로 편다 */
+.ds-hero-split {
+  display: flex;
+  gap: var(--ds-space-lg);
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+.ds-hero-col {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-xs);
+  min-width: 0;
+  flex: 1 1 380px;
+}
+.ds-hero-col--position {
+  flex: 0 1 560px;
+  padding-left: var(--ds-space-lg);
+  border-left: 1px solid var(--ds-hairline);
+}
+@media (max-width: 900px) {
+  .ds-hero-col--position { padding-left: 0; border-left: none; }
+}
+
+/* ── 기본 정보 / 내 포지션 인라인 배치 ─────────────────────────────────── */
+/* 라벨을 값 위에 쌓으면 세로가 두 배로 든다. 최하단 띠는 가로가 넉넉하니
+   `라벨 값`을 한 줄에 붙이고 항목 사이를 세로선으로 끊는다. */
+.ds-hero-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--ds-space-xs) 0;
+}
+.ds-hero-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--ds-space-xs);
+  white-space: nowrap;
+  padding: 0 var(--ds-space-md);
+}
+.ds-hero-item:first-child { padding-left: 0; }
+.ds-hero-item + .ds-hero-item { border-left: 1px solid var(--ds-hairline); }
+.ds-hero-value {
+  font-size: var(--ds-data-lg-size);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.2px;
+}
+
+/* ── 서비스 전환 메뉴 (좌측 상단) ─────────────────────────────────────── */
+/* 단일 포트 게이트웨이 아래에서 여섯 화면을 오가는 유일한 수단이다. */
+.ds-svc { position: relative; flex: none; }
+
+.ds-svc-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ds-space-xs);
+  height: 40px;
+  padding: 0 var(--ds-space-sm);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface);
+  color: var(--ds-ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .12s ease, border-color .12s ease;
+}
+.ds-svc-trigger:hover { background: var(--ds-surface-sunken); border-color: var(--ds-hairline-strong); }
+.ds-svc-current { white-space: nowrap; }
+@media (max-width: 600px) { .ds-svc-current { display: none; } }
+
+.ds-svc-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  width: 300px;
+  padding: var(--ds-space-xs);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-lg);
+  background: var(--ds-surface);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 12%);
+}
+
+.ds-svc-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--ds-space-xs) var(--ds-space-sm);
+  border-radius: var(--ds-radius-md);
+  text-decoration: none;
+  color: inherit;
+}
+.ds-svc-item:hover { background: var(--ds-surface-sunken); }
+.ds-svc-item.is-active { background: var(--ds-primary-soft); }
+.ds-svc-item-label {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-xs);
+  font-weight: 600;
+  font-size: var(--ds-data-lg-size);
+}
+.ds-svc-item-desc { font-size: var(--ds-data-sm-size); color: var(--ds-ink-muted); }
+
+/* ── flex 컬럼 안에서 카드가 찌그러지지 않게 ───────────────────────────── */
+/*
+ * `.ds-stack` 은 flex column 이고 자식은 기본 `flex-shrink: 1` 이다. 높이가
+ * 제한된(`overflow:auto`) 컨테이너 안에서는 카드가 **내용보다 작게 눌리고**,
+ * `.ds-card--flush` 는 `overflow:hidden` 이라 눌린 만큼이 그냥 사라진다.
+ * 그래서 표가 헤더만 남고 행이 통째로 안 보였다.
+ *
+ * 자라야 하는 요소(차트 등)는 인라인 `flex:1` 로 이 규칙을 이긴다.
+ */
+.ds-stack > * { flex: none; }
+
+/* ── 드래그로 세로 크기 조절되는 박스 ─────────────────────────────────── */
+/* 내용량이 박스마다 다르고 화면 높이도 사용자마다 다르다. 고정 높이로는
+   누구에게도 안 맞아서, 아래 손잡이를 끌어 직접 늘리게 한다. */
+.ds-rsz {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.ds-rsz-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+/* 호가 opt-in은 자연 wrapper로 minimum을 재되 body는 적용 높이의 남은 공간을
+   채운다. body를 자연 높이에 고정하면 큰 선호값/drag 때 손잡이만 제자리에 남아
+   박스 아래가 빈 공간이 되므로 기각한다. 바깥 rail은 작은 viewport를 스크롤한다. */
+.ds-rsz--content-minimum .ds-rsz-body {
+  flex: 1;
+  overflow: visible;
+}
+.ds-rsz-content { display: flow-root; }
+/* 카드가 최소한 박스를 채우게 — 내용이 더 길면 이 body 가 스크롤한다. */
+.ds-rsz-body > .ds-card { min-height: 100%; }
+/*
+ * 컬럼 헤더만 붙인다.
+ *
+ * 종전에는 카드 머리도 sticky 로 두고 `thead` 를 `top: 33px` 에 붙였다.
+ * 그런데 카드 머리 높이는 내용에 따라 달라지고(버튼이 줄바꿈되면 두 줄),
+ * 33px 과 어긋나는 만큼 **틈이 생겨 그 사이로 표 행이 지나갔다** — 헤더보다
+ * 위에 값이 보이던 원인이다. 픽셀을 맞추는 대신 겹치기 자체를 없앤다.
+ * 박스마다 독립 리사이즈 카드라 어느 표인지는 잃지 않는다.
+ */
+.ds-rsz-body .ds-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--ds-surface-sunken);
+}
+
+.ds-rsz-handle {
+  flex: none;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  touch-action: none;
+  border: 1px solid var(--ds-hairline);
+  border-top: none;
+  border-radius: 0 0 var(--ds-radius-lg) var(--ds-radius-lg);
+  background: var(--ds-surface-sunken);
+}
+.ds-rsz-handle::after {
+  content: "";
+  width: 30px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--ds-hairline-strong);
+}
+.ds-rsz-handle:hover::after,
+.ds-rsz-handle.is-dragging::after { background: var(--ds-primary); }
+
+/* ── 모바일 공용 계약 ────────────────────────────────────────────────── */
+/* React 구성은 앱별로 유지하고, 모바일 내비·시트·고정 CTA의 배치와 안전영역만
+   공유한다. 화면별 그리드·본문·버튼 색 같은 표현은 각 앱 CSS가 소유한다. */
+.ds-m-nav,
+.ds-m-sheet-layer,
+.ds-m-cta { display: none; }
+
+.ds-mobile-data-card {
+  min-width: 0;
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface);
+  overflow: hidden;
+}
+.ds-mobile-data-card + .ds-mobile-data-card { margin-top: var(--ds-space-xs); }
+.ds-mobile-data-list { flex: 1; min-height: 0; overflow-y: auto; padding: var(--ds-space-xs); }
+.ds-mobile-data-card > summary {
+  position: relative;
+  min-height: 64px;
+  display: grid;
+  grid-template-columns: minmax(92px, 1.4fr) repeat(3, minmax(58px, 1fr)) 18px;
+  align-items: center;
+  gap: var(--ds-space-xs);
+  padding: var(--ds-space-sm);
+  cursor: pointer;
+  list-style: none;
+}
+.ds-mobile-data-card > summary::-webkit-details-marker { display: none; }
+.ds-mobile-data-title,
+.ds-mobile-data-highlight { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ds-mobile-data-title strong,
+.ds-mobile-data-title small,
+.ds-mobile-data-highlight > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ds-mobile-data-title small,
+.ds-mobile-data-highlight small { color: var(--ds-ink-muted); font-size: var(--ds-eyebrow-size); }
+.ds-mobile-data-highlight { text-align: right; }
+.ds-mobile-data-highlight > span { font-size: var(--ds-data-sm-size); font-variant-numeric: tabular-nums; }
+.ds-mobile-data-chevron { color: var(--ds-ink-muted); transition: transform .12s ease; }
+.ds-mobile-data-card[open] .ds-mobile-data-chevron { transform: rotate(180deg); }
+.ds-mobile-data-card > dl {
+  margin: 0;
+  padding: var(--ds-space-xs) var(--ds-space-sm) var(--ds-space-sm);
+  border-top: 1px solid var(--ds-hairline);
+  background: var(--ds-surface-sunken);
+}
+.ds-mobile-data-card > dl > div {
+  min-height: 32px;
+  display: grid;
+  grid-template-columns: minmax(92px, .8fr) minmax(0, 1.2fr);
+  align-items: center;
+  gap: var(--ds-space-sm);
+}
+.ds-mobile-data-card dt { color: var(--ds-ink-muted); font-size: var(--ds-data-sm-size); }
+.ds-mobile-data-card dd { min-width: 0; margin: 0; text-align: right; overflow-wrap: anywhere; }
+
+@media (max-width: 900px) {
+  .ds-m-nav {
+    position: fixed;
+    z-index: 100;
+    inset: auto 0 0;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    min-height: var(--ds-mobile-nav-h);
+    padding: 5px max(6px, env(safe-area-inset-left)) calc(5px + env(safe-area-inset-bottom)) max(6px, env(safe-area-inset-right));
+    border-top: 1px solid var(--ds-hairline-strong);
+    background: color-mix(in srgb, var(--ds-surface) 94%, transparent);
+    box-shadow: 0 -8px 24px color-mix(in srgb, var(--ds-ink) 10%, transparent);
+    backdrop-filter: blur(14px);
+  }
+  .ds-m-nav-item {
+    min-width: 0;
+    min-height: 50px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    border: 0;
+    border-radius: var(--ds-radius-md);
+    background: transparent;
+    color: var(--ds-ink-muted);
+    font: inherit;
+    font-size: 10px;
+    font-weight: 600;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .ds-m-nav-item.is-active { color: var(--ds-primary); background: var(--ds-primary-soft); }
+
+  .ds-m-sheet-layer {
+    position: fixed;
+    z-index: 130;
+    inset: 0;
+    display: block;
+  }
+  .ds-m-sheet-backdrop {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    border: 0;
+    background: color-mix(in srgb, var(--ds-ink) 42%, transparent);
+  }
+  .ds-m-sheet {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--ds-hairline-strong);
+    border-bottom: 0;
+    border-radius: 20px 20px 0 0;
+    background: var(--ds-surface);
+    box-shadow: var(--ds-elev-2);
+  }
+
+  .ds-m-cta {
+    position: fixed;
+    z-index: 90;
+    right: 0;
+    bottom: calc(var(--ds-mobile-nav-h) + env(safe-area-inset-bottom));
+    left: 0;
+    min-height: var(--ds-mobile-cta-h);
+    display: grid;
+    align-items: center;
+    gap: var(--ds-space-xs);
+    padding: var(--ds-space-xs) var(--ds-space-sm);
+    border-top: 1px solid var(--ds-hairline-strong);
+    background: color-mix(in srgb, var(--ds-surface) 96%, transparent);
+    backdrop-filter: blur(12px);
+  }
+}

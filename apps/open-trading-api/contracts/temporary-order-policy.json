@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "timezone": "Asia/Seoul",
+  "effective_start": "2026-09-14",
+  "start": "16:00:00",
+  "end": "20:00:00",
+  "operations": ["new", "increase", "revise", "protect", "reserve"],
+  "venues": ["KRX", "NXT", "SOR"],
+  "supervised_max_seconds": 60,
+  "supervised_max_attempts": 1
+}

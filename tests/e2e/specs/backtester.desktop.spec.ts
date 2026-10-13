@@ -1,0 +1,153 @@
+import { expect, test } from "../support/n13-offline";
+
+// F-2 regression: the 100vh global frame keeps overflow hidden, so the
+// backtester main must own vertical scrolling. The result anchor may receive
+// focus/highlight, but a user's upward wheel gesture must immediately return to
+// the settings/page head instead of being trapped at the focused destination.
+
+const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:8080";
+
+const resultFixture = {
+  run_id: "lean-v3-anchor-fixture",
+  strategy_name: "V3 앵커 회귀 전략",
+  start_date: "2026-08-31",
+  end_date: "2026-09-02",
+  interval: "1d",
+  initial_capital: 100_000_000,
+  final_capital: 101_000_000,
+  net_profit: 1_000_000,
+  net_profit_percent: 1,
+  metrics: {
+    basic: { total_return: 1, annual_return: 12, max_drawdown: 1, start_equity: 100_000_000, end_equity: 101_000_000 },
+    risk: { sharpe_ratio: 1, sortino_ratio: 1, calmar_ratio: 1, probabilistic_sharpe: 50 },
+    greeks: { alpha: 0, beta: 1 },
+    volatility: { annual_std_dev: 10, annual_variance: 1 },
+    benchmark: { information_ratio: 0, tracking_error: 0, treynor_ratio: 0 },
+    trading: { total_orders: 1, win_rate: 100, loss_rate: 0, avg_win: 1, avg_loss: 0, profit_loss_ratio: 1, profit_factor: 1, expectancy: 1 },
+    other: { total_fees: 0, portfolio_turnover: 1, estimated_capacity: 0, drawdown_recovery: 1 },
+  },
+  equity_curve: {
+    "2026-08-31": 100_000_000,
+    "2026-09-01": 100_500_000,
+    "2026-09-02": 101_000_000,
+  },
+  trades_count: 1,
+  trades: [{ symbol: "005930", direction: "Buy", quantity: 1, price: 80_000, time: "2026-09-01T05:00:00Z" }],
+  membership_mode: "warn",
+  membership_evidence: [],
+};
+
+async function mockCompletedResult(page: import("@playwright/test").Page, trades: boolean) {
+  const jobId = trades ? "lean-v3-with-trade" : "lean-v3-zero-trades";
+  const result = trades
+    ? resultFixture
+    : { ...resultFixture, run_id: jobId, trades_count: 0, trades: [] };
+  await page.addInitScript(
+    ({ key, value }) => window.sessionStorage.setItem(key, JSON.stringify(value)),
+    {
+      key: "backtest:active-job:v1",
+      value: { jobId, savedAt: Date.now() },
+    },
+  );
+  await page.route("**/api/strategies", async (route) => {
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ strategies: [] }) });
+  });
+  await page.route(`**/api/backtest/${jobId}/status`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ success: true, data: { job_id: jobId, state: "completed", progress: 100, logs: ["job completed"] } }),
+    });
+  });
+  await page.route(`**/api/backtest/${jobId}/result`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ success: true, data: result }),
+    });
+  });
+}
+
+test.describe("정식 LEAN 백테스터 워크벤치", () => {
+  test.beforeEach(async ({ isMobile }) => {
+    test.skip(Boolean(isMobile), "데스크톱 계약은 모바일 프로젝트에서 건너뛴다.");
+  });
+
+  test("전략·종목·기간 설정과 실행 엔진 출처를 노출한다", async ({ page }) => {
+    await page.goto(`${gateway}/backtest/backtest`, {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(page.locator(".ds-topbar-title")).toHaveText(
+      "백테스트 워크벤치",
+    );
+    await expect(page.getByText("STRATEGY LAB · QUANTCONNECT LEAN")).toBeVisible();
+    await expect(page.getByTestId("backtest-strategy-select")).toBeVisible();
+    await expect(page.getByTestId("backtest-stock-search-input")).toBeVisible();
+    await expect(page.getByTestId("backtest-run-button")).toBeVisible();
+    await expect(page.getByText("QuantConnect LEAN", { exact: true })).toBeVisible();
+  });
+
+  test("무결과에서 hash active·focus·highlight와 설정 CTA가 연결된다", async ({ page }) => {
+    await page.route("**/api/strategies", async (route) => {
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ strategies: [] }) });
+    });
+    await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("backtest-empty-result")).toBeVisible();
+
+    const analyticsLink = page.getByRole("link", { name: "성과 분석", exact: true });
+    await analyticsLink.click();
+    await expect(page).toHaveURL(/#backtest-results$/);
+    await expect(analyticsLink).toHaveAttribute("aria-current", "location");
+    const results = page.locator("#backtest-results");
+    await expect(results).toBeFocused();
+    await expect(results).toHaveClass(/ds-backtest-anchor-highlight/);
+    const main = page.locator(".ds-backtester-main");
+    await expect
+      .poll(() =>
+        main.evaluate((node) => ({
+          overflowY: getComputedStyle(node).overflowY,
+          scrollable: node.scrollHeight > node.clientHeight,
+          scrollTop: node.scrollTop,
+        })),
+      )
+      .toMatchObject({ overflowY: "auto", scrollable: true });
+    await expect.poll(() => main.evaluate((node) => node.scrollTop)).toBeGreaterThan(0);
+    await results.hover();
+    await page.mouse.wheel(0, -2000);
+    await expect.poll(() => main.evaluate((node) => node.scrollTop)).toBe(0);
+    await expect(results).toBeFocused();
+
+    await page.getByRole("button", { name: "백테스트 설정으로 이동", exact: true }).click();
+    await expect(page.locator("#backtest-settings")).toBeFocused();
+    await expect(page.locator("#backtest-trades")).toContainText("거래 내역 (준비 전)");
+  });
+
+  test("결과가 있으면 성과 hash가 결과 header를 focus·highlight한다", async ({ page }) => {
+    await mockCompletedResult(page, true);
+    await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
+    const header = page.getByTestId("backtest-result-header");
+    await expect(header).toBeVisible();
+
+    const analyticsLink = page.getByRole("link", { name: "성과 분석", exact: true });
+    await analyticsLink.click();
+    await expect(page).toHaveURL(/#backtest-results$/);
+    await expect(analyticsLink).toHaveAttribute("aria-current", "location");
+    await expect(header).toBeFocused();
+    await expect(header).toHaveClass(/ds-backtest-anchor-highlight/);
+  });
+
+  test("거래 0건도 dead anchor 없이 hash·active·focus·highlight를 유지한다", async ({ page }) => {
+    await mockCompletedResult(page, false);
+    await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
+    const trades = page.getByTestId("backtest-trades-section");
+    await expect(trades).toContainText("거래 내역 (0)");
+    await expect(trades).toContainText("체결된 거래가 없습니다.");
+
+    const tradesLink = page.getByRole("link", { name: "체결 내역", exact: true });
+    await tradesLink.click();
+    await expect(page).toHaveURL(/#backtest-trades$/);
+    await expect(tradesLink).toHaveAttribute("aria-current", "location");
+    await expect(trades).toBeFocused();
+    await expect(trades).toHaveClass(/ds-backtest-anchor-highlight/);
+  });
+});

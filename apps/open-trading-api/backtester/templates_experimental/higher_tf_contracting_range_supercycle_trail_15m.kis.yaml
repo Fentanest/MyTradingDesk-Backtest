@@ -1,0 +1,350 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 MTF 수렴 박스 슈퍼사이클"
+  description: "15분봉에서 박스 폭 수렴과 낮아지는 고점/높아지는 저점 구조를 보되, 상위 60분 EMA와 RSI bull regime이 유지될 때만 supercycle 활성 돌파를 추적하고 adaptive trailing으로 관리하는 보수적 MTF 수치형 수렴 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - compression
+    - breakout
+    - range
+    - supercycle
+    - adaptive-exit
+    - mtf
+    - higher-tf
+    - triangle-proxy
+
+strategy:
+  id: higher_tf_contracting_range_supercycle_trail_15m
+  category: intraday
+
+  params:
+    compression_window_bars:
+      default: 5
+      min: 3
+      max: 20
+      type: int
+      description: "현재 수렴 박스를 볼 최근 15분봉 개수"
+    baseline_window_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "수렴 전 평소 박스 폭과 비교할 직전 15분봉 개수"
+    compression_threshold:
+      default: 0.6
+      min: 0.2
+      max: 1.0
+      step: 0.05
+      type: float
+      description: "최근 박스 폭이 직전 박스 폭 대비 이 비율 이하일 때 수렴으로 봅니다"
+    structure_lookback_bars:
+      default: 5
+      min: 3
+      max: 20
+      type: int
+      description: "낮아지는 고점과 높아지는 저점 구조를 집계할 최근 15분봉 개수"
+    min_structure_count:
+      default: 3
+      min: 1
+      max: 10
+      type: int
+      description: "수렴 구조가 충분히 만들어졌다고 보기 위한 최소 구조 횟수"
+    breakout_lookback_bars:
+      default: 5
+      min: 3
+      max: 20
+      type: int
+      description: "상단 돌파 기준이 되는 최근 박스 고가 탐색 봉 수"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "돌파 직전까지 비교할 평균 거래량 계산 기간"
+    volume_threshold:
+      default: 1.6
+      min: 1.05
+      max: 5.0
+      step: 0.05
+      type: float
+      description: "평균 대비 이 배수 이상이어야 돌파에 거래량이 붙었다고 봅니다"
+    trend_period:
+      default: 20
+      min: 5
+      max: 100
+      type: int
+      description: "슈퍼사이클 점수와 adaptive exit가 공통으로 참고할 15분 EMA 기간"
+    slope_lookback:
+      default: 3
+      min: 1
+      max: 12
+      type: int
+      description: "EMA가 실제로 상승 기울기를 만드는지 비교할 최근 15분봉 수"
+    rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "레짐 판별과 과열 청산 판단에 함께 쓰는 RSI 기간"
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "최근 몇 개의 15분봉 동안 bull regime이 유지됐는지 확인하는 길이"
+    bull_floor:
+      default: 42.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "RSI가 이 값 아래로 쉽게 꺾이지 않으면 강세 보호 모드로 봅니다"
+    atr_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "현재 변동성 확장을 읽을 단기 ATR 기간"
+    atr_long_period:
+      default: 28
+      min: 10
+      max: 80
+      type: int
+      description: "평상시 변동성과 비교할 장기 ATR 기간"
+    min_atr_ratio:
+      default: 1.03
+      min: 0.8
+      max: 2.0
+      step: 0.01
+      type: float
+      description: "단기 ATR이 장기 ATR 대비 이 비율 이상일 때 변동성 확장으로 인정합니다"
+    min_volume_ratio:
+      default: 1.2
+      min: 0.8
+      max: 4.0
+      step: 0.05
+      type: float
+      description: "슈퍼사이클 활성화를 위해 필요한 평균 대비 최소 거래량 배수"
+    min_score:
+      default: 3.0
+      min: 2.0
+      max: 4.0
+      step: 0.25
+      type: float
+      description: "레짐, 기울기, 변동성, 거래량 점수가 이 값 이상이면 supercycle을 활성화합니다"
+    lookback_bars:
+      default: 12
+      min: 4
+      max: 80
+      type: int
+      description: "adaptive trailing 기준을 만들 때 참고할 최근 최고가 탐색 봉 수"
+    offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다"
+    base_trail_pct:
+      default: 2.4
+      min: 0.5
+      max: 12.0
+      type: float
+      description: "일반 추세 구간에서 최근 고점 대비 허용할 기본 되돌림 비율"
+    bull_trail_pct:
+      default: 4.2
+      min: 0.5
+      max: 20.0
+      type: float
+      description: "상위 봉까지 강세 레짐이 유지되는 supercycle 구간에서 허용할 더 넓은 되돌림 비율"
+    overheat_rsi:
+      default: 78.0
+      min: 50.0
+      max: 95.0
+      type: float
+      description: "강세 보호 모드가 아닐 때 이 RSI 이상이면 과열 청산 후보로 봅니다"
+    higher_group_bars:
+      default: 4
+      min: 2
+      max: 12
+      type: int
+      description: "15분봉 몇 개를 묶어 상위 봉으로 볼지 정합니다. 기본값 4는 60분봉입니다"
+    higher_trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "상위 봉 추세가 살아있는지 판별할 EMA 기간"
+    higher_rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "상위 봉 레짐 판별에 쓸 RSI 기간"
+    higher_regime_lookback:
+      default: 8
+      min: 3
+      max: 20
+      type: int
+      description: "상위 봉에서 bull regime이 몇 개 봉 동안 유지됐는지 확인하는 길이"
+    higher_bull_floor:
+      default: 40.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "상위 봉 RSI가 이 값 아래로 잘 무너지지 않으면 bull regime으로 봅니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 1000
+        allow_entry_before_hhmm: 1430
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: range_compression
+      alias: compression
+      params:
+        window_bars: $compression_window_bars
+        baseline_window_bars: $baseline_window_bars
+        offset_bars: 1
+    - id: lower_high_count
+      alias: lower_highs
+      params:
+        lookback_bars: $structure_lookback_bars
+        offset_bars: 1
+    - id: higher_low_count
+      alias: higher_lows
+      params:
+        lookback_bars: $structure_lookback_bars
+        offset_bars: 1
+    - id: highest_high
+      alias: contraction_high
+      params:
+        lookback_bars: $breakout_lookback_bars
+        offset_bars: 1
+    - id: lowest_low
+      alias: contraction_low
+      params:
+        lookback_bars: $breakout_lookback_bars
+        offset_bars: 1
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: supercycle_regime
+      alias: supercycle
+      params:
+        trend_period: $trend_period
+        slope_lookback: $slope_lookback
+        rsi_period: $rsi_period
+        regime_lookback: $regime_lookback
+        bull_floor: $bull_floor
+        atr_period: $atr_period
+        atr_long_period: $atr_long_period
+        min_atr_ratio: $min_atr_ratio
+        volume_period: $volume_period
+        min_volume_ratio: $min_volume_ratio
+        min_score: $min_score
+    - id: adaptive_exit
+      alias: adaptive_guard
+      params:
+        lookback_bars: $lookback_bars
+        offset_bars: $offset_bars
+        trend_period: $trend_period
+        rsi_period: $rsi_period
+        regime_lookback: $regime_lookback
+        bull_floor: $bull_floor
+        base_trail_pct: $base_trail_pct
+        bull_trail_pct: $bull_trail_pct
+        overheat_rsi: $overheat_rsi
+    - id: higher_tf_ema
+      alias: higher_trend
+      params:
+        group_bars: $higher_group_bars
+        period: $higher_trend_period
+    - id: higher_tf_rsi_regime
+      alias: higher_regime
+      params:
+        group_bars: $higher_group_bars
+        period: $higher_rsi_period
+        lookback_bars: $higher_regime_lookback
+        bull_floor: $higher_bull_floor
+        bear_ceiling: 60.0
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: compression
+        operator: less_than
+        value: $compression_threshold
+      - indicator: lower_highs
+        operator: greater_equal
+        value: $min_structure_count
+      - indicator: higher_lows
+        operator: greater_equal
+        value: $min_structure_count
+      - indicator: close
+        operator: greater_than
+        compare_to: higher_trend
+      - indicator: higher_regime
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_above
+        compare_to: contraction_high
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+      - indicator: supercycle
+        indicator_output: active
+        operator: greater_than
+        value: 0.5
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: contraction_low
+      - indicator: close
+        operator: cross_below
+        compare_to: adaptive_guard
+        compare_output: trail_level
+      - indicator: adaptive_guard
+        indicator_output: overheat_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: higher_regime
+        indicator_output: bear
+        operator: greater_than
+        value: 0.5
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.0
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "10:00"
+    allow_entry_before_hhmm: "14:30"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "수치형 수렴 구조 돌파를 supercycle 중심으로 길게 추적하되 상위 60분 추세와 레짐까지 살아 있을 때만 진입하는 보수적 강화형 워치봇 시작점입니다."

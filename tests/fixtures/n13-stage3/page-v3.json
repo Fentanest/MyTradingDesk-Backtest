@@ -1,0 +1,298 @@
+{
+  "valuation_generation": "5315316e7c1440d81b7b0c592de053fbfc6520d702274771f040bc7f2dc3b439",
+  "holding_generation": "9b467001d5afbeb550dc05b47747c202c203242d92173b9c5016ca139d6e5836",
+  "native_currency_totals": [
+    {
+      "projected_liquidation_cost": {
+        "amount": null,
+        "status": "unavailable",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "projection_required"
+      },
+      "currency": "KRW",
+      "purchase_amount": {
+        "amount": "0",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "quantity_average"
+      },
+      "display_purchase_amount": {
+        "amount": "0",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "quantity_average"
+      },
+      "evaluation_amount": {
+        "amount": "0",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "balance_price_vector"
+      },
+      "cash_amount": {
+        "amount": "100",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "fixture"
+      },
+      "gross_profit_loss": {
+        "amount": "0",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "quantity_average;balance_price_vector"
+      },
+      "gross_return_pct": {
+        "value_pct": null,
+        "status": "unavailable",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "quantity_average;balance_price_vector"
+      },
+      "projected_after_cost_return_pct": {
+        "value_pct": null,
+        "status": "unavailable",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "projection_required"
+      }
+    },
+    {
+      "projected_liquidation_cost": {
+        "amount": null,
+        "status": "unavailable",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "projection_required"
+      },
+      "currency": "USD",
+      "purchase_amount": {
+        "amount": "99.99",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "quantity_average"
+      },
+      "display_purchase_amount": {
+        "amount": "99.99",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "quantity_average"
+      },
+      "evaluation_amount": {
+        "amount": "99.999",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "balance_price_vector"
+      },
+      "cash_amount": {
+        "amount": "25",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "fixture"
+      },
+      "gross_profit_loss": {
+        "amount": "0.009",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "quantity_average;balance_price_vector"
+      },
+      "gross_return_pct": {
+        "value_pct": "0.009000900090",
+        "status": "available",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "quantity_average;balance_price_vector"
+      },
+      "projected_after_cost_return_pct": {
+        "value_pct": null,
+        "status": "unavailable",
+        "as_of": "2026-09-02T20:11:00Z",
+        "basis": "projection_required"
+      }
+    }
+  ],
+  "performance_state": {
+    "status": "unavailable",
+    "reason": "coverage_unverified",
+    "logical_date": "",
+    "expected_accounts": 0,
+    "complete_accounts": 0,
+    "unrecorded_accounts": 0,
+    "recorded_points": 0
+  },
+  "schema_version": 3,
+  "as_of": "2026-09-02T20:11:00Z",
+  "next_refresh_at": "2026-09-02T20:12:00Z",
+  "stale": false,
+  "holdings": [
+    {
+      "native": {
+        "display_purchase_amount": {
+          "amount": "99.99",
+          "status": "available",
+          "as_of": "2026-09-02T20:11:00Z",
+          "basis": "quantity_average"
+        },
+        "purchase_amount": {
+          "amount": "99.99",
+          "status": "available",
+          "as_of": "2026-09-02T20:11:00Z",
+          "basis": "quantity_average"
+        },
+        "evaluation_amount": {
+          "amount": "99.999",
+          "status": "available",
+          "as_of": "2026-09-02T20:11:00Z",
+          "basis": "balance_price_vector"
+        },
+        "gross_profit_loss": {
+          "amount": "0.009",
+          "status": "available",
+          "as_of": "2026-09-02T20:11:00Z",
+          "basis": "quantity_average;balance_price_vector"
+        },
+        "gross_return_pct": {
+          "value_pct": "0.009000900090",
+          "status": "available",
+          "as_of": "2026-09-02T20:11:00Z",
+          "basis": "quantity_average;balance_price_vector"
+        }
+      },
+      "broker_purchase_amount": "100.01",
+      "quantity_decimal": "3",
+      "average_price_decimal": "33.33",
+      "broker": "kis",
+      "broker_label": "한국투자",
+      "account_ref": "acct_WHDzi3h2vd88m7u1QA-EE50f",
+      "market": "us",
+      "symbol": "AAPL",
+      "name": "Apple",
+      "exchange": "NAS",
+      "currency": "USD",
+      "quantity": 3,
+      "average_price": 33.33,
+      "current_price": 33.333,
+      "evaluation_amount": 99.999,
+      "profit_loss": 0.009,
+      "unrealized_price_return_pct": null,
+      "return_unavailable": ""
+    }
+  ],
+  "valuations": [
+    {
+      "native_currency_totals": [
+        {
+          "projected_liquidation_cost": {
+            "amount": null,
+            "status": "unavailable",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "projection_required"
+          },
+          "currency": "KRW",
+          "purchase_amount": {
+            "amount": "0",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "quantity_average"
+          },
+          "display_purchase_amount": {
+            "amount": "0",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "quantity_average"
+          },
+          "evaluation_amount": {
+            "amount": "0",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "balance_price_vector"
+          },
+          "cash_amount": {
+            "amount": "100",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "fixture"
+          },
+          "gross_profit_loss": {
+            "amount": "0",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "quantity_average;balance_price_vector"
+          },
+          "gross_return_pct": {
+            "value_pct": null,
+            "status": "unavailable",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "quantity_average;balance_price_vector"
+          },
+          "projected_after_cost_return_pct": {
+            "value_pct": null,
+            "status": "unavailable",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "projection_required"
+          }
+        },
+        {
+          "projected_liquidation_cost": {
+            "amount": null,
+            "status": "unavailable",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "projection_required"
+          },
+          "currency": "USD",
+          "purchase_amount": {
+            "amount": "99.99",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "quantity_average"
+          },
+          "display_purchase_amount": {
+            "amount": "99.99",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "quantity_average"
+          },
+          "evaluation_amount": {
+            "amount": "99.999",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "balance_price_vector"
+          },
+          "cash_amount": {
+            "amount": "25",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "fixture"
+          },
+          "gross_profit_loss": {
+            "amount": "0.009",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "quantity_average;balance_price_vector"
+          },
+          "gross_return_pct": {
+            "value_pct": "0.009000900090",
+            "status": "available",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "quantity_average;balance_price_vector"
+          },
+          "projected_after_cost_return_pct": {
+            "value_pct": null,
+            "status": "unavailable",
+            "as_of": "2026-09-02T20:11:00Z",
+            "basis": "projection_required"
+          }
+        }
+      ],
+      "broker": "kis",
+      "broker_label": "한국투자",
+      "account_ref": "acct_WHDzi3h2vd88m7u1QA-EE50f",
+      "nav_krw": null,
+      "status": "exchange_rate_unavailable",
+      "holding_count": 1,
+      "return_adjustment": "unadjusted"
+    }
+  ],
+  "twr": [],
+  "period_returns_pct": {
+    "one_day": null,
+    "one_month": null,
+    "ytd": null,
+    "all": null
+  },
+  "broker_errors": []
+}

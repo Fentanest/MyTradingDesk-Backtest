@@ -1,0 +1,136 @@
+=== RUN   TestN17RustCacheTodayExpiredRowsSurvive
+--- PASS: TestN17RustCacheTodayExpiredRowsSurvive (0.03s)
+=== RUN   TestN17RustCacheLegacyCannotRestorePresent
+--- PASS: TestN17RustCacheLegacyCannotRestorePresent (0.00s)
+=== RUN   TestN17RustCacheActualHTTPGolden
+--- FAIL: TestN17RustCacheActualHTTPGolden (0.00s)
+panic: httptest: failed to listen on a port: listen tcp6 [::1]:0: socket: operation not permitted [recovered]
+	panic: httptest: failed to listen on a port: listen tcp6 [::1]:0: socket: operation not permitted
+
+goroutine 11 [running]:
+testing.tRunner.func1.2({0xc36b00, 0xc0004b2f40})
+	/usr/lib/go-1.22/src/testing/testing.go:1631 +0x24a
+testing.tRunner.func1()
+	/usr/lib/go-1.22/src/testing/testing.go:1634 +0x377
+panic({0xc36b00?, 0xc0004b2f40?})
+	/usr/lib/go-1.22/src/runtime/panic.go:770 +0x132
+net/http/httptest.newLocalListener()
+	/usr/lib/go-1.22/src/net/http/httptest/server.go:71 +0xda
+net/http/httptest.NewUnstartedServer(...)
+	/usr/lib/go-1.22/src/net/http/httptest/server.go:119
+net/http/httptest.NewServer({0xf3a820, 0xc0000ba8a0})
+	/usr/lib/go-1.22/src/net/http/httptest/server.go:106 +0x25
+github.com/koreainvestment/open-trading-api/api-gateway-go/handlers.TestN17RustCacheActualHTTPGolden(0xc0000f4ea0)
+	/tmp/mtd-review-20260920/candidate/apps/open-trading-api/api-gateway-go/handlers/market_kr_cache_authority_test.go:68 +0x1b8
+testing.tRunner(0xc0000f4ea0, 0xdfe258)
+	/usr/lib/go-1.22/src/testing/testing.go:1689 +0xfb
+created by testing.(*T).Run in goroutine 1
+	/usr/lib/go-1.22/src/testing/testing.go:1742 +0x390
+FAIL	github.com/koreainvestment/open-trading-api/api-gateway-go/handlers	0.043s
+=== RUN   TestN4ETFComponentGate
+=== RUN   TestN4ETFComponentGate/KRX/unverified
+    n4etf_test.go:48: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFComponentGate/KRX/static_eligible
+    n4etf_test.go:48: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFComponentGate/KRX/observed_commission
+    n4etf_test.go:48: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFComponentGate/KRX/covered_commission
+    n4etf_test.go:48: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFComponentGate/UN/unverified
+    n4etf_test.go:48: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFComponentGate/UN/static_eligible
+    n4etf_test.go:48: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFComponentGate/UN/observed_commission
+    n4etf_test.go:48: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFComponentGate/UN/covered_commission
+    n4etf_test.go:48: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+--- PASS: TestN4ETFComponentGate (0.01s)
+    --- PASS: TestN4ETFComponentGate/KRX/unverified (0.00s)
+    --- PASS: TestN4ETFComponentGate/KRX/static_eligible (0.00s)
+    --- PASS: TestN4ETFComponentGate/KRX/observed_commission (0.00s)
+    --- PASS: TestN4ETFComponentGate/KRX/covered_commission (0.00s)
+    --- PASS: TestN4ETFComponentGate/UN/unverified (0.00s)
+    --- PASS: TestN4ETFComponentGate/UN/static_eligible (0.00s)
+    --- PASS: TestN4ETFComponentGate/UN/observed_commission (0.00s)
+    --- PASS: TestN4ETFComponentGate/UN/covered_commission (0.00s)
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/valid
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/ttl_equal
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/currency
+    n4etf_test.go:79: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/price
+    n4etf_test.go:79: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/quantity
+    n4etf_test.go:79: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/expired
+    n4etf_test.go:79: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/future
+    n4etf_test.go:79: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/missing_time
+    n4etf_test.go:79: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+=== RUN   TestN4ETFOpaqueEligibilityAndStructuralPrecedence/missing_amount
+    n4etf_test.go:79: {"applied_venue":"","missing_venue":"","assumption_kind":"","missing_venue_reason":"","status":"unavailable","reason":"etf_tax_evidence_unavailable","conservative_venue_assumption":false,"total_cost":null,"projected_after_cost_return_pct":null,"components":[]}
+--- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/valid (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/ttl_equal (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/currency (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/price (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/quantity (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/expired (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/future (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/missing_time (0.00s)
+    --- PASS: TestN4ETFOpaqueEligibilityAndStructuralPrecedence/missing_amount (0.00s)
+=== RUN   TestN4ETFPolicyRevisionPreservesOverlayAndFingerprint
+--- PASS: TestN4ETFPolicyRevisionPreservesOverlayAndFingerprint (0.01s)
+PASS
+ok  	github.com/koreainvestment/open-trading-api/api-gateway-go/pricing	0.020s
+=== RUN   TestN14G0MappingUsesProductionHMACRejectsMismatchAndPreservesOrphanWithoutFetch
+--- PASS: TestN14G0MappingUsesProductionHMACRejectsMismatchAndPreservesOrphanWithoutFetch (0.00s)
+=== RUN   TestN14G0AuthoritativeWALPrecedesOldApplyAndCrashReplayCatchesBothStores
+--- PASS: TestN14G0AuthoritativeWALPrecedesOldApplyAndCrashReplayCatchesBothStores (0.00s)
+=== RUN   TestN14G0StateMachineClosesAdmissionMatchesLSNAndPublishesDurably
+--- PASS: TestN14G0StateMachineClosesAdmissionMatchesLSNAndPublishesDurably (0.00s)
+=== RUN   TestN14G0RollbackAfterPublishMovesForwardAndDeterministicFixtureHasNoSecrets
+    n14_g0_rotation_test.go:323: N14_G0_FIXTURE digest=09f33a4ea556b4918bc8bda2c02c54c91892b93e86e0c129f8146cf0c7ed5929 output={"external_fetch_calls":0,"fixture_seed":20260919,"forward_rollback":true,"schema_version":1,"states":["Prepared","Copying","CatchingUp","Ready","Published","Retiring"]}
+--- PASS: TestN14G0RollbackAfterPublishMovesForwardAndDeterministicFixtureHasNoSecrets (0.00s)
+=== RUN   TestN14GProductRotationWALDrainLSNAndDurablePublish
+--- PASS: TestN14GProductRotationWALDrainLSNAndDurablePublish (0.02s)
+=== RUN   TestN14GProductMappingRejectsMismatchAndPreservesOrphanWithoutFetch
+--- PASS: TestN14GProductMappingRejectsMismatchAndPreservesOrphanWithoutFetch (0.00s)
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/missing
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/null
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/number
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/bool
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/object
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/array
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/string:
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/string:_
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/string:0
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/string:-001.2300
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/string:+000.000000000000000001
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/string:unknown-code
+=== RUN   TestN4ETFRawTaxEvidencePresenceAndUTC/string:비과세/보유기간과세
+--- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/missing (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/null (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/number (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/bool (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/object (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/array (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/string: (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/string:_ (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/string:0 (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/string:-001.2300 (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/string:+000.000000000000000001 (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/string:unknown-code (0.00s)
+    --- PASS: TestN4ETFRawTaxEvidencePresenceAndUTC/string:비과세/보유기간과세 (0.00s)
+=== RUN   TestN4ETFDailyFullRestartOldCacheAndFastBalanceIsolation
+--- PASS: TestN4ETFDailyFullRestartOldCacheAndFastBalanceIsolation (0.01s)
+PASS
+ok  	github.com/koreainvestment/open-trading-api/api-gateway-go/portfolio	0.052s
+=== RUN   TestN14EBoundedReaderReturnsOneTypedFailurePerRequestedCodeWhenUnavailable
+--- PASS: TestN14EBoundedReaderReturnsOneTypedFailurePerRequestedCodeWhenUnavailable (0.00s)
+PASS
+ok  	github.com/koreainvestment/open-trading-api/api-gateway-go/marketdata	0.003s
+FAIL

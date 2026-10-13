@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"t2112","broker_egress":false},
+  "rsp_cd":"00000",
+  "t2112OutBlock":{"hname":"코스피200 F 202606","price":"996.95","change":"23.00","diff":"2.36","volume":133033,"jnilclose":"973.95","time":"154500","offerho1":"996.95","offerrem1":15,"bidho1":"996.75","bidrem1":1,"offerho2":"997.00","offerrem2":65,"bidho2":"996.70","bidrem2":1,"offerho3":"997.05","offerrem3":3,"bidho3":"996.65","bidrem3":1,"offerho4":"997.10","offerrem4":7,"bidho4":"996.50","bidrem4":1,"offerho5":"997.15","offerrem5":23,"bidho5":"996.35","bidrem5":1,"shcode":"A0166000"}
+}

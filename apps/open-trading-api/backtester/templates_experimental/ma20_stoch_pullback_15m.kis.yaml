@@ -1,0 +1,106 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 MA20 스토캐스틱 눌림목"
+  description: "15분봉에서 장기 EMA 위 상승 흐름을 유지한 종목이 20EMA 위로 복귀하면서 스토캐스틱 %K가 %D를 상향 돌파할 때 진입하는 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - pullback
+    - stochastic
+    - ema
+    - trend
+
+strategy:
+  id: ma20_stoch_pullback_15m
+  category: intraday
+
+  params:
+    pullback_period:
+      default: 20
+      min: 10
+      max: 80
+      type: int
+      description: "15분봉 눌림 구간에서 가격이 다시 올라타야 할 지지 EMA 기간"
+    trend_period:
+      default: 60
+      min: 20
+      max: 200
+      type: int
+      description: "15분봉 기준 큰 추세가 살아있는지 확인할 장기 EMA 기간"
+    k_period:
+      default: 14
+      min: 5
+      max: 30
+      type: int
+      description: "단기 되돌림 이후 반등 타이밍을 읽을 스토캐스틱 %K 기간"
+    d_period:
+      default: 3
+      min: 2
+      max: 10
+      type: int
+      description: "%K 신호를 완만하게 확인할 스토캐스틱 %D 기간"
+
+  indicators:
+    - id: ema
+      alias: pullback_ema
+      params:
+        period: $pullback_period
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: stochastic
+      alias: stoch_signal
+      params:
+        k_period: $k_period
+        d_period: $d_period
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: close
+        operator: greater_than
+        compare_to: pullback_ema
+      - indicator: stoch_signal
+        output: k
+        operator: cross_above
+        compare_to: stoch_signal
+        compare_output: d
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: close
+        operator: cross_below
+        compare_to: pullback_ema
+      - indicator: stoch_signal
+        output: k
+        operator: cross_below
+        compare_to: stoch_signal
+        compare_output: d
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 4.0
+  trailing_stop:
+    enabled: true
+    percent: 2.5
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:30"
+    allow_entry_before_hhmm: "14:45"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "15분 눌림 재가속 전략이라 개장 직후보다 오전 후반 이후 지지 확인 구간에서 더 설명력이 좋고, 종가 단일가 전에는 정리하는 편이 안정적입니다."

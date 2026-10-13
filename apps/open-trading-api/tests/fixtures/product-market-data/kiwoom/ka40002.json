@@ -1,0 +1,4 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/kiwoom-rest-api.xlsx","selector":"ka40002","broker_egress":false},
+  "stk_nm":"KODEX 200","etfobjt_idex_nm":"","wonju_pric":"10","etftxon_type":"보유기간과세","etntxon_type":"보유기간과세","return_code":0,"return_msg":"정상적으로 처리되었습니다"
+}

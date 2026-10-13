@@ -1,0 +1,68 @@
+version: "1.0"
+
+metadata:
+  name: "코스피 일봉 레짐 + 15분봉 진입"
+  description: "코스피 일봉이 20이평 위에 있을 때만 종목 15분봉 5/20 골든크로스로 진입하고, 15분봉 데드크로스로 청산하는 다시계열 최소 표본. LEAN/Rust 교차검증용."
+  author: "Claude"
+  tags:
+    - multi_timeframe
+    - xcheck
+
+strategy:
+  id: kospi_regime_15m_entry
+  category: intraday
+  version: 1
+  params:
+    kospi_ma_period:
+      type: int
+      default: 20
+      min: 1
+      max: 240
+      description: "코스피 일봉 레짐 이평 기간"
+    fast_period:
+      type: int
+      default: 5
+      min: 1
+      max: 120
+      description: "종목 15분봉 단기 이평"
+    slow_period:
+      type: int
+      default: 20
+      min: 1
+      max: 240
+      description: "종목 15분봉 장기 이평"
+
+  indicators:
+    - id: sma
+      alias: kospi_day_ma
+      params:
+        period: $kospi_ma_period
+    - id: sma
+      alias: ma_fast
+      params:
+        period: $fast_period
+    - id: sma
+      alias: ma_slow
+      params:
+        period: $slow_period
+
+  entry:
+    logic: AND
+    conditions:
+      # 레짐 필터 — 코스피 **일봉** 종가가 일봉 이평 위
+      - indicator: close
+        operator: greater_than
+        compare_to: kospi_day_ma
+        series_target: kospi
+        series_timeframe: 1d
+      # 신호 — 종목 15분봉 골든크로스(기본 구독이므로 series 표기 없음)
+      - indicator: ma_fast
+        operator: cross_above
+        compare_to: ma_slow
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: ma_fast
+        operator: cross_below
+        compare_to: ma_slow

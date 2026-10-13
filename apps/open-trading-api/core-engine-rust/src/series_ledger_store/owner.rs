@@ -1,0 +1,640 @@
+//! Process owner and nonqueued generation permits. A Tokio mutex alone cannot
+//! exclude another process; owner lock files are never replaced or unlinked.
+//! Guards keep the StoreHandle alive. Legacy and physical-v2 writers use
+//! different typed permits, both acquired before the existing CSV lock.
+
+use super::{
+    format::{self, Identity, OwnerManifestV2},
+    paths::{self, Dir},
+    reader, Caps, ErrorKind, Result, StoreError,
+};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, LazyLock, Mutex, Weak,
+    },
+};
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+pub type IdentityResolver = Arc<dyn Fn(&str) -> Option<Identity> + Send + Sync>;
+type OwnerRegistry = BTreeMap<(u64, u64), Weak<StoreHandle>>;
+static REGISTRY: LazyLock<Mutex<OwnerRegistry>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+pub(crate) struct Budget {
+    used: AtomicUsize,
+    limit: usize,
+}
+impl Budget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+        })
+    }
+    pub fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used.load(Ordering::Acquire))
+    }
+    pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Ticket> {
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                old.checked_add(bytes).filter(|n| *n <= self.limit)
+            })
+            .map_err(|_| StoreError::new(ErrorKind::CapacityExceeded, "retained memory budget"))?;
+        Ok(Ticket {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+pub(crate) struct Ticket {
+    budget: Arc<Budget>,
+    bytes: usize,
+}
+impl Ticket {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+    pub fn grow(&mut self, bytes: usize) -> Result<()> {
+        let next = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or_else(|| StoreError::new(ErrorKind::CapacityExceeded, "ticket overflow"))?;
+        let mut extra = self.budget.reserve(bytes)?;
+        self.bytes = next;
+        extra.bytes = 0;
+        Ok(())
+    }
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+pub struct StoreHandle {
+    pub(crate) root: Dir,
+    maintenance_root: String,
+    pub(crate) namespace: Dir,
+    pub(crate) uid: u32,
+    pub(crate) caps: Caps,
+    pub(crate) resolver: IdentityResolver,
+    lock: File,
+    owner_sha: String,
+    lease: Arc<RwLock<()>>,
+    startup_write_error: Mutex<Option<String>>,
+    recovery_pending: Mutex<BTreeMap<String, String>>,
+    pub(crate) metadata: Arc<Budget>,
+    pub(crate) transient: Arc<Budget>,
+    pub(crate) parse: Mutex<()>,
+    pub(crate) metadata_publication: Mutex<()>,
+    coordinate_locks: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
+    hot_projection_count: AtomicUsize,
+    _memory: Ticket,
+}
+impl StoreHandle {
+    pub fn open_owner(root: &Path, caps: &Caps, resolver: IdentityResolver) -> Result<Arc<Self>> {
+        Self::open_owner_inner(root, caps, resolver, true)
+    }
+    /// Mutation tools may join an installation but may not create OWNER or the
+    /// namespace. This keeps `inspect` and a typoed data root from normalizing
+    /// an unknown path into a writable installation.
+    pub fn open_existing_owner(
+        root: &Path,
+        caps: &Caps,
+        resolver: IdentityResolver,
+    ) -> Result<Arc<Self>> {
+        Self::open_owner_inner(root, caps, resolver, false)
+    }
+    fn open_owner_inner(
+        root: &Path,
+        caps: &Caps,
+        resolver: IdentityResolver,
+        create_installation: bool,
+    ) -> Result<Arc<Self>> {
+        let maintenance_root = std::fs::canonicalize(root)
+            .map_err(|e| StoreError::storage("canonical maintenance root", e))?
+            .to_string_lossy()
+            .into_owned();
+        let root = Dir::open_root(root)?;
+        let id = root.identity()?;
+        let mut registry = REGISTRY
+            .lock()
+            .map_err(|_| StoreError::new(ErrorKind::OwnerMismatch, "registry poisoned"))?;
+        registry.retain(|_, v| v.strong_count() > 0);
+        if let Some(handle) = registry.get(&id).and_then(Weak::upgrade) {
+            handle.assert_owner()?;
+            return Ok(handle);
+        }
+        let namespace = root.descend(paths::NAMESPACE, create_installation)?;
+        let uid = unsafe { libc::geteuid() };
+        let lock = namespace.regular("OWNER.lock", uid, create_installation)?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+            let io = std::io::Error::last_os_error();
+            let kind = if io.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                ErrorKind::OwnerBusy
+            } else {
+                ErrorKind::StorageUnavailable
+            };
+            return Err(StoreError {
+                kind,
+                detail: "flock OWNER.lock".into(),
+                io: Some(io),
+                missing_calendar_date: None,
+            });
+        }
+        let metadata = Budget::new(caps.max_metadata_lock_pin_cache_bytes);
+        let memory = metadata.reserve(std::mem::size_of::<Self>() + 4096)?;
+        let owner = match namespace.read("OWNER.json", uid, caps.max_metadata_root_bytes) {
+            Ok(file) => {
+                format::decode_owner(&file.bytes, caps)?;
+                file
+            }
+            Err(e) if e.is_not_found() => {
+                if !create_installation {
+                    return Err(StoreError::new(
+                        ErrorKind::OwnerMismatch,
+                        "existing installation has no owner manifest",
+                    ));
+                }
+                // Unknown pre-existing content is not an installation we may claim.
+                if !namespace.owner_shell_only()? {
+                    return Err(StoreError::new(
+                        ErrorKind::OwnerMismatch,
+                        "missing owner manifest in nonempty namespace",
+                    ));
+                }
+                let mut random = [0u8; 32];
+                let mut at = 0;
+                while at < random.len() {
+                    let n = unsafe {
+                        libc::getrandom(random[at..].as_mut_ptr().cast(), random.len() - at, 0)
+                    };
+                    if n < 0 {
+                        let io = std::io::Error::last_os_error();
+                        if io.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(StoreError::storage("installation entropy", io));
+                    }
+                    if n == 0 {
+                        return Err(StoreError::new(
+                            ErrorKind::StorageUnavailable,
+                            "empty installation entropy",
+                        ));
+                    }
+                    at += n as usize;
+                }
+                let doc = OwnerManifestV2 {
+                    physical_format_version: 2,
+                    installation_id: hex::encode(random),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                };
+                namespace.create_owner_manifest(&format::encode(&doc)?)?;
+                namespace.read("OWNER.json", uid, caps.max_metadata_root_bytes)?
+            }
+            Err(e) => return Err(e),
+        };
+        tracing::trace!(
+            dev = owner.dev,
+            inode = owner.inode,
+            "M2 owner manifest FD observed"
+        );
+        let handle = Arc::new(Self {
+            root,
+            maintenance_root,
+            namespace,
+            uid,
+            caps: caps.clone(),
+            resolver,
+            lock,
+            owner_sha: owner.sha256,
+            lease: Arc::new(RwLock::new(())),
+            startup_write_error: Mutex::new(None),
+            recovery_pending: Mutex::new(BTreeMap::new()),
+            metadata,
+            transient: Budget::new(caps.max_hot_transient_bytes),
+            parse: Mutex::new(()),
+            metadata_publication: Mutex::new(()),
+            coordinate_locks: Mutex::new(BTreeMap::new()),
+            hot_projection_count: AtomicUsize::new(0),
+            _memory: memory,
+        });
+        handle.assert_owner()?;
+        registry.insert(id, Arc::downgrade(&handle));
+        Ok(handle)
+    }
+    pub fn for_registered_root(root: &Path) -> Result<Arc<Self>> {
+        let id = Dir::open_root(root)?.identity()?;
+        let handle = REGISTRY
+            .lock()
+            .map_err(|_| StoreError::new(ErrorKind::OwnerMismatch, "registry poisoned"))?
+            .get(&id)
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| StoreError::new(ErrorKind::OwnerMismatch, "root is not registered"))?;
+        handle.assert_owner()?;
+        Ok(handle)
+    }
+    pub(crate) fn assert_owner(&self) -> Result<()> {
+        if self.root.descend(paths::NAMESPACE, false)?.identity()? != self.namespace.identity()? {
+            return Err(StoreError::new(
+                ErrorKind::OwnerMismatch,
+                "namespace replaced",
+            ));
+        }
+        let current = self.namespace.regular("OWNER.lock", self.uid, false)?;
+        let a = self
+            .lock
+            .metadata()
+            .map_err(|e| StoreError::storage("owner fstat", e))?;
+        let b = current
+            .metadata()
+            .map_err(|e| StoreError::storage("owner path fstat", e))?;
+        if a.dev() != b.dev() || a.ino() != b.ino() || a.nlink() != 1 {
+            return Err(StoreError::new(
+                ErrorKind::OwnerMismatch,
+                "owner lock inode changed",
+            ));
+        }
+        if self
+            .namespace
+            .read("OWNER.json", self.uid, self.caps.max_metadata_root_bytes)?
+            .sha256
+            != self.owner_sha
+        {
+            return Err(StoreError::new(
+                ErrorKind::OwnerMismatch,
+                "owner manifest changed",
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn shared(self: &Arc<Self>) -> Result<SharedLease> {
+        self.assert_owner()?;
+        let guard =
+            self.lease.clone().try_read_owned().map_err(|_| {
+                StoreError::new(ErrorKind::GenerationBusy, "generation exclusive held")
+            })?;
+        Ok(SharedLease {
+            handle: self.clone(),
+            _guard: guard,
+        })
+    }
+    pub fn try_read_view(self: &Arc<Self>) -> Result<reader::ReadView> {
+        reader::ReadView::open(self.shared()?)
+    }
+    fn maintenance_writer(&self) -> Result<crate::candle_store::collection_gate::Writer> {
+        crate::candle_store::collection_gate::writer(&self.maintenance_root)
+            .map_err(|e| StoreError::new(ErrorKind::GenerationBusy, e.to_string()))
+    }
+    pub fn try_legacy_write(self: &Arc<Self>) -> Result<LegacyWritePermit> {
+        self.check_startup_write()?;
+        let lease = self.shared()?;
+        let selection = reader::select(self)?;
+        match selection {
+            reader::StoreSelection::Legacy | reader::StoreSelection::NoStore => {
+                Ok(LegacyWritePermit {
+                    lease,
+                    _maintenance: self.maintenance_writer()?,
+                })
+            }
+            reader::StoreSelection::New => Err(StoreError::new(
+                ErrorKind::NewActiveReadOnly,
+                "new ACTIVE refuses old writer",
+            )),
+        }
+    }
+    pub fn try_new_write(self: &Arc<Self>) -> Result<NewWritePermit> {
+        self.check_startup_write()?;
+        let view = match reader::ReadView::open(self.shared()?) {
+            Ok(view) if view.selection() == reader::StoreSelection::New => view,
+            Ok(_) => {
+                return Err(StoreError::new(
+                    ErrorKind::NewActiveReadOnly,
+                    "physical-v2 writer requires ACTIVE",
+                ))
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(NewWritePermit {
+            view,
+            _maintenance: self.maintenance_writer()?,
+        })
+    }
+    pub fn try_runtime_write(self: &Arc<Self>) -> Result<RuntimeWritePermit> {
+        self.check_startup_write()?;
+        let view = self.try_read_view()?;
+        if view.selection() == reader::StoreSelection::New {
+            return Ok(RuntimeWritePermit::New(NewWritePermit {
+                view,
+                _maintenance: self.maintenance_writer()?,
+            }));
+        }
+        drop(view);
+        self.try_legacy_write().map(RuntimeWritePermit::Legacy)
+    }
+    pub fn try_exclusive(self: &Arc<Self>, purpose: ExclusivePurpose) -> Result<ExclusiveLease> {
+        self.check_startup_write()?;
+        self.assert_owner()?;
+        let guard = self.lease.clone().try_write_owned().map_err(|_| {
+            StoreError::new(
+                ErrorKind::GenerationBusy,
+                "shared generation holders remain",
+            )
+        })?;
+        if reader::select(self)? == reader::StoreSelection::New {
+            return Err(StoreError::new(
+                ErrorKind::NewActiveReadOnly,
+                "new ACTIVE refuses old exclusive writer",
+            ));
+        }
+        Ok(ExclusiveLease {
+            handle: self.clone(),
+            purpose,
+            _guard: guard,
+        })
+    }
+    pub fn try_tool_exclusive(
+        self: &Arc<Self>,
+        purpose: ToolExclusivePurpose,
+        expected_active: Option<&str>,
+    ) -> Result<ToolExclusiveLease> {
+        self.check_startup_write()?;
+        self.assert_owner()?;
+        let guard = self.lease.clone().try_write_owned().map_err(|_| {
+            StoreError::new(
+                ErrorKind::GenerationBusy,
+                "shared generation holders remain",
+            )
+        })?;
+        let actual =
+            match self
+                .namespace
+                .read("ACTIVE.json", self.uid, self.caps.max_metadata_root_bytes)
+            {
+                Ok(file) => Some(file.sha256),
+                Err(error) if error.is_not_found() => None,
+                Err(error) => return Err(error),
+            };
+        if actual.as_deref() != expected_active {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                format!(
+                    "expected ACTIVE {:?}, observed {:?}",
+                    expected_active, actual
+                ),
+            ));
+        }
+        Ok(ToolExclusiveLease {
+            handle: self.clone(),
+            purpose,
+            expected_active: actual,
+            _guard: guard,
+        })
+    }
+    #[allow(dead_code)] // Reader accounting diagnostics; exercised by actual fixture tests.
+    pub fn memory_usage(&self) -> (usize, usize) {
+        (
+            self.metadata.used.load(Ordering::Acquire),
+            self.transient.used.load(Ordering::Acquire),
+        )
+    }
+    pub(crate) fn block_startup_writes(&self, reason: String) {
+        *self
+            .startup_write_error
+            .lock()
+            .expect("startup write status") = Some(reason);
+    }
+    /// Process diagnostics mirror durable WAL state; only successful redo/commit
+    /// clears a coordinate. Read-only receipt observations cannot clear it.
+    pub(crate) fn set_projection_pending(&self, coordinate: &str, reason: Option<&str>) {
+        let mut pending = self.recovery_pending.lock().expect("projection status");
+        if let Some(reason) = reason {
+            if !pending.contains_key(coordinate) && pending.len() >= self.caps.max_series {
+                drop(pending);
+                self.block_startup_writes("recovery pending coordinate capacity exceeded".into());
+                return;
+            }
+            pending.insert(coordinate.to_owned(), reason.to_owned());
+        } else {
+            pending.remove(coordinate);
+        }
+    }
+    pub(crate) fn projection_pending(&self, coordinate: &str) -> bool {
+        self.recovery_pending
+            .lock()
+            .expect("projection status")
+            .contains_key(coordinate)
+    }
+    pub(crate) fn recovery_status(&self) -> serde_json::Value {
+        let pending = self.recovery_pending.lock().expect("projection status");
+        let mut reasons = BTreeMap::<&str, usize>::new();
+        for reason in pending.values() {
+            *reasons.entry(reason.as_str()).or_default() += 1;
+        }
+        serde_json::json!({"pending_count": pending.len(), "pending_reasons": reasons})
+    }
+    pub(crate) fn coordinate_lock(&self, coordinate: &str) -> Result<Arc<Mutex<()>>> {
+        let mut locks = self
+            .coordinate_locks
+            .lock()
+            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "coordinate locks poisoned"))?;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(coordinate).and_then(Weak::upgrade) {
+            return Ok(lock);
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(coordinate.to_owned(), Arc::downgrade(&lock));
+        Ok(lock)
+    }
+    pub(crate) fn check_startup_write(&self) -> Result<()> {
+        if let Some(reason) = &*self
+            .startup_write_error
+            .lock()
+            .map_err(|_| StoreError::new(ErrorKind::OwnerMismatch, "startup status poisoned"))?
+        {
+            return Err(StoreError::new(
+                ErrorKind::StorageUnavailable,
+                reason.clone(),
+            ));
+        }
+        Ok(())
+    }
+}
+pub(crate) struct SharedLease {
+    pub handle: Arc<StoreHandle>,
+    _guard: OwnedRwLockReadGuard<()>,
+}
+pub struct LegacyWritePermit {
+    _maintenance: crate::candle_store::collection_gate::Writer,
+    lease: SharedLease,
+}
+pub(crate) struct HotProjectionSlot {
+    handle: Arc<StoreHandle>,
+}
+impl Drop for HotProjectionSlot {
+    fn drop(&mut self) {
+        self.handle
+            .hot_projection_count
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+pub struct NewWritePermit {
+    _maintenance: crate::candle_store::collection_gate::Writer,
+    pub(crate) view: reader::ReadView,
+}
+impl NewWritePermit {
+    pub(crate) fn handle(&self) -> &Arc<StoreHandle> {
+        self.view.handle()
+    }
+    pub(crate) fn view(&self) -> &reader::ReadView {
+        &self.view
+    }
+    pub(crate) fn begin_hot_projection(&self) -> Result<HotProjectionSlot> {
+        let handle = self.handle();
+        handle
+            .hot_projection_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                (old < handle.caps.hot_projection_concurrency).then_some(old + 1)
+            })
+            .map_err(|_| {
+                StoreError::new(ErrorKind::GenerationBusy, "hot projection concurrency cap")
+            })?;
+        Ok(HotProjectionSlot {
+            handle: handle.clone(),
+        })
+    }
+    pub fn check_coordinate(&self, root: &Path, coordinate: &str) -> Result<Identity> {
+        let handle = self.handle();
+        // Admission can have been revoked after this permit was acquired (e.g.
+        // another writer's ACTIVE rename succeeded but its fsync failed).
+        handle.check_startup_write()?;
+        handle.assert_owner()?;
+        if Dir::open_root(root)?.identity()? != handle.root.identity()? {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "new permit root mismatch",
+            ));
+        }
+        if reader::select(handle)? != reader::StoreSelection::New {
+            return Err(StoreError::new(
+                ErrorKind::StorageUnavailable,
+                "ACTIVE disappeared during new write",
+            ));
+        }
+        let raw = handle.namespace.read(
+            "ACTIVE.json",
+            handle.uid,
+            handle.caps.max_metadata_root_bytes,
+        )?;
+        let (active, _) = format::decode_active(&raw.bytes, &handle.caps)?;
+        if self
+            .view
+            .active()
+            .is_none_or(|pinned| pinned.ledger_epoch != active.ledger_epoch)
+        {
+            return Err(StoreError::new(
+                ErrorKind::UnknownActivation,
+                "new permit epoch changed",
+            ));
+        }
+        reader::resolve(handle, coordinate)
+    }
+}
+pub enum RuntimeWritePermit {
+    Legacy(LegacyWritePermit),
+    New(NewWritePermit),
+}
+impl RuntimeWritePermit {
+    pub fn check_coordinate(&self, root: &Path, coordinate: &str) -> Result<Identity> {
+        match self {
+            Self::Legacy(permit) => permit.check_coordinate(root, coordinate),
+            Self::New(permit) => permit.check_coordinate(root, coordinate),
+        }
+    }
+}
+impl LegacyWritePermit {
+    pub(crate) fn clear_projection_pending(&self, coordinate: &str) {
+        self.lease.handle.set_projection_pending(coordinate, None);
+    }
+
+    pub fn check_coordinate(&self, root: &Path, coordinate: &str) -> Result<Identity> {
+        self.lease.handle.assert_owner()?;
+        if Dir::open_root(root)?.identity()? != self.lease.handle.root.identity()? {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "permit root mismatch",
+            ));
+        }
+        // Recheck ACTIVE immediately before caller write; never trust a permit
+        // after an unauthorized external activation/manifest replacement.
+        if reader::select(&self.lease.handle)? == reader::StoreSelection::New {
+            return Err(StoreError::new(
+                ErrorKind::NewActiveReadOnly,
+                "ACTIVE changed",
+            ));
+        }
+        reader::resolve(&self.lease.handle, coordinate)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExclusivePurpose {
+    BootstrapLegacy,
+    #[allow(dead_code)] // Explicit reconciliation API is retained for the later tool.
+    ReconcileLegacy,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolExclusivePurpose {
+    Activate,
+    Export,
+    ReconcilePhysical,
+}
+pub struct ToolExclusiveLease {
+    pub(crate) handle: Arc<StoreHandle>,
+    pub purpose: ToolExclusivePurpose,
+    expected_active: Option<String>,
+    _guard: OwnedRwLockWriteGuard<()>,
+}
+impl ToolExclusiveLease {
+    pub fn check_root(&self, root: &Path) -> Result<()> {
+        self.handle.assert_owner()?;
+        if Dir::open_root(root)?.identity()? != self.handle.root.identity()? {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "tool exclusive root mismatch",
+            ));
+        }
+        Ok(())
+    }
+    pub fn expected_active(&self) -> Option<&str> {
+        self.expected_active.as_deref()
+    }
+}
+pub struct ExclusiveLease {
+    handle: Arc<StoreHandle>,
+    pub purpose: ExclusivePurpose,
+    _guard: OwnedRwLockWriteGuard<()>,
+}
+impl ExclusiveLease {
+    pub(crate) fn check_root(&self, root: &Path) -> Result<()> {
+        if Dir::open_root(root)?.identity()? != self.handle.root.identity()? {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "exclusive root mismatch",
+            ));
+        }
+        self.recheck()?;
+        Ok(())
+    }
+    pub fn recheck(&self) -> Result<reader::StoreSelection> {
+        tracing::trace!(purpose=?self.purpose, "M2 exclusive admission recheck");
+        self.handle.assert_owner()?;
+        let s = reader::select(&self.handle)?;
+        if s == reader::StoreSelection::New {
+            return Err(StoreError::new(ErrorKind::NewActiveReadOnly, "new ACTIVE"));
+        }
+        Ok(s)
+    }
+}

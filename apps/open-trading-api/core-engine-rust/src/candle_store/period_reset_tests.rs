@@ -1,0 +1,327 @@
+use super::*;
+const C: &str = "candle-store/krx/W/005930.csv";
+// U28-E: every reset fixture owns its sibling backup directory too.
+pub(super) fn cleanup(root: &str) {
+    let sibling = bundle_root(root).unwrap().parent().unwrap().to_path_buf();
+    if sibling.exists() { fs::remove_dir_all(sibling).unwrap(); }
+    fs::remove_dir_all(root).unwrap();
+}
+pub(super) fn fixture() -> (String, Arc<crate::series_ledger_store::StoreHandle>) {
+    let root = std::env::temp_dir().join(format!("u28d-{}", crate::candle_wal::tx_id()));
+    let owner = crate::series_ledger_store::test_owner(&root);
+    let root = root.to_str().unwrap().to_string();
+    let rows = kis_rows(&root);
+    crate::candle_wal::merge(
+        &owner.try_legacy_write().unwrap(),
+        &root,
+        &Path::new(&root).join(C),
+        rows,
+        "W",
+        crate::candle_wal::MergeMode::Upsert,
+    )
+    .unwrap();
+    (root, owner)
+}
+fn kis_rows(root: &str) -> Vec<crate::candle_csv::Row> {
+    crate::candle_provenance::attribute_with(
+        root,
+        C,
+        &[Candle::new(1788739200, 100., 101., 99., 100., 10.)],
+        "W",
+        vec![crate::candle_ingestion::ProviderProof {
+            provider: "kis".into(),
+            endpoint_tr: "FHKST03010100".into(),
+            request_hash: crate::candle_csv::sha(b"u28d request"),
+            raw_response: "{}".into(),
+            response_hash: crate::candle_csv::sha(b"{}"),
+            response_at: "2026-09-14T00:00:00Z".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap()
+}
+#[test]
+fn u28d_copy_failure_keeps_original_and_rejects_other_coordinates() {
+    let (root, _owner) = fixture();
+    let path = Path::new(&root).join(C);
+    let before = fs::read(&path).unwrap();
+    let dest = bundle_root(&root)
+        .unwrap()
+        .join("copy-fail")
+        .join(crate::candle_csv::sha(C.as_bytes()));
+    crate::backfill_util::create_parent(&dest).unwrap();
+    fs::write(&dest, b"not a directory").unwrap();
+    assert!(reset(&root, "copy-fail", &[C.into()]).is_err());
+    assert_eq!(fs::read(path).unwrap(), before);
+    for c in [
+        "candle-store/krx/D/005930.csv",
+        "candle-store/nasdaq/W/AAPL.csv",
+        "candle-store/krx/1m/005930.csv",
+        "candle-store/investor-flow/W/005930.csv",
+        "candle-store/krx/W/../005930.csv",
+    ] {
+        assert!(reset(&root, "reject", &[c.into()]).is_err());
+    }
+    assert!(validate_coordinate("candle-store/index/krx/Y/999.csv").is_ok());
+    cleanup(&root);
+}
+#[test]
+fn u28d_legacy_restart_before_after_delete_and_projection_failure() {
+    for stop in ["before_delete", "after_delete", "projection"] {
+        let (root, owner) = fixture();
+        let canonical = Path::new(&root).join(C);
+        let bytes = fs::read(&canonical).unwrap();
+        assert!(reset_steps(&root, "restart", &[C.into()], |s| {
+            if s == stop {
+                anyhow::bail!("injected {stop}")
+            }
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(canonical.exists(), stop == "before_delete");
+        assert!(check_ready(&root, C).is_err());
+        assert!(
+            crate::candle_wal::for_each_migration_recovery(&root, 1_000_000, 10, |_| Ok(()))
+                .is_err()
+        );
+        crate::candle_wal::recover_all(&root).unwrap();
+        assert!(!canonical.exists());
+        assert!(!crate::candle_wal::wal_path(&root, C).exists());
+        let view = owner.try_read_view().unwrap();
+        assert!(view
+            .legacy_full()
+            .unwrap()
+            .series
+            .iter()
+            .find(|s| s.store_ref == C)
+            .unwrap()
+            .dates
+            .is_empty());
+        drop(view);
+        assert_eq!(
+            fs::read(
+                bundle_root(&root)
+                    .unwrap()
+                    .join("restart")
+                    .join(crate::candle_csv::sha(C.as_bytes()))
+                    .join("canonical.csv")
+            )
+            .unwrap(),
+            bytes
+        );
+        // Completed reset must never delete a later KIS commit or its WAL.
+        crate::candle_wal::merge(
+            &owner.try_legacy_write().unwrap(),
+            &root,
+            &canonical,
+            kis_rows(&root),
+            "W",
+            crate::candle_wal::MergeMode::Upsert,
+        )
+        .unwrap();
+        let new_wal = fs::read(crate::candle_wal::wal_path(&root, C)).unwrap();
+        reset(&root, "restart", &[C.into()]).unwrap();
+        crate::candle_wal::recover_all(&root).unwrap();
+        assert_eq!(fs::read(&canonical).unwrap(), bytes);
+        assert_eq!(
+            fs::read(crate::candle_wal::wal_path(&root, C)).unwrap(),
+            new_wal
+        );
+        cleanup(&root);
+    }
+}
+#[test]
+fn u28d_old_queue_and_journal_invalidated_without_budget_or_d_changes() {
+    let (root, _owner) = fixture();
+    let mut progress = UpdateProgress {
+        coordinate_checkpoint: true,
+        campaign_id: "old".into(),
+        kis_calls_used: 40,
+        ..Default::default()
+    };
+    let mut old = UpdateCoordinateState {
+        venue: "krx".into(),
+        symbol: "005930".into(),
+        timeframe: "W".into(),
+        kis_pages: Some(kis_pages::Journal::new("W", "20260901", "20260930").unwrap()),
+        kis_physical_calls: 17,
+        ..Default::default()
+    };
+    old.kis_pages.as_mut().unwrap().cursor.start += 86400; // pre-U28 partial-bucket journal
+    progress.coordinates.insert("old-w".into(), old.clone());
+    let tasks = vec![UpdateTask {
+        venue: "krx".into(),
+        code: "005930".into(),
+        period: "W".into(),
+        key: "krx:005930:W".into(),
+        catch_up: None,
+    }];
+    progress.frozen_work_ref = crate::candle_due::freeze_work(&root, &tasks).unwrap();
+    let journal = store_dir(&root)
+        .join("update-coordinates")
+        .join(crate::candle_csv::sha(b"old"))
+        .join("old.json");
+    crate::backfill_util::write_atomic(
+        &journal,
+        &serde_json::json!({
+            "revision": 3, "id": "old-w", "state": old, "task_key": "krx:005930:W", "failure": null,
+            "alerts": {}, "fallback_counts": {}, "stopped_because": "", "updated_at": ""
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let d = UpdateCoordinateState {
+        timeframe: "D".into(),
+        kis_physical_calls: 23,
+        ..Default::default()
+    };
+    progress.coordinates.insert("other-d".into(), d.clone());
+    crate::backfill_util::write_atomic(
+        &update_progress_path(&root),
+        &serde_json::to_string(&progress).unwrap(),
+    )
+    .unwrap();
+    let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
+    let key = crate::data_integrity_ledger::wal_ingestion_key(&root, C).unwrap();
+    service.register(key, "consumer_store_miss").unwrap();
+    let requests_path = Path::new(&root).join("candle-ingestion/requests.json");
+    let mut queued: serde_json::Value =
+        serde_json::from_slice(&fs::read(&requests_path).unwrap()).unwrap();
+    queued["requests"][0]["checkpoint"]["cursor"] = "old-partial-window".into();
+    queued["requests"][0]["attempt"] = 9.into();
+    let id = queued["requests"][0]["request_id"].as_str().unwrap();
+    let staging = Path::new(&root)
+        .join("candle-ingestion/staging")
+        .join(format!("{id}.csv"));
+    crate::backfill_util::write_atomic(&staging, "old LS staging").unwrap();
+    crate::backfill_util::write_atomic(&requests_path, &queued.to_string()).unwrap();
+    reset(&root, "state", &[C.into()]).unwrap();
+    let after = parallel_update::load(&root).unwrap();
+    assert!(after.coordinates["old-w"].kis_pages.is_none());
+    assert_eq!(after.coordinate_revision, 3);
+    assert!(!staging.exists());
+    assert!(
+        crate::candle_due::thaw_work::<Vec<UpdateTask>>(&root, &after.frozen_work_ref)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(after.coordinates["old-w"].kis_physical_calls, 17);
+    assert_eq!(after.kis_calls_used, 40);
+    assert_eq!(
+        serde_json::to_value(&after.coordinates["other-d"]).unwrap(),
+        serde_json::to_value(d).unwrap()
+    );
+    let reopened = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
+    let requests = reopened.snapshot();
+    assert_eq!(
+        requests[0].state,
+        crate::candle_ingestion::RequestState::Failed
+    );
+    assert!(!requests[0].error.as_ref().unwrap().resumable);
+    assert!(requests[0].checkpoint.cursor.is_empty());
+    assert_eq!(requests[0].attempt, 9);
+    let (new_id, _) = reopened
+        .register(requests[0].key.clone(), "consumer_store_miss")
+        .unwrap();
+    assert_ne!(new_id, requests[0].request_id);
+    cleanup(&root);
+}
+
+#[test]
+fn u28d_f1_bundle_uses_reimport_volume_and_shared_state_once() {
+    let (root, _owner) = fixture();
+    let canonical_root = fs::canonicalize(&root).unwrap();
+    let volume = canonical_root.with_file_name(format!(
+        "{}-kis-reimport", canonical_root.file_name().unwrap().to_str().unwrap()
+    ));
+    assert_eq!(bundle_root(&root).unwrap(), volume.join("period-reset"));
+    assert!(!bundle_root(&root).unwrap().starts_with(canonical_root.join("candle-store")));
+    let compose = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../docker-compose.yml"));
+    assert!(compose.contains("DATA_ROOT: /app/data"));
+    assert!(compose.contains("${KIS_REIMPORT_DATA_DIR:-./data/kis-reimport}:/app/data-kis-reimport"));
+    let update = serde_json::to_string(&UpdateProgress::default()).unwrap();
+    let backfill = serde_json::to_string(&BackfillProgress::default()).unwrap();
+    let requests = "{\"schema_version\":3,\"requests\":[]}";
+    let requests_path = Path::new(&root).join("candle-ingestion/requests.json");
+    for (path, body) in [(update_progress_path(&root), update.as_str()),
+        (progress_path(&root), backfill.as_str()), (requests_path, requests)] {
+        crate::backfill_util::write_atomic(&path, body).unwrap();
+    }
+    let other = "candle-store/krx/W/000660.csv";
+    reset(&root, "shared", &[C.into(), other.into()]).unwrap();
+    let run = bundle_root(&root).unwrap().join("shared");
+    let saved = fs::read(run.join("shared.json")).unwrap();
+    let files: BTreeMap<String, String> = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(files.len(), 4);
+    assert_eq!(files["update.json"], update);
+    assert_eq!(files["backfill.json"], backfill);
+    assert_eq!(files["requests.json"], requests);
+    for c in [C, other] {
+        let dir = run.join(crate::candle_csv::sha(c.as_bytes()));
+        for name in files.keys() { assert!(!dir.join(name).exists()); }
+    }
+    crate::backfill_util::write_atomic(&update_progress_path(&root), "{}").unwrap();
+    reset(&root, "shared", &[C.into(), other.into()]).unwrap();
+    assert_eq!(fs::read(run.join("shared.json")).unwrap(), saved);
+    cleanup(&root);
+    assert!(!volume.exists());
+}
+
+#[test]
+fn u28d_f1_copy_hash_mismatch_preserves_original() {
+    let (root, _owner) = fixture();
+    let path = Path::new(&root).join(C);
+    let original = fs::read(&path).unwrap();
+    let tmp = bundle_root(&root).unwrap().join("hash")
+        .join(crate::candle_csv::sha(C.as_bytes())).join("canonical.copying");
+    let error = reset_steps(&root, "hash", &[C.into()], |s| {
+        if s == "after_copy" && tmp.exists() { fs::write(&tmp, b"torn copy")?; }
+        Ok(())
+    }).unwrap_err();
+    assert!(error.to_string().contains("reset copy hash mismatch"), "{error}");
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Intent);
+    cleanup(&root);
+}
+
+#[test]
+fn u28d_f1_copied_conflict_preserves_new_canonical() {
+    let (root, _owner) = fixture();
+    let path = Path::new(&root).join(C);
+    assert!(reset_steps(&root, "conflict", &[C.into()], |s| {
+        anyhow::ensure!(s != "before_delete", "injected before_delete");
+        Ok(())
+    }).is_err());
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Copied);
+    fs::write(&path, b"new canonical must survive").unwrap();
+    let error = reset(&root, "conflict", &[C.into()]).unwrap_err();
+    assert!(error.to_string().contains("reset canonical conflict"), "{error}");
+    assert_eq!(fs::read(path).unwrap(), b"new canonical must survive");
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Copied);
+    cleanup(&root);
+}
+
+#[test]
+fn u28d_f1_unsettled_reset_only_skips_its_coordinate() {
+    // Opus B2 experiment: a failed projection must not abort the whole plan.
+    let (root, _owner) = fixture();
+    let now = DateTime::parse_from_rfc3339("2026-09-28T12:00:00Z").unwrap().with_timezone(&Utc);
+    let mk = |code: &str| UpdateTask { venue: "krx".into(), code: code.into(),
+        period: "W".into(), key: format!("krx:{code}:W"), catch_up: None };
+    let mut both = vec![mk("000660"), mk("005930")];
+    period_completion::plan(&root, &mut both, now.date_naive(), now).unwrap();
+    let healthy = both[0].catch_up.as_ref().unwrap().clone();
+    assert!(both[1].catch_up.is_some());
+    assert!(reset_steps(&root, "stuck", &[C.into()], |s| {
+        anyhow::ensure!(s != "projection", "injected projection");
+        Ok(())
+    }).is_err());
+    // Reuse the tasks to also prove a stale plan for the blocked coordinate clears.
+    period_completion::plan(&root, &mut both, now.date_naive(), now).unwrap();
+    assert!(both[1].catch_up.is_none());
+    let after = both[0].catch_up.as_ref().unwrap();
+    assert_eq!(after.start, healthy.start);
+    assert_eq!(after.allowed, healthy.allowed);
+    assert!(check_ready(&root, C).is_err());
+    cleanup(&root);
+}

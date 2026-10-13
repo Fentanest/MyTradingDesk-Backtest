@@ -1,0 +1,81 @@
+{
+  "schema_version": 2,
+  "writer_revision": "n14-holiday-observation-writer-v1",
+  "generated_at": "2026-09-27T00:00:00+00:00",
+  "entries": [
+    {
+      "basis": "confirmed",
+      "market": "kr",
+      "venue": "krx",
+      "date": "20260923",
+      "state": "confirmed_open",
+      "source": "ls:kr-index-three-way-intersection",
+      "proof": {
+        "proof_id": "fec14c62d960e8fc360b867a14234dd24b21baeb437f645b32c1914b22d590ad",
+        "kind": "ls_kr_index_three_way_intersection",
+        "provider_record_refs": [],
+        "raw_response_refs": [],
+        "request_hashes": [],
+        "response_hashes": [],
+        "end_proofs": [],
+        "source_refs": [
+          "candle-store/index/krx/D/001.csv",
+          "candle-store/index/krx/D/101.csv",
+          "candle-store/index/krx/D/301.csv"
+        ],
+        "source_row_hashes": [
+          "6ed35833b24ac9a5a46a803d7f30a1d8356058477345a28fde59475142a7467a",
+          "83197fe805d76458c82f052a5e0cc7b20b35db0199b1123125e76fa67ed20540",
+          "b309449f6cc5abc754fd1ad75fcbb6c30be37706c3b98166466c2b5cec9e352d"
+        ]
+      }
+    },
+    {
+      "basis": "rule_projected",
+      "market": "kr",
+      "venue": "nxt",
+      "date": "20260923",
+      "state": "rule_projected_open",
+      "source": "nxt:rule-projected",
+      "proof": {
+        "proof_id": "e29bcc1a4bfdf2fd162aa2526bf6252f7fd38e8587c1f854c8c6c6b3fa71cea7",
+        "kind": "nxt_rule_projected_open",
+        "provider_record_refs": [
+          "nxt-archiver/calendar-proofs/8129fd7058b226e92968e1857d44bc46f663dad9c18bb12ee3786bb61a31aca3.json"
+        ],
+        "raw_response_refs": [
+          "nxt-archiver/calendar-raw/145ca9a93a9eb7cfc1822dfcabce4f84dc487f7107ea5d4c9f94de3eb07df7aa.json",
+          "nxt-archiver/calendar-raw/28c06708162ac28146fdb60bc6c2a3fac14f053a51f1d9edda82c4df86bf6f5e.json",
+          "nxt-archiver/calendar-raw/2ff57010b4d3032a2fd931aede7e037688a9d7fa43639eb6ca42c457a972113e.json",
+          "nxt-archiver/calendar-raw/3fef15bb4be22ec7e6b566868230625ea01f3a9bc1cb9f943d56f99a2d693000.json",
+          "nxt-archiver/calendar-raw/df0b7ddb851444c1bba6d54c071cfccfb97456358daf2bc550e7f9423131f9fa.json"
+        ],
+        "request_hashes": [],
+        "response_hashes": [
+          "145ca9a93a9eb7cfc1822dfcabce4f84dc487f7107ea5d4c9f94de3eb07df7aa",
+          "28c06708162ac28146fdb60bc6c2a3fac14f053a51f1d9edda82c4df86bf6f5e",
+          "2ff57010b4d3032a2fd931aede7e037688a9d7fa43639eb6ca42c457a972113e",
+          "3fef15bb4be22ec7e6b566868230625ea01f3a9bc1cb9f943d56f99a2d693000",
+          "df0b7ddb851444c1bba6d54c071cfccfb97456358daf2bc550e7f9423131f9fa"
+        ],
+        "end_proofs": [
+          "rule_projection"
+        ],
+        "source_refs": [
+          "nxt-archiver/calendar-raw/145ca9a93a9eb7cfc1822dfcabce4f84dc487f7107ea5d4c9f94de3eb07df7aa.json",
+          "nxt-archiver/calendar-raw/28c06708162ac28146fdb60bc6c2a3fac14f053a51f1d9edda82c4df86bf6f5e.json",
+          "nxt-archiver/calendar-raw/2ff57010b4d3032a2fd931aede7e037688a9d7fa43639eb6ca42c457a972113e.json",
+          "nxt-archiver/calendar-raw/3fef15bb4be22ec7e6b566868230625ea01f3a9bc1cb9f943d56f99a2d693000.json",
+          "nxt-archiver/calendar-raw/df0b7ddb851444c1bba6d54c071cfccfb97456358daf2bc550e7f9423131f9fa.json"
+        ],
+        "source_row_hashes": [
+          "145ca9a93a9eb7cfc1822dfcabce4f84dc487f7107ea5d4c9f94de3eb07df7aa",
+          "28c06708162ac28146fdb60bc6c2a3fac14f053a51f1d9edda82c4df86bf6f5e",
+          "2ff57010b4d3032a2fd931aede7e037688a9d7fa43639eb6ca42c457a972113e",
+          "3fef15bb4be22ec7e6b566868230625ea01f3a9bc1cb9f943d56f99a2d693000",
+          "df0b7ddb851444c1bba6d54c071cfccfb97456358daf2bc550e7f9423131f9fa"
+        ]
+      }
+    }
+  ]
+}

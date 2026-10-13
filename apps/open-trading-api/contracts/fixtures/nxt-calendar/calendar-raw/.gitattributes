@@ -1,0 +1,3 @@
+# N1 reviewed HTTP/PDF evidence is addressed by its exact response bytes.
+# Keep upstream CRLF/whitespace intact; text normalization or merges break SHA.
+*.json binary

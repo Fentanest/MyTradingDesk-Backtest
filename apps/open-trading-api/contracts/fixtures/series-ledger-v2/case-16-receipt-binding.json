@@ -1,0 +1,13 @@
+{
+  "synthetic": true,
+  "reader_id": "16",
+  "scenarios": [
+    "missing",
+    "epoch",
+    "tx",
+    "new_sha",
+    "projection_digest",
+    "same_epoch_new_root"
+  ],
+  "full_m2_id_complete": false
+}

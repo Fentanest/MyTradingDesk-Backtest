@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh MyTradingDesk Backtest LS egress DNS and container allowlists
+Requires=mytradingdesk-backtest-ls-egress-bootstrap.service
+After=mytradingdesk-backtest-ls-egress-bootstrap.service docker.service network-online.target
+Wants=network-online.target
+OnFailure=mytradingdesk-backtest-ls-egress-alert@%n.service
+StartLimitIntervalSec=60s
+StartLimitBurst=6
+
+[Service]
+Type=oneshot
+TimeoutStartSec=45s
+Restart=on-failure
+RestartSec=5s
+Environment=LS_EGRESS_FIREWALL_STATE_GID=1000
+ExecStart=/home/better0101/projects/mytradingdesk-backtest/scripts/enforce-ls-egress-firewall.sh --apply

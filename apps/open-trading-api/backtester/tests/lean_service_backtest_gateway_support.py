@@ -1,0 +1,8 @@
+from __future__ import annotations
+
+from lean_service_backtest_market_gateway_support import FakeMarketDataGatewayMixin
+from lean_service_backtest_strategy_gateway_support import FakeStrategyYamlGatewayMixin
+
+
+class FakeGateway(FakeStrategyYamlGatewayMixin, FakeMarketDataGatewayMixin):
+    pass

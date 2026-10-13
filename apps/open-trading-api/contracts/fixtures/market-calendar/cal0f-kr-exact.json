@@ -1,0 +1,655 @@
+{
+  "schema_version": 1,
+  "note": "CAL-0f: production read-only copies 20260922-25 preserve original record/raw bytes and hashes; schema key whitelist verified. Remaining cases are local mutations. No network or credentials.",
+  "cases": [
+    {
+      "id": "prod-20260922",
+      "date": "20260922",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260922.json",
+      "before_state": "unverified",
+      "expected_state": "confirmed_open",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260922.json": "{\n  \"schema_version\": 2,\n  \"provider\": \"kis\",\n  \"market\": \"kr\",\n  \"venue\": \"krx\",\n  \"date\": \"20260922\",\n  \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\",\n  \"tr\": \"CTCA0903R\",\n  \"request\": {\n    \"BASS_DT\": \"20260922\",\n    \"CTX_AREA_FK\": \"\",\n    \"CTX_AREA_NK\": \"\"\n  },\n  \"request_hash\": \"dd2d2067a71fea8ee28ca9b986dd649378fb9007f8dac238d86dd8f7ebf0f643\",\n  \"attempted_at\": \"2026-09-21T15:11:03.997484804Z\",\n  \"http_status\": 200,\n  \"provider_code\": \"0\",\n  \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\",\n  \"tr_cont\": \"M\",\n  \"tr_cont_key\": \"\",\n  \"expected_out_blocks\": [\n    \"output\"\n  ],\n  \"observed_out_blocks\": [\n    \"output\"\n  ],\n  \"schema_ok\": false,\n  \"completed\": false,\n  \"rows_total\": 24,\n  \"exact_positive_rows\": 0,\n  \"days\": [\n    {\n      \"date\": \"20260922\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260923\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260924\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260925\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260926\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260927\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260928\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260929\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260930\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261001\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261002\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261003\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261004\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261005\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261006\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261007\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261008\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261009\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261010\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261011\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261012\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261013\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261014\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261015\",\n      \"opnd_yn\": \"Y\"\n    }\n  ],\n  \"response_hash\": \"67f065455da8c6c99f42f72df9bd99e44cfa6802a651bcb80804f12780a723f7\",\n  \"raw_response_ref\": \"shared/market-calendar/provider-raw/67f065455da8c6c99f42f72df9bd99e44cfa6802a651bcb80804f12780a723f7.json\",\n  \"error_class\": \"incomplete_continuation\",\n  \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"\n}\n",
+        "shared/market-calendar/provider-raw/67f065455da8c6c99f42f72df9bd99e44cfa6802a651bcb80804f12780a723f7.json": "{\"ctx_area_nk\":\"20261015            \",\"ctx_area_fk\":\"20260922            \",\"output\":[{\"bass_dt\":\"20260922\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260923\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260922",
+        "state": "confirmed_open",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "5530447cf324908e32867219752fc294d8ec4f0295e6dbd24e1fac96ad13ee1f",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260922.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/67f065455da8c6c99f42f72df9bd99e44cfa6802a651bcb80804f12780a723f7.json"
+          ],
+          "request_hashes": [
+            "dd2d2067a71fea8ee28ca9b986dd649378fb9007f8dac238d86dd8f7ebf0f643"
+          ],
+          "response_hashes": [
+            "67f065455da8c6c99f42f72df9bd99e44cfa6802a651bcb80804f12780a723f7"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260922"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "prod-20260923",
+      "date": "20260923",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260923.json",
+      "before_state": "unverified",
+      "expected_state": "confirmed_open",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260923.json": "{\n  \"schema_version\": 2,\n  \"provider\": \"kis\",\n  \"market\": \"kr\",\n  \"venue\": \"krx\",\n  \"date\": \"20260923\",\n  \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\",\n  \"tr\": \"CTCA0903R\",\n  \"request\": {\n    \"BASS_DT\": \"20260923\",\n    \"CTX_AREA_FK\": \"\",\n    \"CTX_AREA_NK\": \"\"\n  },\n  \"request_hash\": \"fa5f9972f603ed3bf996e3f0a31923c8dab74ee650e3a11cfac555805249c489\",\n  \"attempted_at\": \"2026-09-22T15:01:54.431561545Z\",\n  \"http_status\": 200,\n  \"provider_code\": \"0\",\n  \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\",\n  \"tr_cont\": \"M\",\n  \"tr_cont_key\": \"\",\n  \"expected_out_blocks\": [\n    \"output\"\n  ],\n  \"observed_out_blocks\": [\n    \"output\"\n  ],\n  \"schema_ok\": false,\n  \"completed\": false,\n  \"rows_total\": 24,\n  \"exact_positive_rows\": 0,\n  \"days\": [\n    {\n      \"date\": \"20260923\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260924\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260925\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260926\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260927\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260928\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260929\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260930\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261001\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261002\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261003\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261004\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261005\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261006\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261007\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261008\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261009\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261010\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261011\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261012\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261013\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261014\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261015\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261016\",\n      \"opnd_yn\": \"Y\"\n    }\n  ],\n  \"response_hash\": \"e82b4121f7c01971786e28b9cf030534cc206b963f01f7c310421b31c85d68da\",\n  \"raw_response_ref\": \"shared/market-calendar/provider-raw/e82b4121f7c01971786e28b9cf030534cc206b963f01f7c310421b31c85d68da.json\",\n  \"error_class\": \"incomplete_continuation\",\n  \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"\n}\n",
+        "shared/market-calendar/provider-raw/e82b4121f7c01971786e28b9cf030534cc206b963f01f7c310421b31c85d68da.json": "{\"ctx_area_nk\":\"20261016            \",\"ctx_area_fk\":\"20260923            \",\"output\":[{\"bass_dt\":\"20260923\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260923",
+        "state": "confirmed_open",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "3bd569e414ed50b449de6a99668a4ff1a934fb1996bc1895534f376b87d08ea3",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260923.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/e82b4121f7c01971786e28b9cf030534cc206b963f01f7c310421b31c85d68da.json"
+          ],
+          "request_hashes": [
+            "fa5f9972f603ed3bf996e3f0a31923c8dab74ee650e3a11cfac555805249c489"
+          ],
+          "response_hashes": [
+            "e82b4121f7c01971786e28b9cf030534cc206b963f01f7c310421b31c85d68da"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260923"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "prod-20260924",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "confirmed_closed",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\n  \"schema_version\": 2,\n  \"provider\": \"kis\",\n  \"market\": \"kr\",\n  \"venue\": \"krx\",\n  \"date\": \"20260924\",\n  \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\",\n  \"tr\": \"CTCA0903R\",\n  \"request\": {\n    \"BASS_DT\": \"20260924\",\n    \"CTX_AREA_FK\": \"\",\n    \"CTX_AREA_NK\": \"\"\n  },\n  \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\",\n  \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\",\n  \"http_status\": 200,\n  \"provider_code\": \"0\",\n  \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\",\n  \"tr_cont\": \"M\",\n  \"tr_cont_key\": \"\",\n  \"expected_out_blocks\": [\n    \"output\"\n  ],\n  \"observed_out_blocks\": [\n    \"output\"\n  ],\n  \"schema_ok\": false,\n  \"completed\": false,\n  \"rows_total\": 24,\n  \"exact_positive_rows\": 0,\n  \"days\": [\n    {\n      \"date\": \"20260924\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260925\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260926\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260927\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260928\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260929\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260930\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261001\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261002\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261003\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261004\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261005\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261006\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261007\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261008\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261009\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261010\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261011\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261012\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261013\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261014\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261015\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261016\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261017\",\n      \"opnd_yn\": \"N\"\n    }\n  ],\n  \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\",\n  \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\",\n  \"error_class\": \"incomplete_continuation\",\n  \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"\n}\n",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "confirmed_closed",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "fe4cacaf87cd3feec65054d88188a8e40163e78362c8eb8d3665d9bb4d194a19",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "prod-20260925",
+      "date": "20260925",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260925.json",
+      "before_state": "unverified",
+      "expected_state": "confirmed_closed",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260925.json": "{\n  \"schema_version\": 2,\n  \"provider\": \"kis\",\n  \"market\": \"kr\",\n  \"venue\": \"krx\",\n  \"date\": \"20260925\",\n  \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\",\n  \"tr\": \"CTCA0903R\",\n  \"request\": {\n    \"BASS_DT\": \"20260925\",\n    \"CTX_AREA_FK\": \"\",\n    \"CTX_AREA_NK\": \"\"\n  },\n  \"request_hash\": \"67a29f78d09751f41f2f0215eac6d6aa5f178a05a425dac3de0a9edb34eb4ca4\",\n  \"attempted_at\": \"2026-09-24T15:08:30.379263361Z\",\n  \"http_status\": 200,\n  \"provider_code\": \"0\",\n  \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\",\n  \"tr_cont\": \"M\",\n  \"tr_cont_key\": \"\",\n  \"expected_out_blocks\": [\n    \"output\"\n  ],\n  \"observed_out_blocks\": [\n    \"output\"\n  ],\n  \"schema_ok\": false,\n  \"completed\": false,\n  \"rows_total\": 24,\n  \"exact_positive_rows\": 0,\n  \"days\": [\n    {\n      \"date\": \"20260925\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260926\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260927\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20260928\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260929\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20260930\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261001\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261002\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261003\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261004\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261005\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261006\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261007\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261008\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261009\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261010\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261011\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261012\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261013\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261014\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261015\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261016\",\n      \"opnd_yn\": \"Y\"\n    },\n    {\n      \"date\": \"20261017\",\n      \"opnd_yn\": \"N\"\n    },\n    {\n      \"date\": \"20261018\",\n      \"opnd_yn\": \"N\"\n    }\n  ],\n  \"response_hash\": \"dc902c62fa3819abd141fba9feed5353bdcd4ae636a0b2956fb899c91ed6729f\",\n  \"raw_response_ref\": \"shared/market-calendar/provider-raw/dc902c62fa3819abd141fba9feed5353bdcd4ae636a0b2956fb899c91ed6729f.json\",\n  \"error_class\": \"incomplete_continuation\",\n  \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"\n}\n",
+        "shared/market-calendar/provider-raw/dc902c62fa3819abd141fba9feed5353bdcd4ae636a0b2956fb899c91ed6729f.json": "{\"ctx_area_nk\":\"20261018            \",\"ctx_area_fk\":\"20260925            \",\"output\":[{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261018\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260925",
+        "state": "confirmed_closed",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "af41d110745417fac490ecd1f6c6d38e2522d799d562f8d58a6597ea5f340213",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260925.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/dc902c62fa3819abd141fba9feed5353bdcd4ae636a0b2956fb899c91ed6729f.json"
+          ],
+          "request_hashes": [
+            "67a29f78d09751f41f2f0215eac6d6aa5f178a05a425dac3de0a9edb34eb4ca4"
+          ],
+          "response_hashes": [
+            "dc902c62fa3819abd141fba9feed5353bdcd4ae636a0b2956fb899c91ed6729f"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260925"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "other-date-only",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"66ac30157f3417b5336607ad79f9a6cbcc481daf4cd9d9d7eb7ea73dc8560f2c\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/66ac30157f3417b5336607ad79f9a6cbcc481daf4cd9d9d7eb7ea73dc8560f2c.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/66ac30157f3417b5336607ad79f9a6cbcc481daf4cd9d9d7eb7ea73dc8560f2c.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "65d4f273958ba7432da77258698d70fa25f9c5ab0d5ea34dac54da63502fcc2f",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/66ac30157f3417b5336607ad79f9a6cbcc481daf4cd9d9d7eb7ea73dc8560f2c.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "66ac30157f3417b5336607ad79f9a6cbcc481daf4cd9d9d7eb7ea73dc8560f2c"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "exact-not-first",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "confirmed_closed",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"f4b1a2912b996e29dff35327d1a0cf6307ecf377cf778e0578e1127992523a0b\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/f4b1a2912b996e29dff35327d1a0cf6307ecf377cf778e0578e1127992523a0b.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/f4b1a2912b996e29dff35327d1a0cf6307ecf377cf778e0578e1127992523a0b.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "confirmed_closed",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "3ae1827be53dae7170d9a0c4c368b7012abebb26342e82014c82dd88f3b891b6",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/f4b1a2912b996e29dff35327d1a0cf6307ecf377cf778e0578e1127992523a0b.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "f4b1a2912b996e29dff35327d1a0cf6307ecf377cf778e0578e1127992523a0b"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "duplicate-conflict",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"6cdada885364c2560f39a6114a3d3d389b745fe6bbc9d78796a83dd7fc042d75\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/6cdada885364c2560f39a6114a3d3d389b745fe6bbc9d78796a83dd7fc042d75.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/6cdada885364c2560f39a6114a3d3d389b745fe6bbc9d78796a83dd7fc042d75.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "10288369eaa060129a09ed4de95fac62120a5e4a30a0ce509b55b95b81234913",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/6cdada885364c2560f39a6114a3d3d389b745fe6bbc9d78796a83dd7fc042d75.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "6cdada885364c2560f39a6114a3d3d389b745fe6bbc9d78796a83dd7fc042d75"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "malformed-other-row",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"808d4e2e294a57d4c409048d1f2e1c0797bcd827b5e41819a6c439e851ad88da\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/808d4e2e294a57d4c409048d1f2e1c0797bcd827b5e41819a6c439e851ad88da.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/808d4e2e294a57d4c409048d1f2e1c0797bcd827b5e41819a6c439e851ad88da.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"?\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "5ad83f08bcb4c1f48f6b473b39bf2b90798a63bf9e795d72a7d86c6f7b17e3d8",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/808d4e2e294a57d4c409048d1f2e1c0797bcd827b5e41819a6c439e851ad88da.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "808d4e2e294a57d4c409048d1f2e1c0797bcd827b5e41819a6c439e851ad88da"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "request-date-mismatch",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260925\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"67a29f78d09751f41f2f0215eac6d6aa5f178a05a425dac3de0a9edb34eb4ca4\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "1e27a6e141269af5766abd6b5b130243a0d37d88f5c7b81b5391fed75bb78a32",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "67a29f78d09751f41f2f0215eac6d6aa5f178a05a425dac3de0a9edb34eb4ca4"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "continuation-cursor",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"cursor\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"0df8936491cfde30485af00ed0ef071c4c47c37b9e554bb9ba040c713ca7abd9\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "7646ae9abfa29481b1bae987d6c9da1748a94a9bf822e94ca37578740ba65c8c",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "0df8936491cfde30485af00ed0ef071c4c47c37b9e554bb9ba040c713ca7abd9"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "http-error",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 500, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "fe4cacaf87cd3feec65054d88188a8e40163e78362c8eb8d3665d9bb4d194a19",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "transport-error",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\", \"error_class\": \"provider_or_transport\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "fe4cacaf87cd3feec65054d88188a8e40163e78362c8eb8d3665d9bb4d194a19",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "raw-tamper",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"} "
+      },
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "fe4cacaf87cd3feec65054d88188a8e40163e78362c8eb8d3665d9bb4d194a19",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "cached-days-tamper",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "confirmed_closed",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "confirmed_closed",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "fe4cacaf87cd3feec65054d88188a8e40163e78362c8eb8d3665d9bb4d194a19",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "terminal-closed",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "confirmed_closed",
+      "files": {
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": true, \"completed\": true, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\", \"error_class\": \"\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "confirmed_closed",
+        "source": "kis:CTCA0903R/opnd_yn",
+        "proof": {
+          "proof_id": "fe4cacaf87cd3feec65054d88188a8e40163e78362c8eb8d3665d9bb4d194a19",
+          "kind": "kis_ctca0903r_opnd_yn",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "kis:20260924"
+          ],
+          "source_row_hashes": []
+        }
+      }
+    },
+    {
+      "id": "index-open-conflict",
+      "date": "20260924",
+      "record_ref": "shared/market-calendar/provider-cache/kis-kr/20260924.json",
+      "before_state": "unverified",
+      "expected_state": "unverified",
+      "files": {
+        "candle-store/index/krx/D/001.csv": "1790208000,1,1,1,1,1\n",
+        "candle-store/index/krx/D/101.csv": "1790208000,1,1,1,1,1\n",
+        "candle-store/index/krx/D/301.csv": "1790208000,1,1,1,1,1\n",
+        "shared/market-calendar/provider-cache/kis-kr/20260924.json": "{\"schema_version\": 2, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260924\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"request\": {\"BASS_DT\": \"20260924\", \"CTX_AREA_FK\": \"\", \"CTX_AREA_NK\": \"\"}, \"request_hash\": \"e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2\", \"attempted_at\": \"2026-09-23T15:13:07.07739693Z\", \"http_status\": 200, \"provider_code\": \"0\", \"provider_message\": \"조회가 계속됩니다..다음버튼을 Click 하십시오.\", \"tr_cont\": \"M\", \"tr_cont_key\": \"\", \"expected_out_blocks\": [\"output\"], \"observed_out_blocks\": [\"output\"], \"schema_ok\": false, \"completed\": false, \"rows_total\": 24, \"exact_positive_rows\": 0, \"days\": [{\"date\": \"20260924\", \"opnd_yn\": \"N\"}, {\"date\": \"20260925\", \"opnd_yn\": \"N\"}, {\"date\": \"20260926\", \"opnd_yn\": \"N\"}, {\"date\": \"20260927\", \"opnd_yn\": \"N\"}, {\"date\": \"20260928\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260929\", \"opnd_yn\": \"Y\"}, {\"date\": \"20260930\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261001\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261002\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261003\", \"opnd_yn\": \"N\"}, {\"date\": \"20261004\", \"opnd_yn\": \"N\"}, {\"date\": \"20261005\", \"opnd_yn\": \"N\"}, {\"date\": \"20261006\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261007\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261008\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261009\", \"opnd_yn\": \"N\"}, {\"date\": \"20261010\", \"opnd_yn\": \"N\"}, {\"date\": \"20261011\", \"opnd_yn\": \"N\"}, {\"date\": \"20261012\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261013\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261014\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261015\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261016\", \"opnd_yn\": \"Y\"}, {\"date\": \"20261017\", \"opnd_yn\": \"N\"}], \"response_hash\": \"2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json\", \"error_class\": \"incomplete_continuation\", \"error\": \"KIS KR calendar advertised another page; one-call daily policy forbids continuation\"}",
+        "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json": "{\"ctx_area_nk\":\"20261017            \",\"ctx_area_fk\":\"20260924            \",\"output\":[{\"bass_dt\":\"20260924\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260925\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260926\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260927\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20260928\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260929\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20260930\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261001\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261002\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261003\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261004\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261005\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261006\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261007\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261008\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261009\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261010\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261011\",\"wday_dvsn_cd\":\"01\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"},{\"bass_dt\":\"20261012\",\"wday_dvsn_cd\":\"02\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261013\",\"wday_dvsn_cd\":\"03\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261014\",\"wday_dvsn_cd\":\"04\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261015\",\"wday_dvsn_cd\":\"05\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261016\",\"wday_dvsn_cd\":\"06\",\"bzdy_yn\":\"Y\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"Y\",\"sttl_day_yn\":\"Y\"},{\"bass_dt\":\"20261017\",\"wday_dvsn_cd\":\"07\",\"bzdy_yn\":\"N\",\"tr_day_yn\":\"Y\",\"opnd_yn\":\"N\",\"sttl_day_yn\":\"N\"}],\"rt_cd\":\"0\",\"msg_cd\":\"KIOK0500\",\"msg1\":\"조회가 계속됩니다..다음버튼을 Click 하십시오.                                   \"}"
+      },
+      "index_open": true,
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260924",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "2f22b849e9dd221310fa35c990561450c9ea639f0e5083537d31823f4560ff2d",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260924.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168.json"
+          ],
+          "request_hashes": [
+            "e70aed432cae89280b775f85876c51956c814110eed2f1264f7c8e91c2f259b2"
+          ],
+          "response_hashes": [
+            "2c4e1f9aa8e59dd0a9d257b31fb4145fd4e2f254bf5e76072aa8d4fd13ec3168"
+          ],
+          "end_proofs": [],
+          "source_refs": [
+            "candle-store/index/krx/D/001.csv",
+            "candle-store/index/krx/D/101.csv",
+            "candle-store/index/krx/D/301.csv",
+            "kis:20260924"
+          ],
+          "source_row_hashes": [
+            "cbf7d5d72e86512501710bd492c13462d1c7dc75d3a3a06f64f463f287da1229"
+          ]
+        }
+      }
+    }
+  ]
+}

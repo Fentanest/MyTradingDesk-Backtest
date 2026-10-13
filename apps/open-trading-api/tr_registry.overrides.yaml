@@ -1,0 +1,108 @@
+# Manual corrections for tools/build_tr_registry.py output.
+# Add entries keyed by "<category>.<slug>" to override parsed metadata.
+#
+# Example:
+# domestic_stock.inquire_price:
+#   owner: go-gateway
+#   params:
+#     - name: FID_INPUT_ISCD
+#       source: fid_input_iscd
+#
+# param_overrides preserves the gateway's pre-Track-9 optional-query contract
+# in the registry input without hiding parameters added by later source syncs.
+domestic_stock.investor_trade_by_stock_daily:
+  param_overrides:
+    FID_ORG_ADJ_PRC: {required: false}
+    FID_ETC_CLS_CODE: {required: false}
+domestic_stock.comp_interest:
+  tr_id:
+    real: HHPST070200C0
+    paper: ""
+    paper_inferred: false
+  preflight: domesticStockCompInterestPreflight
+domestic_stock.order_cash:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["ord_dv"]
+    description: "매수/매도( ord_dv )에 따라 현금주문 TR_ID가 동적으로 선택됩니다."
+domestic_stock.order_credit:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["ord_dv"]
+    description: "매수/매도( ord_dv )에 따라 신용주문 TR_ID가 동적으로 선택됩니다."
+domestic_stock.order_resv_rvsecncl:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["ord_dv"]
+    description: "예약 정정/취소는 ord_dv 에 따라 정정용/취소용 TR_ID가 달라집니다."
+overseas_stock.daytime_order:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["ord_dv"]
+    description: "해외주식 주간주문은 ord_dv 에 따라 매수/매도 TR_ID가 달라집니다."
+overseas_stock.dailyprice:
+  param_overrides:
+    AUTH: {required: false}
+overseas_stock.inquire_asking_price:
+  param_overrides:
+    AUTH: {required: false}
+overseas_stock.inquire_ccnl:
+  param_overrides:
+    PDNO: {required: false}
+    ORD_DT: {required: false}
+    ORD_GNO_BRNO: {required: false}
+    ODNO: {required: false}
+overseas_stock.inquire_nccs:
+  tr_id:
+    real: TTTS3018R
+    paper: VTTS3018R
+    paper_inferred: false
+  param_overrides:
+    CTX_AREA_FK200: {required: false}
+    CTX_AREA_NK200: {required: false}
+overseas_stock.inquire_time_itemchartprice:
+  param_overrides:
+    AUTH: {required: false}
+    NEXT: {required: false}
+    FILL: {required: false}
+    KEYB: {required: false}
+overseas_stock.order:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["ovrs_excg_cd", "ord_dv"]
+    description: "해외주식 주문은 거래소와 매수/매도에 따라 TR_ID가 동적으로 선택됩니다."
+    tr_id_matrix:
+      us:
+        buy: {real: "TTTT1002U", paper: "VTTT1002U"}
+        sell: {real: "TTTT1006U", paper: "VTTT1001U"}
+overseas_stock.price:
+  param_overrides:
+    AUTH: {required: false}
+overseas_stock.price_detail:
+  param_overrides:
+    AUTH: {required: false}
+overseas_stock.order_resv:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["nat_dv", "ord_dv"]
+    description: "해외주식 예약주문은 국가군과 매수/매도에 따라 TR_ID가 동적으로 선택됩니다."
+overseas_stock.order_resv_ccnl:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["mode"]
+    description: "해외주식 예약취소는 실전/모의 mode 에 따라 TR_ID가 동적으로 선택됩니다."
+overseas_futureoption.order_rvsecncl:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["ord_dv"]
+    description: "해외선물옵션 정정/취소는 ord_dv 에 따라 TR_ID가 동적으로 선택됩니다."
+domestic_futureoption.order:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["day_dv", "ord_dv", "mode"]
+    description: "국내선물옵션 주문은 주/야간, 매수/매도, mode 에 따라 TR_ID가 동적으로 선택됩니다."
+domestic_futureoption.order_rvsecncl:
+  routing:
+    dynamic_tr_id: true
+    selector_fields: ["day_dv", "ord_dv", "mode"]
+    description: "국내선물옵션 정정/취소는 주/야간, 정정/취소, mode 에 따라 TR_ID가 동적으로 선택됩니다."

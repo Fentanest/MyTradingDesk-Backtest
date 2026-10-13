@@ -1,0 +1,149 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "file": "src/candle_wal.rs",
+      "symbol": "migration_has_prepared_abort",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: migration WAL의 prepared abort 복구 상태를 판별한다.",
+      "release_condition": "M2-DC-01에서 migration recovery가 이 판별을 사용해 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/cleanup.rs",
+      "symbol": "CleanupIntent",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: ledger cleanup 의도를 내구 상태로 표현한다.",
+      "release_condition": "M2-DC-01에서 production cleanup 상태기가 배선되어 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/cleanup.rs",
+      "symbol": "allowed",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: cleanup 전이 허용 조건을 검사한다.",
+      "release_condition": "M2-DC-01에서 production cleanup 상태기가 배선되어 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/cleanup.rs",
+      "symbol": "intent_path",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: cleanup intent의 고정 저장 경로를 만든다.",
+      "release_condition": "M2-DC-01에서 production cleanup 상태기가 배선되어 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/cleanup.rs",
+      "symbol": "prepare_and_unlink",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: unlink 전에 cleanup intent를 준비한다.",
+      "release_condition": "M2-DC-01에서 production cleanup 상태기가 배선되어 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/cleanup.rs",
+      "symbol": "resume",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: 중단된 cleanup intent를 재개한다.",
+      "release_condition": "M2-DC-01에서 production cleanup recovery가 배선되어 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/owner.rs",
+      "symbol": "purpose, expected_active",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: reconcile permit의 목적과 예상 active identity를 보관한다.",
+      "release_condition": "M2-DC-01에서 physical reconcile 소비자가 필드를 사용해 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/owner.rs",
+      "symbol": "expected_active",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: permit가 고정한 active identity를 조회한다.",
+      "release_condition": "M2-DC-01에서 physical reconcile 소비자가 메서드를 사용해 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/owner.rs",
+      "symbol": "ReconcilePhysical",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: physical reconcile 목적을 owner 상태기에 전달한다.",
+      "release_condition": "M2-DC-01에서 physical reconcile 경로가 variant를 생성해 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/series_ledger_store/paths.rs",
+      "symbol": "unlink_inode",
+      "code": "dead_code",
+      "owner": "M2-후속",
+      "purpose": "backlog M2-DC-01: cleanup이 검증된 inode만 unlink하도록 제한한다.",
+      "release_condition": "M2-DC-01에서 production cleanup이 inode fence를 사용해 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/historical_reader.rs",
+      "symbol": "HistoricalCacheMetrics",
+      "code": "dead_code",
+      "owner": "W-F4",
+      "purpose": "도입 ff51c969(N7-F/N13 F4): historical cache 예산 계측 결과를 표현한다.",
+      "release_condition": "W-F4가 합산 예산 하네스와 운영 계측 소비자를 배선해 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/historical_reader.rs",
+      "symbol": "metrics",
+      "code": "dead_code",
+      "owner": "W-F4",
+      "purpose": "도입 ff51c969(N7-F/N13 F4): historical cache의 현재 예산 계측을 읽는다.",
+      "release_condition": "W-F4가 합산 예산 하네스와 운영 계측 소비자를 배선해 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/provider_finality.rs",
+      "symbol": "Final",
+      "code": "dead_code",
+      "owner": "N17",
+      "purpose": "도입 ff51c969(N17): 공급자 정정 종료 증명이 생길 때 사용할 닫힌 finality variant다.",
+      "release_condition": "N17 공급자 fixture가 정정 종료를 증명하고 소비자가 Final을 생성해 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/provider_minute_cache.rs",
+      "symbol": "metrics",
+      "code": "dead_code",
+      "owner": "N16-D1",
+      "purpose": "도입 ff51c969(N16-D1): bounded provider minute cache의 계측을 읽는다.",
+      "release_condition": "N16-D1 운영 계측 소비자가 cache metrics를 읽어 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/candle_cache_budget.rs",
+      "symbol": "CacheBudgetMetrics",
+      "code": "dead_code",
+      "owner": "W-F4",
+      "purpose": "통합 3차 W-F4: 합산 캔들 캐시 예산의 resident·pin·축출 계측값을 표현한다.",
+      "release_condition": "운영 계측 소비자가 합산 예산 metrics를 읽어 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "src/candle_cache_budget.rs",
+      "symbol": "metrics",
+      "code": "dead_code",
+      "owner": "W-F4",
+      "purpose": "통합 3차 W-F4: 합산 캔들 캐시의 현재 예산과 축출 상태를 하네스에 제공한다.",
+      "release_condition": "운영 계측 소비자가 합산 예산 metrics를 읽어 진단이 사라지면 삭제한다."
+    },
+    {
+      "file": "tools/../src/candle.rs",
+      "symbol": "KST_OFFSET_SECONDS",
+      "code": "dead_code",
+      "owner": "W-F4",
+      "purpose": "통합 3차 W-F4: release 하네스가 production candle 모듈을 직접 포함할 때 시간 변환 상수가 해당 target에서만 미사용이다.",
+      "release_condition": "하네스가 crate API를 사용해 production candle 모듈을 직접 포함하지 않게 되면 삭제한다."
+    },
+    {
+      "file": "tools/../src/candle.rs",
+      "symbol": "kst_naive_to_epoch",
+      "code": "dead_code",
+      "owner": "W-F4",
+      "purpose": "통합 3차 W-F4: release 하네스가 production candle 모듈을 직접 포함할 때 KST 변환 함수가 해당 target에서만 미사용이다.",
+      "release_condition": "하네스가 crate API를 사용해 production candle 모듈을 직접 포함하지 않게 되면 삭제한다."
+    }
+  ]
+}

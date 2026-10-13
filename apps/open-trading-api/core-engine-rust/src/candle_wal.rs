@@ -1,0 +1,2885 @@
+//! M2: typed runtime permits precede mutation and dispatch to exactly one ledger writer.
+//! Pure frame decoding is shared; legacy repair requires old admission, while an
+//! active physical-v2 store settles a proven committed prior WAL before PREPARE.
+//! N7-D coordinate WAL. The canonical CSV rename is the only commit point.
+//! Proof -> synced unique CSV -> synced PREPARE -> rename + directory sync ->
+//! synced COMMIT -> N1 series-date projection -> APPLIED. APPLIED is only a redo
+//! optimization, never permission to skip canonical/evidence validation.
+//! A torn final frame may be removed; a valid frame after damage proves middle
+//! corruption and isolates only this coordinate. Blind JSONL tail salvage and a
+//! second coverage ledger were rejected. No provider client is owned here.
+//! P0: startup visits WAL coordinates only. Hash and row validation share one
+//! canonical read; reopening the file doubles recovery I/O and can validate a
+//! different file generation from the one whose SHA matched PREPARE.
+//! The root generation remains pinned for the full startup scan, but immutable
+//! metadata pages are released after each WAL coordinate so a dense journal set
+//! cannot turn the page cache into an unbounded full-metadata scan.
+//! N7-F readers also observe a process-local commit generation at the canonical
+//! rename point. Per-symbol content/stat polling was rejected: durable directory
+//! generations cover cycle boundaries, while this counter closes an in-cycle race.
+
+use crate::candle_csv::{sha, Row};
+use crate::series_ledger_store::{
+    ErrorKind, LegacyWritePermit, NewWritePermit, ProjectionCheck, ReadView, RuntimeWritePermit,
+    StoreError, StoreHandle, StoreSelection,
+};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock, Mutex,
+    },
+};
+
+pub mod write_admission {
+    //! N15-F admission precedes any OHLCV extraction or filesystem mutation.
+    //! Purpose survives provider attribution, merging and the final WAL check.
+    //! This is a closed set of input types, not a source-string allowlist.
+    use crate::{
+        candle::Candle, candle_csv::Row,
+        us_candle_store::session_display_candle::SessionDisplayCandle,
+    };
+    use anyhow::{bail, Result};
+    use std::borrow::Cow;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WritePurpose {
+        ProviderCollection,
+        StoredRows,
+        DisplayOnly,
+    }
+
+    mod sealed {
+        pub trait StoredElement {}
+        impl StoredElement for crate::candle::Candle {}
+        impl StoredElement for crate::candle_csv::Row {}
+    }
+
+    pub trait StoredElement: sealed::StoredElement + Clone {
+        const IS_CANDLE: bool;
+    }
+    impl StoredElement for Candle {
+        const IS_CANDLE: bool = true;
+    }
+    impl StoredElement for Row {
+        const IS_CANDLE: bool = false;
+    }
+
+    enum Input<'a, T: StoredElement> {
+        Persistent(Cow<'a, [T]>),
+        DisplayOnly(&'a SessionDisplayCandle),
+    }
+
+    /// Fields are private: callers cannot relabel a display as provider or legacy.
+    pub struct WriteInput<'a, T: StoredElement> {
+        purpose: WritePurpose,
+        pub(crate) replace_image: bool,
+        input: Input<'a, T>,
+    }
+
+    impl<'a, T: StoredElement> From<Cow<'a, [T]>> for WriteInput<'a, T> {
+        fn from(rows: Cow<'a, [T]>) -> Self {
+            Self {
+                replace_image: false,
+                purpose: if T::IS_CANDLE {
+                    WritePurpose::ProviderCollection
+                } else {
+                    WritePurpose::StoredRows
+                },
+                input: Input::Persistent(rows),
+            }
+        }
+    }
+    impl<'a, T: StoredElement> From<&'a [T]> for WriteInput<'a, T> {
+        fn from(rows: &'a [T]) -> Self {
+            Cow::Borrowed(rows).into()
+        }
+    }
+    impl<'a, T: StoredElement> From<&'a Vec<T>> for WriteInput<'a, T> {
+        fn from(rows: &'a Vec<T>) -> Self {
+            rows.as_slice().into()
+        }
+    }
+    impl<'a, T: StoredElement, const N: usize> From<&'a [T; N]> for WriteInput<'a, T> {
+        fn from(rows: &'a [T; N]) -> Self {
+            rows.as_slice().into()
+        }
+    }
+    impl<T: StoredElement> From<Vec<T>> for WriteInput<'_, T> {
+        fn from(rows: Vec<T>) -> Self {
+            Cow::<[T]>::Owned(rows).into()
+        }
+    }
+    impl<'a, T: StoredElement> From<&'a SessionDisplayCandle> for WriteInput<'a, T> {
+        fn from(display: &'a SessionDisplayCandle) -> Self {
+            Self {
+                replace_image: false,
+                purpose: WritePurpose::DisplayOnly,
+                input: Input::DisplayOnly(display),
+            }
+        }
+    }
+
+    impl<'a, T: StoredElement> WriteInput<'a, T> {
+        pub(super) fn admit(&self) -> Result<&[T]> {
+            match (&self.purpose, &self.input) {
+                (_, Input::DisplayOnly(display)) => bail!(
+                    "display_only: {} {:?} cannot enter candle storage",
+                    display.identity.symbol,
+                    display.bar_kind
+                ),
+                (WritePurpose::DisplayOnly, _) => bail!("display_only: write purpose refused"),
+                (WritePurpose::ProviderCollection, Input::Persistent(rows)) => Ok(rows),
+                (WritePurpose::StoredRows, Input::Persistent(rows)) if !T::IS_CANDLE => Ok(rows),
+                (WritePurpose::StoredRows, _) => bail!("write purpose/input type mismatch"),
+            }
+        }
+
+        /// Only an admitted input can carry its purpose through an internal row
+        /// transformation. It never extracts OHLCV from a display object.
+        pub(super) fn with_rows(&self, rows: Vec<Row>) -> Result<WriteInput<'static, Row>> {
+            self.admit()?;
+            Ok(WriteInput {
+                purpose: self.purpose,
+                replace_image: self.replace_image,
+                input: Input::Persistent(Cow::Owned(rows)),
+            })
+        }
+
+        pub(super) fn take_rows(&mut self) -> Result<Vec<T>> {
+            self.admit()?;
+            match &mut self.input {
+                Input::Persistent(rows) => Ok(std::mem::take(rows).into_owned()),
+                Input::DisplayOnly(_) => unreachable!("admission rejected display"),
+            }
+        }
+    }
+
+    // US admission needs the same checks before creating provenance files.
+    impl WriteInput<'_, Candle> {
+        pub(crate) fn candles(&self) -> Result<&[Candle]> {
+            self.admit()
+        }
+        pub(crate) fn attributed(&self, rows: Vec<Row>) -> Result<WriteInput<'static, Row>> {
+            self.with_rows(rows)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn n15_r2_purpose_and_input_are_independent_guards() {
+            let rows = vec![Row::legacy(Candle::new(1, 1.0, 1.0, 1.0, 1.0, 0.0))];
+            let input = WriteInput {
+                replace_image: false,
+                purpose: WritePurpose::DisplayOnly,
+                input: Input::Persistent(Cow::Owned(rows)),
+            };
+            assert!(input
+                .admit()
+                .unwrap_err()
+                .to_string()
+                .contains("display_only"));
+            let mismatch: WriteInput<'_, Candle> = WriteInput {
+                replace_image: false,
+                purpose: WritePurpose::StoredRows,
+                input: Input::Persistent(Cow::Borrowed(&[])),
+            };
+            assert!(mismatch
+                .admit()
+                .unwrap_err()
+                .to_string()
+                .contains("mismatch"));
+        }
+    }
+}
+use write_admission::WriteInput;
+
+const MAGIC: &[u8; 4] = b"NCW2";
+const HEADER: usize = 40;
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Keep the cause prefix for diagnostics without echoing an unbounded input value.
+pub(crate) fn bounded_error_chain(error: &anyhow::Error) -> String {
+    const LIMIT: usize = 512;
+    let chain = format!("{error:#}");
+    if chain.len() <= LIMIT {
+        return chain;
+    }
+    let mut end = LIMIT - 3;
+    while !chain.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &chain[..end])
+}
+
+/// Attached only before the WAL callback starts. `committed=false` alone is
+/// insufficient: rename can succeed before COMMIT append/fsync fails.
+#[derive(Debug)]
+pub(crate) struct CalendarProjectionPreflight {
+    pub missing_date: chrono::NaiveDate,
+}
+
+impl std::fmt::Display for CalendarProjectionPreflight {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("calendar_projection_unavailable_before_prepare")
+    }
+}
+fn calendar_projection_preflight(
+    error: &anyhow::Error,
+    wal_started: bool,
+) -> Option<CalendarProjectionPreflight> {
+    if wal_started {
+        return None;
+    }
+    let cause = error.downcast_ref::<StoreError>()?;
+    if cause.kind != ErrorKind::StorageUnavailable || cause.io.is_some() {
+        return None;
+    }
+    Some(CalendarProjectionPreflight {
+        missing_date: cause.missing_calendar_date?,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COMMIT_FAULT: std::cell::RefCell<Option<(PathBuf, StoreError)>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// Process-local notification for readers holding a frozen evaluation snapshot.
+/// Filesystem directory generations remain the durable proof across restarts.
+static COMMIT_GENERATIONS: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+// Admission recovery must follow the committed file, not a sibling in its directory.
+static FILE_COMMIT_GENERATIONS: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn file_commit_generation(path: &Path) -> u64 {
+    FILE_COMMIT_GENERATIONS
+        .lock()
+        .unwrap()
+        .get(path)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub fn commit_generation(directory: &Path) -> u64 {
+    COMMIT_GENERATIONS
+        .lock()
+        .unwrap()
+        .get(directory)
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(crate) fn publish_commit(path: &Path) {
+    let Some(directory) = path.parent() else {
+        return;
+    };
+    let mut generations = COMMIT_GENERATIONS.lock().unwrap();
+    let generation = generations.entry(directory.to_path_buf()).or_default();
+    *generation = generation.wrapping_add(1);
+    let mut files = FILE_COMMIT_GENERATIONS.lock().unwrap();
+    let generation = files.entry(path.to_path_buf()).or_default();
+    *generation = generation.wrapping_add(1);
+}
+tokio::task_local! { static COLLECTION_INTENT: String; }
+pub(crate) async fn collection_scope<T>(
+    intent: String,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    COLLECTION_INTENT.scope(intent, future).await
+}
+fn collection_tx_id() -> String {
+    let fresh = tx_id();
+    COLLECTION_INTENT
+        .try_with(|intent| {
+            if intent.is_empty() {
+                fresh.clone()
+            } else {
+                format!("{intent}--{fresh}")
+            }
+        })
+        .unwrap_or(fresh)
+}
+
+/// Startup replay must have settled WAL/projection before this is consulted.
+/// Match the exact durable attempt, canonical bytes and provenance, including an
+/// identical-content rewrite. Pre-existing rows or another writer are not proof.
+pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Result<bool> {
+    if intent.is_empty() {
+        return Ok(false);
+    }
+    let c = coordinate(root, path)?;
+    if !is_committed(root, &c) {
+        return Ok(false);
+    }
+    let bytes = fs::read(wal_path(root, &c))?;
+    let mut at = 0;
+    let mut last = None;
+    while let Some((record, next)) = frame(&bytes, at) {
+        if let Record::Prepare { tx_id, new_sha, .. } = record {
+            last = Some((tx_id, new_sha));
+        }
+        at = next;
+    }
+    let Some((tx, expected)) = last else {
+        return Ok(false);
+    };
+    if !tx.starts_with(&format!("{intent}--")) || file_sha(path)?.as_deref() != Some(&expected) {
+        return Ok(false);
+    }
+    let rows = crate::candle_csv::read(path)?;
+    crate::candle_provenance::verify(root, &c, &rows)?;
+    Ok(true)
+}
+
+pub fn tx_id() -> String {
+    format!(
+        "{}-{}-{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+pub use crate::backfill_util::create_parent;
+
+pub fn write_synced(path: &Path, body: &[u8]) -> Result<()> {
+    create_parent(path)?;
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(body)?;
+    file.sync_all()?;
+    crate::backfill_util::sync_parent(path)
+}
+fn directory(root: &str) -> PathBuf {
+    Path::new(root).join("candle-ingestion/wal")
+}
+pub(crate) fn wal_path(root: &str, coordinate: &str) -> PathBuf {
+    directory(root).join(format!("{}.wal", sha(coordinate.as_bytes())))
+}
+pub fn coordinate(root: &str, path: &Path) -> Result<String> {
+    let relative = path.strip_prefix(root)?;
+    if relative
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        || !relative.starts_with("candle-store")
+    {
+        bail!("invalid WAL coordinate");
+    }
+    Ok(relative.to_string_lossy().into_owned())
+}
+fn canonical(root: &str, c: &str) -> Result<PathBuf> {
+    let p = Path::new(root).join(c);
+    coordinate(root, &p)?;
+    Ok(p)
+}
+fn marker(path: &Path) -> PathBuf {
+    path.with_extension("csv.recovery-conflict")
+}
+pub fn readable(path: &Path) -> bool {
+    if marker(path).exists() { return false; }
+    if let Some(store) = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store")) {
+        if let Some(root) = store.parent().and_then(Path::to_str) {
+            return coordinate(root, path).and_then(|c| crate::candle_store::period_reset::check_ready(root, &c)).is_ok();
+        }
+    }
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
+enum Record {
+    Prepare {
+        tx_id: String,
+        coordinate: String,
+        old_sha: Option<String>,
+        new_sha: String,
+        proof_ids: Vec<String>,
+        temp_name: String,
+        #[serde(default)]
+        replace_image: bool,
+    },
+    Commit {
+        tx_id: String,
+    },
+    Abort {
+        tx_id: String,
+    },
+    Applied {
+        tx_id: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MigrationPlan {
+    pub tx_id: String,
+    pub coordinate: String,
+    pub new_sha: String,
+    pub rows: Vec<Row>,
+    pub applied: bool,
+    pub replace_image: bool,
+    wal: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum MigrationRecovery {
+    PreparedAbort { tx_id: String, coordinate: String },
+    Committed(MigrationPlan),
+}
+fn append(path: &Path, record: &Record) -> Result<()> {
+    #[cfg(test)]
+    if matches!(record, Record::Commit { .. }) {
+        let fault = COMMIT_FAULT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(root, _)| path.starts_with(root))
+            {
+                slot.take().map(|(_, error)| error)
+            } else {
+                None
+            }
+        });
+        if let Some(error) = fault {
+            return Err(error.into());
+        }
+    }
+    create_parent(path)?;
+    let payload = serde_json::to_vec(record)?;
+    if payload.len() > MAX_FRAME {
+        bail!("WAL frame exceeds cap");
+    }
+    let length = (payload.len() as u32).to_be_bytes();
+    let mut hashed = length.to_vec();
+    hashed.extend_from_slice(&payload);
+    let checksum = hex::decode(sha(&hashed))?;
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(MAGIC)?;
+    file.write_all(&length)?;
+    file.write_all(&checksum)?;
+    file.write_all(&payload)?;
+    file.sync_all()?;
+    crate::backfill_util::sync_parent(path)
+}
+fn frame(bytes: &[u8], at: usize) -> Option<(Record, usize)> {
+    let header = bytes.get(at..at + HEADER)?;
+    if &header[..4] != MAGIC {
+        return None;
+    }
+    let len = u32::from_be_bytes(header[4..8].try_into().ok()?) as usize;
+    if len > MAX_FRAME {
+        return None;
+    }
+    let payload = bytes.get(at + HEADER..at + HEADER + len)?;
+    let mut hashed = header[4..8].to_vec();
+    hashed.extend_from_slice(payload);
+    if hex::encode(&header[8..40]) != sha(&hashed) {
+        return None;
+    }
+    Some((serde_json::from_slice(payload).ok()?, at + HEADER + len))
+}
+fn records(path: &Path, _permit: &LegacyWritePermit) -> Result<Vec<Record>> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let (out, valid) = decode_records(&bytes)?;
+    if valid != bytes.len() {
+        let file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(valid as u64)?;
+        file.sync_all()?;
+        crate::backfill_util::sync_parent(path)?;
+    }
+    Ok(out)
+}
+fn decode_records(bytes: &[u8]) -> Result<(Vec<Record>, usize)> {
+    let mut at = 0;
+    let mut out = vec![];
+    while at < bytes.len() {
+        if let Some((record, next)) = frame(bytes, at) {
+            out.push(record);
+            at = next;
+            continue;
+        }
+        if (at + 1..bytes.len()).any(|i| bytes[i..].starts_with(MAGIC) && frame(bytes, i).is_some())
+        {
+            bail!("middle WAL checksum/framing corruption");
+        }
+        if let Some(h) = bytes.get(at..at + HEADER) {
+            let len = u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize;
+            if &h[..4] == MAGIC && len <= MAX_FRAME {
+                if let Some(payload) = bytes.get(at + HEADER..at + HEADER + len) {
+                    let mut hashed = h[4..8].to_vec();
+                    hashed.extend_from_slice(payload);
+                    if hex::encode(&h[8..40]) == sha(&hashed) {
+                        bail!("checksum-valid malformed WAL record");
+                    }
+                }
+            }
+        }
+        // A fully delimited bad record followed by bytes is also middle damage,
+        // even if the following record itself was torn during the crash.
+        if let Some(h) = bytes.get(at..at + HEADER) {
+            if &h[..4] == MAGIC {
+                let len = u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize;
+                if len <= MAX_FRAME && at + HEADER + len < bytes.len() {
+                    bail!("middle WAL corruption before torn tail");
+                }
+            }
+        }
+        break;
+    }
+    Ok((out, at))
+}
+
+/// Read-only migration planning. It never truncates a torn tail, appends a
+/// terminal record, creates an isolation marker, or removes a prepared CSV.
+/// Each committed canonical image is validated before it reaches the callback.
+pub(crate) fn for_each_migration_recovery(
+    root: &str,
+    max_total_wal_bytes: u64,
+    max_coordinates: usize,
+    mut callback: impl FnMut(MigrationRecovery) -> Result<()>,
+) -> Result<()> {
+    crate::candle_store::period_reset::require_settled(root)?;
+    let entries = match fs::read_dir(directory(root)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|value| value.to_str()) == Some("wal") {
+            paths.push(path);
+            if paths.len() > max_coordinates {
+                bail!("migration WAL coordinate cap exceeded");
+            }
+        }
+    }
+    paths.sort();
+    let mut total = 0u64;
+    for path in paths {
+        let metadata = fs::metadata(&path)?;
+        total = total
+            .checked_add(metadata.len())
+            .context("migration WAL bytes overflow")?;
+        if total > max_total_wal_bytes {
+            bail!("migration WAL byte cap exceeded");
+        }
+        let bytes = fs::read(&path)?;
+        let (records, valid) = decode_records(&bytes)?;
+        if valid != bytes.len() {
+            bail!("migration refuses torn WAL tail");
+        }
+        let descriptor = fs::read_to_string(path.with_extension("coordinate"))?;
+        if path != wal_path(root, &descriptor) {
+            bail!("migration WAL descriptor/path mismatch");
+        }
+        let mut pending: Option<(String, String, String, Vec<String>, bool)> = None;
+        let mut committed = false;
+        let mut applied = false;
+        for record in records {
+            match record {
+                Record::Prepare {
+                    tx_id,
+                    coordinate,
+                    new_sha,
+                    proof_ids,
+                    replace_image,
+                    ..
+                } => {
+                    if pending.is_some() && !committed {
+                        bail!("PREPARE without preceding terminal record");
+                    }
+                    pending = Some((tx_id, coordinate, new_sha, proof_ids, replace_image));
+                    committed = false;
+                    applied = false;
+                }
+                Record::Commit { tx_id } => {
+                    let Some((expected, _, _, _, _)) = &pending else {
+                        bail!("orphan COMMIT");
+                    };
+                    if &tx_id != expected {
+                        bail!("WAL tx mismatch");
+                    }
+                    committed = true;
+                }
+                Record::Applied { tx_id } => {
+                    let Some((expected, _, _, _, _)) = &pending else {
+                        bail!("orphan APPLIED");
+                    };
+                    if &tx_id != expected || !committed {
+                        bail!("APPLIED before matching COMMIT");
+                    }
+                    applied = true;
+                }
+                Record::Abort { tx_id } => {
+                    let Some((expected, _, _, _, _)) = &pending else {
+                        bail!("orphan ABORT");
+                    };
+                    if &tx_id != expected || committed {
+                        bail!("invalid ABORT terminal");
+                    }
+                    pending = None;
+                    committed = false;
+                    applied = false;
+                }
+            }
+        }
+        let Some((tx_id, coordinate, new_sha, proof_ids, replace_image)) = pending else {
+            continue;
+        };
+        if coordinate != descriptor {
+            bail!("migration WAL coordinate mismatch");
+        }
+        if !committed {
+            callback(MigrationRecovery::PreparedAbort { tx_id, coordinate })?;
+            continue;
+        }
+        let canonical_path = canonical(root, &coordinate)?;
+        if !readable(&canonical_path) {
+            bail!("migration canonical coordinate is isolated");
+        }
+        let canonical_bytes = fs::read(&canonical_path)?;
+        if sha(&canonical_bytes) != new_sha {
+            bail!("migration committed canonical SHA mismatch");
+        }
+        let rows = std::str::from_utf8(&canonical_bytes)?
+            .lines()
+            .map(Row::parse)
+            .collect::<Result<Vec<_>>>()?;
+        let actual = rows
+            .iter()
+            .filter(|row| !row.proof_id.is_empty())
+            .map(|row| row.proof_id.clone())
+            .collect::<BTreeSet<_>>();
+        if actual != proof_ids.into_iter().collect() {
+            bail!("migration committed proof set mismatch");
+        }
+        crate::candle_provenance::verify(root, &coordinate, &rows)?;
+        callback(MigrationRecovery::Committed(MigrationPlan {
+            tx_id,
+            coordinate,
+            new_sha,
+            rows,
+            applied,
+            replace_image,
+            wal: path,
+        }))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn migration_has_prepared_abort(root: &str) -> Result<bool> {
+    let mut found = false;
+    for_each_migration_recovery(root, 1_073_741_824, 100_000, |item| {
+        if let MigrationRecovery::PreparedAbort { .. } = item {
+            found = true;
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// ACTIVE is already durable when this runs. Only the settled receipt and
+/// APPLIED terminal are permitted; PreparedAbort remains unsupported and intact.
+pub(crate) fn terminalize_migration(root: &str, owner: &StoreHandle) -> Result<()> {
+    for_each_migration_recovery(
+        root,
+        owner.caps.max_input_bytes as u64,
+        owner.caps.max_series,
+        |item| match item {
+            MigrationRecovery::PreparedAbort { tx_id, coordinate } => {
+                bail!("unsupported_prepared_abort:{tx_id}:{coordinate}")
+            }
+            MigrationRecovery::Committed(plan) => {
+                let (active, envelope) =
+                    crate::series_ledger_store::reader::coordinate_under_exclusive(
+                        owner,
+                        &plan.coordinate,
+                    )?;
+                let status = crate::series_ledger_store::reader::validate_wal_projection(
+                    &envelope,
+                    &active.ledger_epoch,
+                    &crate::series_ledger_store::WalProjection {
+                        tx_id: &plan.tx_id,
+                        new_sha: &plan.new_sha,
+                        canonical_and_evidence_valid: true,
+                        storage_available: true,
+                    },
+                )?;
+                if status != ProjectionCheck::Satisfied {
+                    bail!("active migration receipt is not bound: {status:?}");
+                }
+                let settled = directory(root).join(format!("{}.settled.json", plan.tx_id));
+                crate::candle_provenance::immutable(
+                    &settled,
+                    &serde_json::to_string(&serde_json::json!({
+                        "tx_id":plan.tx_id,
+                        "coordinate":plan.coordinate,
+                        "rows_written":plan.rows.len()
+                    }))?,
+                )?;
+                if !plan.applied {
+                    append(&plan.wal, &Record::Applied { tx_id: plan.tx_id })?;
+                }
+                Ok(())
+            }
+        },
+    )
+}
+fn file_sha(path: &Path) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(b) => Ok(Some(sha(&b))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn commit<'a>(
+    permit: &LegacyWritePermit,
+    root: &str,
+    path: &Path,
+    rows: impl Into<WriteInput<'a, Row>>,
+) -> Result<usize> {
+    commit_steps(permit, root, path, rows, |_| Ok(()))
+}
+
+/// Commit a canonical CSV image while a physical-v2 ledger is active. The
+/// generation permit is acquired before the caller's CSV lock and remains held
+/// through the projection receipt and APPLIED terminal, preserving the same
+/// commit point and WAL ordering as the legacy writer.
+pub fn commit_new<'a>(
+    permit: &NewWritePermit,
+    root: &str,
+    path: &Path,
+    rows: impl Into<WriteInput<'a, Row>>,
+) -> Result<usize> {
+    // Must precede even the immutable coordinate descriptor, not only CSV temp.
+    let input = rows.into();
+    let rows = input.admit()?;
+    let c = coordinate(root, path)?;
+    permit.check_coordinate(Path::new(root), &c)?;
+    ensure_new_wal_ready(permit, root, &c)?;
+    if !readable(path) {
+        bail!("recovery_conflict: coordinate isolated");
+    }
+    crate::candle_provenance::verify(root, &c, rows)?;
+    anyhow::ensure!(
+        !crate::us_ticker_identity::any_excluded(root, &c, rows.iter().map(|r| &r.candle))?,
+        "ticker_identity_boundary: direct commit contains excluded rows"
+    );
+    let tx = collection_tx_id();
+    let temp_name = format!("{}.{}.tmp", path.file_name().unwrap().to_string_lossy(), tx);
+    let tmp = path.with_file_name(&temp_name);
+    let body = rows.iter().map(Row::encode).collect::<String>();
+    let new_sha = sha(body.as_bytes());
+    let wal = wal_path(root, &c);
+    let mut committed = false;
+    let mut wal_started = false;
+    let _projection_timer = crate::us_candle_store::update_metrics::timer(
+        crate::us_candle_store::update_metrics::Phase::CalendarProjection,
+    );
+    let result = crate::series_ledger_store::writer::with_wal_image_projection(
+        input.replace_image,
+        root,
+        &c,
+        rows,
+        None,
+        &tx,
+        &new_sha,
+        permit,
+        None,
+        || {
+            let _storage_timer = crate::us_candle_store::update_metrics::timer(
+                crate::us_candle_store::update_metrics::Phase::WalCsv,
+            );
+            wal_started = true;
+            crate::candle_provenance::immutable(&wal.with_extension("coordinate"), &c)?;
+            create_parent(&tmp)?;
+            let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            staged.write_all(body.as_bytes())?;
+            let checked = crate::candle_csv::read(&tmp)?;
+            crate::candle_provenance::verify(root, &c, &checked)?;
+            crate::candle_integrity::validate_or_quarantine(
+                root,
+                &c,
+                "csv_v2",
+                &checked.iter().map(|row| row.candle).collect::<Vec<_>>(),
+            )?;
+            if file_sha(&tmp)?.as_deref() != Some(new_sha.as_str()) {
+                bail!("temporary CSV hash mismatch");
+            }
+            staged.sync_all()?;
+            crate::backfill_util::sync_parent(&tmp)?;
+            let old_sha = file_sha(path)?;
+            let proof_ids = rows
+                .iter()
+                .filter(|row| !row.proof_id.is_empty())
+                .map(|row| row.proof_id.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            permit
+                .handle()
+                .set_projection_pending(&c, Some("projection_incomplete"));
+            permit.handle().check_startup_write()?;
+            append(
+                &wal,
+                &Record::Prepare {
+                    tx_id: tx.clone(),
+                    coordinate: c.clone(),
+                    old_sha,
+                    new_sha: new_sha.clone(),
+                    proof_ids,
+                    temp_name,
+                    replace_image: input.replace_image,
+                },
+            )?;
+            #[cfg(test)]
+            identity_cleanup::before_rename()?;
+            fs::rename(&tmp, path)?;
+            publish_commit(path);
+            crate::backfill_util::sync_parent(path)?;
+            append(&wal, &Record::Commit { tx_id: tx.clone() })?;
+            committed = true;
+            Ok(())
+        },
+    );
+    if let Err(error) = result {
+        tracing::warn!(coordinate=%c, tx_id=%tx, committed,
+            error_class=?error.downcast_ref::<crate::series_ledger_store::StoreError>().map(|e| e.kind),
+            error=%bounded_error_chain(&error),
+            "WAL projection failed; committed transactions require limited redo");
+        // Only typed ledger date evidence before the callback can authorize
+        // isolation. A matching diagnostic or committed=false is insufficient.
+        let error = if let Some(preflight) = calendar_projection_preflight(&error, wal_started) {
+            error.context(preflight)
+        } else {
+            error
+        };
+        return Err(error.context(format!(
+            "projection failed for {c}, tx {tx}, committed={committed}"
+        )));
+    }
+    crate::candle_provenance::immutable(
+        &directory(root).join(format!("{tx}.settled.json")),
+        &serde_json::to_string(
+            &serde_json::json!({"tx_id":tx,"coordinate":c,"rows_written":rows.len()}),
+        )?,
+    )?;
+    append(&wal, &Record::Applied { tx_id: tx })?;
+    permit.handle().set_projection_pending(&c, None);
+    Ok(rows.len())
+}
+
+fn ensure_new_wal_ready(permit: &NewWritePermit, root: &str, coordinate: &str) -> Result<()> {
+    let wal = wal_path(root, coordinate);
+    crate::candle_store::period_reset::check_ready(root, coordinate)?;
+    if !wal.try_exists()? && !permit.handle().projection_pending(coordinate) {
+        return Ok(());
+    }
+    let projection = recover_new_coordinate(root, coordinate, permit, &wal)?;
+    match projection {
+        ProjectionCheck::Satisfied => Ok(()),
+        status => bail!(
+            "physical-v2 projection pending for {coordinate}: {status:?}; new PREPARE refused"
+        ),
+    }
+}
+fn commit_steps<'a>(
+    permit: &LegacyWritePermit,
+    root: &str,
+    path: &Path,
+    rows: impl Into<WriteInput<'a, Row>>,
+    mut checkpoint: impl FnMut(u8) -> Result<()>,
+) -> Result<usize> {
+    let storage_timer = crate::us_candle_store::update_metrics::timer(
+        crate::us_candle_store::update_metrics::Phase::WalCsv,
+    );
+    // Independent final check before checkpoint 1 and the first filesystem write.
+    let input = rows.into();
+    let rows = input.admit()?;
+    permit.check_coordinate(Path::new(root), &coordinate(root, path)?)?;
+    crate::candle_store::period_reset::check_ready(root, &coordinate(root, path)?)?;
+    if !readable(path) {
+        bail!("recovery_conflict: coordinate isolated");
+    }
+    let c = coordinate(root, path)?;
+    crate::candle_provenance::verify(root, &c, rows)?;
+    anyhow::ensure!(
+        !crate::us_ticker_identity::any_excluded(root, &c, rows.iter().map(|r| &r.candle))?,
+        "ticker_identity_boundary: direct commit contains excluded rows"
+    );
+    checkpoint(1)?;
+    let tx = collection_tx_id();
+    let temp_name = format!("{}.{}.tmp", path.file_name().unwrap().to_string_lossy(), tx);
+    let tmp = path.with_file_name(&temp_name);
+    let body = rows.iter().map(Row::encode).collect::<String>();
+    create_parent(&tmp)?;
+    let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    staged.write_all(body.as_bytes())?;
+    let checked = crate::candle_csv::read(&tmp)?;
+    crate::candle_provenance::verify(root, &c, &checked)?;
+    crate::candle_integrity::validate_or_quarantine(
+        root,
+        &c,
+        "csv_v2",
+        &checked.iter().map(|r| r.candle).collect::<Vec<_>>(),
+    )?;
+    if file_sha(&tmp)?.as_deref() != Some(sha(body.as_bytes()).as_str()) {
+        bail!("temporary CSV hash mismatch");
+    }
+    staged.sync_all()?;
+    crate::backfill_util::sync_parent(&tmp)?;
+    checkpoint(2)?;
+    let old_sha = file_sha(path)?;
+    let new_sha = sha(body.as_bytes());
+    let proof_ids = rows
+        .iter()
+        .filter(|r| !r.proof_id.is_empty())
+        .map(|r| r.proof_id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let wal = wal_path(root, &c);
+    append(
+        &wal,
+        &Record::Prepare {
+            tx_id: tx.clone(),
+            coordinate: c.clone(),
+            old_sha,
+            new_sha,
+            proof_ids,
+            temp_name,
+            replace_image: input.replace_image,
+        },
+    )?;
+    checkpoint(3)?;
+    #[cfg(test)]
+    identity_cleanup::before_rename()?;
+    fs::rename(&tmp, path)?;
+    // Rename is the canonical commit point. Publish it before any evaluation
+    // may reuse a history snapshot taken against the preceding generation.
+    publish_commit(path);
+    crate::backfill_util::sync_parent(path)?;
+    checkpoint(4)?;
+    append(&wal, &Record::Commit { tx_id: tx.clone() })?;
+    checkpoint(5)?;
+    drop(storage_timer);
+    let _projection_timer = crate::us_candle_store::update_metrics::timer(
+        crate::us_candle_store::update_metrics::Phase::CalendarProjection,
+    );
+    crate::data_integrity_ledger::apply_wal_image(
+        root,
+        &c,
+        rows,
+        None,
+        permit,
+        input.replace_image,
+    )?;
+    crate::candle_provenance::immutable(
+        &directory(root).join(format!("{tx}.settled.json")),
+        &serde_json::to_string(
+            &serde_json::json!({"tx_id":tx,"coordinate":c,"rows_written":rows.len()}),
+        )?,
+    )?;
+    checkpoint(6)?;
+    append(&wal, &Record::Applied { tx_id: tx })?;
+    permit.clear_projection_pending(&c);
+    Ok(rows.len())
+}
+
+fn isolate(root: &str, c: &str, error: &anyhow::Error, permit: &LegacyWritePermit) -> Result<()> {
+    permit.check_coordinate(Path::new(root), c)?;
+    let path = canonical(root, c)?;
+    crate::backfill_util::write_atomic(
+        &marker(&path),
+        &serde_json::to_string(
+            &serde_json::json!({"coordinate":c,"error_class":"recovery_conflict","severity":"critical","reason":error.to_string()}),
+        )?,
+    )?;
+    crate::data_integrity_ledger::apply_wal_rows(root, c, &[], Some("recovery_conflict"), permit)?;
+    tracing::error!(
+        coordinate = c,
+        severity = "critical",
+        "recovery_conflict: {error:#}"
+    );
+    Ok(())
+}
+
+pub fn recover_coordinate(permit: &LegacyWritePermit, root: &str, path: &Path) -> Result<()> {
+    crate::candle_store::period_reset::check_ready(root, &coordinate(root, path)?)?;
+    permit.check_coordinate(Path::new(root), &coordinate(root, path)?)?;
+    let c = coordinate(root, path)?;
+    if !readable(path) {
+        bail!("recovery_conflict: coordinate isolated");
+    }
+    if let Err(error) = recover_file(root, &wal_path(root, &c), &c, permit) {
+        if is_storage_error(&error) {
+            return Err(error);
+        }
+        isolate(root, &c, &error, permit)?;
+        return Err(error.context("recovery_conflict"));
+    }
+    permit.clear_projection_pending(&c);
+    Ok(())
+}
+fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> Result<()> {
+    crate::candle_store::period_reset::check_ready(root, c)?;
+    permit.check_coordinate(Path::new(root), c)?;
+    let entries = records(wal, permit)?;
+    let mut pending = None;
+    let mut committed = false;
+    let mut applied = false;
+    for record in entries {
+        match record {
+            p @ Record::Prepare { .. } => {
+                if pending.is_some() && !committed {
+                    bail!("PREPARE without preceding terminal record");
+                }
+                pending = Some(p);
+                committed = false;
+                applied = false;
+            }
+            Record::Commit { ref tx_id }
+            | Record::Applied { ref tx_id }
+            | Record::Abort { ref tx_id } => {
+                let Some(Record::Prepare {
+                    tx_id: expected, ..
+                }) = &pending
+                else {
+                    bail!("orphan WAL terminal record");
+                };
+                if expected != tx_id {
+                    bail!("WAL tx_id mismatch");
+                }
+                match record {
+                    Record::Commit { .. } => committed = true,
+                    Record::Applied { .. } => {
+                        if !committed {
+                            bail!("APPLIED before COMMIT");
+                        }
+                        applied = true;
+                    }
+                    Record::Abort { .. } => {
+                        pending = None;
+                        committed = false;
+                        applied = false;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    let Some(Record::Prepare {
+        tx_id,
+        coordinate: stored,
+        old_sha,
+        new_sha,
+        proof_ids,
+        temp_name,
+        replace_image,
+    }) = pending
+    else {
+        return Ok(());
+    };
+    if stored != c {
+        bail!("WAL coordinate mismatch");
+    }
+    let path = canonical(root, c)?;
+    let current_bytes = match fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let current = current_bytes.as_deref().map(sha);
+    if current.as_deref() == Some(new_sha.as_str()) {
+        if !readable(&path) {
+            bail!("recovery_conflict: isolated CSV");
+        }
+        let rows = String::from_utf8(current_bytes.unwrap())?
+            .lines()
+            .map(Row::parse)
+            .collect::<Result<Vec<_>>>()?;
+        let actual = rows
+            .iter()
+            .filter(|r| !r.proof_id.is_empty())
+            .map(|r| r.proof_id.clone())
+            .collect::<BTreeSet<_>>();
+        if actual != proof_ids.into_iter().collect() {
+            bail!("WAL proof_ids mismatch");
+        }
+        crate::candle_provenance::verify(root, c, &rows)?;
+        if !committed {
+            append(
+                wal,
+                &Record::Commit {
+                    tx_id: tx_id.clone(),
+                },
+            )?;
+        }
+        if !applied {
+            crate::data_integrity_ledger::apply_wal_image(
+                root,
+                c,
+                &rows,
+                None,
+                permit,
+                replace_image,
+            )?;
+            append(wal, &Record::Applied { tx_id })?;
+        }
+    } else if current == old_sha && !committed {
+        // The temporary image must still agree with PREPARE; missing or altered
+        // evidence is a conflict, not permission to reclassify a committed row.
+        let tmp = path.with_file_name(&temp_name);
+        if !temp_name.starts_with(&format!("{}.", path.file_name().unwrap().to_string_lossy()))
+            || temp_name.contains('/')
+        {
+            bail!("invalid WAL temp name");
+        }
+        if file_sha(&tmp)?.as_deref() != Some(new_sha.as_str()) {
+            bail!("prepared CSV missing/hash mismatch");
+        }
+        crate::candle_provenance::verify(root, c, &crate::candle_csv::read(&tmp)?)?;
+        if !replace_image {
+            crate::data_integrity_ledger::apply_wal_rows(
+                root,
+                c,
+                &crate::candle_csv::read(&path)?,
+                Some("wal_aborted_retry"),
+                permit,
+            )?;
+        }
+        append(wal, &Record::Abort { tx_id })?;
+        fs::remove_file(tmp)?;
+        crate::backfill_util::sync_parent(&path)?;
+    } else {
+        bail!("canonical SHA matches neither recoverable old nor new image");
+    }
+    Ok(())
+}
+
+/// Run synchronously before constructing any task that can open candle readers
+/// or writers. One corrupt coordinate never stops unrelated recoveries.
+pub fn recover_all(root: &str) -> Result<()> {
+    crate::candle_store::period_reset::recover_all(root)?;
+    let owner = StoreHandle::for_registered_root(Path::new(root))?;
+    let view = owner.try_read_view()?;
+    if view.selection() == StoreSelection::New {
+        drop(view);
+        return recover_new_wal(root, &owner.try_new_write()?);
+    }
+    drop(view);
+    let permit = owner.try_legacy_write()?;
+    let started = std::time::Instant::now();
+    let mut wal_files = 0usize;
+    let mut wal_bytes = 0u64;
+    let dir = directory(root);
+    if !dir.exists() {
+        tracing::info!(
+            wal_files,
+            wal_bytes,
+            elapsed_ms = started.elapsed().as_millis(),
+            "candle WAL recovery complete; no candle CSV opened"
+        );
+        return Ok(());
+    }
+    // WAL filenames are hashes; PREPARE supplies the path. A damaged first frame
+    // is mapped through the durable coordinate descriptor beside each journal.
+    for item in fs::read_dir(dir)? {
+        let path = item?.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("wal") {
+            continue;
+        }
+        wal_files += 1;
+        wal_bytes += fs::metadata(&path)?.len();
+        let descriptor = path.with_extension("coordinate");
+        let c = fs::read_to_string(&descriptor)
+            .with_context(|| format!("read WAL coordinate {}", descriptor.display()))?;
+        if crate::candle_store::period_reset::check_ready(root, &c).is_err() {
+            owner.set_projection_pending(&c, Some("period_reset_incomplete"));
+            continue;
+        }
+        if let Err(e) = recover_file(root, &path, &c, &permit) {
+            if e.downcast_ref::<StoreError>()
+                .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
+            {
+                owner.set_projection_pending(&c, Some("generation_busy"));
+                continue;
+            }
+            if is_storage_error(&e) {
+                return Err(e);
+            }
+            isolate(root, &c, &e, &permit)?;
+        } else {
+            owner.set_projection_pending(&c, None);
+        }
+        if matches!(
+            records(&path, &permit).ok().and_then(|v| v.last().cloned()),
+            Some(Record::Abort { .. })
+        ) {
+            let service = crate::candle_ingestion::CandleIngestionService::open(root)?;
+            let key = crate::data_integrity_ledger::wal_ingestion_key(root, &c)?;
+            service.requeue_wal_abort(key)?;
+        }
+    }
+    tracing::info!(
+        wal_files,
+        wal_bytes,
+        elapsed_ms = started.elapsed().as_millis(),
+        "candle WAL recovery complete"
+    );
+    Ok(())
+}
+
+/// Read-only status probe: never truncate a frame while a writer may append it.
+pub fn is_committed(root: &str, c: &str) -> bool {
+    let Ok(owner) = StoreHandle::for_registered_root(Path::new(root)) else {
+        return false;
+    };
+    let Ok(view) = owner.try_read_view() else {
+        return false;
+    };
+    match view.selection() {
+        StoreSelection::New => matches!(
+            new_projection(root, c, &view),
+            Ok(ProjectionCheck::Satisfied)
+        ),
+        StoreSelection::Legacy | StoreSelection::NoStore => legacy_is_committed(root, c),
+    }
+}
+/// Reconciliation already holds exclusive admission; never reacquire shared.
+pub(crate) fn is_committed_under_exclusive(
+    root: &str,
+    c: &str,
+    lease: &crate::series_ledger_store::ExclusiveLease,
+) -> bool {
+    lease.check_root(Path::new(root)).is_ok() && legacy_is_committed(root, c)
+}
+fn legacy_is_committed(root: &str, c: &str) -> bool {
+    let Ok(bytes) = fs::read(wal_path(root, c)) else {
+        return false;
+    };
+    let mut at = 0;
+    let mut prepared = String::new();
+    let mut committed = false;
+    let mut applied = false;
+    while let Some((record, next)) = frame(&bytes, at) {
+        match record {
+            Record::Prepare { tx_id, .. } => {
+                prepared = tx_id;
+                committed = false;
+                applied = false;
+            }
+            Record::Commit { tx_id } if tx_id == prepared => committed = true,
+            Record::Applied { tx_id } if tx_id == prepared && committed => applied = true,
+            Record::Abort { .. } => {
+                committed = false;
+                applied = false;
+            }
+            _ => {}
+        }
+        at = next;
+    }
+    committed && applied
+}
+
+/// Read-only binding for the reimport receipt. An intent may survive a crash
+/// before PREPARE; callers must not invent a transaction in that case.
+pub(crate) fn replacement_receipt(
+    root: &str,
+    c: &str,
+    old: &str,
+    new: &str,
+) -> Result<Option<(String, bool)>> {
+    let bytes = match fs::read(wal_path(root, c)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let (records, valid) = decode_records(&bytes)?;
+    anyhow::ensure!(valid == bytes.len(), "incomplete WAL receipt");
+    let mut result = None;
+    let mut committed = false;
+    for record in records {
+        match record {
+            Record::Prepare {
+                tx_id,
+                coordinate,
+                old_sha,
+                new_sha,
+                replace_image,
+                ..
+            } => {
+                result = (replace_image
+                    && coordinate == c
+                    && old_sha.as_deref() == Some(old)
+                    && new_sha == new)
+                    .then_some((tx_id, false));
+                committed = false;
+            }
+            Record::Commit { tx_id } => committed = result.as_ref().is_some_and(|r| r.0 == tx_id),
+            Record::Applied { tx_id } => {
+                if let Some((id, applied)) = &mut result {
+                    *applied = committed && *id == tx_id;
+                }
+            }
+            Record::Abort { .. } => result = None,
+        }
+    }
+    Ok(result)
+}
+
+#[derive(Clone, Copy)]
+pub enum MergeMode {
+    Upsert,
+    MissingOnly,
+    /// U10: KIS primary can append only after the immutable old supplier segment.
+    KisAfterLegacy,
+    Replace,
+}
+
+pub fn merge<'a>(
+    permit: &LegacyWritePermit,
+    root: &str,
+    path: &Path,
+    new: impl Into<WriteInput<'a, Row>>,
+    period: &str,
+    mode: MergeMode,
+) -> Result<usize> {
+    let mut input = new.into();
+    let new = input.take_rows()?;
+    recover_coordinate(permit, root, path)?;
+    let c = coordinate(root, path)?;
+    let rows = merged_rows(root, path, new, period, mode)?;
+    let wal = wal_path(root, &c);
+    crate::candle_provenance::immutable(&wal.with_extension("coordinate"), &c)?;
+    let mut image = input.with_rows(rows)?;
+    image.replace_image &= matches!(mode, MergeMode::Replace);
+    commit(permit, root, path, image)
+}
+
+/// Runtime dispatch is selected by the durable ACTIVE state while the shared
+/// generation permit is already held. Legacy and physical-v2 are never written
+/// in the same transaction.
+pub fn merge_runtime<'a>(
+    permit: &RuntimeWritePermit,
+    root: &str,
+    path: &Path,
+    new: impl Into<WriteInput<'a, Row>>,
+    period: &str,
+    mode: MergeMode,
+) -> Result<usize> {
+    let mut input = new.into();
+    input.admit()?;
+    match permit {
+        RuntimeWritePermit::Legacy(legacy) => merge(legacy, root, path, input, period, mode),
+        RuntimeWritePermit::New(new_permit) => {
+            let rows = merged_rows(root, path, input.take_rows()?, period, mode)?;
+            let mut image = input.with_rows(rows)?;
+            image.replace_image &= matches!(mode, MergeMode::Replace);
+            commit_new(new_permit, root, path, image)
+        }
+    }
+}
+
+fn merged_rows(
+    root: &str,
+    path: &Path,
+    new: Vec<Row>,
+    period: &str,
+    mode: MergeMode,
+) -> Result<Vec<Row>> {
+    let c = coordinate(root, path)?;
+    let old = crate::candle_csv::read(path)?;
+    crate::candle_provenance::verify(root, &c, &old)?;
+    let mut map: BTreeMap<i64, Row> = BTreeMap::new();
+    for mut row in old {
+        normalize(&mut row, period)?;
+        map.insert(row.candle.ts, row);
+    }
+    // Existing contamination belongs to the explicit, lossless migration.
+    // Never silently discard stored bytes during an ordinary provider write.
+    anyhow::ensure!(
+        !crate::us_ticker_identity::any_excluded(root, &c, map.values().map(|r| &r.candle))?,
+        "ticker_identity_boundary: run TR-1 migration before updating contaminated history"
+    );
+    let mut incoming = Vec::with_capacity(new.len());
+    for r in new {
+        if crate::us_ticker_identity::coordinate_excluded(root, &c, &r.candle)? {
+            tracing::warn!(coordinate=%c, ts=r.candle.ts, reason="ticker_identity_boundary", "provider row excluded at WAL");
+        } else {
+            incoming.push(r);
+        }
+    }
+    let new = incoming;
+    let replacing = matches!(mode, MergeMode::Replace);
+    if replacing && new.len().saturating_mul(2) < map.len() {
+        bail!("replace_write refused: partial history");
+    }
+    if replacing {
+        map.clear();
+    }
+    let transition = matches!(mode, MergeMode::KisAfterLegacy);
+    anyhow::ensure!(
+        !transition
+            || [
+                "candle-store/krx/",
+                "candle-store/nxt/",
+                "candle-store/unified/",
+                "candle-store/index/krx/"
+            ]
+            .iter()
+            .any(|p| c.starts_with(p)),
+        "KIS transition is domestic equity/index only"
+    );
+    let bucket = |ts: i64| -> Result<String> {
+        let date = chrono::DateTime::from_timestamp(
+            ts + if period.ends_with('m') { 9 * 3600 } else { 0 },
+            0,
+        )
+        .context("invalid transition timestamp")?;
+        Ok(date
+            .format(match period {
+                "W" => "%G-W%V",
+                "M" => "%Y-%m",
+                "Y" => "%Y",
+                _ => "%Y-%m-%d",
+            })
+            .to_string())
+    };
+    let boundary = map
+        .values()
+        .filter(|r| r.source != "kis")
+        .map(|r| bucket(r.candle.ts))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max();
+    // P5-i F1 / P5-b: date labels can differ within the same period. Never
+    // silently freeze a provisional LS tail or append beyond an unproved tail.
+    // Check before mutating the map so a held coordinate commits no mixed rows.
+    if transition && matches!(period, "W" | "M" | "Y") {
+        if let Some(boundary) = &boundary {
+            let venue = if c.starts_with("candle-store/index/krx/") {
+                "krx"
+            } else {
+                c.split('/').nth(1).context("missing KIS venue")?
+            };
+            for prev in map.values().filter(|r| r.source != "kis") {
+                if bucket(prev.candle.ts)? != *boundary {
+                    continue;
+                }
+                let proven_final = !prev.proof_id.is_empty()
+                    && kis_row_finality(root, venue, period, prev).ok().flatten() == Some(true);
+                let differs = new.iter().any(|row| {
+                    bucket(row.candle.ts).is_ok_and(|b| b == *boundary)
+                        // Reuse the P5-b LS overlap close tolerance.
+                        && (prev.candle.close - row.candle.close).abs() > 0.5
+                });
+                if !proven_final || differs {
+                    bail!("basis_mismatch: LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리");
+                }
+            }
+        }
+    }
+    for mut row in new {
+        normalize(&mut row, period)?;
+        if transition {
+            // U16: index legacy segments are immutable even when scales differ.
+            // Do not compare LS values as evidence about KIS-to-KIS equivalence.
+            if c.starts_with("candle-store/index/krx/")
+                && boundary
+                    .as_ref()
+                    .is_some_and(|b| bucket(row.candle.ts).is_ok_and(|d| d <= *b))
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                row.source == "kis",
+                "KIS transition requires KIS provenance"
+            );
+            // Same timestamp/window and 0.5 tolerance as the LS overlap guard.
+            // Confirmed KIS observations must agree. Unknown finality also
+            // holds conservatively for U10; only proven forming observations
+            // may change freely as they become final.
+            // Abort before committing any newer rows staged in this merge.
+            if let Some(prev) = map.get(&row.candle.ts) {
+                if (prev.candle.close - row.candle.close).abs() > 0.5 {
+                    let venue = c.split('/').nth(1).context("missing KIS venue")?;
+                    let guarded_kis_overlap = prev.source == "kis"
+                        && (c.starts_with("candle-store/index/krx/")
+                            || matches!(period, "D" | "W" | "M" | "Y"))
+                        && (c.starts_with("candle-store/index/krx/")
+                            || match (
+                                kis_row_finality(root, venue, period, prev)?,
+                                kis_row_finality(root, venue, period, &row)?,
+                            ) {
+                                (Some(old_final), Some(new_final)) => old_final && new_final,
+                                _ => true,
+                            });
+                    if prev.source != "kis" || guarded_kis_overlap {
+                        bail!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
+                    }
+                }
+            }
+            if boundary
+                .as_ref()
+                .is_some_and(|b| bucket(row.candle.ts).is_ok_and(|d| d <= *b))
+            {
+                continue;
+            }
+        }
+        if row.source == "kis" && !transition {
+            for prev in map.values().filter(|r| r.source != "kis") {
+                if prev.source == "legacy_unattributed" || prev.price_basis != row.price_basis {
+                    bail!("basis_mismatch: existing basis unproved/incompatible");
+                }
+            }
+            if let Some(prev) = map.get(&row.candle.ts) {
+                if prev.source == "ls" && (prev.candle.close - row.candle.close).abs() > 0.5 {
+                    bail!("basis_mismatch: LS/KIS overlap close differs");
+                }
+                // Valid LS always wins; KIS only fills missing timestamps.
+                continue;
+            }
+        }
+        if matches!(mode, MergeMode::MissingOnly) && map.contains_key(&row.candle.ts) {
+            continue;
+        }
+        if let Some(prev) = map.get(&row.candle.ts) {
+            if row.source == "legacy_unattributed" && prev.source != "legacy_unattributed" {
+                continue;
+            }
+            if prev.source == "kis" && row.source == "ls" && prev.price_basis != row.price_basis {
+                bail!("basis_mismatch: LS recovery basis differs");
+            }
+        }
+        map.insert(row.candle.ts, row);
+    }
+    let mut buckets: BTreeMap<i64, Row> = BTreeMap::new();
+    use chrono::Datelike;
+    for (ts, row) in map {
+        let day = chrono::DateTime::from_timestamp(ts, 0);
+        let key = match (period, day) {
+            ("W", Some(d)) => i64::from(d.iso_week().year()) * 100 + i64::from(d.iso_week().week()),
+            ("M", Some(d)) => i64::from(d.year()) * 100 + i64::from(d.month()),
+            ("Y", Some(d)) => i64::from(d.year()),
+            _ => ts,
+        };
+        buckets.insert(key, row);
+    }
+    Ok(buckets.into_values().collect())
+}
+fn normalize(row: &mut Row, period: &str) -> Result<()> {
+    if crate::candle_store::minute_ncnt(period).is_none() {
+        let ts = crate::candle_store::normalize_daily_ts(row.candle.ts);
+        if ts != row.candle.ts {
+            if row.source != "legacy_unattributed" {
+                bail!("attributed daily timestamp must already be normalized");
+            }
+            row.candle.ts = ts;
+            row.seal();
+        }
+    }
+    Ok(())
+}
+
+/// Finality belongs to the provider observation, not the later merge time.
+/// Reuse the recorded response time and the existing calendar settlement rule;
+/// missing evidence is unknown, never evidence that a candle was forming.
+fn kis_row_finality(root: &str, venue: &str, period: &str, row: &Row) -> Result<Option<bool>> {
+    use crate::candle_due::{BoundaryPlan, Decision};
+    let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
+        crate::candle_provenance::path(root, &row.proof_id),
+    )?)?;
+    let date = chrono::DateTime::from_timestamp(row.candle.ts, 0)
+        .context("invalid KIS overlap timestamp")?
+        .date_naive();
+    let session = match venue {
+        "nxt" => "NX",
+        "unified" => "UN",
+        _ => "J",
+    };
+    let mut confirmed = true;
+    let mut unknown = proof.provider_proofs.is_empty();
+    for page in &proof.provider_proofs {
+        let Ok(at) = chrono::DateTime::parse_from_rfc3339(&page.response_at) else {
+            unknown = true;
+            continue;
+        };
+        let plan = BoundaryPlan::load(root, session, venue, date, at.with_timezone(&chrono::Utc));
+        match plan.decisions.get(period) {
+            Some(Decision::Due { .. }) => {}
+            Some(Decision::Forming { .. }) => confirmed = false,
+            _ => unknown = true,
+        }
+    }
+    Ok((!unknown).then_some(confirmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_error_chain_preserves_multibyte_boundaries() {
+        for (prefix_len, suffix, kept_suffix) in [(508, "한🙂tail", ""), (505, "🙂한tail", "🙂")]
+        {
+            let error = anyhow::Error::msg(format!("{}{suffix}", "x".repeat(prefix_len)));
+            let detail = bounded_error_chain(&error);
+            assert_eq!(
+                detail,
+                format!("{}{kept_suffix}...", "x".repeat(prefix_len))
+            );
+            assert!(detail.len() <= 512);
+        }
+    }
+
+    #[test]
+    fn cal0_fix2_same_text_without_store_error_is_not_preflight() {
+        let detail = "market calendar proof absent for us:regular on 20120116";
+        let plain = anyhow::anyhow!(detail);
+        assert!(calendar_projection_preflight(&plain, false).is_none());
+        let wrapped = plain.context("projection failed for fixture, committed=false");
+        assert!(calendar_projection_preflight(&wrapped, false).is_none());
+        let untyped_date = StoreError::new(ErrorKind::StorageUnavailable, detail);
+        assert!(calendar_projection_preflight(&untyped_date.into(), false).is_none());
+        let mut typed = StoreError::new(ErrorKind::StorageUnavailable, detail);
+        typed.missing_calendar_date = chrono::NaiveDate::from_ymd_opt(2012, 1, 16);
+        let typed: anyhow::Error = typed.into();
+        assert_eq!(
+            calendar_projection_preflight(&typed, false)
+                .unwrap()
+                .missing_date,
+            chrono::NaiveDate::from_ymd_opt(2012, 1, 16).unwrap()
+        );
+        assert!(calendar_projection_preflight(&typed, true).is_none());
+        let io = StoreError::storage(detail, std::io::Error::other("fixture I/O"));
+        assert!(calendar_projection_preflight(&io.into(), false).is_none());
+    }
+
+    use crate::{
+        candle::Candle,
+        candle_ingestion::{EndProof, ProviderProof},
+    };
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    fn root(name: &str) -> String {
+        let root = std::env::temp_dir().join(format!("n7d-{name}-{}", tx_id()));
+        fs::create_dir_all(&root).unwrap();
+        root.to_string_lossy().into_owned()
+    }
+    fn candle(ts: i64, close: f64) -> Candle {
+        Candle::new(ts, close, close + 1.0, close - 1.0, close, 100.0)
+    }
+    fn series(root: &str) -> PathBuf {
+        Path::new(root).join("candle-store/krx/D/005930.csv")
+    }
+    fn proof_rows(root: &str, path: &Path, source: &str, rows: &[Candle]) -> Vec<Row> {
+        proof_rows_at(root, path, source, rows, "2026-09-06T00:00:00Z")
+    }
+    fn proof_rows_at(
+        root: &str,
+        path: &Path,
+        source: &str,
+        rows: &[Candle],
+        response_at: &str,
+    ) -> Vec<Row> {
+        let raw = r#"{"rsp_cd":"00000","fixture":"local only"}"#;
+        crate::candle_provenance::attribute_with(
+            root,
+            &coordinate(root, path).unwrap(),
+            rows,
+            "D",
+            vec![ProviderProof {
+                provider: source.into(),
+                endpoint_tr: if source == "ls" {
+                    "t8451"
+                } else {
+                    "FHKST03010100"
+                }
+                .into(),
+                request_date_start: "20260901".into(),
+                request_date_end: "20260905".into(),
+                request_hash: sha(b"fixture GET query"),
+                raw_response: raw.into(),
+                response_hash: sha(raw.as_bytes()),
+                response_at: response_at.into(),
+                end_proof: Some(EndProof::TrContN),
+                ..Default::default()
+            }],
+        )
+        .unwrap()
+    }
+    const DAY: i64 = 1788220800; // 2026-09-01T00:00:00Z (date, never host timezone).
+
+    #[test]
+    fn p5b_kis_transition_preserves_legacy_segment_and_updates_kis_days() {
+        let root = root("p5b-cutover");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let old = vec![Row::legacy(candle(DAY, 100.))];
+        merge(&permit, &root, &path, old, "D", MergeMode::Upsert).unwrap();
+        let before = fs::read(&path).unwrap();
+        let incoming = proof_rows(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 100.5), candle(DAY + 86400, 101.)],
+        );
+        merge(
+            &permit,
+            &root,
+            &path,
+            incoming,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].source, "legacy_unattributed");
+        assert_eq!(rows[0].candle.close, 100.);
+        assert_eq!(rows[1].source, "kis");
+        assert!(fs::read(&path).unwrap().starts_with(&before));
+        let duplicate = proof_rows(&root, &path, "kis", &[candle(DAY + 86400, 101.5)]);
+        merge(
+            &permit,
+            &root,
+            &path,
+            duplicate,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let updated = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0].candle.close, 100.);
+        assert_eq!(updated[1].candle.close, 101.5);
+        assert_eq!(updated[1].source, "kis");
+        assert!(fs::read(&path).unwrap().starts_with(&before));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn p5i_f1_ls_last_period_hold_covers_index_and_equity() {
+        for coordinate in ["candle-store/index/krx/M/001.csv", "candle-store/krx/M/005930.csv"] {
+            let root = root("p5i-f1-ls-tail");
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let path = Path::new(&root).join(coordinate);
+            let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+            let ls = proof_rows_at(&root, &path, "ls", &[candle(DAY, 100.)], "2026-09-02T08:00:00Z");
+            merge(&permit, &root, &path, ls, "M", MergeMode::Upsert).unwrap();
+            let before = fs::read(&path).unwrap();
+            // Same close, different high/volume and DATE LABEL in September;
+            // the existing same-ts close guard cannot catch this provisional LS.
+            let mut final_month = candle(DAY + 29 * 86400, 100.);
+            final_month.high = 110.;
+            final_month.volume = 3000.;
+            let incoming = proof_rows_at(&root, &path, "kis",
+                &[candle(DAY + 30 * 86400, 105.), final_month], "2026-11-02T08:00:00Z");
+            let err = merge(&permit, &root, &path, incoming, "M", MergeMode::KisAfterLegacy).unwrap_err();
+            assert!(err.to_string().contains("LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리"));
+            assert_eq!(fs::read(&path).unwrap(), before, "held coordinate must have zero mixed rows");
+
+            // F2: the same LS tail is now proved closed. Only the P5-b close
+            // tolerance gates the transition; high/volume need not match.
+            let ls = proof_rows_at(&root, &path, "ls", &[candle(DAY, 100.)], "2026-10-01T08:00:00Z");
+            assert_eq!(kis_row_finality(&root, "krx", "M", &ls[0]).unwrap(), Some(true));
+            merge(&permit, &root, &path, ls, "M", MergeMode::Upsert).unwrap();
+            let before = fs::read(&path).unwrap();
+            final_month.close = 100.6;
+            let incoming = proof_rows_at(&root, &path, "kis",
+                &[candle(DAY + 30 * 86400, 105.), final_month], "2026-11-02T08:00:00Z");
+            let err = merge(&permit, &root, &path, incoming, "M", MergeMode::KisAfterLegacy).unwrap_err();
+            assert!(err.to_string().contains("LS 마지막 기간 봉 확정 미확인 — 한투 재적재(U10) 시 정리"));
+            assert_eq!(fs::read(&path).unwrap(), before, "close mismatch must commit no rows");
+
+            final_month.close = 100.5;
+            let incoming = proof_rows_at(&root, &path, "kis",
+                &[candle(DAY + 30 * 86400, 105.), final_month], "2026-11-02T08:00:00Z");
+            merge(&permit, &root, &path, incoming, "M", MergeMode::KisAfterLegacy).unwrap();
+            let rows = crate::candle_csv::read(&path).unwrap();
+            assert_eq!(rows.len(), 2, "same-bucket KIS row must be skipped");
+            assert_eq!(rows[0].source, "ls");
+            assert_eq!(rows[0].candle.close, 100.);
+            assert_eq!(rows[1].source, "kis");
+            assert_eq!(rows[1].candle.ts, DAY + 30 * 86400);
+            assert!(fs::read(&path).unwrap().starts_with(&before), "LS bytes must remain unchanged");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn p5b_f2_confirmed_kis_split_after_ls_window_is_held() {
+        let root = root("p5b-f2-split");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        merge(
+            &permit,
+            &root,
+            &path,
+            vec![Row::legacy(candle(DAY, 100.))],
+            "D",
+            MergeMode::Upsert,
+        )
+        .unwrap();
+        let first = proof_rows(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY + 86400, 100.), candle(DAY + 2 * 86400, 100.)],
+        );
+        merge(&permit, &root, &path, first, "D", MergeMode::KisAfterLegacy).unwrap();
+        let before = fs::read(&path).unwrap();
+        // No LS overlap. Stage the new date first to prove the whole merge aborts.
+        let split = proof_rows(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY + 3 * 86400, 50.), candle(DAY + 2 * 86400, 50.)],
+        );
+        let result = merge(&permit, &root, &path, split, "D", MergeMode::KisAfterLegacy);
+        assert!(
+            result.is_err(),
+            "confirmed KIS split must hold, result={result:?}"
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요"));
+        assert_eq!(fs::read(&path).unwrap(), before, "mixed rows must be zero");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn p5b_f2_unknown_kis_overlap_is_held_for_u10() {
+        let root = root("p5b-f2-unknown");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let old = proof_rows_at(&root, &path, "kis", &[candle(DAY, 100.)], "");
+        assert_eq!(kis_row_finality(&root, "krx", "D", &old[0]).unwrap(), None);
+        merge(&permit, &root, &path, old, "D", MergeMode::KisAfterLegacy).unwrap();
+        let before = fs::read(&path).unwrap();
+        let split = proof_rows(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY + 86400, 50.), candle(DAY, 50.)],
+        );
+        let err = merge(&permit, &root, &path, split, "D", MergeMode::KisAfterLegacy).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요"));
+        assert_eq!(fs::read(&path).unwrap(), before, "mixed rows must be zero");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn p5b_f2_forming_kis_daily_can_become_confirmed() {
+        let root = root("p5b-f2-finalize");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let forming = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 100.)],
+            "2026-09-01T01:00:00Z", // 10:00 KST, before settlement.
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &forming[0]).unwrap(),
+            Some(false)
+        );
+        merge(
+            &permit,
+            &root,
+            &path,
+            forming,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let confirmed = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 110.)],
+            "2026-09-01T08:00:00Z", // 17:00 KST, after settlement.
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &confirmed[0]).unwrap(),
+            Some(true)
+        );
+        merge(
+            &permit,
+            &root,
+            &path,
+            confirmed,
+            "D",
+            MergeMode::KisAfterLegacy,
+        )
+        .unwrap();
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].candle.close, 110.);
+        assert_eq!(rows[0].source, "kis");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_recovery_child() {
+        let Ok(root) = std::env::var("N7D_STARTUP_FIXTURE") else {
+            return;
+        };
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        recover_all(&root).unwrap();
+    }
+
+    #[test]
+    fn crash_child() {
+        let Ok(root) = std::env::var("N7D_FIXTURE_ROOT") else {
+            return;
+        };
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let stage: u8 = std::env::var("N7D_FIXTURE_STAGE").unwrap().parse().unwrap();
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let rows = proof_rows(
+            &root,
+            &path,
+            "ls",
+            &[candle(DAY, 100.0), candle(DAY + 86400, 102.0)],
+        );
+        crate::candle_provenance::immutable(&wal_path(&root, &c).with_extension("coordinate"), &c)
+            .unwrap();
+        commit_steps(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &path,
+            &rows,
+            |hit| {
+                if hit == stage {
+                    fs::write(Path::new(&root).join("stage-hit"), hit.to_string())?;
+                    loop {
+                        std::thread::park();
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        panic!("crash fixture failed to reach stage");
+    }
+    fn crash(stage: u8) {
+        let root = root(&format!("crash-{stage}"));
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        create_parent(&path).unwrap();
+        let old = format!("{DAY},100,101,99,100,100\n");
+        fs::write(&path, &old).unwrap();
+        drop(_ledger_owner);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "candle_wal::tests::crash_child", "--nocapture"])
+            .env("N7D_FIXTURE_ROOT", &root)
+            .env("N7D_FIXTURE_STAGE", stage.to_string())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !Path::new(&root).join("stage-hit").exists() {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child exited before stage {stage}"
+            );
+            assert!(Instant::now() < deadline, "child stage timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(9));
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        recover_all(&root).unwrap();
+        if stage <= 3 {
+            assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            if stage == 3 {
+                let queue = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
+                assert_eq!(queue.snapshot().len(), 1);
+                assert!(!is_committed(&root, &coordinate(&root, &path).unwrap()));
+            }
+        } else {
+            let rows = crate::candle_csv::read(&path).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| r.source == "ls"));
+            crate::candle_provenance::verify(&root, &coordinate(&root, &path).unwrap(), &rows)
+                .unwrap();
+            let ledger = Path::new(&root).join("candle-ingestion/series-date-ledger.json");
+            let before = fs::read(&ledger).unwrap();
+            recover_all(&root).unwrap();
+            assert_eq!(fs::read(ledger).unwrap(), before);
+            assert!(is_committed(&root, &coordinate(&root, &path).unwrap()));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn crash_after_step_1_proof() {
+        crash(1);
+    }
+    #[test]
+    fn crash_after_step_2_csv_fsync() {
+        crash(2);
+    }
+    #[test]
+    fn crash_after_step_3_prepare_abort_requeue() {
+        crash(3);
+    }
+    #[test]
+    fn crash_after_step_4_rename_redo() {
+        crash(4);
+    }
+    #[test]
+    fn crash_after_step_5_commit_ledger_redo() {
+        crash(5);
+    }
+    include!("candle_wal/calreplay_legacy_busy_tests.rs");
+    #[test]
+    fn crash_after_step_6_ledger_idempotent() {
+        crash(6);
+    }
+
+    #[test]
+    fn torn_tail_is_truncated_but_middle_corruption_is_isolated() {
+        let root = root("corruption");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &path,
+            rows,
+            "D",
+            MergeMode::Upsert,
+        )
+        .unwrap();
+        let wal = wal_path(&root, &c);
+        let original = fs::read(&wal).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&wal)
+            .unwrap()
+            .write_all(b"NCW2\0\0")
+            .unwrap();
+        recover_all(&root).unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), original);
+        let mut broken = original.clone();
+        broken[12] ^= 1;
+        fs::write(&wal, broken).unwrap();
+        recover_all(&root).unwrap();
+        assert!(!readable(&path));
+        assert!(crate::candle_csv::read(&path).is_err());
+        let other = Path::new(&root).join("candle-store/krx/D/000660.csv");
+        let healthy = proof_rows(&root, &other, "ls", &[candle(DAY, 100.0)]);
+        merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &other,
+            healthy,
+            "D",
+            MergeMode::Upsert,
+        )
+        .unwrap();
+        assert!(readable(&other));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn foreign_canonical_or_missing_evidence_is_recovery_conflict() {
+        for damage in ["canonical", "proof", "raw"] {
+            let root = root(damage);
+            let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+            let path = series(&root);
+            let c = coordinate(&root, &path).unwrap();
+            let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+            let id = rows[0].proof_id.clone();
+            merge(
+                &crate::series_ledger_store::legacy_write(&root).unwrap(),
+                &root,
+                &path,
+                rows,
+                "D",
+                MergeMode::Upsert,
+            )
+            .unwrap();
+            match damage {
+                "canonical" => fs::write(&path, b"foreign bytes").unwrap(),
+                "proof" => fs::remove_file(crate::candle_provenance::path(&root, &id)).unwrap(),
+                _ => {
+                    let raw = Path::new(&root).join("candle-ingestion/provider-raw");
+                    fs::remove_dir_all(raw).unwrap();
+                }
+            }
+            recover_all(&root).unwrap();
+            assert!(!readable(&path), "{damage}");
+            assert!(fs::read_to_string(marker(&path))
+                .unwrap()
+                .contains("critical"));
+            assert!(recover_coordinate(
+                &crate::series_ledger_store::legacy_write(&root).unwrap(),
+                &root,
+                &path
+            )
+            .is_err());
+            assert!(!c.is_empty());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[test]
+    fn kis_only_fills_ls_gaps_and_ls_recovers_with_a_new_transaction() {
+        let root = root("source-priority");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let ls = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        let original = ls[0].clone();
+        merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &path,
+            ls,
+            "D",
+            MergeMode::Upsert,
+        )
+        .unwrap();
+        let kis = proof_rows(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 100.0), candle(DAY + 86400, 101.0)],
+        );
+        merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &path,
+            kis,
+            "D",
+            MergeMode::MissingOnly,
+        )
+        .unwrap();
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows[0], original);
+        assert_eq!(rows[1].source, "kis");
+        let before = fs::read(&path).unwrap();
+        let mismatch = proof_rows(&root, &path, "kis", &[candle(DAY, 200.0)]);
+        assert!(merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &path,
+            mismatch,
+            "D",
+            MergeMode::MissingOnly
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("basis_mismatch"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let recovered = proof_rows(&root, &path, "ls", &[candle(DAY + 86400, 102.0)]);
+        merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &path,
+            recovered,
+            "D",
+            MergeMode::Upsert,
+        )
+        .unwrap();
+        assert!(crate::candle_csv::read(&path)
+            .unwrap()
+            .iter()
+            .all(|r| r.source == "ls"));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn legacy_is_readable_but_never_proven_complete() {
+        let root = root("legacy");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &path,
+            vec![Row::legacy(candle(DAY, 100.0))],
+            "D",
+            MergeMode::Upsert,
+        )
+        .unwrap();
+        let line = fs::read_to_string(&path).unwrap();
+        assert_eq!(line.trim().split(',').count(), 10);
+        let ledger =
+            fs::read_to_string(Path::new(&root).join("candle-ingestion/series-date-ledger.json"))
+                .unwrap();
+        assert!(ledger.contains("legacy_unattributed"));
+        assert!(!ledger.contains("\"state\": \"complete\""));
+        let kis = proof_rows(&root, &path, "kis", &[candle(DAY + 86400, 101.0)]);
+        assert!(merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &path,
+            kis,
+            "D",
+            MergeMode::MissingOnly
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("basis_mismatch"));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn concurrent_writers_preserve_both_rows() {
+        let root = root("writers");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let left = [candle(DAY, 100.0)];
+        let right = [candle(DAY + 86400, 101.0)];
+        let (a, b) = tokio::join!(
+            crate::candle_store::merge_write(&root, "krx", "D", "005930", &left),
+            crate::candle_store::merge_write(&root, "krx", "D", "005930", &right)
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(crate::candle_csv::read(&series(&root)).unwrap().len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Distinguish IO/admission failures from actual framing/CSV/proof conflicts.
+fn is_storage_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+        || error
+            .downcast_ref::<crate::series_ledger_store::StoreError>()
+            .is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn test_committed_receipt(root: &str, coordinate: &str) -> (String, String) {
+    let bytes = fs::read(wal_path(root, coordinate)).unwrap();
+    let (records, valid) = decode_records(&bytes).unwrap();
+    assert_eq!(valid, bytes.len());
+    records
+        .into_iter()
+        .rev()
+        .find_map(|record| match record {
+            Record::Prepare { tx_id, new_sha, .. } => Some((tx_id, new_sha)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Fixture owner for an interrupted PREPARE; consumers never spell WAL paths.
+#[cfg(test)]
+pub(crate) fn test_prepared_uncommitted(
+    permit: &LegacyWritePermit,
+    root: &str,
+    path: &Path,
+    rows: &[Row],
+) -> Result<()> {
+    let c = coordinate(root, path)?;
+    crate::candle_provenance::immutable(&wal_path(root, &c).with_extension("coordinate"), &c)?;
+    match commit_steps(permit, root, path, rows, |stage| {
+        if stage == 3 {
+            bail!("fixture interruption after PREPARE");
+        }
+        Ok(())
+    }) {
+        Err(error) if error.to_string() == "fixture interruption after PREPARE" => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => bail!("fixture interruption did not fire"),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_committed_unapplied(
+    permit: &LegacyWritePermit,
+    root: &str,
+    path: &Path,
+    rows: &[Row],
+) -> Result<(String, String)> {
+    let c = coordinate(root, path)?;
+    crate::candle_provenance::immutable(&wal_path(root, &c).with_extension("coordinate"), &c)?;
+    let result = commit_steps(permit, root, path, rows, |stage| {
+        if stage == 5 {
+            bail!("m2 gate interruption after durable COMMIT")
+        }
+        Ok(())
+    });
+    match result {
+        Err(error) if error.to_string() == "m2 gate interruption after durable COMMIT" => {
+            Ok(test_committed_receipt(root, &c))
+        }
+        Err(error) => Err(error),
+        Ok(_) => bail!("m2 gate interruption did not fire"),
+    }
+}
+
+/// New-store startup only visits WAL descriptors and their bound coordinates.
+/// Proven COMMIT-without-APPLIED coordinates may be redone. Domestic reimport
+/// replacement PREPARE-only records may ABORT before rename or COMMIT and redo
+/// after rename, after image/provenance validation. Other PREPARE-only records
+/// and invalid tails remain untouched. Share runtime's CSV lock, after
+/// generation admission and before the projection lock; never wait synchronously
+/// on a Tokio writer that may need this runtime thread to finish.
+fn recover_new_wal(root: &str, permit: &NewWritePermit) -> Result<()> {
+    let result = (|| {
+        let entries = match fs::read_dir(directory(root)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("wal") {
+                continue;
+            }
+            let descriptor = (|| {
+                let (bytes, _memory) = permit
+                    .view()
+                    .read_authority(&path.with_extension("coordinate"), 2)?;
+                let c = String::from_utf8(bytes).context("new WAL coordinate UTF-8")?;
+                anyhow::ensure!(
+                    path == wal_path(root, &c),
+                    "observed WAL filename/coordinate mismatch"
+                );
+                Ok::<_, anyhow::Error>(c)
+            })()
+            .context("recovery_scope_unresolved: WAL descriptor")?;
+            let c = descriptor;
+            if crate::candle_store::period_reset::check_ready(root, &c).is_err() {
+                permit.handle().set_projection_pending(&c, Some("period_reset_incomplete"));
+                continue;
+            }
+            // All access recovery shares the caller's CSV lock. A busy coordinate
+            // is pending, never grounds to stop unrelated coordinates.
+            validate_recovery_scope(root, &c, permit, &path)?;
+            let lock = crate::backfill_util::file_lock(&canonical(root, &c)?);
+            match lock.try_lock() {
+                Ok(_csv) => {
+                    if let Err(error) = recover_new_coordinate(root, &c, permit, &path) {
+                        if !error
+                            .downcast_ref::<StoreError>()
+                            .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
+                        {
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(_) => permit
+                    .handle()
+                    .set_projection_pending(&c, Some("writer_busy")),
+            };
+            permit.view().release_cached_metadata_pages()?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        permit.handle().block_startup_writes(format!("{error:#}"));
+    }
+    result
+}
+
+/// Keep the pinned root when it is still current, so existing-coordinate
+/// startup needs only one root/page budget. Publication changes get a fresh
+/// snapshot; clearing the old page cache alone cannot refresh its root.
+fn current_recovery_view(permit: &NewWritePermit) -> Result<Option<ReadView>> {
+    let handle = permit.handle();
+    let raw = handle.namespace.read(
+        "ACTIVE.json",
+        handle.uid,
+        handle.caps.max_metadata_root_bytes,
+    )?;
+    let (active, _) = crate::series_ledger_store::format::decode_active(&raw.bytes, &handle.caps)?;
+    if permit.view().active() == Some(&active) {
+        Ok(None)
+    } else {
+        Ok(Some(handle.try_read_view()?))
+    }
+}
+
+/// Validate the isolation boundary independently of receipt/payload health.
+/// Fresh metadata (only this bucket) also catches shared-page damage after a
+/// permit was acquired. An absent entry is a known, unpublished coordinate;
+/// publishing it is WF-1, not grounds to invent a receipt here.
+fn validate_recovery_scope(root: &str, c: &str, permit: &NewWritePermit, wal: &Path) -> Result<()> {
+    let result = (|| {
+        permit.check_coordinate(Path::new(root), c)?;
+        let current = current_recovery_view(permit)?;
+        let fresh = current.as_ref().unwrap_or(permit.view());
+        fresh.release_cached_metadata_pages()?;
+        fresh
+            .metadata_entry(c)
+            .context("recovery_scope_unresolved: shared metadata page")?;
+        let (descriptor, _memory) = fresh
+            .read_authority(&wal.with_extension("coordinate"), 2)
+            .context("recovery_scope_unresolved: WAL descriptor")?;
+        anyhow::ensure!(
+            descriptor == c.as_bytes() && wal == wal_path(root, c),
+            "recovery_scope_unresolved: WAL descriptor mismatch"
+        );
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        // Access recovery runs on every write and shares parser/memory budgets
+        // with readers. Resource contention rejects this attempt, but proves no
+        // descriptor/page/trust defect. Preserve typed causes through context;
+        // never infer retryability from a diagnostic string. Startup's outer
+        // recovery loop still fails closed if it cannot finish its scan.
+        let retryable = error.downcast_ref::<StoreError>().is_some_and(|error| {
+            matches!(
+                error.kind,
+                ErrorKind::GenerationBusy | ErrorKind::CapacityExceeded
+            ) || (error.kind == ErrorKind::StorageUnavailable
+                && error.io.as_ref().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::TimedOut
+                    )
+                }))
+        });
+        if !retryable {
+            permit.handle().block_startup_writes(format!("{error:#}"));
+        }
+    }
+    result
+}
+
+fn recover_new_coordinate(
+    root: &str,
+    c: &str,
+    permit: &NewWritePermit,
+    wal: &Path,
+) -> Result<ProjectionCheck> {
+    crate::candle_store::period_reset::check_ready(root, c)?;
+    validate_recovery_scope(root, c, permit, wal)?;
+    let result = current_recovery_view(permit).and_then(|current| {
+        let fresh = current.as_ref().unwrap_or(permit.view());
+        new_projection_from_wal(root, c, fresh, wal, Some(permit))
+    });
+    // A redo may have revoked global admission (ACTIVE durability, owner, etc.).
+    // Never downgrade that failure to a coordinate-local projection failure.
+    validate_recovery_scope(root, c, permit, wal)?;
+    if let Err(error) = &result {
+        if error.to_string().starts_with("recovery_scope_unresolved:") {
+            permit.handle().block_startup_writes(format!("{error:#}"));
+            return result;
+        }
+    }
+    let (status, reason) = match result {
+        Ok(ProjectionCheck::Satisfied) => (ProjectionCheck::Satisfied, None),
+        Ok(ProjectionCheck::EvidenceConflict) => {
+            (ProjectionCheck::EvidenceConflict, Some("evidence_conflict"))
+        }
+        Ok(ProjectionCheck::MissingOrStaleReceipt) => (
+            ProjectionCheck::MissingOrStaleReceipt,
+            Some("missing_or_stale_receipt"),
+        ),
+        Ok(ProjectionCheck::StorageUnavailable) => (
+            ProjectionCheck::StorageUnavailable,
+            Some("storage_unavailable"),
+        ),
+        Err(error)
+            if error
+                .downcast_ref::<StoreError>()
+                .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy) =>
+        {
+            permit
+                .handle()
+                .set_projection_pending(c, Some("generation_busy"));
+            return Err(error);
+        }
+        Err(error) => {
+            tracing::warn!(coordinate=c, %error, "M2 coordinate recovery pending");
+            (
+                ProjectionCheck::StorageUnavailable,
+                Some("projection_unavailable"),
+            )
+        }
+    };
+    if let Some(reason) = reason {
+        tracing::warn!(coordinate = c, reason, "M2 coordinate recovery pending");
+    }
+    permit.handle().set_projection_pending(c, reason);
+    Ok(status)
+}
+
+/// Real WAL and same-read canonical bytes are authority; local receipt binding
+/// alone never certifies coverage. This observer performs no mutation.
+pub(crate) fn new_projection(root: &str, c: &str, view: &ReadView) -> Result<ProjectionCheck> {
+    crate::candle_store::period_reset::check_ready(root, c)?;
+    view.handle().check_startup_write()?;
+    if view.handle().projection_pending(c) {
+        return Ok(ProjectionCheck::MissingOrStaleReceipt);
+    }
+    new_projection_from_wal(root, c, view, &wal_path(root, c), None)
+}
+fn new_projection_from_wal(
+    root: &str,
+    c: &str,
+    view: &ReadView,
+    observed: &Path,
+    redo: Option<&NewWritePermit>,
+) -> Result<ProjectionCheck> {
+    // Enumeration binds this exact WAL pathname to its descriptor before any
+    // evidence is accepted. Re-deriving and reading another journal hid corrupt
+    // extra WALs whose descriptor aliased a valid coordinate.
+    if observed != wal_path(root, c) {
+        bail!(
+            "observed WAL filename/coordinate mismatch: {}",
+            observed.display()
+        );
+    }
+    let (bytes, _wal_memory) = match view.read_authority(observed, 4) {
+        Ok(bytes) => bytes,
+        Err(e) if e.is_not_found() => return Ok(ProjectionCheck::MissingOrStaleReceipt),
+        Err(e) => return Err(e.into()),
+    };
+    let _decode_memory = view.reserve_json_authority(&bytes, std::mem::size_of::<Record>())?;
+    let (records, valid) = match decode_records(&bytes) {
+        Ok(decoded) => decoded,
+        Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
+    };
+    if valid != bytes.len() {
+        return Ok(ProjectionCheck::MissingOrStaleReceipt);
+    }
+    let mut prepare = None;
+    let mut committed = false;
+    let mut applied = false;
+    let mut replacement_aborted = false;
+    for record in records {
+        match record {
+            p @ Record::Prepare { .. } => {
+                if prepare.is_some() && !committed && !replacement_aborted {
+                    return Ok(ProjectionCheck::EvidenceConflict);
+                }
+                prepare = Some(p);
+                committed = false;
+                applied = false;
+                replacement_aborted = false;
+            }
+            terminal => {
+                let Some(Record::Prepare {
+                    tx_id: expected, ..
+                }) = &prepare
+                else {
+                    return Ok(ProjectionCheck::EvidenceConflict);
+                };
+                match terminal {
+                    Record::Commit { tx_id } if &tx_id == expected => committed = true,
+                    Record::Applied { tx_id } if &tx_id == expected && committed => applied = true,
+                    Record::Abort { tx_id } if &tx_id == expected && !committed => {
+                        replacement_aborted = matches!(
+                            prepare,
+                            Some(Record::Prepare {
+                                replace_image: true,
+                                ..
+                            })
+                        );
+                        if !replacement_aborted {
+                            prepare = None;
+                        }
+                    }
+                    _ => return Ok(ProjectionCheck::EvidenceConflict),
+                }
+            }
+        }
+    }
+    let Some(Record::Prepare {
+        tx_id,
+        coordinate: stored,
+        new_sha,
+        proof_ids,
+        replace_image,
+        old_sha,
+        temp_name,
+    }) = prepare
+    else {
+        return Ok(ProjectionCheck::MissingOrStaleReceipt);
+    };
+    if stored != c {
+        bail!("recovery_scope_unresolved: WAL descriptor/record coordinate mismatch");
+    }
+    // A tx ID becomes a settled filename only on the write path. Opaque IDs
+    // remain supported, but a WAL cannot make recovery escape its directory.
+    if !crate::series_ledger_store::paths::components(&tx_id).is_ok_and(|parts| parts.len() == 1) {
+        return Ok(ProjectionCheck::EvidenceConflict);
+    }
+    if !committed && (!replace_image || redo.is_none()) {
+        return Ok(ProjectionCheck::MissingOrStaleReceipt);
+    }
+    let path = canonical(root, c)?;
+    if !readable(&path) {
+        return Ok(ProjectionCheck::EvidenceConflict);
+    }
+    let (bytes, _csv_memory) = match view.read_authority(&path, 1) {
+        Ok(bytes) => bytes,
+        Err(e) if e.is_not_found() => return Ok(ProjectionCheck::EvidenceConflict),
+        Err(e) => return Err(e.into()),
+    };
+    let actual_sha = sha(&bytes);
+    if replacement_aborted {
+        return Ok(if old_sha.as_deref() == Some(actual_sha.as_str()) {
+            ProjectionCheck::Satisfied
+        } else {
+            ProjectionCheck::EvidenceConflict
+        });
+    }
+    if !committed && old_sha.as_deref() == Some(actual_sha.as_str()) && actual_sha != new_sha {
+        // Full replacement only: rename did not happen. Validate the prepared
+        // image before ABORT; leave the original projection exactly as it was.
+        if temp_name
+            != format!(
+                "{}.{}.tmp",
+                path.file_name().unwrap().to_string_lossy(),
+                tx_id
+            )
+        {
+            return Ok(ProjectionCheck::EvidenceConflict);
+        }
+        let temp = path.with_file_name(&temp_name);
+        let (staged, _memory) = view.read_authority(&temp, 4)?;
+        anyhow::ensure!(
+            sha(&staged) == new_sha,
+            "replacement temporary hash mismatch"
+        );
+        let rows = std::str::from_utf8(&staged)?
+            .lines()
+            .map(Row::parse)
+            .collect::<Result<Vec<_>>>()?;
+        crate::candle_provenance::verify_with_view(root, c, &rows, view)?;
+        append(observed, &Record::Abort { tx_id })?;
+        fs::remove_file(temp)?;
+        crate::backfill_util::sync_parent(&path)?;
+        return Ok(ProjectionCheck::Satisfied);
+    }
+    if actual_sha != new_sha {
+        return Ok(ProjectionCheck::EvidenceConflict);
+    }
+    // Raw strings, row vector spare capacity, and proof-id set nodes are
+    // retained together. This is conservative accounting, not a new cap.
+    let count = bytes
+        .iter()
+        .filter(|b| **b == b'\n')
+        .count()
+        .saturating_add(1);
+    let row_capacity = count
+        .checked_next_power_of_two()
+        .context("authority row count overflow")?;
+    let row_unit = std::mem::size_of::<Row>()
+        + 3 * std::mem::size_of::<String>()
+        + 8 * std::mem::size_of::<usize>();
+    let charge = row_capacity
+        .checked_mul(row_unit)
+        .and_then(|n| bytes.len().checked_mul(2).and_then(|b| n.checked_add(b)))
+        .context("authority row memory overflow")?;
+    let _row_memory = view.reserve_authority(charge)?;
+    let rows = match std::str::from_utf8(&bytes).ok().and_then(|text| {
+        text.lines()
+            .map(Row::parse)
+            .collect::<Result<Vec<_>>>()
+            .ok()
+    }) {
+        Some(rows) => rows,
+        None => return Ok(ProjectionCheck::EvidenceConflict),
+    };
+    let actual: BTreeSet<_> = rows
+        .iter()
+        .filter(|r| !r.proof_id.is_empty())
+        .map(|r| r.proof_id.clone())
+        .collect();
+    if actual != proof_ids.into_iter().collect() {
+        return Ok(ProjectionCheck::EvidenceConflict);
+    }
+    if let Err(error) = crate::candle_provenance::verify_with_view(root, c, &rows, view) {
+        if error
+            .downcast_ref::<crate::series_ledger_store::StoreError>()
+            .is_some_and(|e| e.is_not_found())
+        {
+            return Ok(ProjectionCheck::EvidenceConflict);
+        }
+        if is_storage_error(&error) {
+            return Err(error);
+        }
+        return Ok(ProjectionCheck::EvidenceConflict);
+    }
+    if !committed {
+        // The verified new canonical image proves rename crossed the commit
+        // point. COMMIT/redo use the ordinary v2 publication path below.
+        crate::backfill_util::sync_parent(&path)?;
+        append(
+            observed,
+            &Record::Commit {
+                tx_id: tx_id.clone(),
+            },
+        )?;
+    }
+    if view.metadata_entry(c)?.is_none() {
+        let Some(permit) = redo.filter(|_| !applied) else {
+            return Ok(ProjectionCheck::MissingOrStaleReceipt);
+        };
+        let commit = crate::series_ledger_store::writer::redo_new_coordinate(
+            root, c, &tx_id, &new_sha, permit,
+        )?;
+        terminalize_new_projection(root, c, observed, &tx_id, rows.len(), permit)?;
+        tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch, "new coordinate intent applied");
+        return Ok(ProjectionCheck::Satisfied);
+    }
+    let coordinate = view.coordinate(c)?;
+    let epoch = &view
+        .root()
+        .context("new projection requires new metadata")?
+        .ledger_epoch;
+    let status = crate::series_ledger_store::reader::validate_wal_projection(
+        &coordinate.envelope,
+        epoch,
+        &crate::series_ledger_store::WalProjection {
+            tx_id: &tx_id,
+            new_sha: &new_sha,
+            canonical_and_evidence_valid: true,
+            storage_available: true,
+        },
+    )?;
+    let Some(permit) = redo.filter(|_| !applied) else {
+        return Ok(if !applied {
+            ProjectionCheck::MissingOrStaleReceipt
+        } else {
+            status
+        });
+    };
+    // A previous tx's intact receipt is expected after a failed projection.
+    // A foreign epoch or damaged digest is not evidence of such a failure.
+    if coordinate.envelope.projection_receipt.is_some()
+        && coordinate.receipt_binding != crate::series_ledger_store::reader::ReceiptBinding::Bound
+    {
+        return Ok(ProjectionCheck::EvidenceConflict);
+    }
+    permit.check_coordinate(Path::new(root), c)?;
+    // Reserve the projection working set before invoking the hot writer, while
+    // the canonical rows and authority tickets remain charged. No shard scan.
+    let calendar = crate::data_integrity_ledger::cached_market_calendar(root)?;
+    let _projection_memory = coordinate.reserve_redo(view, &rows, &calendar)?;
+    #[cfg(test)]
+    TEST_REDO_RESERVED_BYTES.with(|v| v.set(permit.handle().memory_usage().1));
+    tracing::info!(
+        coordinate = c,
+        reserved_bytes = permit.handle().memory_usage().1,
+        "M2 redo transient workspace reserved"
+    );
+    drop(coordinate);
+    let commit = crate::series_ledger_store::writer::redo_wal_rows(
+        root,
+        c,
+        &rows,
+        &tx_id,
+        &new_sha,
+        permit,
+        &calendar,
+        replace_image,
+    )?;
+    if &commit.epoch != epoch {
+        bail!("redo projection epoch changed");
+    }
+    terminalize_new_projection(root, c, observed, &tx_id, rows.len(), permit)?;
+    tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch,
+        "M2 committed WAL redo settled and applied");
+    Ok(ProjectionCheck::Satisfied)
+}
+
+fn terminalize_new_projection(
+    root: &str,
+    c: &str,
+    observed: &Path,
+    tx_id: &str,
+    rows_written: usize,
+    permit: &NewWritePermit,
+) -> Result<()> {
+    permit.check_coordinate(Path::new(root), c)?;
+    // A fresh view recognizes a just-published candidate. Re-establish ACTIVE
+    // durability on restart before terminalizing a previously visible receipt.
+    let current = current_recovery_view(permit)?;
+    let fresh = current.as_ref().unwrap_or(permit.view());
+    let value = fresh.coordinate(c)?;
+    let receipt = value
+        .envelope
+        .projection_receipt
+        .as_ref()
+        .context("redo receipt absent")?;
+    anyhow::ensure!(
+        receipt.tx_id == tx_id
+            && value.receipt_binding == crate::series_ledger_store::reader::ReceiptBinding::Bound,
+        "redo receipt changed"
+    );
+    if let Err(error) = permit
+        .handle()
+        .namespace
+        .sync_file_chain("ACTIVE.json", permit.handle().uid)
+    {
+        permit
+            .handle()
+            .block_startup_writes(format!("ACTIVE publication durability unknown: {error}"));
+        return Err(error.into());
+    }
+    crate::candle_provenance::immutable(
+        &directory(root).join(format!("{tx_id}.settled.json")),
+        &serde_json::to_string(
+            &serde_json::json!({"tx_id":tx_id,"coordinate":c,"rows_written":rows_written}),
+        )?,
+    )?;
+    append(
+        observed,
+        &Record::Applied {
+            tx_id: tx_id.to_owned(),
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "n15_display_storage_tests.rs"]
+mod n15_display_storage_tests;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_REDO_RESERVED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) mod identity_cleanup;
+pub(crate) use identity_cleanup::identity_cleanup_replace;
+
+pub(crate) fn prepare_period_reset(root: &str, coordinate: &str, permit: &RuntimeWritePermit) -> Result<()> {
+    let path = canonical(root, coordinate)?;
+    match permit {
+        RuntimeWritePermit::Legacy(p) => recover_coordinate(p, root, &path),
+        RuntimeWritePermit::New(p) => ensure_new_wal_ready(p, root, coordinate),
+    }
+}

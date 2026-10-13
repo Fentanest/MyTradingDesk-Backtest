@@ -1,0 +1,6 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/domestic_futureoption/inquire_asking_price/chk_inquire_asking_price.py","selector":"FHMIF10010000","broker_egress":false},
+  "rt_cd":"0",
+  "output1":{"hts_kor_isnm":"KOSPI200 F 202609","futs_prpr":"437.25","futs_prdy_vrss":"1.15","futs_prdy_ctrt":"0.26","futs_prdy_clpr":"436.10","acml_vol":"125430","futs_shrn_iscd":"A0169000"},
+  "output2":{"aspr_acpt_hour":"143012","futs_askp1":"437.30","askp_rsqn1":"21","futs_bidp1":"437.25","bidp_rsqn1":"18","futs_askp2":"437.35","askp_rsqn2":"32","futs_bidp2":"437.20","bidp_rsqn2":"27","futs_askp3":"437.40","askp_rsqn3":"44","futs_bidp3":"437.15","bidp_rsqn3":"31","futs_askp4":"437.45","askp_rsqn4":"52","futs_bidp4":"437.10","bidp_rsqn4":"40","futs_askp5":"437.50","askp_rsqn5":"65","futs_bidp5":"437.05","bidp_rsqn5":"49"}
+}

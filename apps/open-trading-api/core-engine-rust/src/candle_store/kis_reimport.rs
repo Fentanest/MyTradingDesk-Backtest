@@ -1,0 +1,998 @@
+//! SPLIT-P5F1/F2 / U10: stock D/W/M/Y inspection and maintenance WAL replacement.
+//! One caller-owned run ID, one staging manifest and immutable response/candidate
+//! artifacts. F2 rechecks hashes/proofs/range before a durable backup and WAL
+//! Replace; F3 owns operator admission and the confirmed target decision.
+//! No scheduler, HTTP route or state settlement lives here.
+pub(crate) mod operator;
+
+use super::{kis_market_code, kis_pages, update_bucket_id, UpdateTask};
+use crate::candle_csv::{sha, Row};
+use anyhow::{ensure, Context, Result};
+use chrono::NaiveDate;
+use kis_pages::{Cursor, Pending, Termination, COORDINATE_CAP, EXECUTION_CAP};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, path::Path};
+
+// Whole-bucket cursor replay differs from v1; do not resume unaligned proofs.
+const FORMAT_VERSION: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Coordinate {
+    pub venue: String,
+    pub period: String,
+    pub code: String,
+    /// Inclusive YYYYMMDD request floor. W/M/Y must start at a bucket boundary.
+    pub start: String,
+    /// Inclusive YYYYMMDD, resolved by the caller to the last confirmed period.
+    /// This function does not authorize a forming period as confirmed.
+    pub target: String,
+}
+
+impl Coordinate {
+    fn supported(&self) -> bool {
+        matches!(self.venue.as_str(), "krx" | "nxt" | "unified")
+            && matches!(self.period.as_str(), "D" | "W" | "M" | "Y")
+            && self.code.len() == 6
+            && self.code.bytes().all(|b| b.is_ascii_digit())
+    }
+    fn path(&self) -> String {
+        format!(
+            "candle-store/{}/{}/{}.csv",
+            self.venue, self.period, self.code
+        )
+    }
+    fn task(&self) -> UpdateTask {
+        UpdateTask {
+            venue: self.venue.clone(),
+            code: self.code.clone(),
+            period: self.period.clone(),
+            key: self.path(),
+            catch_up: None,
+        }
+    }
+    fn cursor(&self) -> Result<Cursor> {
+        Cursor::new(&self.period, &self.start, &self.target)
+    }
+}
+
+const DAILY_ONLY: &str = "reimport_daily_only: W/M/Y는 U30 삭제 후 정상 수집 대상입니다";
+
+fn require_daily(coordinates: &[Coordinate]) -> Result<()> {
+    ensure!(coordinates.iter().all(|c| c.period == "D"), "{DAILY_ONLY}");
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RunSpec {
+    pub run_id: String,
+    /// Fixed source revision/build identity supplied by the internal caller.
+    pub code_version: String,
+    pub coordinates: Vec<Coordinate>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Summary {
+    pub rows_by_source: BTreeMap<String, usize>,
+    pub first_date: Option<String>,
+    pub last_date: Option<String>,
+    pub first_bucket: Option<String>,
+    pub last_bucket: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Difference {
+    pub bucket: String,
+    /// Candidate minus original, in O/H/L/C/V order; diagnostic only.
+    pub ohlcv_delta: [f64; 5],
+    pub close_ratio: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Comparison {
+    pub original: Summary,
+    pub candidate: Summary,
+    pub missing_buckets: Vec<String>,
+    pub new_buckets: Vec<String>,
+    pub overlap_count: usize,
+    pub max_abs_ohlcv_delta: [f64; 5],
+    /// First/middle/last overlap and largest close difference, deduplicated.
+    pub samples: Vec<Difference>,
+    pub eligible: bool,
+    pub reasons: Vec<String>,
+    pub backup_hash: Option<String>,
+    pub wal_tx_projection: Option<String>,
+    pub settlement: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ResponseRef {
+    path: String,
+    sha256: String,
+    http_status: u16,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Candidate {
+    pub coordinate: Coordinate,
+    pub market: String,
+    pub original_sha256: Option<String>,
+    pub original_ref: Option<String>,
+    pub candidate_sha256: Option<String>,
+    pub candidate_ref: Option<String>,
+    pub calls: u32,
+    pub remaining_calls: u32,
+    pub termination: String,
+    pub comparison: Comparison,
+    cursor: Option<Cursor>,
+    pending: Option<ResponseRef>,
+    /// Provider raw/document references and before/after cursors, all below run root.
+    pages: Vec<Pending>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Manifest {
+    pub schema_version: u32,
+    pub normalization_version: String,
+    pub spec: RunSpec,
+    pub spec_sha256: String,
+    pub canonical_root: String,
+    pub fid_org_adj_prc: String,
+    pub coordinate_cap: u32,
+    pub execution_cap: u64,
+    pub calls: u64,
+    pub remaining_calls: u64,
+    pub candidates: Vec<Candidate>,
+}
+
+fn save(run: &Path, manifest: &Manifest) -> Result<()> {
+    // Reservation and progress use fsync + atomic rename + directory fsync.
+    crate::backfill_util::write_atomic(
+        &run.join("manifest.json"),
+        &serde_json::to_string_pretty(manifest)?,
+    )
+}
+
+fn parse_csv(bytes: &[u8]) -> Result<Vec<Row>> {
+    std::str::from_utf8(bytes)?
+        .lines()
+        .map(Row::parse)
+        .collect()
+}
+
+fn read_fixed(run: &Path, path: &str, hash: &str) -> Result<Vec<u8>> {
+    ensure!(
+        !Path::new(path).is_absolute()
+            && Path::new(path)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "invalid artifact reference"
+    );
+    let bytes = std::fs::read(run.join(path))?;
+    ensure!(sha(&bytes) == hash, "artifact hash mismatch");
+    Ok(bytes)
+}
+
+fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
+    let mut coordinates = std::collections::BTreeSet::new();
+    let mut candidates = Vec::new();
+    for (i, coordinate) in spec.coordinates.iter().enumerate() {
+        ensure!(
+            coordinates.insert((&coordinate.venue, &coordinate.period, &coordinate.code)),
+            "duplicate coordinate"
+        );
+        let supported = coordinate.supported();
+        let mut c = Candidate {
+            coordinate: coordinate.clone(),
+            market: if supported {
+                kis_market_code(&coordinate.venue).into()
+            } else {
+                String::new()
+            },
+            original_sha256: None,
+            original_ref: None,
+            candidate_sha256: None,
+            candidate_ref: None,
+            calls: 0,
+            remaining_calls: COORDINATE_CAP,
+            termination: "pending".into(),
+            comparison: Comparison::default(),
+            cursor: None,
+            pending: None,
+            pages: vec![],
+        };
+        if !supported {
+            c.termination = "unsupported_coordinate".into();
+            c.comparison.reasons.push(c.termination.clone());
+        } else if !crate::candle_wal::readable(&root.join(coordinate.path())) {
+            c.termination = "original_quarantined".into();
+            c.comparison.reasons.push(c.termination.clone());
+        } else {
+            c.cursor = Some(coordinate.cursor()?);
+            // Copy bytes, never rename or write the original. Missing files cannot
+            // authorize history replacement and are recorded without broker calls.
+            match std::fs::read(root.join(coordinate.path())) {
+                Ok(bytes) => {
+                    if parse_csv(&bytes)
+                        .and_then(|rows| summarize(&rows, &coordinate.period).map(|_| ()))
+                        .is_err()
+                    {
+                        c.termination = "original_read_or_integrity_failed".into();
+                        c.comparison.reasons.push(c.termination.clone());
+                        candidates.push(c);
+                        continue;
+                    }
+                    let relative = format!("originals/{i}.csv");
+                    crate::candle_provenance::immutable(
+                        &run.join(&relative),
+                        std::str::from_utf8(&bytes)?,
+                    )?;
+                    c.original_sha256 = Some(sha(&bytes));
+                    c.original_ref = Some(relative);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    c.termination = "original_missing".into();
+                    c.comparison.reasons.push(c.termination.clone());
+                }
+                Err(_) => {
+                    c.termination = "original_read_or_integrity_failed".into();
+                    c.comparison.reasons.push(c.termination.clone());
+                }
+            }
+        }
+        candidates.push(c);
+    }
+    let manifest = Manifest {
+        schema_version: FORMAT_VERSION,
+        normalization_version: "kis-daily-utc-date-v1".into(),
+        spec: spec.clone(),
+        spec_sha256: sha(&serde_json::to_vec(spec)?),
+        canonical_root: root.to_string_lossy().into_owned(),
+        fid_org_adj_prc: "0".into(),
+        coordinate_cap: COORDINATE_CAP,
+        execution_cap: EXECUTION_CAP,
+        calls: 0,
+        remaining_calls: EXECUTION_CAP,
+        candidates,
+    };
+    save(run, &manifest)?;
+    Ok(manifest)
+}
+
+/// Check the actual echoed request and retain only public request fields.
+/// Gateway headers, URLs, error bodies and credentials never enter the manifest.
+fn public_envelope(task: &UpdateTask, cursor: &Cursor, envelope: &Value) -> Result<Value> {
+    let expected = json!({
+        "method": "GET", "path": "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
+        "tr_id": "FHKST03010100", "query": {
+            "FID_COND_MRKT_DIV_CODE": kis_market_code(&task.venue), "FID_INPUT_ISCD": task.code,
+            "FID_INPUT_DATE_1": cursor.date(cursor.window_start), "FID_INPUT_DATE_2": cursor.date(cursor.inner_end),
+            "FID_PERIOD_DIV_CODE": task.period, "FID_ORG_ADJ_PRC": "0"
+        }
+    });
+    for key in ["method", "path", "tr_id", "query"] {
+        ensure!(
+            envelope["request"][key] == expected[key],
+            "request contract mismatch"
+        );
+    }
+    Ok(
+        json!({"request": expected, "raw_response": envelope["raw_response"], "response_sha256": envelope["response_sha256"]}),
+    )
+}
+
+fn bucket(row: &Row, period: &str) -> Result<(String, String)> {
+    ensure!(
+        row.candle.ts % 86400 == 0,
+        "daily timestamp is not UTC midnight"
+    );
+    let date = chrono::DateTime::from_timestamp(row.candle.ts, 0)
+        .context("invalid row timestamp")?
+        .format("%Y-%m-%d")
+        .to_string();
+    Ok((update_bucket_id(&date, period), date))
+}
+
+fn summarize<'a>(rows: &'a [Row], period: &str) -> Result<(Summary, BTreeMap<String, &'a Row>)> {
+    ensure!(
+        crate::candle_integrity::violations(&rows.iter().map(|r| r.candle).collect::<Vec<_>>())
+            .is_empty(),
+        "OHLCV integrity failed"
+    );
+    let mut summary = Summary::default();
+    let mut buckets = BTreeMap::new();
+    for row in rows {
+        let (key, date) = bucket(row, period)?;
+        ensure!(
+            buckets.insert(key.clone(), row).is_none(),
+            "duplicate period bucket"
+        );
+        *summary
+            .rows_by_source
+            .entry(row.source.clone())
+            .or_default() += 1;
+        summary.first_date.get_or_insert(date.clone());
+        summary.last_date = Some(date);
+        summary.first_bucket.get_or_insert(key.clone());
+        summary.last_bucket = Some(key);
+    }
+    Ok((summary, buckets))
+}
+
+fn compare(
+    coordinate: &Coordinate,
+    old: &[Row],
+    new: &[Row],
+    complete: bool,
+) -> Result<Comparison> {
+    let (original, old_map) = summarize(old, &coordinate.period)?;
+    let (candidate, new_map) = summarize(new, &coordinate.period)?;
+    let mut result = Comparison {
+        original,
+        candidate,
+        ..Default::default()
+    };
+    result.missing_buckets = old_map
+        .keys()
+        .filter(|k| !new_map.contains_key(*k))
+        .cloned()
+        .collect();
+    result.new_buckets = new_map
+        .keys()
+        .filter(|k| !old_map.contains_key(*k))
+        .cloned()
+        .collect();
+    let target = NaiveDate::parse_from_str(&coordinate.target, "%Y%m%d")?
+        .format("%Y-%m-%d")
+        .to_string();
+    let target_bucket = update_bucket_id(&target, &coordinate.period);
+    if old.is_empty() {
+        result.reasons.push("original_empty".into());
+    }
+    if !complete {
+        result.reasons.push("request_range_incomplete".into());
+    }
+    if !result.missing_buckets.is_empty() {
+        result
+            .reasons
+            .push("existing_dates_or_buckets_missing".into());
+    }
+    if !new_map.contains_key(&target_bucket) {
+        result.reasons.push("last_confirmed_bucket_missing".into());
+    }
+    let mut differences = Vec::new();
+    for (key, previous) in &old_map {
+        let Some(next) = new_map.get(key) else {
+            continue;
+        };
+        let a = previous.candle;
+        let b = next.candle;
+        let delta = [
+            b.open - a.open,
+            b.high - a.high,
+            b.low - a.low,
+            b.close - a.close,
+            b.volume - a.volume,
+        ];
+        ensure!(delta.iter().all(|x| x.is_finite()), "nonfinite comparison");
+        for (max, d) in result.max_abs_ohlcv_delta.iter_mut().zip(delta) {
+            *max = max.max(d.abs());
+        }
+        differences.push(Difference {
+            bucket: key.clone(),
+            ohlcv_delta: delta,
+            close_ratio: Some(b.close / a.close).filter(|x| x.is_finite()),
+        });
+    }
+    result.overlap_count = differences.len();
+    if !differences.is_empty() {
+        let largest = differences
+            .iter()
+            .enumerate()
+            .max_by(|a, b| {
+                a.1.ohlcv_delta[3]
+                    .abs()
+                    .total_cmp(&b.1.ohlcv_delta[3].abs())
+            })
+            .unwrap()
+            .0;
+        let indices = [0, differences.len() / 2, differences.len() - 1, largest]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        result.samples = indices
+            .into_iter()
+            .map(|i| differences[i].clone())
+            .collect();
+    }
+    result.eligible = result.reasons.is_empty();
+    Ok(result)
+}
+
+fn candidate_rows(run: &Path, c: &Candidate) -> Result<Vec<Row>> {
+    let root = run.to_str().context("non-UTF8 staging path")?;
+    let mut rows = BTreeMap::<i64, Row>::new();
+    let mut expected_cursor = serde_json::to_value(c.coordinate.cursor()?)?;
+    for pending in &c.pages {
+        // A resumed manifest must still refer to the original immutable proof,
+        // not silently mint a replacement proof from altered journal metadata.
+        let encoded = serde_json::to_vec(&serde_json::to_value(&pending.provider)?)?;
+        ensure!(
+            sha(&encoded) == pending.page.provider_document_id,
+            "page proof identity changed"
+        );
+        let proof_path = format!(
+            "candle-ingestion/provider-proofs/kis-page-{}-pre-{}.json",
+            pending.page.response_hash, pending.page.provider_document_id
+        );
+        ensure!(
+            read_fixed(run, &proof_path, &pending.page.provider_document_id)? == encoded,
+            "provider proof changed"
+        );
+        ensure!(
+            pending.provider.response_hash == pending.page.response_hash
+                && pending.provider.request_hash
+                    == sha(&serde_json::to_vec(&pending.page.request)?)
+                && serde_json::to_value(&pending.page.cursor_before)? == expected_cursor
+                && pending.provider.cursor_before
+                    == serde_json::to_string(&pending.page.cursor_before)?
+                && pending.provider.cursor_after
+                    == serde_json::to_string(&pending.page.cursor_after)?,
+            "page proof/cursor chain mismatch"
+        );
+        expected_cursor = serde_json::to_value(&pending.page.cursor_after)?;
+        let raw = read_fixed(
+            run,
+            &pending.provider.raw_response_ref,
+            &pending.page.response_hash,
+        )?;
+        let payload: Value = serde_json::from_slice(&raw)?;
+        let candles = kis_pages::parse_rows(&payload, &pending.page.cursor_before)?;
+        ensure!(
+            crate::candle_integrity::violations(&candles).is_empty(),
+            "candidate integrity failed"
+        );
+        let mut provider = pending.provider.clone();
+        provider.raw_response = String::from_utf8(raw)?;
+        let attributed = crate::candle_provenance::attribute_with(
+            root,
+            &c.coordinate.path(),
+            &candles,
+            &c.coordinate.period,
+            vec![provider],
+        )?;
+        for row in attributed {
+            if let Some(previous) = rows.get(&row.candle.ts) {
+                ensure!(previous.candle == row.candle, "conflicting page overlap");
+            } else {
+                rows.insert(row.candle.ts, row);
+            }
+        }
+    }
+    ensure!(
+        serde_json::to_value(c.cursor.as_ref().context("missing cursor")?)? == expected_cursor,
+        "unproved range completion"
+    );
+    let rows: Vec<_> = rows.into_values().collect();
+    crate::candle_provenance::verify(root, &c.coordinate.path(), &rows)?;
+    Ok(rows)
+}
+
+fn finish_coordinate(run: &Path, index: usize, c: &mut Candidate) -> Result<()> {
+    let original = (|| -> Result<Vec<Row>> {
+        let rows = parse_csv(&read_fixed(
+            run,
+            c.original_ref
+                .as_deref()
+                .context("original reference missing")?,
+            c.original_sha256
+                .as_deref()
+                .context("original hash missing")?,
+        )?)?;
+        summarize(&rows, &c.coordinate.period)?;
+        Ok(rows)
+    })();
+    let old = match original {
+        Ok(rows) => rows,
+        Err(_) => {
+            c.comparison.eligible = false;
+            c.comparison.reasons = vec!["original_read_or_integrity_failed".into()];
+            return Ok(());
+        }
+    };
+    let rows = candidate_rows(run, c)?;
+    let complete = c
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.termination == Some(Termination::RangeComplete));
+    c.comparison = compare(&c.coordinate, &old, &rows, complete)?;
+    if c.termination != "range_complete" {
+        c.comparison.eligible = false;
+        c.comparison.reasons.push(c.termination.clone());
+    }
+    // Seal even an ineligible completed candidate for inspection. Incomplete
+    // candidates remain reproducible from immutable page proofs, not mutable CSVs.
+    if complete {
+        let bytes = rows.iter().map(Row::encode).collect::<String>();
+        let hash = sha(bytes.as_bytes());
+        if let Some(fixed) = &c.candidate_sha256 {
+            ensure!(fixed == &hash, "sealed candidate changed");
+        }
+        let relative = format!("candidates/{index}.csv");
+        crate::candle_provenance::immutable(&run.join(&relative), &bytes)?;
+        c.candidate_ref = Some(relative);
+        c.candidate_sha256 = Some(hash);
+    }
+    Ok(())
+}
+
+fn comparison_table(manifest: &Manifest) -> String {
+    let mut text = String::from("좌표\t기존/후보 출처별 행 수\t첫/끝 날짜·버킷\t빠진/새 버킷 수\t겹침 OHLCV 차이 요약\t교체 적격 여부·사유\tcalls/termination\t백업 해시\tWAL tx/투영\t상태 정산 결과\n");
+    for c in &manifest.candidates {
+        let v = &c.comparison;
+        // JSON string encoding keeps even rejected identifiers on one TSV line.
+        let fields = [
+            json!([c.coordinate.venue, c.coordinate.period, c.coordinate.code]),
+            json!([v.original.rows_by_source, v.candidate.rows_by_source]),
+            json!([v.original, v.candidate]),
+            json!([v.missing_buckets.len(), v.new_buckets.len()]),
+            json!({"overlap":v.overlap_count,"max_abs_ohlcv_delta":v.max_abs_ohlcv_delta,"samples":v.samples}),
+            json!({"eligible":v.eligible,"reasons":v.reasons}),
+            json!({"calls":c.calls,"remaining":c.remaining_calls,"termination":c.termination}),
+            json!(v.backup_hash),
+            json!(v.wal_tx_projection),
+            json!(v.settlement),
+        ];
+        text.push_str(
+            &fields
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\t"),
+        );
+        text.push('\n');
+    }
+    text
+}
+
+/// Start explicitly or resume exactly this run; never auto-create a replacement ID.
+/// Caller must serialize different processes and supply an approved closed target.
+/// The existing process-local file lock serializes calls within the core process.
+pub(crate) async fn collect(staging_parent: &Path, canonical_root: &Path, gateway_url: &str, spec: &RunSpec) -> Result<Manifest> {
+    require_daily(&spec.coordinates)?;
+    collect_inner(staging_parent, canonical_root, gateway_url, spec).await
+}
+
+// Private engine retained for historical artifact/recovery regression fixtures.
+async fn collect_inner(
+    staging_parent: &Path,
+    canonical_root: &Path,
+    gateway_url: &str,
+    spec: &RunSpec,
+) -> Result<Manifest> {
+    ensure!(
+        operator::valid_id(&spec.run_id),
+        "invalid run ID"
+    );
+    ensure!(
+        !spec.code_version.is_empty() && !spec.coordinates.is_empty(),
+        "missing fixed run inputs"
+    );
+    let parent = staging_parent.canonicalize()?;
+    let canonical = canonical_root.canonicalize()?;
+    ensure!(
+        !parent.starts_with(&canonical) && !canonical.starts_with(&parent),
+        "staging must be disjoint from canonical root"
+    );
+    let run = parent.join(&spec.run_id);
+    let lock = crate::backfill_util::file_lock(&run.join("manifest.json"));
+    let _guard = lock.lock().await;
+    let mut manifest = if run.exists() {
+        ensure!(
+            !std::fs::symlink_metadata(&run)?.file_type().is_symlink(),
+            "run is a symlink"
+        );
+        let m: Manifest = serde_json::from_slice(&std::fs::read(run.join("manifest.json"))?)?;
+        ensure!(
+            m.schema_version == FORMAT_VERSION
+                && m.normalization_version == "kis-daily-utc-date-v1"
+                && m.candidates.len() == spec.coordinates.len()
+                && m.candidates
+                    .iter()
+                    .zip(&spec.coordinates)
+                    .all(|(c, expected)| c.coordinate == *expected
+                        && c.calls <= COORDINATE_CAP
+                        && c.remaining_calls == COORDINATE_CAP - c.calls)
+                && m.spec == *spec
+                && m.spec_sha256 == sha(&serde_json::to_vec(spec)?)
+                && m.canonical_root == canonical.to_string_lossy()
+                && m.fid_org_adj_prc == "0"
+                && m.coordinate_cap == COORDINATE_CAP
+                && m.execution_cap == EXECUTION_CAP,
+            "immutable run inputs changed"
+        );
+        ensure!(
+            m.calls == m.candidates.iter().map(|c| u64::from(c.calls)).sum::<u64>()
+                && m.calls <= EXECUTION_CAP
+                && m.remaining_calls == EXECUTION_CAP - m.calls,
+            "inconsistent persisted budget"
+        );
+        m
+    } else {
+        std::fs::create_dir(&run)?;
+        crate::backfill_util::sync_parent(&run)?;
+        initialize(&run, &canonical, spec)?
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    for i in 0..manifest.candidates.len() {
+        if manifest.candidates[i].original_ref.is_none() {
+            continue;
+        }
+        loop {
+            let c = &manifest.candidates[i];
+            let cursor = c.cursor.as_ref().context("missing cursor")?.clone();
+            if cursor.termination == Some(Termination::RangeComplete) {
+                break;
+            }
+            if cursor.termination == Some(Termination::NoProgress) {
+                break;
+            }
+            if c.pending.is_none() {
+                if c.calls >= COORDINATE_CAP || manifest.calls >= EXECUTION_CAP {
+                    manifest.candidates[i].termination = "cap_reached".into();
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    manifest.candidates[i].termination = "runtime_window_elapsed".into();
+                    break;
+                }
+                let c = &mut manifest.candidates[i];
+                c.calls += 1;
+                c.remaining_calls = COORDINATE_CAP - c.calls;
+                c.termination = "send_reserved".into();
+                manifest.calls += 1;
+                manifest.remaining_calls = EXECUTION_CAP - manifest.calls;
+                save(&run, &manifest)?; // No send before durable reservation, no refunds.
+                let task = manifest.candidates[i].coordinate.task();
+                let response = kis_pages::request_page(gateway_url, &task, &cursor, None).await;
+                let (status, envelope) = match response {
+                    Ok((status, envelope)) => match public_envelope(&task, &cursor, &envelope) {
+                        Ok(envelope) => (status, envelope),
+                        Err(_) => {
+                            manifest.candidates[i].termination = "request_contract_failed".into();
+                            break;
+                        }
+                    },
+                    Err(_) => {
+                        manifest.candidates[i].termination = "page_fetch_failed".into();
+                        break;
+                    }
+                };
+                let bytes = serde_json::to_string(&envelope)?;
+                let relative = format!("responses/{i}-{}.json", manifest.candidates[i].calls);
+                crate::candle_provenance::immutable(&run.join(&relative), &bytes)?;
+                manifest.candidates[i].pending = Some(ResponseRef {
+                    path: relative,
+                    sha256: sha(bytes.as_bytes()),
+                    http_status: status,
+                });
+                save(&run, &manifest)?;
+            }
+            let c = &manifest.candidates[i];
+            let response = c.pending.as_ref().unwrap();
+            let envelope: Value =
+                serde_json::from_slice(&read_fixed(&run, &response.path, &response.sha256)?)?;
+            let pending = (|| -> Result<Pending> {
+                let raw: Value = serde_json::from_str(
+                    envelope["raw_response"].as_str().context("missing raw")?,
+                )?;
+                let mut dates = std::collections::BTreeSet::new();
+                for row in raw["output2"].as_array().context("missing output2")? {
+                    ensure!(
+                        dates.insert(row["stck_bsop_date"].as_str().context("missing date")?),
+                        "duplicate raw date"
+                    );
+                }
+                kis_pages::prepare_page(
+                    run.to_str().context("non-UTF8 staging")?,
+                    &c.coordinate.task(),
+                    &cursor,
+                    response.http_status,
+                    &envelope,
+                )
+            })();
+            match pending {
+                Ok(page) => {
+                    let c = &mut manifest.candidates[i];
+                    c.cursor = Some(page.page.cursor_after.clone());
+                    c.termination = match c.cursor.as_ref().unwrap().termination {
+                        Some(Termination::RangeComplete) => "range_complete",
+                        Some(Termination::NoProgress) => "no_progress",
+                        _ => "collecting",
+                    }
+                    .into();
+                    c.pages.push(page);
+                    c.pending = None;
+                    save(&run, &manifest)?;
+                }
+                Err(_) => {
+                    manifest.candidates[i].termination = "page_parse_or_proof_failed".into();
+                    break;
+                }
+            }
+        }
+        let c = &mut manifest.candidates[i];
+        if finish_coordinate(&run, i, c).is_err() {
+            c.comparison.eligible = false;
+            c.comparison.reasons = vec!["candidate_integrity_or_proof_failed".into()];
+        }
+        save(&run, &manifest)?;
+    }
+    crate::backfill_util::write_atomic(&run.join("comparison.tsv"), &comparison_table(&manifest))?;
+    Ok(manifest)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ApplyReceipt {
+    pub run_id: String,
+    pub coordinate: Coordinate,
+    pub manifest_sha256: String,
+    pub original_sha256: Option<String>,
+    pub candidate_sha256: Option<String>,
+    pub backup_ref: Option<String>,
+    pub backup_sha256: Option<String>,
+    pub wal_tx: Option<String>,
+    /// applied / recovery_required / recheck_required / ineligible.
+    pub projection: String,
+    pub error: Option<String>,
+}
+
+/// Copy the original proof graph without changing any reference or removing the
+/// canonical proofs. The destination has the same relative evidence layout.
+fn copy_row_proofs(from: &Path, to: &Path, coordinate: &str, rows: &[Row]) -> Result<()> {
+    crate::candle_provenance::verify(
+        from.to_str().context("non-UTF8 proof root")?,
+        coordinate,
+        rows,
+    )?;
+    let ids = rows
+        .iter()
+        .filter(|r| r.source != "legacy_unattributed")
+        .map(|r| &r.proof_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    for id in ids {
+        let relative = format!("candle-ingestion/row-proofs/{id}.json");
+        let bytes = read_fixed(from, &relative, id)?;
+        let proof: crate::candle_provenance::Proof = serde_json::from_slice(&bytes)?;
+        for provider in proof.provider_proofs {
+            let raw = read_fixed(from, &provider.raw_response_ref, &provider.response_hash)?;
+            crate::candle_provenance::immutable(
+                &to.join(&provider.raw_response_ref),
+                std::str::from_utf8(&raw)?,
+            )?;
+        }
+        crate::candle_provenance::immutable(&to.join(relative), std::str::from_utf8(&bytes)?)?;
+    }
+    Ok(())
+}
+
+/// F2 internal coordinate entry point. Caller owns maintenance admission: every
+/// other writer using this root must be stopped and drained, and the target
+/// bucket must be closed. No broker calls, operator admission or state settlement.
+/// An existing attempt is handed to F3 for WAL recovery/reconciliation, never
+/// silently re-applied. Backups and attempts are never overwritten or deleted.
+pub(crate) async fn apply_coordinate(staging_parent: &Path, canonical_root: &Path, spec: &RunSpec, index: usize) -> Result<ApplyReceipt> {
+    require_daily(&spec.coordinates)?;
+    apply_coordinate_inner(staging_parent, canonical_root, spec, index).await
+}
+
+// Private engine retained for historical artifact/recovery regression fixtures.
+async fn apply_coordinate_inner(
+    staging_parent: &Path,
+    canonical_root: &Path,
+    spec: &RunSpec,
+    index: usize,
+) -> Result<ApplyReceipt> {
+    ensure!(
+        operator::valid_id(&spec.run_id),
+        "invalid run ID"
+    );
+    let parent = staging_parent.canonicalize()?;
+    let root = canonical_root.canonicalize()?;
+    ensure!(
+        !parent.starts_with(&root) && !root.starts_with(&parent),
+        "staging must be disjoint from canonical root"
+    );
+    let run = parent.join(&spec.run_id);
+    ensure!(
+        !std::fs::symlink_metadata(&run)?.file_type().is_symlink(),
+        "run is a symlink"
+    );
+    let run_lock = crate::backfill_util::file_lock(&run.join("manifest.json"));
+    let _run_guard = run_lock.lock().await;
+    let manifest_bytes = std::fs::read(run.join("manifest.json"))?;
+    let m: Manifest = serde_json::from_slice(&manifest_bytes)?;
+    ensure!(
+        m.schema_version == FORMAT_VERSION
+            && m.normalization_version == "kis-daily-utc-date-v1"
+            && m.spec == *spec
+            && m.spec_sha256 == sha(&serde_json::to_vec(spec)?)
+            && m.canonical_root == root.to_string_lossy()
+            && m.fid_org_adj_prc == "0"
+            && m.candidates.len() == spec.coordinates.len(),
+        "immutable run inputs changed"
+    );
+    let c = m
+        .candidates
+        .get(index)
+        .context("coordinate index missing")?;
+    ensure!(
+        spec.coordinates.get(index) == Some(&c.coordinate),
+        "coordinate changed"
+    );
+    let mut receipt = ApplyReceipt {
+        run_id: spec.run_id.clone(),
+        coordinate: c.coordinate.clone(),
+        manifest_sha256: sha(&manifest_bytes),
+        original_sha256: c.original_sha256.clone(),
+        candidate_sha256: c.candidate_sha256.clone(),
+        backup_ref: None,
+        backup_sha256: None,
+        wal_tx: None,
+        projection: "ineligible".into(),
+        error: None,
+    };
+    if !c.comparison.eligible {
+        return Ok(receipt);
+    }
+    let root_str = root.to_str().context("non-UTF8 canonical root")?;
+    // Match normal writer ordering: generation admission -> canonical CSV lock.
+    let permit = crate::series_ledger_store::runtime_write(root_str)?;
+    let path = root.join(c.coordinate.path());
+    let lock = crate::backfill_util::file_lock(&path);
+    let _guard = lock.lock().await;
+    let checked = (|| -> Result<(Vec<u8>, Vec<Row>, Vec<Row>)> {
+        ensure!(
+            c.coordinate.supported()
+                && !(c.coordinate.venue == "unified" && c.coordinate.period != "D"),
+            "unsupported coordinate"
+        );
+        ensure!(crate::candle_wal::readable(&path), "original quarantined");
+        let old = std::fs::read(&path)?;
+        ensure!(
+            Some(sha(&old)) == c.original_sha256,
+            "original hash changed"
+        );
+        ensure!(
+            read_fixed(
+                &run,
+                c.original_ref.as_deref().context("original missing")?,
+                c.original_sha256
+                    .as_deref()
+                    .context("original hash missing")?
+            )? == old,
+            "original artifact changed"
+        );
+        let old_rows = parse_csv(&old)?;
+        crate::candle_provenance::verify(root_str, &c.coordinate.path(), &old_rows)?;
+        let fixed = read_fixed(
+            &run,
+            c.candidate_ref.as_deref().context("candidate missing")?,
+            c.candidate_sha256
+                .as_deref()
+                .context("candidate hash missing")?,
+        )?;
+        for page in &c.pages {
+            public_envelope(
+                &c.coordinate.task(),
+                &page.page.cursor_before,
+                &json!({"request":page.page.request["gateway_request"]}),
+            )?;
+        }
+        let rows = candidate_rows(&run, c)?;
+        ensure!(
+            rows.iter().map(Row::encode).collect::<String>().as_bytes() == fixed,
+            "candidate proof image changed"
+        );
+        let complete = c.termination == "range_complete"
+            && c.pending.is_none()
+            && c.cursor
+                .as_ref()
+                .is_some_and(|v| v.termination == Some(Termination::RangeComplete));
+        ensure!(
+            compare(&c.coordinate, &old_rows, &rows, complete)?.eligible,
+            "range no longer eligible"
+        );
+        ensure!(
+            rows.iter()
+                .all(|r| r.source == "kis" && r.price_basis == "adjusted"),
+            "candidate source/basis changed"
+        );
+        Ok((old, old_rows, rows))
+    })();
+    let (old, old_rows, rows) = match checked {
+        Ok(checked) => checked,
+        Err(error) => {
+            receipt.projection = "recheck_required".into();
+            receipt.error = Some(error.to_string());
+            crate::candle_provenance::immutable(
+                &run.join(format!(
+                    "rechecks/{index}-{}.json",
+                    crate::candle_wal::tx_id()
+                )),
+                &serde_json::to_string_pretty(&receipt)?,
+            )?;
+            return Ok(receipt);
+        }
+    };
+    let attempt = run.join(format!("applications/{index}"));
+    crate::candle_wal::create_parent(&attempt)?;
+    ensure!(
+        attempt.parent().unwrap().canonicalize()? == run.join("applications"),
+        "backup directory must stay below run root"
+    );
+    std::fs::create_dir(&attempt)
+        .context("existing apply attempt requires reconciliation; backup is never overwritten")?;
+    crate::backfill_util::sync_parent(&attempt)?;
+    let backup = attempt.join("canonical.csv");
+    // create-new copy, not move; no WAL or canonical-root mutation before the
+    // complete backup (including original proofs) has been synced and checked.
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)?;
+    file.write_all(&old)?;
+    file.sync_all()?;
+    crate::backfill_util::sync_parent(&backup)?;
+    ensure!(
+        sha(&std::fs::read(&backup)?) == sha(&old),
+        "backup hash mismatch"
+    );
+    copy_row_proofs(&root, &attempt, &c.coordinate.path(), &old_rows)?;
+    receipt.backup_ref = Some(format!("applications/{index}/canonical.csv"));
+    receipt.backup_sha256 = Some(sha(&old));
+    receipt.projection = "recovery_required".into();
+    let receipt_path = attempt.join("receipt.json");
+    crate::backfill_util::write_atomic(&receipt_path, &serde_json::to_string_pretty(&receipt)?)?;
+    // Preserve the exact candidate proof IDs and page provenance in the root
+    // consumed by WAL verification. No re-attribution across pages.
+    copy_row_proofs(&run, &root, &c.coordinate.path(), &rows)?;
+    // Only the validated domestic reimport opts into replacement projection/recovery.
+    let mut image = crate::candle_wal::write_admission::WriteInput::from(rows);
+    image.replace_image = true;
+    let result = crate::candle_wal::merge_runtime(
+        &permit,
+        root_str,
+        &path,
+        image,
+        &c.coordinate.period,
+        crate::candle_wal::MergeMode::Replace,
+    );
+    let binding = crate::candle_wal::replacement_receipt(
+        root_str,
+        &c.coordinate.path(),
+        receipt.original_sha256.as_deref().unwrap(),
+        receipt.candidate_sha256.as_deref().unwrap(),
+    );
+    match binding {
+        Ok(Some((tx, applied))) => {
+            receipt.wal_tx = Some(tx);
+            if result.is_ok()
+                && applied
+                && Some(sha(&std::fs::read(&path)?)) == receipt.candidate_sha256
+            {
+                receipt.projection = "applied".into();
+            }
+        }
+        Ok(None) => {}
+        Err(error) => receipt.error = Some(error.to_string()),
+    }
+    if let Err(error) = result {
+        receipt.error = Some(format!("{error:#}"));
+    }
+    crate::backfill_util::write_atomic(&receipt_path, &serde_json::to_string_pretty(&receipt)?)?;
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests;

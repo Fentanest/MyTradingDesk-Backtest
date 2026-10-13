@@ -1,0 +1,282 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 VWAP 적응형 EMA PSAR 슈퍼사이클"
+  description: "15분봉에서 VWAP 위 박스 수렴 돌파와 RSI bull regime을 함께 확인해 진입하되, supercycle regime까지 활성화될 때만 진입하고 단기 EMA trailing과 PSAR 이탈로 함께 정리하는 intraday 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - vwap
+    - compression
+    - adaptive-exit
+    - regime
+    - ema-trail
+    - supercycle
+    - psar
+    - trailing
+    - trend
+
+strategy:
+  id: vwap_adaptive_ema_psar_supercycle_15m
+  category: intraday
+
+  params:
+    compression_window_bars:
+      default: 4
+      min: 2
+      max: 20
+      type: int
+      description: "현재 수렴 박스를 볼 최근 15분봉 개수"
+    baseline_window_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "수렴 전 평소 박스 폭과 비교할 직전 15분봉 개수"
+    compression_threshold:
+      default: 0.6
+      min: 0.2
+      max: 1.0
+      step: 0.05
+      type: float
+      description: "최근 박스 폭이 직전 박스 폭 대비 이 비율 이하일 때 수렴으로 봅니다"
+    breakout_lookback_bars:
+      default: 4
+      min: 2
+      max: 20
+      type: int
+      description: "상단 돌파 기준이 되는 최근 박스 고가 탐색 봉 수"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "돌파 직전까지 비교할 평균 거래량 계산 기간"
+    volume_threshold:
+      default: 1.5
+      min: 1.05
+      max: 5.0
+      step: 0.05
+      type: float
+      description: "평균 대비 이 배수 이상이어야 돌파에 거래량이 붙었다고 봅니다"
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "슈퍼사이클 점수 계산에서 참고할 15분 EMA 기간"
+    trail_period:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "청산 시 최근 추세를 따라갈 trailing EMA 기간"
+    slope_lookback:
+      default: 3
+      min: 1
+      max: 12
+      type: int
+      description: "EMA가 실제로 상승 기울기를 만드는지 비교할 최근 15분봉 수"
+    rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "레짐 판별과 supercycle 판정에 함께 쓰는 RSI 기간"
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "최근 몇 개의 15분봉 동안 강세 레짐이 이어졌는지 확인하는 길이"
+    bull_floor:
+      default: 42.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "RSI가 이 값 아래로 쉽게 꺾이지 않으면 강세 보호 모드로 봅니다"
+    atr_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "현재 변동성 확장을 읽을 단기 ATR 기간"
+    atr_long_period:
+      default: 28
+      min: 10
+      max: 80
+      type: int
+      description: "평상시 변동성과 비교할 장기 ATR 기간"
+    min_atr_ratio:
+      default: 1.03
+      min: 0.8
+      max: 2.0
+      step: 0.01
+      type: float
+      description: "단기 ATR이 장기 ATR 대비 이 비율 이상일 때 변동성 확장으로 인정합니다"
+    min_volume_ratio:
+      default: 1.1
+      min: 0.8
+      max: 4.0
+      step: 0.05
+      type: float
+      description: "평균 대비 이 배수 이상이어야 수급 확장이 있다고 봅니다"
+    min_score:
+      default: 3.0
+      min: 2.0
+      max: 4.0
+      step: 0.25
+      type: float
+      description: "레짐, 기울기, 변동성, 거래량 점수가 이 값 이상이면 supercycle을 활성화합니다"
+    psar_af_start:
+      default: 0.02
+      min: 0.01
+      max: 0.2
+      step: 0.01
+      type: float
+      description: "PSAR 초기 가속 계수"
+    psar_af_step:
+      default: 0.02
+      min: 0.01
+      max: 0.2
+      step: 0.01
+      type: float
+      description: "추세가 이어질 때 PSAR 가속 계수를 늘릴 증가폭"
+    psar_af_max:
+      default: 0.2
+      min: 0.1
+      max: 0.5
+      step: 0.05
+      type: float
+      description: "PSAR 가속 계수의 최대값"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 1000
+        allow_entry_before_hhmm: 1430
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: vwap
+      alias: intraday_vwap
+      params:
+        period: 14
+    - id: range_compression
+      alias: compression
+      params:
+        window_bars: $compression_window_bars
+        baseline_window_bars: $baseline_window_bars
+        offset_bars: 1
+    - id: highest_high
+      alias: compression_high
+      params:
+        lookback_bars: $breakout_lookback_bars
+        offset_bars: 1
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: ema
+      alias: trail_ema
+      params:
+        period: $trail_period
+    - id: rsi_regime
+      alias: regime_guard
+      params:
+        period: $rsi_period
+        lookback_bars: $regime_lookback
+        bull_floor: $bull_floor
+        bear_ceiling: 60.0
+    - id: supercycle_regime
+      alias: supercycle
+      params:
+        trend_period: $trend_period
+        slope_lookback: $slope_lookback
+        rsi_period: $rsi_period
+        regime_lookback: $regime_lookback
+        bull_floor: $bull_floor
+        atr_period: $atr_period
+        atr_long_period: $atr_long_period
+        min_atr_ratio: $min_atr_ratio
+        volume_period: $volume_period
+        min_volume_ratio: $min_volume_ratio
+        min_score: $min_score
+    - id: sar
+      alias: psar_floor
+      params:
+        af_start: $psar_af_start
+        af_step: $psar_af_step
+        af_max: $psar_af_max
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: greater_than
+        compare_to: intraday_vwap
+      - indicator: close
+        operator: greater_than
+        compare_to: psar_floor
+      - indicator: compression
+        operator: less_than
+        value: $compression_threshold
+      - indicator: close
+        operator: cross_above
+        compare_to: compression_high
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+      - indicator: regime_guard
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: supercycle
+        indicator_output: active
+        operator: greater_than
+        value: 0.5
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: trail_ema
+      - indicator: close
+        operator: cross_below
+        compare_to: intraday_vwap
+      - indicator: close
+        operator: cross_below
+        compare_to: psar_floor
+      - indicator: regime_guard
+        indicator_output: bear
+        operator: greater_than
+        value: 0.5
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.5
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "10:00"
+    allow_entry_before_hhmm: "14:30"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "VWAP 적응형 EMA 슈퍼사이클을 쓰되 adaptive trailing에 더해 PSAR 지지 이탈도 같이 보면서, 강한 구간을 더 구조적으로 관리하고 싶을 때 적합한 15분 2차 옵션입니다."

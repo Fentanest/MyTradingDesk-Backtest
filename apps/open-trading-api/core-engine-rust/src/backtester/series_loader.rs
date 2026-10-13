@@ -1,0 +1,753 @@
+//! Multi-series / multi-timeframe historical loader for graph backtests.
+//!
+//! The live graph runtime (watch-bot) evaluates strategies like
+//! `kospi_daily_breakout_15m_scale_in` against a `RuntimeSeriesContext` — a base
+//! timeframe series plus every *other* (target, timeframe) the plan references
+//! (e.g. a KOSPI 일봉 regime + the stock's own 일봉 정배열 alongside a 15분 base).
+//! This module builds the same context from the **persistent candle store** (self
+//! series at any timeframe) plus pre-loaded index series, so the graph runtime can
+//! be replayed deterministically over history — no LEAN codegen involved.
+//!
+//! Base bars are the finest series the plan steps over (e.g. 15분); coarser series
+//! (일봉+) are read with full lookback so their indicators (MA20 …) have enough
+//! history, then `align_series_to_base` forward-fills them onto the base timeline.
+//! N13-F1 requires the base, benchmark, and auxiliary series to share the same
+//! proven historical snapshot before any raw store conversion is admitted.
+//!
+//! **Intraday-vs-daily visibility**: a completed 일봉 must not be visible to the
+//! *same day's* intraday bars (that would leak the day's close). When the base is
+//! intraday, daily series bars are shifted past the KRX close so an intraday bar
+//! on day D aligns to day D-1's completed daily bar (conservative, no lookahead).
+//! Domestic W/M/Y use the existing proven settlement axis for every consumer. A daily base retains its date axis, so it sees a period only on a
+//! subsequent date; no daily evaluation or execution clock is advanced here.
+
+use std::collections::HashMap;
+
+use chrono::NaiveDate;
+
+use crate::candle::Candle;
+use crate::graph_runtime::model::{
+    collect_indicator_series_refs, collect_runtime_benchmark_requests, normalize_series_timeframe,
+    resolve_runtime_benchmark_target, RuntimeBenchmarkMarket, RuntimeBenchmarkRequest,
+    RuntimeBenchmarkSeries, RuntimeGraphPlan, RuntimeSeriesContext, RuntimeSeriesRef,
+};
+
+use super::RunRequest;
+
+/// Existing post-session offset for a domestic daily series read into an
+/// intraday base. candle_store daily `ts` is UTC-midnight of the date; intraday `ts`
+/// is a true UTC epoch, so KRX 09:00~15:30 KST lands at date+0h~date+6.5h. Shifting
+/// the daily bar to date+16h keeps it invisible to that day's intraday bars while
+/// still landing before the next session's 09:00 (= date+24h) — so a 15분 bar on day
+/// D aligns to day D-1's 일봉.
+///
+/// LEAN 쪽도 **같은 16시간**을 쓴다(`generator.DAILY_VISIBILITY_SHIFT_EXPR`).
+/// 두 엔진이 다른 경계를 쓰면 같은 전략이 다른 날 진입한다.
+const DAILY_VISIBILITY_SHIFT_SECS: i64 = 16 * 3600;
+
+pub struct GraphSeriesData {
+    /// Base-timeframe bars per symbol (what the backtest steps over), window-bounded.
+    pub base_by_symbol: HashMap<String, Vec<Candle>>,
+    /// Per-symbol external series context for the graph runtime.
+    pub context_by_symbol: HashMap<String, RuntimeSeriesContext>,
+}
+
+fn load_benchmark_operand(
+    cache: &crate::historical_reader::HistoricalCandleCache,
+    data_root: &str,
+    market: &str,
+    timeframe: &str,
+    target: &str,
+    minimum_bars: usize,
+) -> Result<Vec<Candle>, String> {
+    let raw = crate::benchmark_store::read(cache, data_root, market, timeframe, target)?;
+    if raw.len() < minimum_bars {
+        return Err(format!(
+            "SERIES_INPUT_UNAVAILABLE: backtest benchmark {target}@{timeframe} store 봉이 {}/{}개라 준비되지 않았습니다",
+            raw.len(),
+            minimum_bars
+        ));
+    }
+    Ok(raw)
+}
+
+fn norm_ymd(input: &str) -> String {
+    input.replace('-', "")
+}
+
+fn day_bound_ts(ymd: &str, end: bool) -> i64 {
+    let (h, m, s) = if end { (23, 59, 59) } else { (0, 0, 0) };
+    // 조회 경계는 **KST 하루**다. 저장 ts 가 절대 시각이므로 경계도 같은
+    // 기준이어야 그날 장중 봉(09:00~15:30)이 온전히 들어온다.
+    NaiveDate::parse_from_str(&norm_ymd(ymd), "%Y%m%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(h, m, s))
+        .map(crate::candle::kst_naive_to_epoch)
+        .unwrap_or(0)
+}
+
+fn in_range(candles: Vec<Candle>, start_ts: i64, end_ts: i64) -> Vec<Candle> {
+    let mut out: Vec<Candle> = candles
+        .into_iter()
+        .filter(|c| c.ts >= start_ts && c.ts <= end_ts)
+        .collect();
+    out.sort_by_key(|c| c.ts);
+    out.dedup_by_key(|c| c.ts);
+    out
+}
+
+/// Keep only bars up to `end_ts` (full lookback for indicator warm-up), sorted.
+fn up_to(candles: Vec<Candle>, end_ts: i64) -> Vec<Candle> {
+    let mut out: Vec<Candle> = candles.into_iter().filter(|c| c.ts <= end_ts).collect();
+    out.sort_by_key(|c| c.ts);
+    out.dedup_by_key(|c| c.ts);
+    out
+}
+
+fn request_time_bounds(req: &RunRequest, _is_us: bool, _base_is_intraday: bool) -> (i64, i64) {
+    (
+        super::data_loader::request_start_bound_ts(req)
+            .unwrap_or_else(|_| day_bound_ts(&req.start_date, false)),
+        super::data_loader::request_end_bound_ts(req)
+            .unwrap_or_else(|_| day_bound_ts(&req.end_date, true)),
+    )
+}
+
+/// Latest source timestamp that a historical beta/alpha evaluation can see.
+/// The async caller uses it to refresh the LS-only benchmark store before this
+/// synchronous loader builds the exact timestamp intersection.
+pub fn required_benchmark_through_ts(
+    data_root: &str,
+    req: &RunRequest,
+    plan: &RuntimeGraphPlan,
+    symbol: &str,
+    request: &RuntimeBenchmarkRequest,
+    index_series: &HashMap<RuntimeSeriesRef, Vec<Candle>>,
+) -> Result<Option<i64>, String> {
+    let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, req)?;
+    let market = crate::series_fetch::benchmark_market_for_symbol(data_root, symbol)?;
+    let is_us = market == RuntimeBenchmarkMarket::Us;
+    let base_tf = normalize_series_timeframe(&req.interval, "1d");
+    let base_is_intraday = req
+        .candle_interval()
+        .map(|interval| interval.is_intraday())
+        .unwrap_or(false);
+    let (_, end_ts) = request_time_bounds(req, is_us, base_is_intraday);
+    let source_ref = plan
+        .nodes
+        .get(&request.node_id)
+        .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
+        .unwrap_or_else(|| RuntimeSeriesRef::new("self", &base_tf));
+    let other_equity = source_ref.target.len() == 6 && source_ref.target.bytes().all(|b| b.is_ascii_digit());
+    let source_symbol = if other_equity { source_ref.target.as_str() } else { symbol };
+    let source = if source_ref.target == "self" || other_equity {
+        if is_us {
+            proven.us(data_root, source_symbol, &source_ref.timeframe, None, None)?
+        } else {
+            proven.domestic(data_root, &req.venue_label(), source_symbol, &source_ref.timeframe)?
+        }
+    } else {
+        index_operand(&proven, &source_ref, index_series)?
+    };
+    Ok(source
+        .into_iter()
+        .filter(|candle| candle.ts <= end_ts)
+        // The refresh consumer compares canonical store labels, not replay
+        // instants. Select by settlement first, then return the bucket label.
+        .map(|candle| {
+            if (!is_us || crate::domestic_index_code_for_target(&source_ref.target).is_some())
+                && matches!(source_ref.timeframe.as_str(), "1w" | "1mo" | "1y")
+            {
+                super::data_loader::domestic_visibility_label(&source_ref.timeframe, candle.ts)
+            } else {
+                candle.ts
+            }
+        })
+        .max())
+}
+
+fn index_operand(
+    proven: &super::data_loader::ProvenHistoricalLoader,
+    series_ref: &RuntimeSeriesRef,
+    index_series: &HashMap<RuntimeSeriesRef, Vec<Candle>>,
+) -> Result<Vec<Candle>, String> {
+    let raw = index_series.get(series_ref).cloned().filter(|c| !c.is_empty())
+        .ok_or_else(|| format!("SERIES_INPUT_UNAVAILABLE: {}@{}", series_ref.target, series_ref.timeframe))?;
+    if crate::domestic_index_code_for_target(&series_ref.target).is_some() {
+        proven.domestic_visibility("krx", &series_ref.timeframe, raw)
+    } else {
+        Ok(raw)
+    }
+}
+
+/// True when a timeframe is daily-or-coarser (`1d`/`1w`/`1mo`/`1y`).
+fn is_daily_or_coarser(tf: &str) -> bool {
+    matches!(tf, "1d" | "1w" | "1mo" | "1y")
+}
+
+/// 분봉 timeframe("15m","60m"…)의 초 단위 폭. 분봉이 아니면 None.
+fn intraday_width_secs(tf: &str) -> Option<i64> {
+    tf.strip_suffix('m')
+        .and_then(|m| m.parse::<i64>().ok())
+        .filter(|m| *m >= 1)
+        .map(|m| m * 60)
+}
+
+fn shift_visibility(
+    mut candles: Vec<Candle>,
+    series_tf: &str,
+    base_is_intraday: bool,
+    is_us: bool,
+    domestic_self: bool,
+) -> Vec<Candle> {
+    if is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
+        for candle in &mut candles { candle.ts = crate::index_year::visible_at(candle.ts, series_tf); }
+        return candles;
+    }
+    if !is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
+        return candles; // proven settlement or existing calendar-end fallback
+    }
+    if base_is_intraday && is_daily_or_coarser(series_tf) {
+        for candle in &mut candles {
+            if is_us {
+                let date = chrono::DateTime::from_timestamp(candle.ts, 0)
+                    .map(|value| value.format("%Y%m%d").to_string())
+                    .unwrap_or_default();
+                candle.ts = crate::us_session::local_yyyymmdd_hhmmss_to_epoch(&date, "160000");
+            } else {
+                candle.ts += DAILY_VISIBILITY_SHIFT_SECS;
+            }
+        }
+    } else if base_is_intraday && !domestic_self {
+        // Only domestic equity self minutes have proven end labels. KIS index
+        // minutes retain the conservative bucket-width delay until P8.
+        if let Some(width) = intraday_width_secs(series_tf) {
+            for c in &mut candles {
+                c.ts += width;
+            }
+        }
+    }
+    candles
+}
+
+/// Build base bars + per-symbol series context for a graph backtest. `index_series`
+/// supplies non-`self` targets (KOSPI/KOSDAQ …) that live outside the candle store,
+/// keyed by their (target, timeframe) ref; missing targets yield an empty series
+/// (the graph then holds, failing closed rather than trading on absent data).
+pub fn build_graph_series(
+    cache: &crate::historical_reader::HistoricalCandleCache,
+    data_root: &str,
+    req: &RunRequest,
+    plan: &RuntimeGraphPlan,
+    index_series: &HashMap<RuntimeSeriesRef, Vec<Candle>>,
+) -> Result<GraphSeriesData, String> {
+    let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, req)?;
+    let base_tf = normalize_series_timeframe(&req.interval, "1d");
+    let venue = req.venue_label();
+    let base_is_intraday = req
+        .candle_interval()
+        .map(|ci| ci.is_intraday())
+        .unwrap_or(false);
+    let refs = collect_indicator_series_refs(plan, &base_tf);
+    let benchmark_requests = collect_runtime_benchmark_requests(plan, &base_tf);
+
+    let mut base_by_symbol = HashMap::new();
+    let mut context_by_symbol = HashMap::new();
+
+    // 워밍업 프리롤 — 요청 구간보다 앞선 봉을 함께 읽는다.
+    //
+    // 종전에는 base 를 요청 구간으로만 잘랐다. 그러면 구간 **첫날**에 지표가
+    // 아직 안 익어(15분봉 MA20 이면 09:00~14:00) 그 사이 신호를 통째로
+    // 놓친다. 실측: 2026-02-10 시작 시 LEAN 은 09:15 부터 잡은 신호를 Rust 는
+    // 14:45 에야 잡아 같은 전략에서 거래 28건 vs 22건으로 갈렸다.
+    // 단일 시계열 로더(`data_loader`)는 이미 같은 프리롤을 쓰고 있었고,
+    // 매매는 `portfolio` 가 `signal_start_ts` 로 요청 시작일부터만 한다.
+    let warmup_span = req
+        .candle_interval()
+        .map(crate::backtester::data_loader::warmup_span_secs)
+        .unwrap_or(0);
+
+    for symbol in &req.symbols {
+        let is_us = req.is_us();
+        let market = if benchmark_requests.is_empty() {
+            None
+        } else if is_us {
+            Some(RuntimeBenchmarkMarket::Us)
+        } else {
+            Some(crate::series_fetch::benchmark_market_for_symbol(
+                data_root, symbol,
+            )?)
+        };
+        let (start_ts, end_ts) = request_time_bounds(req, is_us, base_is_intraday);
+        let base_start_ts = start_ts.saturating_sub(warmup_span);
+        let mut base = super::data_loader::filter_request_session(
+            in_range(
+                if is_us {
+                    proven.us(data_root, symbol, &base_tf, None, None)?
+                } else {
+                    proven.domestic(data_root, &venue, symbol, &base_tf)?
+                },
+                base_start_ts,
+                end_ts,
+            ),
+            req,
+            req.candle_interval().map_err(|error| error.to_string())?,
+        );
+
+        let mut context = RuntimeSeriesContext {
+            base_timeframe: base_tf.clone(),
+            series: HashMap::new(),
+            benchmarks: HashMap::new(),
+            benchmark_errors: HashMap::new(),
+        };
+        for series_ref in &refs {
+            if series_ref.target == "self" && series_ref.timeframe == base_tf {
+                continue; // the base series itself
+            }
+            let other_equity = series_ref.target.len() == 6 && series_ref.target.bytes().all(|b| b.is_ascii_digit());
+            let raw = if series_ref.target == "self" || other_equity {
+                let symbol = if other_equity { &series_ref.target } else { symbol };
+                up_to(
+                    super::data_loader::filter_request_session(
+                        if is_us {
+                            proven.us(data_root, symbol, &series_ref.timeframe, None, None)?
+                        } else {
+                            proven.domestic(data_root, &venue, symbol, &series_ref.timeframe)?
+                        },
+                        req,
+                        super::CandleInterval::parse(&series_ref.timeframe)
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    end_ts,
+                )
+            } else {
+                up_to(index_operand(&proven, series_ref, index_series)?, end_ts)
+            };
+            let domestic_period = crate::domestic_index_code_for_target(&series_ref.target)
+                .is_some()
+                && matches!(series_ref.timeframe.as_str(), "1w" | "1mo" | "1y");
+            let series = shift_visibility(
+                raw,
+                &series_ref.timeframe,
+                base_is_intraday,
+                matches!(series_ref.target.as_str(), "spx" | "comp" | "dji") || (is_us && !domestic_period),
+                !is_us && (series_ref.target == "self" || other_equity),
+            );
+            context.series.insert(series_ref.clone(), series);
+        }
+
+        if let Some(market) = market {
+            let selected_us_session = req.session_label();
+            let session = match market {
+                RuntimeBenchmarkMarket::Kospi | RuntimeBenchmarkMarket::Kosdaq => {
+                    match venue.as_str() {
+                        "krx" => Some("J"),
+                        "nxt" => Some("NX"),
+                        "unified" => Some("UN"),
+                        _ => None,
+                    }
+                }
+                RuntimeBenchmarkMarket::Us => Some(selected_us_session.as_str()),
+            };
+            for request in &benchmark_requests {
+                crate::series_fetch::validate_benchmark_session(
+                    market,
+                    &request.timeframe,
+                    session,
+                )?;
+                let resolved = resolve_runtime_benchmark_target(&request.requested_target, market)?;
+                let store_market = if market == RuntimeBenchmarkMarket::Us {
+                    "us"
+                } else {
+                    "krx"
+                };
+                let raw = load_benchmark_operand(
+                    cache,
+                    data_root,
+                    store_market,
+                    &request.timeframe,
+                    &resolved,
+                    request.minimum_bars,
+                )?;
+                let raw = if store_market == "krx" {
+                    proven.domestic_visibility("krx", &request.timeframe, raw)?
+                } else {
+                    raw
+                };
+                let raw = up_to(raw, end_ts);
+                let source_ref = plan.nodes.get(&request.node_id)
+                    .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
+                    .unwrap_or_else(|| RuntimeSeriesRef::new("self", &base_tf));
+                let candles = if source_ref == RuntimeSeriesRef::new("self", &base_tf) {
+                    raw
+                } else {
+                    shift_visibility(raw, &request.timeframe, base_is_intraday, is_us, false)
+                };
+                context.benchmarks.insert(
+                    request.node_id.clone(),
+                    RuntimeBenchmarkSeries {
+                        requested_target: request.requested_target.clone(),
+                        resolved_target: resolved,
+                        timeframe: request.timeframe.clone(),
+                        candles,
+                    },
+                );
+            }
+        }
+
+        if !is_us {
+            align_domestic_periods(&base_tf, &mut base, &mut context);
+            // Pairing can postpone a row beyond the request end.
+            base.retain(|c| c.ts <= end_ts);
+            for series in context.series.values_mut() {
+                series.retain(|c| c.ts <= end_ts);
+            }
+            for benchmark in context.benchmarks.values_mut() {
+                benchmark.candles.retain(|c| c.ts <= end_ts);
+            }
+        }
+        for request in &benchmark_requests {
+            let benchmark = &context.benchmarks[&request.node_id];
+            let source_ref = plan
+                .nodes
+                .get(&request.node_id)
+                .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
+                .unwrap_or_else(|| RuntimeSeriesRef::new("self", &base_tf));
+            let source = context
+                .series
+                .get(&source_ref)
+                .map(Vec::as_slice)
+                .unwrap_or(base.as_slice());
+            let intersections = crate::graph_runtime::model::valid_benchmark_intersection_count(
+                source,
+                &benchmark.candles,
+            );
+            if intersections < request.minimum_bars {
+                return Err(format!(
+                    "SERIES_INPUT_UNAVAILABLE: backtest benchmark {}@{} 유효 timestamp 교집합 종가가 {}/{}개라 준비되지 않았습니다",
+                    benchmark.resolved_target, request.timeframe, intersections, request.minimum_bars
+                ));
+            }
+        }
+
+        base_by_symbol.insert(symbol.clone(), base);
+        context_by_symbol.insert(symbol.clone(), context);
+    }
+
+    Ok(GraphSeriesData {
+        base_by_symbol,
+        context_by_symbol,
+    })
+}
+
+/// Same-period operands share the latest availability in their bucket. Delaying
+/// both sides also covers a conservative calendar-end fallback on either side.
+fn align_domestic_periods(base_tf: &str, base: &mut [Candle], context: &mut RuntimeSeriesContext) {
+    let key = |tf: &str, ts| {
+        matches!(tf, "1w" | "1mo" | "1y").then(|| {
+            (
+                tf.to_string(),
+                super::data_loader::domestic_visibility_label(tf, ts),
+            )
+        })
+    };
+    let mut latest: HashMap<(String, i64), i64> = HashMap::new();
+    for (tf, candles) in std::iter::once((base_tf, &*base))
+        .chain(
+            context
+                .series
+                .iter()
+                .filter(|(r, _)| {
+                    r.target == "self" || crate::domestic_index_code_for_target(&r.target).is_some()
+                })
+                .map(|(r, c)| (r.timeframe.as_str(), c.as_slice())),
+        )
+        .chain(
+            context
+                .benchmarks
+                .values()
+                .map(|b| (b.timeframe.as_str(), b.candles.as_slice())),
+        )
+    {
+        for candle in candles {
+            if let Some(key) = key(tf, candle.ts) {
+                let ts = latest.entry(key).or_insert(candle.ts);
+                *ts = (*ts).max(candle.ts);
+            }
+        }
+    }
+    for (tf, candles) in std::iter::once((base_tf, base))
+        .chain(
+            context
+                .series
+                .iter_mut()
+                .filter(|(r, _)| {
+                    r.target == "self" || crate::domestic_index_code_for_target(&r.target).is_some()
+                })
+                .map(|(r, c)| (r.timeframe.as_str(), c.as_mut_slice())),
+        )
+        .chain(
+            context
+                .benchmarks
+                .values_mut()
+                .map(|b| (b.timeframe.as_str(), b.candles.as_mut_slice())),
+        )
+    {
+        for candle in candles {
+            if let Some(key) = key(tf, candle.ts) {
+                candle.ts = latest[&key];
+            }
+        }
+    }
+}
+
+/// Read-only LEAN projection shares the proven domestic period clock with replay.
+pub fn domestic_auxiliary_timestamps(
+    data_root: &str, timeframe: &str, labels: &[i64], start: &str, end: &str,
+) -> Result<std::collections::BTreeMap<i64, i64>, String> {
+    if !matches!(timeframe, "1w" | "1mo" | "1y") || labels.len() > 4096 {
+        return Err("SERIES_INPUT_UNAVAILABLE: invalid domestic visibility scope".into());
+    }
+    let req = RunRequest { start_date: start.into(), end_date: end.into(),
+        interval: timeframe.into(), market: "kr".into(), venue: Some("krx".into()),
+        ..Default::default() };
+    let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, &req)?;
+    let mut result = std::collections::BTreeMap::new();
+    for label in labels {
+        let input = vec![Candle::new(*label, 1., 1., 1., 1., 0.)];
+        if let Some(row) = proven.domestic_visibility("krx", timeframe, input)?.first() {
+            result.insert(*label, row.ts);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph_runtime::model::RuntimeSeriesRef;
+
+    fn day_ts(y: i32, m: u32, d: u32) -> i64 {
+        NaiveDate::from_ymd_opt(y, m, d)
+            .and_then(|dt| dt.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc().timestamp())
+            .unwrap()
+    }
+
+    #[test]
+    fn daily_series_shifted_past_close_for_intraday_base() {
+        // 일봉 D(ts = D 00:00 UTC)는 그날 장중 봉(진짜 UTC 로 D+0h~D+6.5h)보다
+        // **뒤**, 다음 세션 09:00(= D+24h)보다 **앞**에 놓여야 한다.
+        let d = day_ts(2026, 6, 30);
+        let shifted = shift_visibility(
+            vec![Candle::new(d, 1.0, 1.0, 1.0, 1.0, 1.0)],
+            "1d",
+            true,
+            false,
+            true,
+        );
+        assert_eq!(shifted[0].ts, d + DAILY_VISIBILITY_SHIFT_SECS);
+        assert!(shifted[0].ts > d + 6 * 3600 + 1800); // 15:30 KST = D+6.5h UTC 이후
+        assert!(shifted[0].ts < d + 24 * 3600); // 다음 세션 09:00 = D+24h 이전
+    }
+
+    #[test]
+    fn us_daily_visibility_is_the_et_regular_close_not_krx_offset() {
+        let d = day_ts(2026, 7, 1);
+        let shifted = shift_visibility(
+            vec![Candle::new(d, 1.0, 1.0, 1.0, 1.0, 1.0)],
+            "1d",
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            shifted[0].ts,
+            crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260701", "160000")
+        );
+    }
+
+    #[test]
+    fn minute_visibility_preserves_domestic_end_and_shifts_us_start() {
+        // Domestic history already exposes completion; US history starts buckets.
+        let ts = 1_000_000_000;
+        let shifted = shift_visibility(
+            vec![Candle::new(ts, 1.0, 1.0, 1.0, 1.0, 1.0)],
+            "15m",
+            true,
+            false,
+            true,
+        );
+        assert_eq!(shifted[0].ts, ts);
+        let hourly = shift_visibility(
+            vec![Candle::new(ts, 1.0, 1.0, 1.0, 1.0, 1.0)],
+            "60m",
+            true,
+            true,
+            false,
+        );
+        assert_eq!(hourly[0].ts, ts + 3600);
+    }
+
+    #[test]
+    fn no_shift_when_base_is_daily() {
+        let d = day_ts(2026, 6, 30);
+        let same = shift_visibility(
+            vec![Candle::new(d, 1.0, 1.0, 1.0, 1.0, 1.0)],
+            "1d",
+            false,
+            false,
+            true,
+        );
+        assert_eq!(same[0].ts, d);
+    }
+
+    #[test]
+    fn in_range_bounds_and_sorts() {
+        let c = |ts| Candle::new(ts, 1.0, 1.0, 1.0, 1.0, 1.0);
+        let out = in_range(vec![c(30), c(10), c(20), c(40)], 15, 35);
+        assert_eq!(out.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![20, 30]);
+    }
+
+    fn empty_plan() -> RuntimeGraphPlan {
+        RuntimeGraphPlan {
+            position_sizing: None,
+            entrypoints: vec![crate::graph_runtime::model::RuntimeGraphEntrypoint {
+                id: "trigger_bar_close".into(),
+                trigger: "bar_close".into(),
+            }],
+            params: Default::default(),
+            state_defaults: Default::default(),
+            risk: Default::default(),
+            nodes: Default::default(),
+            incoming: Default::default(),
+            outgoing: Default::default(),
+        }
+    }
+
+    #[test]
+    fn n13_f3_backtester_benchmark_operand_keeps_depth_and_canonical_errors() {
+        let (root, path) = crate::benchmark_store::n13_fixture();
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let data_root = root.to_str().unwrap();
+        std::fs::write(&path, "1704153600,100,100,100,100,10\n").unwrap();
+        assert!(
+            load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 2)
+                .unwrap_err()
+                .contains("store 봉이 1/2개")
+        );
+        std::fs::write(&path, "1704153600,100,100,100,100,10\nbad,row\n").unwrap();
+        assert!(
+            load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 1)
+                .unwrap_err()
+                .contains("invalid candle-store row")
+        );
+        let mut row = crate::candle_csv::Row::legacy(Candle::new(
+            1_704_153_600,
+            100.0,
+            110.0,
+            90.0,
+            100.0,
+            1.0,
+        ));
+        row.candle.close = 105.0;
+        std::fs::write(&path, row.encode()).unwrap();
+        assert!(
+            load_benchmark_operand(&cache, data_root, "krx", "1d", "kospi", 1)
+                .unwrap_err()
+                .contains("row_hash mismatch")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn p5f4_domestic_index_minute_benchmark_waits_for_bucket_completion() {
+        let root = std::env::temp_dir().join(format!("p5f4-index-{}", crate::candle_wal::tx_id()));
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let start = crate::candle::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
+        for directory in ["shared/market-calendar", "shared/catalog/kr", "candle-store/krx/5m", "candle-store/krx/60m", "candle-store/index/krx/60m"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::fs::write(root.join("shared/market-calendar/market-ledger.json"), serde_json::to_vec(&serde_json::json!({
+            "schema_version":2, "generated_at":"2026-01-02T00:00:00Z",
+            "entries":[crate::candle_expectations::tests::ordinary("kr", "krx", day)]
+        })).unwrap()).unwrap();
+        std::fs::write(root.join("shared/catalog/kr/symbols.json"), r#"[{"code":"005930","name":"fixture","market":"KOSPI"}]"#).unwrap();
+        std::fs::write(root.join("candle-store/krx/5m/005930.csv"), format!("{},100,100,100,100,1\n", start + 300)).unwrap();
+        let end_rows: String = (1..=3).map(|i| format!("{},100,100,100,100,1\n", start + i * 3600)).collect();
+        std::fs::write(root.join("candle-store/krx/60m/005930.csv"), end_rows).unwrap();
+        let raw_index: String = (0..3).map(|i| format!("{},100,100,100,100,1\n", start + i * 3600)).collect();
+        std::fs::write(root.join("candle-store/index/krx/60m/001.csv"), raw_index).unwrap();
+        let mut plan = empty_plan();
+        plan.nodes.insert("beta".into(), crate::graph_runtime::model::RuntimeGraphNode {
+            id: "beta".into(), kind: "indicator".into(), title: "beta".into(),
+            data: serde_json::from_value(serde_json::json!({"indicator_id":"beta", "series_target":"self", "series_timeframe":"60m", "benchmark_target":"kospi", "params":{"period":2}})).unwrap(),
+        });
+        let req = RunRequest { symbols: vec!["005930".into()], start_date: "2026-01-02".into(), end_date: "2026-01-02".into(), interval: "5m".into(), venue: Some("krx".into()), ..RunRequest::default() };
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let data = build_graph_series(&cache, root.to_str().unwrap(), &req, &plan, &HashMap::new()).unwrap();
+        let context = &data.context_by_symbol["005930"];
+        let benchmark = &context.benchmarks["beta"].candles;
+        assert_eq!(benchmark[0].ts, start + 3600);
+        assert!(!benchmark.iter().any(|c| c.ts <= start + 300), "09:05 must not see the 09:00 index hour");
+        let own = &context.series[&RuntimeSeriesRef { target: "self".into(), timeframe: "60m".into() }];
+        assert_eq!(own[0].ts, start + 3600);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn index_ref_missing_yields_empty_series() {
+        // A proved base store plus no index entry yields an empty auxiliary
+        // series without bypassing the N13-F1 authority boundary.
+        let root = std::env::temp_dir().join(format!(
+            "backtester-series-proof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let calendar_dir = root.join("shared/market-calendar");
+        let candle_dir = root.join("candle-store/krx/15m");
+        std::fs::create_dir_all(&calendar_dir).unwrap();
+        std::fs::create_dir_all(&candle_dir).unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let entry = crate::candle_expectations::tests::ordinary("kr", "krx", day);
+        std::fs::write(
+            calendar_dir.join("market-ledger.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 2,
+                "generated_at": "2026-01-02T00:00:00Z",
+                "entries": [entry],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let ts = crate::candle::kst_naive_to_epoch(day.and_hms_opt(9, 0, 0).unwrap());
+        std::fs::write(candle_dir.join("005930.csv"), format!("{ts},1,1,1,1,1\n")).unwrap();
+
+        let refs_index: HashMap<RuntimeSeriesRef, Vec<Candle>> = HashMap::new();
+        let plan = empty_plan();
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "t".into(),
+            strategy_name: "t".into(),
+            symbols: vec!["005930".into()],
+            start_date: "2026-01-01".into(),
+            end_date: "2026-06-30".into(),
+            interval: "15m".into(),
+            venue: Some("krx".into()),
+            initial_capital: 1_000_000.0,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let data = build_graph_series(&cache, root.to_str().unwrap(), &req, &plan, &refs_index)
+            .expect("series context");
+        assert!(data.base_by_symbol.contains_key("005930"));
+        assert!(data.context_by_symbol.contains_key("005930"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

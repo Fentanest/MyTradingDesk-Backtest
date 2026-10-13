@@ -1,0 +1,970 @@
+//! KH-1: core-owned request windows and inner pages. A short page completes
+//! only its window, never proves provider exhaustion. Raw responses are saved
+//! before merge; pending commits replay without buying the page again.
+use super::*;
+use crate::candle_ingestion::{EndProof, ProviderProof};
+use crate::candle_ingestion_fetch::{index_bucket_start, index_next_bucket};
+
+// A shared general-purpose client may transparently retry protocol NACKs or
+// follow redirects. Page reservations authorize exactly one gateway delivery.
+static PAGE_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(0)
+        .http1_only()
+        .build()
+        .expect("KIS single-send HTTP client")
+});
+
+pub(super) const COORDINATE_CAP: u32 = 512;
+pub(super) const EXECUTION_CAP: u64 = 65_536;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Termination {
+    RangeComplete,
+    ProviderExhausted,
+    RangeUnverified,
+    NoProgress,
+    CapReached,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Cursor {
+    pub start: i64,
+    pub end: i64,
+    pub window_start: i64,
+    pub window_end: i64,
+    pub inner_end: i64,
+    pub unit: i64,
+    pub window_units: i64,
+    pub page_size: usize,
+    pub short_seen: bool,
+    // Traversal may finish while these labels still lack storage/coverage proof.
+    #[serde(default)]
+    pub label_unverified: bool,
+    pub termination: Option<Termination>,
+}
+impl Cursor {
+    pub(super) fn new(period: &str, start: &str, end: &str) -> Result<Self> {
+        let minute = period == "1m";
+        let date = |s: &str| -> Result<i64> {
+            let d = NaiveDate::parse_from_str(s, "%Y%m%d")?;
+            Ok(d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+                - if minute { 9 * 3600 } else { 0 })
+        };
+        let mut start = date(start)?;
+        let mut end = date(end)? + if minute { 24 * 3600 - 60 } else { 0 };
+        anyhow::ensure!(start <= end, "invalid KIS range");
+        let unit = if minute { 60 } else { 86400 };
+        let window_units = match period {
+            "1m" => 1440,
+            "D" => 90,
+            "W" => 365,
+            "M" => 1460,
+            "Y" => 10000,
+            _ => anyhow::bail!("fallback_unsupported"),
+        };
+        if matches!(period, "W" | "M" | "Y") {
+            start = Self::bucket_start(period, start);
+            end = Self::bucket_end(period, end);
+        }
+        let mut window_start = start.max(end - (window_units - 1) * unit);
+        if matches!(period, "W" | "M" | "Y") {
+            window_start = Self::bucket_start(period, window_start);
+        }
+        Ok(Self {
+            start,
+            end,
+            window_start,
+            window_end: end,
+            inner_end: end,
+            unit,
+            window_units,
+            page_size: if minute { 120 } else { 100 },
+            short_seen: false,
+            label_unverified: false,
+            termination: None,
+        })
+    }
+    fn bucket_start(period: &str, ts: i64) -> i64 {
+        index_bucket_start(period, DateTime::from_timestamp(ts, 0).unwrap().date_naive())
+            .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+    }
+    fn bucket_end(period: &str, ts: i64) -> i64 {
+        let date = DateTime::from_timestamp(ts, 0).unwrap().date_naive();
+        index_next_bucket(period, index_bucket_start(period, date))
+            .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() - 86400
+    }
+    // Never replay old partial-window responses as complete bucket evidence.
+    fn check_period_bounds(&self, period: &str) -> Result<()> {
+        if matches!(period, "W" | "M" | "Y") {
+            anyhow::ensure!(
+                [self.start, self.end, self.window_start, self.window_end, self.inner_end]
+                    .iter().all(|&ts| DateTime::from_timestamp(ts, 0).is_some()),
+                "invalid KIS period cursor"
+            );
+            anyhow::ensure!(
+                self.start == Self::bucket_start(period, self.start)
+                    && self.window_start == Self::bucket_start(period, self.window_start)
+                    && self.end == Self::bucket_end(period, self.end)
+                    && self.window_end == Self::bucket_end(period, self.window_end)
+                    && self.inner_end == Self::bucket_end(period, self.inner_end),
+                "partial KIS period cursor requires from-scratch restart"
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn finished(&self) -> bool {
+        matches!(
+            self.termination,
+            Some(Termination::RangeComplete | Termination::ProviderExhausted)
+        )
+    }
+    fn cap(&mut self) {
+        self.termination = Some(if self.short_seen {
+            Termination::RangeUnverified
+        } else {
+            Termination::CapReached
+        });
+    }
+    /// Count raw (pre-filter/dedup) rows. An exact-cap response always requires
+    /// another inner request, including a response touching the window floor.
+    fn advance(
+        &mut self,
+        period: &str,
+        raw_count: usize,
+        oldest: Option<i64>,
+        retention: Option<(i64, &str)>,
+    ) -> &'static str {
+        if let Some((floor, evidence)) = retention {
+            if !evidence.is_empty() && self.inner_end < floor {
+                self.termination = Some(Termination::ProviderExhausted);
+                return "provider_exhausted: verified retention boundary";
+            }
+        }
+        if raw_count >= self.page_size {
+            let Some(next) = oldest.and_then(|v| {
+                let floor = if matches!(period, "W" | "M" | "Y") {
+                    Self::bucket_start(period, v)
+                } else { v };
+                floor.checked_sub(self.unit)
+            }) else {
+                self.termination = Some(Termination::NoProgress);
+                return "no_progress: full page has no in-window rows";
+            };
+            if next >= self.inner_end {
+                self.termination = Some(Termination::NoProgress);
+                return "no_progress: inner cursor did not decrease";
+            }
+            // The floor was reached with a full page. Probe the same floor once
+            // to distinguish inclusive repetition from a completed inner range.
+            if next < self.window_start {
+                let probe_end = if matches!(period, "W" | "M" | "Y") {
+                    Self::bucket_end(period, self.window_start)
+                } else { self.window_start };
+                if self.inner_end == probe_end {
+                    self.termination = Some(Termination::NoProgress);
+                    return "no_progress: repeated full boundary page";
+                }
+                self.inner_end = probe_end;
+            } else {
+                self.inner_end = next;
+            }
+            return "inner_page: response limit reached";
+        }
+        self.short_seen = true;
+        if self.window_start == self.start {
+            self.termination = Some(Termination::RangeComplete);
+            return "range_complete: all requested windows consumed";
+        }
+        self.window_end = self.window_start - self.unit;
+        self.window_start = self
+            .start
+            .max(self.window_end - (self.window_units - 1) * self.unit);
+        if matches!(period, "W" | "M" | "Y") {
+            self.window_start = Self::bucket_start(period, self.window_start);
+        }
+        self.inner_end = self.window_end;
+        "window_complete: short page; older windows remain unverified"
+    }
+    pub(super) fn date(&self, ts: i64) -> String {
+        DateTime::from_timestamp(ts + if self.unit == 60 { 9 * 3600 } else { 0 }, 0)
+            .unwrap()
+            .format("%Y%m%d")
+            .to_string()
+    }
+    fn query(&self, venue: &str, period: &str) -> Vec<(String, String)> {
+        let mut q = vec![
+            ("venue".into(), kis_market_code(venue).into()),
+            ("period".into(), period.into()),
+            ("from".into(), self.date(self.window_start)),
+            ("to".into(), self.date(self.inner_end)),
+        ];
+        if self.unit == 60 {
+            q.push((
+                "time".into(),
+                DateTime::from_timestamp(self.inner_end + 9 * 3600, 0)
+                    .unwrap()
+                    .format("%H%M%S")
+                    .to_string(),
+            ));
+        }
+        q
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PageProof {
+    pub request: Value,
+    pub response_hash: String,
+    pub provider_document_id: String,
+    pub reason: String,
+    pub cursor_before: Cursor,
+    pub cursor_after: Cursor,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Pending {
+    pub provider: ProviderProof,
+    pub page: PageProof,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Journal {
+    pub cursor: Cursor,
+    pub calls: u32,
+    pub call_cap: u32,
+    pub execution_cap: u64,
+    pub deadline_utc: i64,
+    // A checkpoint carries physical budgets, but downtime is not collection
+    // runtime. Clones retain this flag; loading a new campaign run clears it.
+    #[serde(skip)]
+    deadline_started: bool,
+    pub pages: Vec<PageProof>,
+    pub pending: Option<Pending>,
+}
+impl Journal {
+    pub(super) fn new(period: &str, start: &str, end: &str) -> Result<Self> {
+        Ok(Self {
+            cursor: Cursor::new(period, start, end)?,
+            calls: 0,
+            call_cap: COORDINATE_CAP,
+            execution_cap: EXECUTION_CAP,
+            deadline_utc: Utc::now().timestamp() + 300,
+            deadline_started: true,
+            pages: vec![],
+            pending: None,
+        })
+    }
+
+    fn start_run(&mut self) {
+        if !self.deadline_started {
+            self.deadline_utc = Utc::now().timestamp() + 300;
+            self.deadline_started = true;
+        }
+    }
+}
+
+pub(super) fn parse_rows(payload: &Value, cursor: &Cursor) -> Result<Vec<Candle>> {
+    let mut rows = if cursor.unit != 60 {
+        parse_kis_daily_rows(payload)?
+    } else {
+        let raw = payload["output2"]
+            .as_array()
+            .context("KIS minute output2 missing")?;
+        let mut rows = Vec::new();
+        let mut originals = BTreeMap::new();
+        for row in raw {
+            let date = row["stck_bsop_date"]
+                .as_str()
+                .context("KIS minute date missing")?;
+            // Holidays return a previous trading day's rows, even with PW=N.
+            // Filter dates before interpreting price values for this request.
+            if date != cursor.date(cursor.window_start) {
+                continue;
+            }
+            let time = row["stck_cntg_hour"]
+                .as_str()
+                .context("KIS minute time missing")?;
+            let local =
+                chrono::NaiveDateTime::parse_from_str(&format!("{date}{time}"), "%Y%m%d%H%M%S")?;
+            let ts = local.and_utc().timestamp() - 9 * 3600;
+            if ts < cursor.window_start || ts > cursor.inner_end {
+                continue;
+            }
+            if let Some(previous) = originals.insert(ts, row) {
+                anyhow::ensure!(previous == row,
+                    "KIS minute normalization collision: distinct raw rows at {date} {time}");
+            }
+            rows.push(Candle::new(
+                ts,
+                kis_daily_number(row, "stck_oprc")?,
+                kis_daily_number(row, "stck_hgpr")?,
+                kis_daily_number(row, "stck_lwpr")?,
+                kis_daily_number(row, "stck_prpr")?,
+                kis_daily_number(row, "cntg_vol")?,
+            ));
+        }
+        rows
+    };
+    rows.retain(|r| r.ts >= cursor.window_start && r.ts <= cursor.inner_end);
+    rows.sort_by_key(|r| r.ts);
+    rows.dedup_by_key(|r| r.ts);
+    Ok(rows)
+}
+
+/// Storage only: cursor bounds/oldest/next always use parse_rows' raw labels.
+/// KH-0 proves KRX regular continuous labels and its closing print. Other
+/// windows need retained provider samples (P8); do not infer their labels.
+fn normalize_minute_storage(rows: &mut Vec<Candle>, venue: &str) -> Result<Vec<i64>> {
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    let contract = crate::calendar_contract::Contract::load()?;
+    let windows = &contract.axes["krx"];
+    let regular = windows.iter().find(|w| w.code == "regular").context("KRX regular window missing")?;
+    let closing = windows.iter().find(|w| w.code == "closing_auction").context("KRX closing print missing")?;
+    let mut labels = BTreeSet::new();
+    let mut unverified = Vec::new();
+    let mut verified = Vec::with_capacity(rows.len());
+    for mut row in rows.drain(..) {
+        let clock = (row.ts + 9 * 3600).rem_euclid(86400);
+        if normalize_venue(venue) == "krx" && clock % 60 == 0
+            && (regular.start..regular.end).contains(&clock)
+        {
+            row.ts += 60;
+        } else if normalize_venue(venue) != "krx" || clock != closing.start {
+            unverified.push(row.ts);
+            continue;
+        }
+        anyhow::ensure!(labels.insert(row.ts),
+            "KIS minute normalization collision: distinct raw labels map to {}", row.ts);
+        verified.push(row);
+    }
+    *rows = verified;
+    Ok(unverified)
+}
+
+/// Transport is still one gateway request per reservation. No downgrade retry:
+/// an old gateway can reject wide/minute pages without silently truncating them.
+pub(super) async fn fetch(
+    state: &EngineState,
+    task: &UpdateTask,
+    cursor: &Cursor,
+    admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
+) -> Result<Pending> {
+    let (status, envelope) =
+        request_page(&state.gateway_internal_url, task, cursor, admission).await?;
+    prepare_page(&state.data_root, task, cursor, status, &envelope)
+}
+
+pub(super) async fn request_page(
+    gateway_url: &str,
+    task: &UpdateTask,
+    cursor: &Cursor,
+    admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
+) -> Result<(u16, Value)> {
+    cursor.check_period_bounds(&task.period)?;
+    let query = cursor.query(&task.venue, &task.period);
+    let url = format!(
+        "{}/internal/candle-ingestion/domestic-equity/{}",
+        gateway_url.trim_end_matches('/'),
+        task.code
+    );
+    let mut request = PAGE_HTTP
+        .get(url)
+        .query(&query)
+        .timeout(std::time::Duration::from_secs(30));
+    if let Some(a) = admission {
+        anyhow::ensure!(a.contains(Utc::now().timestamp()), "queued_outside_window");
+        request = request
+            .header("X-MTD-Execution-Window-Start", a.window.start_utc)
+            .header("X-MTD-Execution-Window-End", a.window.end_utc);
+    }
+    let response = request.send().await.context("KIS page gateway transport")?;
+    let status = response.status();
+    let retry = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = response.text().await?;
+    anyhow::ensure!(
+        status.is_success(),
+        "KIS page status={} body={} retry_after_seconds={}",
+        status.as_u16(),
+        body.chars().take(200).collect::<String>(),
+        retry
+    );
+    Ok((status.as_u16(), serde_json::from_str(&body)?))
+}
+
+pub(super) fn prepare_page(
+    proof_root: &str,
+    task: &UpdateTask,
+    cursor: &Cursor,
+    status: u16,
+    envelope: &Value,
+) -> Result<Pending> {
+    cursor.check_period_bounds(&task.period)?;
+    let query = cursor.query(&task.venue, &task.period);
+    let raw = envelope["raw_response"]
+        .as_str()
+        .context("KIS page missing raw_response")?;
+    let hash = crate::candle_csv::sha(raw.as_bytes());
+    anyhow::ensure!(
+        envelope["response_sha256"].as_str() == Some(hash.as_str()),
+        "KIS page response hash mismatch"
+    );
+    // Preserve the original response even when parsing or label validation fails.
+    let tr = if task.period == "1m" {
+        "FHKST03010230"
+    } else {
+        "FHKST03010100"
+    };
+    let request_evidence =
+        serde_json::json!({"core_query": query, "gateway_request": envelope["request"]});
+    let mut proof = ProviderProof {
+        provider: "kis".into(),
+        endpoint_tr: tr.into(),
+        request_date_start: cursor.date(cursor.window_start),
+        request_date_end: cursor.date(cursor.inner_end),
+        request_hash: crate::candle_csv::sha(serde_json::to_string(&request_evidence)?.as_bytes()),
+        response_hash: hash.clone(),
+        raw_response: raw.into(),
+        response_at: Utc::now().to_rfc3339(),
+        http_status: status,
+        cursor_before: serde_json::to_string(cursor)?,
+        cursor_after: serde_json::to_string(cursor)?,
+        provider_message: "page received; validation pending".into(),
+        end_proof: None,
+        ..Default::default()
+    };
+    crate::candle_ingestion::persist_provider_proof(proof_root, "kis-page", &mut proof)?;
+    let payload: Value = serde_json::from_str(raw)?;
+    anyhow::ensure!(
+        payload["rt_cd"].as_str() == Some("0"),
+        "KIS raw provider response is not successful"
+    );
+    let count = payload["output2"]
+        .as_array()
+        .context("KIS page output2 missing")?
+        .len();
+    let mut rows = parse_rows(&payload, cursor)?;
+    let mut next = cursor.clone();
+    // KH-0 measured roughly one year, not an exact per-symbol boundary. No
+    // production retention proof is asserted from that approximate observation.
+    let previous_date = cursor.unit == 60
+        && count > 0
+        && payload["output2"].as_array().unwrap().iter().all(|r| {
+            r["stck_bsop_date"]
+                .as_str()
+                .is_some_and(|d| d < cursor.date(cursor.window_start).as_str())
+        });
+    let reason = next.advance(
+        &task.period,
+        if previous_date { 0 } else { count },
+        rows.first().map(|r| r.ts),
+        None,
+    );
+    let held = if task.period == "1m" {
+        normalize_minute_storage(&mut rows, &task.venue)?
+    } else { vec![] };
+    next.label_unverified |= !held.is_empty();
+    let reason = if !held.is_empty() {
+        format!("{reason}; label_unverified: 라벨 미확인 보류 {}/{}/{} date={} raw_ts={held:?}; P8 원문 대조 필요",
+            task.venue, task.code, task.period, cursor.date(cursor.window_start))
+    } else { reason.to_string() };
+    proof.cursor_after = serde_json::to_string(&next)?;
+    proof.provider_message = reason.clone();
+    proof.end_proof = Some(EndProof::SinglePageContract);
+    let document =
+        crate::candle_ingestion::persist_provider_proof(proof_root, "kis-page", &mut proof)?;
+    Ok(Pending {
+        provider: proof,
+        page: PageProof {
+            request: request_evidence,
+            response_hash: hash,
+            provider_document_id: document,
+            reason,
+            cursor_before: cursor.clone(),
+            cursor_after: next,
+        },
+    })
+}
+
+pub(super) async fn collect(
+    state: &EngineState,
+    task: &UpdateTask,
+    target: &str,
+    now: DateTime<Utc>,
+    progress: &mut UpdateProgress,
+    require_target: bool,
+) -> Result<UpdateProviderSuccess> {
+    anyhow::ensure!(
+        task.code.len() == 6 && task.code.bytes().all(|b| b.is_ascii_digit()),
+        "kh_needs_ls_alphanumeric_unverified"
+    );
+    anyhow::ensure!(
+        matches!(task.period.as_str(), "D" | "W" | "M" | "Y" | "1m"),
+        "fallback_unsupported"
+    );
+    anyhow::ensure!(
+        task.period != "1m" || matches!(normalize_venue(&task.venue), "krx" | "nxt"),
+        "fallback_unsupported"
+    );
+    let _permit = runtime_write_after_contention(&state.data_root).await?;
+    let recovered;
+    let plan = if task.catch_up.is_none()
+        && matches!(task.period.as_str(), "W" | "M" | "Y")
+        && matches!(normalize_venue(&task.venue), "krx" | "nxt" | "unified")
+    {
+        recovered = PeriodCompletion::for_coordinate(
+            &state.data_root,
+            &task.venue,
+            &task.code,
+            &task.period,
+            parse_target_date(target).context("invalid target")?,
+            now,
+        )?;
+        Some(
+            recovered
+                .as_ref()
+                .context("boundary_wait_calendar: no closed periods")?,
+        )
+    } else {
+        task.catch_up.as_ref()
+    };
+    let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
+    let receiving = super::period_reset::receiving(&state.data_root, &coordinate)?;
+    if plan.is_some_and(|p| p.missing.is_empty()) && !receiving {
+        return Ok(UpdateProviderSuccess::Complete {
+            rows: 0,
+            proof_ids: vec![],
+        });
+    }
+    let id = coordinate_id(progress, task);
+    if progress.coordinates[&id].kis_pages.is_none() {
+        let start = plan.map(|p| p.start.replace('-', "")).unwrap_or_else(|| {
+            if task.period == "1m" {
+                minute_update_window_start_at(now, target)
+            } else {
+                update_request_start_at(&task.period, now, target)
+            }
+        });
+        let end = plan.map(|p| p.end.replace('-', "")).unwrap_or_else(|| {
+            now.with_timezone(&crate::util::kst_offset())
+                .format("%Y%m%d")
+                .to_string()
+        });
+        let (start, end) = if plan.is_some() {
+            (start, end)
+        } else {
+            kis_request_range(&task.period, &start, &end, target)
+        };
+        progress.coordinates.get_mut(&id).unwrap().kis_pages =
+            Some(Journal::new(&task.period, &start, &end)?);
+        save_update_progress(&state.data_root, progress)?;
+    }
+    progress
+        .coordinates
+        .get_mut(&id)
+        .unwrap()
+        .kis_pages
+        .as_mut()
+        .unwrap()
+        .start_run();
+    let cursor = &progress.coordinates[&id].kis_pages.as_ref().unwrap().cursor;
+    let admission = domestic_period_admission(
+        state,
+        &task.venue,
+        &task.code,
+        &task.period,
+        &update_bucket_id(target, &task.period),
+        target,
+        &cursor.date(cursor.start),
+        &cursor.date(cursor.end),
+        "kis_fallback",
+        Some(crate::weekend_period_queue::WeekendTransportCapability {
+            signed_start_end_window: true,
+        }),
+    )
+    .await?;
+    let result = collect_pages(
+        state,
+        task,
+        target,
+        plan,
+        progress,
+        admission.as_ref(),
+        require_target,
+        now,
+    )
+    .await;
+    if let Some(a) = admission {
+        if result.is_ok() {
+            a.complete(Utc::now().timestamp())?;
+        } else {
+            let _ = a.retry(Utc::now().timestamp(), "kis_page_failed");
+        }
+    }
+    // Campaign/manual executors record their own failures. Backfill has no
+    // executor, so preserve the same scale hold and alert before returning.
+    if !require_target {
+        if let Err(error) = &result {
+            if error.to_string().contains("basis_mismatch") {
+                let error = classify_attempt_error(UpdateProvider::Kis, anyhow!("{error:#}"));
+                materialize_failure(
+                    progress,
+                    task,
+                    UpdateFailureObservation {
+                        provider: UpdateProvider::Kis,
+                        attempt: 1,
+                        error: &error,
+                        execution_state: UpdateExecutionState::Settled,
+                        next_retry_at: None,
+                        now: &now.to_rfc3339(),
+                    },
+                );
+                save_update_progress(&state.data_root, progress)?;
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_pages(
+    state: &EngineState,
+    task: &UpdateTask,
+    target: &str,
+    plan: Option<&PeriodCompletion>,
+    progress: &mut UpdateProgress,
+    admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
+    require_target: bool,
+    now: DateTime<Utc>,
+) -> Result<UpdateProviderSuccess> {
+    let id = coordinate_id(progress, task);
+    let mut stored = 0;
+    // Backfill and resumed journals may request through today. Only the
+    // existing calendar/settlement decision may admit today's daily candle.
+    let daily_end = if task.period == "D" {
+        let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
+        let boundary = crate::candle_due::BoundaryPlan::load(
+            &state.data_root,
+            update_session(&task.venue),
+            &task.venue,
+            today,
+            now,
+        );
+        let end = if boundary.decisions.get("D").is_some_and(|d| d.is_due()) {
+            today
+        } else {
+            today.pred_opt().context("invalid daily boundary")?
+        };
+        Some(end.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp())
+    } else {
+        None
+    };
+    loop {
+        let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
+        journal.cursor.check_period_bounds(&task.period)?;
+        if let Some(pending) = &journal.pending {
+            pending.page.cursor_before.check_period_bounds(&task.period)?;
+            pending.page.cursor_after.check_period_bounds(&task.period)?;
+        }
+        if journal.cursor.finished() {
+            break;
+        }
+        if journal.cursor.termination == Some(Termination::NoProgress) {
+            anyhow::bail!("no_progress: KIS page cursor");
+        }
+        if journal.pending.is_none() {
+            if journal.calls >= journal.call_cap
+                || progress.coordinates[&id].kis_physical_calls >= COORDINATE_CAP
+                || Utc::now().timestamp() >= journal.deadline_utc
+                || execution_calls(progress) >= EXECUTION_CAP
+            {
+                progress
+                    .coordinates
+                    .get_mut(&id)
+                    .unwrap()
+                    .kis_pages
+                    .as_mut()
+                    .unwrap()
+                    .cursor
+                    .cap();
+                save_update_progress(&state.data_root, progress)?;
+                anyhow::bail!("KIS page cap_reached: range incomplete");
+            }
+            let coordinate = progress.coordinates.get_mut(&id).unwrap();
+            coordinate.kis_physical_calls += 1;
+            let journal = coordinate.kis_pages.as_mut().unwrap();
+            journal.calls += 1;
+            journal.cursor.termination = None;
+            let cursor = journal.cursor.clone();
+            // Durable reservation precedes send. Crash/transport errors consume
+            // the reservation; no restart refunds an uncertain physical call.
+            if let Err(error) = save_update_progress(&state.data_root, progress) {
+                if error.to_string().contains("cap_reached") {
+                    let coordinate = progress.coordinates.get_mut(&id).unwrap();
+                    coordinate.kis_physical_calls -= 1;
+                    let journal = coordinate.kis_pages.as_mut().unwrap();
+                    journal.calls -= 1;
+                    journal.cursor.cap();
+                    save_update_progress(&state.data_root, progress)?;
+                }
+                return Err(error);
+            }
+            let pending = fetch(state, task, &cursor, admission).await?;
+            progress
+                .coordinates
+                .get_mut(&id)
+                .unwrap()
+                .kis_pages
+                .as_mut()
+                .unwrap()
+                .pending = Some(pending);
+            save_update_progress(&state.data_root, progress)?;
+        }
+        let mut pending = progress.coordinates[&id]
+            .kis_pages
+            .as_ref()
+            .unwrap()
+            .pending
+            .clone()
+            .unwrap();
+        let raw = std::fs::read_to_string(
+            Path::new(&state.data_root).join(&pending.provider.raw_response_ref),
+        )?;
+        anyhow::ensure!(
+            crate::candle_csv::sha(raw.as_bytes()) == pending.page.response_hash,
+            "KIS pending raw hash mismatch"
+        );
+        let payload: Value = serde_json::from_str(&raw)?;
+        let mut rows = parse_rows(&payload, &pending.page.cursor_before)?;
+        if let Some(end) = daily_end {
+            rows.retain(|row| row.ts <= end);
+        }
+        // HALT-1: absence in the target request must reach check_empty before
+        // historical/legacy rows can fail the ordinary basis guard. Keep the
+        // durable pending response and its cursors for replay without a send.
+        let cursor = &pending.page.cursor_before;
+        if require_target
+            && task.period == "D"
+            && parse_target_date(target).is_some_and(|date| {
+                let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+                ts >= cursor.window_start && ts <= cursor.inner_end
+            })
+            && halt::missing_target(&rows, target)
+        {
+            anyhow::bail!("ls_no_data_without_proof: KIS primary target absent before merge");
+        }
+        if let Some(plan) = plan {
+            plan.retain(&task.period, &mut rows);
+        }
+        if task.period == "1m" {
+            let held = normalize_minute_storage(&mut rows, &task.venue)?;
+            if !held.is_empty() {
+                pending.page.cursor_after.label_unverified = true;
+                if !pending.page.reason.contains("label_unverified") {
+                    pending.page.reason.push_str(&format!("; label_unverified: 라벨 미확인 보류 {} date={} raw_ts={held:?}", task.key, cursor.date(cursor.window_start)));
+                }
+            }
+        }
+        if !rows.is_empty() {
+            let mut proof = pending.provider.clone();
+            proof.raw_response = raw;
+            // Each page has its own provenance capture and commit identity. A
+            // merge-before-checkpoint crash replays this same immutable page.
+            stored += crate::candle_provenance::scope(async {
+                crate::candle_provenance::capture(proof);
+                crate::candle_wal::collection_scope(
+                    format!("kh1:{}", pending.page.provider_document_id),
+                    merge_write_kis(
+                        &state.data_root,
+                        &task.venue,
+                        &task.period,
+                        &task.code,
+                        &rows,
+                    ),
+                )
+                .await
+            })
+            .await?;
+        }
+        let journal = progress
+            .coordinates
+            .get_mut(&id)
+            .unwrap()
+            .kis_pages
+            .as_mut()
+            .unwrap();
+        journal.cursor = pending.page.cursor_after.clone();
+        journal.pages.push(pending.page);
+        journal.pending = None;
+        save_update_progress(&state.data_root, progress)?;
+    }
+    anyhow::ensure!(
+        !progress.coordinates[&id].kis_pages.as_ref().unwrap().cursor.label_unverified,
+        "label_unverified: 라벨 미확인 보류 {}; page proofs retain dates/raw timestamps; P8 required", task.key
+    );
+    // API range traversal does not assert that a target traded or is stored.
+    let persisted_rows = crate::candle_csv::read(&csv_path(
+        &state.data_root,
+        &task.venue,
+        &task.period,
+        &task.code,
+    ))?;
+    let candles: Vec<_> = persisted_rows.iter().map(|r| r.candle).collect();
+    let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
+    let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
+    let full_start = plan.map_or(FLOOR_DATE.to_string(), |p| p.start.replace('-', ""));
+    let expected = Cursor::new(&task.period, &full_start, &target.replace('-', ""))?;
+    if journal.cursor.finished() && journal.cursor.start <= expected.start {
+        super::period_reset::finish_receiving(&state.data_root, &coordinate)?;
+    }
+    if require_target
+        && (task.period == "1m"
+            && !minute_target_covered(
+                &candles,
+                parse_target_date(target).context("invalid minute target")?,
+            )
+            || task.period == "D"
+                && (halt::missing_target(&candles, target)
+                    || !stored_target_row(&state.data_root, task, target))
+            || plan.is_some_and(|p| !p.stored(&state.data_root, task)))
+    {
+        anyhow::bail!("ls_no_data_without_proof: target_date_missing");
+    }
+    let proof_ids = persisted_rows
+        .iter()
+        .filter(|r| !r.proof_id.is_empty() && parallel_update::row_in_target(r, task, target))
+        .map(|r| r.proof_id.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok(UpdateProviderSuccess::Complete {
+        rows: stored,
+        proof_ids,
+    })
+}
+
+pub(super) fn execution_calls(progress: &UpdateProgress) -> u64 {
+    progress
+        .coordinates
+        .values()
+        .map(|c| u64::from(c.kis_physical_calls))
+        .sum()
+}
+
+#[cfg(test)]
+mod tests;
+
+/// Track E uses the same bounded KIS page cursor and provenance as the updater.
+pub(crate) async fn fetch_queue(
+    state: &EngineState,
+    request: &crate::candle_ingestion::IngestionRequest,
+) -> std::result::Result<
+    crate::candle_ingestion::FetchOutcome<crate::candle_ingestion::FetchedSeed>,
+    crate::candle_ingestion::FetchError,
+> {
+    use crate::candle_ingestion::{FetchOutcome, FetchedSeed};
+    let venue = match request.key.market.as_str() {
+        "krx" | "J" => "krx",
+        "nxt" | "NX" => "nxt",
+        "unified" | "UN" => "unified",
+        _ => return Err(anyhow!("unsupported domestic market").into()),
+    };
+    if !matches!(request.key.timeframe.as_str(), "D" | "W" | "M" | "Y" | "1m") {
+        return Err(anyhow!("KIS direct period unsupported").into());
+    }
+    let task = UpdateTask {
+        venue: venue.into(),
+        code: request.key.symbol.clone(),
+        period: request.key.timeframe.clone(),
+        key: format!("{}:{}:{}", venue, request.key.symbol, request.key.timeframe),
+        catch_up: None,
+    };
+    let (mut start, end) = crate::candle_ingestion_fetch::equity_request_dates(
+        request,
+        crate::candle_ingestion_fetch::MarketClock::Kst,
+    );
+    let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, venue, &task.period, &task.code))?;
+    if super::period_reset::receiving(&state.data_root, &coordinate)? { start = FLOOR_DATE.into(); }
+    let cursor = if request.checkpoint.cursor.is_empty() {
+        Cursor::new(&task.period, &start, &end)?
+    } else {
+        serde_json::from_str(&request.checkpoint.cursor).map_err(anyhow::Error::from)?
+    };
+    if cursor.finished() && cursor.label_unverified {
+        return Err(anyhow!("label_unverified: 라벨 미확인 보류 {}", task.key).into());
+    }
+    let admission = domestic_period_admission(
+        state,
+        venue,
+        &task.code,
+        &task.period,
+        &update_bucket_id(&end, &task.period),
+        &end,
+        &start,
+        &end,
+        "kis_queue",
+        Some(crate::weekend_period_queue::WeekendTransportCapability {
+            signed_start_end_window: true,
+        }),
+    )
+    .await?;
+    let mut pending = fetch(state, &task, &cursor, admission.as_ref()).await?;
+    let payload: Value =
+        serde_json::from_str(&pending.provider.raw_response).map_err(anyhow::Error::from)?;
+    let mut candles = parse_rows(&payload, &cursor)?;
+    if task.period == "1m" {
+        normalize_minute_storage(&mut candles, venue)?;
+    }
+    if matches!(task.period.as_str(), "W" | "M" | "Y") {
+        let end = DateTime::from_timestamp(cursor.inner_end, 0).unwrap().date_naive();
+        let start = DateTime::from_timestamp(cursor.window_start, 0).unwrap().date_naive();
+        let allowed: BTreeSet<_> = crate::candle_due::BoundaryPlan::completed_periods(
+            &state.data_root, update_session(venue), venue, &task.period,
+            end, (end - start).num_days(), Utc::now(),
+        ).into_iter().map(|p| p.label).collect();
+        candles.retain(|c| period_completion::bucket(c, &task.period)
+            .is_some_and(|b| allowed.contains(&b)));
+    }
+    let rows = FetchedSeed {
+        rows: candles,
+        skipped_rows: vec![],
+        repaired_rows: vec![],
+        raw_rows: vec![],
+        resolved_symbol: task.code,
+    };
+    let next = pending.page.cursor_after;
+    if next.finished() && !next.label_unverified {
+        if let Some(a) = admission {
+            a.complete(Utc::now().timestamp())?;
+        }
+        let end_proof = EndProof::RequestedRangeCovered {
+            required_start_date: cursor.date(cursor.start),
+            oldest_page_date: cursor.date(cursor.start),
+        };
+        Ok(FetchOutcome::Complete {
+            rows,
+            proof: pending.provider,
+            end_proof,
+        })
+    } else {
+        if next.finished() && next.label_unverified {
+            pending.provider.provider_message = format!("label_unverified: range traversal complete; 라벨 미확인 보류 {}; retained page proofs contain held dates/raw timestamps", task.key);
+        } else if next.termination.is_some() {
+            return Err(anyhow!("KIS queue cursor did not progress").into());
+        }
+        Ok(FetchOutcome::Partial {
+            rows,
+            proof: pending.provider,
+            resume_cursor: serde_json::to_string(&next).map_err(anyhow::Error::from)?,
+            cause: pending.page.reason,
+        })
+    }
+}

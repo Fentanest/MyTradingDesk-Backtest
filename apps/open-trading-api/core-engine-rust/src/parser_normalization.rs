@@ -1,0 +1,558 @@
+//! Document normalization only; parameter resolution and evaluation remain separate.
+use serde_yaml::{Mapping, Value};
+use std::collections::{HashMap, HashSet};
+
+type Result<T> = std::result::Result<T, String>;
+
+pub(crate) fn indicator_id_normalization(id: &str) -> &str {
+    match id {
+        "max" | "max." | "highest" => "maximum",
+        "min" | "min." | "lowest" => "minimum",
+        other => other,
+    }
+}
+
+fn legacy_normalization(doc: &mut Value) -> Result<()> {
+    match doc.get("version").and_then(Value::as_str) {
+        None if doc.get("version").is_none() => (),
+        Some("1.0" | "1.1" | "1.2") => (),
+        _ => {
+            return Err(format!(
+                "SCHEMA_VERSION_UNSUPPORTED: version={:?}",
+                doc.get("version")
+            ))
+        }
+    }
+    doc["version"] = Value::String("1.2".into());
+    if let Some(params) = doc["strategy"]
+        .get_mut("params")
+        .and_then(Value::as_mapping_mut)
+    {
+        for (_, value) in params.iter_mut() {
+            if !value.is_mapping() {
+                *value = Value::Mapping(Mapping::from_iter([(
+                    Value::String("default".into()),
+                    value.clone(),
+                )]));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn indicator_output_normalization(value: &mut Value, path: &str) -> Result<()> {
+    if let Some(legacy) = value.get("indicator_output").cloned() {
+        if let Some(output) = value.get("output") {
+            if output != &legacy {
+                return Err(format!(
+                    "OUTPUT_ALIAS_CONFLICT: {path}: output={output:?}, indicator_output={legacy:?}"
+                ));
+            }
+        }
+        value["output"] = legacy;
+        value
+            .as_mapping_mut()
+            .unwrap()
+            .remove(Value::String("indicator_output".into()));
+    }
+    Ok(())
+}
+
+fn timeframe_normalization(value: &Value, path: &str) -> Result<()> {
+    let raw = value.as_str().unwrap_or("");
+    let minute = raw.strip_suffix('m').is_some_and(|n| {
+        !n.starts_with('0') && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    });
+    let param = raw
+        .strip_prefix("$params.")
+        .or_else(|| raw.strip_prefix('$'))
+        .is_some_and(|s| {
+            !s.is_empty()
+                && s.bytes().enumerate().all(|(i, b)| {
+                    b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                })
+        });
+    if minute || param || matches!(raw, "context" | "1d" | "1w" | "1mo" | "1y") {
+        Ok(())
+    } else {
+        Err(format!("TIMEFRAME_UNSUPPORTED: {path}={value:?}"))
+    }
+}
+
+pub(crate) fn operator_normalization(value: &Value, path: &str) -> Result<Value> {
+    let raw = value.as_str().unwrap_or("").trim().to_lowercase();
+    let operator = match raw.as_str() {
+        "greater_than" | ">" | "gt" => "greater_than",
+        "less_than" | "<" | "lt" => "less_than",
+        "greater_equal" | ">=" | "gte" => "greater_equal",
+        "less_equal" | "<=" | "lte" => "less_equal",
+        "equal" | "equals" | "==" => "equal",
+        "not_equal" | "!=" => "not_equal",
+        "cross_above" | "crosses_above" | "crossover" | "indicator_cross_above" => "cross_above",
+        "cross_below" | "crosses_below" | "crossunder" | "indicator_cross_below" => "cross_below",
+        "breaks" => "breaks",
+        "between" => return Err(format!("OPERATOR_BETWEEN_UNRESOLVED: {path}")),
+        _ => return Err(format!("OPERATOR_UNSUPPORTED: {path}={value:?}")),
+    };
+    Ok(Value::String(operator.into()))
+}
+
+fn boolean_fields(value: &Value, keys: &str, path: &str) -> Result<()> {
+    for key in keys.split_whitespace() {
+        if let Some(field) = value.get(key) {
+            if !field.is_bool() {
+                return Err(format!(
+                    "EXECUTION_TYPE_MISMATCH: {path}.{key}: expected boolean"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn known_keys(value: &Value, keys: &str, path: &str) -> Result<()> {
+    if let Some(map) = value.as_mapping() {
+        for key in map.keys() {
+            let key = key.as_str().unwrap_or("<non-string>");
+            if !keys.split_whitespace().any(|known| known == key) {
+                return Err(format!("UNKNOWN_EXECUTION_KEY: {path}.{key}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+// legacy 캔들 장식 key 제거: only condition data, before kind-key validation.
+pub(crate) const LEGACY_CANDLESTICK_DECORATION_KEYS: [&str; 3] =
+    ["is_candlestick", "candlestick_alias", "candlestick_signal"];
+
+// Same table as schema node_data.x-kind-keys; verified by contract test.
+// legacy_builder_decoration_normalization: only historical generator keys.
+// *_indicator_output was never read by the old graph runtime; renaming it
+// to *_output would introduce a new execution override.
+pub(crate) fn legacy_builder_decoration_keys(kind: &str) -> &'static str {
+    match kind {
+        "trigger" => "strategy",
+        "indicator" => "display_name",
+        "condition" => "stage left_indicator_output right_indicator_output",
+        "state" => "scope",
+        "action" => "stage",
+        "risk" => "stop_loss take_profit trailing_stop time_stop entry_window adaptive_exit regime_guard",
+        _ => "",
+    }
+}
+
+pub(crate) fn node_data_keys(kind: &str, path: &str) -> Result<&'static str> {
+    match kind {
+        "trigger" => Ok("mode trigger open close"),
+        "indicator" => Ok("mode alias indicator_id params output benchmark_target series_target series_timeframe candle_reference candle_offset_bars param_group"),
+        "condition" => Ok("mode expression operator compare_scalar compare_operation logic condition_count series_target series_timeframe candle_reference candle_offset_bars left_type left_value left_price_field left_indicator_alias left_output left_fundamental_field left_session_field left_event_field left_series_target left_series_timeframe right_type right_value right_price_field right_indicator_alias right_output right_fundamental_field right_session_field right_event_field right_series_target right_series_timeframe"),
+        "state" => Ok("state_action variable write_expression write_mode state"),
+        "action" => Ok("mode action size_mode size_value sizing_basis sizing_value"),
+        "risk" => Ok("rule anchor max_bars after before"),
+        "flow" => Ok("flow position_states position_state bars"),
+        _ => Err(format!("UNKNOWN_EXECUTION_KEY: {path}.kind={kind}")),
+    }
+}
+
+fn default_normalization(doc: &mut Value) {
+    if let Some(metadata) = doc["metadata"].as_mapping_mut() {
+        for (key, value) in [
+            ("description", Value::String(String::new())),
+            ("author", Value::String("user".into())),
+            ("tags", Value::Sequence(vec![])),
+        ] {
+            metadata.entry(Value::String(key.into())).or_insert(value);
+        }
+    }
+    if let Some(strategy) = doc["strategy"].as_mapping_mut() {
+        for (key, value) in [
+            ("category", Value::String("custom".into())),
+            ("params", Value::Mapping(Mapping::new())),
+            ("indicators", Value::Sequence(vec![])),
+            ("candlesticks", Value::Sequence(vec![])),
+        ] {
+            strategy.entry(Value::String(key.into())).or_insert(value);
+        }
+    }
+}
+
+pub(super) fn normalize_document(doc: &mut Value) -> Result<()> {
+    legacy_normalization(doc)?;
+    legacy_risk_key_rejection(doc)?;
+    crate::param_resolution::validate_reference_locations(doc)?;
+    default_normalization(doc);
+    known_keys(
+        doc,
+        "version metadata strategy risk watch_bot ui",
+        "document",
+    )?;
+    let strategy = &mut doc["strategy"];
+    known_keys(strategy, "id category version builder_mode position_sizing param_groups params state graph indicators candlesticks entry trading exit", "strategy")?;
+    known_keys(
+        &strategy["position_sizing"],
+        "basis value fixed_cash",
+        "strategy.position_sizing",
+    )?;
+    if let Some(params) = strategy["params"].as_mapping() {
+        for (name, def) in params {
+            let path = format!("strategy.params.{}", name.as_str().unwrap_or("?"));
+            known_keys(
+                def,
+                "default type options min max step title label description runtime_input group",
+                &path,
+            )?;
+            boolean_fields(def, "runtime_input", &path)?;
+            if let Some(options) = def["options"].as_sequence() {
+                for (i, option) in options.iter().enumerate() {
+                    known_keys(option, "value label", &format!("{path}.options[{i}]"))?;
+                }
+            }
+        }
+    }
+    let mut counts = HashMap::<String, usize>::new();
+    let mut refs = HashMap::<String, Vec<String>>::new();
+    let mut aliases = HashSet::new();
+    for collection in ["indicators", "candlesticks"] {
+        if let Some(items) = strategy
+            .get_mut(collection)
+            .and_then(Value::as_sequence_mut)
+        {
+            for (i, item) in items.iter_mut().enumerate() {
+                known_keys(
+                    item,
+                    if collection == "indicators" {
+                        "id alias name note params output benchmark_target"
+                    } else {
+                        "id alias"
+                    },
+                    &format!("strategy.{collection}[{i}]"),
+                )?;
+                if collection == "indicators" && item.get("output").is_none() {
+                    item["output"] = Value::String("value".into());
+                }
+                let original = item["id"].as_str().unwrap_or("").to_string();
+                let id = indicator_id_normalization(&original).to_string();
+                item["id"] = Value::String(id.clone());
+                let count = counts.entry(id.clone()).or_default();
+                *count += 1;
+                if item["alias"].as_str().is_none_or(str::is_empty) {
+                    item["alias"] = Value::String(format!("{id}_{count}"));
+                }
+                let alias = item["alias"].as_str().unwrap_or("").to_string();
+                if !aliases.insert(alias.clone()) {
+                    return Err(format!(
+                        "REFERENCE_AMBIGUOUS: strategy.{collection}[{i}].alias={alias}"
+                    ));
+                }
+                for reference in HashSet::from([original, id]) {
+                    refs.entry(reference).or_default().push(alias.clone());
+                }
+            }
+        }
+    }
+    for stage in ["entry", "trading", "exit"] {
+        if strategy.get(stage).is_none() {
+            continue;
+        }
+        let group = &mut strategy[stage];
+        known_keys(group, "logic conditions", &format!("strategy.{stage}"))?;
+        if group.get("logic").is_none() {
+            group["logic"] = Value::String(if stage == "exit" { "OR" } else { "AND" }.into());
+        }
+        if let Some(conditions) = group["conditions"].as_sequence_mut() {
+            for (i, condition) in conditions.iter_mut().enumerate() {
+                let path = format!("strategy.{stage}.conditions[{i}]");
+                indicator_output_normalization(condition, &path)?;
+                known_keys(condition, "indicator operator compare_to value output compare_output compare_scalar compare_operation candlestick signal series_target series_timeframe candle_reference candle_offset_bars action sizing_basis sizing_value", &path)?;
+                if condition.get("candlestick").is_none() {
+                    match (condition.get("compare_to"), condition.get("value")) {
+                        (Some(_), Some(_)) => return Err(format!("RHS_AMBIGUOUS: {path}")),
+                        (None, None) => return Err(format!("RHS_MISSING: {path}")),
+                        _ => {}
+                    }
+                    validate_scalar(condition.get("compare_scalar").and_then(Value::as_f64),
+                        condition.get("compare_operation").and_then(Value::as_str), &path)?;
+                }
+                if let Some(value) = condition.get("operator") {
+                    condition["operator"] =
+                        operator_normalization(value, &format!("{path}.operator"))?;
+                }
+                if let Some(value) = condition.get("series_timeframe") {
+                    timeframe_normalization(value, &format!("{path}.series_timeframe"))?;
+                }
+                for key in ["indicator", "compare_to", "candlestick"] {
+                    if let Some(reference) = condition[key].as_str() {
+                        if !aliases.contains(reference) {
+                            if let Some(targets) = refs.get(reference) {
+                                if targets.len() != 1 {
+                                    return Err(format!(
+                                        "REFERENCE_AMBIGUOUS: {path}.{key}={reference}"
+                                    ));
+                                }
+                                condition[key] = Value::String(targets[0].clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    known_keys(&strategy["state"], "scope variables", "strategy.state")?;
+    if let Some(items) = strategy["state"]["variables"].as_sequence() {
+        for (i, item) in items.iter().enumerate() {
+            known_keys(
+                item,
+                "id name value_type initial_value scope",
+                &format!("strategy.state.variables[{i}]"),
+            )?;
+        }
+    }
+    if let Some(graph) = strategy.get_mut("graph") {
+        known_keys(
+            graph,
+            "entry_trigger entrypoints nodes edges",
+            "strategy.graph",
+        )?;
+        for (collection, keys) in [
+            ("entrypoints", "id trigger"),
+            ("edges", "id source target label branch"),
+        ] {
+            if let Some(items) = graph[collection].as_sequence() {
+                for (i, item) in items.iter().enumerate() {
+                    known_keys(item, keys, &format!("strategy.graph.{collection}[{i}]"))?;
+                }
+            }
+        }
+        if let Some(nodes) = graph.get_mut("nodes").and_then(Value::as_sequence_mut) {
+            for (i, node) in nodes.iter_mut().enumerate() {
+                let path = format!("strategy.graph.nodes[{i}]");
+                known_keys(
+                    node,
+                    "id kind title subtitle description position data",
+                    &path,
+                )?;
+                known_keys(&node["position"], "x y", &format!("{path}.position"))?;
+                let kind = node["kind"].as_str().unwrap_or("").to_string();
+                let keys = node_data_keys(&kind, &path)?;
+                let Some(data) = node.get_mut("data") else {
+                    continue;
+                };
+                if kind == "condition" {
+                    if let Some(map) = data.as_mapping_mut() {
+                        for key in LEGACY_CANDLESTICK_DECORATION_KEYS {
+                            map.remove(Value::String(key.into()));
+                        }
+                    }
+                }
+                if let Some(map) = data.as_mapping_mut() {
+                    for key in legacy_builder_decoration_keys(&kind).split_whitespace() {
+                        map.remove(Value::String(key.into()));
+                    }
+                }
+                known_keys(data, keys, &format!("{path}.data"))?;
+                if let Some(value) = data.get("operator") {
+                    data["operator"] =
+                        operator_normalization(value, &format!("{path}.data.operator"))?;
+                }
+                for key in [
+                    "series_timeframe",
+                    "left_series_timeframe",
+                    "right_series_timeframe",
+                ] {
+                    if let Some(value) = data.get(key) {
+                        timeframe_normalization(value, &format!("{path}.data.{key}"))?;
+                    }
+                }
+            }
+        }
+    }
+    let risk = &doc["risk"];
+    known_keys(risk, "stop_loss take_profit trailing_stop break_even max_position_size time_stop entry_window profit_protect regime_guard max_daily_buys_per_symbol", "risk")?;
+    for (name, keys) in [
+        ("stop_loss", "enabled percent basis"),
+        ("take_profit", "enabled percent basis"),
+        ("trailing_stop", "enabled percent basis bull_percent activation_profit_pct"),
+        ("break_even", "enabled percent basis"),
+        ("time_stop", "enabled force_exit_at_hhmm"),
+        (
+            "entry_window",
+            "enabled allow_entry_after_hhmm allow_entry_before_hhmm allow_overnight",
+        ),
+        (
+            "profit_protect",
+            "enabled activation_profit_pct protect_profit_pct",
+        ),
+        (
+            "regime_guard",
+            "enabled bull_floor regime_lookback rsi_period trend_period bull_sell_fraction",
+        ),
+    ] {
+        // S0-F3 3 (SPL-S7b): a present risk block must be a mapping.
+        if !risk[name].is_null() && !risk[name].is_mapping() {
+            return Err(format!("EXECUTION_TYPE_MISMATCH: risk.{name}: expected mapping"));
+        }
+        known_keys(&risk[name], keys, &format!("risk.{name}"))?;
+        boolean_fields(
+            &risk[name],
+            "enabled allow_overnight inhibit_exit_when_bull",
+            &format!("risk.{name}"),
+        )?;
+    }
+    let watch = &doc["watch_bot"];
+    known_keys(
+        watch,
+        "signal_timeframe note time_window execution_costs",
+        "watch_bot",
+    )?;
+    known_keys(
+        &watch["time_window"],
+        "allow_entry_after_hhmm allow_entry_before_hhmm force_exit_at_hhmm allow_overnight",
+        "watch_bot.time_window",
+    )?;
+    known_keys(
+        &watch["execution_costs"],
+        "commission_rate_pct tax_rate_pct slippage_rate_pct",
+        "watch_bot.execution_costs",
+    )?;
+    boolean_fields(
+        &watch["time_window"],
+        "allow_overnight",
+        "watch_bot.time_window",
+    )?;
+    if let Some(value) = watch.get("signal_timeframe") {
+        timeframe_normalization(value, "watch_bot.signal_timeframe")?;
+    }
+    // S0-F3 4.0 (SPL-S7b): existing number fields, before the 1.2 fields.
+    for (block, field, max) in [
+        ("stop_loss", "percent", f64::INFINITY),
+        ("take_profit", "percent", f64::INFINITY),
+        ("trailing_stop", "percent", f64::INFINITY),
+        ("break_even", "percent", f64::INFINITY),
+        ("", "max_position_size", 1.0),
+    ] {
+        let object = if block.is_empty() { &doc["risk"] } else { &doc["risk"][block] };
+        if let Some(value) = object.get(field).filter(|v| !v.is_null()) {
+            if value.as_f64().is_none_or(|n| !n.is_finite() || n < 0.0 || n > max) {
+                let path = if block.is_empty() { field.to_string() } else { format!("{block}.{field}") };
+                return Err(format!("RISK_FIELD_INVALID: risk.{path}"));
+            }
+        }
+    }
+    validate_spl_fields(doc)?;
+    Ok(())
+}
+
+/// Four RHS operations only; shared by document, graph, and legacy preparation.
+pub(crate) fn validate_scalar(scalar: Option<f64>, operation: Option<&str>, path: &str) -> Result<()> {
+    if operation.is_some() && scalar.is_none()
+        || operation.is_some_and(|op| !matches!(op, "mul" | "div" | "add" | "sub"))
+        || scalar.is_some_and(|s| !s.is_finite())
+    {
+        return Err(format!("COMPARE_OPERATION_INVALID: {path}"));
+    }
+    if operation == Some("div") && scalar == Some(0.0) {
+        return Err(format!("COMPARE_DIV_ZERO: {path}"));
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_scalar(value: f64, scalar: Option<f64>, operation: Option<&str>) -> f64 {
+    let Some(scalar) = scalar else { return value; };
+    match operation.unwrap_or("mul") {
+        "mul" => value * scalar,
+        "div" => value / scalar,
+        "add" => value + scalar,
+        "sub" => value - scalar,
+        _ => unreachable!("scalar operation validated before execution"),
+    }
+}
+
+// 1.2 legacy rejection precedes every structural/type check, including disabled keys.
+fn legacy_risk_key_rejection(doc: &Value) -> Result<()> {
+    for (object, key, path) in [
+        (&doc["risk"], "adaptive_exit", "risk.adaptive_exit"),
+        (&doc["risk"]["regime_guard"], "inhibit_exit_when_bull", "risk.regime_guard.inhibit_exit_when_bull"),
+        (&doc["risk"]["regime_guard"], "overheat_rsi", "risk.regime_guard.overheat_rsi"),
+    ] {
+        if object.get(key).is_some() { return Err(format!("RISK_LEGACY_KEY_REMOVED: {path}")); }
+    }
+    Ok(())
+}
+
+fn validate_spl_fields(doc: &mut Value) -> Result<()> {
+    // S0-F3 4.1–4.8: check each field (including its cross constraint)
+    // before advancing. Null is absent, and integral floats are integers.
+    let risk = &mut doc["risk"];
+    for (block, field) in [
+        ("trailing_stop", "bull_percent"),
+        ("trailing_stop", "activation_profit_pct"),
+        ("trailing_stop", "bull_percent_cross"),
+        ("profit_protect", "activation_profit_pct"),
+        ("profit_protect", "protect_profit_pct"),
+        ("regime_guard", "bull_floor"),
+        ("regime_guard", "regime_lookback"),
+        ("regime_guard", "rsi_period"),
+        ("regime_guard", "trend_period"),
+        ("regime_guard", "bull_sell_fraction"),
+        ("", "max_daily_buys_per_symbol"),
+    ] {
+        if field == "bull_percent_cross" {
+            if !risk["trailing_stop"]["bull_percent"].is_null()
+                && risk["regime_guard"]["enabled"].as_bool() != Some(true)
+            {
+                return Err("RISK_FIELD_INVALID: risk.trailing_stop.bull_percent".into());
+            }
+            continue;
+        }
+        let object = if block.is_empty() { &*risk } else { &risk[block] };
+        let value = object.get(field).filter(|v| !v.is_null());
+        let required = object["enabled"].as_bool() == Some(true)
+            && (block == "profit_protect"
+                || (block == "regime_guard" && field != "bull_sell_fraction"));
+        if value.is_none() && !required { continue; }
+        let integer = matches!(field, "regime_lookback" | "rsi_period" | "trend_period" | "max_daily_buys_per_symbol");
+        let number = value.and_then(Value::as_f64);
+        let valid = number.is_some_and(|n| n.is_finite() && if integer {
+            n >= 1.0 && n.fract() == 0.0
+        } else { match field {
+            "bull_floor" => (0.0..=100.0).contains(&n),
+            "bull_sell_fraction" => n > 0.0 && n <= 1.0,
+            "activation_profit_pct" if block == "profit_protect" => n > 0.0,
+            "protect_profit_pct" => n >= 0.0 && risk["profit_protect"]["activation_profit_pct"].as_f64().is_none_or(|a| n < a),
+            _ => n >= 0.0,
+        }});
+        if !valid {
+            let path = if block.is_empty() { format!("risk.{field}") } else { format!("risk.{block}.{field}") };
+            return Err(format!("RISK_FIELD_INVALID: {path}"));
+        }
+        if integer && value.and_then(Value::as_u64).is_none() {
+            let n = number.expect("validated number");
+            // Preserve typed AST bounds; never saturate an out-of-range float.
+            if n >= u64::MAX as f64 {
+                return Err(format!("RISK_FIELD_INVALID: risk.{}{field}", if block.is_empty() { String::new() } else { format!("{block}.") }));
+            }
+            let object = if block.is_empty() { &mut *risk } else { &mut risk[block] };
+            object[field] = Value::from(n as u64);
+        }
+    }
+    let state = &doc["strategy"]["state"];
+    validate_scope(state, "strategy.state")?;
+    if let Some(vars) = state["variables"].as_sequence() {
+        for (i, var) in vars.iter().enumerate() { validate_scope(var, &format!("strategy.state.variables[{i}]"))?; }
+    }
+    if let Some(nodes) = doc["strategy"]["graph"]["nodes"].as_sequence() {
+        for (i, node) in nodes.iter().enumerate() {
+            if node["kind"].as_str() == Some("state") && node["data"].get("write_mode").is_some_and(|m| !matches!(m.as_str(), Some("overwrite" | "stamp_once"))) {
+                return Err(format!("STATE_SEMANTICS_UNRESOLVED: strategy.graph.nodes[{i}].data.write_mode"));
+            }
+        }
+    }
+    Ok(())
+}
+fn validate_scope(value: &Value, path: &str) -> Result<()> {
+    if value.get("scope").is_some_and(|s| s.as_str() != Some("per_symbol")) {
+        return Err(format!("STATE_SEMANTICS_UNRESOLVED: {path}.scope"));
+    }
+    Ok(())
+}

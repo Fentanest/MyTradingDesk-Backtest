@@ -1,0 +1,180 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mytradingdesk.local/contracts/index-observation-v1.schema.json",
+  "title": "LS IJ_ index observation wire contract",
+  "description": "Measurement-only records. IJ_ public fields cannot distinguish a value calculated now from an old value retransmitted with a current time. The 25 response fields have neither a calculation date nor an event sequence, and the official description of time is blank. Therefore a current time never proves current content.",
+  "type": "object",
+  "required": [
+    "observation_schema",
+    "observation_classification",
+    "observation_status",
+    "observation_last_error_class",
+    "observation_failures",
+    "observation_dropped_records",
+    "job_start_boundary",
+    "job_started_at_ms",
+    "supported_observation_windows",
+    "unsupported_observation_policy",
+    "measurement_disclaimer",
+    "observations",
+    "observation_gaps",
+    "index_observation_targets"
+  ],
+  "properties": {
+    "observation_schema": { "const": 2, "description": "Wire schema version; older consumers must reject it rather than silently ignore index records." },
+    "observation_classification": { "const": "index", "description": "Index observation, never an equity trade." },
+    "observation_status": { "enum": ["ok", "degraded", "unavailable"], "description": "Current collector/registration availability, not a freshness judgment about index content." },
+    "observation_last_error_class": { "type": "string", "description": "Current machine-readable collector, journal, or registration error class; empty only when no current error is known." },
+    "observation_failures": { "type": "integer", "minimum": 0, "description": "Process-lifetime count of observed collector and subscription failures." },
+    "observation_dropped_records": { "type": "integer", "minimum": 0, "description": "Atomically published cumulative count represented by observation_gaps, including worker-dirty memory not yet durable. Durable portions survive restart; unconfirmed portions follow x-durability and are covered by unconfirmed_process_memory after an unclean restart. This is measurement loss, not a freshness verdict." },
+    "job_start_boundary": { "const": "process_boot", "description": "The job begins at process boot so subscription delay and failure remain measurable." },
+    "job_started_at_ms": { "type": "integer", "description": "Process-entry Unix nanoseconds rounded upward to milliseconds." },
+    "supported_observation_windows": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "$ref": "#/$defs/support" }
+    },
+    "observations": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/tick" }
+    },
+    "observation_gaps": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/gap" }
+    },
+    "unsupported_observation_policy": { "const": "reject", "description": "Any coordinate absent from the support table is rejected." },
+    "measurement_disclaimer": { "type": "string", "minLength": 1, "description": "States that observed arrival behavior is not a provider guarantee and establishes no threshold." },
+    "index_observation_targets": { "type": "array", "items": { "$ref": "#/$defs/target" } }
+  },
+  "$defs": {
+    "binding": {
+      "type": "object",
+      "required": ["process_boot_id", "shard_id", "socket_generation", "registration_revision"],
+      "properties": {
+        "process_boot_id": { "type": "string", "minLength": 1, "description": "Identity of the feed process that received the frame or opened the gap." },
+        "shard_id": { "type": "integer", "minimum": 0, "description": "Owning existing socket shard; zero is also the system shard." },
+        "socket_generation": { "type": "integer", "minimum": 0, "description": "Connection generation; zero only while an initial gap has not yet acquired an owner socket." },
+        "registration_revision": { "type": "integer", "minimum": 0, "description": "Local subscription registration number; zero only for a gap before registration preparation." }
+      },
+      "additionalProperties": false
+    },
+    "support": {
+      "type": "object",
+      "required": ["upcode", "name", "period", "session_segments", "calibration_trading_days", "independent_confirmation_trading_days"],
+      "properties": {
+        "upcode": { "enum": ["001", "101", "301"] },
+        "name": { "enum": ["KOSPI", "KOSPI200", "KOSDAQ"] },
+        "period": { "const": "tick_arrival" },
+        "session_segments": {
+          "const": ["opening_auction", "regular", "closing_auction"]
+        },
+        "calibration_trading_days": { "const": 5 },
+        "independent_confirmation_trading_days": { "const": 5 }
+      },
+      "additionalProperties": false
+    },
+    "tick": {
+      "type": "object",
+      "description": "classification=index is intentionally incompatible with trade consumers; registration_id identifies the subscription registration and is not a tick sequence.",
+      "required": [
+        "classification",
+        "registration_id",
+        "upcode",
+        "received_at_ms",
+        "binding",
+        "registration_confirmed_before_frame",
+        "first_frame_after_registration",
+        "first_eligible_after_job_activation",
+        "jisu",
+        "cvolume",
+        "volume",
+        "value",
+        "provider_time",
+        "trading_date",
+        "provider_at_kst_ms",
+        "provider_time_distance_ms",
+        "arrival_interval_ms",
+        "shared_socket_registration_delay_ms",
+        "session_segment",
+        "contaminated",
+        "contamination_reasons",
+        "freshness_verdict"
+      ],
+      "properties": {
+        "classification": { "const": "index" },
+        "registration_id": { "type": "integer", "minimum": 1, "description": "Registration number, never a provider or local tick sequence." },
+        "upcode": { "enum": ["001", "101", "301"] },
+        "trading_date": { "type": ["string", "null"], "pattern": "^[0-9]{8}$", "description": "Confirmed Korean trading date joined to provider_time; never inferred from a UTC date." },
+        "received_at_ms": { "type": "integer", "description": "Server receive Unix nanoseconds rounded upward to milliseconds." },
+        "provider_time": { "type": "string", "description": "Raw IJ_ time preserved even when malformed. Its official meaning is unconfirmed." },
+        "provider_at_kst_ms": { "type": ["integer", "null"], "description": "provider_time combined only with the confirmed Korean trading date." },
+        "provider_time_distance_ms": { "type": ["integer", "null"], "description": "received_at_ms minus provider_at_kst_ms; measurement only, with no threshold or verdict." },
+        "arrival_interval_ms": { "type": ["integer", "null"], "description": "Distance from the previous bound frame for the same upcode." },
+        "shared_socket_registration_delay_ms": { "type": ["integer", "null"], "description": "Delay from socket generation start until the IJ_ registration reached the shared socket writer." },
+        "session_segment": { "type": ["string", "null"], "description": "Confirmed Korean session segment, or null when session authority is unavailable." },
+        "binding": { "$ref": "#/$defs/binding", "description": "Four-axis subscription provenance for this received frame." },
+        "registration_confirmed_before_frame": { "type": "boolean", "description": "Whether the matching IJ_ registration ACK preceded this frame." },
+        "first_frame_after_registration": { "type": "boolean", "description": "First frame after the matching registration ACK; separate from measurement eligibility." },
+        "first_eligible_after_job_activation": { "type": "boolean", "description": "First registered, supported, open-session, positive-index, internally consistent measurement frame after process boot. It is not a freshness or verified verdict." },
+        "jisu": { "type": "string", "description": "Raw IJ_ index value; it is not an equity execution price." },
+        "cvolume": { "type": "string", "description": "Raw field named 체결량; the meaning of zero is unconfirmed." },
+        "volume": { "type": "string", "description": "Raw IJ_ cumulative volume, retained only for consistency measurement." },
+        "value": { "type": "string", "description": "Raw IJ_ cumulative value, retained only for consistency measurement." },
+        "contaminated": { "type": "boolean", "description": "Marks a measurement inconsistency without deciding freshness." },
+        "contamination_reasons": { "type": "array", "description": "Observed consistency problems; these are measurements, not availability thresholds.", "items": { "enum": ["provider_time_regressed", "volume_decreased", "trading_date_unavailable", "provider_time_invalid", "jisu_invalid", "registration_unconfirmed", "session_unconfirmed"] } },
+        "freshness_verdict": { "const": "not_evaluated", "description": "This stage never emits a freshness or verified decision." }
+      },
+      "additionalProperties": false
+    },
+    "gap": {
+      "type": "object",
+      "required": ["classification", "upcode", "started_at_ms", "ended_at_ms", "reason", "binding"],
+      "properties": {
+        "classification": { "const": "index" },
+        "upcode": { "enum": ["001", "101", "301"] },
+        "started_at_ms": { "type": "integer", "description": "Inclusive observation-loss boundary derived from server receive time or process boundary." },
+        "ended_at_ms": { "type": ["integer", "null"], "description": "Recovery boundary; null means the observation gap is still open." },
+        "reason": { "type": "string", "minLength": 1, "description": "Collector/socket/restart/retention cause, not a market-data freshness verdict." },
+        "binding": { "$ref": "#/$defs/binding", "description": "Four-axis provenance at the point where the gap began; a pre-registration gap may have zero generation/revision." },
+        "end_binding": { "$ref": "#/$defs/binding", "description": "Optional provenance at the end of a fixed summary when its range crosses a socket generation or process binding." },
+        "lost_records": { "type": "integer", "minimum": 1, "description": "Present on fixed loss summaries; number of raw tick/gap records represented by the atomically published summary. The enclosing durability contract distinguishes durable and worker-dirty memory." }
+      },
+      "additionalProperties": false
+    },
+    "target": {
+      "type": "object",
+      "required": ["upcode", "registration_confirmed", "registration_id", "shared_socket_registration_delay_ms", "first_frame_after_registration_at_ms", "first_eligible_after_job_activation_at_ms", "last_received_at_ms", "last_error_class"],
+      "properties": {
+        "upcode": { "enum": ["001", "101", "301"] },
+        "registration_confirmed": { "type": "boolean" },
+        "registration_id": { "type": "integer", "minimum": 0, "description": "Current registration number, not a tick sequence; zero means registration has not been prepared." },
+        "shared_socket_registration_delay_ms": { "type": ["integer", "null"] },
+        "first_frame_after_registration_at_ms": { "type": "integer", "minimum": 0 },
+        "first_eligible_after_job_activation_at_ms": { "type": "integer", "minimum": 0 },
+        "last_received_at_ms": { "type": "integer", "minimum": 0 },
+        "last_error_class": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "x-retention": {
+    "tick_record_limit": 1000000,
+    "tick_byte_limit": 1073741824,
+    "gap_record_limit": 16384,
+    "gap_byte_limit": 8388608,
+    "overflow": "drop_oldest_raw_records_but_preserve_durable_loss_range_cause_and_count"
+  },
+  "x-durability": {
+    "process_exit_scope": "Process termination only. Host power loss, external file modification, limit changes, and multiple process writers are outside the tested scope.",
+    "unconfirmed_memory_maximum": {
+      "accepted_journal_records": 4097,
+      "pending_loss_requests": 257,
+      "fixed_loss_summaries": 3,
+      "records_per_fixed_summary": 18446744073709551615
+    },
+    "interpretation": "The numeric bounds describe memory that may not yet have reached the durable files: 4096 queued journal records plus one writer-owned record, 256 queued loss requests plus one worker-owned request, and three fixed summaries whose counters are uint64. Exact preservation across arbitrary process termination is not promised. An unclean restart emits unconfirmed_process_memory from the prior process boundary, conservatively reporting that interval as unknown; normal worker recovery must still retry dirty loss state without waiting for another loss, compaction, or shutdown event."
+  },
+  "x-unsupported": "Any upcode, period, or session segment absent from supported_observation_windows is unsupported.",
+  "additionalProperties": true
+}

@@ -1,0 +1,10 @@
+{
+  "revision": "n10p-ls-t8452-krx-native60-r1",
+  "status": "preparation_only_not_production_wired",
+  "verified_key": {"provider":"LS","tr":"t8452","axis":"KRX","symbol":"005930","interval":"60m","trading_date":"20260904","price_convention":"raw_provider_ohlcv","label_convention":"interval_end","calendar_proof":"n10p-synthetic-krx-20260904-boundary-r1","source_fixture_sha256":"7797d6f464b808280f08e2186d9b1caed75b13eefba78746846e91d25cb59055"},
+  "expected_provider_labels": ["100000","110000","120000","130000","140000","150000","153000"],
+  "last_bucket": {"bucket_start_epoch_ms":1788501600000,"continuous_coverage":{"start_epoch_ms":1788501600000,"end_epoch_ms":1788502800000},"auction_point_epoch_ms":1788503400000,"settled_at_epoch_ms":1788503400000},
+  "calendar_proof_scope": "synthetic fixed-date gate evidence; production calendar acceptance remains pending",
+  "unverified": ["other_trading_dates","short_sessions","NXT","UN","US"],
+  "unavailable_reason": "native_mapping_unverified"
+}

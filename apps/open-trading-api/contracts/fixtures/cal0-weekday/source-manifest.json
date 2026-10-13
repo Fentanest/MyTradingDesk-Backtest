@@ -1,0 +1,20 @@
+{
+  "source_files": {
+    "market-ledger.json": "5bccbddce5aa0138b0a87bb4afb24c7acfac2dee52ea24a125bc305aa258122b",
+    "core-calendar-log-since-deploy.txt": "16d7d1df9ccc50a4eaf53bdbe53e3bc5422dc5da01cfc27a174a38b825105bef",
+    "calendar-rule-projection.json": "556f584f6f9290e283b161f3f98c02d4a608b3e192b28a53ba09ec8f1fab8edf",
+    "SHA256SUMS.txt": "763139bc775de1b1c8217fd654ca6ad51330e132aa3369e4efcedd28acd7bca0",
+    "001.csv": "223ebf5bf23a9660e79384b54242c78ac43e2614f2eba77c03d20385e916f1a8",
+    "101.csv": "6017a360743773e3f31651f543b87b4f0bc82ae12fdce33e282c939a4ff8bb15",
+    "301.csv": "1a0d5baa1338ecfe144668ebdbc55558a740f80b8259840f55a732b319902f86",
+    "nxt-archiver/calendar-proofs/574aa612e847d6fa335675729c714e11cf832001df48c6d7dce7340c7f2a5ae1.json": "150620e7e5d237b1b339f3aeb3ab677b84a5c2a6eaf646984210357520d6e653",
+    "nxt-archiver/calendar-proofs/362c431b975b30cd4d4520204c6dafe1741fa3b3a0d4365a866a7359bebb5c81.json": "7578be8227cce00d08b10903be4f1019352822860cff297a2ad896e8f5916560",
+    "nxt-archiver/calendar-proofs/f6fbc799a7033e335cfd47a4d2076f49a185a017d8db63573de8aacffa29535a.json": "e51fc4d9c3a3e5dcc4d494e85ecb2d9924d6c450e89bc35700bdcc0afbcc4892",
+    "nxt-archiver/calendar-proofs/264ee67b46fa2e3f44bb536bcea859238ec028ffc0cc5fca2a7e56d4c10e7d6e.json": "31a870f19e12588705b91c7d197ebc22356a7c6e8fe4cb809d039d2c3457f848",
+    "nxt-archiver/calendar-proofs/8129fd7058b226e92968e1857d44bc46f663dad9c18bb12ee3786bb61a31aca3.json": "2239b2ba087e6c3839e0986ca5831149ef3f38a6bdf7f28d5e31ee39007803ae",
+    "nxt-archiver/calendar-raw/e51fc4d9c3a3e5dcc4d494e85ecb2d9924d6c450e89bc35700bdcc0afbcc4892.json": "e51fc4d9c3a3e5dcc4d494e85ecb2d9924d6c450e89bc35700bdcc0afbcc4892",
+    "nxt-archiver/calendar-raw/150620e7e5d237b1b339f3aeb3ab677b84a5c2a6eaf646984210357520d6e653.json": "150620e7e5d237b1b339f3aeb3ab677b84a5c2a6eaf646984210357520d6e653",
+    "nxt-archiver/calendar-raw/145ca9a93a9eb7cfc1822dfcabce4f84dc487f7107ea5d4c9f94de3eb07df7aa.json": "145ca9a93a9eb7cfc1822dfcabce4f84dc487f7107ea5d4c9f94de3eb07df7aa"
+  },
+  "slice": "KRX 20260906..20260923; CSV 20260904..20260923; source raw bytes unchanged"
+}

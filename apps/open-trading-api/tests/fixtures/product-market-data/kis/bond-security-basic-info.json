@@ -1,0 +1,12 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/domestic_bond/search_bond_info/chk_search_bond_info.py","selector":"CTPF1114R","broker_egress":false},
+  "rt_cd":"0",
+  "output":{
+    "pdno":"KR2033022D33","prdt_type_cd":"302","ksd_bond_item_name":"국고01125-3909(19-6)",
+    "ksd_bond_item_eng_name":"Korea Treasury Bond 1.125 2039-09","iso_crcy_cd":"KRW",
+    "issu_dt":"20190910","lstg_dt":"20190910","rdpt_dt":"20390910",
+    "ksd_rcvg_bond_srfc_inrt":"1.125","bond_expd_asrc_erng_rt":"1.125",
+    "ksd_prca_rdpt_mthd_cd":"01","bond_int_dfrm_mthd_cd":"01",
+    "ksd_bond_int_dfrm_dvsn_cd":"01","bond_clsf_cd":"01","bond_clsf_kor_name":"국채"
+  }
+}

@@ -1,0 +1,544 @@
+{
+  "as_of": 1767222000,
+  "months": [
+    {
+      "ts": 1640995200,
+      "ohlcv": [
+        101,
+        105,
+        99,
+        102,
+        10
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1643673600,
+      "ohlcv": [
+        102,
+        106,
+        100,
+        103,
+        20
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1646092800,
+      "ohlcv": [
+        103,
+        107,
+        101,
+        104,
+        30
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1648771200,
+      "ohlcv": [
+        104,
+        108,
+        102,
+        105,
+        40
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1651363200,
+      "ohlcv": [
+        105,
+        109,
+        103,
+        106,
+        50
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1654041600,
+      "ohlcv": [
+        106,
+        110,
+        104,
+        107,
+        60
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1656633600,
+      "ohlcv": [
+        107,
+        111,
+        105,
+        108,
+        70
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1659312000,
+      "ohlcv": [
+        108,
+        112,
+        106,
+        109,
+        80
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1661990400,
+      "ohlcv": [
+        109,
+        113,
+        107,
+        110,
+        90
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1664582400,
+      "ohlcv": [
+        110,
+        114,
+        108,
+        111,
+        100
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1667260800,
+      "ohlcv": [
+        111,
+        115,
+        109,
+        112,
+        110
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1669852800,
+      "ohlcv": [
+        112,
+        116,
+        110,
+        113,
+        120
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1672531200,
+      "ohlcv": [
+        111,
+        115,
+        109,
+        112,
+        10
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1675209600,
+      "ohlcv": [
+        112,
+        116,
+        110,
+        113,
+        20
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1677628800,
+      "ohlcv": [
+        113,
+        117,
+        111,
+        114,
+        30
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1680307200,
+      "ohlcv": [
+        114,
+        118,
+        112,
+        115,
+        40
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1682899200,
+      "ohlcv": [
+        115,
+        119,
+        113,
+        116,
+        50
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1685577600,
+      "ohlcv": [
+        116,
+        120,
+        114,
+        117,
+        60
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1688169600,
+      "ohlcv": [
+        117,
+        121,
+        115,
+        118,
+        70
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1690848000,
+      "ohlcv": [
+        118,
+        122,
+        116,
+        119,
+        80
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1693526400,
+      "ohlcv": [
+        119,
+        123,
+        117,
+        120,
+        90
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1696118400,
+      "ohlcv": [
+        120,
+        124,
+        118,
+        121,
+        100
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1698796800,
+      "ohlcv": [
+        121,
+        125,
+        119,
+        122,
+        110
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1701388800,
+      "ohlcv": [
+        122,
+        126,
+        120,
+        123,
+        120
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1704067200,
+      "ohlcv": [
+        121,
+        125,
+        119,
+        122,
+        10
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1706745600,
+      "ohlcv": [
+        122,
+        126,
+        120,
+        123,
+        20
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1709251200,
+      "ohlcv": [
+        123,
+        127,
+        121,
+        124,
+        30
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1711929600,
+      "ohlcv": [
+        124,
+        128,
+        122,
+        125,
+        40
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1714521600,
+      "ohlcv": [
+        125,
+        129,
+        123,
+        126,
+        50
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1717200000,
+      "ohlcv": [
+        126,
+        130,
+        124,
+        127,
+        60
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1719792000,
+      "ohlcv": [
+        127,
+        131,
+        125,
+        128,
+        70
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1722470400,
+      "ohlcv": [
+        128,
+        132,
+        126,
+        129,
+        80
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1725148800,
+      "ohlcv": [
+        129,
+        133,
+        127,
+        130,
+        90
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1727740800,
+      "ohlcv": [
+        130,
+        134,
+        128,
+        131,
+        100
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1730419200,
+      "ohlcv": [
+        131,
+        135,
+        129,
+        132,
+        110
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "ts": 1733011200,
+      "ohlcv": [
+        132,
+        136,
+        130,
+        133,
+        120
+      ],
+      "source": "ls",
+      "price_basis": "adjusted",
+      "proof_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "expected": [
+    {
+      "ts": 1640995200,
+      "ohlcv": [
+        101.0,
+        116.0,
+        99.0,
+        113.0,
+        780.0
+      ]
+    },
+    {
+      "ts": 1672531200,
+      "ohlcv": [
+        111.0,
+        126.0,
+        109.0,
+        123.0,
+        780.0
+      ]
+    },
+    {
+      "ts": 1704067200,
+      "ohlcv": [
+        121.0,
+        136.0,
+        119.0,
+        133.0,
+        780.0
+      ]
+    }
+  ],
+  "negative_cases": [
+    {
+      "id": "eleven_months",
+      "error": "YEAR_MONTHS_INCOMPLETE"
+    },
+    {
+      "id": "duplicate_month",
+      "error": "YEAR_MONTHS_DUPLICATE"
+    },
+    {
+      "id": "forming_year",
+      "error": "YEAR_NOT_CLOSED"
+    },
+    {
+      "id": "unverified_source",
+      "error": "YEAR_SOURCE_UNVERIFIED"
+    }
+  ],
+  "unsupported_target": "ndx",
+  "benchmark": {
+    "period": 2,
+    "auto": {
+      "kospi": "kospi",
+      "kosdaq": "kosdaq",
+      "us": "spx"
+    },
+    "explicit": [
+      "kospi200",
+      "kosdaq",
+      "spx",
+      "comp",
+      "dji"
+    ]
+  },
+  "expected_beta": [
+    null,
+    null,
+    3.887832167832235
+  ]
+}

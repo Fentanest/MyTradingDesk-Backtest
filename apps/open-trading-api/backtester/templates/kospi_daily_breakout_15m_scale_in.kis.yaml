@@ -1,0 +1,219 @@
+version: "1.0"
+
+metadata:
+  name: "코스피 일봉 20이평 + 종목 일봉 돌파/15분 추가매수"
+  description: "코스피 일봉이 20이평 위에 있고 종목 일봉 5/20/60/120 정배열 및 60-120 이격 확대를 확인한 뒤, 종목 일봉 20이평 돌파로 진입하고 15분봉 20이평 재돌파마다 추가매수하는 stage builder 샘플"
+  author: "Codx"
+  tags:
+    - stage_builder
+    - multi_timeframe
+    - kospi
+    - scale_in
+    - sample
+
+strategy:
+  id: kospi_daily_breakout_15m_scale_in
+  category: intraday
+  version: 2
+  builder_mode: stage_builder
+  params:
+    # 사용할 이평선(코스피 레짐 필터) — 종류 + 기간
+    kospi_ma_type:
+      type: select
+      default: sma
+      options:
+        - { value: sma, label: "단순(SMA)" }
+        - { value: ema, label: "지수(EMA)" }
+      description: "코스피 레짐 필터에 쓸 이평선 종류(단순/지수)"
+    kospi_ma_period:
+      type: int
+      default: 20
+      min: 1
+      max: 240
+      step: 1
+      description: "코스피 일봉 레짐 필터 이평 기간(코스피 N일선)"
+    # 사용할 이평선(종목 일봉 정배열·진입·청산 공통) — 종류 + 기간
+    stock_daily_ma_type:
+      type: select
+      default: sma
+      options:
+        - { value: sma, label: "단순(SMA)" }
+        - { value: ema, label: "지수(EMA)" }
+      description: "종목 일봉 이평선 종류(정배열·진입·청산 공통)"
+    stock_ma5_period:
+      type: int
+      default: 5
+      min: 1
+      max: 240
+      step: 1
+      description: "종목 일봉 단기 이평 기간(정배열 1단)"
+    stock_ma20_period:
+      type: int
+      default: 20
+      min: 1
+      max: 240
+      step: 1
+      description: "종목 일봉 중기 이평 기간(정배열 2단·진입 돌파선)"
+    stock_ma60_period:
+      type: int
+      default: 60
+      min: 1
+      max: 480
+      step: 1
+      description: "종목 일봉 장기 이평 기간(정배열 3단·60-120 이격 fast)"
+    stock_ma120_period:
+      type: int
+      default: 120
+      min: 1
+      max: 480
+      step: 1
+      description: "종목 일봉 초장기 이평 기간(정배열 4단·60-120 이격 slow)"
+    stock_ma10_period:
+      type: int
+      default: 10
+      min: 1
+      max: 240
+      step: 1
+      description: "종목 일봉 청산 이평 기간(이탈 시 매도)"
+    # 사용할 이평선(15분봉 추가매수 신호) — 종류 + 기간
+    signal_ma_type:
+      type: select
+      default: sma
+      options:
+        - { value: sma, label: "단순(SMA)" }
+        - { value: ema, label: "지수(EMA)" }
+      description: "15분봉 추가매수 신호 이평선 종류(단순/지수)"
+    signal_ma_period:
+      type: int
+      default: 20
+      min: 1
+      max: 240
+      step: 1
+      description: "15분봉 추가매수 신호 이평 기간"
+    ma_gap_lookback_bars:
+      type: int
+      default: 5
+      min: 1
+      max: 120
+      step: 1
+      description: "60/120 이평선 간 이격도가 최근 몇 개 일봉 동안 확대됐는지 확인할 봉 수"
+
+  # alias는 노드/기록 식별자로 유지(기간을 바꿔도 alias 라벨은 그대로). id/period는
+  # 위 params로 선택. 코스피 레짐 = $kospi_*, 종목 일봉 = $stock_*, 15분 신호 = $signal_*.
+  indicators:
+    - id: $kospi_ma_type
+      alias: kospi_day_ma20
+      params:
+        period: $kospi_ma_period
+    - id: $stock_daily_ma_type
+      alias: stock_day_ma5
+      params:
+        period: $stock_ma5_period
+    - id: $stock_daily_ma_type
+      alias: stock_day_ma20
+      params:
+        period: $stock_ma20_period
+    - id: $stock_daily_ma_type
+      alias: stock_day_ma60
+      params:
+        period: $stock_ma60_period
+    - id: $stock_daily_ma_type
+      alias: stock_day_ma120
+      params:
+        period: $stock_ma120_period
+    - id: ma_gap_pct
+      alias: stock_day_gap_60_120
+      params:
+        fast_period: $stock_ma60_period
+        slow_period: $stock_ma120_period
+        lookback_bars: $ma_gap_lookback_bars
+    - id: $signal_ma_type
+      alias: stock_15m_ma20
+      params:
+        period: $signal_ma_period
+    - id: $stock_daily_ma_type
+      alias: stock_day_ma10
+      params:
+        period: $stock_ma10_period
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        compare_to: kospi_day_ma20
+        series_target: kospi
+        series_timeframe: 1d
+        candle_reference: last_closed
+      - indicator: stock_day_ma5
+        operator: greater_than
+        compare_to: stock_day_ma20
+        series_target: self
+        series_timeframe: 1d
+        candle_reference: last_closed
+      - indicator: stock_day_ma20
+        operator: greater_than
+        compare_to: stock_day_ma60
+        series_target: self
+        series_timeframe: 1d
+        candle_reference: last_closed
+      - indicator: stock_day_ma60
+        operator: greater_than
+        compare_to: stock_day_ma120
+        series_target: self
+        series_timeframe: 1d
+        candle_reference: last_closed
+      - indicator: stock_day_gap_60_120
+        output: change_pct
+        operator: greater_than
+        compare_to: 0
+        series_target: self
+        series_timeframe: 1d
+        candle_reference: last_closed
+      - indicator: close
+        operator: cross_above
+        compare_to: stock_day_ma20
+        series_target: self
+        series_timeframe: 1d
+        candle_reference: last_closed
+
+  trading:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: cross_above
+        compare_to: stock_15m_ma20
+        series_target: self
+        series_timeframe: 15m
+        candle_reference: last_closed
+        action: scale_in
+        sizing_basis: strategy_default
+        sizing_value: 1
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: close
+        operator: cross_below
+        compare_to: stock_day_ma10
+        series_target: self
+        series_timeframe: 1d
+        candle_reference: last_closed
+
+risk:
+  stop_loss:
+    enabled: false
+    percent: 5.0
+  take_profit:
+    enabled: false
+    percent: 10.0
+  trailing_stop:
+    enabled: false
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:00"
+    allow_entry_before_hhmm: "15:20"
+    allow_overnight: true
+  note: "초기 진입/추가매수 수량은 watch-bot 실행 화면에서 고정 주수, 보유/진입수량 비율, 또는 사용가능 예수금 %로 지정합니다."

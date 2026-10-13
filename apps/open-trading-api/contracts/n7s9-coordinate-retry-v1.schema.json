@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mytradingdesk.local/contracts/n7s9-coordinate-retry-v1.schema.json",
+  "title": "N7 coordinate retry v1",
+  "type": "object",
+  "required": ["schema_version", "operator_request_id", "retry_id", "owner", "coordinate_id", "coordinate_revision", "state", "reason", "not_before", "attempts", "attempts_scope", "request_binding", "deduplicated"],
+  "properties": {
+    "schema_version": {"const": 1}, "operator_request_id": {"type": "string", "minLength": 1}, "retry_id": {"type": "string", "minLength": 1},
+    "owner": {"enum": ["kr_incremental", "us_incremental"]}, "coordinate_id": {"type": "string", "pattern": "^coord1:[a-f0-9]{64}$"}, "coordinate_revision": {"type": "string", "pattern": "^rev1:[a-f0-9]{64}$"},
+    "state": {"enum": ["queued", "queued_for_next_window", "waiting", "running", "settled", "rejected", "superseded", "expired", "outcome_unknown"]}, "reason": {"type": ["string", "null"]},
+    "not_before": {"oneOf": [{"type": "null"}, {"type": "string", "format": "date-time"}]},
+    "attempts": {"type": "object", "required": ["ls", "kis"], "properties": {"ls": {"type": "integer", "minimum": 0}, "kis": {"type": "integer", "minimum": 0}}},
+    "attempts_scope": {"const": "current_persisted_retry_cycle"},
+    "request_binding": {"type": "object", "required": ["state", "request_ids", "reason"], "properties": {"state": {"enum": ["bound", "none", "ambiguous", "legacy_unbound"]}, "request_ids": {"type": "array", "items": {"type": "string", "minLength": 1}}, "reason": {"type": ["string", "null"]}}},
+    "deduplicated": {"type": "boolean"}
+  }
+}

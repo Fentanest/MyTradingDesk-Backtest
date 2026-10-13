@@ -1,0 +1,32 @@
+package handlers
+
+import (
+	"os"
+	"testing"
+)
+
+// TestWf2PinnedCutoverReader is copied beside the archived reader source. It
+// exercises that revision's real readiness function without changing it.
+func TestWf2PinnedCutoverReader(t *testing.T) {
+	root := os.Getenv("W_F2_DATA_ROOT")
+	revision := os.Getenv("W_F2_IMAGE_REVISION")
+	expectedStatus := os.Getenv("W_F2_EXPECT_NXT_STATUS")
+	expectedHash := os.Getenv("W_F2_EXPECT_CONTRACT_SHA256")
+	if root == "" || revision == "" || expectedStatus == "" || expectedHash == "" {
+		t.Fatal("W-F2 reader harness environment is incomplete")
+	}
+	t.Setenv("DATA_ROOT", root)
+	t.Setenv("IMAGE_REVISION", revision)
+	readiness := calendarReaderReadiness()
+	if readiness["status"] != "healthy" {
+		t.Fatalf("reader is not healthy: %#v", readiness)
+	}
+	if readiness["candle_slot_contract_sha256"] != expectedHash {
+		t.Fatalf("contract hash mismatch: %#v", readiness)
+	}
+	nxt, ok := readiness["nxt_calendar"].(map[string]any)
+	if !ok || nxt["status"] != expectedStatus {
+		t.Fatalf("NXT status mismatch: want=%s readiness=%#v", expectedStatus, readiness)
+	}
+	t.Logf("reader_revision=%s contract=%s nxt_status=%s", revision, expectedHash, expectedStatus)
+}

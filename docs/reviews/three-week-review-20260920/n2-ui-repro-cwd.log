@@ -1,0 +1,21 @@
+[
+  {
+    "trigger": "bar_close",
+    "reasons": []
+  },
+  {
+    "trigger": "session_open",
+    "reasons": []
+  },
+  {
+    "trigger": "session_close",
+    "reasons": []
+  },
+  {
+    "trigger": "quote_tick",
+    "reasons": [
+      "모의실행에서는 '실전 전용' 평가 시점이 포함된 잡을 시작할 수 없습니다",
+      "실시간 시세 갱신에는 대상 시장 세션을 직접 선택해야 합니다."
+    ]
+  }
+]

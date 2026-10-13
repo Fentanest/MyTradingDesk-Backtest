@@ -1,0 +1,647 @@
+{
+ "contract_version": "1.2",
+ "fixture": "F16",
+ "harness": "A",
+ "status": "authored_expected_trace_execution_pending",
+ "semantics": "semantics.md「SPL 1.2」절(하네스 A 추적값 항목·사건 순서·평단 규칙·강세장 판정)",
+ "signal_markers": {
+  "volume=7": "진입 조건(미보유일 때만)",
+  "volume=9": "exit 조건 = 일반 매도",
+  "volume=8": "trading scale_in(fixed_quantity)",
+  "volume=6": "trading scale_out(fixed_quantity)",
+  "그 밖": "신호 없음(volume=100)"
+ },
+ "title": "종목별 하루 매수 횟수 — 봉마다 기대 추적값",
+ "tolerance": "semantics.md §7.4(고정 비교 허용오차) 그대로",
+ "cases": [
+  {
+   "id": "F16-per-symbol-limit",
+   "basis": [
+    "설정: max_daily_buys_per_symbol=2, 종목 S1·S2 같은 전략 실행. 모든 봉 2026-09-21(제출 시각=settled_at 의 KST 거래일).",
+    "S1: 봉0 진입(1회), 봉1 exit, 봉2 진입(2회), 봉3 exit, 봉4 진입 신호 → 그날 S1 확정 2 = 한도 → 주문 없음 blocked=DAILY_BUY_LIMIT.",
+    "S2: 봉4 진입 → S2 의 그날 횟수 0 < 2 → BUY 10(1회). 같은 봉 S1 차단과 무관(종목별 독립).",
+    "평단: S1 봉2 BUY 10 @102 → C=1020, 평단 102. S2 봉4 BUY 10 @204 → 평단 204."
+   ],
+   "trace": {
+    "S1": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 100,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1000,
+       "avg": 100,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 101,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 10,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 102,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1020,
+       "avg": 102,
+       "protect_peak": null
+      },
+      "daily_buys": 2
+     },
+     {
+      "bar": 3,
+      "ts": 1789949700,
+      "close": 103,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 10,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 2
+     },
+     {
+      "bar": 4,
+      "ts": 1789950000,
+      "close": 104,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": null,
+      "blocked": "DAILY_BUY_LIMIT",
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 2
+     },
+     {
+      "bar": 5,
+      "ts": 1789950300,
+      "close": 105,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 2
+     }
+    ],
+    "S2": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 200,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 0
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 201,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 0
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 202,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 0
+     },
+     {
+      "bar": 3,
+      "ts": 1789949700,
+      "close": 203,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 0
+     },
+     {
+      "bar": 4,
+      "ts": 1789950000,
+      "close": 204,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 2040,
+       "avg": 204,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     },
+     {
+      "bar": 5,
+      "ts": 1789950300,
+      "close": 205,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 2040,
+       "avg": 204,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     }
+    ]
+   }
+  },
+  {
+   "id": "F16-trading-day-boundary",
+   "basis": [
+    "설정: max_daily_buys_per_symbol=1.",
+    "봉0~2: 2026-09-21. 봉0 진입(1회) → 봉1 exit → 봉2 진입 신호는 그날 1 = 한도 → blocked.",
+    "봉3: 2026-09-22 09:00 봉(settled_at 09:05 KST) → 제출 거래일 2026-09-22 의 횟수 0 → BUY 10(1회)."
+   ],
+   "trace": {
+    "S1": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 100,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1000,
+       "avg": 100,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 101,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 10,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 102,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": null,
+      "blocked": "DAILY_BUY_LIMIT",
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     },
+     {
+      "bar": 3,
+      "ts": 1790035200,
+      "close": 103,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1030,
+       "avg": 103,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     },
+     {
+      "bar": 4,
+      "ts": 1790035500,
+      "close": 104,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1030,
+       "avg": 103,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     }
+    ]
+   }
+  },
+  {
+   "id": "F16-scale-in-counts",
+   "basis": [
+    "설정: max_daily_buys_per_symbol=2, trading scale_in(volume 8) fixed_quantity 10.",
+    "봉0 진입(1회) → 봉1 scale_in(2회, C=1000+1010=2010, Q=20, 평단 100.5) → 봉2 scale_in 신호는 한도 2 도달 → blocked.",
+    "봉3 exit → SELL 20(일반 매도, 강세장 설정 없음 → 전량)."
+   ],
+   "trace": {
+    "S1": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 100,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1000,
+       "avg": 100,
+       "protect_peak": null
+      },
+      "daily_buys": 1
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 101,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "SCALE_IN",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "SCALE_IN"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 20,
+       "cost": 2010,
+       "avg": 100.5,
+       "protect_peak": null
+      },
+      "daily_buys": 2
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 102,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "SCALE_IN",
+      "order": null,
+      "blocked": "DAILY_BUY_LIMIT",
+      "after": {
+       "qty": 20,
+       "cost": 2010,
+       "avg": 100.5,
+       "protect_peak": null
+      },
+      "daily_buys": 2
+     },
+     {
+      "bar": 3,
+      "ts": 1789949700,
+      "close": 103,
+      "bull": null,
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 20,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": 2
+     }
+    ]
+   }
+  }
+ ]
+}

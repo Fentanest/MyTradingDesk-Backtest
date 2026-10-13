@@ -1,0 +1,161 @@
+"use client";
+
+/* eslint-disable @next/next/no-html-link-for-pages -- 전역 레일은 Next basePath를 넘으므로 문서 탐색이 계약이다. */
+
+/**
+ * P5 전역 아이콘 레일.
+ *
+ * 결론: 화면 목록·공개 URL은 `services.ts`의 `GLOBAL_NAVIGATION`만 소비하고,
+ * desktop에서는 세로 레일, mobile에서는 본문 위 가로 레일로 같은 DOM을
+ * 재배치한다. 별도 보드 sidebar/하단 메뉴는 화면 목록이 다시 갈라지므로
+ * 기각했고, 레일을 프레임의 독립 flex sibling으로 둔다. 모바일 active 링크는
+ * callback ref에서 가로 viewport 안으로 당긴다.
+ *
+ * 데스크의 5Hz 데이터나 세션 store를 구독하지 않는다. `current`만 받는 memo
+ * 경계라 시세 본문이 리렌더되어도 레일은 다시 그려지지 않는다.
+ */
+
+import { memo, type MouseEvent, type ReactNode } from "react";
+import {
+  Activity,
+  BarChart3,
+  Bot,
+  Database,
+  Globe2,
+  Landmark,
+  LayoutGrid,
+  LineChart,
+  ListPlus,
+  Radar,
+  Settings,
+  ShieldAlert,
+  Sparkles,
+  Users,
+} from "../ui/icons";
+import type { MarketId, ThemeName } from "../design/tokens";
+import {
+  GLOBAL_NAVIGATION,
+  type GlobalNavigationIcon,
+  type GlobalNavigationId,
+} from "./services";
+
+const ICONS = {
+  desk: BarChart3,
+  globe: Globe2,
+  chart: LineChart,
+  users: Users,
+  landmark: Landmark,
+  list: ListPlus,
+  database: Database,
+  activity: Activity,
+  settings: Settings,
+  sparkles: Sparkles,
+  layout: LayoutGrid,
+  bot: Bot,
+  radar: Radar,
+  shield: ShieldAlert,
+} satisfies Record<GlobalNavigationIcon, typeof BarChart3>;
+
+export const GlobalNavRail = memo(function GlobalNavRail({
+  current,
+  onNavigate,
+}: {
+  current: GlobalNavigationId;
+  /** 열린 상세 시트의 history 표식을 목적지로 교체한 뒤 이동한다. */
+  onNavigate?: (navigate: () => void) => void;
+}) {
+  const handleNavigation = (
+    event: MouseEvent<HTMLAnchorElement>,
+    href: string,
+  ) => {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    const navigate = () => window.location.assign(href);
+    if (onNavigate) onNavigate(navigate);
+    else navigate();
+  };
+
+  const revealActiveOnMobile = (node: HTMLAnchorElement | null) => {
+    if (!node || !window.matchMedia("(max-width: 900px)").matches) return;
+    window.requestAnimationFrame(() => {
+      node.scrollIntoView({ block: "nearest", inline: "center" });
+    });
+  };
+
+  return (
+    <nav
+      className="ds-global-rail"
+      aria-label="전역 주요 화면"
+      data-testid="global-nav-rail"
+    >
+      <a
+        href="/"
+        className="ds-global-rail-home"
+        aria-label="통합 입구"
+        title="통합 입구"
+        onClick={(event) => handleNavigation(event, "/")}
+      >
+        <LayoutGrid className="ds-icon ds-icon--lg" aria-hidden="true" />
+        <span aria-hidden="true">MTD</span>
+      </a>
+      <div className="ds-global-rail-items">
+        {GLOBAL_NAVIGATION.map((item) => {
+          const Icon = ICONS[item.icon];
+          const active = item.id === current;
+          return (
+            <a
+              key={item.id}
+              href={item.path}
+              ref={active ? revealActiveOnMobile : undefined}
+              onClick={(event) => handleNavigation(event, item.path)}
+              className={`ds-global-rail-link${active ? " is-active" : ""}${item.danger ? " is-danger" : ""}`}
+              aria-label={item.label}
+              aria-current={active ? "page" : undefined}
+              title={`${item.label} — ${item.description}`}
+              data-nav-id={item.id}
+            >
+              <Icon className="ds-icon ds-icon--md" aria-hidden="true" />
+              <span>{item.shortLabel}</span>
+            </a>
+          );
+        })}
+      </div>
+    </nav>
+  );
+});
+
+export function GlobalNavFrame({
+  current,
+  theme,
+  market,
+  children,
+  onNavigate,
+}: {
+  current: GlobalNavigationId;
+  theme: ThemeName;
+  market: MarketId;
+  children: ReactNode;
+  onNavigate?: (navigate: () => void) => void;
+}) {
+  return (
+    <div
+      className="ds-root ds-global-frame"
+      data-theme={theme}
+      data-market={market}
+    >
+      <GlobalNavRail current={current} onNavigate={onNavigate} />
+      <div className="ds-global-content" data-testid="global-nav-content">
+        {children}
+      </div>
+    </div>
+  );
+}

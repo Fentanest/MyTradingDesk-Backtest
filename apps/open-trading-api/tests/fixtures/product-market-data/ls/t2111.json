@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"t2111","broker_egress":false},
+  "rsp_cd":"00000",
+  "t2111OutBlock":{"hname":"코스피200 F 202606","price":"1046.10","change":"78.70","jnilclose":"1124.80","diff":"-7.00","volume":940,"mgjv":320623,"open":"1124.95","high":"1124.95","low":"1034.90","basis":"0.42","recprice":"1124.80","theoryprice":"974.86","lastmonth":"20260611","delt":"0.51","gama":"0.02","ceta":"-0.11","vega":"0.08","rhox":"0.01","impv":"18.25","actprice":"1050.00","focode":"A0166000"}
+}

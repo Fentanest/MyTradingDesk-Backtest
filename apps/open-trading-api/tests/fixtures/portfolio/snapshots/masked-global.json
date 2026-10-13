@@ -1,0 +1,50 @@
+{
+  "schema_version": 2,
+  "broker": "kiwoom",
+  "account_ref": "acct_abcdefghijklmnopqrstuvwx",
+  "scope": "global",
+  "logical_date": "2026-09-02",
+  "ts": "2026-09-02T00:00:00Z",
+  "as_of": "2026-09-02T20:10:00Z",
+  "nav_krw": 81234567.89,
+  "nav_basis": "corrected_gross_v2",
+  "break_before": false,
+  "components": [
+    {
+      "market": "kr",
+      "trading_date": "2026-09-02",
+      "scheduled_close": "2026-09-02T15:30:00+09:00",
+      "as_of": "2026-09-02T20:10:00Z",
+      "status": "final",
+      "holiday": false
+    },
+    {
+      "market": "us",
+      "trading_date": "2026-09-02",
+      "scheduled_close": "2026-09-02T16:00:00-04:00",
+      "as_of": "2026-09-02T20:10:00Z",
+      "status": "final",
+      "holiday": false
+    }
+  ],
+  "exchange_rate": {
+    "source": "toss",
+    "base_currency": "USD",
+    "quote_currency": "KRW",
+    "mid_rate": 1382.5,
+    "observed_at": "2026-09-02T20:10:00Z",
+    "valid_from": "2026-09-02T20:00:00Z",
+    "valid_until": "2026-09-02T20:01:00Z",
+    "fallback": false
+  },
+  "cash_flows": [
+    {
+      "transaction_id": "masked-ledger-001",
+      "occurred_at": "2026-09-02T00:30:00Z",
+      "direction": "deposit",
+      "currency": "KRW",
+      "amount": 1000000
+    }
+  ],
+  "adjustment_status": "adjusted"
+}

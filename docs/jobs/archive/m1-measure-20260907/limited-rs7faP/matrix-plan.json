@@ -1,0 +1,589 @@
+{
+  "planned_cells": 114,
+  "planned_process_runs": 342,
+  "plans": [
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "closed-50-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-50-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-200-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-200-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-j",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-nx",
+            "size": 1000000
+          },
+          {
+            "case": "opening-100-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "transition-100-1-un",
+            "size": 1000000
+          }
+        ],
+        "created_at": "2026-09-07T08:29:19.031925+00:00",
+        "matrix": "history-v2",
+        "process_runs": 30,
+        "repetitions": 3,
+        "revision": "7b21102318bf5dc9c9d84a6ef9ccd8dd99b07a2f",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/7b211023-history/matrix-plan.json"
+    },
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "history-only",
+            "size": 1000000
+          },
+          {
+            "case": "wal-seq-100mb",
+            "size": 100000000
+          },
+          {
+            "case": "wal-seq-500mb",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-seq-500mb",
+            "size": 500000000
+          }
+        ],
+        "created_at": "2026-09-07T08:29:19.106518+00:00",
+        "matrix": "joint-v2",
+        "process_runs": 12,
+        "repetitions": 3,
+        "revision": "7b21102318bf5dc9c9d84a6ef9ccd8dd99b07a2f",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/7b211023-joint/matrix-plan.json"
+    },
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "projection-single",
+            "size": 100000000
+          },
+          {
+            "case": "projection-seq",
+            "size": 100000000
+          },
+          {
+            "case": "projection-two-same",
+            "size": 100000000
+          },
+          {
+            "case": "projection-two-different",
+            "size": 100000000
+          },
+          {
+            "case": "wal-single",
+            "size": 100000000
+          },
+          {
+            "case": "wal-seq",
+            "size": 100000000
+          },
+          {
+            "case": "wal-two-same",
+            "size": 100000000
+          },
+          {
+            "case": "wal-two-different",
+            "size": 100000000
+          },
+          {
+            "case": "eligibility-kr",
+            "size": 100000000
+          },
+          {
+            "case": "eligibility-us",
+            "size": 100000000
+          },
+          {
+            "case": "recovery-applied",
+            "size": 100000000
+          },
+          {
+            "case": "recovery-pending",
+            "size": 100000000
+          },
+          {
+            "case": "projection-single",
+            "size": 500000000
+          },
+          {
+            "case": "projection-seq",
+            "size": 500000000
+          },
+          {
+            "case": "projection-two-same",
+            "size": 500000000
+          },
+          {
+            "case": "projection-two-different",
+            "size": 500000000
+          },
+          {
+            "case": "wal-single",
+            "size": 500000000
+          },
+          {
+            "case": "wal-seq",
+            "size": 500000000
+          },
+          {
+            "case": "wal-two-same",
+            "size": 500000000
+          },
+          {
+            "case": "wal-two-different",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-kr",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-us",
+            "size": 500000000
+          },
+          {
+            "case": "recovery-applied",
+            "size": 500000000
+          },
+          {
+            "case": "recovery-pending",
+            "size": 500000000
+          }
+        ],
+        "created_at": "2026-09-07T08:29:18.949704+00:00",
+        "matrix": "ledger-v2",
+        "process_runs": 72,
+        "repetitions": 3,
+        "revision": "7b21102318bf5dc9c9d84a6ef9ccd8dd99b07a2f",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/7b211023-ledger/matrix-plan.json"
+    },
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "closed-50-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-50-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-200-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-200-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-j",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-nx",
+            "size": 1000000
+          },
+          {
+            "case": "opening-100-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "transition-100-1-un",
+            "size": 1000000
+          }
+        ],
+        "created_at": "2026-09-07T07:27:43.561635+00:00",
+        "matrix": "history-v2",
+        "process_runs": 30,
+        "repetitions": 3,
+        "revision": "36a2a89f116cd582cc69eeff839a8b98530632cd",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/current-history/matrix-plan.json"
+    },
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "history-only",
+            "size": 1000000
+          },
+          {
+            "case": "wal-seq-100mb",
+            "size": 100000000
+          },
+          {
+            "case": "wal-seq-500mb",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-seq-500mb",
+            "size": 500000000
+          }
+        ],
+        "created_at": "2026-09-07T07:27:43.632704+00:00",
+        "matrix": "joint-v2",
+        "process_runs": 12,
+        "repetitions": 3,
+        "revision": "36a2a89f116cd582cc69eeff839a8b98530632cd",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/current-joint/matrix-plan.json"
+    },
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "projection-single",
+            "size": 100000000
+          },
+          {
+            "case": "projection-seq",
+            "size": 100000000
+          },
+          {
+            "case": "projection-two-same",
+            "size": 100000000
+          },
+          {
+            "case": "projection-two-different",
+            "size": 100000000
+          },
+          {
+            "case": "wal-single",
+            "size": 100000000
+          },
+          {
+            "case": "wal-seq",
+            "size": 100000000
+          },
+          {
+            "case": "wal-two-same",
+            "size": 100000000
+          },
+          {
+            "case": "wal-two-different",
+            "size": 100000000
+          },
+          {
+            "case": "eligibility-kr",
+            "size": 100000000
+          },
+          {
+            "case": "eligibility-us",
+            "size": 100000000
+          },
+          {
+            "case": "recovery-applied",
+            "size": 100000000
+          },
+          {
+            "case": "recovery-pending",
+            "size": 100000000
+          },
+          {
+            "case": "projection-single",
+            "size": 500000000
+          },
+          {
+            "case": "projection-seq",
+            "size": 500000000
+          },
+          {
+            "case": "projection-two-same",
+            "size": 500000000
+          },
+          {
+            "case": "projection-two-different",
+            "size": 500000000
+          },
+          {
+            "case": "wal-single",
+            "size": 500000000
+          },
+          {
+            "case": "wal-seq",
+            "size": 500000000
+          },
+          {
+            "case": "wal-two-same",
+            "size": 500000000
+          },
+          {
+            "case": "wal-two-different",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-kr",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-us",
+            "size": 500000000
+          },
+          {
+            "case": "recovery-applied",
+            "size": 500000000
+          },
+          {
+            "case": "recovery-pending",
+            "size": 500000000
+          }
+        ],
+        "created_at": "2026-09-07T07:27:43.484469+00:00",
+        "matrix": "ledger-v2",
+        "process_runs": 72,
+        "repetitions": 3,
+        "revision": "36a2a89f116cd582cc69eeff839a8b98530632cd",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/current-ledger/matrix-plan.json"
+    },
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "closed-50-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-50-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-200-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-200-2-un",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-j",
+            "size": 1000000
+          },
+          {
+            "case": "closed-100-1-nx",
+            "size": 1000000
+          },
+          {
+            "case": "opening-100-1-un",
+            "size": 1000000
+          },
+          {
+            "case": "transition-100-1-un",
+            "size": 1000000
+          }
+        ],
+        "created_at": "2026-09-07T08:29:22.060812+00:00",
+        "matrix": "history-v2",
+        "process_runs": 30,
+        "repetitions": 3,
+        "revision": "f2e052f8967adeb0e541414bec1764cb6587b791",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/f2e052f8-history/matrix-plan.json"
+    },
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "history-only",
+            "size": 1000000
+          },
+          {
+            "case": "wal-seq-100mb",
+            "size": 100000000
+          },
+          {
+            "case": "wal-seq-500mb",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-seq-500mb",
+            "size": 500000000
+          }
+        ],
+        "created_at": "2026-09-07T08:29:22.131037+00:00",
+        "matrix": "joint-v2",
+        "process_runs": 12,
+        "repetitions": 3,
+        "revision": "f2e052f8967adeb0e541414bec1764cb6587b791",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/f2e052f8-joint/matrix-plan.json"
+    },
+    {
+      "manifest": {
+        "cells": [
+          {
+            "case": "projection-single",
+            "size": 100000000
+          },
+          {
+            "case": "projection-seq",
+            "size": 100000000
+          },
+          {
+            "case": "projection-two-same",
+            "size": 100000000
+          },
+          {
+            "case": "projection-two-different",
+            "size": 100000000
+          },
+          {
+            "case": "wal-single",
+            "size": 100000000
+          },
+          {
+            "case": "wal-seq",
+            "size": 100000000
+          },
+          {
+            "case": "wal-two-same",
+            "size": 100000000
+          },
+          {
+            "case": "wal-two-different",
+            "size": 100000000
+          },
+          {
+            "case": "eligibility-kr",
+            "size": 100000000
+          },
+          {
+            "case": "eligibility-us",
+            "size": 100000000
+          },
+          {
+            "case": "recovery-applied",
+            "size": 100000000
+          },
+          {
+            "case": "recovery-pending",
+            "size": 100000000
+          },
+          {
+            "case": "projection-single",
+            "size": 500000000
+          },
+          {
+            "case": "projection-seq",
+            "size": 500000000
+          },
+          {
+            "case": "projection-two-same",
+            "size": 500000000
+          },
+          {
+            "case": "projection-two-different",
+            "size": 500000000
+          },
+          {
+            "case": "wal-single",
+            "size": 500000000
+          },
+          {
+            "case": "wal-seq",
+            "size": 500000000
+          },
+          {
+            "case": "wal-two-same",
+            "size": 500000000
+          },
+          {
+            "case": "wal-two-different",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-kr",
+            "size": 500000000
+          },
+          {
+            "case": "eligibility-us",
+            "size": 500000000
+          },
+          {
+            "case": "recovery-applied",
+            "size": 500000000
+          },
+          {
+            "case": "recovery-pending",
+            "size": 500000000
+          }
+        ],
+        "created_at": "2026-09-07T08:29:21.987993+00:00",
+        "matrix": "ledger-v2",
+        "process_runs": 72,
+        "repetitions": 3,
+        "revision": "f2e052f8967adeb0e541414bec1764cb6587b791",
+        "schema_version": 1,
+        "warm_cycles": 20
+      },
+      "source": "/tmp/m1-measure.rs7faP/runs/f2e052f8-ledger/matrix-plan.json"
+    }
+  ],
+  "schema_version": 1
+}

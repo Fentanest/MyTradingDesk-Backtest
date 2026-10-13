@@ -1,0 +1,154 @@
+package handlers
+
+import (
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Only execution objects are visited; metadata, names and comments cannot route a job.
+func walkBacktestMappings(value any, visit func(map[string]any) bool) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		if visit(v) {
+			return true
+		}
+		for _, child := range v {
+			if walkBacktestMappings(child, visit) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if walkBacktestMappings(child, visit) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func backtestStrategy(source string) map[string]any {
+	var doc struct {
+		Strategy map[string]any `yaml:"strategy"`
+	}
+	if yaml.Unmarshal([]byte(source), &doc) != nil {
+		return nil
+	}
+	return doc.Strategy
+}
+
+func onlyBacktestKeys(m map[string]any, keys ...string) bool {
+	for key := range m {
+		found := false
+		for _, allowed := range keys {
+			if key == allowed {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// Same narrow exception as lean_backend/strategy_support.py: one bar_close marker.
+func leanStageMarker(s map[string]any) bool {
+	g, ok := s["graph"].(map[string]any)
+	if !ok || s["builder_mode"] != "stage_builder" || !onlyBacktestKeys(g, "entry_trigger", "entrypoints", "nodes", "edges") {
+		return false
+	}
+	edges, e := g["edges"].([]any)
+	points, p := g["entrypoints"].([]any)
+	nodes, n := g["nodes"].([]any)
+	if g["entry_trigger"] != "bar_close" || !e || len(edges) != 0 || !p || !n || len(points) != 1 || len(nodes) != 1 {
+		return false
+	}
+	point, p := points[0].(map[string]any)
+	node, n := nodes[0].(map[string]any)
+	if !p || !n {
+		return false
+	}
+	id, ok := point["id"].(string)
+	data, d := node["data"].(map[string]any)
+	return ok && len(strings.TrimSpace(id)) > 0 && onlyBacktestKeys(point, "id", "trigger") && point["trigger"] == "bar_close" &&
+		node["id"] == id && node["kind"] == "trigger" && onlyBacktestKeys(node, "id", "kind", "title", "subtitle", "description", "position", "data") &&
+		d && onlyBacktestKeys(data, "mode", "trigger") && (func() bool { mode, exists := data["mode"]; return !exists || mode == "trigger" })() && data["trigger"] == "bar_close"
+}
+
+// U3 capability boundary, kept in sync with Python by the shared acceptance fixture.
+// Only historical operand/scope values need binding here; backend schema/type validation remains authoritative.
+func leanUnsupportedStrategy(s map[string]any, overrides ...map[string]any) bool {
+	// Match Python's effective params for the historical fields inspected below.
+	bound := func(value any) any {
+		ref, ok := value.(string)
+		if !ok || !strings.HasPrefix(ref, "$") {
+			return value
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(ref, "$"), "params.")
+		if len(overrides) > 0 {
+			if v, exists := overrides[0][name]; exists {
+				return v
+			}
+		}
+		params, _ := s["params"].(map[string]any)
+		v, exists := params[name]
+		if !exists {
+			return value
+		}
+		if definition, ok := v.(map[string]any); ok {
+			return definition["default"]
+		}
+		return v
+	}
+	if s["trading"] != nil || s["state"] != nil || s["builder_mode"] == "algorithm_graph" || (s["graph"] != nil && !leanStageMarker(s)) {
+		return true
+	}
+	for _, section := range []string{"entry", "trading", "exit", "graph"} {
+		if walkBacktestMappings(s[section], func(m map[string]any) bool {
+			for _, key := range []string{"action", "sizing_basis", "sizing_value"} {
+				if section != "graph" && m[key] != nil && m[key] != "" {
+					return true
+				}
+			}
+			if bound(m["candle_reference"]) == "forming" {
+				return true
+			}
+			for _, key := range []string{"entry_trigger", "trigger", "indicator", "compare_to", "type"} {
+				v, _ := bound(m[key]).(string)
+				if (key == "trigger" || key == "entry_trigger") && (v == "quote_tick" || v == "order_fill" || v == "position_closed") ||
+					key == "type" && v == "event" || (key == "indicator" || key == "compare_to") && strings.HasPrefix(v, "event.") {
+					return true
+				}
+			}
+			return false
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+// Preserve automatic routing preferences separately from LEAN capability: stage
+// and scoped strategies still prefer Rust, even when LEAN accepts them explicitly.
+func hasStageMarkers(source string, overrides ...map[string]any) bool {
+	s := backtestStrategy(source)
+	if leanUnsupportedStrategy(s, overrides...) || s["builder_mode"] == "stage_builder" {
+		return true
+	}
+	for _, section := range []string{"entry", "trading", "exit", "graph"} {
+		if walkBacktestMappings(s[section], func(m map[string]any) bool {
+			for _, key := range []string{"series_target", "series_timeframe", "candle_reference", "candle_offset_bars", "sizing_basis", "sizing_value"} {
+				if _, ok := m[key]; ok {
+					return true
+				}
+			}
+			return false
+		}) {
+			return true
+		}
+	}
+	return false
+}

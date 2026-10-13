@@ -1,0 +1,12 @@
+{
+ "task_id": "review-stop5-1-r7",
+ "role": "review",
+ "execution": "research",
+ "workspace": "/home/better0101/projects/mytradingdesk",
+ "prompt_file": "/home/better0101/projects/mytradingdesk/docs/jobs/todo/sol-instructions/stop5-1-review-r7-instruction.md",
+ "request_mode": "plan-only",
+ "implementation_authorized": false,
+ "approval_reference": "stop5-1 1단계 실행서 v7 Astra 재검토 7(한 쟁점)",
+ "target_digest": "dd067ff4",
+ "prompt": "너는 gpt-6-astra 계획 기술 검토·반박 담당(Astra)이다. 읽기 전용. /home/better0101/projects/mytradingdesk/PROJECT_RULES.md·AGENTS.md 「계획 검토 — Astra」 절 준수. 검토 대상(7라운드, 한 쟁점): /home/better0101/projects/mytradingdesk/docs/jobs/todo/stop5-1-unused-routes-stage1-20260924.md (초안 v7) §2-1 (v) 「판정 대상 구간 정의」 — 6라운드(/home/better0101/projects/mytradingdesk/docs/jobs/todo/track-inventory-20260924/astra-stop5-1-r6.md) 신규 차단 「재기동 후 새 창 영구 탈락」이 「선택된 기동 구간(state.json boot_seq 의 start 행 ~ 파일 끝, StartedAt ±60초 일치)」 정의로 해소되는지만 판정하라. 새 반례가 없으면 「정본화 가능」. 출력: 표 1~2행 + 「미확인」 + 마지막 줄 「종결 판정: 정본화 가능 / 수정 뒤 재검토」.\n"
+}

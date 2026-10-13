@@ -1,0 +1,10 @@
+=== RUN   TestWriterAuthorityRequiresExplicitInitialization
+--- PASS: TestWriterAuthorityRequiresExplicitInitialization (0.00s)
+=== RUN   TestWriterAuthorityDurabilityActivationAndAtomicCommit
+    writer_authority_test.go:48: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- SKIP: TestWriterAuthorityDurabilityActivationAndAtomicCommit (0.00s)
+=== RUN   TestWriterAuthorityRedisLossRotatesDurableEpoch
+    writer_authority_test.go:118: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- SKIP: TestWriterAuthorityRedisLossRotatesDurableEpoch (0.00s)
+PASS
+ok  	github.com/koreainvestment/open-trading-api/ls-market-feed	0.006s

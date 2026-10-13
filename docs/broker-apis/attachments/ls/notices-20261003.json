@@ -1,0 +1,1899 @@
+[ {
+  "@id" : "1",
+  "id" : "e7a5d02d-760c-4182-a74a-2651167c8ccd",
+  "title" : "[공지]  해외주식TR 추가 및 옵션전광판 TR 필드 사이즈 변경 공지 (10/3)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "4562e195-9379-498d-ab38-3165e54d9b9c",
+    "login" : "32073",
+    "fullName" : "강태욱",
+    "email" : "t******@lssec.co.kr",
+    "organization" : {
+      "id" : "10000000-0000-0000-0000-000000000001",
+      "name" : "LS증권",
+      "type" : "PROVIDER"
+    }
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 268,
+  "replyCount" : null,
+  "createdDate" : "2026-09-28"
+}, {
+  "@id" : "2",
+  "id" : "043f99f1-271c-4d00-93e4-21b1fbff8de0",
+  "title" : "[공지] OPEN API 유량제어 시행 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "4562e195-9379-498d-ab38-3165e54d9b9c",
+    "login" : "32073",
+    "fullName" : "강태욱",
+    "email" : "t******@lssec.co.kr",
+    "organization" : {
+      "id" : "10000000-0000-0000-0000-000000000001",
+      "name" : "LS증권",
+      "type" : "PROVIDER"
+    }
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 715,
+  "replyCount" : null,
+  "createdDate" : "2026-09-23"
+}, {
+  "@id" : "3",
+  "id" : "cbdb2679-f26e-46a8-a0f6-79ae9a801903",
+  "title" : "[공지] LS증권 API 투자전략센터 오픈 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 465,
+  "replyCount" : null,
+  "createdDate" : "2026-09-21"
+}, {
+  "@id" : "4",
+  "id" : "e23a46fe-0c25-4cbc-9404-2babc489191f",
+  "title" : "[공지]OPEN API 시스템 작업 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 294,
+  "replyCount" : null,
+  "createdDate" : "2026-09-18"
+}, {
+  "@id" : "5",
+  "id" : "7a1966be-fe15-4b50-9d42-20aa5d5ce4f1",
+  "title" : "[공지] t1102 OutBlock 필드 추가 공지(9/18)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 268,
+  "replyCount" : null,
+  "createdDate" : "2026-09-18"
+}, {
+  "@id" : "6",
+  "id" : "eba635bf-cc1c-4931-826d-d2d203c6b15b",
+  "title" : "[공지]KRX 애프터마켓 개설 및 NXT 제도 반영으로 인한 업무 일시 중단 안내(9/12)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1029,
+  "replyCount" : null,
+  "createdDate" : "2026-09-08"
+}, {
+  "@id" : "7",
+  "id" : "893e9427-0cd8-4706-a1d2-b11fd833e2e1",
+  "title" : "[공지][필독] 국내주식 TR  필드 추가 공지(9/12)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1139,
+  "replyCount" : null,
+  "createdDate" : "2026-09-03"
+}, {
+  "@id" : "8",
+  "id" : "1dbadb1c-94c4-471e-86c8-1159ec61a0b6",
+  "title" : "[공지]OPEN API 시스템 작업 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1072,
+  "replyCount" : null,
+  "createdDate" : "2026-08-26"
+}, {
+  "@id" : "9",
+  "id" : "d9d02f2b-b375-4660-97f6-eb3db78eea4d",
+  "title" : "[공지]조건검색 통합시세 전환 및 서비스 이용 일시중단 안내 (8/15)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 400,
+  "replyCount" : null,
+  "createdDate" : "2026-08-13"
+}, {
+  "@id" : "10",
+  "id" : "68f9e190-6931-494f-a9c7-c68031b49ad1",
+  "title" : "[공지][필독]넥스트레이드(NXT) 프리마켓 상·하한가 주문 한시적 금지 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 275,
+  "replyCount" : null,
+  "createdDate" : "2026-08-11"
+}, {
+  "@id" : "11",
+  "id" : "91134be9-2e38-4c37-b07b-a3a705dcbef9",
+  "title" : " [공지][필독] 시스템 작업으로 인한 전체 서비스 이용 일시 중단 안내 (8/8) - 내용추가",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 324,
+  "replyCount" : null,
+  "createdDate" : "2026-08-04"
+}, {
+  "@id" : "12",
+  "id" : "16a72200-44d5-45ad-8645-7d2c2d0d9394",
+  "title" : "[공지][필독]업종 TR 추가 및 삭제 공지(6/29)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 578,
+  "replyCount" : null,
+  "createdDate" : "2026-06-17"
+}, {
+  "@id" : "13",
+  "id" : "3eb02d2e-82cd-4bd2-b9cc-621ca1f3ebac",
+  "title" : "[공지] t1511, t8402, t1633 필드 변경 공지(6/13)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 486,
+  "replyCount" : null,
+  "createdDate" : "2026-06-08"
+}, {
+  "@id" : "14",
+  "id" : "d468d489-b2ba-4219-9460-e9f3aff4101c",
+  "title" : "[공지]t1901,t1902,t1903,t1904 필드 크기 변경 안내(5/19)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 479,
+  "replyCount" : null,
+  "createdDate" : "2026-05-08"
+}, {
+  "@id" : "15",
+  "id" : "8f931077-625a-4c11-9deb-b9b13d5031ad",
+  "title" : "[공지][필독]선물옵션 TR 추가 및 삭제 공지",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 696,
+  "replyCount" : null,
+  "createdDate" : "2026-04-27"
+}, {
+  "@id" : "16",
+  "id" : "8c3801c8-0e85-44e1-abfa-3baa5962abb2",
+  "title" : "[공지]CSPAQ12200, CSPAQ22200 필드 추가 공지(4/10)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 509,
+  "replyCount" : null,
+  "createdDate" : "2026-03-27"
+}, {
+  "@id" : "17",
+  "id" : "3ab9b5ef-ba1a-4ee7-8881-b2e80b9a5d82",
+  "title" : "[공지] o3121 OutBlock 신규항목 추가 안내 - Update",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 2321,
+  "replyCount" : null,
+  "createdDate" : "2026-01-26"
+}, {
+  "@id" : "18",
+  "id" : "2a9aac48-28fa-405d-80be-c7128d077803",
+  "title" : "[공지] t1636 OutBlock1 신규항목 추가 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1625,
+  "replyCount" : null,
+  "createdDate" : "2025-12-19"
+}, {
+  "@id" : "19",
+  "id" : "a5eae2e7-2283-4208-abba-ef7bb3a43c98",
+  "title" : "[공지][필독]시스템 개선 작업으로 인한 업무 중단 안내(11/22)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1565,
+  "replyCount" : null,
+  "createdDate" : "2025-11-21"
+}, {
+  "@id" : "20",
+  "id" : "57513975-963b-4e00-b78c-9dba14f02a3f",
+  "title" : "[중요] OPEN API tr 유량변경 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 2781,
+  "replyCount" : null,
+  "createdDate" : "2025-11-05"
+}, {
+  "@id" : "21",
+  "id" : "ffef81bc-dc64-4f8d-998b-2c483bc2da80",
+  "title" : "[공지] t8456(KRX야간파생 시세조회) 필드추가",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 801,
+  "replyCount" : null,
+  "createdDate" : "2025-08-21"
+}, {
+  "@id" : "22",
+  "id" : "a774fdc7-a110-43d2-8315-aef49109e944",
+  "title" : "[중요] t1702(외인기관종목별동향) 변경 공지",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 372,
+  "replyCount" : null,
+  "createdDate" : "2025-08-21"
+}, {
+  "@id" : "23",
+  "id" : "f5f04361-4618-482d-bf01-0534ab7ee4a6",
+  "title" : "[공지] t1950 OutBlock 필드 추가",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 437,
+  "replyCount" : null,
+  "createdDate" : "2025-06-20"
+}, {
+  "@id" : "24",
+  "id" : "be28f972-aba8-4b99-9f35-e69499a083a1",
+  "title" : "[공지][6.7 수정] KRX 야간파생 도입 예정에 따른 TR 추가/ EUREX TR 삭제 안내(6/7)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1085,
+  "replyCount" : null,
+  "createdDate" : "2025-06-02"
+}, {
+  "@id" : "25",
+  "id" : "2c0dc47f-80d2-41e2-9976-f668d63b167e",
+  "title" : "  [공지][필독]해외원장 시스템 작업으로 인한 일부 업무 중단 안내(5/24)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 326,
+  "replyCount" : null,
+  "createdDate" : "2025-05-23"
+}, {
+  "@id" : "26",
+  "id" : "999d73da-d213-4564-8d4e-4d879f271dfb",
+  "title" : "[공지] OPEN API 신규 TR 추가 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1581,
+  "replyCount" : null,
+  "createdDate" : "2025-05-13"
+}, {
+  "@id" : "27",
+  "id" : "bbcc3ee4-143c-46ad-9ee2-4e8ee46306e0",
+  "title" : "[공지] OPEN API 해외주식 서비스 오픈 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1484,
+  "replyCount" : null,
+  "createdDate" : "2025-04-29"
+}, {
+  "@id" : "28",
+  "id" : "ee7a6d8b-959d-4bd8-be8d-4712506ad7cc",
+  "title" : "[중요] OPEN API 도메인 지원 종료 안내 (2025.4.12)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1496,
+  "replyCount" : null,
+  "createdDate" : "2025-04-10"
+}, {
+  "@id" : "29",
+  "id" : "45ba02b0-572b-4bc6-997a-26343aea7818",
+  "title" : " [중요] 서비스 이용 일시중단 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 433,
+  "replyCount" : null,
+  "createdDate" : "2025-04-01"
+}, {
+  "@id" : "30",
+  "id" : "a8d622b1-6d84-4472-a407-139cb24475cc",
+  "title" : "[중요] 주문 유형 처리 관련 변경 안내 (3.28)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 512,
+  "replyCount" : null,
+  "createdDate" : "2025-03-28"
+}, {
+  "@id" : "31",
+  "id" : "3c894690-adfa-4afc-a382-01fe7ae58b71",
+  "title" : "[공지] 신규 tr 추가 및 t1482 필드 추가 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 474,
+  "replyCount" : null,
+  "createdDate" : "2025-03-20"
+}, {
+  "@id" : "32",
+  "id" : "87655c96-1c53-442b-ae86-af7a0bc61fa2",
+  "title" : "[공지] 실시간 등록 요청 제한 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1667,
+  "replyCount" : null,
+  "createdDate" : "2025-03-17"
+}, {
+  "@id" : "33",
+  "id" : "48109ace-cc4c-4bf6-8202-53f1bb4f2cf6",
+  "title" : "[중요]  대체거래소 관련 추가 업데이트 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 557,
+  "replyCount" : null,
+  "createdDate" : "2025-03-12"
+}, {
+  "@id" : "34",
+  "id" : "dd157a4b-ce57-4bfe-9731-62046e692448",
+  "title" : "[중요] 대체거래소 출범 관련 TR 변경 예정 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1169,
+  "replyCount" : null,
+  "createdDate" : "2025-02-10"
+}, {
+  "@id" : "35",
+  "id" : "20d8c881-8a91-45f4-bab5-d2676acf831f",
+  "title" : "[중요] 서비스 이용 일시 중단 안내(2025.2.8)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 395,
+  "replyCount" : null,
+  "createdDate" : "2025-02-04"
+}, {
+  "@id" : "36",
+  "id" : "233042d1-97d5-4bc5-b31c-f406cc05b9e8",
+  "title" : "[공지] LS증권 OPEN API 공지",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 3669,
+  "replyCount" : null,
+  "createdDate" : "2024-06-03"
+}, {
+  "@id" : "37",
+  "id" : "ddc9cf1e-2dce-4368-8f98-84b981af0566",
+  "title" : "[대고객 공지] 당사 사명변경 OPEN API 공지",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 2101,
+  "replyCount" : null,
+  "createdDate" : "2024-05-29"
+}, {
+  "@id" : "38",
+  "id" : "52adab30-1372-458e-8177-87d12f9516e0",
+  "title" : "[공지] 당사 시스템 개선 작업에 따른 고객서비스 일시 중단 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1013,
+  "replyCount" : null,
+  "createdDate" : "2024-05-08"
+}, {
+  "@id" : "39",
+  "id" : "e98a432a-ad79-40b7-835c-90c3390b6ae6",
+  "title" : "[긴급] 시스템 재기동으로 인한 재접속 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 650,
+  "replyCount" : null,
+  "createdDate" : "2024-04-23"
+}, {
+  "@id" : "40",
+  "id" : "4e374724-d958-4bd7-9fc6-2c47462fd1f3",
+  "title" : "[공지] 선물예상체결 실시간 TR 변경 및 조회TR 데이터 제공 변경 공지(04/20)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1087,
+  "replyCount" : null,
+  "createdDate" : "2024-04-09"
+}, {
+  "@id" : "41",
+  "id" : "40530f1c-1eee-47f8-8f4d-d2c03d6a539a",
+  "title" : "[공지] 일부tr 조회 개수 변경 안내(2024.4.19)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1418,
+  "replyCount" : null,
+  "createdDate" : "2024-04-09"
+}, {
+  "@id" : "42",
+  "id" : "e9c1b708-9fe6-467c-8ede-d73497236bd2",
+  "title" : "[서비스]조건검색 서비스 제공 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1941,
+  "replyCount" : null,
+  "createdDate" : "2024-01-15"
+}, {
+  "@id" : "43",
+  "id" : "3fe1d452-2dca-419a-99d1-a1f7f70448fb",
+  "title" : "[긴급] 시스템 재기동으로 인한 재접속 안내",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1824,
+  "replyCount" : null,
+  "createdDate" : "2023-12-18"
+}, {
+  "@id" : "44",
+  "id" : "f36294b0-29dc-4cef-9f00-063df124248f",
+  "title" : "해외선물옵션 가장매매 방지를 위한 주문변경사항",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1908,
+  "replyCount" : null,
+  "createdDate" : "2023-11-23"
+}, {
+  "@id" : "45",
+  "id" : "f216edc6-e503-4e78-9f91-c9303f2be0ae",
+  "title" : "[시스템작업] 서비스 이용 일시중단 안내 (2023.11.18)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1374,
+  "replyCount" : null,
+  "createdDate" : "2023-11-13"
+}, {
+  "@id" : "46",
+  "id" : "9724457a-119d-49b1-8c51-cec44b43cc43",
+  "title" : "[시스템작업] 서비스 이용 일시중단 안내 (2023.11.11)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1255,
+  "replyCount" : null,
+  "createdDate" : "2023-11-01"
+}, {
+  "@id" : "47",
+  "id" : "d7d15dd5-d178-4523-bb5a-bcd5b95eb88b",
+  "title" : "[시스템작업] 서비스 이용 일시중단 안내 (2023.11.04)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 1452,
+  "replyCount" : null,
+  "createdDate" : "2023-11-01"
+}, {
+  "@id" : "48",
+  "id" : "096796f5-f50a-48dd-8a9d-0a8afebeabcf",
+  "title" : "[필독] 주식 시세 및 실시간체결잔고 TR 전송횟수 변경 안내(11.27)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 2177,
+  "replyCount" : null,
+  "createdDate" : "2023-10-25"
+}, {
+  "@id" : "49",
+  "id" : "9383bc8a-1f1a-428d-80d5-8889468faad6",
+  "title" : " 시스템 작업으로 인한 OPENAPI 서비스 일시중단 안내(9/23)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 3551,
+  "replyCount" : null,
+  "createdDate" : "2023-09-21"
+}, {
+  "@id" : "50",
+  "id" : "1ce5266b-d1a7-4607-93e0-02ef600c5bcc",
+  "title" : "이베스트투자증권 OPEN API 거래이벤트 진행(종료)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 2997,
+  "replyCount" : null,
+  "createdDate" : "2023-09-05"
+}, {
+  "@id" : "51",
+  "id" : "45e19808-b5d3-4870-91bb-af1f570107d4",
+  "title" : "[CFOBQ10800] 선물옵션 옵션매도시 주문증거금조회(옵션매도시 1계약당 주문증거금)  서비스 관련 공지",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 2976,
+  "replyCount" : null,
+  "createdDate" : "2023-07-21"
+}, {
+  "@id" : "52",
+  "id" : "1b04ec4f-025a-4d7b-8cef-912a3e576d72",
+  "title" : "이베스트투자증권 OPEN API 주문서비스 오픈(2023.07.21)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 4241,
+  "replyCount" : null,
+  "createdDate" : "2023-07-21"
+}, {
+  "@id" : "53",
+  "id" : "e1a39935-5181-41db-925d-bb996b6b9d00",
+  "title" : "OPEN API POSTMAN 활용법",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 5087,
+  "replyCount" : null,
+  "createdDate" : "2023-07-07"
+}, {
+  "@id" : "54",
+  "id" : "9cbdcb9b-d2a7-48ec-ba85-d7826b7f4335",
+  "title" : "이베스트투자증권 OPEN API 서비스 정식 오픈(2023.07.07)",
+  "isPrivate" : false,
+  "writer" : {
+    "id" : "10000000-0000-0000-0001-000000000002",
+    "login" : "admin",
+    "fullName" : "운영자",
+    "email" : "a****@localhost.com",
+    "organization" : null
+  },
+  "forum" : {
+    "id" : "10000000-0000-0011-0000-000000000001",
+    "title" : "공지사항",
+    "description" : "공지사항",
+    "owner" : null,
+    "isPrivate" : false,
+    "isWritable" : null,
+    "isAnonymousWritable" : false,
+    "isConfigurable" : null,
+    "writableUsers" : [ ],
+    "template" : "community",
+    "enablePopup" : true,
+    "enableReply" : false,
+    "role" : {
+      "code" : "ROLE_ADMIN",
+      "name" : "ADMIN",
+      "organizationType" : null
+    }
+  },
+  "targetOrganization" : null,
+  "viewCount" : 3427,
+  "replyCount" : null,
+  "createdDate" : "2023-07-07"
+} ]

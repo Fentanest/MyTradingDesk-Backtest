@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "filter": "c1_preparation",
+  "selected": 26,
+  "tests": [
+    "c1_preparation::tests::c1_a0_first_trade_and_0a_absence_do_not_invent_anchor",
+    "c1_preparation::tests::c1_actual_0a_wire_unknown_and_generation_do_not_create_start",
+    "c1_preparation::tests::c1_actual_ast_revision_binding_is_non_circular_and_ordered",
+    "c1_preparation::tests::c1_actual_ast_unknown_inversion_and_backward_hit",
+    "c1_preparation::tests::c1_actual_n2_all_registry_r_boundaries_and_bucket_authority",
+    "c1_preparation::tests::c1_actual_n2_partial_singleprint_observation_pairs",
+    "c1_preparation::tests::c1_actual_us_wrap_dst_holiday_and_identity_pairs",
+    "c1_preparation::tests::c1_all_builder_default_parameter_roles_and_explicit_bad_values",
+    "c1_preparation::tests::c1_bars_since_cap_and_nested_requirement",
+    "c1_preparation::tests::c1_candidate_life_and_requirements_preserve_epoch_anchor",
+    "c1_preparation::tests::c1_q1_actual_divergence_cases",
+    "c1_preparation::tests::c1_q2_original_cases_on_actual_checked_ast",
+    "c1_preparation::tests::c1_registry_all_existing_surfaces",
+    "c1_preparation::tests::c1_registry_missing_preserves_dependency_order_and_unsupported",
+    "c1_preparation::tests::c1_requirement_boundaries_parameters_and_seed",
+    "c1_preparation::tests::c1_revision_and_anchor_capacity",
+    "c1_preparation::tests::review_c1_missing_cached_indicator_requirement_is_not_one_bar",
+    "graph_runtime::interpreter::c1_preparation::c1_actual_aux_alignment_and_benchmark_intersection_are_distinct",
+    "graph_runtime::interpreter::c1_preparation::c1_actual_graph_false_edge_empty_merge_state_and_protection",
+    "watch_bot::persistence::c1_preparation::c1_actual_anchor_cas_race_first_commit_wins_and_stale_epoch_rejected",
+    "watch_bot::persistence::c1_preparation::c1_actual_control_cas_keeps_raw_context_and_unknown",
+    "watch_bot::persistence::c1_preparation::c1_actual_multi_universe_protection_identity_capacity",
+    "watch_bot::persistence::c1_preparation::c1_actual_raw_delta_migration_and_failpoint_matrix",
+    "watch_bot::persistence::c1_preparation::c1_actual_raw_hash_rejects_corrupt_delta_before_publish",
+    "watch_bot::persistence::c1_preparation::c1_actual_raw_hydration_keeps_unknown_fields_and_old_hash_evidence",
+    "watch_bot::persistence::c1_preparation::c1_actual_rejected_start_and_tick_noop_have_zero_commits"
+  ]
+}

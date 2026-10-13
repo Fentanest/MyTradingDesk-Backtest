@@ -1,0 +1,121 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 RSI 강세 레짐 추세 추종"
+  description: "15분봉에서 RSI bull regime과 추세 EMA를 함께 확인해 진입하고, 약세 regime 또는 추세 이탈 시 정리하는 trailing 중심 intraday 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - regime
+    - rsi
+    - trend
+    - trailing
+
+strategy:
+  id: rsi_bull_regime_trail_15m
+  category: intraday
+
+  params:
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "15분봉 추세가 살아있는지 확인할 기준 EMA 기간"
+    rsi_period:
+      default: 14
+      min: 5
+      max: 50
+      type: int
+      description: "강세 레짐 지속 여부와 재진입 타이밍을 읽을 RSI 기간"
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "최근 몇 개의 15분봉 동안 RSI 강세 구간이 유지됐는지 확인하는 길이"
+    bull_floor:
+      default: 40
+      min: 20
+      max: 60
+      step: 0.5
+      type: float
+      description: "RSI가 이 값 아래로 내려가지 않으면 강세 레짐이 유지된다고 봅니다"
+    bear_ceiling:
+      default: 55
+      min: 40
+      max: 70
+      step: 0.5
+      type: float
+      description: "약세 전환으로 보기 시작할 RSI 상단 기준. 너무 높이면 약세 감지가 느려집니다"
+    entry_rsi:
+      default: 50
+      min: 30
+      max: 70
+      step: 0.5
+      type: float
+      description: "강세 레짐 안에서 실제 재가속 진입을 확인할 RSI 기준선"
+
+  indicators:
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: rsi
+      alias: rsi_fast
+      params:
+        period: $rsi_period
+    - id: rsi_regime
+      alias: rsi_regime_state
+      params:
+        period: $rsi_period
+        lookback_bars: $regime_lookback
+        bull_floor: $bull_floor
+        bear_ceiling: $bear_ceiling
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: rsi_regime_state
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: rsi_fast
+        operator: cross_above
+        value: $entry_rsi
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: close
+        operator: cross_below
+        compare_to: trend_ema
+      - indicator: rsi_regime_state
+        indicator_output: bear
+        operator: greater_than
+        value: 0.5
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 4.0
+  trailing_stop:
+    enabled: true
+    percent: 3.2
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:45"
+    allow_entry_before_hhmm: "14:40"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "RSI 강세 레짐 추세 추종은 첫 한두 개 15분봉보다 오전 중반 이후 레짐 확인 구간에서 더 신뢰도가 높고, 당일 장 마감 전 정리를 전제로 운용하는 편이 안정적입니다."

@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/overseas_futureoption/stock_detail/chk_stock_detail.py","selector":"HHDFC55010100","broker_egress":false},
+  "rt_cd":"0",
+  "output":{"exch_cd":"CME","crc_cd":"USD","tick_sz":"0.25","tick_val":"5.00","trst_mgn":"22000.00","trd_fr_date":"20251215","expr_date":"20260918","trd_to_date":"20260918","stat_tp":"1","ctrt_size":"20","stl_tp":"CASH"}
+}

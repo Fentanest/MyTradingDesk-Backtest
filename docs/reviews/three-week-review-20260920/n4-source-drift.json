@@ -1,0 +1,23 @@
+[
+  {
+    "selector": "t1901",
+    "source": "docs/broker-apis/ls-sec-openapi-tr-field-spec.json",
+    "expected": "914f3ccdc587d7c281ad990490b68f569d81027766b0328aa6c5f115d68e8e27",
+    "head_sha256": "914f3ccdc587d7c281ad990490b68f569d81027766b0328aa6c5f115d68e8e27",
+    "candidate_sha256": "85c55d8586263636ce346172afa58757912be47b0c33b77c35f01e14d41d11b1"
+  },
+  {
+    "selector": "ka40002",
+    "source": "docs/broker-apis/kiwoom-rest-api.xlsx",
+    "expected": "44ff18fdc0d36a40854edb8cfd63807fce66b670289a0b68929ee46e49e83473",
+    "head_sha256": "44ff18fdc0d36a40854edb8cfd63807fce66b670289a0b68929ee46e49e83473",
+    "candidate_sha256": "44ff18fdc0d36a40854edb8cfd63807fce66b670289a0b68929ee46e49e83473"
+  },
+  {
+    "selector": "kt00015",
+    "source": "docs/broker-apis/kiwoom-rest-api.xlsx",
+    "expected": "44ff18fdc0d36a40854edb8cfd63807fce66b670289a0b68929ee46e49e83473",
+    "head_sha256": "44ff18fdc0d36a40854edb8cfd63807fce66b670289a0b68929ee46e49e83473",
+    "candidate_sha256": "44ff18fdc0d36a40854edb8cfd63807fce66b670289a0b68929ee46e49e83473"
+  }
+]

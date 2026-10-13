@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "_owner": "N2 §11-1; declared by N1 D-1 double-prime before N2 slot derivation.",
+  "_basis": [
+    "Explicit emissions, never derived from execution activity. KRX offhours and NXT closing-price orders are outside the continuous candle axis.",
+    "NXT has no auction prints. US has only Continuous. Missing Partial defaults to Required until provider fixtures prove merging.",
+    "Source byte hashes bind shared boundary tables without duplicating their clock values. UN union is N2-owned; overlaps across axes are permitted."
+  ],
+  "sources": {
+    "kr": {
+      "file": "domestic-session-contract.json",
+      "sha256": "dc664c7b350045305f631e2e318a99e0c9fb0a8619b874f0c509e31d81f62341"
+    },
+    "us": {
+      "file": "us-session-contract.json",
+      "sha256": "04e22f0fe0eb4cbcc2242fed8d16b5facafe5f872d5c7c35f44b21d4473d4ddc"
+    }
+  },
+  "candle_slot_windows": {
+    "krx": [
+      {
+        "code": "opening_auction",
+        "start_boundary": "krx_opening_auction_open",
+        "end_boundary": "krx_regular_open",
+        "emission": "SinglePrintAtBoundary",
+        "boundary": "krx_regular_open",
+        "source_window_ref": "opening_auction",
+        "merge_target": "regular"
+      },
+      {
+        "code": "pre_offhours_close",
+        "start_boundary": "krx_opening_auction_open",
+        "end_boundary": "krx_pre_offhours_close",
+        "emission": "None"
+      },
+      {
+        "code": "regular",
+        "start_boundary": "krx_regular_open",
+        "end_boundary": "nxt_close_restriction_open",
+        "emission": "Continuous",
+        "partial_policy": "Required"
+      },
+      {
+        "code": "closing_auction",
+        "start_boundary": "nxt_close_restriction_open",
+        "end_boundary": "nxt_after_order_open",
+        "emission": "SinglePrintAtBoundary",
+        "boundary": "nxt_after_order_open",
+        "source_window_ref": "closing_auction",
+        "auction_print_bucket": "15:30:00"
+      },
+      {
+        "code": "post_offhours_close",
+        "start_boundary": "nxt_after_execution_open",
+        "end_boundary": "closing_price_end",
+        "emission": "None"
+      },
+      {
+        "code": "krx_aftermarket",
+        "start_boundary": "krx_after_open",
+        "end_boundary": "krx_after_close",
+        "emission": "None"
+      }
+    ],
+    "nxt": [
+      {
+        "code": "pre",
+        "start_boundary": "nxt_pre_open",
+        "end_boundary": "nxt_pre_close",
+        "emission": "Continuous",
+        "partial_policy": "Required"
+      },
+      {
+        "code": "main",
+        "start_boundary": "nxt_main_open",
+        "end_boundary": "nxt_close_restriction_open",
+        "emission": "Continuous",
+        "partial_policy": "Required"
+      },
+      {
+        "code": "after_execution",
+        "start_boundary": "nxt_after_execution_open",
+        "end_boundary": "nxt_after_close",
+        "emission": "Continuous",
+        "partial_policy": "Required"
+      }
+    ],
+    "us": [
+      {
+        "code": "daytime_current",
+        "start_boundary": "window:0:start",
+        "end_boundary": "window:0:end",
+        "emission": "Continuous",
+        "partial_policy": "Required",
+        "day_offset": 0
+      },
+      {
+        "code": "premarket",
+        "start_boundary": "window:1:start",
+        "end_boundary": "window:1:end",
+        "emission": "Continuous",
+        "partial_policy": "Required",
+        "day_offset": 0
+      },
+      {
+        "code": "regular",
+        "start_boundary": "window:2:start",
+        "end_boundary": "window:2:end",
+        "emission": "Continuous",
+        "partial_policy": "Required",
+        "day_offset": 0
+      },
+      {
+        "code": "after",
+        "start_boundary": "window:3:start",
+        "end_boundary": "window:3:end",
+        "emission": "Continuous",
+        "partial_policy": "Required",
+        "day_offset": 0
+      },
+      {
+        "code": "daytime_previous",
+        "start_boundary": "window:4:start",
+        "end_boundary": "window:4:end",
+        "emission": "Continuous",
+        "partial_policy": "Required",
+        "day_offset": -1
+      }
+    ]
+  },
+  "boundary_proof_compatibility": {
+    "write_sha256": "68537dcf76a687cb9b77d5f0ea083440716a5b2c05eca71566c0a556b3d23ffd",
+    "read_sha256": [
+      "68537dcf76a687cb9b77d5f0ea083440716a5b2c05eca71566c0a556b3d23ffd"
+    ]
+  }
+}

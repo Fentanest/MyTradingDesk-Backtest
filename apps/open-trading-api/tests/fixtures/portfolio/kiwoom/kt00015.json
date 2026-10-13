@@ -1,0 +1,67 @@
+{
+  "_fixture": {
+    "source": "docs/broker-apis/kiwoom-rest-api.xlsx",
+    "sheet": "위탁종합거래내역요청(kt00015)",
+    "kind": "offline_official_workbook_replay"
+  },
+  "acnt_no": "1234-****-01 [fixture]",
+  "trst_ovrl_trde_prps_array": [
+    {
+      "trde_dt": "20260901",
+      "trde_no": "000000001",
+      "rmrk_nm": "타행입금",
+      "exct_amt": "+00000001000000",
+      "crnc_cd": "KRW",
+      "trde_ocr_tp": "1",
+      "trde_kind_nm": "입출금",
+      "io_tp": "1",
+      "io_tp_nm": "입금",
+      "proc_tm": "08:00:01"
+    },
+    {
+      "trde_dt": "20260901",
+      "trde_no": "000000002",
+      "rmrk_nm": "장내매수",
+      "exct_amt": "-00000000070102",
+      "crnc_cd": "KRW",
+      "trde_ocr_tp": "9",
+      "trde_kind_nm": "매매",
+      "stk_nm": "삼성전자",
+      "io_tp": "2",
+      "io_tp_nm": "매수",
+      "stk_cd": "A005930",
+      "trde_qty_jwa_cnt": "1",
+      "cmsn": "000000000000102",
+      "proc_tm": "09:10:02",
+      "trde_unit": "70,000",
+      "tax_sum_cmsn": "000000000000102"
+    },
+    {
+      "trde_dt": "20260902",
+      "trde_no": "000000003",
+      "rmrk_nm": "현금배당금",
+      "exct_amt": "+00000000005000",
+      "crnc_cd": "KRW",
+      "trde_ocr_tp": "1",
+      "trde_kind_nm": "배당",
+      "io_tp": "1",
+      "io_tp_nm": "입금",
+      "stk_cd": "A005930",
+      "proc_tm": "10:30:03"
+    },
+    {
+      "trde_dt": "20260902",
+      "trde_no": "000000004",
+      "rmrk_nm": "타행출금",
+      "exct_amt": "-00000000200000",
+      "crnc_cd": "KRW",
+      "trde_ocr_tp": "1",
+      "trde_kind_nm": "입출금",
+      "io_tp": "2",
+      "io_tp_nm": "출금",
+      "proc_tm": "13:00:04"
+    }
+  ],
+  "return_code": 0,
+  "return_msg": "조회가 완료되었습니다"
+}

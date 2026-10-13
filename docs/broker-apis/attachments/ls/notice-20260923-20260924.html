@@ -1,0 +1,950 @@
+<!DOCTYPE html>
+<html lang="ko"
+      data-theme="dark">
+
+    <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Cache-Control" content="no-cache, must-revalidate" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    
+    <title>API 투자전략센터 — LS증권 통합 API</title>
+
+    <!-- <meta property="og:title" th:content="LS증권 API 투자전략센터"/> -->
+    <meta property="og:description" content="잠들지 않는 초고속 자동 주문 API. 당신의 투자 로직을 24시간 빈틈없이 실행합니다." />
+    <meta property="og:image" content="https://openapi.ls-sec.co.kr/renewal/assets/event/openapi/kakao_thumbnail.png?v=20260922174501"/>
+
+    
+    <script>
+        window.LS_THEME_MANUAL = false;
+
+        // 다크모드 강제 추가 2026.9.21
+        // 다크모드 / 라이트 모드 해지시 -> window.LS_THEME_FORCE = null;
+        window.LS_THEME_FORCE = "dark";
+        (function () {
+
+            // 다크모드 강제 추가 2026.9.21
+            if(window.LS_THEME_FORCE === "dark" || window.LS_THEME_FORCE === "light"){
+                window.LS_THEME_LOCK = window.LS_THEME_FORCE;
+                document.documentElement.setAttribute("data-theme", window.LS_THEME_FORCE);
+                return;
+            }
+
+            var saved = null;
+            if (window.LS_THEME_MANUAL) {
+                document.documentElement.setAttribute("data-theme-manual", "");
+                try { saved = localStorage.getItem("api-center-theme"); } catch (e) {}
+            }
+            var theme = (saved === "light" || saved === "dark") ? saved
+                : (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+            document.documentElement.setAttribute("data-theme", theme);
+        })();
+    </script>
+
+    
+    
+
+    <link rel="stylesheet" href="/renewal/css/pretendard-79e5a760f272d3e694e8a27f19230c3a.css" />
+    <link rel="stylesheet" href="/renewal/css/jetbrainsmono-04be0e97b1932d8a254f23816c7bc07b.css" />
+
+    <link rel="stylesheet" href="/renewal/css/tokens-3993f900d8e40ef967d000ac32274e2f.css" />
+    <link rel="stylesheet" href="/renewal/css/base-98b4e91883183d27359362b6e0114fed.css" />
+    <link rel="stylesheet" href="/renewal/css/chrome-0cb8c62b55164446f5fd81993957c4b2.css" />
+    <link rel="stylesheet" href="/renewal/css/main-33d07c4675cb21ff37c681f1b3eacaf5.css" />
+    <link rel="stylesheet" href="/renewal/css/notice-popup-0a987218de2f54d78c8fa630cf84642d.css" />
+    <script src="/renewal/js/htmx.min-fda0965a21d4f1da88c0f429c5983923.js"></script>
+    <script defer src="/renewal/js/alpine.min-758318e5f8d74d57b08de8d394f051f9.js"></script>
+    
+        <link rel="stylesheet" href="/renewal/css/subpage-ebe1ddf670666e73633d09964fa340f3.css"/>
+        <link rel="stylesheet" href="/renewal/css/notice-d6d2f5838e0e4b37c15fd418eacd68a2.css"/>
+    
+</head>
+
+    
+    <body>
+        <!-- GNB Header -->
+        <header data-mts-link="https://m.ls-sec.co.kr/mtsLink.html?code=3&amp;screen=7790" data-login-url="https://www.ls-sec.co.kr/pg?client=openapi" data-inquiry-url="https://www.ls-sec.co.kr/pg?client=openapi/&amp;url=/pg/inc/api/api-center.jsp?active=inquery">
+    <input id="csrf" name="_csrf" value="80337704-e4d0-40de-8dd4-18340e66120b" type="hidden">
+    <input id="csrf_header" name="_csrf_header" value="X-XSRF-TOKEN" type="hidden">
+    
+    <div class="gnb">
+        <div class="gnb__inner">
+            <a class="logo" href="/intro" aria-label="API 투자전략센터 홈">
+                <img class="logo__brand logo__brand--dark" src="/renewal/assets/logo-ls-white-fefe09fc3e936555993fed90062c24b7.svg" alt="LS증권"/>
+                <img class="logo__brand logo__brand--light" src="/renewal/assets/logo-ls-default-0f8ba4140e41dd788e9480f2f48eef5d.svg" alt="LS증권"/>
+                <span class="logo__div"></span>
+                <span class="logo__service">API 투자전략센터</span>
+            </a>
+            <nav class="gnb__nav" aria-label="주 메뉴">
+
+                <div class="gnb__item">
+                    <button class="gnb__link" aria-haspopup="true">API 서비스 안내</button>
+                    
+
+                    <div class="gnb__panel gnb__panel--mega gnb__panel--left">
+                        <div class="mega__col">
+                            <a class="mega__group" href="#"><span class="gi">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"
+                     stroke-linejoin="round"><path d="M12 2l9 4.5v11L12 22l-9-4.5v-11z"/><path
+                        d="M12 22V12M3 6.5L12 12l9-5.5"/></svg>
+              </span>OPEN API 소개</a>
+                            <a class="mega__sub" href="/about-openapi">이용안내</a><a class="mega__sub" href="/howto-use">시작하기</a>
+                        </div>
+
+                        <div class="mega__col">
+                            <a class="mega__group" href="#"><span class="gi">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"
+                     stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M8 12h8M12 8v8"/></svg>
+              </span>xingAPI 소개</a>
+                            <a class="mega__sub" href="/howto-sample">패키지가이드</a><a class="mega__sub" href="/xing-help">xingAPI 도움말</a>
+                        </div>
+                    </div>
+
+
+                    
+                </div>
+
+                <div class="gnb__item">
+                    
+                    <button class="gnb__link" aria-haspopup="true"
+                            onclick="location.href=&#39;/apiservice&#39;">API가이드</button>
+
+                    
+
+
+                    
+                </div>
+
+                <div class="gnb__item">
+                    
+                    <button class="gnb__link" aria-haspopup="true"
+                            onclick="location.href=&#39;/testbed&#39;">전략스튜디오</button>
+
+                    
+
+
+                    
+                </div>
+
+                <div class="gnb__item">
+                    <button class="gnb__link" aria-haspopup="true">고객지원</button>
+                    
+
+                    
+
+
+                    <div class="gnb__panel gnb__panel--left">
+
+                        
+
+                            <a class="drop" href="/community-notice">
+                                
+                                    <svg class="di" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                         stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M3 11l18-5v12L3 14v-3z"/>
+                                        <path d="M7 13v4a1 1 0 0 0 1 1h2"/>
+                                    </svg>
+                                
+                                
+                                
+                                <span>공지사항</span>
+                            </a>
+<!--                            <button th:if="${#strings.contains(subMenu.id, 'cs-voice')}" class="drop" type="button"-->
+<!--                                    th:attr="data-popup=@{/support/inquiry}" data-popup-label="고객문의">-->
+<!--                                <svg class="di" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"-->
+<!--                                     stroke-linecap="round" stroke-linejoin="round">-->
+<!--                                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>-->
+<!--                                </svg>-->
+<!--                                <span th:text="${subMenu.name}"></span>-->
+<!--                            </button>-->
+                        
+
+                            <a class="drop" href="/community-faq">
+                                
+                                
+                                    <svg class="di" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                         stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                                        <circle cx="12" cy="12" r="9"/>
+                                        <path d="M9.5 9a2.5 2.5 0 0 1 4.5 1.5c0 1.5-2 2-2 3M12 17h.01"/>
+                                    </svg>
+                                
+                                
+                                <span>자주묻는질문</span>
+                            </a>
+<!--                            <button th:if="${#strings.contains(subMenu.id, 'cs-voice')}" class="drop" type="button"-->
+<!--                                    th:attr="data-popup=@{/support/inquiry}" data-popup-label="고객문의">-->
+<!--                                <svg class="di" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"-->
+<!--                                     stroke-linecap="round" stroke-linejoin="round">-->
+<!--                                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>-->
+<!--                                </svg>-->
+<!--                                <span th:text="${subMenu.name}"></span>-->
+<!--                            </button>-->
+                        
+
+                            <a class="drop" href="/community-qna">
+                                
+                                
+                                
+                                    <svg class="di" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                                         stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M4 4h6l2 3h8v11a2 2 0 0 1-2 2H4z"/>
+                                    </svg>
+                                
+                                <span>자료실</span>
+                            </a>
+<!--                            <button th:if="${#strings.contains(subMenu.id, 'cs-voice')}" class="drop" type="button"-->
+<!--                                    th:attr="data-popup=@{/support/inquiry}" data-popup-label="고객문의">-->
+<!--                                <svg class="di" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"-->
+<!--                                     stroke-linecap="round" stroke-linejoin="round">-->
+<!--                                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>-->
+<!--                                </svg>-->
+<!--                                <span th:text="${subMenu.name}"></span>-->
+<!--                            </button>-->
+                        
+                        <button class="drop" type="button" data-api-inquiry data-windows-only>
+                            <svg class="di" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"
+                                 stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+                            </svg>
+                            고객문의
+                        </button>
+                    </div>
+                </div>
+            </nav>
+
+            <div class="gnb__spacer"></div>
+            <div class="gnb__actions">
+                <!-- 로그인한 사용자 — 이름 + 로그인 후 경과 시간.
+                     초깃값은 서버가(${auth}, AuthModelAdvice) 렌더한다. JS가 조회 응답을 받은 뒤에야
+                     채우면 페이지를 열 때마다 칩이 잠깐 비어 있다가 나타난다.
+                     그 뒤의 갱신(매초 증가, 로그인/로그아웃 반영)은 auth.js가 이어받는다.
+                     data-login-ago 는 auth.js가 fetch를 기다리지 않고 곧바로 시간을 그리기 위한 씨앗값이다. -->
+<!--                <div class="gnb__user" data-auth-user-->
+<!--                     th:style="${auth.displayName} != null ? 'display:inline-flex' : 'display:none'"-->
+<!--                     style="display:none">-->
+<!--                    <svg class="gnb__user-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"-->
+<!--                         stroke-linecap="round" stroke-linejoin="round">-->
+<!--                        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>-->
+<!--                        <circle cx="12" cy="7" r="4"/>-->
+<!--                    </svg>-->
+<!--                    <span class="gnb__user-name" data-auth-user-name th:text="${auth.displayName}"></span>-->
+<!--                    <span class="gnb__user-time" data-auth-elapsed title="로그인 후 경과 시간"-->
+<!--                          th:attr="data-login-ago=${auth.loginAgoSeconds}">0:00</span>-->
+<!--                </div>-->
+                <button class="theme-toggle" data-theme-toggle aria-label="테마 전환">
+                    <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                         stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+                    </svg>
+                    <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                         stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="4"/>
+                        <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+                    </svg>
+                </button>
+                <div class="guide-menu" data-guide-menu data-guide-json="/api/apis/public/tr-guides.json" data-guide-download="/api/apis/public/tr-guides.json?download=true">
+  <button class="btn btn-ghost btn-sm guide-menu__btn" type="button"
+          data-guide-toggle aria-haspopup="true" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h4"/></svg>
+    API 가이드
+    <svg class="guide-menu__caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+  </button>
+  <div class="guide-menu__pop">
+    <button type="button" data-guide-act="copy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>복사하기</span></button>
+    <button type="button" data-guide-act="download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 11l5 5 5-5M5 21h14"/></svg><span>다운로드</span></button>
+  </div>
+</div>
+                <a href="javascript:void(0);" class="btn btn-ghost btn-sm btn-bot" data-chatbot-btn><span
+                        class="pulse-dot"></span>AI 어시스턴트</a>
+                <button class="btn btn-primary btn-sm" data-api-apply>API 신청하기</button>
+                <button class="hamburger" aria-label="메뉴 열기"><span></span><span></span><span></span></button>
+            </div>
+        </div>
+    </div>
+
+    <nav class="mobile-menu" aria-label="모바일 메뉴">
+        <div class="m-acc">
+            <button class="m-acc__top" aria-haspopup="true">API 서비스 안내</button>
+            
+
+            <div class="m-acc__panel">
+                <div class="m-acc__inner">
+                    <div class="m-subgroup">
+                        <div class="m-subgroup__title">OPEN API 소개</div>
+                        <a class="m-item" href="/about-openapi">이용안내</a><a class="m-item" href="/howto-use">시작하기</a>
+                    </div>
+                    <div class="m-subgroup">
+                        <div class="m-subgroup__title">xingAPI 소개</div>
+                        <a class="m-item" href="/howto-sample">패키지가이드</a><a class="m-item" href="/xing-help">xingAPI 도움말</a>
+                    </div>
+                </div>
+            </div>
+
+            
+        </div>
+        <div class="m-acc">
+            
+            <button class="m-acc__top" aria-haspopup="true" onclick="location.href=&#39;apiservice&#39;">API가이드</button>
+
+            
+
+            
+        </div>
+        <div class="m-acc">
+            
+            <button class="m-acc__top" aria-haspopup="true" onclick="location.href=&#39;testbed&#39;">전략스튜디오</button>
+
+            
+
+            
+        </div>
+        <div class="m-acc">
+            <button class="m-acc__top" aria-haspopup="true">고객지원</button>
+            
+
+            
+
+            <div class="m-acc__panel">
+                <div class="m-acc__inner">
+                    <div class="m-subgroup">
+
+                      
+                        <a class="m-item" href="/subMenu.id">공지사항</a> 
+
+<!--                        <button class="m-item" type="button"  th:if="${#strings.contains(subMenu.id, 'cs-voice')}"-->
+<!--                                th:attr="data-popup=@{/support/inquiry}" th:text="${subMenu.name}" data-popup-label="고객문의">-->
+<!--                        </button>-->
+                      
+                        <a class="m-item" href="/subMenu.id">자주묻는질문</a> 
+
+<!--                        <button class="m-item" type="button"  th:if="${#strings.contains(subMenu.id, 'cs-voice')}"-->
+<!--                                th:attr="data-popup=@{/support/inquiry}" th:text="${subMenu.name}" data-popup-label="고객문의">-->
+<!--                        </button>-->
+                      
+                        <a class="m-item" href="/subMenu.id">자료실</a> 
+
+<!--                        <button class="m-item" type="button"  th:if="${#strings.contains(subMenu.id, 'cs-voice')}"-->
+<!--                                th:attr="data-popup=@{/support/inquiry}" th:text="${subMenu.name}" data-popup-label="고객문의">-->
+<!--                        </button>-->
+                      
+                        <button class="m-item" type="button" data-api-inquiry data-windows-only>고객문의</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="m-actions">
+            <div class="guide-menu" data-guide-menu data-guide-json="/api/apis/public/tr-guides.json" data-guide-download="/api/apis/public/tr-guides.json?download=true">
+  <button class="btn btn-ghost btn-sm guide-menu__btn" type="button"
+          data-guide-toggle aria-haspopup="true" aria-expanded="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h4"/></svg>
+    API 가이드
+    <svg class="guide-menu__caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+  </button>
+  <div class="guide-menu__pop">
+    <button type="button" data-guide-act="copy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>복사하기</span></button>
+    <button type="button" data-guide-act="download"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M7 11l5 5 5-5M5 21h14"/></svg><span>다운로드</span></button>
+  </div>
+</div>
+            <a href="javascript:void(0);" class="btn btn-ghost btn-bot" data-chatbot-btn>
+                <span class="pulse-dot"></span>AI 어시스턴트
+            </a>
+            <button class="btn btn-primary" data-api-apply>API 신청하기</button>
+        </div>
+    </nav>
+</header>
+
+        <!-- Main Content -->
+        <main>
+            <div>
+    
+    <main id="noticeBoard" hx-indicator="#noticeLoading" hx-sync="#noticeBoard:drop">
+        <section class="notice-hero">
+            <div class="notice-hero__glow"></div>
+            <div class="container notice-hero__inner">
+                <div class="notice-hero__tx">
+                    <h1 class="h1">공지사항</h1>
+                    <p class="lead">API 업데이트, 점검 안내 등 운영 소식을 가장 먼저 확인하세요.</p>
+                </div>
+            </div>
+        </section>
+
+        
+        <section class="notice-body" id="noticeApp" x-data="{ view: 'list' }" x-cloak
+                 x-init="if ($el.dataset.initialView === 'detail') view = 'detail';
+        document.body.addEventListener('htmx:afterSwap', function (e) {
+          if (e.detail.target && e.detail.target.id === 'noticeDetail') {
+            view = 'detail';
+            window.scrollTo({ top: 0, behavior: 'auto' });
+          }
+        })" data-initial-view="detail">
+            <div class="container">
+                <div class="view-list" id="viewList" :class="{hidden: view !== 'list'}">
+                    <div id="listTop"></div>
+                    <div class="notice-loading htmx-indicator" id="noticeLoading" aria-hidden="true"></div>
+                    <div id="noticeListWrap">
+    
+    <div class="notice-filter-row">
+        <div class="board-tabs" role="tablist" aria-label="분류 필터">
+            <button class="tab board-tab  active" data-tab="all"
+                    hx-target="#noticeListWrap" hx-swap="outerHTML" role="tab" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;title=">전체
+            </button>
+            <button class="tab board-tab" data-tab="open"
+                    hx-target="#noticeListWrap" hx-swap="outerHTML" role="tab" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=OPENAPI&amp;title=">OPEN API
+            </button>
+            <button class="tab board-tab" data-tab="xing"
+                    hx-target="#noticeListWrap" hx-swap="outerHTML" role="tab" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=XINGAPI&amp;title=">xingAPI
+            </button>
+        </div>
+        <div class="board-search">
+            
+            <input class="board-search__input" id="noticeSearch" name="title" type="text" placeholder="제목을 검색하세요"
+                   autocomplete="off" value="" hx-get="/community/10000000-0000-0011-0000-000000000001"
+                   hx-target="#noticeListWrap"
+                   hx-swap="outerHTML"
+                   hx-include="#noticeCurrentTab"
+                   hx-trigger="input changed delay:300ms, keyup[key=='Enter'], click from:#noticeSearchBtn"
+                   hx-sync="#noticeBoard:queue last"/>
+            <button class="board-search__btn" id="noticeSearchBtn" aria-label="검색" type="button">
+                <svg
+                        viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"
+                        stroke-linejoin="round">
+                    <circle cx="11" cy="11" r="7"/>
+                    <path d="M21 21l-4.3-4.3"/>
+                </svg>
+            </button>
+        </div>
+    </div>
+    
+    <input type="hidden" id="noticeCurrentTab" name="tab" value=""/>
+
+    <div class="notice-meta-row"><span class="total">총 <b>53</b>건</span></div>
+
+    <table class="notice-table">
+        <thead>
+        <tr>
+            <th class="c-no">No</th>
+            <th class="c-cat">분류</th>
+            <th class="c-title">제목</th>
+            <th class="c-date">작성일</th>
+            <th class="c-views">조회</th>
+        </tr>
+        </thead>
+        <tbody>
+        
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/043f99f1-271c-4d00-93e4-21b1fbff8de0?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>63</span>
+                </td>
+                <td class="c-cat">
+                    
+                    
+                    <span class="cat-badge common">전체</span>
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지] OPEN API 시스템 작업 및 유량제어 시행 안내</span>
+              </span>
+                </td>
+                <td class="c-date">2026-09-23</td>
+                <td class="c-views">134</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/cbdb2679-f26e-46a8-a0f6-79ae9a801903?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>62</span>
+                </td>
+                <td class="c-cat">
+                    
+                    
+                    <span class="cat-badge common">전체</span>
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지] LS증권 API 투자전략센터 오픈 안내</span>
+              </span>
+                </td>
+                <td class="c-date">2026-09-21</td>
+                <td class="c-views">219</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/e23a46fe-0c25-4cbc-9404-2babc489191f?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>61</span>
+                </td>
+                <td class="c-cat">
+                    <span class="cat-badge open">OPEN API</span>
+                    
+                    
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지]OPEN API 시스템 작업 안내</span>
+              </span>
+                </td>
+                <td class="c-date">2026-09-18</td>
+                <td class="c-views">168</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/7a1966be-fe15-4b50-9d42-20aa5d5ce4f1?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>60</span>
+                </td>
+                <td class="c-cat">
+                    
+                    
+                    <span class="cat-badge common">전체</span>
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지] t1102 OutBlock 필드 추가 공지(9/18)</span>
+              </span>
+                </td>
+                <td class="c-date">2026-09-18</td>
+                <td class="c-views">146</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/eba635bf-cc1c-4931-826d-d2d203c6b15b?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>59</span>
+                </td>
+                <td class="c-cat">
+                    
+                    
+                    <span class="cat-badge common">전체</span>
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지]KRX 애프터마켓 개설 및 NXT 제도 반영으로 인한 업무 일시 중단 안내(9/12)</span>
+              </span>
+                </td>
+                <td class="c-date">2026-09-08</td>
+                <td class="c-views">922</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/893e9427-0cd8-4706-a1d2-b11fd833e2e1?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>58</span>
+                </td>
+                <td class="c-cat">
+                    
+                    
+                    <span class="cat-badge common">전체</span>
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지][필독] 국내주식 TR  필드 추가 공지(9/12)</span>
+              </span>
+                </td>
+                <td class="c-date">2026-09-03</td>
+                <td class="c-views">1,025</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/1dbadb1c-94c4-471e-86c8-1159ec61a0b6?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>57</span>
+                </td>
+                <td class="c-cat">
+                    <span class="cat-badge open">OPEN API</span>
+                    
+                    
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지]OPEN API 시스템 작업 안내</span>
+              </span>
+                </td>
+                <td class="c-date">2026-08-26</td>
+                <td class="c-views">974</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/d9d02f2b-b375-4660-97f6-eb3db78eea4d?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>56</span>
+                </td>
+                <td class="c-cat">
+                    
+                    
+                    <span class="cat-badge common">전체</span>
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지]조건검색 통합시세 전환 및 서비스 이용 일시중단 안내 (8/15)</span>
+              </span>
+                </td>
+                <td class="c-date">2026-08-13</td>
+                <td class="c-views">315</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/68f9e190-6931-494f-a9c7-c68031b49ad1?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>55</span>
+                </td>
+                <td class="c-cat">
+                    
+                    
+                    <span class="cat-badge common">전체</span>
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t">[공지][필독]넥스트레이드(NXT) 프리마켓 상·하한가 주문 한시적 금지 안내</span>
+              </span>
+                </td>
+                <td class="c-date">2026-08-11</td>
+                <td class="c-views">197</td>
+            </tr>
+        
+            <tr hx-target="#noticeDetail"
+                hx-swap="outerHTML" style="cursor:pointer;" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/91134be9-2e38-4c37-b07b-a3a705dcbef9?page=0&amp;tab=">
+                <td class="c-no">
+                    
+                    <span>54</span>
+                </td>
+                <td class="c-cat">
+                    <span class="cat-badge open">OPEN API</span>
+                    
+                    
+                </td>
+                <td class="c-title">
+              <span class="pin">
+                
+                  <!-- 제목 -->
+                <span class="t"> [공지][필독] 시스템 작업으로 인한 전체 서비스 이용 일시 중단 안내 (8/8) - 내용추가</span>
+              </span>
+                </td>
+                <td class="c-date">2026-08-04</td>
+                <td class="c-views">280</td>
+            </tr>
+        
+        </tbody>
+    </table>
+
+    <div class="pagination">
+        <!-- 이전 : 첫페이지에서 비활성화. 링크값도 0 아래로 안내려 가게 고정 -->
+        <button class="page-btn" hx-target="#noticeListWrap"
+                hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=0" disabled="disabled">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"
+                 stroke-linejoin="round">
+                <path d="M15 18l-6-6 6-6"/>
+            </svg>
+        </button>
+
+        <!-- 번호 : 0...totalPages - 1을 돌면서 화면에는 +1로 표시 -->
+        <button class="page-btn  active"
+                hx-target="#noticeListWrap"
+                hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=0">1</button><button class="page-btn"
+                hx-target="#noticeListWrap"
+                hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=1">2</button><button class="page-btn"
+                hx-target="#noticeListWrap"
+                hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=2">3</button><button class="page-btn"
+                hx-target="#noticeListWrap"
+                hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=3">4</button><button class="page-btn"
+                hx-target="#noticeListWrap"
+                hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=4">5</button><button class="page-btn"
+                hx-target="#noticeListWrap"
+                hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=5">6</button>
+
+        <!-- 다음 : 마지막페이지에서 비활성화. 상한도 함께 고정 -->
+        <button class="page-btn" hx-target="#noticeListWrap"
+                hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=1">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"
+                 stroke-linejoin="round">
+                <path d="M9 18l6-6-6-6"/>
+            </svg>
+        </button>
+    </div>
+</div>
+                </div>
+
+                <div class="view-detail" id="viewDetail" :class="{active: view === 'detail'}">
+                    
+                    
+                        <div class="notice-detail" id="noticeDetail">
+    
+    
+
+    
+    
+        <a class="detail-back" href="#" @click.prevent="view = 'list'; window.scrollTo({ top: 0, behavior: 'auto' })"
+           hx-target="#noticeListWrap" hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=0">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                 stroke-linejoin="round">
+                <path d="M19 12H5M11 18l-6-6 6-6"/>
+            </svg>
+            목록으로</a>
+        <div class="detail-head">
+            <div class="detail-badges">
+        
+                
+                    
+                    
+                    <span class="cat-badge common">전체</span>
+                
+            </div>
+            <h1 class="detail-title">[공지] OPEN API 시스템 작업 및 유량제어 시행 안내</h1>
+            <div class="detail-meta">
+        <span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+               stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="18" rx="2"/>
+            <path d="M16 2v4M8 2v4M3 10h18"/>
+          </svg>
+          <span>2026-09-23</span>
+        </span>
+                <span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+               stroke-linejoin="round">
+            <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>조회 <span>134</span></span>
+            </div>
+        </div>
+        <div class="detail-prose"><p>안녕하세요.</p><p><br></p><p>당사 OPEN API 시스템 작업으로 인한 서비스 이용의 일시 제한과 유량제어 도입을 아래와 같이 안내드립니다.</p><p><br></p><p>1. 시스템 작업</p><p>&nbsp; 1) 일시</p><p>&nbsp; &nbsp; - 2026년 9월 27일(일) 12:00 ~ 15:00 (총 3시간)</p><p><br></p><p>&nbsp; 2) 사유</p><p>&nbsp; &nbsp; - 당사 OPEN API 시스템 개선 작업</p><p><br></p><p>2. 유량제어 시행</p><p>&nbsp; * OPEN API 서비스의 과도한 트레픽 유입을 방지하여 고객님께 지속적으로 양질의 서비스를 제공하고자 유량제어를 시행합니다.</p><p><br></p><p>&nbsp; 1) 적용일시</p><p>&nbsp; &nbsp; - 2026년 10월 1일(목)</p><p><br></p><p>&nbsp; 2) 변경내용</p><p>&nbsp; &nbsp; ① 기존</p><p>&nbsp; &nbsp; &nbsp; &nbsp;- 세션 : IP당 20개</p><p>&nbsp; &nbsp; &nbsp; &nbsp;- 구독제한 : 무제한</p><p>&nbsp; &nbsp; ② 변경</p><p>&nbsp; &nbsp; &nbsp; &nbsp;- 세션 : 계좌(앱키)당 3개</p><p>&nbsp; &nbsp; &nbsp; &nbsp;- 구독제한 : 세션당 200개</p><p><br></p><p>&nbsp; ※ 동일 종목의 다른 실시간 구독 경우 개별 구독 적용</p><p>&nbsp; &nbsp; ex) US3(통합체결) 삼성전자 구독 + UH1(통합호가잔량) 삼성전자 구독 의 경우 2건의 구독이 됩니다.</p><p><br></p><p>※ 시스템 작업 사정에 따라 서비스 제한 시간은 변경될 수 있습니다.</p><p><br></p><p>※ 기타 궁금하신 점 있으시면 언제든지 당사 고객만족센터(☎1588-2428)로 연락주시면 성심껏 답변해드리겠으며 항상 더 나은 서비스를 제공할 수 있도록 최선을 다하겠습니다.</p><p><br></p><p>감사합니다.</p></div>
+
+        
+
+        <div class="detail-nav">
+            
+            <div class="detail-nav__row disabled">
+        <span class="detail-nav__dir"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                           stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 15l-6-6-6 6"/>
+          </svg>이전 글</span>
+                <span class="detail-nav__t">최신 글입니다</span>
+            </div>
+            <div class="detail-nav__row" hx-target="#noticeDetail" hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001/posts/cbdb2679-f26e-46a8-a0f6-79ae9a801903?tab=&amp;page=0">
+        <span class="detail-nav__dir"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                                           stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 9l6 6 6-6"/>
+          </svg>다음 글</span>
+                <span class="detail-nav__t">[공지] LS증권 API 투자전략센터 오픈 안내</span>
+            </div>
+            
+        </div>
+
+        <div class="detail-foot">
+            <button class="btn btn-primary btn-list"
+                    @click="view = 'list'; window.scrollTo({ top: 0, behavior: 'auto' })"
+                    hx-target="#noticeListWrap" hx-swap="outerHTML" hx-get="/community/10000000-0000-0011-0000-000000000001?tab=&amp;page=0">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                     stroke-linejoin="round">
+                    <path d="M3 6h18M3 12h18M3 18h18"/>
+                </svg>
+                목록으로
+            </button>
+        </div>
+</div>
+                    
+                    
+                </div>
+            </div>
+        </section>
+    </main>
+</div>
+        </main>
+
+        <!-- Footer (hideFooter=true인 전체화면 페이지에서는 렌더하지 않음) -->
+        <!-- th:if와 th:replace를 같은 요소에 두면 th:replace가 먼저 처리되어 조건이 무시되므로 th:block으로 분리 -->
+        
+            <footer>
+  <footer class="footer footer--simple">
+    <div class="container footer--simple__inner">
+      <a class="logo" href="/intro" aria-label="API 투자전략센터 홈">
+        <img class="logo__brand logo__brand--dark" src="/renewal/assets/logo-ls-white-fefe09fc3e936555993fed90062c24b7.svg" alt="LS증권" />
+        <img class="logo__brand logo__brand--light" src="/renewal/assets/logo-ls-default-0f8ba4140e41dd788e9480f2f48eef5d.svg" alt="LS증권" />
+        <span class="logo__div"></span>
+        <span class="logo__service">API 투자전략센터</span>
+      </a>
+      <p class="footer--simple__tagline">잠들지 않는 초고속 자동 주문 API로 당신의 투자 로직을 24시간 빈틈없이 실행합니다.</p>
+      <div class="footer--simple__bottom">
+        <small>© 2026 LS증권 (LS Securities). All rights reserved.</small>
+        
+        <div class="footer__legal">
+          <a href="https://ir.ls-sec.co.kr/companykor/index.jsp" target="_blank" rel="noopener">회사소개</a>
+          <a href="https://www.ls-sec.co.kr/guide/agreement/INAgreement.jsp?content_no=90266"
+             target="_blank" rel="noopener" data-footer-popup="LSFooterPrivacy">개인정보처리방침</a>
+          <a href="https://www.ls-sec.co.kr/guide/agreement/INAgreement.jsp?content_no=3643"
+             target="_blank" rel="noopener" data-footer-popup="LSFooterTerms">이용약관</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  
+  <script>
+    (function () {
+      var W = 920, H = 700;
+      document.addEventListener("click", function (e) {
+        var el = e.target;
+        if (!el || !el.closest) return;
+        var a = el.closest("a[data-footer-popup]");
+        if (!a) return;
+        // 부모 창 기준 가운데(다중 모니터 대응)
+        var baseX = window.screenLeft !== undefined ? window.screenLeft : window.screenX;
+        var baseY = window.screenTop !== undefined ? window.screenTop : window.screenY;
+        var baseW = window.outerWidth || screen.width;
+        var baseH = window.outerHeight || screen.height;
+        var features = "width=" + W + ",height=" + H +
+                       ",left=" + Math.round(baseX + Math.max(0, (baseW - W) / 2)) +
+                       ",top=" + Math.round(baseY + Math.max(0, (baseH - H) / 3)) +
+                       ",resizable=yes,scrollbars=yes";
+        var win = window.open(a.href, a.getAttribute("data-footer-popup"), features);
+        // 창이 막히면 막지 않고 둔다 — 링크의 target 이 새 탭으로 연다.
+        if (!win) return;
+        e.preventDefault();
+        try { win.focus(); } catch (err) {}
+      });
+    })();
+  </script>
+</footer>
+        
+
+        <!-- API 키 설정 모달 (마크업은 프래그먼트, 동작은 auth.js) — 트리거가 공용 GNB에 있어 전 페이지 공통 -->
+
+        
+        <div class="axm axpop" id="lsPopup" aria-hidden="true">
+            
+            <div class="axm__bd" data-popup-close data-popup-backdrop></div>
+            <div class="axpop__win" role="dialog" aria-modal="true" aria-label="팝업">
+                <button class="axpop__x" type="button" data-popup-close aria-label="닫기"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+                
+                <iframe class="axpop__frame" title="팝업"
+                        allow="loopback-network; local-network"></iframe>
+                <div class="axpop__body"></div>
+            </div>
+        </div>
+
+        <!-- 공용: 사이트 크롬(테마·GNB·드로어·reveal) + 공용 유틸 -->
+        <script src="/renewal/js/common-b57f5eb3eece172f35d979a71b691a80.js"></script>
+        <!-- 팝업 껍데기 제어 (기능 무관) -->
+        <script src="/renewal/js/popup-2aff71624f0c94b71de107a9b0ea6d70.js"></script>
+        
+        <script src="/renewal/js/auth-edc574553d0a85cb6c7bd5116ca953c3.js"></script>
+        <script src="/renewal/js/chatbot-987fc64aa68ec5f2711ecda09059503b.js"></script>
+        <script src="/renewal/js/guide-menu-9236fd210a0999aa6db39f78077c275c.js"></script>
+
+        
+    <script>
+        /* =========================================================================
+           공지사항 — htmx가 데이터 요청/DOM 교체를, Alpine.js가 목록/상세 뷰 전환을 담당한다.
+           뷰 전환용 x-data/@click은 위 마크업(#noticeApp)에 선언돼 있고, htmx로 새로 들어온
+           마크업 안의 @click도 Alpine이 자동으로 바인딩한다.
+           코드 복사·첨부파일 다운로드는 document 위임 리스너로 처리한다.
+           copyToClipboard/flashCopied/mockDownload는 common.js의 공통 유틸이다.
+           ========================================================================= */
+        (function () {
+            "use strict";
+
+            // 코드블록 구문 강조 — 상세는 htmx로 로드되므로, 매 afterSwap마다 아직 강조 안 된 <pre>만 색칠한다.
+            // (서버는 순수 텍스트 <pre data-lang>만 내려주고, 색은 common.js의 공용 window.highlight가 입힌다.)
+            function highlightCode() {
+                if (!window.highlight) return;
+                document.querySelectorAll(".codeblock__body pre[data-lang]:not([data-hl])").forEach(function (pre) {
+                    pre.setAttribute("data-hl", "1");
+                    pre.innerHTML = window.highlight(pre.textContent, pre.getAttribute("data-lang"));
+                });
+            }
+
+            document.body.addEventListener("htmx:afterSwap", highlightCode);
+            document.addEventListener("DOMContentLoaded", highlightCode);
+
+            document.addEventListener("click", function (e) {
+                var copyBtn = e.target.closest(".copy-btn");
+                if (copyBtn) {
+                    var body = copyBtn.closest(".codeblock").querySelector(".codeblock__body");
+                    copyToClipboard(body.innerText.trim(), function () {
+                        flashCopied(copyBtn);
+                    });
+                    return;
+                }
+
+                var attBtn = e.target.closest("[data-att]");
+                if (attBtn) {
+                    var name = attBtn.getAttribute("data-att");
+                    mockDownload(name.replace(/\.[^.]+$/, "") + ".txt", "LS증권 공지 첨부파일 (데모): " + name);
+                    attBtn.classList.add("done");
+                    var o2 = attBtn.innerHTML;
+                    attBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>완료';
+                    setTimeout(function () {
+                        attBtn.classList.remove("done");
+                        attBtn.innerHTML = o2;
+                    }, 1800);
+                }
+            });
+        })();
+    </script>
+    <style>
+        /* Alpine 초기화 전 원시 마크업이 노출되는 것을 막는다 */
+        [x-cloak] {
+            display: none !important;
+        }
+
+        /* htmx 표준 로딩 표시 패턴: 요청 중에만 .htmx-request가 붙어 보이게 한다 */
+        .htmx-indicator {
+            opacity: 0;
+            transition: opacity 120ms ease;
+        }
+
+        .htmx-request.htmx-indicator,
+        .htmx-request .htmx-indicator {
+            opacity: 1;
+        }
+
+        .notice-loading {
+            position: absolute;
+            inset: 0;
+            background: color-mix(in srgb, var(--bg, #0a0e18) 55%, transparent);
+            z-index: 2;
+            pointer-events: none;
+        }
+
+        /* 로딩 중에만 클릭을 막는다(평상시 .notice-loading은 pointer-events:none 이어야 한다). */
+        .notice-loading.htmx-request,
+        .htmx-request .notice-loading {
+            pointer-events: auto;
+        }
+
+        .view-list {
+            position: relative;
+        }
+    </style>
+
+    </body>
+</html>

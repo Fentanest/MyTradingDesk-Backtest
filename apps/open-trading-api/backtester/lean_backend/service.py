@@ -1,0 +1,1977 @@
+"""LEAN 실행 오케스트레이션과 Track D/P4b 저장 경로 계약.
+
+지수 정본은 ``DATA_ROOT/candle-store/index`` exact overlay에서만 읽는다.
+종전 ``DATA_ROOT/index`` fallback은 호스트 ``data/candle-store/index``와 분리된
+컨테이너 전용 사본을 만들 수 있어 기각한다.
+
+P4b 결론: 주식·지수의 확정 과거는 ``HistoricalCandleStore``만 읽는다.
+Postgres/context cache, LEAN 전용 파일 캐시, gateway broker chart를 순차 폴백하던
+경로는 부분 범위를 정상 데이터로 위장하고 single-writer를 깨므로 기각했다.
+
+P4c 결론: E4-DISP 전수 처분을 통과해 남아 있던 ``ContextCacheClient`` 생성자
+호환성도 제거했다. 다시 폴백을 연결하면 단일 리더 계약을 깨므로 기각한다.
+N7-D: Read both legacy six-column and v2 ten-column rows. Restrict numeric
+parsing to OHLCV so provenance columns cannot hide valid history.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import shutil
+import time
+import zipfile
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+import httpx
+import pandas as pd
+import yaml
+from kis_backtest.codegen.generator import (
+    CodeGenConfig,
+    LeanCodeGenerator,
+    collect_series_refs,
+    resolve_runtime_benchmark_targets,
+)
+from kis_backtest.file.loader import StrategyFileLoader, StrategyYamlLoader
+from kis_backtest.lean.executor import LeanExecutor, LeanRun
+from kis_backtest.lean.project_manager import LeanProject
+from kis_backtest.lean.result_formatter import parse_lean_value
+from kis_backtest.models.market_data import Bar, IndexBar
+
+from . import shared_metrics
+from .gateway_client import GatewayClient
+from .historical_store import CandleStoreError, HistoricalCandleStore
+from .historical_support import validate_historical_sources, validate_session_source
+from .jobs import JobStore
+from .schemas import BacktestRunRequest
+from .strategy_support import (
+    collect_lean_unsupported_strategy_features,
+    validate_lean_document,
+)
+
+LEAN_RAW_BASE = "https://raw.githubusercontent.com/QuantConnect/Lean/master/Data"
+KIS_MASTER_URLS = {
+    "kospi": "https://new.real.download.dws.co.kr/common/master/kospi_code.mst.zip",
+    "kosdaq": "https://new.real.download.dws.co.kr/common/master/kosdaq_code.mst.zip",
+}
+
+
+class LeanBacktestError(RuntimeError):
+    """Raised when the Lean backtest flow fails in a user-facing way."""
+
+
+def validate_lean_market_context(request: BacktestRunRequest) -> None:
+    # Match the gateway's existing market/venue/session Rust-only routing set.
+    # Explicit LEAN and direct service requests must not relabel KRX/regular bars.
+    if (request.market.strip().lower() == "us"
+            or request.venue.strip().lower() in {"nxt", "unified"}
+            or request.session.strip().upper() in {"NX", "UN"}):
+        raise LeanBacktestError(
+            "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
+            f"request.market={request.market}, venue={request.venue}, session={request.session}; "
+            "이 전략은 Rust 재생 엔진으로 실행하세요."
+        )
+
+
+@dataclass(frozen=True)
+class JobWorkspace:
+    root: Path
+    data_dir: Path
+    project_dir: Path
+    output_dir: Path
+
+
+def detect_market(symbols: list[str]) -> str:
+    normalized = [symbol.strip().upper() for symbol in symbols if symbol.strip()]
+    if normalized and all(
+        symbol.isdigit() and len(symbol) == 6 for symbol in normalized
+    ):
+        return "krx"
+    if normalized and all(
+        symbol.isascii()
+        and not (symbol.isdigit() and len(symbol) == 6)
+        and symbol.replace(".", "").replace("-", "").isalnum()
+        for symbol in normalized
+    ):
+        return "us"
+    raise LeanBacktestError(
+        "혼합 시장(symbol 형식)이 감지되었습니다. 같은 시장 종목만 함께 백테스트하세요."
+    )
+
+
+def build_backtest_assumptions(
+    request: BacktestRunRequest, market: str
+) -> dict[str, Any]:
+    """Cross-engine result contract for the market data actually executed."""
+    return {
+        "symbols": request.symbols,
+        "start_date": request.start_date,
+        "end_date": request.end_date,
+        "interval": request.interval,
+        "market": "us" if market == "us" else "kr",
+        # LEAN's US path is regular-session data. Do not echo a stale/default
+        # request token as though it changed the data that actually ran.
+        "session": "regular" if market == "us" else "J",
+        "venue": "us" if market == "us" else "krx",
+        "initial_capital": request.initial_capital,
+        "commission_rate": request.commission_rate,
+        "tax_rate": request.tax_rate,
+        "slippage": request.slippage,
+        "fee_schedule": "user_explicit_rates",
+        "max_volume_participation_pct": None,
+        "fill_model": "quantconnect_lean",
+        "portfolio_allocation": "single_series",
+        "rebalance_every_bars": None,
+        "membership_mode": "off",
+    }
+
+
+from kis_backtest.codegen.krx_ticks import load_krx_instruments
+
+
+def load_krx_symbol_markets(data_root: Path, symbols: list[str]) -> dict[str, str]:
+    """beta/alpha auto 해석용 KOSPI/KOSDAQ 원장. 없으면 추측하지 않는다."""
+    path = data_root / "shared" / "catalog" / "kr" / "symbols.json"
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        rows = []
+    wanted = {symbol.strip().upper() for symbol in symbols}
+    return {
+        str(row.get("code", "")).strip().upper(): str(row.get("market", ""))
+        .strip()
+        .upper()
+        for row in rows
+        if isinstance(row, dict) and str(row.get("code", "")).strip().upper() in wanted
+    }
+
+
+INTRADAY_INTERVAL_MINUTES = {
+    "1m": 1,
+    "3m": 3,
+    "5m": 5,
+    "10m": 10,
+    "15m": 15,
+    "30m": 30,
+    "60m": 60,
+    "120m": 120,
+    "240m": 240,
+}
+
+
+def scan_corporate_event_jumps(bars, symbol: str) -> list[str]:
+    """감자·재상장 점프 경고 — Rust `scan_corporate_event_jumps` 와 같은 규칙.
+
+    인접 종가가 0.5x~2.0x 를 벗어나면 정상 가격 변동일 수 없다(상하한가 ±30%).
+    실측: 2026년에만 66건 — 원소스와 일치하는 정상 데이터지만, 가격만 보는
+    백테스트는 그 점프를 손익으로 오인한다(예: 011330 518→4,640, 9:1 감자를
+    +800% 수익으로). 결과를 조작하지 않고 "신뢰 불가"를 명시한다.
+    """
+    warnings: list[str] = []
+    prev = None
+    for bar in bars:
+        close = float(bar.close)
+        if close <= 0:
+            prev = None
+            continue
+        if prev:
+            ratio = close / prev
+            if ratio < 0.5 or ratio > 2.0:
+                day = bar.time.strftime("%Y-%m-%d")
+                warnings.append(
+                    f"{symbol} {day} 인접 종가 x{ratio:.2f} 점프(감자/재상장 추정) — "
+                    f"이 구간을 걸친 수익률은 신뢰할 수 없습니다"
+                )
+        prev = close
+    return warnings
+
+
+# 국장 지수 계열 이름 → KIS 지수코드. Rust `domestic_index_code_for_target` ·
+# `normalize_series_target` 과 같은 매핑이어야 두 엔진이 같은 지수를 본다.
+DOMESTIC_INDEX_CODES = {
+    "kospi": "0001",
+    "kosdaq": "1001",
+    "kospi200": "2001",
+}
+
+# 보조 일봉 계열 워밍업(달력일). 분봉 주 구독의 프리롤은 분봉 봉수로 재기
+# 때문에 일봉 지표에는 턱없이 모자라다 — 별도로 넉넉히 잡는다.
+# Rust `data_loader::warmup_span_secs(CandleInterval::Daily)` 와 같은 값이다.
+AUX_DAILY_WARMUP_DAYS = 400
+
+DAILY_INTERVAL_RULES = {
+    "1d": None,
+    "1w": "W-FRI",
+    "1mo": "ME",
+    "1y": "YE",
+}
+
+
+def warmup_start_date(start_date: date, warmup_bars: int, interval: str) -> date:
+    """워밍업 봉수를 **달력일**로 환산한 데이터 시작일.
+
+    거래일은 달력일의 약 70%(주말·휴장) 이므로 넉넉히 잡는다. 넘치게 실어도
+    `SetStartDate` 이후부터만 매매하므로 결과에 영향이 없고, 모자라면 死구간이
+    그대로 남는다 — 넘치는 쪽이 안전하다.
+
+    분봉은 하루 약 380봉이라 봉수를 거래일로 먼저 나눈다.
+    """
+    if is_daily_interval(interval):
+        bars_per_day = 1.0
+    else:
+        minutes = interval_to_minutes(interval)
+        bars_per_day = max(1.0, 380.0 / minutes)
+    trading_days = warmup_bars / bars_per_day
+    # 코드젠이 `SetWarmUp(timedelta(days=warmup*1.6+14))` 로 요구하는 기간보다
+    # 데이터가 짧으면 워밍업이 그만큼 비어 死구간이 남는다. 더 넉넉히 싣는다.
+    return start_date - timedelta(days=int(trading_days * 1.8) + 30)
+
+
+def strategy_warmup_bars(strategy_yaml: str, param_overrides: dict[str, Any] | None = None) -> int:
+    """전략이 쓰는 지표 중 가장 긴 period + 여유.
+
+    지표는 과거 N봉이 있어야 값이 나온다. 백테스트 구간 캔들만 넣으면
+    **구간 앞머리가 통째로 死구간**이 된다 — ROC(60) 이면 첫 60거래일이
+    신호를 못 낸다. 사용자는 5개월을 백테스트했다고 보는데 실제로는 2개월만
+    돈 셈이고, 그 경계에서 엔진마다 판정이 갈린다.
+
+    그래서 요청 구간보다 이만큼 **앞선 봉을 미리 먹인다**(워밍업 프리롤).
+    미래를 훔쳐보는 게 아니다 — 실제 트레이더도 시작일에 그 이전 차트를
+    보고 있다. 오히려 안 먹이는 쪽이 비현실적이다.
+
+    코드젠(`generator.py`)의 warmup 산출과 같은 규칙(period + 5, 최소 30)을
+    쓴다. 두 값이 갈리면 LEAN 이 요구하는 워밍업만큼 데이터가 안 실린다.
+    """
+    try:
+        doc = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
+    except Exception:
+        return 30
+    from kis_backtest.core.param_resolver import resolve_document
+    doc, _ = resolve_document(doc, param_overrides)
+    strategy = doc.get("strategy") or {}
+    params = strategy.get("params") or {}
+
+    def resolve(value: Any) -> int | None:
+        # `$lookback` 처럼 파라미터 참조면 기본값을 따라간다.
+        if isinstance(value, str) and value.startswith("$"):
+            spec = params.get(value[1:])
+            if isinstance(spec, dict):
+                value = spec.get("default")
+            else:
+                value = spec
+        if isinstance(value, bool):
+            return None
+        return value if isinstance(value, int) else None
+
+    longest = 0
+    for indicator in strategy.get("indicators") or []:
+        for key, raw in (indicator.get("params") or {}).items():
+            if "period" not in key and key not in {"lookback", "length", "window"}:
+                continue
+            resolved = resolve(raw)
+            if resolved and resolved > longest:
+                longest = resolved
+    # +5 는 코드젠과 동일한 여유. 교차 판정은 직전 값이 하나 더 필요하다.
+    return max(30, longest + 5)
+
+
+def normalize_interval(interval: str) -> str:
+    normalized = interval.strip().lower() or "1d"
+    aliases = {
+        "minute": "1m",
+        "min": "1m",
+        "intraday": "1m",
+        "daily": "1d",
+        "day": "1d",
+        "weekly": "1w",
+        "week": "1w",
+        "monthly": "1mo",
+        "month": "1mo",
+        "yearly": "1y",
+        "year": "1y",
+    }
+    return aliases.get(normalized, normalized)
+
+
+def is_daily_interval(interval: str) -> bool:
+    return normalize_interval(interval) in DAILY_INTERVAL_RULES
+
+
+def validate_lean_strategy(strategy_yaml: str, param_overrides=None) -> None:
+    try:
+        unsupported = collect_lean_unsupported_strategy_features(strategy_yaml, param_overrides)
+    except (yaml.YAMLError, ValueError) as exc:
+        raise LeanBacktestError(str(exc)) from exc
+    if unsupported:
+        raise LeanBacktestError(
+            "LEAN 시작 전 거부: " + "; ".join(unsupported)
+            + ". 이 전략은 Rust 재생 엔진으로 실행하세요 (Rust 재생으로 실행)."
+            + " 역사 재현 불가 사건·형성 봉은 Rust에서도 완성봉 조건으로 변경해야 합니다."
+        )
+
+
+def interval_to_minutes(interval: str) -> int:
+    normalized = normalize_interval(interval)
+    if normalized in INTRADAY_INTERVAL_MINUTES:
+        return INTRADAY_INTERVAL_MINUTES[normalized]
+    raise LeanBacktestError(f"지원하지 않는 분봉 interval 입니다: {interval}")
+
+
+def resample_daily_bars(bars: list[Bar], interval: str) -> list[Bar]:
+    normalized = normalize_interval(interval)
+    if normalized == "1d":
+        return sorted(bars, key=lambda item: item.time)
+    if not bars:
+        return []
+    rule = DAILY_INTERVAL_RULES.get(normalized)
+    if not rule:
+        raise LeanBacktestError(f"지원하지 않는 일봉 계열 interval 입니다: {interval}")
+    frame = pd.DataFrame(
+        [
+            {
+                "time": bar.time,
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "volume": bar.volume,
+            }
+            for bar in bars
+        ]
+    ).set_index("time")
+    resampled = (
+        frame.sort_index()
+        .resample(rule, label="right", closed="right")
+        .agg(
+            {
+                "open": "first",
+                "high": "max",
+                "low": "min",
+                "close": "last",
+                "volume": "sum",
+            }
+        )
+        .dropna(subset=["open", "high", "low", "close"])
+    )
+    aggregated: list[Bar] = []
+    for timestamp, row in resampled.iterrows():
+        aggregated.append(
+            Bar(
+                time=timestamp.to_pydatetime(),
+                open=float(row["open"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                close=float(row["close"]),
+                volume=int(row["volume"]),
+            )
+        )
+    return aggregated
+
+
+def resample_bars(bars: list[Bar], interval: str) -> list[Bar]:
+    normalized = normalize_interval(interval)
+    if normalized == "1m":
+        return sorted(bars, key=lambda item: item.time)
+    if not bars:
+        return []
+    freq = f"{interval_to_minutes(normalized)}min"
+    frame = pd.DataFrame(
+        [
+            {
+                "time": bar.time,
+                "open": bar.open,
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+                "volume": bar.volume,
+            }
+            for bar in bars
+        ]
+    ).set_index("time")
+    resampled = (
+        frame.sort_index()
+        .resample(freq, label="right", closed="right")
+        .agg(
+            {
+                "open": "first",
+                "high": "max",
+                "low": "min",
+                "close": "last",
+                "volume": "sum",
+            }
+        )
+        .dropna(subset=["open", "high", "low", "close"])
+    )
+    aggregated: list[Bar] = []
+    for timestamp, row in resampled.iterrows():
+        aggregated.append(
+            Bar(
+                time=timestamp.to_pydatetime(),
+                open=float(row["open"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                close=float(row["close"]),
+                volume=int(row["volume"]),
+            )
+        )
+    return aggregated
+
+
+def write_equity_csv(
+    bars: list[Bar],
+    destination: Path,
+    *,
+    daily: bool,
+    market: str,
+) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    for bar in sorted(bars, key=lambda item: item.time):
+        if daily:
+            stamp = bar.time.strftime("%Y%m%d")
+        else:
+            stamp = bar.time.strftime("%Y%m%d %H:%M")
+        if market == "krx":
+            open_value = int(round(bar.open))
+            high_value = int(round(bar.high))
+            low_value = int(round(bar.low))
+            close_value = int(round(bar.close))
+        else:
+            open_value = round(float(bar.open), 4)
+            high_value = round(float(bar.high), 4)
+            low_value = round(float(bar.low), 4)
+            close_value = round(float(bar.close), 4)
+        lines.append(
+            f"{stamp},{open_value},{high_value},{low_value},{close_value},{int(bar.volume)}"
+        )
+    destination.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+def write_index_csv(index_bars: list[IndexBar], destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("w", encoding="utf-8") as handle:
+        for bar in sorted(index_bars, key=lambda item: item.time):
+            handle.write(bar.to_lean_csv_line() + "\n")
+
+
+def read_cached_daily_equity(path: Path) -> list[Bar]:
+    if not path.exists():
+        return []
+    bars: list[Bar] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        columns = line.split(",")
+        if len(columns) < 6:
+            continue
+        bars.append(
+            Bar(
+                time=datetime.strptime(columns[0], "%Y%m%d"),
+                open=float(columns[1]),
+                high=float(columns[2]),
+                low=float(columns[3]),
+                close=float(columns[4]),
+                volume=int(float(columns[5])),
+            )
+        )
+    return bars
+
+
+def read_cached_minute_equity(path: Path) -> list[Bar]:
+    if not path.exists():
+        return []
+    bars: list[Bar] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        columns = line.split(",")
+        if len(columns) < 6:
+            continue
+        bars.append(
+            Bar(
+                time=datetime.strptime(columns[0], "%Y%m%d %H:%M"),
+                open=float(columns[1]),
+                high=float(columns[2]),
+                low=float(columns[3]),
+                close=float(columns[4]),
+                volume=int(float(columns[5])),
+            )
+        )
+    return bars
+
+
+def read_cached_daily_index(path: Path) -> list[IndexBar]:
+    if not path.exists():
+        return []
+    bars: list[IndexBar] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        columns = line.split(",")
+        if len(columns) < 6:
+            continue
+        bars.append(
+            IndexBar(
+                time=datetime.strptime(columns[0], "%Y%m%d"),
+                open=float(columns[1]),
+                high=float(columns[2]),
+                low=float(columns[3]),
+                close=float(columns[4]),
+                volume=int(float(columns[5])),
+            )
+        )
+    return bars
+
+
+def extract_zip_first_member(content: bytes) -> bytes:
+    try:
+        with zipfile.ZipFile(BytesIO(content)) as archive:
+            for name in archive.namelist():
+                return archive.read(name)
+    except zipfile.BadZipFile:
+        return content
+    return b""
+
+
+def parse_krx_master_bytes(content: bytes, exchange: str) -> list[dict[str, str]]:
+    symbols: list[dict[str, str]] = []
+    for line_bytes in content.splitlines():
+        if len(line_bytes) < 61:
+            continue
+        code = line_bytes[0:9].decode("euc-kr", errors="ignore").strip()
+        name = line_bytes[21:61].decode("euc-kr", errors="ignore").strip()
+        if len(code) > 6:
+            code = code[-6:]
+        if code and name and code.isdigit():
+            symbols.append(
+                {
+                    "code": code,
+                    "name": name,
+                    "exchange": exchange,
+                }
+            )
+    return symbols
+
+
+def append_krx_symbol_properties(path: Path, symbols: list[dict[str, str]]) -> int:
+    preserved_lines: list[str] = []
+    krx_by_code: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            if not line.startswith("krx,"):
+                preserved_lines.append(line)
+                continue
+            columns = line.split(",")
+            if len(columns) > 1 and columns[1] not in krx_by_code:
+                krx_by_code[columns[1]] = line
+
+    existing_count = len(krx_by_code)
+    for symbol in symbols:
+        code = symbol["code"]
+        if code in krx_by_code:
+            continue
+        krx_by_code[code] = f"krx,{code},equity,{symbol['name']},KRW,1,1,1,{code},1,1,1"
+
+    rewritten = preserved_lines + list(krx_by_code.values())
+    path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+    return len(krx_by_code) - existing_count
+
+
+def ensure_runtime_support_files(data_dir: Path) -> None:
+    """Lean 런타임이 기대하는 최소 보조 데이터 경로를 보장"""
+    interest_rate_dir = data_dir / "alternative" / "interest-rate" / "usa"
+    interest_rate_dir.mkdir(parents=True, exist_ok=True)
+    interest_rate_file = interest_rate_dir / "interest-rate.csv"
+    if not interest_rate_file.exists() or interest_rate_file.stat().st_size == 0:
+        interest_rate_file.write_text(
+            "DATE,PCREDIT8\n2000-01-01,0.00\n",
+            encoding="utf-8",
+        )
+
+    for path in [
+        data_dir / "equity" / "usa" / "map_files",
+        data_dir / "equity" / "usa" / "factor_files",
+        data_dir / "equity" / "krx" / "map_files",
+        data_dir / "equity" / "krx" / "factor_files",
+    ]:
+        path.mkdir(parents=True, exist_ok=True)
+
+
+class LeanBacktestService:
+    def __init__(
+        self,
+        *,
+        gateway: GatewayClient,
+        jobs: JobStore,
+        workspace_root: Path,
+        data_root: Path,
+        timeout_seconds: int = 900,
+        image_pull_timeout_seconds: int = 1800,
+        max_concurrent_runs: int = 2,
+        candle_store: HistoricalCandleStore | None = None,
+    ) -> None:
+        self.gateway = gateway
+        # 데스크·워치봇이 쓰는 파일 캔들 스토어. 일봉 40년치, 1분봉 1년치가
+        # 이미 쌓여 있어 **일봉이든 분봉이든 여기가 1차 소스**다.
+        self.candle_store = candle_store or HistoricalCandleStore(
+            data_root,
+            os.environ.get("CORE_ENGINE_URL", "http://core-engine:2998"),
+        )
+        self.jobs = jobs
+        self.workspace_root = workspace_root
+        self.data_root = data_root
+        self.timeout_seconds = timeout_seconds
+        self.image_pull_timeout_seconds = image_pull_timeout_seconds
+        self.max_concurrent_runs = max(1, min(int(max_concurrent_runs), 8))
+        self.support_cache_root = self.workspace_root / "_support_cache"
+        self._lean_runtime_lock = asyncio.Lock()
+        self._lean_run_semaphore = asyncio.Semaphore(self.max_concurrent_runs)
+        self._stale_cleanup_done = False
+
+    async def submit(self, request: BacktestRunRequest) -> str:
+        strategy_yaml = await self._resolve_yaml(request)
+        try:
+            # 계약 1.2: 문서 오류 → LEAN_PROTECT_LEDGER_UNSUPPORTED 가 다른 LEAN 수용 검사보다 먼저.
+            validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
+        except (yaml.YAMLError, ValueError) as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        validate_lean_market_context(request)
+        try:
+            has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
+            validate_session_source(request, has_session, detect_market(request.symbols))
+        except (yaml.YAMLError, ValueError) as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        validate_lean_strategy(strategy_yaml, request.param_overrides)
+        from kis_backtest.core.risk_policy import resolve_policy, validate_policy
+        from kis_backtest.file.loader import StrategyYamlLoader
+        risk_document = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
+        risk_request = request.model_dump(exclude_none=True)
+        risk_policy = resolve_policy(risk_document, risk_request)
+        try:
+            validate_policy(risk_policy, request.interval)
+        except ValueError as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        if detect_market(request.symbols) == "krx":
+            try:
+                load_krx_instruments(self.data_root, request.symbols, request.start_date, request.end_date)
+            except ValueError as exc:
+                raise LeanBacktestError("LEAN_MARKET_CONTEXT_UNSUPPORTED: " + str(exc)) from exc
+        # Pin the checked saved document; the background job must execute these bytes.
+        request = request.model_copy(update={"yaml_content": strategy_yaml})
+        strategy_name = request.strategy_id.strip() or "custom_yaml"
+        job_id = f"lean-{datetime.now(UTC).strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:8]}"
+        await self.jobs.create(
+            job_id=job_id,
+            strategy_name=strategy_name,
+            symbols=request.symbols,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            interval=request.interval,
+        )
+        asyncio.create_task(self._run_job(job_id, request))
+        return job_id
+
+    async def get_jobs(self) -> list[dict[str, Any]]:
+        return await self.jobs.list()
+
+    async def get_status(self, job_id: str) -> dict[str, Any] | None:
+        job = await self.jobs.get(job_id)
+        return None if job is None else job.snapshot()
+
+    async def get_result(self, job_id: str) -> dict[str, Any] | None:
+        job = await self.jobs.get(job_id)
+        if job is None:
+            return None
+        return job.result
+
+    async def delete(self, job_id: str) -> bool:
+        deleted = await self.jobs.delete(job_id)
+        if deleted is None:
+            return False
+        shutil.rmtree(self._job_workspace_root(job_id), ignore_errors=True)
+        return True
+
+    async def _run_job(self, job_id: str, request: BacktestRunRequest) -> None:
+        try:
+            await self.jobs.update(
+                job_id, state="running", progress=5, append_log="job started"
+            )
+            result = await self._perform_backtest(job_id, request)
+            await self.jobs.update(
+                job_id,
+                state="completed",
+                progress=100,
+                result=result,
+                strategy_name=result.get("strategy_name"),
+                append_log="job completed",
+            )
+        except Exception as exc:
+            await self.jobs.update(
+                job_id,
+                state="failed",
+                progress=100,
+                error=str(exc),
+                append_log=f"job failed: {exc}",
+            )
+
+    async def _perform_backtest(
+        self, job_id: str, request: BacktestRunRequest
+    ) -> dict[str, Any]:
+        validate_lean_market_context(request)
+        # Phase-0 profiling: per-stage wall-clock so the real bottleneck (LEAN cold
+        # start vs data prep vs codegen vs report) is measured on each run and surfaced
+        # in the job log + result.stage_timings.
+        timings: dict[str, float] = {}
+        _t0 = time.perf_counter()
+        _stage = _t0
+        start_date = date.fromisoformat(request.start_date)
+        end_date = date.fromisoformat(request.end_date)
+        market = detect_market(request.symbols)
+        strategy_yaml = await self._resolve_yaml(request)
+        try:
+            validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
+        except (yaml.YAMLError, ValueError) as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        try:
+            has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
+            validate_session_source(request, has_session, detect_market(request.symbols))
+        except (yaml.YAMLError, ValueError) as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        validate_lean_strategy(strategy_yaml, request.param_overrides)
+        from kis_backtest.core.risk_policy import (
+            apply_request,
+            resolve_policy,
+            validate_policy,
+        )
+        from kis_backtest.file.loader import StrategyYamlLoader
+        risk_document = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
+        risk_request = request.model_dump(exclude_none=True)
+        risk_policy = resolve_policy(risk_document, risk_request)
+        try:
+            validate_policy(risk_policy, request.interval)
+        except ValueError as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        await self.jobs.update(job_id, progress=15, append_log="strategy yaml resolved")
+
+        effective_yaml = yaml.safe_dump(apply_request(risk_document, risk_request), allow_unicode=True)
+        schema = await asyncio.to_thread(
+            StrategyFileLoader.load_schema_with_params,
+            effective_yaml,
+            request.param_overrides or {},
+        )
+        from kis_backtest.core.schema import RiskSchema
+        schema.risk = schema.risk or RiskSchema()
+        schema.risk.policy = risk_policy
+        from kis_backtest.codegen.generator import validate_daily_moving_average_periods
+        validate_daily_moving_average_periods(schema, request.interval)
+        strategy_name = (
+            getattr(schema, "name", None)
+            or getattr(schema, "id", None)
+            or request.strategy_id
+            or "custom_yaml"
+        )
+        await self.jobs.update(
+            job_id,
+            strategy_name=strategy_name,
+            append_log=f"strategy parsed: {strategy_name}",
+        )
+
+        workspace = await asyncio.to_thread(self._prepare_workspace, job_id)
+        await self.jobs.update(job_id, progress=25, append_log="workspace prepared")
+        await self.jobs.update(
+            job_id, progress=30, append_log="support files sync started"
+        )
+        await self._prepare_support_files(workspace)
+        await self.jobs.update(job_id, progress=35, append_log="support files ready")
+        timings["prepare"] = time.perf_counter() - _stage
+        _stage = time.perf_counter()
+
+        # 워밍업 프리롤 — 요청 구간보다 앞선 봉을 함께 실어야 지표가 첫날부터
+        # 익어 있다. `SetWarmUp` 은 코드젠이 이미 emit 하고 있었지만 CSV 에
+        # 그 구간 데이터가 없어 **무효화된 상태**였다.
+        warmup_bars = strategy_warmup_bars(strategy_yaml, request.param_overrides)
+        data_start_date = warmup_start_date(start_date, warmup_bars, request.interval)
+
+        # 전략이 참조하는 (계열 대상, 주기). 코드젠과 **같은 함수**를 써야
+        # "코드는 코스피 일봉을 보는데 워크스페이스엔 그 CSV 가 없다" 가 안 된다.
+        series_refs = [(target, normalize_interval(request.interval) if tf == "context" else tf)
+                       for target, tf in collect_series_refs(schema)]
+
+        # 보조 일봉 계열이 있으면 프리롤을 **일 단위**로도 재야 한다.
+        #
+        # CSV 를 400일치 실어도 소용이 없다 — LEAN 은 `SetStartDate` 이전 행을
+        # 아예 읽지 않으므로, 지표 워밍업 구간을 결정하는 것은 CSV 범위가 아니라
+        # `data_start_date` 다. 15분봉 20봉 기준 프리롤(약 32일)로는 코스피
+        # MA20 이 딱 20거래일치라 **요청 구간 첫날에야 익는다.** 그러면 그날
+        # 봉들이 `IsReady` 게이트에 걸려 통째로 건너뛰어진다.
+        # 실측: 2026-01-20 시작에서 첫날 매매 2건이 통째로 빠졌다(L54 vs R56).
+        if any(is_daily_interval(tf) for _target, tf in series_refs):
+            aux_daily_start = warmup_start_date(start_date, warmup_bars, "1d")
+            data_start_date = min(data_start_date, aux_daily_start)
+
+        # 분봉 보조 계열도 **그 주기 기준**으로 프리롤을 잰다. base(가는 봉)
+        # 기준으로는 굵은 보조 봉 수가 모자라 지표가 구간 안에서야 익는다 —
+        # 보조 일봉 워밍업에서 실측으로 겪은 함정과 같다.
+        for _target, tf in series_refs:
+            tf_norm = normalize_interval(tf)
+            if tf_norm in INTRADAY_INTERVAL_MINUTES and tf_norm != normalize_interval(
+                request.interval
+            ):
+                data_start_date = min(
+                    data_start_date, warmup_start_date(start_date, warmup_bars, tf_norm)
+                )
+
+        await self.jobs.update(
+            job_id,
+            append_log=f"warmup preroll: {warmup_bars} bars from {data_start_date}",
+        )
+        extra_series = sorted({t for t, _ in series_refs if t and t != "self"})
+        if extra_series:
+            await self.jobs.update(
+                job_id, append_log=f"multi-series refs: {', '.join(extra_series)}"
+            )
+
+        if market == "krx":
+            await self.jobs.update(
+                job_id, progress=40, append_log="preparing KRX market data"
+            )
+            data_warnings = await self._prepare_krx_data(
+                job_id=job_id,
+                workspace=workspace,
+                symbols=request.symbols,
+                start_date=data_start_date,
+                end_date=end_date,
+                interval=request.interval,
+                mode=request.mode,
+                series_refs=series_refs,
+                signal_start=start_date,
+            )
+            benchmark_symbol = "kospi" if is_daily_interval(request.interval) else None
+            for warning in data_warnings:
+                await self.jobs.update(job_id, append_log=f"⚠ {warning}")
+        else:
+            data_warnings = []
+            await self.jobs.update(
+                job_id, progress=40, append_log="preparing US market data"
+            )
+            await self._prepare_us_data(
+                workspace=workspace,
+                symbols=request.symbols,
+                start_date=data_start_date,
+                end_date=end_date,
+                interval=request.interval,
+                mode=request.mode,
+            )
+            benchmark_symbol = None
+        await self.jobs.update(job_id, progress=55, append_log="market data prepared")
+        timings["data_prep"] = time.perf_counter() - _stage
+        _stage = time.perf_counter()
+
+        config = CodeGenConfig(
+            market=market,
+            session=request.session if has_session else ("regular" if market == "us" else "J"),
+            interval=request.interval,
+            benchmark_symbol=benchmark_symbol,
+            symbol_markets=(
+                load_krx_symbol_markets(self.data_root, request.symbols)
+                if market == "krx"
+                else None
+            ),
+            krx_instruments=load_krx_instruments(self.data_root, request.symbols, request.start_date, request.end_date) if market == "krx" else None,
+            currency="KRW" if market == "krx" else "USD",
+            commission_rate=request.commission_rate,
+            tax_rate=request.tax_rate,
+            slippage=request.slippage,
+            initial_capital=request.initial_capital,
+            # 데이터는 프리롤 시작일부터 읽고, 매매는 요청 시작일부터.
+            data_start_date=data_start_date.isoformat(),
+        )
+        benchmark_snapshot = await self._prepare_runtime_benchmark_data(
+            workspace,
+            schema,
+            config,
+            request.symbols,
+            data_start_date,
+            end_date,
+        )
+        if benchmark_snapshot:
+            await self.jobs.update(
+                job_id,
+                append_log="beta/alpha benchmark snapshot: "
+                + ", ".join(
+                    f"{symbol}/{alias}={target}"
+                    for (symbol, alias), target in sorted(benchmark_snapshot.items())
+                ),
+            )
+        code = await asyncio.to_thread(
+            LeanCodeGenerator(schema, config=config).generate,
+            request.symbols,
+            request.start_date,
+            request.end_date,
+            request.initial_capital,
+        )
+        project = await asyncio.to_thread(
+            self._materialize_project,
+            workspace,
+            job_id,
+            request,
+            market,
+            config.currency,
+            strategy_yaml,
+            code,
+        )
+        await self.jobs.update(
+            job_id, progress=70, append_log="lean project materialized"
+        )
+        timings["codegen"] = time.perf_counter() - _stage
+        _stage = time.perf_counter()
+        await self._ensure_lean_ready(job_id)
+        await self.jobs.update(
+            job_id, progress=80, append_log="starting QuantConnect Lean execution"
+        )
+        lean_run = await self._execute_lean_with_limit(job_id, project)
+        await self.jobs.update(
+            job_id, progress=92, append_log="lean execution finished"
+        )
+        timings["lean_exec"] = time.perf_counter() - _stage
+        _stage = time.perf_counter()
+        await self.jobs.update(job_id, progress=96, append_log="formatting lean result")
+        result = await asyncio.to_thread(
+            self._format_result,
+            lean_run,
+            strategy_name,
+            request,
+            market,
+            workspace,
+        )
+        timings["format"] = time.perf_counter() - _stage
+        timings["total"] = time.perf_counter() - _t0
+        breakdown = " ".join(
+            f"{name}={seconds:.2f}s" for name, seconds in timings.items()
+        )
+        await self.jobs.update(job_id, append_log=f"⏱ stage timings: {breakdown}")
+        if isinstance(result, dict):
+            result.setdefault("assumptions", {})["effective_risk_policy"] = risk_policy
+            result["stage_timings"] = {
+                name: round(seconds, 3) for name, seconds in timings.items()
+            }
+            if data_warnings:
+                # Rust `BacktestResult.data_warnings` 와 같은 형태 — 두 엔진의
+                # 결과 소비자(3001 UI·게이트웨이)가 같은 필드를 본다.
+                result["data_warnings"] = data_warnings
+        return result
+
+    async def _execute_lean_with_limit(
+        self, job_id: str, project: LeanProject
+    ) -> LeanRun:
+        await self.jobs.update(
+            job_id,
+            append_log=f"waiting for Lean execution slot (max={self.max_concurrent_runs})",
+        )
+        async with self._lean_run_semaphore:
+            await self.jobs.update(job_id, append_log="Lean execution slot acquired")
+            return await asyncio.to_thread(
+                LeanExecutor.run,
+                project,
+                False,
+                self.timeout_seconds,
+            )
+
+    async def recover_stale_lean_containers(self) -> int:
+        """Remove only containers carrying this service's ownership label."""
+        async with self._lean_runtime_lock:
+            if self._stale_cleanup_done:
+                return 0
+            removed = await asyncio.to_thread(LeanExecutor.cleanup_stale_containers)
+            self._stale_cleanup_done = True
+            return removed
+
+    async def _resolve_yaml(self, request: BacktestRunRequest) -> str:
+        if request.yaml_content.strip():
+            return request.yaml_content
+        try:
+            return await self.gateway.fetch_strategy_yaml(request.strategy_id)
+        except httpx.HTTPError as exc:
+            raise LeanBacktestError(f"전략 YAML 조회 실패: {exc}") from exc
+
+    def _prepare_workspace(self, job_id: str) -> JobWorkspace:
+        root = self._job_workspace_root(job_id)
+        data_dir = root / "data"
+        project_dir = root / "projects" / job_id
+        output_dir = project_dir / "backtests"
+        for path in [
+            data_dir / "market-hours",
+            data_dir / "symbol-properties",
+            data_dir / "alternative" / "interest-rate" / "usa",
+            data_dir / "equity" / "krx" / "daily",
+            data_dir / "equity" / "krx" / "minute",
+            data_dir / "equity" / "krx" / "map_files",
+            data_dir / "equity" / "krx" / "factor_files",
+            data_dir / "equity" / "usa" / "daily",
+            data_dir / "equity" / "usa" / "minute",
+            data_dir / "equity" / "usa" / "map_files",
+            data_dir / "equity" / "usa" / "factor_files",
+            data_dir / "index" / "krx" / "daily",
+            project_dir,
+            output_dir,
+        ]:
+            path.mkdir(parents=True, exist_ok=True)
+        ensure_runtime_support_files(data_dir)
+        (root / "lean.json").write_text(
+            json.dumps(
+                {
+                    "data-folder": "./data",
+                    "results-destination-folder": "./results",
+                    "engine-type": "local",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        return JobWorkspace(
+            root=root, data_dir=data_dir, project_dir=project_dir, output_dir=output_dir
+        )
+
+    async def _prepare_support_files(self, workspace: JobWorkspace) -> None:
+        market_hours = (
+            self.support_cache_root
+            / "data"
+            / "market-hours"
+            / "market-hours-database.json"
+        )
+        symbol_props = (
+            self.support_cache_root
+            / "data"
+            / "symbol-properties"
+            / "symbol-properties-database.csv"
+        )
+        await self._download_if_missing(
+            market_hours,
+            f"{LEAN_RAW_BASE}/market-hours/market-hours-database.json",
+        )
+        await self._download_if_missing(
+            symbol_props,
+            f"{LEAN_RAW_BASE}/symbol-properties/symbol-properties-database.csv",
+        )
+        await self._augment_krx_symbol_properties(symbol_props)
+        shutil.copy2(
+            market_hours,
+            workspace.data_dir / "market-hours" / market_hours.name,
+        )
+        shutil.copy2(
+            symbol_props,
+            workspace.data_dir / "symbol-properties" / symbol_props.name,
+        )
+        ensure_runtime_support_files(workspace.data_dir)
+
+    async def _download_if_missing(self, destination: Path, url: str) -> None:
+        if destination.exists() and destination.stat().st_size > 0:
+            return
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+            destination.write_bytes(response.content)
+
+    async def _augment_krx_symbol_properties(self, symbol_props_path: Path) -> None:
+        symbol_props_path.parent.mkdir(parents=True, exist_ok=True)
+        for exchange, url in KIS_MASTER_URLS.items():
+            content = await self._download_bytes(
+                self.support_cache_root / "master" / f"{exchange}.mst",
+                url,
+            )
+            master_bytes = extract_zip_first_member(content)
+            symbols = parse_krx_master_bytes(master_bytes, exchange)
+            append_krx_symbol_properties(symbol_props_path, symbols)
+
+    async def _download_bytes(self, destination: Path, url: str) -> bytes:
+        if destination.exists() and destination.stat().st_size > 0:
+            return destination.read_bytes()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.get(url)
+            response.raise_for_status()
+            destination.write_bytes(response.content)
+            return response.content
+
+    async def _prepare_krx_data(
+        self,
+        *,
+        job_id: str,
+        workspace: JobWorkspace,
+        symbols: list[str],
+        start_date: date,
+        end_date: date,
+        interval: str,
+        mode: str,
+        series_refs: list[tuple[str, str]] | None = None,
+        signal_start: date | None = None,
+    ) -> list[str]:
+        """워크스페이스에 CSV 를 싣고, 데이터 품질 경고 목록을 돌려준다.
+
+        경고는 **요청 구간**(`signal_start` 이후 — 프리롤 제외)의 감자·재상장
+        점프다. 프리롤의 점프는 지표만 물들이고 손익에 직접 닿지 않는다.
+        """
+        data_warnings: list[str] = []
+
+        def collect_jumps(symbol: str, bars) -> None:
+            window = [
+                b for b in bars if signal_start is None or b.time.date() >= signal_start
+            ]
+            data_warnings.extend(scan_corporate_event_jumps(window, symbol))
+
+        if is_daily_interval(interval):
+            for symbol in symbols:
+                bars = await self._load_or_fetch_krx_daily(
+                    symbol, start_date, end_date, mode
+                )
+                collect_jumps(symbol, bars)
+                if normalize_interval(interval) != "1d":
+                    bars = resample_daily_bars(bars, interval)
+                write_equity_csv(
+                    bars,
+                    workspace.data_dir
+                    / "equity"
+                    / "krx"
+                    / "daily"
+                    / f"{symbol.lower()}.csv",
+                    daily=True,
+                    market="krx",
+                )
+            try:
+                benchmark = await self._load_or_fetch_krx_benchmark_daily(
+                    start_date, end_date, mode
+                )
+                if normalize_interval(interval) != "1d":
+                    benchmark = [
+                        IndexBar(
+                            time=bar.time,
+                            open=bar.open,
+                            high=bar.high,
+                            low=bar.low,
+                            close=bar.close,
+                            volume=bar.volume,
+                        )
+                        for bar in resample_daily_bars(
+                            [
+                                Bar(
+                                    time=item.time,
+                                    open=item.open,
+                                    high=item.high,
+                                    low=item.low,
+                                    close=item.close,
+                                    volume=item.volume,
+                                )
+                                for item in benchmark
+                            ],
+                            interval,
+                        )
+                    ]
+            except LeanBacktestError as exc:
+                await self.jobs.update(
+                    job_id,
+                    append_log=f"benchmark skipped: {exc}",
+                )
+            else:
+                write_index_csv(
+                    benchmark,
+                    workspace.data_dir / "index" / "krx" / "daily" / "kospi.csv",
+                )
+            return data_warnings
+
+        for symbol in symbols:
+            bars = await self._load_or_fetch_krx_intraday(
+                symbol, start_date, end_date, interval, mode
+            )
+            collect_jumps(symbol, bars)
+            write_equity_csv(
+                bars,
+                workspace.data_dir
+                / "equity"
+                / "krx"
+                / "minute"
+                / f"{symbol.lower()}.csv",
+                daily=False,
+                market="krx",
+            )
+
+        # 다시계열 — self **분봉** 보조 계열 (예: 5분 주 구독 + 60분 레짐).
+        #
+        # 캔들 스토어가 1분봉에서 요청 주기로 집계해 주므로 base 와 같은
+        # 로더를 쓴다. 국장 종목 self CSV 라벨은 완성된 버킷의 끝 시각이며
+        # 코드젠 Reader 와 Rust `shift_visibility` 모두 추가로 이동하지 않는다.
+        # start_date 는 `_perform_backtest` 가 보조 주기까지 반영해 앞당긴
+        # 프리롤 시작일이다 — 여기서는 그대로 쓴다.
+        from .auxiliary import prepare
+        try:
+            await prepare(self.candle_store, workspace, symbols, series_refs or [],
+                          normalize_interval(interval), start_date - timedelta(days=AUX_DAILY_WARMUP_DAYS), end_date)
+        except (CandleStoreError, ValueError) as exc:
+            raise LeanBacktestError(str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: auxiliary: {exc}") from exc
+
+        return data_warnings
+
+    async def _prepare_runtime_benchmark_data(
+        self,
+        workspace: JobWorkspace,
+        schema,
+        config: CodeGenConfig,
+        symbols: list[str],
+        start_date: date,
+        end_date: date,
+    ) -> dict[tuple[str, str], str]:
+        """중앙 candle store를 LEAN workspace 형식으로 투영한다.
+
+        이 경로는 broker/DB fallback을 하지 않는다. 중앙 store가 아직
+        준비되지 않았으면 더미 지표로 계속 돌리지 않고 백테스트 시작 전에
+        구체적인 capability 오류를 낸다.
+        """
+        resolved = resolve_runtime_benchmark_targets(schema, config, symbols)
+        if not resolved:
+            return {}
+
+        from kis_backtest.codegen.generator import collect_indicator_series
+
+        from .auxiliary import visible_rows
+        base_timeframe = normalize_interval(config.interval)
+        scopes = {alias: (target, base_timeframe if tf == 'context' else normalize_interval(tf))
+                  for alias, (target, tf) in collect_indicator_series(schema).items()}
+        def scope(alias):
+            return scopes.get(alias, ('self', base_timeframe))
+        def auxiliary_scope(alias):
+            return scope(alias) != ('self', base_timeframe)
+        timeframe = base_timeframe
+        market = "us" if config.market == "us" else "krx"
+        required_by_target: dict[tuple[str, str, bool], int] = {}
+        indicator_periods = {
+            (indicator.alias or indicator.id): max(
+                int(indicator.params.get("period", 252)), 2
+            )
+            for indicator in schema.get_unique_indicators()
+            if indicator.id in {"beta", "alpha"}
+        }
+        for (_symbol, alias), target in resolved.items():
+            key = (target, scope(alias)[1], auxiliary_scope(alias))
+            required_by_target[key] = max(
+                required_by_target.get(key, 0),
+                indicator_periods[alias] + 1,
+            )
+
+        daily = is_daily_interval(timeframe)
+        benchmark_stamps_by_target: dict[tuple[str, str, bool], set[str]] = {}
+        for (target, timeframe, auxiliary_scope_enabled), required in sorted(required_by_target.items()):
+            daily = is_daily_interval(timeframe)
+            try:
+                stored = await self.candle_store.fetch_index(
+                    market=market,
+                    symbol=target,
+                    timeframe=timeframe,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            except CandleStoreError as exc:
+                raise LeanBacktestError(
+                    str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: benchmark candle-store가 없어 beta/alpha를 실행할 수 없습니다: "
+                    f"{target}@{timeframe}: {exc}"
+                ) from exc
+
+            projected = (await visible_rows(self.candle_store, stored, target, timeframe,
+                         base_timeframe, start_date, end_date) if auxiliary_scope_enabled
+                         else [(bar, None) for bar in stored])
+            converted: list[str] = []
+            for bar, visible_at in projected:
+                values = [bar.open, bar.high, bar.low, bar.close, bar.volume]
+                if (
+                    not all(math.isfinite(float(value)) for value in values)
+                    or bar.close <= 0
+                ):
+                    continue
+                if not auxiliary_scope_enabled:
+                    stamp = bar.time.strftime("%Y%m%d" if daily else "%Y%m%d %H:%M")
+                else:
+                    ts = visible_at
+                    clock = UTC if is_daily_interval(base_timeframe) else ZoneInfo('Asia/Seoul')
+                    stamp = datetime.fromtimestamp(ts, clock).strftime('%Y%m%d %H:%M:%S')
+                converted.append(stamp + "," + ",".join(str(value) for value in values))
+            if len(converted) < required:
+                raise LeanBacktestError(
+                    f"SERIES_INPUT_UNAVAILABLE: benchmark candle-store {target}@{timeframe} 봉이 "
+                    f"{len(converted)}/{required}개라 준비되지 않았습니다"
+                )
+
+            destination = (
+                workspace.data_dir / "index" / market / timeframe / (f"{target}.aux.csv" if auxiliary_scope_enabled else f"{target}.csv")
+            )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text("\n".join(converted) + "\n", encoding="utf-8")
+            benchmark_stamps_by_target[(target, timeframe, auxiliary_scope_enabled)] = {
+                line.split(",", 1)[0] for line in converted
+            }
+
+        # 총 봉 수만 확인하면 요청 구간 밖의 지수 행으로 capability가 통과한 뒤
+        # 실제 실행에서는 beta/alpha가 전 구간 NaN이 될 수 있다. LEAN에 싣는
+        # primary CSV와 정확히 같은 timestamp 교집합을 종목·alias별로 확인한다.
+        equity_market = "usa" if market == "us" else "krx"
+        equity_period = "daily" if is_daily_interval(base_timeframe) else "minute"
+        for (symbol, alias), target in sorted(resolved.items()):
+            source = (
+                workspace.data_dir
+                / "equity"
+                / equity_market
+                / equity_period
+                / f"{symbol.lower()}.csv"
+            )
+            source_target, timeframe = scope(alias)
+            if (source_target, timeframe) != ('self', base_timeframe):
+                source = workspace.data_dir / 'auxiliary' / LeanCodeGenerator._series_key(source_target, timeframe) / f'{symbol.lower()}.csv'
+            try:
+                asset_lines = source.read_text(encoding="utf-8").splitlines()
+            except OSError as exc:
+                raise LeanBacktestError(
+                    f"SERIES_INPUT_UNAVAILABLE: {symbol} primary CSV가 없어 beta/alpha 교집합을 확인할 수 없습니다: {source}"
+                ) from exc
+            asset_stamps: set[str] = set()
+            for line in asset_lines:
+                columns = line.split(",")
+                if len(columns) not in (6, 10):
+                    continue
+                try:
+                    close = float(columns[4])
+                except ValueError:
+                    continue
+                if math.isfinite(close) and close > 0:
+                    asset_stamps.add(columns[0])
+            required = indicator_periods[alias] + 1
+            intersections = len(
+                asset_stamps.intersection(benchmark_stamps_by_target.get((target, timeframe, auxiliary_scope(alias)), set()))
+            )
+            if intersections < required:
+                raise LeanBacktestError(
+                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 {target}@{timeframe} 유효 timestamp 교집합 종가가 "
+                    f"{intersections}/{required}개라 beta/alpha를 실행할 수 없습니다"
+                )
+        return resolved
+
+    async def _prepare_us_data(
+        self,
+        *,
+        workspace: JobWorkspace,
+        symbols: list[str],
+        start_date: date,
+        end_date: date,
+        interval: str,
+        mode: str,
+    ) -> None:
+        if not is_daily_interval(interval):
+            raise LeanBacktestError(
+                "현재 Lean 경로의 미국장 백테스트는 일봉 계열(1d/1w/1mo/1y)만 지원합니다."
+            )
+        for symbol in symbols:
+            try:
+                bars = await self.candle_store.fetch_equity(
+                    market="us",
+                    symbol=symbol,
+                    timeframe="D",
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            except CandleStoreError as exc:
+                raise LeanBacktestError(
+                    f"{symbol} 미국장 일봉 준비 실패: {exc}"
+                ) from exc
+            if normalize_interval(interval) != "1d":
+                bars = resample_daily_bars(bars, interval)
+            write_equity_csv(
+                bars,
+                workspace.data_dir
+                / "equity"
+                / "usa"
+                / "daily"
+                / f"{symbol.lower()}.csv",
+                daily=True,
+                market="us",
+            )
+
+    async def _read_candle_store(
+        self, symbol: str, period: str, start_date: date, end_date: date
+    ) -> list[Bar]:
+        """Checked KRX store read; errors stay explicit and open no fallback."""
+        return await self.candle_store.fetch_equity(
+            market="krx",
+            symbol=symbol,
+            timeframe=period,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+    async def _load_or_fetch_krx_daily(
+        self,
+        symbol: str,
+        start_date: date,
+        end_date: date,
+        mode: str,
+    ) -> list[Bar]:
+        try:
+            return await self._read_candle_store(symbol, "D", start_date, end_date)
+        except CandleStoreError as exc:
+            raise LeanBacktestError(f"{symbol} 국장 일봉 준비 실패: {exc}") from exc
+
+    async def _load_or_fetch_krx_intraday(
+        self,
+        symbol: str,
+        start_date: date,
+        end_date: date,
+        interval: str,
+        mode: str,
+    ) -> list[Bar]:
+        # The physical KR equity minute contract is 1m. LEAN resampling already
+        # shares the same epoch/KST session grid and is covered by parity tests.
+        try:
+            store_bars = await self._read_candle_store(
+                symbol, "1m", start_date, end_date
+            )
+        except CandleStoreError as exc:
+            raise LeanBacktestError(f"{symbol} 국장 분봉 준비 실패: {exc}") from exc
+        return resample_bars(store_bars, interval)
+
+    async def _load_or_fetch_krx_benchmark_daily(
+        self,
+        start_date: date,
+        end_date: date,
+        mode: str,
+        index_name: str = "kospi",
+    ) -> list[IndexBar]:
+        """국장 지수 일봉. `index_name` 은 kospi | kosdaq | kospi200.
+
+        종전에는 코스피 코드("0001")가 다섯 군데 박혀 있어 다른 지수를 실을
+        방법이 없었다 — 코스닥 종목을 코스피 레짐으로 거르는 어긋난 전략만
+        가능했다. Rust 는 셋 다 받으므로(`domestic_index_code_for_target`)
+        LEAN 만 좁힐 이유가 없다.
+        """
+        index_code = DOMESTIC_INDEX_CODES.get(index_name)
+        if index_code is None:
+            raise LeanBacktestError(
+                f"지원하지 않는 국장 지수입니다: {index_name} "
+                f"(가능: {', '.join(sorted(DOMESTIC_INDEX_CODES))})"
+            )
+        try:
+            return await self.candle_store.fetch_index(
+                market="krx",
+                symbol=index_code,
+                timeframe="D",
+                start_date=start_date,
+                end_date=end_date,
+            )
+        except CandleStoreError as exc:
+            raise LeanBacktestError(f"국장 지수 준비 실패: {exc}") from exc
+
+    async def _ensure_lean_ready(self, job_id: str) -> None:
+        await self.recover_stale_lean_containers()
+        async with self._lean_runtime_lock:
+            await self.jobs.update(
+                job_id, progress=72, append_log="checking docker runtime"
+            )
+            docker_ready = await asyncio.to_thread(LeanExecutor.check_docker)
+            if not docker_ready:
+                raise LeanBacktestError(
+                    "Lean 실행용 Docker 런타임에 연결하지 못했습니다. "
+                    "lean-backtester 컨테이너에 Docker socket 마운트와 데몬 접근이 가능한지 확인하세요."
+                )
+            await self.jobs.update(
+                job_id, progress=74, append_log="docker runtime ready"
+            )
+
+            await self.jobs.update(
+                job_id, progress=76, append_log="checking quantconnect/lean image"
+            )
+            image_ready = await asyncio.to_thread(LeanExecutor.check_image)
+            if not image_ready:
+                await self.jobs.update(
+                    job_id,
+                    progress=77,
+                    append_log="pulling quantconnect/lean image (first run may take several minutes)",
+                )
+                pulled = await asyncio.to_thread(
+                    LeanExecutor.pull_image,
+                    self.image_pull_timeout_seconds,
+                )
+                if not pulled:
+                    raise LeanBacktestError(
+                        "공식 QuantConnect Lean 이미지를 내려받지 못했습니다. "
+                        "네트워크, Docker Hub 접근, 이미지 태그 설정을 확인하세요."
+                    )
+            await self.jobs.update(
+                job_id, progress=78, append_log="quantconnect/lean image ready"
+            )
+
+    def _materialize_project(
+        self,
+        workspace: JobWorkspace,
+        job_id: str,
+        request: BacktestRunRequest,
+        market: str,
+        currency: str,
+        strategy_yaml: str,
+        code: str,
+    ) -> LeanProject:
+        (workspace.project_dir / "strategy.kis.yaml").write_text(
+            strategy_yaml, encoding="utf-8"
+        )
+        (workspace.project_dir / "main.py").write_text(code, encoding="utf-8")
+        (workspace.project_dir / "request.json").write_text(
+            json.dumps(request.model_dump(mode="json"), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (workspace.project_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "algorithm-language": "Python",
+                    "market_type": market,
+                    "currency": currency,
+                    "parameters": {
+                        "symbols": ",".join(request.symbols),
+                        "start_date": request.start_date,
+                        "end_date": request.end_date,
+                        "initial_capital": str(int(request.initial_capital)),
+                        "commission_rate": str(request.commission_rate),
+                        "tax_rate": str(request.tax_rate),
+                        "slippage": str(request.slippage),
+                        "interval": request.interval,
+                    },
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        data_dir = (
+            workspace.data_dir
+            / "equity"
+            / ("krx" if market == "krx" else "usa")
+            / ("daily" if is_daily_interval(request.interval) else "minute")
+        )
+        return LeanProject(
+            run_id=job_id,
+            project_dir=workspace.project_dir,
+            data_dir=data_dir,
+            symbols=request.symbols,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            initial_capital=request.initial_capital,
+            commission_rate=request.commission_rate,
+            tax_rate=request.tax_rate,
+            market_type=market,
+            currency=currency,
+        )
+
+    def _format_result(
+        self,
+        lean_run: LeanRun,
+        strategy_name: str,
+        request: BacktestRunRequest,
+        market: str,
+        workspace: JobWorkspace,
+    ) -> dict[str, Any]:
+        if not lean_run.success:
+            raise LeanBacktestError(lean_run.error or "Lean run failed")
+        result = lean_run.load_result()
+        stats = lean_run.get_statistics()
+        start_equity = parse_lean_value(
+            stats.get("Start Equity", request.initial_capital)
+        )
+        end_equity = parse_lean_value(stats.get("End Equity", request.initial_capital))
+        net_profit = end_equity - start_equity
+        net_profit_percent = parse_lean_value(stats.get("Net Profit", 0))
+        # 요청 시작일. 워밍업 프리롤 구간을 곡선에서 잘라내는 기준이다.
+        try:
+            signal_start = date.fromisoformat(request.start_date)
+        except ValueError:
+            signal_start = None
+        equity_curve = self._load_equity_curve(
+            result,
+            request.interval,
+            signal_start,
+            market,
+        )
+        # 봉 단위 곡선(알고리즘이 직접 기록)이 있으면 그걸 쓴다. LEAN 차트
+        # 곡선은 수천 봉을 백여 포인트로 다운샘플해 분봉 지표를 왜곡한다
+        # (5분봉 실측: 표본 156 · sharpe −45 vs 봉 단위 −12). 일봉은 차트
+        # 곡선도 봉 단위라 어느 쪽이든 같다.
+        bar_curve = self._load_bar_equity_curve(
+            lean_run, request.interval, signal_start
+        )
+        if bar_curve:
+            equity_curve = bar_curve
+        symbol_curves = self._load_symbol_curves(
+            workspace=workspace,
+            market=market,
+            symbols=request.symbols,
+            interval=request.interval,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            initial_capital=request.initial_capital,
+            reference_labels=list(equity_curve.keys()),
+        )
+        benchmark_curve = (
+            self._load_benchmark_curve(
+                workspace.data_dir / "index" / "krx" / "daily" / "kospi.csv",
+                request.start_date,
+                request.end_date,
+            )
+            if market == "krx" and is_daily_interval(request.interval)
+            else None
+        )
+        # 지표 표본을 **거래일**로 맞춘다.
+        #
+        # LEAN equity 곡선은 주말·휴장까지 포함한 달력일이라 같은 백테스트에서
+        # 표본이 148개인 반면 Rust 는 99개다. 공식을 통일해도 표본 수가 다르면
+        # 연율화 분모(`years = 표본수 / 252`)와 수익률 계열이 달라져 샤프·연율
+        # 수익률이 갈린다. 실제 캔들이 있는 날만 남겨 양쪽을 같게 만든다.
+        trading_days = {
+            label
+            for curve in symbol_curves.values()
+            if isinstance(curve, dict)
+            for label in curve
+        }
+        trading_day_curve = (
+            {k: v for k, v in equity_curve.items() if k in trading_days}
+            if trading_days
+            else equity_curve
+        )
+
+        trades = self._load_trades(result)
+        payload = {
+            "run_id": lean_run.project.run_id,
+            "strategy_id": request.strategy_id or "custom_yaml",
+            "strategy_name": strategy_name,
+            "start_date": request.start_date,
+            "end_date": request.end_date,
+            "interval": request.interval,
+            "assumptions": build_backtest_assumptions(request, market),
+            "initial_capital": request.initial_capital,
+            "final_capital": end_equity,
+            "net_profit": net_profit,
+            "net_profit_percent": net_profit_percent,
+            "metrics": {
+                "basic": {
+                    "total_return": net_profit_percent,
+                    "annual_return": parse_lean_value(
+                        stats.get("Compounding Annual Return", 0)
+                    ),
+                    "max_drawdown": abs(parse_lean_value(stats.get("Drawdown", 0))),
+                    "start_equity": start_equity,
+                    "end_equity": end_equity,
+                },
+                "risk": {
+                    "sharpe_ratio": parse_lean_value(stats.get("Sharpe Ratio", 0)),
+                    "sortino_ratio": parse_lean_value(stats.get("Sortino Ratio", 0)),
+                    "calmar_ratio": parse_lean_value(stats.get("Calmar Ratio", 0)),
+                    "probabilistic_sharpe": parse_lean_value(
+                        stats.get("Probabilistic Sharpe Ratio", 0)
+                    ),
+                },
+                "greeks": {
+                    "alpha": parse_lean_value(stats.get("Alpha", 0)),
+                    "beta": parse_lean_value(stats.get("Beta", 0)),
+                },
+                "volatility": {
+                    "annual_std_dev": parse_lean_value(
+                        stats.get("Annual Standard Deviation", 0)
+                    ),
+                    "annual_variance": parse_lean_value(
+                        stats.get("Annual Variance", 0)
+                    ),
+                },
+                "benchmark": {
+                    "information_ratio": parse_lean_value(
+                        stats.get("Information Ratio", 0)
+                    ),
+                    "tracking_error": parse_lean_value(stats.get("Tracking Error", 0)),
+                    "treynor_ratio": parse_lean_value(stats.get("Treynor Ratio", 0)),
+                },
+                "trading": {
+                    "total_orders": int(parse_lean_value(stats.get("Total Orders", 0))),
+                    "win_rate": parse_lean_value(stats.get("Win Rate", 0)),
+                    "loss_rate": parse_lean_value(stats.get("Loss Rate", 0)),
+                    "avg_win": parse_lean_value(stats.get("Average Win", 0)),
+                    "avg_loss": parse_lean_value(stats.get("Average Loss", 0)),
+                    "profit_loss_ratio": parse_lean_value(
+                        stats.get("Profit-Loss Ratio", 0)
+                    ),
+                    "profit_factor": parse_lean_value(
+                        stats.get("Profit Factor", stats.get("Profit-Loss Ratio", 0))
+                    ),
+                    "expectancy": parse_lean_value(stats.get("Expectancy", 0)),
+                },
+                "other": {
+                    "total_fees": parse_lean_value(stats.get("Total Fees", 0)),
+                    "portfolio_turnover": parse_lean_value(
+                        stats.get("Portfolio Turnover", 0)
+                    ),
+                    "estimated_capacity": parse_lean_value(
+                        stats.get("Estimated Strategy Capacity", 0)
+                    ),
+                    "drawdown_recovery": parse_lean_value(
+                        stats.get("Drawdown Recovery", 0)
+                    ),
+                },
+                # 두 엔진이 **같은 정의**로 낸 지표. LEAN 자체 통계는 워밍업
+                # 프리롤까지 포함한 기간으로 계산돼 연율화가 왜곡되고(113.98% →
+                # 60.40%), 연율화 기준도 Rust 와 다르다. 곡선 하나로 양쪽에
+                # 같은 함수를 적용해야 값이 비교 가능해진다.
+                "shared": shared_metrics.compute(
+                    trading_day_curve, request.initial_capital, request.interval
+                ),
+            },
+            "equity_curve": equity_curve,
+            "symbol_curves": symbol_curves,
+            "benchmark_curve": benchmark_curve,
+            "trades_count": len(trades),
+            "trades": trades,
+        }
+        # 공통 정의 지표(shared — 봉 단위 곡선)로 **표면 지표를 덮어쓴다.**
+        #
+        # LEAN 자체 통계(basic/risk/volatility)는 워밍업 프리롤 포함 기간 +
+        # 다운샘플 곡선으로 계산돼 왜곡본이다(5분봉 실측: sharpe −45.6 vs
+        # 봉 단위 −12.4). UI·게이트웨이 등 모든 소비자가 basic/risk 를 읽으므로
+        # 원천에서 바로잡아야 소비자 수만큼의 수정이 필요 없다. LEAN 원본은
+        # `lean_native` 로 보존한다 — 숨기는 게 아니라 자리만 바꾼다.
+        shared = payload["metrics"].get("shared") or {}
+        if shared:
+            payload["metrics"]["lean_native"] = {
+                "basic": dict(payload["metrics"]["basic"]),
+                "risk": dict(payload["metrics"]["risk"]),
+                "volatility": dict(payload["metrics"]["volatility"]),
+            }
+            payload["metrics"]["basic"].update(shared.get("basic") or {})
+            # probabilistic_sharpe 는 shared 에 없다 — LEAN 값 유지.
+            for key, value in (shared.get("risk") or {}).items():
+                payload["metrics"]["risk"][key] = value
+            payload["metrics"]["volatility"].update(shared.get("volatility") or {})
+            basic = shared.get("basic") or {}
+            if "total_return" in basic:
+                payload["net_profit_percent"] = basic["total_return"]
+        return payload
+
+    def _load_bar_equity_curve(
+        self, lean_run, interval: str, signal_start: date | None
+    ) -> dict[str, float] | None:
+        """알고리즘이 `/Results/bar_equity.json` 로 남긴 봉 단위 곡선."""
+        try:
+            backtests_dir = lean_run.project.project_dir / "backtests"
+            path = backtests_dir / "bar_equity.json"
+            if not path.exists():
+                # 결과가 타임스탬프 하위 폴더로 떨어지는 배포도 있다.
+                candidates = sorted(backtests_dir.glob("*/bar_equity.json"))
+                if not candidates:
+                    return None
+                path = candidates[-1]
+            points = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        daily = is_daily_interval(interval)
+        curve: dict[str, float] = {}
+        for item in points:
+            if not isinstance(item, list) or len(item) != 2:
+                continue
+            stamp, value = item
+            try:
+                dt = datetime.strptime(str(stamp), "%Y%m%d %H:%M")
+            except ValueError:
+                continue
+            if signal_start is not None and dt.date() < signal_start:
+                continue
+            label = dt.strftime("%Y-%m-%d") if daily else dt.strftime("%Y-%m-%d %H:%M")
+            curve[label] = float(value)
+        return curve or None
+
+    def _load_equity_curve(
+        self,
+        result: dict[str, Any],
+        interval: str,
+        signal_start: date | None = None,
+        market: str = "krx",
+    ) -> dict[str, float]:
+        """LEAN equity 곡선. **워밍업 프리롤 구간은 잘라낸다.**
+
+        프리롤 때문에 `SetStartDate` 가 요청 시작일보다 앞이라, 자르지 않으면
+        거래가 없는 평평한 구간이 곡선 앞에 붙는다. 그 구간이 연율화·변동성
+        분모에 들어가 성과 지표를 통째로 왜곡한다 — 실제로 `annual_return` 이
+        113.98% 에서 60.40% 로 떨어졌다(수익은 그대로인데 기간만 길어져서).
+        """
+        charts = result.get("charts", {})
+        strategy_equity = charts.get("Strategy Equity", {})
+        series = strategy_equity.get("series", {})
+        equity_series = series.get("Equity", {})
+        values = equity_series.get("values", [])
+        curve: dict[str, float] = {}
+        daily = is_daily_interval(interval)
+        market_zone = ZoneInfo("Asia/Seoul" if market == "krx" else "America/New_York")
+        for point in values:
+            if not isinstance(point, list) or len(point) < 2:
+                continue
+            try:
+                # LEAN chart x-values are UTC epoch seconds.  Labels are market
+                # calendar values, so never let the container's TZ choose them.
+                dt = datetime.fromtimestamp(point[0], tz=market_zone)
+            except (TypeError, ValueError, OSError):
+                continue
+            value = point[4] if len(point) > 4 else point[1]
+            if signal_start is not None and dt.date() < signal_start:
+                continue
+            label = dt.strftime("%Y-%m-%d") if daily else dt.strftime("%Y-%m-%d %H:%M")
+            curve[label] = float(value)
+        return curve
+
+    def _load_benchmark_curve(
+        self,
+        csv_path: Path,
+        start_date: str,
+        end_date: str,
+    ) -> dict[str, float] | None:
+        if not csv_path.exists():
+            return None
+        prices = read_cached_daily_index(csv_path)
+        if not prices:
+            return None
+        req_start = date.fromisoformat(start_date)
+        req_end = date.fromisoformat(end_date)
+        filtered = [item for item in prices if req_start <= item.time.date() <= req_end]
+        if not filtered:
+            return None
+        base_price = filtered[0].close
+        if base_price <= 0:
+            return None
+        curve: dict[str, float] = {}
+        for bar in filtered:
+            curve[bar.time.strftime("%Y-%m-%d")] = round(
+                ((bar.close - base_price) / base_price) * 100, 4
+            )
+        return curve
+
+    def _load_symbol_curves(
+        self,
+        *,
+        workspace: JobWorkspace,
+        market: str,
+        symbols: list[str],
+        interval: str,
+        start_date: str,
+        end_date: str,
+        initial_capital: float,
+        reference_labels: list[str],
+    ) -> dict[str, dict[str, float]]:
+        daily = is_daily_interval(interval)
+        reader = read_cached_daily_equity if daily else read_cached_minute_equity
+        base_dir = (
+            workspace.data_dir
+            / "equity"
+            / ("krx" if market == "krx" else "usa")
+            / ("daily" if daily else "minute")
+        )
+        req_start = date.fromisoformat(start_date)
+        req_end = date.fromisoformat(end_date)
+        curves: dict[str, dict[str, float]] = {}
+
+        for symbol in symbols:
+            path = base_dir / f"{symbol.lower()}.csv"
+            bars = reader(path)
+            if not bars:
+                continue
+            filtered = [bar for bar in bars if req_start <= bar.time.date() <= req_end]
+            if not filtered:
+                continue
+            base_close = next(
+                (float(bar.close) for bar in filtered if float(bar.close) > 0), 0.0
+            )
+            if base_close <= 0:
+                continue
+            intraday_shift = (
+                timedelta(0)
+                if daily
+                else self._detect_intraday_curve_shift(reference_labels, filtered)
+            )
+            curve: dict[str, float] = {}
+            for bar in filtered:
+                label_time = bar.time + intraday_shift
+                label = (
+                    label_time.strftime("%Y-%m-%d")
+                    if daily
+                    else label_time.strftime("%Y-%m-%d %H:%M")
+                )
+                curve[label] = round(
+                    float(initial_capital) * (float(bar.close) / base_close), 4
+                )
+            if curve:
+                curves[symbol.upper()] = curve
+
+        return curves
+
+    def _detect_intraday_curve_shift(
+        self,
+        reference_labels: list[str],
+        bars: list[Bar],
+    ) -> timedelta:
+        if not reference_labels or not bars:
+            return timedelta(0)
+        reference_points: list[datetime] = []
+        for label in reference_labels:
+            try:
+                reference_points.append(datetime.strptime(label, "%Y-%m-%d %H:%M"))
+            except ValueError:
+                continue
+        if not reference_points:
+            return timedelta(0)
+        first_bar = bars[0].time
+        same_day_reference = next(
+            (point for point in reference_points if point.date() == first_bar.date()),
+            reference_points[0],
+        )
+        delta = same_day_reference - first_bar
+        if abs(delta.total_seconds()) > 12 * 60 * 60:
+            return timedelta(0)
+        return delta
+
+    def _load_trades(self, result: dict[str, Any]) -> list[dict[str, Any]]:
+        orders = result.get("orders", {})
+        if isinstance(orders, dict):
+            records = list(orders.values())
+        elif isinstance(orders, list):
+            records = orders
+        else:
+            records = []
+        trades: list[dict[str, Any]] = []
+        for order in records:
+            if not isinstance(order, dict):
+                continue
+            if order.get("status") != 3:
+                continue
+            symbol_payload = order.get("symbol", {})
+            if isinstance(symbol_payload, dict):
+                symbol_value = str(symbol_payload.get("value", ""))
+            else:
+                symbol_value = str(symbol_payload)
+            direction = "Buy" if int(order.get("direction", 0)) == 0 else "Sell"
+            trades.append(
+                {
+                    "symbol": symbol_value.upper(),
+                    "direction": direction,
+                    "quantity": abs(int(float(order.get("quantity", 0) or 0))),
+                    "price": float(order.get("price", 0) or 0),
+                    "time": str(order.get("time", "")),
+                }
+            )
+        return trades
+
+    def _job_workspace_root(self, job_id: str) -> Path:
+        return self.workspace_root / "jobs" / job_id

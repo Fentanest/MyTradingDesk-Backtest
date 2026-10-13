@@ -1,0 +1,59 @@
+version: "1.0"
+
+metadata:
+  name: "최근 고점 돌파 추종"
+  description: "최근 완료 봉 최고가를 상향돌파할 때 진입하고 최근 저점 이탈 시 정리하는 단순 추종 전략"
+  author: "open_trading_api"
+  tags:
+    - breakout
+    - extrema
+    - trend
+
+strategy:
+  id: recent_high_breakout
+  category: trend
+
+  params:
+    lookback:
+      default: 20
+      min: 5
+      max: 120
+      type: int
+      description: "최근 최고/최저 기준 봉 수"
+    offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "직전 완료봉 제외 개수"
+
+  indicators:
+    - id: highest_high
+      alias: recent_high
+      params:
+        lookback_bars: $lookback
+        offset_bars: $offset_bars
+    - id: lowest_low
+      alias: recent_low
+      params:
+        lookback_bars: $lookback
+        offset_bars: $offset_bars
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: cross_above
+        compare_to: recent_high
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: close
+        operator: cross_below
+        compare_to: recent_low
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 5.0

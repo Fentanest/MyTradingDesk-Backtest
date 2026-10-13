@@ -1,0 +1,20 @@
+{
+  "after": {
+    "apps/open-trading-api/core-engine-rust/src/data_integrity_ledger.rs": "f6f9cd8fb94b648ff0a1a65bc31b8a157908e7978bd04545c7de0305b4d46cba",
+    "apps/open-trading-api/core-engine-rust/src/m1_bench.rs": "1c67484cce7dbced9c0a4472d4741471581587386f227b7fb47979656aa90124",
+    "apps/open-trading-api/core-engine-rust/src/watch_bot.rs": "d6ca69b25a780d2b13197bdbcf1008a578165630df7f4b431f0537bec851e524",
+    "apps/open-trading-api/core-engine-rust/src/watch_bot/cycle.rs": "2dd5f6ed1811df331a35e8c62e019d6bcadfae876367da038929a3730b6ec0f2",
+    "apps/open-trading-api/core-engine-rust/src/watch_bot/cycle/metrics_fixture.rs": "6077b0ff336182b279de6c9fce825399ca1f0e2c5e776e963de0ac1ea7bdace8"
+  },
+  "before": {
+    "apps/open-trading-api/core-engine-rust/src/data_integrity_ledger.rs": "3d3cb6208be753917486570e0e394cdf12800d358590a835e3df31756d11d608",
+    "apps/open-trading-api/core-engine-rust/src/watch_bot.rs": "99347095859e72ecee1d3510624f1cbcac7d5592dead704a853df9cb819d59d4",
+    "apps/open-trading-api/core-engine-rust/src/watch_bot/cycle.rs": "2b5b2f0f8d622927bfd8b8516165604f03c1d602d0131ea54ad46073563847f3",
+    "apps/open-trading-api/core-engine-rust/src/watch_bot/cycle/metrics_fixture.rs": "295a9b1f23b25f62b3734cae30867b39bfbd48da22ce37d183cbf512f12bf550"
+  },
+  "helper_source_sha256": "1c67484cce7dbced9c0a4472d4741471581587386f227b7fb47979656aa90124",
+  "patch_driver_sha256": "d6d0bb80c8e2c19043f360ce5fddc3cda6897a337c118b01e0f229b509686516",
+  "patch_sha256": "1eb7528205309da78ff519822cc9cc2b739909a5caf5e41e3f0121813443bae3",
+  "purpose": "archive-only phase/allocation seam; production worktree unchanged",
+  "revision": "7b21102318bf5dc9c9d84a6ef9ccd8dd99b07a2f"
+}

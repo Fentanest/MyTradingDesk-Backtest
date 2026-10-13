@@ -1,0 +1,1396 @@
+{
+  "preparation_only": true,
+  "baseline_head": "20dbc926f314a2074d948c2d338adaed91542a2c",
+  "source_schema_sha256": "9faf30409467f54b85fa0ed3b5e26f4bd3df0caa7f6196520ce3376b9eb9842b",
+  "golden_manifest_sha256": "b29aae1c19cf861ab2f8484734530b594d2cb34eb5be6b51f8da0275bbb0ee11",
+  "golden_cases": 259,
+  "wire_files": 245,
+  "files": {
+    "apps/open-trading-api/api-gateway-go/intraday/evidence.go": {
+      "sha256": "f2bb66f3a0c76608bc7d0cd6879454a61ff635929d82bad506dd5f0d221f9c89",
+      "bytes": 15670
+    },
+    "apps/open-trading-api/api-gateway-go/intraday/evidence_test.go": {
+      "sha256": "f994b3f1ea1cd23d084f2fbc6d1022e2fa8e6f7da36ef4a8ca988ef50ed2065c",
+      "bytes": 2565
+    },
+    "apps/open-trading-api/api-gateway-go/intraday/wire.go": {
+      "sha256": "435517cdf69351bc0cc69f3cec56914e1b4d27488afd965bf6086988b40c529b",
+      "bytes": 6046
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/array.json": {
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "bytes": 2
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/authority-identity.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/before-capture-trusted-epoch.json": {
+      "sha256": "af54e51b5ff7c402f3b8ad6ee8ad483a793f6e34fe525929f988a2746d3c1004",
+      "bytes": 1300
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/bytes-cap-2097152.json": {
+      "sha256": "8cbc4364129105b02141f6773a835150445b6366ed32623c08f87a3fea8dce41",
+      "bytes": 2097152
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/bytes-cap-2097153.json": {
+      "sha256": "60d92473f3c12bb9db662e504aadc9ead911df2a6477bca56926cc71f72aa5f8",
+      "bytes": 2097153
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/conflict-summary-blocks-complete.json": {
+      "sha256": "0214ba0e480b165dfabe39a4308715631fe25d97bad512d4d61457b500daa9e4",
+      "bytes": 1562
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-absent.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-generation-calendar.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-generation-evidence.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-generation-policy.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-generation-response.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-generation-slot_contract.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-generation-source.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-from_ts.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-label_version.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-listing_exchange.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-market.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-price_basis.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-provider.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-source_period.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-symbol.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-to_ts.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-trading_date.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/context-identity-venue.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/contract-tamper.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/duplicate-proofs.json": {
+      "sha256": "d608b8ee6026cc49f0a80da181fb7e7007d0167718180f58761ce0631ac76015",
+      "bytes": 1949
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/duplicate-rows.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/duplicate-slots.json": {
+      "sha256": "14224ddab16c9dbeb734a2cdd612a9e93efcf04ff0184298203ff063f348cd3a",
+      "bytes": 1834
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/empty-object.json": {
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "bytes": 2
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/explicit-conflict.json": {
+      "sha256": "ebf4c84836624e1015a0feed73f577888bf2bcfd593b99ac684bf64a131b7be8",
+      "bytes": 1556
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/fetch-time-future.json": {
+      "sha256": "60c76e9c6459a31998adc3d39e5380f5915424edf7bec20e7f77d8544f16e411",
+      "bytes": 896
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/fractional-ts.json": {
+      "sha256": "62ae7a373d30924f862516a99c0e6ccbeb3691088588df0d948bbbe8c69f6495",
+      "bytes": 892
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/fresh-without-fetch.json": {
+      "sha256": "6a4b6f26e668cfb9e27c4c7e4f1cc014b5264468a8a45c615903e76717fb498d",
+      "bytes": 896
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/future-fetch.json": {
+      "sha256": "e2ee6a809379eaadc62d121d055c6cf132a9a720731589cb67ce0862a328e161",
+      "bytes": 883
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/future-fields-capability-preserved.json": {
+      "sha256": "05afdd7d6ecf0b731ffb0492356d5ab998120ce3d2fbf45e9e3047c140d7f7a1",
+      "bytes": 983
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/future-observation-state.json": {
+      "sha256": "c52bb1239f100f50232919e8a65a5b6e6de895ab90727fde32c4a2371deb45c1",
+      "bytes": 1287
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/future-schema.json": {
+      "sha256": "12bcdbe9577b277b33d854a5b3e959aa6f9245ffd40d3ae19860752446cc2e6c",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/future-status.json": {
+      "sha256": "b493b2dd90521cd7e13f78b7735dea8c2e79360fbd1d055b15d3a5bf03fa85e7",
+      "bytes": 885
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/hash-shaped-only.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/integral-json-number.json": {
+      "sha256": "7b75f9ed828fb0f191d4097392956ac327d79d21b9f0c308fb68ef1de78395e2",
+      "bytes": 892
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/kr-explicit-zone.json": {
+      "sha256": "13115adb648cc350a37c20b3f492d13b154e83b311b2c2620db0c85272d26278",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/legacy-complete-not-proof.json": {
+      "sha256": "3bb6dc5e83aa8f75995397206b935d3badf821166fd4f0eccb293cd85b03c909",
+      "bytes": 1167
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/literal-null.json": {
+      "sha256": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
+      "bytes": 4
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/malformed.json": {
+      "sha256": "021fb596db81e6d02bf3d2586ee3981fe519f275c0ac9ca76bbcf2ebb4097d96",
+      "bytes": 1
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/manifest.json": {
+      "sha256": "b29aae1c19cf861ab2f8484734530b594d2cb34eb5be6b51f8da0275bbb0ee11",
+      "bytes": 626346
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-coverage-verified_prefix_end_ts.json": {
+      "sha256": "993e9ef3e95ab1330a54dbbcabad1165eb51976888bcd7c771ea40cc51e46a49",
+      "bytes": 860
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-coverage-window_complete.json": {
+      "sha256": "97310b134036106609290e7b2dfea9c5715184ecf23f2f41833da31e080e7ae1",
+      "bytes": 866
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-fetch-page_chain_hash.json": {
+      "sha256": "31b72dd2e299c819f13481724b7ee98becd25a13a45e73ffaaf30ec14e95b98a",
+      "bytes": 867
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-fetch-state.json": {
+      "sha256": "f75ed29086070f711907c3e31b80f31e80c0ee23ac542c73a17808dbcc539a64",
+      "bytes": 866
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-fetch-stop_reason.json": {
+      "sha256": "a9dbeb1cfda84afa6c9c8efd0190cda624e970dd9de3b264a5c9010c05add8f6",
+      "bytes": 860
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-generation-calendar.json": {
+      "sha256": "6ca7be854d021a58ef3942ef776f363575aa930bc1e08089289ee44271a6ebc4",
+      "bytes": 856
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-generation-evidence.json": {
+      "sha256": "81701eeb03ce2ede2ba326a41e3e066b5ec5c65b7e65a1e5610e47515b3923ff",
+      "bytes": 874
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-generation-policy.json": {
+      "sha256": "b85263739144f567e6e1e167b889e2d22a31458ae99847456cb057d868c49231",
+      "bytes": 860
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-generation-response.json": {
+      "sha256": "0423b81b8bb149411c53eb410fde92bf38747f4787f279da0219d9e77ae0ab77",
+      "bytes": 856
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-generation-slot_contract.json": {
+      "sha256": "09837d6627724ffb55f55f753330c34e79bacdc9b92df17fcb2e79ebcfa6739a",
+      "bytes": 855
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-generation-source.json": {
+      "sha256": "3db7ff0767da2bea63bc01cfaf5829529e60f30080894ded02280959b05bb639",
+      "bytes": 860
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-from_ts.json": {
+      "sha256": "147a8793d6558f0c30895d1990bd850865ac85cf6141bfc78a53d260d3ebbc34",
+      "bytes": 869
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-label_version.json": {
+      "sha256": "d186fc9cfe0466eb85fa837ecfb363b14aa828e9487a850628f022554c102acb",
+      "bytes": 854
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-listing_exchange.json": {
+      "sha256": "ad2eac2e413e19247745d613e695c0e07cc5eead372aeaebd989a04f31fc0f15",
+      "bytes": 865
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-market.json": {
+      "sha256": "2657a9bac33340fe01fde804ec54a33b9766b40a6afff19c856d1bc9f1048790",
+      "bytes": 876
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-price_basis.json": {
+      "sha256": "7f3dea0de0805c74b82cbd39efaee3460a5f5b614f969e5a1b7954a6feb20eff",
+      "bytes": 860
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-provider.json": {
+      "sha256": "78f891e914c9ef4e34659653d2266493d388be016a397bbbcb6e80ce3415187b",
+      "bytes": 867
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-source_period.json": {
+      "sha256": "8699b5e2ef685238546b5c368c7122202f5af4937590d73195b260738edfe671",
+      "bytes": 869
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-symbol.json": {
+      "sha256": "5e167578ff929c0363610e1ec47e652ee02d2d21cdf1822c6ac5100583aafdac",
+      "bytes": 874
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-to_ts.json": {
+      "sha256": "b13f3786a865140b073c24a12e04ea2f7dc161a7da71db697f559d73b232afc8",
+      "bytes": 871
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-trading_date.json": {
+      "sha256": "ee095de2f4cd08274ec026c6d3bec6f610b99e486807e729e753c104038c86a6",
+      "bytes": 862
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-identity-venue.json": {
+      "sha256": "5ae1e7d1d697430f6154c88e7da6d72242cbb2b5859751f9dd98e6dd54bf442a",
+      "bytes": 877
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-observation-capture_generation.json": {
+      "sha256": "b50f4ba575f13746cdbb2826a30e0d1eb3c3fcf84105bbd22b18931a305d8924",
+      "bytes": 1259
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-observation-effective_start_ms.json": {
+      "sha256": "99d0f4e645138a9a7aa9067a185cc70e524d25cd6fddc860efae6e79748e2dae",
+      "bytes": 1265
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-observation-job_epoch_id.json": {
+      "sha256": "731258eab6ccc24c79ba980036b02e6d3bdea688ea6cc51312f03b1f9d9dc7c1",
+      "bytes": 1269
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-observation-reason.json": {
+      "sha256": "22b876ad430c664a3e058fd72514e0416d2fbd3f18553d1f9ed4288cc2c9f67d",
+      "bytes": 1271
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-observation-state.json": {
+      "sha256": "2641f275f14e20000367a09ec781f6aade19ebff1b34ab0c8ac4bf7d99f5a693",
+      "bytes": 1270
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-contract_sha256.json": {
+      "sha256": "65fef2f9cc05931d35ef41099f5220434de0bdbb1d368b82a38409b1a30bdd69",
+      "bytes": 1478
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-expires_at_ts.json": {
+      "sha256": "b18a8ab9624c8e44f23f53d17a03e0033d3a30f9253a1e76266017469af3eb03",
+      "bytes": 1542
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-from_ts.json": {
+      "sha256": "3bd2d647f7aa6b018c96f735fb439973da639631907bab2a0e5ce14e00cc4f4d",
+      "bytes": 1542
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-id.json": {
+      "sha256": "771badca7997068f47555856c222183e0c6becd8b260e0ceaa03d415840dec7b",
+      "bytes": 1538
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-kind.json": {
+      "sha256": "38838291a80c42aa5f2cbdc42a229554b758f8843918af52d71727df517d101f",
+      "bytes": 1541
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-payload_sha256.json": {
+      "sha256": "2174b5334cbadf9fcda2a099dab5f3008e3d0eb2b3b9d545900fe744e44610fe",
+      "bytes": 1479
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-price_basis.json": {
+      "sha256": "7f1174c641be47e8969ac3c17e6addac9d56c628aeb888eff29a0a0cf0cdc023",
+      "bytes": 1533
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-source_generation.json": {
+      "sha256": "e60b680f48c4c360b6d3821e86f732a8bd6aaf1e8c7ad086ba36c8f728d2cdd6",
+      "bytes": 1522
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-source_id.json": {
+      "sha256": "6d4c0a5f6df20826e189d19276c334600dc4660f04c4e33b48c156d5103e307b",
+      "bytes": 1527
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-proof-to_ts.json": {
+      "sha256": "d23ddcab5f796f81c9503c36918d2f839d8c3a6f3a3e97c2caeca0d3f9813467",
+      "bytes": 1544
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-as_of_ts.json": {
+      "sha256": "0ecbaa4c6add4b9a68ef2991f0e2399aef3d7616dc38f3e8edef1376c13cb0a6",
+      "bytes": 868
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-capabilities.json": {
+      "sha256": "11afb288d8b1506f529995c8d47e900849eac4e4dfba95280aa6f3f53ff32d88",
+      "bytes": 872
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-coverage.json": {
+      "sha256": "eeecdfb464c4a840aa0a64aeea8817dba2aff379a47fe00133fb6fb375022132",
+      "bytes": 823
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-data_as_of_ts.json": {
+      "sha256": "486250dc265523e5c6c1509ce1048e8fcf32ca3fa5b7b81e060805b18f07423a",
+      "bytes": 869
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-fetch.json": {
+      "sha256": "24d14f7de374aeb471e136bd967ad3f7077d6b7db60e7f31bd1546a92e649408",
+      "bytes": 803
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-fetched_at_ts.json": {
+      "sha256": "13456be1eced3d37c535396a038675806ec6e3be1cbedc6f52711b0c79b05d6b",
+      "bytes": 869
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-fresh_until_ts.json": {
+      "sha256": "1275a74095566824428658086288259fe60f7771c4288833c1e5af6498300dbc",
+      "bytes": 868
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-generation.json": {
+      "sha256": "96ee29e99ebf33ab09a1f1dc6b4965fef009cd1c79d9a7e78002d5adfe6f8e96",
+      "bytes": 696
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-identity.json": {
+      "sha256": "780c2d4e826ae3b75a868111286bce331610a781b9a6695b33c5b58b06a78ee7",
+      "bytes": 631
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-next_from_ts.json": {
+      "sha256": "332e254c4963eafb0aa0cae64703f0619a1a9cf876b277acabbf7a7d3233c756",
+      "bytes": 870
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-observation.json": {
+      "sha256": "fc3ff844e48c917bd5a8d690172e8cbfcc4452673c4faf2f687ec160bf3b79c2",
+      "bytes": 871
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-proofs.json": {
+      "sha256": "4e16226767ff6fbcfde2f71f78867b617d98915acf9efca81de899892cf0c09b",
+      "bytes": 878
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-reason.json": {
+      "sha256": "5855a4503423b76ab480d7a2484379789e32900c84375eadd179cf84126ef46a",
+      "bytes": 856
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-retry_after_ts.json": {
+      "sha256": "c49b7626bb2a7785fb0d2298978fa590af930ab762267f195a8e4f3a5390af61",
+      "bytes": 868
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-schema_version.json": {
+      "sha256": "e3861d034b1ed7afc9eabd8cfc52856f5e34bdc42b421a0a67029219ab7affc2",
+      "bytes": 871
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-slots.json": {
+      "sha256": "b07669f52164cf22e52d67faf253a30841b7c29bc2a413a54bf3bac58313576e",
+      "bytes": 879
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-status.json": {
+      "sha256": "096552a10db772583a08f918bad143429001e712c90b6776c0d09752d952bae1",
+      "bytes": 867
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-root-truncated.json": {
+      "sha256": "a5a77eec2eefe0510cb212e3bd55c41c3f90183771f90e42ad7c54ce925eebc6",
+      "bytes": 872
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-finality.json": {
+      "sha256": "c9fd3dff743da31b9126fd94dcbaefdae159fd87df789c18869d91ae09416647",
+      "bytes": 1544
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-kind.json": {
+      "sha256": "60995a7266151d7d90dc090c1a69646529065a0a06c0f6cbce4bd475e133f0e5",
+      "bytes": 1543
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-proof_ids.json": {
+      "sha256": "3bbf2bfd59660e4ebdb0ed949aa4dc005ed51de543822856dbb05dd691d72989",
+      "bytes": 1529
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-reason.json": {
+      "sha256": "be0b076bd60058ccf2aac95a771b9fe26782413e7afd8acd4e28417cb9214a7a",
+      "bytes": 1549
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-row_ts.json": {
+      "sha256": "e407f3fb8f12ecb23f3a829a7e20a0f751355b6d91a1e5583809f3b906d8a9d6",
+      "bytes": 1543
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-settled_at.json": {
+      "sha256": "5e48f423d2f24935544be984e559271977b9e9f03c91990e48761aa64cc1e768",
+      "bytes": 1539
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-slot_id.json": {
+      "sha256": "c2bbba1369ad128583ee70adf0f328430f5a78778a1a7e935154eba519aa9c2f",
+      "bytes": 1486
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-state.json": {
+      "sha256": "a3e9d1c7a74aef69c5f96a3308ee3fcbf00bc67b6b788e7f668142b317eec220",
+      "bytes": 1538
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-ts.json": {
+      "sha256": "ba5f9fa99dd3315b459bf4e3af534c44090414bbeaa13d36533da380de0330ac",
+      "bytes": 1547
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/missing-slot-ts_end.json": {
+      "sha256": "1e00df51df547fda2c2409319b396e0e71392b0db00e9115bb1b15a2ffe74843",
+      "bytes": 1543
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/negative-ts.json": {
+      "sha256": "ed35174736d441b0b01dc67cee8f9a57f917ec536343cfb7cafd0be19060be32",
+      "bytes": 882
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/null-generation-calendar.json": {
+      "sha256": "ad48947210bb3d47e25b79b46057fafcd034c6c5095cf74252f28f08cce79a4e",
+      "bytes": 872
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/null-generation-policy.json": {
+      "sha256": "4b3baf3c8932dce24a03a7b297e1367ed0d1bd22a05673d556f953a2728734e2",
+      "bytes": 874
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/null-generation-response.json": {
+      "sha256": "509b287239d95e78cafec21994c01a9eccea8d8f02c54ab8a46ea76fe11fc55f",
+      "bytes": 872
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/null-generation-slot_contract.json": {
+      "sha256": "1d6b39ed232e78be09477ba13aa8dd85f2b5ef6145f592f0101d68f9f6064e2d",
+      "bytes": 876
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/null-status.json": {
+      "sha256": "f0cdb081d4c1665c4c3c0a2f7378f97dfb50faba5a30ed15d44665376a6bd2f0",
+      "bytes": 881
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/open-fetch-reason.json": {
+      "sha256": "e5bcd677072bf0ab5841dcd0daec9f52444fa895f771f71f314fabb7edf23d87",
+      "bytes": 899
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/partial-start-not-before-capture.json": {
+      "sha256": "fd6053f472141abc5d5e36a41242ea4972313b4feb4257c88051e5543f3a5098",
+      "bytes": 1300
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/payload-tamper.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/positive-atomic-authority-removed.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/positive-atomic-kind-tampered.json": {
+      "sha256": "420c6ac15c2a2cc708fdc259bd5e50c55dce52cf8fca9d3eca3bfd037e153276",
+      "bytes": 1560
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/positive-window-not-settled.json": {
+      "sha256": "11af8630e8717ab463f00a7c1b695d04cf5a94cb203004d0e732e413115efe19",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/price-basis.json": {
+      "sha256": "7a5f660e83330c321b04da2c58ade4ebe033f937fed2f8e58014483f266e7fe9",
+      "bytes": 1555
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/proof-expired.json": {
+      "sha256": "5dd5103f3aa4cdd263c5c75e89b715736b81f1b64c0bc48faacb332fbeb3d0cc",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/proofs-cap-1024.json": {
+      "sha256": "7da34f428ce9b5219b4d336a149bba54d33368589eb5b806b3bba7451ab035c8",
+      "bytes": 383797
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/proofs-cap-1025.json": {
+      "sha256": "18870546d22637cf3daa3f2dca50c58a0c293497b97fa9db0cbcf79dbff5005c",
+      "bytes": 384172
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/remove-authority.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/remove-capability.json": {
+      "sha256": "86f13fb1ed7646bdd18bbf5afaf60d5dae9f7975164e0de45f0bf142039ca8ce",
+      "bytes": 1528
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/remove-proofs.json": {
+      "sha256": "a20073729d161613742af1301a44881a40bce81b007a370cbc0e5cf43d58f72c",
+      "bytes": 1178
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-authority-expiry-missing.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-authority-integral-numbers.json": {
+      "sha256": "ae6137c01aa254b5b6b7478fa567516a9c9802db8ece77fdf2257309c8c8243a",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-context-integral-number.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-expiry-1788960719.json": {
+      "sha256": "56f1f197747d4fb3410f3104ff40eba6a8ef5723d5240bdf796fc1b6c53caf7c",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-expiry-1788960720.json": {
+      "sha256": "5dd5103f3aa4cdd263c5c75e89b715736b81f1b64c0bc48faacb332fbeb3d0cc",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-expiry-1788960721.json": {
+      "sha256": "ae6137c01aa254b5b6b7478fa567516a9c9802db8ece77fdf2257309c8c8243a",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-expiry-None.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-expiry-extension-1788961599.json": {
+      "sha256": "460c1ec4720c6f064a4d151c8c0f162e6614661a7b4de92a5181b84aa5622ba7",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-expiry-extension-None.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-future-identity-opaque.json": {
+      "sha256": "28578f7861c62034c3d50964045e42ab7e2d335b4ef86cdbea0f6bebf7ec4db1",
+      "bytes": 1595
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-future-lone-low.json": {
+      "sha256": "2000d62bcdd4be7d203176db39fd66a3c9f00f536b43e49a9f71c957bc737b32",
+      "bytes": 1587
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-future-overflow.json": {
+      "sha256": "ec43a241565f01dcecc2bd8ccc04bd447607607e1e376c2e5e9ffc694adb9d21",
+      "bytes": 1584
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-future-pair.json": {
+      "sha256": "cf0cb1fcaf62bd40d60f4e8799672b0c8443280ebfb6205ae6b2328a18f216e0",
+      "bytes": 1593
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-future-underflow.json": {
+      "sha256": "0886cf2b5f71cda1773caee03242115b6ec9dcfdf2c5bbc99c08610cff55a735",
+      "bytes": 1585
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-nesting-128.json": {
+      "sha256": "f4273226e0bac131a12b8a8e6a6f9e69dbbad2017dfa20e05b047eb2073fd0c6",
+      "bytes": 1838
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-nesting-129.json": {
+      "sha256": "f9ad2f9eb287cb4107910c7fa65f73183900a5d016b362bb38767cd8e7ac47f1",
+      "bytes": 1840
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-no-trade-zero-volume-control.json": {
+      "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+      "bytes": 1566
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-numeric-195.json": {
+      "sha256": "bcb4f7febb513a7c5dc7d635f5a5f945203ebeda7ad01d991dd529cfea20227b",
+      "bytes": 1574
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-numeric-196.json": {
+      "sha256": "3346702ade31eb75202a62a58707536bb39fba880aab84ef537b3ef644f8fdf5",
+      "bytes": 1577
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-numeric-197.json": {
+      "sha256": "0ad8faf9bda4d3631f68832749fd51924acbd2f9b79c3668bdcf5b40259c21d3",
+      "bytes": 1565
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-numeric-198.json": {
+      "sha256": "244503c03cebb12445e1cd7d5bda6544627e45655bffd4fc35f8f022903e43d6",
+      "bytes": 1567
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-numeric-199.json": {
+      "sha256": "1073027637cc62347a97f4ae6b2de7d37ae7f2bc1f0d2287dba27c173cd3f65d",
+      "bytes": 1558
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-numeric-200.json": {
+      "sha256": "316db1b94d5d62db1d36bf7ab38063bb58af6d1328a4fdb4ac7c97544a128939",
+      "bytes": 1559
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair-numeric-201.json": {
+      "sha256": "d9b3c06d55b93dc0f611c8b86491cc90fa6040853ac46679cc0440c7feb82672",
+      "bytes": 1577
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-authority-expiry-missing.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-escaped-semantic-duplicate.json": {
+      "sha256": "954dba56284cfd73e6f50008882443eff3bc226fd432c91719d68ca667a3cb97",
+      "bytes": 1590
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-exact-one.json": {
+      "sha256": "f35694e0c90f21d2401b61eff9f209e18008ac605840eae5a5b970f68b499b9b",
+      "bytes": 1567
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-expiry-equal.json": {
+      "sha256": "5dd5103f3aa4cdd263c5c75e89b715736b81f1b64c0bc48faacb332fbeb3d0cc",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-expiry-plus1.json": {
+      "sha256": "ae6137c01aa254b5b6b7478fa567516a9c9802db8ece77fdf2257309c8c8243a",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-expiry-wire-loosened.json": {
+      "sha256": "ae6137c01aa254b5b6b7478fa567516a9c9802db8ece77fdf2257309c8c8243a",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-fraction-tiny.json": {
+      "sha256": "acce307a6a2dbbf3a29ac3dd1b86eb4fe185850c466cf69fe403b8846a0237c0",
+      "bytes": 1568
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-future-duplicate.json": {
+      "sha256": "73a86c6031cdd8b9876cfcf9d6a02d149c7999d309084bc43ae7e200b81c0255",
+      "bytes": 1595
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-future-low.json": {
+      "sha256": "5ccc318c6a9930f10936ce3b5afb9408c004b138ff70cece23a116375383a654",
+      "bytes": 1581
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-future-pair.json": {
+      "sha256": "1892335173b0185beb61437b4c8c6cbba4bca13fdd34f2f890fd1d61fda9556f",
+      "bytes": 1587
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-future-trailing-comma.json": {
+      "sha256": "30db349419e1b26ee2266ba475d3ce4e31bfb1aa884a431f38d6e699270b067a",
+      "bytes": 1577
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-integer-lotszeros.json": {
+      "sha256": "bd60a3b072edd48d283497d40668ef7a247902ec7864035b5745372face69a59",
+      "bytes": 1684
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-known-identity-mismatch.json": {
+      "sha256": "a60548abc9eace6c4ae1cf95a58ae110d9a53a619d6a68a9a4a427edd50b1ad9",
+      "bytes": 1564
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-near-one.json": {
+      "sha256": "22e85c2db01faddab00baa95fff29dee9592013d1d7307d102aeccbbd2d7719b",
+      "bytes": 1582
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-negative-zero.json": {
+      "sha256": "e6185a3cd0585ba76d78a298a7eb3315d461a7ebddaeb3435107e3f074539c05",
+      "bytes": 1564
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-no-trade-row-at-end.json": {
+      "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+      "bytes": 1566
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-no-trade-row-inside.json": {
+      "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+      "bytes": 1566
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-no-trade-volume-zero.json": {
+      "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+      "bytes": 1566
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-null-observation-with-context.json": {
+      "sha256": "857781993b5eaf9626d5dcda6679b23390f5e9288918a2533b0292e69aa75f79",
+      "bytes": 1137
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-positive-huge.json": {
+      "sha256": "8d7dfdc875ba5218fcdae09071b306fe4ed3f74c3d7483214362d832d0615e97",
+      "bytes": 1567
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-row-price-integral-float.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-row-ts-integral-float.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-independent-unknown-identity-huge.json": {
+      "sha256": "7318545e987721a697e2794fada6c71c5368c3ee957292b7320db4f9f044f483",
+      "bytes": 1578
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-observation-absent.json": {
+      "sha256": "af54e51b5ff7c402f3b8ad6ee8ad483a793f6e34fe525929f988a2746d3c1004",
+      "bytes": 1300
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-observation-both-null.json": {
+      "sha256": "857781993b5eaf9626d5dcda6679b23390f5e9288918a2533b0292e69aa75f79",
+      "bytes": 1137
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-observation-different.json": {
+      "sha256": "af54e51b5ff7c402f3b8ad6ee8ad483a793f6e34fe525929f988a2746d3c1004",
+      "bytes": 1300
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-observation-null.json": {
+      "sha256": "af54e51b5ff7c402f3b8ad6ee8ad483a793f6e34fe525929f988a2746d3c1004",
+      "bytes": 1300
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-review-inputs.json": {
+      "sha256": "28d41b99844c0f8552cc0cc5280146f947c07640c2a3aa856ac3e1ff5b12af8c",
+      "bytes": 111658
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-change-c.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-change-h.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-change-l.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-change-o.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-change-ts.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-change-v.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-float-c.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-float-h.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-float-l.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-float-o.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-float-ts.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-float-v.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/repair2-row-opaque-revision-not-number.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/required-capability-absent.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/reversed-window.json": {
+      "sha256": "dade006270afd259746faa9ef1dbb1c465af2d1ea92d8e55503c0113c867688c",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-case-alias-extra.json": {
+      "sha256": "af98cc6d0ed55c4c8c022b810af829efb46e8aadcf0de68e1b1e4051bcdabe32",
+      "bytes": 1587
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-duplicate-required-type.json": {
+      "sha256": "4237ce978df68016af6f98706f7f71db28aaaf848f979c80e575dfc6f27ff7e9",
+      "bytes": 1587
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-future-lone-surrogate.json": {
+      "sha256": "ec693de4650a298d37fca041f628cede8ab3bc3d223a382b16cfaa98baa93239",
+      "bytes": 1581
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-future-overflow-number.json": {
+      "sha256": "8a1ff623b3efe1ae691e678ee376c17855fa4ca6088373a4e932774cbea0a6f7",
+      "bytes": 1578
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-integral-exponent-identity.json": {
+      "sha256": "b61100c22cd2500b7b21cd79d569b10e6ee6c2723efdc9064d3d4d27e4827a15",
+      "bytes": 1567
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-no-trade-with-actual-trade.json": {
+      "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+      "bytes": 1566
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-proof-expiry-control.json": {
+      "sha256": "56f1f197747d4fb3410f3104ff40eba6a8ef5723d5240bdf796fc1b6c53caf7c",
+      "bytes": 1569
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-proof-expiry-wire-removed.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-regressions.json": {
+      "sha256": "cce09199f3102c3536d56ca53da7e9df28fe8df4a6a157b7586483d841915f06",
+      "bytes": 68919
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-row-fractional-ts.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-row-string-ts.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-sub-ulp-fraction-epoch.json": {
+      "sha256": "57518d8eabf45a3d8c46e68c750bcb1d69f927658516f7d815d2d17e1e488b5c",
+      "bytes": 1572
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-sub-ulp-fraction-schema.json": {
+      "sha256": "459df10971c546169f7e102d277c7b6dda64c97143d3fae2e8b1ae26e850ad7e",
+      "bytes": 1581
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-tiny-future-number.json": {
+      "sha256": "77cc7b157161962fa09e296c5a6c7eabca707f44315aa5941d223e521e676b1d",
+      "bytes": 1579
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/review-unknown-future-identity-field.json": {
+      "sha256": "46d3b719d36ed0222833b2bffb9d040bff7146ac9f8a616f0023e4a94fb000fd",
+      "bytes": 1586
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/row-tamper.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/safe-but-unrepresentable-market-epoch.json": {
+      "sha256": "3a76d1e7f02703a36c4f7b70a052fcd6735083b5dd5fef62d48ac4a110682a52",
+      "bytes": 896
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/single-print-zero-width.json": {
+      "sha256": "6c522146c833a0dbad53ff659e963028a53e8ec5498a07ba189786d477245547",
+      "bytes": 1135
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/single-tick.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slot-state-before_capture.json": {
+      "sha256": "857781993b5eaf9626d5dcda6679b23390f5e9288918a2533b0292e69aa75f79",
+      "bytes": 1137
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slot-state-calendar_unknown.json": {
+      "sha256": "cc51f0327d80c25dcc231f3e17952db27e05a6be860227c6e60503a47e42b224",
+      "bytes": 1139
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slot-state-conflict.json": {
+      "sha256": "70fe154c3dc07641af7ea5589c8594d9eb385ffc9c144640dbd83310c155ac52",
+      "bytes": 1131
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slot-state-known_closed.json": {
+      "sha256": "09b62e7091cf194211ffa35b24c460966b0450bed67c168fe7ecb42657b96379",
+      "bytes": 1135
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slot-state-missing.json": {
+      "sha256": "2bb889e103f7b8726785905eb0a6bff3d865ae2d2b80e9e727c48ffbc2bfcbb3",
+      "bytes": 1130
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slot-state-not_yet_expected.json": {
+      "sha256": "0d0c7ee1ade7e99aeda86a0773102b61fae98175c79f1a261a492d5fa593721b",
+      "bytes": 1139
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slot-state-supply_unavailable.json": {
+      "sha256": "1b8cde21afe02d8e39b88ef5d94716f67ae6de6ae744f2907e7590ecc2f2b9a0",
+      "bytes": 1141
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slot-state-unverified.json": {
+      "sha256": "6116e63ce3a3924363a46fd58d32670149b437e3883d8873c823aa43a2d490e0",
+      "bytes": 1133
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slots-cap-4096.json": {
+      "sha256": "8ab84b1bde6c63ddac2956f6c2ed2d84b88e55743748d4c09d71095c8bcbfc4b",
+      "bytes": 1000313
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/slots-cap-4097.json": {
+      "sha256": "7fe6a5e59cc8005d3a1043f850a3dee0f05c34904ea74dd8889c2a02243353b5",
+      "bytes": 1000557
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/source-generation.json": {
+      "sha256": "0716b8f9d92d22fb1372c2a789f5088afb01dba2790cb6bcc66a5dae0d75c9b2",
+      "bytes": 1550
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/source-time-future.json": {
+      "sha256": "c16894951ba1839194978f02bcc0b1d1d4c216e0f1a37636ae962fe780498290",
+      "bytes": 896
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/sparse-unverified.json": {
+      "sha256": "92755e1070873179446e9bf1f93ce440518f71a3b5ecfd84d04e0594654a9664",
+      "bytes": 1163
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/truncated-keeps-prefix.json": {
+      "sha256": "d2ecca134639c1c68e91faf707599c5c51d3ecdc9de29f108e7fc83fe83bb300",
+      "bytes": 1567
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/unknown-big-integer-raw-preserved.json": {
+      "sha256": "796dbc8ef76aff9c9d62f6bf0ea8b55c29a2aad642cda24c0a9e70a6b982180d",
+      "bytes": 928
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/unknown-proof-kind.json": {
+      "sha256": "e06f66402d975e8f94032d4100c5c0394aa37f2dae723698531ea0d87e20e7ef",
+      "bytes": 1557
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/unknown-slot-finality.json": {
+      "sha256": "75110e73d8ad8e7231f95c2a3b98123784466f3c83fdcd05f70ef25b6cbbeca2",
+      "bytes": 1564
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/unknown-slot-kind.json": {
+      "sha256": "b955d6f8e17f72e6d27e1b987d72366208841508a3a4e72408da2128dd5117a7",
+      "bytes": 1559
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/unknown-slot-state.json": {
+      "sha256": "c19d6887cae3e618e6daa430751809c96faed5e404232a6724d4a40c40395e5f",
+      "bytes": 1555
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/unknown-valid.json": {
+      "sha256": "b08ae38c21490a871fdb9bf3b31c5f249a6123380e7755a3d351171eb7f4db0d",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/unsafe-ts.json": {
+      "sha256": "f45a573326e7cafa84ea73f513f9df2a1d7443b48302e92a526529b316d3d406",
+      "bytes": 896
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/us-standard-time.json": {
+      "sha256": "314d0b6068b89588a1ab537ed2f91230f2a908f0c0b7e2b2df22f9041a8fdf07",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/us-wrap-daytime.json": {
+      "sha256": "e2bd2dce0659f12667bf9de4d9ed0f0111e465e2eb48d51dc319420cc955cb62",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/verified-no-trade.json": {
+      "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+      "bytes": 1566
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/verified-prefix-future-tail.json": {
+      "sha256": "8e6b37ab8d352215c43352db93226b5c9dac836d183424793824c67bc26b8092",
+      "bytes": 1814
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/verified-trade.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/window-not-verified.json": {
+      "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+      "bytes": 1563
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/wrong-fetch.json": {
+      "sha256": "51300ea1fc40fab2ce4c2f365dc0bea2943f812946dc5d7847aee5887fc1a1d4",
+      "bytes": 877
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/wrong-market-date.json": {
+      "sha256": "32ad5b981ef45fc223716d2ff11d530582ff82ba4a04b666284f72e121e721b8",
+      "bytes": 890
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/wrong-row-ref.json": {
+      "sha256": "115f4867737520835d8c9d0fab36586533b1036d29e7fda790207e685e100fb9",
+      "bytes": 1139
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/wrong-slot-hash.json": {
+      "sha256": "20fe10ed5f9d803de58da676b0630eaa1d29b39470311aa98c33c5f4f7800b0f",
+      "bytes": 1074
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/zero-ts.json": {
+      "sha256": "bfd9d35d925aec29667b02e66c7cbbb2d19b96d4700fe139da7ca77222a0242d",
+      "bytes": 881
+    },
+    "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/zero-volume-not-no-trade.json": {
+      "sha256": "3bb6dc5e83aa8f75995397206b935d3badf821166fd4f0eccb293cd85b03c909",
+      "bytes": 1167
+    },
+    "apps/open-trading-api/contracts/intraday-evidence-v1.schema.json": {
+      "sha256": "9faf30409467f54b85fa0ed3b5e26f4bd3df0caa7f6196520ce3376b9eb9842b",
+      "bytes": 10649
+    },
+    "apps/open-trading-api/core-engine-rust/src/intraday_evidence.rs": {
+      "sha256": "ebc9968e781305511a9f6b395160e690273110c4e9db0f80cf8b98a2a01b8c97",
+      "bytes": 24927
+    },
+    "apps/open-trading-api/core-engine-rust/src/intraday_json.rs": {
+      "sha256": "393aa74ecf3b1ff4e16ec517267a5734b1ce275547506b8bf1b60b5f8b4e7712",
+      "bytes": 7415
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/intraday-evidence.test.ts": {
+      "sha256": "f224aa34f986869276f847ec0722fc3131cec05644cdad73c3468550ca2965df",
+      "bytes": 1925
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/intraday-evidence.ts": {
+      "sha256": "a0fbcb4f763c50967ec205e1e9f263cd93d3762fe023baa85c5b0a3e8b1e4bb7",
+      "bytes": 13348
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/intraday-json.ts": {
+      "sha256": "fb73f63f7309c1e2e7f88b2b378769fc081a7053994a26133f54a33a296d118d",
+      "bytes": 4651
+    },
+    "apps/open-trading-api/tools/n160a-preparation/README.md": {
+      "sha256": "011ab24f2acec682b4ef259eaa53910b9e0f51ea86953cb5f39eed744734933d",
+      "bytes": 12314
+    },
+    "apps/open-trading-api/tools/n160a-preparation/build-fixtures.py": {
+      "sha256": "ca5b7c0981c98cff48b4f0ae765ae040ebb2854d1dd2d0e98484ffd47259e9ab",
+      "bytes": 22859
+    },
+    "apps/open-trading-api/tools/n160a-preparation/run.py": {
+      "sha256": "29e93d1cc2a8dbe546c3f859022d60c220b7e395e0ceb2aef306e50d98d558b8",
+      "bytes": 5547
+    },
+    "apps/open-trading-api/tools/n160a-preparation/rust/Cargo.lock": {
+      "sha256": "4939158b63eab50d04abe6ca0a05a094244c636932983fcc80f10deb3513fff3",
+      "bytes": 15108
+    },
+    "apps/open-trading-api/tools/n160a-preparation/rust/Cargo.toml": {
+      "sha256": "df26403b58521e0e7d63778737b36806058131b48429f244e9af44f46c36753c",
+      "bytes": 282
+    },
+    "apps/open-trading-api/tools/n160a-preparation/rust/src/main.rs": {
+      "sha256": "1b8282bd18eebb0a1b2658297170682817508b939d3fc97de043c0972b156e29",
+      "bytes": 3232
+    }
+  },
+  "baseline_adapters_and_existing_contracts": {
+    "apps/open-trading-api/core-engine-rust/src/main.rs": {
+      "sha256": "3d9d1685899af7578d53437c41ccbaac878284d85a1d85209493f5e7020f97c1",
+      "bytes": 64986,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/store_routes.rs": {
+      "sha256": "bd1c1bd00c69eb98f339294ad8a266b11cb85781e822bd469e87405646e810eb",
+      "bytes": 106707,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/ls_overseas_chart.rs": {
+      "sha256": "aa99f328dc6de3d9a051a0811cb1ecf5bb5ad4d1589fe3448b6b69e00635cf23",
+      "bytes": 236759,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/series_fetch.rs": {
+      "sha256": "2dcdbad8cb9409ac0f590ac0853294f7b2d522135e50371f1d49aed574af86c0",
+      "bytes": 151065,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/ls_rest.rs": {
+      "sha256": "25410846adaf019daf0e1c6bc11cd2b9a266783bb407ba68f076f797098bcf95",
+      "bytes": 168043,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_expectations/mod.rs": {
+      "sha256": "4c30cdd187b4f0a7f5ef052c65d732456d90aefcf18ffac1272232b85a46abb5",
+      "bytes": 22592,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_expectations/calendar.rs": {
+      "sha256": "0d80a0571b71f24b84f714bfe1c4284984de9eb76c273f2c5f8c8875e26e044b",
+      "bytes": 8011,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_expectations/tests.rs": {
+      "sha256": "b9c0c56ed3e91c73821c7f01bde4080b259eeff39143716ad8f1dae03ae14793",
+      "bytes": 35844,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/calendar_contract.rs": {
+      "sha256": "ff9309266a282f3f48b7c86cf4d212e35acd8bd43f36c4714f25cef9c8f7a222",
+      "bytes": 19141,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_ingestion_fetch.rs": {
+      "sha256": "79f9eb0e5b3db924e91644f5b9ba586e68dfeffaa5c09252bb29eee72a4fcff0",
+      "bytes": 67325,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/main.go": {
+      "sha256": "01de6599cc1eeef2cda20223400e74ac282ffac463cf5d219817ef51356f7d0e",
+      "bytes": 13066,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/market_daily_live.go": {
+      "sha256": "6f26866fa1935deabd43d37cf2dd1e10ae2d1b69930e78734c151c70a05f4c06",
+      "bytes": 16490,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/market_overseas_chart.go": {
+      "sha256": "55ec242ae6c4ac84b90cf49ef692928d5689ce7dc380fbbeec867b1fdfb2af7d",
+      "bytes": 45885,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/market_minute_candles.go": {
+      "sha256": "7453404889fdc9cde664919bf94e06a396c6a92c840a30834c7812801e1d6c56",
+      "bytes": 28327,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/market_redis.go": {
+      "sha256": "b5fc1add8220d70d891bbe20ebae5f38d2230e39fb2b79ad2719a01c5568dca0",
+      "bytes": 21535,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/market_daily_live_test.go": {
+      "sha256": "7fc7cd6f63fab83673b8ae4b25e50a0f9933dce3c497e2678bd28e12473877dd",
+      "bytes": 10487,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/market_overseas_chart_test.go": {
+      "sha256": "27c6d7436f7f3ce396b1767a810d6d49a4c070fe3b87e2a7c1d8a40ff115c9a2",
+      "bytes": 57480,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/market_minute_authority_test.go": {
+      "sha256": "535936d970e1778c867c8111da567eb1a15fd95eb103f1a0f009b1cd046334a6",
+      "bytes": 1786,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/market_minute_candles_window_test.go": {
+      "sha256": "d81afb4665e089eefcbc36fc9bb46fd83b10574f5baaf4b2ecc447a7b8c3d609",
+      "bytes": 4479,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/api-gateway-go/handlers/ingestion_observability.go": {
+      "sha256": "ccf467509568542f23f76b2bbd114da33d194cb1a72a1459fb071b96150dcc4a",
+      "bytes": 7809,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/market.ts": {
+      "sha256": "d08cbef052a51d44f92d191f6192ba4679c5a5e3323e4f0e3215c364a31cad8c",
+      "bytes": 37512,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/overseas-market.ts": {
+      "sha256": "873088ea3a62afd92ad3362abc59e770487b7b7d5d35bbb91db4746a58cbd40c",
+      "bytes": 73333,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/overseas-market.test.ts": {
+      "sha256": "b4e3052a0e16d254e19ff52720466fd4b105ecdaeca12a7e1f62f8a303013b50",
+      "bytes": 25690,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/ingestion-observability.ts": {
+      "sha256": "87f7b5a29b7d2a40de027de94d97006b8eb37a88400a9a711842788fa1fcff12",
+      "bytes": 13197,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/components/markets/shared/desk/live/kr.ts": {
+      "sha256": "25a74595576765db8eb23b3818f4f7f9ca56af3ff5d535aee571a11428e819e7",
+      "bytes": 93888,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/components/markets/shared/desk/live/us.ts": {
+      "sha256": "441fa4289de21d3a534152967335cc109d4ec391e9bb335dace93f0293bf7801",
+      "bytes": 72116,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/strategy_builder/frontend/src/components/markets/shared/desk/live/types.ts": {
+      "sha256": "51ad962da3a3df8d187eec0e440dd2826f430269351ca1aef8191157bbd70c66",
+      "bytes": 33274,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/strategy_builder/frontend/package.json": {
+      "sha256": "4892eed8f0d655de482c22b67d36d77173050c359be47ab4d063415aade9000f",
+      "bytes": 1517,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/tools/codegen/gen_ts_sdk.py": {
+      "sha256": "e36666830c70a79de11f996d26633acaa778e73e19e35da3102aac697f194758",
+      "bytes": 9070,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/tools/codegen/gen_openapi.py": {
+      "sha256": "bc269555543c0d5e72592b7ce0ea70523c2e56bf3a6678bc44842779b56bed40",
+      "bytes": 12754,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/tools/codegen/gen_go_handler.py": {
+      "sha256": "a7afa7a1875cb8468525188be1c00c7c107e7129574380f7abfaa858c9618c53",
+      "bytes": 5957,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/tools/build_tr_registry.py": {
+      "sha256": "69122dbab1ced94bfbf9cf216039de4f0ebd4d3a4605d89639bb47d0f8b727be",
+      "bytes": 16673,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/tr_registry.json": {
+      "sha256": "a65494879b33bb72ef7b708577ae28b3a2482c1eee43a95121f4e0058dc03d09",
+      "bytes": 605029,
+      "matches_intake": true
+    },
+    "apps/open-trading-api/tr_registry.overrides.yaml": {
+      "sha256": "89edd97f4f9f75c823a3e40b1e1debead9458c274e0fe0ae0a30196a1546265b",
+      "bytes": 3756,
+      "matches_intake": true
+    }
+  },
+  "input_scope_sha256": "bb1b0e5ce6f083b43fd9eb1bfa4a6e706049d07aad2d8dc8d3d2e075be11839e",
+  "capability_matrix": {
+    "unknown_producer": {
+      "emitted": [],
+      "status": "pure implemented; production unavailable until adapter integration"
+    },
+    "slot_states.v1": {
+      "pure": "validated",
+      "production": "not connected"
+    },
+    "provider_rows.v1": {
+      "pure": "synthetic authority verified",
+      "production": "not connected"
+    },
+    "capture_intervals.v1": {
+      "pure": "wire and trusted authority path present; no production capture producer",
+      "production": "unavailable; A1 not fabricated"
+    },
+    "no_trade_proof.v1": {
+      "pure": "synthetic authority verified",
+      "production": "not connected"
+    },
+    "delta.v1": {
+      "pure": "not implemented",
+      "production": "unavailable"
+    }
+  },
+  "verification": {
+    "golden_cases": 259,
+    "schema_cases": 245,
+    "language_case_runs_per_timezone": 259,
+    "languages": 3,
+    "timezones": 4,
+    "tz_parity": true,
+    "cross_language_edges": [
+      "Rust→Go",
+      "Go→TS",
+      "TS→Rust"
+    ],
+    "raw_roundtrip": true,
+    "records": [
+      {
+        "name": "rust-test",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-rust-test.log"
+      },
+      {
+        "name": "rust-build",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-rust-build.log"
+      },
+      {
+        "name": "go-race",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-go-race.log"
+      },
+      {
+        "name": "rust-utc",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-rust-utc.log"
+      },
+      {
+        "name": "go-utc",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-go-utc.log"
+      },
+      {
+        "name": "ts-utc",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-ts-utc.log"
+      },
+      {
+        "name": "roundtrip-go",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-roundtrip-go.log"
+      },
+      {
+        "name": "roundtrip-ts",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-roundtrip-ts.log"
+      },
+      {
+        "name": "roundtrip-rust",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-roundtrip-rust.log"
+      },
+      {
+        "name": "rust-kst",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-rust-kst.log"
+      },
+      {
+        "name": "go-kst",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-go-kst.log"
+      },
+      {
+        "name": "ts-kst",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-ts-kst.log"
+      },
+      {
+        "name": "rust-et",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-rust-et.log"
+      },
+      {
+        "name": "go-et",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-go-et.log"
+      },
+      {
+        "name": "ts-et",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-ts-et.log"
+      },
+      {
+        "name": "rust-utc14",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-rust-utc14.log"
+      },
+      {
+        "name": "go-utc14",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-go-utc14.log"
+      },
+      {
+        "name": "ts-utc14",
+        "exit": 0,
+        "log": "/tmp/todo-execution-20260909/n160a-preparation-repair2-final-ts-utc14.log"
+      }
+    ],
+    "production_connected": false
+  },
+  "typescript_strict_exit": 0,
+  "excluded": [
+    "primary production files",
+    "production module and route registration",
+    "cache/overlay delivery",
+    "U11 actual SHA (pending)",
+    "node_modules read-only symlink (test infrastructure only)",
+    "full checks/commit/deploy/NXT gate"
+  ],
+  "repair": {
+    "review_sha256": "e90daf7b3d5f590baf1cef81f885456a3ba13b32e2820d32901d9565d9576fb5",
+    "original_manifest_sha256": "7afb941745b9a46dcbabd6db027653ca53b55f569c272baa029f3a3f9797a23a",
+    "original_files_unchanged": 181,
+    "independent_raw_cases": 16,
+    "raw_roundtrip_cases": 97,
+    "arbitrary_precision": false,
+    "production_cargo_modified": false
+  },
+  "repair2": {
+    "review_sha256": "fa662e121b77fba2bcb3a4222da9f1c3073d0a744d4053e74c3aac24fe4dd50e",
+    "previous_manifest_sha256": "950adc4613a5edffdd4b183ba3bd963b0bd6b3ba7641b3cbc62d5471ae1450d1",
+    "unique_inputs_sha256": "28d41b99844c0f8552cc0cc5280146f947c07640c2a3aa856ac3e1ff5b12af8c",
+    "independent_inputs": 23,
+    "new_regressions": 40,
+    "raw_roundtrip_cases": 130,
+    "target": "/tmp/todo-execution-20260909/n160a-repair2-cargo-target",
+    "previous_223_original_181_unchanged": true
+  }
+}

@@ -1,0 +1,47 @@
+TARGET_SHA=967d15a4aaa77f2eacc3aed4e89b3913b7d9a7be COMMAND=CARGO_TARGET_DIR=/tmp/mtd-astra-a1-4-target cargo test --offline --manifest-path /tmp/mtd-astra-a1-4-review/harness/Cargo.toml astra_nonlatest -- --nocapture SELECTED=1 EXIT=101
+   Compiling astra-a1-4-review v0.0.0 (/tmp/mtd-astra-a1-4-review/harness)
+warning: unused import: `super::*`
+  --> src/lib.rs:74:5
+   |
+74 | use super::*;
+   |     ^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: fields `flush_seq`, `origin`, and `state` are never read
+  --> src/lib.rs:94:16
+   |
+91 | struct WriterReceiptBarState {
+   |        --------------------- fields in this struct
+...
+94 |     pub(crate) flush_seq: u64,
+   |                ^^^^^^^^^
+95 |     pub(crate) origin: String,
+   |                ^^^^^^
+96 |     pub(crate) state: Option<crate::n16_writer_receipt_adapter::ReceiptEvidenceState>,
+   |                ^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `astra-a1-4-review` (lib test) generated 2 warnings (run `cargo fix --lib -p astra-a1-4-review --tests` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.95s
+     Running unittests src/lib.rs (/tmp/mtd-astra-a1-4-target/debug/deps/astra_a1_4_review-3060fa49d91829d3)
+
+running 1 test
+converted bars=2; preserved receipt identities=0
+
+thread 'astra_preservation::astra_nonlatest_identity_must_survive_conversion' (158) panicked at src/lib.rs:191:1:
+assertion failed: writer_receipts.iter().any(|identity|
+        identity.ts == 1758326400 &&
+            identity.owner_id == "33333333-3333-4333-8333-333333333333")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test astra_preservation::astra_nonlatest_identity_must_survive_conversion ... FAILED
+
+failures:
+
+failures:
+    astra_preservation::astra_nonlatest_identity_must_survive_conversion
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

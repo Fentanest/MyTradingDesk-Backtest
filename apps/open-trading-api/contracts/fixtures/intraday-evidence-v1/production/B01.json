@@ -1,0 +1,11 @@
+{
+  "id": "B01",
+  "input": [
+    "é",
+    "é",
+    "😀",
+    ":;"
+  ],
+  "encoding_hex": "41343a53323ac3a93b53333a65cc813b53343af09f98803b53323a3a3b3b3b",
+  "hash": "3ec53fbfba4fa143bd129fbf341306cbf7f6b4e9be4e3d1ac4c2308853def3f4"
+}

@@ -1,0 +1,51 @@
+{
+  "valid": [
+    {
+      "schema_version": 1,
+      "scope": "returned_confirmed_history",
+      "identity": {"asset": "equity_kr", "market": "kr", "venue": "krx", "symbol": "005930", "timeframe": "D", "market_timezone": "Asia/Seoul"},
+      "requested_range": {"from_ts": null, "to_ts": null},
+      "evaluated_range": null,
+      "status": "unavailable",
+      "coverage_state": "unavailable",
+      "coverage_complete": false,
+      "reason": "history_binding_unavailable",
+      "observed_at": "2026-09-21T00:00:00Z",
+      "historical_rows": null,
+      "excluded_live_rows": null,
+      "source_mix": null,
+      "missing_buckets": null,
+      "generation": {"snapshot_id": null, "calendar": null, "slot_contract": null},
+      "segments": [],
+      "rows_sha256": null,
+      "truncated": false
+    },
+    {
+      "schema_version": 1,
+      "scope": "returned_confirmed_history",
+      "identity": {"asset": "equity_kr", "market": "kr", "venue": "krx", "symbol": "005930", "timeframe": "D", "market_timezone": "Asia/Seoul"},
+      "requested_range": {"from_ts": 1, "to_ts": 2},
+      "evaluated_range": {"from_ts": 1, "to_ts": 2},
+      "status": "verified",
+      "coverage_state": "complete",
+      "coverage_complete": true,
+      "reason": null,
+      "observed_at": "2026-09-21T00:00:00Z",
+      "historical_rows": 1,
+      "excluded_live_rows": 0,
+      "source_mix": {"unit": "returned_historical_row", "total": 1, "ls": 1, "kis": 0, "legacy_unattributed": 0, "unknown": 0},
+      "missing_buckets": [],
+      "generation": {"snapshot_id": "snapshot", "calendar": "calendar", "slot_contract": "slots"},
+      "segments": [{"identity": {"asset": "equity_kr", "market": "kr", "venue": "krx", "symbol": "005930", "timeframe": "D", "market_timezone": "Asia/Seoul"}, "from_ts": 1, "to_ts": 2, "ledger_epoch": null, "metadata_generation": 1, "coordinate_snapshot_id": "csnap1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "rows_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "proof_ids": ["proof"], "tx_ids": []}],
+      "rows_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "truncated": false
+    }
+  ],
+  "invalid": [
+    {"case": "missing_required", "patch": {"reason": "__DELETE__"}},
+    {"case": "negative_requested_range", "patch": {"requested_range": {"from_ts": -1, "to_ts": 2}}},
+    {"case": "positive_null_hash", "patch": {"rows_sha256": null}},
+    {"case": "positive_empty_segments", "patch": {"segments": []}},
+    {"case": "bad_status_enum", "patch": {"status": "done"}}
+  ]
+}

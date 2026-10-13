@@ -1,0 +1,546 @@
+//! U30 domestic W/M/Y reset. A synced intent precedes verified copies; canonical
+//! absence after the copied stage commits deletion. Startup settles it before
+//! ordinary WAL replay. Settled receipts never touch subsequently collected rows.
+//! Operator HTTP/authorization and bundle disposal belong to U28-E.
+use super::*;
+use crate::series_ledger_store::RuntimeWritePermit;
+use std::fs;
+pub(crate) mod operator;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+enum Stage {
+    Intent,
+    Copied,
+    Deleted,
+    Settled,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Reset {
+    execution_id: String,
+    coordinate: String,
+    old_sha: Option<String>,
+    wal_sha: Option<String>,
+    stage: Stage,
+    receiving: bool,
+}
+fn directory(root: &str) -> PathBuf {
+    Path::new(root).join("candle-ingestion/period-reset")
+}
+fn bundle_root(root: &str) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(root)?;
+    let name = canonical
+        .file_name()
+        .context("reset root has no name")?
+        .to_str()
+        .context("reset root encoding")?;
+    // Same sibling rule as kis_reimport::operator::parent. Compose persists
+    // /app/data-kis-reimport; the bundle stays outside canonical candle-store.
+    Ok(canonical.with_file_name(format!("{name}-kis-reimport")).join("period-reset"))
+}
+fn receipt_path(root: &str, c: &str) -> PathBuf {
+    directory(root)
+        .join("coordinates")
+        .join(format!("{}.json", crate::candle_csv::sha(c.as_bytes())))
+}
+fn read_reset(root: &str, c: &str) -> Result<Option<Reset>> {
+    match fs::read(receipt_path(root, c)) {
+        Ok(bytes) => {
+            let r: Reset = serde_json::from_slice(&bytes)?;
+            anyhow::ensure!(r.coordinate == c, "reset coordinate mismatch");
+            validate_coordinate(c)?;
+            validate_execution(&r.execution_id)?;
+            Ok(Some(r))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+fn save(root: &str, r: &Reset) -> Result<()> {
+    crate::backfill_util::write_atomic(
+        &receipt_path(root, &r.coordinate),
+        &serde_json::to_string(r)?,
+    )
+}
+fn hash(path: &Path) -> Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(crate::candle_csv::sha(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+pub(crate) fn validate_coordinate(c: &str) -> Result<()> {
+    let parts: Vec<_> = c.split('/').collect();
+    let (venue, period, file) = match parts.as_slice() {
+        ["candle-store", venue @ ("krx" | "nxt" | "unified"), period, file] => {
+            (*venue, *period, *file)
+        }
+        ["candle-store", "index", "krx", period, file] => ("index/krx", *period, *file),
+        _ => anyhow::bail!("reset outside domestic W/M/Y: {c}"),
+    };
+    let symbol = file.strip_suffix(".csv").unwrap_or_default();
+    anyhow::ensure!(
+        !venue.is_empty()
+            && matches!(period, "W" | "M" | "Y")
+            && !symbol.is_empty()
+            && symbol
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "reset outside domestic W/M/Y: {c}"
+    );
+    Ok(())
+}
+pub(crate) fn check_ready(root: &str, c: &str) -> Result<()> {
+    anyhow::ensure!(
+        read_reset(root, c)?.is_none_or(|r| r.stage == Stage::Settled),
+        "period_reset_incomplete: {c}"
+    );
+    Ok(())
+}
+pub(crate) fn receiving(root: &str, c: &str) -> Result<bool> {
+    let reset = read_reset(root, c)?;
+    anyhow::ensure!(
+        reset.as_ref().is_none_or(|r| r.stage == Stage::Settled),
+        "period_reset_incomplete: {c}"
+    );
+    Ok(reset.is_some_and(|r| r.receiving))
+}
+fn validate_execution(id: &str) -> Result<()> {
+    anyhow::ensure!(super::kis_reimport::operator::valid_id(id), "invalid/reserved reset execution ID");
+    Ok(())
+}
+fn receipts(root: &str) -> Result<Vec<Reset>> {
+    let entries = match fs::read_dir(directory(root).join("coordinates")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut result = vec![];
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let r: Reset = serde_json::from_slice(&fs::read(&path)?)?;
+            validate_coordinate(&r.coordinate)?;
+            validate_execution(&r.execution_id)?;
+            anyhow::ensure!(
+                path == receipt_path(root, &r.coordinate),
+                "reset receipt path mismatch"
+            );
+            result.push(r);
+        }
+    }
+    Ok(result)
+}
+pub(crate) fn require_settled(root: &str) -> Result<()> {
+    anyhow::ensure!(
+        receipts(root)?.iter().all(|r| r.stage == Stage::Settled),
+        "period reset requires startup recovery before migration"
+    );
+    Ok(())
+}
+/// U28-E calls this only while services are drained, then reloads their in-memory
+/// checkpoints. Existing maintenance admission additionally excludes writers.
+#[cfg(test)]
+pub(crate) fn reset(root: &str, execution_id: &str, coordinates: &[String]) -> Result<()> {
+    reset_steps(root, execution_id, coordinates, |_| Ok(()))
+}
+#[cfg(test)]
+pub(crate) fn reset_interrupted(root: &str, execution_id: &str, c: &str) -> Result<()> {
+    reset_steps(root, execution_id, &[c.into()], |stage| {
+        anyhow::ensure!(stage != "after_delete", "injected after_delete");
+        Ok(())
+    })
+}
+#[cfg(test)]
+fn reset_steps(
+    root: &str,
+    execution_id: &str,
+    coordinates: &[String],
+    mut step: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    reset_bound_steps(root, execution_id, coordinates, None, &mut step)
+}
+#[cfg(test)]
+pub(crate) fn reset_bound_steps(
+    root: &str,
+    execution_id: &str,
+    coordinates: &[String],
+    expected: Option<&BTreeMap<String, Option<String>>>,
+    step: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    reset_bound_steps_live(root, execution_id, coordinates, expected, None, step)
+}
+pub(crate) fn reset_bound_steps_live(
+    root: &str,
+    execution_id: &str,
+    coordinates: &[String],
+    expected: Option<&BTreeMap<String, Option<String>>>,
+    service: Option<&crate::candle_ingestion::CandleIngestionService>,
+    mut step: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    validate_execution(execution_id)?;
+    anyhow::ensure!(!coordinates.is_empty(), "empty reset manifest");
+    let mut coordinates = coordinates.to_vec();
+    coordinates.sort();
+    coordinates.dedup();
+    for c in &coordinates {
+        validate_coordinate(c)?;
+    }
+    let maintenance = collection_gate::maintenance(root)?;
+    maintenance.sync_scope(|| {
+        // Check the entire inspected set under drained writer admission before
+        // any deletion. A retry binds to the original receipt, never new KIS rows.
+        for c in &coordinates {
+            let prior = read_reset(root, c)?;
+            if let Some(r) = &prior {
+                anyhow::ensure!(r.execution_id == execution_id,
+                    "coordinate already reset by execution {}; retry that same execution ID", r.execution_id);
+            }
+            if let Some(expected) = expected {
+                let actual = match prior { Some(r) => r.old_sha, None => hash(&Path::new(root).join(c))? };
+                anyhow::ensure!(expected.get(c) == Some(&actual), "reset inspected hash mismatch: {c}");
+            }
+        }
+        if coordinates.iter().map(|c| read_reset(root, c)).collect::<Result<Vec<_>>>()?
+            .iter().all(|r| r.as_ref().is_some_and(|r| r.stage == Stage::Settled)) {
+            return Ok(());
+        }
+        let manifest = bundle_root(root)?.join(execution_id).join("manifest.json");
+        let body = serde_json::to_vec(&coordinates)?;
+        if manifest.try_exists()? {
+            anyhow::ensure!(
+                fs::read(&manifest)? == body,
+                "reset execution manifest mismatch"
+            );
+        } else {
+            crate::backfill_util::write_atomic(&manifest, std::str::from_utf8(&body)?)?;
+        }
+        // One atomic image of global state, before any coordinate is reset.
+        // Existing images survive retries, even after checkpoints have changed.
+        let shared = manifest.with_file_name("shared.json");
+        if !shared.try_exists()? {
+            let mut files = BTreeMap::new();
+            for (name, source) in [
+                ("update.json", update_progress_path(root)),
+                ("backfill.json", progress_path(root)),
+                ("requests.json", Path::new(root).join("candle-ingestion/requests.json")),
+            ] {
+                if source.try_exists()? {
+                    files.insert(name, fs::read_to_string(source)?);
+                }
+            }
+            if let Some(update) = files.get("update.json") {
+                let _: UpdateProgress = serde_json::from_str(update)?;
+                files.insert("update-folded.json", serde_json::to_string(&parallel_update::load(root)?)?);
+            }
+            crate::backfill_util::write_atomic(&shared, &serde_json::to_string(&files)?)?;
+        }
+        for c in coordinates {
+            let permit = crate::series_ledger_store::runtime_write(root)?;
+            permit.check_coordinate(Path::new(root), &c)?;
+            let path = Path::new(root).join(&c);
+            let lock = crate::backfill_util::file_lock(&path);
+            let _guard = lock
+                .try_lock()
+                .map_err(|_| anyhow!("reset coordinate busy"))?;
+            let mut r = if let Some(r) = read_reset(root, &c)? {
+                anyhow::ensure!(
+                    r.execution_id == execution_id,
+                    "coordinate already reset by another execution"
+                );
+                r
+            } else {
+                crate::candle_wal::prepare_period_reset(root, &c, &permit)?;
+                if let Some(expected) = expected {
+                    anyhow::ensure!(expected.get(&c) == Some(&hash(&path)?), "reset inspected hash changed during WAL recovery: {c}");
+                }
+                anyhow::ensure!(
+                    crate::candle_wal::readable(&path),
+                    "reset refuses isolated coordinate"
+                );
+                let r = Reset {
+                    execution_id: execution_id.into(),
+                    coordinate: c.clone(),
+                    old_sha: hash(&path)?,
+                    wal_sha: hash(&crate::candle_wal::wal_path(root, &c))?,
+                    stage: Stage::Intent,
+                    receiving: true,
+                };
+                save(root, &r)?;
+                r
+            };
+            settle(root, &mut r, &permit, service, &mut step)?;
+        }
+        Ok(())
+    })
+}
+/// Copy via a temporary file: a torn copy is retryable and never a verified backup.
+fn copy(
+    root: &str, r: &Reset, path: &Path, name: &str, expected: Option<&str>,
+    step: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let dest = bundle_root(root)?
+        .join(&r.execution_id)
+        .join(crate::candle_csv::sha(r.coordinate.as_bytes()))
+        .join(name);
+    if let Some(expected) = expected {
+        if hash(&dest)?.as_deref() != Some(expected) {
+            anyhow::ensure!(
+                hash(path)?.as_deref() == Some(expected),
+                "reset source changed before copy"
+            );
+            crate::backfill_util::create_parent(&dest)?;
+            let tmp = dest.with_extension("copying");
+            fs::copy(path, &tmp)?;
+            step("after_copy")?;
+            fs::File::open(&tmp)?.sync_all()?;
+            anyhow::ensure!(
+                hash(&tmp)?.as_deref() == Some(expected),
+                "reset copy hash mismatch"
+            );
+            fs::rename(tmp, &dest)?;
+        }
+        fs::File::open(&dest)?.sync_all()?;
+        crate::backfill_util::sync_parent(&dest)?;
+        anyhow::ensure!(
+            hash(&dest)?.as_deref() == Some(expected),
+            "reset backup mismatch"
+        );
+    }
+    Ok(())
+}
+fn remove(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => crate::backfill_util::sync_parent(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if path.parent().is_some_and(|p| p.exists()) {
+                crate::backfill_util::sync_parent(path)?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+fn settle(
+    root: &str,
+    r: &mut Reset,
+    permit: &RuntimeWritePermit,
+    service: Option<&crate::candle_ingestion::CandleIngestionService>,
+    step: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    if r.stage == Stage::Settled {
+        return Ok(());
+    }
+    let path = Path::new(root).join(&r.coordinate);
+    let wal = crate::candle_wal::wal_path(root, &r.coordinate);
+    if r.stage == Stage::Intent {
+        step("intent")?;
+        copy(root, r, &path, "canonical.csv", r.old_sha.as_deref(), step)?;
+        copy(root, r, &wal, "retired.wal", r.wal_sha.as_deref(), step)?;
+        let owner = crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
+        let view = owner.try_read_view()?;
+        let snapshot = match view.selection() {
+            crate::series_ledger_store::StoreSelection::Legacy => Some(serde_json::to_value(
+                view.legacy_full()?
+                    .series
+                    .into_iter()
+                    .find(|s| s.store_ref == r.coordinate),
+            )?),
+            crate::series_ledger_store::StoreSelection::New => {
+                if view.listing("kr")?.entries().iter().any(|e| {
+                    let parts: Vec<_> = r.coordinate.split('/').collect();
+                    e.venue == "krx"
+                        && e.asset == "index_kr"
+                        && parts.len() == 5
+                        && e.timeframe == parts[3]
+                        && format!("{}.csv", e.symbol) == parts[4]
+                        || parts.len() == 4
+                            && e.asset == "equity_kr"
+                            && e.venue == parts[1]
+                            && e.timeframe == parts[2]
+                            && format!("{}.csv", e.symbol) == parts[3]
+                }) {
+                    Some(serde_json::to_value(
+                        view.coordinate(&r.coordinate)?.envelope,
+                    )?)
+                } else {
+                    None
+                }
+            }
+            crate::series_ledger_store::StoreSelection::NoStore => None,
+        };
+        let snapshot_path = bundle_root(root)?
+            .join(&r.execution_id)
+            .join(crate::candle_csv::sha(r.coordinate.as_bytes()))
+            .join("ledger.json");
+        crate::backfill_util::write_atomic(&snapshot_path, &serde_json::to_string(&snapshot)?)?;
+        r.stage = Stage::Copied;
+        save(root, r)?;
+    }
+    if r.stage == Stage::Copied {
+        // Recheck both backup images even on restart; never restore/recreate CSV.
+        copy(root, r, &path, "canonical.csv", r.old_sha.as_deref(), step)?;
+        copy(root, r, &wal, "retired.wal", r.wal_sha.as_deref(), step)?;
+        let current = hash(&path)?;
+        anyhow::ensure!(
+            current.is_none() || current == r.old_sha,
+            "reset canonical conflict"
+        );
+        step("before_delete")?;
+        remove(&path)?;
+        crate::candle_wal::publish_commit(&path);
+        step("after_delete")?;
+        r.stage = Stage::Deleted;
+        save(root, r)?;
+    }
+    if r.stage == Stage::Deleted {
+        anyhow::ensure!(
+            hash(&path)?.is_none(),
+            "reset new canonical before settlement"
+        );
+        let current = hash(&wal)?;
+        anyhow::ensure!(
+            current.is_none() || current == r.wal_sha,
+            "reset WAL conflict"
+        );
+        step("projection")?;
+        match permit {
+            RuntimeWritePermit::Legacy(p) => {
+                crate::data_integrity_ledger::reset_period_coordinate(root, &r.coordinate, p)?
+            }
+            RuntimeWritePermit::New(p) => {
+                crate::series_ledger_store::writer::reset_period_coordinate(root, &r.coordinate, p)?
+            }
+        }
+        reset_checkpoints(root, &r.coordinate)?;
+        if let Some(service) = service {
+            service.retire_period_requests(&r.coordinate)?;
+        } else {
+            crate::candle_ingestion::reset_period_requests(root, &r.coordinate)?;
+        }
+        step("checkpoints")?;
+        // Only the captured WAL generation is retired; no new writer is admitted yet.
+        remove(&wal)?;
+        // The immutable descriptor contains identity only. Keep it: permits may
+        // cache its publication, and a later KIS WAL needs the same descriptor.
+        r.stage = Stage::Settled;
+        save(root, r)?;
+        match permit {
+            RuntimeWritePermit::Legacy(p) => p.clear_projection_pending(&r.coordinate),
+            RuntimeWritePermit::New(p) => p.handle().set_projection_pending(&r.coordinate, None),
+        }
+        crate::candle_wal::publish_commit(&path);
+    }
+    Ok(())
+}
+pub(crate) fn recover_all(root: &str) -> Result<()> {
+    let pending: Vec<_> = receipts(root)?
+        .into_iter()
+        .filter(|r| r.stage != Stage::Settled)
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let maintenance = collection_gate::maintenance(root)?;
+    maintenance.sync_scope(|| {
+        for mut r in pending {
+            let permit = crate::series_ledger_store::runtime_write(root)?;
+            let lock = crate::backfill_util::file_lock(&Path::new(root).join(&r.coordinate));
+            let _guard = lock
+                .try_lock()
+                .map_err(|_| anyhow!("reset recovery coordinate busy"))?;
+            if let Err(error) = settle(root, &mut r, &permit, None, &mut |_| Ok(())) {
+                crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?
+                    .set_projection_pending(&r.coordinate, Some("period_reset_incomplete"));
+                tracing::error!(coordinate = %r.coordinate, %error, "period reset recovery pending");
+            }
+        }
+        Ok(())
+    })
+}
+fn reset_checkpoints(root: &str, c: &str) -> Result<()> {
+    let parts: Vec<_> = c.split('/').collect();
+    if parts.len() != 4 {
+        return Ok(());
+    } // index uses ingestion checkpoints.
+    let (venue, period, symbol) = (parts[1], parts[2], parts[3].trim_end_matches(".csv"));
+    let key = completed_key(venue, symbol, period);
+    let checkpoint = parallel_update::checkpoint_lock(root);
+    let _guard = checkpoint.lock().unwrap();
+    if update_progress_path(root).try_exists()? {
+        let mut progress = parallel_update::load(root)?;
+        let retired_ids: std::collections::BTreeSet<_> = progress
+            .coordinates
+            .iter()
+            .filter(|(_, s)| s.venue == venue && s.symbol == symbol && s.timeframe == period)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for state in progress
+            .coordinates
+            .values_mut()
+            .filter(|s| s.venue == venue && s.symbol == symbol && s.timeframe == period)
+        {
+            state.kis_pages = None;
+            state.commit_intent = None;
+            state.manual_retry_id = None;
+            state.proof_ids.clear();
+            state.next_retry_at = None;
+            state.execution_state = UpdateExecutionState::Settled;
+            state.coverage_state = UpdateCoverageState::MissingRetryable;
+            state.last_error_class = "period_reset_receiving".into();
+            state.resolved_at = None;
+        }
+        progress.period_exhausted.remove(&key);
+        progress.failures.remove(&key);
+        progress
+            .alerts
+            .retain(|_, a| !retired_ids.contains(&a.coordinate) && a.coordinate != key);
+        if !progress.frozen_work_ref.is_empty() {
+            let mut tasks: Vec<UpdateTask> =
+                crate::candle_due::thaw_work(root, &progress.frozen_work_ref)?;
+            tasks.retain(|t| t.key != key);
+            progress.frozen_work_ref = crate::candle_due::freeze_work(root, &tasks)?;
+            parallel_update::project(&mut progress, &tasks);
+        }
+        // The folded watermark retires old per-coordinate journals, retaining
+        // physical-call/attempt counters. No old pending page can overlay it.
+        crate::backfill_util::write_atomic(
+            &update_progress_path(root),
+            &serde_json::to_string(&progress)?,
+        )?;
+    }
+    if progress_path(root).try_exists()? {
+        let mut progress: BackfillProgress =
+            serde_json::from_slice(&fs::read(progress_path(root))?)?;
+        if progress.completed.remove(&key) {
+            progress.done = progress.done.saturating_sub(1);
+        }
+        if progress.current == key {
+            progress.current.clear();
+        }
+        crate::backfill_util::write_atomic(
+            &progress_path(root),
+            &serde_json::to_string(&progress)?,
+        )?;
+        *PROGRESS.lock().unwrap() = None;
+    }
+    Ok(())
+}
+/// Called only after the existing KIS cursor proves range completion/exhaustion,
+/// after raw-proof verification and page persistence (including a missing tail).
+pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
+    if let Some(mut r) = read_reset(root, c)? {
+        anyhow::ensure!(
+            r.stage == Stage::Settled,
+            "reset incomplete at KIS completion"
+        );
+        if r.receiving {
+            r.receiving = false;
+            save(root, &r)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "period_reset_tests.rs"]
+mod tests;

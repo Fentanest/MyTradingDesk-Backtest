@@ -1,0 +1,166 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 RSI 강세 레짐 ATR 트레일"
+  description: "15분봉에서 RSI bull regime과 추세 EMA를 함께 확인해 진입하고, ATR trailing stop과 약세 regime 전환으로 정리하는 intraday 추세 추종 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - regime
+    - rsi
+    - atr-trail
+    - trailing
+    - trend
+    - volatility
+
+strategy:
+  id: rsi_bull_regime_atr_trail_15m
+  category: intraday
+
+  params:
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "15분봉 추세가 살아있는지 확인할 기준 EMA 기간"
+    rsi_period:
+      default: 14
+      min: 5
+      max: 50
+      type: int
+      description: "강세 레짐 지속 여부와 재진입 타이밍을 읽을 RSI 기간"
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "최근 몇 개의 15분봉 동안 RSI 강세 구간이 유지됐는지 확인하는 길이"
+    bull_floor:
+      default: 40
+      min: 20
+      max: 60
+      step: 0.5
+      type: float
+      description: "RSI가 이 값 아래로 내려가지 않으면 강세 레짐이 유지된다고 봅니다"
+    bear_ceiling:
+      default: 55
+      min: 40
+      max: 70
+      step: 0.5
+      type: float
+      description: "약세 전환으로 보기 시작할 RSI 상단 기준. 너무 높이면 약세 감지가 느려집니다"
+    entry_rsi:
+      default: 50
+      min: 30
+      max: 70
+      step: 0.5
+      type: float
+      description: "강세 레짐 안에서 실제 재가속 진입을 확인할 RSI 기준선"
+    atr_period:
+      default: 14
+      min: 5
+      max: 50
+      type: int
+      description: "ATR trailing stop 계산에 사용할 ATR 기간"
+    trail_lookback_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "최근 고점을 몇 개의 15분봉 기준으로 따라갈지 정합니다"
+    trail_multiplier:
+      default: 2.5
+      min: 0.5
+      max: 10.0
+      type: float
+      description: "최근 고점에서 ATR 몇 배만큼 아래를 trailing stop으로 둘지 정합니다"
+    trail_offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 945
+        allow_entry_before_hhmm: 1440
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: rsi
+      alias: rsi_fast
+      params:
+        period: $rsi_period
+    - id: rsi_regime
+      alias: rsi_regime_state
+      params:
+        period: $rsi_period
+        lookback_bars: $regime_lookback
+        bull_floor: $bull_floor
+        bear_ceiling: $bear_ceiling
+    - id: atr_trailing_stop
+      alias: atr_trail
+      params:
+        atr_period: $atr_period
+        lookback_bars: $trail_lookback_bars
+        multiplier: $trail_multiplier
+        offset_bars: $trail_offset_bars
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: rsi_regime_state
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: rsi_fast
+        operator: cross_above
+        value: $entry_rsi
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: atr_trail
+      - indicator: rsi_regime_state
+        indicator_output: bear
+        operator: greater_than
+        value: 0.5
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 4.0
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:45"
+    allow_entry_before_hhmm: "14:40"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "RSI 강세 레짐 추세 추종을 쓰되 trailing stop을 퍼센트보다 변동성 기준으로 더 유연하게 두고 싶을 때, ATR trailing stop과 약세 regime 전환을 함께 쓰는 확장 전략입니다."

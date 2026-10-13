@@ -1,0 +1,292 @@
+/**
+ * 백테스트 타입 정의 - QuantConnect Lean 결과 브리지 응답 기준
+ */
+
+export interface BacktestRequest {
+  strategy_id?: string;
+  yaml_content?: string;
+  symbols: string[];
+  start_date: string;
+  end_date: string;
+  interval?: string;
+  market?: "kr" | "us";
+  session?: "J" | "NX" | "UN" | "daytime" | "premarket" | "regular" | "after";
+  /** 거래소: krx(기본) | nxt | unified — 과거 봉을 어느 시장 기준으로 받을지. */
+  venue?: string;
+  initial_capital: number;
+  commission_rate?: number;
+  tax_rate?: number;
+  slippage?: number;
+  oos_fraction?: number;
+  bootstrap_samples?: number;
+  validation_seed?: number;
+  ruin_fraction?: number;
+  max_volume_participation_pct?: number;
+  fee_schedule?: string;
+  membership_mode?: "off" | "warn" | "strict";
+  param_overrides?: Record<string, number>;
+  parameter_grid?: Record<string, Array<number | string | boolean>>;
+  max_grid_candidates?: number;
+  max_grid_parallelism?: number;
+  fill_model?: "candle_close" | "order_book";
+  book_snapshots?: Record<string, Record<string, {
+    bids: Array<{ price: number; quantity: number }>;
+    asks: Array<{ price: number; quantity: number }>;
+    source: string;
+    observed_at: string;
+  }>>;
+  portfolio_allocation?: "equal_static" | "equal_rebalance";
+  rebalance_every_bars?: number;
+}
+
+export interface CustomBacktestRequest {
+  strategy_id?: never;
+  yaml_content: string;
+  symbols: string[];
+  start_date: string;
+  end_date: string;
+  interval?: string;
+  market?: "kr" | "us";
+  session?: "J" | "NX" | "UN" | "daytime" | "premarket" | "regular" | "after";
+  /** 거래소: krx(기본) | nxt | unified. */
+  venue?: string;
+  initial_capital: number;
+  commission_rate?: number;
+  tax_rate?: number;
+  slippage?: number;
+  oos_fraction?: number;
+  bootstrap_samples?: number;
+  validation_seed?: number;
+  ruin_fraction?: number;
+  max_volume_participation_pct?: number;
+  fee_schedule?: string;
+  membership_mode?: "off" | "warn" | "strict";
+  fill_model?: "candle_close" | "order_book";
+  portfolio_allocation?: "equal_static" | "equal_rebalance";
+  rebalance_every_bars?: number;
+}
+
+/**
+ * 백테스트 통계 - 카테고리별 그룹화
+ */
+export interface PerformanceMetrics {
+  basic: {
+    total_return: number;
+    annual_return: number;
+    max_drawdown: number;
+    start_equity: number;
+    end_equity: number;
+  };
+  risk: {
+    sharpe_ratio: number;
+    sortino_ratio: number;
+    calmar_ratio: number;
+    probabilistic_sharpe: number;
+  };
+  greeks: {
+    alpha: number;
+    beta: number;
+  };
+  volatility: {
+    annual_std_dev: number;
+    annual_variance: number;
+  };
+  benchmark: {
+    information_ratio: number;
+    tracking_error: number;
+    treynor_ratio: number;
+  };
+  trading: {
+    total_orders: number;
+    win_rate: number;
+    loss_rate: number;
+    avg_win: number;
+    avg_loss: number;
+    profit_loss_ratio: number;
+    profit_factor: number;
+    expectancy: number;
+  };
+  other: {
+    total_fees: number;
+    portfolio_turnover: number;
+    estimated_capacity: number;
+    drawdown_recovery: number;
+  };
+}
+
+export interface TradeInfo {
+  symbol: string;
+  direction: "Buy" | "Sell";
+  quantity: number;
+  price: number;
+  time: string;
+  profit?: number;
+  profit_percent?: number;
+}
+
+export interface BacktestResult {
+  /**
+   * 데이터 품질 경고(감자·재상장 점프 등). 두 엔진이 같은 필드를 낸다 —
+   * 있으면 이 결과의 수익률은 신뢰 불가라는 뜻이라 UI 가 배지로 띄운다.
+   */
+  data_warnings?: string[];
+  run_id: string;
+  strategy_name: string;
+  start_date: string;
+  end_date: string;
+  interval: string;
+  assumptions?: {
+    symbols: string[];
+    start_date: string;
+    end_date: string;
+    interval: string;
+    market: "kr" | "us";
+    session: "J" | "NX" | "UN" | "daytime" | "premarket" | "regular" | "after";
+    venue: string;
+    initial_capital: number;
+    commission_rate: number;
+    tax_rate: number;
+    slippage: number;
+    fee_schedule?: string;
+    max_volume_participation_pct?: number;
+    fill_model: string;
+    portfolio_allocation: string;
+    rebalance_every_bars?: number;
+    membership_mode: string;
+  };
+  initial_capital: number;
+  final_capital: number;
+  net_profit: number;
+  net_profit_percent: number;
+  metrics: PerformanceMetrics;
+  equity_curve: Record<string, number>;
+  benchmark_curve?: Record<string, number>;  // KOSPI 수익률 커브 (%)
+  symbol_curves?: Record<string, Record<string, number>>;
+  trades_count: number;
+  trades?: TradeInfo[];  // 거래 내역
+  fee_schedule?: string;
+  membership_mode: string;
+  membership_evidence: Array<{
+    symbol: string;
+    status: string;
+    reason: string;
+    generation?: number;
+    requested_start: string;
+    requested_end: string;
+    source?: string;
+    first_observed_date?: string;
+    last_observed_date?: string;
+    terminal_position_policy?: string;
+  }>;
+  validation?: {
+    seed: number;
+    rolling_oos?: {
+      folds: Array<{
+        fold: number;
+        train_start: string;
+        train_end: string;
+        oos_start: string;
+        oos_end: string;
+        train_observations: number;
+        oos_observations: number;
+        train_return_pct: number;
+        oos_return_pct: number;
+      }>;
+      fold_count: number;
+      aggregate_oos_return_pct: number;
+      boundary_timezone: string;
+      selection_mode: string;
+      train_start: string;
+      train_end: string;
+      oos_start: string;
+      oos_end: string;
+      train_return_pct: number;
+      oos_return_pct: number;
+      boundary_basis: string;
+    };
+    bootstrap?: {
+      samples: number;
+      realised_trade_count: number;
+      median_profit: number;
+      p05_profit: number;
+      p95_profit: number;
+      p95_max_drawdown: number;
+      ruin_threshold: number;
+      ruin_probability_pct: number;
+      sampling_unit: string;
+    };
+  };
+  grid_search?: {
+    selection_metric: string;
+    selected_candidate: number;
+    selected_params: Record<string, unknown>;
+    candidate_count: number;
+    max_parallelism: number;
+    cancellation_contract: string;
+    result_order: string;
+    candidates: Array<{
+      candidate: number;
+      params: Record<string, unknown>;
+      train_return_pct: number;
+      oos_return_pct?: number;
+      net_profit_percent: number;
+      max_drawdown_pct: number;
+      selected: boolean;
+    }>;
+  };
+}
+
+export interface BacktestResponse {
+  success: boolean;
+  job_id?: string;
+  status?: string;
+  data?: BacktestResult;
+  message?: string;
+}
+
+export interface BacktestComparison {
+  schema_version: number;
+  assumptions: NonNullable<BacktestResult["assumptions"]>;
+  left_run_id: string;
+  right_run_id: string;
+  left_strategy: string;
+  right_strategy: string;
+  net_profit_percent_delta: number;
+  max_drawdown_pct_delta: number;
+  sharpe_delta: number;
+  trade_count_delta: number;
+}
+
+export interface BacktestComparisonResponse {
+  success: boolean;
+  data?: BacktestComparison;
+  message?: string;
+}
+
+export interface BacktestJobStatus {
+  job_id: string;
+  state: string;
+  progress: number;
+  strategy_name: string;
+  symbols: string[];
+  start_date: string;
+  end_date: string;
+  created_at: string;
+  updated_at: string;
+  result_available: boolean;
+  error?: string;
+  logs?: string[];
+}
+
+/**
+ * 차트 데이터 포인트
+ */
+export interface EquityDataPoint {
+  date: string;
+  value: number;
+}
+
+export interface DrawdownDataPoint {
+  date: string;
+  drawdown: number;
+}

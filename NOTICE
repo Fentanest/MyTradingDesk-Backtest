@@ -1,0 +1,17 @@
+This repository includes code derived from TradingAgents.
+
+The TradingAgents-derived portion of this workspace, centered in
+`apps/tradingagents/`, is distributed under the Apache License, Version 2.0.
+The Apache-2.0 license text is available in:
+- `LICENSES/Apache-2.0.txt`
+- `apps/tradingagents/LICENSE`
+
+This distribution includes modifications for:
+- Korean market analysis and community data collection
+- report manifest persistence for entry and exit signal variables
+- TradingAgents and `open-trading-api` integration, including report proxy APIs
+- Docker Compose packaging and shared runtime configuration
+
+Other directories in this monorepo may carry separate provenance, examples,
+or dependency-specific licensing considerations. Review component-level
+metadata before redistributing the repository as a single packaged work.

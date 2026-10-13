@@ -1,0 +1,270 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 MTF ORB EMA PSAR 슈퍼사이클"
+  description: "15분봉 시초 범위 돌파 뒤 추세 EMA 위를 유지하는 종목만 진입하되, supercycle regime과 상위 60분 EMA/RSI bull regime까지 함께 확인하고 단기 EMA trailing과 PSAR 이탈로 함께 정리하는 보수적 ORB intraday 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - mtf
+    - higher-tf
+    - orb
+    - ema-trail
+    - supercycle
+    - psar
+    - trailing
+    - trend
+
+strategy:
+  id: higher_tf_orb_ema_psar_supercycle_15m
+  category: intraday
+
+  params:
+    opening_bars:
+      default: 1
+      min: 1
+      max: 4
+      type: int
+      description: "ORB 기준이 되는 첫 15분봉 수. 1이면 개장 후 첫 15분 범위를 씁니다"
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "진입 시 추세 방향과 supercycle 점수를 함께 확인할 기준 EMA 기간"
+    trail_period:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "청산 시 최근 추세를 따라갈 trailing EMA 기간"
+    slope_lookback:
+      default: 3
+      min: 1
+      max: 12
+      type: int
+      description: "EMA가 실제로 상승 기울기를 만드는지 비교할 최근 15분봉 수"
+    rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "supercycle 레짐 판별에 함께 쓰는 RSI 기간"
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 30
+      type: int
+      description: "최근 몇 개의 15분봉 동안 bull regime이 유지됐는지 확인하는 길이"
+    bull_floor:
+      default: 40.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "RSI가 이 값 아래로 잘 꺾이지 않으면 bull regime으로 유지합니다"
+    atr_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "현재 변동성 확장을 읽을 단기 ATR 기간"
+    atr_long_period:
+      default: 28
+      min: 10
+      max: 80
+      type: int
+      description: "평상시 변동성과 비교할 장기 ATR 기간"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "현재 거래량과 supercycle 점수 계산에서 비교할 평균 거래량 기간"
+    min_volume_ratio:
+      default: 1.15
+      min: 0.8
+      max: 4.0
+      step: 0.05
+      type: float
+      description: "ORB 돌파 시 평균 대비 이 배수 이상 거래량이 붙어야 진입을 허용합니다"
+    min_atr_ratio:
+      default: 1.03
+      min: 0.8
+      max: 2.0
+      step: 0.01
+      type: float
+      description: "단기 ATR이 장기 ATR 대비 이 비율 이상일 때 변동성 확장으로 인정합니다"
+    min_score:
+      default: 3.0
+      min: 2.0
+      max: 4.0
+      step: 0.25
+      type: float
+      description: "레짐, 기울기, 변동성, 거래량 점수가 이 값 이상이면 supercycle을 활성화합니다"
+    psar_af_start:
+      default: 0.02
+      min: 0.01
+      max: 0.2
+      step: 0.01
+      type: float
+      description: "PSAR 초기 가속 계수"
+    psar_af_step:
+      default: 0.02
+      min: 0.01
+      max: 0.2
+      step: 0.01
+      type: float
+      description: "추세가 이어질 때 PSAR 가속 계수를 늘릴 증가폭"
+    psar_af_max:
+      default: 0.2
+      min: 0.1
+      max: 0.5
+      step: 0.05
+      type: float
+      description: "PSAR 가속 계수의 최대값"
+    higher_group_bars:
+      default: 4
+      min: 2
+      max: 8
+      type: int
+      description: "15분봉 몇 개를 묶어 상위 문맥을 만들지 정합니다. 4면 60분 문맥입니다"
+    higher_regime_lookback:
+      default: 8
+      min: 3
+      max: 20
+      type: int
+      description: "상위 타임프레임에서 RSI bull regime이 최근 얼마나 유지됐는지 확인할 길이"
+    higher_bull_floor:
+      default: 42.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "상위 타임프레임 RSI가 이 값 아래로 잘 꺾이지 않으면 bull regime으로 유지합니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 915
+        allow_entry_before_hhmm: 1415
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: opening_range
+      alias: opening_band
+      params:
+        opening_bars: $opening_bars
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: ema
+      alias: trail_ema
+      params:
+        period: $trail_period
+    - id: volume_ratio
+      alias: burst_volume
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: supercycle_regime
+      alias: supercycle
+      params:
+        trend_period: $trend_period
+        slope_lookback: $slope_lookback
+        rsi_period: $rsi_period
+        regime_lookback: $regime_lookback
+        bull_floor: $bull_floor
+        atr_period: $atr_period
+        atr_long_period: $atr_long_period
+        min_atr_ratio: $min_atr_ratio
+        volume_period: $volume_period
+        min_volume_ratio: $min_volume_ratio
+        min_score: $min_score
+    - id: sar
+      alias: psar_floor
+      params:
+        af_start: $psar_af_start
+        af_step: $psar_af_step
+        af_max: $psar_af_max
+    - id: higher_tf_ema
+      alias: higher_trend_ema
+      params:
+        period: $trend_period
+        group_bars: $higher_group_bars
+    - id: higher_tf_rsi_regime
+      alias: higher_regime_guard
+      params:
+        period: 14
+        lookback_bars: $higher_regime_lookback
+        bull_floor: $higher_bull_floor
+        bear_ceiling: 60.0
+        group_bars: $higher_group_bars
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_above
+        compare_to: opening_band
+        compare_output: high
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: close
+        operator: greater_than
+        compare_to: higher_trend_ema
+      - indicator: close
+        operator: greater_than
+        compare_to: psar_floor
+      - indicator: higher_regime_guard
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: burst_volume
+        operator: greater_than
+        value: $min_volume_ratio
+      - indicator: supercycle
+        indicator_output: active
+        operator: greater_than
+        value: 0.5
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: trail_ema
+      - indicator: close
+        operator: cross_below
+        compare_to: psar_floor
+      - indicator: higher_regime_guard
+        indicator_output: bear
+        operator: greater_than
+        value: 0.5
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.0
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:15"
+    allow_entry_before_hhmm: "14:15"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "기본 ORB EMA 트레일 위에 supercycle과 상위 60분 문맥, PSAR 이탈 관리를 함께 더해 강한 추세가 확인된 돌파를 더 보수적으로 추적하고 싶을 때 적합한 MTF 2차 옵션입니다."

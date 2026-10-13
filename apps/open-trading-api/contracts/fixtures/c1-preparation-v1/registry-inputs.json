@@ -1,0 +1,4431 @@
+[
+  {
+    "builder_labels": [
+      "sma"
+    ],
+    "builder_line": 121,
+    "builder_source": "        \"sma\" => ResolvedIndicator::new(\"ma\", vec![param(params, \"period\", 20.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "sma",
+          "output": "value",
+          "params": {}
+        },
+        "native": "ma",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 365,
+        "indicator_functions": [
+          {
+            "name": "sma",
+            "line": 19,
+            "sha256": "aa07f9211ddaeaed5d31a93ac74a5c2aa8b7894d2a565b4eada3f05c96e943f8"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "ema"
+    ],
+    "builder_line": 122,
+    "builder_source": "        \"ema\" => ResolvedIndicator::new(\"ema\", vec![param(params, \"period\", 20.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "ema",
+          "output": "value",
+          "params": {}
+        },
+        "native": "ema",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 366,
+        "indicator_functions": [
+          {
+            "name": "ema",
+            "line": 35,
+            "sha256": "39fa7ca8c028b2bceae9fcb7df3fc0e584d3d832dc5cbedd5ee3555de8850823"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "rsi"
+    ],
+    "builder_line": 123,
+    "builder_source": "        \"rsi\" => ResolvedIndicator::new(\"rsi\", vec![param(params, \"period\", 14.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "rsi",
+          "output": "value",
+          "params": {}
+        },
+        "native": "rsi",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 367,
+        "indicator_functions": [
+          {
+            "name": "rsi",
+            "line": 67,
+            "sha256": "363fd3391911b672a7dce34d3c7d5ad9ce84288a71c1337537cf5d015d9977ff"
+          }
+        ],
+        "first_finite_index": 14,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1",
+    "guards_and_canonical_gaps": "RSI 첫 차분/Wilder seed; ROC/returns 기준값 0이면 미정의. Augen/volatility는 수익률과 양수 가격/분산 조건 확인.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "roc"
+    ],
+    "builder_line": 124,
+    "builder_source": "        \"roc\" => ResolvedIndicator::new(\"roc\", vec![param(params, \"period\", 10.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "10.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "roc",
+          "output": "value",
+          "params": {}
+        },
+        "native": "roc",
+        "resolved_params": [
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 368,
+        "indicator_functions": [
+          {
+            "name": "roc",
+            "line": 339,
+            "sha256": "feacc9743ee570cffa5fe9c67402857fdd242100911cd548cf6db9720a367663"
+          }
+        ],
+        "first_finite_index": 10,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1",
+    "guards_and_canonical_gaps": "RSI 첫 차분/Wilder seed; ROC/returns 기준값 0이면 미정의. Augen/volatility는 수익률과 양수 가격/분산 조건 확인.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "adx"
+    ],
+    "builder_line": 125,
+    "builder_source": "        \"adx\" => ResolvedIndicator::new(\"adx\", vec![param(params, \"period\", 14.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "adx",
+          "output": "value",
+          "params": {}
+        },
+        "native": "adx",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 380,
+        "indicator_functions": [
+          {
+            "name": "adx",
+            "line": 281,
+            "sha256": "940ed06333d6d7167590888b04d2a9ca46dc90b2748866e45eafd4793907e11c"
+          }
+        ],
+        "first_finite_index": 27,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "2p (구조상 최저)",
+    "guards_and_canonical_gaps": "DX 첫 finite가 데이터에 따라 늦어짐; TR·방향이동 합 0이면 이 수만으로 유효값 보장 불가.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "atr"
+    ],
+    "builder_line": 126,
+    "builder_source": "        \"atr\" => ResolvedIndicator::new(\"atr\", vec![param(params, \"period\", 14.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "atr",
+          "output": "value",
+          "params": {}
+        },
+        "native": "atr",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 376,
+        "indicator_functions": [
+          {
+            "name": "atr",
+            "line": 180,
+            "sha256": "1de7067b9aaf71b4f3de7860f93937ea8ca7eba3d44ea6d989e4611cd0c832a1"
+          }
+        ],
+        "first_finite_index": 13,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "첫 TR=H-L; Wilder seed.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "macd"
+    ],
+    "builder_line": 127,
+    "builder_source": "        \"macd\" => {\n            let name = match output {\n                \"signal\" => \"macd_signal\",\n                \"histogram\" => \"macd_hist\",\n                _ => \"macd\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"fast\", 12.0),\n                    param(params, \"slow\", 26.0),\n                    param(params, \"signal\", 9.0),\n                ],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "fast",
+        "default_expression": "12.0"
+      },
+      {
+        "parameter": "slow",
+        "default_expression": "26.0"
+      },
+      {
+        "parameter": "signal",
+        "default_expression": "9.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "macd",
+          "output": "histogram",
+          "params": {}
+        },
+        "native": "macd_hist",
+        "resolved_params": [
+          12.0,
+          26.0,
+          9.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 372,
+        "indicator_functions": [
+          {
+            "name": "macd",
+            "line": 112,
+            "sha256": "cba41924cd2f7362a8acb0a53791990b3804fd98cadad66b30b9b6249205a089"
+          }
+        ],
+        "first_finite_index": 33,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "macd",
+          "output": "signal",
+          "params": {}
+        },
+        "native": "macd_signal",
+        "resolved_params": [
+          12.0,
+          26.0,
+          9.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 371,
+        "indicator_functions": [
+          {
+            "name": "macd",
+            "line": 112,
+            "sha256": "cba41924cd2f7362a8acb0a53791990b3804fd98cadad66b30b9b6249205a089"
+          }
+        ],
+        "first_finite_index": 33,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "macd",
+          "output": "value",
+          "params": {}
+        },
+        "native": "macd",
+        "resolved_params": [
+          12.0,
+          26.0,
+          9.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 370,
+        "indicator_functions": [
+          {
+            "name": "macd",
+            "line": 112,
+            "sha256": "cba41924cd2f7362a8acb0a53791990b3804fd98cadad66b30b9b6249205a089"
+          }
+        ],
+        "first_finite_index": 25,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "line=max(f,s); signal/hist=max(f,s)+g-1",
+    "guards_and_canonical_gaps": "EMA seed; signal은 첫 finite line부터 g개. 출력별 규칙 필수.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "bollinger"
+    ],
+    "builder_line": 142,
+    "builder_source": "        \"bollinger\" => {\n            let name = match output {\n                \"upper\" => \"bb_upper\",\n                \"lower\" => \"bb_lower\",\n                _ => \"bb_middle\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![param(params, \"period\", 20.0), param(params, \"std\", 2.0)],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "std",
+        "default_expression": "2.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "bollinger",
+          "output": "lower",
+          "params": {}
+        },
+        "native": "bb_lower",
+        "resolved_params": [
+          20.0,
+          2.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 375,
+        "indicator_functions": [
+          {
+            "name": "bbands",
+            "line": 152,
+            "sha256": "350de66af058565be9319e5b04376b9bfe352dda63b45b1e5eafc0d4fd63c923"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "bollinger",
+          "output": "upper",
+          "params": {}
+        },
+        "native": "bb_upper",
+        "resolved_params": [
+          20.0,
+          2.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 373,
+        "indicator_functions": [
+          {
+            "name": "bbands",
+            "line": 152,
+            "sha256": "350de66af058565be9319e5b04376b9bfe352dda63b45b1e5eafc0d4fd63c923"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "bollinger",
+          "output": "value",
+          "params": {}
+        },
+        "native": "bb_middle",
+        "resolved_params": [
+          20.0,
+          2.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 374,
+        "indicator_functions": [
+          {
+            "name": "bbands",
+            "line": 152,
+            "sha256": "350de66af058565be9319e5b04376b9bfe352dda63b45b1e5eafc0d4fd63c923"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "Bollinger 모집단분산, Keltner EMA+ATR. accbands H+L 분모. multiplier/width는 요구 봉 수와 분리.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "stochastic",
+      "stoch"
+    ],
+    "builder_line": 153,
+    "builder_source": "        \"stochastic\" | \"stoch\" => {\n            let name = if output == \"d\" { \"stoch_d\" } else { \"stoch_k\" };\n            ResolvedIndicator::new(name, vec![param(params, \"k_period\", 14.0)])\n        }\n        // G2-2: volume and volatility indicators. Parameter order here follows\n        // the concrete function signatures in indicators.rs, never map order.\n",
+    "defaults": [
+      {
+        "parameter": "k_period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "stochastic",
+          "output": "d",
+          "params": {}
+        },
+        "native": "stoch_d",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 601,
+        "indicator_functions": [
+          {
+            "name": "stoch",
+            "line": 240,
+            "sha256": "6ff417147d70adc753bed5b9e2f10c25a76a4ab7c72de4cde2bdc4fb71afe651"
+          }
+        ],
+        "first_finite_index": 15,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "stochastic",
+          "output": "value",
+          "params": {}
+        },
+        "native": "stoch_k",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 600,
+        "indicator_functions": [
+          {
+            "name": "stoch",
+            "line": 240,
+            "sha256": "6ff417147d70adc753bed5b9e2f10c25a76a4ab7c72de4cde2bdc4fb71afe651"
+          }
+        ],
+        "first_finite_index": 13,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "stoch",
+          "output": "d",
+          "params": {}
+        },
+        "native": "stoch_d",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 601,
+        "indicator_functions": [
+          {
+            "name": "stoch",
+            "line": 240,
+            "sha256": "6ff417147d70adc753bed5b9e2f10c25a76a4ab7c72de4cde2bdc4fb71afe651"
+          }
+        ],
+        "first_finite_index": 15,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "stoch",
+          "output": "value",
+          "params": {}
+        },
+        "native": "stoch_k",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 600,
+        "indicator_functions": [
+          {
+            "name": "stoch",
+            "line": 240,
+            "sha256": "6ff417147d70adc753bed5b9e2f10c25a76a4ab7c72de4cde2bdc4fb71afe651"
+          }
+        ],
+        "first_finite_index": 13,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "K=k_period; D=k_period+d_period-1",
+    "guards_and_canonical_gaps": "builder는 k_period 하나만 전달; DSL d_period=max(p(1),3)여서 builder D는 3 고정. 고저 범위가 0이면 K=50, D는 이 값도 SMA에 포함.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "volume_sma"
+    ],
+    "builder_line": 159,
+    "builder_source": "        \"volume_sma\" => ResolvedIndicator::new(\"volume_sma\", vec![param(params, \"period\", 20.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "volume_sma",
+          "output": "value",
+          "params": {}
+        },
+        "native": "volume_sma",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 430,
+        "indicator_functions": [
+          {
+            "name": "volume_sma",
+            "line": 2018,
+            "sha256": "67d6ebfaece8b97b58140fe9cd07ab2848e6f9815969a1bf6191522355d477a3"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "volume_ratio"
+    ],
+    "builder_line": 160,
+    "builder_source": "        \"volume_ratio\" => ResolvedIndicator::new(\n            \"volume_ratio\",\n            vec![\n                param(params, \"period\", 5.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "5.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "volume_ratio",
+          "output": "value",
+          "params": {}
+        },
+        "native": "volume_ratio",
+        "resolved_params": [
+          5.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 431,
+        "indicator_functions": [
+          {
+            "name": "volume_ratio",
+            "line": 2022,
+            "sha256": "e943a67df696b29f8c5731d818f2a1eb2b40bcb24040d7e5d7d15bf97f4085a4"
+          }
+        ],
+        "first_finite_index": 5,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "period+offset_bars",
+    "guards_and_canonical_gaps": "DSL offset>=1; 비교 대상 거래량 SMA가 양수여야 함.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "volume_spike"
+    ],
+    "builder_line": 167,
+    "builder_source": "        \"volume_spike\" => ResolvedIndicator::new(\n            \"volume_spike\",\n            vec![\n                param(params, \"period\", 5.0),\n                param(params, \"threshold_ratio\", 2.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "5.0"
+      },
+      {
+        "parameter": "threshold_ratio",
+        "default_expression": "2.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "volume_spike",
+          "output": "value",
+          "params": {}
+        },
+        "native": "volume_spike",
+        "resolved_params": [
+          5.0,
+          2.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 432,
+        "indicator_functions": [
+          {
+            "name": "volume_spike",
+            "line": 2040,
+            "sha256": "ca44d1290758c93a87ca64f64fff737ac57e41f03acbd669ede9c2395c6c51db"
+          }
+        ],
+        "first_finite_index": 5,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "period+1",
+    "guards_and_canonical_gaps": "내부 volume_ratio offset=1; threshold는 수치 비교.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "vwap"
+    ],
+    "builder_line": 174,
+    "builder_source": "        \"vwap\" => ResolvedIndicator::new(\"vwap\", vec![param(params, \"period\", 14.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "vwap",
+          "output": "value",
+          "params": {}
+        },
+        "native": "vwap",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 383,
+        "indicator_functions": [
+          {
+            "name": "vwap",
+            "line": 386,
+            "sha256": "851f4da344991062d46311fb3562f979e29951e782c28f3751347822cd140bdc"
+          }
+        ],
+        "first_finite_index": 13,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "거래량 합 > EPSILON 필요.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "std"
+    ],
+    "builder_line": 175,
+    "builder_source": "        \"std\" => ResolvedIndicator::new(\"std\", vec![param(params, \"period\", 20.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "std",
+          "output": "value",
+          "params": {}
+        },
+        "native": "std",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 384,
+        "indicator_functions": [
+          {
+            "name": "stddev",
+            "line": 432,
+            "sha256": "e691de3ea9849d7659868ac0b748186b22cd04ffdb41fd40192127e2c279fb1e"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "variance"
+    ],
+    "builder_line": 176,
+    "builder_source": "        \"variance\" => ResolvedIndicator::new(\"variance\", vec![param(params, \"period\", 20.0)]),\n        // Benchmark-aware indicators are calculated by graph_runtime::interpreter,\n        // not by the single-series DSL.  They still belong in this registry so\n        // parser/model validation accepts them and both authoring paths share the\n        // same period default.\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "variance",
+          "output": "value",
+          "params": {}
+        },
+        "native": "variance",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 385,
+        "indicator_functions": [
+          {
+            "name": "variance",
+            "line": 413,
+            "sha256": "31c57ad1cf54c2aa35942ff1d064ae81252626da93911df752ffbc499c7f8350"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "beta"
+    ],
+    "builder_line": 181,
+    "builder_source": "        \"beta\" => ResolvedIndicator::new(\"beta\", vec![param(params, \"period\", 252.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "252.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "beta",
+          "output": "value",
+          "params": {}
+        },
+        "native": "beta",
+        "resolved_params": [
+          252.0
+        ],
+        "route": "extracted_benchmark_indicator_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 252,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1 개 공통 timestamp의 양수 유효 종가",
+    "guards_and_canonical_gaps": "자산/benchmark 각 observed_start와 공통 범위 필요. default252; p개 수익률, benchmark 수익률 모집단분산>EPSILON. 누락 timestamp는 skip이며 gap 증명은 외부 요구.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "alpha"
+    ],
+    "builder_line": 182,
+    "builder_source": "        \"alpha\" => ResolvedIndicator::new(\"alpha\", vec![param(params, \"period\", 252.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "252.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "alpha",
+          "output": "value",
+          "params": {}
+        },
+        "native": "alpha",
+        "resolved_params": [
+          252.0
+        ],
+        "route": "extracted_benchmark_indicator_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 252,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1 개 공통 timestamp의 양수 유효 종가",
+    "guards_and_canonical_gaps": "자산/benchmark 각 observed_start와 공통 범위 필요. default252; p개 수익률, benchmark 수익률 모집단분산>EPSILON. 누락 timestamp는 skip이며 gap 증명은 외부 요구.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "disparity"
+    ],
+    "builder_line": 183,
+    "builder_source": "        \"disparity\" => ResolvedIndicator::new(\"disparity\", vec![param(params, \"period\", 20.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "disparity",
+          "output": "value",
+          "params": {}
+        },
+        "native": "disparity",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 386,
+        "indicator_functions": [
+          {
+            "name": "disparity",
+            "line": 440,
+            "sha256": "d8da9adafef20191fb63d5689c587336c2dfd825f5cc2e557d804b0f33686617"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "SMA/EMA 분모가 0이면 미정의; EMA 재귀 seed.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "apo"
+    ],
+    "builder_line": 184,
+    "builder_source": "        \"apo\" => ResolvedIndicator::new(\n            \"apo\",\n            vec![param(params, \"fast\", 12.0), param(params, \"slow\", 26.0)],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "fast",
+        "default_expression": "12.0"
+      },
+      {
+        "parameter": "slow",
+        "default_expression": "26.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "apo",
+          "output": "value",
+          "params": {}
+        },
+        "native": "apo",
+        "resolved_params": [
+          12.0,
+          26.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 387,
+        "indicator_functions": [
+          {
+            "name": "apo",
+            "line": 460,
+            "sha256": "c8cabe294d2247ea14fbafbacfc5d73dbe2ffba3a48cf66f7037aca2a6425a16"
+          }
+        ],
+        "first_finite_index": 25,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "max(f,s)",
+    "guards_and_canonical_gaps": "두 EMA seed.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "midpoint"
+    ],
+    "builder_line": 188,
+    "builder_source": "        \"midpoint\" => ResolvedIndicator::new(\"midpoint\", vec![param(params, \"period\", 14.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "midpoint",
+          "output": "value",
+          "params": {}
+        },
+        "native": "midpoint",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 388,
+        "indicator_functions": [
+          {
+            "name": "midpoint",
+            "line": 477,
+            "sha256": "c97bbc39a6baaabe69b9e2a2c81f0458b0d4ca663540d42a2547e62081ae5b03"
+          }
+        ],
+        "first_finite_index": 13,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "cci"
+    ],
+    "builder_line": 189,
+    "builder_source": "        \"cci\" => ResolvedIndicator::new(\"cci\", vec![param(params, \"period\", 20.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "cci",
+          "output": "value",
+          "params": {}
+        },
+        "native": "cci",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 389,
+        "indicator_functions": [
+          {
+            "name": "cci",
+            "line": 493,
+            "sha256": "b6523ecc7ce6eb9811ec3ea410e169b831d813f12a39e54f8807ec0bd1c1312e"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "typical price 평균절대편차 > EPSILON 필요.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "williams_r"
+    ],
+    "builder_line": 190,
+    "builder_source": "        \"williams_r\" => ResolvedIndicator::new(\"williams_r\", vec![param(params, \"period\", 14.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "williams_r",
+          "output": "value",
+          "params": {}
+        },
+        "native": "williams_r",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 390,
+        "indicator_functions": [
+          {
+            "name": "williams_r",
+            "line": 515,
+            "sha256": "1c41b2084dff0dc76f16fee7f432fa9ca896081c959461d5cae7531a789bc13a"
+          }
+        ],
+        "first_finite_index": 13,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "고저 범위 > EPSILON 필요.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "midprice"
+    ],
+    "builder_line": 191,
+    "builder_source": "        \"midprice\" => ResolvedIndicator::new(\"midprice\", vec![param(params, \"period\", 14.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "midprice",
+          "output": "value",
+          "params": {}
+        },
+        "native": "midprice",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 391,
+        "indicator_functions": [
+          {
+            "name": "midprice",
+            "line": 539,
+            "sha256": "f4d40c255e18d310f4d11b39cd33339f4f13a761a9ce44b84f19b6a148b780ff"
+          }
+        ],
+        "first_finite_index": 13,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "aroon"
+    ],
+    "builder_line": 192,
+    "builder_source": "        \"aroon\" => {\n            let (name, positional) = match output {\n                \"aroon_up\" | \"up\" => (\"aroon_up\", vec![param(params, \"up_period\", 25.0)]),\n                \"aroon_down\" | \"down\" => (\"aroon_down\", vec![param(params, \"down_period\", 25.0)]),\n                _ => (\n                    \"aroon\",\n                    vec![\n                        param(params, \"up_period\", 25.0),\n                        param(params, \"down_period\", 25.0),\n                    ],\n                ),\n            };\n            ResolvedIndicator::new(name, positional)\n        }\n",
+    "defaults": [
+      {
+        "parameter": "up_period",
+        "default_expression": "25.0"
+      },
+      {
+        "parameter": "down_period",
+        "default_expression": "25.0"
+      },
+      {
+        "parameter": "up_period",
+        "default_expression": "25.0"
+      },
+      {
+        "parameter": "down_period",
+        "default_expression": "25.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "aroon",
+          "output": "aroon_down",
+          "params": {}
+        },
+        "native": "aroon_down",
+        "resolved_params": [
+          25.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 393,
+        "indicator_functions": [
+          {
+            "name": "aroon_line",
+            "line": 560,
+            "sha256": "d151f213fc5f2dee12163ad33de63d7d81d9e909ffae9da31ef1a4a31e63a1a3"
+          }
+        ],
+        "first_finite_index": 25,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "aroon",
+          "output": "aroon_up",
+          "params": {}
+        },
+        "native": "aroon_up",
+        "resolved_params": [
+          25.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 392,
+        "indicator_functions": [
+          {
+            "name": "aroon_line",
+            "line": 560,
+            "sha256": "d151f213fc5f2dee12163ad33de63d7d81d9e909ffae9da31ef1a4a31e63a1a3"
+          }
+        ],
+        "first_finite_index": 25,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "aroon",
+          "output": "down",
+          "params": {}
+        },
+        "native": "aroon_down",
+        "resolved_params": [
+          25.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 393,
+        "indicator_functions": [
+          {
+            "name": "aroon_line",
+            "line": 560,
+            "sha256": "d151f213fc5f2dee12163ad33de63d7d81d9e909ffae9da31ef1a4a31e63a1a3"
+          }
+        ],
+        "first_finite_index": 25,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "aroon",
+          "output": "up",
+          "params": {}
+        },
+        "native": "aroon_up",
+        "resolved_params": [
+          25.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 392,
+        "indicator_functions": [
+          {
+            "name": "aroon_line",
+            "line": 560,
+            "sha256": "d151f213fc5f2dee12163ad33de63d7d81d9e909ffae9da31ef1a4a31e63a1a3"
+          }
+        ],
+        "first_finite_index": 25,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "aroon",
+          "output": "value",
+          "params": {}
+        },
+        "native": "aroon",
+        "resolved_params": [
+          25.0,
+          25.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 394,
+        "indicator_functions": [
+          {
+            "name": "aroon",
+            "line": 586,
+            "sha256": "2d408e6d6a5e27980fc67cce82382d0012f76628d50899042cfbe52be5782a62"
+          }
+        ],
+        "first_finite_index": 25,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "up=u+1; down=d+1; osc=max(u,d)+1",
+    "guards_and_canonical_gaps": "inclusive [i-p..i] 구간이다. 단순 p로 인수 금지.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "donchian"
+    ],
+    "builder_line": 206,
+    "builder_source": "        \"donchian\" => {\n            let name = if output == \"lower\" {\n                \"donchian_lower\"\n            } else {\n                \"donchian_upper\"\n            };\n            ResolvedIndicator::new(name, vec![param(params, \"period\", 20.0)])\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "donchian",
+          "output": "lower",
+          "params": {}
+        },
+        "native": "donchian_lower",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 396,
+        "indicator_functions": [
+          {
+            "name": "donchian",
+            "line": 608,
+            "sha256": "ec28f0b72f0deab271a9deb2bb53c277884363d5065f6be9df44b7c980e17a7c"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "donchian",
+          "output": "value",
+          "params": {}
+        },
+        "native": "donchian_upper",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 395,
+        "indicator_functions": [
+          {
+            "name": "donchian",
+            "line": 608,
+            "sha256": "ec28f0b72f0deab271a9deb2bb53c277884363d5065f6be9df44b7c980e17a7c"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "keltner"
+    ],
+    "builder_line": 214,
+    "builder_source": "        \"keltner\" => {\n            let name = match output {\n                \"upper\" => \"keltner_upper\",\n                \"lower\" => \"keltner_lower\",\n                _ => \"keltner_middle\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"period\", 20.0),\n                    param(params, \"multiplier\", 2.0),\n                ],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "multiplier",
+        "default_expression": "2.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "keltner",
+          "output": "lower",
+          "params": {}
+        },
+        "native": "keltner_lower",
+        "resolved_params": [
+          20.0,
+          2.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 399,
+        "indicator_functions": [
+          {
+            "name": "keltner",
+            "line": 630,
+            "sha256": "6d44dcc9cf2dc63c6a19cb8a3df8725e881f5ccb5d10f66d59fd4c2f747bec8f"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "keltner",
+          "output": "upper",
+          "params": {}
+        },
+        "native": "keltner_upper",
+        "resolved_params": [
+          20.0,
+          2.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 397,
+        "indicator_functions": [
+          {
+            "name": "keltner",
+            "line": 630,
+            "sha256": "6d44dcc9cf2dc63c6a19cb8a3df8725e881f5ccb5d10f66d59fd4c2f747bec8f"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "keltner",
+          "output": "value",
+          "params": {}
+        },
+        "native": "keltner_middle",
+        "resolved_params": [
+          20.0,
+          2.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 398,
+        "indicator_functions": [
+          {
+            "name": "keltner",
+            "line": 630,
+            "sha256": "6d44dcc9cf2dc63c6a19cb8a3df8725e881f5ccb5d10f66d59fd4c2f747bec8f"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "Bollinger 모집단분산, Keltner EMA+ATR. accbands H+L 분모. multiplier/width는 요구 봉 수와 분리.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "accbands"
+    ],
+    "builder_line": 228,
+    "builder_source": "        \"accbands\" => {\n            let name = match output {\n                \"upper\" => \"accbands_upper\",\n                \"lower\" => \"accbands_lower\",\n                _ => \"accbands_middle\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![param(params, \"period\", 20.0), param(params, \"width\", 4.0)],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "width",
+        "default_expression": "4.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "accbands",
+          "output": "lower",
+          "params": {}
+        },
+        "native": "accbands_lower",
+        "resolved_params": [
+          20.0,
+          4.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 402,
+        "indicator_functions": [
+          {
+            "name": "accbands",
+            "line": 657,
+            "sha256": "285864c5a3507e5d8c9be689e65e821878634c98fe5f7c1f82d4a0ae8aced05d"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "accbands",
+          "output": "upper",
+          "params": {}
+        },
+        "native": "accbands_upper",
+        "resolved_params": [
+          20.0,
+          4.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 400,
+        "indicator_functions": [
+          {
+            "name": "accbands",
+            "line": 657,
+            "sha256": "285864c5a3507e5d8c9be689e65e821878634c98fe5f7c1f82d4a0ae8aced05d"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "accbands",
+          "output": "value",
+          "params": {}
+        },
+        "native": "accbands_middle",
+        "resolved_params": [
+          20.0,
+          4.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 401,
+        "indicator_functions": [
+          {
+            "name": "accbands",
+            "line": 657,
+            "sha256": "285864c5a3507e5d8c9be689e65e821878634c98fe5f7c1f82d4a0ae8aced05d"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "Bollinger 모집단분산, Keltner EMA+ATR. accbands H+L 분모. multiplier/width는 요구 봉 수와 분리.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "vortex"
+    ],
+    "builder_line": 239,
+    "builder_source": "        \"vortex\" => {\n            let name = if output == \"minus_vi\" {\n                \"vortex_minus\"\n            } else {\n                \"vortex_plus\"\n            };\n            ResolvedIndicator::new(name, vec![param(params, \"period\", 14.0)])\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "vortex",
+          "output": "minus_vi",
+          "params": {}
+        },
+        "native": "vortex_minus",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 404,
+        "indicator_functions": [
+          {
+            "name": "vortex",
+            "line": 695,
+            "sha256": "9ec9ca31407ae7e39ecd46ca55fd1f3b88dc9aeeadc415108ef23e8940bf73de"
+          }
+        ],
+        "first_finite_index": 14,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "vortex",
+          "output": "value",
+          "params": {}
+        },
+        "native": "vortex_plus",
+        "resolved_params": [
+          14.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 403,
+        "indicator_functions": [
+          {
+            "name": "vortex",
+            "line": 695,
+            "sha256": "9ec9ca31407ae7e39ecd46ca55fd1f3b88dc9aeeadc415108ef23e8940bf73de"
+          }
+        ],
+        "first_finite_index": 14,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1",
+    "guards_and_canonical_gaps": "이전 H/L/C 차분, rolling TR 분모.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "pivot"
+    ],
+    "builder_line": 247,
+    "builder_source": "        \"pivot\" => {\n            let name = if output == \"low\" {\n                \"pivot_low\"\n            } else {\n                \"pivot_high\"\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"left_bars\", 5.0),\n                    param(params, \"right_bars\", 5.0),\n                ],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "left_bars",
+        "default_expression": "5.0"
+      },
+      {
+        "parameter": "right_bars",
+        "default_expression": "5.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "pivot",
+          "output": "low",
+          "params": {}
+        },
+        "native": "pivot_low",
+        "resolved_params": [
+          5.0,
+          5.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 406,
+        "indicator_functions": [
+          {
+            "name": "pivot",
+            "line": 725,
+            "sha256": "f617b7d6631d692810f48ec8768a8fdb487568bb672e4935e1717203ab40045b"
+          }
+        ],
+        "first_finite_index": 10,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "pivot",
+          "output": "value",
+          "params": {}
+        },
+        "native": "pivot_high",
+        "resolved_params": [
+          5.0,
+          5.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 405,
+        "indicator_functions": [
+          {
+            "name": "pivot",
+            "line": 725,
+            "sha256": "f617b7d6631d692810f48ec8768a8fdb487568bb672e4935e1717203ab40045b"
+          }
+        ],
+        "first_finite_index": 14,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "left+right+1 (최초 확인 가능)",
+    "guards_and_canonical_gaps": "가격 pivot 확인 여부에 따라 첫 finite가 달라짐; 확인된 마지막 pivot 유지. 기간 수만으로 신호 존재 보장 불가.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "obv"
+    ],
+    "builder_line": 261,
+    "builder_source": "        \"obv\" => ResolvedIndicator::new(\"obv\", vec![]),\n",
+    "defaults": [],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "obv",
+          "output": "value",
+          "params": {}
+        },
+        "native": "obv",
+        "resolved_params": [],
+        "route": "dsl_resolve_series",
+        "dsl_line": 407,
+        "indicator_functions": [
+          {
+            "name": "obv",
+            "line": 751,
+            "sha256": "94ab3604ba2ad7fc75b6090a9de0be09003a2b297e247ec4828b596e96a40840"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "1",
+    "guards_and_canonical_gaps": "첫 OBV=0, 이후 누적. epoch seed/재시작 의미 필요.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "vwma"
+    ],
+    "builder_line": 262,
+    "builder_source": "        \"vwma\" => ResolvedIndicator::new(\"vwma\", vec![param(params, \"period\", 20.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "vwma",
+          "output": "value",
+          "params": {}
+        },
+        "native": "vwma",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 408,
+        "indicator_functions": [
+          {
+            "name": "vwma",
+            "line": 772,
+            "sha256": "36f9047f5e7c10ca2f3f086a50553b4b97594d778cab5ad1d65239a27faa878e"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "거래량 합 > EPSILON 필요.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "eom"
+    ],
+    "builder_line": 263,
+    "builder_source": "        \"eom\" => ResolvedIndicator::new(\n            \"eom\",\n            vec![\n                param(params, \"period\", 14.0),\n                param(params, \"scale\", 10_000.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "scale",
+        "default_expression": "10_000.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "eom",
+          "output": "value",
+          "params": {}
+        },
+        "native": "eom",
+        "resolved_params": [
+          14.0,
+          10000.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 409,
+        "indicator_functions": [
+          {
+            "name": "eom",
+            "line": 810,
+            "sha256": "dc0757c83f3a8cbc7463ebfafcdcfefa35a2019c5f73d48f3c37d1f37bf21347"
+          }
+        ],
+        "first_finite_index": 14,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1 (정상 유효 입력)",
+    "guards_and_canonical_gaps": "이전 중간값 차분 및 거래량 분모; 첫 finite에서 p SMA.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "rvi"
+    ],
+    "builder_line": 270,
+    "builder_source": "        \"rvi\" => ResolvedIndicator::new(\"rvi\", vec![param(params, \"period\", 10.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "10.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "rvi",
+          "output": "value",
+          "params": {}
+        },
+        "native": "rvi",
+        "resolved_params": [
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 410,
+        "indicator_functions": [
+          {
+            "name": "rvi",
+            "line": 827,
+            "sha256": "41099e3e171ca9360b55de18a2deb29b26439b759d202d226d74630894eff3b0"
+          }
+        ],
+        "first_finite_index": 12,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+3",
+    "guards_and_canonical_gaps": "4봉 weighted numerator/denominator 뒤 p SMA. 분모 > EPSILON.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "ichimoku"
+    ],
+    "builder_line": 271,
+    "builder_source": "        \"ichimoku\" => {\n            let name = match output {\n                \"kijun\" => \"ichimoku_kijun\",\n                \"senkou_a\" => \"ichimoku_senkou_a\",\n                \"senkou_b\" => \"ichimoku_senkou_b\",\n                \"chikou\" => \"ichimoku_chikou\",\n                _ => \"ichimoku_tenkan\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"tenkan\", 9.0),\n                    param(params, \"kijun\", 26.0),\n                    param(params, \"senkou_b\", 52.0),\n                ],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "tenkan",
+        "default_expression": "9.0"
+      },
+      {
+        "parameter": "kijun",
+        "default_expression": "26.0"
+      },
+      {
+        "parameter": "senkou_b",
+        "default_expression": "52.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "ichimoku",
+          "output": "chikou",
+          "params": {}
+        },
+        "native": "ichimoku_chikou",
+        "resolved_params": [
+          9.0,
+          26.0,
+          52.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 423,
+        "indicator_functions": [
+          {
+            "name": "ichimoku",
+            "line": 903,
+            "sha256": "a33f2fff4e2eb28b7d9fa3ee228b1a823d66773e21ae4ee944388c61e45c3b17"
+          }
+        ],
+        "first_finite_index": 26,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "ichimoku",
+          "output": "kijun",
+          "params": {}
+        },
+        "native": "ichimoku_kijun",
+        "resolved_params": [
+          9.0,
+          26.0,
+          52.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 414,
+        "indicator_functions": [
+          {
+            "name": "ichimoku",
+            "line": 903,
+            "sha256": "a33f2fff4e2eb28b7d9fa3ee228b1a823d66773e21ae4ee944388c61e45c3b17"
+          }
+        ],
+        "first_finite_index": 25,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "ichimoku",
+          "output": "senkou_a",
+          "params": {}
+        },
+        "native": "ichimoku_senkou_a",
+        "resolved_params": [
+          9.0,
+          26.0,
+          52.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 417,
+        "indicator_functions": [
+          {
+            "name": "ichimoku",
+            "line": 903,
+            "sha256": "a33f2fff4e2eb28b7d9fa3ee228b1a823d66773e21ae4ee944388c61e45c3b17"
+          }
+        ],
+        "first_finite_index": 51,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "ichimoku",
+          "output": "senkou_b",
+          "params": {}
+        },
+        "native": "ichimoku_senkou_b",
+        "resolved_params": [
+          9.0,
+          26.0,
+          52.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 420,
+        "indicator_functions": [
+          {
+            "name": "ichimoku",
+            "line": 903,
+            "sha256": "a33f2fff4e2eb28b7d9fa3ee228b1a823d66773e21ae4ee944388c61e45c3b17"
+          }
+        ],
+        "first_finite_index": 77,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "ichimoku",
+          "output": "value",
+          "params": {}
+        },
+        "native": "ichimoku_tenkan",
+        "resolved_params": [
+          9.0,
+          26.0,
+          52.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 411,
+        "indicator_functions": [
+          {
+            "name": "ichimoku",
+            "line": 903,
+            "sha256": "a33f2fff4e2eb28b7d9fa3ee228b1a823d66773e21ae4ee944388c61e45c3b17"
+          }
+        ],
+        "first_finite_index": 8,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "tenkan=t; kijun=k; SA=max(t,k)+k; SB=b+k; chikou=k+1",
+    "guards_and_canonical_gaps": "displacement=kijun_period; shift_back이며 미래 이동이 아님. 출력별 규칙 필수.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "augen"
+    ],
+    "builder_line": 288,
+    "builder_source": "        \"augen\" => ResolvedIndicator::new(\"augen\", vec![param(params, \"period\", 3.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "3.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "augen",
+          "output": "value",
+          "params": {}
+        },
+        "native": "augen",
+        "resolved_params": [
+          3.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 426,
+        "indicator_functions": [
+          {
+            "name": "augen",
+            "line": 937,
+            "sha256": "b4dbaf6ba7a2f5f67fc8c369f1f2cb341626a2c3a1239299003c21556f3a3218"
+          }
+        ],
+        "first_finite_index": 3,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1",
+    "guards_and_canonical_gaps": "RSI 첫 차분/Wilder seed; ROC/returns 기준값 0이면 미정의. Augen/volatility는 수익률과 양수 가격/분산 조건 확인.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "volatility_ind"
+    ],
+    "builder_line": 289,
+    "builder_source": "        \"volatility_ind\" => {\n            ResolvedIndicator::new(\"volatility_ind\", vec![param(params, \"period\", 10.0)])\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "10.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "volatility_ind",
+          "output": "value",
+          "params": {}
+        },
+        "native": "volatility_ind",
+        "resolved_params": [
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 427,
+        "indicator_functions": [
+          {
+            "name": "volatility_ind",
+            "line": 968,
+            "sha256": "e42021c7ac16e0cb8be735c8bc4a0eacaa32579e717c9970375b9974bdb1dd23"
+          }
+        ],
+        "first_finite_index": 10,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1",
+    "guards_and_canonical_gaps": "RSI 첫 차분/Wilder seed; ROC/returns 기준값 0이면 미정의. Augen/volatility는 수익률과 양수 가격/분산 조건 확인.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "consecutive"
+    ],
+    "builder_line": 292,
+    "builder_source": "        \"consecutive\" => {\n            let name = if string_param(params, \"direction\", \"up\").eq_ignore_ascii_case(\"down\") {\n                \"consecutive_down\"\n            } else {\n                \"consecutive_up\"\n            };\n            ResolvedIndicator::new(name, vec![])\n        }\n",
+    "defaults": [
+      {
+        "parameter": "direction",
+        "default_expression": "\"up\""
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "consecutive",
+          "output": "value",
+          "params": {}
+        },
+        "native": "consecutive_up",
+        "resolved_params": [],
+        "route": "dsl_resolve_series",
+        "dsl_line": 428,
+        "indicator_functions": [
+          {
+            "name": "consecutive",
+            "line": 993,
+            "sha256": "1f54134b9312e1a85d32968fc8137eff84bef5a7d8a386b94dc40ce343aac510"
+          }
+        ],
+        "first_finite_index": 1,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "named_string_branch",
+          "label": "consecutive",
+          "output": "value",
+          "params": {
+            "direction": "down"
+          }
+        },
+        "native": "consecutive_down",
+        "resolved_params": [],
+        "route": "dsl_resolve_series",
+        "dsl_line": 429,
+        "indicator_functions": [
+          {
+            "name": "consecutive",
+            "line": 993,
+            "sha256": "1f54134b9312e1a85d32968fc8137eff84bef5a7d8a386b94dc40ce343aac510"
+          }
+        ],
+        "first_finite_index": 1,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "2",
+    "guards_and_canonical_gaps": "첫 봉은 NaN, 둘째부터 연속 상승/하락 count; direction 문자열 branch.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "atr_trailing_stop"
+    ],
+    "builder_line": 300,
+    "builder_source": "        \"atr_trailing_stop\" => ResolvedIndicator::new(\n            \"atr_trailing_stop\",\n            vec![\n                param(params, \"atr_period\", 14.0),\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"multiplier\", 2.5),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "atr_period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "multiplier",
+        "default_expression": "2.5"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "atr_trailing_stop",
+          "output": "value",
+          "params": {}
+        },
+        "native": "atr_trailing_stop",
+        "resolved_params": [
+          14.0,
+          20.0,
+          2.5,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 377,
+        "indicator_functions": [
+          {
+            "name": "atr_trailing_stop",
+            "line": 207,
+            "sha256": "b9ea40a34e6a0d7cf3c5d3796bceffd57df265f89e9fa7344f7005802744f2c3"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "max(atr_period,lookback_bars+offset_bars)",
+    "guards_and_canonical_gaps": "현재 ATR와 shifted high; DSL lookback/offset>=1.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "sar"
+    ],
+    "builder_line": 309,
+    "builder_source": "        \"sar\" => ResolvedIndicator::new(\n            \"sar\",\n            vec![\n                param(params, \"af_start\", 0.02),\n                param(params, \"af_step\", 0.02),\n                param(params, \"af_max\", 0.2),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "af_start",
+        "default_expression": "0.02"
+      },
+      {
+        "parameter": "af_step",
+        "default_expression": "0.02"
+      },
+      {
+        "parameter": "af_max",
+        "default_expression": "0.2"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "sar",
+          "output": "value",
+          "params": {}
+        },
+        "native": "sar",
+        "resolved_params": [
+          0.02,
+          0.02,
+          0.2
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 381,
+        "indicator_functions": [
+          {
+            "name": "sar",
+            "line": 2109,
+            "sha256": "d84c97b71f8428cd6c330a4b07cdc7c86e279f79e58f8cc1f29ec503063714cb"
+          }
+        ],
+        "first_finite_index": 1,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "2",
+    "guards_and_canonical_gaps": "첫 두 봉 seed 뒤 재귀. af 설정은 봉 수와 분리.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "range_compression"
+    ],
+    "builder_line": 317,
+    "builder_source": "        \"range_compression\" => ResolvedIndicator::new(\n            \"range_compression\",\n            vec![\n                param(params, \"window_bars\", 4.0),\n                param(params, \"baseline_window_bars\", 12.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "window_bars",
+        "default_expression": "4.0"
+      },
+      {
+        "parameter": "baseline_window_bars",
+        "default_expression": "12.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "range_compression",
+          "output": "value",
+          "params": {}
+        },
+        "native": "range_compression",
+        "resolved_params": [
+          4.0,
+          12.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 438,
+        "indicator_functions": [
+          {
+            "name": "range_compression",
+            "line": 2162,
+            "sha256": "1b9053f6b8d19c1e5f9149822bc2df4ade97156a9aea6c655d83a448fff18cf0"
+          }
+        ],
+        "first_finite_index": 16,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "window_bars+baseline_window_bars+offset_bars",
+    "guards_and_canonical_gaps": "비중첩 직전 baseline/current 구간. baseline 범위>0 필요; DSL 세 정수>=1.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "ema_distance_pct"
+    ],
+    "builder_line": 325,
+    "builder_source": "        \"ema_distance_pct\" => {\n            ResolvedIndicator::new(\"ema_distance_pct\", vec![param(params, \"period\", 20.0)])\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "ema_distance_pct",
+          "output": "value",
+          "params": {}
+        },
+        "native": "ema_distance_pct",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 433,
+        "indicator_functions": [
+          {
+            "name": "ema_distance_pct",
+            "line": 2055,
+            "sha256": "55eecb00c800d71926d3ca086381a84d06e2d902d42ca86ce80e06fe9fcd6a89"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "SMA/EMA 분모가 0이면 미정의; EMA 재귀 seed.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "ma_gap_pct"
+    ],
+    "builder_line": 328,
+    "builder_source": "        \"ma_gap_pct\" => {\n            let mut positional = vec![\n                param(params, \"fast_period\", 60.0),\n                param(params, \"slow_period\", 120.0),\n            ];\n            let name = if output == \"change_pct\" {\n                positional.push(param(params, \"lookback_bars\", 5.0));\n                \"ma_gap_change_pct\"\n            } else {\n                \"ma_gap_pct\"\n            };\n            ResolvedIndicator::new(name, positional)\n        }\n        // G2-3: extrema, levels and opening-range selectors.\n",
+    "defaults": [
+      {
+        "parameter": "fast_period",
+        "default_expression": "60.0"
+      },
+      {
+        "parameter": "slow_period",
+        "default_expression": "120.0"
+      },
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "5.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "ma_gap_pct",
+          "output": "change_pct",
+          "params": {}
+        },
+        "native": "ma_gap_change_pct",
+        "resolved_params": [
+          60.0,
+          120.0,
+          5.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 435,
+        "indicator_functions": [
+          {
+            "name": "ma_gap_change_pct",
+            "line": 2086,
+            "sha256": "9a2684f31bf0e196865095fadb57cf2c64fb46dfd9700865ce5a187fca2888f8"
+          }
+        ],
+        "first_finite_index": 124,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "ma_gap_pct",
+          "output": "value",
+          "params": {}
+        },
+        "native": "ma_gap_pct",
+        "resolved_params": [
+          60.0,
+          120.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 434,
+        "indicator_functions": [
+          {
+            "name": "ma_gap_pct",
+            "line": 2070,
+            "sha256": "c775084ea765fc5af703a2b9cad72b6b66e4e09ae6124947715d5971cfab46bf"
+          }
+        ],
+        "first_finite_index": 119,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "value=max(f,s); change_pct=max(f,s)+lookback",
+    "guards_and_canonical_gaps": "실제 change_pct는 두 gap 값의 차. SMA slow 분모 필요.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "maximum"
+    ],
+    "builder_line": 342,
+    "builder_source": "        \"maximum\" => {\n            let period = param(params, \"period\", 20.0);\n            if string_param(params, \"source\", \"close\") == \"high\" {\n                ResolvedIndicator::new(\"highest_high\", vec![period, 0.0])\n            } else {\n                ResolvedIndicator::new(\"highest\", vec![period])\n            }\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "source",
+        "default_expression": "\"close\""
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "maximum",
+          "output": "value",
+          "params": {}
+        },
+        "native": "highest",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 602,
+        "indicator_functions": [
+          {
+            "name": "rolling_high",
+            "line": 1988,
+            "sha256": "8464f8eb20a5857b460bcdbafe1036884893b4eff50593075c828c498c8adb9a"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "named_string_branch",
+          "label": "maximum",
+          "output": "value",
+          "params": {
+            "source": "high"
+          }
+        },
+        "native": "highest_high",
+        "resolved_params": [
+          20.0,
+          0.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 607,
+        "indicator_functions": [
+          {
+            "name": "shifted_rolling_high",
+            "line": 2254,
+            "sha256": "daae8d6d3fea70fa9f313b202ad9db1bd04ed091614fd326f65e9daae0e7ce0c"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "minimum"
+    ],
+    "builder_line": 350,
+    "builder_source": "        \"minimum\" => {\n            let period = param(params, \"period\", 20.0);\n            if string_param(params, \"source\", \"close\") == \"low\" {\n                ResolvedIndicator::new(\"lowest_low\", vec![period, 0.0])\n            } else {\n                ResolvedIndicator::new(\"lowest\", vec![period])\n            }\n        }\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "source",
+        "default_expression": "\"close\""
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "minimum",
+          "output": "value",
+          "params": {}
+        },
+        "native": "lowest",
+        "resolved_params": [
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 603,
+        "indicator_functions": [
+          {
+            "name": "rolling_low",
+            "line": 2003,
+            "sha256": "13fdd1dfafda68166ff92e6eb827c763eb456d92b27e1890932d85076705f7df"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "named_string_branch",
+          "label": "minimum",
+          "output": "value",
+          "params": {
+            "source": "low"
+          }
+        },
+        "native": "lowest_low",
+        "resolved_params": [
+          20.0,
+          0.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 608,
+        "indicator_functions": [
+          {
+            "name": "shifted_rolling_low",
+            "line": 2268,
+            "sha256": "ae90a45501194fabb10c312ba0e307be1e0b2365fb8bb2fe2457d57cc7478f32"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p",
+    "guards_and_canonical_gaps": "양의 p; EMA는 첫 p봉 SMA seed, variance는 모집단 /p. 최대/최소 source와 output 분기는 mapping 참조.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "highest_high"
+    ],
+    "builder_line": 358,
+    "builder_source": "        \"highest_high\" => ResolvedIndicator::new(\n            \"highest_high\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "highest_high",
+          "output": "value",
+          "params": {}
+        },
+        "native": "highest_high",
+        "resolved_params": [
+          20.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 607,
+        "indicator_functions": [
+          {
+            "name": "shifted_rolling_high",
+            "line": 2254,
+            "sha256": "daae8d6d3fea70fa9f313b202ad9db1bd04ed091614fd326f65e9daae0e7ce0c"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "lookback_bars+offset_bars",
+    "guards_and_canonical_gaps": "highest/lowest의 offset=0은 보존; level 계열은 DSL offset>=1. 출력·anchor_side·other_side_mode 분기 매핑 보존.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "lowest_low"
+    ],
+    "builder_line": 365,
+    "builder_source": "        \"lowest_low\" => ResolvedIndicator::new(\n            \"lowest_low\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "lowest_low",
+          "output": "value",
+          "params": {}
+        },
+        "native": "lowest_low",
+        "resolved_params": [
+          20.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 608,
+        "indicator_functions": [
+          {
+            "name": "shifted_rolling_low",
+            "line": 2268,
+            "sha256": "ae90a45501194fabb10c312ba0e307be1e0b2365fb8bb2fe2457d57cc7478f32"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "lookback_bars+offset_bars",
+    "guards_and_canonical_gaps": "highest/lowest의 offset=0은 보존; level 계열은 DSL offset>=1. 출력·anchor_side·other_side_mode 분기 매핑 보존.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "high_pullback_level"
+    ],
+    "builder_line": 372,
+    "builder_source": "        \"high_pullback_level\" => ResolvedIndicator::new(\n            \"high_pullback_level\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n                param(params, \"pullback_pct\", 10.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      },
+      {
+        "parameter": "pullback_pct",
+        "default_expression": "10.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "high_pullback_level",
+          "output": "value",
+          "params": {}
+        },
+        "native": "high_pullback_level",
+        "resolved_params": [
+          20.0,
+          1.0,
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 638,
+        "indicator_functions": [
+          {
+            "name": "high_pullback_level",
+            "line": 2282,
+            "sha256": "21ee2654619725ff19b0d99dd0fd7625a4c2d344feb9395cddd305235d06c46e"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "lookback_bars+offset_bars",
+    "guards_and_canonical_gaps": "highest/lowest의 offset=0은 보존; level 계열은 DSL offset>=1. 출력·anchor_side·other_side_mode 분기 매핑 보존.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "low_rebound_level"
+    ],
+    "builder_line": 380,
+    "builder_source": "        \"low_rebound_level\" => ResolvedIndicator::new(\n            \"low_rebound_level\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n                param(params, \"rebound_pct\", 10.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      },
+      {
+        "parameter": "rebound_pct",
+        "default_expression": "10.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "low_rebound_level",
+          "output": "value",
+          "params": {}
+        },
+        "native": "low_rebound_level",
+        "resolved_params": [
+          20.0,
+          1.0,
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 641,
+        "indicator_functions": [
+          {
+            "name": "low_rebound_level",
+            "line": 2300,
+            "sha256": "ecc1384e9f61f03f9e9a336f4ba1da79cea6fae4ae3b76f2fb7488f3715a2c7e"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "lookback_bars+offset_bars",
+    "guards_and_canonical_gaps": "highest/lowest의 offset=0은 보존; level 계열은 DSL offset>=1. 출력·anchor_side·other_side_mode 분기 매핑 보존.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "high_breakout_level"
+    ],
+    "builder_line": 388,
+    "builder_source": "        \"high_breakout_level\" => ResolvedIndicator::new(\n            \"high_breakout_level\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n                param(params, \"breakout_pct\", 1.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      },
+      {
+        "parameter": "breakout_pct",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "high_breakout_level",
+          "output": "value",
+          "params": {}
+        },
+        "native": "high_breakout_level",
+        "resolved_params": [
+          20.0,
+          1.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 644,
+        "indicator_functions": [
+          {
+            "name": "high_breakout_level",
+            "line": 2317,
+            "sha256": "7dd6401ffea17e062ac28aee3c32a46bd5c9b79e239ba1d5a274cf5b713e5677"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "lookback_bars+offset_bars",
+    "guards_and_canonical_gaps": "highest/lowest의 offset=0은 보존; level 계열은 DSL offset>=1. 출력·anchor_side·other_side_mode 분기 매핑 보존.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "opening_range"
+    ],
+    "builder_line": 396,
+    "builder_source": "        \"opening_range\" => {\n            let name = match output {\n                \"low\" => \"opening_range_low\",\n                \"mid\" => \"opening_range_mid\",\n                \"range_pct\" => \"opening_range_range_pct\",\n                _ => \"opening_range_high\",\n            };\n            ResolvedIndicator::new(name, vec![param(params, \"opening_bars\", 1.0)])\n        }\n",
+    "defaults": [
+      {
+        "parameter": "opening_bars",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "opening_range",
+          "output": "low",
+          "params": {}
+        },
+        "native": "opening_range_low",
+        "resolved_params": [
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 610,
+        "indicator_functions": [
+          {
+            "name": "opening_range_low",
+            "line": 1146,
+            "sha256": "df824cb3e22bc34f9fa32717e3e74923a6904ceaa9d4473e625c5d63e031aa16"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "opening_range",
+          "output": "mid",
+          "params": {}
+        },
+        "native": "opening_range_mid",
+        "resolved_params": [
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 611,
+        "indicator_functions": [
+          {
+            "name": "opening_range_mid",
+            "line": 1150,
+            "sha256": "44052a6ea22e294ea9fea84f36976e8a70015edc9717c6ce55c37e0dbc68d808"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "opening_range",
+          "output": "range_pct",
+          "params": {}
+        },
+        "native": "opening_range_range_pct",
+        "resolved_params": [
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 612,
+        "indicator_functions": [
+          {
+            "name": "opening_range_range_pct",
+            "line": 1154,
+            "sha256": "365583a9be97f51eee36dca0036bc48493b3ee2c3c66d781d5f292d3548c98ea"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "opening_range",
+          "output": "value",
+          "params": {}
+        },
+        "native": "opening_range_high",
+        "resolved_params": [
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 609,
+        "indicator_functions": [
+          {
+            "name": "opening_range_high",
+            "line": 1142,
+            "sha256": "3391e0795bbef7042185f0b1e05e20c05d477d689e718c851ef4c59d55a009a1"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "opening_bars (현재 배열 기준); C1은 세션 개시 권위+OR 종료 필요",
+    "guards_and_canonical_gaps": "실제 helper는 KST 날짜별 첫 관측 N봉에서 freeze. 중간 접속 N봉을 정본 ORB 요건으로 인수할 수 없음.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "recent_extrema_band"
+    ],
+    "builder_line": 405,
+    "builder_source": "        \"recent_extrema_band\" => {\n            let lookback = param(params, \"lookback_bars\", 20.0);\n            let offset = param(params, \"offset_bars\", 1.0);\n            let anchor_side = string_param(params, \"anchor_side\", \"high\");\n            let anchor_pct = param(params, \"anchor_percent\", 10.0);\n            let other_pct = if string_param(params, \"other_side_mode\", \"ratio\") == \"ratio\" {\n                anchor_pct * param(params, \"other_side_ratio\", 0.5)\n            } else {\n                param(params, \"other_side_percent\", 5.0)\n            };\n            match output {\n                \"high_ref\" => ResolvedIndicator::new(\"highest_high\", vec![lookback, offset]),\n                \"low_ref\" => ResolvedIndicator::new(\"lowest_low\", vec![lookback, offset]),\n                \"high_trigger\" => ResolvedIndicator::new(\n                    \"high_pullback_level\",\n                    vec![\n                        lookback,\n                        offset,\n                        if anchor_side == \"high\" {\n                            anchor_pct\n                        } else {\n                            other_pct\n                        },\n                    ],\n                ),\n                \"low_trigger\" => ResolvedIndicator::new(\n                    \"low_rebound_level\",\n                    vec![\n                        lookback,\n                        offset,\n                        if anchor_side == \"low\" {\n                            anchor_pct\n                        } else {\n                            other_pct\n                        },\n                    ],\n                ),\n                _ => ResolvedIndicator::new(\n                    \"high_pullback_level\",\n                    vec![lookback, offset, anchor_pct],\n                ),\n            }\n        }\n        // G2-4: regimes, divergences and multi-timeframe helpers.\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      },
+      {
+        "parameter": "anchor_side",
+        "default_expression": "\"high\""
+      },
+      {
+        "parameter": "anchor_percent",
+        "default_expression": "10.0"
+      },
+      {
+        "parameter": "other_side_mode",
+        "default_expression": "\"ratio\""
+      },
+      {
+        "parameter": "other_side_ratio",
+        "default_expression": "0.5"
+      },
+      {
+        "parameter": "other_side_percent",
+        "default_expression": "5.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "recent_extrema_band",
+          "output": "high_ref",
+          "params": {}
+        },
+        "native": "highest_high",
+        "resolved_params": [
+          20.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 607,
+        "indicator_functions": [
+          {
+            "name": "shifted_rolling_high",
+            "line": 2254,
+            "sha256": "daae8d6d3fea70fa9f313b202ad9db1bd04ed091614fd326f65e9daae0e7ce0c"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "recent_extrema_band",
+          "output": "high_trigger",
+          "params": {}
+        },
+        "native": "high_pullback_level",
+        "resolved_params": [
+          20.0,
+          1.0,
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 638,
+        "indicator_functions": [
+          {
+            "name": "high_pullback_level",
+            "line": 2282,
+            "sha256": "21ee2654619725ff19b0d99dd0fd7625a4c2d344feb9395cddd305235d06c46e"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "recent_extrema_band",
+          "output": "low_ref",
+          "params": {}
+        },
+        "native": "lowest_low",
+        "resolved_params": [
+          20.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 608,
+        "indicator_functions": [
+          {
+            "name": "shifted_rolling_low",
+            "line": 2268,
+            "sha256": "ae90a45501194fabb10c312ba0e307be1e0b2365fb8bb2fe2457d57cc7478f32"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "recent_extrema_band",
+          "output": "value",
+          "params": {}
+        },
+        "native": "high_pullback_level",
+        "resolved_params": [
+          20.0,
+          1.0,
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 638,
+        "indicator_functions": [
+          {
+            "name": "high_pullback_level",
+            "line": 2282,
+            "sha256": "21ee2654619725ff19b0d99dd0fd7625a4c2d344feb9395cddd305235d06c46e"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "named_string_branch",
+          "label": "recent_extrema_band",
+          "output": "value",
+          "params": {
+            "anchor_side": "low",
+            "other_side_mode": "percent"
+          }
+        },
+        "native": "high_pullback_level",
+        "resolved_params": [
+          20.0,
+          1.0,
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 638,
+        "indicator_functions": [
+          {
+            "name": "high_pullback_level",
+            "line": 2282,
+            "sha256": "21ee2654619725ff19b0d99dd0fd7625a4c2d344feb9395cddd305235d06c46e"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "recent_extrema_band",
+          "output": "low_trigger",
+          "params": {}
+        },
+        "native": "low_rebound_level",
+        "resolved_params": [
+          20.0,
+          1.0,
+          5.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 641,
+        "indicator_functions": [
+          {
+            "name": "low_rebound_level",
+            "line": 2300,
+            "sha256": "ecc1384e9f61f03f9e9a336f4ba1da79cea6fae4ae3b76f2fb7488f3715a2c7e"
+          }
+        ],
+        "first_finite_index": 20,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "lookback_bars+offset_bars",
+    "guards_and_canonical_gaps": "highest/lowest의 offset=0은 보존; level 계열은 DSL offset>=1. 출력·anchor_side·other_side_mode 분기 매핑 보존.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "lower_high_count"
+    ],
+    "builder_line": 449,
+    "builder_source": "        \"lower_high_count\" => ResolvedIndicator::new(\n            \"lower_high_count\",\n            vec![\n                param(params, \"lookback_bars\", 5.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "5.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "lower_high_count",
+          "output": "value",
+          "params": {}
+        },
+        "native": "lower_high_count",
+        "resolved_params": [
+          5.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 441,
+        "indicator_functions": [
+          {
+            "name": "lower_high_count",
+            "line": 2208,
+            "sha256": "ce9b1b4bb6e98cb670f919946bdd35ddad2a2714d1b339fcddaa68d47b472261"
+          }
+        ],
+        "first_finite_index": 5,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "lookback_bars+offset_bars",
+    "guards_and_canonical_gaps": "lookback>=2/offset>=1; 윈도 내 비교 횟수 lookback-1.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "higher_low_count"
+    ],
+    "builder_line": 456,
+    "builder_source": "        \"higher_low_count\" => ResolvedIndicator::new(\n            \"higher_low_count\",\n            vec![\n                param(params, \"lookback_bars\", 5.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "5.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "higher_low_count",
+          "output": "value",
+          "params": {}
+        },
+        "native": "higher_low_count",
+        "resolved_params": [
+          5.0,
+          1.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 444,
+        "indicator_functions": [
+          {
+            "name": "higher_low_count",
+            "line": 2231,
+            "sha256": "997eea8a3d6f3040e4c1026b571a706457eb30ca6b0e344fc719b38a71be5d55"
+          }
+        ],
+        "first_finite_index": 5,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "lookback_bars+offset_bars",
+    "guards_and_canonical_gaps": "lookback>=2/offset>=1; 윈도 내 비교 횟수 lookback-1.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "rsi_regime"
+    ],
+    "builder_line": 463,
+    "builder_source": "        \"rsi_regime\" => {\n            let (name, threshold) = if output == \"bear\" {\n                (\"rsi_regime_bear\", param(params, \"bear_ceiling\", 60.0))\n            } else {\n                (\"rsi_regime_bull\", param(params, \"bull_floor\", 40.0))\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"period\", 14.0),\n                    param(params, \"lookback_bars\", 10.0),\n                    threshold,\n                ],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "bear_ceiling",
+        "default_expression": "60.0"
+      },
+      {
+        "parameter": "bull_floor",
+        "default_expression": "40.0"
+      },
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "10.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "rsi_regime",
+          "output": "bear",
+          "params": {}
+        },
+        "native": "rsi_regime_bear",
+        "resolved_params": [
+          14.0,
+          10.0,
+          60.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 448,
+        "indicator_functions": [
+          {
+            "name": "rsi_regime_bear",
+            "line": 1250,
+            "sha256": "c148c2871eeb187e7f322ec2c05961d2039d5e8748dc5b72bfd97eeb24411b30"
+          }
+        ],
+        "first_finite_index": 23,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "rsi_regime",
+          "output": "value",
+          "params": {}
+        },
+        "native": "rsi_regime_bull",
+        "resolved_params": [
+          14.0,
+          10.0,
+          40.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 447,
+        "indicator_functions": [
+          {
+            "name": "rsi_regime_bull",
+            "line": 1230,
+            "sha256": "9daf9b967fe072d14e81748a8d3bcb82193d3320d1d39e12c9367c4b03b5e369"
+          }
+        ],
+        "first_finite_index": 23,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "rsi_period+lookback",
+    "guards_and_canonical_gaps": "RSI p+1 뒤 finite RSI lookback개; bull/bear 극값.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "macd_divergence"
+    ],
+    "builder_line": 478,
+    "builder_source": "        \"macd_divergence\" => ResolvedIndicator::new(\n            if output == \"bear\" {\n                \"macd_divergence_bear\"\n            } else {\n                \"macd_divergence_bull\"\n            },\n            vec![\n                param(params, \"fast\", 12.0),\n                param(params, \"slow\", 26.0),\n                param(params, \"signal\", 9.0),\n                param(params, \"pivot_span\", 3.0),\n                param(params, \"lookback_bars\", 20.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "fast",
+        "default_expression": "12.0"
+      },
+      {
+        "parameter": "slow",
+        "default_expression": "26.0"
+      },
+      {
+        "parameter": "signal",
+        "default_expression": "9.0"
+      },
+      {
+        "parameter": "pivot_span",
+        "default_expression": "3.0"
+      },
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "macd_divergence",
+          "output": "bear",
+          "params": {}
+        },
+        "native": "macd_divergence_bear",
+        "resolved_params": [
+          12.0,
+          26.0,
+          9.0,
+          3.0,
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 457,
+        "indicator_functions": [
+          {
+            "name": "macd_divergence_bear",
+            "line": 1371,
+            "sha256": "e6bbaa74d09e51194e40fd107165a1bd7a26dcb2a34b5f26eb69c91d7065b08d"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "macd_divergence",
+          "output": "value",
+          "params": {}
+        },
+        "native": "macd_divergence_bull",
+        "resolved_params": [
+          12.0,
+          26.0,
+          9.0,
+          3.0,
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 449,
+        "indicator_functions": [
+          {
+            "name": "macd_divergence_bull",
+            "line": 1360,
+            "sha256": "4e0c41570463dcbc123bc8835911692f3cd9a43dade18fc6266240cf0661ba82"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "현 출력 시작=max(lookback,2*pivot_span+1); C1 요구량 확정 필요",
+    "guards_and_canonical_gaps": "2개 유효 oscillator pivot 부재를 0으로 출력해 oscillator warmup 전에 finite 가능. 전체 배열과 prefix 계산도 구분해야 함. 기존 interpreter prefix-stable allowlist는 divergence를 제외함.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "rsi_divergence"
+    ],
+    "builder_line": 492,
+    "builder_source": "        \"rsi_divergence\" => ResolvedIndicator::new(\n            if output == \"bear\" {\n                \"rsi_divergence_bear\"\n            } else {\n                \"rsi_divergence_bull\"\n            },\n            vec![\n                param(params, \"period\", 14.0),\n                param(params, \"pivot_span\", 3.0),\n                param(params, \"lookback_bars\", 20.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "pivot_span",
+        "default_expression": "3.0"
+      },
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "rsi_divergence",
+          "output": "bear",
+          "params": {}
+        },
+        "native": "rsi_divergence_bear",
+        "resolved_params": [
+          14.0,
+          3.0,
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 468,
+        "indicator_functions": [
+          {
+            "name": "rsi_divergence_bear",
+            "line": 1441,
+            "sha256": "7c9e3ca69fd3bee8554487b819b96ccd96e37ec9ecccfa36dbe2acd2f93de3b6"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "rsi_divergence",
+          "output": "value",
+          "params": {}
+        },
+        "native": "rsi_divergence_bull",
+        "resolved_params": [
+          14.0,
+          3.0,
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 465,
+        "indicator_functions": [
+          {
+            "name": "rsi_divergence_bull",
+            "line": 1432,
+            "sha256": "c7d3fafb191b41f9f68171ee0c8f9933708804fa804810cb5f8d92a8a76f9519"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "현 출력 시작=max(lookback,2*pivot_span+1); C1 요구량 확정 필요",
+    "guards_and_canonical_gaps": "2개 유효 oscillator pivot 부재를 0으로 출력해 oscillator warmup 전에 finite 가능. 전체 배열과 prefix 계산도 구분해야 함. 기존 interpreter prefix-stable allowlist는 divergence를 제외함.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "stochastic_divergence"
+    ],
+    "builder_line": 504,
+    "builder_source": "        \"stochastic_divergence\" => ResolvedIndicator::new(\n            if output == \"bear\" {\n                \"stochastic_divergence_bear\"\n            } else {\n                \"stochastic_divergence_bull\"\n            },\n            vec![\n                param(params, \"k_period\", 14.0),\n                param(params, \"d_period\", 3.0),\n                param(params, \"pivot_span\", 3.0),\n                param(params, \"lookback_bars\", 20.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "k_period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "d_period",
+        "default_expression": "3.0"
+      },
+      {
+        "parameter": "pivot_span",
+        "default_expression": "3.0"
+      },
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "stochastic_divergence",
+          "output": "bear",
+          "params": {}
+        },
+        "native": "stochastic_divergence_bear",
+        "resolved_params": [
+          14.0,
+          3.0,
+          3.0,
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 478,
+        "indicator_functions": [
+          {
+            "name": "stochastic_divergence_bear",
+            "line": 1514,
+            "sha256": "f4f25a9ddeea719bf61fd3de9f1c4bb11ca4c992d8f59d825d0919f915539244"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "stochastic_divergence",
+          "output": "value",
+          "params": {}
+        },
+        "native": "stochastic_divergence_bull",
+        "resolved_params": [
+          14.0,
+          3.0,
+          3.0,
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 471,
+        "indicator_functions": [
+          {
+            "name": "stochastic_divergence_bull",
+            "line": 1504,
+            "sha256": "fda191748ec72c1c30c9e28f05f65c9ace3643df5a9a8054f23aa3189c645a05"
+          }
+        ],
+        "first_finite_index": 19,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "현 출력 시작=max(lookback,2*pivot_span+1); C1 요구량 확정 필요",
+    "guards_and_canonical_gaps": "2개 유효 oscillator pivot 부재를 0으로 출력해 oscillator warmup 전에 finite 가능. 전체 배열과 prefix 계산도 구분해야 함. 기존 interpreter prefix-stable allowlist는 divergence를 제외함.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "adaptive_exit"
+    ],
+    "builder_line": 517,
+    "builder_source": "        \"adaptive_exit\" => {\n            let name = match output {\n                \"inhibit_exit\" => \"adaptive_exit_inhibit_exit\",\n                \"allow_exit\" => \"adaptive_exit_allow_exit\",\n                \"overheat_exit\" => \"adaptive_exit_overheat_exit\",\n                \"bull_mode\" => \"adaptive_exit_bull_mode\",\n                \"trail_pct\" => \"adaptive_exit_trail_pct\",\n                _ => \"adaptive_exit_trail_level\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"lookback_bars\", 20.0),\n                    param(params, \"offset_bars\", 1.0),\n                    param(params, \"trend_period\", 20.0),\n                    param(params, \"rsi_period\", 14.0),\n                    param(params, \"regime_lookback\", 10.0),\n                    param(params, \"bull_floor\", 40.0),\n                    param(params, \"base_trail_pct\", 2.5),\n                    param(params, \"bull_trail_pct\", 4.5),\n                    param(params, \"overheat_rsi\", 72.0),\n                ],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "offset_bars",
+        "default_expression": "1.0"
+      },
+      {
+        "parameter": "trend_period",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "rsi_period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "regime_lookback",
+        "default_expression": "10.0"
+      },
+      {
+        "parameter": "bull_floor",
+        "default_expression": "40.0"
+      },
+      {
+        "parameter": "base_trail_pct",
+        "default_expression": "2.5"
+      },
+      {
+        "parameter": "bull_trail_pct",
+        "default_expression": "4.5"
+      },
+      {
+        "parameter": "overheat_rsi",
+        "default_expression": "72.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "adaptive_exit",
+          "output": "allow_exit",
+          "params": {}
+        },
+        "native": "adaptive_exit_allow_exit",
+        "resolved_params": [
+          20.0,
+          1.0,
+          20.0,
+          14.0,
+          10.0,
+          40.0,
+          2.5,
+          4.5,
+          72.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 509,
+        "indicator_functions": [
+          {
+            "name": "adaptive_exit_allow_exit",
+            "line": 1667,
+            "sha256": "6fef1ed3fc7349cbf99cba8205eeaca613b93749a4d29b95835ad898edc6800d"
+          }
+        ],
+        "first_finite_index": 23,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "adaptive_exit",
+          "output": "bull_mode",
+          "params": {}
+        },
+        "native": "adaptive_exit_bull_mode",
+        "resolved_params": [
+          20.0,
+          1.0,
+          20.0,
+          14.0,
+          10.0,
+          40.0,
+          2.5,
+          4.5,
+          72.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 533,
+        "indicator_functions": [
+          {
+            "name": "adaptive_exit_bull_mode",
+            "line": 1721,
+            "sha256": "d83b6dbe4d4f9fbcf6320e02e41e13104305f5161f8cd9e59496929e8b6bdd0e"
+          }
+        ],
+        "first_finite_index": 23,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "adaptive_exit",
+          "output": "inhibit_exit",
+          "params": {}
+        },
+        "native": "adaptive_exit_inhibit_exit",
+        "resolved_params": [
+          20.0,
+          1.0,
+          20.0,
+          14.0,
+          10.0,
+          40.0,
+          2.5,
+          4.5,
+          72.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 497,
+        "indicator_functions": [
+          {
+            "name": "adaptive_exit_inhibit_exit",
+            "line": 1640,
+            "sha256": "a242f034f31da78de838bb8f1d5f8e81351f4f186dbc8c78875fd05884feb54b"
+          }
+        ],
+        "first_finite_index": 23,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "adaptive_exit",
+          "output": "overheat_exit",
+          "params": {}
+        },
+        "native": "adaptive_exit_overheat_exit",
+        "resolved_params": [
+          20.0,
+          1.0,
+          20.0,
+          14.0,
+          10.0,
+          40.0,
+          2.5,
+          4.5,
+          72.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 521,
+        "indicator_functions": [
+          {
+            "name": "adaptive_exit_overheat_exit",
+            "line": 1694,
+            "sha256": "c9fa6c1c98a0a8af373d770715388c6e10965ffcee8e7b8fd86e817b6f4a4a62"
+          }
+        ],
+        "first_finite_index": 23,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "adaptive_exit",
+          "output": "trail_pct",
+          "params": {}
+        },
+        "native": "adaptive_exit_trail_pct",
+        "resolved_params": [
+          20.0,
+          1.0,
+          20.0,
+          14.0,
+          10.0,
+          40.0,
+          2.5,
+          4.5,
+          72.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 545,
+        "indicator_functions": [
+          {
+            "name": "adaptive_exit_trail_pct",
+            "line": 1748,
+            "sha256": "7382e889567ce40cb373794a7107510f724f57dd0436e73e804241ba089a2e7f"
+          }
+        ],
+        "first_finite_index": 23,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "adaptive_exit",
+          "output": "value",
+          "params": {}
+        },
+        "native": "adaptive_exit_trail_level",
+        "resolved_params": [
+          20.0,
+          1.0,
+          20.0,
+          14.0,
+          10.0,
+          40.0,
+          2.5,
+          4.5,
+          72.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 485,
+        "indicator_functions": [
+          {
+            "name": "adaptive_exit_trail_level",
+            "line": 1613,
+            "sha256": "84795b7121f5b90b235f6708be13fc1af77dd9febf91baa4f162a9ff1c3a5518"
+          }
+        ],
+        "first_finite_index": 23,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "max(lookback+offset,trend_period,rsi_period+regime_lookback)",
+    "guards_and_canonical_gaps": "모든 출력은 공통 components 가드. RSI/EMA/ref-high가 모두 유효해야 함.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "supercycle_regime"
+    ],
+    "builder_line": 541,
+    "builder_source": "        \"supercycle_regime\" => ResolvedIndicator::new(\n            if output == \"score\" {\n                \"supercycle_regime_score\"\n            } else {\n                \"supercycle_regime_active\"\n            },\n            vec![\n                param(params, \"trend_period\", 20.0),\n                param(params, \"slope_lookback\", 3.0),\n                param(params, \"rsi_period\", 14.0),\n                param(params, \"regime_lookback\", 10.0),\n                param(params, \"bull_floor\", 40.0),\n                param(params, \"atr_period\", 14.0),\n                param(params, \"atr_long_period\", 28.0),\n                param(params, \"min_atr_ratio\", 1.05),\n                param(params, \"volume_period\", 5.0),\n                param(params, \"min_volume_ratio\", 1.2),\n                param(params, \"min_score\", 3.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "trend_period",
+        "default_expression": "20.0"
+      },
+      {
+        "parameter": "slope_lookback",
+        "default_expression": "3.0"
+      },
+      {
+        "parameter": "rsi_period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "regime_lookback",
+        "default_expression": "10.0"
+      },
+      {
+        "parameter": "bull_floor",
+        "default_expression": "40.0"
+      },
+      {
+        "parameter": "atr_period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "atr_long_period",
+        "default_expression": "28.0"
+      },
+      {
+        "parameter": "min_atr_ratio",
+        "default_expression": "1.05"
+      },
+      {
+        "parameter": "volume_period",
+        "default_expression": "5.0"
+      },
+      {
+        "parameter": "min_volume_ratio",
+        "default_expression": "1.2"
+      },
+      {
+        "parameter": "min_score",
+        "default_expression": "3.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "supercycle_regime",
+          "output": "score",
+          "params": {}
+        },
+        "native": "supercycle_regime_score",
+        "resolved_params": [
+          20.0,
+          3.0,
+          14.0,
+          10.0,
+          40.0,
+          14.0,
+          28.0,
+          1.05,
+          5.0,
+          1.2,
+          3.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 571,
+        "indicator_functions": [
+          {
+            "name": "supercycle_regime_score",
+            "line": 1881,
+            "sha256": "ab1dede0a58a88adde94a8f1247d7b76fe68330abba1a39b87e073240a8354ba"
+          }
+        ],
+        "first_finite_index": 27,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "supercycle_regime",
+          "output": "value",
+          "params": {}
+        },
+        "native": "supercycle_regime_active",
+        "resolved_params": [
+          20.0,
+          3.0,
+          14.0,
+          10.0,
+          40.0,
+          14.0,
+          28.0,
+          1.05,
+          5.0,
+          1.2,
+          3.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 557,
+        "indicator_functions": [
+          {
+            "name": "supercycle_regime_active",
+            "line": 1850,
+            "sha256": "a91fc3be1f3df7c50802ebf207c782f1d975c63a8257cf5f7bdb748050ac4c40"
+          }
+        ],
+        "first_finite_index": 27,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "max(trend_period+slope_lookback,rsi_period+regime_lookback,atr_period,atr_long_period,volume_period+1)",
+    "guards_and_canonical_gaps": "공통 components 가드; ATR long>0·volume denominator 추가. active와 score 공통.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "higher_tf_ema"
+    ],
+    "builder_line": 561,
+    "builder_source": "        \"higher_tf_ema\" => ResolvedIndicator::new(\n            \"higher_tf_ema\",\n            vec![\n                param(params, \"group_bars\", 5.0),\n                param(params, \"period\", 20.0),\n            ],\n        ),\n",
+    "defaults": [
+      {
+        "parameter": "group_bars",
+        "default_expression": "5.0"
+      },
+      {
+        "parameter": "period",
+        "default_expression": "20.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "higher_tf_ema",
+          "output": "value",
+          "params": {}
+        },
+        "native": "higher_tf_ema",
+        "resolved_params": [
+          5.0,
+          20.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 585,
+        "indicator_functions": [
+          {
+            "name": "higher_tf_ema",
+            "line": 1957,
+            "sha256": "c084bad36358d9c0fdf364aa3a3a7303723fe68eb64e16607a0ad8f91b53b50d"
+          }
+        ],
+        "first_finite_index": 99,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "완료 grouped bar p개; 단일 중단 없는 bucket 기준 group_bars*p",
+    "guards_and_canonical_gaps": "UTC 날짜 전환에서 bucket_count만 reset, last_completed 유지. 원천 slot grid/세션 개시/부분 bucket 증명 없이는 곱셈만으로 C1 ready 금지.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "higher_tf_rsi_regime"
+    ],
+    "builder_line": 568,
+    "builder_source": "        \"higher_tf_rsi_regime\" => {\n            let (name, threshold) = if output == \"bear\" {\n                (\n                    \"higher_tf_rsi_regime_bear\",\n                    param(params, \"bear_ceiling\", 60.0),\n                )\n            } else {\n                (\n                    \"higher_tf_rsi_regime_bull\",\n                    param(params, \"bull_floor\", 40.0),\n                )\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"group_bars\", 5.0),\n                    param(params, \"period\", 14.0),\n                    param(params, \"lookback_bars\", 10.0),\n                    threshold,\n                ],\n            )\n        }\n        // G2-5: remaining guards and simple price-derived operands.\n",
+    "defaults": [
+      {
+        "parameter": "bear_ceiling",
+        "default_expression": "60.0"
+      },
+      {
+        "parameter": "bull_floor",
+        "default_expression": "40.0"
+      },
+      {
+        "parameter": "group_bars",
+        "default_expression": "5.0"
+      },
+      {
+        "parameter": "period",
+        "default_expression": "14.0"
+      },
+      {
+        "parameter": "lookback_bars",
+        "default_expression": "10.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "higher_tf_rsi_regime",
+          "output": "bear",
+          "params": {}
+        },
+        "native": "higher_tf_rsi_regime_bear",
+        "resolved_params": [
+          5.0,
+          14.0,
+          10.0,
+          60.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 593,
+        "indicator_functions": [
+          {
+            "name": "higher_tf_rsi_regime_bear",
+            "line": 1975,
+            "sha256": "d338d1157c835558bea389745a19f394466e13399dc8b5ae6949438ea4fd04e5"
+          }
+        ],
+        "first_finite_index": 119,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "higher_tf_rsi_regime",
+          "output": "value",
+          "params": {}
+        },
+        "native": "higher_tf_rsi_regime_bull",
+        "resolved_params": [
+          5.0,
+          14.0,
+          10.0,
+          40.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 586,
+        "indicator_functions": [
+          {
+            "name": "higher_tf_rsi_regime_bull",
+            "line": 1963,
+            "sha256": "af774c43733859a32ded2b00a010f1f41edb78c74391663839b9a18692e4cd7d"
+          }
+        ],
+        "first_finite_index": 119,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "완료 grouped bar (rsi_period+lookback)개",
+    "guards_and_canonical_gaps": "연속 단일 날짜에서는 group_bars*(rsi_period+lookback). 날짜/부분 bucket/이전 완료 carry와 원천 권위 별도.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "time_window_guard"
+    ],
+    "builder_line": 591,
+    "builder_source": "        \"time_window_guard\" => {\n            let name = match output {\n                \"force_exit\" => \"time_window_guard_force_exit\",\n                \"overnight_allowed\" => \"time_window_guard_overnight_allowed\",\n                _ => \"time_window_guard_allow_entry\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"allow_entry_after_hhmm\", 0.0),\n                    param(params, \"allow_entry_before_hhmm\", 0.0),\n                    param(params, \"force_exit_at_hhmm\", 0.0),\n                    param(params, \"allow_overnight\", 0.0),\n                ],\n            )\n        }\n",
+    "defaults": [
+      {
+        "parameter": "allow_entry_after_hhmm",
+        "default_expression": "0.0"
+      },
+      {
+        "parameter": "allow_entry_before_hhmm",
+        "default_expression": "0.0"
+      },
+      {
+        "parameter": "force_exit_at_hhmm",
+        "default_expression": "0.0"
+      },
+      {
+        "parameter": "allow_overnight",
+        "default_expression": "0.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "time_window_guard",
+          "output": "force_exit",
+          "params": {}
+        },
+        "native": "time_window_guard_force_exit",
+        "resolved_params": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 622,
+        "indicator_functions": [
+          {
+            "name": "time_window_guard_force_exit",
+            "line": 1175,
+            "sha256": "2a06b427aa1c523c3af903858cce1ca355a6d6417d6c32c571586bbc0efb9951"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "time_window_guard",
+          "output": "overnight_allowed",
+          "params": {}
+        },
+        "native": "time_window_guard_overnight_allowed",
+        "resolved_params": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 629,
+        "indicator_functions": [
+          {
+            "name": "time_window_guard_overnight_allowed",
+            "line": 1192,
+            "sha256": "2679cb43f6aa493c55e412fcc567e1b0fcda4dc062560ac19616f3aada3994c9"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "time_window_guard",
+          "output": "value",
+          "params": {}
+        },
+        "native": "time_window_guard_allow_entry",
+        "resolved_params": [
+          0.0,
+          0.0,
+          0.0,
+          0.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 615,
+        "indicator_functions": [
+          {
+            "name": "time_window_guard_allow_entry",
+            "line": 1158,
+            "sha256": "177b8adefd8cab74c3b241e86f519672eb88698781382b946977ffa32adfc87b"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "1 + 유효 timestamp",
+    "guards_and_canonical_gaps": "KST HHMM 조건 계산, no-history 필요. 0은 시간 조건 비활성 값이므로 모든 numeric param에 양의 정수 규칙을 덮어씌우면 안 됨.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "ibs"
+    ],
+    "builder_line": 607,
+    "builder_source": "        \"ibs\" => ResolvedIndicator::new(\"ibs\", vec![]),\n",
+    "defaults": [],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "ibs",
+          "output": "value",
+          "params": {}
+        },
+        "native": "ibs",
+        "resolved_params": [],
+        "route": "dsl_resolve_series",
+        "dsl_line": 382,
+        "indicator_functions": [
+          {
+            "name": "ibs",
+            "line": 368,
+            "sha256": "4f38c82d73a00be31db74c0b163c737a114f1ec851f62a2562ab3f934d4ffe31"
+          }
+        ],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "1 (유효 field)",
+    "guards_and_canonical_gaps": "change=현재 close-open. price_source value 기본은 알 수 없는 field로 all-NaN, open/high/low/close/volume/change 명시 출력은 지원. IBS 고저범위가 EPSILON 미만이면 0.5.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "returns"
+    ],
+    "builder_line": 608,
+    "builder_source": "        \"returns\" => ResolvedIndicator::new(\"returns\", vec![param(params, \"period\", 60.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "60.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "returns",
+          "output": "value",
+          "params": {}
+        },
+        "native": "returns",
+        "resolved_params": [
+          60.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 368,
+        "indicator_functions": [
+          {
+            "name": "roc",
+            "line": 339,
+            "sha256": "feacc9743ee570cffa5fe9c67402857fdd242100911cd548cf6db9720a367663"
+          }
+        ],
+        "first_finite_index": 60,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1",
+    "guards_and_canonical_gaps": "RSI 첫 차분/Wilder seed; ROC/returns 기준값 0이면 미정의. Augen/volatility는 수익률과 양수 가격/분산 조건 확인.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "momentum"
+    ],
+    "builder_line": 609,
+    "builder_source": "        \"momentum\" => ResolvedIndicator::new(\"momentum\", vec![param(params, \"period\", 10.0)]),\n",
+    "defaults": [
+      {
+        "parameter": "period",
+        "default_expression": "10.0"
+      }
+    ],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "momentum",
+          "output": "value",
+          "params": {}
+        },
+        "native": "momentum",
+        "resolved_params": [
+          10.0
+        ],
+        "route": "dsl_resolve_series",
+        "dsl_line": 369,
+        "indicator_functions": [
+          {
+            "name": "momentum",
+            "line": 355,
+            "sha256": "56d5b00fa0369a2461b2851f6b338f16d5592581a233aeb56a2ecf968d97fc85"
+          }
+        ],
+        "first_finite_index": 10,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "p+1",
+    "guards_and_canonical_gaps": "RSI 첫 차분/Wilder seed; ROC/returns 기준값 0이면 미정의. Augen/volatility는 수익률과 양수 가격/분산 조건 확인.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "change"
+    ],
+    "builder_line": 610,
+    "builder_source": "        \"change\" => ResolvedIndicator::new(\"change\", vec![]),\n",
+    "defaults": [],
+    "outputs": [
+      {
+        "case": {
+          "kind": "default",
+          "label": "change",
+          "output": "value",
+          "params": {}
+        },
+        "native": "change",
+        "resolved_params": [],
+        "route": "extracted_price_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "1 (유효 field)",
+    "guards_and_canonical_gaps": "change=현재 close-open. price_source value 기본은 알 수 없는 field로 all-NaN, open/high/low/close/volume/change 명시 출력은 지원. IBS 고저범위가 EPSILON 미만이면 0.5.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  },
+  {
+    "builder_labels": [
+      "price_source"
+    ],
+    "builder_line": 611,
+    "builder_source": "        \"price_source\" => ResolvedIndicator::new(\"price_source\", vec![]),\n",
+    "defaults": [],
+    "outputs": [
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "price_source",
+          "output": "change",
+          "params": {}
+        },
+        "native": "price_source",
+        "resolved_params": [],
+        "route": "extracted_price_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "price_source",
+          "output": "close",
+          "params": {}
+        },
+        "native": "price_source",
+        "resolved_params": [],
+        "route": "extracted_price_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "price_source",
+          "output": "high",
+          "params": {}
+        },
+        "native": "price_source",
+        "resolved_params": [],
+        "route": "extracted_price_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "price_source",
+          "output": "low",
+          "params": {}
+        },
+        "native": "price_source",
+        "resolved_params": [],
+        "route": "extracted_price_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "price_source",
+          "output": "open",
+          "params": {}
+        },
+        "native": "price_source",
+        "resolved_params": [],
+        "route": "extracted_price_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "default",
+          "label": "price_source",
+          "output": "value",
+          "params": {}
+        },
+        "native": "price_source",
+        "resolved_params": [],
+        "route": "extracted_price_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": null,
+        "measurement_is_requirement_proof": false
+      },
+      {
+        "case": {
+          "kind": "explicit_selector",
+          "label": "price_source",
+          "output": "volume",
+          "params": {}
+        },
+        "native": "price_source",
+        "resolved_params": [],
+        "route": "extracted_price_series",
+        "dsl_line": null,
+        "indicator_functions": [],
+        "first_finite_index": 0,
+        "measurement_is_requirement_proof": false
+      }
+    ],
+    "input_count_structural": "1 (유효 field)",
+    "guards_and_canonical_gaps": "change=현재 close-open. price_source value 기본은 알 수 없는 field로 all-NaN, open/high/low/close/volume/change 명시 출력은 지원. IBS 고저범위가 EPSILON 미만이면 0.5.",
+    "external_offset_rule": "추가 expression/condition offset k는 별도 +k; 내부 offset과 중복/누락하지 않음",
+    "status": "inventory_input_only_not_activated_registry"
+  }
+]

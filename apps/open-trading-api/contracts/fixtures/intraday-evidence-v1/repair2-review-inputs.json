@@ -1,0 +1,2289 @@
+[
+  {
+    "id": "null-observation-with-context",
+    "requirement": "\u00a74 strict wire",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "partial-start-not-before-capture.json",
+    "sha256": "fd6053f472141abc5d5e36a41242ea4972313b4feb4257c88051e5543f3a5098",
+    "bytes": 1300,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [],
+      "authorities": [],
+      "required_capabilities": [],
+      "observation_epoch": {
+        "job_epoch_id": "synthetic-job",
+        "effective_start_ms": 1788960600001,
+        "capture_generation": "synthetic-capture",
+        "state": "observed_unverified",
+        "reason": "single_trade_only"
+      }
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[],\"status\":\"unavailable\",\"reason\":\"evidence_not_available\",\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"before_capture\",\"row_ts\":null,\"reason\":null,\"proof_ids\":[],\"finality\":\"unknown\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[],\"coverage\":{\"window_complete\":false,\"verified_prefix_end_ts\":null},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "status": "unavailable",
+      "window_complete": false
+    }
+  },
+  {
+    "id": "row-ts-integral-float",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600.0,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "status": "available",
+      "window_complete": true
+    }
+  },
+  {
+    "id": "row-price-integral-float",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100.0,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "status": "available",
+      "window_complete": true
+    }
+  },
+  {
+    "id": "negative-zero",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":-0,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "reason": "invalid_evidence"
+    }
+  },
+  {
+    "id": "exact-one",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":10e-1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "status": "available"
+    }
+  },
+  {
+    "id": "fraction-tiny",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1e-400,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "reason": "invalid_evidence"
+    }
+  },
+  {
+    "id": "positive-huge",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1e400,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "reason": "invalid_evidence"
+    }
+  },
+  {
+    "id": "near-one",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":0.999999999999999999,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "reason": "invalid_evidence"
+    }
+  },
+  {
+    "id": "integer-lotszeros",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "status": "available"
+    }
+  },
+  {
+    "id": "future-duplicate",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null,\"future\":{\"x\":1e400,\"x\":1e-400}}",
+    "review_expect": {
+      "status": "available"
+    }
+  },
+  {
+    "id": "future-pair",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null,\"future\":\"\\ud83d\\ude80\"}",
+    "review_expect": {
+      "status": "available"
+    }
+  },
+  {
+    "id": "future-low",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null,\"future\":\"\\udc00\"}",
+    "review_expect": {
+      "reason": "invalid_evidence"
+    }
+  },
+  {
+    "id": "future-trailing-comma",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null,\"future\":[1,]}",
+    "review_expect": {
+      "reason": "invalid_evidence"
+    }
+  },
+  {
+    "id": "escaped-semantic-duplicate",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_\\u0074s\":1788960720,\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "reason": "invalid_evidence"
+    }
+  },
+  {
+    "id": "unknown-identity-huge",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"opaque\":1e400,\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "status": "available"
+    }
+  },
+  {
+    "id": "known-identity-mismatch",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"OTHER\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "reason": "identity_mismatch"
+    }
+  },
+  {
+    "id": "expiry-equal",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": 1788960720,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":1788960720}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "window_complete": false
+    }
+  },
+  {
+    "id": "expiry-plus1",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": 1788960721,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":1788960721}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "window_complete": true
+    }
+  },
+  {
+    "id": "authority-expiry-missing",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "window_complete": false
+    }
+  },
+  {
+    "id": "expiry-wire-loosened",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-trade.json",
+    "sha256": "995d6aea6d0ed6396960d3eb8e97aa507159a1955436ab2e8471d6cc3409bce6",
+    "bytes": 1563,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "provider_row",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": 1788960719,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[{\"ts\":1788960600,\"o\":100,\"h\":102,\"l\":99,\"c\":101,\"v\":3}]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": [
+            {
+              "ts": 1788960600,
+              "o": 100,
+              "h": 102,
+              "l": 99,
+              "c": 101,
+              "v": 3
+            }
+          ]
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_trade",
+          "row_ts": 1788960600,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"provider_rows.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_trade\",\"row_ts\":1788960600,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"provider_row\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"c3d463a684ff6a11ad7cd2de4893e1646a7e682f95b6df45935a1d32d564824c\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":1788960721}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "window_complete": false
+    }
+  },
+  {
+    "id": "no-trade-volume-zero",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-no-trade.json",
+    "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+    "bytes": 1566,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960600,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 0
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "verified_no_trade",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "3c121018ecaf184ae804398cc4f9d5dec187906d6a344009d3232d3fb311f555",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": []
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_no_trade",
+          "row_ts": null,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"no_trade_proof.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_no_trade\",\"row_ts\":null,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"verified_no_trade\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"3c121018ecaf184ae804398cc4f9d5dec187906d6a344009d3232d3fb311f555\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "window_complete": true
+    }
+  },
+  {
+    "id": "no-trade-row-inside",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-no-trade.json",
+    "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+    "bytes": 1566,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960601,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "verified_no_trade",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "3c121018ecaf184ae804398cc4f9d5dec187906d6a344009d3232d3fb311f555",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": []
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_no_trade",
+          "row_ts": null,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"no_trade_proof.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_no_trade\",\"row_ts\":null,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"verified_no_trade\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"3c121018ecaf184ae804398cc4f9d5dec187906d6a344009d3232d3fb311f555\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "window_complete": false
+    }
+  },
+  {
+    "id": "no-trade-row-at-end",
+    "requirement": "\u00a74 actual independent synthetic proof authority",
+    "provenance": "synthetic; no broker/API/capture assertion",
+    "schema_valid": true,
+    "wire": "verified-no-trade.json",
+    "sha256": "86f5b46c191675cc8abb1857b1a95aa8f9053a0d97e8c45cce23f3692afede78",
+    "bytes": 1566,
+    "context": {
+      "identity": {
+        "provider": "synthetic",
+        "market": "US",
+        "listing_exchange": "NAS",
+        "symbol": "TEST",
+        "venue": "us",
+        "price_basis": "synthetic_raw",
+        "source_period": "1m",
+        "label_version": "interval_start.v1",
+        "trading_date": "2026-09-09",
+        "from_ts": 1788960600,
+        "to_ts": 1788960660
+      },
+      "generation": {
+        "response": "synthetic:response:1",
+        "calendar": "synthetic:calendar:1",
+        "slot_contract": "synthetic:slot:1",
+        "source": "synthetic:source:1",
+        "evidence": null,
+        "policy": "synthetic:policy:1"
+      },
+      "rows": [
+        {
+          "ts": 1788960660,
+          "o": 100,
+          "h": 102,
+          "l": 99,
+          "c": 101,
+          "v": 3
+        }
+      ],
+      "authorities": [
+        {
+          "id": "synthetic-proof-1",
+          "kind": "verified_no_trade",
+          "from_ts": 1788960600,
+          "to_ts": 1788960660,
+          "source_generation": "synthetic:source:1",
+          "payload_sha256": "3c121018ecaf184ae804398cc4f9d5dec187906d6a344009d3232d3fb311f555",
+          "contract_sha256": "1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf",
+          "source_id": "synthetic-contract.v1",
+          "price_basis": "synthetic_raw",
+          "expires_at_ts": null,
+          "identity": {
+            "provider": "synthetic",
+            "market": "US",
+            "listing_exchange": "NAS",
+            "symbol": "TEST",
+            "venue": "us",
+            "price_basis": "synthetic_raw",
+            "source_period": "1m",
+            "label_version": "interval_start.v1",
+            "trading_date": "2026-09-09",
+            "from_ts": 1788960600,
+            "to_ts": 1788960660
+          },
+          "payload_utf8": "{\"synthetic_only\":true,\"rows\":[]}",
+          "contract_utf8": "SYNTHETIC ONLY: exhaustive exact-window fixture authority v1\n",
+          "window_verified": true,
+          "rows": []
+        }
+      ],
+      "required_capabilities": [],
+      "atomic_slots": [
+        {
+          "ts": 1788960600,
+          "ts_end": 1788960660,
+          "settled_at": 1788960660,
+          "kind": "continuous",
+          "state": "verified_no_trade",
+          "row_ts": null,
+          "reason": null,
+          "proof_ids": [
+            "synthetic-proof-1"
+          ],
+          "finality": "final",
+          "slot_id": "a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176"
+        }
+      ]
+    },
+    "raw": "{\"schema_version\":1,\"capabilities\":[\"slot_states.v1\",\"no_trade_proof.v1\"],\"status\":\"available\",\"reason\":null,\"identity\":{\"provider\":\"synthetic\",\"market\":\"US\",\"listing_exchange\":\"NAS\",\"symbol\":\"TEST\",\"venue\":\"us\",\"price_basis\":\"synthetic_raw\",\"source_period\":\"1m\",\"label_version\":\"interval_start.v1\",\"trading_date\":\"2026-09-09\",\"from_ts\":1788960600,\"to_ts\":1788960660},\"as_of_ts\":1788960720,\"data_as_of_ts\":null,\"fetched_at_ts\":null,\"fresh_until_ts\":null,\"retry_after_ts\":null,\"generation\":{\"response\":\"synthetic:response:1\",\"calendar\":\"synthetic:calendar:1\",\"slot_contract\":\"synthetic:slot:1\",\"source\":\"synthetic:source:1\",\"evidence\":null,\"policy\":\"synthetic:policy:1\"},\"observation\":null,\"fetch\":{\"state\":\"not_attempted\",\"stop_reason\":\"not_requested\",\"page_chain_hash\":null},\"slots\":[{\"ts\":1788960600,\"ts_end\":1788960660,\"settled_at\":1788960660,\"kind\":\"continuous\",\"state\":\"verified_no_trade\",\"row_ts\":null,\"reason\":null,\"proof_ids\":[\"synthetic-proof-1\"],\"finality\":\"final\",\"slot_id\":\"a16d63f57bb5b11d1d43db661bb074ff2177ca2ec08c351b5ee4970edd121176\"}],\"proofs\":[{\"id\":\"synthetic-proof-1\",\"kind\":\"verified_no_trade\",\"from_ts\":1788960600,\"to_ts\":1788960660,\"source_generation\":\"synthetic:source:1\",\"payload_sha256\":\"3c121018ecaf184ae804398cc4f9d5dec187906d6a344009d3232d3fb311f555\",\"contract_sha256\":\"1c29c8cdaab5d0d5805bb3c71f49597f4193c0a87f6e94427f7e2bfaa91961cf\",\"source_id\":\"synthetic-contract.v1\",\"price_basis\":\"synthetic_raw\",\"expires_at_ts\":null}],\"coverage\":{\"window_complete\":true,\"verified_prefix_end_ts\":1788960660},\"truncated\":false,\"next_from_ts\":null}",
+    "review_expect": {
+      "window_complete": true
+    }
+  }
+]

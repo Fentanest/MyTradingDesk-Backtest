@@ -1,0 +1,1 @@
+{"classification":"index","upcode":"001","started_at_ms":1789948800000,"ended_at_ms":1789948801000,"reason":"journal_queue_full","binding":{"process_boot_id":"n16c1a-repair","shard_id":0,"socket_generation":1,"registration_revision":1},"lost_records":2}

@@ -1,0 +1,192 @@
+..F..F...F.......................F...................................... [ 39%]
+........................................................................ [ 78%]
+........F...............................                                 [100%]
+=================================== FAILURES ===================================
+______ test_deploy_path_rejects_an_external_revision_before_compose_build ______
+
+    def test_deploy_path_rejects_an_external_revision_before_compose_build():
+        script = ROOT / "scripts/deploy-compose.sh"
+        assert os.access(script, os.X_OK)
+        source = script.read_text(encoding="utf-8")
+        assert 'EXPECTED_REVISION="$(git rev-parse --verify HEAD)"' in source
+        assert 'git cat-file -e "${EXPECTED_REVISION}^{commit}"' in source
+        assert 'export IMAGE_REVISION="${EXPECTED_REVISION}"' in source
+        assert "source-build-images.tsv" in source
+    
+        env = os.environ.copy()
+        env["IMAGE_REVISION"] = "not-a-real-commit"
+        result = subprocess.run(
+            ["bash", str(script), "--check"],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+>       assert result.returncode == 2
+               ^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError
+
+tests/architecture/compose_contracts.py:104: AssertionError
+_ test_image_overrides_are_cli_only_and_preserve_14_service_13_image_contract __
+
+    def test_image_overrides_are_cli_only_and_preserve_14_service_13_image_contract():
+        script = ROOT / "scripts/deploy-compose.sh"
+        result = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--check",
+                "--namespace",
+                "local/contract",
+                "--tag",
+                "test-tag",
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+>       assert result.returncode == 0, result.stderr
+               ^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: fatal: not a git repository (or any of the parent directories): .git
+
+tests/architecture/compose_contracts.py:157: AssertionError
+______ test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts ______
+
+    def test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts():
+        compose = _load_compose()
+        services = compose["services"]
+    
+        expected = {
+            "context-service": {
+                "./data/secrets/context-service/credentials:/run/secrets/context-service:ro",
+                "${CONTEXT_SERVICE_DATA_DIR:-./data/context-service}:/app/data",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+                "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index:ro",
+                "${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}/context-service:/app/data/diagnostics",
+                "${TRADINGAGENTS_TOSS_EXPORTS_DIR:-./data/tradingagents/toss-exports}:/app/data/toss-exports:ro",
+            },
+            "tradingagents-web": {
+                "${TRADINGAGENTS_DATA_DIR:-./data/tradingagents}:/app/data",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+                "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index:ro",
+                "${TRADINGAGENTS_TOSS_EXPORTS_DIR:-./data/tradingagents/toss-exports}:/app/data/toss-exports:ro",
+                "./data/secrets/tradingagents-web:/run/secrets/tradingagents-web:ro",
+            },
+            "tradingagents-cli": {
+                "${TRADINGAGENTS_DATA_DIR:-./data/tradingagents}:/app/data",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+                "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index:ro",
+                "${TRADINGAGENTS_TOSS_EXPORTS_DIR:-./data/tradingagents/toss-exports}:/app/data/toss-exports:ro",
+                "./data/secrets/tradingagents-cli:/run/secrets/tradingagents-cli:ro",
+            },
+            "lean-backtester": {
+                "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+                "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index:ro",
+                "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared:ro",
+                "/var/run/docker.sock:/var/run/docker.sock",
+            },
+            "ls-coordinator": {
+                "${OPERATIONS_DATA_DIR:-./data/operations}:/app/data",
+            },
+            "api-gateway": {
+                "${API_GATEWAY_DATA_DIR:-./data/api-gateway}:/app/data",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+                "${INVESTOR_FLOW_DATA_DIR:-./data/candle-store/investor-flow}:/app/data/investor-flow-store:ro",
+                "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared",
+                "${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}:/app/data/diagnostics",
+                "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester",
+                "${STRATEGY_BUILDER_DATA_DIR:-./data/strategy-builder}:/app/data/strategy-builder",
+                "./data/secrets/api-gateway:/run/secrets/api-gateway:ro",
+            },
+            "core-engine": {
+                "${CORE_ENGINE_DATA_DIR:-./data/core-engine}:/app/data",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store",
+                "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index",
+                "${CANDLE_DERIVATIVES_DATA_DIR:-./data/candle-store/derivatives}:/app/data/candle-store/derivatives",
+                "${CANDLE_BONDS_DATA_DIR:-./data/candle-store/bonds}:/app/data/candle-store/bonds",
+                "${INVESTOR_FLOW_DATA_DIR:-./data/candle-store/investor-flow}:/app/data/investor-flow-store",
+                "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared",
+                "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester",
+                "${OPERATIONS_DATA_DIR:-./data/operations}:/app/data/operations:ro",
+                "${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data/nxt-archiver:ro",
+            },
+            "nxt-archiver": {
+                "${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data",
+                # N1 live rule projection reads the exact historical cutover; no write grant.
+                "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared:ro",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt:/app/data/candle-store/nxt",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/1m:/app/data/candle-store/nxt/1m:ro",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/D:/app/data/candle-store/nxt/D:ro",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/W:/app/data/candle-store/nxt/W:ro",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/M:/app/data/candle-store/nxt/M:ro",
+                "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/Y:/app/data/candle-store/nxt/Y:ro",
+                "${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}/nxt-archiver:/app/data/diagnostics/nxt-archiver",
+            },
+            "postgres": {
+                "${POSTGRES_DATA_DIR:-./data/postgres}:/app/data",
+            },
+            "ls-market-feed": {
+                "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared:ro",
+            },
+        }
+        for service, mounts in expected.items():
+>           assert set(services[service].get("volumes", [])) == mounts, service
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           AssertionError: api-gateway
+
+tests/architecture/compose_contracts.py:500: AssertionError
+__ test_strategy_preview_rejects_live_only_graphs_before_any_market_data_read __
+
+    def test_strategy_preview_rejects_live_only_graphs_before_any_market_data_read():
+        core = ROOT / "apps" / "open-trading-api" / "core-engine-rust" / "src"
+        main = (core / "main.rs").read_text(encoding="utf-8")
+        backtest = (core / "backtest_api.rs").read_text(encoding="utf-8")
+        model = (core / "graph_runtime" / "model.rs").read_text(encoding="utf-8")
+    
+        execute_body = main.split("async fn execute_strategy(", 1)[1].split(
+            "fn resolve_execute_runtime(", 1
+        )[0]
+        guard_at = execute_body.index("preview_unsupported_reason(&runtime)")
+        for forbidden_before_guard in (
+            "load_symbol_name_map",
+            "candle_store::read_for_timeframe",
+            "fetch_candles_for",
+            "fetch_feed_minute_candles",
+        ):
+>           assert execute_body.index(forbidden_before_guard) > guard_at
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           ValueError: substring not found
+
+tests/architecture/backtester_contracts.py:49: ValueError
+____________ test_frontend_hex_colors_live_in_shared_design_tokens _____________
+
+    def test_frontend_hex_colors_live_in_shared_design_tokens():
+        open_api = ROOT / "apps" / "open-trading-api"
+        hex_color = re.compile(r"#[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?\b")
+    
+        offenders = []
+        for frontend in ("strategy_builder/frontend", "backtester/frontend"):
+            app_source = open_api / frontend / "src"
+            for suffix in ("*.ts", "*.tsx", "*.css"):
+                for path in app_source.rglob(suffix):
+                    if "generated" in path.relative_to(app_source).parts:
+                        continue
+                    if hex_color.search(path.read_text(encoding="utf-8")):
+                        offenders.append(path.relative_to(open_api).as_posix())
+    
+>       assert offenders == []
+               ^^^^^^^^^^^^^^^
+E       AssertionError
+
+tests/architecture/ui_components_contracts.py:488: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_architecture_invariants.py::test_deploy_path_rejects_an_external_revision_before_compose_build
+FAILED tests/test_architecture_invariants.py::test_image_overrides_are_cli_only_and_preserve_14_service_13_image_contract
+FAILED tests/test_architecture_invariants.py::test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts
+FAILED tests/test_architecture_invariants.py::test_strategy_preview_rejects_live_only_graphs_before_any_market_data_read
+FAILED tests/test_architecture_invariants.py::test_frontend_hex_colors_live_in_shared_design_tokens
+5 failed, 179 passed in 140.74s (0:02:20)

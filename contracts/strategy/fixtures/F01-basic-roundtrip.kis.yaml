@@ -1,0 +1,68 @@
+version: "1.1"
+metadata:
+  name: "기본 SMA 교차 왕복"
+  description: "F01: 실행 의미와 편집 정보를 함께 보존"
+  author: "fixture"
+  created_at: "2026-10-06T00:00:00Z"
+  updated_at: "2026-10-06T00:00:00Z"
+  tags: [sma, roundtrip]
+strategy:
+  id: f01_basic_roundtrip
+  category: trend
+  version: 2
+  builder_mode: stage_builder
+  param_groups:
+    - id: averages
+      title: "이동평균"
+      description: "기간 입력"
+  params:
+    fast_period:
+      default: 5
+      type: int
+      min: 1
+      max: 240
+      title: "단기 기간"
+      runtime_input: true
+      group: averages
+  indicators:
+    - id: sma
+      alias: fast
+      name: "단기 이동평균"
+      params: {period: "$fast_period"}
+      output: value
+    - id: sma
+      alias: slow
+      params: {period: 20}
+      output: value
+  graph:
+    entry_trigger: bar_close
+    entrypoints:
+      - {id: trigger_bar_close, trigger: bar_close}
+    nodes:
+      - id: trigger_bar_close
+        kind: trigger
+        title: "완성봉"
+        position: {x: 10, y: 20}
+        data: {trigger: bar_close}
+    edges: []
+  entry:
+    logic: AND
+    conditions:
+      - {indicator: fast, operator: cross_above, compare_to: slow}
+  exit:
+    logic: OR
+    conditions:
+      - {indicator: fast, operator: cross_below, compare_to: slow}
+risk:
+  stop_loss: {enabled: true, percent: 5, basis: entry_pct}
+watch_bot:
+  signal_timeframe: 1d
+  time_window: {allow_overnight: true}
+  execution_costs: {commission_rate_pct: 0, tax_rate_pct: 0, slippage_rate_pct: 0}
+  note: "$fast_period 이 문구는 치환하지 않는다"
+ui:
+  canvas:
+    x: 0
+    y: 0
+    zoom: 1
+    positions: {trigger_bar_close: {x: 10, y: 20}}

@@ -1,0 +1,65 @@
+[package]
+name = "core-engine-rust"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+default-run = "core-engine-rust"
+
+[[bin]]
+name = "core-engine-rust"
+path = "src/main.rs"
+
+[[bin]]
+name = "series-ledger-tool"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "series-ledger-reader"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "n13-f4-harness"
+path = "tools/n13_f4_harness.rs"
+test = false
+
+[dependencies]
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1.36", features = ["full"] }
+tower-http = { version = "0.5", features = ["cors", "trace"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["raw_value", "float_roundtrip"] }
+serde_yaml = "0.9"
+dotenvy = "0.15"
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }
+tokio-tungstenite = { version = "0.21", features = ["rustls-tls-webpki-roots"] }
+futures = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+anyhow = "1"
+thiserror = "1"
+flate2 = "1"
+encoding_rs = "0.8"
+aes = "0.8"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+libc = "=0.2.186"
+cbc = "0.1"
+arrow-array = "53"
+arrow-schema = "53"
+parquet = { version = "53", default-features = false, features = ["arrow"] }
+rust_decimal = { version = "1.43.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# `start_paused` 가상 시계 — LS 페이스 게이트(1.1초/콜) 테스트가 실시간을 자지 않게 한다.
+tokio = { version = "1.36", features = ["full", "test-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

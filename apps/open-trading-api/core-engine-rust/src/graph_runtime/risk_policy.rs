@@ -1,0 +1,279 @@
+//! U8: freeze job/default values; never invent a WTS exit-policy ordering.
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::parser::KisStrategy;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct JobRiskPolicy {
+    pub risk: Option<serde_json::Map<String, Value>>,
+    pub auto_sell: Option<bool>,
+    pub protective_stop_price: Option<f64>,
+    pub protective_take_profit_price: Option<f64>,
+    pub entry_allowed_after_hhmm: Option<String>,
+    pub entry_allowed_before_hhmm: Option<String>,
+    pub force_exit_at_hhmm: Option<String>,
+    pub allow_overnight: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EffectiveRiskPolicy {
+    pub auto_sell: bool,
+    pub protective_stop_price: Option<f64>,
+    pub protective_take_profit_price: Option<f64>,
+    pub entry_after: Option<u32>,
+    pub entry_before: Option<u32>,
+    pub force_exit: Option<u32>,
+    pub allow_overnight: bool,
+    pub max_position_size: Option<f64>,
+    pub snapshot: Value,
+    pub sources: BTreeMap<String, String>,
+    pub unresolved: Vec<String>,
+}
+
+impl Default for EffectiveRiskPolicy {
+    fn default() -> Self {
+        Self {
+            auto_sell: true,
+            protective_stop_price: None,
+            protective_take_profit_price: None,
+            allow_overnight: true,
+            entry_after: None,
+            entry_before: None,
+            force_exit: None,
+            max_position_size: None,
+            snapshot: Value::Null,
+            sources: BTreeMap::new(),
+            unresolved: Vec::new(),
+        }
+    }
+}
+
+fn minutes(raw: Option<&str>) -> Result<Option<u32>, String> {
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let digits = raw.trim().replace(':', "");
+    if digits.len() == 4 && digits.is_ascii() {
+        if let (Ok(h), Ok(m)) = (digits[..2].parse::<u32>(), digits[2..].parse::<u32>()) {
+            if h < 24 && m < 60 {
+                return Ok(Some(h * 60 + m));
+            }
+        }
+    }
+    Err(format!("invalid HHMM: {raw}"))
+}
+
+impl JobRiskPolicy {
+    /// Preserve field presence: omitted enabled/percent inherit; false/zero override.
+    pub fn apply(&self, doc: &KisStrategy) -> Result<KisStrategy, String> {
+        let Some(request) = &self.risk else {
+            return Ok(doc.clone());
+        };
+        let mut document = serde_json::to_value(doc).map_err(|e| e.to_string())?;
+        let mut risk = document
+            .get("risk")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (key, value) in request {
+            if let (Some(current), Some(patch)) = (
+                risk.get_mut(key).and_then(Value::as_object_mut),
+                value.as_object(),
+            ) {
+                current.extend(patch.clone());
+            } else {
+                risk.insert(key.clone(), value.clone());
+            }
+        }
+        document["risk"] = Value::Object(risk);
+        // Use the canonical parser so request keys/types cannot bypass the YAML contract.
+        crate::parser::parse_yaml_str(&serde_yaml::to_string(&document).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl EffectiveRiskPolicy {
+    pub fn resolve(doc: &KisStrategy, job: &JobRiskPolicy) -> Self {
+        let doc = match job.apply(doc) {
+            Ok(doc) => doc,
+            Err(reason) => {
+                return Self {
+                    unresolved: vec![reason],
+                    ..Self::default()
+                }
+            }
+        };
+        let risk = doc.risk.clone().unwrap_or_default();
+        let window = doc.watch_bot.as_ref().and_then(|w| w.time_window.as_ref());
+        let entry = risk
+            .entry_window
+            .as_ref()
+            .filter(|x| x.enabled == Some(true));
+        let stop = risk.time_stop.as_ref().filter(|x| x.enabled == Some(true));
+        let mut out = Self {
+            auto_sell: job.auto_sell.unwrap_or(true),
+            protective_stop_price: job.protective_stop_price,
+            protective_take_profit_price: job.protective_take_profit_price,
+            allow_overnight: true,
+            snapshot: serde_json::to_value(&risk).unwrap(),
+            ..Self::default()
+        };
+        for (key, value) in out.snapshot.as_object().unwrap() {
+            out.sources.insert(format!("risk.{key}"), "risk".into());
+            if let Some(fields) = value.as_object() {
+                for field in fields.keys() {
+                    out.sources
+                        .insert(format!("risk.{key}.{field}"), "risk".into());
+                }
+            }
+        }
+        let mut choose = |name: &str,
+                          request: Option<Value>,
+                          risk_value: Option<Value>,
+                          watch_value: Option<Value>| {
+            let (value, source) = if request.is_some() {
+                (request, "request")
+            } else if risk_value.is_some()
+                && job.risk.as_ref().is_some_and(|r| {
+                    let (block, field) = match name {
+                        "force_exit_at_hhmm" => ("time_stop", "force_exit_at_hhmm"),
+                        "entry_allowed_after_hhmm" => ("entry_window", "allow_entry_after_hhmm"),
+                        "entry_allowed_before_hhmm" => ("entry_window", "allow_entry_before_hhmm"),
+                        _ => ("entry_window", "allow_overnight"),
+                    };
+                    r.get(block).and_then(|v| v.get(field)).is_some()
+                })
+            {
+                (risk_value, "request")
+            } else if risk_value.is_some() && watch_value.is_some() && risk_value != watch_value {
+                out.unresolved
+                    .push(format!("{name}: risk/watch_bot defaults conflict"));
+                (None, "unresolved")
+            } else if risk_value.is_some() {
+                (risk_value, "risk")
+            } else {
+                (watch_value, "watch_bot")
+            };
+            if value.is_some() {
+                out.sources.insert(name.into(), source.into());
+            }
+            value
+        };
+        let after = choose(
+            "entry_allowed_after_hhmm",
+            job.entry_allowed_after_hhmm.clone().map(Value::String),
+            entry
+                .and_then(|x| x.allow_entry_after_hhmm.clone())
+                .map(Value::String),
+            window
+                .and_then(|x| x.allow_entry_after_hhmm.clone())
+                .map(Value::String),
+        );
+        let before = choose(
+            "entry_allowed_before_hhmm",
+            job.entry_allowed_before_hhmm.clone().map(Value::String),
+            entry
+                .and_then(|x| x.allow_entry_before_hhmm.clone())
+                .map(Value::String),
+            window
+                .and_then(|x| x.allow_entry_before_hhmm.clone())
+                .map(Value::String),
+        );
+        let force = choose(
+            "force_exit_at_hhmm",
+            job.force_exit_at_hhmm.clone().map(Value::String),
+            stop.and_then(|x| x.force_exit_at_hhmm.clone())
+                .map(Value::String),
+            window
+                .and_then(|x| x.force_exit_at_hhmm.clone())
+                .map(Value::String),
+        );
+        let overnight = choose(
+            "allow_overnight",
+            job.allow_overnight.map(Value::Bool),
+            entry.and_then(|x| x.allow_overnight).map(Value::Bool),
+            window.and_then(|x| x.allow_overnight).map(Value::Bool),
+        );
+        out.allow_overnight = overnight.and_then(|x| x.as_bool()).unwrap_or(true);
+        for (raw, target) in [
+            (after, &mut out.entry_after),
+            (before, &mut out.entry_before),
+            (force, &mut out.force_exit),
+        ] {
+            match minutes(raw.as_ref().and_then(Value::as_str)) {
+                Ok(value) => *target = value,
+                Err(reason) => out.unresolved.push(reason),
+            }
+        }
+        out.max_position_size = risk.max_position_size;
+        if out
+            .max_position_size
+            .is_some_and(|x| !x.is_finite() || !(0.0..=1.0).contains(&x))
+        {
+            out.unresolved
+                .push("risk.max_position_size must be within 0..=1".into());
+        }
+        if let Some(request) = &job.risk {
+            for (key, value) in request {
+                if let Some(fields) = value.as_object() {
+                    out.sources
+                        .insert(format!("risk.{key}"), "request_overlay".into());
+                    for field in fields.keys() {
+                        out.sources
+                            .insert(format!("risk.{key}.{field}"), "request".into());
+                    }
+                } else {
+                    out.sources.insert(format!("risk.{key}"), "request".into());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn validate(&self, intraday: bool) -> Result<(), String> {
+        if !self.unresolved.is_empty() {
+            return Err(format!(
+                "RISK_POLICY_UNRESOLVED: {}",
+                self.unresolved.join("; ")
+            ));
+        }
+        if !intraday && self.needs_clock() {
+            return Err(
+                "RISK_POLICY_UNRESOLVED: time policy requires intraday market wall-clock bars"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn needs_clock(&self) -> bool {
+        self.entry_after.is_some() || self.entry_before.is_some()
+            || (!self.allow_overnight && self.force_exit.is_some())
+    }
+
+    /// WTS protection pass precedes the ordinary graph pass, independently of auto_sell.
+    /// Historical callers supply only the current completed bar's close and session clock.
+    pub fn priority_exit(&self, quantity: i64, price: f64, minutes: Option<u32>) -> Option<&'static str> {
+        if quantity <= 0 || !price.is_finite() || price <= 0.0 {
+            return None;
+        }
+        if self.protective_stop_price.filter(|p| p.is_finite() && *p > 0.0).is_some_and(|p| price <= p) {
+            return Some("보호 손절가 도달");
+        }
+        if self.protective_take_profit_price.filter(|p| p.is_finite() && *p > 0.0).is_some_and(|p| price >= p) {
+            return Some("보호 익절가 도달");
+        }
+        if !self.allow_overnight && self.force_exit.zip(minutes).is_some_and(|(force, now)| now >= force) {
+            return Some("FORCE_SELL");
+        }
+        None
+    }
+
+    pub fn entry_open(&self, minutes: u32) -> bool {
+        self.entry_after.is_none_or(|x| minutes >= x)
+            && self.entry_before.is_none_or(|x| minutes <= x)
+    }
+}

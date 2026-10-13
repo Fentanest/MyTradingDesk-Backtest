@@ -1,0 +1,23 @@
+=== RUN   TestN17CacheFirstHitAndEqualityKeepOneDeadline
+--- PASS: TestN17CacheFirstHitAndEqualityKeepOneDeadline (0.00s)
+=== RUN   TestN17CacheDelayedFailureRechecksStaleAndRetainsFacts
+    market_overseas_chart_absolute_test.go:184: N17_EXPIRED_HTTP={"bar_labeling":"interval_start","bar_labeling_note":"봉의 ts/local_time 은 구간 시작 시각이다.","cache":{"age_sec":35,"client_ttl_sec":0,"expires_at":1785852020,"hit":true,"reason":"LS 공급 중 — 진행 중 1m 봉이 계속 변한다. 봉 폭의 1/3(20초)까지만 신선으로 본다 · cache_authority_expired","stale_sec":900,"stored_at":1785852000,"tier":"live","ttl_sec":20},"candles":[{"ts":1786109340,"local_date":"20260807","local_time":"092900","ts_end":1786109400,"trading_date":"2026-08-07","session":"premarket","o":311.94,"h":311.94,"l":311.37,"c":311.65,"v":595,"amount":0,"origin":"store"},{"ts":1786109400,"local_date":"20260807","local_time":"093000","ts_end":1786109460,"trading_date":"2026-08-07","session":"regular","o":311.37,"h":313.42,"l":311.135,"c":312.7,"v":56235,"amount":0,"origin":"ls"}],"count":2,"current_bar_capture_coverage":null,"current_bar_finality":null,"current_bar_source":"ls_g3203","current_bar_state":"missing_retryable","current_bar_ts":null,"daytime_window_source":{},"empty_kind":"","empty_reason":"","error":"코어엔진 HTTP 503: synthetic provider timeout","exchange":"NAS","exchange_source":"unknown","exchcd":"82","expected_bucket":"","expected_source_axis":"NAS","gubun":"","include_today":false,"keysymbol":"82AAPL","live_error":"","live_leg_outcome":"bars","live_leg_rows":1,"live_rows":1,"local_date_basis":"","ls_pages":0,"market_close_local":"180000","market_hours_note":"","market_open_local":"200000","now_session":{},"period":"1m","provenance":{"kind":"store+ls","reported":true,"source":"store+ls_g3203"},"provider_error_class":"","provider_error_message":"","retry_at":"2026-08-04T10:00:20-04:00","session":"all","session_counts":{},"session_exact":false,"session_exact_basis":"","session_note":"","session_unlabeled":0,"session_windows":[],"skipped_reason":"","source":"store+ls_g3203","stale":true,"stale_reason":"cache_authority_expired","state_as_of":"2026-08-04T10:00:00-04:00","store_coverage":{"from":"20240102","to":"20260806"},"store_rows":1,"symbol":"AAPL","timediff":"-13","timezone":"America/New_York","total_count":2,"tr":"g3203","trading_date":"2026-08-04","truncated":false,"truncated_reason":"","intraday_evidence_result":{"error":"cache_authority_expired","evidence":null}}
+--- PASS: TestN17CacheDelayedFailureRechecksStaleAndRetainsFacts (0.00s)
+=== RUN   TestN17CacheStaleDeadlineEqualityIsNotServed
+=== RUN   TestN17CacheStaleDeadlineEqualityIsNotServed/present
+=== RUN   TestN17CacheStaleDeadlineEqualityIsNotServed/not_expected
+--- PASS: TestN17CacheStaleDeadlineEqualityIsNotServed (0.00s)
+    --- PASS: TestN17CacheStaleDeadlineEqualityIsNotServed/present (0.00s)
+    --- PASS: TestN17CacheStaleDeadlineEqualityIsNotServed/not_expected (0.00s)
+=== RUN   TestN4ETFOfficialRawExamplesAndSourceHashes
+=== RUN   TestN4ETFOfficialRawExamplesAndSourceHashes/t1901
+    n4etf_test.go:284: source=docs/broker-apis/ls-sec-openapi-tr-field-spec.json sha=914f3ccdc587d7c281ad990490b68f569d81027766b0328aa6c5f115d68e8e27 location=$[11].trs[0].resExample
+=== RUN   TestN4ETFOfficialRawExamplesAndSourceHashes/ka40002
+    n4etf_test.go:284: source=docs/broker-apis/kiwoom-rest-api.xlsx sha=44ff18fdc0d36a40854edb8cfd63807fce66b670289a0b68929ee46e49e83473 location=ETF종목정보요청(ka40002)!A36
+=== RUN   TestN4ETFOfficialRawExamplesAndSourceHashes/kt00015
+--- PASS: TestN4ETFOfficialRawExamplesAndSourceHashes (0.01s)
+    --- PASS: TestN4ETFOfficialRawExamplesAndSourceHashes/t1901 (0.01s)
+    --- PASS: TestN4ETFOfficialRawExamplesAndSourceHashes/ka40002 (0.00s)
+    --- PASS: TestN4ETFOfficialRawExamplesAndSourceHashes/kt00015 (0.00s)
+PASS
+ok  	github.com/koreainvestment/open-trading-api/api-gateway-go/handlers	0.027s

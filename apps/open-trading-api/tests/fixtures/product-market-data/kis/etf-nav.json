@@ -1,0 +1,6 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/etfetn/nav_comparison_trend/chk_nav_comparison_trend.py","selector":"FHPST02440000","broker_egress":false},
+  "rt_cd":"0",
+  "output1":{"stck_prpr":"35210","nav":"35202.31","prdy_clpr_nav":"35320.10","trc_errt":"0.08","dprt":"0.02"},
+  "output2":{"nav":"35202.31"}
+}

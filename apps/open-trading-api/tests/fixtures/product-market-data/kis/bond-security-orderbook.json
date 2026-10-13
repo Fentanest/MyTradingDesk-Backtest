@@ -1,0 +1,12 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/domestic_bond/inquire_asking_price/chk_inquire_asking_price.py","selector":"FHKBJ773401C0","broker_egress":false},
+  "rt_cd":"0",
+  "output":{
+    "aspr_acpt_hour":"153000",
+    "bond_askp1":"10077.0","bond_askp2":"10078.0","bond_askp3":"10079.0","bond_askp4":"10080.0","bond_askp5":"10081.0",
+    "bond_bidp1":"10076.0","bond_bidp2":"10075.0","bond_bidp3":"10074.0","bond_bidp4":"10073.0","bond_bidp5":"10072.0",
+    "askp_rsqn1":"100","askp_rsqn2":"200","askp_rsqn3":"300","askp_rsqn4":"400","askp_rsqn5":"500",
+    "bidp_rsqn1":"110","bidp_rsqn2":"210","bidp_rsqn3":"310","bidp_rsqn4":"410","bidp_rsqn5":"510",
+    "seln_ernn_rate1":"3.104","shnu_ernn_rate1":"3.105"
+  }
+}

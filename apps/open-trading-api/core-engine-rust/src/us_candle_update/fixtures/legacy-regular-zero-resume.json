@@ -1,0 +1,12 @@
+{
+  "campaign_id": "n16c0-synthetic-campaign",
+  "target_date": "2026-09-04",
+  "running": true,
+  "resume_pending": true,
+  "next_leg": 1,
+  "done": 1,
+  "daily_no_trade_skips": [
+    "AAPL:2026-09-04"
+  ],
+  "frozen_work_ref": "synthetic-reference-must-bind-real-fixture-manifest-before-test"
+}

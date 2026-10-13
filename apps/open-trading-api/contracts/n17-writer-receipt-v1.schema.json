@@ -1,0 +1,213 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mytradingdesk.local/contracts/n17-writer-receipt-v1.schema.json",
+  "title": "N17 writer receipt v1 envelope or body",
+  "oneOf": [
+    { "$ref": "#/$defs/envelope" },
+    { "$ref": "#/$defs/body" }
+  ],
+  "$defs": {
+    "sink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "market", "listing_exchange", "symbol", "feed_axis", "tr", "channel"],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "market": { "type": "string", "minLength": 1 },
+        "listing_exchange": { "type": "string", "minLength": 1 },
+        "symbol": { "type": "string", "minLength": 1 },
+        "feed_axis": { "type": "string", "minLength": 1 },
+        "tr": { "type": "string", "minLength": 1 },
+        "channel": { "type": "string", "minLength": 1 }
+      }
+    },
+    "outcome": {
+      "enum": ["accepted", "rejected_retired", "authority_unavailable", "commit_unknown"]
+    },
+    "revision_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from_revision", "entries_dropped"],
+      "properties": {
+        "from_revision": { "type": "integer", "minimum": 1 },
+        "to_revision": { "type": "integer", "minimum": 1 },
+        "entries_dropped": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "truncated_range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from_revision", "to_revision", "kind", "first_at", "last_at"],
+      "properties": {
+        "from_revision": { "type": "integer", "minimum": 1 },
+        "to_revision": { "type": "integer", "minimum": 1 },
+        "kind": { "enum": ["log_truncated", "backlog_truncated", "backlog_overflow"] },
+        "first_at": { "type": "string", "format": "date-time" },
+        "last_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "epoch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["epoch_id", "previous_epoch_id", "started_at"],
+      "properties": {
+        "epoch_id": { "type": "string", "format": "uuid" },
+        "previous_epoch_id": { "type": ["string", "null"], "format": "uuid" },
+        "started_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "owner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner_id", "authority_epoch_id", "sink", "bound", "allocated_at"],
+      "allOf": [
+        {
+          "if": { "properties": { "bound": { "const": true } }, "required": ["bound"] },
+          "then": { "required": ["process_boot_id", "shard_id", "socket_generation", "registration_revision"] }
+        }
+      ],
+      "properties": {
+        "owner_id": { "type": "string", "format": "uuid" },
+        "authority_epoch_id": { "type": "string", "format": "uuid" },
+        "sink": { "$ref": "#/$defs/sink" },
+        "bound": { "type": "boolean" },
+        "process_boot_id": { "type": "string", "format": "uuid" },
+        "shard_id": { "type": "integer", "minimum": 0 },
+        "socket_generation": { "type": "integer", "minimum": 1 },
+        "registration_revision": { "type": "integer", "minimum": 1 },
+        "allocated_at": { "type": "string", "format": "date-time" },
+        "activated_at": { "type": "string", "format": "date-time" },
+        "retired_at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["publication_revision", "kind", "owner_id", "activation_outcome", "at"],
+      "properties": {
+        "publication_revision": { "type": "integer", "minimum": 1 },
+        "kind": { "enum": ["allocate", "bind", "activate", "retire", "invalidate"] },
+        "owner_id": { "type": "string", "format": "uuid" },
+        "activation_outcome": { "$ref": "#/$defs/outcome" },
+        "at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "flush": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner_id", "sink", "bucket_ts", "o", "h", "l", "c", "v", "origin", "flush_seq", "publication_revision", "at", "outcome"],
+      "properties": {
+        "owner_id": { "type": "string", "format": "uuid" },
+        "sink": { "$ref": "#/$defs/sink" },
+        "bucket_ts": { "type": "integer" },
+        "o": { "type": "number" },
+        "h": { "type": "number" },
+        "l": { "type": "number" },
+        "c": { "type": "number" },
+        "v": { "type": "number", "minimum": 0 },
+        "sess": { "type": "string" },
+        "finality": { "type": "string" },
+        "origin": { "enum": ["observed", "filler", "seed"] },
+        "flush_seq": { "type": "integer", "minimum": 1 },
+        "publication_revision": { "type": "integer", "minimum": 1 },
+        "at": { "type": "string", "format": "date-time" },
+        "outcome": { "$ref": "#/$defs/outcome" }
+      }
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["owner_id", "sink", "stage", "bucket_from", "bucket_to", "outcome", "publication_revision", "at"],
+      "properties": {
+        "owner_id": { "type": "string", "format": "uuid" },
+        "sink": { "$ref": "#/$defs/sink" },
+        "stage": { "enum": ["activation", "tick_commit", "flush"] },
+        "bucket_from": { "type": "integer" },
+        "bucket_to": { "type": "integer" },
+        "outcome": { "$ref": "#/$defs/outcome" },
+        "observe_applied": { "type": "boolean" },
+        "publication_revision": { "type": "integer", "minimum": 1 },
+        "at": { "type": "string", "format": "date-time" }
+      }
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "producer_revision", "authority_epoch_id", "previous_epoch_id", "publication_revision", "retained_from_revision", "published_at", "epoch_history", "owners", "changes", "flushes", "failures", "truncated_ranges"],
+      "properties": {
+        "schema_version": { "const": 1 },
+        "producer_revision": { "type": "string", "minLength": 1, "not": { "const": "unversioned" } },
+        "authority_epoch_id": { "type": "string", "format": "uuid" },
+        "previous_epoch_id": { "type": ["string", "null"], "format": "uuid" },
+        "publication_revision": { "type": "integer", "minimum": 1 },
+        "retained_from_revision": { "type": "integer", "minimum": 1 },
+        "published_at": { "type": "string", "format": "date-time" },
+        "boot_transition": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["last_published_revision", "first_revision_of_this_boot"],
+          "properties": {
+            "previous_publisher_boot_id": { "type": "string", "format": "uuid" },
+            "last_published_revision": { "type": ["integer", "null"], "minimum": 0 },
+            "first_revision_of_this_boot": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "epoch_history": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/epoch" } },
+        "owners": { "type": "array", "items": { "$ref": "#/$defs/owner" } },
+        "changes": { "type": "array", "items": { "$ref": "#/$defs/change" } },
+        "flushes": { "type": "array", "items": { "$ref": "#/$defs/flush" } },
+        "failures": { "type": "array", "items": { "$ref": "#/$defs/failure" } },
+        "truncated_ranges": { "type": "array", "items": { "$ref": "#/$defs/truncated_range" } },
+        "log_truncated": { "$ref": "#/$defs/revision_range" },
+        "backlog_truncated": { "$ref": "#/$defs/revision_range" },
+        "backlog_overflow": { "$ref": "#/$defs/revision_range" }
+      }
+    },
+    "envelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["receipt", "outcome", "body_file", "contract_sha256", "authority_epoch_id", "publisher_boot_id", "heartbeat_at"],
+      "properties": {
+        "receipt": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["schema_version", "producer_revision", "shared_file_sha256", "source_kind", "stream_generation", "store_revision", "whole_byte_count"],
+          "properties": {
+            "schema_version": { "const": 1 },
+            "producer_revision": { "type": "string", "minLength": 1, "not": { "const": "unversioned" } },
+            "shared_file_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "source_kind": { "const": "equity" },
+            "stream_generation": { "type": "string", "minLength": 1 },
+            "store_revision": { "type": "integer", "minimum": 1 },
+            "whole_byte_count": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "outcome": { "enum": ["accepted", "rejected_retired", "authority_unavailable", "commit_unknown", "retired_by_rollback"] },
+        "body_file": { "const": "writer-receipt.body.json" },
+        "contract_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "authority_epoch_id": { "type": "string", "format": "uuid" },
+        "publisher_boot_id": { "type": "string", "format": "uuid" },
+        "heartbeat_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  },
+  "examples": [
+    {
+      "receipt": {
+        "schema_version": 1,
+        "producer_revision": "0123456789abcdef",
+        "shared_file_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_kind": "equity",
+        "stream_generation": "11111111-1111-4111-8111-111111111111/0",
+        "store_revision": 7,
+        "whole_byte_count": 1024
+      },
+      "outcome": "accepted",
+      "body_file": "writer-receipt.body.json",
+      "contract_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "authority_epoch_id": "22222222-2222-4222-8222-222222222222",
+      "publisher_boot_id": "11111111-1111-4111-8111-111111111111",
+      "heartbeat_at": "2026-09-20T00:00:00Z"
+    }
+  ]
+}

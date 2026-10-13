@@ -1,0 +1,136 @@
+version: "1.0"
+
+metadata:
+  name: "3분봉 MACD EMA 트레일 다이버전스"
+  description: "3분봉에서 MACD bullish divergence와 추세 EMA 재돌파가 함께 나올 때 진입하되, EMA trailing 이탈 시 정리하는 반전형 intraday 중간층 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 3m
+    - divergence
+    - macd
+    - reversal
+    - ema-trail
+    - trailing
+    - trend
+
+strategy:
+  id: macd_bull_divergence_ema_trail_3m
+  category: intraday
+
+  params:
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "다이버전스 이후 가격이 다시 올라타야 할 3분봉 EMA 기준"
+    trail_period:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "청산 시 최근 추세를 따라갈 trailing EMA 기간"
+    fast:
+      default: 12
+      min: 4
+      max: 30
+      type: int
+      description: "반전 민감도를 높이는 MACD 빠른 EMA 기간"
+    slow:
+      default: 26
+      min: 8
+      max: 60
+      type: int
+      description: "큰 흐름 대비 다이버전스를 읽는 MACD 느린 EMA 기간"
+    signal:
+      default: 9
+      min: 3
+      max: 20
+      type: int
+      description: "MACD 신호선을 부드럽게 만드는 EMA 기간"
+    pivot_span:
+      default: 3
+      min: 1
+      max: 8
+      type: int
+      description: "고저점 pivot으로 인정할 때 좌우로 비교할 3분봉 수"
+    lookback_bars:
+      default: 20
+      min: 8
+      max: 80
+      type: int
+      description: "최근 몇 개의 3분봉 안에서 bullish/bearish divergence를 찾을지 정합니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 912
+        allow_entry_before_hhmm: 1410
+        force_exit_at_hhmm: 1512
+        allow_overnight: 0
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: ema
+      alias: trail_ema
+      params:
+        period: $trail_period
+    - id: macd_divergence
+      alias: macd_div
+      params:
+        fast: $fast
+        slow: $slow
+        signal: $signal
+        pivot_span: $pivot_span
+        lookback_bars: $lookback_bars
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: macd_div
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_above
+        compare_to: trend_ema
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: macd_div
+        indicator_output: bear
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: trail_ema
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.3
+
+watch_bot:
+  signal_timeframe: 3m
+  time_window:
+    allow_entry_after_hhmm: "09:12"
+    allow_entry_before_hhmm: "14:10"
+    force_exit_at_hhmm: "15:12"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "MACD 다이버전스 반전을 쓰되 adaptive exit보다 단순하게, EMA trailing으로 먼저 운용해 보고 싶을 때 적합한 3분 중간형 전략입니다."

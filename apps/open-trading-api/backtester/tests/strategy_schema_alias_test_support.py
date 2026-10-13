@@ -1,0 +1,8 @@
+from __future__ import annotations
+
+from strategy_schema_alias_payload_support import build_indicator_alias_strategy_payload
+from strategy_schema_validate_call_support import validate_strategy
+
+
+def validate_strategy_with_indicator_aliases():
+    return validate_strategy(build_indicator_alias_strategy_payload())

@@ -1,0 +1,140 @@
+{
+  "series": [
+    {
+      "asset": "equity",
+      "market": "kr",
+      "venue": "nxt",
+      "symbol": "005930",
+      "timeframe": "1m",
+      "eligibility": {
+        "listing_start_date": null,
+        "listing_start_proof": "",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "",
+        "eligibility_start_proof": "",
+        "eligibility_end_date": null,
+        "eligibility_end_proof": ""
+      }
+    },
+    {
+      "asset": "equity",
+      "market": "kr",
+      "venue": "krx",
+      "symbol": "005930",
+      "timeframe": "D",
+      "eligibility": {
+        "listing_start_date": "20260801",
+        "listing_start_proof": "synthetic:상장😀",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "20260805",
+        "eligibility_start_proof": "synthetic:start",
+        "eligibility_end_date": "20261001",
+        "eligibility_end_proof": "synthetic:end"
+      }
+    },
+    {
+      "asset": "equity",
+      "market": "us",
+      "venue": "nasdaq",
+      "symbol": "AAPL",
+      "timeframe": "W",
+      "eligibility": {
+        "listing_start_date": "20260801",
+        "listing_start_proof": "synthetic:상장😀",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "20260805",
+        "eligibility_start_proof": "synthetic:start",
+        "eligibility_end_date": "20261001",
+        "eligibility_end_proof": "synthetic:end"
+      }
+    },
+    {
+      "asset": "equity",
+      "market": "us",
+      "venue": "nyse",
+      "symbol": "Z",
+      "timeframe": "M",
+      "eligibility": {
+        "listing_start_date": "20260801",
+        "listing_start_proof": "synthetic:상장😀",
+        "listing_end_date": "20260901",
+        "listing_end_proof": "",
+        "eligibility_start_date": "20260805",
+        "eligibility_start_proof": "synthetic:start",
+        "eligibility_end_date": null,
+        "eligibility_end_proof": "synthetic:end"
+      }
+    },
+    {
+      "asset": "equity",
+      "market": "KR",
+      "venue": "krx",
+      "symbol": "005930",
+      "timeframe": "D",
+      "eligibility": {
+        "listing_start_date": "20260801",
+        "listing_start_proof": "synthetic:상장😀",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "20260805",
+        "eligibility_start_proof": "synthetic:start",
+        "eligibility_end_date": "20261001",
+        "eligibility_end_proof": "synthetic:end"
+      }
+    },
+    {
+      "asset": "fund",
+      "market": "kr",
+      "venue": "krx",
+      "symbol": "합성",
+      "timeframe": "D",
+      "eligibility": {
+        "listing_start_date": "20260801",
+        "listing_start_proof": "synthetic:상장😀",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "20260805",
+        "eligibility_start_proof": "synthetic:start",
+        "eligibility_end_date": "20261001",
+        "eligibility_end_proof": "synthetic:end"
+      }
+    },
+    {
+      "asset": "equity",
+      "market": "kr",
+      "venue": "krx",
+      "symbol": "000001",
+      "timeframe": "1m",
+      "eligibility": {
+        "listing_start_date": "20260801",
+        "listing_start_proof": "synthetic:상장😀",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "20260805",
+        "eligibility_start_proof": "synthetic:start",
+        "eligibility_end_date": "20261001",
+        "eligibility_end_proof": "synthetic:end"
+      }
+    },
+    {
+      "asset": "equity",
+      "market": "us",
+      "venue": "nasdaq",
+      "symbol": "AAPL",
+      "timeframe": "D",
+      "eligibility": {
+        "listing_start_date": "20260801",
+        "listing_start_proof": "synthetic:상장😀",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "20260805",
+        "eligibility_start_proof": "synthetic:start",
+        "eligibility_end_date": "20261001",
+        "eligibility_end_proof": "synthetic:end"
+      }
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+version: '1.1'
+metadata:
+  name: F03 typed parameter resolution
+  description: '$p is display text, not interpolation'
+  u4:
+    overrides: {p: 21, kind: ema, threshold: 42, enabled: false, tf: 15m, offset: 1}
+strategy:
+  id: f03_param_resolution
+  params:
+    p: {type: number, default: 10}
+    kind: {type: select, default: sma, options: [{value: sma, label: 단순}]}
+    threshold: {type: number, default: 30}
+    enabled: {type: boolean, default: true}
+    tf: {type: string, default: context}
+    offset: {type: number, default: 0}
+  indicators:
+    - id: $kind
+      alias: ma
+      params:
+        period: $p
+        nested: [$params.threshold, {enabled: $enabled}]
+  entry:
+    logic: AND
+    conditions:
+      - indicator: ma
+        operator: greater_than
+        value: $params.threshold
+        series_timeframe: $tf
+        candle_reference: last_closed
+        candle_offset_bars: $offset
+  exit: {logic: OR, conditions: []}

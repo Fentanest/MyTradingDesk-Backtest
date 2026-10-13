@@ -1,0 +1,484 @@
+# N1: core reads NXT evidence RO; the archiver reads the N2 contract RO.
+# A second calendar writer or widening the CSV write mount was rejected.
+# 결론: store writer는 exact RW mount만 받고, NXT 아카이버는 equity RO → roster
+# 루트 RW → CSV 버킷 RO의 3층 경계로 메타데이터만 원자 교체한다. ls-market-feed는
+# 명시적 비밀 아닌 설정과 coordinator HMAC secret만 받는다.
+# 기각: candle-store 상위 전체 또는 NXT CSV 버킷을 RW로 여는 구성과 feed에 root
+# `.env` 전체를 주입해 소유하지 않는 broker/account credential을 노출하는 구성.
+from __future__ import annotations
+
+import csv
+import os
+import re
+import subprocess
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_compose() -> dict:
+    compose_path = ROOT / "docker-compose.yml"
+    return yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+
+
+def test_every_compose_built_image_carries_the_source_revision_label():
+    services = _load_compose()["services"]
+    built = {name: service for name, service in services.items() if "build" in service}
+    assert built
+
+    checked_dockerfiles: set[Path] = set()
+    for name, service in built.items():
+        build = service["build"]
+        assert (
+            build.get("args", {}).get("VCS_REF") == "${IMAGE_REVISION:-unversioned}"
+        ), name
+        context = (ROOT / build["context"]).resolve()
+        dockerfile = (context / build.get("dockerfile", "Dockerfile")).resolve()
+        source = dockerfile.read_text(encoding="utf-8")
+        assert 'ARG VCS_REF="unversioned"' in source, dockerfile
+        assert 'LABEL org.opencontainers.image.revision="${VCS_REF}"' in source, (
+            dockerfile
+        )
+        checked_dockerfiles.add(dockerfile)
+
+    assert len(checked_dockerfiles) == 7
+
+
+def test_source_build_allowlist_matches_compose_and_has_one_builder_per_image():
+    compose = _load_compose()
+    services = compose["services"]
+    canonical_images = compose["x-source-images"]
+    allowlist_path = ROOT / "scripts/source-build-images.tsv"
+    with allowlist_path.open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.reader(handle, delimiter="\t"))
+
+    assert all(len(row) == 3 for row in rows)
+    allowlist = {service: (image_owner, role) for service, image_owner, role in rows}
+    assert len(rows) == len(allowlist) == 7
+    assert len(canonical_images) == 7
+    built = {name: service for name, service in services.items() if "build" in service}
+    assert set(allowlist) == set(built)
+    for name, service in built.items():
+        image_owner, role = allowlist[name]
+        assert image_owner in canonical_images, name
+        assert service["image"] == canonical_images[image_owner], name
+        assert role in {"build", "shared"}, name
+        assert services[image_owner]["image"] == service["image"], name
+        assert allowlist[image_owner][1] == "build", name
+
+    images = {service["image"] for service in built.values()}
+    assert len(images) == 7
+    for image in images:
+        roles = [
+            allowlist[name][1]
+            for name, service in built.items()
+            if service["image"] == image
+        ]
+        assert roles.count("build") == 1, image
+    assert all("${IMAGE_" not in image for image in images)
+    assert {service.get("pull_policy") for service in built.values()} == {"missing"}
+
+
+def test_deploy_path_rejects_an_external_revision_before_compose_build():
+    script = ROOT / "scripts/deploy-compose.sh"
+    assert os.access(script, os.X_OK)
+    source = script.read_text(encoding="utf-8")
+    assert 'EXPECTED_REVISION="$(git rev-parse --verify HEAD)"' in source
+    assert 'git cat-file -e "${EXPECTED_REVISION}^{commit}"' in source
+    assert 'export IMAGE_REVISION="${EXPECTED_REVISION}"' in source
+    assert "source-build-images.tsv" in source
+
+    env = os.environ.copy()
+    env["IMAGE_REVISION"] = "not-a-real-commit"
+    result = subprocess.run(
+        ["bash", str(script), "--check"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "actual HEAD와 다릅니다" in result.stderr
+
+
+def test_deploy_stages_coordinator_until_current_firewall_identity_is_ready():
+    source = (ROOT / "scripts/deploy-compose.sh").read_text(encoding="utf-8")
+    staged = "compose up -d --no-deps ls-coordinator core-engine"
+    ready = "wait_for_coordinator_firewall_ready"
+    full = 'compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-600}"'
+
+    assert staged in source
+    assert ready in source
+    assert full in source
+    deploy_case = source.index("  deploy)")
+    assert deploy_case < source.index(staged, deploy_case)
+    assert source.index(staged, deploy_case) < source.index(ready, deploy_case)
+    assert source.index(ready, deploy_case) < source.index(full, deploy_case)
+
+
+def test_manual_image_build_path_always_passes_the_actual_revision():
+    source = (ROOT / "scripts/build-images.sh").read_text(encoding="utf-8")
+    push_source = (ROOT / "scripts/push-images.sh").read_text(encoding="utf-8")
+    deploy_source = (ROOT / "scripts/deploy-compose.sh").read_text(encoding="utf-8")
+    assert "DEPLOY_ARGS=(--build-only)" in source
+    assert "LIST_ARGS=(--list-images)" in push_source
+    assert 'EXPECTED_REVISION="$(git rev-parse --verify HEAD)"' in deploy_source
+    assert 'export IMAGE_REVISION="${EXPECTED_REVISION}"' in deploy_source
+    assert "source-build-images.tsv" in deploy_source
+    compose_source = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    for legacy in ("IMAGE_NAMESPACE", "IMAGE_TAG", "IMAGE_PULL_POLICY", "NO_CACHE"):
+        assert f"${{{legacy}" not in compose_source
+    for script_source in (source, push_source):
+        assert "mytradingdesk-kis-api-gateway" not in script_source
+        assert "mytradingdesk-tradingagents-web" not in script_source
+
+
+def test_image_overrides_are_cli_only_and_preserve_candle_service_image_contract():
+    script = ROOT / "scripts/deploy-compose.sh"
+    result = subprocess.run(
+        [
+            "bash",
+            str(script),
+            "--check",
+            "--namespace",
+            "local/contract",
+            "--tag",
+            "test-tag",
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "services=7 images=7" in result.stdout
+
+    env = os.environ.copy()
+    env["IMAGE_TAG"] = "ambient-tag"
+    rejected = subprocess.run(
+        ["bash", str(script), "--check"],
+        cwd=ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert rejected.returncode == 2
+    assert "명시적 CLI 인자" in rejected.stderr
+
+
+def test_dev_init_derives_bind_directories_and_delegates_secret_provisioning():
+    script = ROOT / "scripts/init-dev-env.sh"
+    source = script.read_text(encoding="utf-8")
+
+    assert os.access(script, os.X_OK)
+    assert "--profile '*'" in source
+    assert "config --format json" in source
+    assert 'volume.get("type") != "bind"' in source
+    assert "source.relative_to(project_root)" in source
+    assert '"${PROJECT_ROOT}/scripts/provision-runtime-secrets.sh"' in source
+    assert '"${PROJECT_ROOT}/scripts/materialize-owner-secret-files.py"' in source
+    assert "token_hex" not in source
+    assert 'install -m 0640 "${PROJECT_ROOT}/.env.example"' in source
+    assert '[[ ! -e "${PROJECT_ROOT}/.env" ]]' in source
+
+    compose = _load_compose()
+    local_bind_defaults: set[str] = set()
+    for service in compose["services"].values():
+        for volume in service.get("volumes", []):
+            env_default = re.match(r"\$\{[^}:]+:-([^}]+)\}", volume)
+            if env_default:
+                local_bind_defaults.add(env_default.group(1))
+            elif volume.startswith("./"):
+                local_bind_defaults.add(volume.split(":", 1)[0])
+    assert local_bind_defaults
+    for bind_default in local_bind_defaults:
+        assert bind_default not in source
+
+
+def test_runtime_secret_provisioning_keeps_only_collection_auth_and_operator():
+    source = (ROOT / "scripts/provision-runtime-secrets.sh").read_text()
+    for principal in ("api-gateway", "core-engine", "ingestion"):
+        assert f'provision "$LS_SECRET_ROOT/ls-coordinator-{principal}.key"' in source
+    assert 'provision "$OPERATOR_SECRET"' in source
+    for removed in ("market-feed.key", "repair-operator.key", "portfolio-account-hmac-key", "context-service"):
+        assert removed not in source
+    assert "secrets.token_hex(32)" in source
+    assert "values not displayed" in source
+
+
+def test_compose_keeps_quantconnect_lean_and_go_rust_boundaries():
+    compose = _load_compose()
+    services = compose["services"]
+
+    assert "lean-backtester" in services
+    assert "api-gateway" in services
+    assert "core-engine" in services
+    assert "context-service" not in services
+    assert "tradingagents-web" not in services
+    assert "workspace-ui" not in services
+    assert "watch-bot-live-ui" not in services
+    assert "strategy-builder-ui" not in services
+    assert "trading-ui" not in services
+    assert "watch-bot-dry-ui" not in services
+
+    lean_env = services["lean-backtester"]["environment"]
+    gateway_env = services["api-gateway"]["environment"]
+    core_engine_env = services["core-engine"]["environment"]
+
+    assert (
+        lean_env["LEAN_ENGINE_IMAGE"]
+        == "${LEAN_ENGINE_IMAGE:-quantconnect/lean:latest}"
+    )
+    assert lean_env["TRADING_API_GATEWAY_URL"] == "http://api-gateway:2997"
+    assert "KIS_API_BASE_URL" not in lean_env
+    assert gateway_env["RUST_ENGINE_URL"] == "http://core-engine:2998"
+    assert gateway_env["LEAN_BACKTESTER_URL"] == "http://lean-backtester:8002"
+    assert "CONTEXT_SERVICE_URL" not in gateway_env
+    assert "TRADINGAGENTS_WEB_URL" not in gateway_env
+    assert gateway_env["LS_COORDINATOR_URL"] == "http://ls-coordinator:2996"
+    assert gateway_env["REDIS_URL"] == "redis://redis:6379/0"
+    assert "PORTFOLIO_ACCOUNT_HMAC_KEY_FILE" not in gateway_env
+    assert "env_file" not in services["api-gateway"]
+    assert "env_file" not in services["lean-backtester"]
+    assert gateway_env["API_GATEWAY_CREDENTIALS_DIR"] == "/run/secrets/api-gateway"
+    # MK-4/U7: budgets are plain config; numbered credentials stay in owner files.
+    assert gateway_env["KIS_COLLECTION_RPS"] == "${KIS_COLLECTION_RPS:-10}"
+    assert gateway_env["KIS_PROD_COLLECTION_PERCENT"] == "${KIS_PROD_COLLECTION_PERCENT:-50}"
+    assert "KIS_WS_APP_2" not in gateway_env and "KIS_WS_SEC_2" not in gateway_env
+    forbidden_gateway_env = {
+        "KIS_PROD_APP",
+        "KIS_PROD_SEC",
+        "KIS_HTS_ID",
+        "KIS_PROD_ACCOUNT",
+        "KIWOOM_PROD_APP_KEY",
+        "KIWOOM_PROD_SECRET_KEY",
+        "KIWOOM_PROD_ACCOUNT",
+        "LS_PROD_ACCOUNT",
+        "LS_PROD_ACCOUNT_PASSWORD",
+        "TOSSINVEST_PROD_APP_KEY",
+        "TOSSINVEST_PROD_SECRET_KEY",
+    }
+    assert forbidden_gateway_env.isdisjoint(gateway_env)
+    context_credential_names = {
+        "BOK_ECOS_API_KEY",
+        "FINNHUB_API_KEY",
+        "FRED_API_KEY",
+        "KRX_OPENAPI_KEY",
+        "OPENDART_API_KEY",
+        "SEC_API_USER_AGENT",
+    }
+    assert core_engine_env["API_GATEWAY_INTERNAL_URL"] == "http://api-gateway:2997"
+    assert "CONTEXT_SERVICE_URL" not in core_engine_env
+    assert core_engine_env["LS_COORDINATOR_URL"] == "http://ls-coordinator:2996"
+    # 단일 진입 계약: 웹 트래픽은 web-gateway(8080) 하위 경로만 쓴다. UI·피드·
+    # 스크리너의 host publish는 폐기됐고, 게이트웨이/엔진/저장소는 호스트 진단
+    # 전용 127.0.0.1 바인딩으로만 남는다(LAN 노출 금지).
+    for retired in ["backtester-ui"]:
+        assert "ports" not in services[retired], retired
+    assert services["api-gateway"]["ports"] == ["127.0.0.1:${API_GATEWAY_PORT:-3097}:2997"]
+    assert services["core-engine"]["ports"] == ["127.0.0.1:${CORE_ENGINE_PORT:-3098}:2998"]
+    assert services["redis"]["ports"] == ["127.0.0.1:${REDIS_PORT:-6380}:6379"]
+    assert services["web-gateway"]["ports"] == ["${WEB_GATEWAY_PORT:-8081}:8080"]
+    web_deps = services["web-gateway"]["depends_on"]
+    assert "workspace-ui" not in web_deps
+    assert "watch-bot-live-ui" not in web_deps
+    assert "strategy-builder-ui" not in web_deps
+    assert "trading-ui" not in web_deps
+    assert "watch-bot-dry-ui" not in web_deps
+
+    gateway_deps = services["api-gateway"]["depends_on"]
+    assert gateway_deps["core-engine"]["condition"] == "service_healthy"
+    assert gateway_deps["lean-backtester"]["condition"] == "service_healthy"
+
+
+def test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts():
+    compose = _load_compose()
+    services = compose["services"]
+
+    expected = {
+        "lean-backtester": {
+            "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+            "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index:ro",
+            "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared:ro",
+            "/var/run/docker.sock:/var/run/docker.sock",
+        },
+        "ls-coordinator": {
+            "${OPERATIONS_DATA_DIR:-./data/operations}:/app/data",
+            "./data/secrets/ls-coordinator/credentials:/run/credentials/ls-coordinator:ro",
+        },
+        "api-gateway": {
+            "${API_GATEWAY_DATA_DIR:-./data/api-gateway}:/app/data",
+            "${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data/nxt-archiver:ro",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+            "${INVESTOR_FLOW_DATA_DIR:-./data/candle-store/investor-flow}:/app/data/investor-flow-store:ro",
+            "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared",
+            "${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}:/app/data/diagnostics",
+            "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester",
+            "${STRATEGY_BUILDER_DATA_DIR:-./data/strategy-builder}:/app/data/strategy-builder",
+            "./data/secrets/api-gateway:/run/secrets/api-gateway:ro",
+        },
+        "core-engine": {
+            "${CORE_ENGINE_DATA_DIR:-./data/core-engine}:/app/data",
+            # F3 run artifacts must survive container recreation outside canonical root.
+            "${KIS_REIMPORT_DATA_DIR:-./data/kis-reimport}:/app/data-kis-reimport",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store",
+            "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index",
+            "${CANDLE_DERIVATIVES_DATA_DIR:-./data/candle-store/derivatives}:/app/data/candle-store/derivatives",
+            "${CANDLE_BONDS_DATA_DIR:-./data/candle-store/bonds}:/app/data/candle-store/bonds",
+            "${INVESTOR_FLOW_DATA_DIR:-./data/candle-store/investor-flow}:/app/data/investor-flow-store",
+            "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared",
+            "${SHARED_DATA_DIR:-./data/shared}/writer-authority:/app/data/shared/writer-authority:ro",
+            "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester",
+            "${OPERATIONS_DATA_DIR:-./data/operations}:/app/data/operations:ro",
+            "${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data/nxt-archiver:ro",
+        },
+        "nxt-archiver": {
+            "${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data",
+            # N1 live rule projection reads the exact historical cutover; no write grant.
+            "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared:ro",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt:/app/data/candle-store/nxt",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/1m:/app/data/candle-store/nxt/1m:ro",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/D:/app/data/candle-store/nxt/D:ro",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/W:/app/data/candle-store/nxt/W:ro",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/M:/app/data/candle-store/nxt/M:ro",
+            "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/Y:/app/data/candle-store/nxt/Y:ro",
+            "${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}/nxt-archiver:/app/data/diagnostics/nxt-archiver",
+        },
+    }
+    for service, mounts in expected.items():
+        assert set(services[service].get("volumes", [])) == mounts, service
+
+    compose_text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    for service in services.values():
+        assert all(
+            "data/open-trading-api" not in mount for mount in service.get("volumes", [])
+        )
+    assert "volumes" not in services["redis"]
+    assert "anonymous `/data` mount" in compose_text
+
+
+    lean_env = services["lean-backtester"]["environment"]
+    assert lean_env["BACKTEST_TEMPLATE_DIR"] == "/app/data/templates"
+    assert lean_env["KIS_MCP_DATA_DIR"] == "/app/data/mcp"
+    assert lean_env["KIS_TOKEN_DIR"] == "/app/data/kis-tokens"
+
+    assert "KIS_HTS_ID" not in services["api-gateway"]["environment"]
+
+
+
+
+def test_nxt_archiver_mount_smoke_is_isolated_and_exercises_rw_ro_boundaries():
+    overlay = yaml.safe_load(
+        (ROOT / "tests/compose/nxt-archiver-mount-smoke.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert overlay == {"services": {"nxt-archiver": {"network_mode": "none"}}}
+
+    source = (ROOT / "scripts/verify-nxt-archiver-mounts.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "mktemp -d /tmp/mtd-nxt-archiver-mounts.XXXXXX" in source
+    assert 'CANDLE_STORE_DATA_DIR="${smoke_root}/equity"' in source
+    assert 'NXT_ARCHIVER_DATA_DIR="${smoke_root}/archiver"' in source
+    assert 'DIAGNOSTICS_DATA_DIR="${smoke_root}/diagnostics"' in source
+    assert '"${REPO_ROOT}/docker-compose.yml"' in source
+    assert '"${REPO_ROOT}/tests/compose/nxt-archiver-mount-smoke.yml"' in source
+    assert "--no-deps" in source
+    assert "--entrypoint /bin/sh" in source
+    assert 'mv "${temporary}" "${roster}"' in source
+    assert "/app/data/candle-store/.must-stay-read-only" in source
+    assert "for bucket in 1m D W M Y" in source
+    assert "/app/data/candle-store/nxt/${bucket}/.must-stay-read-only" in source
+
+
+def test_track_d_entrypoints_and_defaults_stay_inside_exact_mounts():
+    lean_store = (
+        ROOT / "apps/open-trading-api/backtester/lean_backend/historical_store.py"
+    ).read_text(encoding="utf-8")
+    benchmark_store = (
+        ROOT / "apps/open-trading-api/core-engine-rust/src/benchmark_store.rs"
+    ).read_text(encoding="utf-8")
+    report = (
+        ROOT / "apps/open-trading-api/core-engine-rust/src/backtester/report.rs"
+    ).read_text(encoding="utf-8")
+    assert 'self.root = data_root / "candle-store"' in lean_store
+    assert 'path = path / "index"' in lean_store
+    assert '.join("candle-store/index")' in benchmark_store
+    assert 'csv_path(data_root, "krx", "1d", "kospi")' in report
+    assert 'benchmark_store::read(cache, data_root, "krx", "1d", "kospi")' in report
+    assert 'join("data/index/' not in report
+
+    strategies = (
+        ROOT / "apps/open-trading-api/api-gateway-go/handlers/strategies.go"
+    ).read_text(encoding="utf-8")
+    assert 'return "/app/data/shared/strategies"' in strategies
+    assert 'dirs = append(dirs, "/app/data/backtester/templates")' in strategies
+
+
+def test_candle_routes_have_no_removed_wts_upstream():
+    registry = (ROOT / "apps/open-trading-api/frontend-shared/src/nav/services.ts").read_text()
+    assert 'path: "/backtest"' in registry
+    nginx = (ROOT / "apps/web-gateway/nginx.conf").read_text()
+    entry = (ROOT / "apps/web-gateway/html/index.html").read_text()
+    assert "location /backtest" in nginx
+    assert "http://backtester-ui:3000" in nginx
+    assert "/backtest" in entry
+    for removed in ("workspace-ui", "watch-bot-live-ui", "context-service", "/trading", "/builder", "/watch-dry", "/watch-live", "/agents", "/core/"):
+        assert removed not in nginx
+    assert 'try_files $uri =404;' in nginx
+
+
+def test_web_gateway_compresses_large_payloads_without_gzipping_sse():
+    nginx = (ROOT / "apps/web-gateway/nginx.conf").read_text(encoding="utf-8")
+
+    for directive in (
+        "gzip on;",
+        "gzip_vary on;",
+        "gzip_proxied any;",
+        "gzip_comp_level 5;",
+        "gzip_min_length 1024;",
+        "application/json",
+    ):
+        assert directive in nginx
+    gzip_types = nginx.split("gzip_types", 1)[1].split(";", 1)[0]
+    assert "text/event-stream" not in gzip_types
+
+
+def test_numbered_collection_keys_have_exact_owner_mounts():
+    services = _load_compose()["services"]
+    assert "./data/secrets/api-gateway:/run/secrets/api-gateway:ro" in services["api-gateway"]["volumes"]
+    assert services["api-gateway"]["environment"]["API_GATEWAY_CREDENTIALS_DIR"] == "/run/secrets/api-gateway"
+    assert "./data/secrets/ls-coordinator/credentials:/run/credentials/ls-coordinator:ro" in services["ls-coordinator"]["volumes"]
+    assert services["ls-coordinator"]["environment"]["LS_COORDINATOR_CREDENTIALS_DIR"] == "/run/credentials/ls-coordinator"
+    for service in services.values():
+        assert "env_file" not in service
+        assert not any(re.match(r"(?:KIS|LS)_(?:PROD|WS)_(?:APP|SEC)", key) for key in service.get("environment", {}))
+
+
+def test_compose_candle_project_names_and_startup_graph_are_isolated():
+    compose = _load_compose()
+    assert compose["name"] == "mtd-backtest"
+    services = compose["services"]
+    assert all(image.startswith("fentanest/mytradingdesk-backtest-") for image in compose["x-source-images"].values())
+    assert all("container_name" not in service for service in services.values())
+    assert compose["networks"] == {"default": {"driver_opts": {"com.docker.network.bridge.name": "mtd-bt-ls"}}}
+    assert "volumes" not in compose
+    assert not services["nxt-archiver"].get("depends_on")
+    assert "api-gateway" not in services["core-engine"]["depends_on"]
+    assert services["core-engine"]["depends_on"]["ls-coordinator"]["condition"] == "service_started"
+    for name in ("backtester-ui", "web-gateway"):
+        assert services[name]["depends_on"]["api-gateway"]["condition"] == "service_started"
+    def visit(name, stack):
+        assert name not in stack, stack + [name]
+        for dependency in services[name].get("depends_on", {}):
+            assert dependency in services
+            visit(dependency, stack + [name])
+    for name in services:
+        visit(name, [])

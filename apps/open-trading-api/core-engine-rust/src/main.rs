@@ -1,0 +1,1203 @@
+//! Rust Core Trading Engine for KIS Open API.
+//! N9-13 exports memory-only cycle aggregates in the existing readiness probe;
+//! an extra polling endpoint or metrics-dependent readiness gate was rejected.
+//! P0 startup: WAL recovery precedes readers; full candle healing/reconciliation
+//! on every boot was rejected because recovery must scale with the journal.
+//! A rejected DATA_ROOT starts liveness only: background bootstrap must not
+//! create paths through a link rejected by the owner admission. A valid new
+//! namespace still permits unrelated calendar/workspace initialization.
+//! Bind failures and any unexpected server return are logged nonzero exits.
+//!
+//! HTTP API consumed by the Go API gateway:
+//!   GET  /health/live
+//!   GET  /health/ready
+//!   GET  /api/health
+//!   GET  /api/market-calendar          — local canonical holiday evidence only
+//!   POST /api/strategy/parse           — YAML/JSON body → AST
+//!   POST /api/strategy/validate        — YAML/JSON body → validation report
+//!   POST /api/backtest/run             — { strategy_id | yaml_content } → { job_id }
+//!   POST /api/symbols/collect          — refresh the LS t8436 domestic master
+//!   POST /internal/candles/ingestion/control/:action — protected-gateway E-CTL adapter
+//!   GET  /internal/candle-ingestion/dq/index-us/:symbol — bounded V1a evidence walk
+
+use std::{
+    future::Future,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    extract::{Query, State},
+    http::Method,
+    middleware,
+    response::IntoResponse,
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tower_http::cors::{Any, CorsLayer};
+use tracing::info;
+
+// A 60 s docker stop grace was exhausted by the old unbounded runtime drop.
+// Bound both HTTP draining and blocking-task shutdown to 10 s each.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+
+mod backfill_util;
+mod backtest_api;
+mod backtester;
+mod benchmark_store;
+mod index_year;
+mod c1_preparation;
+mod calendar_contract;
+mod calendar_rules;
+#[cfg(test)]
+mod calperf_benchmark;
+mod candle;
+mod candlestick;
+mod candle_cache_budget;
+mod candle_csv;
+mod candle_due;
+pub mod candle_expectations;
+mod candle_ingestion;
+mod candle_ingestion_fetch;
+mod candle_integrity;
+mod candle_provenance;
+mod candle_store;
+mod candle_wal;
+mod coordinate_retry;
+mod cross_sectional;
+mod data_integrity_ledger;
+mod dsl;
+mod fundamentals;
+mod graph_runtime;
+mod ingestion_coordinates;
+mod ingestion_observability;
+// E1's provider-neutral store reader is the only historical read/miss boundary.
+// Consumers remain crate-private so the path cannot become an unaudited broker API.
+mod generated_intraday_bundle;
+mod historical_reader;
+mod http_error;
+mod indicator_map;
+mod indicators;
+mod intraday_adapter;
+mod intraday_evidence;
+mod intraday_generation;
+mod investor_flow_store;
+mod ls_coordinator;
+mod ls_overseas_chart;
+mod ls_rest;
+mod master;
+mod nasdaq_master;
+mod observability;
+mod parser;
+mod param_resolution;
+mod persistence_coverage;
+mod provider_finality;
+mod provider_minute_cache;
+mod series_fetch;
+mod domestic_session;
+mod session_evaluation;
+mod state;
+mod store_routes;
+mod strategy;
+mod strategy_runtime_types;
+mod strategy_build;
+// 미장 캔들 스토어/적재기 — 국장 `candle_store` 의 KST 전제를 격리한 별도 모듈.
+mod us_candle_store;
+// 미장 전종목 명단(KIS NAS/NYS/AMS 마스터) — 국장 `master` 의 미장 대응물.
+mod us_master;
+// 미장 세션 시간표 정본(ET 기준) — 국장 전용 `session.rs` 와 분리된다.
+mod us_session;
+mod us_session_authority;
+// N15-R3-4 freezes the shared F contract before R3-1/2/3/5 wire its consumers.
+mod us_chart_lane;
+mod us_ticker_identity;
+mod us_chart_observation;
+mod us_chart_periodic;
+mod us_chart_reconcile;
+mod util;
+// N14-D runtime admission remains fail-closed until the LS/KIS transport
+// advertises the signed start/end-window capability.
+mod weekend_period_queue;
+
+#[cfg(test)]
+use backtest_api::BacktestRunRequest;
+use backtest_api::{
+    backtest_compare, backtest_delete, backtest_factsheet, backtest_jobs, backtest_result,
+    backtest_run, backtest_status,
+};
+use ls_overseas_chart::ls_overseas_candles;
+// 시리즈/캔들 페치 헬퍼는 series_fetch로 이동 — 형제 모듈(backtest_api)이
+// 기존 `crate::…` 경로 그대로 쓰도록 crate 루트로 재수출한다.
+pub(crate) use series_fetch::{domestic_index_code_for_target, graph_plan_requires_external_series};
+use state::EngineState;
+use store_routes::{
+    candle_backfill_start, candle_backfill_status, candle_update_start, candle_update_status,
+    candles_read, historical_candles_read, investor_backfill_start, investor_backfill_status,
+    investor_update_start, us_candle_backfill_start, us_candle_backfill_status,
+    us_candle_deepen_start, us_candle_update_start, us_candle_update_status, us_master_collect,
+    us_nasdaq_parity,
+};
+use strategy_build::{build_custom_strategy_artifact, strategy_candidates};
+mod series_ledger_store;
+
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if option_env!("CARGO_BIN_NAME") == Some("core-engine-rust")
+        && args.first().is_some_and(|a| a == "--us-ticker-cleanup")
+    {
+        if let Err(error) = us_ticker_identity::migration::run(&args[1..]) {
+            eprintln!("TR-1 cleanup failed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if option_env!("CARGO_BIN_NAME") == Some("series-ledger-tool") {
+        std::process::exit(series_ledger_store::tool::run(std::env::args().skip(1)));
+    }
+    if option_env!("CARGO_BIN_NAME") == Some("series-ledger-reader") {
+        std::process::exit(series_ledger_store::logical_tool::run(
+            std::env::args().skip(1),
+        ));
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("core-engine Tokio runtime");
+    let exit_code = runtime.block_on(engine_main());
+    // Runtime shutdown requests cancellation of background async tasks. Blocking
+    // workers get only this bounded opportunity to finish; they are not joined
+    // indefinitely after a signal.
+    runtime.shutdown_timeout(SHUTDOWN_WAIT);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+}
+
+async fn engine_main() -> i32 {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    // Explicit offline checkpoint command cannot construct a transport/runtime.
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        // Offline projection command deliberately runs before EngineState/client
+        // construction. Reader-first rollout can validate and publish without
+        // starting candle workers or contacting any broker.
+        if args.len() == 2 && args[0] == "--reconcile-market-calendar" {
+            match data_integrity_ledger::reconcile_market_calendar(&args[1], chrono::Utc::now()) {
+                Ok(ledger) => println!(
+                    "{}",
+                    json!({"schema_version":ledger.schema_version,"entries":ledger.entries.len()})
+                ),
+                Err(error) => {
+                    tracing::error!("offline calendar reconcile failed: {error}");
+                    return 1;
+                }
+            }
+            return 0;
+        }
+
+        tracing::error!(
+            "unsupported command; expected no arguments for server"
+        );
+        return 2;
+    }
+
+    let started = std::time::Instant::now();
+    let (engine, ledger_startup) = EngineState::new_with_ledger_owner();
+    let root_admitted = ledger_startup.owner.is_some();
+    let ledger_startup = Arc::new(ledger_startup);
+    let state = Arc::new(engine);
+    if root_admitted {
+        if let Err(error) = candle_store::kis_reimport::operator::recover(&state.data_root) {
+            tracing::error!("reimport settlement recovery failed: {error:#}");
+            // Settlement alarms belong to the affected run, not root admission.
+        }
+    }
+    let ledger_writable = series_ledger_store::runtime_write(&state.data_root).is_ok();
+    // Migrate any legacy venue-less candle store → candle-store/krx/ before reads.
+    candle_store::migrate_legacy_layout(&state.data_root);
+    // Daily timestamp normalization already runs on each read/merge. Scanning
+    // all historical CSVs here adds no reader protection and delays readiness.
+    if ledger_writable {
+        candle_ingestion::bootstrap(state.clone());
+        coordinate_retry::spawn_dispatcher(state.clone());
+        // UC-3 W/M/Y 교정 intent 가 주말 창 큐에 남아 있으면 구동기를 다시 띄운다.
+        us_chart_reconcile::resume_weekend_intents(&state);
+    }
+    // Keep the candle store fresh: append new bars once a day (CANDLE_UPDATE_AT).
+    if ledger_writable {
+        let root = state.data_root.clone();
+        tokio::task::spawn_blocking(move || {
+            candle_store::cleanup_update_journals_at_startup(&root)
+        });
+        candle_store::spawn_daily_updater(state.clone());
+    }
+    // 미장 캔들 스토어 적재기 — ET 16:00 증분(EDT/EST 모두 KST 04~08 유휴창) +
+    // KST 05:30 야간 딥닝.
+    // **기본 OFF**(US_CANDLE_UPDATE_ENABLED). 단계적 배포에서 이 스위치가 마지막
+    // 단계라, 라이터를 배포해도 LS 전역 예산에 아무 영향이 없다.
+    if ledger_writable {
+        us_candle_store::spawn_daily_updater(state.clone());
+    }
+    // Keep the investor-flow store fresh: post-close t1702 재조회 병합 1회/일
+    // (INVESTOR_UPDATE_AT, 기본 16:40 — candle 업데이트와 pace() 예산 공유).
+    if root_admitted {
+        investor_flow_store::spawn_daily_updater(state.clone());
+    }
+    // Resume an incremental candle update interrupted by deploy/OOM/reboot. Its
+    // `_update.json` cursor advances after each coordinate settles (complete or
+    // isolated), so this resumes only a process-interrupted campaign. A data gap
+    // never pins the cursor; execution_settled and coverage_complete stay separate.
+    let update_checkpoint = candle_store::current_update_progress(&state.data_root);
+    if ledger_writable && update_checkpoint.running {
+        let venues = if update_checkpoint.venues.is_empty() {
+            candle_store::default_update_venues()
+        } else {
+            update_checkpoint.venues.clone()
+        };
+        let periods = if update_checkpoint.periods.is_empty() {
+            candle_store::parse_periods_arg(None)
+        } else {
+            update_checkpoint.periods.clone()
+        };
+        let throttle_ms = if update_checkpoint.throttle_ms == 0 {
+            250
+        } else {
+            update_checkpoint.throttle_ms
+        };
+        if candle_store::spawn_update(state.clone(), venues.clone(), periods.clone(), throttle_ms) {
+            info!(
+                "candle daily update: resuming interrupted run from checkpoint (venues={venues:?}, periods={periods:?}, throttle_ms={throttle_ms}, next={})",
+                update_checkpoint.next_key
+            );
+        }
+    }
+    // Auto-resume a deep backfill interrupted by a restart: the on-disk checkpoint
+    // still says running=true when the previous container died mid-run (deploy/OOM/
+    // reboot) — without this a multi-day run silently halts until someone re-POSTs
+    // /api/candles/backfill/start. A normal finish rewrites running=false, so a
+    // completed run never auto-starts. Re-spawn with the saved venues/periods/
+    // throttle; the shared RUNNING lock prevents a duplicate alongside a manual
+    // trigger or the daily updater.
+    let checkpoint = candle_store::current_progress(&state.data_root);
+    if ledger_writable && checkpoint.running {
+        let venues = if checkpoint.venues.is_empty() {
+            candle_store::parse_venues("krx,nxt")
+        } else {
+            checkpoint.venues.clone()
+        };
+        let periods = if checkpoint.periods.is_empty() {
+            candle_store::parse_periods_arg(None)
+        } else {
+            checkpoint.periods.clone()
+        };
+        let throttle_ms = if checkpoint.throttle_ms == 0 {
+            400
+        } else {
+            checkpoint.throttle_ms
+        };
+        // force=false: boot-resume continues from the checkpoint as before.
+        if candle_store::spawn_backfill(
+            state.clone(),
+            venues.clone(),
+            periods.clone(),
+            throttle_ms,
+            false,
+        ) {
+            info!(
+                "candle backfill: resuming interrupted run from checkpoint (venues={venues:?}, periods={periods:?}, throttle_ms={throttle_ms})"
+            );
+        }
+    }
+    // 미장 백필도 같은 규약으로 자동 재개한다. 국장과 달리 이 런은 **12,228종 규모라
+    // 며칠 단위**로 도는데, 컨테이너가 배포·OOM·재부팅으로 한 번만 죽어도 사람이
+    // 다시 POST 하기 전까지 조용히 멈춰 있었다(그때까지 이 재개 블록이 없었다).
+    // 정상 종료는 running=false 를 다시 쓰므로 완료된 run 이 되살아나지는 않는다.
+    //
+    // `minute_days` 는 진행 파일에 없다. 대신 저장된 `periods` 에 분봉 주기가 있으면
+    // "분봉 opt-in 이었다"로 읽는다 — 그 필드는 깊이가 아니라 게이트라서 값 자체는
+    // 복원할 필요가 없고, 깊이는 `resume_edate` 가 이어받는다.
+    let us_checkpoint = us_candle_store::current_progress(&state.data_root);
+    if ledger_writable && us_checkpoint.running {
+        let mut opts = us_candle_store::BackfillOptions::default();
+        if !us_checkpoint.periods.is_empty() {
+            opts.periods = us_checkpoint.periods.clone();
+        }
+        if opts
+            .periods
+            .iter()
+            .any(|p| candle_store::minute_ncnt(p).is_some())
+        {
+            // 분봉이 계획에 있었다는 사실만 되살린다(값은 게이트 용도).
+            opts.minute_days = opts.minute_days.max(1);
+        }
+        if us_checkpoint.budget_max > 0 {
+            opts.max_calls = us_checkpoint.budget_max;
+        }
+        // force=false: 완료 키는 건너뛰고 미완 키만 `resume_edate` 로 이어받는다.
+        let periods = opts.periods.clone();
+        let max_calls = opts.max_calls;
+        if us_candle_store::spawn_backfill(state.clone(), opts) {
+            info!(
+                "us candle backfill: resuming interrupted run from checkpoint (periods={periods:?}, max_calls={max_calls})"
+            );
+        }
+    }
+    // 미장 증분도 배포·OOM·재부팅으로 `_us_update.json.running=true`가 남으면
+    // 마지막으로 fsync된 회전 커서에서 멱등 재실행한다. 상태 파일은 백필과 분리돼
+    // 있어 양쪽의 periods/예산을 서로 덮어쓰지 않는다.
+    let us_update_checkpoint = us_candle_store::current_update_state(&state.data_root);
+    if ledger_writable
+        && (us_update_checkpoint.running
+            || us_candle_store::period_update_state(&state.data_root).resume_pending)
+    {
+        // 0은 NO_CALL_GUARD다. 크래시 재개라고 새 호출 상한을 발명하면 정상 실행과
+        // 재개 실행의 종료 계약이 달라지고, 폐기한 400콜 quota가 되살아난다.
+        let max_calls = us_update_checkpoint.budget_max;
+        // A pending period slice alone must not reopen an already settled D.
+        let trigger = if us_update_checkpoint.running || us_update_checkpoint.resume_pending {
+            "restart_daily"
+        } else {
+            "period_resume_after_daily"
+        };
+        if us_candle_store::spawn_update_with_trigger(state.clone(), max_calls, trigger) {
+            info!(
+                "us candle update: resuming interrupted run from durable cursor '{}' \
+                 (previous current='{}', max_calls={max_calls})",
+                us_update_checkpoint.cursor, us_update_checkpoint.current
+            );
+        }
+    }
+    // Investor-flow 백필도 동일하게 자동 재개: 컨테이너가 run 도중 죽으면 on-disk
+    // 체크포인트가 running=true 로 남는다. 정상 종료는 running=false 를 다시 쓰므로
+    // 완료된 run 이 재시작되는 일은 없다 (candle checkpoint resume 미러).
+    let inv_checkpoint = investor_flow_store::current_progress(&state.data_root);
+    if root_admitted && inv_checkpoint.running {
+        let venues = if inv_checkpoint.venues.is_empty() {
+            candle_store::parse_venues("krx")
+        } else {
+            inv_checkpoint.venues.clone()
+        };
+        let throttle_ms = if inv_checkpoint.throttle_ms == 0 {
+            200
+        } else {
+            inv_checkpoint.throttle_ms
+        };
+        let depth_days = if inv_checkpoint.depth_days <= 0 {
+            investor_flow_store::default_backfill_days()
+        } else {
+            inv_checkpoint.depth_days
+        };
+        if investor_flow_store::spawn_investor_backfill(
+            state.clone(),
+            venues.clone(),
+            throttle_ms,
+            depth_days,
+        ) {
+            info!(
+                "investor backfill: resuming interrupted run from checkpoint (venues={venues:?}, throttle_ms={throttle_ms}, depth_days={depth_days})"
+            );
+        }
+    }
+
+    let cors = CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_origin(Any)
+        .allow_headers(Any);
+
+    let app = Router::new()
+        .merge(us_session_authority::routes(state.data_root.clone()))
+        .route("/health/live", get(health_live))
+        .route("/health/ready", get(health_ready))
+        .route("/api/health", get(health))
+        .route("/api/market-calendar", get(market_calendar))
+        .route("/metrics", get(metrics))
+        .route("/api/strategy/parse", post(parse_strategy))
+        .route("/api/strategy/validate", post(validate_strategy))
+        .route("/api/strategy/build", post(build_strategy))
+        .route("/api/strategy/preview", post(preview_strategy))
+        .route("/api/backtest/run", post(backtest_run))
+        .route("/api/backtest/jobs", get(backtest_jobs))
+        .route("/api/backtest/compare", post(backtest_compare))
+        .route("/api/backtest/:job_id/status", get(backtest_status))
+        .route("/api/backtest/:job_id/result", get(backtest_result))
+        .route(
+            "/api/backtest/:job_id/factsheet.pdf",
+            get(backtest_factsheet),
+        )
+        .route("/api/backtest/:job_id", delete(backtest_delete))
+        .route("/api/symbols/collect", post(symbols_collect))
+        .route("/api/candles/backfill/start", post(candle_backfill_start))
+        .route("/api/candles/backfill/status", get(candle_backfill_status))
+        .route("/api/candles/update", post(candle_update_start))
+        .route("/api/candles/update/status", get(candle_update_status))
+        .route(
+            "/api/candles/ingestion/status",
+            get(candle_ingestion::status_handler),
+        )
+        .route(
+            "/api/candles/ingestion/summary",
+            get(ingestion_observability::summary_http_handler),
+        )
+        .route(
+            "/api/candles/ingestion/requests",
+            get(ingestion_observability::requests_handler),
+        )
+        .route(
+            "/api/candles/ingestion/coordinates",
+            get(ingestion_observability::coordinates_handler),
+        )
+        .route(
+            "/api/candles/ingestion/expected-coordinates",
+            get(ingestion_coordinates::handler),
+        )
+        .route(
+            "/api/candles/ingestion/registrations",
+            post(candle_ingestion::registration_handler),
+        )
+        .route(
+            "/internal/candles/auxiliary-visibility",
+            post(backtest_api::auxiliary_visibility),
+        )
+        .route(
+            "/internal/candles/ingestion/store-misses",
+            post(candle_ingestion::store_miss_handler),
+        )
+        .route(
+            "/internal/candles/ingestion/integrity-recollection",
+            post(candle_ingestion::integrity_recollection_handler),
+        )
+        .route(
+            "/internal/candles/ingestion/control/:action",
+            post(candle_ingestion::control_handler),
+        )
+        .route(
+            "/internal/candles/ingestion/period-reset/:action",
+            post(candle_store::period_reset::operator::post_handler)
+                .get(candle_store::period_reset::operator::get_handler),
+        )
+        .route(
+            "/internal/candles/ingestion/reimport/:action",
+            post(candle_store::kis_reimport::operator::post_handler)
+                .get(candle_store::kis_reimport::operator::get_handler),
+        )
+        .route(
+            "/internal/candles/ingestion/coordinate-retries",
+            post(coordinate_retry::post_handler),
+        )
+        .route(
+            "/internal/candles/ingestion/coordinate-retries/:retry_id",
+            get(coordinate_retry::get_handler),
+        )
+        .route(
+            "/internal/candle-ingestion/dq/us/:symbol",
+            get(candle_ingestion::dq_us_requery_handler),
+        )
+        .route(
+            "/internal/candle-ingestion/dq/kr/:symbol",
+            get(candle_ingestion::dq_kr_requery_handler),
+        )
+        .route(
+            "/internal/candle-ingestion/dq/index-us/:symbol",
+            get(candle_ingestion::dq_index_us_requery_handler),
+        )
+        .route(
+            "/api/candles/history/:asset/:market/:symbol",
+            get(historical_candles_read),
+        )
+        .route("/api/candles/:code", get(candles_read))
+        // 미장 캔들 스토어(candle-store/us/{period}/{SYMBOL}.csv) — 국장 라우트 미러.
+        // 읽기 엔드포인트를 따로 두지 않는다: 차트는 기존
+        // `/api/ls/overseas/candles/:symbol` 이 스토어를 먼저 읽고 오늘만 LS 를 부른다.
+        .route(
+            "/api/us-candles/backfill/start",
+            post(us_candle_backfill_start),
+        )
+        .route(
+            "/api/us-candles/backfill/status",
+            get(us_candle_backfill_status),
+        )
+        .route("/api/us-candles/update", post(us_candle_update_start))
+        .route(
+            "/api/us-candles/update/status",
+            get(us_candle_update_status),
+        )
+        .route("/api/us-candles/deepen", post(us_candle_deepen_start))
+        // 미장 전종목 명단 — KIS 정적 마스터 3파일(무인증·무유량). 국장
+        // `/api/symbols/collect` 미러이며 LS 게이트를 지나지 않는다.
+        .route("/api/us-symbols/collect", post(us_master_collect))
+        // Official Nasdaq Trader parity audit. This never promotes the current
+        // KIS public-master manifest until every parity/LS-subscription gate passes.
+        .route("/api/us-symbols/nasdaq-parity", post(us_nasdaq_parity))
+        // 투자자 매매동향 스토어(t1702 일별 축적) — candle backfill 라우트 미러.
+        .route(
+            "/api/investor-flow/backfill/start",
+            post(investor_backfill_start),
+        )
+        .route(
+            "/api/investor-flow/backfill/status",
+            get(investor_backfill_status),
+        )
+        .route(
+            "/api/investor-flow/update/start",
+            post(investor_update_start),
+        )
+        // 미장(해외주식) 차트 — LS g3203(N분)/g3204(일주월년). 기존 KIS 해외 차트
+        // 경로와 **나란히** 추가되는 새 경로다(프론트 전환은 다음 라운드).
+        // 게이트웨이가 LS 를 직접 부르면 core-engine 백필과 계정 단위 초당1을
+        // 다투므로(gateway ls/client.go 에는 pace 게이트가 없다) 반드시 여기 경유.
+        .route("/api/ls/overseas/candles/:symbol", get(ls_overseas_candles))
+        .layer(middleware::from_fn(http_error::normalize_http_errors))
+        .layer(cors)
+        .layer(axum::Extension(ledger_startup))
+        .with_state(state.clone());
+
+    let port: u16 = std::env::var("PORT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2998);
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!("core-engine listener bind failed on {addr}: {error}");
+            return 1;
+        }
+    };
+    info!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "core-engine listening on {addr}"
+    );
+    // Only initial projection of a store without a checkpoint may scan history,
+    // after the socket opens. Its status never gates process-local readiness.
+    if root_admitted {
+        tokio::task::spawn_blocking(move || data_integrity_ledger::bootstrap(state));
+    }
+    let sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(signal) => signal,
+        Err(error) => {
+            tracing::error!("core-engine SIGTERM registration failed: {error}");
+            return 1;
+        }
+    };
+    let outcome = serve_until_shutdown(listener, app, termination_signal(sigterm)).await;
+    let exit_code = outcome.exit_code();
+    match outcome {
+        ServeExit::Graceful => {
+            info!("core-engine HTTP connections drained after termination signal");
+        }
+        ServeExit::Unexpected(result) => {
+            tracing::error!(?result, "core-engine HTTP listener terminated unexpectedly");
+        }
+        ServeExit::DrainTimeout => {
+            tracing::error!("core-engine HTTP drain exceeded 10 s shutdown deadline");
+        }
+    }
+    exit_code
+}
+
+enum ServeExit {
+    Graceful,
+    Unexpected(std::io::Result<()>),
+    DrainTimeout,
+}
+
+impl ServeExit {
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::Graceful => 0,
+            Self::Unexpected(_) | Self::DrainTimeout => 1,
+        }
+    }
+}
+
+async fn termination_signal(mut sigterm: tokio::signal::unix::Signal) {
+    tokio::select! {
+        _ = sigterm.recv() => info!("core-engine received SIGTERM"),
+        result = tokio::signal::ctrl_c() => match result {
+            Ok(()) => info!("core-engine received SIGINT"),
+            Err(error) => {
+                tracing::error!("core-engine SIGINT registration failed: {error}; awaiting SIGTERM");
+                sigterm.recv().await;
+                info!("core-engine received SIGTERM");
+            }
+        },
+    }
+}
+
+async fn serve_until_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    shutdown: F,
+) -> ServeExit
+where
+    F: Future<Output = ()>,
+{
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = stopped.await;
+    });
+    finish_server(async move { server.await }, shutdown, stop).await
+}
+
+async fn finish_server<S, F>(
+    server: S,
+    shutdown: F,
+    stop: tokio::sync::oneshot::Sender<()>,
+) -> ServeExit
+where
+    S: Future<Output = std::io::Result<()>>,
+    F: Future<Output = ()>,
+{
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => ServeExit::Unexpected(result),
+        () = shutdown => {
+            let _ = stop.send(());
+            match tokio::time::timeout(SHUTDOWN_WAIT, &mut server).await {
+                Ok(Ok(())) => ServeExit::Graceful,
+                Ok(Err(error)) => ServeExit::Unexpected(Err(error)),
+                Err(_) => ServeExit::DrainTimeout,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shutdown_future_drains_and_exits_zero() {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = async move {
+            stopped.await.unwrap();
+            Ok(())
+        };
+        let (signal, received) = tokio::sync::oneshot::channel();
+        signal.send(()).unwrap();
+        let outcome = finish_server(server, async move { received.await.unwrap() }, stop).await;
+        assert_eq!(outcome.exit_code(), 0);
+    }
+
+    #[tokio::test]
+    async fn unexpected_listener_completion_exits_nonzero() {
+        let (stop, _stopped) = tokio::sync::oneshot::channel();
+        let outcome = finish_server(async { Ok(()) }, std::future::pending::<()>(), stop).await;
+        assert_eq!(outcome.exit_code(), 1);
+    }
+}
+
+async fn health() -> Json<Value> {
+    health_payload("healthy")
+}
+
+#[derive(Debug, Deserialize)]
+struct MarketCalendarQuery {
+    market: String,
+    venue: Option<String>,
+    date: String,
+}
+
+// Read-only by construction: the query walks the canonical ledger and retained
+// local proof files. It never invokes a provider or schedules a refresh.
+async fn market_calendar(
+    State(state): State<Arc<EngineState>>,
+    Query(query): Query<MarketCalendarQuery>,
+) -> impl IntoResponse {
+    let data_root = state.data_root.clone();
+    let now = chrono::Utc::now();
+    match tokio::task::spawn_blocking(move || market_calendar_response(&data_root, &query, now)).await {
+        Ok(response) => response,
+        Err(error) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status":"error","reason":"calendar_reader_unavailable","message":error.to_string()})),
+        ).into_response(),
+    }
+}
+
+// The HTTP mapping stays separate from EngineState construction so acceptance
+// tests exercise real JSON/status responses without startup or provider effects.
+fn market_calendar_response(
+    data_root: &str,
+    query: &MarketCalendarQuery,
+    now: chrono::DateTime<chrono::Utc>,
+) -> axum::response::Response {
+    match data_integrity_ledger::query_market_calendar(data_root, &query.market, query.venue.as_deref(), &query.date, now) {
+        Ok(response) => (axum::http::StatusCode::OK, Json(json!(response))).into_response(),
+        Err(error) if error.to_string().starts_with("invalid_request:") => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"status":"error","reason":error.to_string()})),
+        )
+            .into_response(),
+        Err(error) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status":"error","reason":"calendar_reader_unavailable","message":error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+// Track 12: readiness remains process-local. Coordinator/context failures are
+// enforced at their actual call boundaries and aggregated by API Gateway;
+// duplicating those probes here would introduce a startup dependency cycle.
+async fn health_live() -> Json<Value> {
+    health_payload("live")
+}
+
+async fn health_ready(
+    axum::Extension(ledger): axum::Extension<Arc<series_ledger_store::Startup>>,
+) -> axum::response::Response {
+    let mut payload = health_payload("ready").0;
+    payload["calendar_reader"] = tokio::task::spawn_blocking(calendar_contract::readiness)
+        .await
+        .unwrap_or_else(|error| json!({"status":"unavailable","reason":error.to_string()}));
+    payload["store_migration"] = json!(data_integrity_ledger::store_migration_status());
+    health_ready_response(payload, &ledger)
+}
+
+fn health_ready_response(
+    mut payload: Value,
+    ledger: &series_ledger_store::Startup,
+) -> axum::response::Response {
+    payload["series_ledger"] = ledger.readiness();
+    let ready = payload["series_ledger"]["ready"] == true;
+    if !ready {
+        payload["status"] = json!("not_ready");
+    }
+    let status = if ready {
+        axum::http::StatusCode::OK
+    } else {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(payload)).into_response()
+}
+
+fn health_payload(status: &str) -> Json<Value> {
+    Json(json!({
+        "status": status,
+        "service": "core-engine-rust",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+async fn metrics() -> impl IntoResponse {
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        observability::render(),
+    )
+}
+
+#[derive(Deserialize)]
+struct YamlBody {
+    yaml: Option<String>,
+}
+
+async fn parse_strategy(body: String) -> Json<Value> {
+    let yaml = extract_yaml(&body);
+    match parser::parse_yaml_str(&yaml) {
+        Ok(s) => Json(json!({"status": "success", "strategy": s})),
+        Err(e) => Json(json!({"status": "error", "message": e.to_string()})),
+    }
+}
+
+// P5-s: WTS 실행 차단으로 미사용 — 사용자 결정 D9 구조 가지치기 때 제거
+
+// P5-s: WTS 실행 차단으로 미사용 — 사용자 결정 D9 구조 가지치기 때 제거
+
+async fn validate_strategy(body: String) -> Json<Value> {
+    let yaml = extract_yaml(&body);
+    match parser::parse_yaml_str(&yaml) {
+        Ok(s) => Json(json!({"status": "success", "report": parser::validate(&s)})),
+        Err(e) => Json(json!({"status": "error", "message": e.to_string()})),
+    }
+}
+
+fn strategy_preview_raw_cache_key(session: &str, code: &str, timeframe: &str) -> String {
+    format!(
+        "preview-raw::{}",
+        series_fetch::session_candle_cache_key(session, code, timeframe)
+    )
+}
+
+/// N13-R3d/R3e: the preview's reuse of the shared trading key. Confirmed
+/// (daily-or-longer) series are reused only while the physical generation of
+/// their proof-bearing load is current (metadata/WAL, no CSV read); untagged,
+/// changed or conflicted values are misses. Intraday values carry today's live
+/// merge, have no single history generation and keep the previous lookup.
+fn preview_shared_candles(
+    candles: &candle::CandleStore,
+    cache_key: &str,
+    daily_or_longer: bool,
+) -> Vec<candle::Candle> {
+    if daily_or_longer {
+        candles
+            .get_proven(cache_key)
+            .map(|(cached, _)| cached.to_vec())
+            .unwrap_or_default()
+    } else {
+        candles
+            .get(cache_key)
+            .map(|cached| cached.to_vec())
+            .unwrap_or_default()
+    }
+}
+
+fn cache_strategy_preview_raw(
+    candles: &candle::CandleStore,
+    session: &str,
+    code: &str,
+    timeframe: &str,
+    stored: Vec<candle::Candle>,
+) -> Result<(), candle_cache_budget::CacheBudgetError> {
+    candles.put(
+        &strategy_preview_raw_cache_key(session, code, timeframe),
+        stored,
+    )
+}
+
+// P5-s: WTS 실행 차단으로 미사용 — 사용자 결정 D9 구조 가지치기 때 제거
+
+#[derive(Debug, Deserialize)]
+struct BuildRequest {
+    name: String,
+    buy_condition: String,
+    #[serde(default)]
+    sell_condition: Option<String>,
+}
+
+async fn build_strategy(Json(req): Json<BuildRequest>) -> Json<Value> {
+    match build_custom_strategy_artifact(
+        &req.name,
+        &req.buy_condition,
+        req.sell_condition.as_deref(),
+    ) {
+        Ok(artifact) => Json(json!({
+            "status": "success",
+            "message": format!("전략 생성 완료: {}", artifact.file_name),
+            "strategy_name": artifact.name,
+            "strategy_id": artifact.strategy_id,
+            "file_name": artifact.file_name,
+            "buy_dsl": artifact.buy_dsl,
+            "sell_dsl": artifact.sell_dsl,
+            "required_days": artifact.required_days,
+            "yaml": artifact.yaml,
+        })),
+        Err(message) => Json(json!({
+            "status": "error",
+            "message": format!("전략 생성 실패: {message}"),
+        })),
+    }
+}
+
+async fn preview_strategy(Json(req): Json<BuildRequest>) -> Json<Value> {
+    match build_custom_strategy_artifact(
+        &req.name,
+        &req.buy_condition,
+        req.sell_condition.as_deref(),
+    ) {
+        Ok(artifact) => Json(json!({
+            "status": "success",
+            "yaml": artifact.yaml,
+            "required_days": artifact.required_days,
+            "buy_dsl": artifact.buy_dsl,
+            "sell_dsl": artifact.sell_dsl,
+            "strategy_id": artifact.strategy_id,
+        })),
+        Err(message) => Json(json!({
+            "status": "error",
+            "message": message,
+        })),
+    }
+}
+
+async fn symbols_collect(State(state): State<Arc<EngineState>>) -> Json<Value> {
+    let path = PathBuf::from(&state.data_root).join("shared/catalog/kr/symbols.json");
+    match master::collect_domestic(&path).await {
+        Ok(result) => Json(result),
+        Err(error) => Json(json!({
+            "status": "error", "message": error.to_string(), "kept_existing": true,
+        })),
+    }
+}
+
+fn extract_yaml(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<YamlBody>(body) {
+        if let Some(t) = v.yaml {
+            return t;
+        }
+    }
+    body.to_string()
+}
+
+pub(crate) fn new_backtest_job_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("bt-{nanos}")
+}
+
+pub(crate) fn load_strategy_doc(
+    state: &EngineState,
+    id: &str,
+) -> anyhow::Result<parser::KisStrategy> {
+    for path in strategy_candidates(&state.data_root, id) {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            return parser::parse_yaml_str(&raw).map_err(|e| anyhow::anyhow!(e.to_string()));
+        }
+    }
+    anyhow::bail!("strategy not found: {}", id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn n13_f1_preview_raw_stays_displayable_but_is_typed_unavailable_to_watchbot() {
+        let store = candle::CandleStore::new();
+        let raw_preview = vec![candle::Candle::new(1, 10.0, 11.0, 9.0, 10.5, 100.0)];
+
+        cache_strategy_preview_raw(&store, "J", "005930", "1d", raw_preview.clone()).unwrap();
+
+        assert_eq!(
+            store
+                .get(&strategy_preview_raw_cache_key("J", "005930", "1d"))
+                .map(|candles| candles.to_vec()),
+            Some(raw_preview),
+            "preview 전용 키에서는 raw 표시 봉을 계속 읽을 수 있어야 한다"
+        );
+        assert!(
+            store
+                .get(&series_fetch::session_candle_cache_key("J", "005930", "1d"))
+                .is_none(),
+            "raw preview가 proof-bearing 거래 키를 채우면 안 된다"
+        );
+
+    }
+
+    fn r3e_preview_state(root: &std::path::Path) -> Arc<EngineState> {
+        Arc::new(EngineState {
+            candles: candle::CandleStore::new(),
+            historical_candles: historical_reader::HistoricalCandleCache::new(),
+            fundamentals: fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap(),
+            ),
+            data_root: root.to_str().unwrap().into(),
+            gateway_internal_url: "http://127.0.0.1:9".into(),
+
+            backtest_jobs: backtester::JobStore::new(),
+
+        })
+    }
+
+    /// N13-R3e: the preview's shared trading-key hit for a confirmed series
+    /// is reused only under a current physical generation; a miss drops to
+    /// the existing display-only raw path (exception 8) or the proven loader.
+    #[tokio::test]
+    async fn n13_f3_r3e_preview_shared_cache_revalidates_generation() {
+        let root = std::env::temp_dir().join(format!("n13-r3e-preview-{}", candle_wal::tx_id()));
+        std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
+        std::fs::create_dir_all(root.join("candle-store/krx/D")).unwrap();
+        let today = chrono::Utc::now()
+            .with_timezone(&util::kst_offset())
+            .date_naive();
+        let previous = today.pred_opt().unwrap();
+        let entries = vec![
+            candle_expectations::tests::ordinary("kr", "krx", previous),
+            candle_expectations::tests::entry(
+                "kr",
+                "krx",
+                today,
+                candle_expectations::CalendarState::ConfirmedClosed,
+            ),
+        ];
+        std::fs::write(
+            root.join("shared/market-calendar/market-ledger.json"),
+            serde_json::to_vec(&json!({
+                "schema_version": 2,
+                "generated_at": chrono::Utc::now().to_rfc3339(),
+                "entries": entries,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let required = previous.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let first = required - 500 * 86_400;
+        let path = root.join("candle-store/krx/D/005930.csv");
+        let rows =
+            |close: &str| format!("{first},90,90,90,90,10\n{required},{close},130,80,{close},10\n");
+        let key = series_fetch::session_candle_cache_key("J", "005930", "1d");
+        let raw_key = strategy_preview_raw_cache_key("J", "005930", "1d");
+        let seed = |state: &EngineState| {
+            let (candles, generation) = series_fetch::fetch_candles_for_session_at_tagged(
+                state,
+                "005930",
+                "1d",
+                "J",
+                chrono::Utc::now(),
+            )
+            .unwrap();
+            state.candles.put_proven(&key, candles, generation).unwrap();
+        };
+        std::fs::write(&path, rows("100")).unwrap();
+        let state = r3e_preview_state(&root);
+        seed(&state);
+
+        assert!(!preview_shared_candles(&state.candles, &key, true).is_empty());
+        assert!(state.candles.get(&raw_key).is_none());
+        std::fs::write(&path, rows("125.5")).unwrap();
+        assert!(preview_shared_candles(&state.candles, &key, true).is_empty());
+        assert!(state.candles.get_proven(&key).is_none());
+        let state = r3e_preview_state(&root);
+        seed(&state);
+        let marker = path.with_extension("csv.recovery-conflict");
+        std::fs::write(&marker, "isolated").unwrap();
+        assert!(preview_shared_candles(&state.candles, &key, true).is_empty());
+        assert!(state.candles.get(&raw_key).is_none());
+        std::fs::remove_file(&marker).unwrap();
+        let state = r3e_preview_state(&root);
+        state.candles.put(&key, vec![candle::Candle::new(required, 1.0, 1.0, 1.0, 1.0, 1.0)]).unwrap();
+        assert!(preview_shared_candles(&state.candles, &key, true).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn standard_health_payloads_preserve_the_legacy_service_shape() {
+        for status in ["live", "ready", "healthy"] {
+            let payload = health_payload(status).0;
+            assert_eq!(payload["status"], status);
+            assert_eq!(payload["service"], "core-engine-rust");
+        }
+    }
+
+    #[test]
+    fn build_custom_strategy_artifact_generates_yaml_only() {
+        let artifact = build_custom_strategy_artifact(
+            "골든 크로스",
+            "ma(5) crosses_above ma(20)",
+            Some("ma(5) crosses_below ma(20)"),
+        )
+        .expect("artifact");
+        assert_eq!(artifact.strategy_id, "custom_builder");
+        assert!(artifact.yaml.contains("cross_above"));
+        assert!(artifact.required_days >= 30);
+    }
+
+    #[test]
+    fn strategy_candidates_supports_legacy_custom_prefix() {
+        let candidates = strategy_candidates("/tmp/data", "custom:mean_reversion");
+        let rendered = candidates
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        assert!(rendered
+            .iter()
+            .any(|path| path.contains("custom_mean_reversion.kis.yaml")));
+    }
+
+    #[test]
+    fn backtest_run_request_accepts_strategy_id_payloads() {
+        let request: BacktestRunRequest = serde_json::from_value(json!({
+            "strategy_id": "sma_crossover",
+            "symbols": ["005930"],
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "initial_capital": 10000000
+        }))
+        .expect("preset payload should deserialize");
+
+        assert_eq!(request.strategy_id, "sma_crossover");
+        assert!(request.yaml_content.is_empty());
+        assert_eq!(request.symbols, vec!["005930"]);
+        assert_eq!(request.interval, "1d");
+    }
+
+    #[test]
+    fn backtest_run_request_accepts_yaml_payloads() {
+        let request: BacktestRunRequest = serde_json::from_value(json!({
+            "yaml_content": "version: v1",
+            "symbols": ["005930"],
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "initial_capital": 10000000
+        }))
+        .expect("yaml payload should deserialize");
+
+        assert!(request.strategy_id.is_empty());
+        assert_eq!(request.yaml_content, "version: v1");
+        assert_eq!(request.symbols, vec!["005930"]);
+        assert_eq!(request.interval, "1d");
+    }
+
+    #[test]
+    fn backtest_run_request_accepts_explicit_interval() {
+        let request: BacktestRunRequest = serde_json::from_value(json!({
+            "strategy_id": "sma_crossover",
+            "symbols": ["005930"],
+            "start_date": "2024-01-01",
+            "end_date": "2024-12-31",
+            "interval": "15m",
+            "initial_capital": 10000000
+        }))
+        .expect("interval payload should deserialize");
+
+        assert_eq!(request.interval, "15m");
+    }
+
+    #[test]
+    fn live_only_builder_and_saved_strategy_shapes() {
+        let builder_state = json!({
+            "algorithm": {"graph": {
+                "entryTrigger": "bar_close",
+                "entrypoints": [
+                    {"id": "on_bar", "trigger": "bar_close"},
+                    {"id": "on_fill", "trigger": "order_fill"}
+                ],
+                "nodes": [
+                    {"id": "on_bar", "kind": "trigger", "data": {"trigger": "bar_close"}},
+                    {"id": "on_fill", "kind": "trigger", "data": {"trigger": "order_fill"}}
+                ],
+                "edges": []
+            }}
+        });
+        let builder_plan =
+            graph_runtime::model::build_plan_from_builder_state(&builder_state, &std::collections::BTreeMap::new())
+                .expect("builder state")
+                .expect("builder graph");
+        assert_eq!(graph_runtime::model::live_only_entry_triggers(&builder_plan), vec!["order_fill"]);
+        let saved_yaml = r#"
+metadata:
+  name: "Saved live strategy"
+strategy:
+  id: saved_live_strategy
+  graph:
+    entry_trigger: quote_tick
+    nodes:
+      - id: on_quote
+        kind: trigger
+        title: Quote
+        data: { trigger: quote_tick }
+    edges: []
+"#;
+        let saved = parser::parse_yaml_str(saved_yaml).expect("saved strategy yaml");
+        let saved_plan = graph_runtime::model::build_plan_from_strategy(&saved, &std::collections::BTreeMap::new())
+            .expect("saved strategy")
+            .expect("saved graph");
+        assert_eq!(graph_runtime::model::live_only_entry_triggers(&saved_plan), vec!["quote_tick"]);
+    }
+}

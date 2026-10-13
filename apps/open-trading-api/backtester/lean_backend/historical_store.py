@@ -1,0 +1,350 @@
+"""LEAN confirmed-history provider for the canonical candle store.
+
+P4b makes this the only market-history reader used by the LEAN service. Files
+are the headerless ``ts,o,h,l,c,v`` E1 contract; a missing/short range is
+reported to the ingestion queue and raised, never replaced by a DB cache or a
+broker chart call. Reusing LEAN's writable cache was rejected because it creates
+a second history authority and hides partial coverage.
+N7-D: Read both legacy six-column and v2 ten-column rows. Restrict numeric
+parsing to OHLCV so provenance columns cannot hide valid history.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from kis_backtest.models.market_data import Bar, IndexBar
+
+DAILY_TIMEFRAMES = {"D", "W", "M", "Y"}
+KST = ZoneInfo("Asia/Seoul")
+ET = ZoneInfo("America/New_York")
+INDEX_SYMBOLS = {
+    ("krx", "kospi"): "001",
+    ("krx", "0001"): "001",
+    ("krx", "kosdaq"): "301",
+    ("krx", "1001"): "301",
+    ("krx", "kospi200"): "101",
+    ("krx", "2001"): "101",
+    ("us", "spx"): "SPI@SPX",
+    ("us", "comp"): "NAS@IXIC",
+    ("us", "dji"): "DJI@DJI",
+}
+
+
+class CandleStoreError(RuntimeError):
+    """Base error for checked historical reads."""
+
+
+@dataclass(frozen=True)
+class CandleStoreRangeError(CandleStoreError):
+    asset: str
+    market: str
+    symbol: str
+    timeframe: str
+    start_date: date
+    end_date: date
+    request_id: str | None = None
+
+    def __str__(self) -> str:
+        request = f"; backfill={self.request_id}" if self.request_id else ""
+        return (
+            f"candle-store range insufficient for "
+            f"{self.asset}:{self.market}:{self.symbol}:{self.timeframe} "
+            f"({self.start_date}..{self.end_date}){request}"
+        )
+
+
+class CandleStoreDataError(CandleStoreError):
+    """Raised when a canonical file violates the six-column integrity contract."""
+
+
+def _safe_component(raw: str) -> str:
+    value = raw.strip()
+    if (
+        not value
+        or ".." in value
+        or any(
+            not (char.isascii() and (char.isalnum() or char in "-_@."))
+            for char in value
+        )
+    ):
+        raise CandleStoreDataError(f"unsafe candle-store component: {raw!r}")
+    return value
+
+
+def normalize_timeframe(raw: str) -> str:
+    value = raw.strip()
+    lowered = value.lower()
+    return {
+        "d": "D",
+        "1d": "D",
+        "w": "W",
+        "1w": "W",
+        "m": "M",
+        "1mo": "M",
+        "y": "Y",
+        "1y": "Y",
+    }.get(lowered, lowered)
+
+
+def map_index_symbol(market: str, raw: str) -> str:
+    market_key = market.strip().lower()
+    symbol_key = raw.strip().lower()
+    return _safe_component(
+        INDEX_SYMBOLS.get((market_key, symbol_key), raw.strip().upper())
+    )
+
+
+class HistoricalCandleStore:
+    def __init__(
+        self,
+        data_root: Path,
+        core_engine_url: str,
+        *,
+        timeout: float = 10.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.root = data_root / "candle-store"
+        self.core_engine_url = core_engine_url.rstrip("/")
+        self.timeout = timeout
+        self.transport = transport
+
+    async def domestic_period_timestamps(self, timeframe, labels, start, end):
+        """Use replay's proven calendar clock; an unavailable authority fails closed."""
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
+                response = await client.post(
+                    f'{self.core_engine_url}/internal/candles/auxiliary-visibility',
+                    json=dict(timeframe=timeframe, labels=labels,
+                              start_date=start.isoformat(), end_date=end.isoformat()))
+            response.raise_for_status()
+            stamps = {int(k): int(v) for k, v in response.json()['timestamps'].items()}
+            if any(k not in labels or v < k for k, v in stamps.items()):
+                raise ValueError('invalid source visibility response')
+            return stamps
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CandleStoreError('SERIES_INPUT_UNAVAILABLE: domestic period calendar visibility') from exc
+
+    async def fetch_equity(
+        self,
+        *,
+        market: str,
+        symbol: str,
+        timeframe: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[Bar]:
+        market = market.strip().lower()
+        physical = normalize_timeframe(timeframe)
+        normalized_symbol = _safe_component(
+            symbol.strip().upper().removeprefix("A")
+            if market == "krx"
+            else symbol.strip().upper()
+        )
+        return await self._fetch(
+            asset="equity_kr" if market == "krx" else "equity_us",
+            market=market,
+            symbol=normalized_symbol,
+            timeframe=physical,
+            start_date=start_date,
+            end_date=end_date,
+            index=False,
+        )
+
+    async def fetch_index(
+        self,
+        *,
+        market: str,
+        symbol: str,
+        timeframe: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[IndexBar]:
+        market = market.strip().lower()
+        physical = normalize_timeframe(timeframe)
+        mapped = map_index_symbol(market, symbol)
+        if market == 'us' and physical == 'Y':
+            from .index_year import read_years, require_coverage
+            if symbol not in ('spx', 'comp', 'dji'):
+                raise CandleStoreError(f'SERIES_TARGET_UNSUPPORTED: {symbol}')
+            try:
+                rows = read_years(self.root / 'index' / 'us' / 'M' / f'{mapped}.csv',
+                                  int(datetime.now(UTC).timestamp()))
+                require_coverage((row['ts'] for row in rows), start_date, end_date)
+            except ValueError as exc:
+                raise CandleStoreError(str(exc)) from exc
+            return [IndexBar(time=datetime.fromtimestamp(r['ts'], UTC).replace(tzinfo=None),
+                             **dict(zip(('open', 'high', 'low', 'close', 'volume'), r['ohlcv'])))
+                    for r in rows if start_date.year <= datetime.fromtimestamp(r['ts'], UTC).year <= end_date.year]
+        bars = await self._fetch(
+            asset="index_kr" if market == "krx" else "index_us",
+            market=market,
+            symbol=mapped,
+            timeframe=physical,
+            start_date=start_date,
+            end_date=end_date,
+            index=True,
+        )
+        return [
+            IndexBar(
+                time=bar.time,
+                open=bar.open,
+                high=bar.high,
+                low=bar.low,
+                close=bar.close,
+                volume=bar.volume,
+            )
+            for bar in bars
+        ]
+
+    async def _fetch(
+        self,
+        *,
+        asset: str,
+        market: str,
+        symbol: str,
+        timeframe: str,
+        start_date: date,
+        end_date: date,
+        index: bool,
+    ) -> list[Bar]:
+        if start_date > end_date:
+            raise CandleStoreDataError("candle-store start_date is after end_date")
+        market = _safe_component(market)
+        timeframe = _safe_component(timeframe)
+        symbol = _safe_component(symbol)
+        path = self.root
+        if index:
+            path = path / "index"
+        path = path / market / timeframe / f"{symbol}.csv"
+        if not path.is_file() or path.stat().st_size == 0:
+            await self._raise_range(
+                asset, market, symbol, timeframe, start_date, end_date
+            )
+
+        zone = self._wall_zone(market, timeframe)
+        bars: list[Bar] = []
+        previous_ts: int | None = None
+        if path.with_suffix(".csv.recovery-conflict").exists():
+            raise CandleStoreDataError(f"{path}: recovery_conflict")
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            await self._raise_range(
+                asset, market, symbol, timeframe, start_date, end_date
+            )
+            raise AssertionError("unreachable")
+        for line_number, line in enumerate(lines, start=1):
+            columns = line.split(",")
+            if len(columns) not in (6, 10):
+                raise CandleStoreDataError(f"{path}:{line_number}: expected 6 or 10 columns")
+            try:
+                ts = int(columns[0])
+                values = [float(value) for value in columns[1:6]]
+            except ValueError as exc:
+                raise CandleStoreDataError(
+                    f"{path}:{line_number}: non-numeric row"
+                ) from exc
+            if ts <= 0 or previous_ts is not None and ts <= previous_ts:
+                raise CandleStoreDataError(
+                    f"{path}:{line_number}: timestamp_not_strictly_increasing"
+                )
+            if not all(math.isfinite(value) for value in values):
+                raise CandleStoreDataError(f"{path}:{line_number}: non-finite OHLCV")
+            previous_ts = ts
+            instant = datetime.fromtimestamp(ts, UTC)
+            wall = (
+                instant.replace(tzinfo=None)
+                if timeframe in DAILY_TIMEFRAMES
+                else instant.astimezone(zone).replace(tzinfo=None)
+            )
+            bars.append(
+                Bar(
+                    time=wall,
+                    open=values[0],
+                    high=values[1],
+                    low=values[2],
+                    close=values[3],
+                    volume=values[4],
+                )
+            )
+
+        slack = timedelta(days={"W": 10, "M": 35, "Y": 366}.get(timeframe, 4))
+        if (
+            not bars
+            or bars[0].time.date() > start_date + slack
+            or bars[-1].time.date() < end_date - slack
+        ):
+            await self._raise_range(
+                asset, market, symbol, timeframe, start_date, end_date
+            )
+        selected = [bar for bar in bars if start_date <= bar.time.date() <= end_date]
+        if not selected:
+            await self._raise_range(
+                asset, market, symbol, timeframe, start_date, end_date
+            )
+        return selected
+
+    @staticmethod
+    def _wall_zone(market: str, timeframe: str) -> ZoneInfo:
+        if timeframe in DAILY_TIMEFRAMES:
+            return ZoneInfo("UTC")
+        return ET if market == "us" else KST
+
+    async def _raise_range(
+        self,
+        asset: str,
+        market: str,
+        symbol: str,
+        timeframe: str,
+        start_date: date,
+        end_date: date,
+    ) -> None:
+        zone = self._wall_zone(market, timeframe)
+        start = datetime.combine(start_date, time.min, zone)
+        end_clock = time.min if timeframe in DAILY_TIMEFRAMES else time.max
+        end = datetime.combine(end_date, end_clock, zone)
+        request_id: str | None = None
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=self.transport,
+            ) as client:
+                response = await client.post(
+                    f"{self.core_engine_url}/internal/candles/ingestion/store-misses",
+                    json={
+                        "key": {
+                            "asset": asset,
+                            "market": market,
+                            "symbol": symbol,
+                            "timeframe": timeframe,
+                        },
+                        "required_start_ts": int(start.timestamp()),
+                        "required_end_ts": int(end.timestamp()),
+                    },
+                )
+            response.raise_for_status()
+            payload = response.json()
+            request = payload.get("request") if isinstance(payload, dict) else None
+            if isinstance(request, dict):
+                request_id = str(request.get("idempotency_key") or "") or None
+        except (httpx.HTTPError, ValueError, TypeError):
+            # The read still fails closed. Queue observability is best-effort only
+            # when the control service itself is unavailable; no alternate data
+            # source is opened here.
+            request_id = None
+        raise CandleStoreRangeError(
+            asset=asset,
+            market=market,
+            symbol=symbol,
+            timeframe=timeframe,
+            start_date=start_date,
+            end_date=end_date,
+            request_id=request_id,
+        )

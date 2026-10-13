@@ -1,0 +1,122 @@
+{
+  "at": "2026-09-12T19:58:59.071419+00:00",
+  "original_deployment": "20dbc926f314a2074d948c2d338adaed91542a2c",
+  "current_deployment": "4424fb3c425d6c1ca97c666f56e4aad62af97667",
+  "source": [
+    {
+      "manifest": "n16a0-source-sha256.json",
+      "files": [
+        {
+          "path": "apps/open-trading-api/ls-market-feed/observation.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/ls-market-feed/observation_test.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/ls-market-feed/testdata/observation/ls-frames.json",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/ls-market-feed/candles.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/ls-market-feed/redisbus.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/ls-market-feed/wsmanager.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/ls-market-feed/main.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        }
+      ]
+    },
+    {
+      "manifest": "n7s9-source-sha256-after-review-repair.json",
+      "files": [
+        {
+          "path": "apps/open-trading-api/core-engine-rust/src/ingestion_observability.rs",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/core-engine-rust/src/candle_ingestion.rs",
+          "original_deployment_matches": true,
+          "current_matches_original": false
+        },
+        {
+          "path": "apps/open-trading-api/core-engine-rust/src/main.rs",
+          "original_deployment_matches": true,
+          "current_matches_original": false
+        },
+        {
+          "path": "apps/open-trading-api/api-gateway-go/handlers/candle_ingestion.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/api-gateway-go/handlers/system_status.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/api-gateway-go/handlers/ingestion_observability.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/api-gateway-go/handlers/ingestion_observability_test.go",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/strategy_builder/frontend/src/lib/api/candle-ingestion.ts",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/strategy_builder/frontend/src/lib/api/system-status.ts",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/strategy_builder/frontend/src/lib/api/ingestion-observability.ts",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/strategy_builder/frontend/src/lib/api/ingestion-observability.test.ts",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/strategy_builder/frontend/src/components/markets/CandleIngestionPanel.tsx",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/strategy_builder/frontend/src/components/markets/IngestionObservationCards.tsx",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        },
+        {
+          "path": "apps/open-trading-api/strategy_builder/frontend/src/components/system/SystemStatusPanel.tsx",
+          "original_deployment_matches": true,
+          "current_matches_original": true
+        }
+      ]
+    }
+  ]
+}

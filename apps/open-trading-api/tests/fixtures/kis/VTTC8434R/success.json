@@ -1,0 +1,36 @@
+{
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다.",
+  "output1": [
+    {
+      "pdno": "005930",
+      "prdt_name": "삼성전자",
+      "hldg_qty": "12",
+      "pchs_avg_pric": "70000",
+      "prpr": "71200",
+      "evlu_amt": "854400",
+      "evlu_pfls_amt": "14400",
+      "evlu_pfls_rt": "1.71"
+    },
+    {
+      "pdno": "000660",
+      "prdt_name": "SK하이닉스",
+      "hldg_qty": "0",
+      "pchs_avg_pric": "0",
+      "prpr": "0",
+      "evlu_amt": "0",
+      "evlu_pfls_amt": "0",
+      "evlu_pfls_rt": "0.00"
+    }
+  ],
+  "output2": [
+    {
+      "dnca_tot_amt": "1500000",
+      "tot_evlu_amt": "2354400",
+      "pchs_amt_smtl_amt": "840000",
+      "evlu_amt_smtl_amt": "854400",
+      "evlu_pfls_smtl_amt": "14400"
+    }
+  ]
+}

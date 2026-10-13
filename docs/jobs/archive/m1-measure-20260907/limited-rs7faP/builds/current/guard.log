@@ -1,0 +1,7 @@
+Running as unit: m1-de91b6cad935424d.service; invocation ID: 58c0ccfab9504a2190c62a1929ea7cf8
+Finished with result: oom-kill
+Main processes terminated with: code=killed/status=KILL
+Service runtime: 16min 54.099s
+CPU time consumed: 4min 40.629s
+Memory peak: 2.9M
+Memory swap peak: 0B

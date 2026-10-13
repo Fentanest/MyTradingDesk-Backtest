@@ -1,0 +1,892 @@
+@import "tailwindcss";
+
+:root {
+  /* KIS Primary */
+  --kis-blue: var(--ds-primary);
+  --kis-blue-dark: var(--ds-primary-active);
+  --kis-blue-light: var(--ds-primary-hover);
+
+  /* Semantic - 한국 주식 컨벤션 */
+  --profit: var(--ds-up); /* 상승/수익 - 빨강 */
+  --loss: var(--ds-down); /* 하락/손실 - 파랑 */
+  --neutral: var(--ds-flat); /* 보합 */
+
+  /* Background */
+  --background: var(--ds-canvas);
+  --foreground: var(--ds-ink);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+
+  /* KIS Colors */
+  --color-kis-blue: var(--kis-blue);
+  --color-kis-blue-dark: var(--kis-blue-dark);
+  --color-kis-blue-light: var(--kis-blue-light);
+
+  /* Primary (alias for KIS Blue) */
+  --color-primary: var(--ds-primary);
+  --color-primary-dark: var(--ds-primary-active);
+  --color-primary-light: var(--ds-primary-hover);
+  --color-profit: var(--profit);
+  --color-loss: var(--loss);
+  --color-neutral: var(--neutral);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: var(--ds-canvas);
+    --foreground: var(--ds-ink);
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+/* 수익/손실 색상 */
+.text-profit {
+  color: var(--profit);
+}
+
+.text-loss {
+  color: var(--loss);
+}
+
+.text-neutral {
+  color: var(--neutral);
+}
+
+/* 카드 기본 스타일 */
+.card {
+  border-radius: 0.75rem;
+  border: 1px solid var(--ds-hairline);
+  background: var(--ds-surface);
+  padding: 1rem;
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+}
+
+@media (prefers-color-scheme: dark) {
+  .card {
+    border-color: var(--ds-hairline-strong);
+    background: var(--ds-surface);
+  }
+}
+
+/* KIS 버튼 */
+.btn-primary {
+  background: var(--kis-blue);
+  color: var(--ds-on-primary);
+  font-weight: 500;
+  padding: 0.5rem 1rem;
+  border-radius: 0.5rem;
+  transition: background-color 0.2s;
+}
+
+.btn-primary:hover {
+  background: var(--kis-blue-dark);
+}
+
+/* 스크롤바 커스텀 */
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.scrollbar-thin::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: var(--ds-hairline-strong);
+  border-radius: 9999px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background: var(--ds-ink-muted);
+  }
+}
+
+/* 숫자 고정폭 */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 접근성 포커스 링 */
+.focus-ring:focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--ds-surface),
+    0 0 0 4px var(--color-primary);
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+ * DESIGN.md 브릿지
+ *
+ * 실제 화면(212개 tsx 중 145개)은 `slate-*`/`emerald-*` 같은 Tailwind 기본
+ * 팔레트를 직접 쓴다. 반면 디자인 토큰은 `.ds-*` 프리미티브에만 적용돼
+ * **프리뷰만 DESIGN.md 를 따르고 실 화면은 종전 톤 그대로**였다.
+ *
+ * 145개 파일을 손으로 바꾸는 대신 팔레트 자체를 토큰 값으로 재정의한다.
+ * `bg-white`, `text-slate-500`, `border-slate-200` 같은 기존 클래스가 그대로
+ * DESIGN.md 색을 내므로, 화면을 건드리지 않고 톤이 일체화되고 다크 모드도
+ * 함께 따라온다.
+ *
+ * 값은 `frontend-shared/src/design/tokens.css` 를 단일 출처로 참조한다 —
+ * 여기에 색을 새로 적으면 그 순간 두 갈래가 된다.
+ * ───────────────────────────────────────────────────────────────────────── */
+@theme inline {
+  /* 중립 계열 — Notion 의 따뜻한 off-white 캔버스와 near-black 잉크 */
+  --color-white: var(--ds-surface);
+  --color-slate-50: var(--ds-canvas);
+  --color-slate-100: var(--ds-surface-sunken);
+  --color-slate-200: var(--ds-hairline);
+  --color-slate-300: var(--ds-hairline-strong);
+  --color-slate-400: var(--ds-ink-faint);
+  --color-slate-500: var(--ds-ink-muted);
+  --color-slate-600: var(--ds-ink-muted);
+  --color-slate-700: var(--ds-ink-secondary);
+  --color-slate-800: var(--ds-ink-secondary);
+  --color-slate-900: var(--ds-ink);
+  --color-slate-950: var(--ds-ink);
+
+  /* gray/zinc 를 섞어 쓰는 화면도 같은 톤을 보게 한다 */
+  --color-gray-50: var(--ds-canvas);
+  --color-gray-100: var(--ds-surface-sunken);
+  --color-gray-200: var(--ds-hairline);
+  --color-gray-300: var(--ds-hairline-strong);
+  --color-gray-400: var(--ds-ink-faint);
+  --color-gray-500: var(--ds-ink-muted);
+  --color-gray-600: var(--ds-ink-muted);
+  --color-gray-700: var(--ds-ink-secondary);
+  --color-gray-800: var(--ds-ink-secondary);
+  --color-gray-900: var(--ds-ink);
+
+  /* 강조 — DESIGN.md 의 단일 파랑 */
+  --color-blue-500: var(--ds-primary);
+  --color-blue-600: var(--ds-primary);
+  --color-blue-700: var(--ds-primary-active);
+  --color-indigo-500: var(--ds-primary);
+  --color-indigo-600: var(--ds-primary);
+
+  /* 방향색 — `data-market` 스코프가 국장/미장을 뒤집어 준다 */
+  --color-red-500: var(--ds-up);
+  --color-red-600: var(--ds-up);
+  --color-rose-500: var(--ds-up);
+  --color-blue-400: var(--ds-down);
+
+  /* 상태색 — DESIGN.md 스티커 팔레트 */
+  --color-emerald-500: var(--ds-success);
+  --color-emerald-600: var(--ds-success);
+  --color-green-500: var(--ds-success);
+  --color-green-600: var(--ds-success);
+  --color-amber-500: var(--ds-warning);
+  --color-amber-600: var(--ds-warning);
+  --color-yellow-500: var(--ds-warning);
+}
+
+/* S4-4 백테스터 정식 워크벤치 — 공용 ds-* 프리미티브의 앱별 배치만 정의한다. */
+.ds-backtester-shell {
+  min-height: 100%;
+}
+
+.ds-backtester-sidebar {
+  position: sticky;
+  top: 0;
+  height: 100%;
+}
+
+.ds-backtester-sidebar a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.ds-primary-icon,
+.ds-primary-value {
+  color: var(--ds-primary);
+}
+
+.ds-backtest-status-success {
+  color: var(--ds-success);
+  background: color-mix(in srgb, var(--ds-success) 10%, var(--ds-surface));
+  border-color: transparent;
+}
+
+.ds-backtester-sidebar-note {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-xxs);
+  margin-top: auto;
+  padding: var(--ds-space-md);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface-sunken);
+  color: var(--ds-ink-muted);
+  font-size: var(--ds-data-sm-size);
+}
+
+.ds-backtester-sidebar-note strong {
+  color: var(--ds-ink-secondary);
+  font-size: var(--ds-data-lg-size);
+}
+
+.ds-backtester-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+}
+
+.ds-backtester-mobile-brand {
+  display: none;
+  align-items: center;
+  gap: var(--ds-space-xs);
+}
+
+/* F-2: 전역 프레임은 100vh+overflow:hidden 계약이므로 백테스터 main이 유일한
+ * 세로 scroll owner다. window/body 스크롤을 다시 여는 안은 전역 레일 고정과
+ * 모바일 100dvh 계약을 깨뜨려 기각했다. */
+.ds-backtester-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: auto;
+}
+
+.ds-backtester-footer {
+  padding: var(--ds-space-md) var(--ds-space-lg);
+  border-top: 1px solid var(--ds-hairline);
+  color: var(--ds-ink-muted);
+  font-size: var(--ds-data-md-size);
+  text-align: center;
+}
+
+.ds-backtest-workbench {
+  position: relative;
+  width: min(1800px, 100%);
+  margin: 0 auto;
+  padding: var(--ds-space-lg);
+  padding-bottom: 112px;
+}
+
+.ds-backtest-page-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--ds-space-xl);
+  margin-bottom: var(--ds-space-lg);
+}
+
+.ds-backtest-page-head h1 {
+  margin: var(--ds-space-xxs) 0;
+}
+
+.ds-backtest-page-head p {
+  color: var(--ds-ink-secondary);
+}
+
+.ds-backtest-page-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--ds-space-xs);
+  text-align: right;
+}
+
+.ds-backtest-grid {
+  display: grid;
+  grid-template-columns: minmax(300px, 360px) minmax(0, 1fr);
+  gap: var(--ds-space-lg);
+  align-items: start;
+}
+
+.ds-backtest-settings {
+  position: sticky;
+  top: calc(var(--ds-topbar-h) + var(--ds-space-md));
+  max-height: calc(100vh - var(--ds-topbar-h) - var(--ds-space-xl));
+  overflow: auto;
+  padding-right: var(--ds-space-xxs);
+  scrollbar-width: thin;
+}
+
+.ds-backtest-results {
+  min-width: 0;
+  scroll-margin-top: calc(var(--ds-topbar-h) + var(--ds-space-md));
+}
+
+.ds-backtest-file-drop {
+  min-height: 132px;
+}
+
+.ds-backtest-drop-zone {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--ds-space-lg);
+  border: 1px dashed var(--ds-hairline-strong);
+  border-radius: var(--ds-radius-lg);
+  background: var(--ds-surface);
+  transition:
+    border-color 0.12s ease,
+    background-color 0.12s ease;
+}
+
+.ds-backtest-drop-zone:hover,
+.ds-backtest-drop-zone.is-dragging {
+  border-color: var(--ds-primary);
+  background: var(--ds-primary-soft);
+}
+
+.ds-backtest-drop-zone.is-disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.ds-backtest-drop-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.ds-backtest-drop-content {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--ds-space-xxs);
+  text-align: center;
+  pointer-events: none;
+}
+
+.ds-backtest-drop-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: var(--ds-space-xs);
+  border-radius: var(--ds-radius-full);
+  color: var(--ds-primary);
+  background: var(--ds-primary-soft);
+}
+
+.ds-backtest-drop-icon.is-error,
+.ds-backtest-danger-text {
+  color: var(--ds-danger);
+}
+
+.ds-backtest-drop-icon.is-success,
+.ds-backtest-success-text {
+  color: var(--ds-success);
+}
+
+.ds-backtest-drop-icon.is-error {
+  background: color-mix(in srgb, var(--ds-danger) 12%, transparent);
+}
+
+.ds-backtest-drop-icon.is-success {
+  background: color-mix(in srgb, var(--ds-success) 12%, transparent);
+}
+
+.ds-backtest-spin {
+  animation: ds-backtest-spin 0.8s linear infinite;
+}
+
+.ds-backtest-pulse {
+  animation: ds-backtest-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes ds-backtest-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes ds-backtest-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.ds-backtest-between,
+.ds-backtest-metric-row,
+.ds-backtest-chart-head,
+.ds-backtest-range-labels {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-sm);
+}
+
+.ds-backtest-align-start {
+  align-items: flex-start;
+}
+
+.ds-backtest-wrap {
+  flex-wrap: wrap;
+}
+
+.ds-backtest-grow {
+  flex: 1;
+}
+
+.ds-backtest-push {
+  margin-left: auto;
+}
+
+.ds-backtest-range {
+  width: 100%;
+  accent-color: var(--ds-primary);
+}
+
+.ds-backtest-range-labels,
+.ds-backtest-metric-row {
+  color: var(--ds-ink-muted);
+}
+
+.ds-backtest-metric-row > :last-child {
+  color: var(--ds-ink);
+}
+
+.ds-backtest-metric-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-xs);
+}
+
+.ds-backtest-run-button {
+  width: 100%;
+  min-height: 48px;
+  font-weight: 700;
+}
+
+.ds-backtest-alert {
+  display: flex;
+  gap: var(--ds-space-sm);
+  padding: var(--ds-space-sm) var(--ds-space-md);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface);
+}
+
+.ds-backtest-alert--danger {
+  color: var(--ds-danger);
+  border-color: color-mix(in srgb, var(--ds-danger) 35%, var(--ds-hairline));
+  background: color-mix(in srgb, var(--ds-danger) 7%, var(--ds-surface));
+}
+
+.ds-backtest-alert--warning,
+.ds-backtest-warning-text {
+  color: var(--ds-warning);
+}
+
+.ds-backtest-alert--warning {
+  border-color: color-mix(in srgb, var(--ds-warning) 35%, var(--ds-hairline));
+  background: color-mix(in srgb, var(--ds-warning) 7%, var(--ds-surface));
+}
+
+.ds-backtest-list {
+  margin: var(--ds-space-xs) 0 0 var(--ds-space-md);
+  list-style: disc;
+}
+
+.ds-backtest-result-head {
+  scroll-margin-top: calc(var(--ds-topbar-h) + var(--ds-space-md));
+}
+
+.ds-backtest-trades-anchor,
+.ds-backtest-results {
+  scroll-margin-top: calc(var(--ds-topbar-h) + var(--ds-space-md));
+}
+
+.ds-backtest-anchor-highlight {
+  outline: 3px solid color-mix(in srgb, var(--ds-primary) 58%, transparent);
+  outline-offset: 3px;
+  animation: ds-backtest-anchor-pulse 1.2s ease-out;
+}
+
+.ds-backtest-result-head:focus-visible,
+.ds-backtest-trades-anchor:focus-visible,
+.ds-backtest-results:focus-visible,
+.ds-backtest-settings:focus-visible {
+  outline: 2px solid var(--ds-primary);
+  outline-offset: 3px;
+}
+
+@keyframes ds-backtest-anchor-pulse {
+  from {
+    box-shadow: 0 0 0 8px color-mix(in srgb, var(--ds-primary) 20%, transparent);
+  }
+  to {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-backtest-anchor-highlight {
+    animation: none;
+  }
+}
+
+.ds-backtest-summary-grid {
+  gap: var(--ds-space-sm);
+}
+
+.ds-backtest-stat-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ds-space-xs);
+}
+
+.ds-backtest-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--ds-space-md);
+}
+
+.ds-backtest-metrics-card .ds-prose-title {
+  font-size: var(--ds-prose-sm-size);
+}
+
+.ds-backtest-equity-card {
+  min-width: 0;
+}
+
+.ds-backtest-chart-head {
+  margin-bottom: var(--ds-space-md);
+}
+
+.ds-backtest-chart-legend {
+  justify-content: flex-end;
+}
+
+.ds-backtest-legend-line {
+  width: 14px;
+  height: 2px;
+  border-radius: var(--ds-radius-full);
+}
+
+.ds-backtest-equity-chart {
+  height: 380px;
+}
+
+.ds-backtest-drawdown-head {
+  margin: var(--ds-space-md) 0 var(--ds-space-xs);
+}
+
+.ds-backtest-drawdown-chart {
+  height: 120px;
+}
+
+.ds-backtest-chart-tooltip {
+  min-width: 200px;
+  padding: var(--ds-space-sm);
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-elev-1);
+}
+
+.ds-backtest-tooltip-head,
+.ds-backtest-tooltip-section {
+  padding-bottom: var(--ds-space-xs);
+  margin-bottom: var(--ds-space-xs);
+  border-bottom: 1px solid var(--ds-hairline);
+}
+
+.ds-backtest-tooltip-section:last-child {
+  margin-bottom: 0;
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.ds-backtest-tooltip-row {
+  display: flex;
+  align-items: center;
+  gap: var(--ds-space-xs);
+  margin-top: var(--ds-space-xxs);
+}
+
+.ds-backtest-trades-toggle {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--ds-ink);
+  cursor: pointer;
+}
+
+.ds-backtest-rotate {
+  transform: rotate(180deg);
+}
+
+.ds-backtest-table-scroll {
+  overflow-x: auto;
+}
+
+.ds-backtest-empty-result {
+  min-height: 360px;
+}
+
+.ds-backtest-loading-overlay,
+.ds-backtest-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--ds-space-md);
+}
+
+.ds-backtest-loading-overlay {
+  background: rgba(18, 19, 22, 0.62);
+  backdrop-filter: blur(4px);
+}
+
+.ds-backtest-loading-card {
+  width: min(420px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--ds-space-md);
+  text-align: center;
+}
+
+.ds-backtest-spinner {
+  width: 48px;
+  height: 48px;
+  border: 3px solid var(--ds-hairline);
+  border-top-color: var(--ds-primary);
+  border-radius: var(--ds-radius-full);
+  animation: ds-backtest-spin 0.8s linear infinite;
+}
+
+.ds-backtest-progress {
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: var(--ds-radius-full);
+  background: var(--ds-hairline);
+}
+
+.ds-backtest-progress > * {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ds-primary);
+  transition: width 0.4s ease;
+}
+
+.ds-backtest-stock-search {
+  position: relative;
+}
+
+.ds-backtest-stock-search-field {
+  position: relative;
+}
+
+.ds-backtest-stock-search-field > svg:first-child {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  z-index: 1;
+  color: var(--ds-ink-faint);
+  transform: translateY(-50%);
+}
+
+.ds-backtest-stock-search-field .ds-input {
+  padding-left: 36px;
+  padding-right: 42px;
+}
+
+.ds-backtest-stock-clear {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  z-index: 2;
+  transform: translateY(-50%);
+}
+
+.ds-backtest-stock-results {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  max-height: 256px;
+  overflow-y: auto;
+  border: 1px solid var(--ds-hairline);
+  border-radius: var(--ds-radius-md);
+  background: var(--ds-surface);
+  box-shadow: var(--ds-elev-2);
+}
+
+.ds-backtest-stock-result {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ds-space-sm);
+  width: 100%;
+  padding: var(--ds-space-xs) var(--ds-space-sm);
+  border: 0;
+  background: transparent;
+  color: var(--ds-ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ds-backtest-stock-result:hover,
+.ds-backtest-stock-result.is-highlighted {
+  background: var(--ds-primary-soft);
+}
+
+.ds-backtest-stock-result:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ds-backtest-stock-code {
+  width: 58px;
+  color: var(--ds-ink-secondary);
+}
+
+.ds-backtest-chip-remove {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.ds-backtest-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(18, 19, 22, 0.58);
+  backdrop-filter: blur(4px);
+}
+
+.ds-backtest-modal-panel {
+  position: relative;
+  width: min(480px, 100%);
+  max-height: min(760px, calc(100vh - 32px));
+  padding: 0;
+  overflow: hidden;
+}
+
+.ds-backtest-modal-body {
+  max-height: calc(100vh - 132px);
+  overflow-y: auto;
+}
+
+.ds-backtest-mobile-run-bar {
+  display: none;
+}
+
+.ds-backtest-min-width {
+  min-width: 0;
+}
+
+.ds-backtest-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1180px) {
+  .ds-backtest-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 900px) {
+  .ds-sidebar.ds-backtester-sidebar {
+    display: none;
+  }
+
+  .ds-backtester-mobile-brand {
+    display: flex;
+  }
+
+  .ds-backtester-topbar .ds-topbar-title,
+  .ds-backtester-topbar > .ds-badge--muted {
+    display: none;
+  }
+
+  .ds-backtest-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ds-backtest-settings {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .ds-backtest-mobile-run-bar {
+    position: fixed;
+    inset: auto var(--ds-space-md) calc(var(--ds-mobile-nav-h) + var(--ds-space-md) + env(safe-area-inset-bottom));
+    z-index: 40;
+    display: block;
+    padding: var(--ds-space-sm);
+    background: color-mix(in srgb, var(--ds-surface) 94%, transparent);
+    backdrop-filter: blur(12px);
+  }
+
+  .ds-backtest-mobile-actions {
+    margin-top: var(--ds-space-xs);
+    gap: var(--ds-space-xs);
+  }
+
+}
+
+@media (max-width: 600px) {
+  .ds-backtester-topbar {
+    padding: 0 var(--ds-space-sm);
+  }
+
+  .ds-backtester-topbar > .ds-badge {
+    display: none;
+  }
+
+  .ds-backtest-workbench {
+    padding: var(--ds-space-md);
+    padding-bottom: 224px;
+  }
+
+  .ds-backtest-page-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .ds-backtest-page-meta {
+    align-items: flex-start;
+    text-align: left;
+  }
+
+  .ds-backtest-summary-grid,
+  .ds-backtest-metrics-grid,
+  .ds-backtest-page-head .ds-grid-2 {
+    grid-template-columns: 1fr;
+  }
+
+  .ds-backtest-chart-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .ds-backtest-chart-legend {
+    justify-content: flex-start;
+  }
+
+  .ds-backtest-equity-chart {
+    height: 300px;
+  }
+}

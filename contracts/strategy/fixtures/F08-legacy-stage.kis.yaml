@@ -1,0 +1,19 @@
+version: "1.0"
+metadata:
+  name: "F08 legacy 단순 stage"
+  description: "빌더의 bar_close 표식 추가 전후 문서 왕복"
+  author: fixture
+  tags: [stage, legacy]
+strategy:
+  id: f08_legacy_stage
+  category: trend
+  indicators:
+    - {id: sma, alias: average, params: {period: 20}}
+  entry:
+    conditions:
+      - {indicator: close, operator: crosses_above, compare_to: average}
+  exit:
+    conditions:
+      - {indicator: close, operator: crosses_below, compare_to: average}
+risk:
+  stop_loss: {enabled: true, percent: 5}

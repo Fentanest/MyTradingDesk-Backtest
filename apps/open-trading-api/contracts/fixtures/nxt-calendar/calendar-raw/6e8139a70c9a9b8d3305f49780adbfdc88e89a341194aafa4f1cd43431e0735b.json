@@ -1,0 +1,1793 @@
+
+
+
+
+
+
+
+<!DOCTYPE html>
+<!--[if gt ie 8]>-->
+	<html lang="ko" class="no-js">
+<!--<![endif]-->
+<!--[if lte IE 8]> 
+	<html lang="ko" id="ie8" class="no-js">
+<![endif]-->
+ <!-- 태그 라이브러리 설정 -->
+ <!-- 태그 라이브러리 설정 --> 
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=Edge" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="description" content="">
+<meta name="author" content="">
+<meta name="keyword" content="">
+<link rel="shortcut icon" href="/resources/images/favicon.ico">
+
+<title>
+	
+		
+		
+		
+			
+				
+				[우주청 보도자료] 2025년도 월력요항 발표 |
+				
+				
+				 보도자료 |   고객참여 | 한국천문연구원
+			
+			
+		
+	
+	
+	
+</title>
+
+<link href="/resources/css/bootstrap.css?Ver=test1" rel="stylesheet">
+<link href="/resources/css/datepicker.css?Ver=test1" rel="stylesheet">
+<link href="/resources/css/common.css?Ver=test1" rel="stylesheet">
+
+<!-- 뉴버전 추가 및 수정 -->
+<link href="/resources/css/font-awesome.min.css?Ver=test1" rel="stylesheet">
+<link href="/resources/css/fontawesome.min.css" rel="stylesheet">
+
+<link href="/resources/css/gray.css?Ver=test1" rel="stylesheet">
+<link href="/resources/css/print.css?Ver=test1" rel="stylesheet">
+
+<script type="text/javascript" src="/resources/js/jquery.min.js"></script>
+<script type="text/javascript" src="/resources/js/jquery.easing.js"></script>
+<script type="text/javascript" src="/resources/js/common.js"></script>
+<script type="text/javascript" src="/resources/js/nav.js"></script>
+<script type="text/javascript" src="/resources/js/content.js"></script>
+<script type="text/javascript" src="/resources/js/jquery.matchHeight-min.js"></script>
+
+<script type="text/javascript" src="/resources/js/mask.js"></script>
+<script type="text/javascript" src="/resources/js/bootstrap-datepicker.js"></script>
+<script type="text/javascript" src="/resources/js/jquery.validate.min.js"></script> 
+<script type="text/javascript" src="/resources/js/jquery.validate.bootstrap.popover.min.js"></script> 
+<script type="text/javascript" src="/resources/js/recruitCommon.js"></script>
+<script type="text/javascript" src="/resources/js/validateCommon.js"></script>
+
+<script type="text/javascript" src="/resources/sns/kasiSns.js"></script>
+
+<!--[if IE 7]>
+	<link href="/resources/css/font-awesome-ie7.min.css" rel="stylesheet">
+	<link href="/resources/css/bootstrap-ie7.css" rel="stylesheet">
+<![endif]-->
+<!--[if lt IE 9]>
+	<script src="/resources/js/html5shiv.js"></script>
+	<script src="/resources/js/respond.min.js"></script>
+<![endif]-->
+
+<!--[if gt ie 8]><!-->
+	<link href="/resources/css/kr_layout.css?Ver=test1" rel="stylesheet">
+	<link href="/resources/css/kr_layout-responsive.css?Ver=test1" rel="stylesheet">
+	<link href="/resources/css/kr_content-type.css" rel="stylesheet">
+	<link href="/resources/css/kr_content-type-responsive.css?Ver=test1" rel="stylesheet">
+	<link href="/resources/css/contents-board.css?Ver=test1" rel="stylesheet">
+	<link href="/resources/css/contents-board-responsive.css?Ver=test1" rel="stylesheet">
+<!--<![endif]-->
+<!--[if lte IE 8]> 
+	<link href="/resources/css/kr_layout-ie8.css" rel="stylesheet">
+	<link href="/resources/css/kr_content-type-ie8.css" rel="stylesheet">
+	<link href="/resources/css/contents-board-ie8.css" rel="stylesheet">
+<![endif]-->
+
+<link href="/resources/css/kr_access.css?Ver=test1" rel="stylesheet">
+
+<script type="text/javascript">
+	(function(H){H.className=H.className.replace(/\bno-js\b/,'js')})(document.documentElement)
+</script>
+
+
+
+
+
+
+
+
+
+</head>
+<body>
+<!-- accessibility -->
+<div id="accessibility">
+	<a href="#sub_container">본문 바로가기</a>
+	<a href="#gnb">대메뉴 바로가기</a>
+</div>
+<!-- //accessibility -->
+
+<!-- wrap -->
+<div id="sub_wrap" tabindex="-1" role="main">
+    
+	<!-- header -->
+	
+		
+		
+		
+			
+
+
+<script type="text/javascript">
+
+	$(document).ready(function(){
+		
+		$(".nav_depth, .nav_bg").hide();
+		$("#all_menu").hide();
+		
+	});
+
+	$(function(){
+		if($(".depth_3").length || $(".tab").length || $(".step").length){
+			$(".depth_3 li a, .tab li a, .step li .cont").matchHeight({
+	    	    byRow: true,
+	    	    property: 'height',
+	    	    target: null,
+	    	    remove: false
+	    	});
+		}
+		
+		// 통합 검색 엔터 이벤트 처리
+		$('#head-search-input').keydown(function(key) {
+			if (key.keyCode == 13) {
+				fnSearch();
+			}
+		});
+		
+		$('#head-search-i').keydown(function(key) {
+			if (key.keyCode == 13) {
+				fnSearch();
+			}
+		});
+		
+    });
+	
+	// 통합검색 버튼 클릭 시 이벤트 처리
+	function onClickSrchBtn() {
+		var searchDiv = $('#head-search');
+		if (searchDiv.is(':visible')) {
+			searchDiv.hide();
+		} else {
+			searchDiv.show();
+			$('#head-search-input').focus();
+		}
+	}
+	
+
+	// all_menu 토글 버튼 수정
+	function onClickToggleBtn() {
+	    var $menu = $("#all_menu");
+	    var $focusTarget = $("#searchTypeHeadBtn");
+	    
+	    if ($menu.hasClass("hide")) {
+	        $menu.addClass("show").removeClass("hide").show();
+	        $('body').addClass('body_noscroll');
+	        enableFocusTrap("#all_menu");
+	    } else {
+	        $menu.addClass("hide").removeClass("show").hide();
+	        $('body').removeClass('body_noscroll');
+	        disableFocusTrap("#all_menu");
+	        //포커스 이동
+	    	$focusTarget.focus();
+	    }
+	}
+	
+	// 통합검색 페이지 이동 처리
+	function fnSearch() {
+		location.href = '/srch/searchList?lang=ko&searchTxt=' +  $('#head-search-input').val();
+	}
+	
+	
+	// all_menu 열 때 포커스 트랩 설정
+	function enableFocusTrap(containerSelector) {
+	    var $container = $(containerSelector);
+	    var focusableElements = $container.find('a, button, input, select, textarea, [tabindex]:not([tabindex="-1"])');
+	    var firstElem = focusableElements.first();
+	    var lastElem = focusableElements.last();
+
+	    $container.on('keydown.focusTrap', function(e) {
+	        if (e.key === 'Tab') {
+	            if (e.shiftKey) { // Shift + Tab
+	                if (document.activeElement === firstElem[0]) {
+	                    e.preventDefault();
+	                    lastElem.focus();
+	                }
+	            } else { // Tab
+	                if (document.activeElement === lastElem[0]) {
+	                    e.preventDefault();
+	                    firstElem.focus();
+	                }
+	            }
+	        } else if (e.key === 'Escape') { // Esc 눌러서 팝업 닫기
+	            onClickToggleBtn();
+	        }
+	    });
+
+	    // 첫 포커스 이동
+	    firstElem.focus();
+	}
+
+	// all_menu 닫을 때 포커스 트랩 제거
+	function disableFocusTrap(containerSelector) {
+	    $(containerSelector).off('keydown.focusTrap');
+	}
+
+
+	
+</script>
+
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+
+<!-- header start -->
+<header id="header_wrap">
+    <div class="header grab">
+    	<!-- 로고 -->
+        <h1><a class="navbar-brand" href="/index" title="KASI 한국천문연구원"></a></h1>
+		<!-- //로고 -->
+		<!-- 메뉴 -->
+        <nav id="gnb">
+            <h2 class="sr-only">주메뉴</h2> 
+            <!-- nav -->
+            <ul id="nav" class="nav">
+				
+					
+					<li >
+						<a  href="/kor/introduce/pageView/28" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)" >
+							연구원 소개
+						</a>
+						<ul class="nav_depth"  >
+							
+								
+									<li><a href="/kor/introduce/pageView/28">인사말<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/pageView/29">기관개요<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/pageView/33">조직 및 업무안내<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/이사회/pageView/388">이사회<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/안전보건경영방침/pageView/378">안전보건경영<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/pageView/36">윤리경영<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/pageView/332">UST천문캠퍼스<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/pageView/310">연구시설<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/pageView/32">CI<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/introduce/pageView/41">오시는길<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li >
+						<a  href="/kor/research/pageView/245" onfocus="menuMouseOver(this, 2)" onmouseover="menuMouseOver(this, 2)" >
+							연구분야
+						</a>
+						<ul class="nav_depth"  >
+							
+								
+									<li><a href="/kor/research/pageView/245">광학천문<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/research/pageView/263">전파천문<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/research/pageView/269">우주과학<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/research/pageView/313">우주위험감시<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/research/pageView/275">이론천문<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/research/pageView/374">천문우주기술<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li >
+						<a  href="/kor/result/pageView/233" onfocus="menuMouseOver(this, 3)" onmouseover="menuMouseOver(this, 3)" >
+							연구성과
+						</a>
+						<ul class="nav_depth"  >
+							
+								
+									<li><a href="/kor/result/pageView/233">논문<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/result/pageView/359">특허<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/result/pageView/365">기술보고서<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/result/post/venture-tech">천문우주기술<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/result/pageView/197">기술이전상담<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/result/pageView/196">중소기업지원<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li >
+						<a  href="/kor/education/pageView/124" onfocus="menuMouseOver(this, 4)" onmouseover="menuMouseOver(this, 4)" >
+							과학문화
+						</a>
+						<ul class="nav_depth"  >
+							
+								
+									<li><a href="/kor/education/pageView/124">천문연수<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/education/pageView/353">천체사진공모전<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/education/pageView/354">천체관측축제<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+							
+								
+							
+								
+							
+								
+							
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li >
+						<a class="active" title="선택됨" href="/kor/publication/post/notice" onfocus="menuMouseOver(this, 5)" onmouseover="menuMouseOver(this, 5)" >
+							고객참여
+						</a>
+						<ul class="nav_depth"   style="display:block">
+							
+								
+									<li><a href="/kor/publication/post/notice">알림사항<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/publication/post/newsMaterial">보도자료<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/publication/post/photoGallery">포토갤러리<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+							
+								
+									<li><a href="/kor/publication/post/publication">발행물<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/publication/pageView/131">민원/건의<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/publication/post/colloquium">콜로퀴움<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li >
+						<a  href="/kor/post/recruitNotice" onfocus="menuMouseOver(this, 6)" onmouseover="menuMouseOver(this, 6)" >
+							인재채용
+						</a>
+						<ul class="nav_depth"  >
+							
+								
+									<li><a href="/kor/post/recruitNotice">채용공고<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li >
+						<a  href="/kor/government/pageView/1" onfocus="menuMouseOver(this, 7)" onmouseover="menuMouseOver(this, 7)" >
+							정보공개
+						</a>
+						<ul class="nav_depth"  >
+							
+								
+									<li><a href="/kor/government/pageView/1">정보공개<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/government/post/financeList">청렴정보공개<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/government/post/audit-results">내 ·외부감사결과<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+							
+								
+									<li><a href="/kor/government/pageView/387">경영공시<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li style="display:none;">
+						<a  href="/kor/post/privacy" onfocus="menuMouseOver(this, 8)" onmouseover="menuMouseOver(this, 8)" style="display:none;">
+							이용안내
+						</a>
+						<ul class="nav_depth"  >
+							
+								
+									<li><a href="/kor/post/privacy">개인정보처리방침<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/pageView/134">저작권정책<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/pageView/135">RSS<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+							
+								
+									<li><a href="/kor/pageView/333">영상정보처리기기 운영ㆍ관리 방침<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/pageView/360">고객헌장<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li style="display:none;">
+						<a  href="/kor/pageView/385" onfocus="menuMouseOver(this, 9)" onmouseover="menuMouseOver(this, 9)" style="display:none;">
+							우주를 밝혀온 50년, 더 넓은 우주로의 100년
+						</a>
+						<ul class="nav_depth"  >
+							
+								
+									<li><a href="/kor/pageView/385">한국천문연구원 50주년<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+								
+									<li><a href="/kor/pageView/386">주요 타임라인<i class="fa-solid fa-angle-right"></i></a></li>
+								
+							
+						</ul>
+					</li>
+                
+					
+					<li style="display:none;">
+						<a  href="/kor/post/testBoard" onfocus="menuMouseOver(this, 10)" onmouseover="menuMouseOver(this, 10)" style="display:none;">
+							테스 트
+						</a>
+						<ul class="nav_depth"  >
+							
+						</ul>
+					</li>
+                
+            </ul>
+        </nav>
+        <!-- //메뉴 -->
+        <!-- 왼쪽 버튼 -->
+        <div class="header_btn">
+            <div class="header_search_wr">
+	            <a class="search_btn" href="javascript:void(0);" onclick="javascript:onClickSrchBtn();"  title="통합검색">
+	            	<i class="fa-solid fa-magnifying-glass"><span class="sr-only">통합검색 열기</span></i>
+	            	<i class="fa-solid fa-xmark"><span class="sr-only">통합검색 닫기</span></i>
+            	</a>
+	            <!-- 통합검색 -->
+				<div id="head-search" style="display: none;">
+					<div class="search_box_wr">
+						<label for="head-search-input" class="sr-only">검색어 입력</label>
+						<input type="text" name="keyword" id="head-search-input" placeholder="검색어를 입력하세요">
+						<a tabindex="0" id="head-search-i" onclick="javascript:fnSearch();" onkeypress="this.onclick;" class="head-search-btn">
+							<i class="fa-solid fa-magnifying-glass"><span class="sr-only">검색</span></i>
+						</a>
+					</div>
+				</div>
+				<!-- //통합검색 -->
+				<script>
+					$('.search_btn').click(function() {
+						if ($("#head-search").css("display") == "none") { 
+					        $(".search_btn").removeClass("search_btn_on");
+					    } else {
+					        $(".search_btn").addClass("search_btn_on");
+					    }
+					    return false;
+					});
+				</script>
+			</div>
+            <button id="gnb_toggle" type="button" class="gnb_toggle" onclick="onClickToggleBtn()">
+                <span class="sr-only">전체메뉴</span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+                <span class="icon-bar"></span>
+            </button>
+            
+             <div class="select">
+                <button id="searchTypeHeadBtn"  title="언어 선택" aria-expanded="false" data-toggle="dropdown" class="btn dropdown-toggle" type="button">
+                	<span class="search_txt">KOR</span><span class="caret"></span>
+                </button>
+                <ul role="menu" class="dropdown-menu">
+                    <li><a href="/index">KOR</a></li>
+                    <li><a href="/eng/index" target="_blank" title="새창으로 이동">ENG</a></li>
+                </ul>
+            </div>
+        </div>
+        <!-- //왼쪽 버튼 -->
+    </div>
+
+   
+    
+        
+    
+        
+    
+        
+    
+        
+    
+        
+            
+                
+                
+                
+            
+            
+            
+            
+        
+    
+        
+    
+        
+    
+        
+    
+        
+    
+        
+    
+	
+    <div id="nav_bg" style="display: none;" class="nav_bg nav_bg05 ">
+        <div class="grab">
+        	<div class="nav_bg_wr">
+	           <h2 class="ico_5" id="nav_title">
+	        	
+	                고객참여
+	            
+	            </h2>
+<!-- 	            <div class="nav_txt">별과 우주를 사랑하는 국민들에게 다가오는 미래에 대하여 두려움 보다는 희망과 더 큰 꿈을 줄 수 있는 터전이 되고자 합니다.</div> -->
+            </div>
+        </div>
+    </div>
+    <!-- All Menu -->
+    <div id="all_menu" class="all_menu_wr panel-group hide" role="tablist" aria-multiselectable="true">
+    	<div class="all_menu_contents">
+   		<div class="all_menu_tit_wr">
+   			<div class="all_menu_tit"><a href="/index"><img src="/resources/images/kasi_logo_w.png" alt="한국천문연구원"></a></div>
+   			<div class="all_menu_close"><a tabindex="0" onclick="onClickToggleBtn()" onkeydown="if(event.key === 'Enter'){ onClickToggleBtn(); }"><i class="fa-solid fa-xmark"><span class="sr-only">닫기</span></i></a></div>
+   		</div>
+	   		
+   			<ul class="all_menu_list">
+	    	
+		    	
+		    			<li>
+		    				<a class="menu_list_tit" href="/kor/introduce/pageView/28" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)">연구원 소개</a>
+							 
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/pageView/28">인사말</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/pageView/29">기관개요</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/pageView/33">조직 및 업무안내</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/이사회/pageView/388">이사회</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/안전보건경영방침/pageView/378">안전보건경영</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/pageView/36">윤리경영</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/pageView/332">UST천문캠퍼스</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/pageView/310">연구시설</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/pageView/32">CI</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/introduce/pageView/41">오시는길</a></li>
+									</ul>
+								
+							
+								 
+							
+						</li>
+		    	
+	   		
+		    	
+		    			<li>
+		    				<a class="menu_list_tit" href="/kor/research/pageView/245" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)">연구분야</a>
+							 
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/research/pageView/245">광학천문</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/research/pageView/263">전파천문</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/research/pageView/269">우주과학</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/research/pageView/313">우주위험감시</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/research/pageView/275">이론천문</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/research/pageView/374">천문우주기술</a></li>
+									</ul>
+								
+							
+								 
+							
+						</li>
+		    	
+	   		
+		    	
+		    			<li>
+		    				<a class="menu_list_tit" href="/kor/result/pageView/233" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)">연구성과</a>
+							 
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/result/pageView/233">논문</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/result/pageView/359">특허</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/result/pageView/365">기술보고서</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/result/post/venture-tech">천문우주기술</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/result/pageView/197">기술이전상담</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/result/pageView/196">중소기업지원</a></li>
+									</ul>
+								
+							
+								 
+							
+						</li>
+		    	
+	   		
+		    	
+		    			<li>
+		    				<a class="menu_list_tit" href="/kor/education/pageView/124" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)">과학문화</a>
+							 
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/education/pageView/124">천문연수</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/education/pageView/353">천체사진공모전</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/education/pageView/354">천체관측축제</a></li>
+									</ul>
+								
+							
+								 
+							
+								 
+							
+								 
+							
+								 
+							
+								 
+							
+						</li>
+		    	
+	   		
+		    	
+		    			<li>
+		    				<a class="menu_list_tit" href="/kor/publication/post/notice" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)">고객참여</a>
+							 
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/publication/post/notice">알림사항</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/publication/post/newsMaterial">보도자료</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/publication/post/photoGallery">포토갤러리</a></li>
+									</ul>
+								
+							
+								 
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/publication/post/publication">발행물</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/publication/pageView/131">민원/건의</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/publication/post/colloquium">콜로퀴움</a></li>
+									</ul>
+								
+							
+						</li>
+		    	
+	   		
+		    	
+		    			<li>
+		    				<a class="menu_list_tit" href="/kor/post/recruitNotice" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)">인재채용</a>
+							 
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/post/recruitNotice">채용공고</a></li>
+									</ul>
+								
+							
+						</li>
+		    	
+	   		
+		    	
+		    			<li>
+		    				<a class="menu_list_tit" href="/kor/government/pageView/1" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)">정보공개</a>
+							 
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/government/pageView/1">정보공개</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/government/post/financeList">청렴정보공개</a></li>
+									</ul>
+								
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/government/post/audit-results">내 ·외부감사결과</a></li>
+									</ul>
+								
+							
+								 
+							
+								 
+									<ul class="all_list_dept">
+										<li><a href="/kor/government/pageView/387">경영공시</a></li>
+									</ul>
+								
+							
+						</li>
+		    	
+	   		
+		    	
+	   		
+		    	
+	   		
+		    	
+	   		
+	   		<li class="astro_link_btn"><a href="https://astro.kasi.re.kr/index" target="_blank" title="새창으로 열림">천문<br>우주지식정보<span>바로가기 <i class="fa-solid fa-arrow-right"></i></span></a></li>
+    		</ul>
+   			
+    	</div>
+    </div>
+	<!-- //All Menu -->
+</header>
+<!-- header end -->
+		
+	
+
+	<!-- //header -->
+	
+	
+		
+			
+
+
+<section class="sub_top">
+
+
+
+<!-- menu bar -->
+ 
+<div id="location_wrap">
+    <div class="grab_wr">
+    	<div class="grab">
+	        <div class="location">
+	            <div class="home">
+	                <a href="/index"><span class="glyphicon glyphicon-home"><strong class="sr-only">홈으로 이동</strong></span></a>
+	            </div>
+	            
+
+
+<div class="dropdown" onfocusin="showNavMenu(this);">
+    
+        
+    
+        
+    
+        
+    
+        
+    
+        
+            
+            <a href="/kor/publication/post/notice" ><span>고객참여</span><i class="fa-solid fa-chevron-down"></i></a>
+            	
+				
+				
+            
+        
+    
+        
+    
+        
+    
+        
+    
+        
+    
+        
+    
+    <ul class="dropdown-menu">
+        
+            
+                <li><a href="/kor/introduce/pageView/28">연구원 소개</a></li>
+            
+        
+            
+                <li><a href="/kor/research/pageView/245">연구분야</a></li>
+            
+        
+            
+                <li><a href="/kor/result/pageView/233">연구성과</a></li>
+            
+        
+            
+                <li><a href="/kor/education/pageView/124">과학문화</a></li>
+            
+        
+            
+                <li><a href="/kor/publication/post/notice">고객참여</a></li>
+            
+        
+            
+                <li><a href="/kor/post/recruitNotice">인재채용</a></li>
+            
+        
+            
+                <li><a href="/kor/government/pageView/1">정보공개</a></li>
+            
+        
+            
+        
+            
+        
+            
+        
+    </ul>
+</div>
+
+
+    
+
+    
+
+    
+
+    
+
+    
+        
+
+        
+
+
+<div class="dropdown" onfocusin="showNavMenu(this);">
+    
+        
+    
+        
+            
+            <a href="/kor/publication/post/newsMaterial" ><span>보도자료</span><i class="fa-solid fa-chevron-down"></i></a>
+            	
+				
+				
+            
+                
+            
+        
+    
+        
+    
+        
+    
+        
+    
+        
+    
+        
+    
+    <ul class="dropdown-menu">
+        
+            
+                <li><a href="/kor/publication/post/notice">알림사항</a></li>
+            
+        
+            
+                <li><a href="/kor/publication/post/newsMaterial">보도자료</a></li>
+            
+        
+            
+                <li><a href="/kor/publication/post/photoGallery">포토갤러리</a></li>
+            
+        
+            
+        
+            
+                <li><a href="/kor/publication/post/publication">발행물</a></li>
+            
+        
+            
+                <li><a href="/kor/publication/pageView/131">민원/건의</a></li>
+            
+        
+            
+                <li><a href="/kor/publication/post/colloquium">콜로퀴움</a></li>
+            
+        
+    </ul>
+</div>
+
+
+    
+
+    
+        
+
+        
+
+
+<div class="dropdown" onfocusin="showNavMenu(this);">
+    
+    <ul class="dropdown-menu">
+        
+    </ul>
+</div>
+
+
+
+
+        
+            
+        
+        
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+
+
+        
+        
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+
+	        </div>
+	
+	        <div class="sns_box">
+	            
+	                
+	                <a class="facebook" href="javascript:sendFaceBook('보도자료','/kor/publication/post/newsMaterial/30071')" title="페이스북으로 퍼가기(새창열림)">
+	                   <i class="fa-brands fa-facebook-f"></i><span class="sr-only">Facebook</span>
+	                </a>
+	                <a class="twitter" href="javascript:sendTwitter('보도자료','/kor/publication/post/newsMaterial/30071')" title="X(구 트위터)로 퍼가기(새창열림)">
+	                    <i class="fa-brands fa-x-twitter"></i><span class="sr-only">X</span>
+	                </a>
+	
+	                <a class="print" href="javascript:void(0);" onclick="javascript:printContents();" title="프린트하기(새창열림)"><i class="fa-solid fa-print"></i><span class="sr-only">Print</span></a>
+	            
+	        </div>
+        </div>
+    </div>
+</div>
+
+
+
+
+
+</section>
+		
+		
+		
+		
+	 
+	
+
+    <section id="container" class="container">
+    	
+		<!-- 왼쪽 네비 -->
+		
+			
+				 	
+    		
+   		
+			
+				 	
+    		
+   		
+			
+				 	
+    		
+   		
+			
+				 	
+    		
+   		
+			
+			
+			<div class="sub_left_nav_wr">
+				<div class="left_nav_con">
+			
+					<div class="left_nav_tit sub_left_nav_wr06">고객참여</div>	
+					<ul class="left_nav_list">
+					
+										
+						          
+							
+										        
+				                <li><a href="/kor/publication/post/notice"><span>알림사항</span><i class="fa-solid fa-angle-right"></i></a></li>
+						    
+						   
+						 
+				      
+										
+						          
+										        
+				                <li class="active"><a title="선택됨" href="/kor/publication/post/newsMaterial"><span>보도자료</span><i class="fa-solid fa-angle-right"></i></a></li>
+						    
+							
+						   
+						 
+				      
+										
+						          
+							
+										        
+				                <li><a href="/kor/publication/post/photoGallery"><span>포토갤러리</span><i class="fa-solid fa-angle-right"></i></a></li>
+						    
+						   
+						 
+				      
+										
+						
+						 
+				      
+										
+						          
+							
+										        
+				                <li><a href="/kor/publication/post/publication"><span>발행물</span><i class="fa-solid fa-angle-right"></i></a></li>
+						    
+						   
+						 
+				      
+										
+						          
+							
+										        
+				                <li><a href="/kor/publication/pageView/131"><span>민원/건의</span><i class="fa-solid fa-angle-right"></i></a></li>
+						    
+						   
+						 
+				      
+										
+						          
+							
+										        
+				                <li><a href="/kor/publication/post/colloquium"><span>콜로퀴움</span><i class="fa-solid fa-angle-right"></i></a></li>
+						    
+						   
+						 
+				      
+		    		</ul>   
+				</div>
+			</div>		
+				 	
+    		
+   		
+			
+				 	
+    		
+   		
+			
+				 	
+    		
+   		
+			
+   		
+			
+   		
+			
+   		
+		<!-- //왼쪽 네비 -->
+		
+		<div class="sub_container  " id="sub_container">
+			<!-- 페이지 타이틀 -->
+			<div id="printtitle" class="">
+				
+					<div class="tit_nav">
+						<h3>보도자료</h3>
+					</div>
+				
+   			</div> 	
+			<!-- //페이지 타이틀 -->
+			<!-- tab -->
+			
+			<!-- //tab -->
+			
+		    <div id="printbody">
+		        <div class="content_body">
+					<script type="text/javascript" src="/resources/js/common.js"></script>
+<script type="text/javascript" src="/resources/js/bbsCommon.js"></script>
+
+
+
+
+
+		
+
+
+
+
+<div class="modal fade bs-example-modal-sm" tabindex="-1" role="dialog" aria-labelledby="mySmallModalLabel" aria-hidden="true">
+	<div class="modal-dialog modal-sm">
+		<div class="modal-content">
+			<div class="modal-header">
+				<button type="button" class="close" data-dismiss="modal" aria-hidden="true">&times;</button>
+				<h4 class="modal-title">Permission denied!</h4>
+			</div>
+			<div class="modal-body">
+				<p>이용이 거부 되었습니다.</p>
+				<p>Permission denied please try again</p>
+				<p><a href="/" class="alert-link">Start Page</a></p>
+			</div>
+			<div class="modal-footer">
+				<button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+			</div>
+		</div>
+	</div>
+</div>
+
+<div class="modal fade bs-delete-modal-sm-30071" tabindex="-1" role="dialog" aria-labelledby="mySmallModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+		<div class="modal-header">
+			<button type="button" class="close" data-dismiss="modal" aria-hidden="true">&times;</button>
+			<h4 class="modal-title">Delete Article!</h4>
+		</div>
+		<div class="modal-body">
+			
+			<p>정말로 삭제 하시겠습니까?</p>
+			<p>Do you really want to delete?</p>
+		</div>
+		<div class="modal-footer">
+			<button type="button" class="btn btn-default" onclick="javascript:$('#deleteForm').submit();" data-dismiss="modal">OK</button>
+			<button type="button" class="btn btn-default" data-dismiss="modal">Cancel</button>
+		</div>
+    </div>
+  </div>
+</div>
+
+
+
+	
+	
+		
+<!-- 버튼링크 설정 -->
+
+	<!-- 이전글버튼 -->
+	
+	
+	<!-- 다음글버튼 -->
+	
+
+	<!-- 취소버튼 -->
+	
+	
+	<!-- 등록버튼 -->
+	
+    
+	<!-- 추천하기버튼 -->
+	
+	
+	<!-- 승인하기버튼 -->
+	
+	
+	<!-- 수정버튼 -->
+	
+	
+	<!-- 삭제버튼 -->
+	
+	
+	<!-- 답변버튼 -->
+	
+	
+	<!-- 비밀번호체크 -->
+	
+	
+	
+	
+	
+<!-- 버튼링크 설정 -->
+	
+
+
+    
+    
+		<div class="view_basic">
+			<div class="view">
+		        <!-- board_header -->
+		        <div class="board_header">
+	            	<div class="board_header_tit">
+		                
+		                
+						
+                       	
+		                <strong>[우주청 보도자료] 2025년도 월력요항 발표</strong>
+		                
+		                
+						<span class="board_header_list_date">
+							<span>2024-06-20
+							
+							</span>						
+						</span>
+		           </div>
+		        </div>
+		        <!-- //board_header -->
+		
+		        <!-- board_body -->
+		        <div class="board_body">
+		        	
+		        	<div class="txt">
+			            
+			                
+			                    <p style="font-size: 14px; background-color: rgb(255, 255, 255); text-align: center;"><span style="font-size: 14pt; font-weight: 700;">2025년도 월력요항 발표</span></p>
+<p style="font-size: 14px; background-color: rgb(255, 255, 255); text-align: center;"><span style="font-size: 16px; font-weight: 700;">- 내년&nbsp;공휴일은 68일, 주5일제 근무자의 휴일은 119일&hellip;</span></p>
+<p style="font-size: 14px; background-color: rgb(255, 255, 255); text-align: center;"><span style="font-size: 16px; font-weight: 700;">24절기와 명절, 공휴일, 기념일 등 달력 제작 기준 발표 -</span></p>
+<p style="font-size: 14px; background-color: rgb(255, 255, 255);"><br></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">□ 우주항공청(청장 윤영빈, 이하 우주청)은 2025년도(단기 4358년) 우리나라 달력 제작의 기준이 되는 2025년도 월력요항을 발표했다.</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; &nbsp;※ (월력요항) 천문역법에 따른 정확한 날짜와 절기, 관련 법령 등이 정하는 공휴일 등을 국민들이 일상생활과 각종 활동에 활용할 수 있도록 우주청이 천문법에 따라 매년 발표하는 달력 제작의 기준이 되는 자료</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; 2025년 달력의 적색표기일인 관공서의 공휴일은 총 68일로,</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; 52일의 일요일과 국경일, 설날 등 18일의 공휴일을 더해 70일이 되나 어린이날(5.5.)과 부처님오신날(5.5.)이 서로 겹치고, 추석 연휴 첫날(10.5.)이 일요일과 겹쳐 실질적 총 공휴일 수는 68일로, 이는 올해(68일)와 동일하다.</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; 주 5일제를 실시하는 기관의 경우에는 총 휴일 일수가 119일로,</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; 관공서의 공휴일 68일과 함께 52일의 토요일이 더해져 휴일 일수가 120일이나, 공휴일 중 토요일과 겹치는 1일(3&middot;1절(3.1))을 제외하면 실질적 총 휴일 일수는 119일이며, 이는 올해(2024년, 119일)와 같다.</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; &nbsp;※ (2024년) 관공서 공휴일 68일, 토요일 52일 등 120일에서 토요일과 겹치는 공휴일 1일(설날 연휴 둘째 날(2.10.)을 제외하면 총 119일</span></p>
+<p style="background-color: rgb(255, 255, 255);"><br></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; 또한, 주5일제 기관을 기준으로 3일 이상 연휴는 총 6번으로,&nbsp;</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">2025년 1월 28~30일(설날 연휴, 3일), 3월 1~3일(3&middot;1절, 3&middot;1절 대체공휴일 및 일요일, 3일), 5월 3~6일(어린이날, 부처님오신날, 부처님오신날 대체공휴일 및 토&middot;일요일, 4일), 6월 6~8일(현충일 및 토&middot;일요일, 3일), 8월 15~17일(광복절 및 토&middot;일요일, 3일), 10월 3~9일(개천절, 추석, 추석 대체공휴일, 한글날 및 토&middot;일요일, 7일)이다.</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; 주요 전통명절은 설날(음 1월 1일)이 1월 29일(수)이고, 정월대보름(음 1월 15일)은 2월 12일(수), 단오(음 5월 5일)는 5월 31일(토), 칠석(음 7월 7일)은 8월 29일(금), 추석(음 8월 15일)은 10월 6일(월)이며,&nbsp;</span><span style="font-size: 14px;">&nbsp; 한식은 4월 5일(토), 초복은 7월 20일(일), 중복은 7월 30일(수), 말복은 8월 9일(토)이다.&nbsp;</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; 또한, 우주청은 광복 80주년을 맞이하는 2025년의 월력요항에「대한민국국기법」에 의해 지정되어있는 국기 게양일(총 7일*)을 신규로 표기했으며, 향후「우주항공의 날(5월 27일)」이 기념일로 지정되면, 동 기념일을 추가한 2025년 월력요항을 다시 관보에 게재할 예정이라 밝혔다.&nbsp;</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; * 3</span>&middot;<span style="font-size: 14px;">1절, 제헌절, 광복절 등 국경일과 현충일 및 국군의 날</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">&nbsp; 기타 2025년 월력요항에 관해 자세한 사항은 6월 20일부터 관보 (<a href="https://gwanbo.go.kr" target="_blank" title="새 창으로 이동">https://gwanbo.go.kr</a>) 및 우주항공청(<a href="https://kasa.go.kr" target="_blank" title="새 창으로 이동">https://kasa.go.kr</a>)과 한국천문연구원 천문우주지식정보 홈페이지(<a href="https://astro.kasi.re.kr" target="_blank" title="새 창으로 이동">https://astro.kasi.re.kr</a>)에서 확인할 수 있다.</span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;"><br></span></p>
+<p style="background-color: rgb(255, 255, 255);"><span style="font-size: 14px;">붙임: 2025년 월력요항</span></p>
+<div><br></div><grammarly-desktop-integration data-grammarly-shadow-root="true"></grammarly-desktop-integration>
+			                
+			                
+			            
+			
+			            <!-- 첨부파일 이미지 출력. -->
+			            
+			            
+		            </div>
+		        </div>
+		        <!-- board_body -->
+		
+		        <!-- board_file -->
+				
+					<div class="board_file">
+
+						<p class="tit">첨부파일(<span>1</span>)</p>
+						<ul>
+							
+								
+								<li>
+								
+									<a href="javascript:downLocation('1719809188552_1.hwp', '[우주항공청 보도자료] 2025년도 월력요항 발표_최종 수정2.hwp');">
+								
+										<img src="/resources/images/ico/icon_hwp.png" alt="hwp파일 다운로드" onerror="this.src='/resources/images/ico/icon_file.png';" />
+										[우주항공청 보도자료] 2025년도 월력요항 발표_최종 수정2.hwp
+								
+									</a>
+								
+								
+									&nbsp;&nbsp;
+									<a class="btn white b-sm" href="javascript:filePreview('1719809188552_1.hwp', '');" title="새창으로 열림">
+										<span class="fa-solid fa-magnifying-glass" aria-hidden="true"></span> 바로보기
+									</a>
+									
+								</li>
+							
+						</ul>
+					</div>
+				
+				<!-- //board_file -->
+
+                <!-- 공공누리 view -->
+                
+                	
+
+
+                    <div class="board_open">
+                        
+                            
+
+                            
+
+                            
+
+                            
+                        
+                        <div class="clearfix"></div>
+                    </div>
+	
+                
+                <!-- //공공누리 view -->
+	        </div>
+		</div>
+        <!-- board_button -->
+        <div class="board_btn">
+            
+                
+                
+            
+            
+            
+            <a href="/kor/publication/post/newsMaterial;jsessionid=A092ED6B729E1D1122183C29D448FE6C" class="btn black">목록</a>
+
+            <form name="deleteForm" id="deleteForm" action="/kor/publication/post/newsMaterial/30071/artlDel;jsessionid=A092ED6B729E1D1122183C29D448FE6C" method="POST">
+                <input type="hidden" name="menu_url" value="publication/" />
+                <input type="hidden" name="clsf_cd" value="" />
+            </form>
+           </div>
+        <!-- board_button -->
+        
+        <form name="filePreviewForm" id="filePreviewForm"  action="/file_preview" method="POST">
+			<input type="hidden" name="fileNm" value="" />
+			<input type="hidden" name="folderNm" value="" />
+		</form>
+				</div>
+			</div>
+	
+			
+				
+				
+				
+				
+					
+
+
+<script src="/resources/js/jquery.validate.min.js"></script>
+<script src="/resources/js/jquery.validate.bootstrap.popover.min.js"></script>
+<script>
+$(function(){
+
+	var url = $("#stfc_form").attr("action");
+	
+	$("#stfc_form").validate_popover({
+		popoverPosition: 'right',
+		rules : { 
+			bbs_uniq_id:{
+				required:true
+			}
+		},
+		messages: {
+			bbs_uniq_id:{
+				required:"게시판 정보가 없습니다.",
+			}
+		},
+		submitHandler: function(form){
+			
+			$.ajax({
+				type: "POST",
+				url: url,
+				cache: false,
+				data: $(form).serialize(),
+				success: function(response) {
+					if(response.flag == "1"){
+						alert("만족도가 등록되었습니다.");
+					}else if(response.flag == "2"){
+						alert("이미 등록하셨습니다!");
+					}else if(response.flag == "3"){
+						alert("게시판 번호가 없습니다!");
+					}
+				},
+				error:function(){
+					alert("전송 중 오류가 발생했습니다.");
+				}
+			});
+		}
+	});
+});
+</script>
+<div class="satisfaction">
+	<form id="stfc_form" class="form-inline" action="/kor/post/newsMaterial/satisfaction" method="post" onSubmit="return true;">		
+		<fieldset>
+			<legend>만족도 조사</legend>
+			<input type="hidden" id="artl_rgst_seq" name="artl_rgst_seq" value="30071" />
+			<div class="represent OB_represent"><strong class="title">콘텐츠 담당부서</strong></div>
+			
+			<div class="satisfaction_star OB_satisfaction_star">
+				<strong class="title"><!-- <span class="glyphicon glyphicon-comment"></span>-->콘텐츠 만족도</strong>
+				<ul class="star">
+					<li>
+						<input type="radio" class="point_radio" value="5" id="research_point_1" name="stfc_scre" checked="checked">
+						<label class="research_point_01" for="research_point_1">
+							매우만족
+						</label>
+					</li>
+					<li>
+						<input type="radio" class="point_radio" value="4" id="research_point_2" name="stfc_scre" >
+						<label class="research_point_02" for="research_point_2">
+							만족
+						</label>
+					</li>
+					<li>
+						<input type="radio" class="point_radio" value="3" id="research_point_3" name="stfc_scre" >
+						<label class="research_point_03" for="research_point_3">
+							보통
+						</label>
+					</li>
+					<li>
+						<input type="radio" class="point_radio" value="2" id="research_point_4" name="stfc_scre" >
+						<label class="research_point_04" for="research_point_4">
+							불만
+						</label>
+					</li>
+					<li>
+						<input type="radio" class="point_radio" value="1" id="research_point_5" name="stfc_scre" >
+						<label class="research_point_05" for="research_point_5">
+							매우불만
+						</label>
+					</li>
+				</ul>
+				<button class="btn btn-default btn-xs" type="submit">평가</button>
+				<div class="clearfix"></div>
+			</div>
+		</fieldset>
+	</form>
+</div>
+				
+				
+			
+			
+			<button type="button" id="cntTop" title="페이지 상단으로 이동"><i class="fa-solid fa-arrow-up"></i></button>
+		 </div>
+	</section>
+
+	<!-- footer -->
+	
+
+
+<!--footer start-->
+<footer class="footer">
+	<div class="grab">
+		<div class="footer_top">
+			<div class="link">
+				<a class="fir" href="/kor/post/privacy">개인정보처리방침</a>
+				<a href="/kor/pageView/333">영상정보처리기기 운영방침</a> 
+				<a href="/kor/pageView/134">저작권정책</a>
+				<a href="/kor/pageView/135">RSS</a>
+				<a href="/kor/pageView/360">고객헌장</a>
+				<a href="/kor/introduce/pageView/41">오시는길</a>
+				<div class="clearfix"></div>
+			</div>
+           <div class="site_link">
+           		<div class="select">
+                <button id="searchTypeFootBtn" aria-expanded="false" data-toggle="dropdown" class="btn dropdown-toggle" type="button">
+                	<span class="search_txt">FAMILY SITE</span><span class="caret"></span>
+                </button>
+                <ul role="menu" class="dropdown-menu">
+                    <li><a href="https://astro.kasi.re.kr/index" target="_blank" title="새창으로 이동">천문우주지식정보</a></li>
+                    <li><a href="https://www.kasi.re.kr/boao" target="_blank" title="새창으로 이동">보현산천문대</a></li>
+                    <li><a href="https://www.kasi.re.kr/soao" title="새창으로 이동" target="_blank">소백산천문대</a></li>
+                    <li><a href="https://www.kasi.re.kr/loao" title="새창으로 이동" target="_blank">레몬산천문대</a></li>
+                    <li><a href="https://www.nssao.or.kr" title="새창으로 이동" target="_blank">NASSAO 우주환경감시기관</a></li>
+                    <li><a href="https://www.kasa.go.kr" title="새창으로 이동" target="_blank">우주항공청</a></li>
+                </ul>
+            </div>
+           </div>
+		</div>
+		<div class="footer_bottom">
+			<div class="address_wr">
+				<address class="address">(34055) 대전광역시 유성구 대덕대로 776<br>전화: 080-373-3333(무료)/042-865-3333(유료),&nbsp;&nbsp;&nbsp; 천문정보 ARS: 042-865-3332,&nbsp;&nbsp;&nbsp; 팩스: 042-861-5610</address>
+				<p class="copyright">Copyright (C) Korea Astronomy and Space Science Institute. All Rights Reserved.</p>
+			</div>
+			<div class="mark">
+				<!-- <a href="http://www.i-award.or.kr/Web/Assess/FinalCandidateView.aspx?REG_SEQNO=6843" target="_blank" title="새창으로 열림"><img src="/resources/images/award.png" alt="제13회 웹어워드 코리아 연구기관/공공서비스분야  최우수상 " /></a> -->
+				<span>
+					<a class="face" href="https://www.facebook.com/kasipr" target="_blank" title="새창으로 열림"><img src="/resources/images/main/foo_facebook.png" alt="한국천문연구원 페이스북" /></a>
+	                <a class="twit" href="https://twitter.com/kasi_news" target="_blank" title="새창으로 열림"><img src="/resources/images/main/foo_twitter2.png" alt="한국천문연구원 X(구 트위터)" /></a>
+	                <a class="twit" href="https://www.youtube.com/channel/UCWJ44iAM9yNi6eEIpNii_LQ" target="_blank" title="새창으로 열림"><img src="/resources/images/main/foo_youtube.png" alt="한국천문연구원 유튜브" /></a>
+	            </span>
+	            <a href="https://www.copyright.or.kr/gov/nuri/rule_info/index.do" title="새 창 열림" target="_blank"><img src="/resources/images/main/copy_open.gif" alt="공공누리 공공저작물 자유이용허락"></a>
+				<a href="http://wa.or.kr/waMark/status_new.asp" target="_blank" title="새창으로 열림"><img src="/resources/images/wa.png" alt="웹 접근성 인증마크(WA인증마크)" /></a>
+				<img src="/resources/images/footer_mark_1.gif" alt="교육기부기관(교육부)" />
+				<img src="/resources/images/footer_mark_2.gif" alt="가족친화인증기관(여성가족부)" />
+				<img src="/resources/images/footer_mark_3.gif" alt="인적자원개발우수기관(한국산업인력공단)" />
+			</div>
+			</div>
+<!-- 		<button type="button" id="cntTop" title="페이지 처음으로 이동"><img src="/resources/images/top.png" alt="페이지 처음으로 이동"></button> -->
+	</div>
+</footer>
+<!--footer end-->
+<script>
+  (function(i,s,o,g,r,a,m){i['GoogleAnalyticsObject']=r;i[r]=i[r]||function(){
+  (i[r].q=i[r].q||[]).push(arguments)},i[r].l=1*new Date();a=s.createElement(o),
+  m=s.getElementsByTagName(o)[0];a.async=1;a.src=g;m.parentNode.insertBefore(a,m)
+  })(window,document,'script','//www.google-analytics.com/analytics.js','ga');
+
+  ga('create', 'UA-71702148-6', 'auto');
+  ga('send', 'pageview');
+</script>
+	<!-- //footer -->
+
+</div>
+<!-- //wrap -->
+
+<script type="text/javascript" src="/resources/js/bootstrap.min.js"></script>
+<script type="text/javascript">
+	$(function(){
+		$("#location_wrap .dropdown").hover(function(){$(this).addClass("open");}, function(){$(this).removeClass("open");});
+		$(".depth_3, .tab").css("display","flex");
+		
+		$("img[title]").each(function(){
+			$(this).removeAttr('title');
+		});
+	});
+</script>
+</body>
+</html>

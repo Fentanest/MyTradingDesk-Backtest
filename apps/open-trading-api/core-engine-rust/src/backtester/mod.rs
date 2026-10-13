@@ -1,0 +1,1105 @@
+//! Backtester orchestration types and the intentionally exported engine surface.
+//!
+//! Blanket unused-import suppression on re-exports is rejected: only names used by
+//! the binary or regression tests belong in this private module's public facade.
+
+use std::collections::BTreeMap;
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+
+mod data_loader;
+mod engine;
+mod historical;
+mod job_manager;
+pub(crate) mod krx_tick;
+mod metrics;
+mod portfolio;
+mod report;
+mod series_loader;
+mod validation;
+
+pub use data_loader::load_candle_map;
+pub(crate) use data_loader::prepare_bar_settlements;
+pub use engine::{run, run_with_series};
+pub(crate) use historical::{unsupported_reason as historical_unsupported_reason, validate_document as validate_historical_document};
+pub use job_manager::JobStore;
+pub use report::{
+    compare, deterministic_factsheet_pdf, load_benchmark_curve, BacktestResult,
+    GridCandidateSummary, GridSearchSummary,
+};
+pub use series_loader::{build_graph_series, required_benchmark_through_ts, domestic_auxiliary_timestamps};
+
+#[derive(Debug, Clone, Default)]
+pub struct RunRequest {
+    pub krx_instruments: BTreeMap<String, krx_tick::KrxInstrument>,
+    /// Calendar-confirmed bar label → settlement instant; populated before replay.
+    pub bar_settlements: BTreeMap<i64, i64>,
+    pub strategy_id: String,
+    pub strategy_name: String,
+    pub symbols: Vec<String>,
+    pub start_date: String,
+    pub end_date: String,
+    pub interval: String,
+    /// kr(default) | us. This axis is independent of benchmark usage.
+    pub market: String,
+    /// KR: J/NX/UN, US: daytime/premarket/regular/after.
+    pub session: Option<String>,
+    /// Trading venue for historical bars: krx(default) | nxt | unified.
+    pub venue: Option<String>,
+    pub initial_capital: f64,
+    pub commission_rate: f64,
+    pub tax_rate: f64,
+    pub slippage: f64,
+    /// OOS tail fraction (0.05..=0.90). Absent keeps the legacy single-window report.
+    pub oos_fraction: Option<f64>,
+    /// Deterministic realised-trade bootstrap count. Zero disables it.
+    pub bootstrap_samples: u32,
+    pub validation_seed: u64,
+    /// Equity fraction treated as ruin in bootstrap paths (default 0.5).
+    pub ruin_fraction: f64,
+    /// Cap each simulated fill to this fraction of that candle's volume.
+    pub max_volume_participation_pct: Option<f64>,
+    /// Explicit broker/fee schedule label carried into the result. Numeric rates
+    /// above remain the calculation source of truth.
+    pub fee_schedule: Option<String>,
+    /// candle_close (default) | order_book. The latter requires a timestamped
+    /// snapshot for every fill; missing depth means no fill, never fallback.
+    pub fill_model: String,
+    pub book_snapshots: BTreeMap<String, BTreeMap<String, HistoricalBookSnapshot>>,
+    /// equal_static (independent capital sleeves) | equal_rebalance.
+    pub portfolio_allocation: String,
+    pub rebalance_every_bars: Option<usize>,
+    /// off | warn | strict. Evidence is resolved once before the async job is
+    /// queued so the result preserves the exact lifecycle decision it ran with.
+    pub membership_mode: String,
+    pub membership_evidence: Vec<crate::master::PointInTimeMembershipEvidence>,
+    /// Point-in-time feature observations keyed by symbol. A value is visible to
+    /// replay only at/after `available_at`; `published_at` is provenance, not the
+    /// admission clock. This prevents revised fundamentals/news from leaking
+    /// backwards into older bars.
+    pub feature_observations: BTreeMap<String, Vec<HistoricalFeatureObservation>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistoricalFeatureObservation {
+    pub field: String,
+    pub value: f64,
+    pub source: String,
+    pub published_at: i64,
+    pub available_at: i64,
+}
+
+pub(crate) fn point_in_time_features(
+    rows: &[HistoricalFeatureObservation],
+    evaluation_ts: i64,
+) -> BTreeMap<String, f64> {
+    let mut admitted = BTreeMap::<String, (i64, f64)>::new();
+    for row in rows {
+        if row.field.trim().is_empty()
+            || row.source.trim().is_empty()
+            || !row.value.is_finite()
+            || row.published_at <= 0
+            || row.available_at < row.published_at
+            || row.available_at > evaluation_ts
+        {
+            continue;
+        }
+        let key = row.field.trim().to_ascii_lowercase();
+        let replace = admitted
+            .get(&key)
+            .map(|(available_at, _)| row.available_at > *available_at)
+            .unwrap_or(true);
+        if replace {
+            admitted.insert(key, (row.available_at, row.value));
+        }
+    }
+    admitted
+        .into_iter()
+        .map(|(field, (_, value))| (field, value))
+        .collect()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistoricalBookSnapshot {
+    #[serde(default)]
+    pub bids: Vec<HistoricalBookLevel>,
+    #[serde(default)]
+    pub asks: Vec<HistoricalBookLevel>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub observed_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HistoricalBookLevel {
+    pub price: f64,
+    pub quantity: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandleInterval {
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+    Minute(u32),
+}
+
+impl CandleInterval {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" | "1d" | "d" | "day" | "daily" => Ok(Self::Daily),
+            "1w" | "w" | "week" | "weekly" => Ok(Self::Weekly),
+            "1mo" | "month" | "monthly" => Ok(Self::Monthly),
+            "1y" | "year" | "yearly" => Ok(Self::Yearly),
+            "1m" => Ok(Self::Minute(1)),
+            "3m" => Ok(Self::Minute(3)),
+            "5m" => Ok(Self::Minute(5)),
+            "10m" => Ok(Self::Minute(10)),
+            "15m" => Ok(Self::Minute(15)),
+            "30m" => Ok(Self::Minute(30)),
+            "60m" | "1h" => Ok(Self::Minute(60)),
+            "120m" => Ok(Self::Minute(120)),
+            "240m" => Ok(Self::Minute(240)),
+            _ => bail!("unsupported backtest interval: {raw}"),
+        }
+    }
+
+    pub fn cache_label(self) -> String {
+        match self {
+            Self::Daily => "daily".to_string(),
+            Self::Weekly => "weekly".to_string(),
+            Self::Monthly => "monthly".to_string(),
+            Self::Yearly => "yearly".to_string(),
+            Self::Minute(minutes) => format!("{minutes}m"),
+        }
+    }
+
+    pub fn periods_per_year(self) -> f64 {
+        match self {
+            Self::Daily => 252.0,
+            Self::Weekly => 52.0,
+            Self::Monthly => 12.0,
+            Self::Yearly => 1.0,
+            Self::Minute(minutes) => 252.0 * (390.0 / minutes as f64),
+        }
+    }
+
+    pub fn is_intraday(self) -> bool {
+        matches!(self, Self::Minute(_))
+    }
+
+    pub fn supports_benchmark(self) -> bool {
+        matches!(self, Self::Daily)
+    }
+}
+
+impl RunRequest {
+    pub fn candle_interval(&self) -> Result<CandleInterval> {
+        CandleInterval::parse(&self.interval)
+    }
+
+    /// Normalized venue (krx|nxt|unified, default krx).
+    pub fn venue_label(&self) -> String {
+        crate::candle_store::normalize_venue(self.venue.as_deref().unwrap_or("krx")).to_string()
+    }
+
+    pub fn market_label(&self) -> &str {
+        if self.market.eq_ignore_ascii_case("us") {
+            "us"
+        } else {
+            "kr"
+        }
+    }
+
+    pub fn is_us(&self) -> bool {
+        self.market_label() == "us"
+    }
+
+    pub fn session_label(&self) -> String {
+        if self.is_us() {
+            crate::us_session::parse_session_token(self.session.as_deref())
+                .filter(|value| *value != crate::us_session::CLOSED)
+                .unwrap_or(crate::us_session::REGULAR)
+                .to_string()
+        } else {
+            match self.venue_label().as_str() {
+                "nxt" => "NX",
+                "unified" => "UN",
+                _ => "J",
+            }
+            .to_string()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::*;
+    use crate::candle::Candle;
+    use crate::dsl::{Condition, Expr, Logic, Operand, RelOp};
+    use crate::graph_runtime::model::{build_plan, RuntimeGraphEdge, RuntimeGraphNode};
+    use serde_json::{Map, Value};
+
+    fn day_ts(year: i32, month: u32, day: u32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_opt(0, 0, 0))
+            .map(|datetime| datetime.and_utc().timestamp())
+            .unwrap()
+    }
+
+    #[test]
+    fn runs_simple_backtest() {
+        let buy = Condition {
+            logic: Logic::And,
+            exprs: vec![Expr {
+                compare_scalar: None, compare_operation: None, candle_offset_bars: 0,
+                left: Operand::Var("close".to_string()),
+                op: RelOp::Gt,
+                right: Operand::Number(0.0),
+            }],
+        };
+        let candles = vec![
+            Candle::new(1782864000, 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(1782864060, 11.0, 11.0, 11.0, 11.0, 100.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("005930".to_string(), candles);
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "test".to_string(),
+            strategy_name: "test".to_string(),
+            symbols: vec!["005930".to_string()],
+            start_date: "2024-01-01".to_string(),
+            end_date: "2024-01-02".to_string(),
+            interval: "1d".to_string(),
+            venue: None,
+            initial_capital: 100_000.0,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+
+        let result = run(&req, &map, Some(&buy), None, None, None).unwrap();
+        assert!(result.final_capital >= req.initial_capital);
+        assert_eq!(result.strategy_name, "test");
+        assert!(!result.equity_curve.is_empty());
+        let pdf = deterministic_factsheet_pdf(&result);
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        assert_eq!(pdf, deterministic_factsheet_pdf(&result));
+        let mut right = result.clone();
+        right.run_id = "right".to_string();
+        right.strategy_name = "other".to_string();
+        assert!(compare(&result, &right).is_ok());
+        right.assumptions.slippage = 0.123;
+        assert!(compare(&result, &right).is_err());
+    }
+
+    #[test]
+    fn job_store_persists_completed_result() {
+        let buy = Condition {
+            logic: Logic::And,
+            exprs: vec![Expr {
+                compare_scalar: None, compare_operation: None, candle_offset_bars: 0,
+                left: Operand::Var("close".to_string()),
+                op: RelOp::Gt,
+                right: Operand::Number(0.0),
+            }],
+        };
+        let candles = vec![
+            Candle::new(1782864000, 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(1782864060, 11.0, 11.0, 11.0, 11.0, 100.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("005930".to_string(), candles);
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "test".to_string(),
+            strategy_name: "test".to_string(),
+            symbols: vec!["005930".to_string()],
+            start_date: "2024-01-01".to_string(),
+            end_date: "2024-01-02".to_string(),
+            interval: "1d".to_string(),
+            venue: None,
+            initial_capital: 100_000.0,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+
+        let result = run(&req, &map, Some(&buy), None, None, None).unwrap();
+        let store = JobStore::new();
+        store.submit(&req, "job-1");
+        store.mark_running("job-1", "fetching candles");
+        store.save_result("job-1", &result);
+
+        assert_eq!(store.list().len(), 1);
+        let status = store.status("job-1").expect("status");
+        assert_eq!(status.state, "completed");
+        assert!(status.result_available);
+        assert!(status.error.is_none());
+        assert!(store.result("job-1").is_some());
+        assert!(store.remove("job-1"));
+    }
+
+    #[test]
+    fn loads_benchmark_curve_from_csv() {
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let base = std::env::temp_dir().join(format!(
+            "open-trading-api-benchmark-{}",
+            crate::candle_wal::tx_id()
+        ));
+        let dir = base.join("candle-store/index/krx/D");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(base.join("shared/market-calendar")).unwrap();
+        std::fs::write(
+            base.join("shared/market-calendar/market-ledger.json"),
+            "authority",
+        )
+        .unwrap();
+        let csv_path = dir.join("001.csv");
+        std::fs::write(
+            &csv_path,
+            "1704153600,100,100,100,100,10\n1704240000,110,110,110,110,10\n1704326400,120,120,120,120,10\n",
+        )
+        .unwrap();
+
+        let curve =
+            load_benchmark_curve(&cache, base.to_str().unwrap(), "2024-01-02", "2024-01-04")
+                .expect("canonical benchmark")
+                .expect("benchmark curve");
+        assert_eq!(curve.get("2024-01-02"), Some(&0.0));
+        assert_eq!(curve.get("2024-01-04"), Some(&20.0));
+
+        std::fs::write(&csv_path, "1704153600,100,100,100,100,10\nbad,row\n").unwrap();
+        assert!(
+            load_benchmark_curve(&cache, base.to_str().unwrap(), "2024-01-02", "2024-01-04")
+                .unwrap_err()
+                .contains("invalid candle-store row")
+        );
+
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 기간 종료 시 잔여 포지션은 청산하지 않는다 — LEAN 과 같은 정의다.
+    /// 평가금액으로만 반영되므로 매도 거래도, 거래세도 생기지 않는다.
+    #[test]
+    fn open_position_at_end_is_valued_not_liquidated() {
+        let buy = Condition {
+            logic: Logic::And,
+            exprs: vec![Expr {
+                compare_scalar: None, compare_operation: None, candle_offset_bars: 0,
+                left: Operand::Var("close".to_string()),
+                op: RelOp::Gt,
+                right: Operand::Number(0.0),
+            }],
+        };
+        let candles = vec![
+            Candle::new(day_ts(2024, 1, 2), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(day_ts(2024, 1, 3), 11.0, 11.0, 11.0, 11.0, 100.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("005930".to_string(), candles);
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "test".to_string(),
+            strategy_name: "test".to_string(),
+            symbols: vec!["005930".to_string()],
+            start_date: "2024-01-02".to_string(),
+            end_date: "2024-01-03".to_string(),
+            interval: "1d".to_string(),
+            venue: None,
+            initial_capital: 100.0,
+            commission_rate: 0.10,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+
+        let result = run(&req, &map, Some(&buy), None, None, None).unwrap();
+        // 자본 100, 종가 10, 수수료 10% → 단가 11 → 9주 매수(총 99), 현금 1.
+        // 다음날 종가 11 → 평가 1 + 9×11 = 100.
+        assert_eq!(result.final_capital, 100.0);
+        // 매수 한 건뿐 — 일어나지 않은 청산을 거래로 남기지 않는다.
+        assert_eq!(result.trades_count, 1);
+        assert_eq!(result.trades[0].direction, "Buy");
+    }
+
+    #[test]
+    fn official_terminal_membership_liquidates_and_ignores_later_stale_rows() {
+        let buy = Condition {
+            logic: Logic::And,
+            exprs: vec![Expr {
+                compare_scalar: None, compare_operation: None, candle_offset_bars: 0,
+                left: Operand::Var("close".to_string()),
+                op: RelOp::Gt,
+                right: Operand::Number(0.0),
+            }],
+        };
+        let candles = vec![
+            Candle::new(day_ts(2024, 1, 2), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(day_ts(2024, 1, 3), 11.0, 11.0, 11.0, 11.0, 100.0),
+            // A stale local row after official membership ended must not revive
+            // the position or create another entry.
+            Candle::new(day_ts(2024, 1, 4), 99.0, 99.0, 99.0, 99.0, 100.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("OLD".to_string(), candles);
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "terminal".to_string(),
+            strategy_name: "terminal".to_string(),
+            symbols: vec!["OLD".to_string()],
+            start_date: "2024-01-02".to_string(),
+            end_date: "2024-01-04".to_string(),
+            interval: "1d".to_string(),
+            initial_capital: 100.0,
+            membership_mode: "strict".to_string(),
+            membership_evidence: vec![crate::master::PointInTimeMembershipEvidence {
+                symbol: "OLD".to_string(),
+                status: "verified_terminal".to_string(),
+                reason: "fixture".to_string(),
+                generation: None,
+                requested_start: "2024-01-02".to_string(),
+                requested_end: "2024-01-04".to_string(),
+                source: Some("fixture".to_string()),
+                first_observed_date: Some("20240102".to_string()),
+                last_observed_date: Some("20240103".to_string()),
+                terminal_position_policy: Some("liquidate_at_last_observed_close".to_string()),
+            }],
+            ..RunRequest::default()
+        };
+        let result = run(&req, &map, Some(&buy), None, None, None).unwrap();
+        assert_eq!(result.trades.len(), 2);
+        assert_eq!(result.trades[0].direction, "Buy");
+        assert_eq!(result.trades[1].direction, "Sell");
+        assert!(result.trades[1].time.starts_with("2024-01-03"));
+        assert!(!result.equity_curve.contains_key("2024-01-04"));
+        assert!(result
+            .data_warnings
+            .iter()
+            .any(|warning| warning.contains("마지막 관측 종가")));
+    }
+
+    #[test]
+    fn missing_symbol_keeps_uninvested_allocation_in_curve() {
+        let buy = Condition {
+            logic: Logic::And,
+            exprs: vec![Expr {
+                compare_scalar: None, compare_operation: None, candle_offset_bars: 0,
+                left: Operand::Var("close".to_string()),
+                op: RelOp::Gt,
+                right: Operand::Number(0.0),
+            }],
+        };
+        let candles = vec![
+            Candle::new(day_ts(2024, 1, 2), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(day_ts(2024, 1, 3), 10.0, 10.0, 10.0, 10.0, 100.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("005930".to_string(), candles);
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "test".to_string(),
+            strategy_name: "test".to_string(),
+            symbols: vec!["005930".to_string(), "000660".to_string()],
+            start_date: "2024-01-02".to_string(),
+            end_date: "2024-01-03".to_string(),
+            interval: "1d".to_string(),
+            venue: None,
+            initial_capital: 100.0,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+
+        let result = run(&req, &map, Some(&buy), None, None, None).unwrap();
+        assert_eq!(result.final_capital, 100.0);
+        assert_eq!(result.equity_curve.get("2024-01-02"), Some(&100.0));
+        assert_eq!(result.equity_curve.get("2024-01-03"), Some(&100.0));
+    }
+
+    #[test]
+    fn aggregate_curve_carries_forward_other_symbol_equity_on_missing_dates() {
+        let candles_a = vec![
+            Candle::new(day_ts(2024, 1, 1), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(day_ts(2024, 1, 3), 10.0, 10.0, 10.0, 10.0, 100.0),
+        ];
+        let candles_b = vec![
+            Candle::new(day_ts(2024, 1, 2), 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(day_ts(2024, 1, 3), 10.0, 10.0, 10.0, 10.0, 100.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("005930".to_string(), candles_a);
+        map.insert("000660".to_string(), candles_b);
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "test".to_string(),
+            strategy_name: "test".to_string(),
+            symbols: vec!["005930".to_string(), "000660".to_string()],
+            start_date: "2024-01-01".to_string(),
+            end_date: "2024-01-03".to_string(),
+            interval: "1d".to_string(),
+            venue: None,
+            initial_capital: 100.0,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+
+        let result = run(&req, &map, None, None, None, None).unwrap();
+        assert_eq!(result.equity_curve.get("2024-01-01"), Some(&100.0));
+        assert_eq!(result.equity_curve.get("2024-01-02"), Some(&100.0));
+        assert_eq!(result.equity_curve.get("2024-01-03"), Some(&100.0));
+    }
+
+    #[test]
+    fn graph_backtest_replays_pullback_exit_and_reentry_loop() {
+        let nodes = vec![
+            RuntimeGraphNode {
+                id: "trigger".to_string(),
+                kind: "trigger".to_string(),
+                title: "bar_close".to_string(),
+                data: Map::from_iter([(
+                    "trigger".to_string(),
+                    Value::String("bar_close".to_string()),
+                )]),
+            },
+            RuntimeGraphNode {
+                id: "entry_gate".to_string(),
+                kind: "condition".to_string(),
+                title: "entry gate".to_string(),
+                data: Map::from_iter([
+                    ("mode".to_string(), Value::String("expression".to_string())),
+                    (
+                        "expression".to_string(),
+                        Value::String(
+                            r#"state.position_state == "flat" || (state.position_state == "waiting_rebound" && close >= state.last_exit_price * (1 + $rebound_pct / 100))"#.to_string(),
+                        ),
+                    ),
+                ]),
+            },
+            RuntimeGraphNode {
+                id: "entry_group".to_string(),
+                kind: "condition".to_string(),
+                title: "entry".to_string(),
+                data: Map::from_iter([
+                    ("mode".to_string(), Value::String("logic_group".to_string())),
+                    ("logic".to_string(), Value::String("AND".to_string())),
+                ]),
+            },
+            RuntimeGraphNode {
+                id: "buy".to_string(),
+                kind: "action".to_string(),
+                title: "buy".to_string(),
+                data: Map::from_iter([(
+                    "action".to_string(),
+                    Value::String("buy".to_string()),
+                )]),
+            },
+            RuntimeGraphNode {
+                id: "set_long".to_string(),
+                kind: "state".to_string(),
+                title: "set long".to_string(),
+                data: Map::from_iter([
+                    (
+                        "variable".to_string(),
+                        Value::String("position_state".to_string()),
+                    ),
+                    (
+                        "state_action".to_string(),
+                        Value::String("write".to_string()),
+                    ),
+                    (
+                        "write_expression".to_string(),
+                        Value::String(r#""long""#.to_string()),
+                    ),
+                ]),
+            },
+            RuntimeGraphNode {
+                id: "exit_gate".to_string(),
+                kind: "condition".to_string(),
+                title: "exit gate".to_string(),
+                data: Map::from_iter([
+                    ("mode".to_string(), Value::String("expression".to_string())),
+                    (
+                        "expression".to_string(),
+                        Value::String(
+                            "state.position_state == \"long\" && close <= state.highest_since_entry * (1 - $pullback_pct / 100)"
+                                .to_string(),
+                        ),
+                    ),
+                ]),
+            },
+            RuntimeGraphNode {
+                id: "exit_group".to_string(),
+                kind: "condition".to_string(),
+                title: "exit".to_string(),
+                data: Map::from_iter([
+                    ("mode".to_string(), Value::String("logic_group".to_string())),
+                    ("logic".to_string(), Value::String("AND".to_string())),
+                ]),
+            },
+            RuntimeGraphNode {
+                id: "sell".to_string(),
+                kind: "action".to_string(),
+                title: "sell".to_string(),
+                data: Map::from_iter([(
+                    "action".to_string(),
+                    Value::String("sell".to_string()),
+                )]),
+            },
+            RuntimeGraphNode {
+                id: "set_waiting".to_string(),
+                kind: "state".to_string(),
+                title: "set waiting".to_string(),
+                data: Map::from_iter([
+                    (
+                        "variable".to_string(),
+                        Value::String("position_state".to_string()),
+                    ),
+                    (
+                        "state_action".to_string(),
+                        Value::String("write".to_string()),
+                    ),
+                    (
+                        "write_expression".to_string(),
+                        Value::String(r#""waiting_rebound""#.to_string()),
+                    ),
+                ]),
+            },
+        ];
+        let edges = vec![
+            RuntimeGraphEdge {
+                source: "trigger".to_string(),
+                target: "entry_gate".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "entry_gate".to_string(),
+                target: "entry_group".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "entry_group".to_string(),
+                target: "buy".to_string(),
+                branch: Some("true".to_string()),
+            },
+            RuntimeGraphEdge {
+                source: "buy".to_string(),
+                target: "set_long".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "trigger".to_string(),
+                target: "exit_gate".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "exit_gate".to_string(),
+                target: "exit_group".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "exit_group".to_string(),
+                target: "sell".to_string(),
+                branch: Some("true".to_string()),
+            },
+            RuntimeGraphEdge {
+                source: "sell".to_string(),
+                target: "set_waiting".to_string(),
+                branch: None,
+            },
+        ];
+        let graph_plan = build_plan(
+            "bar_close".to_string(),
+            BTreeMap::from([
+                ("pullback_pct".to_string(), Value::from(5.0)),
+                ("rebound_pct".to_string(), Value::from(1.0)),
+            ]),
+            BTreeMap::from([(
+                "position_state".to_string(),
+                Value::String("flat".to_string()),
+            )]),
+            Default::default(),
+            nodes,
+            edges,
+        )
+        .expect("graph plan");
+
+        let candles = vec![
+            Candle::new(day_ts(2024, 1, 2), 100.0, 100.0, 100.0, 100.0, 100.0),
+            Candle::new(day_ts(2024, 1, 3), 105.0, 105.0, 105.0, 105.0, 100.0),
+            Candle::new(day_ts(2024, 1, 4), 112.0, 112.0, 112.0, 112.0, 100.0),
+            Candle::new(day_ts(2024, 1, 5), 106.0, 106.0, 106.0, 106.0, 100.0),
+            Candle::new(day_ts(2024, 1, 8), 108.0, 108.0, 108.0, 108.0, 100.0),
+            Candle::new(day_ts(2024, 1, 9), 110.0, 110.0, 110.0, 110.0, 100.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("005930".to_string(), candles);
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "graph".to_string(),
+            strategy_name: "graph".to_string(),
+            symbols: vec!["005930".to_string()],
+            start_date: "2024-01-02".to_string(),
+            end_date: "2024-01-09".to_string(),
+            interval: "1d".to_string(),
+            venue: None,
+            initial_capital: 1_000.0,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+
+        let result = run(&req, &map, None, None, Some(&graph_plan), None).unwrap();
+        // 매수 → 눌림 청산 → 재진입. 마지막 포지션은 기간 종료 시점에 열려
+        // 있으므로 청산 거래가 생기지 않고 평가금액으로만 반영된다.
+        assert_eq!(result.trades_count, 3);
+        assert_eq!(result.trades[0].direction, "Buy");
+        assert_eq!(result.trades[1].direction, "Sell");
+        assert_eq!(result.trades[2].direction, "Buy");
+        assert!(result.final_capital > req.initial_capital);
+    }
+
+    /// Phase 1/2: a graph whose entry gate compares a *daily* (self, 1d) price against
+    /// a threshold, backtested on a 15분 base. The daily series lives only in the
+    /// per-symbol `RuntimeSeriesContext`, so `run_with_series` must consult it — while
+    /// the plain `run` (no context) falls back to the base bars and reaches the opposite
+    /// decision. This proves the multi-series context is threaded end-to-end.
+    #[test]
+    fn multi_series_context_gates_entry_on_daily_series() {
+        use crate::graph_runtime::model::{RuntimeSeriesContext, RuntimeSeriesRef};
+
+        let nodes = vec![
+            RuntimeGraphNode {
+                id: "trigger".to_string(),
+                kind: "trigger".to_string(),
+                title: "bar_close".to_string(),
+                data: Map::from_iter([(
+                    "trigger".to_string(),
+                    Value::String("bar_close".to_string()),
+                )]),
+            },
+            // Entry gate: daily (self,1d) close > 100. The 15분 base closes are all 50,
+            // so only the daily series in the context can make this true.
+            RuntimeGraphNode {
+                id: "gate".to_string(),
+                kind: "condition".to_string(),
+                title: "daily regime".to_string(),
+                data: Map::from_iter([
+                    ("mode".to_string(), Value::String("condition".to_string())),
+                    (
+                        "operator".to_string(),
+                        Value::String("greater_than".to_string()),
+                    ),
+                    ("left_type".to_string(), Value::String("price".to_string())),
+                    (
+                        "left_price_field".to_string(),
+                        Value::String("close".to_string()),
+                    ),
+                    (
+                        "left_series_target".to_string(),
+                        Value::String("self".to_string()),
+                    ),
+                    (
+                        "left_series_timeframe".to_string(),
+                        Value::String("1d".to_string()),
+                    ),
+                    ("right_type".to_string(), Value::String("value".to_string())),
+                    ("right_value".to_string(), Value::from(100.0)),
+                ]),
+            },
+            RuntimeGraphNode {
+                id: "buy".to_string(),
+                kind: "action".to_string(),
+                title: "buy".to_string(),
+                data: Map::from_iter([("action".to_string(), Value::String("buy".to_string()))]),
+            },
+        ];
+        let edges = vec![
+            RuntimeGraphEdge {
+                source: "trigger".to_string(),
+                target: "gate".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "gate".to_string(),
+                target: "buy".to_string(),
+                branch: Some("true".to_string()),
+            },
+        ];
+        let plan = build_plan(
+            "bar_close".to_string(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Default::default(),
+            nodes,
+            edges,
+        )
+        .expect("graph plan");
+
+        // 15분 base bars (close 50, below the 100 threshold).
+        let base_ts = |i: i64| day_ts(2024, 1, 2) + 9 * 3600 + i * 900;
+        let base = vec![
+            Candle::new(base_ts(0), 50.0, 50.0, 50.0, 50.0, 1000.0),
+            Candle::new(base_ts(1), 50.0, 50.0, 50.0, 50.0, 1000.0),
+            Candle::new(base_ts(2), 50.0, 50.0, 50.0, 50.0, 1000.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("005930".to_string(), base);
+
+        // Daily (self,1d) series with close 110 (> 100), dated before the base bars so it
+        // aligns onto every 15분 bar.
+        let daily = vec![Candle::new(
+            day_ts(2024, 1, 1),
+            108.0,
+            112.0,
+            107.0,
+            110.0,
+            5000.0,
+        )];
+        let mut context = RuntimeSeriesContext {
+            base_timeframe: "15m".to_string(),
+            series: HashMap::new(),
+            benchmarks: HashMap::new(),
+            benchmark_errors: HashMap::new(),
+        };
+        context
+            .series
+            .insert(RuntimeSeriesRef::new("self", "1d"), daily);
+        let mut context_by_symbol = HashMap::new();
+        context_by_symbol.insert("005930".to_string(), context);
+
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "multi-series".to_string(),
+            strategy_name: "multi-series".to_string(),
+            symbols: vec!["005930".to_string()],
+            start_date: "2024-01-02".to_string(),
+            end_date: "2024-01-02".to_string(),
+            interval: "15m".to_string(),
+            venue: None,
+            initial_capital: 1_000.0,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+
+        // With the daily context: gate true → buys (plus the forced end-of-run exit).
+        let with_ctx = run_with_series(
+            &req,
+            &map,
+            None,
+            None,
+            Some(&plan),
+            None,
+            &context_by_symbol,
+        )
+        .unwrap();
+        assert!(
+            with_ctx.trades.iter().any(|t| t.direction == "Buy"),
+            "daily-series context should open a position"
+        );
+
+        // Without context: the (self,1d) price falls back to the base bars (close 50),
+        // 50 > 100 is false → no entry, no trades.
+        let no_ctx = run(&req, &map, None, None, Some(&plan), None).unwrap();
+        assert_eq!(
+            no_ctx.trades_count, 0,
+            "without the daily context the gate must stay closed"
+        );
+    }
+
+    #[test]
+    fn graph_backtest_executes_partial_scale_out_and_scale_in() {
+        // Full entry, then a 30%/50% partial scale-out and a partial scale-in, both
+        // sized off the episode base quantity (first_entry_qty), then a final
+        // liquidation. Verifies the backtester now tracks partial positions instead
+        // of all-or-nothing.
+        let cond = |id: &str, expr: &str| RuntimeGraphNode {
+            id: id.to_string(),
+            kind: "condition".to_string(),
+            title: id.to_string(),
+            data: Map::from_iter([
+                ("mode".to_string(), Value::String("expression".to_string())),
+                ("expression".to_string(), Value::String(expr.to_string())),
+            ]),
+        };
+        let scale_action = |id: &str, action: &str, fraction: f64| RuntimeGraphNode {
+            id: id.to_string(),
+            kind: "action".to_string(),
+            title: id.to_string(),
+            data: Map::from_iter([
+                ("action".to_string(), Value::String(action.to_string())),
+                (
+                    "size_mode".to_string(),
+                    Value::String("fraction".to_string()),
+                ),
+                ("size_value".to_string(), Value::from(fraction)),
+            ]),
+        };
+        let nodes = vec![
+            RuntimeGraphNode {
+                id: "trigger".to_string(),
+                kind: "trigger".to_string(),
+                title: "bar_close".to_string(),
+                data: Map::from_iter([(
+                    "trigger".to_string(),
+                    Value::String("bar_close".to_string()),
+                )]),
+            },
+            cond("cond_buy", "state.position_state == \"flat\""),
+            RuntimeGraphNode {
+                id: "buy".to_string(),
+                kind: "action".to_string(),
+                title: "buy".to_string(),
+                data: Map::from_iter([("action".to_string(), Value::String("buy".to_string()))]),
+            },
+            cond(
+                "cond_so",
+                "state.position_state != \"flat\" && close >= 90 && close <= 95",
+            ),
+            scale_action("scale_out", "scale_out", 0.5),
+            cond("cond_si", "state.position_state != \"flat\" && close < 90"),
+            scale_action("scale_in", "scale_in", 0.5),
+        ];
+        let edges = vec![
+            RuntimeGraphEdge {
+                source: "trigger".to_string(),
+                target: "cond_buy".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "cond_buy".to_string(),
+                target: "buy".to_string(),
+                branch: Some("true".to_string()),
+            },
+            RuntimeGraphEdge {
+                source: "trigger".to_string(),
+                target: "cond_so".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "cond_so".to_string(),
+                target: "scale_out".to_string(),
+                branch: Some("true".to_string()),
+            },
+            RuntimeGraphEdge {
+                source: "trigger".to_string(),
+                target: "cond_si".to_string(),
+                branch: None,
+            },
+            RuntimeGraphEdge {
+                source: "cond_si".to_string(),
+                target: "scale_in".to_string(),
+                branch: Some("true".to_string()),
+            },
+        ];
+        let graph_plan = build_plan(
+            "bar_close".to_string(),
+            BTreeMap::new(),
+            BTreeMap::from([(
+                "position_state".to_string(),
+                Value::String("flat".to_string()),
+            )]),
+            Default::default(),
+            nodes,
+            edges,
+        )
+        .expect("graph plan");
+
+        let candles = vec![
+            Candle::new(day_ts(2024, 1, 2), 100.0, 100.0, 100.0, 100.0, 100.0),
+            Candle::new(day_ts(2024, 1, 3), 94.0, 94.0, 94.0, 94.0, 100.0),
+            Candle::new(day_ts(2024, 1, 4), 88.0, 88.0, 88.0, 88.0, 100.0),
+        ];
+        let mut map = HashMap::new();
+        map.insert("005930".to_string(), candles);
+        let req = RunRequest {
+            krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
+            strategy_id: "graph_scale".to_string(),
+            strategy_name: "graph_scale".to_string(),
+            symbols: vec!["005930".to_string()],
+            start_date: "2024-01-02".to_string(),
+            end_date: "2024-01-04".to_string(),
+            interval: "1d".to_string(),
+            venue: None,
+            initial_capital: 100_000.0,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: 0.0,
+            ..RunRequest::default()
+        };
+
+        let result = run(&req, &map, None, None, Some(&graph_plan), None).unwrap();
+        // Buy 1000 (full) -> scale_out 500 (0.5 of base) -> scale_in 500.
+        // 최종 1000주는 기간 종료 시점에 그대로 보유 중이므로 청산 거래가
+        // 생기지 않는다 — 평가금액으로만 반영된다.
+        assert_eq!(result.trades_count, 3);
+        assert_eq!(result.trades[0].direction, "Buy");
+        assert_eq!(result.trades[0].quantity, 1000);
+        assert_eq!(result.trades[1].direction, "Sell");
+        assert_eq!(result.trades[1].quantity, 500);
+        assert_eq!(result.trades[2].direction, "Buy");
+        assert_eq!(result.trades[2].quantity, 500);
+    }
+
+    #[test]
+    fn point_in_time_features_never_admit_future_or_invalid_observations() {
+        let rows = vec![
+            HistoricalFeatureObservation {
+                field: "roe".into(),
+                value: 8.0,
+                source: "filing-v1".into(),
+                published_at: 100,
+                available_at: 110,
+            },
+            HistoricalFeatureObservation {
+                field: "roe".into(),
+                value: 12.0,
+                source: "filing-v2".into(),
+                published_at: 150,
+                available_at: 170,
+            },
+            HistoricalFeatureObservation {
+                field: "future_news".into(),
+                value: 1.0,
+                source: "news".into(),
+                published_at: 200,
+                available_at: 200,
+            },
+        ];
+        assert!(point_in_time_features(&rows, 109).is_empty());
+        assert_eq!(point_in_time_features(&rows, 160)["roe"], 8.0);
+        let at_200 = point_in_time_features(&rows, 200);
+        assert_eq!(at_200["roe"], 12.0);
+        assert_eq!(at_200["future_news"], 1.0);
+
+        let invalid = HistoricalFeatureObservation {
+            field: "eps".into(),
+            value: 1.0,
+            source: "filing".into(),
+            published_at: 300,
+            available_at: 299,
+        };
+        assert!(point_in_time_features(&[invalid], 999).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod u8_tests;
+
+#[cfg(test)]
+mod spl_tests;

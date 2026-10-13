@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mytradingdesk.local/contracts/persistence-coverage-v1.schema.json",
+  "title": "Persistence coverage v1",
+  "type": "object",
+  "required": ["schema_version", "scope", "identity", "requested_range", "evaluated_range", "status", "coverage_state", "coverage_complete", "reason", "observed_at", "historical_rows", "excluded_live_rows", "source_mix", "missing_buckets", "generation", "segments", "rows_sha256", "truncated"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "scope": {"const": "returned_confirmed_history"},
+    "identity": {"$ref": "#/$defs/identity"},
+    "requested_range": {"$ref": "#/$defs/nullableRange"},
+    "evaluated_range": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/range"}]},
+    "status": {"enum": ["verified", "partial", "unavailable", "conflict", "empty"]},
+    "coverage_state": {"enum": ["complete", "incomplete", "unavailable", "conflict", "empty"]},
+    "coverage_complete": {"type": "boolean"},
+    "reason": {"type": ["string", "null"]},
+    "observed_at": {"oneOf": [{"type": "null"}, {"type": "string", "format": "date-time"}]},
+    "historical_rows": {"type": ["integer", "null"], "minimum": 0},
+    "excluded_live_rows": {"type": ["integer", "null"], "minimum": 0},
+    "source_mix": {"oneOf": [{"type": "null"}, {"$ref": "#/$defs/sourceMix"}]},
+    "missing_buckets": {"oneOf": [{"type": "null"}, {"type": "array", "maxItems": 4096, "items": {"$ref": "#/$defs/missing"}}]},
+    "generation": {
+      "type": "object", "required": ["snapshot_id", "calendar", "slot_contract"],
+      "properties": {"snapshot_id": {"type": ["string", "null"]}, "calendar": {"type": ["string", "null"]}, "slot_contract": {"type": ["string", "null"]}}
+    },
+    "segments": {"type": "array", "maxItems": 256, "items": {"$ref": "#/$defs/segment"}},
+    "rows_sha256": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^[a-f0-9]{64}$"}]},
+    "truncated": {"type": "boolean"}
+  },
+  "allOf": [{
+    "if": {"properties": {"coverage_complete": {"const": true}}, "required": ["coverage_complete"]},
+    "then": {
+      "properties": {
+        "status": {"const": "verified"}, "coverage_state": {"const": "complete"},
+        "reason": {"type": "null"}, "evaluated_range": {"$ref": "#/$defs/range"},
+        "historical_rows": {"type": "integer", "minimum": 0}, "excluded_live_rows": {"type": "integer", "minimum": 0},
+        "source_mix": {"$ref": "#/$defs/sourceMix"}, "segments": {"minItems": 1},
+        "rows_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "truncated": {"const": false}
+      }
+    }
+  }],
+  "$defs": {
+    "identity": {
+      "type": "object", "required": ["asset", "market", "venue", "symbol", "timeframe", "market_timezone"],
+      "properties": {"asset": {"type": "string", "minLength": 1, "maxLength": 128}, "market": {"type": "string", "minLength": 1, "maxLength": 128}, "venue": {"type": "string", "minLength": 1, "maxLength": 128}, "symbol": {"type": "string", "minLength": 1, "maxLength": 128}, "timeframe": {"type": "string", "minLength": 1, "maxLength": 32}, "market_timezone": {"type": "string", "minLength": 1, "maxLength": 128}}
+    },
+    "range": {"type": "object", "required": ["from_ts", "to_ts"], "properties": {"from_ts": {"type": "integer", "minimum": 0}, "to_ts": {"type": "integer", "minimum": 0}}},
+    "nullableRange": {"type": "object", "required": ["from_ts", "to_ts"], "properties": {"from_ts": {"type": ["integer", "null"], "minimum": 0}, "to_ts": {"type": ["integer", "null"], "minimum": 0}}},
+    "sourceMix": {
+      "type": "object", "required": ["unit", "total", "ls", "kis", "legacy_unattributed", "unknown"],
+      "properties": {"unit": {"const": "returned_historical_row"}, "total": {"type": "integer", "minimum": 0}, "ls": {"type": "integer", "minimum": 0}, "kis": {"type": "integer", "minimum": 0}, "legacy_unattributed": {"type": "integer", "minimum": 0}, "unknown": {"type": "integer", "minimum": 0}}
+    },
+    "missing": {"type": "object", "required": ["coordinate_id", "bucket_id", "reason"], "properties": {"coordinate_id": {"type": "string", "pattern": "^coord1:[a-f0-9]{64}$"}, "bucket_id": {"type": "string"}, "reason": {"type": "string"}}},
+    "segment": {
+      "type": "object", "required": ["identity", "from_ts", "to_ts", "ledger_epoch", "metadata_generation", "coordinate_snapshot_id", "rows_sha256", "proof_ids", "tx_ids"],
+      "properties": {
+        "identity": {"$ref": "#/$defs/identity"}, "from_ts": {"type": "integer", "minimum": 0}, "to_ts": {"type": "integer", "minimum": 0},
+        "ledger_epoch": {"type": ["string", "null"]}, "metadata_generation": {"type": ["integer", "null"], "minimum": 0},
+        "coordinate_snapshot_id": {"type": "string", "pattern": "^csnap1:[a-f0-9]{64}$"}, "rows_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "proof_ids": {"type": "array", "minItems": 1, "maxItems": 1024, "items": {"type": "string", "minLength": 1, "maxLength": 256}}, "tx_ids": {"type": "array", "maxItems": 1024, "items": {"type": "string", "minLength": 1, "maxLength": 256}}
+      }
+    }
+  }
+}

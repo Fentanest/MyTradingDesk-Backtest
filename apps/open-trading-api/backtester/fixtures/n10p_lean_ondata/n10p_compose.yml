@@ -1,0 +1,11 @@
+services:
+  n10p-lean-fixture:
+    image: quantconnect/lean@sha256:fdfa19f8d2f4f2b0d0b5ba790533a0f2d54b482d942e12a228c10e8bbd94337e
+    pull_policy: never
+    container_name: w-n10p-lean-fixture
+    network_mode: none
+    volumes:
+      - ${N10P_FIXTURE_DIR}:/Algorithm:ro
+      - ${N10P_DATA_DIR}:/Data:ro
+      - ${N10P_OUTPUT_DIR}:/Results
+      - ${N10P_FIXTURE_DIR}/n10p_config.json:/Lean/Launcher/bin/Debug/config.json:ro

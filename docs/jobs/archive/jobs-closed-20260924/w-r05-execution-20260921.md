@@ -1,0 +1,15 @@
+# W-R05 실행 지시 — Clippy dead_code 잔여 52건의 명시 허용목록(소유·목적·해제 조건) · 2026-09-21
+
+- 정본: 계획 §11 W-R03(Astra `task-mu9zqmjd-qg0gxi` 차단: Clippy 233/181), PROJECT_RULES 「광역 금지 계약」(명시적 최소 허용목록, wildcard·자기 생성 금지)·「검증 결과 재사용」(기대값 완화 금지). **Claude 결정(2026-09-21)**: baseline 숫자 상향은 금지하되, ff51c969 통합으로 들어온 **아직 배선 전인 안전 코드**는 소유 묶음이 배선할 때까지 **항목별 명시 허용목록**(파일·심볼·소유 묶음·목적·해제 조건)으로 관리한다. 허용목록에 없는 새 dead_code는 실패, 허용목록 항목이 사라지면(배선되거나 삭제되면) 목록 갱신을 강제(stale 실패). 구현 허가 있음. 실행자 Sol, 검수 Astra, 판정 Claude.
+- 병렬 공간: `git worktree add .worktrees/w-r05 -b w-r05 00773545`(w-r03 최종). 검사기·허용목록 파일만 변경(제품 코드 0). `CARGO_TARGET_DIR=/tmp/mtd-w-r03-target` 재사용 가능(clippy JSON 재생성).
+- 바꿀 것: (1) Clippy baseline 검사기(`scripts/validate-all.sh`가 호출하는 baseline 판정 스크립트)에 **dead_code 전용 명시 허용목록** 입력(예: `scripts/clippy-dead-code-allowlist.json`: `{file, symbol, code:"dead_code", owner:"W-A1|W-N18S|M2-후속|기타", purpose, release_condition}`) — 허용목록 항목과 정확히 일치하는 진단만 baseline 계산에서 제외; 항목이 실제 진단에 없으면(stale) 실패; wildcard·glob·자기 생성 금지. baseline 181은 그대로. (2) Astra 잔여 표대로 52건을 등록: `n16_writer_receipt_adapter` 7 → W-A1(④ 배선 시 해제), `ls_rest` T8451 metadata 7 → W-N18S, ledger cleanup/migration/owner/paths/reader/writer+`candle_wal` 31 → M2 후속(backlog 항목 ID 부여), historical/provider cache·finality·US cohort 7 → 소유 확인 후 등록(확인 불가하면 "기타 배선 대기"가 아니라 각 심볼의 도입 커밋·트랙을 적는다). `ExistingWrite` 신규 진단 1건은 기존 코드 아님 → 등록하지 말고 보고. (3) `weekend_period_queue::Admission` large_enum_variant 1건은 W-D 소유 → 등록 대상 아님(보고만; W-D 후속에서 Box). (4) 검사기 자체 테스트: 허용목록 밖 dead_code 1건 주입 → 실패, stale 항목 → 실패, 정상 → 통과.
+- 검증: clippy JSON 재생성 뒤 baseline 검사 exit(허용목록 적용 후 통과해야 함 — Admission 1건이 남으면 그 사유와 함께 실패를 보고), 검사기 자체 테스트 3건, `git diff --stat` 제품 0. 원로그 `/tmp/w-r05-*.log`(첫 줄 SHA).
+- 보고·커밋: `docs/jobs/todo/w-r05-implementation-report-20260921.md`(52건 표: 파일·심볼·소유·목적·해제 조건), 브랜치 `w-r05` 한국어 커밋, push·main 통합 금지, `docs/jobs/**` 커밋 금지.
+
+## 추가 항목 W-R05-b — 잔여 2건 중 `ExistingWrite` 신규 dead_code 처분 (브랜치 `w-r05`, 별도 커밋)
+
+- 배경: W-R05 커밋 `c3090824` 뒤 baseline 182/181. 잔여 2: (a) `weekend_period_queue::Admission` large_enum_variant — W-D 소유 → W-D 후속(W-D-d)에서 Box 처리, 여기서 제외. (b) `series_ledger_store/writer.rs::ExistingWrite` dead_code — Astra가 "신규 진단"으로 판정(기존 코드 아님). W-R03 커밋 `00773545`의 `writer.rs:185` Clippy 수정이 이 타입의 유일한 사용처를 제거해 고아가 됐는지 `git diff 91c5c617..00773545 -- writer.rs`와 `git log -S ExistingWrite`로 확정한다.
+- Claude 확인: `00773545`가 too_many_arguments 수리로 `ExistingWrite<'_>` 인자 구조체를 **새로 도입**했다(writer.rs). 이 구조체가 dead_code인 이유는 그것을 받는 함수 자체가 M2 미배선 함수(허용목록 31건 안)이기 때문일 가능성이 높다.
+- 바꿀 것: (1) `ExistingWrite`를 받는 함수가 허용목록의 M2 항목인지 확인. 맞으면 `ExistingWrite`를 **같은 M2-후속 항목의 파생**으로 허용목록에 등록(사유: "W-R03 too_many_arguments 수리로 도입한 인자 구조체, 소유 함수와 함께 배선/삭제")하고 도입 커밋 `00773545`를 적는다. (2) 아니면(호출되는 함수라면) W-R03 변경이 사용처를 끊은 것이므로 복원해 dead_code를 없앤다. (3) 어느 쪽이든 결과적으로 baseline이 `Admission` 1건만 남기는지 기록. 어느 쪽이든 baseline 검사가 `Admission` 1건만 남기고 통과하는지 기록.
+- 검증: clippy 재생성·baseline 검사·검사기 테스트, 관련 M2 테스트(`series_ledger_store` 전체) 통과, `git diff --stat`. 원로그 `/tmp/w-r05-b-*.log`(첫 줄 SHA).
+- 보고·커밋: 보고서 「W-R05-b」 절, 브랜치 `w-r05` 별도 한국어 커밋, push·main 통합 금지, `docs/jobs/**` 커밋 금지.

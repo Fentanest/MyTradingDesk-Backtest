@@ -1,0 +1,31 @@
+[
+  {
+    "symbol": "consume_writer_receipt",
+    "matches": [
+      "apps/open-trading-api/core-engine-rust/src/n16_writer_receipt_adapter.rs:45:pub(crate) fn consume_writer_receipt(",
+      "apps/open-trading-api/core-engine-rust/src/n16_writer_receipt_adapter.rs:101:            consume_writer_receipt(&envelope(\"equity\", 1)).unwrap_err(),",
+      "apps/open-trading-api/core-engine-rust/src/n16_writer_receipt_adapter.rs:105:            consume_writer_receipt(&envelope(\"equity\", 0)).unwrap_err(),",
+      "apps/open-trading-api/core-engine-rust/src/n16_writer_receipt_adapter.rs:109:            consume_writer_receipt(&envelope(\"index\", 1)).unwrap_err(),"
+    ]
+  },
+  {
+    "symbol": "WeekendPeriodQueue",
+    "matches": [
+      "apps/open-trading-api/core-engine-rust/src/weekend_period_queue.rs:88:pub(crate) struct WeekendPeriodQueue {",
+      "apps/open-trading-api/core-engine-rust/src/weekend_period_queue.rs:93:impl WeekendPeriodQueue {",
+      "apps/open-trading-api/core-engine-rust/src/weekend_period_queue.rs:339:        let queue = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();",
+      "apps/open-trading-api/core-engine-rust/src/weekend_period_queue.rs:355:        let restarted = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();",
+      "apps/open-trading-api/core-engine-rust/src/weekend_period_queue.rs:370:        let queue = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();"
+    ]
+  },
+  {
+    "symbol": "OpenAccountRefRotation|ResumeAccountRefRotation",
+    "matches": [
+      "apps/open-trading-api/api-gateway-go/portfolio/key_rotation.go:69:func OpenAccountRefRotation(root string, old, candidate RotationGeneration) (*AccountRefRotation, error) {",
+      "apps/open-trading-api/api-gateway-go/portfolio/key_rotation.go:94:// ResumeAccountRefRotation restores only durable local state. Replaying the",
+      "apps/open-trading-api/api-gateway-go/portfolio/key_rotation.go:97:func ResumeAccountRefRotation(root string) (*AccountRefRotation, error) {",
+      "apps/open-trading-api/api-gateway-go/portfolio/n14_g_rotation_product_test.go:14:\tr, err := OpenAccountRefRotation(root, old, candidate)",
+      "apps/open-trading-api/api-gateway-go/portfolio/n14_g_rotation_product_test.go:19:\tif _, err := OpenAccountRefRotation(root, old, candidate); err == nil {"
+    ]
+  }
+]

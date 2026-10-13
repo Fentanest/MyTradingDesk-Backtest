@@ -1,0 +1,9 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/overseas_futureoption/opt_asking_price/chk_opt_asking_price.py","selector":"HHDFO86000000","broker_egress":false},
+  "rt_cd":"0",
+  "output1":{"quot_date":"20260901","quot_time":"143012","open_price":"132.25","high_price":"140.50","lowp_rice":"128.75","last_price":"138.00","sttl_price":"136.75","vol":"8421","prev_diff_price":"5.50","prev_diff_rate":"4.15"},
+  "output2":[
+    {"ask_num":"1","ask_price":"138.25","ask_qntt":"7","bid_num":"1","bid_price":"138.00","bid_qntt":"9"},
+    {"ask_num":"2","ask_price":"138.50","ask_qntt":"12","bid_num":"2","bid_price":"137.75","bid_qntt":"13"}
+  ]
+}

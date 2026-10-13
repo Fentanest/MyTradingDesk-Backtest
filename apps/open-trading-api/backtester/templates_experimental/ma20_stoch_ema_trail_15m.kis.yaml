@@ -1,0 +1,130 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 MA20 스토캐스틱 EMA 트레일"
+  description: "15분봉에서 장기 EMA 위 상승 흐름을 유지한 종목이 20EMA 위로 복귀하면서 스토캐스틱 %K가 %D를 상향 돌파할 때 진입하되, EMA trailing 이탈 시 정리하는 눌림목 intraday 중간층 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - pullback
+    - stochastic
+    - ema
+    - ema-trail
+    - trailing
+    - trend
+
+strategy:
+  id: ma20_stoch_ema_trail_15m
+  category: intraday
+
+  params:
+    pullback_period:
+      default: 20
+      min: 10
+      max: 80
+      type: int
+      description: "15분봉 눌림 구간에서 가격이 다시 올라타야 할 지지 EMA 기간"
+    trend_period:
+      default: 60
+      min: 20
+      max: 200
+      type: int
+      description: "15분봉 기준 큰 추세가 살아있는지 확인할 장기 EMA 기간"
+    trail_period:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "청산 시 최근 추세를 따라갈 trailing EMA 기간"
+    k_period:
+      default: 14
+      min: 5
+      max: 30
+      type: int
+      description: "단기 되돌림 이후 반등 타이밍을 읽을 스토캐스틱 %K 기간"
+    d_period:
+      default: 3
+      min: 2
+      max: 10
+      type: int
+      description: "%K 신호를 완만하게 확인할 스토캐스틱 %D 기간"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 930
+        allow_entry_before_hhmm: 1445
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: ema
+      alias: pullback_ema
+      params:
+        period: $pullback_period
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: ema
+      alias: trail_ema
+      params:
+        period: $trail_period
+    - id: stochastic
+      alias: stoch_signal
+      params:
+        k_period: $k_period
+        d_period: $d_period
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: close
+        operator: greater_than
+        compare_to: pullback_ema
+      - indicator: stoch_signal
+        output: k
+        operator: cross_above
+        compare_to: stoch_signal
+        compare_output: d
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: trail_ema
+      - indicator: stoch_signal
+        output: k
+        operator: cross_below
+        compare_to: stoch_signal
+        compare_output: d
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.8
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:30"
+    allow_entry_before_hhmm: "14:45"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "15분 눌림 재가속을 쓰되 adaptive exit보다 단순하게, EMA trailing으로 먼저 운용해 보고 싶을 때 적합한 중간층 전략입니다."

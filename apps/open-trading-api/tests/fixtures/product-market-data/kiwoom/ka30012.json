@@ -1,0 +1,4 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/kiwoom-rest-api.xlsx","selector":"ka30012","broker_egress":false},
+  "aset_cd":"201","cur_prc":"10","pred_pre_sig":"3","pred_pre":"0","flu_rt":"0.00","elwtheory_pric":"27412","elwinnr_vltl":"1901","elwexec_pric":"400.00","elwcnvt_rt":"100.0000","elwrght_type":"CALL","elwflo_dt":"20240124","expr_dt":"20241216","elwpblicte_orgn":"키움증권(주)","iv":"0.00","bsis_aset_1":"KOSPI200","return_code":0,"return_msg":"정상적으로 처리되었습니다"
+}

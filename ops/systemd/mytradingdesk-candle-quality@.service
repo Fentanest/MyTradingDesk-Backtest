@@ -1,0 +1,15 @@
+[Unit]
+Description=MyTradingDesk read-only candle-store quality monitor for %i
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=%i
+WorkingDirectory=/home/%i/projects/mytradingdesk-backtest
+ExecStart=/usr/bin/python3 scripts/monitor-candle-store-quality.py --fail-on-alert
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/%i/projects/mytradingdesk-backtest/data/diagnostics/operations

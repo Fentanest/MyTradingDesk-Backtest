@@ -1,0 +1,657 @@
+//! MK-2 durable coordinate ownership. The checkpoint has one writer, workers
+//! publish only their own coordinate, and the cursor is a contiguous projection.
+use super::*;
+use futures::{stream::FuturesUnordered, StreamExt};
+use std::cell::RefCell;
+
+// File writes are synchronous and atomic. A short process-wide mutex also covers
+// non-worker/manual publications; no mutex guard survives an await.
+#[cfg(not(test))]
+static CHECKPOINT: LazyLock<Arc<Mutex<()>>> = LazyLock::new(Default::default);
+pub(super) fn checkpoint_lock(_root: &str) -> Arc<Mutex<()>> {
+    #[cfg(not(test))]
+    {
+        CHECKPOINT.clone()
+    }
+    #[cfg(test)]
+    {
+        // Independent test stores must not spend each other's wall windows on
+        // synchronous IO. Same-store workers/manual writes still share one lock.
+        static STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+            LazyLock::new(Default::default);
+        let key = std::fs::canonicalize(_root).unwrap_or_else(|_| PathBuf::from(_root));
+        STORES.lock().unwrap().entry(key).or_default().clone()
+    }
+}
+struct Worker {
+    task: UpdateTask,
+    tasks: Arc<Vec<UpdateTask>>,
+    shared: Arc<Mutex<UpdateProgress>>,
+    fallback: RefCell<BTreeMap<String, usize>>,
+}
+tokio::task_local! { static WORKER: Worker; }
+
+pub(super) fn project(progress: &mut UpdateProgress, tasks: &[UpdateTask]) {
+    progress.execution_counts.clear();
+    progress.coverage_counts.clear();
+    for task in tasks {
+        if let Some(state) = progress.coordinates.get(&coordinate_id(progress, task)) {
+            *progress
+                .execution_counts
+                .entry(state.execution_state.as_str().into())
+                .or_default() += 1;
+            *progress
+                .coverage_counts
+                .entry(state.coverage_state.as_str().into())
+                .or_default() += 1;
+        }
+    }
+    progress.done = tasks
+        .iter()
+        .take_while(|task| {
+            progress
+                .coordinates
+                .get(&coordinate_id(progress, task))
+                .is_some_and(|s| s.execution_state == UpdateExecutionState::Settled)
+        })
+        .count();
+    progress.next_key = tasks
+        .get(progress.done)
+        .map(|t| t.key.clone())
+        .unwrap_or_default();
+    progress.errors = progress
+        .coordinates
+        .values()
+        .filter(|s| s.was_isolated)
+        .count();
+    recompute_update_totals(progress);
+}
+pub(super) fn migrate(progress: &mut UpdateProgress, tasks: &[UpdateTask], prefix: usize) {
+    for (i, task) in tasks.iter().enumerate() {
+        let id = coordinate_id(progress, task);
+        let bucket_id = task_bucket_id(progress, task);
+        let old_success = !progress.coordinate_checkpoint && i < prefix;
+        progress
+            .coordinates
+            .entry(id)
+            .or_insert_with(|| UpdateCoordinateState {
+                campaign_id: progress.campaign_id.clone(),
+                asset: "equity".into(),
+                market: "kr".into(),
+                venue: task.venue.clone(),
+                symbol: task.code.clone(),
+                timeframe: task.period.clone(),
+                bucket_id,
+                execution_state: if old_success {
+                    UpdateExecutionState::Settled
+                } else {
+                    UpdateExecutionState::Queued
+                },
+                coverage_state: if old_success {
+                    UpdateCoverageState::CompleteLs
+                } else {
+                    UpdateCoverageState::MissingRetryable
+                },
+                source: if old_success {
+                    "ls".into()
+                } else {
+                    String::new()
+                },
+                first_seen_at: progress.started_at.clone(),
+                ..Default::default()
+            });
+    }
+    progress.coordinate_checkpoint = true;
+    project(progress, tasks);
+}
+// Each atomic coordinate record is authoritative after the snapshot watermark.
+// A record carries absolute global fallback counts: overwriting an earlier record
+// for the same coordinate cannot lose an increment during replay.
+#[derive(Serialize, Deserialize)]
+struct CoordinateRecord {
+    revision: u64,
+    id: String,
+    state: UpdateCoordinateState,
+    task_key: String,
+    failure: Option<UpdateFailure>,
+    alerts: BTreeMap<String, UpdateAlert>,
+    fallback_counts: BTreeMap<String, usize>,
+    stopped_because: String,
+    updated_at: String,
+}
+fn records_dir(root: &str, campaign: &str) -> PathBuf {
+    store_dir(root)
+        .join("update-coordinates")
+        .join(hex::encode(Sha256::digest(campaign.as_bytes())))
+}
+// Called only after the replacement snapshot and its directory entry are durable,
+// while CHECKPOINT is held. Workers use the same lock, so no live atomic write can
+// own a .tmp here. Never remove current .json records, even below the watermark.
+// No cleanup cursor is needed: a partial deletion is safe to retry at the next
+// non-worker snapshot (including restart/resume). Status reads stay read-only.
+pub(super) fn cleanup_obsolete(root: &str, campaign: &str) {
+    if campaign.is_empty() {
+        return;
+    }
+    fn report(path: &std::path::Path, result: std::io::Result<()>) {
+        if let Err(error) = result {
+            tracing::warn!(
+                error_class = "update_journal_cleanup_failed",
+                path = %path.display(), %error,
+                "candle update journal cleanup deferred; will retry after next snapshot"
+            );
+        }
+    }
+    fn entries(dir: &std::path::Path) -> Vec<std::fs::DirEntry> {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .filter_map(|entry| match entry {
+                    Ok(entry) => Some(entry),
+                    Err(error) => {
+                        report(dir, Err(error));
+                        None
+                    }
+                })
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                report(dir, Err(error));
+                Vec::new()
+            }
+        }
+    }
+    let current = records_dir(root, campaign);
+    let journals = store_dir(root).join("update-coordinates");
+    for entry in entries(&journals) {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path == current {
+            // Only temps are abandoned; all current durable records stay intact.
+            for temp in entries(&current) {
+                if temp.path().extension().is_some_and(|ext| ext == "tmp") {
+                    report(&temp.path(), std::fs::remove_file(temp.path()));
+                }
+            }
+        } else if name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()) {
+            // remove_dir_all does not follow symlinks. Do not traverse unrelated
+            // names or any other candle-store data.
+            let result = std::fs::remove_dir_all(&path);
+            #[cfg(test)]
+            if result.is_ok() && std::env::var("MK2_FIX2_CRASH_ROOT").as_deref() == Ok(root) {
+                // Simulate process loss after only one obsolete directory is gone.
+                std::process::exit(86);
+            }
+            report(&path, result);
+        } else if path.extension().is_some_and(|ext| ext == "tmp") {
+            report(&path, std::fs::remove_file(&path));
+        }
+    }
+    // write_atomic uses _update.json.<pid>-<sequence>.tmp. Keep other writers'
+    // temporaries (CSV, calendar markers, etc.) outside this ownership boundary.
+    for entry in entries(&store_dir(root)) {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("_update.json.") && name.ends_with(".tmp") {
+            report(&entry.path(), std::fs::remove_file(entry.path()));
+        }
+    }
+}
+
+impl CoordinateRecord {
+    fn apply(self, progress: &mut UpdateProgress) {
+        progress.coordinate_revision = self.revision;
+        progress.coordinates.insert(self.id, self.state);
+        if let Some(failure) = self.failure {
+            progress.failures.insert(self.task_key, failure);
+        }
+        progress.alerts.extend(self.alerts);
+        progress.fallback_counts = self.fallback_counts;
+        if !self.stopped_because.is_empty() {
+            progress.stopped_because = self.stopped_because;
+            progress.retry_pending = true;
+        }
+        progress.updated_at = self.updated_at;
+    }
+}
+pub(super) fn load(root: &str) -> Result<UpdateProgress> {
+    let path = update_progress_path(root);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UpdateProgress::default()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut progress: UpdateProgress = match serde_json::from_slice(&bytes) {
+        Ok(progress) => progress,
+        Err(error) => {
+            // The old loader treated legacy type mismatches (including a null
+            // frozen_work_ref in pre-campaign state) as an empty checkpoint.
+            // Keep that compatibility, but never discard coordinate authority.
+            let legacy = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .is_some_and(|v| {
+                    matches!(
+                        v.get("coordinate_checkpoint"),
+                        None | Some(Value::Bool(false))
+                    )
+                });
+            if legacy {
+                return Ok(UpdateProgress::default());
+            }
+            return Err(error).with_context(|| format!("decode {}", path.display()));
+        }
+    };
+    if !progress.coordinate_checkpoint {
+        return Ok(progress);
+    }
+    let entries = match std::fs::read_dir(records_dir(root, &progress.campaign_id)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(progress),
+        Err(e) => return Err(e.into()),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let record: CoordinateRecord = serde_json::from_slice(&std::fs::read(path)?)?;
+        if record.revision > progress.coordinate_revision {
+            records.push(record);
+        }
+    }
+    records.sort_by_key(|r| r.revision);
+    if !records.is_empty() {
+        for record in records {
+            record.apply(&mut progress);
+        }
+        let tasks: Vec<UpdateTask> = crate::candle_due::thaw_work(root, &progress.frozen_work_ref)?;
+        project(&mut progress, &tasks);
+    }
+    Ok(progress)
+}
+// F3 pins the persisted coordinate revision as well as its state. Missing
+// per-coordinate journals are legacy snapshots, identified by their watermark.
+pub(super) fn revision(root: &str, progress: &UpdateProgress, id: &str) -> Result<u64> {
+    let path = records_dir(root, &progress.campaign_id).join(format!(
+        "{}.json",
+        hex::encode(Sha256::digest(id.as_bytes()))
+    ));
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice::<CoordinateRecord>(&bytes)?.revision),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(progress.coordinate_revision),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn save_worker(root: &str, local: &UpdateProgress) -> Option<Result<()>> {
+    WORKER
+        .try_with(|worker| {
+            let checkpoint = checkpoint_lock(root);
+            let _guard = checkpoint.lock().unwrap();
+            let mut merged = worker.shared.lock().unwrap();
+            anyhow::ensure!(
+                merged.campaign_id == local.campaign_id,
+                "worker campaign changed"
+            );
+            let id = coordinate_id(local, &worker.task);
+            let prior_calls = merged
+                .coordinates
+                .get(&id)
+                .map_or(0, |s| s.kis_physical_calls);
+            let next_calls = local
+                .coordinates
+                .get(&id)
+                .map_or(0, |s| s.kis_physical_calls);
+            anyhow::ensure!(
+                kis_pages::execution_calls(&merged)
+                    + u64::from(next_calls.saturating_sub(prior_calls))
+                    <= kis_pages::EXECUTION_CAP,
+                "cap_reached: KIS execution physical budget"
+            );
+            let mut previous = worker.fallback.borrow_mut();
+            let mut fallback_counts = merged.fallback_counts.clone();
+            for (key, count) in &local.fallback_counts {
+                *fallback_counts.entry(key.clone()).or_default() +=
+                    count.saturating_sub(*previous.get(key).unwrap_or(&0));
+            }
+            let record = CoordinateRecord {
+                revision: merged.coordinate_revision + 1,
+                state: local
+                    .coordinates
+                    .get(&id)
+                    .context("worker coordinate missing")?
+                    .clone(),
+                task_key: worker.task.key.clone(),
+                failure: local.failures.get(&worker.task.key).cloned(),
+                alerts: local
+                    .alerts
+                    .iter()
+                    .filter(|(_, a)| a.coordinate == id)
+                    .map(|(k, a)| (k.clone(), a.clone()))
+                    .collect(),
+                fallback_counts,
+                stopped_because: local.stopped_because.clone(),
+                updated_at: Utc::now().to_rfc3339(),
+                id,
+            };
+            let path = records_dir(root, &local.campaign_id).join(format!(
+                "{}.json",
+                hex::encode(Sha256::digest(record.id.as_bytes()))
+            ));
+            crate::backfill_util::write_atomic(&path, &serde_json::to_string(&record)?)?;
+            record.apply(&mut merged);
+            *previous = local.fallback_counts.clone();
+            // At most ~1 GB of full snapshots for 8,612 normal two-save coordinates,
+            // instead of ~120 GB. The coordinate file always lands BEFORE its watermark.
+            if merged.coordinate_revision & 127 == 0 {
+                project(&mut merged, &worker.tasks);
+                crate::backfill_util::write_atomic(
+                    &update_progress_path(root),
+                    &serde_json::to_string(&*merged)?,
+                )?;
+            }
+            Ok(())
+        })
+        .ok()
+}
+pub(super) fn recover_committed(
+    root: &str,
+    progress: &mut UpdateProgress,
+    task: &UpdateTask,
+) -> Result<bool> {
+    let id = coordinate_id(progress, task);
+    let Some(state) = progress.coordinates.get(&id) else {
+        return Ok(false);
+    };
+    if !matches!(
+        state.execution_state,
+        UpdateExecutionState::LsInflight | UpdateExecutionState::KisInflight
+    ) {
+        return Ok(false);
+    }
+    if state
+        .kis_pages
+        .as_ref()
+        .is_some_and(|p| !p.cursor.finished() || p.cursor.label_unverified)
+    {
+        return Ok(false);
+    }
+    let Some(intent) = &state.commit_intent else {
+        return Ok(false);
+    };
+    let path = csv_path(root, &task.venue, &task.period, &task.code);
+    if !crate::candle_wal::collection_committed(root, &path, intent)? {
+        return Ok(false);
+    }
+    let rows = crate::candle_csv::read(&path)?;
+    let covered = if is_daily_family(&task.period) || task.catch_up.is_some() {
+        stored_target_row(root, task, task_target_date(progress, task))
+    } else {
+        rows.iter().any(|r| {
+            DateTime::from_timestamp(r.candle.ts, 0).is_some_and(|at| {
+                update_bucket_id(&at.format("%Y-%m-%d").to_string(), &task.period)
+                    == task_bucket_id(progress, task)
+            })
+        })
+    };
+    if !covered {
+        return Ok(false);
+    }
+    let kis = state.execution_state == UpdateExecutionState::KisInflight;
+    let proofs = rows
+        .iter()
+        .filter(|r| {
+            !r.proof_id.is_empty() && row_in_target(r, task, task_target_date(progress, task))
+        })
+        .map(|r| r.proof_id.clone())
+        .collect::<Vec<_>>();
+    settle_task(
+        progress,
+        task,
+        if kis {
+            UpdateCoverageState::CompleteKis
+        } else {
+            UpdateCoverageState::CompleteLs
+        },
+        if kis { "kis" } else { "ls" },
+        &proofs,
+        &Utc::now().to_rfc3339(),
+    );
+    Ok(true)
+}
+
+pub(super) async fn run<E: UpdateExecutor>(
+    root: &str,
+    progress: &mut UpdateProgress,
+    tasks: &[UpdateTask],
+    executor: &E,
+    timing: &UpdateTiming,
+    started: std::time::Instant,
+) -> Result<()> {
+    // Reconcile committed intents before health admission: no provider send is
+    // needed even if every key is now unavailable. No worker is running yet.
+    let mut recovered = false;
+    for task in tasks {
+        let id = coordinate_id(progress, task);
+        if progress.coordinates.get(&id).is_some_and(|s| {
+            s.commit_intent.is_some()
+                && matches!(
+                    s.execution_state,
+                    UpdateExecutionState::LsInflight | UpdateExecutionState::KisInflight
+                )
+        }) {
+            let lock =
+                collection_gate::coordinate_lock(root, &task.venue, &task.period, &task.code);
+            let _guard = lock.lock().await;
+            recovered |= recover_committed(root, progress, task)?;
+        }
+    }
+    if recovered {
+        project(progress, tasks);
+        save_update_progress(root, progress)?;
+    }
+    let tasks = Arc::new(tasks.to_vec());
+    let shared = Arc::new(Mutex::new(progress.clone()));
+    let mut template = progress.clone();
+    template.coordinates.clear();
+    template.failures.clear();
+    template.alerts.clear();
+    template.frozen_tasks.clear();
+    let changed = collection_gate::changed(root);
+    let mut workers = FuturesUnordered::new();
+    let mut pending: std::collections::VecDeque<_> = tasks.iter().cloned().collect();
+    let mut stop = false;
+    let mut failure = None;
+    let mut exhausted = 0;
+    let mut status_refresh = std::time::Instant::now();
+    loop {
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if timing.window.is_some_and(|w| started.elapsed() >= w) {
+            stop = true;
+            progress.stopped_because = "window_exceeded".into();
+        }
+        // Re-observe an unknown coordinator health result while MK-2 waits.
+        // Refresh between worker groups: the one checkpoint writer publishes
+        // the snapshot before any new worker copies it; no worker can clobber it.
+        if !stop
+            && workers.is_empty()
+            && !pending.is_empty()
+            && halt::selection_pending(progress)
+            && status_refresh.elapsed() >= std::time::Duration::from_secs(1)
+        {
+            let mut status_executor = executor.fork().expect("forkable executor");
+            halt::refresh_selection(root, progress, &mut status_executor).await?;
+            shared.lock().unwrap().halt = progress.halt.clone();
+            template.halt = progress.halt.clone();
+            status_refresh = std::time::Instant::now();
+        }
+        if !stop && workers.is_empty() && !pending.is_empty() && halt::selection_pending(progress) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            continue;
+        }
+        let mut scanned = 0;
+        let candidates = pending.len();
+
+        while !stop && workers.len() < collection_gate::cap() && scanned < candidates {
+            scanned += 1;
+            let task = pending.pop_front().expect("pending candidate");
+            let id = coordinate_id(progress, &task);
+            if progress.coordinates[&id].execution_state == UpdateExecutionState::Settled {
+                continue;
+            }
+            // Every consumer takes coordinate ownership BEFORE shared capacity.
+            // Reserving a slot while waiting for a backfill's coordinate would
+            // deadlock at one healthy key (backfill waits for that same slot).
+            let lock =
+                collection_gate::coordinate_lock(root, &task.venue, &task.period, &task.code);
+            let Ok(coordinate) = lock.try_lock_owned() else {
+                pending.push_back(task);
+                continue;
+            };
+            // No coordinate is dispatched until it owns shared capacity. Backfill
+            // and manual retry use the same registry through enter().
+            let healthy = if executor.collection_state().is_some() {
+                collection_gate::cap()
+            } else {
+                #[cfg(test)]
+                {
+                    executor.fixture_keys()
+                }
+                #[cfg(not(test))]
+                {
+                    0
+                }
+            };
+            if timing.window.is_some_and(|w| started.elapsed() >= w) {
+                pending.push_front(task);
+                break;
+            }
+            let Some(slot) =
+                collection_gate::try_enter(root, &task.period, healthy, collection_gate::cap())
+            else {
+                pending.push_front(task);
+                break;
+            };
+            let mut local = template.clone();
+            local
+                .coordinates
+                .insert(id.clone(), progress.coordinates[&id].clone());
+            if let Some(failure) = progress.failures.get(&task.key) {
+                local.failures.insert(task.key.clone(), failure.clone());
+            }
+            local.alerts.extend(
+                progress
+                    .alerts
+                    .iter()
+                    .filter(|(_, a)| a.coordinate == id)
+                    .map(|(k, a)| (k.clone(), a.clone())),
+            );
+            local.fallback_counts = progress.fallback_counts.clone();
+            let worker = Worker {
+                task: task.clone(),
+                tasks: tasks.clone(),
+                shared: shared.clone(),
+                fallback: RefCell::new(local.fallback_counts.clone()),
+            };
+            let mut exec = executor.fork().expect("forkable executor");
+            workers.push(async move {
+                let _coordinate = coordinate;
+                let _slot = slot;
+                WORKER
+                    .scope(worker, async move {
+                        let result = run_one_update_task(
+                            root, &mut local, &task, &mut exec, timing, started,
+                        )
+                        .await;
+                        save_update_progress(root, &local)?;
+                        if !timing.throttle.is_zero() {
+                            tokio::time::sleep(timing.throttle).await;
+                        }
+                        result.map(|r| (id, r))
+                    })
+                    .await
+            });
+        }
+        if workers.is_empty() {
+            if stop || pending.is_empty() {
+                break;
+            }
+            tokio::select! {
+                _ = &mut notified => {},
+                _ = tokio::time::sleep(wait_duration(timing, started)) => {},
+            }
+            continue;
+        }
+        tokio::select! {
+            result = workers.next() => {
+                let reason = progress.stopped_because.clone();
+                *progress = shared.lock().unwrap().clone();
+                project(progress, &tasks);
+                if !reason.is_empty() { progress.stopped_because = reason; }
+                match result.expect("worker") {
+                    Ok((id, TaskDisposition::Settled)) => {
+                        let transient = progress.coordinates.get(&id).is_some_and(|s| s.source == "kis" && s.last_error_class == "provider_transient");
+                        exhausted = if transient { exhausted + 1 } else { 0 };
+                        if exhausted == 3 && progress.done < progress.total {
+                            let state = &progress.coordinates[&id];
+                            let bucket = state.bucket_id.clone();
+                            let proofs = state.proof_ids.clone();
+                            record_alert(progress, &id, &bucket, "provider_global", "critical", None, &proofs, &Utc::now().to_rfc3339());
+                            // Peer completions must preserve the breaker alert.
+                            shared.lock().unwrap().alerts = progress.alerts.clone();
+                            progress.stopped_because = "provider_breaker".into(); stop = true;
+                        }
+                    }
+                    Ok(_) => stop = true,
+                    Err(error) => { failure = Some(error); stop = true; }
+                }
+                if !progress.stopped_because.is_empty() { stop = true; }
+            }
+            _ = &mut notified, if !stop => {}
+            _ = tokio::time::sleep(wait_duration(timing, started)), if !stop => {}
+        }
+    }
+    project(progress, &tasks);
+    if progress.done == progress.total && progress.stopped_because == "window_exceeded" {
+        progress.stopped_because.clear();
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(())
+}
+fn wait_duration(timing: &UpdateTiming, started: std::time::Instant) -> std::time::Duration {
+    let refresh = std::time::Duration::from_secs(1);
+    timing
+        .window
+        .map(|w| w.saturating_sub(started.elapsed()).min(refresh))
+        .unwrap_or(refresh)
+}
+pub(super) fn in_worker() -> bool {
+    WORKER.try_with(|_| ()).is_ok()
+}
+
+// Completion references only this target; historical row evidence remains in
+// CSV/WAL. Copying every historical proof into every checkpoint is unbounded.
+pub(super) fn row_in_target(row: &crate::candle_csv::Row, task: &UpdateTask, target: &str) -> bool {
+    let Some(at) = DateTime::from_timestamp(row.candle.ts, 0) else {
+        return false;
+    };
+    let date = if minute_ncnt(&task.period).is_some() {
+        at.with_timezone(&crate::util::kst_offset()).date_naive()
+    } else {
+        at.date_naive()
+    };
+    let bucket = update_bucket_id(&date.to_string(), &task.period);
+    if let Some(plan) = &task.catch_up {
+        return plan.missing.contains(&bucket);
+    }
+    bucket == update_bucket_id(target, &task.period)
+}
+
+#[cfg(test)]
+#[path = "parallel_update_fix1_tests.rs"]
+mod fix1_tests;

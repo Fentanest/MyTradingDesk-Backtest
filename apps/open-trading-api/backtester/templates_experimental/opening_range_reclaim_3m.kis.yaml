@@ -1,0 +1,105 @@
+version: "1.0"
+
+metadata:
+  name: "3분봉 시초 범위 재돌파"
+  description: "3분봉에서 첫 15분 시초 범위 상단을 되찾고 거래량이 붙을 때 진입하고, 시초 범위 중간값 또는 추세 EMA 이탈 시 정리하는 ORB reclaim 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 3m
+    - orb
+    - reclaim
+    - volume
+    - trend
+
+strategy:
+  id: opening_range_reclaim_3m
+  category: intraday
+
+  params:
+    opening_bars:
+      default: 5
+      min: 3
+      max: 10
+      type: int
+      description: "시초 범위를 만들 첫 3분봉 수. 기본값 5는 개장 후 첫 15분 범위입니다"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "재돌파 직전까지 비교할 평균 거래량 계산 기간"
+    volume_threshold:
+      default: 1.8
+      min: 1.1
+      max: 6.0
+      step: 0.1
+      type: float
+      description: "평균 대비 이 배수 이상이어야 재돌파에 실제 수급이 붙었다고 봅니다"
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "시초 범위 재돌파가 역추세가 아닌지 확인할 3분봉 EMA 기간"
+
+  indicators:
+    - id: opening_range
+      alias: opening_band
+      params:
+        opening_bars: $opening_bars
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: cross_above
+        compare_to: opening_band
+        compare_output: high
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: close
+        operator: cross_below
+        compare_to: opening_band
+        compare_output: mid
+      - indicator: close
+        operator: cross_below
+        compare_to: trend_ema
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.2
+  trailing_stop:
+    enabled: true
+    percent: 2.0
+
+watch_bot:
+  signal_timeframe: 3m
+  time_window:
+    allow_entry_after_hhmm: "09:15"
+    allow_entry_before_hhmm: "14:30"
+    force_exit_at_hhmm: "15:12"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "첫 15분 시초 범위를 되찾는 전략이라 시초 범위가 완성된 뒤부터 보는 편이 자연스럽고, 장 마감 직전 재돌파는 속임수 비중이 커서 당일 정리 전제에 맞습니다."

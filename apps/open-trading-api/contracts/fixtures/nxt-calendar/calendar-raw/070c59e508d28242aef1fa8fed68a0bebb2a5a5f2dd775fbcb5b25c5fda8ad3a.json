@@ -1,0 +1,803 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<!doctype html>
+<html lang="ko">
+<head>
+	<meta charset="UTF-8">
+	<meta http-equiv="X-UA-Compatible" content="IE=edge, chrome=1">
+	<title>넥스트레이드</title>
+	<link rel="shortcut icon" href="/images/favicon.ico;jsessionid=BA98FBFA8CC5DAF26E7AD1211CB3421E" type="image/x-icon">
+
+	
+
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="format-detection" content="telephone=no, address=no, email=no">
+<link rel="stylesheet" type="text/css" href="/css/daterangepicker.css" />
+<link rel="stylesheet" href="/css/ui.jqgrid.css">
+<link rel="stylesheet" href="/css/common.css?v=1.0">
+<link rel="stylesheet" href="/css/sub.css?v=1.0122" />
+<link rel="stylesheet" href="/css/breakpoint.css?v=1.011" />
+
+<script src="/js/lib/jquery-3.6.1.min.js"></script>
+<script src="/js/lib/jquery-migrate-3.3.2.min.js"></script>
+<script src="/js/include-html.js?v=1.01"></script>
+
+<title>넥스트레이드</title>
+</head>
+
+
+<body>
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<header id="header" class="header">
+	<!-- S : 헤더 상단-->
+	<div class="header-wrap">
+	   <div class="container">
+			<!-- S : 표준 gnb-->
+			<div class="inner default">
+				<!-- S : 로고-->
+				<h1 class="logo">
+					<a href="/main.do" title="홈으로 가기">
+						<img src="/images/main/logo.svg" alt="넥스트레이드" class="white">
+						<img src="/images/main/header_logo_color.svg" alt="넥스트레이드" class="color">
+					</a>
+				</h1>
+				<!-- E : 로고-->
+				<!-- S : gnb nav-->
+				<nav class="gnb">
+					<!-- S : NXT 시장-->
+					<div class="depth-1" data-dp1="2">
+						<a href="/marketOverview/content.do" class="depth-1-tit"><img src="/images/main/nxt_txt.svg" alt="nxt" class="nxt-txt"> 시장</a>
+						<ul>
+							<li data-dp2="1">
+								<a href="/marketOverview/content.do" title="시장개요 및 거래제도">시장개요 및 거래제도</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/regulation01/menuList.do" title="규정 및 법규">규정 및 법규</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/stockFirm/content.do" title="거래참가 증권사">거래참가 증권사</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : NXT 시장-->
+					<!-- S : NXT 시장정보-->
+					<div class="depth-1" data-dp1="3">
+						<a href="/menu/marketData/menuList.do" class="depth-1-tit">시장정보</a>
+						<ul>
+							<!-- <li data-dp2="1">
+								<a href="/menu/marketData/menuList.do" target="_blank" title="시장정보">시장정보</a>
+							</li> -->
+							<li data-dp2="1">
+								<a href="/menu/transactionStatusMain/menuList.do" title="거래현황">거래현황</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/marketInfo/menuList.do" title="시장안내">시장안내</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/transactionSys/content.do" title="거래제도">거래제도</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : NXT 시장정보-->
+					<!-- S : 공지사항-->
+					<div class="depth-1" data-dp1="4">
+						<a href="/menu/notice/menuList.do" class="depth-1-tit">공지사항</a>
+						<ul>
+							<li data-dp2="1">
+								<a href="/menu/notice/menuList.do" title="공지사항">공지사항</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/manageDisclosure/menuList.do" title="경영공시">경영공시</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/menu/ir/menuList.do" title="재무정보&IR">재무정보&IR</a>
+							</li>
+							<li data-dp2="4">
+								<a href="/menu/recruitInfo/menuList.do" title="채용정보">채용정보</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : 공지사항-->
+					<!-- S : 회사소식-->
+					<div class="depth-1" data-dp1="5">
+						<a href="/menu/reportData/menuList.do" class="depth-1-tit">회사소식</a>
+						<ul>
+							<li data-dp2="1">
+								<a href="/menu/reportData/menuList.do" title="보도자료">보도자료</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/promotionData/menuList.do" title="홍보자료">홍보자료</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/menu/mediaData/menuList.do" title="자료실">자료실</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : 회사소식-->
+					<!-- S : NXT 소개-->
+					<div class="depth-1" data-dp1="1">
+						<a href="/ceo/content.do" class="depth-1-tit"><img src="/images/main/nxt_txt.svg" alt="nxt" class="nxt-txt"> 소개</a>
+						<ul>
+							<li data-dp2="1">
+								<a href="/ceo/content.do" title="CEO 인사말">CEO 인사말</a>
+							</li>
+							<li data-dp2="2">
+								<a href="/menu/company/menuList.do" title="회사소개">회사소개</a>
+							</li>
+							<li data-dp2="3">
+								<a href="/menu/history/menuList.do" title="연혁">연혁</a>
+							</li>
+							<li data-dp2="4">
+								<a href="/vision/content.do" title="비전 및 목표">비전 및 목표</a>
+							</li>
+							<li data-dp2="5">
+								<a href="/ci/content.do" title="CI">CI</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : NXT 소개-->
+					<!-- S : 정보포털 -->
+					<div class="depth-1 info-portal-menu">
+						<a href="https://portal.nextrade.co.kr/mdclient/" target="_blank" class="depth-1-tit outlink info-portal-link">
+							<img src="/images/icon/icon_portal.svg" alt="정보포털" class="portal-icon">
+							정보포털
+							<span class="info-portal-tooltip">정보이용사 전용 서비스 포털입니다</span>
+						</a>
+					</div>
+					<!-- E : 정보포털 -->
+					<!-- S : 푸터 링크-->
+					<div class="depth-1 d-none" data-dp1="6">
+						<a href="" class="depth-1-tit"></a>
+						<ul>
+							<li data-dp2="3">
+								<a href="" title="시장참여/정보이용">시장참여/정보이용</a>
+							</li>
+							<li data-dp2="5">
+								<a href="" title="오시는 길">오시는 길</a>
+							</li>
+						</ul>
+					</div>
+					<!-- E : 푸터 링크-->
+				</nav>
+				<!-- E : gnb nav-->
+				<!-- S : util-->
+				<div class="util-wrap">
+					<!-- S : 회원사 업무포털 링크 3월 4일 오픈예정-->
+					<!-- <a href="javascript:void(0)" onclick="alert('3월 4일 시장 오픈 예정')" class="outlink">
+						<img src="/images/icon/icon_outlink.svg" alt="회원사 업무포털">
+						회원사 업무포털
+					</a> -->
+					<!-- E : 회원사 업무포털 링크 3월 4일 오픈예정-->
+					<!-- S : 언어선택-->
+					<div class="select-lang">
+						<button type="button" class="current-lang">KR</button>
+						<ul>
+                            <li><a class="krUrl" href="">KR</a></li>
+                            <li><a class="enUrl" href="">EN</a></li>
+                        </ul>
+					</div>
+					<!-- E : 언어선택-->
+					<!-- S : 사이트맵 버튼-->
+					<button type="button" class="ham-btn">
+						<svg class="overpath" xmlns="http://www.w3.org/2000/svg"  viewBox="0 0 32 32" fill="none">
+							<path class="path_a path" fill-rule="evenodd" clip-rule="evenodd" d="M6.7037 5.18628L3 3V29.4605L6.7037 26.3772L6.7037 5.18628Z" fill="white"/>
+							<path class="path_b path" d="M24.2963 27.4073L28 29.4114V16.2057L28 3L24.2963 6.36351L24.2963 27.4073Z" fill="white"/>
+							<path class="path_c path" d="M12.0483 21.2163L13.7037 22.1121V9.18628L10 7V22.9215L12.0483 21.2163Z" fill="white"/>
+							<path class="path_d path" d="M17 23.6721L20.7037 25.6762L20.7037 10L18.6554 11.8601L17 10.8829V23.6721Z" fill="white"/>
+						</svg>
+					</button>
+					<!-- E : 사이트맵 버튼-->
+				</div>
+				<!-- E : util-->
+			</div>
+            <!-- E : 표준 gnb-->
+			<!-- S : 회원사 포털용 gnb-->
+            <div class="inner login">
+                <!-- S : 로고-->
+                <h1 class="logo">
+                    <a href="/index.html" title="홈으로 가기">
+                        <img src="/images/main/logo_login.svg" alt="넥스트레이드" class="white">
+                        <img src="/images/main/logo_login_color.svg" alt="넥스트레이드" class="color">
+                    </a>
+                </h1>
+                <!-- E : 로고-->
+                <div class="util-wrap">
+                    <nav></nav>
+                    <!-- S : 로그아웃 버튼-->
+                    <button type="button" class="logout">
+                        로그아웃
+                    </button>
+                    <!-- E : 로그아웃 버튼-->
+                </div>
+            </div>
+            <!-- E : 회원사 포털용 gnb-->
+			<!-- S : 시장정보 gnb-->
+            <div class="inner market">
+				<div class="left">
+                    <h1 class="logo">
+                        <a href="/main.do" title="홈으로 가기">
+                            <img src="/images/main/header_logo_color.svg" alt="넥스트레이드" class="">
+                        </a>
+                    </h1>
+                    <a href="/menu/marketData/menuList.do" class="market-logo">
+                        시장정보
+                    </a>
+                </div>
+                <div class="util-wrap">
+                    <nav>
+                        <ul data-dp1="1">
+                            <li data-dp2="1">
+                                <a href="/menu/transactionStatusMain/menuList.do">
+                                    거래현황
+                                </a>
+								<ul class="depth-2">
+                                    <li data-dp2="1">
+                                        <a href="/menu/transactionStatusMain/menuList.do" title="정규시장">정규시장</a>
+                                    </li>
+                                    <li data-dp2="2">
+                                        <a href="/menu/transactionStatusClosing/menuList.do" title="종가매매">종가매매</a>
+                                    </li>
+                                    <li data-dp2="3">
+                                        <a href="/menu/transactionStatusBasket/menuList.do" title="대량·바스켓매매">대량&middot;바스켓매매</a>
+                                    </li>
+                                    <li data-dp2="4">
+                                        <a href="/menu/transactionStatusConclusion/menuList.do" title="매매체결대상종목(정규시장)">매매체결대상종목(정규시장)</a>
+                                    </li>
+                                    <li data-dp2="5">
+                                        <a href="/menu/transactionStatusDaily/menuList.do" title="일별거래현황(정규시장)">일별거래현황(정규시장)</a>
+                                    </li>
+                                </ul>
+                            </li>
+                            <li data-dp2="2">
+                                <a href="/menu/marketInfo/menuList.do">
+                                    시장안내
+                                </a>
+                            </li>
+                            <li data-dp2="3">
+                                <a href="/transactionSys/content.do">
+                                    거래제도
+                                </a>
+								<ul class="depth-2">
+                                    <li data-dp2="1">
+                                        <a href="/transactionSys/content.do#1" title="시장구조">시장구조</a>
+                                    </li>
+                                    <li data-dp2="2">
+                                        <a href="/transactionSys/content.do#2" title="매매체결대상종목">매매체결대상종목</a>
+                                    </li>
+                                    <li data-dp2="3">
+                                        <a href="/transactionSys/content.do#3" title="호가유형">호가유형</a>
+                                    </li>
+                                    <li data-dp2="4">
+                                        <a href="/transactionSys/content.do#4" title="시장관리">시장관리</a>
+                                    </li>
+                                </ul>
+                            </li>
+                        </ul>
+                    </nav>
+
+                    <!-- S : 사이트맵 버튼-->
+                    <button type="button" class="ham-btn">
+                        <svg class="overpath" xmlns="http://www.w3.org/2000/svg"  viewBox="0 0 32 32" fill="none">
+                            <path class="path_a path" fill-rule="evenodd" clip-rule="evenodd" d="M6.7037 5.18628L3 3V29.4605L6.7037 26.3772L6.7037 5.18628Z" fill="#222222"/>
+                            <path class="path_b path" d="M24.2963 27.4073L28 29.4114V16.2057L28 3L24.2963 6.36351L24.2963 27.4073Z" fill="#222222"/>
+                            <path class="path_c path" d="M12.0483 21.2163L13.7037 22.1121V9.18628L10 7V22.9215L12.0483 21.2163Z" fill="#222222"/>
+                            <path class="path_d path" d="M17 23.6721L20.7037 25.6762L20.7037 10L18.6554 11.8601L17 10.8829V23.6721Z" fill="#222222"/>
+                        </svg>
+                    </button>
+                    <!-- E : 사이트맵 버튼-->
+                </div>
+
+				<div class="right util-wrap">
+					<!-- S : 언어선택-->
+                    <div class="select-lang">
+                        <button type="button" class="current-lang">KR</button>
+                        <ul>
+                            <li><a class="krUrl" href="">KR</a></li>
+                            <li><a class="enUrl" href="">EN</a></li>
+                        </ul>
+                    </div>
+                    <!-- E : 언어선택-->
+				</div>
+            </div>
+            <!-- E : 시장정보 gnb-->
+	   </div>
+	</div>
+	<!-- E : 헤더 상단-->
+</header>
+<div class="sitemap">
+	<button type="button" class="close-sitemap">
+		<img src="/images/main/close_sitemap.svg" alt="닫기">
+	</button>
+	<div class="inner">
+		<div class="top">
+			<a href="/main.do">
+				<img src="/images/main/logo_color.svg" alt="넥스트레이드">
+			</a>
+			<h1 class="logo d-block d-lg-none">
+                <a href="/main.do" title="홈으로 가기">
+                    <img src="/images/main/header_logo_color.svg" alt="넥스트레이드" class="">
+                </a>
+            </h1>
+            <a href="/menu/marketData/menuList.do" class="market-logo d-block d-lg-none">
+                시장정보
+            </a>
+            <!-- <a href="/html/dashboard.html" class="market-logo">
+                <img src="/images/sub/market/market_logo.svg" alt="시장정보">
+            </a> -->
+			<!-- <a href="/menu/marketData/menuList.do" class="market-logo">
+                <picture>
+					<source media="(min-width: 768px)" srcset="/images/sub/market/market_logo.svg">
+					<source media="(min-width: 0px)" srcset="/images/sub/market/market_logo_m.svg">
+					<img src="" alt="시장정보">
+				</picture>
+            </a> -->
+		</div>
+		<div class="util-wrap">
+            <!-- <a href="javascript:void(0)" onclick="alert('3월 4일 시장 오픈 예정')" class="outlink">
+                <img src="/images/icon/icon_outlink.svg" alt="회원사 업무포털">
+                회원사 업무포털
+            </a> -->
+            <!-- E : 회원사 업무포털 링크 3월 4일 오픈예정-->
+            <!-- S : 언어선택-->
+            <div class="select-lang">
+                <button type="button" class="current-lang">KR</button>
+                <ul>
+                    <li><a class="krUrl" href="">KR</a></li>
+                    <li><a class="enUrl" href="">EN</a></li>
+                </ul>
+            </div>
+        </div>
+		<div class="list-bx"></div>
+	</div>
+</div>
+<script>
+$(document).ready(function(){
+	var url = window.location.pathname;
+
+	url = url.replace("/view.do", "/menuList.do");
+	$(".krUrl").attr("href", url);
+
+	url = url.replace("/menu", "/menu/en");
+	if (!url.includes("/en")) {
+		url = "/en" + url;
+	}
+	$(".enUrl").attr("href", url);
+
+	$(document).on('click','.popup-link, .ham-btn',function(){
+		$('body').addClass('body-fixed');
+	  });
+	  $(document).on('click','.mfp-close, .mobile-nav-close',function(){
+		$('body').removeClass('body-fixed');
+	  });
+	  // ESC 키 눌렀을 때 팝업이 열려있는 경우
+	  $(document).keyup(function(e) {
+		if (e.key === "Escape" && $.magnificPopup.instance.isOpen) {
+			closePopup();
+		  	$('body').removeClass('body-fixed'); // ESC 키 눌렀을 때 body-fixed 클래스 제거
+		}
+	  });
+	  $(document).on('click', '.ham-btn',function() {
+		  $(this).addClass('active');
+		  $('.sitemap').addClass('active');
+		  $('body').addClass('body-fixed');
+	  });
+	  $(document).on('click', '.close-sitemap',function() {
+		$('.ham-btn').removeClass('active');
+		$('.sitemap').removeClass('active');
+		$('body').removeClass('body-fixed');
+	  });
+	  $(document).on('click', '.select-lang', function(e) {
+		  $(this).toggleClass('active');
+		  $(this).children('ul').slideToggle();
+	  });
+});
+</script>
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<script src="http://www.nextrade.co.kr:80//js/lib/jquery-3.6.1.min.js"></script>
+<script src="http://www.nextrade.co.kr:80//js/lib/fileDownload/jquery.fileDownload.js"></script>
+<script src="http://www.nextrade.co.kr:80//js/script.js"></script>
+<script>
+	var P_dp1 = 4; /*depth1*/
+	var P_dp2 = 1; /*depth2*/
+</script>
+<body class="sub-body">
+<!-- S : 서브 비주얼-->
+<div class="sub-visual">
+    <p class="sub-tit">
+        <span class="wow fadeInLeft">KOREA'S FIRST</span> <br>
+        <span class="wow fadeInLeft" data-wow-delay="0.1s">ALTERNATIVE TRADING PLATFORM</span>
+    </p>
+    <div class="sub-nav"></div>
+</div>
+<!-- E : 서브 비주얼-->
+<!-- S : breadcrumb-->
+<ul class="breadcrumb">
+    <li>
+        <a href="/main.do">
+            <img src="/images/icon/icon_home.svg" alt="Home">
+        </a>
+    </li>
+</ul>
+<!-- E : breadcrumb-->
+	<!-- S : 메인-->
+    <main id="contents">
+    	<!--게시판 상세 공통-->
+		
+
+<script src="/js/lib/jquery-3.6.1.min.js;jsessionid=BA98FBFA8CC5DAF26E7AD1211CB3421E"></script>
+<script src="/js/lib/fileDownload/jquery.fileDownload.js;jsessionid=BA98FBFA8CC5DAF26E7AD1211CB3421E"></script>
+<script src="/js/script.js;jsessionid=BA98FBFA8CC5DAF26E7AD1211CB3421E"></script>
+<script>
+	$(document).ready(function() {
+		$(document).on("click", "#preNtt", function(e){
+			fn_view(this);
+		});
+
+		$(document).on("click", "#nextNtt", function(e){
+			fn_view(this);
+		});
+
+		$(document).on("click", "#listBtn", function(e){
+			fn_list();
+		});
+	});
+
+	function fn_view(obj){
+		var nttNo = $(obj).data("nttno");
+		var nttCl = $(obj).data("nttcl");
+
+		$("#frm input[name='scNttNo']").val(nttNo);
+		$("#frm input[name='scNttCl']").val(nttCl);
+	    $("#frm").attr("action","/menu/notice/view.do;jsessionid=BA98FBFA8CC5DAF26E7AD1211CB3421E");
+	    $("#frm").submit();
+	}
+
+	function fn_list(){
+		$("#frm input[name='scNttNo']").val("");
+		$("#frm input[name='scNttCl']").val("");
+		$("#frm input[name='scTopViewYn']").val("");
+	    $("#frm").attr("action","/menu/notice/menuList.do;jsessionid=BA98FBFA8CC5DAF26E7AD1211CB3421E");
+	    $("#frm").submit();
+	}
+</script>
+<!-- S : Identify-->
+<section class="section section-board-detail">
+	<div class="container">
+    	<form id="frm" name="frm" action="" method="get">
+			<input type="hidden" id="pageIndex" name="pageIndex" value="1" data-touch="no"/>
+			<input type="hidden" id="scNttNo" name="scNttNo" value="26"/>
+			<input type="hidden" id="scBbsKndCode" name="scBbsKndCode" value="notice"/>
+			<input type="hidden" id="scNttCl" name="scNttCl" value="general"/>
+			<input type="hidden" id="scTopViewYn" name="scTopViewYn" value=""/>
+			<input type="hidden" id="searchKeyword" name="searchKeyword" value=""/>
+		</form>
+		<!-- S : 컨텐츠 제목 및 날짜-->
+		<div class="sec-tit">
+			<h2 class="tit wow fadeInUp">대학수학능력시험일(11.13) 매매거래시간 임시 변경 안내</h2>
+			<p class="date wow fadeInUp" data-wow-delay="0.1s">2025-10-30 10:00</p>
+		</div>
+		<!-- E : 컨텐츠 제목 및 날짜-->
+		<div class="info-bx wow fadeInUp" data-wow-delay="0.2s">
+    		<!-- S : 관리자에서 입력한 내용 출력 영역-->
+			<div class="board-bx" id="conDiv">
+				<table class="__se_tbl_ext" style="border-collapse: collapse; table-layout: fixed; border-width: initial; border-style: none; border-color: initial;"><tbody><tr><td valign="middle" style="width: 593.48px; height: 31.3067px; padding: 1.41pt 5.1pt; border-width: 2.1px; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><b><span style="font-family: HY울릉도M; font-size: 15pt;">대학수학능력시험일</span><span lang="EN-US" style="font-family: HY울릉도M; letter-spacing: 0pt; font-size: 15pt;">(</span><span lang="EN-US" style="font-family: '맑은 고딕'; letter-spacing: 0pt; font-size: 15pt;">‘25.11.13</span><span lang="EN-US" style="font-family: HY울릉도M; letter-spacing: 0pt; font-size: 15pt;">)&nbsp;</span><span style="font-family: HY울릉도M; font-size: 15pt;">매매거래시간 임시 변경 안내</span></b></p></td></tr></tbody></table><p><span style="font-size: 15pt;">&nbsp;</span></p><p class="0"><span style="font-family: 휴먼명조; letter-spacing: -0.3pt; font-size: 15pt;">대학수학능력시험일</span><span lang="EN-US" style="letter-spacing: -0.3pt; font-size: 15pt;">(’25.11.13)</span><span lang="EN-US" style="letter-spacing: -0.3pt; font-size: 15pt;">&nbsp;</span><span style="font-family: 휴먼명조; letter-spacing: -0.3pt; font-size: 15pt;">출근시간 조정에 따라 넥스트레이드 시장의 매매거래시간이&nbsp;</span></p><p class="0"><span style="font-family: 휴먼명조; letter-spacing: -0.3pt; font-size: 15pt;">다음과 같이 임시 변경됨을 알려드립니다</span><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: -0.3pt; font-size: 15pt;">.</span></p><p class="0" style="margin-left: 22.8pt; line-height: 26px; text-indent: -22.8pt; font-size: 15pt;">&nbsp;</p><p class="0" style="margin-left: 22.8pt; line-height: 26px; text-indent: -22.8pt; font-size: 15pt;">&nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp; &nbsp;&nbsp;<b>- 다 음 -</b></p><p class="0" style="margin-left: 22.8pt; line-height: 26px; text-indent: -22.8pt; font-size: 15pt;">&nbsp;<o:p></o:p></p><p class="0" style="margin-left: 30.3pt; text-indent: -30.3pt;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-weight: bold; font-size: 15pt;">1.&nbsp;</span><span style="font-family: 휴먼명조; font-weight: bold; font-size: 15pt;">매매거래시간 변경</span></p><p class="0" style="margin-left: 30.3pt; line-height: 8px; text-indent: -30.3pt; font-weight: bold; font-size: 6pt;">&nbsp;<o:p></o:p></p><p class="0" style="margin-left: 30.9pt; text-indent: -30.9pt;"><span lang="EN-US" style="font-size: 15pt;"></span><span style="font-family: 휴먼명조; font-size: 15pt;">ㅇ&nbsp;</span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">프리마켓은 운영하지 않으며</span><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">,&nbsp;</span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">메인마켓</span><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">,&nbsp;</span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">애프터마켓 및 종가매매시장은&nbsp;</span><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">1</span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">시간씩 순연</span><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">,&nbsp;</span></p><p class="0" style="margin-left: 30.9pt; text-indent: -30.9pt;"><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">&nbsp; &nbsp; &nbsp;대량</span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;"></span><font face="휴먼명조"><span style="font-size: 20px; letter-spacing: -0.8px;">·</span></font><span style="text-indent: -30.9pt; font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">​</span><span style="text-indent: -30.9pt; font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">바스켓매매시장은&nbsp;</span><span lang="EN-US" style="text-indent: -30.9pt; font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">2</span><span style="text-indent: -30.9pt; font-family: 휴먼명조; letter-spacing: -0.6pt; font-size: 15pt;">시간 늦게 시작</span><span lang="EN-US" style="text-indent: -30.9pt; font-family: 휴먼명조; letter-spacing: -0.6pt; font-weight: bold; vertical-align: super; font-size: 15pt;">*</span></p><p class="0" style="margin-left: 30.3pt; line-height: 8px; text-indent: -30.3pt; letter-spacing: -1.4pt; font-weight: bold; vertical-align: super; font-size: 6pt;">&nbsp;<o:p></o:p></p><p class="0" style="margin-left: 30.3pt; text-indent: -30.3pt;"><span lang="EN-US" style="font-size: 12pt;"></span><span lang="EN-US" style="font-family: &quot;맑은 고딕&quot;; letter-spacing: 0pt; font-size: 12pt;">&nbsp; &nbsp;&nbsp;<b>*&nbsp;</b></span><b><span style="font-family: &quot;맑은 고딕&quot;; font-size: 12pt;">애프터마켓과 대량</span><span style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 12pt;"></span></b><font face="휴먼명조"><span style="font-size: 16px;"><b>·</b></span></font><b style="text-indent: -30.3pt;"><span style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 12pt;">​</span><span style="font-family: &quot;맑은 고딕&quot;; font-size: 12pt;">바스켓매매시장의 종료시간은 현행과 동일</span></b></p><p class="0" style="margin-left: 30.3pt; line-height: 26px; text-indent: -30.3pt; letter-spacing: -0.6pt; font-size: 15pt;">&nbsp;<o:p></o:p></p><p class="0" style="margin-left: 30.3pt; text-indent: -30.3pt;"><span lang="EN-US" style="letter-spacing: -0.6pt; font-size: 15pt;"></span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-weight: bold; font-size: 15pt;">가</span><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-weight: bold; font-size: 15pt;">.&nbsp;</span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-weight: bold; font-size: 15pt;">변경 전</span></p><p class="0" style="text-align: center; word-break: keep-all;"><span lang="EN-US"></span></p><table class="__se_tbl_ext" style="border-collapse: collapse; table-layout: fixed; border-width: initial; border-style: none; border-color: initial;"><tbody><tr><td colspan="2" valign="middle" style="width: 230.627px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0); background: rgb(255, 231, 216);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-weight: bold; font-size: 14pt;">구분</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0); background: rgb(255, 231, 216);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-weight: bold; font-size: 14pt;">호가접수시간</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0); background: rgb(255, 231, 216);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-weight: bold; font-size: 14pt;">매매거래시간</span></p></td></tr><tr><td rowspan="3" valign="middle" style="width: 98.3333px; height: 78.6px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">정규시장</span></p></td><td valign="middle" style="width: 132.293px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">프리마켓</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">08:00~08:50</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">좌동</span></p></td></tr><tr><td valign="middle" style="width: 132.293px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">메인마켓</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">09:00:30~15:20</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">좌동</span></p></td></tr><tr><td valign="middle" style="width: 132.293px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">애프터마켓</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">15:30~20:00</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">15:40~20:00</span></p></td></tr><tr><td colspan="2" valign="middle" style="width: 230.627px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">종가매매시장</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">15:00~16:00</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">15:30~16:00</span></p></td></tr><tr><td colspan="2" valign="middle" style="width: 230.627px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 19.2px; text-indent: 0pt; vertical-align: baseline; text-align: center; word-break: keep-all;"><span style="font-size: 14pt; letter-spacing: 0pt; font-family: 휴먼명조;">대량</span><span style="font-size: 14pt; letter-spacing: 0pt; font-family: 휴먼명조;">&nbsp;</span><font face="휴먼명조"><span style="font-size: 18.6667px;">·</span></font><span style="font-size: 14pt; letter-spacing: 0pt; text-indent: 0pt; font-family: 휴먼명조;">​</span><span style="font-size: 14pt; letter-spacing: 0pt; text-indent: 0pt; font-family: 휴먼명조;">바스켓매매시장</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">08:00~18:00</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">좌동</span></p></td></tr></tbody></table><p>&nbsp;</p><p class="0" style="text-align: center; word-break: keep-all;">&nbsp;<o:p></o:p></p><p class="0" style="margin-left: 30.3pt; text-indent: -30.3pt;"><span lang="EN-US" style="letter-spacing: -0.6pt; font-size: 15pt;"></span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-weight: bold; font-size: 15pt;">나</span><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-weight: bold; font-size: 15pt;">.&nbsp;</span><span style="font-family: 휴먼명조; letter-spacing: -0.6pt; font-weight: bold; font-size: 15pt;">변경 후</span></p><p class="0" style="text-align: center; word-break: keep-all;"><span lang="EN-US"></span></p><table class="__se_tbl_ext" style="border-collapse: collapse; table-layout: fixed; border-width: initial; border-style: none; border-color: initial;"><tbody><tr><td colspan="2" valign="middle" style="width: 230.627px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0); background: rgb(255, 231, 216);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-weight: bold; font-size: 14pt;">구분</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0); background: rgb(255, 231, 216);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-weight: bold; font-size: 14pt;">호가접수시간</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0); background: rgb(255, 231, 216);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-weight: bold; font-size: 14pt;">매매거래시간</span></p></td></tr><tr><td rowspan="3" valign="middle" style="width: 98.3333px; height: 78.6px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">정규시장</span></p></td><td valign="middle" style="width: 132.293px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">프리마켓</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">-</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">-</span></p></td></tr><tr><td valign="middle" style="width: 132.293px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">메인마켓</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">10:00:30~16:20</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">좌동</span></p></td></tr><tr><td valign="middle" style="width: 132.293px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">애프터마켓</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">16:30~20:00</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">16:40~20:00</span></p></td></tr><tr><td colspan="2" valign="middle" style="width: 230.627px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">종가매매시장</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">16:00~17:00</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">16:30~17:00</span></p></td></tr><tr><td colspan="2" valign="middle" style="width: 230.627px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 19.2px; text-indent: 0pt; vertical-align: baseline; text-align: center; word-break: keep-all;"><span style="font-size: 14pt; letter-spacing: 0pt; font-family: 휴먼명조;">대량</span><font face="휴먼명조"><span style="font-size: 18.6667px;">·</span></font><span style="font-size: 14pt; letter-spacing: 0pt; text-indent: 0pt; font-family: 휴먼명조;">​</span><span style="font-size: 14pt; letter-spacing: 0pt; text-indent: 0pt; font-family: 휴먼명조;">바스켓매매시장</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span lang="EN-US" style="font-family: 휴먼명조; letter-spacing: 0pt; font-size: 14pt;">10:00:30~18:00</span></p></td><td valign="middle" style="width: 151.16px; height: 26.2px; padding: 1.41pt 5.1pt; border-width: 0.28pt; border-style: solid; border-color: rgb(0, 0, 0);"><p class="0" style="margin: 0pt; line-height: 21.3333px; text-indent: 0pt; vertical-align: baseline; letter-spacing: 0pt; font-size: 10pt; text-align: center; word-break: keep-all;"><span style="font-family: 휴먼명조; font-size: 14pt;">좌동</span></p></td></tr></tbody></table><p>&nbsp;</p><p class="0" style="font-size: 11pt;">&nbsp;<o:p></o:p></p><span lang="EN-US" style="text-indent: -30.3pt; font-family: 휴먼명조; letter-spacing: 0pt; font-weight: bold; font-size: 15pt;">2.&nbsp;</span><span style="text-indent: -30.3pt; font-family: 휴먼명조; font-weight: bold; font-size: 15pt;">근거규정&nbsp;</span><span lang="EN-US" style="text-indent: -30.3pt; font-family: 휴먼명조; letter-spacing: 0pt; font-weight: bold; font-size: 15pt;">:&nbsp;</span><span style="text-indent: -30.3pt; font-family: 휴먼명조; font-size: 15pt;">업무규정 제</span><span lang="EN-US" style="text-indent: -30.3pt; font-family: 휴먼명조; letter-spacing: 0pt; font-size: 15pt;">3</span><span style="text-indent: -30.3pt; font-family: 휴먼명조; font-size: 15pt;">조 및 같은 규정 시행세칙 제</span><span lang="EN-US" style="text-indent: -30.3pt; font-family: 휴먼명조; letter-spacing: 0pt; font-size: 15pt;">8</span><span style="text-indent: -30.3pt; font-family: 휴먼명조; font-size: 15pt;">조</span>
+			</div>
+			<!-- E : 관리자에서 입력한 내용 출력 영역-->
+			<div class="download-list">
+			    <h3 class="tit">
+			        	첨부파일 0개
+				</h3>
+				<ul>
+					
+						
+						
+							등록된 파일이 없습니다.
+						
+					
+       			</ul>
+    		</div>
+		</div>
+		<!-- S : 이전글 / 다음글-->
+		<ul class="board-list-wrap wow fadeInUp">
+			<li>
+ 				
+					
+						<a href="javascript:void(0)" id="preNtt" data-nttNo="25" data-nttCl="general">
+							<p class="list prev">이전글</p>
+							<p class="tit">한도 관리를 위한 매매체결대상종목 축소</p>
+						</a>
+					
+					
+				
+			</li>
+			<li>
+				
+					
+						<a href="javascript:void(0)" id="nextNtt" data-nttNo="27" data-nttCl="general">
+							<p class="list next">다음글</p>
+							<p class="tit">한도 관리를 위한 매매체결대상종목 축소</p>
+						</a>
+					
+					
+				
+			</li>
+		</ul>
+		<!-- E : 이전글 / 다음글-->
+		<!-- S : 목록으로 가기 버튼-->
+		<div class="btn-bx wow fadeInUp">
+		    <a href="javascript:void(0)" id="listBtn" class="back-list-btn">
+	       		목록으로
+		    </a>
+		</div>
+		<!-- E : 목록으로 가기 버튼-->
+    </div>
+</section>
+<!-- E : Identify-->
+
+    </main>
+    <!-- E : 메인-->
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a3675089d883326f',t:'MTc4ODYzMzEyNQ=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script><script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v31edd6df95cf4e85bb4c19e7a9bdbcba1788362987495" integrity="sha512-iIg7k2xntmwu6/uSb5tpc/hySgZc4eoL31yB29W6tJFo2akwjPWcEqnCEdJvGexCL0KEQwVYv5BlowfhVz26hg==" data-cf-beacon='{"version":"2024.11.0","token":"59243a41fa5e40d8a1a74fdbb9f67bca","spa":2}' crossorigin="anonymous"></script>
+</body>
+	
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<script src="/js/lib/wow.min.js"></script>
+<script src="/js/lib/jquery.magnific-popup.min.js"></script>
+<script src="/js/lib/swiper.min.js"></script>
+<script src="/js/lib/jquery.scrollbar.min.js"></script>
+
+<!-- 부드러운 스크롤 사용시 주석 해제 -->
+<script src="/js/lib/SmoothScroll.js"></script>
+
+<!-- COMMON -->
+<script src="/js/common.js?v=1.01"></script>
+
+<div id="footer" class="footer">
+    <button type="button" class="top-btn">
+        <picture>
+            <source media="(min-width: 1024px)" srcset="/images/icon/top_btn.svg">
+            <source media="(min-width: 0px)" srcset="/images/icon/top_btn_m.svg">
+            <img src="" alt="탑 버튼">
+        </picture>
+    </button>
+    <div class="container">
+        <div class="footer-inner">
+            <!-- S : footer 상단-->
+            <div class="footer-top">
+                <!-- S : NXT 시장-->
+                <ul>
+                    <li>
+                        <a href="/marketOverview/content.do" title="NXT 시장">NXT 시장</a>
+                    </li>
+                    <li>
+                        <a href="/marketOverview/content.do" title="시장개요 및 거래제도">시장개요 및 거래제도</a>
+                    </li>
+                    <li>
+                        <a href="/menu/regulation01/menuList.do" title="규정 및 법규">규정 및 법규</a>
+                    </li>
+                    <li>
+                        <a href="/stockFirm/content.do" title="거래참가 증권사">거래참가 증권사</a>
+                    </li>
+                </ul>
+                <!-- E : NXT 시장-->
+                <!-- S : NXT 시장정보-->
+                <ul>
+					<li>
+                        <a href="/menu/marketData/menuList.do" title="시장정보">시장정보</a>
+                    </li>
+                    <li>
+                        <a href="/menu/transactionStatusMain/menuList.do" title="거래현황">거래현황</a>
+                    </li>
+                    <li>
+                        <a href="/menu/marketInfo/menuList.do" title="시장안내">시장안내</a>
+                    </li>
+                    <li>
+                        <a href="/transactionSys/content.do" title="거래제도">거래제도</a>
+                    </li>
+                </ul>
+                <!-- E : NXT 시장정보-->
+                <!-- S : 공지사항-->
+                <ul>
+                    <li>
+                        <a href="/menu/notice/menuList.do" title="공지사항">공지사항</a>
+                    </li>
+                    <li>
+                        <a href="/menu/notice/menuList.do" title="공지사항">공지사항</a>
+                    </li>
+                    <li>
+                        <a href="/menu/manageDisclosure/menuList.do" title="경영공시">경영공시</a>
+                    </li>
+                    <li>
+                        <a href="/menu/ir/menuList.do" title="재무정보&IR">재무정보&IR</a>
+                    </li>
+                    <li>
+                        <a href="/menu/recruitInfo/menuList.do" title="채용정보">채용정보</a>
+                    </li>
+                </ul>
+                <!-- E : 공지사항-->
+                <!-- S : 회사소식-->
+                <ul>
+                    <li>
+                        <a href="/menu/reportData/menuList.do" title="회사소식">회사소식</a>
+                    </li>
+                    <li>
+                        <a href="/menu/reportData/menuList.do" title="보도자료">보도자료</a>
+                    </li>
+                    <li>
+                        <a href="/menu/promotionData/menuList.do" title="홍보자료">홍보자료</a>
+                    </li>
+                    <li>
+                        <a href="/menu/mediaData/menuList.do" title="자료실">자료실</a>
+                    </li>
+                </ul>
+                <!-- E : 회사소식-->
+                <!-- S : NXT 소개-->
+                <ul>
+                    <li>
+                        <a href="/ceo/content.do" title="NXT 소개">NXT 소개</a>
+                    </li>
+                    <li>
+                        <a href="/ceo/content.do" title="CEO 인사말">CEO 인사말</a>
+                    </li>
+                    <li>
+                        <a href="/menu/company/menuList.do" title="회사소개">회사소개</a>
+                    </li>
+                    <li>
+                        <a href="/menu/history/menuList.do" title="연혁">연혁</a>
+                    </li>
+                    <li>
+                        <a href="/vision/content.do" title="비전 및 목표">비전 및 목표</a>
+                    </li>
+                    <li>
+                        <a href="/ci/content.do" title="CI">CI</a>
+                    </li>
+                </ul>
+                <!-- E : NXT 소개-->
+            </div>
+            <!-- E : footer 상단-->
+            <!-- S : footer 하단-->
+            <div class="footer-bottom">
+                <div class="util-wrap">
+                    <a href="/main.do">
+						<img src="/images/main/logo_color.svg" alt="넥스트레이드" class="logo">
+                    </a>
+                    <ul>
+                    	<li class="privacyPolicy">
+                            <a href="/menu/manageDisclosure/view.do?pageIndex=1&scNttNo=30&scBbsKndCode=manageDisclosure&scNttCl=general&scTopViewYn=&searchKeyword=" title="개인정보처리방침">개인정보처리방침</a>
+                        </li>
+                        <li>
+                            <a href="/html/charge-info.html" title="수수료 안내" class="popup-link">수수료 안내</a>
+                        </li>
+                        <li>
+                            <a href="/siteMap/content.do" title="오시는길">오시는길</a>
+                        </li>
+                        <!-- S : Contact Us 연락처 팝업 링크 -->
+                        <li>
+                            <a href="/html/contact-us.html" title="Contact Us" class="popup-link">Contact Us</a>
+                        </li>
+                        <!-- E : Contact Us 연락처 팝업 링크 -->
+                        <!-- S : 정보포털 새창 링크 -->
+                        <li class="footer-portal-link">
+                            <a href="https://portal.nextrade.co.kr/mdclient/" title="정보포털" target="_blank">
+                                정보포털
+                                <img src="/images/icon/icon_link_ext.svg" alt="외부링크" class="footer-portal-icon">
+                            </a>
+                        </li>
+                        <!-- E : 정보포털 새창 링크 -->
+                    </ul>
+                </div>
+                <address>
+                    <p>서울특별시 영등포구 의사당대로 143, 금투센터</p>
+                    <p class="copyright">© 2024. <span>NEXTRADE</span>. All Right Reserved.</p>
+                </address>
+            </div>
+            <!-- E : footer 하단-->
+        </div>
+    </div>
+</div>
+<div class="login-bottom">
+    <p>© 2024. <span>NEXTRADE</span>. All Right Reserved.</p>
+</div>
+<div class="footer-bottom market-footer">
+	<div class="copyright">
+		<p>© 2024. <strong>NEXTRADE</strong>. All Right Reserved.</p>
+	</div>
+</div>
+
+<style>
+/* S : footer 정보포털 링크 강조 스타일 */
+.footer .container .footer-bottom .util-wrap ul li.footer-portal-link a {
+    color: #E7013A;
+    font-weight: 700;
+}
+.footer .container .footer-bottom .util-wrap ul li.footer-portal-link a:hover {
+    opacity: 0.8;
+}
+/* footer 입력창 아이콘 크기 조정 */
+.footer-portal-icon {
+    width: 14px;
+    vertical-align: middle;
+    margin-left: 3px;
+    filter: invert(9%) sepia(91%) saturate(6175%) hue-rotate(335deg) brightness(88%) contrast(116%);
+}
+/* E : footer 정보포털 링크 강조 스타일 */
+</style>
+
+
+
+<!-- // header_top -->
+
+</body>
+</html>

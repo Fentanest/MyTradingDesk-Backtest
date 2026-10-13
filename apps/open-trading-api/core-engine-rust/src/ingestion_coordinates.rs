@@ -1,0 +1,2672 @@
+//! N7-§9-L full expected-coordinate projection.
+//!
+//! Membership comes only from the hash/count checked frozen native manifest.
+//! Evidence is materialized before the first page and retained immutably; later
+//! pages never reopen checkpoint, M2, CSV, proof, WAL, or calendar files.
+
+use crate::{
+    series_ledger_store::{ProjectionCheck, Startup, StoreSelection},
+    state::EngineState,
+};
+use axum::{
+    extract::{RawQuery, State},
+    http::StatusCode,
+    Extension, Json,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use chrono::{Datelike, NaiveDate, Utc};
+use serde::Deserialize;
+use serde_json::{json, value::RawValue, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs::File,
+    io::Read,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+const CHECKPOINT_CAP: usize = 8 << 20;
+const MANIFEST_CAP: usize = 16 << 20;
+const PAGE_CAP: usize = 1 << 20;
+const ROW_CAP: usize = 100_000;
+const EVIDENCE_FILE_CAP: u64 = 8 << 20;
+const EVIDENCE_TOTAL_CAP: u64 = 64 << 20;
+const DEEP_BUCKET_CAP: usize = 256;
+const DEEP_SERIES_CAP: usize = 8;
+const FRESH: Duration = Duration::from_secs(5);
+const RETENTION: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Failure(pub(crate) &'static str, pub(crate) &'static str);
+type Result<T> = std::result::Result<T, Failure>;
+
+impl Failure {
+    pub(crate) fn response(self) -> (StatusCode, Json<Value>) {
+        let status = match self.1 {
+            "invalid_query" => StatusCode::BAD_REQUEST,
+            "snapshot_expired" => StatusCode::GONE,
+            "coordinate_not_found" => StatusCode::NOT_FOUND,
+            "coordinate_changed" => StatusCode::CONFLICT,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        (
+            status,
+            Json(json!({"error":{"code":self.1,"availability":self.0}})),
+        )
+    }
+}
+
+fn sha(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn typed_hash<T: serde::Serialize>(value: &T) -> String {
+    sha(&serde_json::to_vec(value).expect("typed coordinate descriptor"))
+}
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn read_bounded(path: &Path, cap: usize, absent: &'static str) -> Result<Vec<u8>> {
+    let mut file = File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Failure("absent", absent)
+        } else {
+            Failure("io_error", "checkpoint_io_error")
+        }
+    })?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Failure("io_error", "checkpoint_io_error"))?;
+    if bytes.len() > cap {
+        return Err(Failure("too_large", "too_large"));
+    }
+    Ok(bytes)
+}
+
+fn required<'a>(value: &'a Value, key: &str) -> Result<&'a Value> {
+    value
+        .get(key)
+        .ok_or(Failure("invalid", "malformed_checkpoint"))
+}
+
+fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
+    required(value, key)?
+        .as_str()
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .ok_or(Failure("invalid", "malformed_checkpoint"))
+}
+
+fn normalize_date(raw: &str) -> Result<String> {
+    for format in ["%Y-%m-%d", "%Y%m%d"] {
+        if let Ok(date) = NaiveDate::parse_from_str(raw, format) {
+            return Ok(date.format("%Y-%m-%d").to_string());
+        }
+    }
+    Err(Failure("invalid", "malformed_checkpoint"))
+}
+
+fn bucket(target: &str, timeframe: &str) -> Result<String> {
+    let date = NaiveDate::parse_from_str(target, "%Y-%m-%d")
+        .map_err(|_| Failure("invalid", "invalid_source"))?;
+    Ok(match timeframe {
+        "W" => {
+            let iso = date.iso_week();
+            format!("{}-W{:02}", iso.year(), iso.week())
+        }
+        "M" => date.format("%Y-%m").to_string(),
+        "Y" => date.format("%Y").to_string(),
+        _ => date.format("%Y-%m-%d").to_string(),
+    })
+}
+
+fn valid_timeframe(value: &str) -> bool {
+    matches!(value, "D" | "W" | "M" | "Y")
+        || value
+            .strip_suffix('m')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && n != "0")
+}
+
+#[derive(Clone, Debug)]
+struct Member {
+    owner: String,
+    campaign: String,
+    manifest: String,
+    target: String,
+    asset: String,
+    market: String,
+    venue: String,
+    symbol: String,
+    timeframe: String,
+    bucket_id: String,
+    bucket_kind: String,
+    listing_exchange: Option<String>,
+    timezone: String,
+    store_ref: String,
+    native_key: String,
+    reported: Option<Value>,
+    boundary: Option<crate::candle_due::Decision>,
+}
+
+impl Member {
+    fn coordinate_id(&self) -> String {
+        format!(
+            "coord1:{}",
+            typed_hash(&(
+                "n7-coordinate.v1",
+                &self.asset,
+                &self.market,
+                &self.venue,
+                &self.symbol,
+                &self.timeframe,
+                &self.bucket_id,
+            ))
+        )
+    }
+
+    fn row_id(&self) -> String {
+        format!(
+            "row1:{}",
+            typed_hash(&(
+                "n7-campaign-row.v1",
+                &self.owner,
+                &self.campaign,
+                self.coordinate_id(),
+            ))
+        )
+    }
+
+    fn sort_key(&self) -> String {
+        [
+            self.owner.as_str(),
+            self.campaign.as_str(),
+            self.asset.as_str(),
+            self.market.as_str(),
+            self.venue.as_str(),
+            self.symbol.as_str(),
+            self.timeframe.as_str(),
+            self.bucket_id.as_str(),
+        ]
+        .join("\0")
+    }
+
+    fn identity_filter(&self, filters: &BTreeMap<String, String>) -> bool {
+        filters.iter().all(|(key, expected)| match key.as_str() {
+            "market" => &self.market == expected,
+            "venue" => &self.venue == expected,
+            "symbol" => &self.symbol == expected,
+            "timeframe" => &self.timeframe == expected,
+            "bucket_id" => &self.bucket_id == expected,
+            _ => true,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KrTask {
+    venue: String,
+    code: String,
+    period: String,
+    key: String,
+}
+
+#[derive(Deserialize)]
+struct UsSymbol {
+    symbol: String,
+    exchange: String,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct UsLeg {
+    symbol: UsSymbol,
+    period: String,
+    target_date: String,
+    bucket_id: String,
+    #[serde(flatten)]
+    _extra: BTreeMap<String, Value>,
+}
+
+fn reported_map(owner: &str, checkpoint: &Value) -> Result<BTreeMap<String, Value>> {
+    let mut result = BTreeMap::new();
+    if owner == "kr_incremental" {
+        let coordinates = required(checkpoint, "coordinates")?
+            .as_object()
+            .ok_or(Failure("invalid", "malformed_checkpoint"))?;
+        if coordinates.len() > ROW_CAP {
+            return Err(Failure("too_large", "too_large"));
+        }
+        for (key, value) in coordinates {
+            result.insert(key.clone(), value.clone());
+        }
+    } else {
+        let isolated = required(checkpoint, "isolated")?
+            .as_object()
+            .ok_or(Failure("invalid", "malformed_checkpoint"))?;
+        for value in isolated.values() {
+            let state = required(value, "state")?.clone();
+            let key = format!(
+                "us:regular:{}:{}:{}",
+                required_string(&state, "symbol")?,
+                required_string(&state, "timeframe")?,
+                required_string(&state, "bucket_id")?
+            );
+            if result.insert(key, state).is_some() {
+                return Err(Failure("invalid", "invalid_source"));
+            }
+        }
+        if !required(checkpoint, "inflight")?.is_null() {
+            let state = required(required(checkpoint, "inflight")?, "state")?.clone();
+            let key = format!(
+                "us:regular:{}:{}:{}",
+                required_string(&state, "symbol")?,
+                required_string(&state, "timeframe")?,
+                required_string(&state, "bucket_id")?
+            );
+            if result.insert(key, state).is_some() {
+                return Err(Failure("invalid", "invalid_source"));
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String, String)> {
+    let kr = owner == "kr_incremental";
+    let checkpoint_path = Path::new(root).join("candle-store").join(if kr {
+        "_update.json"
+    } else if owner == "us_period_incremental" {
+        "_us_period_update.json"
+    } else {
+        "_us_update.json"
+    });
+    let checkpoint_bytes = read_bounded(
+        &checkpoint_path,
+        if kr {
+            crate::candle_store::UPDATE_CHECKPOINT_READ_CAP
+        } else {
+            CHECKPOINT_CAP
+        },
+        "checkpoint_absent",
+    )?;
+    let checkpoint: Value = serde_json::from_slice(&checkpoint_bytes)
+        .map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
+    let campaign = required_string(&checkpoint, "campaign_id")?.to_string();
+    let target = normalize_date(required_string(&checkpoint, "target_date")?)?;
+    let reference = required_string(&checkpoint, "frozen_work_ref")?.to_ascii_lowercase();
+    if reference.len() != 64 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Failure("invalid", "invalid_source"));
+    }
+    let denominator = required(&checkpoint, "denominator")?;
+    let expected_count = required(denominator, "coordinates_count")?
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(Failure("invalid", "malformed_checkpoint"))?;
+    if expected_count > ROW_CAP {
+        return Err(Failure("too_large", "too_large"));
+    }
+    let coordinates_hash = required_string(denominator, "coordinates_hash")?.to_ascii_lowercase();
+    if coordinates_hash.len() != 64 || !coordinates_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Failure("invalid", "invalid_source"));
+    }
+    if kr && coordinates_hash != reference {
+        return Err(Failure("invalid", "manifest_hash_mismatch"));
+    }
+    let manifest_path = Path::new(root)
+        .join("candle-store/update-campaigns")
+        .join(format!("{reference}.json"));
+    let manifest_bytes = read_bounded(&manifest_path, MANIFEST_CAP, "manifest_absent")?;
+    if sha(&manifest_bytes) != reference {
+        return Err(Failure("invalid", "manifest_hash_mismatch"));
+    }
+    let reported = reported_map(owner, &checkpoint)?;
+    let kr_boundaries = if kr {
+        checkpoint
+            .get("boundary_plans")
+            .cloned()
+            .and_then(|value| {
+                serde_json::from_value::<BTreeMap<String, crate::candle_due::BoundaryPlan>>(value)
+                    .ok()
+            })
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    // CAL-0c: KR D/minute coordinates are bucketed at the venue's D target;
+    // legacy checkpoints without `daily_targets` keep the campaign target.
+    let kr_daily_targets = if kr {
+        let mut targets = BTreeMap::new();
+        if let Some(raw) = checkpoint.get("daily_targets").and_then(Value::as_object) {
+            for (venue, target) in raw {
+                let date = target
+                    .get("date")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !date.is_empty() {
+                    targets.insert(venue.clone(), normalize_date(date)?);
+                }
+            }
+        }
+        targets
+    } else {
+        BTreeMap::new()
+    };
+    let us_boundary = if kr {
+        None
+    } else {
+        checkpoint
+            .get("boundary_plan")
+            .cloned()
+            .and_then(|value| serde_json::from_value::<crate::candle_due::BoundaryPlan>(value).ok())
+    };
+    let mut members = Vec::new();
+    if kr {
+        let tasks: Vec<KrTask> = serde_json::from_slice(&manifest_bytes)
+            .map_err(|_| Failure("invalid", "invalid_source"))?;
+        if tasks.len() != expected_count || tasks.len() > ROW_CAP {
+            return Err(Failure("invalid", "manifest_count_mismatch"));
+        }
+        for task in tasks {
+            if !matches!(task.venue.as_str(), "krx" | "nxt")
+                || task.code.is_empty()
+                || !valid_timeframe(&task.period)
+                || task.key != format!("{}:{}:{}", task.venue, task.code, task.period)
+            {
+                return Err(Failure("invalid", "invalid_source"));
+            }
+            let task_target =
+                if task.period == "D" || crate::candle_store::minute_ncnt(&task.period).is_some() {
+                    kr_daily_targets.get(&task.venue).unwrap_or(&target)
+                } else {
+                    &target
+                };
+            let bucket_id = bucket(task_target, &task.period)?;
+            let native_key = format!(
+                "{}:equity:kr:{}:{}:{}:{}",
+                campaign, task.venue, task.code, task.period, bucket_id
+            );
+            members.push(Member {
+                owner: owner.into(),
+                campaign: campaign.clone(),
+                manifest: reference.clone(),
+                target: target.clone(),
+                asset: "equity_kr".into(),
+                market: "kr".into(),
+                venue: task.venue.clone(),
+                symbol: task.code.clone(),
+                timeframe: task.period.clone(),
+                bucket_id,
+                bucket_kind: if crate::candle_store::minute_ncnt(&task.period).is_some() {
+                    "trading_date_scope".into()
+                } else {
+                    "calendar_period".into()
+                },
+                listing_exchange: None,
+                timezone: "Asia/Seoul".into(),
+                store_ref: format!(
+                    "candle-store/{}/{}/{}.csv",
+                    task.venue, task.period, task.code
+                ),
+                native_key: native_key.clone(),
+                reported: reported.get(&native_key).cloned(),
+                boundary: kr_boundaries
+                    .get(&task.venue)
+                    .and_then(|plan| plan.decisions.get(&task.period))
+                    .cloned(),
+            });
+        }
+    } else {
+        let (_plan, legs_raw): (Box<RawValue>, Box<RawValue>) =
+            serde_json::from_slice(&manifest_bytes)
+                .map_err(|_| Failure("invalid", "invalid_source"))?;
+        if sha(legs_raw.get().as_bytes()) != coordinates_hash {
+            return Err(Failure("invalid", "manifest_hash_mismatch"));
+        }
+        let legs: Vec<UsLeg> = serde_json::from_str(legs_raw.get())
+            .map_err(|_| Failure("invalid", "invalid_source"))?;
+        if legs.len() != expected_count || legs.len() > ROW_CAP {
+            return Err(Failure("invalid", "manifest_count_mismatch"));
+        }
+        for leg in legs {
+            let target_date = normalize_date(&leg.target_date)?;
+            if (owner != "us_period_incremental" && target_date != target)
+                || leg.symbol.symbol.is_empty()
+                || leg.symbol.exchange.is_empty()
+                || !valid_timeframe(&leg.period)
+                || bucket(&target_date, &leg.period)? != leg.bucket_id
+            {
+                return Err(Failure("invalid", "invalid_source"));
+            }
+            let native_key = format!(
+                "us:regular:{}:{}:{}",
+                leg.symbol.symbol, leg.period, leg.bucket_id
+            );
+            members.push(Member {
+                owner: owner.into(),
+                campaign: campaign.clone(),
+                manifest: reference.clone(),
+                target: target_date,
+                asset: "equity_us".into(),
+                market: "us".into(),
+                venue: "regular".into(),
+                symbol: leg.symbol.symbol.clone(),
+                timeframe: leg.period.clone(),
+                bucket_id: leg.bucket_id.clone(),
+                bucket_kind: if crate::candle_store::minute_ncnt(&leg.period).is_some() {
+                    "trading_date_scope".into()
+                } else {
+                    "calendar_period".into()
+                },
+                listing_exchange: Some(leg.symbol.exchange),
+                timezone: "America/New_York".into(),
+                store_ref: format!("candle-store/us/{}/{}.csv", leg.period, leg.symbol.symbol),
+                native_key: native_key.clone(),
+                reported: reported.get(&native_key).cloned(),
+                boundary: us_boundary
+                    .as_ref()
+                    .and_then(|plan| plan.decisions.get(&leg.period))
+                    .cloned(),
+            });
+        }
+    }
+    members.sort_by_key(Member::sort_key);
+    let mut identity = BTreeMap::<String, Option<String>>::new();
+    for member in &members {
+        let id = member.coordinate_id();
+        if let Some(old) = identity.insert(id, member.listing_exchange.clone()) {
+            if old != member.listing_exchange {
+                return Err(Failure("invalid", "invalid_source"));
+            }
+            return Err(Failure("invalid", "invalid_source"));
+        }
+    }
+    Ok((members, campaign, target, reference))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RetryDescriptor {
+    pub owner: String,
+    pub campaign: String,
+    pub coordinate_id: String,
+    pub revision: String,
+    pub native_key: String,
+    pub target_date: String,
+    pub venue: String,
+    pub symbol: String,
+    pub timeframe: String,
+    pub bucket_id: String,
+    pub listing_exchange: Option<String>,
+    pub attempts_ls: u64,
+    pub attempts_kis: u64,
+    pub not_before: Option<String>,
+    pub execution_state: String,
+    pub coverage_state: String,
+    pub error_class: String,
+    pub request_binding: Value,
+}
+
+struct MaterializedRow {
+    key: String,
+    json: Box<str>,
+    filters: BTreeMap<String, String>,
+    retry: Option<RetryDescriptor>,
+}
+
+fn reported_fields(member: &Member) -> (Value, Option<RetryDescriptor>) {
+    let Some(raw) = member.reported.as_ref() else {
+        return (
+            json!({"origin_campaign_id":null,"execution_state":null,"coverage_state":null,
+                "source":null,"attempts":null,"attempts_scope":null,"next_retry_at":null,
+                "last_error_class":null,"proof_ids":[]}),
+            None,
+        );
+    };
+    let string = |key: &str| raw.get(key).and_then(Value::as_str).unwrap_or_default();
+    let origin = string("campaign_id");
+    let execution = string("execution_state");
+    let coverage = string("coverage_state");
+    let source = string("source");
+    let error = string("last_error_class");
+    let ls = raw.get("ls_attempts").and_then(Value::as_u64).unwrap_or(0);
+    let kis = raw.get("kis_attempts").and_then(Value::as_u64).unwrap_or(0);
+    let next = raw.get("next_retry_at").cloned().unwrap_or(Value::Null);
+    let proofs = raw
+        .get("proof_ids")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let revision = format!(
+        "rev1:{}",
+        typed_hash(&(
+            "n7-coordinate-revision.v1",
+            &member.owner,
+            &member.campaign,
+            member.coordinate_id(),
+            execution,
+            coverage,
+            ls,
+            kis,
+            &next,
+            &proofs,
+            error,
+            &member.manifest,
+        ))
+    );
+    let descriptor = RetryDescriptor {
+        owner: member.owner.clone(),
+        campaign: member.campaign.clone(),
+        coordinate_id: member.coordinate_id(),
+        revision: revision.clone(),
+        native_key: member.native_key.clone(),
+        target_date: member.target.clone(),
+        venue: member.venue.clone(),
+        symbol: member.symbol.clone(),
+        timeframe: member.timeframe.clone(),
+        bucket_id: member.bucket_id.clone(),
+        listing_exchange: member.listing_exchange.clone(),
+        attempts_ls: ls,
+        attempts_kis: kis,
+        not_before: next.as_str().map(str::to_string),
+        execution_state: execution.into(),
+        coverage_state: coverage.into(),
+        error_class: error.into(),
+        request_binding: json!({"state":"none","request_ids":[],"reason":"native_campaign_has_no_ectl_request"}),
+    };
+    (
+        json!({
+            "origin_campaign_id": if origin.is_empty(){Value::Null}else{json!(origin)},
+            "execution_state": if execution.is_empty(){Value::Null}else{json!(execution)},
+            "coverage_state": if coverage.is_empty(){Value::Null}else{json!(coverage)},
+            "source": if source.is_empty(){json!("none")}else{json!(source)},
+            "attempts":{"ls":ls,"kis":kis},
+            "attempts_scope":"current_persisted_retry_cycle",
+            "next_retry_at":next,
+            "last_error_class":if error.is_empty(){Value::Null}else{json!(error)},
+            "proof_ids":proofs
+        }),
+        Some(descriptor),
+    )
+}
+
+fn retry_fields(member: &Member, descriptor: Option<&RetryDescriptor>) -> Value {
+    let daily = matches!(member.timeframe.as_str(), "D" | "W" | "M" | "Y");
+    let Some(descriptor) = descriptor else {
+        return json!({"supported":daily,"eligible":false,"reason":"native_state_not_reported",
+            "native_owner":member.owner,"coordinate_revision":null,"not_before":null});
+    };
+    let eligible = daily
+        && ((descriptor.coverage_state == "missing_retryable"
+            && matches!(
+                descriptor.error_class.as_str(),
+                "provider_transient" | "credential_unavailable"
+            ))
+            || descriptor.execution_state == "kis_queued");
+    let reason = if !daily {
+        Some("manual_dispatch_not_supported")
+    } else if eligible {
+        None
+    } else if matches!(
+        descriptor.coverage_state.as_str(),
+        "complete_ls" | "complete_kis" | "no_trade_proved" | "not_expected"
+    ) {
+        Some("already_complete")
+    } else if !matches!(
+        descriptor.error_class.as_str(),
+        "provider_transient" | "credential_unavailable"
+    ) && descriptor.execution_state != "kis_queued"
+    {
+        Some("non_retryable")
+    } else {
+        Some("attempts_or_state_not_eligible")
+    };
+    json!({"supported":daily,"eligible":eligible,"reason":reason,
+        "native_owner":member.owner,"coordinate_revision":descriptor.revision,
+        "not_before":descriptor.not_before})
+}
+
+fn date_bucket(date: &str, timeframe: &str) -> Option<String> {
+    let date = NaiveDate::parse_from_str(date, "%Y%m%d")
+        .or_else(|_| NaiveDate::parse_from_str(date, "%Y-%m-%d"))
+        .ok()?;
+    Some(match timeframe {
+        "W" => {
+            let iso = date.iso_week();
+            format!("{}-W{:02}", iso.year(), iso.week())
+        }
+        "M" => date.format("%Y-%m").to_string(),
+        "Y" => date.format("%Y").to_string(),
+        _ => date.format("%Y-%m-%d").to_string(),
+    })
+}
+
+fn base_ledger(storage: &str) -> Value {
+    json!({"state":null,"reason":null,"date_entries":[],"storage":storage,
+        "ledger_epoch":null,"metadata_generation":null,"projection_tx_id":null,
+        "receipt_binding":"unavailable"})
+}
+
+fn unavailable_evidence(reason: &str, validation: &str) -> Value {
+    json!({"coverage_state":"unavailable","coverage_complete":false,"reason":reason,
+        "validation":validation,"source_mix":null,"row_proof_ids":[],"calendar_proof_ids":[],
+        "tx_ids":[],"tx_scope":null,"coordinate_snapshot_id":null,"observed_at":null})
+}
+
+fn charge_evidence_file(path: &Path, evidence_bytes: &mut u64) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return true;
+    };
+    let len = metadata.len();
+    if len > EVIDENCE_FILE_CAP || evidence_bytes.saturating_add(len) > EVIDENCE_TOTAL_CAP {
+        return false;
+    }
+    *evidence_bytes += len;
+    true
+}
+
+fn charge_verifier_proofs<'a>(
+    root: &str,
+    proof_ids: impl IntoIterator<Item = &'a str>,
+    evidence_bytes: &mut u64,
+) -> std::result::Result<(), &'static str> {
+    for proof_id in proof_ids
+        .into_iter()
+        .filter(|id| !id.is_empty())
+        .collect::<BTreeSet<_>>()
+    {
+        let proof_path = crate::candle_provenance::path(root, proof_id);
+        if !charge_evidence_file(&proof_path, evidence_bytes) {
+            return Err("evidence_too_large");
+        }
+        let proof_bytes = read_bounded(&proof_path, EVIDENCE_FILE_CAP as usize, "proof_absent")
+            .map_err(|_| "proof_unavailable")?;
+        let proof = serde_json::from_slice::<crate::candle_provenance::Proof>(&proof_bytes)
+            .map_err(|_| "evidence_conflict")?;
+        for provider in proof.provider_proofs {
+            let raw = Path::new(root).join(provider.raw_response_ref);
+            if !charge_evidence_file(&raw, evidence_bytes) {
+                return Err("evidence_too_large");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reference_evidence() -> (Value, Value) {
+    (
+        base_ledger("unavailable"),
+        json!({"coverage_state":"unavailable","coverage_complete":false,
+            "reason":"verification_scope_too_large","validation":"not_performed",
+            "source_mix":null,"row_proof_ids":[],"calendar_proof_ids":[],"tx_ids":[],
+            "tx_scope":null,"coordinate_snapshot_id":null,"observed_at":null}),
+    )
+}
+
+fn has_unproved_no_trade(entries: &[crate::data_integrity_ledger::SeriesDateEntry]) -> bool {
+    entries.iter().any(|entry| {
+        matches!(
+            entry.state,
+            crate::data_integrity_ledger::SeriesDateState::NoTrade
+        )
+    })
+}
+
+fn calendar_proof_linked(
+    root: &str,
+    member: &Member,
+    entry: &crate::data_integrity_ledger::SeriesDateEntry,
+    calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
+) -> bool {
+    if entry.calendar_proof_id.trim().is_empty()
+        || entry.calendar_proof_id.starts_with("unavailable:")
+    {
+        return false;
+    }
+    if crate::candle_expectations::domestic_period(&member.market, &member.venue, &member.timeframe)
+    {
+        return calendar
+            .and_then(|ledger| {
+                crate::data_integrity_ledger::domestic_periods::Authority::new(
+                    root,
+                    ledger,
+                    &member.asset,
+                    &member.market,
+                    &member.venue,
+                    &member.timeframe,
+                )
+                .ok()
+                .flatten()
+            })
+            .and_then(|authority| authority.proof(&entry.trading_date, Utc::now()).ok())
+            .is_some_and(|(closed, proof)| closed && proof == entry.calendar_proof_id);
+    }
+    calendar
+        .and_then(|ledger| {
+            ledger.entries.iter().find(|candidate| {
+                candidate.market == member.market
+                    && candidate.venue == member.venue
+                    && candidate.date.replace('-', "") == entry.trading_date.replace('-', "")
+            })
+        })
+        .is_some_and(|candidate| {
+            candidate.state.is_confirmed()
+                && candidate.state.is_open()
+                && candidate.proof.proof_id == entry.calendar_proof_id
+        })
+}
+
+fn evidence(
+    root: &str,
+    member: &Member,
+    view: Option<&crate::series_ledger_store::ReadView>,
+    calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
+    evidence_bytes: &mut u64,
+) -> (Value, Value) {
+    if !matches!(member.timeframe.as_str(), "D" | "W" | "M" | "Y") {
+        return (
+            base_ledger("unavailable"),
+            unavailable_evidence("minute_evidence_not_supported", "unavailable"),
+        );
+    }
+    match member.boundary.as_ref() {
+        Some(crate::candle_due::Decision::Due { period, .. })
+            if period.state == crate::candle_expectations::PeriodState::Closed
+                && period.label == member.bucket_id => {}
+        Some(crate::candle_due::Decision::NotExpected { .. }) => {
+            return (
+                base_ledger("unavailable"),
+                unavailable_evidence("not_expected_scope_unproven", "unavailable"),
+            );
+        }
+        _ => {
+            return (
+                base_ledger("unavailable"),
+                unavailable_evidence("boundary_evidence_unavailable", "unavailable"),
+            );
+        }
+    }
+    let Some(view) = view else {
+        return (
+            base_ledger("unavailable"),
+            unavailable_evidence("storage_unavailable", "unavailable"),
+        );
+    };
+    match view.selection() {
+        StoreSelection::Legacy => {
+            return (
+                base_ledger("legacy_v1"),
+                unavailable_evidence("legacy_logical_online_unavailable", "unavailable"),
+            )
+        }
+        StoreSelection::NoStore => {
+            let mut ledger = base_ledger("absent");
+            ledger["receipt_binding"] = json!("unavailable");
+            return (
+                ledger,
+                unavailable_evidence("canonical_coordinate_absent", "unavailable"),
+            );
+        }
+        StoreSelection::New => {}
+    }
+    let canonical = Path::new(root).join(&member.store_ref);
+    let lock = crate::backfill_util::file_lock(&canonical);
+    let started = Instant::now();
+    let _guard = loop {
+        match lock.clone().try_lock_owned() {
+            Ok(guard) => break guard,
+            Err(_) if started.elapsed() < Duration::from_millis(50) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => {
+                return (
+                    base_ledger("unavailable"),
+                    unavailable_evidence("coordinate_busy", "unavailable"),
+                )
+            }
+        }
+    };
+    let coordinate = match view.coordinate(&member.store_ref) {
+        Ok(value) => value,
+        Err(error) => {
+            let reason = match error.kind {
+                crate::series_ledger_store::ErrorKind::InvalidFormat
+                | crate::series_ledger_store::ErrorKind::IdentityMismatch
+                | crate::series_ledger_store::ErrorKind::InvalidPath => "ledger_identity_conflict",
+                crate::series_ledger_store::ErrorKind::CapacityExceeded => "evidence_too_large",
+                _ => "ledger_coordinate_unavailable",
+            };
+            return (
+                base_ledger("physical_v2"),
+                unavailable_evidence(reason, "unavailable"),
+            );
+        }
+    };
+    let active = view.active().expect("new selection has active");
+    let root_meta = view.root().expect("new selection has root");
+    let matching_dates = coordinate
+        .envelope
+        .logical
+        .dates
+        .iter()
+        .filter(|entry| {
+            date_bucket(&entry.trading_date, &member.timeframe)
+                .as_deref()
+                .is_some_and(|value| value == member.bucket_id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let receipt = coordinate.envelope.projection_receipt.as_ref();
+    let mut ledger = json!({
+        "state": matching_dates.first().and_then(|first| {
+            let value=serde_json::to_value(first.state).ok()?;
+            matching_dates.iter().all(|entry| entry.state==first.state).then_some(value)
+        }).unwrap_or(Value::Null),
+        "reason": if matching_dates.is_empty(){json!("bucket_not_in_ledger_window")}else{Value::Null},
+        "date_entries": matching_dates.iter().map(|entry| json!({
+            "trading_date":entry.trading_date,"state":entry.state,"expected":entry.expected,
+            "observed_rows":entry.observed_rows,"observed_rows_hash":entry.observed_rows_hash,
+            "proof_id":entry.proof_id,"proof_kind":entry.proof_kind,
+            "calendar_proof_id":entry.calendar_proof_id
+        })).collect::<Vec<_>>(),
+        "storage":"physical_v2","ledger_epoch":active.ledger_epoch,
+        "metadata_generation":root_meta.metadata_generation,
+        "projection_tx_id":receipt.map(|value|value.tx_id.clone()),
+        "receipt_binding":match coordinate.receipt_binding {
+            crate::series_ledger_store::reader::ReceiptBinding::Bound=>"bound",
+            crate::series_ledger_store::reader::ReceiptBinding::MissingOrStale=>"missing_or_stale"
+        }
+    });
+    let coordinate_name = match crate::candle_wal::coordinate(root, &canonical) {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                ledger,
+                unavailable_evidence("storage_unavailable", "unavailable"),
+            )
+        }
+    };
+    if !charge_evidence_file(&canonical, evidence_bytes)
+        || !charge_evidence_file(
+            &Path::new(root)
+                .join("candle-ingestion/wal")
+                .join(format!("{}.wal", sha(coordinate_name.as_bytes()))),
+            evidence_bytes,
+        )
+    {
+        return (
+            ledger,
+            unavailable_evidence("evidence_too_large", "unavailable"),
+        );
+    }
+    // Discover and charge every proof/raw input before the projection verifier
+    // reads it. The verifier deliberately re-reads under the same coordinate
+    // lock; this preflight is only the L-specific cumulative 64 MiB admission.
+    let (bytes, _ticket) = match view.read_authority(&canonical, 1) {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                ledger,
+                unavailable_evidence("storage_unavailable", "unavailable"),
+            )
+        }
+    };
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(value) => value,
+        Err(_) => return (ledger, unavailable_evidence("evidence_conflict", "failed")),
+    };
+    let all_rows = match text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(crate::candle_csv::Row::parse)
+        .collect::<anyhow::Result<Vec<_>>>()
+    {
+        Ok(value) => value,
+        Err(_) => return (ledger, unavailable_evidence("evidence_conflict", "failed")),
+    };
+    let rows = all_rows
+        .iter()
+        .filter(|row| {
+            chrono::DateTime::from_timestamp(row.candle.ts, 0)
+                .and_then(|at| date_bucket(&at.format("%Y%m%d").to_string(), &member.timeframe))
+                .as_deref()
+                .is_some_and(|value| value == member.bucket_id)
+        })
+        .collect::<Vec<_>>();
+    // `new_projection` verifies the entire canonical file, not only the bucket
+    // returned by L. Charge every proof/raw reachable from that exact verifier
+    // input so a small selected bucket cannot smuggle older evidence around the
+    // 64 MiB cumulative admission boundary.
+    if let Err(reason) = charge_verifier_proofs(
+        root,
+        all_rows.iter().map(|row| row.proof_id.as_str()),
+        evidence_bytes,
+    ) {
+        let validation = if reason == "evidence_conflict" {
+            "failed"
+        } else {
+            "unavailable"
+        };
+        return (ledger, unavailable_evidence(reason, validation));
+    }
+    let projection = match crate::candle_wal::new_projection(root, &member.store_ref, view) {
+        Ok(value) => value,
+        Err(_) => {
+            return (
+                ledger,
+                unavailable_evidence("storage_unavailable", "unavailable"),
+            )
+        }
+    };
+    if projection != ProjectionCheck::Satisfied {
+        let (state, reason, validation) = match projection {
+            ProjectionCheck::EvidenceConflict => ("conflict", "evidence_conflict", "failed"),
+            ProjectionCheck::MissingOrStaleReceipt => {
+                ("unavailable", "missing_or_stale_receipt", "unavailable")
+            }
+            ProjectionCheck::StorageUnavailable => {
+                ("unavailable", "storage_unavailable", "unavailable")
+            }
+            ProjectionCheck::Satisfied => unreachable!(),
+        };
+        let mut result = unavailable_evidence(reason, validation);
+        result["coverage_state"] = json!(state);
+        return (ledger, result);
+    }
+    if matching_dates.is_empty() {
+        return (
+            ledger,
+            unavailable_evidence("bucket_not_in_ledger_window", "unavailable"),
+        );
+    }
+    if has_unproved_no_trade(&matching_dates) {
+        return (
+            ledger,
+            unavailable_evidence("no_trade_scope_unproven", "unavailable"),
+        );
+    }
+    if rows.is_empty() {
+        return (
+            ledger,
+            json!({"coverage_state":"incomplete","coverage_complete":false,
+                "reason":"canonical_bucket_missing","validation":"verified",
+                "source_mix":null,"row_proof_ids":[],"calendar_proof_ids":[],
+                "tx_ids":receipt.map(|r|vec![r.tx_id.clone()]).unwrap_or_default(),
+                "tx_scope":"canonical_file_image","coordinate_snapshot_id":null,
+                "observed_at":now()}),
+        );
+    }
+    if !crate::candle_integrity::violations(&rows.iter().map(|row| row.candle).collect::<Vec<_>>())
+        .is_empty()
+    {
+        return (ledger, unavailable_evidence("integrity_conflict", "failed"));
+    }
+    let mut ls = 0u64;
+    let mut kis = 0u64;
+    let mut legacy = 0u64;
+    let mut unknown = 0u64;
+    let mut proof_ids = BTreeSet::new();
+    let mut row_hashes = BTreeMap::<String, Vec<String>>::new();
+    for row in &rows {
+        match row.source.as_str() {
+            "ls" => ls += 1,
+            "kis" => kis += 1,
+            "legacy_unattributed" => legacy += 1,
+            _ => unknown += 1,
+        }
+        if !row.proof_id.is_empty() {
+            proof_ids.insert(row.proof_id.clone());
+        }
+        if let Some(date) = chrono::DateTime::from_timestamp(row.candle.ts, 0) {
+            row_hashes
+                .entry(
+                    crate::candle_expectations::logical_date(
+                        &member.market,
+                        &member.venue,
+                        &member.timeframe,
+                        date.date_naive(),
+                    )
+                    .format("%Y%m%d")
+                    .to_string(),
+                )
+                .or_default()
+                .push(row.row_hash.clone());
+        }
+    }
+    let mut calendar_ids = BTreeSet::new();
+    let mut chain_ok = !crate::candle_expectations::domestic_period(
+        &member.market,
+        &member.venue,
+        &member.timeframe,
+    ) || (matching_dates.len() == 1 && rows.len() == 1);
+    for entry in &matching_dates {
+        let mut hashes = row_hashes
+            .get(&entry.trading_date.replace('-', ""))
+            .cloned()
+            .unwrap_or_default();
+        hashes.sort();
+        let observed_hash = sha(hashes.join("|").as_bytes());
+        chain_ok &= entry.expected
+            && matches!(
+                entry.state,
+                crate::data_integrity_ledger::SeriesDateState::Complete
+            )
+            && entry.observed_rows == hashes.len()
+            && entry.observed_rows_hash == observed_hash;
+        chain_ok &= calendar_proof_linked(root, member, entry, calendar);
+        if !entry.calendar_proof_id.is_empty() {
+            calendar_ids.insert(entry.calendar_proof_id.clone());
+        }
+    }
+    let all_attributed = legacy == 0 && unknown == 0 && proof_ids.len() == rows.len();
+    if !chain_ok {
+        return (
+            ledger,
+            unavailable_evidence("calendar_proof_unlinked", "unavailable"),
+        );
+    }
+    if !all_attributed {
+        return (
+            ledger,
+            unavailable_evidence("legacy_proof_unverifiable", "unavailable"),
+        );
+    }
+    let coverage = if ls > 0 && kis == 0 {
+        "complete_ls"
+    } else if kis > 0 && ls == 0 {
+        "complete_kis"
+    } else {
+        "complete_mixed"
+    };
+    let tx_ids = receipt
+        .map(|value| vec![value.tx_id.clone()])
+        .unwrap_or_default();
+    let coordinate_snapshot = format!(
+        "csnap1:{}",
+        typed_hash(&(
+            "n7-coordinate-snapshot.v1",
+            member.coordinate_id(),
+            &coordinate.envelope.logical,
+            sha(&bytes),
+            &calendar_ids,
+            &tx_ids,
+        ))
+    );
+    ledger["reason"] = Value::Null;
+    (
+        ledger,
+        json!({"coverage_state":coverage,"coverage_complete":true,"reason":null,
+            "validation":"verified","source_mix":{"unit":"canonical_bucket_row",
+                "total":rows.len(),"ls":ls,"kis":kis,"legacy_unattributed":legacy,"unknown":unknown},
+            "row_proof_ids":proof_ids,"calendar_proof_ids":calendar_ids,"tx_ids":tx_ids,
+            "tx_scope":"canonical_file_image","coordinate_snapshot_id":coordinate_snapshot,
+            "observed_at":now()}),
+    )
+}
+
+#[derive(Clone, Debug)]
+struct Query {
+    owner: String,
+    limit: usize,
+    snapshot: Option<String>,
+    cursor: Option<String>,
+    filters: BTreeMap<String, String>,
+}
+
+impl Query {
+    fn parse(raw: Option<&str>) -> Result<Self> {
+        let raw = raw.unwrap_or_default();
+        if raw.len() > 16_384 {
+            return Err(Failure("invalid", "invalid_query"));
+        }
+        let url = reqwest::Url::parse(&format!("http://expected.invalid/?{raw}"))
+            .map_err(|_| Failure("invalid", "invalid_query"))?;
+        let mut pairs = BTreeMap::new();
+        for (key, value) in url.query_pairs() {
+            let key = key.into_owned();
+            let value = value.into_owned();
+            if pairs.insert(key, value).is_some() {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+        }
+        let owner = pairs
+            .remove("owner")
+            .filter(|value| {
+                matches!(
+                    value.as_str(),
+                    "kr_incremental" | "us_incremental" | "us_period_incremental"
+                )
+            })
+            .ok_or(Failure("invalid", "invalid_query"))?;
+        let limit = match pairs.remove("limit") {
+            None => 100,
+            Some(value) if value.bytes().all(|b| b.is_ascii_digit()) => value
+                .parse()
+                .map_err(|_| Failure("invalid", "invalid_query"))?,
+            _ => return Err(Failure("invalid", "invalid_query")),
+        };
+        if !(1..=200).contains(&limit) {
+            return Err(Failure("invalid", "invalid_query"));
+        }
+        let snapshot = pairs.remove("snapshot_id");
+        let cursor = pairs.remove("cursor");
+        if snapshot
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.len() > 4096)
+            || cursor
+                .as_ref()
+                .is_some_and(|v| v.is_empty() || v.len() > 4096)
+        {
+            return Err(Failure("invalid", "invalid_query"));
+        }
+        let allowed = [
+            "market",
+            "venue",
+            "symbol",
+            "timeframe",
+            "bucket_id",
+            "execution_state",
+            "coverage_state",
+            "source",
+            "error_class",
+            "origin_campaign_id",
+        ];
+        for (key, value) in &pairs {
+            if !allowed.contains(&key.as_str())
+                || value.is_empty()
+                || value.len() > 128
+                || value.chars().any(char::is_control)
+            {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+            let valid = match key.as_str() {
+                "market" => match owner.as_str() {
+                    "kr_incremental" => value == "kr",
+                    _ => value == "us",
+                },
+                "venue" => match owner.as_str() {
+                    "kr_incremental" => matches!(value.as_str(), "krx" | "nxt"),
+                    _ => value == "regular",
+                },
+                "timeframe" => valid_timeframe(value),
+                "execution_state" => [
+                    "queued",
+                    "ls_inflight",
+                    "ls_retry_wait",
+                    "kis_queued",
+                    "kis_inflight",
+                    "kis_retry_wait",
+                    "settled",
+                ]
+                .contains(&value.as_str()),
+                "coverage_state" => [
+                    "complete_ls",
+                    "complete_kis",
+                    "complete_mixed",
+                    "no_trade_proved",
+                    "not_expected",
+                    "incomplete",
+                    "unavailable",
+                    "conflict",
+                ]
+                .contains(&value.as_str()),
+                "source" => [
+                    "ls",
+                    "kis",
+                    "mixed",
+                    "legacy_unattributed",
+                    "unknown",
+                    "none",
+                ]
+                .contains(&value.as_str()),
+                "error_class" => [
+                    "none",
+                    "recovery_conflict",
+                    "basis_mismatch",
+                    "provider_global",
+                    "provider_response_invalid",
+                    "provider_transient",
+                    "credential_unavailable",
+                    "nonpositive_price",
+                    "provider_empty",
+                    "integrity_rejected",
+                    "fallback_unsupported",
+                    "retry_exhausted",
+                    "label_unverified",
+                ]
+                .contains(&value.as_str()),
+                _ => true,
+            };
+            if !valid {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+        }
+        Ok(Self {
+            owner,
+            limit,
+            snapshot,
+            cursor,
+            filters: pairs,
+        })
+    }
+
+    fn scope(&self) -> String {
+        typed_hash(&("n7-expected-scope.v1", &self.owner, &self.filters))
+    }
+
+    fn cursor_binding(&self) -> String {
+        typed_hash(&(
+            "n7-expected-cursor.v1",
+            &self.owner,
+            &self.filters,
+            self.limit,
+        ))
+    }
+}
+
+fn filters_for(row: &Value) -> BTreeMap<String, String> {
+    let identity = &row["identity"];
+    let reported = &row["reported"];
+    let evidence = &row["evidence"];
+    let source = evidence["source_mix"].as_object().map_or("none", |mix| {
+        let ls = mix.get("ls").and_then(Value::as_u64).unwrap_or(0);
+        let kis = mix.get("kis").and_then(Value::as_u64).unwrap_or(0);
+        let legacy = mix
+            .get("legacy_unattributed")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let unknown = mix.get("unknown").and_then(Value::as_u64).unwrap_or(0);
+        if legacy > 0 {
+            "legacy_unattributed"
+        } else if unknown > 0 {
+            "unknown"
+        } else if ls > 0 && kis > 0 {
+            "mixed"
+        } else if ls > 0 {
+            "ls"
+        } else if kis > 0 {
+            "kis"
+        } else {
+            "none"
+        }
+    });
+    [
+        ("market", identity["market"].as_str()),
+        ("venue", identity["venue"].as_str()),
+        ("symbol", identity["symbol"].as_str()),
+        ("timeframe", identity["timeframe"].as_str()),
+        ("bucket_id", identity["bucket_id"].as_str()),
+        ("execution_state", reported["execution_state"].as_str()),
+        ("coverage_state", evidence["coverage_state"].as_str()),
+        ("source", Some(source)),
+        (
+            "error_class",
+            reported["last_error_class"].as_str().or(Some("none")),
+        ),
+        (
+            "origin_campaign_id",
+            reported["origin_campaign_id"].as_str(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.into(), value.into())))
+    .collect()
+}
+
+struct Block {
+    id: String,
+    scope: String,
+    owner: String,
+    campaign: String,
+    manifest: String,
+    target: String,
+    started_at: String,
+    observed_at: String,
+    created: Instant,
+    acquired: Mutex<Option<Instant>>,
+    rows: Box<[MaterializedRow]>,
+    _charge: crate::ingestion_observability::Charge,
+}
+
+impl Block {
+    fn retained(&self) -> bool {
+        // Snapshot retention is an absolute lease from materialization. A late
+        // first page must not turn the 60-second lease into a sliding lease.
+        self.created.elapsed() < RETENTION
+    }
+}
+
+#[derive(Default)]
+struct CacheState {
+    current: BTreeMap<String, Arc<Block>>,
+    snapshots: VecDeque<Arc<Block>>,
+}
+
+pub(crate) struct ExpectedCoordinateCache {
+    state: Mutex<CacheState>,
+    boot_nonce: String,
+    snapshot_sequence: AtomicU64,
+    build: Arc<tokio::sync::Mutex<()>>,
+    notify: tokio::sync::Notify,
+    #[cfg(test)]
+    retry_fixtures: Mutex<BTreeMap<String, RetryDescriptor>>,
+}
+
+impl Default for ExpectedCoordinateCache {
+    fn default() -> Self {
+        static BOOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let boot_nonce = typed_hash(&(
+            "n7-expected-boot.v1",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt(),
+            BOOT_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        ));
+        Self {
+            state: Mutex::new(CacheState::default()),
+            boot_nonce,
+            snapshot_sequence: AtomicU64::new(0),
+            build: Arc::new(tokio::sync::Mutex::new(())),
+            notify: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            retry_fixtures: Mutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+fn build_block(
+    root: &str,
+    owner: Arc<crate::series_ledger_store::StoreHandle>,
+    query: &Query,
+    boot_nonce: &str,
+    snapshot_sequence: u64,
+) -> Result<Arc<Block>> {
+    let started_at = now();
+    let (members, campaign, target, manifest) = load_members(root, &query.owner)?;
+    let mut members = members
+        .into_iter()
+        .filter(|member| member.identity_filter(&query.filters))
+        .collect::<Vec<_>>();
+    let series = members
+        .iter()
+        .map(|member| member.store_ref.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    let deep = members.len() <= DEEP_BUCKET_CAP && series <= DEEP_SERIES_CAP;
+    let view = if deep {
+        owner.try_read_view().ok()
+    } else {
+        None
+    };
+    let mut evidence_bytes = 0u64;
+    if deep
+        && !charge_evidence_file(
+            &Path::new(root).join("shared/market-calendar/market-ledger.json"),
+            &mut evidence_bytes,
+        )
+    {
+        return Err(Failure("too_large", "evidence_too_large"));
+    }
+    let calendar = if deep {
+        crate::data_integrity_ledger::load_market_calendar(root).ok()
+    } else {
+        None
+    };
+    let mut rows = Vec::with_capacity(members.len());
+    for member in members.drain(..) {
+        let (reported, retry_descriptor) = reported_fields(&member);
+        let (ledger, evidence) = if deep {
+            evidence(
+                root,
+                &member,
+                view.as_ref(),
+                calendar.as_ref(),
+                &mut evidence_bytes,
+            )
+        } else {
+            reference_evidence()
+        };
+        let request_binding = json!({"state":"none","request_ids":[],
+            "reason":"native_campaign_has_no_ectl_request"});
+        let body = json!({
+            "row_id":member.row_id(),"coordinate_id":member.coordinate_id(),
+            "owner":member.owner,"snapshot_campaign_id":member.campaign,
+            "identity":{"asset":member.asset,"market":member.market,"venue":member.venue,
+                "symbol":member.symbol,"timeframe":member.timeframe,"bucket_id":member.bucket_id,
+                "bucket_kind":member.bucket_kind,"listing_exchange":member.listing_exchange,
+                "market_timezone":member.timezone},
+            "expected":true,"expected_reason":"frozen_manifest",
+            "reported":reported,"ledger":ledger,"evidence":evidence,
+            "request_binding":request_binding,
+            "retry":retry_fields(&member,retry_descriptor.as_ref())
+        });
+        let row_filters = filters_for(&body);
+        if query
+            .filters
+            .iter()
+            .all(|(key, value)| row_filters.get(key) == Some(value))
+        {
+            rows.push(MaterializedRow {
+                key: member.sort_key(),
+                json: body.to_string().into_boxed_str(),
+                filters: row_filters,
+                retry: retry_descriptor,
+            });
+        }
+    }
+    rows.sort_by(|left, right| left.key.cmp(&right.key));
+    if rows.len() > ROW_CAP || rows.windows(2).any(|pair| pair[0].key == pair[1].key) {
+        return Err(Failure("invalid", "invalid_source"));
+    }
+    let bytes = rows
+        .iter()
+        .try_fold(2048usize, |sum, row| {
+            sum.checked_add(row.key.len())
+                .and_then(|sum| sum.checked_add(row.json.len()))
+                .and_then(|sum| {
+                    sum.checked_add(row.filters.iter().map(|(k, v)| k.len() + v.len()).sum())
+                })
+        })
+        .ok_or(Failure("too_large", "snapshot_memory_limit"))?;
+    let charge = crate::ingestion_observability::reserve_shared_snapshot(bytes)
+        .map_err(|_| Failure("too_large", "snapshot_memory_limit"))?;
+    let observed_at = now();
+    let id = snapshot_id(
+        boot_nonce,
+        snapshot_sequence,
+        &query.owner,
+        &campaign,
+        &manifest,
+        &rows,
+    );
+    Ok(Arc::new(Block {
+        id,
+        scope: query.scope(),
+        owner: query.owner.clone(),
+        campaign,
+        manifest,
+        target,
+        started_at,
+        observed_at,
+        created: Instant::now(),
+        acquired: Mutex::new(None),
+        rows: rows.into_boxed_slice(),
+        _charge: charge,
+    }))
+}
+
+fn snapshot_id(
+    boot_nonce: &str,
+    snapshot_sequence: u64,
+    owner: &str,
+    campaign: &str,
+    manifest: &str,
+    rows: &[MaterializedRow],
+) -> String {
+    let digest = typed_hash(&(
+        "n7-expected-snapshot.v1",
+        boot_nonce,
+        snapshot_sequence,
+        owner,
+        campaign,
+        manifest,
+        rows.iter().map(|row| row.json.as_ref()).collect::<Vec<_>>(),
+    ));
+    format!("expected1:{digest}")
+}
+
+impl ExpectedCoordinateCache {
+    fn find(&self, scope: &str, id: Option<&str>, fresh: bool) -> Option<Arc<Block>> {
+        let mut state = self.state.lock().unwrap();
+        state.snapshots.retain(|block| block.retained());
+        state.current.retain(|_, block| block.retained());
+        let candidates = state
+            .current
+            .get(scope)
+            .into_iter()
+            .chain(state.snapshots.iter());
+        candidates
+            .filter(|block| block.retained())
+            .find(|block| {
+                block.scope == scope
+                    && id.is_none_or(|id| block.id == id)
+                    && (!fresh || block.created.elapsed() < FRESH)
+            })
+            .cloned()
+    }
+
+    async fn ensure(
+        self: &Arc<Self>,
+        root: String,
+        owner: Arc<crate::series_ledger_store::StoreHandle>,
+        query: Query,
+    ) -> Result<Arc<Block>> {
+        let scope = query.scope();
+        if let Some(block) = self.find(&scope, None, true) {
+            return Ok(block);
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let Ok(permit) = self.build.clone().try_lock_owned() else {
+            return match tokio::time::timeout(Duration::from_secs(2), notified).await {
+                Ok(_) => self
+                    .find(&scope, None, true)
+                    .ok_or(Failure("unavailable", "projection_busy")),
+                Err(_) => Err(Failure("unavailable", "projection_busy")),
+            };
+        };
+        let this = self.clone();
+        let boot_nonce = self.boot_nonce.clone();
+        let snapshot_sequence = self.snapshot_sequence.fetch_add(1, Ordering::Relaxed);
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let result = build_block(&root, owner, &query, &boot_nonce, snapshot_sequence);
+            if let Ok(block) = &result {
+                let mut state = this.state.lock().unwrap();
+                state.snapshots.retain(|block| block.retained());
+                state.current.retain(|_, block| block.retained());
+                if let Some(old) = state.current.insert(scope, block.clone()) {
+                    if old.retained() {
+                        state.snapshots.push_back(old);
+                    }
+                }
+            }
+            this.notify.notify_waiters();
+            result
+        });
+        match tokio::time::timeout(Duration::from_secs(2), task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(Failure("unavailable", "projection_unavailable")),
+            Err(_) => Err(Failure("unavailable", "projection_timeout")),
+        }
+    }
+
+    pub(crate) fn resolve_retry(
+        &self,
+        snapshot: &str,
+        owner: &str,
+        campaign: &str,
+        coordinate: &str,
+        revision: &str,
+    ) -> Result<RetryDescriptor> {
+        #[cfg(test)]
+        if let Some(descriptor) = self.retry_fixtures.lock().unwrap().get(snapshot) {
+            if descriptor.owner != owner
+                || descriptor.campaign != campaign
+                || descriptor.coordinate_id != coordinate
+                || descriptor.revision != revision
+            {
+                return Err(Failure("invalid", "coordinate_changed"));
+            }
+            return Ok(descriptor.clone());
+        }
+        let mut state = self.state.lock().unwrap();
+        state.snapshots.retain(|block| block.retained());
+        state.current.retain(|_, block| block.retained());
+        let block = state
+            .current
+            .values()
+            .chain(state.snapshots.iter())
+            .find(|block| block.id == snapshot && block.retained())
+            .ok_or(Failure("unavailable", "snapshot_expired"))?;
+        if block.owner != owner || block.campaign != campaign {
+            return Err(Failure("invalid", "coordinate_changed"));
+        }
+        let descriptor = block
+            .rows
+            .iter()
+            .filter_map(|row| row.retry.as_ref())
+            .find(|descriptor| descriptor.coordinate_id == coordinate)
+            .ok_or(Failure("absent", "coordinate_not_found"))?;
+        if descriptor.revision != revision {
+            return Err(Failure("invalid", "coordinate_changed"));
+        }
+        Ok(descriptor.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_retry_fixture(&self, snapshot: &str, descriptor: RetryDescriptor) {
+        self.retry_fixtures
+            .lock()
+            .unwrap()
+            .insert(snapshot.into(), descriptor);
+    }
+
+    fn page(&self, query: &Query, block: Arc<Block>) -> Result<Value> {
+        let mut last = None;
+        if let Some(cursor) = &query.cursor {
+            let (body, signature) = cursor
+                .split_once('.')
+                .ok_or(Failure("invalid", "invalid_query"))?;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(body)
+                .map_err(|_| Failure("invalid", "invalid_query"))?;
+            let expected = crate::ingestion_observability::shared_cursor_mac(&bytes)
+                .map_err(|_| Failure("unavailable", "cursor_unavailable"))?;
+            let supplied = URL_SAFE_NO_PAD
+                .decode(signature)
+                .map_err(|_| Failure("invalid", "invalid_query"))?;
+            if expected != supplied {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+            let payload: Value =
+                serde_json::from_slice(&bytes).map_err(|_| Failure("invalid", "invalid_query"))?;
+            if payload["snapshot_id"] != block.id || payload["binding"] != query.cursor_binding() {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+            last = payload["last"].as_str().map(str::to_string);
+            if last.is_none() {
+                return Err(Failure("invalid", "invalid_query"));
+            }
+        }
+        {
+            let mut acquired = block.acquired.lock().unwrap();
+            acquired.get_or_insert_with(Instant::now);
+        }
+        if last
+            .as_ref()
+            .is_some_and(|last| !block.rows.iter().any(|row| &row.key == last))
+        {
+            return Err(Failure("invalid", "invalid_query"));
+        }
+        let mut page = Vec::new();
+        let mut bytes = 8192usize;
+        let mut last_key = None;
+        let mut more = false;
+        for row in block
+            .rows
+            .iter()
+            .filter(|row| last.as_ref().is_none_or(|last| row.key > *last))
+        {
+            if row.json.len() + 8192 > PAGE_CAP {
+                return Err(Failure("too_large", "detail_too_large"));
+            }
+            if page.len() == query.limit || bytes + row.json.len() > PAGE_CAP {
+                more = true;
+                break;
+            }
+            bytes += row.json.len();
+            page.push(serde_json::from_str::<Value>(&row.json).expect("materialized row"));
+            last_key = Some(row.key.as_str());
+        }
+        let next_cursor = if more {
+            let body = serde_json::to_vec(&json!({"snapshot_id":block.id,
+                "binding":query.cursor_binding(),"last":last_key.ok_or(Failure("too_large","detail_too_large"))?}))
+                .expect("cursor body");
+            let signature = crate::ingestion_observability::shared_cursor_mac(&body)
+                .map_err(|_| Failure("unavailable", "cursor_unavailable"))?;
+            Some(format!(
+                "{}.{}",
+                URL_SAFE_NO_PAD.encode(body),
+                URL_SAFE_NO_PAD.encode(signature)
+            ))
+        } else {
+            None
+        };
+        let mut counts = BTreeMap::from([
+            ("certified", 0u64),
+            ("incomplete", 0),
+            ("unavailable", 0),
+            ("conflict", 0),
+        ]);
+        for row in block.rows.iter() {
+            let value: Value = serde_json::from_str(&row.json).expect("materialized row");
+            let state = value["evidence"]["coverage_state"]
+                .as_str()
+                .unwrap_or("unavailable");
+            let key = if value["evidence"]["coverage_complete"] == true {
+                "certified"
+            } else if state == "incomplete" {
+                "incomplete"
+            } else if state == "conflict" {
+                "conflict"
+            } else {
+                "unavailable"
+            };
+            *counts.get_mut(key).unwrap() += 1;
+        }
+        let age = block.created.elapsed().as_millis() as u64;
+        let value = json!({
+            "schema_version":1,"population":"frozen_expected_coordinates","owner":block.owner,
+            "snapshot_campaign_id":block.campaign,"manifest_sha256":block.manifest,
+            "snapshot_id":block.id,"snapshot_semantics":"materialized_coordinate_read_set",
+            "snapshot_started_at":block.started_at,"observed_at":block.observed_at,
+            "target":{"target_date":block.target,"market_timezone":if block.owner=="kr_incremental"{"Asia/Seoul"}else{"America/New_York"}},
+            "authority":"frozen_manifest_with_coordinate_evidence","evidence_level":"mixed_coordinate_evidence",
+            "projection_age_ms":age,"projection_stale":age>15_000,"total":block.rows.len(),
+            "returned_count":page.len(),"next_cursor":next_cursor,"counts":counts,"rows":page
+        });
+        if value.to_string().len() > PAGE_CAP {
+            return Err(Failure("too_large", "detail_too_large"));
+        }
+        Ok(value)
+    }
+}
+
+pub async fn handler(
+    State(engine): State<Arc<EngineState>>,
+    Extension(startup): Extension<Arc<Startup>>,
+    RawQuery(raw): RawQuery,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let query = Query::parse(raw.as_deref()).map_err(Failure::response)?;
+    let cache = engine.candle_ingestion.expected_coordinates.clone();
+    let block = if query.snapshot.is_some() || query.cursor.is_some() {
+        let mut cursor_id = None;
+        if let Some(cursor) = &query.cursor {
+            let (encoded, signature) = cursor
+                .split_once('.')
+                .ok_or_else(|| Failure("invalid", "invalid_query").response())?;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(encoded)
+                .map_err(|_| Failure("invalid", "invalid_query").response())?;
+            let supplied = URL_SAFE_NO_PAD
+                .decode(signature)
+                .map_err(|_| Failure("invalid", "invalid_query").response())?;
+            let expected = crate::ingestion_observability::shared_cursor_mac(&bytes)
+                .map_err(|_| Failure("unavailable", "cursor_unavailable").response())?;
+            if supplied != expected {
+                return Err(Failure("invalid", "invalid_query").response());
+            }
+            let payload: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| Failure("invalid", "invalid_query").response())?;
+            if payload["binding"] != query.cursor_binding() {
+                return Err(Failure("invalid", "invalid_query").response());
+            }
+            let body = payload["snapshot_id"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| Failure("invalid", "invalid_query").response())?;
+            if query.snapshot.as_deref().is_some_and(|id| id != body) {
+                return Err(Failure("invalid", "invalid_query").response());
+            }
+            cursor_id = Some(body);
+        }
+        let id = query.snapshot.as_deref().or(cursor_id.as_deref());
+        cache
+            .find(&query.scope(), id, false)
+            .ok_or_else(|| Failure("unavailable", "snapshot_expired").response())?
+    } else {
+        let owner = startup
+            .owner
+            .clone()
+            .ok_or_else(|| Failure("unavailable", "storage_unavailable").response())?;
+        cache
+            .ensure(engine.data_root.clone(), owner, query.clone())
+            .await
+            .map_err(Failure::response)?
+    };
+    cache
+        .page(&query, block)
+        .map(Json)
+        .map_err(Failure::response)
+}
+
+/// Re-read the current native checkpoint/manifest and require the exact L
+/// revision again immediately before dispatch. This does not consult a cached L
+/// snapshot and therefore detects campaign rotation or attempt advancement.
+pub(crate) fn resolve_current_retry(
+    root: &str,
+    owner: &str,
+    campaign: &str,
+    coordinate: &str,
+    revision: &str,
+) -> Result<RetryDescriptor> {
+    let (members, current_campaign, _, _) = load_members(root, owner)?;
+    if current_campaign != campaign {
+        return Err(Failure("invalid", "coordinate_changed"));
+    }
+    let member = members
+        .into_iter()
+        .find(|member| member.coordinate_id() == coordinate)
+        .ok_or(Failure("absent", "coordinate_not_found"))?;
+    let (_, descriptor) = reported_fields(&member);
+    let descriptor = descriptor.ok_or(Failure("absent", "coordinate_not_found"))?;
+    if descriptor.revision != revision {
+        return Err(Failure("invalid", "coordinate_changed"));
+    }
+    Ok(descriptor)
+}
+
+/// Restart-only recovery lookup. The durable journal already bound the original
+/// L revision; after a persisted native intent, attempt counters legitimately
+/// change that revision. Resume by the still-identical native key/campaign
+/// instead of misclassifying the consumed attempt as a superseded coordinate.
+pub(crate) fn resolve_recovered_native_retry(
+    root: &str,
+    owner: &str,
+    campaign: &str,
+    native_key: &str,
+) -> Result<RetryDescriptor> {
+    let (members, current_campaign, _, _) = load_members(root, owner)?;
+    if current_campaign != campaign {
+        return Err(Failure("invalid", "coordinate_changed"));
+    }
+    members
+        .into_iter()
+        .find(|member| member.native_key == native_key)
+        .and_then(|member| reported_fields(&member).1)
+        .ok_or(Failure("absent", "coordinate_not_found"))
+}
+
+#[cfg(test)]
+pub(crate) fn test_current_retry_descriptors(
+    root: &str,
+    owner: &str,
+) -> Result<Vec<RetryDescriptor>> {
+    let (members, _, _, _) = load_members(root, owner)?;
+    Ok(members
+        .iter()
+        .filter_map(|member| reported_fields(member).1)
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    include!("ingestion_coordinates_u28a_tests.rs");
+
+    #[test]
+    fn empty_calendar_proof_cannot_link_even_when_calendar_id_is_empty() {
+        let member = n7s9_2g_member("2026-09-18");
+        let mut entry = n7s9_2g_date_entry("2026-09-18");
+        entry.calendar_proof_id.clear();
+        let mut calendar = n7s9_2g_calendar(&["2026-09-18"]);
+        calendar.entries[0].proof.proof_id.clear();
+        assert!(!calendar_proof_linked("", &member, &entry, Some(&calendar)));
+        for marker in [
+            "unavailable:derivative_overseas_calendar_axis_not_defined",
+            crate::data_integrity_ledger::CALENDAR_BEFORE_COVERAGE,
+            crate::data_integrity_ledger::US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE,
+        ] {
+            entry.calendar_proof_id = marker.into();
+            calendar.entries[0].proof.proof_id = marker.into();
+            assert!(!calendar_proof_linked("", &member, &entry, Some(&calendar)));
+        }
+    }
+
+    fn n7s9_2g_write(path: impl AsRef<Path>, bytes: &[u8]) {
+        let path = path.as_ref();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn n7s9_2g_date_entry(date: &str) -> crate::data_integrity_ledger::SeriesDateEntry {
+        crate::data_integrity_ledger::SeriesDateEntry {
+            trading_date: date.replace('-', ""),
+            state: crate::data_integrity_ledger::SeriesDateState::Retry,
+            expected: true,
+            attempt_count: 1,
+            next_retry_at: None,
+            last_error_class: None,
+            proof_id: "pending".into(),
+            request_hash: "fixture-request".into(),
+            calendar_proof_id: "pending-calendar".into(),
+            observed_rows: 0,
+            observed_rows_hash: String::new(),
+            proof_kind: "fixture_pending".into(),
+        }
+    }
+
+    fn n7s9_2g_calendar(dates: &[&str]) -> crate::data_integrity_ledger::MarketCalendarLedger {
+        crate::data_integrity_ledger::MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: "n7s9-2g-fixture".into(),
+            generated_at: "2026-09-30T00:00:00Z".into(),
+            entries: dates
+                .iter()
+                .map(|date| crate::data_integrity_ledger::MarketCalendarEntry {
+                    basis: "confirmed".into(),
+                    market: "kr".into(),
+                    venue: "krx".into(),
+                    date: date.replace('-', ""),
+                    state: crate::data_integrity_ledger::CalendarState::ConfirmedOpen,
+                    source: "fixture".into(),
+                    proof: crate::data_integrity_ledger::CalendarProof {
+                        proof_id: format!("calendar-{date}"),
+                        kind: "fixture".into(),
+                        provider_record_refs: vec![],
+                        raw_response_refs: vec![],
+                        request_hashes: vec![],
+                        response_hashes: vec![],
+                        end_proofs: vec![],
+                        source_refs: vec![],
+                        source_row_hashes: vec![],
+                    },
+                    boundary_overrides: None,
+                    holiday_observation: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn n7s9_2g_activate_physical_store(
+        root: &Path,
+        dates: &[&str],
+    ) -> Arc<crate::series_ledger_store::StoreHandle> {
+        n7s9_2g_activate_period_store(root, dates, "D")
+    }
+
+    fn n7s9_2g_activate_period_store(
+        root: &Path,
+        dates: &[&str],
+        timeframe: &str,
+    ) -> Arc<crate::series_ledger_store::StoreHandle> {
+        use crate::series_ledger_store::{format, paths};
+
+        let owner = crate::series_ledger_store::test_owner(root);
+        let epoch = "a".repeat(64);
+        let store_ref = format!("candle-store/krx/{timeframe}/005930.csv");
+        let store_ref = store_ref.as_str();
+        let series = crate::data_integrity_ledger::SeriesLedgerSeries {
+            asset: "equity_kr".into(),
+            market: "kr".into(),
+            venue: "krx".into(),
+            symbol: "005930".into(),
+            timeframe: timeframe.into(),
+            eligibility: crate::data_integrity_ledger::EligibilityEvidence {
+                listing_start_date: Some("2026-01-01".into()),
+                listing_start_proof: "fixture-listing".into(),
+                listing_end_date: None,
+                listing_end_proof: String::new(),
+                eligibility_start_date: "2026-01-01".into(),
+                eligibility_start_proof: "fixture-eligibility".into(),
+                eligibility_end_date: None,
+                eligibility_end_proof: String::new(),
+            },
+            store_ref: store_ref.into(),
+            dates: dates.iter().map(|date| n7s9_2g_date_entry(date)).collect(),
+        };
+        let namespace = root.join(paths::NAMESPACE);
+        let payload_ref = paths::payload_ref(&epoch, store_ref);
+        let envelope = format::CoordinateEnvelopeV2 {
+            physical_format_version: 2,
+            ledger_epoch: epoch.clone(),
+            logical: series.clone(),
+            projection_receipt: None,
+        };
+        n7s9_2g_write(
+            namespace.join(&payload_ref),
+            &format::encode(&envelope).unwrap(),
+        );
+
+        let coordinate_bucket = &format::sha(store_ref.as_bytes())[..2];
+        let mut page_refs = Vec::with_capacity(256);
+        for index in 0..256 {
+            let bucket = format!("{index:02x}");
+            let entries = if bucket == coordinate_bucket {
+                vec![format::MetadataEntryV2::from_logical(
+                    &series,
+                    payload_ref.clone(),
+                )]
+            } else {
+                vec![]
+            };
+            let page = format::MetadataPageV2 {
+                physical_format_version: 2,
+                ledger_epoch: epoch.clone(),
+                bucket: bucket.clone(),
+                entries,
+            };
+            let bytes = format::encode(&page).unwrap();
+            let digest = format::sha(&bytes);
+            let path = paths::page_ref(&epoch, &bucket, &digest);
+            n7s9_2g_write(namespace.join(&path), &bytes);
+            page_refs.push(format::PageRefV2 {
+                bucket,
+                path,
+                sha256: digest,
+            });
+        }
+        let root_metadata = format::MetadataRootV2 {
+            physical_format_version: 2,
+            ledger_epoch: epoch.clone(),
+            metadata_generation: 1,
+            logical_schema_version: 1,
+            reconciled_at: "2026-09-30T00:00:00Z".into(),
+            window_start: "2026-09-01".into(),
+            window_end: "2026-09-30".into(),
+            scan_complete: true,
+            stats: crate::data_integrity_ledger::SeriesScanStats {
+                files_discovered: 1,
+                series_scanned: 1,
+                bytes_read: 0,
+                entries_written: dates.len(),
+                limits: crate::data_integrity_ledger::ReconcileLimits {
+                    max_series: 10,
+                    max_bytes: 1 << 30,
+                    max_entries: 100,
+                    max_wall_seconds: 60,
+                },
+            },
+            pages: page_refs,
+        };
+        let root_bytes = format::encode(&root_metadata).unwrap();
+        let root_ref = paths::root_ref(&epoch, 1);
+        n7s9_2g_write(namespace.join(&root_ref), &root_bytes);
+        let active = format::ActiveV2 {
+            physical_format_version: 2,
+            ledger_epoch: epoch,
+            metadata_generation: 1,
+            metadata_root_ref: root_ref,
+            metadata_root_sha256: format::sha(&root_bytes),
+            migration_id: "n7s9-2g-fixture".into(),
+        };
+        n7s9_2g_write(
+            namespace.join("ACTIVE.json"),
+            &format::encode(&active).unwrap(),
+        );
+        assert_eq!(
+            owner.try_read_view().unwrap().selection(),
+            StoreSelection::New
+        );
+        owner
+    }
+
+    fn n7s9_2g_seed_rows(
+        root: &Path,
+        dates_and_raw_bytes: &[(&str, usize)],
+    ) -> (
+        Arc<crate::series_ledger_store::StoreHandle>,
+        crate::data_integrity_ledger::MarketCalendarLedger,
+    ) {
+        let dates = dates_and_raw_bytes
+            .iter()
+            .map(|(date, _)| *date)
+            .collect::<Vec<_>>();
+        let calendar = n7s9_2g_calendar(&dates);
+        n7s9_2g_write(
+            root.join("shared/market-calendar/market-ledger.json"),
+            &serde_json::to_vec(&calendar).unwrap(),
+        );
+        let owner = n7s9_2g_activate_physical_store(root, &dates);
+        let canonical = root.join("candle-store/krx/D/005930.csv");
+        let coordinate = crate::candle_wal::coordinate(root.to_str().unwrap(), &canonical).unwrap();
+        let mut rows = Vec::with_capacity(dates_and_raw_bytes.len());
+        for (index, (date, raw_bytes)) in dates_and_raw_bytes.iter().enumerate() {
+            let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+            let ts = parsed.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+            let raw = format!("{index}{}", "x".repeat(raw_bytes.saturating_sub(1)));
+            let response_hash = crate::candle_csv::sha(raw.as_bytes());
+            let attributed = crate::candle_provenance::attribute_with(
+                root.to_str().unwrap(),
+                &coordinate,
+                &[crate::candle::Candle::new(
+                    ts,
+                    100.0 + index as f64,
+                    110.0 + index as f64,
+                    90.0 + index as f64,
+                    105.0 + index as f64,
+                    1_000.0 + index as f64,
+                )],
+                "D",
+                vec![crate::candle_ingestion::ProviderProof {
+                    provider: "ls".into(),
+                    endpoint_tr: "t8451".into(),
+                    request_date_start: date.replace('-', ""),
+                    request_date_end: date.replace('-', ""),
+                    response_hash,
+                    raw_response: raw,
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+            rows.extend(attributed);
+        }
+        rows.sort_by_key(|row| row.candle.ts);
+        let permit = owner.try_new_write().unwrap();
+        crate::candle_wal::commit_new(&permit, root.to_str().unwrap(), &canonical, &rows).unwrap();
+        drop(permit);
+        (owner, calendar)
+    }
+
+    fn n7s9_2g_member(bucket: &str) -> Member {
+        let date = NaiveDate::parse_from_str(bucket, "%Y-%m-%d").unwrap();
+        Member {
+            owner: "kr_incremental".into(),
+            campaign: "campaign".into(),
+            manifest: "a".repeat(64),
+            target: bucket.into(),
+            asset: "equity_kr".into(),
+            market: "kr".into(),
+            venue: "krx".into(),
+            symbol: "005930".into(),
+            timeframe: "D".into(),
+            bucket_id: bucket.into(),
+            bucket_kind: "trading_date_scope".into(),
+            listing_exchange: None,
+            timezone: "Asia/Seoul".into(),
+            store_ref: "candle-store/krx/D/005930.csv".into(),
+            native_key: "native".into(),
+            reported: None,
+            boundary: Some(crate::candle_due::Decision::Due {
+                period: crate::candle_expectations::PeriodKey {
+                    timeframe: crate::candle_expectations::Timeframe::D,
+                    venue: "krx".into(),
+                    physical_ts: date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+                    label: bucket.into(),
+                    first_trading_date: date,
+                    last_trading_date: date,
+                    state: crate::candle_expectations::PeriodState::Closed,
+                    forming_reason: None,
+                    settlement_at: date.and_hms_opt(20, 30, 0).unwrap().and_utc().timestamp(),
+                },
+                proof: crate::candle_expectations::CalendarEvidence {
+                    candle_slot_contract_sha256: "contract".into(),
+                    provider_fixture_sha256: "fixture".into(),
+                    proof_id: format!("boundary-{bucket}"),
+                    dates: vec![],
+                },
+            }),
+        }
+    }
+
+    fn n7s9_2g_mark_no_trade(root: &Path, owner: &Arc<crate::series_ledger_store::StoreHandle>) {
+        use crate::series_ledger_store::{format, paths};
+
+        let view = owner.try_read_view().unwrap();
+        let active = view.active().unwrap().clone();
+        drop(view);
+        let payload = root.join(paths::NAMESPACE).join(paths::payload_ref(
+            &active.ledger_epoch,
+            "candle-store/krx/D/005930.csv",
+        ));
+        let mut envelope: format::CoordinateEnvelopeV2 =
+            serde_json::from_slice(&std::fs::read(&payload).unwrap()).unwrap();
+        let entry = envelope.logical.dates.first_mut().unwrap();
+        entry.state = crate::data_integrity_ledger::SeriesDateState::NoTrade;
+        entry.observed_rows = 0;
+        entry.observed_rows_hash.clear();
+        entry.proof_kind = "no_trade_proved_by_daily".into();
+        let digest = format::projection_digest(&envelope.logical).unwrap();
+        envelope
+            .projection_receipt
+            .as_mut()
+            .unwrap()
+            .projection_digest = digest;
+        n7s9_2g_write(payload, &format::encode(&envelope).unwrap());
+    }
+
+    #[test]
+    fn n7s9_lrh_identity_hashes_are_typed_and_stable() {
+        let member = Member {
+            owner: "kr_incremental".into(),
+            campaign: "campaign-a".into(),
+            manifest: "a".repeat(64),
+            target: "2026-09-18".into(),
+            asset: "equity_kr".into(),
+            market: "kr".into(),
+            venue: "krx".into(),
+            symbol: "005930".into(),
+            timeframe: "D".into(),
+            bucket_id: "2026-09-18".into(),
+            bucket_kind: "calendar_period".into(),
+            listing_exchange: None,
+            timezone: "Asia/Seoul".into(),
+            store_ref: "candle-store/krx/D/005930.csv".into(),
+            native_key: "native".into(),
+            reported: None,
+            boundary: None,
+        };
+        assert!(member.coordinate_id().starts_with("coord1:"));
+        assert_eq!(member.coordinate_id().len(), 71);
+        assert!(member.row_id().starts_with("row1:"));
+        assert_ne!(member.coordinate_id(), member.row_id());
+    }
+
+    #[test]
+    fn n7s9_lrh_query_is_strict_and_owner_scoped() {
+        assert!(Query::parse(Some("owner=kr_incremental&limit=200&venue=nxt")).is_ok());
+        assert!(Query::parse(Some(
+            "owner=kr_incremental&error_class=credential_unavailable"
+        ))
+        .is_ok());
+        assert!(Query::parse(Some("owner=kr_incremental&venue=regular")).is_err());
+        assert!(Query::parse(Some("owner=us_incremental&venue=krx")).is_err());
+        assert!(Query::parse(Some("owner=us_incremental&owner=us_incremental")).is_err());
+        assert!(Query::parse(Some("owner=us_incremental&unknown=1")).is_err());
+    }
+
+    #[test]
+    fn mk1_credential_unavailable_is_manual_retry_eligible() {
+        let member = n7s9_2g_member("2026-09-18");
+        let descriptor = RetryDescriptor {
+            owner: member.owner.clone(),
+            campaign: member.campaign.clone(),
+            coordinate_id: member.coordinate_id(),
+            revision: "revision".into(),
+            native_key: member.native_key.clone(),
+            target_date: member.target.clone(),
+            venue: member.venue.clone(),
+            symbol: member.symbol.clone(),
+            timeframe: member.timeframe.clone(),
+            bucket_id: member.bucket_id.clone(),
+            listing_exchange: None,
+            attempts_ls: 1,
+            attempts_kis: 0,
+            not_before: None,
+            execution_state: "settled".into(),
+            coverage_state: "missing_retryable".into(),
+            error_class: "credential_unavailable".into(),
+            request_binding: json!({"state":"none","request_ids":[],"reason":"native_campaign_has_no_ectl_request"}),
+        };
+        let retry = retry_fields(&member, Some(&descriptor));
+        assert_eq!(retry["eligible"], true);
+        assert!(retry["reason"].is_null());
+    }
+
+    #[test]
+    fn n7s9_lrh_wide_scope_is_explicitly_unverified() {
+        let (_, evidence) = reference_evidence();
+        assert_eq!(evidence["validation"], "not_performed");
+        assert_eq!(evidence["reason"], "verification_scope_too_large");
+        assert_eq!(evidence["coverage_complete"], false);
+    }
+
+    #[test]
+    fn n7s9_lrh_verifier_budget_charges_other_bucket_raw_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "n7s9-lrh-full-verifier-budget-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("raw")).unwrap();
+        let current_raw = root.join("raw/current.json");
+        std::fs::write(&current_raw, b"{}").unwrap();
+        let older_raw = root.join("raw/older.json");
+        let older = std::fs::File::create(&older_raw).unwrap();
+        older.set_len(EVIDENCE_FILE_CAP + 1).unwrap();
+        let write_proof = |id: &str, raw_ref: &str| {
+            let proof = crate::candle_provenance::Proof {
+                schema_version: 1,
+                coordinate: "fixture".into(),
+                source: "ls".into(),
+                price_basis: "adjusted".into(),
+                provider_proofs: vec![crate::candle_ingestion::ProviderProof {
+                    raw_response_ref: raw_ref.into(),
+                    ..Default::default()
+                }],
+                row_content_hashes: vec![],
+            };
+            let path = crate::candle_provenance::path(root.to_str().unwrap(), id);
+            crate::backfill_util::create_parent(&path).unwrap();
+            std::fs::write(path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        };
+        write_proof("selected-bucket", "raw/current.json");
+        write_proof("other-date-bucket", "raw/older.json");
+
+        let mut selected_only = 0;
+        charge_verifier_proofs(
+            root.to_str().unwrap(),
+            ["selected-bucket"],
+            &mut selected_only,
+        )
+        .unwrap();
+        let mut entire_csv = 0;
+        assert_eq!(
+            charge_verifier_proofs(
+                root.to_str().unwrap(),
+                ["selected-bucket", "other-date-bucket"],
+                &mut entire_csv,
+            ),
+            Err("evidence_too_large")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    include!("ingestion_coordinates_wf2_tests.rs");
+
+    #[test]
+    fn n7s9_2g_l_actual_lookup_charges_other_bucket_cumulative_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "n7s9-2g-cumulative-verifier-budget-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let large = (EVIDENCE_FILE_CAP - 4096) as usize;
+        let fixtures = [
+            ("2026-09-18", 2),
+            ("2026-09-09", large),
+            ("2026-09-10", large),
+            ("2026-09-11", large),
+            ("2026-09-12", large),
+            ("2026-09-13", large),
+            ("2026-09-14", large),
+            ("2026-09-15", large),
+            ("2026-09-16", large),
+            ("2026-09-17", large),
+        ];
+        let (owner, calendar) = n7s9_2g_seed_rows(&root, &fixtures);
+        let view = owner.try_read_view().unwrap();
+        assert_eq!(view.selection(), StoreSelection::New);
+        let member = n7s9_2g_member("2026-09-18");
+        let mut evidence_bytes = 0;
+        let (_, result) = evidence(
+            root.to_str().unwrap(),
+            &member,
+            Some(&view),
+            Some(&calendar),
+            &mut evidence_bytes,
+        );
+        assert_eq!(result["coverage_state"], "unavailable");
+        assert_eq!(result["reason"], "evidence_too_large");
+        assert!(evidence_bytes <= EVIDENCE_TOTAL_CAP);
+        drop(view);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn n7s9_lrh_outside_or_unproved_boundary_is_typed_unavailable() {
+        let mut member = Member {
+            owner: "kr_incremental".into(),
+            campaign: "campaign".into(),
+            manifest: "a".repeat(64),
+            target: "2026-09-18".into(),
+            asset: "equity_kr".into(),
+            market: "kr".into(),
+            venue: "krx".into(),
+            symbol: "005930".into(),
+            timeframe: "D".into(),
+            bucket_id: "2026-09-18".into(),
+            bucket_kind: "trading_date_scope".into(),
+            listing_exchange: None,
+            timezone: "Asia/Seoul".into(),
+            store_ref: "candle-store/krx/D/005930.csv".into(),
+            native_key: "native".into(),
+            reported: None,
+            boundary: Some(crate::candle_due::Decision::BoundaryWaitCalendar {
+                reason: "calendar unavailable".into(),
+            }),
+        };
+        let mut bytes = 0;
+        let (_, unavailable) = evidence("unused", &member, None, None, &mut bytes);
+        assert_eq!(unavailable["coverage_state"], "unavailable");
+        assert_eq!(unavailable["reason"], "boundary_evidence_unavailable");
+        member.boundary = None;
+        let (_, outside) = evidence("unused", &member, None, None, &mut bytes);
+        assert_eq!(outside["coverage_state"], "unavailable");
+        assert_ne!(outside["coverage_state"], "incomplete");
+    }
+
+    #[test]
+    fn n7s9_2g_l_actual_store_view_reports_bucket_not_in_ledger_window() {
+        let root = std::env::temp_dir().join(format!(
+            "n7s9-2g-outside-view-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (owner, calendar) = n7s9_2g_seed_rows(&root, &[("2026-09-18", 2)]);
+        let view = owner.try_read_view().expect("actual pinned read view");
+        assert_eq!(view.selection(), StoreSelection::New);
+        assert_eq!(view.root().unwrap().window_end, "2026-09-30");
+        let member = n7s9_2g_member("2026-10-01");
+        let mut bytes = 0;
+        let (ledger, evidence) = evidence(
+            root.to_str().unwrap(),
+            &member,
+            Some(&view),
+            Some(&calendar),
+            &mut bytes,
+        );
+        assert_eq!(ledger["storage"], "physical_v2");
+        assert_eq!(ledger["reason"], "bucket_not_in_ledger_window");
+        assert_eq!(evidence["coverage_state"], "unavailable");
+        assert_eq!(evidence["reason"], "bucket_not_in_ledger_window");
+        assert_ne!(evidence["coverage_state"], "incomplete");
+        drop(view);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn n7s9_2g_l_actual_evidence_reports_calendar_mismatch_and_no_trade() {
+        let root = std::env::temp_dir().join(format!(
+            "n7s9-2g-calendar-no-trade-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (owner, calendar) = n7s9_2g_seed_rows(&root, &[("2026-09-18", 2)]);
+        let member = n7s9_2g_member("2026-09-18");
+        let mut mismatched_calendar = calendar.clone();
+        mismatched_calendar.entries[0].proof.proof_id = "different-proof".into();
+        let view = owner.try_read_view().unwrap();
+        let mut bytes = 0;
+        let (_, mismatch) = evidence(
+            root.to_str().unwrap(),
+            &member,
+            Some(&view),
+            Some(&mismatched_calendar),
+            &mut bytes,
+        );
+        assert_eq!(mismatch["coverage_state"], "unavailable");
+        assert_eq!(mismatch["reason"], "calendar_proof_unlinked");
+        drop(view);
+
+        n7s9_2g_mark_no_trade(&root, &owner);
+        let view = owner.try_read_view().unwrap();
+        let mut bytes = 0;
+        let (_, exact) = evidence(
+            root.to_str().unwrap(),
+            &member,
+            Some(&view),
+            Some(&calendar),
+            &mut bytes,
+        );
+        assert_eq!(exact["coverage_state"], "unavailable");
+        assert_eq!(exact["reason"], "no_trade_scope_unproven");
+        assert_ne!(exact["coverage_state"], "incomplete");
+        drop(view);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn n7s9_2f_tree_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn walk(root: &Path, at: &Path, out: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
+            let Ok(entries) = std::fs::read_dir(at) else {
+                return;
+            };
+            let mut entries = entries
+                .filter_map(std::result::Result::ok)
+                .collect::<Vec<_>>();
+            entries.sort_by_key(std::fs::DirEntry::path);
+            for entry in entries {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    out.insert(
+                        path.strip_prefix(root).unwrap().to_path_buf(),
+                        std::fs::read(path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[tokio::test]
+    async fn n7s9_2f_l_get_preserves_files_workers_and_broker_calls() {
+        let root = std::env::temp_dir().join(format!(
+            "n7s9-2f-read-only-get-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let worker_starts = crate::backfill_util::test_watch_worker_starts(root.to_str().unwrap());
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let broker_calls = Arc::new(AtomicU64::new(0));
+        let counted = broker_calls.clone();
+        let app = axum::Router::new().fallback(move || {
+            let counted = counted.clone();
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let candle_ingestion = Arc::new(
+            crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap(),
+        );
+        let engine = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
+                "http://{address}"
+            ))),
+            candle_ingestion,
+            data_root: root.to_string_lossy().into_owned(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+
+            backtest_jobs: crate::backtester::JobStore::new(),
+
+        });
+        let query = Query::parse(Some("owner=kr_incremental&limit=1")).unwrap();
+        let block = Arc::new(Block {
+            id: "expected1:read-only".into(),
+            scope: query.scope(),
+            owner: "kr_incremental".into(),
+            campaign: "campaign".into(),
+            manifest: "a".repeat(64),
+            target: "2026-09-18".into(),
+            started_at: "2026-09-18T00:00:00Z".into(),
+            observed_at: "2026-09-18T00:00:00Z".into(),
+            created: Instant::now(),
+            acquired: Mutex::new(None),
+            rows: vec![MaterializedRow {
+                key: "row".into(),
+                json:
+                    json!({"evidence":{"coverage_state":"unavailable","coverage_complete":false}})
+                        .to_string()
+                        .into_boxed_str(),
+                filters: BTreeMap::new(),
+                retry: None,
+            }]
+            .into_boxed_slice(),
+            _charge: crate::ingestion_observability::reserve_shared_snapshot(512).unwrap(),
+        });
+        engine
+            .candle_ingestion
+            .expected_coordinates
+            .state
+            .lock()
+            .unwrap()
+            .current
+            .insert(query.scope(), block);
+        let startup = Arc::new(Startup {
+            owner: Some(owner),
+            error: None,
+        });
+        let before_files = n7s9_2f_tree_bytes(&root);
+        // 전역 실행 플래그와 무관하게 이 fixture의 워커 시작 시도를 관측한다.
+        assert!(worker_starts.snapshot().is_empty());
+        let before_requests = engine.candle_ingestion.snapshot();
+        assert!(before_requests.is_empty());
+        assert!(!engine
+            .candle_ingestion
+            .coordinate_retries
+            .test_worker_active());
+        for _ in 0..2 {
+            let Json(body) = handler(
+                State(engine.clone()),
+                Extension(startup.clone()),
+                RawQuery(Some(
+                    "owner=kr_incremental&limit=1&snapshot_id=expected1%3Aread-only".into(),
+                )),
+            )
+            .await
+            .expect("actual GET handler");
+            assert_eq!(body["returned_count"], 1);
+        }
+        assert!(
+            worker_starts.snapshot().is_empty(),
+            "{:?}",
+            worker_starts.snapshot()
+        );
+        assert_eq!(n7s9_2f_tree_bytes(&root), before_files);
+        assert_eq!(engine.candle_ingestion.snapshot(), before_requests);
+        assert!(!engine
+            .candle_ingestion
+            .coordinate_retries
+            .test_worker_active());
+        assert_eq!(broker_calls.load(Ordering::SeqCst), 0);
+        server.abort();
+        drop(engine);
+        drop(startup);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn n7s9_stage2_snapshot_boot_nonce_changes_per_cache_instance() {
+        let first = ExpectedCoordinateCache::default();
+        let second = ExpectedCoordinateCache::default();
+        assert_ne!(first.boot_nonce, second.boot_nonce);
+        let rows = [MaterializedRow {
+            key: "same".into(),
+            json: "{\"same\":true}".into(),
+            filters: BTreeMap::new(),
+            retry: None,
+        }];
+        let first_id = snapshot_id(&first.boot_nonce, 0, "kr_incremental", "c", "m", &rows);
+        assert_ne!(
+            first_id,
+            snapshot_id(&first.boot_nonce, 1, "kr_incremental", "c", "m", &rows),
+            "same rows regenerated in one process need a new immutable snapshot id"
+        );
+        assert_ne!(
+            first_id,
+            snapshot_id(&second.boot_nonce, 0, "kr_incremental", "c", "m", &rows),
+            "restart/boot identity must participate in the snapshot id"
+        );
+    }
+
+    #[test]
+    fn n7s9_lrh_expired_snapshot_releases_its_budget_charge() {
+        let cache = ExpectedCoordinateCache::default();
+        let block = Arc::new(Block {
+            id: "expired".into(),
+            scope: "scope".into(),
+            owner: "kr_incremental".into(),
+            campaign: "campaign".into(),
+            manifest: "a".repeat(64),
+            target: "2026-09-18".into(),
+            started_at: "2026-09-18T00:00:00Z".into(),
+            observed_at: "2026-09-18T00:00:00Z".into(),
+            created: Instant::now() - RETENTION - Duration::from_millis(1),
+            acquired: Mutex::new(None),
+            rows: Vec::new().into_boxed_slice(),
+            _charge: crate::ingestion_observability::reserve_shared_snapshot(256).unwrap(),
+        });
+        let weak = Arc::downgrade(&block);
+        cache
+            .state
+            .lock()
+            .unwrap()
+            .current
+            .insert("scope".into(), block);
+        assert!(weak.upgrade().is_some());
+        assert!(cache.find("scope", None, false).is_none());
+        assert!(
+            weak.upgrade().is_none(),
+            "expired cache entry retained its memory budget"
+        );
+    }
+}

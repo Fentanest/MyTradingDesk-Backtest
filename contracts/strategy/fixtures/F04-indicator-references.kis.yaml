@@ -1,0 +1,80 @@
+version: "1.0"
+metadata:
+  name: "F04 출력과 선언 보존"
+  description: "지표 참조와 U1 선언 보존; 실행 의미 검사는 후속 단위"
+  author: fixture
+  tags: [macd, roundtrip]
+  note: "$choice 표시 문구"
+strategy:
+  id: f04_indicator_references
+  category: custom
+  version: 7
+  builder_mode: algorithm_graph
+  param_groups:
+    selection: {title: "선택", description: "타입 유지"}
+  params:
+    choice:
+      type: select
+      default: sma
+      title: "평균 종류"
+      label: "선택 종류"
+      runtime_input: false
+      group: selection
+      options: [{value: sma, label: "단순"}, {value: ema, label: "지수"}]
+    period: {type: int, default: 20, title: "기간", runtime_input: true, min: 1, max: 240, step: 1}
+  indicators:
+    - id: sma
+      params: {period: "$period"}
+      name: "누락 alias"
+      note: "$period 비치환 메모"
+    - id: macd
+      alias: macd_signal
+      output: signal
+      params: {fast: 12, slow: 26, signal: 9}
+    - id: macd
+      alias: macd_histogram
+      output: histogram
+      params: {fast: 12, slow: 26, signal: 9}
+    - id: macd_divergence
+      alias: divergence
+      params: {}
+  entry:
+    logic: AND
+    conditions:
+      - {indicator: sma, operator: gt, compare_to: close, series_timeframe: context}
+      - {indicator: macd_signal, operator: cross_above, compare_to: macd_histogram, output: signal, compare_output: histogram, compare_scalar: 0.9, compare_operation: mul}
+  trading:
+    logic: OR
+    conditions:
+      - {indicator: close, operator: ">=", value: 100, action: scale_in, sizing_basis: fixed_quantity, sizing_value: 2}
+  exit:
+    logic: OR
+    conditions:
+      - {indicator: divergence, operator: greater_than, value: 0, indicator_output: bear, series_target: self, series_timeframe: 1mo, candle_reference: closed_offset, candle_offset_bars: 2}
+  state:
+    scope: per_symbol
+    variables:
+      - {id: active, name: active, value_type: boolean, initial_value: false, scope: per_symbol}
+  graph:
+    entry_trigger: bar_close
+    entrypoints: [{id: start, trigger: bar_close}]
+    nodes:
+      - {id: start, kind: trigger, title: "완성봉", subtitle: "시작", description: "$choice 메모", position: {x: 10, y: 20}, data: {trigger: bar_close}}
+      - {id: compare, kind: condition, title: "비교", position: {x: 200, y: 20}, data: {operator: ">", left_type: price, left_price_field: close, right_type: value, right_value: 0, series_timeframe: context}}
+    edges: [{id: edge, source: start, target: compare, branch: default, label: "연결"}]
+risk:
+  stop_loss: {enabled: true, percent: 5, basis: equity_pct}
+  take_profit: {enabled: false, percent: 10}
+  trailing_stop: {enabled: true, percent: 3}
+  break_even: {enabled: false, percent: 1}
+  max_position_size: 0.3
+  time_stop: {enabled: false, force_exit_at_hhmm: "15:10"}
+  entry_window: {enabled: true, allow_entry_after_hhmm: "09:05", allow_entry_before_hhmm: "14:50", allow_overnight: false}
+watch_bot:
+  signal_timeframe: 1mo
+  note: "$choice 비치환"
+  time_window: {allow_entry_after_hhmm: "09:00", allow_entry_before_hhmm: "15:00", force_exit_at_hhmm: "15:10", allow_overnight: false}
+  execution_costs: {commission_rate_pct: 0.01, tax_rate_pct: 0, slippage_rate_pct: 0.1}
+ui:
+  selected: compare
+  canvas: {x: 0, y: 0, zoom: 1, positions: {start: {x: 10, y: 20}, compare: {x: 200, y: 20}}}

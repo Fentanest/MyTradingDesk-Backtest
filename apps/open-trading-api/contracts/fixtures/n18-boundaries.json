@@ -1,0 +1,77 @@
+{
+  "description": "UTC input; expected domestic mutation block at six KST boundaries before/on/after effective date. Go and Rust consume these same rows.",
+  "cases": [
+    {
+      "utc": "2026-09-11T06:59:59Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-11T07:00:00Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-11T08:59:59Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-11T09:00:00Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-11T10:59:59Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-11T11:00:00Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-14T06:59:59Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-14T07:00:00Z",
+      "blocked": true
+    },
+    {
+      "utc": "2026-09-14T08:59:59Z",
+      "blocked": true
+    },
+    {
+      "utc": "2026-09-14T09:00:00Z",
+      "blocked": true
+    },
+    {
+      "utc": "2026-09-14T10:59:59Z",
+      "blocked": true
+    },
+    {
+      "utc": "2026-09-14T11:00:00Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-15T06:59:59Z",
+      "blocked": false
+    },
+    {
+      "utc": "2026-09-15T07:00:00Z",
+      "blocked": true
+    },
+    {
+      "utc": "2026-09-15T08:59:59Z",
+      "blocked": true
+    },
+    {
+      "utc": "2026-09-15T09:00:00Z",
+      "blocked": true
+    },
+    {
+      "utc": "2026-09-15T10:59:59Z",
+      "blocked": true
+    },
+    {
+      "utc": "2026-09-15T11:00:00Z",
+      "blocked": false
+    }
+  ]
+}

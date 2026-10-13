@@ -1,0 +1,908 @@
+//! F3 operator adapter and restart-only settlement. Internal HTTP inherits the
+//! core private-network boundary; public authentication/challenges live in Go.
+//! No broker call occurs in apply or recovery. Immutable intent precedes WAL.
+use super::*;
+use crate::candle_ingestion_fetch::{index_bucket_start, index_next_bucket};
+use crate::candle_store::{self as store, collection_gate, parallel_update};
+use crate::state::EngineState;
+use axum::{
+    extract::{Path as HttpPath, Query, State},
+    http::StatusCode,
+    Json,
+};
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Request {
+    intent_json: String,
+    scope_ref: String,
+    operation_digest: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    run_id: String,
+    artifact_sha256: String,
+    coordinates: Vec<Coordinate>,
+    #[serde(default)]
+    reason: String,
+}
+pub(crate) fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && !matches!(
+            id,
+            "period-reset"
+                | "status"
+                | "inspect"
+                | "apply"
+                | "acknowledge"
+                | "confirm-release"
+                | "cleanup"
+        )
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn parent(root: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let name = root
+        .file_name()
+        .context("root has no name")?
+        .to_str()
+        .context("root encoding")?;
+    Ok(root.with_file_name(format!("{name}-kis-reimport")))
+}
+fn write(path: &Path, value: &impl Serialize) -> Result<()> {
+    crate::backfill_util::write_atomic(path, &serde_json::to_string_pretty(value)?)
+}
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+}
+fn manifest(run: &Path, root: &Path, expected: &str) -> Result<Manifest> {
+    let bytes = std::fs::read(run.join("manifest.json"))?;
+    ensure!(sha(&bytes) == expected, "artifact hash mismatch");
+    let m: Manifest = serde_json::from_slice(&bytes)?;
+    ensure!(
+        m.canonical_root == root.to_string_lossy()
+            && m.spec.run_id == run.file_name().unwrap().to_string_lossy(),
+        "run ID/root mismatch"
+    );
+    Ok(m)
+}
+// Conservative full calendar boundary: never certify the currently forming
+// W/M/Y bucket from a request's end label (F1 includes its calendar end).
+pub(super) fn closed(c: &Coordinate, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
+    require_daily(std::slice::from_ref(c))?;
+    ensure!(
+        c.supported() && !(c.venue == "unified" && c.period != "D"),
+        "unsupported coordinate"
+    );
+    let target = NaiveDate::parse_from_str(&c.target, "%Y%m%d")?;
+    let today = now.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
+    ensure!(
+        index_next_bucket(&c.period, index_bucket_start(&c.period, target)) <= today,
+        "target bucket is not closed"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct BasisSnapshot {
+    id: String,
+    revision: u64,
+    task: store::UpdateTask,
+    state: store::UpdateCoordinateState,
+    failure: Option<store::UpdateFailure>,
+    alerts: BTreeMap<String, store::UpdateAlert>,
+}
+#[derive(Serialize, Deserialize)]
+pub(super) struct Settlement {
+    manifest_sha256: String,
+    campaign_id: String,
+    coordinate_revision: u64,
+    basis: Vec<BasisSnapshot>,
+    result: String,
+}
+fn same(a: &impl Serialize, b: &impl Serialize) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+pub(super) fn capture(root: &str, c: &Coordinate, hash: &str) -> Result<Settlement> {
+    let p = parallel_update::load(root)?;
+    let mut tasks = p.frozen_tasks.clone();
+    if tasks.is_empty() && !p.frozen_work_ref.is_empty() {
+        tasks = crate::candle_due::thaw_work(root, &p.frozen_work_ref)?;
+    }
+    let mut fallback = c.task();
+    fallback.key = store::completed_key(&c.venue, &c.code, &c.period);
+    tasks.push(fallback);
+    let mut basis = vec![];
+    for (id, state) in &p.coordinates {
+        if state.venue != c.venue
+            || state.symbol != c.code
+            || state.timeframe != c.period
+            || state.last_error_class != "basis_mismatch"
+        {
+            continue;
+        }
+        let task = tasks
+            .iter()
+            .find(|t| store::coordinate_id(&p, t) == *id)
+            .context("basis task revision unavailable")?;
+        let target = NaiveDate::parse_from_str(store::task_target_date(&p, task), "%Y-%m-%d")?;
+        ensure!(
+            index_bucket_start(&c.period, target)
+                <= index_bucket_start(&c.period, NaiveDate::parse_from_str(&c.target, "%Y%m%d")?),
+            "candidate does not cover basis target"
+        );
+        basis.push(BasisSnapshot {
+            id: id.clone(),
+            revision: parallel_update::revision(root, &p, id)?,
+            task: task.clone(),
+            state: state.clone(),
+            failure: p.failures.get(&task.key).cloned(),
+            alerts: p
+                .alerts
+                .iter()
+                .filter(|(_, a)| a.coordinate == *id && a.error_class == "basis_mismatch")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        });
+    }
+    Ok(Settlement {
+        manifest_sha256: hash.into(),
+        campaign_id: p.campaign_id,
+        coordinate_revision: p.coordinate_revision,
+        basis,
+        result: "pending".into(),
+    })
+}
+
+// WAL has already recovered. A receipt alone never establishes application.
+pub(super) fn reconcile(
+    root: &Path,
+    run: &Path,
+    m: &Manifest,
+    index: usize,
+    hash: &str,
+) -> Result<String> {
+    let c = &m.candidates[index];
+    let attempt = run.join(format!("applications/{index}"));
+    let receipt_path = attempt.join("receipt.json");
+    if !receipt_path.exists() {
+        // Missing evidence is not a failed attempt. Keep its intent pending.
+        return Ok(if attempt.exists() {
+            "binding_alarm"
+        } else {
+            "not_started"
+        }
+        .into());
+    }
+    let mut r: ApplyReceipt = read(&receipt_path)?;
+    let checked = (|| -> Result<String> {
+        ensure!(
+            r.run_id == m.spec.run_id
+                && r.coordinate == c.coordinate
+                && r.manifest_sha256 == hash
+                && r.original_sha256 == c.original_sha256
+                && r.candidate_sha256 == c.candidate_sha256,
+            "receipt binding mismatch"
+        );
+        let old = c.original_sha256.as_deref().context("missing old hash")?;
+        let new = c
+            .candidate_sha256
+            .as_deref()
+            .context("missing candidate hash")?;
+        let current = sha(&std::fs::read(root.join(c.coordinate.path()))?);
+        match crate::candle_wal::replacement_receipt(
+            root.to_str().unwrap(),
+            &c.coordinate.path(),
+            old,
+            new,
+        )? {
+            Some((tx, true)) => {
+                ensure!(
+                    current == new && r.wal_tx.as_ref().is_none_or(|id| *id == tx),
+                    "committed image/candidate binding mismatch"
+                );
+                ensure!(
+                    r.backup_sha256.as_deref() == Some(old)
+                        && sha(&std::fs::read(attempt.join("canonical.csv"))?) == old,
+                    "backup binding mismatch"
+                );
+                r.wal_tx = Some(tx);
+                Ok("applied".into())
+            }
+            None if current == old => Ok("not_applied".into()),
+            _ => anyhow::bail!("WAL commit/projection/candidate binding unconfirmed"),
+        }
+    })();
+    match checked {
+        Ok(status) => {
+            r.projection = status;
+            r.error = None;
+        }
+        Err(error) => {
+            r.projection = "binding_alarm".into();
+            r.error = Some(error.to_string());
+            tracing::error!(run_id = %m.spec.run_id, coordinate = %c.coordinate.path(), "reimport binding alarm: {error}");
+        }
+    }
+    write(&receipt_path, &r)?;
+    Ok(r.projection)
+}
+
+pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> Result<()> {
+    let mut s: Settlement = read(path)?;
+    if s.result != "pending" {
+        return Ok(());
+    }
+    if status != "applied" {
+        if status == "not_applied" {
+            s.result = status.into();
+            write(path, &s)?;
+        }
+        return Ok(());
+    }
+    let mut p = parallel_update::load(root)?;
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut changed = false;
+    for b in &s.basis {
+        // Full state (including attempts/error timestamps) pins the coordinate
+        // revision; campaign pins restart/new execution. Unrelated revisions may advance.
+        if p.campaign_id != s.campaign_id
+            || parallel_update::revision(root, &p, &b.id)? != b.revision
+            || !p
+                .coordinates
+                .get(&b.id)
+                .is_some_and(|state| same(state, &b.state))
+        {
+            continue;
+        }
+        let saved_failure = p.failures.get(&b.task.key).cloned();
+        store::settle_task(
+            &mut p,
+            &b.task,
+            store::UpdateCoverageState::CompleteKis,
+            "kis",
+            &[],
+            &now,
+        );
+        let state = p.coordinates.get_mut(&b.id).unwrap();
+        state.last_error_class.clear();
+        state.last_error.clear();
+        if let Some(journal) = &mut state.kis_pages {
+            journal.pending = None;
+            journal.cursor.termination = Some(Termination::RangeComplete);
+        }
+        // A different failure/alert must survive even on the same coordinate.
+        if !same(&saved_failure, &b.failure)
+            || saved_failure.as_ref().is_some_and(|f| {
+                f.last_error != b.state.last_error && !f.last_error.contains("basis_mismatch")
+            })
+        {
+            if let Some(f) = saved_failure {
+                p.failures.insert(b.task.key.clone(), f);
+            }
+        } else if let Some(f) = p.failures.get_mut(&b.task.key) {
+            f.last_error.clear();
+        }
+        for (key, alert) in &b.alerts {
+            if p.alerts.get(key).is_some_and(|a| same(a, alert)) {
+                p.alerts.remove(key);
+            }
+        }
+        changed = true;
+    }
+    // Settle backfill first. If snapshot publication fails, the captured basis
+    // still matches and restart repeats only these idempotent state writes.
+    if changed {
+        let progress_path = store::progress_path(root);
+        let mut backfill: store::BackfillProgress = if progress_path.exists() {
+            read(&progress_path)?
+        } else {
+            Default::default()
+        };
+        backfill
+            .completed
+            .insert(store::completed_key(&c.venue, &c.code, &c.period));
+        write(&progress_path, &backfill)?;
+        *store::PROGRESS.lock().unwrap() = Some(backfill);
+        store::recompute_update_totals(&mut p);
+        store::record_summary_alert(&mut p, &now);
+        #[cfg(test)]
+        if SETTLEMENT_FAILURE.with(|f| f.borrow().as_deref() == Some(root)) {
+            anyhow::bail!("injected state save failure");
+        }
+        store::save_update_progress(root, &p)?;
+    }
+    s.result = if changed {
+        "settled"
+    } else {
+        "unchanged_revision_or_already_settled"
+    }
+    .into();
+    write(path, &s)
+}
+
+#[cfg(test)]
+pub(super) async fn apply(parent: &Path, root: &Path, id: &str, hash: &str) -> Result<Value> {
+    let lock = crate::backfill_util::file_lock(&parent.join(id).join("operator-lock"));
+    let _guard = lock.try_lock().context("reimport operation busy")?;
+    apply_locked(parent, root, id, hash).await
+}
+
+async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Result<Value> {
+    ensure!(valid_id(id) && digest(hash), "invalid run ID/hash");
+    let root = root.canonicalize()?;
+    let root_str = root.to_str().context("root encoding")?;
+    let maintenance = collection_gate::maintenance(root_str)?;
+    maintenance
+        .scope(async {
+            let run = parent.join(id);
+            let m = manifest(&run, &root, hash)?;
+            require_daily(&m.spec.coordinates)?;
+            for c in m.candidates.iter().filter(|c| c.comparison.eligible) {
+                closed(&c.coordinate, chrono::Utc::now())?;
+            }
+            crate::candle_wal::recover_all(root_str)?;
+            let mut results = vec![];
+            for (i, c) in m.candidates.iter().enumerate() {
+                if !c.comparison.eligible {
+                    results.push(json!({"coordinate":c.coordinate,"status":"ineligible"}));
+                    continue;
+                }
+                let settlement = run.join(format!("settlement-{i}.json"));
+                if !settlement.exists() {
+                    // No old F2 attempt may acquire a new revision snapshot after restart.
+                    ensure!(
+                        !run.join(format!("applications/{i}")).exists(),
+                        "apply attempt lacks original settlement intent"
+                    );
+                    let captured = capture(root_str, &c.coordinate, hash)?;
+                    let rows = candidate_rows(&run, c)?;
+                    for basis in &captured.basis {
+                        ensure!(
+                            rows.iter().any(|r| bucket(r, &c.coordinate.period)
+                                .is_ok_and(|(b, _)| b == basis.state.bucket_id)),
+                            "candidate lacks basis target bucket"
+                        );
+                    }
+                    crate::candle_provenance::immutable(
+                        &settlement,
+                        &serde_json::to_string_pretty(&captured)?,
+                    )?;
+                }
+                let saved: Settlement = read(&settlement)?;
+                ensure!(saved.manifest_sha256 == hash, "settlement artifact changed");
+                if saved.result != "pending" {
+                    results.push(json!({"coordinate":c.coordinate,"settlement":saved.result,"deduplicated":true}));
+                    continue;
+                }
+                if !run.join(format!("applications/{i}")).exists() {
+                    // A request/process may have stopped while waiting for the F2
+                    // lock. Reuse the immutable intent and inspection budget.
+                    let applied = apply_coordinate(parent, &root, &m.spec, i).await;
+                    if !run.join(format!("applications/{i}/receipt.json")).exists() {
+                        // Only an actual returned pre-WAL failure is final.
+                        if applied.is_err()
+                            || applied.as_ref().is_ok_and(|r| r.projection == "recheck_required")
+                        {
+                            settle(root_str, &settlement, &c.coordinate, "not_applied")?;
+                            applied?;
+                            results.push(json!({"coordinate":c.coordinate,"status":"not_applied"}));
+                            continue;
+                        }
+                    }
+                    applied?;
+                }
+                let status = reconcile(&root, &run, &m, i, hash)?;
+                settle(root_str, &settlement, &c.coordinate, &status)?;
+                results.push(json!({"coordinate":c.coordinate,"status":status}));
+            }
+            Ok(json!({"run_id":id,"artifact_sha256":hash,"results":results}))
+        })
+        .await
+}
+
+// Called after EngineState WAL recovery and before starting any writer. Never
+// starts collection or calls apply_coordinate, including pre-WAL orphan proofs.
+pub(crate) fn recover(root: &str) -> Result<()> {
+    let root = Path::new(root).canonicalize()?;
+    let parent = parent(&root)?;
+    if !parent.exists() {
+        return Ok(());
+    }
+    let maintenance = collection_gate::maintenance(root.to_str().unwrap())?;
+    maintenance.sync_scope(|| {
+        for entry in std::fs::read_dir(parent)? {
+            let run = entry?.path();
+            if !run.is_dir() {
+                continue;
+            }
+            if !run
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(valid_id)
+            {
+                continue;
+            }
+            let recovered = recover_run(&root, &run, None);
+            if let Err(error) = recovered {
+                tracing::error!(run = %run.display(), "reimport settlement deferred: {error:#}");
+            }
+        }
+        Ok(())
+    })
+}
+
+// Each pending coordinate is independent. A binding alarm never skips another
+// coordinate/run's settlement, including during startup.
+fn recover_run(root: &Path, run: &Path, acknowledgement: Option<&str>) -> Result<Value> {
+    let mut pending = vec![];
+    for entry in std::fs::read_dir(run)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap().to_string_lossy();
+        if name.starts_with("settlement-") && name.ends_with(".json") {
+            pending.push(path);
+        }
+    }
+    if pending.is_empty() {
+        return Ok(json!([]));
+    }
+    pending.sort();
+    let bytes = std::fs::read(run.join("manifest.json"))?;
+    let hash = sha(&bytes);
+    let m = manifest(run, root, &hash)?;
+    let mut results = vec![];
+    for path in pending {
+        let result = (|| -> Result<Value> {
+            let s: Settlement = read(&path)?;
+            if s.result != "pending" {
+                return Ok(json!({"settlement":s.result}));
+            }
+            ensure!(
+                s.manifest_sha256 == hash,
+                "restart artifact binding mismatch"
+            );
+            let index: usize = path
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("settlement-")
+                .unwrap()
+                .parse()?;
+            let c = m
+                .candidates
+                .get(index)
+                .context("settlement coordinate missing")?;
+            let attempt = run.join(format!("applications/{index}"));
+            if acknowledgement.is_some() {
+                // Reuse the existing coordinate-only WAL recovery (despite its
+                // reset entrypoint name); do not recover unrelated runs here.
+                let root_str = root.to_str().unwrap();
+                let permit = crate::series_ledger_store::runtime_write(root_str)?;
+                let lock = crate::backfill_util::file_lock(&root.join(c.coordinate.path()));
+                let _guard = lock.try_lock().context("reimport coordinate busy")?;
+                crate::candle_wal::prepare_period_reset(root_str, &c.coordinate.path(), &permit)?;
+            }
+            let status = if acknowledgement.is_some()
+                && attempt.exists()
+                && !attempt.join("receipt.json").exists()
+            {
+                // An interrupted pre-WAL attempt is only released after operator
+                // cause confirmation AND objective proof that canonical is old.
+                let old = c.original_sha256.as_deref().context("old hash missing")?;
+                let new = c
+                    .candidate_sha256
+                    .as_deref()
+                    .context("candidate hash missing")?;
+                ensure!(
+                    sha(&std::fs::read(root.join(c.coordinate.path()))?) == old
+                        && crate::candle_wal::replacement_receipt(
+                            root.to_str().unwrap(),
+                            &c.coordinate.path(),
+                            old,
+                            new
+                        )?
+                        .is_none(),
+                    "missing receipt cannot be proven not applied"
+                );
+                "not_applied".into()
+            } else {
+                reconcile(root, run, &m, index, &hash)?
+            };
+            settle(root.to_str().unwrap(), &path, &c.coordinate, &status)?;
+            Ok(json!({"index":index,"coordinate":c.coordinate,"status":status}))
+        })();
+        results.push(match result { Ok(v) => v, Err(e) => json!({"settlement_file":path.file_name().unwrap(),"status":"binding_alarm","reason":e.to_string()}) });
+    }
+    let value = json!(results);
+    write(&run.join("recovery-result.json"), &value)?;
+    Ok(value)
+}
+pub(super) fn acknowledge(
+    parent: &Path,
+    root: &Path,
+    id: &str,
+    hash: &str,
+    reason: &str,
+) -> Result<Value> {
+    ensure!(
+        valid_id(id) && !reason.trim().is_empty() && reason.len() <= 1000,
+        "valid run ID and cause confirmation required"
+    );
+    let run = parent.join(id);
+    manifest(&run, root, hash)?;
+    let lock = crate::backfill_util::file_lock(&run.join("operator-lock"));
+    let _guard = lock.try_lock().context("reimport operation busy")?;
+    let maintenance = collection_gate::maintenance(root.to_str().unwrap())?;
+    maintenance.sync_scope(|| {
+        write(
+            &run.join("acknowledgement.json"),
+            &json!({"run_id":id,"artifact_sha256":hash,"reason":reason}),
+        )?;
+        // Startup already recovered WAL. Recheck only this run; acknowledging
+        // one alarm must not mutate another run's pending reset or receipt.
+        recover_run(root, &run, Some(reason))
+    })
+}
+
+pub(super) fn start_apply(
+    parent: PathBuf,
+    root: PathBuf,
+    id: String,
+    hash: String,
+) -> Result<tokio::task::JoinHandle<()>> {
+    ensure!(valid_id(&id) && digest(&hash), "invalid run ID/hash");
+    manifest(&parent.join(&id), &root, &hash)?;
+    let lock = crate::backfill_util::file_lock(&parent.join(&id).join("operator-lock"));
+    let guard = lock.try_lock_owned().context("reimport operation busy")?;
+    write(
+        &parent.join(&id).join("application-result.json"),
+        &json!({"application":"applying"}),
+    )?;
+    let runtime = tokio::runtime::Handle::current();
+    Ok(tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let result = runtime.block_on(apply_locked(&parent, &root, &id, &hash));
+        let outcome = match result {
+            Ok(value) => json!({"application":"complete","outcome":value}),
+            Err(error) => json!({"application":"failed","error":error.to_string()}),
+        };
+        if let Err(error) = write(&parent.join(id).join("application-result.json"), &outcome) {
+            tracing::error!("reimport report save failed: {error}");
+        }
+    }))
+}
+
+// Component budgets leave room for hashes, errors and envelope below 1 MiB.
+const DETAIL_BYTES: usize = 256 * 1024;
+const PUBLIC_PENDING_BYTES: usize = 16 * 1024;
+const MAX_UNSETTLED: usize = 100;
+
+fn bounded(value: Value, limit: usize) -> Result<Value> {
+    let bytes = serde_json::to_vec(&value)?;
+    Ok(if bytes.len() <= limit {
+        value
+    } else {
+        json!({"omitted":true,"bytes":bytes.len(),"sha256":sha(&bytes)})
+    })
+}
+fn error_summary(value: &Value) -> Value {
+    value.as_str().map_or(Value::Null, |s| json!({
+        "message":s.chars().take(2000).collect::<String>(),
+        "truncated":s.chars().count() > 2000
+    }))
+}
+fn application(run: &Path, i: usize) -> Result<Value> {
+    let mut item = json!({"index":i});
+    for (key, relative, field) in [
+        ("receipt", format!("applications/{i}/receipt.json"), "projection"),
+        ("settlement", format!("settlement-{i}.json"), "result"),
+    ] {
+        if run.join(&relative).exists() {
+            let saved: Value = read(&run.join(relative))?;
+            item[key] = json!({field:saved[field],"error":error_summary(&saved["error"])});
+        }
+    }
+    if item["settlement"]["result"] == "pending" {
+        item["reason"] = json!(if item["receipt"].is_null()
+            && run.join(format!("applications/{i}")).exists()
+        {
+            "attempt_without_receipt"
+        } else if item["receipt"]["projection"] == "binding_alarm" {
+            "binding_alarm"
+        } else {
+            "settlement_pending"
+        });
+    }
+    Ok(item)
+}
+
+pub(super) fn status(parent: &Path, id: &str) -> Result<Value> {
+    status_view(parent, id, true)
+}
+fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
+    ensure!(valid_id(id), "invalid run ID");
+    let run = parent.join(id);
+    // Ignore candidate/page proof fields during decoding. They are only exposed
+    // through the authenticated coordinate query, never copied into polling JSON.
+    #[derive(Deserialize)]
+    struct Eligibility { eligible: bool }
+    #[derive(Deserialize)]
+    struct CandidateStatus { comparison: Eligibility }
+    #[derive(Deserialize)]
+    struct Header { spec: RunSpec, calls: u64, remaining_calls: u64, candidates: Vec<CandidateStatus> }
+    let bytes = if run.join("manifest.json").exists() {
+        Some(std::fs::read(run.join("manifest.json"))?)
+    } else { None };
+    let (spec, calls, remaining, eligible) = if let Some(bytes) = &bytes {
+        let h: Header = serde_json::from_slice(bytes)?;
+        (h.spec, Some(h.calls), Some(h.remaining_calls), h.candidates.iter().filter(|c| c.comparison.eligible).count())
+    } else {
+        (read::<RunSpec>(&parent.join(format!("{id}.intent.json")))?, None, None, 0)
+    };
+    let mut applications = vec![];
+    let mut pending = vec![];
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut applied, mut settled, mut unsettled, mut failed) = (0, 0, 0, 0);
+    for i in 0..spec.coordinates.len() {
+        let item = application(&run, i)?;
+        applied += usize::from(item["receipt"]["projection"] == "applied");
+        settled += usize::from(item["settlement"]["result"].as_str().is_some_and(|s| s != "pending"));
+        failed += usize::from(!item["receipt"]["error"].is_null());
+        if let Some(reason) = item["reason"].as_str() {
+            unsettled += 1;
+            *reasons.entry(reason.into()).or_default() += 1;
+            if pending.len() < MAX_UNSETTLED {
+                pending.push(json!({"index":i,"reason":reason}));
+            }
+        }
+        if detail { applications.push(item); }
+    }
+    let mut value = json!({"run_id":id,"coordinate_count":spec.coordinates.len(),
+        "eligible_count":eligible,"ineligible_count":spec.coordinates.len().saturating_sub(eligible),
+        "applied_count":applied,"settled_count":settled,"failed_count":failed,
+        "unsettled_count":unsettled,"unsettled_reason_counts":reasons,
+        "unsettled":if unsettled <= MAX_UNSETTLED { pending } else { vec![] },
+        "unsettled_omitted":unsettled > MAX_UNSETTLED,"calls":calls,"remaining_calls":remaining});
+    value["unsettled"] = bounded(value["unsettled"].take(), PUBLIC_PENDING_BYTES)?;
+    for (key, file, field) in [
+        ("inspection_result", "inspection-result.json", "inspection"),
+        ("application_result", "application-result.json", "application"),
+        ("legacy_result", "operator-result.json", "application"),
+    ] {
+        if run.join(file).exists() {
+            let saved: Value = read(&run.join(file))?;
+            // Outcome contains one entry per coordinate; receipt/settlement counts
+            // above remain authoritative. Always retain the top-level failure.
+            value[key] = json!({field:saved[field]});
+            if detail { value[key]["error"] = error_summary(&saved["error"]); }
+        }
+    }
+    let lock = crate::backfill_util::file_lock(&run.join("operator-lock"));
+    value["applying"] =
+        json!(value["application_result"]["application"] == "applying" && lock.try_lock().is_err());
+    if value["application_result"]["application"] == "applying" && value["applying"] == false {
+        value["application_result"]["application"] = json!("interrupted");
+    }
+    if detail {
+        value["artifact_sha256"] = json!(bytes.as_ref().map(|b| sha(b)));
+        value["applications"] = bounded(json!(applications), DETAIL_BYTES)?;
+        value["coordinate_detail_query"] = json!("?coordinate_index=<0-based index>[&page_index=<0-based index>]");
+        if run.join("acknowledgement.json").exists() {
+            value["acknowledgement"] = bounded(read(&run.join("acknowledgement.json"))?, 16 * 1024)?;
+        }
+        if run.join("recovery-result.json").exists() {
+            let recovery: Value = read(&run.join("recovery-result.json"))?;
+            let items = recovery.as_array().context("invalid recovery result")?;
+            value["recovery_result"] = json!({"count":items.len(),
+                "failed_count":items.iter().filter(|v| v["status"] == "binding_alarm").count(),
+                "first_failure":items.iter().find(|v| v["status"] == "binding_alarm").map(|v| error_summary(&v["reason"]))});
+        }
+        value["result"] = if !value["application_result"].is_null() {
+            value["application_result"].clone()
+        } else if !value["inspection_result"].is_null() {
+            value["inspection_result"].clone()
+        } else { value["legacy_result"].clone() };
+    } else {
+        for (key, field) in [("inspection_result", "inspection"), ("application_result", "application"), ("legacy_result", "application")] {
+            value[key] = value[key][field].clone();
+        }
+    }
+    Ok(value)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DetailQuery {
+    coordinate_index: Option<usize>,
+    page_index: Option<usize>,
+}
+pub(super) fn coordinate_status(parent: &Path, id: &str, index: usize, page: Option<usize>) -> Result<Value> {
+    ensure!(valid_id(id), "invalid run ID");
+    let run = parent.join(id);
+    let bytes = std::fs::read(run.join("manifest.json"))?;
+    let mut m: Manifest = serde_json::from_slice(&bytes)?;
+    let c = m.candidates.get_mut(index).context("coordinate index out of range")?;
+    let pages = std::mem::take(&mut c.pages);
+    let mut value = json!({"run_id":id,"artifact_sha256":sha(&bytes),"index":index,
+        "coordinate":c.coordinate,"page_count":pages.len(),
+        "eligible":c.comparison.eligible,"failure_summary":bounded(json!(c.comparison.reasons),16 * 1024)?,
+        "candidate":bounded(json!(c),DETAIL_BYTES)?,"application":application(&run,index)?});
+    for (key, path) in [("receipt", run.join(format!("applications/{index}/receipt.json"))),
+        ("settlement", run.join(format!("settlement-{index}.json")))] {
+        if path.exists() { value[key] = bounded(read(&path)?, 64 * 1024)?; }
+    }
+    // A coordinate can have 512 proofs (>1 MiB); fetch just one proof at a time.
+    if let Some(page) = page {
+        value["page_index"] = json!(page);
+        value["page"] = bounded(json!(pages.get(page).context("page index out of range")?),DETAIL_BYTES)?;
+    }
+    Ok(value)
+}
+
+pub(crate) fn summary(root: &str) -> Result<Value> {
+    let parent = parent(Path::new(root))?;
+    let mut runs = vec![];
+    if parent.exists() {
+        for entry in std::fs::read_dir(&parent)? {
+            let entry = entry?;
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().is_dir() || !valid_id(&id) { continue; }
+            runs.push(match status_view(&parent, &id, false) {
+                Ok(v) => v,
+                Err(_) => json!({"run_id":id,"error":"status_unavailable"}),
+            });
+        }
+    }
+    Ok(json!(runs))
+}
+
+pub(crate) async fn get_handler(
+    State(state): State<Arc<EngineState>>,
+    HttpPath(id): HttpPath<String>,
+    Query(query): Query<DetailQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let root = state.data_root.clone();
+    tokio::task::spawn_blocking(move || {
+        ensure!(query.page_index.is_none() || query.coordinate_index.is_some(), "page query requires coordinate index");
+        if id == "status" {
+            ensure!(query.coordinate_index.is_none(), "coordinate query requires run ID");
+            summary(&root)
+        } else {
+            let p = parent(Path::new(&root))?;
+            match query.coordinate_index {
+                Some(index) => coordinate_status(&p, &id, index, query.page_index),
+                None => status(&p, &id),
+            }
+        }
+    })
+    .await
+    .map_err(|e| http_error(e.into()))?
+    .map(Json)
+    .map_err(http_error)
+}
+fn http_error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
+    (StatusCode::CONFLICT, Json(json!({"error":e.to_string()})))
+}
+
+pub(crate) async fn post_handler(
+    State(state): State<Arc<EngineState>>,
+    HttpPath(action): HttpPath<String>,
+    Json(request): Json<Request>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    async {
+        ensure!(
+            digest(&request.operation_digest)
+                && request.scope_ref
+                    == format!("reimport1:{}", sha(request.intent_json.as_bytes())),
+            "invalid operator binding"
+        );
+        let intent: Intent = serde_json::from_str(&request.intent_json)?;
+        let root = Path::new(&state.data_root).canonicalize()?;
+        let parent = parent(&root)?;
+        if action == "acknowledge" {
+            ensure!(
+                intent.coordinates.is_empty(),
+                "acknowledgement uses server artifact only"
+            );
+            return tokio::task::spawn_blocking(move || {
+                acknowledge(
+                    &parent,
+                    &root,
+                    &intent.run_id,
+                    &intent.artifact_sha256,
+                    &intent.reason,
+                )
+            })
+            .await?;
+        }
+        if action == "apply" {
+            ensure!(
+                intent.coordinates.is_empty(),
+                "apply uses server artifact only"
+            );
+            let id = intent.run_id.clone();
+            tokio::task::spawn_blocking(move || {
+                start_apply(parent, root, intent.run_id, intent.artifact_sha256)
+            })
+            .await??;
+            return Ok(json!({"run_id":id,"application":"accepted"}));
+        }
+        ensure!(action == "inspect", "unsupported operator action");
+        let id = if intent.run_id.is_empty() {
+            request.operation_digest.clone()
+        } else {
+            intent.run_id.clone()
+        };
+        ensure!(valid_id(&id), "invalid run ID");
+        std::fs::create_dir_all(&parent)?;
+        let intent_path = parent.join(format!("{id}.intent.json"));
+        let spec: RunSpec = if intent.run_id.is_empty() {
+            ensure!(
+                !intent.coordinates.is_empty() && intent.artifact_sha256.is_empty(),
+                "invalid start options"
+            );
+            for c in &intent.coordinates {
+                closed(c, chrono::Utc::now())?;
+            }
+            let spec = RunSpec {
+                run_id: id.clone(),
+                code_version: format!("{}-P5F3", env!("CARGO_PKG_VERSION")),
+                coordinates: intent.coordinates,
+            };
+            crate::candle_provenance::immutable(
+                &intent_path,
+                &serde_json::to_string_pretty(&spec)?,
+            )?;
+            spec
+        } else {
+            ensure!(
+                intent.coordinates.is_empty() && intent.artifact_sha256.is_empty(),
+                "resume uses server options only"
+            );
+            read(&intent_path)?
+        };
+        let lock = crate::backfill_util::file_lock(&parent.join(&id).join("operator-lock"));
+        let guard = lock.try_lock_owned().context("reimport operation busy")?;
+        let gateway = state.gateway_internal_url.clone();
+        let run = parent.join(&id);
+        ensure!(
+            !run.join("applications").exists()
+                && (!run.exists()
+                    || !std::fs::read_dir(&run)?.any(|e| e.is_ok_and(|e| e
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("settlement-")))),
+            "applied/attempted run cannot collect again"
+        );
+        tokio::spawn(async move {
+            let _guard = guard;
+            let result = collect(&parent, &root, &gateway, &spec).await;
+            let outcome = match result {
+                Ok(_) => json!({"inspection":"complete"}),
+                Err(e) => json!({"inspection":"failed","error":e.to_string()}),
+            };
+            if let Err(error) = write(&run.join("inspection-result.json"), &outcome) {
+                tracing::error!("reimport report save failed: {error}");
+            }
+        });
+        Ok(json!({"run_id":id,"inspection":"accepted"}))
+    }
+    .await
+    .map(Json)
+    .map_err(http_error)
+}
+
+#[cfg(test)]
+thread_local! { pub(super) static SETTLEMENT_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }

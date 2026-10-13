@@ -1,0 +1,122 @@
+{
+  "schema_version": 1,
+  "fact_revision": "n18-broker-facts-20260919",
+  "observed_date": "20260919",
+  "aftermarket_support": {
+    "scope": "krx_aftermarket_extension",
+    "effective_from": "20260914",
+    "state": "unavailable",
+    "reason": "contracts_pending"
+  },
+  "sources": [
+    {
+      "broker": "kis",
+      "artifact": "docs/broker-apis/attachments/kis/kis_api_collection.xlsx",
+      "sha256": "a112ec59b81b7729c67d2badf4da5621172dd02adc2e21c5ddb6c1c3fc83b22f"
+    },
+    {
+      "broker": "kiwoom",
+      "artifact": "docs/broker-apis/attachments/kiwoom/getApiInfoListAjax.json",
+      "sha256": "5ea01be3d8848dd54e16a4b6d614b0d99f608e171d98bc0246c7485f03061e73"
+    },
+    {
+      "broker": "ls",
+      "artifact": "docs/broker-apis/attachments/ls/ls_t8451_property_20260919.json",
+      "sha256": "94bc7f276ca4f32207a7bd9d6de1ce91f5f738eacfa772e172b7bf6e6d73479a"
+    },
+    {
+      "broker": "toss",
+      "artifact": "docs/broker-apis/attachments/toss/openapi.json",
+      "sha256": "791082da4cb379117ed9fdc29a45bd42746f7a1aec368da1e9f4e1f3bfbff5b4"
+    }
+  ],
+  "facts": {
+    "kis": {
+      "websocket": {
+        "trade": {
+          "tr_ids": ["H0STCNT0", "H0UNCNT0", "H0NXCNT0"],
+          "legacy_field_count": 46,
+          "current_field_count": 47,
+          "market_class_code_index": 46,
+          "market_class_codes": {
+            "1": "pre",
+            "2": "regular",
+            "3": "after",
+            "5": "closing_trade"
+          }
+        },
+        "krx_asking": {
+          "tr_id": "H0STASP0",
+          "legacy_field_count": 59,
+          "current_field_count": 63,
+          "appended_fields": ["MID_PRC", "MIDP_TOTAL_RSQN", "MIDP_CLS_CODE", "MARKET_CLS_CODE"]
+        },
+        "unified_asking": {
+          "tr_id": "H0UNASP0",
+          "legacy_field_count": 65,
+          "current_field_count": 66,
+          "anticipated_exchange_code_index": 65,
+          "anticipated_exchange_codes": {
+            "1": "krx",
+            "2": "nxt"
+          }
+        }
+      },
+      "comp_interest": {
+        "product": "domestic_stock_quote",
+        "operation": "read",
+        "venue": "domestic_bond_rate",
+        "route": "/uapi/domestic-stock/v1/quotations/comp-interest",
+        "production_tr_id": "HHPST070200C0",
+        "paper_supported": false,
+        "required_data_gb": {
+          "1": "otc_final_quote_yield",
+          "2": "overseas_rate",
+          "3": "exchange_government_bond"
+        }
+      },
+      "orders": [
+        {"product": "domestic_equity", "venue": "krx", "operation": "new_or_revise", "ord_dvsn": "41", "meaning": "limit"},
+        {"product": "domestic_equity", "venue": "krx", "operation": "new_or_revise", "ord_dvsn": "42", "meaning": "limit_ioc"},
+        {"product": "domestic_equity", "venue": "krx", "operation": "new_or_revise", "ord_dvsn": "43", "meaning": "limit_fok"},
+        {"product": "domestic_equity", "venue": "krx", "operation": "new_or_revise", "ord_dvsn": "44", "meaning": "best_limit"},
+        {"product": "domestic_equity", "venue": "krx", "operation": "new_or_revise", "ord_dvsn": "45", "meaning": "best_limit_ioc"},
+        {"product": "domestic_equity", "venue": "krx", "operation": "new_or_revise", "ord_dvsn": "46", "meaning": "best_limit_fok"},
+        {"product": "domestic_equity", "venue": "krx", "operation": "new_or_revise", "ord_dvsn": "47", "meaning": "priority_limit"},
+        {"product": "domestic_equity", "venue": "nxt", "operation": "new_or_revise", "ord_dvsn": "27", "meaning": "limit_gtp"},
+        {"product": "domestic_equity", "venue": "nxt", "operation": "new_or_revise", "ord_dvsn": "28", "meaning": "best_limit_gtp"},
+        {"product": "domestic_equity", "venue": "nxt", "operation": "new_or_revise", "ord_dvsn": "29", "meaning": "priority_limit_gtp"}
+      ]
+    },
+    "kiwoom": {
+      "product": "domestic_equity",
+      "operations": ["buy", "sell"],
+      "venue": "unspecified",
+      "gtp_trade_codes": {"40": "limit_gtp", "46": "best_limit_gtp", "47": "priority_limit_gtp"},
+      "krx_aftermarket_order_code": null,
+      "session_codes": {"g": "krx_aftermarket_start", "h": "krx_aftermarket_end"},
+      "runtime_resolver_supported": false
+    },
+    "ls": {
+      "product": "domestic_equity_chart",
+      "operation": "read",
+      "venue": "krx",
+      "tr_id": "t8451",
+      "response_header_fields": [
+        "krx_fm_s_time", "krx_fm_e_time", "krx_fm_dshmin",
+        "krx_am_s_time", "krx_am_e_time", "krx_am_dshmin"
+      ],
+      "krx_aftermarket_order_code": null,
+      "runtime_order_resolver_supported": false
+    },
+    "toss": {
+      "product": "domestic_equity",
+      "operation": "order",
+      "venue": "krx_or_nxt",
+      "wire_contract": ["OrderType", "timeInForce"],
+      "krx_aftermarket_support": null,
+      "account_product_revision_proven": false,
+      "runtime_resolver_supported": false
+    }
+  }
+}

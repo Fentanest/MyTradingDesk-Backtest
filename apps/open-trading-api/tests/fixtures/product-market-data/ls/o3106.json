@@ -1,0 +1,6 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"o3106","broker_egress":false},
+  "rsp_cd":"00000",
+  "rsp_msg":"조회완료",
+  "o3106OutBlock":{"symbol":"ADM23","symbolname":"Australian Dollar(2023.06)","price":"0.67670","change":"0.00135","diff":"0.20","volume":18844,"jnilclose":"0.67535","open":"0.67510","high":"0.67680","low":"0.67395","hotime":"000533","offerho1":"0.67670","offerrem1":4,"bidho1":"0.67665","bidrem1":21,"offerho2":"0.67675","offerrem2":19,"bidho2":"0.67660","bidrem2":38,"offerho3":"0.67680","offerrem3":30,"bidho3":"0.67655","bidrem3":52,"offerho4":"0.67685","offerrem4":43,"bidho4":"0.67650","bidrem4":55,"offerho5":"0.67690","offerrem5":53,"bidho5":"0.67645","bidrem5":54}
+}

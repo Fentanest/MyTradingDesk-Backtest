@@ -1,0 +1,13 @@
+{
+  "_fixture": {"kind":"official-response-derived-canonical-store-replay","source":"kis:FHKBJ773701C0","selector":"bond_security/krx/KR2033022D33","broker_egress":false},
+  "source":"candle-store",
+  "asset":"bond_security",
+  "market":"krx",
+  "symbol":"KR2033022D33",
+  "timeframe":"D",
+  "count":2,
+  "candles":[
+    {"ts":1678406400,"open":"9212.5","high":"9212.5","low":"9212.5","close":"9212.5","volume":"100000"},
+    {"ts":1724889600,"open":"10076","high":"10076","low":"10076","close":"10076","volume":"3298"}
+  ]
+}

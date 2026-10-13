@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "redis": {
+    "trade_channel_pattern": "md:tick:{symbol}",
+    "subscription_status_channel": "md:subscription:status",
+    "subscription_status_key_pattern": "md:subscription:status:{tr_cd}:{symbol}"
+  },
+  "events": {
+    "trade": {
+      "kind": "trade",
+      "symbol_field": "shcode"
+    },
+    "subscription_ack": {
+      "kind": "subscription_ack",
+      "symbol_field": "symbol",
+      "required_fields": [
+        "tr_cd",
+        "response_code",
+        "observed_at"
+      ]
+    },
+    "subscription_reject": {
+      "kind": "subscription_reject",
+      "symbol_field": "symbol",
+      "required_fields": [
+        "tr_cd",
+        "response_code",
+        "observed_at"
+      ]
+    }
+  },
+  "nasdaq_observer": {
+    "main_manifest": "data/shared/catalog/us/symbols.json",
+    "shadow_manifest": "data/core-engine/catalog/nasdaq/shadow-routing-latest.json",
+    "trade_tr": "GSC",
+    "expected_symbols": [
+      "AAPL",
+      "IBM",
+      "NVDA",
+      "SPY",
+      "VOO"
+    ],
+    "terminal_states": [
+      "captured",
+      "explicit_reject"
+    ]
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "actual_head": "36a2a89f116cd582cc69eeff839a8b98530632cd",
+  "cgroup_samples": 91371,
+  "cpu_dominance": "unknown",
+  "created_at": "2026-09-07T08:30:12.126785+00:00",
+  "criteria": "m1-a-v2",
+  "fixture_requests": 0,
+  "grade": "m1_a_limited_observation_full_measurement_incomplete",
+  "h0_full_io": "unknown",
+  "incident_0856_verdict": "unknown_missing_historical_process_cgroup_kernel_correlation",
+  "joint_worker_delay": "unknown",
+  "limits_readback": {
+    "cgroup": true,
+    "network_namespace": true
+  },
+  "memory_dominance": "unknown",
+  "notes": [
+    "Missing or censored cells are not imputed or extrapolated.",
+    "Synthetic 2GiB outcomes cannot prove the 2026-09-07 08:56 incident.",
+    "No phase p95 sums are used as a total p95."
+  ],
+  "phase_events": 0,
+  "planned_cells": 114,
+  "planned_process_runs": 342,
+  "proc_samples": 91371,
+  "reason_counts": {
+    "build_not_available": 114
+  },
+  "retained_growth": "unknown",
+  "schema_version": 1,
+  "status_counts": {
+    "not_run": 114
+  },
+  "status_records": 114,
+  "successful_child_results": 0,
+  "synthetic_contribution_verdict": "unknown",
+  "transport_attempts": 0
+}

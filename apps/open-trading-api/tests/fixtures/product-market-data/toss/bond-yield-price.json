@@ -1,0 +1,6 @@
+{
+  "_fixture": {"kind":"official-openapi-schema-replay","source":"docs/broker-apis/toss_openapi.json#/paths/~1api~1v1~1market-indicators~1prices","selector":"GET /api/v1/market-indicators/prices","broker_egress":false},
+  "result":[
+    {"symbol":"KR_BOND_10Y","timestamp":"2026-06-11T15:29:58+09:00","lastPrice":"3.25"}
+  ]
+}

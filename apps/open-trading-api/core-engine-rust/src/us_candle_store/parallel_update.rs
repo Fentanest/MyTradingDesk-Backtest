@@ -1,0 +1,522 @@
+//! CAL-0k: bounded futures, coordinate journals before batched snapshots.
+//! No detached task can outlive the campaign gate. Recovery projects only the
+//! contiguous settled prefix; completion beyond a hole remains authoritative.
+use super::*;
+use futures::{stream::FuturesUnordered, StreamExt};
+use incremental::{Executor, Isolation, Policy};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Journal {
+    pub campaign: String,
+    pub revision: u64,
+    /// Entry presence records a visit; only true records completed coverage.
+    /// False entries may carry admission Busy and are independently retried.
+    pub settled: BTreeMap<String, bool>,
+}
+struct Worker {
+    id: String,
+    shared: Arc<Mutex<UsUpdateState>>,
+    previous: RefCell<(usize, i64, usize)>,
+}
+tokio::task_local! { static WORKER: Worker; }
+pub(super) fn active() -> bool {
+    WORKER.try_with(|_| ()).is_ok()
+}
+pub(super) fn stop_reason() -> Option<String> {
+    WORKER
+        .try_with(|w| w.shared.lock().unwrap().stopped_because.clone())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    revision: u64,
+    #[serde(default)]
+    updated_at: String,
+    id: String,
+    item: Isolation,
+    errors: usize,
+    calls: i64,
+    done: usize,
+    failed_legs: Vec<String>,
+    daily_retries: Vec<UsDailyRetry>,
+    no_trade: Vec<String>,
+    stopped: String,
+}
+fn dir(root: &str, campaign: &str, periods: bool) -> PathBuf {
+    store_dir(root)
+        .join("us-update-coordinates")
+        .join(if periods { "period" } else { "daily" })
+        .join(crate::calendar_contract::hash(campaign.as_bytes()))
+}
+impl Record {
+    fn apply(self, st: &mut UsUpdateState) {
+        st.journal.revision = self.revision;
+        if !self.updated_at.is_empty() {
+            st.updated_at = self.updated_at;
+        }
+        if self.item.state.execution_state == crate::candle_store::UpdateExecutionState::Settled
+            || (self.item.state.last_error_class == "generation_busy"
+                && self.item.state.coverage_state
+                    == crate::candle_store::UpdateCoverageState::MissingRetryable
+                && self.item.state.next_retry_at.is_some())
+        {
+            st.journal.settled.insert(
+                self.id.clone(),
+                self.item.state.coverage_state.is_complete(),
+            );
+        }
+        st.failed_legs.retain(|id| id != &self.id);
+        // Successful ordinary coordinates live only in the compact settled map.
+        // Keep previously isolated coordinates for their recovery diagnostics.
+        if self.item.state.coverage_state.is_complete() && !self.item.state.was_isolated {
+            st.isolated.remove(&self.id);
+        } else {
+            st.isolated.insert(self.id, self.item);
+        }
+        st.errors = self.errors;
+        st.calls_used = self.calls;
+        st.done = self.done;
+        st.failed_legs.extend(self.failed_legs);
+        st.failed_legs.sort();
+        for retry in self.daily_retries {
+            st.daily_retries
+                .retain(|old| old.symbol != retry.symbol || old.trading_date != retry.trading_date);
+            st.daily_retries.push(retry);
+        }
+        st.daily_retries
+            .sort_by(|a, b| (&a.symbol, &a.trading_date).cmp(&(&b.symbol, &b.trading_date)));
+        st.daily_no_trade_skips.extend(self.no_trade);
+        st.daily_no_trade_skips.sort();
+        st.daily_no_trade_skips.dedup();
+        if !self.stopped.is_empty() {
+            st.stopped_because = self.stopped;
+        }
+    }
+}
+pub(super) fn project(st: &mut UsUpdateState, legs: &[UpdateLeg]) {
+    while let Some(leg) = legs.get(st.next_leg) {
+        if !st
+            .journal
+            .settled
+            .contains_key(&incremental::key(&incremental::normalized_legacy_leg(
+                st, leg,
+            )))
+        {
+            break;
+        }
+        st.next_leg += 1;
+    }
+    st.legs_attempted = st.next_leg;
+    st.cursor = next_update_cursor(legs, st.next_leg, &st.cursor);
+}
+// Cache parsed records, never the load outcome or directory listing. Every
+// lookup stats the file: atomic replacement, in-place corruption, permissions,
+// missing entries and failed directory reads must remain observable. Bound the
+// cache to four campaigns (daily/period plus their replacements).
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    readonly: bool,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64, u32),
+}
+fn stamp(path: &Path) -> Result<Stamp> {
+    let m = std::fs::metadata(path)?;
+    Ok(Stamp {
+        len: m.len(),
+        modified: m.modified()?,
+        readonly: m.permissions().readonly(),
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.mode())
+        },
+    })
+}
+#[derive(Default)]
+struct ReadCache {
+    directory: PathBuf,
+    records: HashMap<PathBuf, (Stamp, Arc<Record>)>,
+}
+static READ_CACHE: LazyLock<Mutex<Vec<ReadCache>>> = LazyLock::new(Default::default);
+#[derive(Default, Debug)]
+pub(super) struct LoadIo {
+    pub file_reads: usize,
+    pub record_reads: usize,
+    pub record_stats: usize,
+}
+pub(super) fn load(root: &str, periods: bool) -> Result<UsUpdateState> {
+    load_measured(root, periods, &mut LoadIo::default())
+}
+pub(super) fn load_measured(root: &str, periods: bool, io: &mut LoadIo) -> Result<UsUpdateState> {
+    let path = native_update_path(root, periods);
+    io.file_reads += 1;
+    let mut st: UsUpdateState = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(UsUpdateState::default()),
+        Err(e) => return Err(e.into()),
+    };
+    // Thaw even when the journal directory is absent; loss of a manifest must
+    // never turn a running frozen campaign into a writable empty replacement.
+    let frozen: Option<(UpdatePlan, Vec<UpdateLeg>)> = if st.frozen_work_ref.is_empty() {
+        None
+    } else {
+        io.file_reads += 1;
+        Some(
+            crate::candle_due::thaw_work(root, &st.frozen_work_ref)
+                .map_err(|error| error.context("campaign_manifest_unavailable"))?,
+        )
+    };
+    if st.journal.campaign != st.campaign_id || st.journal.campaign.is_empty() {
+        return Ok(st);
+    }
+    let directory = dir(root, &st.campaign_id, periods);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(st),
+        Err(e) => return Err(e.into()),
+    };
+    let mut caches = READ_CACHE.lock().unwrap();
+    let index = if let Some(index) = caches.iter().position(|c| c.directory == directory) {
+        index
+    } else {
+        if caches.len() == 4 {
+            caches.remove(0);
+        }
+        caches.push(ReadCache {
+            directory,
+            ..Default::default()
+        });
+        caches.len() - 1
+    };
+    let cache = &mut caches[index].records;
+    let mut seen = HashSet::new();
+    let mut records = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|v| v == "json") {
+            io.record_stats += 1;
+            let before = stamp(&path)?;
+            let record = match cache.get(&path).filter(|(old, _)| old == &before) {
+                Some((_, record)) => record.clone(),
+                None => {
+                    io.file_reads += 1;
+                    io.record_reads += 1;
+                    let record: Record = serde_json::from_slice(&std::fs::read(&path)?)?;
+                    anyhow::ensure!(
+                        record.id == incremental::key(&record.item.leg)
+                            && incremental::same_coordinate(&record.item, &record.item.leg)
+                            && (!record.item.state.coverage_state.is_complete()
+                                || incremental::has_completion_proof(&record.item)),
+                        "invalid coordinate journal identity/proof"
+                    );
+                    let record = Arc::new(record);
+                    // A racing writer is safe to replay, but not to cache under
+                    // metadata describing different bytes.
+                    if before == stamp(&path)? {
+                        cache.insert(path.clone(), (before, record.clone()));
+                    }
+                    record
+                }
+            };
+            seen.insert(path);
+            if record.revision > st.journal.revision {
+                records.push(record);
+            }
+        }
+    }
+    cache.retain(|path, _| seen.contains(path));
+    drop(caches);
+    records.sort_by_key(|r| r.revision);
+    for record in records {
+        (*record).clone().apply(&mut st);
+    }
+    if let Some((_, legs)) = frozen {
+        project(&mut st, &legs);
+    }
+    Ok(st)
+}
+pub(super) fn save(root: &str, local: &UsUpdateState, budget: &RunBudget) -> Option<Result<()>> {
+    WORKER
+        .try_with(|worker| {
+            let mut st = worker.shared.lock().unwrap();
+            let item = local
+                .inflight
+                .as_ref()
+                .or_else(|| local.isolated.get(&worker.id))
+                .ok_or_else(|| anyhow!("worker coordinate missing"))?
+                .clone();
+            let mut previous = worker.previous.borrow_mut();
+            let complete = item.state.execution_state
+                == crate::candle_store::UpdateExecutionState::Settled
+                && item.state.coverage_state.is_complete();
+            let newly_done =
+                complete && !st.journal.settled.get(&worker.id).copied().unwrap_or(false);
+            let record = Record {
+                revision: st.journal.revision + 1,
+                updated_at: Utc::now().to_rfc3339(),
+                id: worker.id.clone(),
+                item,
+                errors: st.errors + local.errors.saturating_sub(previous.0),
+                calls: st.calls_used + budget.used.saturating_sub(previous.1),
+                done: st.done + usize::from(newly_done),
+                failed_legs: vec![
+                    worker.id.clone();
+                    st.failed_legs.iter().filter(|id| *id == &worker.id).count()
+                        + local.failed_legs.len().saturating_sub(previous.2)
+                ],
+                daily_retries: local.daily_retries.clone(),
+                no_trade: local.daily_no_trade_skips.clone(),
+                stopped: local.stopped_because.clone(),
+            };
+            let body = serde_json::to_string(&record)?;
+            crate::backfill_util::write_atomic(
+                &dir(root, &st.campaign_id, st.period_only).join(format!(
+                    "{}.json",
+                    crate::calendar_contract::hash(worker.id.as_bytes())
+                )),
+                &body,
+            )?;
+            update_metrics::checkpoint_write(body.len());
+            record.apply(&mut st);
+            *previous = (local.errors, budget.used, local.failed_legs.len());
+            if st.journal.revision % 128 == 0 {
+                snapshot(root, &st)?;
+            }
+            Ok(())
+        })
+        .ok()
+}
+fn snapshot(root: &str, st: &UsUpdateState) -> Result<()> {
+    let body = serde_json::to_string(st)?;
+    crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
+    update_metrics::checkpoint_write(body.len());
+    Ok(())
+}
+
+pub(super) async fn run<E: Executor>(
+    root: &str,
+    st: &mut UsUpdateState,
+    legs: &[UpdateLeg],
+    executor: &E,
+    budget: &mut RunBudget,
+    policy: &Policy,
+) -> Result<()> {
+    if st.journal.campaign != st.campaign_id {
+        st.journal = Journal {
+            campaign: st.campaign_id.clone(),
+            ..Default::default()
+        };
+        st.isolated
+            .retain(|_, item| item.state.was_isolated || !item.state.coverage_state.is_complete());
+    }
+    if let Some(item) = st.inflight.take() {
+        st.isolated.insert(incremental::key(&item.leg), item);
+    }
+    // Like MK-2, a committed intent is reconciled before health admission.
+    // No transport is required to settle it, including when every key is down.
+    for leg in legs {
+        let leg = incremental::normalized_legacy_leg(st, leg);
+        let id = incremental::key(&leg);
+        if st.journal.settled.get(&id).copied().unwrap_or(false) {
+            continue;
+        }
+        let intent = st
+            .isolated
+            .get(&id)
+            .filter(|item| {
+                matches!(
+                    item.state.execution_state,
+                    crate::candle_store::UpdateExecutionState::LsInflight
+                        | crate::candle_store::UpdateExecutionState::KisInflight
+                )
+            })
+            .and_then(|item| item.state.commit_intent.clone());
+        if let Some(intent) = intent {
+            let lock = collection_gate::coordinate(root, &leg);
+            let _guard = lock.lock().await;
+            if crate::candle_wal::collection_committed(
+                root,
+                &csv_path(root, &leg.period, &leg.symbol.symbol),
+                &intent,
+            )? {
+                let mut recovery = executor
+                    .fork()
+                    .ok_or_else(|| anyhow!("recovery executor unavailable"))?;
+                if let incremental::Disposition::Settled(complete) =
+                    incremental::one(root, st, &leg, &mut recovery, budget, policy).await?
+                {
+                    st.journal.settled.insert(id, complete);
+                    st.done += usize::from(complete);
+                }
+            }
+        }
+    }
+    project(st, legs);
+    snapshot(root, st)?;
+    // The durable replacement contains every unfinished coordinate before old
+    // journals are reclaimed. Status readers never remove files.
+    if let Some(parent) = dir(root, &st.campaign_id, st.period_only).parent() {
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if entry.path() != dir(root, &st.campaign_id, st.period_only)
+                    && name.len() == 64
+                    && name.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    if let Err(error) = std::fs::remove_dir_all(entry.path()) {
+                        tracing::warn!(%error, "US obsolete coordinate journal cleanup deferred");
+                    }
+                }
+            }
+        }
+    }
+    let shared = Arc::new(Mutex::new(st.clone()));
+    let mut template = st.clone();
+    template.isolated.clear();
+    template.inflight = None;
+    template.journal.settled.clear();
+    template.frozen_legs.clear();
+    template.frozen_plan = None;
+    template.daily_retries.clear();
+    template.failed_legs.clear();
+    template.daily_no_trade_skips.clear();
+    template.errors = 0;
+    let mut workers = FuturesUnordered::new();
+    let mut next = st.next_leg;
+    let mut ticket = None;
+    let mut daily_barrier_passed = false;
+    let mut failure = None;
+    let limited = budget.limited;
+    let mut available = budget.remaining.max(0);
+    loop {
+        let stopped = !shared.lock().unwrap().stopped_because.is_empty()
+            || !policy.permits(std::time::Duration::ZERO);
+        while !stopped && workers.len() < collection_gate::cap() && next < legs.len() {
+            if limited && available == 0 {
+                if workers.is_empty() {
+                    shared.lock().unwrap().stopped_because = "runaway_guard".into();
+                }
+                break;
+            }
+            let leg = incremental::normalized_legacy_leg(st, &legs[next]);
+            let id = incremental::key(&leg);
+            if shared.lock().unwrap().journal.settled.contains_key(&id) {
+                next += 1;
+                continue;
+            }
+            // D barrier: even a quick final D may not let minutes overtake an earlier slow D.
+            if leg.period != "D" && !daily_barrier_passed {
+                if !workers.is_empty() {
+                    break;
+                }
+                daily_barrier_passed = true;
+            }
+            let coordinate = collection_gate::coordinate(root, &leg);
+            let Ok(guard) = coordinate.try_lock_owned() else {
+                break;
+            };
+            let waiter =
+                ticket.get_or_insert_with(|| collection_gate::Ticket::new(root, &leg.period));
+            let healthy = executor.healthy_keys(&leg.period).await;
+            if !policy.permits(std::time::Duration::ZERO) {
+                break;
+            }
+            let Some(slot) = waiter.enter(healthy) else {
+                break;
+            };
+            ticket = None;
+            let mut local = template.clone();
+            if let Some(item) = shared.lock().unwrap().isolated.get(&id) {
+                local.isolated.insert(id.clone(), item.clone());
+            }
+            let mut worker_executor = executor
+                .fork()
+                .ok_or_else(|| anyhow!("parallel executor unavailable"))?;
+            let worker = Worker {
+                id,
+                shared: shared.clone(),
+                previous: RefCell::new((0, 0, 0)),
+            };
+            let allowance = if limited {
+                // One healthy key retains the original entire run allowance.
+                // Multiple slots reserve disjoint shares before any transport.
+                let free = healthy
+                    .min(collection_gate::cap())
+                    .saturating_sub(workers.len())
+                    .max(1);
+                (available / free as i64).max(1) as u32
+            } else {
+                0
+            };
+            available -= i64::from(allowance);
+            workers.push(async move {
+                let (_guard, _slot) = (guard, slot);
+                let mut local_budget = RunBudget::new(allowance);
+                let result = collection_gate::scope(WORKER.scope(worker, async {
+                    let result = incremental::one(
+                        root,
+                        &mut local,
+                        &leg,
+                        &mut worker_executor,
+                        &mut local_budget,
+                        policy,
+                    )
+                    .await;
+                    if result.is_ok() && local_budget.used == 0 {
+                        incremental::persist(root, &mut local, &local_budget)?;
+                    }
+                    result
+                }))
+                .await;
+                (
+                    result,
+                    if limited {
+                        local_budget.remaining.max(0)
+                    } else {
+                        0
+                    },
+                )
+            });
+            update_metrics::inflight(workers.len());
+            next += 1;
+        }
+        if workers.is_empty() && (stopped || next == legs.len()) {
+            break;
+        }
+        tokio::select! {
+            result = workers.next(), if !workers.is_empty() => {
+                if let Some((result, unused)) = result {
+                    available += unused;
+                    if let Err(e) = result {
+                        shared.lock().unwrap().stopped_because = "worker_failed".into();
+                        failure = Some(e);
+                    }
+                }
+            },
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+        }
+    }
+    *st = shared.lock().unwrap().clone();
+    project(st, legs);
+    if !policy.permits(std::time::Duration::ZERO) && st.stopped_because.is_empty() {
+        st.stopped_because = "window_exceeded".into();
+    }
+    budget.used = st.calls_used;
+    if limited {
+        budget.remaining = available;
+    }
+    snapshot(root, st)?;
+    match failure {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}

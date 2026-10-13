@@ -1,0 +1,2419 @@
+//! Checked provider adapters for the Track E candle queue.
+//!
+//! Each invocation fetches at most one provider page and returns its durable
+//! cursor. Re-dispatch continues from that cursor, keeping rate leases and file
+//! writes outside one another. Domestic timestamps use KST, t3518 uses ET via
+//! the established parser, and CME charts use America/Chicago including DST.
+//! Inferring a KRX future code was rejected: t9943 resolves it before chart use.
+//! KIS `FHKBJ773701C0` live evidence on 2026-09-02 also proved that its current
+//! no-trade row has open/high/low/volume zero while `bond_prpr` carries the last
+//! price. That exact raw row is a typed skip; coercing it into a candle was
+//! rejected because it would manufacture a market bar.
+//! V1a's 17 classified t3518 source defects are repaired only when the full raw
+//! JSON equals the checked contract entry. A changed/corrected LS row falls
+//! through untouched; an unlisted invalid row reaches the strict integrity gate.
+//! N1 replaces the old `complete: bool` with an outcome that can only carry
+//! completion alongside an explicit provider end proof. A missing or stationary
+//! cursor after a non-empty page is a typed fetch error, never history exhaustion.
+//! Every accepted provider response is hashed from the exact relayed bytes; the
+//! queue stores those bytes content-addressed and retains them until an explicit
+//! operator purge (there is no automatic retention cleanup).
+//! N1 E index refreshes always start at the latest page and stop only when that
+//! page meets the exact canonical `store_to` timestamp. Reusing an old terminal
+//! cursor or treating an absent/stalled cursor as the store boundary was rejected:
+//! neither proves that the missing tail has joined the existing series.
+//! N14-D routes confirmed equity W/M/Y pages through the shared durable weekend
+//! admission while D/minute pages remain independent and non-blocking.
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc, Weekday};
+use chrono_tz::{America::Chicago, America::New_York, Asia::Seoul};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::candle::Candle;
+use crate::candle_ingestion::{
+    EndProof, FetchError, FetchOutcome, FetchedSeed, IngestionRequest, ProviderProof,
+};
+use crate::candle_integrity::{
+    ProviderRepairKind, ProviderRowRepair, ProviderRowSkip, ProviderSkipKind,
+};
+use crate::state::EngineState;
+
+pub(super) async fn fetch(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    match request.key.asset.as_str() {
+        "equity_kr" => fetch_domestic_equity(state, request).await,
+        "equity_us" => fetch_overseas_equity(state, request).await,
+        "index_kr" => fetch_domestic_index(state, request).await,
+        "index_us" => fetch_overseas_index(state, request).await,
+        "derivative_kr" => fetch_domestic_derivative(state, request).await,
+        "derivative_overseas" => fetch_overseas_derivative(state, request).await,
+        "bond_security" => fetch_bond_security(state, request).await,
+        "bond_yield_indicator" => fetch_bond_yield(state, request).await,
+        other => Err(anyhow!("unsupported ingestion asset {other}").into()),
+    }
+}
+
+fn ls(state: &EngineState) -> Result<&crate::ls_rest::LsAuth> {
+    state
+        .ls_auth
+        .as_ref()
+        .ok_or_else(|| anyhow!("LS ingestion principal unavailable"))
+}
+
+async fn weekend_period_admission(
+    state: &EngineState,
+    request: &IngestionRequest,
+    venue: &str,
+    start: &str,
+    end: &str,
+) -> Result<Option<crate::weekend_period_queue::PeriodAdmission>> {
+    if !matches!(request.key.timeframe.as_str(), "W" | "M" | "Y") {
+        return Ok(None);
+    }
+    if request.key.asset == "equity"
+        && crate::weekend_period_queue::domestic_daily_period(
+            &request.key.market,
+            venue,
+            &request.key.timeframe,
+        )
+    {
+        return Ok(None);
+    }
+    let ls = ls(state)?;
+    let capability = ls.weekend_transport_capability().await;
+    let physical_ts = NaiveDate::parse_from_str(end, "%Y%m%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|instant| instant.and_utc().timestamp());
+    let bucket_id = crate::weekend_period_queue::logical_bucket_id(&request.key.timeframe, end);
+    crate::weekend_period_queue::admit_confirmed_period(
+        &state.data_root,
+        &request.key.market,
+        venue,
+        &request.key.symbol,
+        &request.key.timeframe,
+        &bucket_id,
+        end,
+        physical_ts,
+        &format!("{}:{start}:{end}", request.key.market),
+        &format!(
+            "{}:{}:{}",
+            request.key.asset, request.source, request.request_source
+        ),
+        &request.checkpoint.cursor,
+        &request.request_id,
+        capability,
+    )
+}
+
+fn attach_weekend_admission<T>(
+    mut outcome: FetchOutcome<T>,
+    admission: Option<crate::weekend_period_queue::PeriodAdmission>,
+) -> FetchOutcome<T> {
+    let proof = match &mut outcome {
+        FetchOutcome::Complete { proof, .. }
+        | FetchOutcome::NoData { proof, .. }
+        | FetchOutcome::Partial { proof, .. } => proof,
+    };
+    proof.weekend_admission = admission;
+    outcome
+}
+
+fn isolate_weekend_fetch_error(
+    mut error: FetchError,
+    admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
+) -> FetchError {
+    if let Some(admission) = admission {
+        if let Some(proof) = error.proof.as_mut() {
+            proof.weekend_admission = Some(admission.clone());
+        }
+    }
+    error
+}
+
+fn date_floor_at(days: u32, clock: MarketClock) -> String {
+    (market_date(clock) - chrono::Duration::days(days as i64))
+        .format("%Y%m%d")
+        .to_string()
+}
+
+fn today_at(clock: MarketClock) -> String {
+    match clock {
+        MarketClock::Kst => crate::util::today_kst_yyyymmdd(),
+        _ => market_date(clock).format("%Y%m%d").to_string(),
+    }
+}
+
+fn market_date(clock: MarketClock) -> NaiveDate {
+    match clock {
+        MarketClock::Kst => Utc::now().with_timezone(&Seoul).date_naive(),
+        MarketClock::NewYork => Utc::now().with_timezone(&New_York).date_naive(),
+        MarketClock::Chicago => Utc::now().with_timezone(&Chicago).date_naive(),
+    }
+}
+
+fn cursor_pair(cursor: &str) -> (&str, &str) {
+    cursor.split_once(':').unwrap_or((cursor, ""))
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+}
+
+fn num(value: &Value, keys: &[&str]) -> f64 {
+    keys.iter()
+        .find_map(|key| match value.get(*key) {
+            Some(Value::String(value)) => value.trim().parse::<f64>().ok(),
+            Some(Value::Number(value)) => value.as_f64(),
+            _ => None,
+        })
+        .unwrap_or(0.0)
+}
+
+const T3518_REPAIR_CONTRACT: &str = include_str!("../../contracts/index-us-t3518-repairs.json");
+
+#[derive(Deserialize)]
+struct T3518RepairContract {
+    schema_version: u32,
+    repairs: Vec<T3518Repair>,
+}
+
+#[derive(Deserialize)]
+struct T3518Repair {
+    evidence_id: String,
+    asset: String,
+    source: String,
+    kind: String,
+    symbol: String,
+    timeframe: String,
+    timestamp: i64,
+    classification: String,
+    ls_raw_sha256: String,
+    ls_raw: Value,
+    replacement: T3518Replacement,
+}
+
+#[derive(Deserialize)]
+struct T3518Replacement {
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+}
+
+fn canonical_json_sha256(value: &Value) -> Result<String> {
+    let encoded = serde_json::to_vec(value).context("serialize raw t3518 evidence")?;
+    Ok(hex::encode(Sha256::digest(encoded)))
+}
+
+fn apply_t3518_classified_repairs(
+    symbol: &str,
+    timeframe: &str,
+    payload: &Value,
+    rows: &mut [Candle],
+) -> Result<Vec<ProviderRowRepair>> {
+    if !matches!(timeframe, "D" | "W" | "M") {
+        return Ok(Vec::new());
+    }
+    let contract: T3518RepairContract = serde_json::from_str(T3518_REPAIR_CONTRACT)
+        .context("parse checked t3518 repair contract")?;
+    if contract.schema_version != 1 {
+        return Err(anyhow!("unsupported t3518 repair contract schema"));
+    }
+    let raw_rows = payload
+        .get("t3518OutBlock1")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut applied = Vec::new();
+    for repair in contract
+        .repairs
+        .into_iter()
+        .filter(|repair| repair.symbol == symbol && repair.timeframe == timeframe)
+    {
+        if repair.asset != "index_us"
+            || repair.source != "ls:t3518"
+            || repair.kind != "S"
+            || repair.classification != "a_ls_source_contamination"
+        {
+            return Err(anyhow!("invalid t3518 repair contract scope"));
+        }
+        if canonical_json_sha256(&repair.ls_raw)? != repair.ls_raw_sha256 {
+            return Err(anyhow!(
+                "t3518 repair contract raw hash mismatch: {}",
+                repair.evidence_id
+            ));
+        }
+        let Some((raw_index, raw)) = raw_rows.iter().enumerate().find(|(_, raw)| {
+            **raw == repair.ls_raw
+                && canonical_json_sha256(raw).ok().as_deref() == Some(repair.ls_raw_sha256.as_str())
+        }) else {
+            continue;
+        };
+        let replacement = Candle::new(
+            repair.timestamp,
+            repair.replacement.open,
+            repair.replacement.high,
+            repair.replacement.low,
+            repair.replacement.close,
+            repair.replacement.volume,
+        );
+        if !crate::candle_integrity::violations(&[replacement]).is_empty() {
+            return Err(anyhow!("invalid KIS replacement in {}", repair.evidence_id));
+        }
+        let Some(row) = rows.iter_mut().find(|row| row.ts == repair.timestamp) else {
+            return Err(anyhow!(
+                "t3518 repair raw matched but parsed timestamp is absent: {}",
+                repair.evidence_id
+            ));
+        };
+        *row = replacement;
+        applied.push(ProviderRowRepair {
+            index: raw_index,
+            kind: ProviderRepairKind::IndependentProviderReplacement,
+            evidence_id: repair.evidence_id,
+            raw: raw.clone(),
+            replacement,
+        });
+    }
+    Ok(applied)
+}
+
+fn expected_out_blocks(tr: &str) -> Vec<String> {
+    if tr == "t9943" {
+        vec![format!("{tr}OutBlock")]
+    } else {
+        vec![format!("{tr}OutBlock"), format!("{tr}OutBlock1")]
+    }
+}
+
+fn request_date(body: &Value, keys: &[&str]) -> String {
+    body.as_object()
+        .and_then(|root| root.values().find_map(Value::as_object))
+        .and_then(|block| keys.iter().find_map(|key| block.get(*key)))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn request_hash(provider: &str, endpoint_tr: &str, body: &Value, cursor_before: &str) -> String {
+    let canonical = json!({
+        "provider": provider,
+        "endpoint_tr": endpoint_tr,
+        "body": body,
+        "cursor_before": cursor_before,
+    });
+    hex::encode(Sha256::digest(
+        serde_json::to_vec(&canonical).unwrap_or_default(),
+    ))
+}
+
+fn ls_proof(
+    request: &IngestionRequest,
+    tr: &str,
+    body: &Value,
+    page: &crate::ls_rest::IngestionPage,
+    cursor_after: &str,
+) -> ProviderProof {
+    let raw_payload = serde_json::from_str::<Value>(&page.raw_response).unwrap_or(Value::Null);
+    let expected = expected_out_blocks(tr);
+    let observed = expected
+        .iter()
+        .filter(|block| page.payload.get(block.as_str()).is_some())
+        .cloned()
+        .collect();
+    let provider_code = if page.raw_response.contains("IGW40011") {
+        "IGW40011".to_string()
+    } else {
+        text(&page.payload, "rsp_cd").to_string()
+    };
+    ProviderProof {
+        provider: "ls".to_string(),
+        endpoint_tr: tr.to_string(),
+        request_date_start: request_date(body, &["sdate", "fromdt", "start_date"]),
+        request_date_end: request_date(body, &["edate", "todt", "end_date"]),
+        cursor_before: request.checkpoint.cursor.clone(),
+        cursor_after: cursor_after.to_string(),
+        tr_cont: page.tr_cont.clone(),
+        tr_cont_key: page.tr_cont_key.clone(),
+        expected_out_blocks: expected,
+        observed_out_blocks: observed,
+        http_status: page.http_status,
+        provider_code,
+        provider_message: if page.payload.is_null() {
+            text(&raw_payload, "rsp_msg").to_string()
+        } else {
+            text(&page.payload, "rsp_msg").to_string()
+        },
+        response_at: if page.response_at.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            page.response_at.clone()
+        },
+        request_hash: request_hash("ls", tr, body, &request.checkpoint.cursor),
+        raw_response_ref: String::new(),
+        response_hash: hex::encode(Sha256::digest(page.raw_response.as_bytes())),
+        retry_count: page.retries,
+        rows_written: 0,
+        rows_quarantined: 0,
+        partial_resume_cursor: String::new(),
+        oldest_observed_date: String::new(),
+        end_proof: None,
+        raw_response: page.raw_response.clone(),
+        weekend_admission: None,
+    }
+}
+
+// `FetchError` deliberately owns the complete provider proof so the durable
+// caller can persist an error without borrowing a page buffer. Boxing only these
+// private return sites would add indirection without shrinking the shared type.
+#[allow(clippy::result_large_err)]
+fn checked_ls_outcome(
+    request: &IngestionRequest,
+    tr: &str,
+    body: &Value,
+    page: &crate::ls_rest::IngestionPage,
+    cursor_after: String,
+    data: FetchedSeed,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    let mut proof = ls_proof(request, tr, body, page, &cursor_after);
+    let no_data = data.rows.is_empty() && data.skipped_rows.is_empty();
+    if page.payload.is_null() {
+        if proof.provider_code != "IGW40011" {
+            return Err(FetchError {
+                cause: format!("LS {tr} null response without provider no-data code"),
+                proof: Some(proof),
+            });
+        }
+    } else if !matches!(proof.provider_code.as_str(), "00000" | "00001" | "00136") {
+        return Err(FetchError {
+            cause: format!(
+                "LS {tr} provider error {}: {}",
+                proof.provider_code, proof.provider_message
+            ),
+            proof: Some(proof),
+        });
+    } else if proof.observed_out_blocks.len() != proof.expected_out_blocks.len() {
+        return Err(FetchError {
+            cause: format!(
+                "LS {tr} schema mismatch: expected {:?}, observed {:?}",
+                proof.expected_out_blocks, proof.observed_out_blocks
+            ),
+            proof: Some(proof),
+        });
+    }
+    if no_data {
+        let end_proof = EndProof::ProviderNoData {
+            provider_code: proof.provider_code.clone(),
+        };
+        if strip_continuation_key(&request.checkpoint.cursor).is_empty() {
+            return Ok(FetchOutcome::NoData { proof, end_proof });
+        }
+        return Ok(FetchOutcome::Complete {
+            rows: data,
+            proof,
+            end_proof,
+        });
+    }
+    if page.tr_cont.trim().eq_ignore_ascii_case("N") {
+        return Ok(FetchOutcome::Complete {
+            rows: data,
+            proof,
+            end_proof: EndProof::TrContN,
+        });
+    }
+    let cursor_value = strip_continuation_key(&cursor_after);
+    let primary_cursor = cursor_value.split(':').next().unwrap_or_default();
+    if crate::ls_rest::cursor_is_sentinel(primary_cursor) {
+        return Ok(FetchOutcome::Complete {
+            rows: data,
+            proof,
+            end_proof: EndProof::CursorSentinel {
+                cursor: primary_cursor.to_string(),
+            },
+        });
+    }
+    let old_cursor = strip_continuation_key(&request.checkpoint.cursor);
+    if cursor_value.is_empty() || cursor_value == old_cursor {
+        let cause = if cursor_value.is_empty() {
+            "cursor_missing"
+        } else {
+            "cursor_stalled"
+        };
+        proof.partial_resume_cursor = old_cursor.to_string();
+        return Err(FetchError {
+            cause: format!("LS {tr} {cause} after a non-empty page"),
+            proof: Some(proof),
+        });
+    }
+    proof.partial_resume_cursor = cursor_after.clone();
+    Ok(FetchOutcome::Partial {
+        rows: data,
+        resume_cursor: cursor_after,
+        cause: "provider_continuation".to_string(),
+        proof,
+    })
+}
+
+// Keep the same owned proof contract while range-finality is reclassified.
+#[allow(clippy::result_large_err)]
+fn complete_at_requested_range_floor(
+    outcome: FetchOutcome<FetchedSeed>,
+    required_start_date: Option<&str>,
+    oldest_page_date: Option<&str>,
+    checkpoint_oldest_date: Option<&str>,
+    had_prior_cursor: bool,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    let Some(required_start_date) = required_start_date else {
+        return Ok(outcome);
+    };
+    let oldest_observed_date = [oldest_page_date, checkpoint_oldest_date]
+        .into_iter()
+        .flatten()
+        .filter(|date| !date.is_empty())
+        .min();
+    let outcome = match outcome {
+        FetchOutcome::Complete {
+            rows,
+            mut proof,
+            end_proof,
+        } => {
+            proof.oldest_observed_date = oldest_observed_date.unwrap_or_default().to_string();
+            FetchOutcome::Complete {
+                rows,
+                proof,
+                end_proof,
+            }
+        }
+        FetchOutcome::NoData {
+            mut proof,
+            end_proof,
+        } => {
+            proof.oldest_observed_date = oldest_observed_date.unwrap_or_default().to_string();
+            FetchOutcome::NoData { proof, end_proof }
+        }
+        FetchOutcome::Partial {
+            rows,
+            resume_cursor,
+            cause,
+            mut proof,
+        } => {
+            proof.oldest_observed_date = oldest_observed_date.unwrap_or_default().to_string();
+            FetchOutcome::Partial {
+                rows,
+                resume_cursor,
+                cause,
+                proof,
+            }
+        }
+    };
+    if oldest_observed_date.is_some_and(|date| date > required_start_date)
+        || (had_prior_cursor && oldest_observed_date.is_none())
+    {
+        return match outcome {
+            FetchOutcome::Complete {
+                rows: _,
+                mut proof,
+                end_proof,
+            } => {
+                proof.end_proof = Some(end_proof);
+                Err(FetchError {
+                    cause: format!(
+                        "coverage_unattainable: provider ended at {} before requested {required_start_date}",
+                        oldest_observed_date.unwrap_or("unknown")
+                    ),
+                    proof: Some(proof),
+                })
+            }
+            FetchOutcome::NoData {
+                mut proof,
+                end_proof,
+            } => {
+                proof.end_proof = Some(end_proof);
+                Err(FetchError {
+                    cause: format!(
+                        "coverage_unattainable: provider ended at {} before requested {required_start_date}",
+                        oldest_observed_date.unwrap_or("unknown")
+                    ),
+                    proof: Some(proof),
+                })
+            }
+            other => Ok(other),
+        };
+    }
+    Ok(match (oldest_observed_date, outcome) {
+        (
+            Some(oldest_page_date),
+            FetchOutcome::Partial {
+                rows,
+                mut proof,
+                resume_cursor: _,
+                cause: _,
+            },
+        ) if oldest_page_date <= required_start_date => {
+            proof.partial_resume_cursor.clear();
+            FetchOutcome::Complete {
+                rows,
+                proof,
+                end_proof: EndProof::RequestedRangeCovered {
+                    required_start_date: required_start_date.to_string(),
+                    oldest_page_date: oldest_page_date.to_string(),
+                },
+            }
+        }
+        (_, other) => other,
+    })
+}
+
+fn request_range_date(
+    request: &IngestionRequest,
+    timestamp: Option<i64>,
+    clock: MarketClock,
+) -> Option<String> {
+    let instant = chrono::DateTime::from_timestamp(timestamp?, 0)?;
+    if request.request_source == "integrity_recollection" {
+        return Some(instant.format("%Y%m%d").to_string());
+    }
+    Some(match clock {
+        MarketClock::Kst => instant.with_timezone(&Seoul).format("%Y%m%d").to_string(),
+        MarketClock::NewYork => instant
+            .with_timezone(&New_York)
+            .format("%Y%m%d")
+            .to_string(),
+        MarketClock::Chicago => instant.with_timezone(&Chicago).format("%Y%m%d").to_string(),
+    })
+}
+
+pub(crate) fn equity_request_dates(
+    request: &IngestionRequest,
+    clock: MarketClock,
+) -> (String, String) {
+    let start = request_range_date(request, request.required_start_ts, clock)
+        .unwrap_or_else(|| date_floor_at(request.seed_depth_days, clock));
+    let end = request_range_date(request, request.required_end_ts, clock)
+        .unwrap_or_else(|| today_at(clock));
+    (start, end)
+}
+
+async fn fetch_domestic_equity(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    crate::candle_store::kis_pages::fetch_queue(state, request).await
+}
+
+async fn fetch_overseas_equity(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    let old_cursor = strip_continuation_key(request.checkpoint.cursor.trim());
+    let (cts_date, cts_aux) = cursor_pair(old_cursor);
+    let (start, end) = equity_request_dates(request, MarketClock::NewYork);
+    let exchange = crate::us_candle_store::exchcd_for_symbol(&state.data_root, &request.key.symbol)
+        .ok_or_else(|| anyhow!("US symbol is absent from canonical universe"))?;
+    let minute = request.key.timeframe.ends_with('m');
+    let (tr, body) = if minute {
+        let minutes = request
+            .key
+            .timeframe
+            .trim_end_matches('m')
+            .parse::<u32>()
+            .map_err(anyhow::Error::from)?;
+        (
+            "g3203",
+            json!({"g3203InBlock": {
+                "delaygb": "R",
+                "keysymbol": format!("{}{}", exchange, request.key.symbol),
+                "exchcd": exchange,
+                "symbol": request.key.symbol,
+                "ncnt": minutes,
+                "qrycnt": crate::ls_rest::OVERSEAS_CHART_PAGE_ROWS,
+                "comp_yn": "N",
+                "sdate": start,
+                "edate": end,
+                "cts_date": cts_date,
+                "cts_time": cts_aux,
+            }}),
+        )
+    } else {
+        (
+            "g3204",
+            json!({"g3204InBlock": {
+                "sujung": "Y",
+                "delaygb": "R",
+                "keysymbol": format!("{}{}", exchange, request.key.symbol),
+                "exchcd": exchange,
+                "symbol": request.key.symbol,
+                "gubun": crate::ls_rest::ls_period_gubun(&request.key.timeframe),
+                "qrycnt": crate::ls_rest::OVERSEAS_CHART_PAGE_ROWS,
+                "comp_yn": "N",
+                "sdate": start,
+                "edate": end,
+                "cts_date": cts_date,
+                "cts_info": cts_aux,
+            }}),
+        )
+    };
+    let admission = weekend_period_admission(state, request, &exchange, &start, &end).await?;
+    let page_result = match admission.as_ref() {
+        Some(admission) => {
+            ls(state)?
+                .call_ingestion_page_windowed(
+                    tr,
+                    body.clone(),
+                    &page_continuation_key(request),
+                    !old_cursor.is_empty(),
+                    admission.transport_window(),
+                )
+                .await
+        }
+        None => {
+            let continuation = page_continuation_key(request);
+            let fetch = ls(state)?.call_ingestion_page(
+                tr,
+                body.clone(),
+                &continuation,
+                !old_cursor.is_empty(),
+            );
+            // Same signed, task-local exception as canonical fetch_daily.
+            // N1 indices, UC-3 and minute/D requests do not acquire this scope.
+            if request.key.market == "us"
+                && matches!(exchange.as_str(), "81" | "82")
+                && matches!(request.key.timeframe.as_str(), "W" | "M" | "Y")
+            {
+                crate::ls_coordinator::us_equity_period_scope(fetch).await
+            } else {
+                fetch.await
+            }
+        }
+    };
+    let page = match page_result {
+        Ok(page) => page,
+        Err(error) => {
+            if let Some(admission) = &admission {
+                let _ = admission.retry(Utc::now().timestamp(), "ingestion_transport_failed");
+            }
+            return Err(error.into());
+        }
+    };
+    let mut provider_rows = if minute {
+        crate::ls_rest::parse_g3203_candles(&page.payload)
+    } else {
+        crate::ls_rest::parse_g3204_candles(&page.payload)
+    };
+    if minute {
+        let minutes = request
+            .key
+            .timeframe
+            .trim_end_matches('m')
+            .parse::<u32>()
+            .map_err(anyhow::Error::from)?;
+        crate::ls_overseas_chart::relabel_minute_bars_to_interval_start(
+            &mut provider_rows,
+            minutes,
+        );
+    }
+    let oldest_page_date = provider_rows
+        .iter()
+        .map(|row| row.local_date.clone())
+        .filter(|date| !date.is_empty())
+        .min();
+    let rows = crate::us_candle_store::settled_store_bars(
+        &provider_rows,
+        &request.key.timeframe,
+        Utc::now().timestamp(),
+    );
+    let block_name = format!("{tr}OutBlock");
+    let block = page.payload.get(&block_name).unwrap_or(&Value::Null);
+    let next = format!(
+        "{}:{}",
+        text(block, "cts_date"),
+        text(block, if minute { "cts_time" } else { "cts_info" })
+    )
+    .trim_matches(':')
+    .to_string();
+    let outcome = checked_ls_outcome(
+        request,
+        tr,
+        &body,
+        &page,
+        encode_cursor(&next, &page.tr_cont_key),
+        FetchedSeed {
+            rows,
+            skipped_rows: Vec::new(),
+            repaired_rows: Vec::new(),
+            raw_rows: Vec::new(),
+            resolved_symbol: request.key.symbol.clone(),
+        },
+    )
+    .map_err(|error| isolate_weekend_fetch_error(error, admission.as_ref()))?;
+    let outcome = complete_at_requested_range_floor(
+        outcome,
+        Some(&start),
+        oldest_page_date.as_deref(),
+        Some(&request.checkpoint.oldest_provider_date),
+        !old_cursor.is_empty(),
+    )
+    .map_err(|error| isolate_weekend_fetch_error(error, admission.as_ref()))?;
+    Ok(attach_weekend_admission(outcome, admission))
+}
+
+pub(super) fn complete_at_incremental_store_boundary(
+    request: &IngestionRequest,
+    outcome: FetchOutcome<FetchedSeed>,
+    store_to: Option<i64>,
+) -> FetchOutcome<FetchedSeed> {
+    let Some(store_to) = store_to else {
+        return outcome;
+    };
+    let matches_boundary = |timestamp: i64| {
+        if request.key.timeframe.ends_with('m') {
+            timestamp == store_to
+        } else if request.key.asset == "index_kr"
+            && matches!(request.key.timeframe.as_str(), "W" | "M" | "Y")
+        {
+            let bucket = |ts| chrono::DateTime::from_timestamp(ts, 0)
+                .map(|d| index_bucket_start(&request.key.timeframe, d.date_naive()));
+            bucket(timestamp) == bucket(store_to)
+        } else {
+            crate::candle_store::normalize_daily_ts(timestamp)
+                == crate::candle_store::normalize_daily_ts(store_to)
+        }
+    };
+    match outcome {
+        FetchOutcome::Partial {
+            rows,
+            mut proof,
+            resume_cursor,
+            cause,
+        } => {
+            let Some(matching_page_timestamp) = rows
+                .rows
+                .iter()
+                .find(|row| matches_boundary(row.ts))
+                .map(|row| row.ts)
+            else {
+                return FetchOutcome::Partial {
+                    rows,
+                    resume_cursor,
+                    cause,
+                    proof,
+                };
+            };
+            proof.partial_resume_cursor.clear();
+            FetchOutcome::Complete {
+                rows,
+                proof,
+                end_proof: EndProof::StoreBoundaryReached {
+                    store_to_timestamp: store_to,
+                    matching_page_timestamp,
+                },
+            }
+        }
+        other => other,
+    }
+}
+
+// U16 keeps store identifiers stable; only the private provider identifier changes.
+fn kis_index_code(symbol: &str) -> Result<&'static str> {
+    match symbol {
+        "001" => Ok("0001"),
+        "301" => Ok("1001"),
+        "101" => Ok("2001"),
+        _ => Err(anyhow!("unsupported domestic index {symbol}")),
+    }
+}
+
+// Historical closed buckets need no inference about today's trading calendar.
+// The current bucket uses the existing settlement/calendar authority; unknown
+// or forming buckets are never written. Dates remain UTC-midnight labels.
+fn index_period_closed(
+    root: &str,
+    period: &str,
+    date: NaiveDate,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    let today = now.with_timezone(&Seoul).date_naive();
+    let bucket = |d: NaiveDate| match period {
+        "W" => format!("{}-{:02}", d.iso_week().year(), d.iso_week().week()),
+        "M" => d.format("%Y-%m").to_string(),
+        "Y" => d.format("%Y").to_string(),
+        _ => d.format("%Y-%m-%d").to_string(),
+    };
+    if bucket(date) < bucket(today) {
+        return true;
+    }
+    date <= today
+        && crate::candle_due::BoundaryPlan::load(root, "J", "krx", date, now)
+            .decisions
+            .get(period)
+            .is_some_and(|d| d.is_due())
+}
+
+// Whole calendar buckets prevent a range-aggregating provider from returning
+// a silently truncated W/M/Y candle. The floor's partial bucket is excluded.
+pub(crate) fn index_bucket_start(period: &str, date: NaiveDate) -> NaiveDate {
+    match period {
+        "W" => date - chrono::Duration::days(i64::from(date.weekday().num_days_from_monday())),
+        "M" => date.with_day(1).unwrap(),
+        "Y" => NaiveDate::from_ymd_opt(date.year(), 1, 1).unwrap(),
+        _ => date,
+    }
+}
+
+pub(crate) fn index_next_bucket(period: &str, start: NaiveDate) -> NaiveDate {
+    match period {
+        "W" => start + chrono::Duration::weeks(1),
+        "M" => start.checked_add_months(chrono::Months::new(1)).unwrap(),
+        "Y" => start.checked_add_months(chrono::Months::new(12)).unwrap(),
+        _ => start.succ_opt().unwrap(),
+    }
+}
+
+async fn fetch_domestic_index(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    if request.key.market != "krx" {
+        return Err(anyhow!("unsupported domestic index market").into());
+    }
+    let symbol = kis_index_code(&request.key.symbol)?;
+    let period = request.key.timeframe.as_str();
+    let minutes = if period.ends_with('m') {
+        let n = period
+            .trim_end_matches('m')
+            .parse::<i64>()
+            .map_err(anyhow::Error::from)?;
+        if !(1..=240).contains(&n) {
+            return Err(anyhow!("unsupported KIS index interval").into());
+        }
+        Some(n)
+    } else {
+        if !matches!(period, "D" | "W" | "M" | "Y") {
+            return Err(anyhow!("unsupported KIS index period").into());
+        }
+        None
+    };
+    // A durable seed must retain its date range across midnight/restarts.
+    // Explicit consumer bounds take precedence; unbounded seeds use their
+    // immutable request creation day, not the clock of each dispatched page.
+    let end = match request_range_date(request, request.required_end_ts, MarketClock::Kst) {
+        Some(end) => end,
+        None => chrono::DateTime::parse_from_rfc3339(&request.created_at)
+            .map_err(anyhow::Error::from)?
+            .with_timezone(&Seoul)
+            .format("%Y%m%d")
+            .to_string(),
+    };
+    let requested_end = NaiveDate::parse_from_str(&end, "%Y%m%d").map_err(anyhow::Error::from)?;
+    let mut start = request_range_date(request, request.required_start_ts, MarketClock::Kst)
+        .unwrap_or_else(|| {
+            (requested_end - chrono::Duration::days(i64::from(request.seed_depth_days)))
+                .format("%Y%m%d")
+                .to_string()
+        });
+    let coordinate = format!("candle-store/index/krx/{period}/{}.csv", request.key.symbol);
+    if crate::candle_store::period_reset::receiving(&state.data_root, &coordinate)? { start = "19850101".into(); }
+    let floor = NaiveDate::parse_from_str(&start, "%Y%m%d").map_err(anyhow::Error::from)?;
+    let bucket_floor = index_bucket_start(period, floor);
+    let floor = if bucket_floor < floor {
+        index_next_bucket(period, bucket_floor)
+    } else {
+        floor
+    };
+    // Ask for the entire upper bucket too. Forming/unknown buckets are filtered
+    // below using settlement authority, regardless of the provider's date label.
+    let window_end = index_next_bucket(period, index_bucket_start(period, requested_end))
+        .pred_opt().unwrap();
+    if floor > window_end {
+        return Err(anyhow!("invalid KIS index date range").into());
+    }
+    // Prefix rejects an old LS cursor. No LS stage/cursor can complete a KIS walk.
+    let cursor = request.checkpoint.cursor.trim();
+    let page_end = if let Some(date) = cursor.strip_prefix("kis-index:") {
+        NaiveDate::parse_from_str(date, "%Y%m%d").map_err(anyhow::Error::from)?
+    } else {
+        if !cursor.is_empty() {
+            return Err(anyhow!("U16 legacy index cursor requires from-scratch restart").into());
+        }
+        window_end
+    };
+    if page_end < floor || page_end > window_end {
+        return Err(anyhow!("invalid KIS index cursor range").into());
+    }
+    let latest_bucket = index_bucket_start(period, page_end);
+    let earliest_bucket = match period {
+        "W" => latest_bucket - chrono::Duration::weeks(48),
+        "M" => latest_bucket.checked_sub_months(chrono::Months::new(48)).unwrap(),
+        "Y" => latest_bucket.checked_sub_months(chrono::Months::new(48 * 12)).unwrap(),
+        _ => page_end - chrono::Duration::days(48),
+    };
+    let page_start = floor.max(earliest_bucket);
+    if matches!(period, "W" | "M" | "Y")
+        && page_end != index_next_bucket(period, latest_bucket).pred_opt().unwrap()
+    {
+        return Err(anyhow!("invalid KIS index partial bucket cursor").into());
+    }
+    let mut query = vec![("period", period.to_string())];
+    if minutes.is_some() {
+        query.push(("past", "Y".into()));
+    } else {
+        query.push(("from", page_start.format("%Y%m%d").to_string()));
+        query.push(("to", page_end.format("%Y%m%d").to_string()));
+    }
+    let url = format!(
+        "{}/internal/candle-ingestion/domestic-index/{symbol}",
+        state.gateway_internal_url.trim_end_matches('/')
+    );
+    let response = state
+        .http
+        .get(&url)
+        .query(&query)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(anyhow::Error::from)?;
+    let status = response.status().as_u16();
+    let raw = response.text().await.map_err(anyhow::Error::from)?;
+    let envelope: Value = serde_json::from_str(&raw)?;
+    let tr = if minutes.is_some() {
+        "FHKUP03500200"
+    } else {
+        "FHKUP03500100"
+    };
+    let payload = &envelope["response"];
+    let mut proof = gateway_proof(
+        request,
+        "kis",
+        tr,
+        &url,
+        status,
+        &raw,
+        payload,
+        vec!["output2".into()],
+        if payload["output2"].is_array() {
+            vec!["output2".into()]
+        } else {
+            vec![]
+        },
+        text(payload, "rt_cd"),
+        text(payload, "msg1"),
+        "",
+    );
+    proof.request_hash = request_hash(
+        "kis",
+        tr,
+        &json!({"url":url,"query":query,"gateway_request":envelope["request"]}),
+        cursor,
+    );
+    if minutes.is_none() {
+        proof.request_date_start = page_start.format("%Y%m%d").to_string();
+        proof.request_date_end = page_end.format("%Y%m%d").to_string();
+    }
+    let parsed = (|| -> Result<(Vec<Candle>, Vec<Value>)> {
+        anyhow::ensure!(
+            (200..300).contains(&status),
+            "KIS index gateway status={status}"
+        );
+        let broker_raw = envelope["raw_response"]
+            .as_str()
+            .context("KIS index missing raw response")?;
+        anyhow::ensure!(
+            envelope["response_sha256"].as_str()
+                == Some(crate::candle_csv::sha(broker_raw.as_bytes()).as_str()),
+            "KIS index raw hash mismatch"
+        );
+        anyhow::ensure!(
+            serde_json::from_str::<Value>(broker_raw)? == *payload,
+            "KIS index raw payload mismatch"
+        );
+        anyhow::ensure!(
+            text(payload, "rt_cd") == "0"
+                && envelope["request"]["tr_id"] == tr
+                && envelope["request"]["query"]["FID_INPUT_ISCD"] == symbol,
+            "KIS index provider/identity mismatch"
+        );
+        anyhow::ensure!(
+            text(&payload["output1"], "bstp_cls_code") == symbol,
+            "KIS index response identity mismatch"
+        );
+        let raw_rows = payload["output2"]
+            .as_array()
+            .context("KIS index output2 missing")?;
+        anyhow::ensure!(
+            raw_rows.len()
+                <= if minutes.is_some() {
+                    102
+                } else if period == "D" {
+                    49
+                } else {
+                    50
+                },
+            "KIS index page exceeds official limit"
+        );
+        let mut rows = Vec::new();
+        let mut accepted_raw = Vec::new();
+        let now = Utc::now();
+        for raw_row in raw_rows {
+            let date = NaiveDate::parse_from_str(text(raw_row, "stck_bsop_date"), "%Y%m%d")?;
+            let ts = if let Some(n) = minutes {
+                let local = NaiveDateTime::parse_from_str(
+                    &format!(
+                        "{}{}",
+                        text(raw_row, "stck_bsop_date"),
+                        text(raw_row, "stck_cntg_hour")
+                    ),
+                    "%Y%m%d%H%M%S",
+                )?;
+                let ts = Seoul
+                    .from_local_datetime(&local)
+                    .single()
+                    .context("invalid KIS index time")?
+                    .timestamp();
+                // Conservative until P8 verifies the provider's minute label.
+                if ts + n * 60 > now.timestamp() {
+                    continue;
+                }
+                ts
+            } else {
+                // Every accepted label belongs to a fully requested bucket.
+                anyhow::ensure!(
+                    date <= page_end && date >= page_start,
+                    "KIS index date outside requested window"
+                );
+                if !index_period_closed(&state.data_root, period, date, now)
+                {
+                    continue;
+                }
+                date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+            };
+            let number = |field| -> Result<f64> {
+                let n = text(raw_row, field).replace(',', "").parse::<f64>()?;
+                anyhow::ensure!(n.is_finite(), "nonfinite KIS index value");
+                Ok(n)
+            };
+            rows.push(Candle::new(
+                ts,
+                number("bstp_nmix_oprc")?,
+                number("bstp_nmix_hgpr")?,
+                number("bstp_nmix_lwpr")?,
+                number("bstp_nmix_prpr")?,
+                number(if minutes.is_some() {
+                    "cntg_vol"
+                } else {
+                    "acml_vol"
+                })?,
+            ));
+            accepted_raw.push(raw_row.clone());
+        }
+        let mut paired: Vec<_> = rows.into_iter().zip(accepted_raw).collect();
+        paired.sort_by_key(|(row, _)| row.ts);
+        Ok(paired.into_iter().unzip())
+    })();
+    let (rows, raw_rows) = parsed.map_err(|error| FetchError {
+        cause: format!("{error:#}"),
+        proof: Some(proof.clone()),
+    })?;
+    // Attribute accepted candles to the exact broker bytes, like stock pages.
+    // Rejected envelopes above retain their gateway error evidence instead.
+    proof.raw_response = envelope["raw_response"].as_str().unwrap().to_owned();
+    proof.response_hash = crate::candle_csv::sha(proof.raw_response.as_bytes());
+    proof.oldest_observed_date = rows
+        .first()
+        .and_then(|r| chrono::DateTime::from_timestamp(r.ts, 0))
+        .map(|d| {
+            if minutes.is_some() {
+                d.with_timezone(&Seoul).format("%Y%m%d").to_string()
+            } else {
+                d.format("%Y%m%d").to_string()
+            }
+        })
+        .unwrap_or_default();
+    let data = FetchedSeed {
+        rows,
+        raw_rows,
+        skipped_rows: vec![],
+        repaired_rows: vec![],
+        resolved_symbol: request.key.symbol.clone(),
+    };
+    if minutes.is_some() {
+        proof.provider_message = "FHKUP03500200: past=Y, ETC=1, maximum 102, no continuation; historical extent/labels: P8 실측 이월".into();
+        let end_proof = EndProof::KisIndexMinuteWindow {
+            past_data_included: true,
+            max_rows: 102,
+            observed_rows: payload["output2"].as_array().map_or(0, Vec::len),
+            first_timestamp: data.rows.first().map(|r| r.ts),
+            last_timestamp: data.rows.last().map(|r| r.ts),
+        };
+        Ok(FetchOutcome::Complete {
+            rows: data,
+            proof,
+            end_proof,
+        })
+    } else if page_start == floor {
+        Ok(FetchOutcome::Complete {
+            rows: data,
+            proof,
+            end_proof: EndProof::KisIndexDateWindows {
+                required_start_date: start,
+                required_end_date: end,
+                final_window_end: page_end.format("%Y%m%d").to_string(),
+                max_rows: 50,
+            },
+        })
+    } else {
+        let next = format!(
+            "kis-index:{}",
+            page_start.pred_opt().unwrap().format("%Y%m%d")
+        );
+        proof.cursor_after = next.clone();
+        proof.partial_resume_cursor = next.clone();
+        Ok(FetchOutcome::Partial {
+            rows: data,
+            proof,
+            resume_cursor: next,
+            cause: "KIS index bounded date windows (no tr_cont)".into(),
+        })
+    }
+}
+
+async fn fetch_overseas_index(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    let old_cursor = request.checkpoint.cursor.trim();
+    let (cts_date, cts_time) = cursor_pair(strip_continuation_key(old_cursor));
+    let (jgbn, nmin) = crate::ls_rest::ls_overseas_index_query(&request.key.timeframe)
+        .ok_or_else(|| anyhow!("unsupported t3518 timeframe"))?;
+    let body = json!({"t3518InBlock": {
+        "kind": "S", "symbol": request.key.symbol, "cnt": 500,
+        "jgbn": jgbn, "nmin": nmin,
+        "cts_date": cts_date, "cts_time": cts_time
+    }});
+    let target = request_range_date(request, request.required_end_ts, MarketClock::NewYork)
+        .unwrap_or_else(|| today_at(MarketClock::NewYork));
+    let admission = weekend_period_admission(state, request, "regular", &target, &target).await?;
+    let page_result = match admission.as_ref() {
+        Some(admission) => {
+            ls(state)?
+                .call_ingestion_page_windowed(
+                    "t3518",
+                    body.clone(),
+                    &page_continuation_key(request),
+                    !old_cursor.is_empty(),
+                    admission.transport_window(),
+                )
+                .await
+        }
+        None => {
+            ls(state)?
+                .call_ingestion_page(
+                    "t3518",
+                    body.clone(),
+                    &page_continuation_key(request),
+                    !old_cursor.is_empty(),
+                )
+                .await
+        }
+    };
+    let page = match page_result {
+        Ok(page) => page,
+        Err(error) => {
+            if let Some(admission) = &admission {
+                let _ = admission.retry(Utc::now().timestamp(), "ingestion_transport_failed");
+            }
+            return Err(error.into());
+        }
+    };
+    let raw_rows = page
+        .payload
+        .get("t3518OutBlock1")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut rows = crate::ls_rest::parse_t3518_candles(&page.payload, &request.key.timeframe);
+    let repaired_rows = apply_t3518_classified_repairs(
+        &request.key.symbol,
+        &request.key.timeframe,
+        &page.payload,
+        &mut rows,
+    )?;
+    let block = page.payload.get("t3518OutBlock").unwrap_or(&Value::Null);
+    let next = format!("{}:{}", text(block, "cts_date"), text(block, "cts_time"))
+        .trim_matches(':')
+        .to_string();
+    let outcome = checked_ls_outcome(
+        request,
+        "t3518",
+        &body,
+        &page,
+        encode_cursor(&next, &page.tr_cont_key),
+        FetchedSeed {
+            rows,
+            skipped_rows: Vec::new(),
+            repaired_rows,
+            raw_rows,
+            resolved_symbol: request.key.symbol.clone(),
+        },
+    )
+    .map_err(|error| isolate_weekend_fetch_error(error, admission.as_ref()))?;
+    Ok(attach_weekend_admission(
+        complete_at_incremental_store_boundary(
+            request,
+            outcome,
+            if old_cursor.is_empty() {
+                crate::candle_ingestion::incremental_index_store_boundary(&state.data_root, request)
+            } else {
+                None
+            },
+        ),
+        admission,
+    ))
+}
+
+async fn fetch_domestic_derivative(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    let resolved = if request.checkpoint.resolved_symbol.is_empty() {
+        let master = ls(state)?
+            .call_ingestion_page("t9943", json!({"t9943InBlock":{"gubun":""}}), "", false)
+            .await?;
+        master
+            .payload
+            .get("t9943OutBlock")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .map(|row| text(row, "shcode").to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| anyhow!("t9943 returned no KOSPI200 future contract"))?
+    } else {
+        request.checkpoint.resolved_symbol.clone()
+    };
+    let old_cursor = strip_continuation_key(&request.checkpoint.cursor);
+    let (cts_date, cts_time) = cursor_pair(old_cursor);
+    let (tr, body) = if request.key.timeframe.ends_with('m') {
+        let minutes = request
+            .key
+            .timeframe
+            .trim_end_matches('m')
+            .parse::<u32>()
+            .map_err(anyhow::Error::from)?;
+        (
+            "t8465",
+            json!({"t8465InBlock": {
+                "shcode": resolved, "ncnt": minutes, "qrycnt": 500, "nday": "0",
+                "sdate": date_floor_at(request.seed_depth_days, MarketClock::Kst), "stime": "",
+                "edate": today_at(MarketClock::Kst), "etime": "", "cts_date": cts_date,
+                "cts_time": cts_time, "comp_yn": "N"
+            }}),
+        )
+    } else {
+        let gubun = match request.key.timeframe.as_str() {
+            "W" => "3",
+            "M" => "4",
+            _ => "2",
+        };
+        (
+            "t8466",
+            json!({"t8466InBlock": {
+                "shcode": resolved, "gubun": gubun, "qrycnt": 500,
+                "sdate": date_floor_at(request.seed_depth_days, MarketClock::Kst),
+                "edate": today_at(MarketClock::Kst),
+                "cts_date": cts_date, "comp_yn": "N"
+            }}),
+        )
+    };
+    let page = ls(state)?
+        .call_ingestion_page(
+            tr,
+            body.clone(),
+            &page_continuation_key(request),
+            !old_cursor.is_empty(),
+        )
+        .await?;
+    let rows = parse_derivative_page(&page.payload, tr, &request.key.timeframe, MarketClock::Kst);
+    let block = page
+        .payload
+        .get(format!("{tr}OutBlock"))
+        .unwrap_or(&Value::Null);
+    let next = if request.key.timeframe.ends_with('m') {
+        format!("{}:{}", text(block, "cts_date"), text(block, "cts_time"))
+    } else {
+        text(block, "cts_date").to_string()
+    };
+    let next = next.trim_matches(':').to_string();
+    checked_ls_outcome(
+        request,
+        tr,
+        &body,
+        &page,
+        encode_cursor(&next, &page.tr_cont_key),
+        FetchedSeed {
+            rows,
+            skipped_rows: Vec::new(),
+            repaired_rows: Vec::new(),
+            raw_rows: Vec::new(),
+            resolved_symbol: resolved,
+        },
+    )
+}
+
+async fn fetch_overseas_derivative(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    let product = if request.key.symbol.contains("NQ") {
+        "NQ"
+    } else {
+        "ES"
+    };
+    let resolved = if request.checkpoint.resolved_symbol.is_empty() {
+        cme_front_month(product, Utc::now())
+    } else {
+        request.checkpoint.resolved_symbol.clone()
+    };
+    let old_cursor = strip_continuation_key(&request.checkpoint.cursor);
+    let (cts_date, cts_time) = cursor_pair(old_cursor);
+    let (tr, body) = if request.key.timeframe.ends_with('m') {
+        let minutes = request
+            .key
+            .timeframe
+            .trim_end_matches('m')
+            .parse::<u32>()
+            .map_err(anyhow::Error::from)?;
+        (
+            "o3103",
+            json!({"o3103InBlock": {
+                "shcode": resolved, "ncnt": minutes, "readcnt": 500,
+                "cts_date": cts_date, "cts_time": cts_time
+            }}),
+        )
+    } else {
+        let gubun = match request.key.timeframe.as_str() {
+            "W" => "1",
+            "M" => "2",
+            _ => "0",
+        };
+        (
+            "o3108",
+            json!({"o3108InBlock": {
+                "shcode": resolved, "gubun": gubun, "qrycnt": 500,
+                "sdate": date_floor_at(request.seed_depth_days, MarketClock::Chicago),
+                "edate": today_at(MarketClock::Chicago),
+                "cts_date": cts_date
+            }}),
+        )
+    };
+    let page = ls(state)?
+        .call_ingestion_page(
+            tr,
+            body.clone(),
+            &page_continuation_key(request),
+            !old_cursor.is_empty(),
+        )
+        .await?;
+    let rows = parse_derivative_page(
+        &page.payload,
+        tr,
+        &request.key.timeframe,
+        MarketClock::Chicago,
+    );
+    let block = page
+        .payload
+        .get(format!("{tr}OutBlock"))
+        .unwrap_or(&Value::Null);
+    let next = if request.key.timeframe.ends_with('m') {
+        format!("{}:{}", text(block, "cts_date"), text(block, "cts_time"))
+    } else {
+        text(block, "cts_date").to_string()
+    };
+    let next = next.trim_matches(':').to_string();
+    checked_ls_outcome(
+        request,
+        tr,
+        &body,
+        &page,
+        encode_cursor(&next, &page.tr_cont_key),
+        FetchedSeed {
+            rows,
+            skipped_rows: Vec::new(),
+            repaired_rows: Vec::new(),
+            raw_rows: Vec::new(),
+            resolved_symbol: resolved,
+        },
+    )
+}
+
+async fn fetch_bond_security(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    let url = format!(
+        "{}/internal/candle-ingestion/bond-security/{}",
+        state.gateway_internal_url.trim_end_matches('/'),
+        request.key.symbol
+    );
+    let response = state
+        .http
+        .get(&url)
+        .send()
+        .await
+        .map_err(anyhow::Error::from)?;
+    let status = response.status().as_u16();
+    let raw = response.text().await.map_err(anyhow::Error::from)?;
+    let payload: Value = serde_json::from_str(&raw)?;
+    let mut proof = gateway_proof(
+        request,
+        "kis",
+        "FHKBJ773701C0",
+        &url,
+        status,
+        &raw,
+        &payload,
+        vec!["output|output2".to_string()],
+        if payload.get("output").is_some() || payload.get("output2").is_some() {
+            vec!["output|output2".to_string()]
+        } else {
+            Vec::new()
+        },
+        text(&payload, "rt_cd"),
+        text(&payload, "msg1"),
+        "provider_end",
+    );
+    if !(200..300).contains(&status)
+        || proof.provider_code != "0"
+        || proof.observed_out_blocks.is_empty()
+    {
+        return Err(FetchError {
+            cause: format!(
+                "KIS bond chart invalid response: status={status} rt_cd={} expected output/output2",
+                proof.provider_code
+            ),
+            proof: Some(proof),
+        });
+    }
+    let parsed = parse_bond_security(&payload);
+    if parsed.rows.is_empty() {
+        proof.rows_quarantined = parsed.skipped_rows.len() as u64;
+        return Ok(FetchOutcome::NoData {
+            proof,
+            end_proof: EndProof::ProviderNoData {
+                provider_code: "0".to_string(),
+            },
+        });
+    }
+    Ok(FetchOutcome::Complete {
+        rows: FetchedSeed {
+            rows: parsed.rows,
+            skipped_rows: parsed.skipped_rows,
+            repaired_rows: Vec::new(),
+            raw_rows: Vec::new(),
+            resolved_symbol: request.key.symbol.clone(),
+        },
+        proof,
+        end_proof: EndProof::SinglePageContract,
+    })
+}
+
+async fn fetch_bond_yield(
+    state: &EngineState,
+    request: &IngestionRequest,
+) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
+    let before = strip_continuation_key(&request.checkpoint.cursor);
+    let mut url = format!(
+        "{}/internal/candle-ingestion/bond-yield/{}?count=200",
+        state.gateway_internal_url.trim_end_matches('/'),
+        request.key.symbol
+    );
+    if !before.is_empty() {
+        url.push_str("&before=");
+        url.push_str(before);
+    }
+    let response = state
+        .http
+        .get(&url)
+        .send()
+        .await
+        .map_err(anyhow::Error::from)?;
+    let status = response.status().as_u16();
+    let raw = response.text().await.map_err(anyhow::Error::from)?;
+    let payload: Value = serde_json::from_str(&raw)?;
+    let parsed = parse_bond_yield(&payload);
+    let next =
+        find_text_recursive(&payload, &["nextBefore", "next_before", "before"]).unwrap_or_default();
+    let mut proof = gateway_proof(
+        request,
+        "toss",
+        "MARKET_INDICATOR_CHART",
+        &url,
+        status,
+        &raw,
+        &payload,
+        vec!["payload.candles".to_string()],
+        if find_candle_array(&payload).is_some() {
+            vec!["payload.candles".to_string()]
+        } else {
+            Vec::new()
+        },
+        "success",
+        "",
+        &next,
+    );
+    if !(200..300).contains(&status) || proof.observed_out_blocks.is_empty() {
+        return Err(FetchError {
+            cause: format!(
+                "Toss bond-yield invalid response: status={status} expected candle array"
+            ),
+            proof: Some(proof),
+        });
+    }
+    let data = FetchedSeed {
+        rows: parsed.rows,
+        skipped_rows: parsed.skipped_rows,
+        repaired_rows: Vec::new(),
+        raw_rows: Vec::new(),
+        resolved_symbol: request.key.symbol.clone(),
+    };
+    if parsed.provider_row_count == 0 {
+        return Ok(FetchOutcome::NoData {
+            proof,
+            end_proof: EndProof::ProviderNoData {
+                provider_code: "success".to_string(),
+            },
+        });
+    }
+    if !next.is_empty() && next != before {
+        proof.partial_resume_cursor = next.clone();
+        return Ok(FetchOutcome::Partial {
+            rows: data,
+            resume_cursor: next,
+            cause: "provider_continuation".to_string(),
+            proof,
+        });
+    }
+    if parsed.provider_row_count < 200 {
+        return Ok(FetchOutcome::Complete {
+            rows: data,
+            proof,
+            end_proof: EndProof::ShortPage {
+                rows: parsed.provider_row_count,
+                requested: 200,
+            },
+        });
+    }
+    proof.partial_resume_cursor = before.to_string();
+    Err(FetchError {
+        cause: if next.is_empty() {
+            "Toss bond-yield cursor missing after a full page".to_string()
+        } else {
+            "Toss bond-yield cursor stalled after a full page".to_string()
+        },
+        proof: Some(proof),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gateway_proof(
+    request: &IngestionRequest,
+    provider: &str,
+    endpoint_tr: &str,
+    url: &str,
+    status: u16,
+    raw: &str,
+    _payload: &Value,
+    expected_out_blocks: Vec<String>,
+    observed_out_blocks: Vec<String>,
+    provider_code: &str,
+    provider_message: &str,
+    cursor_after: &str,
+) -> ProviderProof {
+    let request_doc = json!({"method":"GET", "url":url});
+    let timestamp_date = |value: Option<i64>| {
+        value
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            .map(|at| at.date_naive().format("%Y%m%d").to_string())
+            .unwrap_or_default()
+    };
+    ProviderProof {
+        provider: provider.to_string(),
+        endpoint_tr: endpoint_tr.to_string(),
+        request_date_start: timestamp_date(request.required_start_ts),
+        request_date_end: timestamp_date(request.required_end_ts),
+        cursor_before: request.checkpoint.cursor.clone(),
+        cursor_after: cursor_after.to_string(),
+        expected_out_blocks,
+        observed_out_blocks,
+        http_status: status,
+        provider_code: provider_code.to_string(),
+        provider_message: provider_message.to_string(),
+        response_at: Utc::now().to_rfc3339(),
+        request_hash: request_hash(
+            provider,
+            endpoint_tr,
+            &request_doc,
+            &request.checkpoint.cursor,
+        ),
+        raw_response_ref: String::new(),
+        response_hash: hex::encode(Sha256::digest(raw.as_bytes())),
+        retry_count: 0,
+        rows_written: 0,
+        rows_quarantined: 0,
+        partial_resume_cursor: String::new(),
+        end_proof: None,
+        raw_response: raw.to_string(),
+        ..ProviderProof::default()
+    }
+}
+
+fn page_continuation_key(request: &IngestionRequest) -> String {
+    request
+        .checkpoint
+        .cursor
+        .split_once('|')
+        .map(|(_, key)| key.to_string())
+        .unwrap_or_default()
+}
+
+fn strip_continuation_key(cursor: &str) -> &str {
+    cursor
+        .split_once('|')
+        .map(|(cursor, _)| cursor)
+        .unwrap_or(cursor)
+}
+
+fn encode_cursor(cursor: &str, continuation_key: &str) -> String {
+    if continuation_key.is_empty() {
+        cursor.to_string()
+    } else {
+        format!("{cursor}|{continuation_key}")
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MarketClock {
+    Kst,
+    NewYork,
+    Chicago,
+}
+
+fn parse_derivative_page(
+    payload: &Value,
+    tr: &str,
+    timeframe: &str,
+    clock: MarketClock,
+) -> Vec<Candle> {
+    let block = format!("{tr}OutBlock1");
+    let Some(rows) = payload.get(block).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let intraday = timeframe.ends_with('m');
+    let mut out = rows
+        .iter()
+        .filter_map(|row| {
+            let date = text(row, "date");
+            let time = text(row, "time");
+            let ts = if intraday {
+                parse_market_datetime(date, time, clock)
+            } else {
+                parse_daily_date(date)
+            };
+            (ts > 0).then(|| {
+                Candle::new(
+                    ts,
+                    num(row, &["open", "openprice"]),
+                    num(row, &["high", "highprice"]),
+                    num(row, &["low", "lowprice"]),
+                    num(row, &["close", "price", "closeprice"]),
+                    num(row, &["jdiff_vol", "volume", "cvolume"]),
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    out.sort_by_key(|row| row.ts);
+    out.dedup_by_key(|row| row.ts);
+    out
+}
+
+fn parse_market_datetime(date: &str, time: &str, clock: MarketClock) -> i64 {
+    let time = time.get(..6).unwrap_or(time);
+    let Ok(naive) = NaiveDateTime::parse_from_str(&format!("{date}{time}"), "%Y%m%d%H%M%S") else {
+        return 0;
+    };
+    match clock {
+        MarketClock::Kst => crate::candle::kst_naive_to_epoch(naive),
+        MarketClock::NewYork => New_York
+            .from_local_datetime(&naive)
+            .single()
+            .map(|value| value.timestamp())
+            .unwrap_or(0),
+        MarketClock::Chicago => Chicago
+            .from_local_datetime(&naive)
+            .single()
+            .map(|value| value.timestamp())
+            .unwrap_or(0),
+    }
+}
+
+fn parse_daily_date(date: &str) -> i64 {
+    NaiveDate::parse_from_str(date, "%Y%m%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|value| value.and_utc().timestamp())
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+struct ParsedBondSecurity {
+    rows: Vec<Candle>,
+    skipped_rows: Vec<ProviderRowSkip>,
+}
+
+fn strict_num(value: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|key| match value.get(*key) {
+        Some(Value::String(value)) => value.trim().parse::<f64>().ok(),
+        Some(Value::Number(value)) => value.as_f64(),
+        _ => None,
+    })
+}
+
+fn is_kis_bond_no_trade_snapshot(row: &Value) -> bool {
+    let fields = ["bond_oprc", "bond_hgpr", "bond_lwpr", "acml_vol"];
+    let values = fields
+        .iter()
+        .map(|field| strict_num(row, &[*field]))
+        .collect::<Option<Vec<_>>>();
+    values.is_some_and(|values| values.into_iter().all(|value| value <= 0.0))
+        && strict_num(row, &["bond_prpr"]).is_some_and(|value| value > 0.0)
+}
+
+fn parse_bond_security(payload: &Value) -> ParsedBondSecurity {
+    let rows = payload
+        .get("output2")
+        .or_else(|| payload.get("output"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut candles = Vec::with_capacity(rows.len());
+    let mut skipped_rows = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        if is_kis_bond_no_trade_snapshot(row) {
+            skipped_rows.push(ProviderRowSkip {
+                index,
+                kind: ProviderSkipKind::KisBondNoTradeSnapshot,
+                raw: row.clone(),
+            });
+            continue;
+        }
+        if let Some(candle) = {
+            let ts = parse_daily_date(text(row, "stck_bsop_date"));
+            (ts > 0).then(|| {
+                Candle::new(
+                    ts,
+                    num(row, &["bond_oprc"]),
+                    num(row, &["bond_hgpr"]),
+                    num(row, &["bond_lwpr"]),
+                    num(row, &["bond_prpr"]),
+                    num(row, &["acml_vol"]),
+                )
+            })
+        } {
+            candles.push(candle);
+        }
+    }
+    candles.sort_by_key(|row| row.ts);
+    candles.dedup_by_key(|row| row.ts);
+    ParsedBondSecurity {
+        rows: candles,
+        skipped_rows,
+    }
+}
+
+#[derive(Debug)]
+struct ParsedBondYield {
+    rows: Vec<Candle>,
+    skipped_rows: Vec<ProviderRowSkip>,
+    provider_row_count: usize,
+}
+
+fn is_non_market_zero_padding(row: &Value) -> bool {
+    [
+        &["openPrice", "open"][..],
+        &["highPrice", "high"][..],
+        &["lowPrice", "low"][..],
+        &["closePrice", "close"][..],
+    ]
+    .into_iter()
+    .all(|keys| strict_num(row, keys).is_some_and(|value| value.is_finite() && value <= 0.0))
+}
+
+fn parse_bond_yield(payload: &Value) -> ParsedBondYield {
+    let arrays = find_candle_array(payload).unwrap_or_default();
+    let provider_row_count = arrays.len();
+    let mut skipped_rows = Vec::new();
+    let mut rows = arrays
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            if is_non_market_zero_padding(row) {
+                skipped_rows.push(ProviderRowSkip {
+                    index,
+                    kind: ProviderSkipKind::NonMarketZeroPadding,
+                    raw: row.clone(),
+                });
+                return None;
+            }
+            let raw_ts = row.get("timestamp").or_else(|| row.get("time"));
+            let ts = match raw_ts {
+                Some(Value::Number(number)) => number.as_i64().map(|value| {
+                    if value > 10_000_000_000 {
+                        value / 1000
+                    } else {
+                        value
+                    }
+                }),
+                Some(Value::String(value)) => value
+                    .parse::<i64>()
+                    .ok()
+                    .map(|value| {
+                        if value > 10_000_000_000 {
+                            value / 1000
+                        } else {
+                            value
+                        }
+                    })
+                    .or_else(|| {
+                        chrono::DateTime::parse_from_rfc3339(value)
+                            .ok()
+                            .map(|value| value.timestamp())
+                    }),
+                _ => None,
+            }?;
+            Some(Candle::new(
+                crate::candle_store::normalize_daily_ts(ts),
+                num(row, &["openPrice", "open"]),
+                num(row, &["highPrice", "high"]),
+                num(row, &["lowPrice", "low"]),
+                num(row, &["closePrice", "close"]),
+                num(row, &["volume"]),
+            ))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|row| row.ts);
+    rows.dedup_by_key(|row| row.ts);
+    ParsedBondYield {
+        rows,
+        skipped_rows,
+        provider_row_count,
+    }
+}
+
+fn find_candle_array(value: &Value) -> Option<Vec<Value>> {
+    match value {
+        Value::Object(map) => {
+            for key in ["candles", "items", "data"] {
+                if let Some(rows) = map.get(key).and_then(Value::as_array) {
+                    return Some(rows.clone());
+                }
+            }
+            map.values().find_map(find_candle_array)
+        }
+        _ => None,
+    }
+}
+
+fn find_text_recursive(value: &Value, keys: &[&str]) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for key in keys {
+                if let Some(value) = map.get(*key) {
+                    if let Some(text) = value.as_str().filter(|value| !value.trim().is_empty()) {
+                        return Some(text.trim().to_string());
+                    }
+                    if let Some(number) = value.as_i64() {
+                        return Some(number.to_string());
+                    }
+                }
+            }
+            map.values()
+                .find_map(|value| find_text_recursive(value, keys))
+        }
+        _ => None,
+    }
+}
+
+fn cme_front_month(product: &str, now: chrono::DateTime<Utc>) -> String {
+    let local_date = now.with_timezone(&Chicago).date_naive();
+    let mut year = local_date.year();
+    let mut month = [3u32, 6, 9, 12]
+        .into_iter()
+        .find(|month| *month >= local_date.month())
+        .unwrap_or_else(|| {
+            year += 1;
+            3
+        });
+    let expiry = third_friday(year, month);
+    if local_date >= expiry - chrono::Duration::days(8) {
+        (year, month) = match month {
+            3 => (year, 6),
+            6 => (year, 9),
+            9 => (year, 12),
+            _ => (year + 1, 3),
+        };
+    }
+    let month_code = match month {
+        3 => 'H',
+        6 => 'M',
+        9 => 'U',
+        _ => 'Z',
+    };
+    format!("{product}{month_code}{:02}", year % 100)
+}
+
+fn third_friday(year: i32, month: u32) -> NaiveDate {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
+    let offset =
+        (Weekday::Fri.num_days_from_monday() + 7 - first.weekday().num_days_from_monday()) % 7;
+    first + chrono::Duration::days((offset + 14) as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::candle_ingestion::{Checkpoint, IngestionKey, RequestState};
+
+    fn incremental_index_request() -> IngestionRequest {
+        IngestionRequest {
+            request_id: "test-index-us-D".into(),
+            key: IngestionKey {
+                asset: "index_us".into(),
+                market: "us".into(),
+                symbol: "SPX".into(),
+                timeframe: "D".into(),
+            },
+            source: "ls".into(),
+            request_source: "consumer_store_miss".into(),
+            seed_depth_days: 30,
+            required_start_ts: Some(100),
+            required_end_ts: Some(400),
+            resolver: None,
+            state: RequestState::Running,
+            attempt: 1,
+            progress_percent: 0,
+            checkpoint: Checkpoint::default(),
+            error: None,
+            restarted_from: None,
+            created_at: "2026-09-04T00:00:00Z".into(),
+            updated_at: "2026-09-04T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn p5i_index_forming_periods_are_not_stored() {
+        let now = Seoul
+            .with_ymd_and_hms(2026, 9, 3, 10, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = now.with_timezone(&Seoul).date_naive();
+        for period in ["D", "W", "M", "Y"] {
+            assert!(!index_period_closed(
+                "/nonexistent-p5i-calendar",
+                period,
+                today,
+                now
+            ));
+            assert!(index_period_closed(
+                "/nonexistent-p5i-calendar",
+                period,
+                NaiveDate::from_ymd_opt(2025, 1, 1).unwrap(),
+                now
+            ));
+        }
+        assert_eq!(kis_index_code("001").unwrap(), "0001");
+        assert_eq!(kis_index_code("301").unwrap(), "1001");
+        assert_eq!(kis_index_code("101").unwrap(), "2001");
+        assert!(kis_index_code("201").is_err());
+    }
+
+    // Opus I2 through the actual N1 fetcher and signed coordinator transport.
+    #[tokio::test]
+    async fn cal0i_fix1_n1_us_equity_period_reaches_transport_without_window() {
+        let root = std::env::temp_dir().join(format!("cal0i-fix1-n1-{}", std::process::id()));
+        let root = root.to_str().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        let path = crate::us_candle_store::manifest_path(root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            serde_json::to_vec(&json!([
+                {"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":true,"source":[]},
+                {"symbol":"IBM","exchcd":"81","exchange":"NYS","active":true,"source":[]}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let requests = seen.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                requests.lock().unwrap().push(request.clone());
+                let tr = request["tr"].as_str().unwrap();
+                let date = &request["body"][format!("{tr}InBlock")]["sdate"];
+                axum::Json(json!({"request_id":request["request_id"],"tr":tr,"status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000",(format!("{tr}OutBlock")):{"cts_date":"","cts_info":"","cts_time":""},(format!("{tr}OutBlock1")):[{"date":date,"time":"093000","open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"}]},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
+                "http://{address}"
+            ))),
+            candle_ingestion: std::sync::Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+
+            backtest_jobs: crate::backtester::JobStore::new(),
+
+        };
+        for symbol in ["AAPL", "IBM"] {
+            for timeframe in ["W", "M", "Y", "D", "1m"] {
+                let mut request = incremental_index_request();
+                request.key.asset = "equity_us".into();
+                request.key.symbol = symbol.into();
+                request.key.timeframe = timeframe.into();
+                request.required_start_ts = Some(1_758_758_400);
+                request.required_end_ts = Some(1_790_294_400);
+                let outcome = fetch(&state, &request).await;
+                assert!(outcome.is_ok(), "N1 {symbol}/{timeframe}: {outcome:?}");
+                let wire = seen.lock().unwrap().last().unwrap().clone();
+                assert_eq!(
+                    wire["confirmed_us_equity_period"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    matches!(timeframe, "W" | "M" | "Y")
+                );
+                assert!(wire["execution_window"].is_null());
+            }
+        }
+        assert_eq!(seen.lock().unwrap().len(), 10);
+        assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(root)
+            .unwrap()
+            .snapshot()
+            .is_empty());
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn fetched_seed(timestamps: &[i64]) -> FetchedSeed {
+        FetchedSeed {
+            rows: timestamps
+                .iter()
+                .map(|ts| Candle::new(*ts, 1.0, 1.0, 1.0, 1.0, 1.0))
+                .collect(),
+            skipped_rows: Vec::new(),
+            repaired_rows: Vec::new(),
+            raw_rows: Vec::new(),
+            resolved_symbol: "SPX".into(),
+        }
+    }
+
+    #[test]
+    fn incremental_index_stops_only_on_the_exact_store_boundary() {
+        let request = incremental_index_request();
+        let partial = |timestamps: &[i64]| FetchOutcome::Partial {
+            rows: fetched_seed(timestamps),
+            resume_cursor: "older-page".into(),
+            cause: "provider_continuation".into(),
+            proof: ProviderProof {
+                partial_resume_cursor: "older-page".into(),
+                ..ProviderProof::default()
+            },
+        };
+
+        let matched = complete_at_incremental_store_boundary(
+            &request,
+            partial(&[4 * 86_400, 3 * 86_400, 2 * 86_400]),
+            Some(2 * 86_400),
+        );
+        match matched {
+            FetchOutcome::Complete {
+                proof,
+                end_proof:
+                    EndProof::StoreBoundaryReached {
+                        store_to_timestamp,
+                        matching_page_timestamp,
+                    },
+                ..
+            } => {
+                assert_eq!(store_to_timestamp, 2 * 86_400);
+                assert_eq!(matching_page_timestamp, 2 * 86_400);
+                assert!(proof.partial_resume_cursor.is_empty());
+            }
+            other => panic!("store boundary match must complete: {other:?}"),
+        }
+
+        assert!(matches!(
+            complete_at_incremental_store_boundary(
+                &request,
+                partial(&[4 * 86_400, 3 * 86_400]),
+                Some(2 * 86_400),
+            ),
+            FetchOutcome::Partial { .. }
+        ));
+    }
+
+    #[test]
+    fn bounded_recollection_completes_only_after_crossing_the_requested_floor() {
+        let partial = || FetchOutcome::Partial {
+            rows: fetched_seed(&[1]),
+            resume_cursor: "older-page".into(),
+            cause: "provider_continuation".into(),
+            proof: ProviderProof {
+                partial_resume_cursor: "older-page".into(),
+                ..ProviderProof::default()
+            },
+        };
+        match complete_at_requested_range_floor(
+            partial(),
+            Some("20260805"),
+            Some("20260805"),
+            None,
+            false,
+        )
+        .unwrap()
+        {
+            FetchOutcome::Complete {
+                proof,
+                end_proof:
+                    EndProof::RequestedRangeCovered {
+                        required_start_date,
+                        oldest_page_date,
+                    },
+                ..
+            } => {
+                assert_eq!(required_start_date, "20260805");
+                assert_eq!(oldest_page_date, "20260805");
+                assert!(proof.partial_resume_cursor.is_empty());
+            }
+            other => panic!("requested floor must complete: {other:?}"),
+        }
+        assert!(matches!(
+            complete_at_requested_range_floor(
+                partial(),
+                Some("20260805"),
+                Some("20260806"),
+                None,
+                false,
+            )
+            .unwrap(),
+            FetchOutcome::Partial { .. }
+        ));
+        assert!(matches!(
+            complete_at_requested_range_floor(partial(), None, Some("20260805"), None, false,)
+                .unwrap(),
+            FetchOutcome::Partial { .. }
+        ));
+        let ended_too_shallow = complete_at_requested_range_floor(
+            FetchOutcome::Complete {
+                rows: fetched_seed(&[1]),
+                proof: ProviderProof::default(),
+                end_proof: EndProof::TrContN,
+            },
+            Some("20260805"),
+            Some("20260806"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(ended_too_shallow.cause.contains("coverage_unattainable"));
+        assert!(ended_too_shallow
+            .proof
+            .and_then(|proof| proof.end_proof)
+            .is_some());
+
+        let ended_empty_after_a_shallow_prefix = complete_at_requested_range_floor(
+            FetchOutcome::NoData {
+                proof: ProviderProof::default(),
+                end_proof: EndProof::ProviderNoData {
+                    provider_code: "00000".into(),
+                },
+            },
+            Some("20260805"),
+            None,
+            Some("20260806"),
+            true,
+        )
+        .unwrap_err();
+        assert!(ended_empty_after_a_shallow_prefix
+            .cause
+            .contains("coverage_unattainable"));
+    }
+
+    #[test]
+    fn derivative_adapters_cover_every_checked_tr_family() {
+        for (tr, clock) in [
+            ("t2216", MarketClock::Kst),
+            ("t8461", MarketClock::Kst),
+            ("t8464", MarketClock::Kst),
+            ("t8465", MarketClock::Kst),
+            ("t8466", MarketClock::Kst),
+            ("o3103", MarketClock::Chicago),
+            ("o3108", MarketClock::Chicago),
+            ("o3117", MarketClock::Chicago),
+            ("o3139", MarketClock::Chicago),
+        ] {
+            let payload = json!({format!("{tr}OutBlock1"): [{
+                "date":"20260901", "time":"090000", "open":"10",
+                "high":"12", "low":"9", "close":"11", "volume":"3"
+            }]});
+            let rows = parse_derivative_page(&payload, tr, "1m", clock);
+            assert_eq!(rows.len(), 1, "{tr}");
+            assert!(rows[0].ts > 0, "{tr}");
+        }
+    }
+
+    #[test]
+    fn cme_front_month_uses_chicago_roll_window() {
+        let before = Utc.with_ymd_and_hms(2026, 9, 1, 12, 0, 0).unwrap();
+        let roll = Utc.with_ymd_and_hms(2026, 9, 11, 12, 0, 0).unwrap();
+        assert_eq!(cme_front_month("NQ", before), "NQU26");
+        assert_eq!(cme_front_month("NQ", roll), "NQZ26");
+    }
+
+    #[test]
+    fn bond_parsers_preserve_provider_ohlcv_without_coercion() {
+        let kis = json!({"output2":[{
+            "stck_bsop_date":"20260901", "bond_oprc":"100", "bond_hgpr":"101",
+            "bond_lwpr":"99", "bond_prpr":"100.5", "acml_vol":"7"
+        }]});
+        assert_eq!(parse_bond_security(&kis).rows[0].close, 100.5);
+        let toss = json!({"payload":{"result":{"candles":[{
+            "timestamp":"2026-09-01T00:00:00Z", "openPrice":3.0,
+            "highPrice":3.2, "lowPrice":2.9, "closePrice":3.1, "volume":0
+        }]}}});
+        assert_eq!(parse_bond_yield(&toss).rows[0].close, 3.1);
+    }
+
+    #[test]
+    fn kis_bond_no_trade_snapshot_is_typed_skip_without_coercion() {
+        let kis = json!({"output":[
+            {
+                "stck_bsop_date":"20260902", "bond_oprc":"0.00",
+                "bond_hgpr":"0.00", "bond_lwpr":"0.00",
+                "bond_prpr":"10076.00", "acml_vol":"0"
+            },
+            {
+                "stck_bsop_date":"20260901", "bond_oprc":"bad",
+                "bond_hgpr":"0.00", "bond_lwpr":"0.00",
+                "bond_prpr":"10076.00", "acml_vol":"0"
+            }
+        ]});
+        let parsed = parse_bond_security(&kis);
+        assert_eq!(parsed.skipped_rows.len(), 1);
+        assert_eq!(
+            parsed.skipped_rows[0].kind,
+            ProviderSkipKind::KisBondNoTradeSnapshot
+        );
+        assert_eq!(parsed.skipped_rows[0].raw["stck_bsop_date"], "20260902");
+        assert_eq!(parsed.rows.len(), 1);
+        assert!(crate::candle_integrity::violations(&parsed.rows)
+            .iter()
+            .any(|violation| violation.kind
+                == crate::candle_integrity::ViolationKind::NonpositivePrice));
+    }
+
+    #[test]
+    fn toss_zero_padding_is_typed_skip_without_hiding_invalid_market_rows() {
+        let toss = json!({"payload":{"result":{"candles":[
+            {
+                "timestamp":"2023-04-10T00:00:00Z", "openPrice":0,
+                "highPrice":0, "lowPrice":0, "closePrice":0, "volume":0
+            },
+            {
+                "timestamp":"2023-04-11T00:00:00Z", "openPrice":3.0,
+                "highPrice":3.2, "lowPrice":2.9, "closePrice":3.1, "volume":0
+            },
+            {
+                "timestamp":"2023-04-12T00:00:00Z", "openPrice":3.0,
+                "highPrice":0, "lowPrice":0, "closePrice":0, "volume":0
+            }
+        ]}}});
+        let parsed = parse_bond_yield(&toss);
+        assert_eq!(parsed.provider_row_count, 3);
+        assert_eq!(parsed.skipped_rows.len(), 1);
+        assert_eq!(
+            parsed.skipped_rows[0].kind,
+            ProviderSkipKind::NonMarketZeroPadding
+        );
+        assert_eq!(
+            parsed.skipped_rows[0].raw["timestamp"],
+            "2023-04-10T00:00:00Z"
+        );
+        assert_eq!(parsed.rows.len(), 2);
+        assert!(crate::candle_integrity::violations(&parsed.rows)
+            .iter()
+            .any(|violation| violation.kind
+                == crate::candle_integrity::ViolationKind::NonpositivePrice));
+    }
+
+    #[test]
+    fn t3518_repair_requires_the_exact_classified_raw_row() {
+        let contract: T3518RepairContract = serde_json::from_str(T3518_REPAIR_CONTRACT).unwrap();
+        let repair = contract
+            .repairs
+            .into_iter()
+            .find(|repair| repair.evidence_id == "v1a-SPI@SPX-D-20080929")
+            .unwrap();
+        assert_eq!(
+            canonical_json_sha256(&repair.ls_raw).unwrap(),
+            repair.ls_raw_sha256
+        );
+
+        let payload = json!({"t3518OutBlock1": [repair.ls_raw.clone()]});
+        let mut rows = crate::ls_rest::parse_t3518_candles(&payload, "D");
+        assert_eq!(rows.len(), 1);
+        assert!(!crate::candle_integrity::violations(&rows).is_empty());
+        let applied = apply_t3518_classified_repairs("SPI@SPX", "D", &payload, &mut rows).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].raw, repair.ls_raw);
+        assert!(crate::candle_integrity::violations(&rows).is_empty());
+        assert_eq!(rows[0].low, 1106.39);
+
+        let mut changed_raw = repair.ls_raw.clone();
+        changed_raw["volume"] = Value::String("105909953".to_string());
+        let changed_payload = json!({"t3518OutBlock1": [changed_raw]});
+        let mut changed_rows = crate::ls_rest::parse_t3518_candles(&changed_payload, "D");
+        assert!(apply_t3518_classified_repairs(
+            "SPI@SPX",
+            "D",
+            &changed_payload,
+            &mut changed_rows,
+        )
+        .unwrap()
+        .is_empty());
+        assert!(!crate::candle_integrity::violations(&changed_rows).is_empty());
+    }
+}

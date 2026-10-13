@@ -1,0 +1,43 @@
+{
+  "rt_cd": "0",
+  "msg_cd": "MCA00000",
+  "msg1": "정상처리 되었습니다.",
+  "output1": [
+    {
+      "odno": "1001",
+      "ord_orgno": "00123",
+      "pdno": "005930",
+      "prdt_name": "삼성전자",
+      "sll_buy_dvsn_cd_name": "매수",
+      "ord_qty": "10",
+      "ord_unpr": "71000",
+      "tot_ccld_qty": "4",
+      "rmn_qty": "6",
+      "ord_tmd": "091501"
+    },
+    {
+      "odno": "1001",
+      "ord_orgno": "00123",
+      "pdno": "005930",
+      "prdt_name": "삼성전자",
+      "sll_buy_dvsn_cd_name": "매수",
+      "ord_qty": "10",
+      "ord_unpr": "71000",
+      "tot_ccld_qty": "4",
+      "rmn_qty": "6",
+      "ord_tmd": "091501"
+    },
+    {
+      "odno": "1002",
+      "ord_orgno": "00123",
+      "pdno": "000660",
+      "prdt_name": "SK하이닉스",
+      "sll_buy_dvsn_cd_name": "매도",
+      "ord_qty": "5",
+      "ord_unpr": "180000",
+      "tot_ccld_qty": "5",
+      "rmn_qty": "0",
+      "ord_tmd": "091530"
+    }
+  ]
+}

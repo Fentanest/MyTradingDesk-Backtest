@@ -1,0 +1,257 @@
+version: "1.0"
+
+metadata:
+  name: "3분봉 RSI EMA 눌림 ATR PSAR 슈퍼사이클"
+  description: "3분봉에서 장기 EMA 위 상승 추세를 유지한 종목이 단기 EMA 근처에서 눌림을 만들고 RSI가 재상향할 때 진입하되, supercycle regime이 활성화된 강한 구간을 ATR trailing stop과 PSAR 지지 이탈로 함께 관리하는 pullback intraday 2차 옵션 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 3m
+    - pullback
+    - rsi
+    - ema
+    - atr-trail
+    - supercycle
+    - psar
+    - trailing
+    - volatility
+
+strategy:
+  id: rsi_ema_atr_psar_supercycle_3m
+  category: intraday
+
+  params:
+    pullback_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "눌림 구간에서 가격이 다시 올라타야 할 3분봉 지지 EMA 기간"
+    trend_period:
+      default: 60
+      min: 20
+      max: 180
+      type: int
+      description: "장기 상승 추세 유지 여부를 판별할 3분봉 EMA 기간"
+    atr_period:
+      default: 14
+      min: 5
+      max: 50
+      type: int
+      description: "ATR trailing stop 계산에 사용할 ATR 기간"
+    trail_lookback_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "최근 고점을 몇 개의 3분봉 기준으로 따라갈지 정합니다"
+    trail_multiplier:
+      default: 2.5
+      min: 0.5
+      max: 10.0
+      type: float
+      description: "최근 고점에서 ATR 몇 배만큼 아래를 trailing stop으로 둘지 정합니다"
+    trail_offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다"
+    rsi_period:
+      default: 9
+      min: 3
+      max: 30
+      type: int
+      description: "눌림 이후 반등 힘을 읽을 3분봉 RSI 기간"
+    rsi_reclaim:
+      default: 35
+      min: 10
+      max: 60
+      type: float
+      description: "RSI가 이 값 위로 되돌아올 때 반등 재개로 보는 기준선"
+    max_pullback_distance_pct:
+      default: 1.5
+      min: 0.1
+      max: 8
+      type: float
+      description: "진입 시점 종가가 눌림 EMA에서 너무 멀어지지 않았는지 제한할 최대 이격률"
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "최근 몇 개의 3분봉 동안 강세 레짐이 이어졌는지 확인하는 길이"
+    bull_floor:
+      default: 42.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "RSI가 이 값 아래로 쉽게 꺾이지 않으면 강세 보호 모드로 봅니다"
+    slope_lookback:
+      default: 3
+      min: 1
+      max: 12
+      type: int
+      description: "EMA가 실제로 상승 기울기를 만드는지 비교할 최근 3분봉 수"
+    atr_long_period:
+      default: 28
+      min: 10
+      max: 80
+      type: int
+      description: "평상시 변동성과 비교할 장기 ATR 기간"
+    min_atr_ratio:
+      default: 1.03
+      min: 0.8
+      max: 2.0
+      step: 0.01
+      type: float
+      description: "단기 ATR이 장기 ATR 대비 이 비율 이상일 때 변동성 확장으로 인정합니다"
+    min_volume_ratio:
+      default: 1.2
+      min: 0.8
+      max: 4.0
+      step: 0.05
+      type: float
+      description: "슈퍼사이클 활성화를 위해 필요한 평균 대비 최소 거래량 배수"
+    min_score:
+      default: 3.0
+      min: 2.0
+      max: 4.0
+      step: 0.25
+      type: float
+      description: "레짐, 기울기, 변동성, 거래량 점수가 이 값 이상이면 supercycle을 활성화합니다"
+    psar_af_start:
+      default: 0.02
+      min: 0.01
+      max: 0.2
+      step: 0.01
+      type: float
+      description: "PSAR 초기 가속 계수"
+    psar_af_step:
+      default: 0.02
+      min: 0.01
+      max: 0.2
+      step: 0.01
+      type: float
+      description: "추세가 이어질 때 PSAR 가속 계수를 늘릴 증가폭"
+    psar_af_max:
+      default: 0.2
+      min: 0.1
+      max: 0.5
+      step: 0.05
+      type: float
+      description: "PSAR 가속 계수의 최대값"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 906
+        allow_entry_before_hhmm: 1430
+        force_exit_at_hhmm: 1512
+        allow_overnight: 0
+    - id: ema
+      alias: pullback_ema
+      params:
+        period: $pullback_period
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: ema_distance_pct
+      alias: pullback_distance_pct
+      params:
+        period: $pullback_period
+    - id: atr_trailing_stop
+      alias: atr_trail
+      params:
+        atr_period: $atr_period
+        lookback_bars: $trail_lookback_bars
+        multiplier: $trail_multiplier
+        offset_bars: $trail_offset_bars
+    - id: rsi
+      alias: rsi_fast
+      params:
+        period: $rsi_period
+    - id: supercycle_regime
+      alias: supercycle
+      params:
+        trend_period: $trend_period
+        slope_lookback: $slope_lookback
+        rsi_period: $rsi_period
+        regime_lookback: $regime_lookback
+        bull_floor: $bull_floor
+        atr_period: $atr_period
+        atr_long_period: $atr_long_period
+        min_atr_ratio: $min_atr_ratio
+        volume_period: 5
+        min_volume_ratio: $min_volume_ratio
+        min_score: $min_score
+    - id: sar
+      alias: psar_floor
+      params:
+        af_start: $psar_af_start
+        af_step: $psar_af_step
+        af_max: $psar_af_max
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: close
+        operator: greater_than
+        compare_to: pullback_ema
+      - indicator: pullback_distance_pct
+        operator: less_than
+        value: $max_pullback_distance_pct
+      - indicator: rsi_fast
+        operator: cross_above
+        value: $rsi_reclaim
+      - indicator: supercycle
+        indicator_output: active
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: greater_than
+        compare_to: psar_floor
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: pullback_ema
+      - indicator: close
+        operator: cross_below
+        compare_to: atr_trail
+      - indicator: close
+        operator: cross_below
+        compare_to: psar_floor
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.0
+
+watch_bot:
+  signal_timeframe: 3m
+  time_window:
+    allow_entry_after_hhmm: "09:06"
+    allow_entry_before_hhmm: "14:30"
+    force_exit_at_hhmm: "15:12"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "3분 RSI 눌림 전략을 ATR supercycle 중심으로 운용하되 PSAR 지지 이탈까지 함께 보면서, 강한 눌림 재가속 구간을 더 구조적으로 관리하고 싶을 때 적합한 2차 옵션 전략입니다."

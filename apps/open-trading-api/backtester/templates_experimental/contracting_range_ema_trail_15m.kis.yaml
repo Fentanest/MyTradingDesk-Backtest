@@ -1,0 +1,189 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 수렴 박스 EMA 트레일"
+  description: "15분봉에서 박스 폭 수렴과 낮아지는 고점/높아지는 저점 구조 뒤 상단 돌파와 거래량 확장이 나올 때 진입하되, 추세 EMA 위에서만 진입하고 단기 EMA trailing 이탈 시 정리하는 수치형 수렴 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - compression
+    - breakout
+    - range
+    - ema-trail
+    - trailing
+    - triangle-proxy
+
+strategy:
+  id: contracting_range_ema_trail_15m
+  category: intraday
+
+  params:
+    compression_window_bars:
+      default: 5
+      min: 3
+      max: 20
+      type: int
+      description: "현재 수렴 박스를 볼 최근 15분봉 개수"
+    baseline_window_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "수렴 전 평소 박스 폭과 비교할 직전 15분봉 개수"
+    compression_threshold:
+      default: 0.6
+      min: 0.2
+      max: 1.0
+      step: 0.05
+      type: float
+      description: "최근 박스 폭이 직전 박스 폭 대비 이 비율 이하일 때 수렴으로 봅니다"
+    structure_lookback_bars:
+      default: 5
+      min: 3
+      max: 20
+      type: int
+      description: "낮아지는 고점과 높아지는 저점 구조를 집계할 최근 15분봉 개수"
+    min_structure_count:
+      default: 3
+      min: 1
+      max: 10
+      type: int
+      description: "수렴 구조가 충분히 만들어졌다고 보기 위한 최소 구조 횟수"
+    breakout_lookback_bars:
+      default: 5
+      min: 3
+      max: 20
+      type: int
+      description: "상단 돌파 기준이 되는 최근 박스 고가 탐색 봉 수"
+    trend_period:
+      default: 20
+      min: 5
+      max: 100
+      type: int
+      description: "수렴 돌파가 역추세가 아닌지 판별할 15분 EMA 기간"
+    trail_period:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "청산 시 최근 추세를 따라갈 trailing EMA 기간"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "돌파 직전까지 비교할 평균 거래량 계산 기간"
+    volume_threshold:
+      default: 1.6
+      min: 1.05
+      max: 5.0
+      step: 0.05
+      type: float
+      description: "평균 대비 이 배수 이상이어야 돌파에 거래량이 붙었다고 봅니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 1000
+        allow_entry_before_hhmm: 1430
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: range_compression
+      alias: compression
+      params:
+        window_bars: $compression_window_bars
+        baseline_window_bars: $baseline_window_bars
+        offset_bars: 1
+    - id: lower_high_count
+      alias: lower_highs
+      params:
+        lookback_bars: $structure_lookback_bars
+        offset_bars: 1
+    - id: higher_low_count
+      alias: higher_lows
+      params:
+        lookback_bars: $structure_lookback_bars
+        offset_bars: 1
+    - id: highest_high
+      alias: contraction_high
+      params:
+        lookback_bars: $breakout_lookback_bars
+        offset_bars: 1
+    - id: lowest_low
+      alias: contraction_low
+      params:
+        lookback_bars: $breakout_lookback_bars
+        offset_bars: 1
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: ema
+      alias: trail_ema
+      params:
+        period: $trail_period
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: compression
+        operator: less_than
+        value: $compression_threshold
+      - indicator: lower_highs
+        operator: greater_equal
+        value: $min_structure_count
+      - indicator: higher_lows
+        operator: greater_equal
+        value: $min_structure_count
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: close
+        operator: cross_above
+        compare_to: contraction_high
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: contraction_low
+      - indicator: close
+        operator: cross_below
+        compare_to: trail_ema
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.0
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "10:00"
+    allow_entry_before_hhmm: "14:30"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "수치형 수렴 구조 돌파를 쓰되 adaptive exit보다 단순하게, 추세 EMA 위에서만 진입하고 EMA trailing으로 먼저 운용해 보고 싶을 때 적합한 중간형 전략입니다."

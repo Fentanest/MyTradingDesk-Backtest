@@ -1,0 +1,128 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 시초 범위 EMA 트레일"
+  description: "15분봉에서 시초 범위 상단 돌파와 거래량 확장이 함께 나올 때 진입하고, 단기 EMA trailing 이탈 시 정리하는 ORB 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - orb
+    - breakout
+    - volume
+    - ema-trail
+    - trend
+
+strategy:
+  id: opening_range_ema_trail_15m
+  category: intraday
+
+  params:
+    opening_bars:
+      default: 1
+      min: 1
+      max: 4
+      type: int
+      description: "시초 범위를 만들 첫 15분봉 수. 1이면 개장 후 첫 15분 범위를 씁니다"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "시초 범위 돌파 직전까지 비교할 평균 거래량 계산 기간"
+    volume_threshold:
+      default: 1.6
+      min: 1.1
+      max: 5.0
+      step: 0.1
+      type: float
+      description: "평균 대비 이 배수 이상이어야 시초 범위 돌파가 유효하다고 봅니다"
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "ORB 돌파가 당일 추세와 같은 방향인지 확인할 15분봉 EMA 기간"
+    trail_period:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "청산 시 최근 추세를 따라갈 trailing EMA 기간"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 915
+        allow_entry_before_hhmm: 1445
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: opening_range
+      alias: opening_band
+      params:
+        opening_bars: $opening_bars
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: ema
+      alias: trail_ema
+      params:
+        period: $trail_period
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_above
+        compare_to: opening_band
+        compare_output: high
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: trail_ema
+      - indicator: close
+        operator: cross_below
+        compare_to: opening_band
+        compare_output: low
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.0
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:15"
+    allow_entry_before_hhmm: "14:45"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "개장 직후 ORB 전략을 쓰되 adaptive exit보다 단순하게, EMA 기반 trailing으로 먼저 운용해 보고 싶을 때 적합한 15분 중간형입니다."

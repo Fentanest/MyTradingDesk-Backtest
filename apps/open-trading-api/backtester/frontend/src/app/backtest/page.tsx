@@ -1,0 +1,2010 @@
+"use client";
+
+/**
+ * Backtest workbench result navigation.
+ *
+ * W5 keeps the existing result/trade anchors, but owns their interaction here:
+ * hash navigation moves immediately, focuses without another scroll, and briefly
+ * highlights the destination. F-2 makes the backtester main element the explicit
+ * scroll owner; a smooth anchor animation was rejected because it could keep
+ * competing with the user's immediate upward wheel gesture after navigation.
+ * The trade anchor is always materialized (including zero-result states), and
+ * the empty result offers a direct settings CTA. A conditional trade anchor was
+ * rejected because the persistent sidebar otherwise pointed at dead DOM.
+ */
+
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import {
+  Loader2,
+  Play,
+  Calendar,
+  TrendingUp,
+  Target,
+  Shield,
+  AlertTriangle,
+  BarChart3,
+  Zap,
+  Repeat,
+  Activity,
+  DollarSign,
+  Download,
+  Percent,
+  ChevronDown,
+} from "@/generated/frontend-shared/ui/icons";
+import { cn, formatCurrency, formatPercent } from "@/lib/utils";
+import {
+  getBacktestJobResult,
+  getBacktestJobStatus,
+  compareBacktests,
+  downloadBacktestFactsheet,
+  listStrategies,
+  runBacktest,
+  runCustomBacktest,
+  waitForBacktestJobResult,
+} from "@/lib/api";
+import { FileDropZone } from "@/components/file";
+import { StockInput } from "@/components/symbols";
+import { CHART_COLORS, EquityChart } from "@/components/backtest";
+import type {
+  ChartDataPoint,
+  SymbolCurveSeries,
+  TradeMarker,
+} from "@/components/backtest";
+import type {
+  Strategy,
+  BacktestResult,
+  BacktestJobStatus,
+  BacktestComparison,
+  ParamDefinition,
+} from "@/types";
+
+const INTERVAL_OPTIONS = [
+  { value: "1d", label: "일봉" },
+  { value: "1m", label: "1분봉" },
+  { value: "3m", label: "3분봉" },
+  { value: "5m", label: "5분봉" },
+  { value: "10m", label: "10분봉" },
+  { value: "15m", label: "15분봉" },
+  { value: "30m", label: "30분봉" },
+  { value: "60m", label: "60분봉" },
+  { value: "120m", label: "120분봉" },
+  { value: "240m", label: "240분봉" },
+  { value: "1w", label: "주봉" },
+  { value: "1mo", label: "월봉" },
+  { value: "1y", label: "연봉" },
+] as const;
+
+const JOB_LOG_MESSAGES: Record<string, string> = {
+  "job started": "백테스트 작업을 시작했습니다...",
+  "strategy yaml resolved": "전략 YAML을 확인하는 중...",
+  "workspace prepared": "Lean 작업공간을 준비하는 중...",
+  "support files sync started": "Lean 지원 파일을 동기화하는 중...",
+  "support files ready": "Lean 지원 파일 준비 완료",
+  "preparing KRX market data": "KIS 국내 시세 데이터를 준비하는 중...",
+  "preparing US market data": "해외 시세 데이터를 준비하는 중...",
+  "market data prepared": "시장 데이터 준비 완료",
+  "lean project materialized": "Lean 알고리즘 프로젝트를 생성하는 중...",
+  "checking docker runtime": "Lean 실행용 Docker 런타임을 확인하는 중...",
+  "docker runtime ready": "Docker 런타임 준비 완료",
+  "checking quantconnect/lean image":
+    "QuantConnect Lean 이미지를 확인하는 중...",
+  "pulling quantconnect/lean image (first run may take several minutes)":
+    "QuantConnect Lean 이미지를 내려받는 중... 첫 실행은 수 분 걸릴 수 있습니다.",
+  "quantconnect/lean image ready": "QuantConnect Lean 이미지 준비 완료",
+  "starting QuantConnect Lean execution":
+    "QuantConnect Lean 실행을 시작하는 중...",
+  "lean execution finished": "Lean 실행이 끝나 결과를 정리하는 중...",
+  "formatting lean result": "백테스트 결과를 정리하는 중...",
+  "job completed": "백테스트가 완료되었습니다.",
+};
+
+const ACTIVE_BACKTEST_JOB_STORAGE_KEY = "backtest:active-job:v1";
+const ACTIVE_BACKTEST_JOB_TTL_MS = 12 * 60 * 60 * 1000;
+
+type ActiveBacktestJobSnapshot = {
+  jobId: string;
+  savedAt: number;
+};
+
+function readActiveBacktestJob(): ActiveBacktestJobSnapshot | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(ACTIVE_BACKTEST_JOB_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ActiveBacktestJobSnapshot;
+    if (!parsed?.jobId || typeof parsed.savedAt !== "number") {
+      window.sessionStorage.removeItem(ACTIVE_BACKTEST_JOB_STORAGE_KEY);
+      return null;
+    }
+    if (Date.now() - parsed.savedAt > ACTIVE_BACKTEST_JOB_TTL_MS) {
+      window.sessionStorage.removeItem(ACTIVE_BACKTEST_JOB_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeActiveBacktestJob(jobId: string) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(
+      ACTIVE_BACKTEST_JOB_STORAGE_KEY,
+      JSON.stringify({
+        jobId,
+        savedAt: Date.now(),
+      } satisfies ActiveBacktestJobSnapshot),
+    );
+  } catch {
+    // Ignore storage failures and fall back to in-memory state.
+  }
+}
+
+function clearActiveBacktestJob() {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(ACTIVE_BACKTEST_JOB_STORAGE_KEY);
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function getJobStatusMessage(status: BacktestJobStatus): string {
+  const lastLog = status.logs?.[status.logs.length - 1];
+  if (lastLog) {
+    if (lastLog.startsWith("strategy parsed:")) {
+      return "전략을 해석하는 중...";
+    }
+    return JOB_LOG_MESSAGES[lastLog] || lastLog;
+  }
+  if (status.state === "queued") return "백테스트 작업을 대기열에 넣는 중...";
+  if (status.state === "running") return "백테스트를 실행하는 중...";
+  if (status.state === "completed") return "백테스트가 완료되었습니다.";
+  if (status.state === "failed") return "백테스트가 실패했습니다.";
+  return "백테스트를 준비하는 중...";
+}
+
+function formatTradeTimestamp(value: string): string {
+  if (!value) return "-";
+  if (value.includes("T")) {
+    return value.replace("T", " ");
+  }
+  return value;
+}
+
+function isDailyBacktestInterval(interval: string | undefined): boolean {
+  if (!interval) return true;
+  const normalized = interval.trim().toLowerCase();
+  return (
+    normalized === "1d" ||
+    normalized === "d" ||
+    normalized === "day" ||
+    normalized === "daily" ||
+    normalized === "1w" ||
+    normalized === "w" ||
+    normalized === "week" ||
+    normalized === "weekly" ||
+    normalized === "1mo" ||
+    normalized === "month" ||
+    normalized === "monthly" ||
+    normalized === "1y" ||
+    normalized === "year" ||
+    normalized === "yearly"
+  );
+}
+
+function formatBacktestChartKey(date: Date, daily: boolean): string {
+  const year = date.getFullYear();
+  const month = `${date.getMonth() + 1}`.padStart(2, "0");
+  const day = `${date.getDate()}`.padStart(2, "0");
+  if (daily) {
+    return `${year}-${month}-${day}`;
+  }
+  const hours = `${date.getHours()}`.padStart(2, "0");
+  const minutes = `${date.getMinutes()}`.padStart(2, "0");
+  return `${year}-${month}-${day} ${hours}:${minutes}`;
+}
+
+function parseBacktestDateKey(value: string): Date | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.includes("T")
+    ? trimmed
+    : trimmed.length === 10
+      ? `${trimmed}T00:00:00`
+      : `${trimmed.replace(" ", "T")}:00`;
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) {
+    return null;
+  }
+  return parsed;
+}
+
+function normalizeTradeMarkerDate(
+  tradeTime: string,
+  interval: string | undefined,
+  chartData: ChartDataPoint[],
+): string {
+  if (!tradeTime) return "";
+
+  const daily = isDailyBacktestInterval(interval);
+  const parsedTradeTime = parseBacktestDateKey(tradeTime);
+  const normalizedTradeKey = parsedTradeTime
+    ? formatBacktestChartKey(parsedTradeTime, daily)
+    : daily
+      ? tradeTime.slice(0, 10)
+      : tradeTime.replace("T", " ").slice(0, 16);
+
+  if (chartData.length === 0) {
+    return normalizedTradeKey;
+  }
+
+  const exactMatch = chartData.find(
+    (point) => point.date === normalizedTradeKey,
+  );
+  if (exactMatch) {
+    return exactMatch.date;
+  }
+
+  const tradeDayKey = parsedTradeTime
+    ? formatBacktestChartKey(parsedTradeTime, true)
+    : tradeTime.slice(0, 10);
+
+  if (daily) {
+    const sameDay = chartData.find((point) => point.date === tradeDayKey);
+    return sameDay?.date ?? normalizedTradeKey;
+  }
+
+  const datedPoints = chartData
+    .map((point) => ({
+      key: point.date,
+      parsed: parseBacktestDateKey(point.date),
+    }))
+    .filter(
+      (point): point is { key: string; parsed: Date } => point.parsed !== null,
+    );
+
+  if (parsedTradeTime && datedPoints.length > 0) {
+    const sameDayPoints = datedPoints.filter((point) =>
+      point.key.startsWith(tradeDayKey),
+    );
+    const candidatePoints =
+      sameDayPoints.length > 0 ? sameDayPoints : datedPoints;
+    const closest = candidatePoints.reduce(
+      (best, current) => {
+        const currentDistance = Math.abs(
+          current.parsed.getTime() - parsedTradeTime.getTime(),
+        );
+        if (!best) {
+          return { point: current, distance: currentDistance };
+        }
+        return currentDistance < best.distance
+          ? { point: current, distance: currentDistance }
+          : best;
+      },
+      null as { point: { key: string; parsed: Date }; distance: number } | null,
+    );
+    if (closest) {
+      return closest.point.key;
+    }
+  }
+
+  const sameDayFallback = chartData.find((point) =>
+    point.date.startsWith(tradeDayKey),
+  );
+  return sameDayFallback?.date ?? normalizedTradeKey;
+}
+
+function buildSymbolCurveDataKey(symbol: string): string {
+  return `symbol_curve_${symbol.replace(/[^A-Za-z0-9]+/g, "_")}`;
+}
+
+function compareBacktestChartKeys(a: string, b: string): number {
+  const parsedA = parseBacktestDateKey(a);
+  const parsedB = parseBacktestDateKey(b);
+  if (parsedA && parsedB) {
+    return parsedA.getTime() - parsedB.getTime();
+  }
+  return a.localeCompare(b);
+}
+
+function buildBacktestChartData(
+  result: BacktestResult,
+  initialCapital: number,
+): ChartDataPoint[] {
+  const equityCurve = result.equity_curve || {};
+  const benchmarkEntries = result.benchmark_curve || {};
+  const symbolCurves = result.symbol_curves || {};
+  if (Object.keys(equityCurve).length === 0) return [];
+
+  const dateKeys = new Set<string>(Object.keys(equityCurve));
+  Object.keys(benchmarkEntries).forEach((date) => dateKeys.add(date));
+  Object.values(symbolCurves).forEach((curve) => {
+    Object.keys(curve).forEach((date) => dateKeys.add(date));
+  });
+
+  let peak = -Infinity;
+  let lastEquity = initialCapital;
+  const lastSymbolValues: Record<string, number | null> = {};
+
+  return Array.from(dateKeys)
+    .sort(compareBacktestChartKeys)
+    .map((date) => {
+      const equityValue = equityCurve[date];
+      if (typeof equityValue === "number") {
+        lastEquity = equityValue;
+      }
+
+      peak = Math.max(peak, lastEquity);
+      const benchmarkPct = benchmarkEntries[date] ?? null;
+      const benchmarkValue =
+        benchmarkPct != null ? initialCapital * (1 + benchmarkPct / 100) : null;
+
+      const point: ChartDataPoint = {
+        date,
+        value: lastEquity,
+        returnPct: ((lastEquity - initialCapital) / initialCapital) * 100,
+        benchmarkPct,
+        benchmark: benchmarkValue,
+        drawdown: peak > 0 ? ((lastEquity - peak) / peak) * 100 : 0,
+      };
+
+      Object.entries(symbolCurves).forEach(([symbol, curve]) => {
+        const curveValue = curve[date];
+        if (typeof curveValue === "number") {
+          lastSymbolValues[symbol] = curveValue;
+        }
+        point[buildSymbolCurveDataKey(symbol)] =
+          lastSymbolValues[symbol] ?? null;
+      });
+
+      return point;
+    });
+}
+
+// 통계 카드 컴포넌트
+function StatCard({
+  label,
+  value,
+  subValue,
+  icon: Icon,
+  positive,
+  iconColor,
+}: {
+  label: string;
+  value: string;
+  subValue?: string;
+  icon: React.ElementType;
+  positive?: boolean | null;
+  iconColor?: string;
+}) {
+  return (
+    <div className="ds-card ds-backtest-stat-card">
+      <div className="ds-row">
+        <Icon className={cn("ds-icon ds-icon--sm", iconColor)} />
+        <span className="ds-stat-label">{label}</span>
+      </div>
+      <div
+        className={cn(
+          "ds-stat-value ds-num",
+          positive === true && "ds-up",
+          positive === false && "ds-down",
+        )}
+      >
+        {value}
+      </div>
+      {subValue && <div className="ds-caption ds-num">{subValue}</div>}
+    </div>
+  );
+}
+
+// 파라미터 슬라이더 컴포넌트
+function ParamSlider({
+  name,
+  definition,
+  value,
+  onChange,
+}: {
+  name: string;
+  definition: ParamDefinition;
+  value: number;
+  onChange: (value: number) => void;
+}) {
+  const step = definition.step ?? (definition.type === "int" ? 1 : 0.1);
+  const label =
+    definition.label ||
+    name.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+  return (
+    <div className="ds-field">
+      <div className="ds-row ds-backtest-between">
+        <span className="ds-label">{label}</span>
+        <span className="ds-data-lg ds-num">{value}</span>
+      </div>
+      <input
+        type="range"
+        min={definition.min}
+        max={definition.max}
+        step={step}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="ds-backtest-range"
+      />
+      <div className="ds-backtest-range-labels ds-data-sm">
+        <span>{definition.min}</span>
+        <span>{definition.max}</span>
+      </div>
+    </div>
+  );
+}
+
+// 메트릭 그룹 컴포넌트
+function MetricsGroup({
+  title,
+  icon: Icon,
+  metrics,
+  badge,
+}: {
+  title: string;
+  icon: React.ElementType;
+  metrics: {
+    label: string;
+    value: string;
+    highlight?: boolean;
+    positive?: boolean | null;
+  }[];
+  badge?: string;
+}) {
+  return (
+    <div className="ds-card ds-stack ds-backtest-metrics-card">
+      <h3 className="ds-row ds-prose-title">
+        <Icon className="ds-icon ds-icon--sm ds-primary-icon" />
+        {title}
+        {badge && (
+          <span className="ds-badge ds-badge--muted ds-backtest-push">
+            {badge}
+          </span>
+        )}
+      </h3>
+      <div className="ds-backtest-metric-list">
+        {metrics.map((m, i) => (
+          <div key={i} className="ds-backtest-metric-row">
+            <span className="ds-data-lg">{m.label}</span>
+            <span
+              className={cn(
+                "ds-data-lg ds-num",
+                m.highlight && "ds-primary-value",
+                m.positive === true && "ds-up",
+                m.positive === false && "ds-down",
+              )}
+            >
+              {m.value}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function MetricComparison({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="ds-stat">
+      <span className="ds-stat-label">{label}</span>
+      <strong className="ds-data-md ds-num">{value}</strong>
+    </div>
+  );
+}
+
+export default function BacktestPage() {
+  // 데이터 (templates + strategies 합쳐서 중복 제거)
+  const [allStrategies, setAllStrategies] = useState<Strategy[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [backendDown, setBackendDown] = useState(false);
+
+  // 설정
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [importedYaml, setImportedYaml] = useState<string | null>(null);
+  const [selectedStocks, setSelectedStocks] = useState<string[]>([]);
+  const [startDate, setStartDate] = useState(() => {
+    const d = new Date();
+    d.setMonth(d.getMonth() - 6);
+    return d.toISOString().split("T")[0];
+  });
+  const [endDate, setEndDate] = useState(
+    () => new Date().toISOString().split("T")[0],
+  );
+  const [interval, setSelectedInterval] = useState("1d");
+  const [market, setMarket] = useState<"kr" | "us">("kr");
+  const [usSession, setUsSession] = useState<
+    "daytime" | "premarket" | "regular" | "after"
+  >("regular");
+  // 거래소: 과거 봉을 어느 시장 기준으로 받을지 (KRX 정규장 / NXT / 통합).
+  const [venue, setVenue] = useState("krx");
+  const [initialCapital, setInitialCapital] = useState(100_000_000);
+
+  // 거래 비용 설정
+  const [commissionRate, setCommissionRate] = useState(0.015); // 0.015%
+  const [taxRate, setTaxRate] = useState(0.2); // 0.2%
+  const [slippage, setSlippage] = useState(0.1); // 0.1%
+  const [oosFractionPct, setOosFractionPct] = useState(30);
+  const [bootstrapSamples, setBootstrapSamples] = useState(1000);
+  const [validationSeed, setValidationSeed] = useState(42);
+  const [volumeParticipationPct, setVolumeParticipationPct] = useState(10);
+  const [membershipMode, setMembershipMode] = useState<"off" | "warn" | "strict">("warn");
+  const [parameterGridText, setParameterGridText] = useState("");
+  const [portfolioAllocation, setPortfolioAllocation] = useState<"equal_static" | "equal_rebalance">("equal_static");
+  const [rebalanceEveryBars, setRebalanceEveryBars] = useState(20);
+
+  // 파라미터 오버라이드 (전략 파라미터 조정용)
+  const [paramOverrides, setParamOverrides] = useState<Record<string, number>>(
+    {},
+  );
+
+  // 선택된 전략 객체
+  const selectedStrategy = useMemo(() => {
+    if (!selectedId) return null;
+    return allStrategies.find((s) => s.id === selectedId) || null;
+  }, [selectedId, allStrategies]);
+
+  // 전략 선택 시 기본 파라미터로 초기화
+  useEffect(() => {
+    if (selectedStrategy?.params) {
+      const defaults: Record<string, number> = {};
+      Object.entries(selectedStrategy.params).forEach(([key, def]) => {
+        defaults[key] = def.default;
+      });
+      setParamOverrides(defaults);
+    } else {
+      setParamOverrides({});
+    }
+  }, [selectedStrategy]);
+
+  // 파라미터 변경 핸들러
+  const handleParamChange = useCallback((name: string, value: number) => {
+    setParamOverrides((prev) => ({ ...prev, [name]: value }));
+  }, []);
+
+  // 결과
+  const [isRunning, setIsRunning] = useState(false);
+  const [jobProgress, setJobProgress] = useState(0);
+  const [jobStatusMessage, setJobStatusMessage] =
+    useState("백테스트를 준비하는 중...");
+  const [result, setResult] = useState<BacktestResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [tradesOpen, setTradesOpen] = useState(false);
+  const [compareJobId, setCompareJobId] = useState("");
+  const [comparison, setComparison] = useState<BacktestComparison | null>(null);
+  const [comparisonError, setComparisonError] = useState<string | null>(null);
+  const [comparisonLoading, setComparisonLoading] = useState(false);
+  const settingsSectionRef = useRef<HTMLDivElement | null>(null);
+  const resultSectionRef = useRef<HTMLDivElement | null>(null);
+  const resultHeaderRef = useRef<HTMLDivElement | null>(null);
+  const tradesSectionRef = useRef<HTMLDivElement | null>(null);
+  const anchorHighlightTimerRef = useRef<number | null>(null);
+  const [highlightedAnchor, setHighlightedAnchor] = useState<string | null>(null);
+  const resumedJobRef = useRef(false);
+
+  // 데이터 로드 (strategies API가 14개 전체 포함)
+  useEffect(() => {
+    const loadData = async () => {
+      try {
+        const res = await listStrategies();
+        setAllStrategies(res.data || []);
+        setBackendDown(false);
+      } catch {
+        setAllStrategies([]);
+        setBackendDown(true);
+      } finally {
+        setIsLoading(false);
+      }
+    };
+    loadData();
+  }, []);
+
+  const resolveBacktestJob = useCallback(
+    async (jobId: string, options?: { restoring?: boolean }) => {
+      const restoring = options?.restoring ?? false;
+      let shouldClearStoredJob = false;
+
+      setIsRunning(true);
+      setJobProgress(5);
+      setJobStatusMessage(
+        restoring
+          ? "진행 중인 백테스트 작업에 다시 연결하는 중..."
+          : "백테스트 작업을 시작하는 중...",
+      );
+
+      try {
+        const statusResponse = await getBacktestJobStatus(jobId);
+        if (!statusResponse.success || !statusResponse.data) {
+          throw new Error(
+            statusResponse.message || "백테스트 상태를 확인할 수 없습니다.",
+          );
+        }
+
+        const initialStatus = statusResponse.data;
+        setJobProgress(Math.min(Math.max(initialStatus.progress || 5, 5), 100));
+        setJobStatusMessage(getJobStatusMessage(initialStatus));
+
+        if (initialStatus.state === "completed") {
+          const finalResponse = await getBacktestJobResult(jobId);
+          shouldClearStoredJob = true;
+          if (finalResponse.success && finalResponse.data) {
+            setResult(finalResponse.data);
+            setError(null);
+            return;
+          }
+          throw new Error(
+            finalResponse.message || "백테스트 결과 데이터가 비어 있습니다",
+          );
+        }
+
+        if (initialStatus.state === "failed") {
+          shouldClearStoredJob = true;
+          throw new Error(initialStatus.error || "백테스트가 실패했습니다.");
+        }
+
+        const finalResponse = await waitForBacktestJobResult(jobId, {
+          onStatus: (status) => {
+            setJobProgress(Math.min(Math.max(status.progress || 5, 5), 100));
+            setJobStatusMessage(getJobStatusMessage(status));
+          },
+        });
+        shouldClearStoredJob = true;
+        if (finalResponse.success && finalResponse.data) {
+          setResult(finalResponse.data);
+          setError(null);
+          return;
+        }
+        throw new Error(
+          finalResponse.message || "백테스트 결과 데이터가 비어 있습니다",
+        );
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "백테스트 실행 중 오류");
+      } finally {
+        if (shouldClearStoredJob) {
+          clearActiveBacktestJob();
+        }
+        setIsRunning(false);
+        setJobProgress(0);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (isLoading || resumedJobRef.current) return;
+    resumedJobRef.current = true;
+    const activeJob = readActiveBacktestJob();
+    if (!activeJob?.jobId) return;
+    void resolveBacktestJob(activeJob.jobId, { restoring: true });
+  }, [isLoading, resolveBacktestJob]);
+
+  // Import 핸들러
+  const handleImport = useCallback((file: File, content: string) => {
+    setImportedYaml(content);
+    setSelectedId(null);
+  }, []);
+
+  // 백테스트 실행
+  const handleRun = useCallback(async () => {
+    if (!selectedId && !importedYaml) return;
+    if (selectedStocks.length === 0) return;
+
+    setIsRunning(true);
+    setJobProgress(5);
+    setJobStatusMessage("백테스트 작업을 시작하는 중...");
+    setError(null);
+    setResult(null);
+    setComparison(null);
+    setComparisonError(null);
+
+    try {
+      let response;
+      let parameterGrid: Record<string, Array<number | string | boolean>> | undefined;
+      if (parameterGridText.trim()) {
+        const parsed = JSON.parse(parameterGridText) as unknown;
+        if (
+          !parsed ||
+          typeof parsed !== "object" ||
+          Array.isArray(parsed) ||
+          Object.entries(parsed as Record<string, unknown>).some(
+            ([key, values]) => !key.trim() || !Array.isArray(values) || values.length === 0,
+          )
+        ) {
+          throw new Error('파라미터 grid는 {"기간":[10,20]} 형태여야 합니다.');
+        }
+        parameterGrid = parsed as Record<string, Array<number | string | boolean>>;
+      }
+
+      // 1. Import된 YAML이 있으면 커스텀 백테스트
+      if (importedYaml) {
+        response = await runCustomBacktest(
+          importedYaml,
+          selectedStocks,
+          startDate,
+          endDate,
+          interval,
+          initialCapital,
+          commissionRate / 100, // % → 소수점
+          taxRate / 100,
+          slippage / 100,
+          market === "kr" ? venue : undefined,
+          market,
+          market === "us"
+            ? usSession
+            : venue === "nxt"
+              ? "NX"
+              : venue === "unified"
+                ? "UN"
+                : "J",
+          {
+            oos_fraction: oosFractionPct / 100,
+            bootstrap_samples: bootstrapSamples,
+            validation_seed: validationSeed,
+            ruin_fraction: 0.5,
+            max_volume_participation_pct: volumeParticipationPct,
+            fee_schedule: "user_explicit_rates",
+            membership_mode: membershipMode,
+            portfolio_allocation: portfolioAllocation,
+            rebalance_every_bars:
+              portfolioAllocation === "equal_rebalance" ? rebalanceEveryBars : undefined,
+          },
+        );
+      }
+      // 2. 전략 선택 시 프리셋 백테스트
+      else if (selectedId) {
+        response = await runBacktest({
+          strategy_id: selectedId,
+          symbols: selectedStocks,
+          start_date: startDate,
+          end_date: endDate,
+          interval,
+          market,
+          session:
+            market === "us"
+              ? usSession
+              : venue === "nxt"
+                ? "NX"
+                : venue === "unified"
+                  ? "UN"
+                  : "J",
+          venue: market === "kr" ? venue : undefined,
+          initial_capital: initialCapital,
+          commission_rate: commissionRate / 100,
+          tax_rate: taxRate / 100,
+          slippage: slippage / 100,
+          oos_fraction: oosFractionPct / 100,
+          bootstrap_samples: bootstrapSamples,
+          validation_seed: validationSeed,
+          ruin_fraction: 0.5,
+          max_volume_participation_pct: volumeParticipationPct,
+          fee_schedule: "user_explicit_rates",
+          membership_mode: membershipMode,
+          parameter_grid: parameterGrid,
+          max_grid_candidates: 32,
+          max_grid_parallelism: 2,
+          portfolio_allocation: portfolioAllocation,
+          rebalance_every_bars:
+            portfolioAllocation === "equal_rebalance" ? rebalanceEveryBars : undefined,
+          param_overrides:
+            Object.keys(paramOverrides).length > 0 ? paramOverrides : undefined,
+        });
+      } else {
+        throw new Error("전략을 선택하거나 파일을 Import하세요");
+      }
+
+      if (response.success && response.job_id) {
+        writeActiveBacktestJob(response.job_id);
+        await resolveBacktestJob(response.job_id);
+      } else if (response.success && response.data) {
+        clearActiveBacktestJob();
+        setResult(response.data);
+      } else if (response.success) {
+        clearActiveBacktestJob();
+        setError("백테스트 작업 ID가 비어 있습니다");
+      } else {
+        clearActiveBacktestJob();
+        setError(response.message || "백테스트 실패");
+      }
+    } catch (e) {
+      clearActiveBacktestJob();
+      setError(e instanceof Error ? e.message : "백테스트 실행 중 오류");
+    } finally {
+      setIsRunning(false);
+      setJobProgress(0);
+    }
+  }, [
+    selectedId,
+    importedYaml,
+    selectedStocks,
+    startDate,
+    endDate,
+    interval,
+    market,
+    usSession,
+    venue,
+    initialCapital,
+    commissionRate,
+    taxRate,
+    slippage,
+    oosFractionPct,
+    bootstrapSamples,
+    validationSeed,
+    volumeParticipationPct,
+    membershipMode,
+    parameterGridText,
+    portfolioAllocation,
+    rebalanceEveryBars,
+    paramOverrides,
+    resolveBacktestJob,
+  ]);
+
+  // Y축 범위 계산 (15% 패딩)
+  const yAxisDomain = useMemo((): [number, number] => {
+    if (!result?.equity_curve) return [0, 100_000_000];
+    const values = Object.values(result.equity_curve);
+    const benchmarkValues = result.benchmark_curve
+      ? Object.values(result.benchmark_curve).map(
+          (pct) => initialCapital * (1 + pct / 100),
+        )
+      : [];
+    const symbolCurveValues = result.symbol_curves
+      ? Object.values(result.symbol_curves).flatMap((curve) =>
+          Object.values(curve),
+        )
+      : [];
+    const allValues = [
+      ...values,
+      ...benchmarkValues,
+      ...symbolCurveValues,
+      initialCapital,
+    ];
+    const min = Math.min(...allValues);
+    const max = Math.max(...allValues);
+    const padding = (max - min) * 0.15;
+    return [Math.max(0, min - padding), max + padding];
+  }, [result, initialCapital]);
+
+  const symbolSeries: SymbolCurveSeries[] = useMemo(() => {
+    if (!result?.symbol_curves) return [];
+    return Object.keys(result.symbol_curves).map((symbol, index) => ({
+      symbol,
+      dataKey: buildSymbolCurveDataKey(symbol),
+      color: CHART_COLORS.symbols[index % CHART_COLORS.symbols.length],
+    }));
+  }, [result]);
+
+  // 차트 데이터 (KOSPI는 초기자본 기준 절대값으로 변환, drawdown 포함)
+  const chartData: ChartDataPoint[] = useMemo(() => {
+    if (!result?.equity_curve) return [];
+    return buildBacktestChartData(result, initialCapital);
+  }, [result, initialCapital]);
+
+  // 거래 내역 (Buy/Sell 마커용)
+  const tradeMarkers: TradeMarker[] = useMemo(() => {
+    if (!result?.trades || result.trades.length === 0) return [];
+
+    return result.trades.map((trade) => ({
+      date: normalizeTradeMarkerDate(trade.time, result.interval, chartData),
+      type: trade.direction.toLowerCase() as "buy" | "sell",
+      price: trade.price,
+    }));
+  }, [chartData, result]);
+
+  const canRun = (selectedId || importedYaml) && selectedStocks.length > 0;
+  const canUseRustArtifacts = Boolean(result?.run_id?.startsWith("bt-"));
+  const handleCompare = useCallback(async () => {
+    if (!result || !compareJobId.trim()) return;
+    setComparisonLoading(true);
+    setComparisonError(null);
+    try {
+      const response = await compareBacktests(result.run_id, compareJobId.trim());
+      if (!response.success || !response.data) {
+        throw new Error(response.message || "비교 결과가 비어 있습니다.");
+      }
+      setComparison(response.data);
+    } catch (reason) {
+      setComparison(null);
+      setComparisonError(reason instanceof Error ? reason.message : "백테스트 비교 실패");
+    } finally {
+      setComparisonLoading(false);
+    }
+  }, [compareJobId, result]);
+  const handleFactsheetDownload = useCallback(async () => {
+    if (!result) return;
+    setComparisonError(null);
+    try {
+      const blob = await downloadBacktestFactsheet(result.run_id);
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${result.run_id}-factsheet.pdf`;
+      anchor.click();
+      URL.revokeObjectURL(url);
+    } catch (reason) {
+      setComparisonError(reason instanceof Error ? reason.message : "팩트시트 다운로드 실패");
+    }
+  }, [result]);
+  const mobileSelectionLabel = importedYaml
+    ? "커스텀 YAML"
+    : selectedStrategy?.name || "전략 선택 필요";
+  const mobileResultLabel = result
+    ? "결과 보기"
+    : error
+      ? "오류 보기"
+      : "결과 없음";
+  const mobileStatusCopy = isRunning
+    ? `${jobStatusMessage} · ${jobProgress}%`
+    : result
+      ? `${result.strategy_name} · 수익률 ${formatPercent(result.net_profit_percent)}${
+          result.data_warnings && result.data_warnings.length > 0
+            ? " · ⚠ 신뢰 불가"
+            : ""
+        }`
+      : error
+        ? "마지막 실행 오류를 확인할 수 있습니다."
+        : "설정 후 바로 백테스트를 실행할 수 있습니다.";
+
+  const scrollToSection = useCallback((target: HTMLDivElement | null) => {
+    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+
+  const focusBacktestAnchor = useCallback(
+    (anchor: string) => {
+      const target =
+        anchor === "backtest-results"
+          ? resultHeaderRef.current ?? resultSectionRef.current
+          : anchor === "backtest-trades"
+            ? tradesSectionRef.current
+            : null;
+      if (!target) return;
+      target.scrollIntoView({ behavior: "auto", block: "start" });
+      target.focus({ preventScroll: true });
+      setHighlightedAnchor(anchor);
+      if (anchorHighlightTimerRef.current !== null) {
+        window.clearTimeout(anchorHighlightTimerRef.current);
+      }
+      anchorHighlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedAnchor(null);
+        anchorHighlightTimerRef.current = null;
+      }, 1200);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const fromLocation = () => focusBacktestAnchor(window.location.hash.slice(1));
+    const fromNavigationEvent = (event: Event) => {
+      const anchor = (event as CustomEvent<{ anchor?: string }>).detail?.anchor;
+      if (anchor) focusBacktestAnchor(anchor);
+    };
+    fromLocation();
+    window.addEventListener("hashchange", fromLocation);
+    window.addEventListener("popstate", fromLocation);
+    window.addEventListener("backtester:anchor-navigate", fromNavigationEvent);
+    return () => {
+      window.removeEventListener("hashchange", fromLocation);
+      window.removeEventListener("popstate", fromLocation);
+      window.removeEventListener("backtester:anchor-navigate", fromNavigationEvent);
+      if (anchorHighlightTimerRef.current !== null) {
+        window.clearTimeout(anchorHighlightTimerRef.current);
+      }
+    };
+  }, [focusBacktestAnchor]);
+
+  useEffect(() => {
+    if (result && window.location.hash === "#backtest-results") {
+      focusBacktestAnchor("backtest-results");
+    }
+  }, [focusBacktestAnchor, result]);
+
+  return (
+    <div className="ds-backtest-workbench">
+      {/* 로딩 오버레이 */}
+      {isRunning && (
+        <div
+          data-testid="backtest-loading-overlay"
+          className="ds-backtest-loading-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="백테스트 실행 상태"
+        >
+          <div className="ds-card ds-card--raised ds-backtest-loading-card">
+            <div className="ds-backtest-spinner" aria-hidden="true" />
+
+            <p
+              data-testid="backtest-job-status-message"
+              className="ds-prose-title"
+            >
+              {jobStatusMessage}
+            </p>
+
+            <div
+              className="ds-backtest-progress"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={jobProgress}
+            >
+              <span style={{ width: `${jobProgress}%` }} />
+            </div>
+
+            <p className="ds-data-md ds-num">{jobProgress}% 완료</p>
+            <p className="ds-caption">
+              처음 실행 시 데이터 다운로드로 시간이 걸릴 수 있습니다.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* API 스택 미실행 경고 */}
+      {backendDown && (
+        <div className="ds-backtest-alert ds-backtest-alert--danger">
+          <div className="ds-row ds-backtest-align-start">
+            <AlertTriangle className="ds-icon ds-icon--md" />
+            <div>
+              <p className="ds-prose-sm">
+                <strong>API 서버에 연결할 수 없습니다.</strong>
+              </p>
+              <p className="ds-caption">
+                백테스트 API와 LEAN 런타임 상태를 확인한 뒤 다시 시도하세요.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 헤더 */}
+      <div className="ds-backtest-page-head">
+        <div>
+          <div className="ds-eyebrow">STRATEGY LAB · QUANTCONNECT LEAN</div>
+          <h1 className="ds-prose-h2">백테스트 실행</h1>
+          <p className="ds-prose-body">
+            저장 전략 또는 .kis.yaml을 선택하고 시장·비용 조건을 고정해 성과를
+            검증합니다.
+          </p>
+        </div>
+        <div className="ds-backtest-page-meta">
+          <span
+            className={`ds-badge ${backendDown ? "ds-badge--muted" : "ds-backtest-status-success"}`}
+          >
+            <span
+              className={`ds-dot ${backendDown ? "ds-dot--danger" : "ds-dot--live"}`}
+            />
+            {backendDown ? "API 연결 필요" : "LEAN 준비됨"}
+          </span>
+          <span className="ds-caption">
+            작업은 새로고침 뒤에도 12시간 동안 재연결됩니다.
+          </span>
+        </div>
+      </div>
+
+      {/* 설정 1열 + 결과(와이드 모니터에서 더 넓게) */}
+      <div className="ds-backtest-grid">
+        {/* 왼쪽: 설정 */}
+        <div
+          ref={settingsSectionRef}
+          id="backtest-settings"
+          tabIndex={-1}
+          className="ds-stack ds-backtest-settings"
+        >
+          {/* 파일 드롭존 */}
+          <FileDropZone
+            onFileSelect={handleImport}
+            className="ds-backtest-file-drop"
+          />
+
+          {/* 또는 전략 선택 */}
+          <div className="ds-card ds-stack">
+            <h3 className="ds-row ds-prose-title">
+              <Zap className="ds-icon ds-icon--sm ds-primary-icon" />
+              전략 선택
+            </h3>
+            {isLoading ? (
+              <Loader2 className="ds-icon ds-icon--md ds-backtest-spin" />
+            ) : (
+              <select
+                data-testid="backtest-strategy-select"
+                value={selectedId || ""}
+                onChange={(e) => {
+                  setSelectedId(e.target.value || null);
+                  setImportedYaml(null);
+                }}
+                className="ds-select"
+              >
+                <option value="">
+                  -- 전략 선택 ({allStrategies.length}개) --
+                </option>
+                {allStrategies.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {importedYaml && (
+              <div className="ds-backtest-alert ds-backtest-alert--warning ds-data-md">
+                업로드한 YAML 전략을 사용합니다.
+              </div>
+            )}
+
+            {/* 전략 설명 */}
+            {selectedStrategy && (
+              <p className="ds-caption">{selectedStrategy.description}</p>
+            )}
+          </div>
+
+          {/* 파라미터 설정 (전략 선택 시만 표시) */}
+          {selectedStrategy?.params &&
+            Object.keys(selectedStrategy.params).length > 0 && (
+              <div className="ds-card ds-stack">
+                <h3 className="ds-row ds-prose-title">
+                  <Activity className="ds-icon ds-icon--sm ds-primary-icon" />
+                  파라미터 설정
+                </h3>
+                <div className="ds-stack">
+                  {Object.entries(selectedStrategy.params).map(
+                    ([name, def]) => (
+                      <ParamSlider
+                        key={name}
+                        name={name}
+                        definition={def}
+                        value={paramOverrides[name] ?? def.default}
+                        onChange={(value) => handleParamChange(name, value)}
+                      />
+                    ),
+                  )}
+                </div>
+              </div>
+            )}
+
+          {/* 종목 선택 */}
+          <div className="ds-card ds-stack">
+            <h3 className="ds-row ds-prose-title">
+              <Target className="ds-icon ds-icon--sm ds-primary-icon" />
+              종목 선택
+            </h3>
+            <StockInput stocks={selectedStocks} onChange={setSelectedStocks} />
+          </div>
+
+          {/* 기간 설정 */}
+          <div className="ds-card ds-stack">
+            <h3 className="ds-row ds-prose-title">
+              <Calendar className="ds-icon ds-icon--sm ds-primary-icon" />
+              기간 설정
+            </h3>
+            <div className="ds-stack">
+              <div className="ds-grid-2">
+                <div className="ds-field">
+                  <label className="ds-label">시작일</label>
+                  <input
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => setStartDate(e.target.value)}
+                    className="ds-input"
+                  />
+                </div>
+                <div className="ds-field">
+                  <label className="ds-label">종료일</label>
+                  <input
+                    type="date"
+                    value={endDate}
+                    onChange={(e) => setEndDate(e.target.value)}
+                    className="ds-input"
+                  />
+                </div>
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">
+                  초기 자본 ({market === "us" ? "USD" : "원"})
+                </label>
+                <input
+                  type="number"
+                  value={initialCapital}
+                  onChange={(e) => setInitialCapital(Number(e.target.value))}
+                  className="ds-input ds-num"
+                />
+              </div>
+              <div className="ds-field" style={{ gridColumn: "1 / -1" }}>
+                <label className="ds-label">파라미터 grid (저장 전략 전용 JSON)</label>
+                <textarea
+                  value={parameterGridText}
+                  onChange={(event) => setParameterGridText(event.target.value)}
+                  placeholder={'예: {"fast_period":[10,20],"slow_period":[50,100]}'}
+                  className="ds-input ds-data-sm"
+                  rows={3}
+                  disabled={Boolean(importedYaml)}
+                />
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">시장</label>
+                <select
+                  value={market}
+                  onChange={(event) => {
+                    const next = event.target.value as "kr" | "us";
+                    setMarket(next);
+                    if (
+                      next === "us" &&
+                      !["1d", "1m", "3m", "5m", "10m", "15m", "30m"].includes(interval)
+                    ) {
+                      setSelectedInterval("15m");
+                    }
+                  }}
+                  className="ds-select"
+                >
+                  <option value="kr">국장</option>
+                  <option value="us">미장</option>
+                </select>
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">캔들 간격</label>
+                <select
+                  value={interval}
+                  onChange={(e) => setSelectedInterval(e.target.value)}
+                  className="ds-select"
+                >
+                  {INTERVAL_OPTIONS.filter((option) =>
+                    market === "kr"
+                      ? true
+                      : ["1m", "3m", "5m", "10m", "15m", "30m"].includes(option.value) ||
+                        (usSession === "regular" && option.value === "1d"),
+                  ).map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="ds-hint">
+                  {market === "us"
+                    ? "미장 분봉은 선택한 ET 세션 창만 평가합니다. 경계를 가로지르는 60분 이상 격자는 허용하지 않습니다."
+                    : "분봉 백테스트에서는 KOSPI 벤치마크 비교가 자동으로 비활성화됩니다."}
+                </p>
+              </div>
+              {market === "kr" ? <div className="ds-field">
+                <label className="ds-label">거래소</label>
+                <select
+                  value={venue}
+                  onChange={(e) => setVenue(e.target.value)}
+                  className="ds-select"
+                >
+                  <option value="krx">KRX (정규장)</option>
+                  <option value="nxt">NXT (넥스트레이드)</option>
+                  <option value="unified">통합 (KRX+NXT)</option>
+                </select>
+                <p className="ds-hint">
+                  과거 봉을 어느 시장 기준으로 받을지. KRX·NXT는 종가·거래량이
+                  다릅니다(NXT는 2025-03 이후).
+                </p>
+              </div> : <div className="ds-field">
+                <label className="ds-label">미장 세션 (ET)</label>
+                <select
+                  value={usSession}
+                  onChange={(event) => {
+                    const next = event.target.value as typeof usSession;
+                    setUsSession(next);
+                    if (next !== "regular" && interval === "1d") {
+                      setSelectedInterval("15m");
+                    }
+                  }}
+                  className="ds-select"
+                >
+                  <option value="daytime">주간거래 (20:00~04:00)</option>
+                  <option value="premarket">프리마켓 (04:00~09:30)</option>
+                  <option value="regular">정규장 (09:30~16:00)</option>
+                  <option value="after">애프터 (16:00~20:00)</option>
+                </select>
+                <p className="ds-hint">America/New_York 기준이며 서머타임은 서버가 처리합니다.</p>
+              </div>}
+            </div>
+          </div>
+
+          {/* 거래 비용 설정 */}
+          <div className="ds-card ds-stack">
+            <h3 className="ds-row ds-prose-title">
+              <Percent className="ds-icon ds-icon--sm ds-primary-icon" />
+              거래 비용
+            </h3>
+            <div className="ds-stack">
+              <div className="ds-grid-2">
+                <div className="ds-field">
+                  <label className="ds-label">수수료 (%)</label>
+                  <input
+                    type="number"
+                    step="0.001"
+                    value={commissionRate}
+                    onChange={(e) => setCommissionRate(Number(e.target.value))}
+                    className="ds-input ds-num"
+                  />
+                </div>
+                <div className="ds-field">
+                  <label className="ds-label">거래세 (%)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={taxRate}
+                    onChange={(e) => setTaxRate(Number(e.target.value))}
+                    className="ds-input ds-num"
+                  />
+                </div>
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">슬리피지 (%)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={slippage}
+                  onChange={(e) => setSlippage(Number(e.target.value))}
+                  className="ds-input ds-num"
+                />
+              </div>
+              <p className="ds-hint">
+                수수료는 매수·매도, 거래세는 매도 체결에 반영됩니다.
+              </p>
+            </div>
+          </div>
+
+          <div className="ds-card ds-stack">
+            <h3 className="ds-row ds-prose-title">
+              <Shield className="ds-icon ds-icon--sm ds-primary-icon" />
+              OOS · 체결 현실성
+            </h3>
+            <div className="ds-grid-2">
+              <div className="ds-field">
+                <label className="ds-label">OOS 꼬리 구간 (%)</label>
+                <input type="number" min="5" max="90" value={oosFractionPct} onChange={(e) => setOosFractionPct(Number(e.target.value))} className="ds-input ds-num" />
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">Bootstrap 표본</label>
+                <input type="number" min="0" max="100000" value={bootstrapSamples} onChange={(e) => setBootstrapSamples(Number(e.target.value))} className="ds-input ds-num" />
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">재현 seed</label>
+                <input type="number" min="1" value={validationSeed} onChange={(e) => setValidationSeed(Number(e.target.value))} className="ds-input ds-num" />
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">봉 거래량 참여 상한 (%)</label>
+                <input type="number" min="0.01" max="100" step="0.01" value={volumeParticipationPct} onChange={(e) => setVolumeParticipationPct(Number(e.target.value))} className="ds-input ds-num" />
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">시점별 유니버스(PIT)</label>
+                <select value={membershipMode} onChange={(e) => setMembershipMode(e.target.value as "off" | "warn" | "strict")} className="ds-select">
+                  <option value="warn">증거 부족 경고</option>
+                  <option value="strict">미확정 실행 거부</option>
+                  <option value="off">검증 끄기</option>
+                </select>
+              </div>
+              <div className="ds-field">
+                <label className="ds-label">다종목 자본배분</label>
+                <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as "equal_static" | "equal_rebalance")} className="ds-select">
+                  <option value="equal_static">균등 고정 sleeve</option>
+                  <option value="equal_rebalance">주기적 균등 리밸런싱</option>
+                </select>
+              </div>
+              {portfolioAllocation === "equal_rebalance" ? (
+                <div className="ds-field">
+                  <label className="ds-label">리밸런싱 봉 간격</label>
+                  <input type="number" min="1" value={rebalanceEveryBars} onChange={(e) => setRebalanceEveryBars(Math.max(1, Number(e.target.value)))} className="ds-input ds-num" />
+                </div>
+              ) : null}
+            </div>
+            <p className="ds-hint">훈련/OOS 경계를 결과에 저장하고, 동일 seed로 실현 거래 순서를 bootstrap합니다. 주문 수량은 해당 봉 거래량 상한을 넘지 않습니다.</p>
+          </div>
+
+          {/* 실행 버튼 */}
+          <button
+            data-testid="backtest-run-button"
+            onClick={handleRun}
+            disabled={!canRun || isRunning}
+            className="ds-btn ds-btn--primary ds-backtest-run-button"
+          >
+            {isRunning ? (
+              <>
+                <Loader2 className="ds-icon ds-icon--md ds-backtest-spin" />
+                실행 중...
+              </>
+            ) : (
+              <>
+                <Play className="ds-icon ds-icon--md" />
+                백테스트 실행
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* 오른쪽: 결과 */}
+        <div
+          ref={resultSectionRef}
+          id="backtest-results"
+          tabIndex={-1}
+          aria-label="백테스트 성과 분석"
+          className={cn(
+            "ds-stack ds-backtest-results",
+            highlightedAnchor === "backtest-results" && !result && "ds-backtest-anchor-highlight",
+          )}
+        >
+          {error && (
+            <div
+              data-testid="backtest-error-card"
+              className="ds-backtest-alert ds-backtest-alert--danger"
+            >
+              <div className="ds-row ds-backtest-align-start">
+                <AlertTriangle className="ds-icon ds-icon--md" />
+                <div className="ds-stack ds-backtest-grow">
+                  <p className="ds-prose-sm">
+                    <strong>{error}</strong>
+                  </p>
+                  {/* 도움말 표시 */}
+                  {(error.includes("Docker") ||
+                    error.includes("core-engine")) && (
+                    <div className="ds-data-md">
+                      <p>
+                        • `core-engine-rust` 서비스가 실행 중인지 확인하세요
+                      </p>
+                      <p>
+                        • `docker compose up -d core-engine api-gateway` 후
+                        재시도하세요
+                      </p>
+                    </div>
+                  )}
+                  {error.includes("데이터") && (
+                    <div className="ds-data-md">
+                      <p>• 종목 코드가 올바른지 확인하세요 (예: 005930)</p>
+                      <p>
+                        • 백테스트 기간에 거래일이 포함되어 있는지 확인하세요
+                      </p>
+                      <p>• KIS API 환경설정(.env)을 확인하세요</p>
+                    </div>
+                  )}
+                  {error.includes("지표") && (
+                    <div className="ds-data-md">
+                      <p>• 전략의 지표 설정을 확인하세요</p>
+                      <p>• 지표 파라미터가 올바른 범위인지 확인하세요</p>
+                    </div>
+                  )}
+                  {error.includes("시간 초과") && (
+                    <div className="ds-data-md">
+                      <p>• 백테스트 기간을 줄여보세요</p>
+                      <p>• 복잡한 조건을 단순화해보세요</p>
+                    </div>
+                  )}
+                  {(error.includes("인증") ||
+                    error.includes("my_url") ||
+                    error.includes("appkey") ||
+                    error.includes("KIS") ||
+                    error.includes("environment variables")) && (
+                    <div className="ds-data-md">
+                      <p>
+                        <strong>인증 설정 확인</strong>
+                      </p>
+                      <ul className="ds-backtest-list">
+                        <li>
+                          루트 `.env` 파일의 `KIS_PROD_APP` / `KIS_PROD_SEC`
+                          값을 확인해주세요
+                        </li>
+                        <li>
+                          계좌 조회와 주문은 `KIS_PROD_ACCOUNT`도 함께
+                          필요합니다
+                        </li>
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {result ? (
+            <>
+              <div
+                ref={resultHeaderRef}
+                tabIndex={-1}
+                data-testid="backtest-result-header"
+                className={cn(
+                  "ds-card ds-card--sunken ds-backtest-result-head",
+                  highlightedAnchor === "backtest-results" && "ds-backtest-anchor-highlight",
+                )}
+              >
+                <div className="ds-row ds-backtest-wrap ds-data-lg">
+                  <span className="ds-prose-title">{result.strategy_name}</span>
+                  <span>
+                    기간 {result.start_date} ~ {result.end_date}
+                  </span>
+                  <span>
+                    간격{" "}
+                    {INTERVAL_OPTIONS.find(
+                      (option) => option.value === result.interval,
+                    )?.label ?? result.interval}
+                  </span>
+                  <span className="ds-badge ds-badge--muted">
+                    {result.assumptions
+                      ? `${result.assumptions.market === "us" ? "미장" : "국장"} · ${result.assumptions.session}`
+                      : "시장·세션 가정 미기록(과거 결과)"}
+                  </span>
+                  {/* 어느 엔진으로 돌았는지 항상 보여준다. 전략에 다단계·멀티시리즈가
+                      들어가면 게이트웨이가 조용히 Rust 로 라우팅하는데, 표시가 없으면
+                      두 엔진 결과를 나란히 놓고 볼 때 출처를 몰라 오독한다.
+                      job id 접두사가 곧 엔진이다 — Rust "bt-", LEAN "lean-". */}
+                  <span
+                    className={`ds-badge ${result.run_id?.startsWith("bt-") ? "ds-badge--down" : ""}`}
+                    title={
+                      result.run_id?.startsWith("bt-")
+                        ? "다단계·멀티시리즈 전략이라 Rust 그래프 런타임에서 실행했습니다. 실매매(워치봇)와 같은 평가 코드입니다."
+                        : "단일 시계열 전략이라 QuantConnect LEAN 에서 실행했습니다."
+                    }
+                  >
+                    {result.run_id?.startsWith("bt-")
+                      ? "Rust 엔진"
+                      : "LEAN 엔진"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="ds-card ds-stack">
+                <div className="ds-card-head">
+                  <div>
+                    <strong>동일 가정 A/B 비교 · 팩트시트</strong>
+                    <p className="ds-caption">
+                      Rust 결과끼리 종목·기간·시장·세션·비용·체결·PIT 가정이 완전히 같을 때만 비교합니다.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--sm ds-btn--utility"
+                    disabled={!canUseRustArtifacts}
+                    onClick={() => void handleFactsheetDownload()}
+                  >
+                    <Download className="ds-icon ds-icon--sm" /> PDF 팩트시트
+                  </button>
+                </div>
+                <div className="ds-row ds-backtest-wrap">
+                  <input
+                    className="ds-input"
+                    style={{ maxWidth: 360 }}
+                    value={compareJobId}
+                    onChange={(event) => setCompareJobId(event.target.value)}
+                    placeholder="비교할 Rust job ID (bt-...)"
+                    disabled={!canUseRustArtifacts}
+                  />
+                  <button
+                    type="button"
+                    className="ds-btn ds-btn--sm ds-btn--utility"
+                    disabled={!canUseRustArtifacts || !compareJobId.trim() || comparisonLoading}
+                    onClick={() => void handleCompare()}
+                  >
+                    {comparisonLoading ? "비교 중" : "동일 가정 검증 후 비교"}
+                  </button>
+                </div>
+                {!canUseRustArtifacts ? (
+                  <p className="ds-caption">기존 LEAN 결과에는 정본 비교·팩트시트 아티팩트가 없습니다.</p>
+                ) : null}
+                {comparisonError ? <p className="ds-caption ds-down">{comparisonError}</p> : null}
+                {comparison ? (
+                  <div className="ds-grid-4">
+                    <MetricComparison label="수익률 Δ" value={formatPercent(comparison.net_profit_percent_delta)} />
+                    <MetricComparison label="MDD Δ" value={formatPercent(comparison.max_drawdown_pct_delta)} />
+                    <MetricComparison label="Sharpe Δ" value={comparison.sharpe_delta.toFixed(2)} />
+                    <MetricComparison label="거래 수 Δ" value={comparison.trade_count_delta.toLocaleString()} />
+                  </div>
+                ) : null}
+              </div>
+
+              {/* 데이터 품질 경고 — 감자·재상장 점프가 구간에 있으면 이 결과의
+                  수익률은 신뢰 불가다. 숫자를 숨기거나 고치지 않고 라벨만 단다. */}
+              {result.data_warnings && result.data_warnings.length > 0 ? (
+                <div className="ds-backtest-alert ds-backtest-alert--danger">
+                  <div className="ds-prose-sm">
+                    <strong>
+                      데이터 품질 경고 — 이 결과의 수익률은 신뢰할 수 없습니다.
+                    </strong>
+                  </div>
+                  <ul className="ds-backtest-list ds-data-md">
+                    {result.data_warnings.map((warning) => (
+                      <li key={warning}>{warning}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+
+              {/* 요약 카드 */}
+              <div className="ds-grid-4 ds-backtest-summary-grid">
+                <StatCard
+                  label="총 수익률"
+                  value={formatPercent(result.net_profit_percent)}
+                  subValue={formatCurrency(result.net_profit)}
+                  icon={TrendingUp}
+                  positive={result.net_profit >= 0}
+                  iconColor="text-emerald-500"
+                />
+                <StatCard
+                  label="CAGR"
+                  value={formatPercent(result.metrics.basic.annual_return)}
+                  icon={Target}
+                  positive={result.metrics.basic.annual_return >= 0}
+                  iconColor="text-blue-500"
+                />
+                <StatCard
+                  label="최대 낙폭"
+                  value={formatPercent(
+                    -Math.abs(result.metrics.basic.max_drawdown),
+                  )}
+                  icon={AlertTriangle}
+                  positive={false}
+                  iconColor="text-amber-500"
+                />
+                <StatCard
+                  label="샤프 비율"
+                  value={result.metrics.risk.sharpe_ratio.toFixed(2)}
+                  icon={Shield}
+                  positive={
+                    result.metrics.risk.sharpe_ratio > 1
+                      ? true
+                      : result.metrics.risk.sharpe_ratio < 0.5
+                        ? false
+                        : null
+                  }
+                  iconColor="text-purple-500"
+                />
+              </div>
+
+              {result.validation ? (
+                <div className="ds-card ds-stack">
+                  <strong>OOS · Bootstrap 검증</strong>
+                  {result.validation.rolling_oos ? <p className="ds-data-sm">확장형 {result.validation.rolling_oos.fold_count} folds · 최초 훈련 {result.validation.rolling_oos.train_start}~{result.validation.rolling_oos.train_end}: {formatPercent(result.validation.rolling_oos.train_return_pct)} · 연속 OOS {formatPercent(result.validation.rolling_oos.aggregate_oos_return_pct)} · {result.validation.rolling_oos.boundary_timezone}<span className="ds-caption" style={{ display: "block" }}>현재는 제출 설정 진단이며 인샘플 최적 설정 선택은 grid/work-forward 실행에서만 표시합니다.</span></p> : null}
+                  {result.validation.bootstrap ? <p className="ds-data-sm">seed {result.validation.seed} · {result.validation.bootstrap.samples.toLocaleString()}회 · 손익 P05/중앙/P95 {formatCurrency(result.validation.bootstrap.p05_profit)} / {formatCurrency(result.validation.bootstrap.median_profit)} / {formatCurrency(result.validation.bootstrap.p95_profit)} · 파산확률 {formatPercent(result.validation.bootstrap.ruin_probability_pct)}</p> : null}
+                </div>
+              ) : null}
+
+              {result.grid_search ? (
+                <div className="ds-card ds-stack">
+                  <strong>Grid / Walk-forward 선택</strong>
+                  <p className="ds-data-sm">
+                    {result.grid_search.candidate_count}개 후보 · 훈련 구간만으로 후보 #{result.grid_search.selected_candidate} 선택 · 병렬 {result.grid_search.max_parallelism}
+                  </p>
+                  <p className="ds-caption">
+                    선택 파라미터 {JSON.stringify(result.grid_search.selected_params)} · OOS는 선택에 쓰지 않고 선택 후 그대로 공개합니다.
+                  </p>
+                </div>
+              ) : null}
+
+              {/* 차트 (Equity + Drawdown) */}
+              {chartData.length > 0 && (
+                <EquityChart
+                  chartData={chartData}
+                  tradeMarkers={tradeMarkers}
+                  initialCapital={initialCapital}
+                  yAxisDomain={yAxisDomain}
+                  symbolSeries={symbolSeries}
+                />
+              )}
+
+              {/* 전체 통계 */}
+              <div className="ds-backtest-metrics-grid">
+                <MetricsGroup
+                  title="위험 대비 성과"
+                  icon={Shield}
+                  metrics={[
+                    {
+                      label: "샤프 비율",
+                      value: result.metrics.risk.sharpe_ratio.toFixed(2),
+                      highlight: true,
+                    },
+                    {
+                      label: "소르티노 비율",
+                      value: result.metrics.risk.sortino_ratio.toFixed(2),
+                    },
+                    {
+                      label: "칼마 비율",
+                      value: result.metrics.risk.calmar_ratio.toFixed(2),
+                    },
+                    {
+                      label: "확률적 샤프",
+                      value: formatPercent(
+                        result.metrics.risk.probabilistic_sharpe,
+                      ),
+                    },
+                  ]}
+                />
+                <MetricsGroup
+                  title="시장 민감도"
+                  icon={Activity}
+                  metrics={[
+                    {
+                      label: "알파",
+                      value: result.metrics.greeks.alpha.toFixed(4),
+                    },
+                    {
+                      label: "베타",
+                      value: result.metrics.greeks.beta.toFixed(4),
+                    },
+                  ]}
+                />
+                <MetricsGroup
+                  title="변동성"
+                  icon={BarChart3}
+                  metrics={[
+                    {
+                      label: "연간 표준편차",
+                      value: formatPercent(
+                        result.metrics.volatility.annual_std_dev,
+                        false,
+                      ),
+                    },
+                    {
+                      label: "연간 분산",
+                      value:
+                        result.metrics.volatility.annual_variance.toFixed(4),
+                    },
+                  ]}
+                />
+                <MetricsGroup
+                  title="시장 대비 성과"
+                  icon={Target}
+                  badge="KOSPI기준"
+                  metrics={[
+                    {
+                      label: "정보 비율",
+                      value:
+                        result.metrics.benchmark.information_ratio.toFixed(2),
+                    },
+                    {
+                      label: "추적 오차",
+                      value: formatPercent(
+                        result.metrics.benchmark.tracking_error,
+                      ),
+                    },
+                    {
+                      label: "트레이너 비율",
+                      value:
+                        result.metrics.benchmark.treynor_ratio !== 0
+                          ? result.metrics.benchmark.treynor_ratio.toFixed(4)
+                          : "N/A",
+                    },
+                  ]}
+                />
+                <MetricsGroup
+                  title="매매 리포트"
+                  icon={Repeat}
+                  metrics={[
+                    {
+                      label: "체결 거래",
+                      value: `${result.trades_count}회`,
+                      highlight: true,
+                    },
+                    {
+                      label: "승률",
+                      value: formatPercent(
+                        result.metrics.trading.win_rate,
+                        false,
+                      ),
+                      positive:
+                        result.metrics.trading.win_rate > 50
+                          ? true
+                          : result.metrics.trading.win_rate < 50
+                            ? false
+                            : null,
+                    },
+                    {
+                      label: "평균 수익",
+                      value: formatPercent(result.metrics.trading.avg_win),
+                      positive: true,
+                    },
+                    {
+                      label: "평균 손실",
+                      value: formatPercent(result.metrics.trading.avg_loss),
+                      positive: false,
+                    },
+                    {
+                      label: "손익비",
+                      value:
+                        result.metrics.trading.profit_loss_ratio.toFixed(2),
+                    },
+                    {
+                      label: "프로핏 팩터",
+                      value: result.metrics.trading.profit_factor.toFixed(2),
+                    },
+                    {
+                      label: "기대값",
+                      value: formatPercent(result.metrics.trading.expectancy),
+                    },
+                  ]}
+                />
+                <MetricsGroup
+                  title="운용 정보 및 비용"
+                  icon={DollarSign}
+                  metrics={[
+                    {
+                      label: "총 수수료",
+                      value: formatCurrency(result.metrics.other.total_fees),
+                    },
+                    {
+                      label: "회전율",
+                      value: formatPercent(
+                        result.metrics.other.portfolio_turnover,
+                        false,
+                      ),
+                    },
+                    {
+                      label: "낙폭 회복",
+                      value:
+                        result.metrics.other.drawdown_recovery > 0
+                          ? `${result.metrics.other.drawdown_recovery.toFixed(0)}${
+                              isDailyBacktestInterval(result.interval)
+                                ? "일"
+                                : "봉"
+                            }`
+                          : "-",
+                    },
+                  ]}
+                />
+              </div>
+
+            </>
+          ) : (
+            <div
+              data-testid="backtest-empty-result"
+              className="ds-card ds-empty ds-backtest-empty-result"
+            >
+              <BarChart3 className="ds-icon ds-icon--lg" />
+              <p className="ds-prose-title">실행 결과가 없습니다.</p>
+              <p className="ds-caption">
+                왼쪽에서 전략과 종목을 선택하면 이곳에 성과 곡선과 지표가
+                표시됩니다.
+              </p>
+              <button
+                type="button"
+                className="ds-btn ds-btn--primary"
+                onClick={() => {
+                  settingsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  settingsSectionRef.current?.focus({ preventScroll: true });
+                }}
+              >
+                백테스트 설정으로 이동
+              </button>
+            </div>
+          )}
+
+          {/* 항상 존재하는 W5 거래 anchor: 결과 전에는 준비 상태, 거래 0건은
+              명시적 empty state, 거래가 있으면 기존 접이식 표를 유지한다. */}
+          <div
+            ref={tradesSectionRef}
+            id="backtest-trades"
+            tabIndex={-1}
+            data-testid="backtest-trades-section"
+            aria-disabled={!result}
+            className={cn(
+              "ds-card ds-card--flush ds-backtest-trades-anchor",
+              highlightedAnchor === "backtest-trades" && "ds-backtest-anchor-highlight",
+            )}
+          >
+            {result?.trades && result.trades.length > 0 ? (
+              <>
+                <button
+                  onClick={() => setTradesOpen((o) => !o)}
+                  className="ds-card-head ds-backtest-trades-toggle"
+                  aria-expanded={tradesOpen}
+                >
+                  <span className="ds-prose-title">
+                    거래 내역 ({result.trades.length}건)
+                  </span>
+                  <ChevronDown
+                    className={cn(
+                      "ds-icon ds-icon--sm",
+                      tradesOpen && "ds-backtest-rotate",
+                    )}
+                  />
+                </button>
+                {tradesOpen && (
+                  <div className="ds-backtest-table-scroll">
+                    <table className="ds-table">
+                      <thead>
+                        <tr>
+                          <th>시간</th>
+                          <th>종목</th>
+                          <th>방향</th>
+                          <th className="ds-t-right">수량</th>
+                          <th className="ds-t-right">체결가</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.trades.map((trade, i) => (
+                          <tr key={i}>
+                            <td className="ds-data-md">
+                              {formatTradeTimestamp(trade.time)}
+                            </td>
+                            <td className="ds-num">{trade.symbol}</td>
+                            <td>
+                              <span
+                                className={`ds-badge ${trade.direction === "Buy" ? "ds-badge--up" : "ds-badge--down"}`}
+                              >
+                                {trade.direction === "Buy" ? "매수" : "매도"}
+                              </span>
+                            </td>
+                            <td className="ds-t-right ds-num">
+                              {trade.quantity.toLocaleString()}주
+                            </td>
+                            <td className="ds-t-right ds-num">
+                              {Math.round(trade.price).toLocaleString()}원
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="ds-card-head ds-stack">
+                <span className="ds-prose-title">
+                  거래 내역 ({result ? 0 : "준비 전"})
+                </span>
+                <span className="ds-caption">
+                  {result
+                    ? "이 백테스트에서는 체결된 거래가 없습니다."
+                    : "백테스트 결과가 생성되면 체결 내역을 확인할 수 있습니다."}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div
+        data-testid="backtest-mobile-run-bar"
+        className="ds-card ds-card--raised ds-backtest-mobile-run-bar"
+      >
+        <div className="ds-row ds-backtest-align-start ds-backtest-between">
+          <div className="ds-backtest-min-width">
+            <p className="ds-eyebrow">BACKTEST RUN</p>
+            <p className="ds-data-lg ds-backtest-truncate">
+              {mobileSelectionLabel}
+            </p>
+            <p className="ds-data-sm">
+              종목 {selectedStocks.length}개 · {mobileStatusCopy}
+            </p>
+          </div>
+          <button
+            data-testid="backtest-mobile-run-button"
+            onClick={handleRun}
+            disabled={!canRun || isRunning}
+            className="ds-btn ds-btn--primary ds-btn--pill"
+          >
+            {isRunning ? (
+              <>
+                <Loader2 className="ds-icon ds-icon--sm ds-backtest-spin" />
+                실행 중
+              </>
+            ) : (
+              <>
+                <Play className="ds-icon ds-icon--sm" />
+                실행
+              </>
+            )}
+          </button>
+        </div>
+        <div className="ds-grid-2 ds-backtest-mobile-actions">
+          <button
+            type="button"
+            data-testid="backtest-mobile-settings-button"
+            onClick={() => scrollToSection(settingsSectionRef.current)}
+            className="ds-btn ds-btn--secondary ds-btn--sm"
+          >
+            설정 보기
+          </button>
+          <button
+            type="button"
+            data-testid="backtest-mobile-result-button"
+            onClick={() => scrollToSection(resultSectionRef.current)}
+            disabled={!result && !error}
+            className="ds-btn ds-btn--secondary ds-btn--sm"
+          >
+            {mobileResultLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

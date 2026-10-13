@@ -1,0 +1,150 @@
+{
+  "ast": [
+    "Literal",
+    "Symbol",
+    "Unary",
+    "Binary",
+    "Call",
+    "Indexed"
+  ],
+  "calls": [
+    "highest",
+    "lowest",
+    "slope",
+    "rising",
+    "falling",
+    "bars_since",
+    "pivot_high",
+    "pivot_low",
+    "max",
+    "min",
+    "orb_high",
+    "orb_low"
+  ],
+  "node": [
+    "trigger",
+    "risk",
+    "indicator",
+    "condition",
+    "flow",
+    "action",
+    "state"
+  ],
+  "operand": [
+    "fundamental",
+    "session",
+    "event",
+    "indicator",
+    "price",
+    "value"
+  ],
+  "operator": [
+    "greater_than",
+    "less_than",
+    "greater_equal",
+    "less_equal",
+    "equals",
+    "cross_above",
+    "cross_below"
+  ],
+  "risk": [
+    "stop_loss",
+    "take_profit",
+    "trailing_stop",
+    "break_even",
+    "time_stop",
+    "time_window_guard"
+  ],
+  "flow": [
+    "if",
+    "gate",
+    "parallel",
+    "merge",
+    "trading_window",
+    "cooldown"
+  ],
+  "branch": [
+    "true",
+    "false",
+    "loop"
+  ],
+  "dsl_operand": [
+    "Number",
+    "Var",
+    "Indicator"
+  ],
+  "dsl_relop": [
+    "Gt",
+    "Lt",
+    "Ge",
+    "Le",
+    "Eq",
+    "Ne",
+    "CrossAbove",
+    "CrossBelow"
+  ],
+  "dsl_logic": [
+    "And",
+    "Or"
+  ],
+  "condition_mode": [
+    "condition",
+    "expression",
+    "logic_group"
+  ],
+  "validated_flow": [
+    "if",
+    "gate",
+    "parallel",
+    "merge",
+    "trading_window",
+    "cooldown",
+    "loop"
+  ],
+  "action": [
+    "buy",
+    "sell",
+    "set_state",
+    "scale_in",
+    "scale_out"
+  ],
+  "state_action": [
+    "read",
+    "write"
+  ],
+  "trigger": [
+    "bar_close",
+    "quote_tick",
+    "session_open",
+    "session_close",
+    "order_fill",
+    "position_closed"
+  ],
+  "unary": [
+    "!",
+    "-"
+  ],
+  "binary": [
+    "??",
+    "&&",
+    "||",
+    "==",
+    "!=",
+    ">",
+    "<",
+    ">=",
+    "<=",
+    "+",
+    "-",
+    "*",
+    "/"
+  ],
+  "price": [
+    "close",
+    "open",
+    "high",
+    "low",
+    "volume",
+    "change"
+  ]
+}

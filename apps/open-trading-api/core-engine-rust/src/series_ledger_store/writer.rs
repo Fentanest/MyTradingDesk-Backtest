@@ -1,0 +1,873 @@
+//! Bounded physical-v2 hot projection. Existing coordinates replace one payload;
+//! new coordinates publish payload -> immutable page -> immutable root -> ACTIVE.
+//! The metadata mutex is entered only for the latter and the current root is
+//! re-read inside it, preventing same-bucket lost updates.
+
+use super::{
+    format::{
+        self, decode_active, decode_coordinate, decode_page, decode_root, encode, logical_identity,
+        projection_digest, ActiveV2, CoordinateEnvelopeV2, Identity, MetadataEntryV2,
+        MetadataPageV2, MetadataRootV2, ProjectionReceiptV2,
+    },
+    owner::{NewWritePermit, StoreHandle},
+    paths::{self, AtomicMode},
+    reader, ErrorKind, Result, StoreError,
+};
+#[path = "publication_intent.rs"]
+mod intent;
+pub(crate) use intent::redo_new_coordinate;
+
+use crate::{candle_csv::Row, data_integrity_ledger::project_wal_coordinate};
+use std::{io, path::Path, sync::Arc, time::Instant};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotWriteMetrics {
+    pub coordinate_payload_reads: usize,
+    pub coordinate_payload_writes: usize,
+    pub unrelated_coordinate_payload_reads: usize,
+    pub unrelated_coordinate_payload_writes: usize,
+    pub metadata_page_reads: usize,
+    pub metadata_page_writes: usize,
+    pub metadata_root_reads: usize,
+    pub metadata_root_writes: usize,
+    pub active_writes: usize,
+    pub full_index_rewrites: usize,
+    pub whole_ledger_parse_sorts: usize,
+    pub elapsed_micros: u128,
+    pub new_coordinate: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct HotCommit {
+    pub epoch: String,
+    pub metadata_generation: u64,
+    pub projection_digest: String,
+    pub metrics: HotWriteMetrics,
+}
+
+struct Latest {
+    active: ActiveV2,
+    root: MetadataRootV2,
+    page: MetadataPageV2,
+    page_index: usize,
+}
+
+fn latest(handle: &StoreHandle, coordinate: &str, metrics: &mut HotWriteMetrics) -> Result<Latest> {
+    let active_raw = handle.namespace.read(
+        "ACTIVE.json",
+        handle.uid,
+        handle.caps.max_metadata_root_bytes,
+    )?;
+    let (active, _) = decode_active(&active_raw.bytes, &handle.caps)?;
+    if active.metadata_root_ref != paths::root_ref(&active.ledger_epoch, active.metadata_generation)
+    {
+        return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
+    }
+    let root_raw = handle.namespace.read(
+        &active.metadata_root_ref,
+        handle.uid,
+        handle.caps.max_metadata_root_bytes,
+    )?;
+    metrics.metadata_root_reads += 1;
+    if root_raw.sha256 != active.metadata_root_sha256 {
+        return Err(format::invalid("metadata root digest"));
+    }
+    let (root, _) = decode_root(&root_raw.bytes, &handle.caps)?;
+    reader::validate_root(&active, &root)?;
+    let digest = format::sha(coordinate.as_bytes());
+    let page_index = usize::from_str_radix(&digest[..2], 16)
+        .map_err(|_| format::invalid("coordinate bucket"))?;
+    let reference = &root.pages[page_index];
+    let page_raw = handle.namespace.read(
+        &reference.path,
+        handle.uid,
+        handle.caps.max_metadata_page_bytes,
+    )?;
+    metrics.metadata_page_reads += 1;
+    if page_raw.sha256 != reference.sha256 {
+        return Err(format::invalid("metadata page digest"));
+    }
+    let (page, _) = decode_page(&page_raw.bytes, &handle.caps)?;
+    if page.ledger_epoch != active.ledger_epoch || page.bucket != reference.bucket {
+        return Err(format::invalid("root/page binding"));
+    }
+    Ok(Latest {
+        active,
+        root,
+        page,
+        page_index,
+    })
+}
+
+fn map_projection(error: anyhow::Error) -> StoreError {
+    // Keep calendar/storage and capacity errors typed for pending diagnostics.
+    let error = match error.downcast::<StoreError>() {
+        Ok(error) => return error,
+        Err(error) => error,
+    };
+    if let Some(io) = error.downcast_ref::<io::Error>() {
+        return StoreError::storage(
+            "coordinate projection",
+            io::Error::new(io.kind(), io.to_string()),
+        );
+    }
+    StoreError::new(
+        ErrorKind::InvalidFormat,
+        crate::candle_wal::bounded_error_chain(&error),
+    )
+}
+
+fn envelope(
+    epoch: &str,
+    logical: crate::data_integrity_ledger::SeriesLedgerSeries,
+    tx_id: &str,
+    new_sha: &str,
+) -> Result<(CoordinateEnvelopeV2, Vec<u8>, String)> {
+    if tx_id.is_empty() || !format::is_hex(new_sha, 64) {
+        return Err(format::invalid("receipt tx/new sha"));
+    }
+    let digest = projection_digest(&logical)?;
+    let value = CoordinateEnvelopeV2 {
+        physical_format_version: 2,
+        ledger_epoch: epoch.to_owned(),
+        logical,
+        projection_receipt: Some(ProjectionReceiptV2 {
+            tx_id: tx_id.to_owned(),
+            new_sha: new_sha.to_owned(),
+            projection_digest: digest.clone(),
+            ledger_epoch: epoch.to_owned(),
+        }),
+    };
+    let bytes = encode(&value)?;
+    Ok((value, bytes, digest))
+}
+
+fn write_immutable(handle: &StoreHandle, path: &str, bytes: &[u8], cap: usize) -> Result<()> {
+    if bytes.len() > cap {
+        return Err(StoreError::new(
+            ErrorKind::CapacityExceeded,
+            format!("immutable file cap: {path}"),
+        ));
+    }
+    match handle
+        .namespace
+        .atomic_write(path, bytes, handle.uid, AtomicMode::CreateOnly, true)
+    {
+        Ok(_) => Ok(()),
+        Err(error) if error.io.as_ref().and_then(io::Error::raw_os_error) == Some(libc::EEXIST) => {
+            let existing = handle.namespace.read(path, handle.uid, cap)?;
+            if existing.bytes == bytes {
+                handle.namespace.sync_file_chain(path, handle.uid)
+            } else {
+                Err(StoreError::new(
+                    ErrorKind::IdentityMismatch,
+                    format!("immutable path collision: {path}"),
+                ))
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn validate_entry(
+    handle: &StoreHandle,
+    epoch: &str,
+    coordinate: &str,
+    identity: &Identity,
+    entry: &MetadataEntryV2,
+) -> Result<()> {
+    if &entry.identity() != identity
+        || entry.store_ref != coordinate
+        || entry.payload_ref != paths::payload_ref(epoch, coordinate)
+    {
+        return Err(StoreError::new(
+            ErrorKind::IdentityMismatch,
+            "metadata coordinate binding",
+        ));
+    }
+    if (handle.resolver)(coordinate).as_ref() != Some(identity) {
+        return Err(StoreError::new(
+            ErrorKind::IdentityMismatch,
+            "resolver changed during projection",
+        ));
+    }
+    Ok(())
+}
+
+struct ExistingWrite<'a> {
+    data_root: &'a str,
+    handle: &'a StoreHandle,
+    latest: &'a Latest,
+    entry: &'a MetadataEntryV2,
+    identity: &'a Identity,
+    coordinate: &'a str,
+    rows: &'a [Row],
+    error: Option<&'a str>,
+    tx_id: &'a str,
+    new_sha: &'a str,
+    calendar: Option<&'a crate::data_integrity_ledger::MarketCalendarLedger>,
+    replace_image: bool,
+}
+
+fn prepare_existing(
+    request: ExistingWrite<'_>,
+    metrics: &mut HotWriteMetrics,
+) -> Result<PreparedProjection> {
+    let ExistingWrite {
+        data_root,
+        handle,
+        latest,
+        entry,
+        identity,
+        coordinate,
+        rows,
+        error,
+        tx_id,
+        new_sha,
+        calendar,
+        replace_image,
+    } = request;
+    validate_entry(
+        handle,
+        &latest.active.ledger_epoch,
+        coordinate,
+        identity,
+        entry,
+    )?;
+    let raw = handle.namespace.read(
+        &entry.payload_ref,
+        handle.uid,
+        handle.caps.max_coordinate_bytes,
+    )?;
+    metrics.coordinate_payload_reads += 1;
+    let (current, _) = decode_coordinate(&raw.bytes, &handle.caps)?;
+    if current.ledger_epoch != latest.active.ledger_epoch
+        || current.logical.store_ref != coordinate
+        || logical_identity(&current.logical) != *identity
+        || current.logical.eligibility != entry.eligibility
+    {
+        return Err(StoreError::new(
+            ErrorKind::IdentityMismatch,
+            "payload identity/eligibility binding",
+        ));
+    }
+    let loaded;
+    let calendar = match calendar {
+        Some(calendar) => calendar,
+        None => {
+            loaded = crate::data_integrity_ledger::cached_market_calendar(data_root)
+                .map_err(map_projection)?;
+            &loaded
+        }
+    };
+    let projected = crate::data_integrity_ledger::project_wal_image_with_calendar(
+        data_root,
+        coordinate,
+        Some(current.logical),
+        rows,
+        error,
+        calendar,
+        replace_image,
+    )
+    .map_err(map_projection)?;
+    // A hot update may never mutate eligibility; reconcile owns that metadata.
+    if projected.eligibility != entry.eligibility {
+        return Err(StoreError::new(
+            ErrorKind::IdentityMismatch,
+            "hot projection changed eligibility",
+        ));
+    }
+    let (projected, bytes, digest) =
+        envelope(&latest.active.ledger_epoch, projected, tx_id, new_sha)?;
+    if bytes.len() > handle.caps.max_coordinate_bytes
+        || projected.logical.dates.len() > handle.caps.max_coordinate_dates
+    {
+        return Err(StoreError::new(
+            ErrorKind::CapacityExceeded,
+            "coordinate byte/date cap",
+        ));
+    }
+    Ok(PreparedProjection {
+        payload_ref: entry.payload_ref.clone(),
+        payload_bytes: bytes,
+        replace_payload: true,
+        publication: None,
+        commit: HotCommit {
+            epoch: latest.active.ledger_epoch.clone(),
+            metadata_generation: latest.active.metadata_generation,
+            projection_digest: digest,
+            metrics: metrics.clone(),
+        },
+    })
+}
+
+fn validate_new_identity_and_count(
+    handle: &StoreHandle,
+    latest: &Latest,
+    identity: &Identity,
+    coordinate: &str,
+    metrics: &mut HotWriteMetrics,
+) -> Result<()> {
+    let mut total = 0usize;
+    for (index, reference) in latest.root.pages.iter().enumerate() {
+        let page = if index == latest.page_index {
+            latest.page.clone()
+        } else {
+            let raw = handle.namespace.read(
+                &reference.path,
+                handle.uid,
+                handle.caps.max_metadata_page_bytes,
+            )?;
+            metrics.metadata_page_reads += 1;
+            if raw.sha256 != reference.sha256 {
+                return Err(format::invalid("metadata page digest"));
+            }
+            decode_page(&raw.bytes, &handle.caps)?.0
+        };
+        total = total
+            .checked_add(page.entries.len())
+            .ok_or_else(|| StoreError::new(ErrorKind::CapacityExceeded, "series count"))?;
+        for entry in &page.entries {
+            if entry.store_ref == coordinate || entry.identity() == *identity {
+                return Err(StoreError::new(
+                    ErrorKind::IdentityMismatch,
+                    "new coordinate collides with existing store_ref/identity",
+                ));
+            }
+        }
+    }
+    if total >= handle.caps.max_series {
+        return Err(StoreError::new(ErrorKind::CapacityExceeded, "series cap"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_new(
+    data_root: &str,
+    handle: &Arc<StoreHandle>,
+    identity: &Identity,
+    coordinate: &str,
+    rows: &[Row],
+    error: Option<&str>,
+    tx_id: &str,
+    new_sha: &str,
+    metrics: &mut HotWriteMetrics,
+) -> Result<PreparedProjection> {
+    let mut latest = latest(handle, coordinate, metrics)?;
+    let base_root_sha = latest.active.metadata_root_sha256.clone();
+    handle.check_startup_write()?;
+    validate_new_identity_and_count(handle, &latest, identity, coordinate, metrics)?;
+    let projected =
+        project_wal_coordinate(data_root, coordinate, None, rows, error).map_err(map_projection)?;
+    if logical_identity(&projected) != *identity || projected.store_ref != coordinate {
+        return Err(StoreError::new(
+            ErrorKind::IdentityMismatch,
+            "new projection identity",
+        ));
+    }
+    let (new_envelope, payload_bytes, digest) =
+        envelope(&latest.active.ledger_epoch, projected, tx_id, new_sha)?;
+    if payload_bytes.len() > handle.caps.max_coordinate_bytes
+        || new_envelope.logical.dates.len() > handle.caps.max_coordinate_dates
+    {
+        return Err(StoreError::new(
+            ErrorKind::CapacityExceeded,
+            "new coordinate cap",
+        ));
+    }
+    let payload_ref = paths::payload_ref(&latest.active.ledger_epoch, coordinate);
+    // The path is mutable after publication. An identical-identity orphan from
+    // a failed prior publication may be replaced; a hash/identity collision may not.
+    if handle.namespace.exists(&payload_ref)? {
+        let raw =
+            handle
+                .namespace
+                .read(&payload_ref, handle.uid, handle.caps.max_coordinate_bytes)?;
+        let existing = decode_coordinate(&raw.bytes, &handle.caps)?.0;
+        if existing.logical.store_ref != coordinate
+            || logical_identity(&existing.logical) != *identity
+            || existing.ledger_epoch != latest.active.ledger_epoch
+        {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "orphan payload collision",
+            ));
+        }
+    }
+    let replace_payload = handle.namespace.exists(&payload_ref)?;
+    let prepared_payload_ref = payload_ref.clone();
+
+    latest.page.entries.push(MetadataEntryV2::from_logical(
+        &new_envelope.logical,
+        payload_ref,
+    ));
+    latest
+        .page
+        .entries
+        .sort_by(|left, right| left.store_ref.cmp(&right.store_ref));
+    let page_bytes = encode(&latest.page)?;
+    if page_bytes.len() > handle.caps.max_metadata_page_bytes {
+        return Err(StoreError::new(
+            ErrorKind::CapacityExceeded,
+            "metadata page cap",
+        ));
+    }
+    let page_sha = format::sha(&page_bytes);
+    let page_path = paths::page_ref(&latest.active.ledger_epoch, &latest.page.bucket, &page_sha);
+    latest.root.pages[latest.page_index].path = page_path.clone();
+    latest.root.pages[latest.page_index].sha256 = page_sha;
+    // Preserve unpublished roots and reserved candidates. Gaps are allowed;
+    // never overwrite A's g+1 just to let B make progress.
+    latest.root.metadata_generation =
+        intent::available_generation(handle, &latest.active, coordinate, tx_id)?;
+    let root_bytes = encode(&latest.root)?;
+    if root_bytes.len() > handle.caps.max_metadata_root_bytes {
+        return Err(StoreError::new(
+            ErrorKind::CapacityExceeded,
+            "metadata root cap",
+        ));
+    }
+    let root_path = paths::root_ref(&latest.active.ledger_epoch, latest.root.metadata_generation);
+    let active = ActiveV2 {
+        physical_format_version: 2,
+        ledger_epoch: latest.active.ledger_epoch.clone(),
+        metadata_generation: latest.root.metadata_generation,
+        metadata_root_ref: root_path.clone(),
+        metadata_root_sha256: format::sha(&root_bytes),
+        migration_id: latest.active.migration_id,
+    };
+    let active_bytes = encode(&active)?;
+    for (path, bytes, cap) in [
+        (&page_path, &page_bytes, handle.caps.max_metadata_page_bytes),
+        (&root_path, &root_bytes, handle.caps.max_metadata_root_bytes),
+    ] {
+        if handle.namespace.exists(path)?
+            && handle.namespace.read(path, handle.uid, cap)?.bytes != *bytes
+        {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "immutable publication collision",
+            ));
+        }
+    }
+    if active_bytes.len() > handle.caps.max_metadata_root_bytes {
+        return Err(StoreError::new(ErrorKind::CapacityExceeded, "ACTIVE cap"));
+    }
+    Ok(PreparedProjection {
+        payload_ref: prepared_payload_ref,
+        payload_bytes,
+        replace_payload,
+        publication: Some(PreparedMetadata {
+            base_root_sha,
+            page_path,
+            page_bytes,
+            root_path,
+            root_bytes,
+            active_bytes,
+        }),
+        commit: HotCommit {
+            epoch: active.ledger_epoch,
+            metadata_generation: active.metadata_generation,
+            projection_digest: digest,
+            metrics: metrics.clone(),
+        },
+    })
+}
+
+struct PreparedMetadata {
+    base_root_sha: String,
+    page_path: String,
+    page_bytes: Vec<u8>,
+    root_path: String,
+    root_bytes: Vec<u8>,
+    active_bytes: Vec<u8>,
+}
+struct PreparedProjection {
+    payload_ref: String,
+    payload_bytes: Vec<u8>,
+    replace_payload: bool,
+    publication: Option<PreparedMetadata>,
+    commit: HotCommit,
+}
+impl PreparedProjection {
+    fn publish(&self, handle: &StoreHandle) -> Result<HotCommit> {
+        handle.check_startup_write()?;
+        if self.replace_payload {
+            handle.namespace.atomic_write(
+                &self.payload_ref,
+                &self.payload_bytes,
+                handle.uid,
+                AtomicMode::Replace,
+                false,
+            )?;
+        } else {
+            write_immutable(
+                handle,
+                &self.payload_ref,
+                &self.payload_bytes,
+                handle.caps.max_coordinate_bytes,
+            )?;
+        }
+        handle
+            .namespace
+            .sync_file_chain(&self.payload_ref, handle.uid)?;
+        let mut commit = self.commit.clone();
+        commit.metrics.coordinate_payload_writes += 1;
+        if let Some(metadata) = &self.publication {
+            write_immutable(
+                handle,
+                &metadata.page_path,
+                &metadata.page_bytes,
+                handle.caps.max_metadata_page_bytes,
+            )?;
+            write_immutable(
+                handle,
+                &metadata.root_path,
+                &metadata.root_bytes,
+                handle.caps.max_metadata_root_bytes,
+            )?;
+            handle
+                .namespace
+                .sync_file_chain(&metadata.page_path, handle.uid)?;
+            handle
+                .namespace
+                .sync_file_chain(&metadata.root_path, handle.uid)?;
+            if let Err(error) = handle.namespace.atomic_write(
+                "ACTIVE.json",
+                &metadata.active_bytes,
+                handle.uid,
+                AtomicMode::Replace,
+                false,
+            ) {
+                if error.detail.contains("parent") || error.detail.contains("injected parent_fsync")
+                {
+                    handle.block_startup_writes(format!(
+                        "ACTIVE publication durability unknown: {error}"
+                    ));
+                    return Err(StoreError {
+                        kind: ErrorKind::UnknownActivation,
+                        detail: "ACTIVE rename may have succeeded before parent fsync".into(),
+                        io: error.io,
+                        missing_calendar_date: None,
+                    });
+                }
+                return Err(error);
+            }
+            commit.metrics.metadata_page_writes += 1;
+            commit.metrics.metadata_root_writes += 1;
+            commit.metrics.active_writes += 1;
+        }
+        Ok(commit)
+    }
+}
+
+// Four attempts total, 5/10/20 ms backoff, with the same permit and prepared
+// bytes. All resource locks are acquired before COMMIT; only transient busy
+// errors may be retried. Storage/unknown activation errors remain pending.
+fn retry_projection<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    for retry in 0..4 {
+        match attempt() {
+            Err(error) if error.kind == ErrorKind::GenerationBusy && retry < 3 => {
+                std::thread::sleep(std::time::Duration::from_millis(5 << retry));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+/// Apply one already-authorized canonical CSV image to the active v2 ledger.
+/// The caller must acquire this permit before its CSV coordinate lock.
+#[cfg(test)]
+pub fn apply_wal_rows(
+    data_root: &str,
+    coordinate: &str,
+    rows: &[Row],
+    error: Option<&str>,
+    tx_id: &str,
+    new_sha: &str,
+    permit: &NewWritePermit,
+) -> Result<HotCommit> {
+    apply_wal_rows_inner(
+        data_root, coordinate, rows, error, tx_id, new_sha, permit, None,
+    )
+}
+
+/// Recovery may only replace a validated existing coordinate. Pin the calendar
+/// used for workspace accounting through projection; do not reopen a changed
+/// calendar or enter the new-coordinate metadata scan on this path.
+pub(crate) fn redo_wal_rows(
+    data_root: &str,
+    coordinate: &str,
+    rows: &[Row],
+    tx_id: &str,
+    new_sha: &str,
+    permit: &NewWritePermit,
+    calendar: &crate::data_integrity_ledger::MarketCalendarLedger,
+    replace_image: bool,
+) -> Result<HotCommit> {
+    with_wal_image_projection(
+        replace_image,
+        data_root,
+        coordinate,
+        rows,
+        None,
+        tx_id,
+        new_sha,
+        permit,
+        Some(calendar),
+        || Ok(()),
+    )
+    .map_err(map_projection)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn apply_wal_rows_inner(
+    data_root: &str,
+    coordinate: &str,
+    rows: &[Row],
+    error: Option<&str>,
+    tx_id: &str,
+    new_sha: &str,
+    permit: &NewWritePermit,
+    calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
+) -> Result<HotCommit> {
+    with_wal_projection(
+        data_root,
+        coordinate,
+        rows,
+        error,
+        tx_id,
+        new_sha,
+        permit,
+        calendar,
+        || Ok(()),
+    )
+    .map_err(map_projection)
+}
+
+/// Test convenience wrapper for ordinary (non-reimport) projection.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_wal_projection(
+    data_root: &str,
+    coordinate: &str,
+    rows: &[Row],
+    error: Option<&str>,
+    tx_id: &str,
+    new_sha: &str,
+    permit: &NewWritePermit,
+    calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
+    before_publish: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<HotCommit> {
+    with_wal_image_projection(
+        false,
+        data_root,
+        coordinate,
+        rows,
+        error,
+        tx_id,
+        new_sha,
+        permit,
+        calendar,
+        before_publish,
+    )
+}
+
+/// Prepare every deterministic projection/cap/metadata decision before the WAL
+/// callback. Keep the hot slot, coordinate lock and (only for new coordinates)
+/// metadata publication lock through COMMIT and durable receipt publication.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_wal_image_projection(
+    replace_image: bool,
+    data_root: &str,
+    coordinate: &str,
+    rows: &[Row],
+    error: Option<&str>,
+    tx_id: &str,
+    new_sha: &str,
+    permit: &NewWritePermit,
+    calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
+    before_publish: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<HotCommit> {
+    let _hot_projection = permit.begin_hot_projection()?;
+    let started = Instant::now();
+    let identity = permit.check_coordinate(Path::new(data_root), coordinate)?;
+    let handle = permit.handle().clone();
+    let lock = handle.coordinate_lock(coordinate)?;
+    let _coordinate = lock.try_lock().map_err(|_| {
+        StoreError::new(
+            ErrorKind::GenerationBusy,
+            "coordinate projection already in progress",
+        )
+    })?;
+    let mut metrics = HotWriteMetrics::default();
+    let current = latest(&handle, coordinate, &mut metrics)?;
+    if permit
+        .view()
+        .active()
+        .is_none_or(|active| active.ledger_epoch != current.active.ledger_epoch)
+    {
+        return Err(
+            StoreError::new(ErrorKind::UnknownActivation, "projection epoch changed").into(),
+        );
+    }
+    let mut publication = None;
+    let prepared = if let Some(entry) = current
+        .page
+        .entries
+        .iter()
+        .find(|entry| entry.store_ref == coordinate)
+    {
+        prepare_existing(
+            ExistingWrite {
+                data_root,
+                handle: &handle,
+                latest: &current,
+                entry,
+                identity: &identity,
+                coordinate,
+                rows,
+                error,
+                tx_id,
+                new_sha,
+                calendar,
+                replace_image,
+            },
+            &mut metrics,
+        )
+    } else {
+        if calendar.is_some() {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "redo coordinate absent from metadata",
+            )
+            .into());
+        }
+        metrics.new_coordinate = true;
+        publication = Some(handle.metadata_publication.try_lock().map_err(|_| {
+            StoreError::new(
+                ErrorKind::GenerationBusy,
+                "metadata publication already in progress",
+            )
+        })?);
+        prepare_new(
+            data_root,
+            &handle,
+            &identity,
+            coordinate,
+            rows,
+            error,
+            tx_id,
+            new_sha,
+            &mut metrics,
+        )
+    }?;
+    intent::persist(&handle, coordinate, tx_id, new_sha, &prepared)?;
+    before_publish()?;
+    let result = retry_projection(|| prepared.publish(&handle));
+    drop(publication);
+    result
+        .map(|mut commit| {
+            commit.metrics.elapsed_micros = started.elapsed().as_micros();
+            debug_assert_eq!(commit.metrics.unrelated_coordinate_payload_reads, 0);
+            debug_assert_eq!(commit.metrics.unrelated_coordinate_payload_writes, 0);
+            debug_assert_eq!(commit.metrics.full_index_rewrites, 0);
+            debug_assert_eq!(commit.metrics.whole_ledger_parse_sorts, 0);
+            commit
+        })
+        .map_err(anyhow::Error::new)
+}
+
+#[cfg(test)]
+mod inc_wal_retry_tests {
+    use super::*;
+    #[test]
+    fn projection_mapping_preserves_busy_and_shows_format_cause() {
+        let busy = StoreError::new(
+            ErrorKind::GenerationBusy,
+            "market calendar changed during replay",
+        );
+        let mapped = map_projection(anyhow::Error::new(busy).context("calendar required"));
+        assert_eq!(mapped.kind, ErrorKind::GenerationBusy);
+        assert!(mapped.to_string().contains("changed during replay"));
+
+        let mapped = map_projection(anyhow::anyhow!("malformed JSON").context("calendar required"));
+        assert_eq!(mapped.kind, ErrorKind::InvalidFormat);
+        assert!(mapped.detail.contains("calendar required: malformed JSON"));
+    }
+
+    #[test]
+    fn calreplay_unknown_variant_projection_detail_is_bounded() {
+        #[derive(Debug, serde::Deserialize)]
+        enum State {
+            Ready,
+        }
+        let value = format!("{}TAIL_VALUE", "x".repeat(1024 * 1024));
+        let error = serde_json::from_value::<State>(serde_json::json!(value)).unwrap_err();
+        let mapped = map_projection(anyhow::Error::new(error).context("calendar ledger"));
+        assert_eq!(mapped.kind, ErrorKind::InvalidFormat);
+        assert!(mapped.detail.contains("unknown variant"));
+        assert!(mapped.detail.len() <= 512);
+        assert!(!mapped.detail.contains("TAIL_VALUE"));
+    }
+
+    #[test]
+    fn inc_wal_retry_is_bounded_and_only_for_generation_busy() {
+        for failures in [0, 2, 4] {
+            let mut attempts = 0;
+            let result = retry_projection(|| {
+                attempts += 1;
+                if attempts <= failures {
+                    Err(StoreError::new(
+                        ErrorKind::GenerationBusy,
+                        "synthetic parser pressure",
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(attempts, (failures + 1).min(4));
+            assert_eq!(result.is_ok(), failures < 4);
+        }
+        let mut attempts = 0;
+        let result: Result<()> = retry_projection(|| {
+            attempts += 1;
+            Err(StoreError::new(ErrorKind::UnknownActivation, "must stop"))
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+}
+
+/// U30 reset uses the active writer's coordinate lock and durable publication.
+/// No observation receipt survives; metadata identity/eligibility stay pinned.
+pub(crate) fn reset_period_coordinate(
+    root: &str,
+    coordinate: &str,
+    permit: &NewWritePermit,
+) -> anyhow::Result<()> {
+    crate::candle_store::period_reset::validate_coordinate(coordinate)?;
+    let _hot = permit.begin_hot_projection()?;
+    let identity = permit.check_coordinate(Path::new(root), coordinate)?;
+    let handle = permit.handle();
+    let lock = handle.coordinate_lock(coordinate)?;
+    let _guard = lock.try_lock().map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "reset coordinate busy"))?;
+    let current = latest(handle, coordinate, &mut HotWriteMetrics::default())?;
+    let Some(entry) = current.page.entries.iter().find(|e| e.store_ref == coordinate) else { return Ok(()) };
+    validate_entry(handle, &current.active.ledger_epoch, coordinate, &identity, entry)?;
+    let raw = handle.namespace.read(&entry.payload_ref, handle.uid, handle.caps.max_coordinate_bytes)?;
+    let (mut payload, _) = decode_coordinate(&raw.bytes, &handle.caps)?;
+    anyhow::ensure!(payload.ledger_epoch == current.active.ledger_epoch
+        && payload.logical.store_ref == coordinate
+        && logical_identity(&payload.logical) == identity
+        && payload.logical.eligibility == entry.eligibility, "reset payload identity mismatch");
+    payload.logical.dates.clear();
+    payload.projection_receipt = None;
+    handle.check_startup_write()?;
+    handle.namespace.atomic_write(&entry.payload_ref, &encode(&payload)?, handle.uid, AtomicMode::Replace, false)?;
+    handle.namespace.sync_file_chain(&entry.payload_ref, handle.uid)?;
+    Ok(())
+}

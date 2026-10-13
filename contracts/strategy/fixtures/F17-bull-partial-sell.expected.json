@@ -1,0 +1,1201 @@
+{
+ "contract_version": "1.2",
+ "fixture": "F17",
+ "harness": "A",
+ "status": "authored_expected_trace_execution_pending",
+ "semantics": "semantics.md「SPL 1.2」절(하네스 A 추적값 항목·사건 순서·평단 규칙·강세장 판정)",
+ "signal_markers": {
+  "volume=7": "진입 조건(미보유일 때만)",
+  "volume=9": "exit 조건 = 일반 매도",
+  "volume=8": "trading scale_in(fixed_quantity)",
+  "volume=6": "trading scale_out(fixed_quantity)",
+  "그 밖": "신호 없음(volume=100)"
+ },
+ "title": "강세장 일반 매도 비율 — 봉마다 기대 추적값",
+ "tolerance": "semantics.md §7.4(고정 비교 허용오차) 그대로",
+ "cases": [
+  {
+   "id": "F17-fraction-floor-min",
+   "basis": [
+    "설정: regime_guard(bull_floor 40, lookback 2, rsi 2, trend 3), bull_sell_fraction=0.5. 종가 100→180 단조 상승(10씩) → 준비 뒤 RSI 항상 100(avg_loss 0), 종가 > EMA → 봉3 부터 계속 강세장.",
+    "EMA(3): 봉2 시드 110, 이후 매 봉 = 종가−10(선형 상승에서 지연 10) — 봉3 120 … 봉8 170.",
+    "봉3 진입 BUY 10 @130. 일반 매도 수량 = min(원래 일반 매도 수량, max(1, floor(0.5×남은))); exit 의 원래 수량 = 남은 전량이라 min(남은, …):",
+    "봉4: floor(5)=5 → SELL 5, 남은 5. 봉5: floor(2.5)=2 → 남은 3. 봉6: floor(1.5)=1 → 남은 2. 봉7: floor(1.0)=1 → 남은 1. 봉8: floor(0.5)=0 → 최소 1 → SELL 1, 남은 0.",
+    "부분 매도 원가: 평단 130 정수라 round_half_up 잔차 없음(C=650,390,260,130,0)."
+   ],
+   "trace": {
+    "S1": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 100,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 110,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 120,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": null,
+       "ema": 110
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 3,
+      "ts": 1789949700,
+      "close": 130,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 120
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1300,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 4,
+      "ts": 1789950000,
+      "close": 140,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 130
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 5,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 5,
+       "cost": 650,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 5,
+      "ts": 1789950300,
+      "close": 150,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 140
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 2,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 3,
+       "cost": 390,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 6,
+      "ts": 1789950600,
+      "close": 160,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 150
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 1,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 2,
+       "cost": 260,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 7,
+      "ts": 1789950900,
+      "close": 170,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 160
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 1,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 1,
+       "cost": 130,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 8,
+      "ts": 1789951200,
+      "close": 180,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 170
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 1,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     }
+    ]
+   }
+  },
+  {
+   "id": "F17-non-bull-exit-full",
+   "basis": [
+    "레짐 값은 F15-bull-widen 과 같은 봉 계열: 봉3·4·5 강세장, 봉6 강세장 아님(RSI 최저 32.26<40, 125<127.75).",
+    "봉3 진입 BUY 10 @130. 봉4(강세장) exit → floor(0.5×10)=5 → SELL 5, 남은 5.",
+    "봉6(강세장 아님) exit → 비율 미적용 → 남은 5 전량 SELL(비율이었다면 floor(2.5)=2)."
+   ],
+   "trace": {
+    "S1": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 100,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 110,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 120,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": null,
+       "ema": 110
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 3,
+      "ts": 1789949700,
+      "close": 130,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 120
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1300,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 4,
+      "ts": 1789950000,
+      "close": 140,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 130
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 5,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 5,
+       "cost": 650,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 5,
+      "ts": 1789950300,
+      "close": 131,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 52.6315789474,
+       "rsi_min_lookback": 52.6315789474,
+       "ema": 130.5
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 5,
+       "cost": 650,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 6,
+      "ts": 1789950600,
+      "close": 125,
+      "bull": false,
+      "regime_inputs": {
+       "rsi": 32.2580645161,
+       "rsi_min_lookback": 32.2580645161,
+       "ema": 127.75
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 5,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     }
+    ]
+   }
+  },
+  {
+   "id": "F17-stop-loss-in-bull-full",
+   "basis": [
+    "설정: 레짐(bull_sell_fraction 0.5) + stop_loss 3%.",
+    "봉4 진입 BUY 10 @140(평단 140). 봉5: 종가 135, RSI(2): 이전 avg_gain 10 → avg_gain=5, avg_loss=2.5 → RS 2 → RSI 66.67 ≥ 40, EMA(3)=0.5×135+0.5×130=132.5 ≤ 135 → 강세장.",
+    "③ stop_loss: 135 ≤ 140×0.97=135.8 → 성립, ④ 일반 매도(volume 9)도 성립. ③ 이 앞서고 stop_loss 에는 비율 미적용 → SELL 10(STOP_LOSS). 일반 매도였다면 5."
+   ],
+   "trace": {
+    "S1": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 100,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 110,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 120,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": null,
+       "ema": 110
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 3,
+      "ts": 1789949700,
+      "close": 130,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 120
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 4,
+      "ts": 1789950000,
+      "close": 140,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 130
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1400,
+       "avg": 140,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 5,
+      "ts": 1789950300,
+      "close": 135,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 66.6666666667,
+       "rsi_min_lookback": 66.6666666667,
+       "ema": 132.5
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 10,
+       "reason": "STOP_LOSS"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     }
+    ]
+   }
+  },
+  {
+   "id": "F17-own-qty-below-fraction",
+   "basis": [
+    "설정: 레짐(bull_floor 40, lookback 2, rsi 2, trend 3, bull_sell_fraction 0.5), trading scale_out(volume 6) fixed_quantity 2. 종가 100→150 단조 상승(10씩) → 봉3 부터 강세장(RSI 100, 종가>EMA: EMA 봉3 120·봉4 130·봉5 140).",
+    "봉3 진입 BUY 10 @130.",
+    "봉4(강세장) scale_out: 원래 수량 2, f×남은 = floor(0.5×10)=5 → min(2, 5)=2 → SELL 2(SCALE_OUT), 남은 8. (「남은의 f」로 대체했다면 5주)",
+    "부분 매도 원가 round_half_up(1300×2/10)=260 → C=1040, Q=8, 평단 130.",
+    "봉5(강세장) exit: 원래 수량 = 남은 8, floor(0.5×8)=4 → min(8, 4)=4 → SELL 4(GENERAL_SELL), 남은 4, C=520."
+   ],
+   "trace": {
+    "S1": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 100,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 110,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 120,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": null,
+       "ema": 110
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 3,
+      "ts": 1789949700,
+      "close": 130,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 120
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1300,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 4,
+      "ts": 1789950000,
+      "close": 140,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 130
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "SCALE_OUT",
+      "order": {
+       "side": "SELL",
+       "qty": 2,
+       "reason": "SCALE_OUT"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 8,
+       "cost": 1040,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 5,
+      "ts": 1789950300,
+      "close": 150,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 140
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "EXIT",
+      "order": {
+       "side": "SELL",
+       "qty": 4,
+       "reason": "GENERAL_SELL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 4,
+       "cost": 520,
+       "avg": 130,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     }
+    ]
+   }
+  },
+  {
+   "id": "F17-protect-latch-in-bull-full",
+   "basis": [
+    "설정: 레짐(bull_sell_fraction 0.5) + trailing percent=5(bull_percent 없음 → 강세장이어도 폭 5).",
+    "봉3 진입 BUY 10 @130. 봉4: peak 140 → 추적선 133 → L=133.",
+    "봉5: 종가 132, RSI: avg_gain=5, avg_loss=4 → RS 1.25 → RSI 55.56 ≥ 40, EMA=0.5×132+0.5×130=131 ≤ 132 → 강세장. 132 ≤ 133 → 래치 PROTECT_TRAIL.",
+    "보호 청산은 강세장 비율 무관(C9) → SELL 10 전량."
+   ],
+   "trace": {
+    "S1": [
+     {
+      "bar": 0,
+      "ts": 1789948800,
+      "close": 100,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 1,
+      "ts": 1789949100,
+      "close": 110,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": null,
+       "rsi_min_lookback": null,
+       "ema": null
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 2,
+      "ts": 1789949400,
+      "close": 120,
+      "bull": "not_ready",
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": null,
+       "ema": 110
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 3,
+      "ts": 1789949700,
+      "close": 130,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 120
+      },
+      "protect": {
+       "peak": null,
+       "trail_armed": false,
+       "protect_armed": false,
+       "trail_line": null,
+       "protect_line": null,
+       "L": null,
+       "L_source": null,
+       "latched": false
+      },
+      "signal": "ENTRY",
+      "order": {
+       "side": "BUY",
+       "qty": 10,
+       "reason": "ENTRY"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1300,
+       "avg": 130,
+       "protect_peak": 130
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 4,
+      "ts": 1789950000,
+      "close": 140,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 100,
+       "rsi_min_lookback": 100,
+       "ema": 130
+      },
+      "protect": {
+       "peak": 140,
+       "trail_armed": true,
+       "protect_armed": false,
+       "trail_line": 133,
+       "protect_line": null,
+       "L": 133,
+       "L_source": "TRAIL",
+       "latched": false
+      },
+      "signal": null,
+      "order": null,
+      "blocked": null,
+      "after": {
+       "qty": 10,
+       "cost": 1300,
+       "avg": 130,
+       "protect_peak": 140
+      },
+      "daily_buys": null
+     },
+     {
+      "bar": 5,
+      "ts": 1789950300,
+      "close": 132,
+      "bull": true,
+      "regime_inputs": {
+       "rsi": 55.5555555556,
+       "rsi_min_lookback": 55.5555555556,
+       "ema": 131
+      },
+      "protect": {
+       "peak": 140,
+       "trail_armed": true,
+       "protect_armed": false,
+       "trail_line": 133,
+       "protect_line": null,
+       "L": 133,
+       "L_source": "TRAIL",
+       "latched": true
+      },
+      "signal": null,
+      "order": {
+       "side": "SELL",
+       "qty": 10,
+       "reason": "PROTECT_TRAIL"
+      },
+      "blocked": null,
+      "after": {
+       "qty": 0,
+       "cost": 0,
+       "avg": null,
+       "protect_peak": null
+      },
+      "daily_buys": null
+     }
+    ]
+   }
+  }
+ ]
+}

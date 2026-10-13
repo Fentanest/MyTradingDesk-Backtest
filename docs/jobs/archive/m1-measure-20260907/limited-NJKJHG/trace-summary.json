@@ -1,0 +1,65 @@
+{
+  "runs": [
+    {
+      "manifest": {
+        "case": "wal-single",
+        "reason": "budget_exhausted",
+        "runner_sha256": "3749f496e9ffbddfed9b60f1c377a467b5ab43abb3843243da96c07b5647a992",
+        "size": 100000000,
+        "status": "not_run",
+        "support_sha256": {
+          "archive_patch.py": "d6d0bb80c8e2c19043f360ce5fddc3cda6897a337c118b01e0f229b509686516",
+          "common.py": "fa277161cef34bfd8371531af88b5471a7634c90074654271c92ec47490b0f7c",
+          "fixtures.py": "26b689f60a8b48f6a35f59f5eabf011761f94d5111e27295568835a72f82bc87",
+          "guard.py": "fc687389145e18b538ad5b8781d85e12fd34fd1223746980e426c3e585c09f54",
+          "m1_bench.rs": "1c67484cce7dbced9c0a4472d4741471581587386f227b7fb47979656aa90124",
+          "m1bench.py": "60928e532de69232d336c36dcac6e23f376db3fd71a31a2fedf518e6c6ddf5db",
+          "test_m1_bench.py": "97737ca5d179cf226205ca4027c76eaa044c67b2527442fe3c24049a314763f9"
+        },
+        "timing_table": false
+      },
+      "source": "/tmp/m1-measure.NJKJHG/traces/2c62fccb/trace-summary.json"
+    },
+    {
+      "manifest": {
+        "case": "wal-single",
+        "reason": "budget_exhausted",
+        "runner_sha256": "3749f496e9ffbddfed9b60f1c377a467b5ab43abb3843243da96c07b5647a992",
+        "size": 100000000,
+        "status": "not_run",
+        "support_sha256": {
+          "archive_patch.py": "d6d0bb80c8e2c19043f360ce5fddc3cda6897a337c118b01e0f229b509686516",
+          "common.py": "fa277161cef34bfd8371531af88b5471a7634c90074654271c92ec47490b0f7c",
+          "fixtures.py": "26b689f60a8b48f6a35f59f5eabf011761f94d5111e27295568835a72f82bc87",
+          "guard.py": "fc687389145e18b538ad5b8781d85e12fd34fd1223746980e426c3e585c09f54",
+          "m1_bench.rs": "1c67484cce7dbced9c0a4472d4741471581587386f227b7fb47979656aa90124",
+          "m1bench.py": "60928e532de69232d336c36dcac6e23f376db3fd71a31a2fedf518e6c6ddf5db",
+          "test_m1_bench.py": "97737ca5d179cf226205ca4027c76eaa044c67b2527442fe3c24049a314763f9"
+        },
+        "timing_table": false
+      },
+      "source": "/tmp/m1-measure.NJKJHG/traces/7b211023/trace-summary.json"
+    },
+    {
+      "manifest": {
+        "case": "wal-single",
+        "reason": "budget_exhausted",
+        "runner_sha256": "3749f496e9ffbddfed9b60f1c377a467b5ab43abb3843243da96c07b5647a992",
+        "size": 100000000,
+        "status": "not_run",
+        "support_sha256": {
+          "archive_patch.py": "d6d0bb80c8e2c19043f360ce5fddc3cda6897a337c118b01e0f229b509686516",
+          "common.py": "fa277161cef34bfd8371531af88b5471a7634c90074654271c92ec47490b0f7c",
+          "fixtures.py": "26b689f60a8b48f6a35f59f5eabf011761f94d5111e27295568835a72f82bc87",
+          "guard.py": "fc687389145e18b538ad5b8781d85e12fd34fd1223746980e426c3e585c09f54",
+          "m1_bench.rs": "1c67484cce7dbced9c0a4472d4741471581587386f227b7fb47979656aa90124",
+          "m1bench.py": "60928e532de69232d336c36dcac6e23f376db3fd71a31a2fedf518e6c6ddf5db",
+          "test_m1_bench.py": "97737ca5d179cf226205ca4027c76eaa044c67b2527442fe3c24049a314763f9"
+        },
+        "timing_table": false
+      },
+      "source": "/tmp/m1-measure.NJKJHG/traces/f2e052f8/trace-summary.json"
+    }
+  ],
+  "schema_version": 1
+}

@@ -1,0 +1,11 @@
+{
+  "synthetic": true,
+  "reader_id": "09",
+  "scenarios": [
+    "second_process_busy",
+    "exit_releases_flock",
+    "new_active_blocks_legacy",
+    "permit_wrong_root"
+  ],
+  "full_m2_id_complete": false
+}

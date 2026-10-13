@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Generate canonical Go REST proxy handlers from tr_registry.json.
+
+Track 9 makes gofmt part of generation so a direct generator run and the
+repository drift gate have one byte-level result. Keeping formatting as a
+manual follow-up was rejected because it caused 12 false drift files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+REGISTRY_PATH = ROOT / "tr_registry.json"
+
+SKIP_SLUGS_BY_SURFACE = {
+    "quote": {
+        "domestic_stock": {
+            "inquire_price",
+            "inquire_asking_price_exp_ccn",
+            "inquire_daily_itemchartprice",
+        }
+    }
+}
+
+
+def load_entries(path: Path) -> dict[str, dict]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    return payload["entries"]
+
+
+def kebab(name: str) -> str:
+    return name.replace("_", "-")
+
+
+def go_string(value: str | None) -> str:
+    return json.dumps(value or "")
+
+
+def route_group(entry: dict) -> str | None:
+    if entry.get("protocol") != "rest":
+        return None
+    method = entry.get("method")
+    owner = entry.get("owner")
+    if method == "POST" and owner == "rust-engine":
+        return "order"
+    if method != "GET" or owner != "go-gateway":
+        return None
+    api_url = entry.get("api_url") or ""
+    if "/trading/" in api_url:
+        return "account"
+    return "quote"
+
+
+def query_resolver(param: dict, surface: str) -> str:
+    names: list[str] = []
+    canonical = param.get("name")
+    alias = param.get("source")
+    if canonical:
+        names.append(canonical)
+    if alias and alias not in names:
+        names.append(alias)
+    if surface == "account" and canonical == "CANO":
+        args = ", ".join(go_string(name) for name in names)
+        return f"ConfiguredAccountParam({args})"
+    if surface == "account" and canonical == "ACNT_PRDT_CD":
+        args = ", ".join(go_string(name) for name in names)
+        return f"ConfiguredProductParam({args})"
+    ctor = "RequiredQueryParam" if param.get("required", True) else "AnyQueryParam"
+    if ctor == "RequiredQueryParam":
+        args = ", ".join(go_string(name) for name in names)
+        return f"{ctor}({args})"
+    args = ", ".join([go_string(""), *(go_string(name) for name in names)])
+    return f"{ctor}({args})"
+
+
+def render_entry(entry: dict, surface: str) -> str:
+    lines = []
+    slug = entry["slug"]
+    route_path = f"/{kebab(slug)}"
+    title = entry.get("title") or slug
+    doc_id = entry.get("kis_doc_id") or ""
+    if doc_id:
+        lines.append(f'\t// {title} [{doc_id}]')
+    else:
+        lines.append(f"\t// {title}")
+    if surface == "order":
+        tr_id = entry.get("tr_id") or {}
+        lines.append(
+            '\tg.Post(%s, proxyPostTR(d, %s, TRID{Real: %s, Paper: %s}))'
+            % (
+                go_string(route_path),
+                go_string(entry.get("api_url")),
+                go_string(tr_id.get("real")),
+                go_string(tr_id.get("paper")),
+            )
+        )
+        return "\n".join(lines)
+
+    lines.append('\tg.Get(%s, proxyGetTR(d, &TRSpec{' % go_string(route_path))
+    lines.append(f'\t\tAPIURL: {go_string(entry.get("api_url"))},')
+    tr_id = entry.get("tr_id") or {}
+    lines.append(
+        "\t\tTRID: TRID{Real: %s, Paper: %s},"
+        % (go_string(tr_id.get("real")), go_string(tr_id.get("paper")))
+    )
+    preflight = entry.get("preflight")
+    if preflight:
+        if not isinstance(preflight, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", preflight):
+            raise ValueError(f"invalid Go preflight identifier for {entry['key']}: {preflight!r}")
+        lines.append(f"\t\tPreflight: {preflight},")
+    params = entry.get("params") or []
+    if params:
+        lines.append("\t\tParams: map[string]ParamResolver{")
+        for param in params:
+            lines.append(
+                "\t\t\t%s: %s,"
+                % (go_string(param["name"]), query_resolver(param, surface))
+            )
+        lines.append("\t\t},")
+    lines.append("\t}))")
+    return "\n".join(lines)
+
+
+def generate(entries: dict[str, dict], category: str, surface: str) -> str:
+    if surface != "quote":
+        raise ValueError("candle gateway generates quote handlers only")
+    selected = []
+    skip_slugs = SKIP_SLUGS_BY_SURFACE.get(surface, {}).get(category, set())
+    for key, entry in sorted(entries.items()):
+        if entry.get("category") != category:
+            continue
+        if entry.get("slug") in skip_slugs:
+            continue
+        if route_group(entry) != surface:
+            continue
+        selected.append(entry)
+
+    function_name = "".join(part.capitalize() for part in category.split("_")) + surface.capitalize() + "Generated"
+    body = "\n\n".join(render_entry(entry, surface) for entry in selected)
+    generated_count = len(selected)
+
+    return (
+        "// Code generated by tools/codegen/gen_go_handler.py; DO NOT EDIT.\n"
+        "package handlers\n\n"
+        'import "github.com/gofiber/fiber/v2"\n\n'
+        f"// Register{function_name} wires {generated_count} registry-backed {surface} routes.\n"
+        f"func Register{function_name}(g fiber.Router, d *Deps) {{\n"
+        f"{body}\n"
+        "}\n"
+    )
+
+
+def default_output_for(category: str, surface: str) -> Path:
+    return ROOT / "api-gateway-go/handlers" / f"generated_{category}_{surface}.go"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--registry", type=Path, default=REGISTRY_PATH)
+    parser.add_argument("--category", default="domestic_stock")
+    parser.add_argument("--surface", choices=["quote"], default="quote")
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args()
+
+    content = generate(load_entries(args.registry), args.category, args.surface)
+    output = args.output or default_output_for(args.category, args.surface)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(content, encoding="utf-8")
+    subprocess.run(["gofmt", "-w", str(output)], check=True)
+    output_path = output.resolve()
+    try:
+        display_path = output_path.relative_to(ROOT)
+    except ValueError:
+        display_path = output_path
+    print(f"Wrote {display_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

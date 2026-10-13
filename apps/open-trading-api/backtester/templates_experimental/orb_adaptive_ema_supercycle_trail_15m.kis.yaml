@@ -1,0 +1,214 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 ORB 적응형 EMA 슈퍼사이클 트레일"
+  description: "15분봉 시초 범위 돌파 뒤 추세 EMA와 RSI bull regime을 함께 확인해 진입하되, supercycle regime까지 활성화될 때만 진입하고 청산은 EMA trailing과 레짐 약화로 관리하는 ORB 기반 intraday 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - orb
+    - adaptive-exit
+    - regime
+    - ema-trail
+    - supercycle
+    - trailing
+    - trend
+
+strategy:
+  id: orb_adaptive_ema_supercycle_trail_15m
+  category: intraday
+
+  params:
+    opening_bars:
+      default: 1
+      min: 1
+      max: 4
+      type: int
+      description: "ORB 기준이 되는 첫 15분봉 수. 1이면 개장 후 첫 15분 범위를 씁니다"
+    trend_period:
+      default: 20
+      min: 5
+      max: 100
+      type: int
+      description: "15분봉 추세 방향과 supercycle 점수를 함께 판별할 기준 EMA 기간"
+    trail_period:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "청산 시 최근 추세를 따라갈 trailing EMA 기간"
+    slope_lookback:
+      default: 3
+      min: 1
+      max: 12
+      type: int
+      description: "EMA가 실제로 상승 기울기를 만드는지 비교할 최근 15분봉 수"
+    rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "레짐 판별과 supercycle 판정에 함께 쓰는 RSI 기간"
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: "최근 몇 개의 15분봉 동안 강세 레짐이 이어졌는지 확인하는 길이"
+    bull_floor:
+      default: 42.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "RSI가 이 값 아래로 쉽게 꺾이지 않으면 강세 보호 모드로 봅니다"
+    entry_rsi:
+      default: 52.0
+      min: 30.0
+      max: 80.0
+      type: float
+      description: "ORB 돌파가 나와도 RSI가 이 값 위에 있어야 실제 진입을 허용합니다"
+    atr_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "현재 변동성 확장을 읽을 단기 ATR 기간"
+    atr_long_period:
+      default: 28
+      min: 10
+      max: 80
+      type: int
+      description: "평상시 변동성과 비교할 장기 ATR 기간"
+    min_atr_ratio:
+      default: 1.03
+      min: 0.8
+      max: 2.0
+      step: 0.01
+      type: float
+      description: "단기 ATR이 장기 ATR 대비 이 비율 이상일 때 변동성 확장으로 인정합니다"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "슈퍼사이클 점수 계산에서 비교할 평균 거래량 기간"
+    min_volume_ratio:
+      default: 1.1
+      min: 0.8
+      max: 4.0
+      step: 0.05
+      type: float
+      description: "평균 대비 이 배수 이상이어야 수급 확장이 있다고 봅니다"
+    min_score:
+      default: 3.0
+      min: 2.0
+      max: 4.0
+      step: 0.25
+      type: float
+      description: "레짐, 기울기, 변동성, 거래량 점수가 이 값 이상이면 supercycle을 활성화합니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 915
+        allow_entry_before_hhmm: 1415
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: opening_range
+      alias: opening_band
+      params:
+        opening_bars: $opening_bars
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: ema
+      alias: trail_ema
+      params:
+        period: $trail_period
+    - id: rsi
+      alias: momentum_rsi
+      params:
+        period: $rsi_period
+    - id: rsi_regime
+      alias: regime_guard
+      params:
+        period: $rsi_period
+        lookback_bars: $regime_lookback
+        bull_floor: $bull_floor
+        bear_ceiling: 60.0
+    - id: supercycle_regime
+      alias: supercycle
+      params:
+        trend_period: $trend_period
+        slope_lookback: $slope_lookback
+        rsi_period: $rsi_period
+        regime_lookback: $regime_lookback
+        bull_floor: $bull_floor
+        atr_period: $atr_period
+        atr_long_period: $atr_long_period
+        min_atr_ratio: $min_atr_ratio
+        volume_period: $volume_period
+        min_volume_ratio: $min_volume_ratio
+        min_score: $min_score
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_above
+        compare_to: opening_band
+        compare_output: high
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: momentum_rsi
+        operator: greater_than
+        value: $entry_rsi
+      - indicator: regime_guard
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: supercycle
+        indicator_output: active
+        operator: greater_than
+        value: 0.5
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: trail_ema
+      - indicator: regime_guard
+        indicator_output: bear
+        operator: greater_than
+        value: 0.5
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.4
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:15"
+    allow_entry_before_hhmm: "14:15"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "기본 ORB 적응형 EMA 트레일을 쓰되 supercycle 필터를 더해, 강한 시초 범위 돌파만 더 선별하고 싶을 때 적합한 강화형입니다."

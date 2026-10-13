@@ -1,0 +1,24 @@
+node:internal/modules/cjs/loader:1401
+  const err = new Error(message);
+              ^
+
+Error: Cannot find module '@/types/execution'
+Require stack:
+- /tmp/mtd-review-20260920/candidate/apps/open-trading-api/strategy_builder/frontend/src/lib/watch-bot/runtime-events.ts
+    at node:internal/modules/cjs/loader:1401:15
+    at T._resolveFilename (file:///home/<user>/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/node_modules/tsx/dist/register-CqMfTiWi.mjs:2:14889)
+    at nextResolveSimple (/home/<user>/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/node_modules/tsx/dist/register-BOkp8V6j.cjs:10:1017)
+    at /home/<user>/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/node_modules/tsx/dist/register-BOkp8V6j.cjs:9:4388
+    at /home/<user>/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/node_modules/tsx/dist/register-BOkp8V6j.cjs:9:3818
+    at resolveTsPaths (/home/<user>/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/node_modules/tsx/dist/register-BOkp8V6j.cjs:10:770)
+    at Function._resolveFilename (/home/<user>/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/node_modules/tsx/dist/register-BOkp8V6j.cjs:10:1155)
+    at defaultResolveImpl (node:internal/modules/cjs/loader:1057:19)
+    at resolveForCJSWithHooks (node:internal/modules/cjs/loader:1062:22)
+    at Function._load (node:internal/modules/cjs/loader:1211:37) {
+  code: 'MODULE_NOT_FOUND',
+  requireStack: [
+    '/tmp/mtd-review-20260920/candidate/apps/open-trading-api/strategy_builder/frontend/src/lib/watch-bot/runtime-events.ts'
+  ]
+}
+
+Node.js v22.17.1

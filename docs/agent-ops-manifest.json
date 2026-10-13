@@ -1,0 +1,136 @@
+{
+  "schema_version": 1,
+  "project": "MyTradingDesk",
+  "repository": "Fentanest/MyTradingDesk",
+  "base_branch": "main",
+  "base_commit": "f78de0c21d47d75187952aa10d5acebf15b506c4",
+  "created_date": "2026-09-22",
+  "delivery": "repo-relative overwrite overlay; files absent from archive must be preserved",
+  "github_modified": false,
+  "secret_material_included": false,
+  "tests": {
+    "command": "python3 -m unittest discover -s tests/agent_ops -v",
+    "count": 85,
+    "status": "passed",
+    "scope": "offline API protocol, local Git/temp fixtures, real Node subprocess invoking fake plugin",
+    "live_typesafe_auth": "not_run; user shell environment is not available here",
+    "live_codex_or_agy": "not_run"
+  },
+  "files": [
+    {
+      "path": ".agents/skills/mtd-scoped-verification/SKILL.md",
+      "operation": "replace",
+      "bytes": 2724,
+      "sha256": "8a7493d2e1178148e9ba8f09d39a1fb4792df28d49bde3323fdf7feeb60fb3ff"
+    },
+    {
+      "path": ".claude/skills/mtd-scoped-verification/SKILL.md",
+      "operation": "replace",
+      "bytes": 2724,
+      "sha256": "8a7493d2e1178148e9ba8f09d39a1fb4792df28d49bde3323fdf7feeb60fb3ff"
+    },
+    {
+      "path": "AGENTS.md",
+      "operation": "replace",
+      "bytes": 5178,
+      "sha256": "8e5a9e03501412341599d2e04042d5a57f158d2fe875cd12cd15a39e62b0effd"
+    },
+    {
+      "path": "CLAUDE.md",
+      "operation": "replace",
+      "bytes": 5041,
+      "sha256": "90218dfe6d32c4bfc79ab012265b1e210099130b1a50a58c33c650b9f5a99a11"
+    },
+    {
+      "path": "GEMINI.md",
+      "operation": "replace",
+      "bytes": 5087,
+      "sha256": "625b0ad22462f6826c0b1dc1cf0bd3b007a19bfd096568c57791ec8f53656699"
+    },
+    {
+      "path": "PROJECT_RULES.md",
+      "operation": "replace",
+      "bytes": 21913,
+      "sha256": "641ada4b348a196b9c09a1a0b58e9963a75fb9f4725745e05335d394a1083ae0"
+    },
+    {
+      "path": "docs/AGENT_OPS_MIGRATION.md",
+      "operation": "add",
+      "bytes": 6423,
+      "sha256": "a47bee5d0d2f7cb0ff418523f72a1c503e20b0e2034f19c589ac21017087a594"
+    },
+    {
+      "path": "docs/agent-dispatch-runbook.md",
+      "operation": "replace",
+      "bytes": 12989,
+      "sha256": "0e6b38919f26c173bebfe5f66297d7a7321bd29adb9f7f9196bc125a380c831b"
+    },
+    {
+      "path": "docs/agent-ops-config.json",
+      "operation": "add",
+      "bytes": 2435,
+      "sha256": "cc6fe94a3d243bb9158664a5215161a8cf3ccee48d8ce8d8f70c49a5836cfa6c"
+    },
+    {
+      "path": "docs/agent-ops-examples/dispatch.example.json",
+      "operation": "add",
+      "bytes": 449,
+      "sha256": "8db3a0ae939b5652f9e9549b28f21eb41b8da3420f53f20291c6ba3f424f466c"
+    },
+    {
+      "path": "docs/agent-ops-examples/task.example.json",
+      "operation": "add",
+      "bytes": 1081,
+      "sha256": "5472022581a4b32ca4aef764624f83964619fdb3e4efd6227c52fc3871fd6564"
+    },
+    {
+      "path": "docs/agent-ops-guide.md",
+      "operation": "add",
+      "bytes": 11063,
+      "sha256": "98ad37e9a7e660fc76b837cb1e049f14aaab01eef12e0645d47df8ea9795163e"
+    },
+    {
+      "path": "docs/project-contracts.md",
+      "operation": "add",
+      "bytes": 16080,
+      "sha256": "9f12aa57c4a05f115ddafad6242e50a5b05a4a212f40bdf106b2c9e3de9ca83c"
+    },
+    {
+      "path": "docs/verification-guide.md",
+      "operation": "replace",
+      "bytes": 4648,
+      "sha256": "0c9f5d8a933107c60f9967f9324d713c98d2f3f08fa6e51c0b9a10eafb05a8f7"
+    },
+    {
+      "path": "scripts/agent_ops.py",
+      "operation": "add",
+      "bytes": 43795,
+      "sha256": "6d719e4a9cc2bffb04da6e443286ee4f249ee0986ab155df7dbb3e3c5fe6bac4"
+    },
+    {
+      "path": "scripts/codex_direct.py",
+      "operation": "add",
+      "bytes": 19946,
+      "sha256": "1e55f83d5235e419396628dac2048a2975a9c14ea063a09883982b0088608aae"
+    },
+    {
+      "path": "scripts/gemini_research.py",
+      "operation": "add",
+      "bytes": 5919,
+      "sha256": "b89e29babbdb41337b46348613d8a2e3ba265af97a061c24d389559ee2bb0f73"
+    },
+    {
+      "path": "scripts/jev_client.py",
+      "operation": "add",
+      "bytes": 8478,
+      "sha256": "e3a44ac7d1dcc13fa89a89695e2d305ba11f2a889c52b2974c0b8ab1213e8e88"
+    },
+    {
+      "path": "tests/agent_ops/test_agent_ops.py",
+      "operation": "add",
+      "bytes": 33071,
+      "sha256": "25d7ed9714393445852165980eee04a6fb429031cc53defb5983b69b8eed91f8"
+    }
+  ],
+  "self_hash_excluded": true
+}

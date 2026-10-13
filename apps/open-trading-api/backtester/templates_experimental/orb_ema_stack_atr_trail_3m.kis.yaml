@@ -1,0 +1,177 @@
+version: "1.0"
+
+metadata:
+  name: "3분봉 장초 ORB 정배열 ATR 트레일"
+  description: "3분봉에서 첫 15분 시초 범위 상단 돌파와 EMA 3/5/10 정배열, 거래량이 함께 붙을 때 진입하되 ATR trailing stop으로 관리하는 장초 ORB 추세 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 3m
+    - orb
+    - breakout
+    - opening_range
+    - trend
+    - ema
+    - volume
+    - atr-trail
+    - volatility
+
+strategy:
+  id: orb_ema_stack_atr_trail_3m
+  category: intraday
+
+  params:
+    opening_bars:
+      default: 5
+      min: 3
+      max: 10
+      type: int
+      description: "시초 범위를 구성할 첫 3분봉 수. 기본값 5는 개장 후 첫 15분입니다"
+    fast_period:
+      default: 3
+      min: 2
+      max: 20
+      type: int
+      description: "가장 짧은 3분봉 추세 EMA 기간"
+    mid_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "중간 3분봉 추세 EMA 기간"
+    slow_period:
+      default: 10
+      min: 5
+      max: 60
+      type: int
+      description: "장초 추세 정배열 여부를 확인할 가장 느린 3분봉 EMA 기간"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "장초 돌파 직전 평균 거래량을 계산할 기간"
+    volume_threshold:
+      default: 1.9
+      min: 1.1
+      max: 6.0
+      step: 0.1
+      type: float
+      description: "시초 범위 돌파가 평균 대비 이 배수 이상의 거래량을 동반해야 진짜 수급으로 봅니다"
+    atr_period:
+      default: 14
+      min: 5
+      max: 50
+      type: int
+      description: "ATR trailing stop 계산에 사용할 ATR 기간"
+    trail_lookback_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "최근 고점을 몇 개의 3분봉 기준으로 따라갈지 정합니다"
+    trail_multiplier:
+      default: 2.5
+      min: 0.5
+      max: 10.0
+      type: float
+      description: "최근 고점에서 ATR 몇 배만큼 아래를 trailing stop으로 둘지 정합니다"
+    trail_offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 915
+        allow_entry_before_hhmm: 1430
+        force_exit_at_hhmm: 1512
+        allow_overnight: 0
+    - id: opening_range
+      alias: opening_band
+      params:
+        opening_bars: $opening_bars
+    - id: ema
+      alias: ema_fast
+      params:
+        period: $fast_period
+    - id: ema
+      alias: ema_mid
+      params:
+        period: $mid_period
+    - id: ema
+      alias: ema_slow
+      params:
+        period: $slow_period
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: atr_trailing_stop
+      alias: atr_trail
+      params:
+        atr_period: $atr_period
+        lookback_bars: $trail_lookback_bars
+        multiplier: $trail_multiplier
+        offset_bars: $trail_offset_bars
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_above
+        compare_to: opening_band
+        compare_output: high
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+      - indicator: ema_fast
+        operator: greater_than
+        compare_to: ema_mid
+      - indicator: ema_mid
+        operator: greater_than
+        compare_to: ema_slow
+      - indicator: close
+        operator: greater_than
+        compare_to: ema_fast
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: ema_mid
+      - indicator: close
+        operator: cross_below
+        compare_to: atr_trail
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 2.8
+
+watch_bot:
+  signal_timeframe: 3m
+  time_window:
+    allow_entry_after_hhmm: "09:15"
+    allow_entry_before_hhmm: "14:30"
+    force_exit_at_hhmm: "15:12"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "장초 ORB 정배열을 쓰되 EMA 정배열 진입 의미는 유지하면서, EMA 이탈만으로 자르기보다 ATR trailing stop으로 변동성 적응을 조금 더 주고 싶을 때 적합한 3분 확장 전략입니다."

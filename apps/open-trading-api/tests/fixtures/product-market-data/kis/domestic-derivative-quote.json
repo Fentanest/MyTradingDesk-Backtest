@@ -1,0 +1,7 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/domestic_futureoption/inquire_price/chk_inquire_price.py","selector":"FHMIF10000000","broker_egress":false},
+  "rt_cd":"0",
+  "output1":{"hts_kor_isnm":"KOSPI200 F 202609","futs_prpr":"437.25","futs_prdy_vrss":"1.15","futs_prdy_ctrt":"0.26","futs_prdy_clpr":"436.10","acml_vol":"125430","hts_otst_stpl_qty":"320623","futs_oprc":"436.20","futs_hgpr":"438.10","futs_lwpr":"435.70","basis":"0.42","hts_thpr":"437.18","futs_last_tr_date":"20260910","delta_val":"0.51","gama":"0.02","theta":"-0.11","vega":"0.08","rho":"0.01","hts_ints_vltl":"18.25","acpr":"440.00","bstp_cls_code":"KOSPI200","tick_size":"0.05","sttl_price":"436.80"},
+  "output2":{"bstp_nmix_prpr":"437.67"},
+  "output3":{}
+}

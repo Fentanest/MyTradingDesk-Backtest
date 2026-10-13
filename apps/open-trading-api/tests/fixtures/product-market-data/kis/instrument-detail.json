@@ -1,0 +1,9 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_user/domestic_stock/domestic_stock_functions.py#search_stock_info","selector":"CTPF1002R","broker_egress":false},
+  "rt_cd":"0",
+  "output":[
+    {"shtn_pdno":"069500","std_pdno":"KR7069500007","prdt_name":"KODEX 200","prdt_eng_name":"KODEX 200 ETF","mket_id_cd":"STK","tr_crcy_cd":"KRW","prdt_clsf_name":"ETF","lstg_dt":"20021014"},
+    {"shtn_pdno":"Q500001","std_pdno":"KRG500000001","prdt_name":"공식 ETN schema replay","mket_id_cd":"STK","tr_crcy_cd":"KRW","prdt_clsf_name":"ETN","lstg_dt":"20200101","mtrt_dt":"20300101"},
+    {"shtn_pdno":"57JBHH","std_pdno":"KRA57JBHH000","prdt_name":"공식 ELW schema replay","mket_id_cd":"STK","tr_crcy_cd":"KRW","prdt_clsf_name":"ELW","mtrt_dt":"20241216","issu_istt_name":"증권사"}
+  ]
+}

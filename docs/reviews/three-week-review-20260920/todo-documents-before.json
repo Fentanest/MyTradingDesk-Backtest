@@ -1,0 +1,722 @@
+[
+  {
+    "path": "docs/jobs/todo/n13-u9-front-implementation-report-20260913.md",
+    "sha256": "e7ab9f1456b5d54c929e4f08fdfbe78b0f1beaa981a15924d102e05440db187c",
+    "bytes": 10301
+  },
+  {
+    "path": "docs/jobs/todo/n16c0-execution-20260909.md",
+    "sha256": "101556c3fb283df9a6ce5e3529924b4170c9b194b91f2c3a79ac085932d9fda6",
+    "bytes": 15613
+  },
+  {
+    "path": "docs/jobs/todo/execution-status-20260909.md",
+    "sha256": "79244bcf4da03899cf848a01e868f4f26a935e79b2afca0c740c350a5c03bfe9",
+    "bytes": 49182
+  },
+  {
+    "path": "docs/jobs/todo/n15-us-session-candles-plan-20260908.md",
+    "sha256": "a507cd5742ca14a8f0210bef014d45944efa92dcfbaa063e01598098ec99e929",
+    "bytes": 40442
+  },
+  {
+    "path": "docs/jobs/todo/n160a-artifact-review-20260909.md",
+    "sha256": "e90daf7b3d5f590baf1cef81f885456a3ba13b32e2820d32901d9565d9576fb5",
+    "bytes": 19697
+  },
+  {
+    "path": "docs/jobs/todo/m2-cli-execution-ready-20260913.md",
+    "sha256": "79d73453ebc2f87148888e9ec1f5e358e71702f090e90b1d5cf3cecccdd02664",
+    "bytes": 4629
+  },
+  {
+    "path": "docs/jobs/todo/n160a-production-repair-review-20260913.md",
+    "sha256": "1ccbf4dc47cfdb17a881224863a33c230a51335cb545c182c59d746bf839abee",
+    "bytes": 9665
+  },
+  {
+    "path": "docs/jobs/todo/n18a0-deployment-intake-20260912.md",
+    "sha256": "4a83bc5c011aedee14b9667b37b22fd5bc342df54fb7ec940db161c2d4a86f22",
+    "bytes": 16808
+  },
+  {
+    "path": "docs/jobs/todo/n16-inventory-intake-20260909.md",
+    "sha256": "0303fc7f98480a1cfb0e5ff05cabf99e4fd410c631a54cab204c37d4a9bd6240",
+    "bytes": 5507
+  },
+  {
+    "path": "docs/jobs/todo/n1-b3-execution-intake-20260909.md",
+    "sha256": "3c055e4e79886271aca8f6fa180218e5161654bbb968cbbdb0ea68a36e7687ca",
+    "bytes": 15265
+  },
+  {
+    "path": "docs/jobs/todo/m1-operating-window-review-20260912.md",
+    "sha256": "4e76842a624c4744b234eb2e26db7ab29536d174cc3154c628f25287e638e61c",
+    "bytes": 2582
+  },
+  {
+    "path": "docs/jobs/todo/n17-todaybar-authority-phase-b-20260909.md",
+    "sha256": "6f6391cc835f5cf5d906fad8623c8b4e0cbdaa2fdf25c8e80834d8d78c9ee582",
+    "bytes": 33310
+  },
+  {
+    "path": "docs/jobs/todo/n15-b-ui-intake-20260913.md",
+    "sha256": "6d443b890b7a923b6a2a1e70876e6abd48d7fd0c49c3b18b5153c1a1b977f293",
+    "bytes": 1123
+  },
+  {
+    "path": "docs/jobs/todo/n13-u7-readability-repair-report-20260913.md",
+    "sha256": "ccbcc7b33626318b4bc864f542f17bc5c7ebcec388dba80971a518cf4f21698a",
+    "bytes": 3399
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-execution-20260912.md",
+    "sha256": "6fc7e06fb6858de7be6a897e2bd50e87399f165b2379bf16e3761856c68ab3ba",
+    "bytes": 36505
+  },
+  {
+    "path": "docs/jobs/todo/n13-4a-intake-20260913.md",
+    "sha256": "72be3ca47e5a6c0c765aa6d1d6190af121caafee4c3155f5ea10a6e220166ee3",
+    "bytes": 2481
+  },
+  {
+    "path": "docs/jobs/todo/m2-series-ledger-incremental-store-20260909.md",
+    "sha256": "2d41ecd9ab5949a0c1f4c387f0bc1b5a2d91156c6725b47f53d4281cb16ffa95",
+    "bytes": 39232
+  },
+  {
+    "path": "docs/jobs/todo/n13-u9-front-execution-draft-20260913.md",
+    "sha256": "4f3c999e04400db8dfdcd078087dab69d1d141538121752a93d4e89889a42524",
+    "bytes": 8616
+  },
+  {
+    "path": "docs/jobs/todo/n13u11-repair-review-20260909.md",
+    "sha256": "807fdb620d4a932a7a332082f073a3ad353068e6933dd1697c0857f8f4aada95",
+    "bytes": 6616
+  },
+  {
+    "path": "docs/jobs/todo/integration-verification-deployment-20260909.md",
+    "sha256": "b1d0c2b64cee61ffc7a9cb9fabbde9a3d62b2e86ecc7764cc9f104268024ba9a",
+    "bytes": 6505
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-q1q2-technical-resolution-20260913.md",
+    "sha256": "be5cf27b3743a960528ffe68e467c683de77b6345e7dd100f2a66685d2bf5774",
+    "bytes": 15606
+  },
+  {
+    "path": "docs/jobs/todo/n15a1-completion-report-20260909.md",
+    "sha256": "1388ce44914aef4dac440a14fab27f396e9c7ea4eaa04b719d6d161c76f02cc8",
+    "bytes": 6311
+  },
+  {
+    "path": "docs/jobs/todo/n16c0-repair-review-20260912.md",
+    "sha256": "b86cdb9e805561ccc4e664d0628f9473496f26699f7f71e68dd39dba7d45625b",
+    "bytes": 7933
+  },
+  {
+    "path": "docs/jobs/todo/n16c0-execution-preparation-20260909.md",
+    "sha256": "e3a8a4c644fdeee03d8cfa469d4f54a3c74c41990c0a96e76976238485ebb841",
+    "bytes": 11008
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-candidate3-independent-review-20260913.md",
+    "sha256": "274803b05b75198a403f21e10a3b90159f60a8c0eb065093716e825299883709",
+    "bytes": 4634
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-caller-implementation-report-20260913.md",
+    "sha256": "e9f66be22d7611073f6914b8489d78c70d5db7dfd12721dae20a1f446ae855c3",
+    "bytes": 11825
+  },
+  {
+    "path": "docs/jobs/todo/fifth-batch-integration-verification-20260913.md",
+    "sha256": "dbc1180818c254e68d17d64e3a55f19a6de61709fc6c1254e249a0e026268f2a",
+    "bytes": 4361
+  },
+  {
+    "path": "docs/jobs/todo/m2-old-reader-artifact-20260909.md",
+    "sha256": "060b7b77919390cb807034f3e620d5035b42553e293dc9630403372d88da8235",
+    "bytes": 8452
+  },
+  {
+    "path": "docs/jobs/todo/n17-rust-cache-r1-repair-report-20260913.md",
+    "sha256": "89598769d7924de2abc0b12c00af394e8d7ae135fc6f0741515d8984ca994a6e",
+    "bytes": 4355
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-review-20260913.md",
+    "sha256": "10f50ec6274e51e0b83561429525df485e530701263044690ba3cfedc4a6b046",
+    "bytes": 7700
+  },
+  {
+    "path": "docs/jobs/todo/n7s9-ingest-observability-contract-20260909.md",
+    "sha256": "4d21fe2495266f062252e134388b7b7738bddcfb998c03457fe3d6b7bfec9119",
+    "bytes": 18539
+  },
+  {
+    "path": "docs/jobs/todo/n13-u9-front-execution-review-20260913.md",
+    "sha256": "c6da78e8bb67a12038f6ac4bd42846c94c5593eb38defe2dedca8228acfc3a6b",
+    "bytes": 6090
+  },
+  {
+    "path": "docs/jobs/todo/n13-u7-implementation-review-20260913.md",
+    "sha256": "0a208ee8c125ff205caa3d9de189d8151fae3a3bba0f4d8b060e22c09120ba92",
+    "bytes": 1461
+  },
+  {
+    "path": "docs/jobs/todo/n17-go-cache-absolute-implementation-report-20260913.md",
+    "sha256": "8f106144a89255e04015841b574134a9de8298d3bf5e7a4e79cbf078b7ce27c3",
+    "bytes": 11545
+  },
+  {
+    "path": "docs/jobs/todo/n7s9-implementation-report-20260909.md",
+    "sha256": "bf0308e03bfe16bdd0df3838c2f3c4d2cefd8b86dd32efa136c7f6bd3fb889ca",
+    "bytes": 11400
+  },
+  {
+    "path": "docs/jobs/todo/n160a-artifact-preparation-20260909.md",
+    "sha256": "bb1b0e5ce6f083b43fd9eb1bfa4a6e706049d07aad2d8dc8d3d2e075be11839e",
+    "bytes": 4007
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-execution-draft-20260913.md",
+    "sha256": "dd7a75f35f4b492287457abb2fbee7aed5775d5f2213ebed894e46474cd43e2e",
+    "bytes": 6031
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-execution-review-20260913.md",
+    "sha256": "3b0819bb0503587c38d2f2df69bfa599e50d3639b8c33bf2c340863c45dcd385",
+    "bytes": 6575
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-execution-review-20260913.md",
+    "sha256": "775481947ad45dbe9c6e92de0c2566a43f23dedf92ea02b7f0c8da1ba6cd81ad",
+    "bytes": 9055
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-preparation-r1-repair-report-20260913.md",
+    "sha256": "8357ac418e5d0bd35540d401a313d078166c74e8790dc6f88d392597edf542d3",
+    "bytes": 8773
+  },
+  {
+    "path": "docs/jobs/todo/third-batch-response-fixture-review-20260913.md",
+    "sha256": "2e197965f6e9c9ac5a13249c42425423ccff896be86beaa3eae5a5bf3ee7ea90",
+    "bytes": 1817
+  },
+  {
+    "path": "docs/jobs/todo/n160a-artifact-repair-review-20260909.md",
+    "sha256": "fa662e121b77fba2bcb3a4222da9f1c3073d0a744d4053e74c3aac24fe4dd50e",
+    "bytes": 8646
+  },
+  {
+    "path": "docs/jobs/todo/third-batch-integration-verification-20260913.md",
+    "sha256": "a0c935e48497dbd84f7a50760eb888f969eed7f33a12382bfc65c04641ffad52",
+    "bytes": 7078
+  },
+  {
+    "path": "docs/jobs/todo/n16a0-review-20260909.md",
+    "sha256": "887e2457a405c2ea8db2f8ad96e98e2c265ef5404bbb6a5c8845158e2b3d9cf8",
+    "bytes": 6350
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-requirements-inventory-20260912.md",
+    "sha256": "ea3273050eefa9c766c0b650b67b5ebc6db2e79da1500c2f90a74c1e60072b3b",
+    "bytes": 30300
+  },
+  {
+    "path": "docs/jobs/todo/n17-go-cache-absolute-review-20260913.md",
+    "sha256": "3b5f20299c97252df4ffa9b696373f867199689ddc5c975e9c67c8139a441059",
+    "bytes": 7088
+  },
+  {
+    "path": "docs/jobs/todo/n17-rust-cache-r1-repair-execution-20260913.md",
+    "sha256": "b0c04fc9a69cc5cb103ddfdaf3e04c3d11018aae49548d1a78fb9dbc75102e99",
+    "bytes": 1934
+  },
+  {
+    "path": "docs/jobs/todo/n13-stage3-execution-20260913.md",
+    "sha256": "965ccf7cb568ac7f927a6662e73072b53978eddbe49473e6e91670ba7b7e91ce",
+    "bytes": 5554
+  },
+  {
+    "path": "docs/jobs/todo/n18a0-full-review-20260909.md",
+    "sha256": "4422c02ec53e43485a9af6155809c415d5d62f66d11eb37d1f11c7e95aa62a5e",
+    "bytes": 13520
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-preparation-20260909.md",
+    "sha256": "b14885a954747c88c51a01e74ce58d1009722df963fe8d101b960dba7ddf47a0",
+    "bytes": 21506
+  },
+  {
+    "path": "docs/jobs/todo/n13-u9-front-execution-20260913.md",
+    "sha256": "a18d61d7bbd245ea8bfd1f9e905e8a87ac551576cbca2705771c644695aeffe7",
+    "bytes": 10173
+  },
+  {
+    "path": "docs/jobs/todo/p0-clippy-repair-report-20260913.md",
+    "sha256": "43a7d1b16541267c4d4f2119fe41f900921a756377e4b70fa0792a6fb5efb4af",
+    "bytes": 8518
+  },
+  {
+    "path": "docs/jobs/todo/n18a0-repair-review-20260909.md",
+    "sha256": "21aade757cf7e3e8d63e67f82c285c91a00a1a876bc457a1add7b1e8f1ac04eb",
+    "bytes": 10820
+  },
+  {
+    "path": "docs/jobs/todo/second-batch-integration-verification-20260912.md",
+    "sha256": "16fb8e22be2bde22ca7e3523f47abaf4b05d88eac4c2134821953b26fd3b1696",
+    "bytes": 15113
+  },
+  {
+    "path": "docs/jobs/todo/n160a-artifact-repair2-review-20260909.md",
+    "sha256": "3b1c7ed0f18cf66728ea0d99160eb3c7f7cfbc738cd249689218c66232e1b844",
+    "bytes": 10019
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-execution-gap-resolution-20260912.md",
+    "sha256": "828a8b9b15b4d7cecb85a0bdd6751f7a13020be341a063c5259f548a3dd4f0f9",
+    "bytes": 15020
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-preparation-review-20260913.md",
+    "sha256": "6bd43fcfc516012eb918a4bf207fd0da4dcf7a5afd6848798079b32a780b8968",
+    "bytes": 8504
+  },
+  {
+    "path": "docs/jobs/todo/n9-startup-error-analysis-20260913.md",
+    "sha256": "4fb261241a28184b07aec4411add67d890ab79e4882d1a7176d3c713a70f2ca3",
+    "bytes": 14367
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-preparation-r1-repair-review-20260913.md",
+    "sha256": "dbf2123f36a8df452530cae48e4ee4d4efd7ae76d245ca85cd23271004e9dafe",
+    "bytes": 4387
+  },
+  {
+    "path": "docs/jobs/todo/n9-connect-stagger-followup-20260913.md",
+    "sha256": "17f2f5c847e2aa61888753544a403a3724f0eb7f7c47c6cbdca1107beb0ff4af",
+    "bytes": 6097
+  },
+  {
+    "path": "docs/jobs/todo/n4-etf-evidence-20260909.md",
+    "sha256": "625d34b3a0d370a96a13d674819328213d969d5aa5fd8b34d8b18e8d7af97e2a",
+    "bytes": 5772
+  },
+  {
+    "path": "docs/jobs/todo/n17-cache-absolute-execution-draft-20260913.md",
+    "sha256": "9d877d538ad132a02828bcb6351461751001871714ff78c5d80233bfbd0ed027",
+    "bytes": 5326
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-caller-repair-review-20260913.md",
+    "sha256": "b31bac1d8ebacf5a1d32e6b9cfc73ad8c2545307132ecccd141003d8193c93a0",
+    "bytes": 8049
+  },
+  {
+    "path": "docs/jobs/todo/n15-b-remainder-execution-20260913.md",
+    "sha256": "1258827ddf9409429762565a04a3140ccaac9287a35d0a49a5dc6e3e9c074b4a",
+    "bytes": 47930
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-execution-20260913.md",
+    "sha256": "955ae87849b414e02107d9c1af2e040d298c5d1c5166b1be68fd3ee8cf4f84af",
+    "bytes": 6107
+  },
+  {
+    "path": "docs/jobs/todo/n16-intraday-minute-cache-plan-20260909.md",
+    "sha256": "65bcb7a880a6e4b10505f2f15c8ba83aaca7fdb2537cccf2f948bb4bf427266b",
+    "bytes": 65777
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-preparation-implementation-report-20260913.md",
+    "sha256": "b75e734bbaeb95a6ce4bfc63c5755add8cd243001f4f87ca3e21ced643f19384",
+    "bytes": 12562
+  },
+  {
+    "path": "docs/jobs/todo/n13-u7-implementation-report-20260913.md",
+    "sha256": "4c05c1d2421dc174f27452459051986dd1616dd5d4ab51581b567e4d756e0a3f",
+    "bytes": 5890
+  },
+  {
+    "path": "docs/jobs/todo/n17-rust-cache-r1-repair-review-20260913.md",
+    "sha256": "b8f9ed90c4743069cd67509131aea52affd1813254b442b8244bcdce056fd39b",
+    "bytes": 953
+  },
+  {
+    "path": "docs/jobs/todo/n14-ef-next-intake-20260913.md",
+    "sha256": "539639410cdba833099625736b7601d989bd09682fd99f188f7d2f981180e622",
+    "bytes": 2003
+  },
+  {
+    "path": "docs/jobs/todo/n17-rust-cache-absolute-execution-20260913.md",
+    "sha256": "4ae586e030d59361dbf9a49b064564aaabc03bf70cccde6fae62ace7993dcdb8",
+    "bytes": 24807
+  },
+  {
+    "path": "docs/jobs/todo/n14h-n10-adoption-20260909.md",
+    "sha256": "318873d2c7f59646fe375398067cc4b31e6d95724ae0702dcb0e4ea18df8ff3d",
+    "bytes": 2139
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-r1-repair-execution-20260913.md",
+    "sha256": "963719c50028884898b80df8d2f913ac018ba180e34af29ec162ba89ca0417e3",
+    "bytes": 2184
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-index-anchor-decision-20260913.md",
+    "sha256": "880592c40f31c4c1e2f04b1dcf9df4929f695d7d44466fc7ccdead72f6698342",
+    "bytes": 2336
+  },
+  {
+    "path": "docs/jobs/todo/n9-peer-gate-implementation-report-20260913.md",
+    "sha256": "4f2d54d41ca19cca3e3642d9e2f09c25505db162df856e9d97950654ebd20f2c",
+    "bytes": 7803
+  },
+  {
+    "path": "docs/jobs/todo/n13-u7-execution-20260913.md",
+    "sha256": "57a7dfdacc32a24fdefb0fd70ae3081414460bc01eb75e6faebee0ba7660ffda",
+    "bytes": 3319
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-caller-repair-report-20260913.md",
+    "sha256": "e0b8bfb64e9adf5cb77a55c6e233c545db2a7ecb4daaccac6723fd2c72189113",
+    "bytes": 9803
+  },
+  {
+    "path": "docs/jobs/todo/n16a0-implementation-report-20260909.md",
+    "sha256": "84402db724428ba111abf0595a7a0892fb8a9bf4712d8d5ff193b4473c144a49",
+    "bytes": 9281
+  },
+  {
+    "path": "docs/jobs/todo/n160a-production-execution-20260912.md",
+    "sha256": "ff7dcd5c61a607af368cd17f00bfba98d78c7351f35c4b29ca8025be051d1b4d",
+    "bytes": 38278
+  },
+  {
+    "path": "docs/jobs/todo/n17-rust-cache-absolute-execution-draft-20260913.md",
+    "sha256": "abc9221827f1b8ea7fef7611fbc925b9c408de8ce50aa48c6ef57f800eff5675",
+    "bytes": 23813
+  },
+  {
+    "path": "docs/jobs/todo/n9-peer-gate-review-20260913.md",
+    "sha256": "61f0c585513dd5c8c36517c179ff4b147136dd59b5a9dae88d8fec1694d13923",
+    "bytes": 8080
+  },
+  {
+    "path": "docs/jobs/todo/m2-resource-inheritance-review-20260909.md",
+    "sha256": "700a3d6c29dc4985504c30afe4c313fc8f25d93a79d9be363faa8af75d104e66",
+    "bytes": 5402
+  },
+  {
+    "path": "docs/jobs/todo/n18a0-execution-20260909.md",
+    "sha256": "5d365543bc5af89e68fa71f70d8c38cbd11c7c95f8306fcbe6ce8b16967ea570",
+    "bytes": 135149
+  },
+  {
+    "path": "docs/jobs/todo/n13u11-execution-20260909.md",
+    "sha256": "cd0ae4a096a83e93e2703235789fe96ea6c1002f735b3607f7070bdb2f399799",
+    "bytes": 258493
+  },
+  {
+    "path": "docs/jobs/todo/n9-peer-gate-execution-20260913.md",
+    "sha256": "fb12a600e35b546bf5a17cfc2242794b6588bc6031971ffb68366d08b15dc554",
+    "bytes": 4338
+  },
+  {
+    "path": "docs/jobs/todo/n14-archiver-publication-20260909.md",
+    "sha256": "acb7490b1c97c5ad108132940645e730a7a4ac75af23dc52fef751c6b0048ae2",
+    "bytes": 4085
+  },
+  {
+    "path": "docs/jobs/todo/n160a-production-execution-intake-20260912.md",
+    "sha256": "ae6aec6a036d3d6962e9cb2cb84d4c89a9e1fa0a96d8b5a1e2ecc1b65dfd8ad7",
+    "bytes": 27609
+  },
+  {
+    "path": "docs/jobs/todo/m2-cli-execution-preparation-draft-20260913.md",
+    "sha256": "665d8f541a8d634c011de107d4915d2ad4efc8ee90d29b2c437786668507365e",
+    "bytes": 15625
+  },
+  {
+    "path": "docs/jobs/todo/m2-cli-root-g1-image-review-20260913.md",
+    "sha256": "ce911de79b45b18c6e429681086c3fbb64e3c77b39dfb58580a0b97a04b4d49c",
+    "bytes": 1064
+  },
+  {
+    "path": "docs/jobs/todo/n4etf-implementation-report-20260909.md",
+    "sha256": "cfd798ada87011295baf0e33b75585db8f1765c74a1b20eff516279e36b5b9a9",
+    "bytes": 11188
+  },
+  {
+    "path": "docs/jobs/todo/n160a-production-implementation-report-20260912.md",
+    "sha256": "2f4049644e17a695c3262db6d7cf68569a3574961eeca33d3d452ebcd67a9d41",
+    "bytes": 17349
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-caller-review-20260913.md",
+    "sha256": "37bb78e87a46af0b8ba416b67cf93e0e98e176b54f02ad109517dafce41323d4",
+    "bytes": 10169
+  },
+  {
+    "path": "docs/jobs/todo/observation-standalone-closure-20260913.md",
+    "sha256": "a2cd2b5a99c67e0086d11f74bb9706b8b287a96efff113359bf945b9832418c5",
+    "bytes": 2568
+  },
+  {
+    "path": "docs/jobs/todo/n18-a0-gate-interpretation-review-20260909.md",
+    "sha256": "1f4633a77a60e194fd3f0dead6a0c75d3d4061f410f551544655159e9ae53658",
+    "bytes": 13332
+  },
+  {
+    "path": "docs/jobs/todo/n13-stage3-independent-repair2-review-20260913.md",
+    "sha256": "fb391b6f09c5f4558ffc9e8384162136ea0242c9c3c187b1a3c53d66dd720b11",
+    "bytes": 2935
+  },
+  {
+    "path": "docs/jobs/todo/n13-u11-execution-intake-20260909.md",
+    "sha256": "51e430029f06d709843b63137ac3c9cb3c4bb63c753b677e7803f0098f3228a7",
+    "bytes": 24480
+  },
+  {
+    "path": "docs/jobs/todo/fourth-batch-integration-verification-20260913.md",
+    "sha256": "849dab1f9543c7bc68da5f362de3f8bc46b575322529aa14df4098d6cbc215e2",
+    "bytes": 8618
+  },
+  {
+    "path": "docs/jobs/todo/n17-cache-absolute-execution-review-20260913.md",
+    "sha256": "821a4bb8d56b95a0d4943812c5003a3f989a70322611c5180c8ae78189306c99",
+    "bytes": 9469
+  },
+  {
+    "path": "docs/jobs/todo/n13-u9-front-implementation-review-20260913.md",
+    "sha256": "5afa0bea950341aaca789532ca3bd41d21d8447f72780bc343ff414e9e9a7415",
+    "bytes": 9593
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-preparation-execution-20260913.md",
+    "sha256": "9aec77542a621df9d310746f82473adb70d680f96ba1fdc23b693dc3ba37880a",
+    "bytes": 7742
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-response-contract-draft-20260913.md",
+    "sha256": "18f08b323c6c0d9f3c26dd3b1b205115ffaa9f116c5dae8c5bef2b1798f4311b",
+    "bytes": 10564
+  },
+  {
+    "path": "docs/jobs/todo/n18a0-orderguard-repair-review-20260909.md",
+    "sha256": "f37849633f21bb9e75bf45bdb784dfb1859cd153b0a790cb5290dfbb8e06d1d1",
+    "bytes": 8366
+  },
+  {
+    "path": "docs/jobs/todo/n13-stage3-intake-20260913.md",
+    "sha256": "66455fdfa295964f4109b38d104c89158554a0377e7054cb6e9f36e4845603b3",
+    "bytes": 3071
+  },
+  {
+    "path": "docs/jobs/todo/n16a0-observation-facts-20260909.md",
+    "sha256": "088340b39b797c69ae2670176c5e51186597d4df88db2baca4346d0ef642af95",
+    "bytes": 16064
+  },
+  {
+    "path": "docs/jobs/todo/sixth-batch-integration-verification-20260913.md",
+    "sha256": "24640a465ec33678cb036af9c0f33558d0304ca87555b59870ca3a22acd6a1da",
+    "bytes": 4767
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-r1-repair-report-20260913.md",
+    "sha256": "443653f251b4c09a6a1f28d7adc2a5e4fc34492b42f5fe414c49b0edcfd9de4e",
+    "bytes": 5261
+  },
+  {
+    "path": "docs/jobs/todo/n18-krx-aftermarket-20260909.md",
+    "sha256": "771e2a76ba2878d7489bb27a8401548d16ab9ef597f20f18f5c696d9e20024c0",
+    "bytes": 39641
+  },
+  {
+    "path": "docs/jobs/todo/n13u11-review-20260909.md",
+    "sha256": "53e5c4116bab96ff62d16efaa8846d815d294c4a01a85735f8af34e3b08cd479",
+    "bytes": 13467
+  },
+  {
+    "path": "docs/jobs/todo/n160a-production-review-20260913.md",
+    "sha256": "77101a3204499d5f5f9b15a685f70f661017e6bde429dfce72ef75495d726fdb",
+    "bytes": 14288
+  },
+  {
+    "path": "docs/jobs/todo/n16c0-e5-review-20260912.md",
+    "sha256": "d5c42757f47e0c425c1b597222ea0a97a61bf8f5a497e5d2feb9da74b4c7591f",
+    "bytes": 4112
+  },
+  {
+    "path": "docs/jobs/todo/n15-rules-correction-20260913.md",
+    "sha256": "eb4ed75389be6c0bc683d693c5e71c6e69173bda8baf98e7af4b5679cf374d0d",
+    "bytes": 1114
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-r1-repair-review-20260913.md",
+    "sha256": "b6b489238bb81cb4b523959efbd3ec0ffadb85a337c5645fb46ff96aa4c1f532",
+    "bytes": 1494
+  },
+  {
+    "path": "docs/jobs/todo/n13-stage3-independent-review-20260913.md",
+    "sha256": "5770d033e869f5c1dae71515cad669fc2b560019ef3eeeec3adeb4fee433a426",
+    "bytes": 6683
+  },
+  {
+    "path": "docs/jobs/todo/integration-review-20260909.md",
+    "sha256": "adc92577bd54ac09c97f92d475b607d7420d8efc6e9029dea66f722c24f2b710",
+    "bytes": 11437
+  },
+  {
+    "path": "docs/jobs/todo/broker-api-survey-20260919.md",
+    "sha256": "453acd23d80bb8f0530cdea02cf53d61aa62c79ead572b2d7f52c9247df8cf44",
+    "bytes": 8554
+  },
+  {
+    "path": "docs/jobs/todo/n17-go-cache-absolute-execution-20260913.md",
+    "sha256": "5c9057204fe41bcd3ed6e328ec1843eadb0c09ba293028f6089a391294d3d312",
+    "bytes": 5421
+  },
+  {
+    "path": "docs/jobs/todo/m2-cli-execution-20260913.md",
+    "sha256": "c9fa974b9540f86a00006f25e292058627c9de8f0cb27f9a19d2c1a0b44ef0dc",
+    "bytes": 2470
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-caller-intake-20260913.md",
+    "sha256": "18bf8b53f53c7d1e1527c6ce434e7d7a03edef0be6794a8f845c1d84938cef6f",
+    "bytes": 15466
+  },
+  {
+    "path": "docs/jobs/todo/n14-calendar-liveness-ingest-plan-20260907.md",
+    "sha256": "a81d1435a0be4606b37fb35d0a1fb0192b481c53a44295afee780530c11a415b",
+    "bytes": 66584
+  },
+  {
+    "path": "docs/jobs/todo/n1-data-integrity-ingest-plan-20260904.md",
+    "sha256": "7146e178ce81905162dc3d916b78b91d9a0d38fe0246fff1b84d386375a2ead9",
+    "bytes": 42224
+  },
+  {
+    "path": "docs/jobs/todo/n2-session-engine-plan-20260904.md",
+    "sha256": "8141cee7c5fd214e18a86a973618355fd00b1d1ded808b572145275a3af5a072",
+    "bytes": 43369
+  },
+  {
+    "path": "docs/jobs/todo/INDEX.md",
+    "sha256": "c2d7386fdc875306f82dd7b5fbc25df19b82b284a30c427dfa833a7b94cb3b58",
+    "bytes": 14503
+  },
+  {
+    "path": "docs/jobs/todo/20260911-api-update.md",
+    "sha256": "17b1ffdfcf4ebe7c9aa50f915c49a315a2740fb1242c8b0d5683c8a0778a36fd",
+    "bytes": 3716
+  },
+  {
+    "path": "docs/jobs/todo/n160a-execution-intake-20260909.md",
+    "sha256": "fc56852a3848728e4bac5b26f6bfbce605822f85c39cc6fab7dc970389951997",
+    "bytes": 14921
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-candidate2-independent-review-20260913.md",
+    "sha256": "2307a0ae0e071e7290adbee338c8d81d5522dbf6189b9cb3aeaf13827424e93c",
+    "bytes": 5557
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-compatibility-execution-20260913.md",
+    "sha256": "d9d82ea7155afe971b0a6ee6e41b784d500deef22f3d45cfdc673599ea7f3cc6",
+    "bytes": 2842
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-execution-intake-20260912.md",
+    "sha256": "6fc9c55969e4a0c420d0182f9f26ac5930fcdac92c5cb59495e21efddfe2383e",
+    "bytes": 18676
+  },
+  {
+    "path": "docs/jobs/todo/n4-etf-tax-expansion-20260909.md",
+    "sha256": "cd42be55572b9bc9244f6f5965532ef831931a59cb5b96ce8d4a7fc3721a2686",
+    "bytes": 31245
+  },
+  {
+    "path": "docs/jobs/todo/n17-rust-cache-review-20260913.md",
+    "sha256": "0306f12ec708044fc7aa9ff7da80efe97aef21c209fdc8c0c9c905de0d110e9e",
+    "bytes": 3961
+  },
+  {
+    "path": "docs/jobs/todo/m1-series-ledger-memory-plan-20260907.md",
+    "sha256": "62c04517832c9932f856e8646df06e09c15effdb6e05efc09b56f6453c839713",
+    "bytes": 124522
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-rollback-preparation-scope-20260913.md",
+    "sha256": "ab555f7305e16f653a7ebd32984fd9acbf79e4c307abb8ee54ac0cebf2d1496b",
+    "bytes": 15382
+  },
+  {
+    "path": "docs/jobs/todo/n15-b1-authority-implementation-report-20260913.md",
+    "sha256": "7b749e82abf62ce2e015d6975158e14af2b325a1fde76ef0381b7fc13419a00c",
+    "bytes": 11080
+  },
+  {
+    "path": "docs/jobs/todo/n18a0-orderguard-interim-review-20260909.md",
+    "sha256": "4303151a36f6ba3f76155a68c62f28324f9760885f2e4b762685a2f6590e673c",
+    "bytes": 12203
+  },
+  {
+    "path": "docs/jobs/todo/n10-bar-selection-plan-20260905.md",
+    "sha256": "09a6b1fc167653ddaca56e9b7b6c7004b75944142a2399d630981a344c3879bc",
+    "bytes": 62091
+  },
+  {
+    "path": "docs/jobs/todo/n9-feed-observability-plan-20260904.md",
+    "sha256": "6df0c92a5cddbaa9ae907ef7e66eee8456ae905ec8637cc487c304bcc485c0a4",
+    "bytes": 35640
+  },
+  {
+    "path": "docs/jobs/todo/n13-desk-portfolio-ui-and-n7f-followups-20260907.md",
+    "sha256": "df9bb25ad09408f51a7086c66164c39d302b8d6e136a8e263657781d31f6575b",
+    "bytes": 138180
+  },
+  {
+    "path": "docs/jobs/todo/m2-resource-inheritance-20260909.md",
+    "sha256": "8f24766046399caa359113d0a1f008aad910f9efa70f7f03e9ca8bc55321e01e",
+    "bytes": 2855
+  },
+  {
+    "path": "docs/jobs/todo/n7-candle-store-ingest-plan-20260905.md",
+    "sha256": "c942b7d44d0a24a5fc7dfbda9d8a22c0fcedb9e706cb785d6b073a0b09d9fec5",
+    "bytes": 32506
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-foundation-review-20260913.md",
+    "sha256": "373a910d1c4fcf70e0a3a155da74852e62e915a7400db309c492aad9241e7bf8",
+    "bytes": 9012
+  },
+  {
+    "path": "docs/jobs/todo/m2-reader-first-caller-execution-20260913.md",
+    "sha256": "fcc27943de8932ea0cf98945307ff82650d2166846f1ec7355a0e47e6c9c035a",
+    "bytes": 4279
+  },
+  {
+    "path": "docs/jobs/todo/n16c0-execution-intake-20260909.md",
+    "sha256": "f33dbdf7b625b541b407e889fbd708ca9a712881c18835e7e9e4b6d4dd38073c",
+    "bytes": 3648
+  },
+  {
+    "path": "docs/jobs/todo/n7s9-review-20260909.md",
+    "sha256": "f93d97acca0bf15471101573939c3cc415df5e997eb76a9be5fa99159f25c0e5",
+    "bytes": 10371
+  },
+  {
+    "path": "docs/jobs/todo/n16c0-implementation-review-20260909.md",
+    "sha256": "29a1222274a05ed1cd15f03db420f7af91c89bb49d945df7eec47c3af4aa677b",
+    "bytes": 10264
+  },
+  {
+    "path": "docs/jobs/todo/n16c1-execution-20260913.md",
+    "sha256": "717ee2a155a2d25bd996238ff8b36f8f1f1cc2afd01f3a726ade4b5edd043266",
+    "bytes": 33669
+  }
+]

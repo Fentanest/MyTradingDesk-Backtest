@@ -1,0 +1,889 @@
+//! Fixed metadata snapshots with lazy, immutable pages and exact old listing.
+//! New ACTIVE wins over old JSON even when corrupt. Receipt validation is
+//! descriptive only: this foundation cannot write projection/ACK/CSV/proof.
+
+use super::{
+    format::{self, *},
+    owner::{SharedLease, StoreHandle, Ticket},
+    paths, ErrorKind, Result, StoreError,
+};
+use crate::data_integrity_ledger::{EligibilityEvidence, SeriesDateLedger};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    io::{BufReader, Read},
+    rc::Rc,
+    sync::Mutex,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreSelection {
+    Legacy,
+    NoStore,
+    New,
+}
+pub(crate) fn select(h: &StoreHandle) -> Result<StoreSelection> {
+    let _parse = h
+        .parse
+        .try_lock()
+        .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+    if h.namespace.entry_exists("ACTIVE.json")? {
+        let bytes = h
+            .namespace
+            .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
+        let (a, _) = decode_active(&bytes.bytes, &h.caps)?;
+        if a.metadata_root_ref != paths::root_ref(&a.ledger_epoch, a.metadata_generation) {
+            return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
+        }
+        // Admission must validate the referenced root, not only presence/version.
+        let root = h
+            .namespace
+            .read(&a.metadata_root_ref, h.uid, h.caps.max_metadata_root_bytes)?;
+        if root.sha256 != a.metadata_root_sha256 {
+            return Err(format::invalid("metadata root digest"));
+        }
+        let (r, _) = decode_root(&root.bytes, &h.caps)?;
+        validate_root(&a, &r)?;
+        return Ok(StoreSelection::New);
+    }
+    match h.root.regular(paths::LEGACY, h.uid, false) {
+        Ok(_) => Ok(StoreSelection::Legacy),
+        Err(e) if e.is_not_found() => {
+            if h.namespace.owner_shell_only()? {
+                Ok(StoreSelection::NoStore)
+            } else {
+                Err(StoreError::new(
+                    ErrorKind::NoStoreWithCandidate,
+                    "nonempty inactive namespace",
+                ))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+pub(crate) fn validate_root(a: &ActiveV2, r: &MetadataRootV2) -> Result<()> {
+    if r.ledger_epoch != a.ledger_epoch || r.metadata_generation != a.metadata_generation {
+        return Err(format::invalid("active/root binding"));
+    }
+    for p in &r.pages {
+        if p.path != paths::page_ref(&r.ledger_epoch, &p.bucket, &p.sha256) {
+            return Err(StoreError::new(ErrorKind::InvalidPath, "metadata page ref"));
+        }
+    }
+    Ok(())
+}
+pub(crate) fn resolve(h: &StoreHandle, coordinate: &str) -> Result<Identity> {
+    let parts = paths::components(coordinate)?;
+    if parts.first() != Some(&"candle-store") || !coordinate.ends_with(".csv") {
+        return Err(StoreError::new(
+            ErrorKind::InvalidPath,
+            "canonical store_ref",
+        ));
+    }
+    (h.resolver)(coordinate).ok_or_else(|| {
+        StoreError::new(
+            ErrorKind::IdentityMismatch,
+            "existing resolver rejects store_ref",
+        )
+    })
+}
+struct Page {
+    value: MetadataPageV2,
+    _memory: Ticket,
+}
+struct NewSnapshot {
+    active: ActiveV2,
+    root: MetadataRootV2,
+    pages: Mutex<BTreeMap<usize, Page>>,
+    _memory: Ticket,
+}
+pub struct ReadView {
+    lease: SharedLease,
+    selection: StoreSelection,
+    new: Option<NewSnapshot>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ListingEntry {
+    pub asset: String,
+    pub market: String,
+    pub venue: String,
+    pub symbol: String,
+    pub timeframe: String,
+    pub eligibility: EligibilityEvidence,
+}
+pub struct Listing {
+    entries: Vec<ListingEntry>,
+    _memory: Ticket,
+}
+// Old serde field semantics stay permissive, but the retained Vec is charged
+// entry-by-entry. Dates/unknown values remain IgnoredAny, never a full Value.
+struct LegacyListingSeed<'a> {
+    memory: &'a mut Ticket,
+    max_series: usize,
+    market: &'a str,
+}
+impl<'de> DeserializeSeed<'de> for LegacyListingSeed<'_> {
+    type Value = Vec<ListingEntry>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        d: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+impl<'de> Visitor<'de> for LegacyListingSeed<'_> {
+    type Value = Vec<ListingEntry>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("old listing object")
+    }
+    fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> std::result::Result<Self::Value, M::Error> {
+        let mut series = None;
+        while let Some(key) = m.next_key::<String>()? {
+            if key == "series" {
+                if series.is_some() {
+                    return Err(serde::de::Error::duplicate_field("series"));
+                }
+                series = Some(m.next_value_seed(LegacyEntriesSeed {
+                    memory: &mut *self.memory,
+                    max_series: self.max_series,
+                    market: self.market,
+                })?);
+            } else {
+                m.next_value::<IgnoredAny>()?;
+            }
+        }
+        series.ok_or_else(|| serde::de::Error::missing_field("series"))
+    }
+}
+struct LegacyEntriesSeed<'a> {
+    memory: &'a mut Ticket,
+    max_series: usize,
+    market: &'a str,
+}
+impl<'de> DeserializeSeed<'de> for LegacyEntriesSeed<'_> {
+    type Value = Vec<ListingEntry>;
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        d: D,
+    ) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+impl<'de> Visitor<'de> for LegacyEntriesSeed<'_> {
+    type Value = Vec<ListingEntry>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("old series array")
+    }
+    fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> std::result::Result<Self::Value, S::Error> {
+        let mut out = Vec::new();
+        let mut count = 0;
+        while let Some(e) = s.next_element::<ListingEntry>()? {
+            count += 1;
+            if count > self.max_series {
+                return Err(serde::de::Error::custom("capacity: old listing series"));
+            }
+            if e.market == self.market {
+                self.memory
+                    .grow(listing_bytes(&e))
+                    .map_err(|e| serde::de::Error::custom(format!("capacity: {e:?}")))?;
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+}
+// serde's streaming reader may retain a scratch String. Bound raw token bytes
+// before forwarding them. 13 known strings/entry × conservative four copies
+// fit within the transient budget using 64 slots; this is memory accounting,
+// not a new persisted field limit. Ignored dates still stream without retention.
+struct LegacyTokenRead<R> {
+    inner: R,
+    quoted: bool,
+    escaped: bool,
+    token: usize,
+    limit: usize,
+    io_error: Rc<RefCell<Option<std::io::Error>>>,
+}
+impl<R: Read> Read for LegacyTokenRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        let fault = paths::READ_FAULT.with(|f| {
+            f.borrow()
+                .as_ref()
+                .filter(|(path, _)| path == paths::LEGACY)
+                .map(|(_, errno)| *errno)
+        });
+        #[cfg(not(test))]
+        let fault: Option<i32> = None;
+        let result = match fault {
+            Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+            None => self.inner.read(buf),
+        };
+        let n = result.inspect_err(|error| {
+            *self.io_error.borrow_mut() = Some(match error.raw_os_error() {
+                Some(errno) => std::io::Error::from_raw_os_error(errno),
+                None => std::io::Error::new(error.kind(), error.to_string()),
+            });
+        })?;
+        for &b in &buf[..n] {
+            if self.quoted {
+                self.token += 1;
+                if self.escaped {
+                    self.escaped = false;
+                } else if b == b'\\' {
+                    self.escaped = true;
+                } else if b == b'"' {
+                    self.quoted = false;
+                    self.token = 0;
+                }
+            } else if b == b'"' {
+                self.quoted = true;
+                self.token = 0;
+            } else if b.is_ascii_whitespace() || b"{}[]:,".contains(&b) {
+                self.token = 0;
+            } else {
+                self.token += 1;
+            }
+            if self.token > self.limit {
+                return Err(std::io::Error::other(
+                    "capacity: old listing scalar allocation",
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+impl Listing {
+    #[allow(dead_code)] // Explicit reader/tool or pin-audit API, tested without startup full scans.
+    pub fn entries(&self) -> &[ListingEntry] {
+        &self.entries
+    }
+    pub fn hash(&self) -> Result<String> {
+        Ok(format::sha(&format::encode(&self.entries)?))
+    }
+}
+pub struct CoordinateRead {
+    pub envelope: CoordinateEnvelopeV2,
+    pub receipt_binding: ReceiptBinding,
+    _memory: Ticket,
+}
+impl CoordinateRead {
+    /// Redo keeps authority rows alive while the hot writer decodes/replaces
+    /// this envelope. Charge duplicate decode/serialization, bounded metadata,
+    /// row grouping/hash vectors and worst-case added date records in advance.
+    pub(crate) fn reserve_redo(
+        &self,
+        view: &ReadView,
+        rows: &[crate::candle_csv::Row],
+        calendar: &crate::data_integrity_ledger::MarketCalendarLedger,
+    ) -> Result<Ticket> {
+        let caps = &view.handle().caps;
+        // Proof IDs are opaque strings, not assumed fixed-size hashes. Use the
+        // same pinned calendar the redo projector will consume, including JSON
+        // escaping/serialization copies in the reservation.
+        let proof_bytes = calendar
+            .entries
+            .iter()
+            .map(|e| e.proof.proof_id.len())
+            .max()
+            .unwrap_or(0)
+            .max(crate::data_integrity_ledger::CALENDAR_BEFORE_COVERAGE.len())
+            .max(crate::data_integrity_ledger::US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE.len());
+        let date_bytes = proof_bytes.checked_mul(8).and_then(|n| n.checked_add(4096));
+        // A UTC-day run can touch at most two market dates. Counting runs
+        // overestimates unsorted input without allocating a date set. This is
+        // solely a memory bound; the projector still owns all date semantics.
+        let mut previous_day = None;
+        let mut day_runs = 0usize;
+        let row_bytes = rows.iter().try_fold(0usize, |total, row| {
+            let day = row.candle.ts.div_euclid(86_400);
+            if previous_day != Some(day) {
+                day_runs = day_runs.checked_add(1)?;
+                previous_day = Some(day);
+            }
+            total
+                .checked_add(row.source.len())?
+                .checked_add(row.proof_id.len())?
+                .checked_add(row.row_hash.len())?
+                .checked_add(128)
+        });
+        let charge = row_bytes
+            .and_then(|n| n.checked_mul(2))
+            .and_then(|n| {
+                day_runs
+                    .checked_mul(2)?
+                    .min(rows.len())
+                    .checked_mul(date_bytes?)?
+                    .checked_add(n)
+            })
+            .and_then(|n| self._memory.bytes().checked_mul(3)?.checked_add(n))
+            .and_then(|n| {
+                caps.max_metadata_root_bytes
+                    .checked_mul(2)?
+                    .checked_add(caps.max_metadata_page_bytes)?
+                    .checked_mul(32)?
+                    .checked_add(n)
+            })
+            .ok_or_else(|| {
+                StoreError::new(ErrorKind::CapacityExceeded, "redo workspace overflow")
+            })?;
+        view.reserve_authority(charge)
+    }
+}
+/// A local envelope binding does not validate canonical CSV/proof or WAL tx.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReceiptBinding {
+    Bound,
+    MissingOrStale,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectionCheck {
+    Satisfied,
+    MissingOrStaleReceipt,
+    EvidenceConflict,
+    StorageUnavailable,
+}
+pub struct WalProjection<'a> {
+    pub tx_id: &'a str,
+    pub new_sha: &'a str,
+    pub canonical_and_evidence_valid: bool,
+    pub storage_available: bool,
+}
+pub fn validate_wal_projection(
+    c: &CoordinateEnvelopeV2,
+    active_epoch: &str,
+    w: &WalProjection<'_>,
+) -> Result<ProjectionCheck> {
+    if !w.storage_available {
+        return Ok(ProjectionCheck::StorageUnavailable);
+    }
+    if !w.canonical_and_evidence_valid {
+        return Ok(ProjectionCheck::EvidenceConflict);
+    }
+    let Some(r) = &c.projection_receipt else {
+        return Ok(ProjectionCheck::MissingOrStaleReceipt);
+    };
+    if c.ledger_epoch != active_epoch
+        || r.ledger_epoch != active_epoch
+        || r.tx_id != w.tx_id
+        || r.new_sha != w.new_sha
+        || r.projection_digest != projection_digest(&c.logical)?
+    {
+        return Ok(ProjectionCheck::MissingOrStaleReceipt);
+    }
+    Ok(ProjectionCheck::Satisfied)
+}
+
+/// Exclusive migration/terminalization reader. The caller already owns the
+/// generation write lease, so reacquiring a shared lease would deadlock.
+pub(crate) fn coordinate_under_exclusive(
+    h: &StoreHandle,
+    store_ref: &str,
+) -> Result<(ActiveV2, CoordinateEnvelopeV2)> {
+    let identity = resolve(h, store_ref)?;
+    let active_raw = h
+        .namespace
+        .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
+    let (active, _) = decode_active(&active_raw.bytes, &h.caps)?;
+    let root_raw = h.namespace.read(
+        &active.metadata_root_ref,
+        h.uid,
+        h.caps.max_metadata_root_bytes,
+    )?;
+    if root_raw.sha256 != active.metadata_root_sha256 {
+        return Err(format::invalid("exclusive root digest"));
+    }
+    let (root, _) = decode_root(&root_raw.bytes, &h.caps)?;
+    validate_root(&active, &root)?;
+    let hash = format::sha(store_ref.as_bytes());
+    let index = usize::from_str_radix(&hash[..2], 16)
+        .map_err(|_| format::invalid("exclusive coordinate bucket"))?;
+    let reference = &root.pages[index];
+    let page_raw = h
+        .namespace
+        .read(&reference.path, h.uid, h.caps.max_metadata_page_bytes)?;
+    if page_raw.sha256 != reference.sha256 {
+        return Err(format::invalid("exclusive page digest"));
+    }
+    let (page, _) = decode_page(&page_raw.bytes, &h.caps)?;
+    let entry = page
+        .entries
+        .iter()
+        .find(|entry| entry.store_ref == store_ref)
+        .ok_or_else(|| format::invalid("exclusive coordinate absent"))?;
+    let raw = h
+        .namespace
+        .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
+    let envelope = decode_coordinate(&raw.bytes, &h.caps)?.0;
+    if envelope.ledger_epoch != active.ledger_epoch
+        || envelope.logical.store_ref != store_ref
+        || logical_identity(&envelope.logical) != identity
+        || envelope.logical.eligibility != entry.eligibility
+    {
+        return Err(StoreError::new(
+            ErrorKind::IdentityMismatch,
+            "exclusive coordinate binding",
+        ));
+    }
+    Ok((active, envelope))
+}
+impl ReadView {
+    /// The real WAL authority reader shares the adopted transient budget with
+    /// coordinate decoding. Reserve before allocation; no unbounded fs::read.
+    pub(crate) fn reserve_authority(&self, bytes: usize) -> Result<super::owner::Ticket> {
+        self.lease.handle.transient.reserve(bytes)
+    }
+
+    /// Reserve decoder/container overhead before parsing even malformed arrays
+    /// of empty strings. Raw-byte multipliers alone undercount those inputs.
+    /// Counting delimiters inside quoted text over-reserves safely; this is
+    /// allocation accounting within the existing budget, not a format limit.
+    pub(crate) fn reserve_json_authority(
+        &self,
+        bytes: &[u8],
+        container_size: usize,
+    ) -> Result<super::owner::Ticket> {
+        let strings = bytes.iter().filter(|b| **b == b'"').count();
+        let containers = bytes
+            .iter()
+            .filter(|b| matches!(**b, b'[' | b'{'))
+            .count()
+            .saturating_add(1);
+        let charge = strings
+            .checked_mul(4 * std::mem::size_of::<String>())
+            .and_then(|n| {
+                containers
+                    .checked_mul(container_size)
+                    .and_then(|v| v.checked_mul(4))
+                    .and_then(|v| n.checked_add(v))
+            })
+            .ok_or_else(|| {
+                StoreError::new(
+                    ErrorKind::CapacityExceeded,
+                    "authority JSON overhead overflow",
+                )
+            })?;
+        self.reserve_authority(charge)
+    }
+    pub(crate) fn read_authority(
+        &self,
+        path: &std::path::Path,
+        retained_factor: usize,
+    ) -> Result<(Vec<u8>, super::owner::Ticket)> {
+        use std::io::Read;
+        let file =
+            std::fs::File::open(path).map_err(|e| StoreError::storage("authority open", e))?;
+        let size = usize::try_from(
+            file.metadata()
+                .map_err(|e| StoreError::storage("authority fstat", e))?
+                .len(),
+        )
+        .map_err(|_| StoreError::new(ErrorKind::CapacityExceeded, "authority size"))?;
+        let capacity = size
+            .checked_add(1)
+            .ok_or_else(|| StoreError::new(ErrorKind::CapacityExceeded, "authority capacity"))?;
+        let charge = capacity
+            .checked_mul(retained_factor)
+            .ok_or_else(|| StoreError::new(ErrorKind::CapacityExceeded, "authority accounting"))?;
+        let ticket = self.reserve_authority(charge)?;
+        let mut bytes = Vec::with_capacity(capacity);
+        file.take(capacity as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| StoreError::storage("authority read", e))?;
+        if bytes.len() > size {
+            return Err(StoreError::new(
+                ErrorKind::CapacityExceeded,
+                "authority grew beyond reserved input",
+            ));
+        }
+        Ok((bytes, ticket))
+    }
+    pub(crate) fn open(lease: SharedLease) -> Result<Self> {
+        let h = &lease.handle;
+        let selection = select(h)?;
+        let new = if selection == StoreSelection::New {
+            let _parse = h
+                .parse
+                .try_lock()
+                .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+            let raw = h
+                .namespace
+                .read("ACTIVE.json", h.uid, h.caps.max_metadata_root_bytes)?;
+            let (active, an) = decode_active(&raw.bytes, &h.caps)?;
+            if active.metadata_root_ref
+                != paths::root_ref(&active.ledger_epoch, active.metadata_generation)
+            {
+                return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref"));
+            }
+            let raw = h.namespace.read(
+                &active.metadata_root_ref,
+                h.uid,
+                h.caps.max_metadata_root_bytes,
+            )?;
+            if raw.sha256 != active.metadata_root_sha256 {
+                return Err(format::invalid("metadata root digest"));
+            }
+            let (root, rn) = decode_root(&raw.bytes, &h.caps)?;
+            validate_root(&active, &root)?;
+            let memory = h
+                .metadata
+                .reserve(an + rn + std::mem::size_of::<NewSnapshot>())?;
+            Some(NewSnapshot {
+                active,
+                root,
+                pages: Mutex::new(BTreeMap::new()),
+                _memory: memory,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            lease,
+            selection,
+            new,
+        })
+    }
+    pub fn selection(&self) -> StoreSelection {
+        self.selection
+    }
+    pub(crate) fn handle(&self) -> &std::sync::Arc<StoreHandle> {
+        &self.lease.handle
+    }
+    pub fn active(&self) -> Option<&ActiveV2> {
+        self.new.as_ref().map(|snapshot| &snapshot.active)
+    }
+    pub fn root(&self) -> Option<&MetadataRootV2> {
+        self.new.as_ref().map(|n| &n.root)
+    }
+    /// Release decoded immutable pages without changing this view's pinned
+    /// ACTIVE/root generation. Startup WAL inspection consumes one coordinate
+    /// at a time, so retaining pages from earlier coordinates only spends the
+    /// bounded metadata cache without strengthening snapshot consistency.
+    pub(crate) fn release_cached_metadata_pages(&self) -> Result<()> {
+        if let Some(snapshot) = &self.new {
+            snapshot
+                .pages
+                .lock()
+                .map_err(|_| format::invalid("pages poisoned"))?
+                .clear();
+        }
+        Ok(())
+    }
+    #[allow(dead_code)] // Explicit reader/tool or pin-audit API, tested without startup full scans.
+    pub fn page_is_pinned(&self, path: &str) -> bool {
+        self.new
+            .as_ref()
+            .is_some_and(|s| s.root.pages.iter().any(|p| p.path == path))
+    }
+    /// Read, digest-check, decode and bind one metadata page of this snapshot.
+    /// Callers own the memory accounting (pinned cache or scan-transient).
+    fn load_page(&self, index: usize) -> Result<(MetadataPageV2, usize)> {
+        let h = &self.lease.handle;
+        let s = self
+            .new
+            .as_ref()
+            .ok_or_else(|| format::invalid("new snapshot required"))?;
+        let _parse = h
+            .parse
+            .try_lock()
+            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+        let reference = &s.root.pages[index];
+        let raw = h
+            .namespace
+            .read(&reference.path, h.uid, h.caps.max_metadata_page_bytes)?;
+        if raw.sha256 != reference.sha256 {
+            return Err(format::invalid("metadata page digest"));
+        }
+        let (page, n) = decode_page(&raw.bytes, &h.caps)?;
+        if page.ledger_epoch != s.active.ledger_epoch || page.bucket != reference.bucket {
+            return Err(format::invalid("root/page binding"));
+        }
+        for e in &page.entries {
+            if resolve(h, &e.store_ref)? != e.identity() {
+                return Err(StoreError::new(
+                    ErrorKind::IdentityMismatch,
+                    "page identity",
+                ));
+            }
+            let hash = format::sha(e.store_ref.as_bytes());
+            if hash[..2] != page.bucket
+                || e.payload_ref != paths::payload_ref(&page.ledger_epoch, &e.store_ref)
+            {
+                return Err(StoreError::new(
+                    ErrorKind::InvalidPath,
+                    "page payload ref/bucket",
+                ));
+            }
+        }
+        Ok((page, n))
+    }
+    pub(crate) fn with_page<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&MetadataPageV2) -> Result<T>,
+    ) -> Result<T> {
+        let h = &self.lease.handle;
+        let s = self
+            .new
+            .as_ref()
+            .ok_or_else(|| format::invalid("new snapshot required"))?;
+        let mut pages = s
+            .pages
+            .lock()
+            .map_err(|_| format::invalid("pages poisoned"))?;
+        if let std::collections::btree_map::Entry::Vacant(slot) = pages.entry(index) {
+            let (page, n) = self.load_page(index)?;
+            let memory = h.metadata.reserve(n + std::mem::size_of::<Page>() + 256)?;
+            slot.insert(Page {
+                value: page,
+                _memory: memory,
+            });
+        }
+        f(&pages[&index].value)
+    }
+    /// CAL-0c 수리 6: full scans (listing) visit every page once. Pinning all
+    /// 256 pages into the snapshot cache exceeded the 64 MiB metadata budget in
+    /// production (56,792 series), so a page not already pinned is charged to
+    /// the same budget only while `f` runs and is not retained.
+    fn with_page_scan<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(&MetadataPageV2) -> Result<T>,
+    ) -> Result<T> {
+        let h = &self.lease.handle;
+        let s = self
+            .new
+            .as_ref()
+            .ok_or_else(|| format::invalid("new snapshot required"))?;
+        {
+            let pages = s
+                .pages
+                .lock()
+                .map_err(|_| format::invalid("pages poisoned"))?;
+            if let Some(page) = pages.get(&index) {
+                return f(&page.value);
+            }
+        }
+        let (page, n) = self.load_page(index)?;
+        let _memory = h.metadata.reserve(n + std::mem::size_of::<Page>() + 256)?;
+        f(&page)
+    }
+    pub(crate) fn metadata_entry(&self, store_ref: &str) -> Result<Option<MetadataEntryV2>> {
+        let hash = format::sha(store_ref.as_bytes());
+        let index = usize::from_str_radix(&hash[..2], 16)
+            .map_err(|_| format::invalid("coordinate bucket"))?;
+        self.with_page(index, |page| {
+            Ok(page
+                .entries
+                .iter()
+                .find(|entry| entry.store_ref == store_ref)
+                .cloned())
+        })
+    }
+    pub fn listing(&self, market: &str) -> Result<Listing> {
+        let h = &self.lease.handle;
+        let mut memory = h.metadata.reserve(0)?;
+        let mut entries = if self.selection == StoreSelection::Legacy {
+            let _parse = h
+                .parse
+                .try_lock()
+                .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+            // Preserve the existing streaming old reader. Buffering the 629MB
+            // old document here would worsen the very cost M2 is replacing.
+            let file = h.root.regular(paths::LEGACY, h.uid, false)?;
+            if file
+                .metadata()
+                .map_err(|e| StoreError::storage("old listing stat", e))?
+                .len()
+                > h.caps.max_input_bytes as u64
+            {
+                return Err(StoreError::new(
+                    ErrorKind::CapacityExceeded,
+                    "old listing input cap",
+                ));
+            }
+            let scalar_limit = h.transient.remaining() / 64;
+            let _scratch = h.transient.reserve(h.transient.remaining())?;
+            let io_error = Rc::new(RefCell::new(None));
+            let input = LegacyTokenRead {
+                inner: file.take(h.caps.max_input_bytes as u64 + 1),
+                quoted: false,
+                escaped: false,
+                token: 0,
+                limit: scalar_limit,
+                io_error: io_error.clone(),
+            };
+            let mut d = serde_json::Deserializer::from_reader(BufReader::new(input));
+            let parsed = LegacyListingSeed {
+                memory: &mut memory,
+                max_series: h.caps.max_series,
+                market,
+            }
+            .deserialize(&mut d)
+            .and_then(|out| {
+                d.end()?;
+                Ok(out)
+            });
+            parsed.map_err(|e| {
+                let message = e.to_string();
+                if message.starts_with("capacity:") {
+                    StoreError::new(ErrorKind::CapacityExceeded, message)
+                } else if let Some(error) = io_error.borrow_mut().take() {
+                    StoreError::storage("old listing read", error)
+                } else {
+                    format::invalid(message)
+                }
+            })?
+        } else if self.selection == StoreSelection::New {
+            let mut out = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut total = 0;
+            for i in 0..256 {
+                self.with_page_scan(i, |page| {
+                    for e in &page.entries {
+                        total += 1;
+                        if total > h.caps.max_series {
+                            return Err(StoreError::new(
+                                ErrorKind::CapacityExceeded,
+                                "listing series cap",
+                            ));
+                        }
+                        memory.grow(
+                            256 + std::mem::size_of::<Identity>()
+                                + e.asset.len()
+                                + e.market.len()
+                                + e.venue.len()
+                                + e.symbol.len()
+                                + e.timeframe.len(),
+                        )?;
+                        if !seen.insert(e.identity()) {
+                            return Err(format::invalid("duplicate cross-page identity"));
+                        }
+                        if e.market == market {
+                            memory.grow(
+                                std::mem::size_of::<ListingEntry>() * 2
+                                    + e.asset.len()
+                                    + e.market.len()
+                                    + e.venue.len()
+                                    + e.symbol.len()
+                                    + e.timeframe.len()
+                                    + eligibility_bytes(&e.eligibility),
+                            )?;
+                            out.push(ListingEntry {
+                                asset: e.asset.clone(),
+                                market: e.market.clone(),
+                                venue: e.venue.clone(),
+                                symbol: e.symbol.clone(),
+                                timeframe: e.timeframe.clone(),
+                                eligibility: e.eligibility.clone(),
+                            });
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            out
+        } else {
+            return Err(format::invalid("no store listing"));
+        };
+        entries.sort_by(|a, b| {
+            (&a.asset, &a.venue, &a.symbol, &a.timeframe).cmp(&(
+                &b.asset,
+                &b.venue,
+                &b.symbol,
+                &b.timeframe,
+            ))
+        });
+        Ok(Listing {
+            entries,
+            _memory: memory,
+        })
+    }
+    pub fn coordinate(&self, store_ref: &str) -> Result<CoordinateRead> {
+        let h = &self.lease.handle;
+        let identity = resolve(h, store_ref)?;
+        let s = self
+            .new
+            .as_ref()
+            .ok_or_else(|| format::invalid("physical coordinate requires new store"))?;
+        let hash = format::sha(store_ref.as_bytes());
+        let index = usize::from_str_radix(&hash[..2], 16).unwrap();
+        let entry = self.with_page(index, |page| {
+            page.entries
+                .iter()
+                .find(|e| e.store_ref == store_ref)
+                .cloned()
+                .ok_or_else(|| format::invalid("coordinate absent from metadata"))
+        })?;
+        let _parse = h
+            .parse
+            .try_lock()
+            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "parser occupied"))?;
+        let raw = h
+            .namespace
+            .read(&entry.payload_ref, h.uid, h.caps.max_coordinate_bytes)?;
+        let mut caps = h.caps.clone();
+        caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
+        let (envelope, n) = decode_coordinate(&raw.bytes, &caps)?;
+        if envelope.ledger_epoch != s.active.ledger_epoch
+            || logical_identity(&envelope.logical) != identity
+            || envelope.logical.store_ref != store_ref
+            || envelope.logical.eligibility != entry.eligibility
+        {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "page/coordinate binding",
+            ));
+        }
+        let receipt = if let Some(r) = &envelope.projection_receipt {
+            if r.ledger_epoch == s.active.ledger_epoch
+                && r.projection_digest == projection_digest(&envelope.logical)?
+            {
+                ReceiptBinding::Bound
+            } else {
+                ReceiptBinding::MissingOrStale
+            }
+        } else {
+            ReceiptBinding::MissingOrStale
+        };
+        Ok(CoordinateRead {
+            envelope,
+            receipt_binding: receipt,
+            _memory: h.transient.reserve(n)?,
+        })
+    }
+    #[allow(dead_code)] // Explicit reader/tool or pin-audit API, tested without startup full scans.
+    pub fn legacy_full(&self) -> Result<SeriesDateLedger> {
+        if self.selection != StoreSelection::Legacy {
+            return Err(format::invalid("legacy full requires old store"));
+        }
+        let h = &self.lease.handle;
+        // This is bounded offline full-shape inspection, not the streaming
+        // importer. Refuse before allocating a larger-than-transient raw file.
+        let limit = h.caps.max_input_bytes.min(h.transient.remaining());
+        decode_legacy_full(&h.root.read(paths::LEGACY, h.uid, limit)?.bytes, &h.caps)
+    }
+}
+
+fn eligibility_bytes(e: &EligibilityEvidence) -> usize {
+    e.listing_start_date.as_ref().map_or(0, String::len)
+        + e.listing_start_proof.len()
+        + e.listing_end_date.as_ref().map_or(0, String::len)
+        + e.listing_end_proof.len()
+        + e.eligibility_start_date.len()
+        + e.eligibility_start_proof.len()
+        + e.eligibility_end_date.as_ref().map_or(0, String::len)
+        + e.eligibility_end_proof.len()
+}
+fn listing_bytes(e: &ListingEntry) -> usize {
+    std::mem::size_of::<ListingEntry>() * 2
+        + e.asset.len()
+        + e.market.len()
+        + e.venue.len()
+        + e.symbol.len()
+        + e.timeframe.len()
+        + eligibility_bytes(&e.eligibility)
+}

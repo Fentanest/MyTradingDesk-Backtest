@@ -1,0 +1,7 @@
+backtester-ui	backtester-ui	build
+lean-backtester	lean-backtester	build
+ls-coordinator	ls-coordinator	build
+api-gateway	api-gateway	build
+core-engine	core-engine	build
+web-gateway	web-gateway	build
+nxt-archiver	nxt-archiver	build

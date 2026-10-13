@@ -1,0 +1,1678 @@
+{
+  "native_aliases": [
+    {
+      "alias": "ma",
+      "builder": "sma",
+      "output": "value"
+    },
+    {
+      "alias": "macd_signal",
+      "builder": "macd",
+      "output": "signal"
+    },
+    {
+      "alias": "macd_hist",
+      "builder": "macd",
+      "output": "histogram"
+    },
+    {
+      "alias": "bb_upper",
+      "builder": "bollinger",
+      "output": "upper"
+    },
+    {
+      "alias": "bb_middle",
+      "builder": "bollinger",
+      "output": "value"
+    },
+    {
+      "alias": "bb_lower",
+      "builder": "bollinger",
+      "output": "lower"
+    },
+    {
+      "alias": "stoch_k",
+      "builder": "stochastic",
+      "output": "value"
+    },
+    {
+      "alias": "stoch_d",
+      "builder": "stochastic",
+      "output": "d"
+    },
+    {
+      "alias": "ma_gap_change_pct",
+      "builder": "ma_gap_pct",
+      "output": "change_pct"
+    },
+    {
+      "alias": "max",
+      "builder": "maximum",
+      "output": "value"
+    },
+    {
+      "alias": "min",
+      "builder": "minimum",
+      "output": "value"
+    },
+    {
+      "alias": "highest",
+      "builder": "maximum",
+      "output": "value"
+    },
+    {
+      "alias": "lowest",
+      "builder": "minimum",
+      "output": "value"
+    },
+    {
+      "alias": "opening_range_high",
+      "builder": "opening_range",
+      "output": "value"
+    },
+    {
+      "alias": "opening_range_low",
+      "builder": "opening_range",
+      "output": "low"
+    },
+    {
+      "alias": "opening_range_mid",
+      "builder": "opening_range",
+      "output": "mid"
+    },
+    {
+      "alias": "opening_range_range_pct",
+      "builder": "opening_range",
+      "output": "range_pct"
+    },
+    {
+      "alias": "rsi_regime_bull",
+      "builder": "rsi_regime",
+      "output": "value"
+    },
+    {
+      "alias": "rsi_regime_bear",
+      "builder": "rsi_regime",
+      "output": "bear"
+    },
+    {
+      "alias": "macd_divergence_bull",
+      "builder": "macd_divergence",
+      "output": "value"
+    },
+    {
+      "alias": "macd_divergence_bear",
+      "builder": "macd_divergence",
+      "output": "bear"
+    },
+    {
+      "alias": "rsi_divergence_bull",
+      "builder": "rsi_divergence",
+      "output": "value"
+    },
+    {
+      "alias": "rsi_divergence_bear",
+      "builder": "rsi_divergence",
+      "output": "bear"
+    },
+    {
+      "alias": "stochastic_divergence_bull",
+      "builder": "stochastic_divergence",
+      "output": "value"
+    },
+    {
+      "alias": "stochastic_divergence_bear",
+      "builder": "stochastic_divergence",
+      "output": "bear"
+    },
+    {
+      "alias": "adaptive_exit_trail_level",
+      "builder": "adaptive_exit",
+      "output": "value"
+    },
+    {
+      "alias": "adaptive_exit_inhibit_exit",
+      "builder": "adaptive_exit",
+      "output": "inhibit_exit"
+    },
+    {
+      "alias": "adaptive_exit_allow_exit",
+      "builder": "adaptive_exit",
+      "output": "allow_exit"
+    },
+    {
+      "alias": "adaptive_exit_overheat_exit",
+      "builder": "adaptive_exit",
+      "output": "overheat_exit"
+    },
+    {
+      "alias": "adaptive_exit_bull_mode",
+      "builder": "adaptive_exit",
+      "output": "bull_mode"
+    },
+    {
+      "alias": "adaptive_exit_trail_pct",
+      "builder": "adaptive_exit",
+      "output": "trail_pct"
+    },
+    {
+      "alias": "supercycle_regime_active",
+      "builder": "supercycle_regime",
+      "output": "value"
+    },
+    {
+      "alias": "supercycle_regime_score",
+      "builder": "supercycle_regime",
+      "output": "score"
+    },
+    {
+      "alias": "higher_tf_rsi_regime_bull",
+      "builder": "higher_tf_rsi_regime",
+      "output": "value"
+    },
+    {
+      "alias": "higher_tf_rsi_regime_bear",
+      "builder": "higher_tf_rsi_regime",
+      "output": "bear"
+    },
+    {
+      "alias": "time_window_guard_allow_entry",
+      "builder": "time_window_guard",
+      "output": "value"
+    },
+    {
+      "alias": "time_window_guard_force_exit",
+      "builder": "time_window_guard",
+      "output": "force_exit"
+    },
+    {
+      "alias": "time_window_guard_overnight_allowed",
+      "builder": "time_window_guard",
+      "output": "overnight_allowed"
+    }
+  ],
+  "builder_arms": [
+    {
+      "labels": [
+        "sma"
+      ],
+      "line": 121,
+      "source": "        \"sma\" => ResolvedIndicator::new(\"ma\", vec![param(params, \"period\", 20.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "ma"
+      ]
+    },
+    {
+      "labels": [
+        "ema"
+      ],
+      "line": 122,
+      "source": "        \"ema\" => ResolvedIndicator::new(\"ema\", vec![param(params, \"period\", 20.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "ema"
+      ]
+    },
+    {
+      "labels": [
+        "rsi"
+      ],
+      "line": 123,
+      "source": "        \"rsi\" => ResolvedIndicator::new(\"rsi\", vec![param(params, \"period\", 14.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "rsi"
+      ]
+    },
+    {
+      "labels": [
+        "roc"
+      ],
+      "line": 124,
+      "source": "        \"roc\" => ResolvedIndicator::new(\"roc\", vec![param(params, \"period\", 10.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "10.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "roc"
+      ]
+    },
+    {
+      "labels": [
+        "adx"
+      ],
+      "line": 125,
+      "source": "        \"adx\" => ResolvedIndicator::new(\"adx\", vec![param(params, \"period\", 14.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "adx"
+      ]
+    },
+    {
+      "labels": [
+        "atr"
+      ],
+      "line": 126,
+      "source": "        \"atr\" => ResolvedIndicator::new(\"atr\", vec![param(params, \"period\", 14.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "atr"
+      ]
+    },
+    {
+      "labels": [
+        "macd"
+      ],
+      "line": 127,
+      "source": "        \"macd\" => {\n            let name = match output {\n                \"signal\" => \"macd_signal\",\n                \"histogram\" => \"macd_hist\",\n                _ => \"macd\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"fast\", 12.0),\n                    param(params, \"slow\", 26.0),\n                    param(params, \"signal\", 9.0),\n                ],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "fast",
+          "default_expression": "12.0"
+        },
+        {
+          "parameter": "slow",
+          "default_expression": "26.0"
+        },
+        {
+          "parameter": "signal",
+          "default_expression": "9.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "bollinger"
+      ],
+      "line": 142,
+      "source": "        \"bollinger\" => {\n            let name = match output {\n                \"upper\" => \"bb_upper\",\n                \"lower\" => \"bb_lower\",\n                _ => \"bb_middle\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![param(params, \"period\", 20.0), param(params, \"std\", 2.0)],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "std",
+          "default_expression": "2.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "stochastic",
+        "stoch"
+      ],
+      "line": 153,
+      "source": "        \"stochastic\" | \"stoch\" => {\n            let name = if output == \"d\" { \"stoch_d\" } else { \"stoch_k\" };\n            ResolvedIndicator::new(name, vec![param(params, \"k_period\", 14.0)])\n        }\n        // G2-2: volume and volatility indicators. Parameter order here follows\n        // the concrete function signatures in indicators.rs, never map order.\n",
+      "defaults": [
+        {
+          "parameter": "k_period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "volume_sma"
+      ],
+      "line": 159,
+      "source": "        \"volume_sma\" => ResolvedIndicator::new(\"volume_sma\", vec![param(params, \"period\", 20.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "volume_sma"
+      ]
+    },
+    {
+      "labels": [
+        "volume_ratio"
+      ],
+      "line": 160,
+      "source": "        \"volume_ratio\" => ResolvedIndicator::new(\n            \"volume_ratio\",\n            vec![\n                param(params, \"period\", 5.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "5.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "volume_spike"
+      ],
+      "line": 167,
+      "source": "        \"volume_spike\" => ResolvedIndicator::new(\n            \"volume_spike\",\n            vec![\n                param(params, \"period\", 5.0),\n                param(params, \"threshold_ratio\", 2.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "5.0"
+        },
+        {
+          "parameter": "threshold_ratio",
+          "default_expression": "2.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "vwap"
+      ],
+      "line": 174,
+      "source": "        \"vwap\" => ResolvedIndicator::new(\"vwap\", vec![param(params, \"period\", 14.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "vwap"
+      ]
+    },
+    {
+      "labels": [
+        "std"
+      ],
+      "line": 175,
+      "source": "        \"std\" => ResolvedIndicator::new(\"std\", vec![param(params, \"period\", 20.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "std"
+      ]
+    },
+    {
+      "labels": [
+        "variance"
+      ],
+      "line": 176,
+      "source": "        \"variance\" => ResolvedIndicator::new(\"variance\", vec![param(params, \"period\", 20.0)]),\n        // Benchmark-aware indicators are calculated by graph_runtime::interpreter,\n        // not by the single-series DSL.  They still belong in this registry so\n        // parser/model validation accepts them and both authoring paths share the\n        // same period default.\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "variance"
+      ]
+    },
+    {
+      "labels": [
+        "beta"
+      ],
+      "line": 181,
+      "source": "        \"beta\" => ResolvedIndicator::new(\"beta\", vec![param(params, \"period\", 252.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "252.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "beta"
+      ]
+    },
+    {
+      "labels": [
+        "alpha"
+      ],
+      "line": 182,
+      "source": "        \"alpha\" => ResolvedIndicator::new(\"alpha\", vec![param(params, \"period\", 252.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "252.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "alpha"
+      ]
+    },
+    {
+      "labels": [
+        "disparity"
+      ],
+      "line": 183,
+      "source": "        \"disparity\" => ResolvedIndicator::new(\"disparity\", vec![param(params, \"period\", 20.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "disparity"
+      ]
+    },
+    {
+      "labels": [
+        "apo"
+      ],
+      "line": 184,
+      "source": "        \"apo\" => ResolvedIndicator::new(\n            \"apo\",\n            vec![param(params, \"fast\", 12.0), param(params, \"slow\", 26.0)],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "fast",
+          "default_expression": "12.0"
+        },
+        {
+          "parameter": "slow",
+          "default_expression": "26.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "midpoint"
+      ],
+      "line": 188,
+      "source": "        \"midpoint\" => ResolvedIndicator::new(\"midpoint\", vec![param(params, \"period\", 14.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "midpoint"
+      ]
+    },
+    {
+      "labels": [
+        "cci"
+      ],
+      "line": 189,
+      "source": "        \"cci\" => ResolvedIndicator::new(\"cci\", vec![param(params, \"period\", 20.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "cci"
+      ]
+    },
+    {
+      "labels": [
+        "williams_r"
+      ],
+      "line": 190,
+      "source": "        \"williams_r\" => ResolvedIndicator::new(\"williams_r\", vec![param(params, \"period\", 14.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "williams_r"
+      ]
+    },
+    {
+      "labels": [
+        "midprice"
+      ],
+      "line": 191,
+      "source": "        \"midprice\" => ResolvedIndicator::new(\"midprice\", vec![param(params, \"period\", 14.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "midprice"
+      ]
+    },
+    {
+      "labels": [
+        "aroon"
+      ],
+      "line": 192,
+      "source": "        \"aroon\" => {\n            let (name, positional) = match output {\n                \"aroon_up\" | \"up\" => (\"aroon_up\", vec![param(params, \"up_period\", 25.0)]),\n                \"aroon_down\" | \"down\" => (\"aroon_down\", vec![param(params, \"down_period\", 25.0)]),\n                _ => (\n                    \"aroon\",\n                    vec![\n                        param(params, \"up_period\", 25.0),\n                        param(params, \"down_period\", 25.0),\n                    ],\n                ),\n            };\n            ResolvedIndicator::new(name, positional)\n        }\n",
+      "defaults": [
+        {
+          "parameter": "up_period",
+          "default_expression": "25.0"
+        },
+        {
+          "parameter": "down_period",
+          "default_expression": "25.0"
+        },
+        {
+          "parameter": "up_period",
+          "default_expression": "25.0"
+        },
+        {
+          "parameter": "down_period",
+          "default_expression": "25.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "donchian"
+      ],
+      "line": 206,
+      "source": "        \"donchian\" => {\n            let name = if output == \"lower\" {\n                \"donchian_lower\"\n            } else {\n                \"donchian_upper\"\n            };\n            ResolvedIndicator::new(name, vec![param(params, \"period\", 20.0)])\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "keltner"
+      ],
+      "line": 214,
+      "source": "        \"keltner\" => {\n            let name = match output {\n                \"upper\" => \"keltner_upper\",\n                \"lower\" => \"keltner_lower\",\n                _ => \"keltner_middle\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"period\", 20.0),\n                    param(params, \"multiplier\", 2.0),\n                ],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "multiplier",
+          "default_expression": "2.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "accbands"
+      ],
+      "line": 228,
+      "source": "        \"accbands\" => {\n            let name = match output {\n                \"upper\" => \"accbands_upper\",\n                \"lower\" => \"accbands_lower\",\n                _ => \"accbands_middle\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![param(params, \"period\", 20.0), param(params, \"width\", 4.0)],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "width",
+          "default_expression": "4.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "vortex"
+      ],
+      "line": 239,
+      "source": "        \"vortex\" => {\n            let name = if output == \"minus_vi\" {\n                \"vortex_minus\"\n            } else {\n                \"vortex_plus\"\n            };\n            ResolvedIndicator::new(name, vec![param(params, \"period\", 14.0)])\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "pivot"
+      ],
+      "line": 247,
+      "source": "        \"pivot\" => {\n            let name = if output == \"low\" {\n                \"pivot_low\"\n            } else {\n                \"pivot_high\"\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"left_bars\", 5.0),\n                    param(params, \"right_bars\", 5.0),\n                ],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "left_bars",
+          "default_expression": "5.0"
+        },
+        {
+          "parameter": "right_bars",
+          "default_expression": "5.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "obv"
+      ],
+      "line": 261,
+      "source": "        \"obv\" => ResolvedIndicator::new(\"obv\", vec![]),\n",
+      "defaults": [],
+      "literal_native_candidates": [
+        "obv"
+      ]
+    },
+    {
+      "labels": [
+        "vwma"
+      ],
+      "line": 262,
+      "source": "        \"vwma\" => ResolvedIndicator::new(\"vwma\", vec![param(params, \"period\", 20.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "vwma"
+      ]
+    },
+    {
+      "labels": [
+        "eom"
+      ],
+      "line": 263,
+      "source": "        \"eom\" => ResolvedIndicator::new(\n            \"eom\",\n            vec![\n                param(params, \"period\", 14.0),\n                param(params, \"scale\", 10_000.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "scale",
+          "default_expression": "10_000.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "rvi"
+      ],
+      "line": 270,
+      "source": "        \"rvi\" => ResolvedIndicator::new(\"rvi\", vec![param(params, \"period\", 10.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "10.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "rvi"
+      ]
+    },
+    {
+      "labels": [
+        "ichimoku"
+      ],
+      "line": 271,
+      "source": "        \"ichimoku\" => {\n            let name = match output {\n                \"kijun\" => \"ichimoku_kijun\",\n                \"senkou_a\" => \"ichimoku_senkou_a\",\n                \"senkou_b\" => \"ichimoku_senkou_b\",\n                \"chikou\" => \"ichimoku_chikou\",\n                _ => \"ichimoku_tenkan\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"tenkan\", 9.0),\n                    param(params, \"kijun\", 26.0),\n                    param(params, \"senkou_b\", 52.0),\n                ],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "tenkan",
+          "default_expression": "9.0"
+        },
+        {
+          "parameter": "kijun",
+          "default_expression": "26.0"
+        },
+        {
+          "parameter": "senkou_b",
+          "default_expression": "52.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "augen"
+      ],
+      "line": 288,
+      "source": "        \"augen\" => ResolvedIndicator::new(\"augen\", vec![param(params, \"period\", 3.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "3.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "augen"
+      ]
+    },
+    {
+      "labels": [
+        "volatility_ind"
+      ],
+      "line": 289,
+      "source": "        \"volatility_ind\" => {\n            ResolvedIndicator::new(\"volatility_ind\", vec![param(params, \"period\", 10.0)])\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "10.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "volatility_ind"
+      ]
+    },
+    {
+      "labels": [
+        "consecutive"
+      ],
+      "line": 292,
+      "source": "        \"consecutive\" => {\n            let name = if string_param(params, \"direction\", \"up\").eq_ignore_ascii_case(\"down\") {\n                \"consecutive_down\"\n            } else {\n                \"consecutive_up\"\n            };\n            ResolvedIndicator::new(name, vec![])\n        }\n",
+      "defaults": [
+        {
+          "parameter": "direction",
+          "default_expression": "\"up\""
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "atr_trailing_stop"
+      ],
+      "line": 300,
+      "source": "        \"atr_trailing_stop\" => ResolvedIndicator::new(\n            \"atr_trailing_stop\",\n            vec![\n                param(params, \"atr_period\", 14.0),\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"multiplier\", 2.5),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "atr_period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "multiplier",
+          "default_expression": "2.5"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "sar"
+      ],
+      "line": 309,
+      "source": "        \"sar\" => ResolvedIndicator::new(\n            \"sar\",\n            vec![\n                param(params, \"af_start\", 0.02),\n                param(params, \"af_step\", 0.02),\n                param(params, \"af_max\", 0.2),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "af_start",
+          "default_expression": "0.02"
+        },
+        {
+          "parameter": "af_step",
+          "default_expression": "0.02"
+        },
+        {
+          "parameter": "af_max",
+          "default_expression": "0.2"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "range_compression"
+      ],
+      "line": 317,
+      "source": "        \"range_compression\" => ResolvedIndicator::new(\n            \"range_compression\",\n            vec![\n                param(params, \"window_bars\", 4.0),\n                param(params, \"baseline_window_bars\", 12.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "window_bars",
+          "default_expression": "4.0"
+        },
+        {
+          "parameter": "baseline_window_bars",
+          "default_expression": "12.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "ema_distance_pct"
+      ],
+      "line": 325,
+      "source": "        \"ema_distance_pct\" => {\n            ResolvedIndicator::new(\"ema_distance_pct\", vec![param(params, \"period\", 20.0)])\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "ema_distance_pct"
+      ]
+    },
+    {
+      "labels": [
+        "ma_gap_pct"
+      ],
+      "line": 328,
+      "source": "        \"ma_gap_pct\" => {\n            let mut positional = vec![\n                param(params, \"fast_period\", 60.0),\n                param(params, \"slow_period\", 120.0),\n            ];\n            let name = if output == \"change_pct\" {\n                positional.push(param(params, \"lookback_bars\", 5.0));\n                \"ma_gap_change_pct\"\n            } else {\n                \"ma_gap_pct\"\n            };\n            ResolvedIndicator::new(name, positional)\n        }\n        // G2-3: extrema, levels and opening-range selectors.\n",
+      "defaults": [
+        {
+          "parameter": "fast_period",
+          "default_expression": "60.0"
+        },
+        {
+          "parameter": "slow_period",
+          "default_expression": "120.0"
+        },
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "5.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "maximum"
+      ],
+      "line": 342,
+      "source": "        \"maximum\" => {\n            let period = param(params, \"period\", 20.0);\n            if string_param(params, \"source\", \"close\") == \"high\" {\n                ResolvedIndicator::new(\"highest_high\", vec![period, 0.0])\n            } else {\n                ResolvedIndicator::new(\"highest\", vec![period])\n            }\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "source",
+          "default_expression": "\"close\""
+        }
+      ],
+      "literal_native_candidates": [
+        "highest",
+        "highest_high"
+      ]
+    },
+    {
+      "labels": [
+        "minimum"
+      ],
+      "line": 350,
+      "source": "        \"minimum\" => {\n            let period = param(params, \"period\", 20.0);\n            if string_param(params, \"source\", \"close\") == \"low\" {\n                ResolvedIndicator::new(\"lowest_low\", vec![period, 0.0])\n            } else {\n                ResolvedIndicator::new(\"lowest\", vec![period])\n            }\n        }\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "source",
+          "default_expression": "\"close\""
+        }
+      ],
+      "literal_native_candidates": [
+        "lowest",
+        "lowest_low"
+      ]
+    },
+    {
+      "labels": [
+        "highest_high"
+      ],
+      "line": 358,
+      "source": "        \"highest_high\" => ResolvedIndicator::new(\n            \"highest_high\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "lowest_low"
+      ],
+      "line": 365,
+      "source": "        \"lowest_low\" => ResolvedIndicator::new(\n            \"lowest_low\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "high_pullback_level"
+      ],
+      "line": 372,
+      "source": "        \"high_pullback_level\" => ResolvedIndicator::new(\n            \"high_pullback_level\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n                param(params, \"pullback_pct\", 10.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        },
+        {
+          "parameter": "pullback_pct",
+          "default_expression": "10.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "low_rebound_level"
+      ],
+      "line": 380,
+      "source": "        \"low_rebound_level\" => ResolvedIndicator::new(\n            \"low_rebound_level\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n                param(params, \"rebound_pct\", 10.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        },
+        {
+          "parameter": "rebound_pct",
+          "default_expression": "10.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "high_breakout_level"
+      ],
+      "line": 388,
+      "source": "        \"high_breakout_level\" => ResolvedIndicator::new(\n            \"high_breakout_level\",\n            vec![\n                param(params, \"lookback_bars\", 20.0),\n                param(params, \"offset_bars\", 1.0),\n                param(params, \"breakout_pct\", 1.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        },
+        {
+          "parameter": "breakout_pct",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "opening_range"
+      ],
+      "line": 396,
+      "source": "        \"opening_range\" => {\n            let name = match output {\n                \"low\" => \"opening_range_low\",\n                \"mid\" => \"opening_range_mid\",\n                \"range_pct\" => \"opening_range_range_pct\",\n                _ => \"opening_range_high\",\n            };\n            ResolvedIndicator::new(name, vec![param(params, \"opening_bars\", 1.0)])\n        }\n",
+      "defaults": [
+        {
+          "parameter": "opening_bars",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "recent_extrema_band"
+      ],
+      "line": 405,
+      "source": "        \"recent_extrema_band\" => {\n            let lookback = param(params, \"lookback_bars\", 20.0);\n            let offset = param(params, \"offset_bars\", 1.0);\n            let anchor_side = string_param(params, \"anchor_side\", \"high\");\n            let anchor_pct = param(params, \"anchor_percent\", 10.0);\n            let other_pct = if string_param(params, \"other_side_mode\", \"ratio\") == \"ratio\" {\n                anchor_pct * param(params, \"other_side_ratio\", 0.5)\n            } else {\n                param(params, \"other_side_percent\", 5.0)\n            };\n            match output {\n                \"high_ref\" => ResolvedIndicator::new(\"highest_high\", vec![lookback, offset]),\n                \"low_ref\" => ResolvedIndicator::new(\"lowest_low\", vec![lookback, offset]),\n                \"high_trigger\" => ResolvedIndicator::new(\n                    \"high_pullback_level\",\n                    vec![\n                        lookback,\n                        offset,\n                        if anchor_side == \"high\" {\n                            anchor_pct\n                        } else {\n                            other_pct\n                        },\n                    ],\n                ),\n                \"low_trigger\" => ResolvedIndicator::new(\n                    \"low_rebound_level\",\n                    vec![\n                        lookback,\n                        offset,\n                        if anchor_side == \"low\" {\n                            anchor_pct\n                        } else {\n                            other_pct\n                        },\n                    ],\n                ),\n                _ => ResolvedIndicator::new(\n                    \"high_pullback_level\",\n                    vec![lookback, offset, anchor_pct],\n                ),\n            }\n        }\n        // G2-4: regimes, divergences and multi-timeframe helpers.\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        },
+        {
+          "parameter": "anchor_side",
+          "default_expression": "\"high\""
+        },
+        {
+          "parameter": "anchor_percent",
+          "default_expression": "10.0"
+        },
+        {
+          "parameter": "other_side_mode",
+          "default_expression": "\"ratio\""
+        },
+        {
+          "parameter": "other_side_ratio",
+          "default_expression": "0.5"
+        },
+        {
+          "parameter": "other_side_percent",
+          "default_expression": "5.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "highest_high",
+        "lowest_low"
+      ]
+    },
+    {
+      "labels": [
+        "lower_high_count"
+      ],
+      "line": 449,
+      "source": "        \"lower_high_count\" => ResolvedIndicator::new(\n            \"lower_high_count\",\n            vec![\n                param(params, \"lookback_bars\", 5.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "5.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "higher_low_count"
+      ],
+      "line": 456,
+      "source": "        \"higher_low_count\" => ResolvedIndicator::new(\n            \"higher_low_count\",\n            vec![\n                param(params, \"lookback_bars\", 5.0),\n                param(params, \"offset_bars\", 1.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "5.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "rsi_regime"
+      ],
+      "line": 463,
+      "source": "        \"rsi_regime\" => {\n            let (name, threshold) = if output == \"bear\" {\n                (\"rsi_regime_bear\", param(params, \"bear_ceiling\", 60.0))\n            } else {\n                (\"rsi_regime_bull\", param(params, \"bull_floor\", 40.0))\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"period\", 14.0),\n                    param(params, \"lookback_bars\", 10.0),\n                    threshold,\n                ],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "bear_ceiling",
+          "default_expression": "60.0"
+        },
+        {
+          "parameter": "bull_floor",
+          "default_expression": "40.0"
+        },
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "10.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "macd_divergence"
+      ],
+      "line": 478,
+      "source": "        \"macd_divergence\" => ResolvedIndicator::new(\n            if output == \"bear\" {\n                \"macd_divergence_bear\"\n            } else {\n                \"macd_divergence_bull\"\n            },\n            vec![\n                param(params, \"fast\", 12.0),\n                param(params, \"slow\", 26.0),\n                param(params, \"signal\", 9.0),\n                param(params, \"pivot_span\", 3.0),\n                param(params, \"lookback_bars\", 20.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "fast",
+          "default_expression": "12.0"
+        },
+        {
+          "parameter": "slow",
+          "default_expression": "26.0"
+        },
+        {
+          "parameter": "signal",
+          "default_expression": "9.0"
+        },
+        {
+          "parameter": "pivot_span",
+          "default_expression": "3.0"
+        },
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "rsi_divergence"
+      ],
+      "line": 492,
+      "source": "        \"rsi_divergence\" => ResolvedIndicator::new(\n            if output == \"bear\" {\n                \"rsi_divergence_bear\"\n            } else {\n                \"rsi_divergence_bull\"\n            },\n            vec![\n                param(params, \"period\", 14.0),\n                param(params, \"pivot_span\", 3.0),\n                param(params, \"lookback_bars\", 20.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "pivot_span",
+          "default_expression": "3.0"
+        },
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "stochastic_divergence"
+      ],
+      "line": 504,
+      "source": "        \"stochastic_divergence\" => ResolvedIndicator::new(\n            if output == \"bear\" {\n                \"stochastic_divergence_bear\"\n            } else {\n                \"stochastic_divergence_bull\"\n            },\n            vec![\n                param(params, \"k_period\", 14.0),\n                param(params, \"d_period\", 3.0),\n                param(params, \"pivot_span\", 3.0),\n                param(params, \"lookback_bars\", 20.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "k_period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "d_period",
+          "default_expression": "3.0"
+        },
+        {
+          "parameter": "pivot_span",
+          "default_expression": "3.0"
+        },
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "adaptive_exit"
+      ],
+      "line": 517,
+      "source": "        \"adaptive_exit\" => {\n            let name = match output {\n                \"inhibit_exit\" => \"adaptive_exit_inhibit_exit\",\n                \"allow_exit\" => \"adaptive_exit_allow_exit\",\n                \"overheat_exit\" => \"adaptive_exit_overheat_exit\",\n                \"bull_mode\" => \"adaptive_exit_bull_mode\",\n                \"trail_pct\" => \"adaptive_exit_trail_pct\",\n                _ => \"adaptive_exit_trail_level\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"lookback_bars\", 20.0),\n                    param(params, \"offset_bars\", 1.0),\n                    param(params, \"trend_period\", 20.0),\n                    param(params, \"rsi_period\", 14.0),\n                    param(params, \"regime_lookback\", 10.0),\n                    param(params, \"bull_floor\", 40.0),\n                    param(params, \"base_trail_pct\", 2.5),\n                    param(params, \"bull_trail_pct\", 4.5),\n                    param(params, \"overheat_rsi\", 72.0),\n                ],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "offset_bars",
+          "default_expression": "1.0"
+        },
+        {
+          "parameter": "trend_period",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "rsi_period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "regime_lookback",
+          "default_expression": "10.0"
+        },
+        {
+          "parameter": "bull_floor",
+          "default_expression": "40.0"
+        },
+        {
+          "parameter": "base_trail_pct",
+          "default_expression": "2.5"
+        },
+        {
+          "parameter": "bull_trail_pct",
+          "default_expression": "4.5"
+        },
+        {
+          "parameter": "overheat_rsi",
+          "default_expression": "72.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "supercycle_regime"
+      ],
+      "line": 541,
+      "source": "        \"supercycle_regime\" => ResolvedIndicator::new(\n            if output == \"score\" {\n                \"supercycle_regime_score\"\n            } else {\n                \"supercycle_regime_active\"\n            },\n            vec![\n                param(params, \"trend_period\", 20.0),\n                param(params, \"slope_lookback\", 3.0),\n                param(params, \"rsi_period\", 14.0),\n                param(params, \"regime_lookback\", 10.0),\n                param(params, \"bull_floor\", 40.0),\n                param(params, \"atr_period\", 14.0),\n                param(params, \"atr_long_period\", 28.0),\n                param(params, \"min_atr_ratio\", 1.05),\n                param(params, \"volume_period\", 5.0),\n                param(params, \"min_volume_ratio\", 1.2),\n                param(params, \"min_score\", 3.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "trend_period",
+          "default_expression": "20.0"
+        },
+        {
+          "parameter": "slope_lookback",
+          "default_expression": "3.0"
+        },
+        {
+          "parameter": "rsi_period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "regime_lookback",
+          "default_expression": "10.0"
+        },
+        {
+          "parameter": "bull_floor",
+          "default_expression": "40.0"
+        },
+        {
+          "parameter": "atr_period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "atr_long_period",
+          "default_expression": "28.0"
+        },
+        {
+          "parameter": "min_atr_ratio",
+          "default_expression": "1.05"
+        },
+        {
+          "parameter": "volume_period",
+          "default_expression": "5.0"
+        },
+        {
+          "parameter": "min_volume_ratio",
+          "default_expression": "1.2"
+        },
+        {
+          "parameter": "min_score",
+          "default_expression": "3.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "higher_tf_ema"
+      ],
+      "line": 561,
+      "source": "        \"higher_tf_ema\" => ResolvedIndicator::new(\n            \"higher_tf_ema\",\n            vec![\n                param(params, \"group_bars\", 5.0),\n                param(params, \"period\", 20.0),\n            ],\n        ),\n",
+      "defaults": [
+        {
+          "parameter": "group_bars",
+          "default_expression": "5.0"
+        },
+        {
+          "parameter": "period",
+          "default_expression": "20.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "higher_tf_rsi_regime"
+      ],
+      "line": 568,
+      "source": "        \"higher_tf_rsi_regime\" => {\n            let (name, threshold) = if output == \"bear\" {\n                (\n                    \"higher_tf_rsi_regime_bear\",\n                    param(params, \"bear_ceiling\", 60.0),\n                )\n            } else {\n                (\n                    \"higher_tf_rsi_regime_bull\",\n                    param(params, \"bull_floor\", 40.0),\n                )\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"group_bars\", 5.0),\n                    param(params, \"period\", 14.0),\n                    param(params, \"lookback_bars\", 10.0),\n                    threshold,\n                ],\n            )\n        }\n        // G2-5: remaining guards and simple price-derived operands.\n",
+      "defaults": [
+        {
+          "parameter": "bear_ceiling",
+          "default_expression": "60.0"
+        },
+        {
+          "parameter": "bull_floor",
+          "default_expression": "40.0"
+        },
+        {
+          "parameter": "group_bars",
+          "default_expression": "5.0"
+        },
+        {
+          "parameter": "period",
+          "default_expression": "14.0"
+        },
+        {
+          "parameter": "lookback_bars",
+          "default_expression": "10.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "time_window_guard"
+      ],
+      "line": 591,
+      "source": "        \"time_window_guard\" => {\n            let name = match output {\n                \"force_exit\" => \"time_window_guard_force_exit\",\n                \"overnight_allowed\" => \"time_window_guard_overnight_allowed\",\n                _ => \"time_window_guard_allow_entry\",\n            };\n            ResolvedIndicator::new(\n                name,\n                vec![\n                    param(params, \"allow_entry_after_hhmm\", 0.0),\n                    param(params, \"allow_entry_before_hhmm\", 0.0),\n                    param(params, \"force_exit_at_hhmm\", 0.0),\n                    param(params, \"allow_overnight\", 0.0),\n                ],\n            )\n        }\n",
+      "defaults": [
+        {
+          "parameter": "allow_entry_after_hhmm",
+          "default_expression": "0.0"
+        },
+        {
+          "parameter": "allow_entry_before_hhmm",
+          "default_expression": "0.0"
+        },
+        {
+          "parameter": "force_exit_at_hhmm",
+          "default_expression": "0.0"
+        },
+        {
+          "parameter": "allow_overnight",
+          "default_expression": "0.0"
+        }
+      ],
+      "literal_native_candidates": []
+    },
+    {
+      "labels": [
+        "ibs"
+      ],
+      "line": 607,
+      "source": "        \"ibs\" => ResolvedIndicator::new(\"ibs\", vec![]),\n",
+      "defaults": [],
+      "literal_native_candidates": [
+        "ibs"
+      ]
+    },
+    {
+      "labels": [
+        "returns"
+      ],
+      "line": 608,
+      "source": "        \"returns\" => ResolvedIndicator::new(\"returns\", vec![param(params, \"period\", 60.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "60.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "returns"
+      ]
+    },
+    {
+      "labels": [
+        "momentum"
+      ],
+      "line": 609,
+      "source": "        \"momentum\" => ResolvedIndicator::new(\"momentum\", vec![param(params, \"period\", 10.0)]),\n",
+      "defaults": [
+        {
+          "parameter": "period",
+          "default_expression": "10.0"
+        }
+      ],
+      "literal_native_candidates": [
+        "momentum"
+      ]
+    },
+    {
+      "labels": [
+        "change"
+      ],
+      "line": 610,
+      "source": "        \"change\" => ResolvedIndicator::new(\"change\", vec![]),\n",
+      "defaults": [],
+      "literal_native_candidates": [
+        "change"
+      ]
+    },
+    {
+      "labels": [
+        "price_source"
+      ],
+      "line": 611,
+      "source": "        \"price_source\" => ResolvedIndicator::new(\"price_source\", vec![]),\n",
+      "defaults": [],
+      "literal_native_candidates": [
+        "price_source"
+      ]
+    }
+  ],
+  "accepted_builder_labels": [
+    "sma",
+    "ema",
+    "rsi",
+    "roc",
+    "adx",
+    "atr",
+    "macd",
+    "bollinger",
+    "stochastic",
+    "stoch",
+    "volume_sma",
+    "volume_ratio",
+    "volume_spike",
+    "vwap",
+    "std",
+    "variance",
+    "beta",
+    "alpha",
+    "disparity",
+    "apo",
+    "midpoint",
+    "cci",
+    "williams_r",
+    "midprice",
+    "aroon",
+    "donchian",
+    "keltner",
+    "accbands",
+    "vortex",
+    "pivot",
+    "obv",
+    "vwma",
+    "eom",
+    "rvi",
+    "ichimoku",
+    "augen",
+    "volatility_ind",
+    "consecutive",
+    "atr_trailing_stop",
+    "sar",
+    "range_compression",
+    "ema_distance_pct",
+    "ma_gap_pct",
+    "maximum",
+    "minimum",
+    "highest_high",
+    "lowest_low",
+    "high_pullback_level",
+    "low_rebound_level",
+    "high_breakout_level",
+    "opening_range",
+    "recent_extrema_band",
+    "lower_high_count",
+    "higher_low_count",
+    "rsi_regime",
+    "macd_divergence",
+    "rsi_divergence",
+    "stochastic_divergence",
+    "adaptive_exit",
+    "supercycle_regime",
+    "higher_tf_ema",
+    "higher_tf_rsi_regime",
+    "time_window_guard",
+    "ibs",
+    "returns",
+    "momentum",
+    "change",
+    "price_source"
+  ],
+  "accepted_union": [
+    "accbands",
+    "adaptive_exit",
+    "adaptive_exit_allow_exit",
+    "adaptive_exit_bull_mode",
+    "adaptive_exit_inhibit_exit",
+    "adaptive_exit_overheat_exit",
+    "adaptive_exit_trail_level",
+    "adaptive_exit_trail_pct",
+    "adx",
+    "alpha",
+    "apo",
+    "aroon",
+    "atr",
+    "atr_trailing_stop",
+    "augen",
+    "bb_lower",
+    "bb_middle",
+    "bb_upper",
+    "beta",
+    "bollinger",
+    "cci",
+    "change",
+    "consecutive",
+    "disparity",
+    "donchian",
+    "ema",
+    "ema_distance_pct",
+    "eom",
+    "high_breakout_level",
+    "high_pullback_level",
+    "higher_low_count",
+    "higher_tf_ema",
+    "higher_tf_rsi_regime",
+    "higher_tf_rsi_regime_bear",
+    "higher_tf_rsi_regime_bull",
+    "highest",
+    "highest_high",
+    "ibs",
+    "ichimoku",
+    "keltner",
+    "low_rebound_level",
+    "lower_high_count",
+    "lowest",
+    "lowest_low",
+    "ma",
+    "ma_gap_change_pct",
+    "ma_gap_pct",
+    "macd",
+    "macd_divergence",
+    "macd_divergence_bear",
+    "macd_divergence_bull",
+    "macd_hist",
+    "macd_signal",
+    "max",
+    "maximum",
+    "midpoint",
+    "midprice",
+    "min",
+    "minimum",
+    "momentum",
+    "obv",
+    "opening_range",
+    "opening_range_high",
+    "opening_range_low",
+    "opening_range_mid",
+    "opening_range_range_pct",
+    "pivot",
+    "price_source",
+    "range_compression",
+    "recent_extrema_band",
+    "returns",
+    "roc",
+    "rsi",
+    "rsi_divergence",
+    "rsi_divergence_bear",
+    "rsi_divergence_bull",
+    "rsi_regime",
+    "rsi_regime_bear",
+    "rsi_regime_bull",
+    "rvi",
+    "sar",
+    "sma",
+    "std",
+    "stoch",
+    "stoch_d",
+    "stoch_k",
+    "stochastic",
+    "stochastic_divergence",
+    "stochastic_divergence_bear",
+    "stochastic_divergence_bull",
+    "supercycle_regime",
+    "supercycle_regime_active",
+    "supercycle_regime_score",
+    "time_window_guard",
+    "time_window_guard_allow_entry",
+    "time_window_guard_force_exit",
+    "time_window_guard_overnight_allowed",
+    "variance",
+    "volatility_ind",
+    "volume_ratio",
+    "volume_sma",
+    "volume_spike",
+    "vortex",
+    "vwap",
+    "vwma",
+    "williams_r"
+  ]
+}

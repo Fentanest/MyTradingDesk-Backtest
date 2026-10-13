@@ -1,0 +1,46 @@
+=== RUN   TestWriterAuthorityRequiresExplicitInitialization
+--- PASS: TestWriterAuthorityRequiresExplicitInitialization (0.00s)
+=== RUN   TestWriterAuthorityDurabilityActivationAndAtomicCommit
+    writer_authority_test.go:81: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- SKIP: TestWriterAuthorityDurabilityActivationAndAtomicCommit (0.00s)
+=== RUN   TestWriterAuthorityRedisLossRotatesDurableEpoch
+    writer_authority_test.go:151: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- SKIP: TestWriterAuthorityRedisLossRotatesDurableEpoch (0.00s)
+=== RUN   TestWriterAuthorityCommitUnknownDoesNotReplay
+    writer_authority_test.go:240: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- SKIP: TestWriterAuthorityCommitUnknownDoesNotReplay (0.00s)
+=== RUN   TestWriterAuthorityLateCallbackCannotMutateNewOwner
+    writer_authority_test.go:275: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- SKIP: TestWriterAuthorityLateCallbackCannotMutateNewOwner (0.00s)
+=== RUN   TestWriterAuthorityWrongTypeFailsBeforeMutation
+=== RUN   TestWriterAuthorityWrongTypeFailsBeforeMutation/root
+    writer_authority_test.go:342: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+=== RUN   TestWriterAuthorityWrongTypeFailsBeforeMutation/active
+    writer_authority_test.go:342: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+=== RUN   TestWriterAuthorityWrongTypeFailsBeforeMutation/snapshot
+    writer_authority_test.go:342: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- PASS: TestWriterAuthorityWrongTypeFailsBeforeMutation (0.00s)
+    --- SKIP: TestWriterAuthorityWrongTypeFailsBeforeMutation/root (0.00s)
+    --- SKIP: TestWriterAuthorityWrongTypeFailsBeforeMutation/active (0.00s)
+    --- SKIP: TestWriterAuthorityWrongTypeFailsBeforeMutation/snapshot (0.00s)
+=== RUN   TestWriterAuthorityConcurrentActivationHasOneWinner
+    writer_authority_test.go:371: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- SKIP: TestWriterAuthorityConcurrentActivationHasOneWinner (0.00s)
+=== RUN   TestWriterAuthorityQuiesceRemovesEpochAndFencesOldToken
+    writer_authority_test.go:417: REDIS_TEST_URL 미설정 — 순수 함수 테스트가 규약을 덮는다
+--- SKIP: TestWriterAuthorityQuiesceRemovesEpochAndFencesOldToken (0.00s)
+PASS
+ok  	github.com/koreainvestment/open-trading-api/ls-market-feed	0.007s
+AUTHORITY_TEST name=TestWriterAuthorityRequiresExplicitInitialization result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityDurabilityActivationAndAtomicCommit result=SKIP
+AUTHORITY_TEST name=TestWriterAuthorityRedisLossRotatesDurableEpoch result=SKIP
+AUTHORITY_TEST name=TestWriterAuthorityCommitUnknownDoesNotReplay result=SKIP
+AUTHORITY_TEST name=TestWriterAuthorityLateCallbackCannotMutateNewOwner result=SKIP
+AUTHORITY_TEST name=TestWriterAuthorityWrongTypeFailsBeforeMutation result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityWrongTypeFailsBeforeMutation/root result=SKIP
+AUTHORITY_TEST name=TestWriterAuthorityWrongTypeFailsBeforeMutation/active result=SKIP
+AUTHORITY_TEST name=TestWriterAuthorityWrongTypeFailsBeforeMutation/snapshot result=SKIP
+AUTHORITY_TEST name=TestWriterAuthorityConcurrentActivationHasOneWinner result=SKIP
+AUTHORITY_TEST name=TestWriterAuthorityQuiesceRemovesEpochAndFencesOldToken result=SKIP
+AUTHORITY_SUMMARY selected=11 completed=11 skipped=9 go_test_exit=0
+N17 writer authority 검사 미확인: REDIS_TEST_URL 미설정, SKIP=9

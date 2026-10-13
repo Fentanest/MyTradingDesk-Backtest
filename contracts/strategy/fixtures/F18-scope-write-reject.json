@@ -1,0 +1,1172 @@
+{
+ "contract_version": "1.2",
+ "fixture": "F18",
+ "harness": "A(시작 전 거부)",
+ "status": "authored_expected_errors_execution_pending",
+ "title": "상태 범위·쓰기 방식·옛 risk 키·교차 검사 거부",
+ "semantics": "semantics.md「SPL 1.2」절 — 검사 순서(문서 버전 읽기 → 옛 risk 키 → 구조·타입 → 교차 검사 → 경로별 수용 검사)",
+ "routes": [
+  "builder_import",
+  "wts_save_activation",
+  "rust_replay",
+  "lean"
+ ],
+ "cases": [
+  {
+   "id": "F18-state-scope-strategy",
+   "covers": [
+    "범위: 전략 공용 scope"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     },
+     "builder_mode": "algorithm_graph",
+     "state": {
+      "variables": [
+       {
+        "name": "anchor"
+       }
+      ],
+      "scope": "strategy"
+     },
+     "graph": {
+      "entrypoints": [
+       {
+        "id": "start",
+        "trigger": "bar_close"
+       }
+      ],
+      "nodes": [
+       {
+        "id": "start",
+        "kind": "trigger",
+        "data": {
+         "trigger": "bar_close"
+        }
+       },
+       {
+        "id": "a_set",
+        "kind": "action",
+        "data": {
+         "action": "set_state"
+        }
+       },
+       {
+        "id": "w",
+        "kind": "state",
+        "data": {
+         "state_action": "write",
+         "variable": "anchor",
+         "write_expression": "close"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "source": "start",
+        "target": "a_set",
+        "branch": "default"
+       },
+       {
+        "source": "a_set",
+        "target": "w",
+        "branch": "default"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-variable-scope-strategy",
+   "covers": [
+    "범위: 변수 scope"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     },
+     "builder_mode": "algorithm_graph",
+     "state": {
+      "variables": [
+       {
+        "name": "anchor",
+        "scope": "strategy"
+       }
+      ]
+     },
+     "graph": {
+      "entrypoints": [
+       {
+        "id": "start",
+        "trigger": "bar_close"
+       }
+      ],
+      "nodes": [
+       {
+        "id": "start",
+        "kind": "trigger",
+        "data": {
+         "trigger": "bar_close"
+        }
+       },
+       {
+        "id": "a_set",
+        "kind": "action",
+        "data": {
+         "action": "set_state"
+        }
+       },
+       {
+        "id": "w",
+        "kind": "state",
+        "data": {
+         "state_action": "write",
+         "variable": "anchor",
+         "write_expression": "close"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "source": "start",
+        "target": "a_set",
+        "branch": "default"
+       },
+       {
+        "source": "a_set",
+        "target": "w",
+        "branch": "default"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-write-mode-unknown",
+   "covers": [
+    "쓰기 방식: 미정의 값"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     },
+     "builder_mode": "algorithm_graph",
+     "state": {
+      "variables": [
+       {
+        "name": "anchor"
+       }
+      ]
+     },
+     "graph": {
+      "entrypoints": [
+       {
+        "id": "start",
+        "trigger": "bar_close"
+       }
+      ],
+      "nodes": [
+       {
+        "id": "start",
+        "kind": "trigger",
+        "data": {
+         "trigger": "bar_close"
+        }
+       },
+       {
+        "id": "a_set",
+        "kind": "action",
+        "data": {
+         "action": "set_state"
+        }
+       },
+       {
+        "id": "w",
+        "kind": "state",
+        "data": {
+         "state_action": "write",
+         "variable": "anchor",
+         "write_expression": "close",
+         "write_mode": "append"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "source": "start",
+        "target": "a_set",
+        "branch": "default"
+       },
+       {
+        "source": "a_set",
+        "target": "w",
+        "branch": "default"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-write-mode-overwrite",
+   "covers": [
+    "쓰기 방식: overwrite = 생략과 같은 뜻(수용)"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     },
+     "builder_mode": "algorithm_graph",
+     "state": {
+      "variables": [
+       {
+        "name": "anchor"
+       }
+      ]
+     },
+     "graph": {
+      "entrypoints": [
+       {
+        "id": "start",
+        "trigger": "bar_close"
+       }
+      ],
+      "nodes": [
+       {
+        "id": "start",
+        "kind": "trigger",
+        "data": {
+         "trigger": "bar_close"
+        }
+       },
+       {
+        "id": "a_set",
+        "kind": "action",
+        "data": {
+         "action": "set_state"
+        }
+       },
+       {
+        "id": "w",
+        "kind": "state",
+        "data": {
+         "state_action": "write",
+         "variable": "anchor",
+         "write_expression": "close",
+         "write_mode": "overwrite"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "source": "start",
+        "target": "a_set",
+        "branch": "default"
+       },
+       {
+        "source": "a_set",
+        "target": "w",
+        "branch": "default"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-legacy-adaptive-exit",
+   "covers": [
+    "옛 키: risk.adaptive_exit(자동 변환 금지)"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "adaptive_exit": {
+      "enabled": true,
+      "activation_profit_pct": 3,
+      "base_trail_pct": 2.5,
+      "bull_trail_pct": 4.5
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-legacy-regime-fields",
+   "covers": [
+    "옛 키: 1.1 regime_guard 필드"
+   ],
+   "document": {
+    "version": "1.1",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "regime_guard": {
+      "enabled": true,
+      "inhibit_exit_when_bull": true,
+      "bull_floor": 40,
+      "overheat_rsi": 72
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-bull-percent-without-regime",
+   "covers": [
+    "교차 검사: bull_percent 는 regime_guard.enabled 일 때만"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": {
+      "enabled": true,
+      "percent": 5,
+      "bull_percent": 10
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-protect-not-below-activation",
+   "covers": [
+    "교차 검사: protect_profit_pct < activation_profit_pct"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "profit_protect": {
+      "enabled": true,
+      "activation_profit_pct": 10,
+      "protect_profit_pct": 10
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E01-trail-percent-string",
+   "covers": [
+    "S7b(a) 기존 필드 타입: trailing_stop.percent 문자열"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": {
+      "enabled": true,
+      "percent": "5"
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E02-trail-percent-negative",
+   "covers": [
+    "S7b(a) 기존 필드 범위: trailing_stop.percent < 0"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": {
+      "enabled": true,
+      "percent": -1
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E03-trail-enabled-string",
+   "covers": [
+    "boolean 필드 타입"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": {
+      "enabled": "yes",
+      "percent": 5
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E04-profit-protect-non-mapping",
+   "covers": [
+    "S7b(c) 매핑이어야 할 위험 블록: profit_protect"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "profit_protect": "oops"
+    }
+   }
+  },
+  {
+   "id": "F18-E05-trailing-stop-non-mapping",
+   "covers": [
+    "S7b(c) 매핑이어야 할 위험 블록: trailing_stop"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": "oops"
+    }
+   }
+  },
+  {
+   "id": "F18-E06-stop-loss-non-mapping",
+   "covers": [
+    "S7b(c) 매핑이어야 할 위험 블록: stop_loss 에 수"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "stop_loss": 5
+    }
+   }
+  },
+  {
+   "id": "F18-E07-legacy-then-field-then-scope",
+   "covers": [
+    "첫 오류 순서: 옛 키 → 필드 → 상태"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     },
+     "state": {
+      "scope": "strategy"
+     }
+    },
+    "risk": {
+     "adaptive_exit": {
+      "enabled": false
+     },
+     "max_daily_buys_per_symbol": 2.5
+    }
+   }
+  },
+  {
+   "id": "F18-E08-field-before-scope",
+   "covers": [
+    "첫 오류 순서: 필드 → 상태"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     },
+     "state": {
+      "scope": "strategy"
+     }
+    },
+    "risk": {
+     "max_daily_buys_per_symbol": 2.5
+    }
+   }
+  },
+  {
+   "id": "F18-E09-regime-missing-first-field",
+   "covers": [
+    "켜진 regime_guard 첫 누락 필드"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "regime_guard": {
+      "enabled": true,
+      "regime_lookback": 2,
+      "rsi_period": 2,
+      "trend_period": 3
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E10-regime-disabled-out-of-range",
+   "covers": [
+    "꺼진 블록도 값이 있으면 범위 검사"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "regime_guard": {
+      "enabled": false,
+      "bull_floor": 200
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E11-bull-percent-bool",
+   "covers": [
+    "수에서 불리언 제외"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": {
+      "enabled": true,
+      "percent": 5,
+      "bull_percent": true
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E12-daily-buys-bool",
+   "covers": [
+    "정수에서 불리언 제외"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "max_daily_buys_per_symbol": true
+    }
+   }
+  },
+  {
+   "id": "F18-E13-daily-buys-float-integer",
+   "covers": [
+    "2.0 은 정수(수용), LEAN 은 1.2 신규 의미 거부"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "max_daily_buys_per_symbol": 2.0
+    }
+   }
+  },
+  {
+   "id": "F18-E14-protect-null-activation",
+   "covers": [
+    "null 은 누락"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "profit_protect": {
+      "enabled": true,
+      "activation_profit_pct": null,
+      "protect_profit_pct": 1
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E15-protect-enabled-string",
+   "covers": [
+    "boolean 필드 타입(1.2 블록)"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "profit_protect": {
+      "enabled": "true",
+      "activation_profit_pct": 5,
+      "protect_profit_pct": 1
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E16-trailing-unknown-key",
+   "covers": [
+    "블록 미지 키"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": {
+      "enabled": true,
+      "percent": 5,
+      "typo": 1
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E17-structure-before-field",
+   "covers": [
+    "첫 오류 순서: 구조 → 필드"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": {
+      "enabled": true,
+      "percent": 5,
+      "typo": 1
+     },
+     "max_daily_buys_per_symbol": 0
+    }
+   }
+  },
+  {
+   "id": "F18-E18-activation-negative",
+   "covers": [
+    "trailing_stop.activation_profit_pct < 0"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": {
+      "enabled": true,
+      "percent": 5,
+      "activation_profit_pct": -1
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E19-stop-loss-percent-string",
+   "covers": [
+    "S7b(a) 기존 필드 타입: stop_loss.percent 문자열"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "stop_loss": {
+      "enabled": true,
+      "percent": "5"
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E20-break-even-percent-bool",
+   "covers": [
+    "S7b(a) 기존 필드 타입: break_even.percent 불리언"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "break_even": {
+      "enabled": false,
+      "percent": true
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E21-max-position-size-range",
+   "covers": [
+    "S7b(a) 기존 필드 범위: max_position_size > 1"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "max_position_size": 1.5
+    }
+   }
+  },
+  {
+   "id": "F18-E22-existing-before-new-field",
+   "covers": [
+    "S7b(a) 첫 오류 순서: 기존 필드 → 1.2 필드"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "take_profit": {
+      "enabled": true,
+      "percent": -1
+     },
+     "trailing_stop": {
+      "enabled": true,
+      "percent": 5,
+      "bull_percent": -1
+     }
+    }
+   }
+  },
+  {
+   "id": "F18-E23-mapping-before-field",
+   "covers": [
+    "S7b(c) 첫 오류 순서: 구조(매핑) → 필드"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F18"
+    },
+    "strategy": {
+     "id": "f18",
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "close",
+        "operator": "greater_than",
+        "value": 0
+       }
+      ]
+     }
+    },
+    "risk": {
+     "trailing_stop": "oops",
+     "max_daily_buys_per_symbol": 0
+    }
+   }
+  }
+ ]
+}

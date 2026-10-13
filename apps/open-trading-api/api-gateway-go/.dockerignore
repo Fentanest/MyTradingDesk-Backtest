@@ -1,0 +1,9 @@
+.git
+Dockerfile
+.dockerignore
+*.md
+!README.md
+examples_llm/
+examples_user/
+legacy/
+tests/fixtures/

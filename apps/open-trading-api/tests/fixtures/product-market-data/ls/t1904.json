@@ -1,0 +1,6 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"t1904","broker_egress":false},
+  "rsp_cd":"00000",
+  "t1904OutBlock":{"date":"20230104","etfnum":7,"nav":"0.00"},
+  "t1904OutBlock1":[{"shcode":"005930","hname":"삼성전자","weight":"27.94","price":57800},{"shcode":"KR103501GC90","hname":"국고03125-2709(22-8)","weight":"19.57","price":0}]
+}

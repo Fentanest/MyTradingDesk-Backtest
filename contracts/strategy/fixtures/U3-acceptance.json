@@ -1,0 +1,259 @@
+{
+  "cases": [
+    {
+      "id": "F08-before",
+      "file": "F08-legacy-stage.kis.yaml",
+      "lean_codes": [],
+      "rust_accepts": true,
+      "auto_rust": false
+    },
+    {
+      "id": "F08-after",
+      "file": "F08-builder-stage.kis.yaml",
+      "lean_codes": [],
+      "rust_accepts": true,
+      "auto_rust": true
+    },
+    {
+      "id": "trading-action",
+      "strategy": {
+        "trading": {
+          "conditions": [
+            {
+              "indicator": "close",
+              "operator": "greater_than",
+              "value": 0,
+              "action": "scale_in",
+              "sizing_basis": "fixed_quantity",
+              "sizing_value": 1
+            }
+          ]
+        }
+      },
+      "lean_codes": [
+        "LEAN_TRADING_UNSUPPORTED",
+        "LEAN_ACTION_SIZING_UNSUPPORTED"
+      ],
+      "rust_accepts": true,
+      "auto_rust": true
+    },
+    {
+      "id": "arbitrary-graph",
+      "strategy": {
+        "builder_mode": "algorithm_graph",
+        "graph": {
+          "entry_trigger": "bar_close",
+          "entrypoints": [
+            {
+              "id": "t",
+              "trigger": "bar_close"
+            }
+          ],
+          "nodes": [
+            {
+              "id": "t",
+              "kind": "trigger",
+              "data": {
+                "trigger": "bar_close"
+              }
+            },
+            {
+              "id": "buy",
+              "kind": "action",
+              "data": {
+                "action": "buy"
+              }
+            }
+          ],
+          "edges": [
+            {
+              "source": "t",
+              "target": "buy"
+            }
+          ]
+        }
+      },
+      "lean_codes": [
+        "LEAN_GRAPH_UNSUPPORTED"
+      ],
+      "rust_accepts": true,
+      "auto_rust": true
+    },
+    {
+      "id": "live-trigger",
+      "strategy": {
+        "builder_mode": "stage_builder",
+        "graph": {
+          "entry_trigger": "quote_tick",
+          "entrypoints": [
+            {
+              "id": "t",
+              "trigger": "quote_tick"
+            }
+          ],
+          "nodes": [
+            {
+              "id": "t",
+              "kind": "trigger",
+              "data": {
+                "trigger": "quote_tick"
+              }
+            }
+          ],
+          "edges": []
+        }
+      },
+      "lean_codes": [
+        "LEAN_GRAPH_UNSUPPORTED",
+        "HISTORICAL_EVENT_UNSUPPORTED"
+      ],
+      "rust_accepts": false,
+      "auto_rust": true
+    },
+    {
+      "id": "forming",
+      "strategy": {
+        "entry": {
+          "conditions": [
+            {
+              "indicator": "close",
+              "operator": "greater_than",
+              "value": 0,
+              "candle_reference": "forming"
+            }
+          ]
+        }
+      },
+      "lean_codes": [
+        "HISTORICAL_FORMING_UNSUPPORTED"
+      ],
+      "auto_rust": true
+    }
+  ],
+  "trace": {
+    "close": [
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      102,
+      103,
+      98,
+      94
+    ],
+    "expected_signals": [
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        true,
+        false
+      ],
+      [
+        false,
+        false
+      ],
+      [
+        false,
+        true
+      ],
+      [
+        false,
+        false
+      ]
+    ]
+  }
+}

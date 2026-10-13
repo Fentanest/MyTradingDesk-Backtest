@@ -1,0 +1,122 @@
+{
+  "binary": "/tmp/m1-measure.NJKJHG/builds/2c62fccb/target/release/deps/core_engine_rust-f067b0ebd1dc15a0",
+  "binary_sha256": "94d952a9d6ae79b7dff4b04e73f62a291a26db2917db73e2ee34f0c78a8d8063",
+  "build_budget_remaining_before_seconds": 4548.501367459998,
+  "build_budget_spent_before_seconds": 851.4986325400023,
+  "build_command": [
+    "cargo",
+    "test",
+    "--offline",
+    "--locked",
+    "--release",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+  "cargo_lock_sha256": "99657a0f851d940960d3a7f563f667172118215fc8ec32416c82a0d4366e1a47",
+  "configured_limits": {
+    "cargo_build_jobs": 4,
+    "cpu_quota_percent": 400,
+    "effective_wall": 3600,
+    "memory_high": 3221225472,
+    "memory_max": 4294967296,
+    "pids": 128,
+    "wall": 3600
+  },
+  "created_at": "2026-09-07T13:57:53.774197+00:00",
+  "guard_wall_seconds": 415.3349976209938,
+  "patch": {
+    "after": {
+      "apps/open-trading-api/core-engine-rust/src/data_integrity_ledger.rs": "f6f9cd8fb94b648ff0a1a65bc31b8a157908e7978bd04545c7de0305b4d46cba",
+      "apps/open-trading-api/core-engine-rust/src/m1_bench.rs": "1c67484cce7dbced9c0a4472d4741471581587386f227b7fb47979656aa90124",
+      "apps/open-trading-api/core-engine-rust/src/watch_bot.rs": "d6ca69b25a780d2b13197bdbcf1008a578165630df7f4b431f0537bec851e524",
+      "apps/open-trading-api/core-engine-rust/src/watch_bot/cycle.rs": "2dd5f6ed1811df331a35e8c62e019d6bcadfae876367da038929a3730b6ec0f2",
+      "apps/open-trading-api/core-engine-rust/src/watch_bot/cycle/metrics_fixture.rs": "6077b0ff336182b279de6c9fce825399ca1f0e2c5e776e963de0ac1ea7bdace8"
+    },
+    "before": {
+      "apps/open-trading-api/core-engine-rust/src/data_integrity_ledger.rs": "3d3cb6208be753917486570e0e394cdf12800d358590a835e3df31756d11d608",
+      "apps/open-trading-api/core-engine-rust/src/watch_bot.rs": "99347095859e72ecee1d3510624f1cbcac7d5592dead704a853df9cb819d59d4",
+      "apps/open-trading-api/core-engine-rust/src/watch_bot/cycle.rs": "2b5b2f0f8d622927bfd8b8516165604f03c1d602d0131ea54ad46073563847f3",
+      "apps/open-trading-api/core-engine-rust/src/watch_bot/cycle/metrics_fixture.rs": "295a9b1f23b25f62b3734cae30867b39bfbd48da22ce37d183cbf512f12bf550"
+    },
+    "helper_source_sha256": "1c67484cce7dbced9c0a4472d4741471581587386f227b7fb47979656aa90124",
+    "patch_driver_sha256": "d6d0bb80c8e2c19043f360ce5fddc3cda6897a337c118b01e0f229b509686516",
+    "patch_sha256": "1eb7528205309da78ff519822cc9cc2b739909a5caf5e41e3f0121813443bae3",
+    "purpose": "archive-only phase/allocation seam; production worktree unchanged",
+    "revision": "2c62fccb503930d9ccddbf12be1a43ca801df7a5"
+  },
+  "profile": "release",
+  "reason": null,
+  "resource_limits": {
+    "cargo_build_jobs": 4,
+    "cpu_quota_percent": 400,
+    "memory_high": 3221225472,
+    "memory_max": 4294967296,
+    "memory_swap_max": 0,
+    "three_revision_budget_seconds": 5400,
+    "wall_seconds": 3600
+  },
+  "resource_readback": {
+    "cgroup": "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/m1-bef6ba0b63044584.service",
+    "cpu.max": "400000 100000",
+    "gid": 65534,
+    "gid_map": "",
+    "memory.high": "3221225472",
+    "memory.max": "4294967296",
+    "memory.swap.max": "0",
+    "mode": "systemd",
+    "pid": 2939676,
+    "pids.max": "128",
+    "proc_interfaces": [
+      "lo"
+    ],
+    "proc_route_rows": 0,
+    "sys_interfaces_aux": [
+      "br-29ac394f405d",
+      "br-66134e9c06d1",
+      "docker0",
+      "enp6s18",
+      "lo",
+      "veth07bfca6",
+      "veth1a2217c",
+      "veth3484590",
+      "veth3d54544",
+      "veth4c95dbe",
+      "veth4eeb639",
+      "veth5f9bfc9",
+      "veth6cd3610",
+      "veth6dcd31e",
+      "veth7703bba",
+      "veth86057ad",
+      "veth957d0aa",
+      "veth95cdf8f",
+      "vetha4e6e2e",
+      "vethaa05ff2",
+      "vethb2b176d",
+      "vethb68c5f0",
+      "vethc2ee423",
+      "vethf78d489",
+      "vethfe3ae9f",
+      "virbr0"
+    ],
+    "uid": 65534,
+    "uid_map": ""
+  },
+  "revision": "2c62fccb503930d9ccddbf12be1a43ca801df7a5",
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+  "schema_version": 1,
+  "source": "/tmp/m1-measure.NJKJHG/sources/2c62fccb",
+  "source_manifest": {
+    "files": {
+      "Cargo.lock": "99657a0f851d940960d3a7f563f667172118215fc8ec32416c82a0d4366e1a47",
+      "Cargo.toml": "b77affdc49d86860cddc9b5c1b2eb4c3032371084d35e6cc0a923ef22774c123",
+      "src/candle_due.rs": "566e5eca81bc2cd06ca7b100fcc05048b4c7897e384afa03d33bd6153d12cc3f",
+      "src/candle_wal.rs": "d6f6151da64ff52c0d51d6f702ee9e302ed0caed392999e2b626945b78b67da9",
+      "src/data_integrity_ledger.rs": "3d3cb6208be753917486570e0e394cdf12800d358590a835e3df31756d11d608",
+      "src/watch_bot/cycle/metrics_fixture.rs": "295a9b1f23b25f62b3734cae30867b39bfbd48da22ce37d183cbf512f12bf550"
+    },
+    "revision": "2c62fccb503930d9ccddbf12be1a43ca801df7a5",
+    "tree": "31fa491055fb9f6e72573ac6491e5f77682fd27e"
+  },
+  "status": "success"
+}

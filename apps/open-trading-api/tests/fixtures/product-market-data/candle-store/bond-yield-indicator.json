@@ -1,0 +1,13 @@
+{
+  "_fixture": {"kind":"official-openapi-derived-canonical-store-replay","source":"toss:MARKET_INDICATOR_CHART","selector":"bond_yield_indicator/kr/KR_BOND_10Y","broker_egress":false},
+  "source":"candle-store",
+  "asset":"bond_yield_indicator",
+  "market":"kr",
+  "symbol":"KR_BOND_10Y",
+  "timeframe":"D",
+  "count":2,
+  "candles":[
+    {"ts":1546387200,"open":"1.934","high":"1.951","low":"1.913","close":"1.947","volume":"671000000"},
+    {"ts":1546473600,"open":"1.928","high":"1.953","low":"1.921","close":"1.951","volume":"925000000"}
+  ]
+}

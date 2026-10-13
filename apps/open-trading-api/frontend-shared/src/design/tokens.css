@@ -1,0 +1,237 @@
+/* ============================================================================
+ * mytradingdesk 디자인 토큰 — 단일 소스
+ *
+ * 근거: 저장소 루트 `DESIGN.md` (Notion Analysis).
+ * 소비처: strategy_builder/frontend, backtester/frontend의
+ *         generated/frontend-shared (sync 스크립트로 복사)
+ *
+ * 이 파일만 고치면 두 Next.js 코드베이스가 같이 바뀐다. 앱별 :root 재정의 금지.
+ *
+ * 반응형 브레이크포인트 정본(D3):
+ *   1180px — 좁은 데스크톱 레이아웃 예외. 모바일 분기로 해석하지 않는다.
+ *    900px — 모바일 주 분기(표현 셸·내비·세로 배치).
+ *    600px — 모바일 밀도 분기(간격·타이포·보조 정보 축약).
+ * 미디어쿼리에는 CSS 변수를 쓸 수 없으므로 수치는 이 주석을 정본으로 삼는다.
+ * 새 경계값을 발명하지 말고, 백테스터의 구 960/720/480px는 M3에서 맞춘다.
+ * ==========================================================================*/
+
+:root {
+  /* ---------------------------------------------------------------------
+   * 브랜드 — DESIGN.md 에서 의도적으로 이탈한 지점 ★
+   *
+   * DESIGN.md 는 primary 를 #0075de 로 제안한다. 채택하지 않는다.
+   * 이 프로젝트는 한국 주식 컨벤션(하락 = 파랑 #3b82f6)을 **구조색**으로 쓰는데,
+   * #0075de 는 그 하락 파랑에 더 가까워서 "링크/CTA"와 "하락"을 더 헷갈리게 만든다.
+   * 현행 #245bee(딥 인디고 블루)가 하락 파랑과 명도·채도 모두 더 멀다.
+   *
+   * 되돌리지 말 것. 문서와 다른 게 아니라, 문서를 이 도메인에 맞게 적용한 결과다.
+   * ------------------------------------------------------------------- */
+  --ds-primary: #245bee;
+  --ds-primary-active: #1a47b8;
+  --ds-primary-hover: #4a7aff;
+  --ds-primary-soft: rgba(36, 91, 238, 0.10);
+  --ds-on-primary: #ffffff;
+
+  /* ---------------------------------------------------------------------
+   * 시장 방향색 — 두 번째 구조색 ★
+   *
+   * DESIGN.md: "Don't introduce a second structural accent alongside primary."
+   * 이탈한다. 상승/하락은 장식이 아니라 트레이더가 색만 보고 방향을 읽는
+   * 의미 전달의 핵심이다. 한국 컨벤션: 상승 = 빨강, 하락 = 파랑.
+   * ------------------------------------------------------------------- */
+  --ds-up: #ef4444;
+  --ds-up-soft: rgba(239, 68, 68, 0.10);
+  --ds-down: #3b82f6;
+  --ds-down-soft: rgba(59, 130, 246, 0.10);
+  --ds-flat: #6b7280;
+
+  /* ---------------------------------------------------------------------
+   * 시장별 방향 관행 ★
+   *
+   * 국장은 상승 빨강 / 하락 파랑, **미장은 상승 초록 / 하락 빨강**이다.
+   * 같은 "상승"인데 색이 반대라, 한쪽 관행을 두 시장에 강요하면 어느 쪽
+   * 트레이더든 매번 머릿속에서 뒤집어 읽어야 한다.
+   *
+   * 컴포넌트마다 시장 분기를 뿌리지 않고 **스코프 오버라이드**로 푼다:
+   * 미장 서브트리에 `data-market="us"` 만 걸면 그 안의 모든 `.ds-up`/
+   * `.ds-down`/`--ds-up-soft` 가 자동으로 미장 관행을 따른다.
+   * 차트처럼 CSS 변수를 못 읽는 계층은 `tokens.ts` 의 `directionColors()`.
+   * ------------------------------------------------------------------- */
+
+  /* 상태 — 시스템 피드백 전용(방향색과 섞지 않는다) */
+  --ds-success: #1aae39;
+  --ds-warning: #dd5b00;
+  --ds-danger: #e5484d;
+
+  /* ---------------------------------------------------------------------
+   * 표면 — DESIGN.md 그대로.
+   * 웜 캔버스(#f6f5f4)가 "문서 같은 차분함"의 핵심이다. 쿨 슬레이트(#f8fafc)로
+   * 되돌리면 Notion 인상이 사라진다.
+   * ------------------------------------------------------------------- */
+  --ds-canvas: #f6f5f4;
+  --ds-surface: #ffffff;
+  --ds-surface-sunken: #efedeb;
+  --ds-hairline: #e6e6e6;
+  --ds-hairline-strong: #d8d6d3;
+
+  /* 텍스트 */
+  --ds-ink: #191918;
+  --ds-ink-secondary: #31302e;
+  --ds-ink-muted: #615d59;
+  --ds-ink-faint: #a39e98;
+
+  /* ---------------------------------------------------------------------
+   * 스티커 팔레트 — 장식 전용. CTA·구조 채움에 쓰지 말 것(DESIGN.md 원칙 유지).
+   * 카테고리 dot, 빈 상태 일러스트, 봇/잡 구분 뱃지에만.
+   * ------------------------------------------------------------------- */
+  --ds-sticker-sky: #62aef0;
+  --ds-sticker-purple: #d6b6f6;
+  --ds-sticker-pink: #ff64c8;
+  --ds-sticker-orange: #dd5b00;
+  --ds-sticker-teal: #2a9d99;
+  --ds-sticker-green: #1aae39;
+
+  /* Radius — DESIGN.md 그대로 */
+  --ds-radius-xs: 4px;
+  --ds-radius-sm: 5px;
+  --ds-radius-md: 8px;
+  --ds-radius-lg: 12px;
+  --ds-radius-xl: 16px;
+  --ds-radius-full: 9999px;
+
+  /* Spacing — 8px 베이스, DESIGN.md 그대로 */
+  --ds-space-xxs: 4px;
+  --ds-space-xs: 8px;
+  --ds-space-sm: 12px;
+  --ds-space-md: 16px;
+  --ds-space-lg: 24px;
+  --ds-space-xl: 28px;
+  --ds-space-xxl: 32px;
+
+  /* ---------------------------------------------------------------------
+   * Elevation — "barely-there". 여러 겹의 거의 투명한 그림자.
+   * 기존의 무거운 단일 드롭섀도(0 32px 80px)를 대체한다.
+   * ------------------------------------------------------------------- */
+  --ds-elev-0: none;
+  --ds-elev-1:
+    rgba(0, 0, 0, 0.01) 0 0.175px 1.041px,
+    rgba(0, 0, 0, 0.02) 0 0.8px 2.925px,
+    rgba(0, 0, 0, 0.027) 0 2.025px 7.847px,
+    rgba(0, 0, 0, 0.04) 0 4px 18px;
+  --ds-elev-2:
+    rgba(0, 0, 0, 0.02) 0 1px 2px,
+    rgba(0, 0, 0, 0.03) 0 4px 10px,
+    rgba(0, 0, 0, 0.04) 0 10px 24px,
+    rgba(0, 0, 0, 0.05) 0 23px 52px;
+
+  /* ---------------------------------------------------------------------
+   * 타이포 — 두 트랙 ★
+   *
+   * 폰트는 Pretendard 유지. Pretendard 는 Inter 메트릭 기반 한글 폰트라
+   * DESIGN.md 의 "substitute Inter" 요구를 이미 만족하고, Inter 를 그대로
+   * 쓰면 한글이 폴백으로 깨진다.
+   *
+   * prose = 읽는 산문(보고서·설정·문서). DESIGN.md 스케일 + 네거티브 트래킹.
+   * data  = 스캔하는 수치(테이블·호가·체결·지표). 12~14px, tabular-nums.
+   * 판정: 스크롤해서 읽으면 prose, 눈으로 비교하면 data.
+   * ------------------------------------------------------------------- */
+  --ds-font-sans: "Pretendard Variable", Pretendard, "Noto Sans KR",
+    "Apple SD Gothic Neo", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --ds-font-mono: "SFMono-Regular", "JetBrains Mono", Menlo, Monaco, Consolas,
+    "Liberation Mono", monospace;
+
+  /* prose 트랙 */
+  --ds-prose-h1-size: 40px;   --ds-prose-h1-track: -1px;
+  --ds-prose-h2-size: 26px;   --ds-prose-h2-track: -0.625px;
+  --ds-prose-h3-size: 22px;   --ds-prose-h3-track: -0.25px;
+  --ds-prose-title-size: 20px;--ds-prose-title-track: -0.125px;
+  --ds-prose-md-size: 16px;
+  --ds-prose-sm-size: 15px;
+  --ds-prose-caption-size: 14px;
+
+  /* data 트랙 */
+  --ds-data-lg-size: 14px;
+  --ds-data-md-size: 13px;
+  --ds-data-sm-size: 12px;
+  --ds-eyebrow-size: 12px;    --ds-eyebrow-track: 0.125px;
+
+  /* 셸 규격 */
+  --ds-topbar-h: 56px;
+  --ds-sidebar-w: 240px;
+  --ds-sidebar-w-collapsed: 64px;
+
+  /* 아이콘 3단 — 이 외 크기 금지 */
+  --ds-icon-sm: 16px;
+  --ds-icon-md: 20px;
+  --ds-icon-lg: 24px;
+  --ds-icon-stroke: 1.75;
+}
+
+/* 미장 관행 — 라이트. 흰 카드 대비 up 4.05:1 / down 4.82:1 */
+[data-market="us"] {
+  --ds-up: #0f8f6f;
+  --ds-up-soft: rgba(15, 143, 111, 0.10);
+  --ds-down: #d92b3a;
+  --ds-down-soft: rgba(217, 43, 58, 0.10);
+}
+
+/* ============================================================================
+ * 다크 램프 — DESIGN.md 에 없다. 여기서 파생 정의한다. ★
+ *
+ * Notion 은 라이트 전용 마케팅 사이트 분석이다. 장시간 시세를 보는 데스크에
+ * 다크가 필요하므로 우리가 정의하되, 라이트의 위계(캔버스 < 표면, hairline 구분,
+ * 단일 액센트)를 그대로 옮긴다. 다크 캔버스는 웜이 아닌 중립 그레이 —
+ * 웜 다크는 탁해 보이고 차트 색과 충돌한다.
+ *
+ * `prefers-color-scheme` 이 아니라 `[data-theme]` 로 건다. OS 설정과 무관하게
+ * 트레이더가 고를 수 있어야 하기 때문이다.
+ *
+ * `:root` 가 아니라 임의 셀렉터로 둔 이유: 페이지 일부(프리뷰 패널, 비교 뷰)만
+ * 다른 테마로 렌더해야 할 때가 있다. 전역 적용은 `<html data-theme>` 로 한다.
+ * ==========================================================================*/
+[data-theme="dark"] {
+  --ds-canvas: #16171a;
+  --ds-surface: #1e2024;
+  --ds-surface-sunken: #121316;
+  --ds-hairline: #2c2f35;
+  --ds-hairline-strong: #3a3e46;
+
+  --ds-ink: #f2f2f0;
+  --ds-ink-secondary: #d2d1ce;
+  --ds-ink-muted: #9b9894;
+  --ds-ink-faint: #6d6a66;
+
+  /* 어두운 배경에서 가라앉지 않도록 액센트를 들어올린다 */
+  --ds-primary: #5b86ff;
+  --ds-primary-active: #7fa1ff;
+  --ds-primary-hover: #7fa1ff;
+  --ds-primary-soft: rgba(91, 134, 255, 0.16);
+  --ds-on-primary: #0b0c0e;
+
+  --ds-up: #ff6b6b;
+  --ds-up-soft: rgba(255, 107, 107, 0.16);
+  --ds-down: #63a4ff;
+  --ds-down-soft: rgba(99, 164, 255, 0.16);
+  --ds-flat: #8b8f96;
+
+  --ds-success: #3ecf5b;
+  --ds-warning: #ff8a3d;
+  --ds-danger: #ff6369;
+
+  --ds-elev-1:
+    rgba(0, 0, 0, 0.20) 0 1px 2px,
+    rgba(0, 0, 0, 0.24) 0 4px 12px;
+  --ds-elev-2:
+    rgba(0, 0, 0, 0.28) 0 2px 6px,
+    rgba(0, 0, 0, 0.34) 0 12px 32px;
+}
+
+/* 미장 관행 — 다크. 다크 표면 대비 up 7.08:1 / down 5.36:1 */
+[data-theme="dark"] [data-market="us"],
+[data-theme="dark"][data-market="us"],
+[data-market="us"][data-theme="dark"] {
+  --ds-up: #26c281;
+  --ds-up-soft: rgba(38, 194, 129, 0.16);
+  --ds-down: #ff5a65;
+  --ds-down-soft: rgba(255, 90, 101, 0.16);
+}

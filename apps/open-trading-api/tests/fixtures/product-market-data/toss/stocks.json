@@ -1,0 +1,8 @@
+{
+  "_fixture": {"kind":"official-openapi-schema-replay","source":"docs/broker-apis/toss_openapi.json#/paths/~1api~1v1~1stocks","selector":"GET /api/v1/stocks + StockInfo.securityType enum","broker_egress":false},
+  "result":[
+    {"symbol":"069500","name":"KODEX 200","isinCode":"KR7069500007","market":"KOSPI","securityType":"ETF","status":"ACTIVE","currency":"KRW","listDate":"2002-10-14","leverageFactor":"1"},
+    {"symbol":"500001","name":"ETN schema replay","isinCode":"KRG500000001","market":"KOSPI","securityType":"ETN","status":"ACTIVE","currency":"KRW","listDate":"2020-01-01"},
+    {"symbol":"57JBHH","name":"Warrant schema replay","isinCode":"KRA57JBHH000","market":"KOSPI","securityType":"STOCK_WARRANTS","status":"ACTIVE","currency":"KRW","listDate":"2024-01-24"}
+  ]
+}

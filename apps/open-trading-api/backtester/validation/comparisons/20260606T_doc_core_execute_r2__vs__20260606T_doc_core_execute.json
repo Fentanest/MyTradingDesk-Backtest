@@ -1,0 +1,42 @@
+{
+  "baseline_path": "/work/validation/baselines/20260606T_doc_core_execute.json",
+  "current_path": "/work/validation/reports/20260606T_doc_core_execute_r2",
+  "comparison": {
+    "baseline_overall_status": "failed",
+    "current_overall_status": "passed",
+    "overall_regressed": false,
+    "backtest": {
+      "kind": "backtest",
+      "regressions": [],
+      "progressions": [
+        {
+          "key": "orb_supercycle_trail_15m",
+          "baseline_status": "failed",
+          "current_status": "passed"
+        },
+        {
+          "key": "rsi_ema_pullback_3m",
+          "baseline_status": "failed",
+          "current_status": "passed"
+        },
+        {
+          "key": "vwap_compression_breakout_15m",
+          "baseline_status": "failed",
+          "current_status": "passed"
+        }
+      ],
+      "added": [],
+      "removed": []
+    },
+    "watchbot": {
+      "kind": "watchbot",
+      "regressions": [],
+      "progressions": [],
+      "added": [],
+      "removed": []
+    },
+    "regressions": [],
+    "has_regressions": false
+  },
+  "passed": true
+}

@@ -1,0 +1,12 @@
+{
+  "campaign_id": "n16c0-synthetic-prior-campaign",
+  "target_date": "2026-09-04",
+  "running": false,
+  "resume_pending": false,
+  "next_leg": 2,
+  "done": 2,
+  "daily_no_trade_skips": [
+    "AAPL:2026-09-04"
+  ],
+  "stopped_because": "finished"
+}

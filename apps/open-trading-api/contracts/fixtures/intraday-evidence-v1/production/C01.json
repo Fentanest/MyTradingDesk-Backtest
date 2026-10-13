@@ -1,0 +1,58 @@
+{
+  "id": "C01",
+  "requirement": "today patch consumes typed result",
+  "wire": {
+    "schema_version": 1,
+    "capabilities": [],
+    "status": "unavailable",
+    "reason": "evidence_not_available",
+    "identity": {
+      "provider": "synthetic",
+      "market": "US",
+      "listing_exchange": "NAS",
+      "symbol": "TEST",
+      "venue": "us",
+      "price_basis": "synthetic_raw",
+      "source_period": "1m",
+      "label_version": "interval_start.v1",
+      "trading_date": "2026-09-09",
+      "from_ts": 1788960600,
+      "to_ts": 1788960660
+    },
+    "as_of_ts": 1788960720,
+    "data_as_of_ts": null,
+    "fetched_at_ts": null,
+    "fresh_until_ts": null,
+    "retry_after_ts": null,
+    "generation": {
+      "response": "synthetic:response:1",
+      "calendar": "synthetic:calendar:1",
+      "slot_contract": "synthetic:slot:1",
+      "source": "synthetic:source:1",
+      "evidence": null,
+      "policy": "synthetic:policy:1"
+    },
+    "observation": null,
+    "fetch": {
+      "state": "not_attempted",
+      "stop_reason": "not_requested",
+      "page_chain_hash": null
+    },
+    "slots": [],
+    "proofs": [],
+    "coverage": {
+      "window_complete": false,
+      "verified_prefix_end_ts": null
+    },
+    "truncated": false,
+    "next_from_ts": null
+  },
+  "row": {
+    "ts": 1788960600,
+    "o": 1,
+    "h": 2,
+    "l": 1,
+    "c": 2,
+    "v": 4
+  }
+}

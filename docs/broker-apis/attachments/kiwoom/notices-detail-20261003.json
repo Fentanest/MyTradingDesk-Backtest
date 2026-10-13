@@ -1,0 +1,87 @@
+{
+  "59": {
+    "noticeDetail": {
+      "scrnTp": "NOPAZ",
+      "ttl": "KRX 애프터마켓 신설 및 NXT 제도 변경 안내",
+      "prevSeqid": 58,
+      "nextTtl": "KRX 애프터마켓 신설 및 NXT 제도 변경에 따른 오픈API 서비스 이용안내 ",
+      "makeTime": "2026.09.09",
+      "prevTtl": "미국주식 예약주문 관련 TR 추가 안내",
+      "dtlCntn": "<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">안녕하세요. 키움증권입니다.<br />키움증권을 이용해주시는 고객님께 깊은 감사 인사를 드립니다.</span></span></span></small></p><p>&nbsp;</p><p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><span lang=\"EN-US\">2026</span>년 09월 14일(월)부터 KRX애프터마켓 신설 및 NXT 제도 개편에 따라,&nbsp;주요 변경사항을 다음과 같이 안내드립니다.</span></span></span></small></p><p>&nbsp;</p><p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong><span lang=\"EN-US\">1. </span>제도 변경사항 적용일</strong><span lang=\"EN-US\">: 2026.09.14.(</span>월)</span></span></span></small></p><p>&nbsp;</p><p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong><em>2.&nbsp;</em>주요 변경사항</strong></span></span></span></small></p><div class=\"editor-wrap\"><table cellspacing=\"0\" class=\"MsoTableGrid\" style=\"border-collapse:collapse; border:none; width:1000px\">\t<tbody>\t\t<tr>\t\t\t<td style=\"background-color:#e7e6e6; border-bottom:1px solid black; border-left:1px solid black; border-right:1px solid black; border-top:1px solid black; height:20px; padding:0cm 7px 0cm 7px; vertical-align:top; width:48px\">\t\t\t<p align=\"center\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>구분</strong></span></span></span></small></p>\t\t\t</td>\t\t\t<td style=\"background-color:#e7e6e6; border-bottom:1px solid black; border-left:none; border-right:1px solid black; border-top:1px solid black; height:20px; padding:0cm 7px 0cm 7px; vertical-align:top; width:77px\">\t\t\t<p align=\"center\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong><span style=\"color:black\">항목</span></strong></span></span></span></small></p>\t\t\t</td>\t\t\t<td style=\"background-color:#e7e6e6; border-bottom:1px solid black; border-left:none; border-right:1px solid black; border-top:1px solid black; height:20px; padding:0cm 7px; vertical-align:top; width:1000px\">\t\t\t<p align=\"center\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong><span style=\"color:black\">내용</span></strong></span></span></span></small></p>\t\t\t</td>\t\t</tr>\t\t<tr>\t\t\t<td style=\"border-bottom:1px solid black; border-left:1px solid black; border-right:1px solid black; border-top:none; height:295px; padding:0cm 7px 0cm 7px; width:48px\">\t\t\t<p align=\"center\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">거래<br />\t\t\t시간</span></span></span></small></p>\t\t\t</td>\t\t\t<td style=\"border-bottom:1px solid black; border-left:none; border-right:1px solid black; border-top:none; height:295px; padding:0cm 7px 0cm 7px; width:77px\">\t\t\t<p align=\"center\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">KRX 애프터마켓 신설</span></span></span></small></p>\t\t\t</td>\t\t\t<td style=\"border-bottom:1px solid black; border-left:none; border-right:1px solid black; border-top:none; height:295px; padding:0cm 7px; width:1000px\">\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">기존의 KRX <strong><u>시간외단일가 시장이 폐지</u></strong>되고, <strong><u>애프터마켓 (16:00~20:00)</u></strong>이 신설됩니다. 애프터마켓에 대한 세부정보는 아래와 같습니다.</span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 거래종목</strong><br />\t\t\t시장관리 종목을 제외한 유가증권시장 및 코스닥시장 종목<br />\t\t\t※ <span style=\"color:#e74c3c\">ETF&bull;ETN거래가 불가</span>하지만 향후 거래 가능할 경우 별도 공지 예정</span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 시장안정화 장치</strong><br />\t\t\t가격제한폭은 당일 기준가 대비 &plusmn;30%이며, VI는 적용되지만 CB(서킷브레이커) 및 사이드카는 미적용</span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 정규장 미체결주문 애프터마켓 미이전</strong><br />\t\t\t<span style=\"color:#e74c3c\">KRX 정규장에서 체결되지 않은 주문</span>은 <span style=\"color:#e74c3c\">애프터마켓으로 자동 이전되지 않아</span>, <span style=\"color:#e74c3c\">애프터 마켓 이용 시 신규주문 필요</span> </span></span></span></small></p>\t\t\t</td>\t\t</tr>\t\t<tr>\t\t\t<td rowspan=\"2\" style=\"border-bottom:1px solid black; border-left:1px solid black; border-right:1px solid black; border-top:none; height:132px; padding:0cm 7px 0cm 7px; width:48px\">\t\t\t<p align=\"center\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">주문&bull;<br />\t\t\t체결</span></span></span></small></p>\t\t\t</td>\t\t\t<td style=\"border-bottom:1px solid black; border-left:none; border-right:1px solid black; border-top:none; height:132px; padding:0cm 7px 0cm 7px; width:77px\">\t\t\t<p align=\"center\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">NXT 주문제도 변경</span></span></span></small></p>\t\t\t</td>\t\t\t<td style=\"border-bottom:1px solid black; border-left:none; border-right:1px solid black; border-top:none; height:132px; padding:0cm 7px; width:1000px\">\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 정적VI 도입</strong><br />\t\t\tVI가 발생하면 기존처럼 2분동안 거래가 정지되는 대신, 단일가매매로 전환</span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 신규주문유형 <u>GTP(Good-Till-PreMarket)</u> 도입</strong><br />\t\t\tNXT프리마켓에서 제출한 주문의 미체결 잔량이 프리마켓 종료시점까지만 호가창에 대기하는 주문유형</span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 매매거래 정지 후 재개 시 단일가 매매 도입</strong><br />\t\t\tCB, 중요내용 공시 등에 따라 매매거래 정지 후 재개 시 30초간 단일가 매매 적용</span></span></span></small></p>\t\t\t<p align=\"left\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 대주거래 시간 확대</strong></span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">대주거래는 애프터마켓까지 거래가 가능(KRX애프터마켓&nbsp;포함)</span></span></span></small></p>\t\t\t</td>\t\t</tr>\t\t<tr>\t\t\t<td style=\"border-bottom:1px solid black; border-left:none; border-right:1px solid black; border-top:none; height:198px; padding:0cm 7px 0cm 7px; width:77px\">\t\t\t<p align=\"center\"><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">SOR 변경</span></span></span></small></p>\t\t\t</td>\t\t\t<td style=\"border-bottom:1px solid black; border-left:none; border-right:1px solid black; border-top:none; height:198px; padding:0cm 7px; width:1000px\">\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 제공시간 확대</strong><br />\t\t\t양 시장에서 경쟁매매 발생 시 20시까지 SOR적용</span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; VI 발동 중 주문접수 처리</strong><br />\t\t\tVI가 동시에 발생한 경우 먼저 발생한 거래소로 주문 집행</span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">08:00~08:50 시간대&nbsp;VI 발생 시 체결가능성을 고려하여 NXT로 접수</span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">※<u> 08:50 직전 NXT VI가 발생하여 주문접수 시 시가단일가 종료 후 체결될 수 있음</u></span></span></span></small></p>\t\t\t<p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong>&bull; 별도지시고객 설정 초기화</strong><br />\t\t\t최선집행기준 변경에 따라 설정한 고객(미사용, 개별사용)은 회사의 집행기준으로 초기화되어 적용되며 별도지시를 원할 경우 재설정 필요</span></span></span></small></p>\t\t\t</td>\t\t</tr>\t</tbody></table></div><p>&nbsp;</p><p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\"><strong><span lang=\"EN-US\">3. KRX</span>&bull;NXT 장 운영시간 상세 안내</strong></span></span></span></small></p><p><small><img class=\"optimized\" src=\"/bbs/VBbsNoticeImageView?apndnm=260909174128446O3AU.png\" style=\"height:auto; max-width:1373px; width:100%\" /></small></p><p>&nbsp;</p><p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">위 내용 확인하시어 거래에 참고하시기 바랍니다.</span></span></span></small></p><p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">관련 궁금하신 사항은 게시판 혹은 키움금융센터(1544-9000)으로 문의주시기 바라며, KRX&bull;NXT 개편 이후에도 불편함없이 매매하실 수 있는 환경을 제공하기 위해 더욱 노력하겠습니다.</span></span></span></small></p><p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">감사합니다.</span></span></span></small></p><p>&nbsp;</p><p><small><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"word-break:keep-all\">※투자 전 설명 청취 및 상품설명서 약관 필독 / 자산가격 변동, 환율 변동, 신용등급 하락 등에 따른 원금 손실(0~100%) 발생 시 투자자 귀속 / 국내주식 거래수수료 0.015%(KRX), 0.0145%(NXT) 등 홈페이지 참고 / 이 금융상품은 예금자보호법에 따라 보호되지 않습니다.&nbsp;</span></span></span></small><img src=\"/bbs/VBbsNoticeImageView?apndnm=260909174517297WGL8.jpg\" style=\"height:20px; width:30px\" /></p>",
+      "custPsdn": "키움증권",
+      "attcFile": [],
+      "readCnt": 1166,
+      "nextSeqid": 60,
+      "maintp": "1",
+      "seqid": 59
+    }
+  },
+  "60": {
+    "noticeDetail": {
+      "scrnTp": "NOPAZ",
+      "ttl": "KRX 애프터마켓 신설 및 NXT 제도 변경에 따른 오픈API 서비스 이용안내 ",
+      "prevSeqid": 59,
+      "nextTtl": "최선집행기준 설명서 미교부 고객 주문거부 적용 및 해소 방법 안내",
+      "makeTime": "2026.09.10",
+      "prevTtl": "KRX 애프터마켓 신설 및 NXT 제도 변경 안내",
+      "dtlCntn": "<p style=\"margin-bottom:11px; text-align:justify\"><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"tab-stops:center 225.65pt\"><span style=\"text-autospace:ideograph-numeric ideograph-other\"><span style=\"word-break:keep-all\"><span style=\"font-family:&quot;맑은 고딕&quot;\"><span style=\"font-family:&quot;다키 L&quot;\">안녕하세요. 키움증권입니다.&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<br />키움증권 오픈API서비스를 이용해주시는 고객님께 깊은 감사 인사를 드립니다.</span></span></span></span></span></span></span></p><p style=\"margin-bottom:11px; text-align:justify\"><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"text-autospace:ideograph-numeric ideograph-other\"><span style=\"word-break:keep-all\"><span style=\"font-family:&quot;맑은 고딕&quot;\"><span lang=\"EN-US\" style=\"font-family:&quot;다키 L&quot;\">2026</span><span style=\"font-family:&quot;다키 L&quot;\">년 09월 14일(월) &nbsp;KRX애프터마켓 신설 및 NXT 제도 개편에 따른 변경사항을 다음과 같이 안내드립니다.</span></span></span></span></span></span></p><p style=\"margin-bottom:11px; text-align:justify\"><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"text-autospace:ideograph-numeric ideograph-other\"><span style=\"word-break:keep-all\"><span style=\"font-family:&quot;맑은 고딕&quot;\"><span style=\"font-family:&quot;다키 L&quot;\">관련 궁금하신 사항은 키움 REST API 게시판 및 키움 오픈API+ 게시판으로 문의주시기 바랍니다.</span></span></span></span></span></span></p><p style=\"margin-bottom:11px; text-align:justify\"><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"text-autospace:ideograph-numeric ideograph-other\"><span style=\"word-break:keep-all\"><span style=\"font-family:&quot;맑은 고딕&quot;\"><strong><span lang=\"EN-US\" style=\"font-family:&quot;다키 L&quot;\">1. </span></strong><strong><span style=\"font-family:&quot;다키 L&quot;\">오픈API 변경사항 적용일</span></strong><span lang=\"EN-US\" style=\"font-family:&quot;다키 L&quot;\">: 2026.09.12.(</span><span style=\"font-family:&quot;다키 L&quot;\">토) 21시</span></span></span></span></span></span></p><p style=\"margin-bottom:11px; text-align:justify\"><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"text-autospace:ideograph-numeric ideograph-other\"><span style=\"word-break:keep-all\"><span style=\"font-family:&quot;맑은 고딕&quot;\"><strong><span lang=\"EN-US\" style=\"font-family:&quot;다키 L&quot;\">2. </span></strong><strong><span style=\"font-family:&quot;다키 L&quot;\">주요 변경사항</span></strong></span></span></span></span></span></p><p><img src=\"/bbs/VBbsNoticeImageView?apndnm=260910084701282YFH7.png\" style=\"height:457px; width:676px\" /></p><p>&nbsp;</p><p style=\"margin-bottom:11px; text-align:justify\"><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"text-autospace:ideograph-numeric ideograph-other\"><span style=\"word-break:keep-all\"><span style=\"font-family:&quot;맑은 고딕&quot;\"><span style=\"font-family:&quot;다키 L&quot;\">위 내용 확인하시어 거래에 참고하시기 바랍니다.</span></span></span></span></span></span></p><p>&nbsp;</p><p style=\"margin-bottom:11px; text-align:justify\"><span style=\"font-size:10pt\"><span style=\"line-height:normal\"><span style=\"text-autospace:ideograph-numeric ideograph-other\"><span style=\"word-break:keep-all\"><span style=\"font-family:&quot;맑은 고딕&quot;\"><span style=\"font-family:&quot;다키 L&quot;\">감사합니다.</span></span></span></span></span></span></p><p style=\"margin-bottom:11px; text-align:justify\">&nbsp;</p><p style=\"margin-bottom:11px; text-align:justify\">&nbsp;</p>",
+      "custPsdn": "키움증권",
+      "attcFile": [],
+      "readCnt": 1531,
+      "nextSeqid": 61,
+      "maintp": "0",
+      "seqid": 60
+    }
+  },
+  "61": {
+    "noticeDetail": {
+      "scrnTp": "NOPAZ",
+      "ttl": "최선집행기준 설명서 미교부 고객 주문거부 적용 및 해소 방법 안내",
+      "prevSeqid": 60,
+      "nextTtl": "[미국주식] 호가 불안정 현상 안내",
+      "makeTime": "2026.09.12",
+      "prevTtl": "KRX 애프터마켓 신설 및 NXT 제도 변경에 따른 오픈API 서비스 이용안내 ",
+      "dtlCntn": "<p><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">안녕하세요. 키움증권을 이용해주시는 고객님 감사합니다.</span></span></p><p>&nbsp;</p><p><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">9.14(월)부터 시행되는 KRX 거래시간연장 및 NXT 제도개편으로 최선집행기준 설명서 미교부 고객에 대해서는 시행일인 9.14(월)부터 주문거부가 적용됩니다.&nbsp;</span></span></p><p>&nbsp;</p><p><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">아래의 방법으로 설명서 교부를 받으실 경우 주문거부가 해소됩니다.</span></span></p><p>&nbsp;</p><p><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">[교부방법]</span></span></p><p><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">1. 금융센터(1544-9000)로 연락(유선)을 주시면 본인 확인 절차 후 설명서를 교부하고 주문거부 해제 진행</span></span></p><p><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">2. 주문매체 통한 교부<br />HTS, MTS 접속 시 해당되는 고객은 설명서 교부팝업이 제공되며, 확인 후 교부 진행</span></span></p><p>&nbsp;</p><p><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">※ 유의사항</span></span></p><p><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">설명서 교부 완료 전까지는 주문거부 조치가 유지됩니다.<br />이미 설명서를 받으신 고객께서는 별도 조치가 필요하지 않습니다.<br />자세한 절차나 문의는 키움금융센터(1544-9000) 또는 고객지원 채널을 통해 문의해 주시기 바랍니다.</span></span></p><p><br /><span style=\"font-size:14px\"><span style=\"font-family:Arial,Helvetica,sans-serif\">감사합니다.</span></span></p>",
+      "custPsdn": "키움증권",
+      "attcFile": [],
+      "readCnt": 488,
+      "nextSeqid": 62,
+      "maintp": "1",
+      "seqid": 61
+    }
+  },
+  "62": {
+    "noticeDetail": {
+      "scrnTp": "NOPAZ",
+      "ttl": "[미국주식] 호가 불안정 현상 안내",
+      "prevSeqid": 61,
+      "nextTtl": "[미국주식] 호가 불안정 현상 정상화 안내",
+      "makeTime": "2026.09.21",
+      "prevTtl": "최선집행기준 설명서 미교부 고객 주문거부 적용 및 해소 방법 안내",
+      "dtlCntn": "<p>안녕하세요 키움증권입니다.</p><p>&nbsp;</p><p>미국주식 호가의 불안정 현상이 발생되고 있습니다.<br />현재가 확인 및 주문접수는 정상적으로 가능합니다.</p><p>&nbsp;</p><p>호가 불안정 사유는 확인 중에 있으며, 빠른 복구를 위해 최선을 다하겠습니다.<br />거래에 불편을 드려 죄송합니다.</p><p>&nbsp;</p><p>감사합니다.</p>",
+      "custPsdn": "글로벌영업팀",
+      "attcFile": [],
+      "readCnt": 102,
+      "nextSeqid": 63,
+      "maintp": "0",
+      "seqid": 62
+    }
+  },
+  "63": {
+    "noticeDetail": {
+      "scrnTp": "NOPAZ",
+      "ttl": "[미국주식] 호가 불안정 현상 정상화 안내",
+      "prevSeqid": 62,
+      "nextTtl": null,
+      "makeTime": "2026.09.21",
+      "prevTtl": "[미국주식] 호가 불안정 현상 안내",
+      "dtlCntn": "<p>안녕하세요 키움증권입니다.</p><p>&nbsp;</p><p>미국주식 호가의 불안정 현상이 해소되었습니다.<br />현재 정상화되어 미국주식 호가 및 호가 잔량 모두 정상적으로 확인하실 수 있습니다.</p><p>&nbsp;</p><p>감사합니다.</p>",
+      "custPsdn": "글로벌영업팀",
+      "attcFile": [],
+      "readCnt": 123,
+      "nextSeqid": null,
+      "maintp": "0",
+      "seqid": 63
+    }
+  }
+}

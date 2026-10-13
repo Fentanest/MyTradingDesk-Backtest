@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "owner": "Codx",
+  "broker": "LS Securities production OpenAPI",
+  "hostname": "openapi.ls-sec.co.kr",
+  "maximum_destination_addresses": 8,
+  "destinations": [
+    {
+      "address": "61.106.5.137",
+      "capabilities": [
+        "rest:8080",
+        "ws:9443"
+      ],
+      "approval_evidence": "public resolvers and live LS TLS/application traffic"
+    },
+    {
+      "address": "222.122.225.3",
+      "capabilities": [
+        "rest:8080",
+        "ws:9443"
+      ],
+      "approval_evidence": "prior rotating authoritative/public answer and live LS TLS/application traffic"
+    }
+  ],
+  "callers": {
+    "rest:8080": [
+      "ls-coordinator"
+    ],
+    "ws:9443": [
+      "ls-coordinator"
+    ]
+  }
+}

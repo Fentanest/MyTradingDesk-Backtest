@@ -1,0 +1,107 @@
+# Track D isolated path proof. This file intentionally has no ports, env_file,
+# live bind roots, broker credentials, or service dependencies. Removing
+# read_only root filesystems to make an entrypoint pass is not an accepted fix.
+services:
+
+  api-entrypoint:
+    image: mytradingdesk-track-d-path-audit-api:local
+    build:
+      context: ./apps/open-trading-api
+      dockerfile: api-gateway-go/Dockerfile
+      args:
+        VCS_REF: track-d-path-audit
+    environment:
+      DATA_ROOT: /app/data
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        touch /app/data/.root-write
+        mv /app/data/.root-write /app/data/.root-renamed
+        rm /app/data/.root-renamed
+        if touch /app/data/candle-store/.must-stay-read-only; then exit 21; fi
+        if touch /app/data/investor-flow-store/.must-stay-read-only; then exit 22; fi
+        test -d /app/data/backtester/templates
+        test -d /app/data/shared/strategies
+        touch /tmp/entrypoint-ready
+        exec tail -f /dev/null
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/api-gateway:/app/data
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/candle-store/equity:/app/data/candle-store:ro
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/candle-store/investor-flow:/app/data/investor-flow-store:ro
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/shared:/app/data/shared
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/diagnostics:/app/data/diagnostics
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/backtester:/app/data/backtester
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/strategy-builder:/app/data/strategy-builder
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/entrypoint-ready"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
+
+  core-entrypoint:
+    image: mytradingdesk-track-d-path-audit-core:local
+    build:
+      context: ./apps/open-trading-api
+      dockerfile: core-engine-rust/Dockerfile
+      args:
+        VCS_REF: track-d-path-audit
+    environment:
+      DATA_ROOT: /app/data
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        touch /app/data/.root-write
+        mv /app/data/.root-write /app/data/.root-renamed
+        rm /app/data/.root-renamed
+        touch /app/data/candle-store/.equity-write
+        mv /app/data/candle-store/.equity-write /app/data/candle-store/.equity-renamed
+        rm /app/data/candle-store/.equity-renamed
+        touch /app/data/candle-store/index/.index-write
+        mv /app/data/candle-store/index/.index-write /app/data/candle-store/index/.index-renamed
+        rm /app/data/candle-store/index/.index-renamed
+        if touch /app/data/operations/.must-stay-read-only; then exit 31; fi
+        test -d /app/data/backtester/templates
+        test -d /app/data/shared/strategies
+        touch /tmp/entrypoint-ready
+        exec tail -f /dev/null
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    volumes:
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/core-engine:/app/data
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/candle-store/equity:/app/data/candle-store
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/candle-store/index:/app/data/candle-store/index
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/candle-store/investor-flow:/app/data/investor-flow-store
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/shared:/app/data/shared
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/backtester:/app/data/backtester
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/operations:/app/data/operations:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/entrypoint-ready"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: track_d_path_audit
+      POSTGRES_PASSWORD: track_d_path_audit
+      POSTGRES_DB: track_d_path_audit
+      PGDATA: /app/data
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+      - /run/postgresql:uid=70,gid=70,mode=0775
+    volumes:
+      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/postgres:/app/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U track_d_path_audit -d track_d_path_audit"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+      start_period: 5s

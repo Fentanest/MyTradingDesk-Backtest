@@ -1,0 +1,3006 @@
+//! M2: admitted run/leg lifetime covers raw evidence and checkpoint writes.
+//! A busy coordinate admission is isolated before provider retry state or sends.
+//! UB-F1: resume reconciles proven completed carry with its current false journal
+//! before retry selection; journal and done are checkpointed together, without sends.
+//! N7-B serial incremental executor. A failed prefix is not a rotation cursor:
+//! persist the isolated coordinate first, then settle execution and keep coverage
+//! incomplete. Retry work is bounded independently, never discarded at a cap.
+//! U5: ingestion uses LS only. Existing KIS row provenance remains readable.
+//! Provider rows must prove the exact due target and pass provenance/WAL guards.
+//! C0 keeps regular D zero evidence local to D. Legacy skipped minute members
+//! are revisited within their immutable campaign and existing call budget;
+//! rewinding the whole cursor or replacing its denominator was rejected.
+//! A stored map key alone is not completion evidence: leg/state coordinates and
+//! nonempty proof IDs must agree before reuse. Same-coordinate proofs from an
+//! earlier campaign remain valid; inventing a campaign freshness cutoff was rejected.
+//! Historical KIS retry checkpoints settle without a supplement send.
+//! An explicit or seven-day retry reopens the same isolated carry coordinate
+//! before provider execution; failure counters remain as durable evidence. A
+//! manually re-registered Y coordinate receives one persisted LS send only.
+use super::*;
+use crate::candle_store::{
+    classify_attempt_error, UpdateCoordinateState, UpdateCoverageState as Coverage,
+    UpdateErrorKind as ErrorKind, UpdateExecutionState as Execution, UpdateProvider as Provider,
+};
+use anyhow::anyhow;
+use serde_json::Value;
+use std::{
+    future::Future,
+    pin::Pin,
+    time::{Duration as StdDuration, Instant},
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Isolation {
+    pub leg: UpdateLeg,
+    pub state: UpdateCoordinateState,
+    #[serde(default)]
+    pub due: Option<crate::candle_due::Decision>,
+    #[serde(default)]
+    pub denominator: Option<crate::candle_due::Denominator>,
+    /// Window evidence is separate from the coordinate completion proof.
+    /// Older campaign records deserialize with an empty list and are replanned.
+    #[serde(default)]
+    pub supply_windows: Vec<SupplyRetryWindow>,
+    /// Consecutive coordinate-local generation contention across invocations.
+    #[serde(default)]
+    pub busy_retry_count: u32,
+    /// Admission waits overlay diagnostics/timing, never the provider cycle.
+    #[serde(default)]
+    pub busy_provider_error: Option<String>,
+    #[serde(default)]
+    pub busy_provider_retry_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct SupplyRetryWindow {
+    pub id: String,
+    pub state: String,
+    pub expected_slots: usize,
+    pub missing_slots: usize,
+    pub policy_revision: String,
+    pub observation_generation: String,
+}
+
+struct SupplyRetryPlan {
+    windows: Vec<SupplyRetryWindow>,
+    missing_outside_policy: usize,
+    missing_in_policy: usize,
+    changed_evidence: bool,
+}
+
+/// g3203 has a date bound and provider-issued continuation only. Keep its
+/// existing date-level leg; this plan decides whether a settled retry is
+/// needed, without manufacturing a minute cursor or changing request fields.
+fn supply_retry_plan(
+    root: &str,
+    leg: &UpdateLeg,
+    previous: &[SupplyRetryWindow],
+) -> Result<Option<SupplyRetryPlan>> {
+    if leg.period != "1m" {
+        return Ok(None);
+    }
+    let policies = crate::provider_minute_cache::supply_windows(
+        "LS",
+        "g3203",
+        &leg.symbol.symbol,
+        "1m",
+        &leg.target_date,
+    );
+    if policies.is_empty() {
+        return Ok(None);
+    }
+    let date = chrono::NaiveDate::parse_from_str(&leg.target_date, "%Y-%m-%d")?;
+    // The US trading date includes the prior ET 20:00 daytime segment and
+    // ends before this date's ET 20:00 segment (the next trading date).
+    let previous_date = date
+        .pred_opt()
+        .ok_or_else(|| anyhow!("retry_date_underflow"))?;
+    let start =
+        crate::us_session::local_naive_to_epoch(previous_date.and_hms_opt(20, 0, 0).unwrap());
+    let end = crate::us_session::local_naive_to_epoch(date.and_hms_opt(20, 0, 0).unwrap());
+    anyhow::ensure!(
+        end > start && (end - start) % 60 == 0,
+        "retry_day_grid_invalid"
+    );
+    let rows = crate::us_candle_store::read_range(
+        root,
+        "1m",
+        &leg.symbol.symbol,
+        Some(start),
+        Some(end - 1),
+    );
+    let observed: HashSet<i64> = rows.iter().map(|row| row.ts).collect();
+    let generation = crate::calendar_contract::hash(&serde_json::to_vec(&rows)?);
+    let revision = crate::provider_minute_cache::supply_revision();
+    let mut windows = Vec::new();
+    let mut excluded = HashSet::new();
+    for policy in policies {
+        anyhow::ensure!(
+            start <= policy.start_ts
+                && policy.end_ts_exclusive <= end
+                && policy.start_ts < policy.end_ts_exclusive
+                && (policy.end_ts_exclusive - policy.start_ts) % 60 == 0,
+            "retry_policy_window_invalid"
+        );
+        // One canonical row is new evidence for the window; the policy no
+        // longer classifies its other absent slots as supply unavailable.
+        if observed
+            .iter()
+            .any(|ts| policy.start_ts <= *ts && *ts < policy.end_ts_exclusive)
+        {
+            continue;
+        }
+        for ts in (policy.start_ts..policy.end_ts_exclusive).step_by(60) {
+            excluded.insert(ts);
+        }
+        windows.push(SupplyRetryWindow {
+            id: policy.id.clone(),
+            state: "supply_unavailable".into(),
+            expected_slots: ((policy.end_ts_exclusive - policy.start_ts) / 60) as usize,
+            missing_slots: ((policy.end_ts_exclusive - policy.start_ts) / 60) as usize,
+            policy_revision: revision.into(),
+            observation_generation: generation.clone(),
+        });
+    }
+    let mut outside = 0;
+    let mut inside = 0;
+    for ts in (start..end).step_by(60) {
+        if observed.contains(&ts) {
+            continue;
+        }
+        if excluded.contains(&ts) {
+            inside += 1;
+        } else {
+            outside += 1;
+        }
+    }
+    let changed_evidence = previous
+        .iter()
+        .any(|old| old.policy_revision != revision || old.observation_generation != generation);
+    Ok(Some(SupplyRetryPlan {
+        windows,
+        missing_outside_policy: outside,
+        missing_in_policy: inside,
+        changed_evidence,
+    }))
+}
+
+pub(super) struct Policy {
+    pub deadline: Option<Instant>,
+    pub delays: [StdDuration; 2],
+}
+impl Policy {
+    pub fn production(seconds: u64) -> Self {
+        Self {
+            deadline: Some(Instant::now() + StdDuration::from_secs(seconds)),
+            delays: [StdDuration::from_secs(60), StdDuration::from_secs(300)],
+        }
+    }
+    pub(super) fn permits(&self, delay: StdDuration) -> bool {
+        self.deadline.is_none_or(|end| Instant::now() + delay < end)
+    }
+}
+
+pub(super) trait Executor: Sized {
+    fn fork(&self) -> Option<Self> {
+        None
+    }
+    fn healthy_keys(&self, _period: &str) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+        Box::pin(async { 1 })
+    }
+
+    fn execute<'a>(
+        &'a mut self,
+        leg: &'a UpdateLeg,
+        provider: Provider,
+        budget: &'a mut RunBudget,
+        max_physical_attempts: Option<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>>;
+    fn observation_target(&self) -> Option<&str> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Production<'a> {
+    pub state: &'a EngineState,
+    pub regular_target: String,
+    pub weekend_now: Option<i64>,
+}
+impl Executor for Production<'_> {
+    fn fork(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+    fn healthy_keys(&self, period: &str) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+        let tr = collection_tr(period);
+        Box::pin(async move {
+            match self.state.ls_auth.as_ref() {
+                Some(ls) => ls.healthy_collection_keys(tr).await,
+                None => 0,
+            }
+        })
+    }
+
+    fn execute<'a>(
+        &'a mut self,
+        leg: &'a UpdateLeg,
+        provider: Provider,
+        budget: &'a mut RunBudget,
+        max_physical_attempts: Option<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>> {
+        Box::pin(async move {
+            match provider {
+                Provider::Ls => {
+                    update_symbol_period(
+                        self.state,
+                        UpdatePeriodRequest {
+                            completion: leg.completion.as_ref(),
+                            sym: &leg.symbol,
+                            period: &leg.period,
+                            target_trading_date: &leg.target_date,
+                            bucket_id: &leg.bucket_id,
+                            observe_trading_date: (leg.period == "D"
+                                && self.regular_target != leg.target_date)
+                                .then_some(self.regular_target.as_str()),
+                            daily_back_days: leg.daily_back_days,
+                            budget,
+                            max_physical_attempts,
+                            weekend_now: self.weekend_now,
+                        },
+                    )
+                    .await
+                }
+                Provider::Kis => {
+                    budget.spend_calls(1);
+                    supplement(self.state, leg).await
+                }
+            }
+        })
+    }
+    fn observation_target(&self) -> Option<&str> {
+        Some(&self.regular_target)
+    }
+}
+
+pub(super) fn key(leg: &UpdateLeg) -> String {
+    format!(
+        "us:regular:{}:{}:{}",
+        leg.symbol.symbol, leg.period, leg.bucket_id
+    )
+}
+pub(super) fn same_coordinate(item: &Isolation, leg: &UpdateLeg) -> bool {
+    item.leg.symbol.symbol == leg.symbol.symbol
+        && item.leg.symbol.exchange == leg.symbol.exchange
+        && item.leg.symbol.exchcd == leg.symbol.exchcd
+        && item.leg.period == leg.period
+        && item.leg.target_date == leg.target_date
+        && item.leg.bucket_id == leg.bucket_id
+        && item.state.asset == "equity"
+        && item.state.market == "us"
+        && item.state.venue == "regular"
+        && item.state.symbol == leg.symbol.symbol
+        && item.state.timeframe == leg.period
+        && item.state.bucket_id == leg.bucket_id
+}
+
+pub(super) fn normalized_legacy_leg(st: &UsUpdateState, leg: &UpdateLeg) -> UpdateLeg {
+    let mut leg = leg.clone();
+    if leg.target_date.is_empty() {
+        leg.target_date = st.target_date.clone();
+    }
+    if leg.bucket_id.is_empty() {
+        leg.bucket_id = leg.target_date.clone();
+    }
+    leg
+}
+pub(super) fn has_completion_proof(item: &Isolation) -> bool {
+    item.state.coverage_state.is_complete()
+        && !item.state.proof_ids.is_empty()
+        && item.state.proof_ids.iter().all(|id| !id.is_empty())
+}
+fn supported(_leg: &UpdateLeg) -> bool {
+    // U5/U16: persisted KIS retry states must settle without a physical send.
+    false
+}
+
+fn retry_weekend_queue(
+    root: &str,
+    leg: &UpdateLeg,
+    next_retry_at: Option<&str>,
+    reason: &str,
+) -> Result<()> {
+    let now = Utc::now().timestamp();
+    let next = next_retry_at
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.timestamp())
+        .unwrap_or(now + 1)
+        .max(now + 1);
+    crate::weekend_period_queue::retry_confirmed_period_if_present(
+        root,
+        crate::weekend_period_queue::ConfirmedPeriodTransition {
+            market: "us",
+            venue: &leg.symbol.exchange,
+            symbol: &leg.symbol.symbol,
+            period: &leg.period,
+            bucket_id: &leg.bucket_id,
+            occurred_at: next,
+            reason,
+        },
+    )?;
+    Ok(())
+}
+
+fn isolate_weekend_queue(root: &str, leg: &UpdateLeg, reason: &str) -> Result<()> {
+    crate::weekend_period_queue::isolate_confirmed_period_if_present(
+        root,
+        crate::weekend_period_queue::ConfirmedPeriodTransition {
+            market: "us",
+            venue: &leg.symbol.exchange,
+            symbol: &leg.symbol.symbol,
+            period: &leg.period,
+            bucket_id: &leg.bucket_id,
+            occurred_at: Utc::now().timestamp(),
+            reason,
+        },
+    )?;
+    Ok(())
+}
+
+fn resume_weekend_queue(root: &str, leg: &UpdateLeg, reason: &str) -> Result<()> {
+    crate::weekend_period_queue::resume_isolated_confirmed_period_if_present(
+        root,
+        crate::weekend_period_queue::PeriodQueueKey {
+            market: "us".into(),
+            venue: leg.symbol.exchange.clone(),
+            symbol: leg.symbol.symbol.clone(),
+            period: leg.period.clone(),
+            bucket_id: leg.bucket_id.clone(),
+        },
+        Utc::now().timestamp(),
+        reason,
+    )?;
+    Ok(())
+}
+
+fn complete_weekend_queue(root: &str, leg: &UpdateLeg) -> Result<()> {
+    crate::weekend_period_queue::complete_confirmed_period_if_present(
+        root,
+        "us",
+        &leg.symbol.exchange,
+        &leg.symbol.symbol,
+        &leg.period,
+        &leg.bucket_id,
+        Utc::now().timestamp(),
+    )?;
+    Ok(())
+}
+
+pub(super) fn fresh(st: &UsUpdateState, leg: &UpdateLeg) -> Isolation {
+    let now = Utc::now().to_rfc3339();
+    Isolation {
+        leg: leg.clone(),
+        due: st
+            .boundary_plan
+            .decisions
+            .get(if crate::candle_store::minute_ncnt(&leg.period).is_some() {
+                "D"
+            } else {
+                &leg.period
+            })
+            .cloned(),
+        denominator: st.denominator.clone(),
+        supply_windows: Vec::new(),
+        busy_retry_count: 0,
+        busy_provider_error: None,
+        busy_provider_retry_at: None,
+        state: UpdateCoordinateState {
+            campaign_id: st.campaign_id.clone(),
+            asset: "equity".into(),
+            market: "us".into(),
+            venue: "regular".into(),
+            symbol: leg.symbol.symbol.clone(),
+            timeframe: leg.period.clone(),
+            bucket_id: leg.bucket_id.clone(),
+            first_seen_at: now.clone(),
+            last_seen_at: now,
+            ..Default::default()
+        },
+    }
+}
+pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) -> Result<()> {
+    let _timer = update_metrics::timer(update_metrics::Phase::Checkpoint);
+    if let Some(result) = parallel_update::save(root, st, budget) {
+        return result;
+    }
+    period_completion::record_exhausted(root, st);
+    st.updated_at = Utc::now().to_rfc3339();
+    st.budget_left = budget.remaining;
+    st.calls_used = budget.used;
+    st.unresolved_count = st
+        .isolated
+        .values()
+        .filter(|i| !i.state.coverage_state.is_complete())
+        .count();
+    st.failed_cold = st
+        .isolated
+        .values()
+        .filter(|i| i.leg.tier.is_cold() && !i.state.coverage_state.is_complete())
+        .map(|i| i.leg.symbol.symbol.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let body = serde_json::to_string(st)?;
+    crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
+    update_metrics::checkpoint_write(body.len());
+    Ok(())
+}
+#[derive(Debug, PartialEq)]
+pub(super) enum Disposition {
+    Settled(bool),
+    Deferred,
+    Breaker,
+}
+
+fn isolate_generation_busy(
+    root: &str,
+    st: &mut UsUpdateState,
+    leg: &UpdateLeg,
+    budget: &RunBudget,
+    mut item: Isolation,
+    error: anyhow::Error,
+) -> Result<Disposition> {
+    let id = key(leg);
+    update_metrics::updater_error("generation_busy", None);
+    st.errors += 1;
+    item.state.was_isolated = true;
+    // Keep queued/retry/inflight provider state and reservations. Inflight
+    // intents are reconciled against the WAL after admission, before any send.
+    if item.state.last_error_class != "generation_busy" {
+        item.busy_provider_error = Some(item.state.last_error_class.clone());
+        item.busy_provider_retry_at = item.state.next_retry_at.clone();
+    }
+    item.state.coverage_state = Coverage::MissingRetryable;
+    item.state.last_error_class = "generation_busy".into();
+    item.state.last_error = format!("{error:#}");
+    item.state.last_seen_at = Utc::now().to_rfc3339();
+    item.busy_retry_count = item.busy_retry_count.saturating_add(1);
+    let shift = item.busy_retry_count.saturating_sub(1).min(9);
+    let seconds = (1_i64 << shift).min(300);
+    item.state.next_retry_at = Some((Utc::now() + Duration::seconds(seconds)).to_rfc3339());
+    st.failed_legs.push(id.clone());
+    st.inflight = Some(item.clone());
+    isolate_weekend_queue(root, leg, "generation_busy")?;
+    st.isolated.insert(id, item);
+    st.inflight = None;
+    persist(root, st, budget)?;
+    Ok(Disposition::Settled(false))
+}
+
+pub(super) async fn one<E: Executor>(
+    root: &str,
+    st: &mut UsUpdateState,
+    leg: &UpdateLeg,
+    executor: &mut E,
+    budget: &mut RunBudget,
+    policy: &Policy,
+) -> Result<Disposition> {
+    one_with_cycle_reset(root, st, leg, executor, budget, policy, true).await
+}
+
+pub(super) async fn one_with_cycle_reset<E: Executor>(
+    root: &str,
+    st: &mut UsUpdateState,
+    leg: &UpdateLeg,
+    executor: &mut E,
+    budget: &mut RunBudget,
+    policy: &Policy,
+    allow_cycle_reset: bool,
+) -> Result<Disposition> {
+    let id = key(leg);
+    // Validate before taking inflight so rejected evidence remains available
+    // for diagnosis; neither its key nor its complete flag proves its identity.
+    if let Some(item) = st
+        .inflight
+        .as_ref()
+        .filter(|i| key(&i.leg) == id)
+        .or_else(|| st.isolated.get(&id))
+    {
+        anyhow::ensure!(same_coordinate(item, leg), "campaign_coordinate_mismatch");
+        anyhow::ensure!(
+            !item.state.coverage_state.is_complete() || has_completion_proof(item),
+            "campaign_completion_proof_missing"
+        );
+    }
+    let _ledger_permit =
+        match crate::series_ledger_store::runtime_write_after_contention(root).await {
+            Ok(permit) => permit,
+            Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
+                let item = st
+                    .inflight
+                    .as_ref()
+                    .filter(|item| key(&item.leg) == id)
+                    .or_else(|| st.isolated.get(&id))
+                    .cloned()
+                    .unwrap_or_else(|| fresh(st, leg));
+                return isolate_generation_busy(root, st, leg, budget, item, error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+    let mut item = st
+        .inflight
+        .take()
+        .filter(|i| key(&i.leg) == id)
+        .or_else(|| st.isolated.get(&id).cloned())
+        .unwrap_or_else(|| fresh(st, leg));
+    let resuming_busy = item.state.last_error_class == "generation_busy";
+    if resuming_busy {
+        item.state.last_error_class = item.busy_provider_error.take().unwrap_or_default();
+        item.state.next_retry_at = item.busy_provider_retry_at.take();
+    }
+    if leg.completion.is_some()
+        && item.state.campaign_id != st.campaign_id
+        && item.state.manual_retry_id.is_none()
+    {
+        // The planner admitted changed missing/closure/storage evidence. The same
+        // bucket key must not reuse the previous campaign's terminal budget.
+        item = fresh(st, leg);
+    }
+    if matches!(
+        item.state.execution_state,
+        Execution::LsInflight | Execution::KisInflight
+    ) {
+        if let Some(intent) = &item.state.commit_intent {
+            let path = csv_path(root, &leg.period, &leg.symbol.symbol);
+            if crate::candle_wal::collection_committed(root, &path, intent)? {
+                let proofs = if let Some(plan) = &leg.completion {
+                    period_completion::complete(root, &leg.symbol.symbol, &leg.period, plan)?
+                } else {
+                    committed_target_proofs(
+                        root,
+                        &leg.period,
+                        &leg.symbol.symbol,
+                        &leg.target_date,
+                    )?
+                };
+                let kis = item.state.execution_state == Execution::KisInflight;
+                item.state.coverage_state = if kis {
+                    Coverage::CompleteKis
+                } else {
+                    Coverage::CompleteLs
+                };
+                if !kis {
+                    item.supply_windows = supply_retry_plan(root, leg, &item.supply_windows)?
+                        .map_or_else(Vec::new, |p| p.windows);
+                    if item.supply_windows.iter().any(|w| w.missing_slots > 0) {
+                        item.state.coverage_state = Coverage::SupplyUnavailable;
+                        item.state.was_isolated = true;
+                        item.state.next_retry_at =
+                            Some((Utc::now() + Duration::days(7)).to_rfc3339());
+                    }
+                }
+                if !kis
+                    && leg.period == "D"
+                    && crate::candle_csv::read(&path)?.iter().any(|r| {
+                        r.candle.volume == 0.0
+                            && chrono::DateTime::from_timestamp(r.candle.ts, 0)
+                                .is_some_and(|at| at.date_naive().to_string() == leg.target_date)
+                    })
+                {
+                    item.state.coverage_state = Coverage::NoTradeProved;
+                    st.daily_no_trade_skips
+                        .push(format!("{}:{}", leg.symbol.symbol, leg.target_date));
+                }
+                item.state.execution_state = Execution::Settled;
+                item.state.proof_ids = proofs;
+                item.state.source = if kis { "kis" } else { "ls" }.into();
+                let complete = item.state.coverage_state.is_complete();
+                st.isolated.insert(id.clone(), item.clone());
+                persist(root, st, budget)?;
+                return Ok(Disposition::Settled(complete));
+            }
+        }
+    }
+    if item.state.coverage_state.is_complete() {
+        return Ok(Disposition::Settled(true));
+    }
+    // Policy correction or a newly committed canonical observation is a
+    // durable recovery signal, independent of the ordinary seven-day timer.
+    let supply_changed =
+        if item.state.execution_state == Execution::Settled && !item.supply_windows.is_empty() {
+            supply_retry_plan(root, leg, &item.supply_windows)?
+                .is_none_or(|plan| plan.changed_evidence || plan.missing_in_policy == 0)
+        } else {
+            false
+        };
+    // The active manual command owns the persisted one-send cycle even after a
+    // crash changes coverage to MissingRetryable. A consumed budget (0) must
+    // therefore prevent another LS send on resume rather than restoring the
+    // ordinary retry policy.
+    let one_ls_attempt_only = leg.period == "Y" && item.state.manual_retry_id.is_some();
+    if item.state.execution_state == Execution::Settled && !resuming_busy {
+        if item
+            .state
+            .next_retry_at
+            .as_deref()
+            .is_some_and(|at| !retry_due_at(at, Utc::now().timestamp()) && !supply_changed)
+        {
+            return Ok(Disposition::Settled(false));
+        }
+        if !allow_cycle_reset {
+            st.isolated.insert(id, item);
+            persist(root, st, budget)?;
+            return Ok(Disposition::Settled(false));
+        }
+        if item.state.manual_retry_id.is_none() {
+            if let Some(plan) = supply_retry_plan(root, leg, &item.supply_windows)? {
+                item.supply_windows = plan.windows;
+                if plan.missing_in_policy > 0
+                    && plan.missing_outside_policy == 0
+                    && !plan.changed_evidence
+                {
+                    // Preserve the due coordinate and its expected slots. A
+                    // later policy revision or canonical observation reopens it.
+                    st.isolated.insert(id, item);
+                    persist(root, st, budget)?;
+                    return Ok(Disposition::Settled(false));
+                }
+            } else {
+                // A corrected policy can remove the whole window. The old
+                // persisted evidence must not classify the next LS result.
+                item.supply_windows.clear();
+            }
+        }
+        resume_weekend_queue(root, leg, "explicit_updater_retry")?;
+        item.state.ls_attempts = 0;
+        item.state.kis_attempts = 0;
+        item.state.execution_state = Execution::Queued;
+        item.state.next_retry_at = None;
+    }
+
+    let mut provider = if matches!(
+        item.state.execution_state,
+        Execution::KisQueued | Execution::KisInflight | Execution::KisRetryWait
+    ) {
+        Provider::Kis
+    } else {
+        Provider::Ls
+    };
+    loop {
+        let wait = item
+            .state
+            .next_retry_at
+            .as_deref()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .and_then(|at| (at.with_timezone(&Utc) - Utc::now()).to_std().ok())
+            .unwrap_or_default();
+        update_metrics::retry_wait(wait, !policy.permits(wait));
+        if budget.exhausted() || !policy.permits(wait) {
+            retry_weekend_queue(
+                root,
+                leg,
+                item.state.next_retry_at.as_deref(),
+                if budget.exhausted() {
+                    "updater_budget_deferred"
+                } else {
+                    "updater_window_deferred"
+                },
+            )?;
+            st.inflight = Some(item);
+            st.stopped_because = if budget.exhausted() {
+                "runaway_guard"
+            } else {
+                "window_exceeded"
+            }
+            .into();
+            persist(root, st, budget)?;
+            return Ok(Disposition::Deferred);
+        }
+        if !wait.is_zero() {
+            let _timer = update_metrics::timer(update_metrics::Phase::Backoff);
+            tokio::time::sleep(wait).await;
+        }
+        if let Some(reason) = parallel_update::stop_reason() {
+            st.stopped_because = reason;
+            st.inflight = Some(item);
+            persist(root, st, budget)?;
+            return Ok(Disposition::Breaker);
+        }
+        item.state.next_retry_at = None;
+        if provider == Provider::Kis && !supported(leg) {
+            item.state.execution_state = Execution::Settled;
+            item.state.coverage_state = Coverage::FallbackUnsupported;
+            item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+            isolate_weekend_queue(root, leg, "fallback_unsupported")?;
+            st.isolated.insert(id, item);
+            persist(root, st, budget)?;
+            return Ok(Disposition::Settled(false));
+        }
+        let limit = if provider == Provider::Ls && one_ls_attempt_only {
+            1
+        } else if provider == Provider::Kis || item.state.last_error_class == "provider_transient" {
+            3
+        } else {
+            2
+        };
+        let attempts = if provider == Provider::Ls {
+            item.state.ls_attempts
+        } else {
+            item.state.kis_attempts
+        };
+        if attempts >= limit {
+            if provider == Provider::Ls {
+                provider = Provider::Kis;
+                item.state.execution_state = Execution::KisQueued;
+                st.isolated.insert(id.clone(), item.clone());
+                persist(root, st, budget)?;
+                continue;
+            }
+            item.state.execution_state = Execution::Settled;
+            item.state.coverage_state = Coverage::MissingTerminal;
+            item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+            isolate_weekend_queue(root, leg, "provider_attempts_exhausted")?;
+            st.isolated.insert(id, item);
+            persist(root, st, budget)?;
+            return Ok(Disposition::Settled(false));
+        }
+        // Reserve the worst-case physical transport allowance in the native
+        // checkpoint before recording/sending this provider intent. A crash may
+        // strand unused reservation, but can never refill or exceed 24 LS / 3
+        // KIS / 27 total sends for one durable command.
+        let mut physical_cap = None;
+        if item.state.manual_retry_id.is_some() {
+            let total = item.state.manual_retry_total_remaining.unwrap_or(0);
+            let provider_left = if provider == Provider::Ls {
+                item.state.manual_retry_ls_remaining.unwrap_or(0)
+            } else {
+                item.state.manual_retry_kis_remaining.unwrap_or(0)
+            };
+            let reserve = if provider == Provider::Ls {
+                total.min(provider_left).min(8)
+            } else {
+                u8::from(total > 0 && provider_left > 0)
+            };
+            if reserve == 0 {
+                st.inflight = Some(item);
+                st.stopped_because = "manual_retry_budget_exhausted".into();
+                persist(root, st, budget)?;
+                return Ok(Disposition::Deferred);
+            }
+            item.state.manual_retry_total_remaining = Some(total - reserve);
+            if provider == Provider::Ls {
+                item.state.manual_retry_ls_remaining = Some(provider_left - reserve);
+                physical_cap = Some(reserve);
+            } else {
+                item.state.manual_retry_kis_remaining = Some(provider_left - reserve);
+            }
+        }
+        if provider == Provider::Ls {
+            item.state.ls_attempts += 1;
+            if one_ls_attempt_only {
+                item.state.manual_retry_ls_budget = 0;
+            }
+            item.state.execution_state = Execution::LsInflight;
+        } else {
+            item.state.kis_attempts += 1;
+            item.state.execution_state = Execution::KisInflight;
+        }
+        item.state.commit_intent = Some(crate::candle_wal::tx_id());
+        st.inflight = Some(item.clone());
+        persist(root, st, budget)?; // inability to preserve intent means no provider call
+        update_metrics::execution(provider == Provider::Kis);
+        let execution_timer = update_metrics::timer(update_metrics::Phase::Executor);
+        let result = collection_gate::with_deadline(
+            policy.deadline,
+            crate::candle_wal::collection_scope(
+                item.state.commit_intent.clone().unwrap_or_default(),
+                executor.execute(
+                    leg,
+                    provider,
+                    budget,
+                    if provider == Provider::Ls && one_ls_attempt_only {
+                        Some(physical_cap.unwrap_or(1).min(1))
+                    } else {
+                        physical_cap
+                    },
+                ),
+            ),
+        )
+        .await
+        .and_then(|outcome| {
+            anyhow::ensure!(
+                outcome.stored_rows > 0 && !outcome.proof_ids.is_empty(),
+                "ls_no_data_without_proof: executor returned no committed target"
+            );
+            Ok(outcome)
+        });
+        drop(execution_timer);
+        st.inflight = None;
+        if let Some(target) = executor
+            .observation_target()
+            .filter(|t| leg.period == "D" && *t != leg.target_date)
+        {
+            let error = result.as_ref().err().map(ToString::to_string);
+            upsert_daily_retry(
+                st,
+                &leg.symbol,
+                target,
+                result.as_ref().is_ok_and(|o| o.observed_target_row),
+                error.as_deref(),
+                Utc::now().timestamp(),
+            );
+        }
+        match result {
+            Ok(outcome) => {
+                if provider == Provider::Ls {
+                    item.supply_windows = supply_retry_plan(root, leg, &item.supply_windows)?
+                        .map_or_else(Vec::new, |plan| plan.windows);
+                }
+                item.state.execution_state = Execution::Settled;
+                item.state.coverage_state = if outcome.verified_target_zero_volume {
+                    Coverage::NoTradeProved
+                } else if provider == Provider::Ls
+                    && item
+                        .supply_windows
+                        .iter()
+                        .any(|window| window.missing_slots > 0)
+                {
+                    Coverage::SupplyUnavailable
+                } else if provider == Provider::Ls {
+                    Coverage::CompleteLs
+                } else {
+                    Coverage::CompleteKis
+                };
+                item.state.source = if provider == Provider::Ls {
+                    "ls"
+                } else {
+                    "kis"
+                }
+                .into();
+                item.state.proof_ids = outcome.proof_ids;
+                item.state.resolved_at = item
+                    .state
+                    .coverage_state
+                    .is_complete()
+                    .then(|| Utc::now().to_rfc3339());
+                item.busy_retry_count = 0;
+                if item.state.coverage_state == Coverage::SupplyUnavailable {
+                    item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+                    item.state.was_isolated = true;
+                    item.state.last_error_class = "supply_unavailable".into();
+                }
+                if outcome.verified_target_zero_volume {
+                    st.daily_no_trade_skips
+                        .push(format!("{}:{}", leg.symbol.symbol, leg.target_date));
+                }
+                let complete = item.state.coverage_state.is_complete();
+                if item.state.was_isolated || parallel_update::active() {
+                    st.isolated.insert(id.clone(), item);
+                } else {
+                    st.isolated.remove(&id);
+                }
+                if !complete {
+                    isolate_weekend_queue(root, leg, "supply_unavailable")?;
+                } else {
+                    complete_weekend_queue(root, leg)?;
+                }
+                persist(root, st, budget)?;
+                return Ok(Disposition::Settled(complete));
+            }
+            Err(error) => {
+                let historical_calendar_gap = error
+                    .downcast_ref::<crate::candle_wal::CalendarProjectionPreflight>()
+                    .is_some_and(|preflight| {
+                        NaiveDate::parse_from_str(&leg.target_date, "%Y-%m-%d")
+                            .is_ok_and(|target| preflight.missing_date < target)
+                    });
+                let generation_busy = error
+                    .downcast_ref::<crate::series_ledger_store::StoreError>()
+                    .is_some_and(|cause| {
+                        cause.kind == crate::series_ledger_store::ErrorKind::GenerationBusy
+                    });
+                if generation_busy {
+                    return isolate_generation_busy(root, st, leg, budget, item, error);
+                }
+                if historical_calendar_gap {
+                    // Only historical gaps may isolate. A target/future date
+                    // gap (or invalid target) retains the StoreError stop below.
+                    // Busy is coordinate-local and must not enter provider fallback.
+                    let reason = "calendar_projection_unavailable_before_prepare";
+                    update_metrics::updater_error("storage_pending", None);
+                    st.errors += 1;
+                    item.state.was_isolated = true;
+                    item.state.execution_state = Execution::Settled;
+                    item.state.coverage_state = Coverage::MissingRetryable;
+                    item.state.last_error_class = reason.into();
+                    item.state.last_error = format!("{error:#}");
+                    item.state.last_seen_at = Utc::now().to_rfc3339();
+                    item.busy_retry_count = 0;
+                    item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+                    st.failed_legs.push(id.clone());
+                    st.inflight = Some(item.clone());
+                    isolate_weekend_queue(root, leg, &item.state.last_error_class)?;
+                    st.isolated.insert(id, item);
+                    st.inflight = None;
+                    persist(root, st, budget)?; // isolation precedes cursor progress
+                    return Ok(Disposition::Settled(false));
+                }
+                if error
+                    .downcast_ref::<crate::series_ledger_store::StoreError>()
+                    .is_some()
+                {
+                    update_metrics::updater_error("storage_pending", None);
+                    st.inflight = Some(item);
+                    return Err(error);
+                }
+                if provider == Provider::Ls
+                    && error
+                        .to_string()
+                        .contains("target minute walk missing or incomplete")
+                {
+                    if let Some(plan) = supply_retry_plan(root, leg, &item.supply_windows)? {
+                        item.supply_windows = plan.windows;
+                        if plan.missing_in_policy > 0 && plan.missing_outside_policy == 0 {
+                            item.state.execution_state = Execution::Settled;
+                            item.state.coverage_state = Coverage::SupplyUnavailable;
+                            item.state.next_retry_at =
+                                Some((Utc::now() + Duration::days(7)).to_rfc3339());
+                            item.state.was_isolated = true;
+                            item.state.last_error_class = "supply_unavailable".into();
+                            item.state.last_error.clear();
+                            st.isolated.insert(id, item);
+                            persist(root, st, budget)?;
+                            return Ok(Disposition::Settled(false));
+                        }
+                    } else {
+                        item.supply_windows.clear();
+                    }
+                }
+                let error = classify_attempt_error(provider, error);
+                item.busy_retry_count = 0;
+                update_metrics::updater_error(&error.error_class, error.retry_after_secs);
+                st.errors += 1;
+                item.state.was_isolated = true;
+                item.state.last_error_class = error.error_class.clone();
+                item.state.last_error = error.message;
+                item.state.last_seen_at = Utc::now().to_rfc3339();
+                item.state.proof_ids.extend(error.proof_ids);
+                item.state.coverage_state = if error.kind == ErrorKind::RecoveryConflict {
+                    Coverage::RecoveryConflict
+                } else {
+                    Coverage::MissingRetryable
+                };
+                item.state.execution_state = if provider == Provider::Ls {
+                    Execution::LsRetryWait
+                } else {
+                    Execution::KisRetryWait
+                };
+                st.failed_legs.push(id.clone());
+                if error.kind == ErrorKind::Global {
+                    // A new safe run may retry a repaired credential; unvisited
+                    // coordinates have consumed no attempts. Never fan out to KIS.
+                    item.state.next_retry_at =
+                        Some((Utc::now() + Duration::seconds(60)).to_rfc3339());
+                    retry_weekend_queue(
+                        root,
+                        leg,
+                        item.state.next_retry_at.as_deref(),
+                        "provider_breaker",
+                    )?;
+                    st.isolated.insert(id, item);
+                    st.stopped_because = "provider_breaker".into();
+                    persist(root, st, budget)?;
+                    return Ok(Disposition::Breaker);
+                }
+                let attempts = if provider == Provider::Ls {
+                    item.state.ls_attempts
+                } else {
+                    item.state.kis_attempts
+                };
+                let retry_limit = if provider == Provider::Ls && one_ls_attempt_only {
+                    1
+                } else if error.kind == ErrorKind::Transient {
+                    3
+                } else if provider == Provider::Ls {
+                    2
+                } else {
+                    1
+                };
+                if attempts < retry_limit {
+                    let delay = policy.delays[(attempts.saturating_sub(1) as usize).min(1)]
+                        .max(StdDuration::from_secs(error.retry_after_secs.unwrap_or(0)));
+                    item.state.next_retry_at =
+                        Some((Utc::now() + Duration::from_std(delay)?).to_rfc3339());
+                } else if provider == Provider::Ls && error.kind == ErrorKind::RecoveryConflict {
+                    item.state.execution_state = Execution::Settled;
+                    item.state.coverage_state = Coverage::RecoveryConflict;
+                    item.state.next_retry_at = None;
+                } else if provider == Provider::Ls {
+                    provider = Provider::Kis;
+                    item.state.execution_state = Execution::KisQueued;
+                } else {
+                    item.state.execution_state = Execution::Settled;
+                    item.state.coverage_state = Coverage::MissingTerminal;
+                    item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
+                }
+                let settled = item.state.execution_state == Execution::Settled;
+                if settled {
+                    isolate_weekend_queue(root, leg, "provider_attempts_exhausted")?;
+                } else if item.state.next_retry_at.is_some() {
+                    retry_weekend_queue(
+                        root,
+                        leg,
+                        item.state.next_retry_at.as_deref(),
+                        "updater_retry_wait",
+                    )?;
+                }
+                st.isolated.insert(id.clone(), item.clone());
+                persist(root, st, budget)?; // isolation precedes cursor progress
+                if settled {
+                    return Ok(Disposition::Settled(false));
+                }
+            }
+        }
+    }
+}
+
+/// Upgrade progress meaning, never frozen membership. Persisting the queue and
+/// corrected done together makes the legacy downgrade crash-idempotent.
+pub(super) fn admit_regular_zero_scope(st: &mut UsUpdateState, legs: &[UpdateLeg]) -> Result<()> {
+    anyhow::ensure!(st.next_leg <= legs.len(), "campaign_cursor_out_of_range");
+    if !st.regular_zero_rechecks.is_empty()
+        || !st.regular_zero_scope_checked && !st.daily_no_trade_skips.is_empty()
+    {
+        if let Some(denominator) = &st.denominator {
+            anyhow::ensure!(
+                denominator.coordinates_count == legs.len()
+                    && denominator.coordinates_hash
+                        == crate::calendar_contract::hash(&serde_json::to_vec(legs)?),
+                "campaign_denominator_mismatch"
+            );
+        }
+        let mut pending = HashSet::new();
+        for id in &st.regular_zero_rechecks {
+            let item = st
+                .isolated
+                .get(id)
+                .ok_or_else(|| anyhow!("campaign_regular_zero_recheck_missing"))?;
+            anyhow::ensure!(
+                pending.insert(id)
+                    && key(&item.leg) == *id
+                    && legs.iter().take(st.next_leg).any(|leg| {
+                        let mut leg = leg.clone();
+                        if leg.target_date.is_empty() {
+                            leg.target_date = st.target_date.clone();
+                        }
+                        if leg.bucket_id.is_empty() {
+                            leg.bucket_id = leg.target_date.clone();
+                        }
+                        key(&leg) == *id
+                            && crate::candle_store::minute_ncnt(&leg.period).is_some()
+                            && same_coordinate(item, &leg)
+                    }),
+                "campaign_regular_zero_recheck_mismatch"
+            );
+        }
+    }
+    if st.regular_zero_scope_checked {
+        return Ok(());
+    }
+    let mut revisit = Vec::new();
+    for original in legs.iter().take(st.next_leg) {
+        let mut leg = original.clone();
+        if leg.target_date.is_empty() {
+            leg.target_date = st.target_date.clone();
+        }
+        if leg.bucket_id.is_empty() {
+            leg.bucket_id = leg.target_date.clone();
+        }
+        if crate::candle_store::minute_ncnt(&leg.period).is_none()
+            || !st
+                .daily_no_trade_skips
+                .contains(&format!("{}:{}", leg.symbol.symbol, leg.target_date))
+        {
+            continue;
+        }
+        let id = key(&leg);
+        // The old shortcut never wrote an Isolation. Independent completed
+        // coordinates with their own proofs must survive the daily downgrade.
+        if let Some(item) = st.isolated.get(&id) {
+            anyhow::ensure!(same_coordinate(item, &leg), "campaign_coordinate_mismatch");
+            if has_completion_proof(item) {
+                continue;
+            }
+        }
+        revisit.push((id, leg));
+    }
+    anyhow::ensure!(
+        st.done >= revisit.len(),
+        "campaign_completed_count_inconsistent"
+    );
+    st.done -= revisit.len();
+    for (id, leg) in revisit {
+        let mut item = st.isolated.remove(&id).unwrap_or_else(|| fresh(st, &leg));
+        if item.state.coverage_state.is_complete() {
+            item = fresh(st, &leg);
+        }
+        item.state.was_isolated = true;
+        st.isolated.insert(id.clone(), item);
+        st.regular_zero_rechecks.push(id);
+    }
+    st.regular_zero_scope_checked = true;
+    if !st.regular_zero_rechecks.is_empty() {
+        // A legacy crash may also have left the unvisited ordinary member in
+        // flight. Keep that exact intent/attempt count in the existing durable
+        // isolation map before the single inflight slot is used for a recheck.
+        if let Some(mut item) = st.inflight.take() {
+            item.state.was_isolated = true;
+            st.isolated.insert(key(&item.leg), item);
+        }
+        st.coverage_complete = false;
+        st.execution_settled = false;
+        st.resume_pending = true;
+    }
+    Ok(())
+}
+
+/// One summary per invocation, with deltas rather than cumulative campaign counts.
+/// The actual wall-clock window and policy allowance are intentionally separate:
+/// preparation time or a late restart must remain visible in diagnostics.
+pub(super) async fn run<E: Executor>(
+    root: &str,
+    st: &mut UsUpdateState,
+    legs: &[UpdateLeg],
+    executor: &mut E,
+    budget: &mut RunBudget,
+    policy: &Policy,
+) -> Result<()> {
+    let start = Utc::now();
+    let before = (st.next_leg, st.done, st.errors, budget.used);
+    let available_ms = remaining_update_window_seconds(start).saturating_mul(1000);
+    let preparation_ms = chrono::DateTime::parse_from_rfc3339(&st.started_at)
+        .ok()
+        .map(|at| (start - at.with_timezone(&Utc)).num_milliseconds().max(0));
+    let policy_ms = policy
+        .deadline
+        .map(|end| end.saturating_duration_since(Instant::now()).as_millis() as u64);
+    let state_file_bytes = update_metrics::state_file_bytes(root);
+    tracing::info!(event = "us_update_run_start", schema = 1,
+        state_file_bytes, state_file_size_known = state_file_bytes.is_some(),
+        started_at = %start.to_rfc3339(), invocation_started_at = %st.started_at,
+        campaign_id = %st.campaign_id, target_date = %st.target_date,
+        available_ms, policy_ms, preparation_ms, next_leg = st.next_leg, legs_total = legs.len());
+    let (result, metrics) =
+        update_metrics::scope(run_inner(root, st, legs, executor, budget, policy)).await;
+    if let Err(error) = &result {
+        // Pre-run admission remains mutation-free. Active failures retain the
+        // original intent and cannot silently look finished or lose redo.
+        if st.running {
+            st.resume_pending = true;
+            st.stopped_because = format!("update_failed:{error:#}");
+            st.finished_at = Some(Utc::now().to_rfc3339());
+            if let Err(checkpoint_error) = persist_failure(root, st) {
+                tracing::error!("us update failure checkpoint unavailable: {checkpoint_error:#}");
+            }
+        }
+    }
+    let stop_code = match st.stopped_because.as_str() {
+        "window_exceeded" => "window_exceeded",
+        "provider_breaker" => "provider_breaker",
+        "runaway_guard" => "runaway_guard",
+        "manual_retry_budget_exhausted" => "manual_retry_budget_exhausted",
+        "boundary_wait_calendar" => "boundary_wait_calendar",
+        "finished" => "finished",
+        "partial_failures" => "partial_failures",
+        _ => "other",
+    };
+    let state_file_bytes = update_metrics::state_file_bytes(root);
+    tracing::info!(event = "us_update_run_end", schema = 1,
+        state_file_bytes, state_file_size_known = state_file_bytes.is_some(),
+        started_at = %start.to_rfc3339(),
+        deadline = %(start + Duration::milliseconds(available_ms as i64)).to_rfc3339(),
+        available_ms, policy_ms, preparation_ms, stop_code, metrics = %serde_json::to_string(&metrics).expect("numeric metrics"),
+        cursor_delta = st.next_leg.saturating_sub(before.0),
+        completed_delta = st.done.saturating_sub(before.1),
+        errors_delta = st.errors.saturating_sub(before.2),
+        calls_delta = budget.used.saturating_sub(before.3),
+        next_leg = st.next_leg, legs_total = legs.len(),
+        unresolved = st.unresolved_count, pending_rechecks = st.regular_zero_rechecks.len(),
+        inflight = st.inflight.is_some(), execution_settled = st.execution_settled,
+        provider_breaker = st.stopped_because == "provider_breaker", failed = result.is_err());
+    if st.unresolved_count > 0 || st.stopped_because == "provider_breaker" {
+        tracing::warn!(event = "us_update_unresolved_summary", schema = 1,
+            campaign_id = %st.campaign_id, unresolved = st.unresolved_count,
+            provider_breaker = st.stopped_because == "provider_breaker");
+    }
+    result
+}
+
+/// Patch the last durable checkpoint, not the partially mutated working state.
+/// In particular, running remains the boot-resume signal and inflight retains
+/// its reserved attempts even if a later queue I/O failed after take()/settle.
+fn persist_failure(root: &str, st: &UsUpdateState) -> Result<()> {
+    let path = native_update_path(root, st.period_only);
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let fields = saved
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("us update checkpoint is not an object"))?;
+    fields.insert("stopped_because".into(), st.stopped_because.clone().into());
+    fields.insert("finished_at".into(), serde_json::to_value(&st.finished_at)?);
+    fields.insert("resume_pending".into(), true.into());
+    crate::backfill_util::write_atomic(&path, &serde_json::to_string(&saved)?)
+}
+
+async fn run_inner<E: Executor>(
+    root: &str,
+    st: &mut UsUpdateState,
+    legs: &[UpdateLeg],
+    executor: &mut E,
+    budget: &mut RunBudget,
+    policy: &Policy,
+) -> Result<()> {
+    let _ledger_permit =
+        match crate::series_ledger_store::runtime_write_after_contention(root).await {
+            Ok(permit) => permit,
+            Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
+                tracing::warn!("us campaign admission deferred: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+    admit_regular_zero_scope(st, legs)?;
+    // Upgrade the legacy single intent before fair carry retries can take it.
+    // Parallel checkpoints keep every active coordinate in the keyed map.
+    if executor.fork().is_some() {
+        if let Some(item) = st.inflight.take() {
+            st.isolated.insert(key(&item.leg), item);
+        }
+    }
+    st.running = true;
+    st.legs_total = legs.len();
+    st.stopped_because.clear();
+    st.resume_pending = true;
+    st.coverage_complete = false;
+    persist(root, st, budget)?;
+    let mut recheck_paused = false;
+    while let Some(id) = st.regular_zero_rechecks.first().cloned() {
+        let leg = st
+            .isolated
+            .get(&id)
+            .ok_or_else(|| anyhow!("campaign_regular_zero_recheck_missing"))?
+            .leg
+            .clone();
+        match one(root, st, &leg, executor, budget, policy).await? {
+            Disposition::Settled(complete) => {
+                st.done += usize::from(complete);
+                st.regular_zero_rechecks.remove(0);
+                persist(root, st, budget)?;
+            }
+            _ => {
+                recheck_paused = true;
+                break;
+            }
+        }
+    }
+    let current: HashSet<_> = legs
+        .iter()
+        .map(|leg| key(&normalized_legacy_leg(st, leg)))
+        .collect();
+    // A false journal entry means visited, not complete. Only already visited
+    // current members belong in carry retries; unvisited members use dispatch.
+    let visited: HashSet<_> = legs
+        .iter()
+        .take(st.next_leg)
+        .map(|leg| key(&normalized_legacy_leg(st, leg)))
+        .chain(st.journal.settled.keys().cloned())
+        .collect();
+    // Carry one() may have checkpointed completion just before termination,
+    // leaving the caller's visit marked false. Recover only current campaign
+    // members with that explicit uncredited marker: legacy serial completion
+    // counts and another campaign's journal are not evidence of a missing credit.
+    let mut completion_reconciled = false;
+    if st.journal.campaign == st.campaign_id {
+        for original in legs {
+            let leg = normalized_legacy_leg(st, original);
+            let id = key(&leg);
+            if st.journal.settled.get(&id) != Some(&false) {
+                continue;
+            }
+            let Some(item) = st.isolated.get(&id) else {
+                continue;
+            };
+            if !item.state.coverage_state.is_complete() {
+                continue;
+            }
+            anyhow::ensure!(same_coordinate(item, &leg), "campaign_coordinate_mismatch");
+            anyhow::ensure!(
+                has_completion_proof(item),
+                "campaign_completion_proof_missing"
+            );
+            st.journal.settled.insert(id, true);
+            st.done += 1;
+            completion_reconciled = true;
+        }
+    }
+    if completion_reconciled {
+        // One atomic snapshot contains both changes. Another interruption or
+        // repeated resume sees either the old false marker or the credited true.
+        persist(root, st, budget)?;
+    }
+    let mut retries = Vec::new();
+    let mut supply_state_changed = false;
+    for (id, item) in &mut st.isolated {
+        let resumable = item.state.last_error_class == "generation_busy"
+            || item.state.execution_state != Execution::Settled;
+        if (matches!(item.leg.period.as_str(), "W" | "M" | "Y") && !resumable)
+            || (current.contains(id) && (!resumable || !visited.contains(id)))
+            || item.state.coverage_state.is_complete()
+        {
+            continue;
+        }
+        let timer_due = item
+            .state
+            .next_retry_at
+            .as_deref()
+            .is_some_and(|at| retry_due_at(at, Utc::now().timestamp()));
+        let recovery = if !item.supply_windows.is_empty() {
+            supply_retry_plan(root, &item.leg, &item.supply_windows)?
+                .is_none_or(|plan| plan.changed_evidence || plan.missing_in_policy == 0)
+        } else {
+            false
+        };
+        // A Busy record without a timer and a resumed provider intent are due
+        // once. WAL reconciliation inside one() always precedes a new send.
+        let resume_due = resumable && item.state.next_retry_at.is_none();
+        if !timer_due && !recovery && !resume_due {
+            continue;
+        }
+        if item.state.execution_state == Execution::Settled && item.state.manual_retry_id.is_none()
+        {
+            if let Some(plan) = supply_retry_plan(root, &item.leg, &item.supply_windows)? {
+                if plan.missing_in_policy > 0
+                    && plan.missing_outside_policy == 0
+                    && !plan.changed_evidence
+                {
+                    item.supply_windows = plan.windows;
+                    supply_state_changed = true;
+                    continue;
+                }
+            }
+        }
+        let retry_at = item
+            .state
+            .next_retry_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .map_or(i64::MIN, |at| at.timestamp_millis());
+        let last_seen_at = chrono::DateTime::parse_from_rfc3339(&item.state.last_seen_at)
+            .map_or(i64::MIN, |at| at.timestamp_millis());
+        retries.push((retry_at, last_seen_at, id.clone(), item.leg.clone()));
+    }
+    if supply_state_changed {
+        persist(root, st, budget)?;
+    }
+    retries.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+    for (_, _, _, leg) in retries
+        .into_iter()
+        .take(UPDATE_COLD_RETRY_MAX)
+        .take(if recheck_paused { 0 } else { usize::MAX })
+    {
+        let complete =
+            one(root, st, &leg, executor, budget, policy).await? == Disposition::Settled(true);
+        let id = key(&leg);
+        if complete && current.contains(&id) {
+            if !st.journal.settled.get(&id).copied().unwrap_or(false) {
+                st.done += 1;
+            }
+            if st.journal.campaign == st.campaign_id {
+                st.journal.settled.insert(id, true);
+            }
+            persist(root, st, budget)?;
+        }
+        if !complete
+            && (budget.exhausted()
+                || !policy.permits(StdDuration::ZERO)
+                || st.stopped_because == "provider_breaker")
+        {
+            break;
+        }
+    }
+    let parallel = !recheck_paused && executor.fork().is_some() && st.stopped_because.is_empty();
+    if parallel {
+        parallel_update::run(root, st, legs, executor, budget, policy).await?;
+    }
+    while !parallel
+        && !recheck_paused
+        && st.next_leg < legs.len()
+        && st.stopped_because != "provider_breaker"
+    {
+        let leg = normalized_legacy_leg(st, &legs[st.next_leg]);
+        // One-time compatibility for G's immutable manifests without per-leg keys.
+        st.current = key(&leg);
+        let disposition = one(root, st, &leg, executor, budget, policy).await?;
+        match disposition {
+            Disposition::Settled(complete) => {
+                st.done += usize::from(complete);
+                st.next_leg += 1;
+                st.legs_attempted = st.next_leg;
+                st.cursor = next_update_cursor(legs, st.next_leg, &st.cursor);
+                persist(root, st, budget)?;
+            }
+            _ => break,
+        }
+    }
+    st.running = false;
+    st.execution_settled = st.next_leg == legs.len() && st.regular_zero_rechecks.is_empty();
+    st.resume_pending = !st.execution_settled
+        || st.isolated.iter().any(|(id, item)| {
+            current.contains(id)
+                && !item.state.coverage_state.is_complete()
+                && (item.state.last_error_class == "generation_busy"
+                    || item.state.execution_state != Execution::Settled)
+        })
+        || st.inflight.as_ref().is_some_and(|item| {
+            current.contains(&key(&item.leg)) && !item.state.coverage_state.is_complete()
+        });
+    st.current.clear();
+    persist(root, st, budget)?;
+    st.coverage_complete = !legs.is_empty()
+        && st.execution_settled
+        && st.done == legs.len()
+        && st.unresolved_count == 0
+        && !st.boundary_plan.wait_calendar();
+    if st.execution_settled {
+        st.stopped_because = if st.boundary_plan.wait_calendar() {
+            "boundary_wait_calendar"
+        } else if st.coverage_complete {
+            "finished"
+        } else {
+            "partial_failures"
+        }
+        .into();
+    }
+    st.elapsed_seconds = chrono::DateTime::parse_from_rfc3339(&st.started_at)
+        .map(|at| Utc::now().timestamp() - at.timestamp())
+        .unwrap_or(0);
+    st.finished_at = Some(Utc::now().to_rfc3339());
+    persist(root, st, budget)
+}
+
+async fn supplement(_state: &EngineState, _leg: &UpdateLeg) -> Result<UpdatePeriodOutcome> {
+    anyhow::bail!("fallback_unsupported: US ingestion uses LS only")
+}
+
+// Historical KIS fixtures exercise read/provenance compatibility only. No production writer.
+#[cfg(test)]
+
+async fn seed_legacy_kis_fixture(
+    root: &str,
+    leg: &UpdateLeg,
+    envelope: &Value,
+) -> Result<UpdatePeriodOutcome> {
+    let _ledger_permit = crate::series_ledger_store::runtime_write_after_contention(root).await?;
+    let raw = envelope["raw_response"]
+        .as_str()
+        .ok_or_else(|| anyhow!("KIS raw_response missing"))?;
+    let hash = envelope["response_sha256"]
+        .as_str()
+        .ok_or_else(|| anyhow!("KIS response hash missing"))?;
+    anyhow::ensure!(
+        crate::candle_csv::sha(raw.as_bytes()) == hash,
+        "KIS response hash mismatch"
+    );
+    let request = &envelope["request"];
+    let gubn = match leg.period.as_str() {
+        "D" => "0",
+        "W" => "1",
+        "M" => "2",
+        _ => anyhow::bail!("fallback_unsupported"),
+    };
+    anyhow::ensure!(
+        request["method"] == "GET"
+            && request["tr_id"] == "HHDFS76240000"
+            && request["path"] == "/uapi/overseas-price/v1/quotations/dailyprice"
+            && request["query"]["MODP"] == "1"
+            && request["query"]["GUBN"] == gubn
+            && request["query"]["EXCD"] == leg.symbol.exchange
+            && request["query"]["SYMB"] == leg.symbol.symbol
+            && request["query"]["BYMD"] == leg.target_date.replace('-', ""),
+        "KIS approved tuple mismatch"
+    );
+    let payload: Value = serde_json::from_str(raw)?;
+    anyhow::ensure!(payload["rt_cd"] == "0", "KIS provider response failed");
+    let rows = payload["output2"]
+        .as_array()
+        .ok_or_else(|| anyhow!("KIS output2 missing"))?;
+    let mut bars = vec![];
+    for row in rows {
+        let date = NaiveDate::parse_from_str(
+            row["xymd"]
+                .as_str()
+                .ok_or_else(|| anyhow!("KIS xymd missing"))?,
+            "%Y%m%d",
+        )?;
+        if leg.completion.is_none() && date.to_string() != leg.target_date {
+            continue;
+        }
+        let number = |key: &str| -> Result<f64> {
+            row[key]
+                .as_str()
+                .ok_or_else(|| anyhow!("KIS {key} missing"))?
+                .parse()
+                .map_err(Into::into)
+        };
+        bars.push(Candle::new(
+            date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+            number("open")?,
+            number("high")?,
+            number("low")?,
+            number("clos")?,
+            number("tvol")?,
+        ));
+    }
+    if let Some(plan) = &leg.completion {
+        plan.retain(&leg.period, &mut bars);
+        period_completion::check_supplement(root, leg, &bars)?;
+    } else {
+        anyhow::ensure!(bars.len() == 1, "KIS target row missing or duplicated");
+    }
+    let proof = crate::candle_ingestion::ProviderProof {
+        provider: "kis".into(),
+        endpoint_tr: "HHDFS76240000".into(),
+        request_date_start: leg.target_date.replace('-', ""),
+        request_date_end: leg.target_date.replace('-', ""),
+        request_hash: crate::candle_csv::sha(serde_json::to_string(request)?.as_bytes()),
+        response_hash: hash.into(),
+        raw_response: raw.into(),
+        http_status: 200,
+        end_proof: Some(crate::candle_ingestion::EndProof::RequestedRangeCovered {
+            required_start_date: leg.target_date.replace('-', ""),
+            oldest_page_date: leg.target_date.replace('-', ""),
+        }),
+        ..Default::default()
+    };
+    crate::candle_provenance::capture(proof);
+    let stored_rows = merge_write_source(
+        root,
+        &leg.period,
+        &leg.symbol.symbol,
+        &bars,
+        "kis:HHDFS76240000",
+        true,
+    )
+    .await?;
+    let proof_ids = if let Some(plan) = &leg.completion {
+        period_completion::complete(root, &leg.symbol.symbol, &leg.period, plan)?
+    } else {
+        committed_target_proofs(root, &leg.period, &leg.symbol.symbol, &leg.target_date)?
+    };
+    Ok(UpdatePeriodOutcome {
+        stored_rows,
+        proof_ids,
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    fn root(label: &str) -> String {
+        let path = std::env::temp_dir().join(format!(
+            "n7b-{label}-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path.to_str().unwrap().into()
+    }
+    pub(super) fn leg(i: usize) -> UpdateLeg {
+        UpdateLeg {
+            completion: None,
+            symbol: UsSymbol {
+                symbol: format!("C{i:02}"),
+                exchcd: "82".into(),
+                exchange: "NAS".into(),
+                active: false,
+                source: vec!["fixture".into()],
+                extra: BTreeMap::new(),
+            },
+            period: "D".into(),
+            tier: UpdateTier::Cold,
+            daily_back_days: 33,
+            target_date: "2026-09-04".into(),
+            bucket_id: "2026-09-04".into(),
+        }
+    }
+    fn weekend_leg(i: usize, period: &str) -> UpdateLeg {
+        let mut value = leg(i);
+        value.period = period.to_string();
+        value.bucket_id =
+            crate::weekend_period_queue::logical_bucket_id(period, &value.target_date);
+        value
+    }
+    fn weekend_inside() -> i64 {
+        use chrono::TimeZone as _;
+        chrono_tz::America::New_York
+            .with_ymd_and_hms(2026, 9, 4, 20, 10, 0)
+            .single()
+            .unwrap()
+            .with_timezone(&Utc)
+            .timestamp()
+    }
+    fn retry_descriptor(
+        leg: &UpdateLeg,
+        coverage_state: &str,
+        attempts_ls: u64,
+    ) -> crate::ingestion_coordinates::RetryDescriptor {
+        crate::ingestion_coordinates::RetryDescriptor {
+            owner: "us_incremental".into(),
+            campaign: "fixture-campaign".into(),
+            coordinate_id: format!("coord1:{}", "a".repeat(64)),
+            revision: format!("rev1:{}", "b".repeat(64)),
+            native_key: key(leg),
+            target_date: leg.target_date.clone(),
+            venue: "regular".into(),
+            symbol: leg.symbol.symbol.clone(),
+            timeframe: leg.period.clone(),
+            bucket_id: leg.bucket_id.clone(),
+            listing_exchange: Some(leg.symbol.exchange.clone()),
+            attempts_ls,
+            attempts_kis: 0,
+            not_before: Some("2026-09-12T00:00:00Z".into()),
+            execution_state: "settled".into(),
+            coverage_state: coverage_state.into(),
+            error_class: "provider_deterministic".into(),
+            request_binding: serde_json::json!({"state":"none","request_ids":[],"reason":"native_campaign_has_no_ectl_request"}),
+        }
+    }
+    fn isolated_state(leg: &UpdateLeg, coverage: Coverage, attempts_ls: u32) -> UsUpdateState {
+        let mut st = state();
+        let mut item = fresh(&st, leg);
+        item.state.execution_state = Execution::Settled;
+        item.state.coverage_state = coverage;
+        item.state.ls_attempts = attempts_ls;
+        item.state.next_retry_at = Some("2026-09-12T00:00:00Z".into());
+        st.isolated.insert(key(leg), item);
+        st
+    }
+    fn supply_leg() -> UpdateLeg {
+        let mut value = leg(0);
+        value.symbol.symbol = "NFLX".into();
+        value.period = "1m".into();
+        value.target_date = "2026-08-06".into();
+        value.bucket_id = value.target_date.clone();
+        value
+    }
+    fn isolated_supply_state(leg: &UpdateLeg) -> UsUpdateState {
+        let mut st = isolated_state(leg, Coverage::MissingTerminal, 2);
+        st.isolated.get_mut(&key(leg)).unwrap().state.was_isolated = true;
+        st
+    }
+    async fn seed_supply_day(root: &str, extra_missing: Option<i64>) {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 8, 6).unwrap();
+        let start = crate::us_session::local_naive_to_epoch(
+            date.pred_opt().unwrap().and_hms_opt(20, 0, 0).unwrap(),
+        );
+        let end = crate::us_session::local_naive_to_epoch(date.and_hms_opt(20, 0, 0).unwrap());
+        assert_eq!(crate::us_session::at(start).trading_date, "2026-08-06");
+        assert_eq!(crate::us_session::at(end - 60).trading_date, "2026-08-06");
+        assert_eq!(crate::us_session::at(end).trading_date, "2026-08-07");
+        let policy =
+            crate::provider_minute_cache::supply_windows("LS", "g3203", "NFLX", "1m", "2026-08-06")
+                [0];
+        let rows: Vec<_> = (start..end)
+            .step_by(60)
+            .filter(|ts| !(*ts >= policy.start_ts && *ts < policy.end_ts_exclusive))
+            .filter(|ts| Some(*ts) != extra_missing)
+            .map(|ts| crate::candle::Candle::new(ts, 100., 101., 99., 100., 1.))
+            .collect();
+        crate::us_candle_store::merge_write(root, "1m", "NFLX", &rows)
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn n15_e_seven_day_retry_skips_only_policy_missing_slots() {
+        let root = root("n15-e-policy-only-retry");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let leg = supply_leg();
+        seed_supply_day(&root, None).await;
+        let mut st = isolated_supply_state(&leg);
+        let mut executor = Fixture::default();
+        let disposition = one(
+            &root,
+            &mut st,
+            &leg,
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(disposition, Disposition::Settled(false));
+        assert!(executor.calls.is_empty());
+        let item = st.isolated.get(&key(&leg)).unwrap();
+        assert_eq!(item.state.execution_state, Execution::Settled);
+        assert_eq!(item.state.coverage_state, Coverage::MissingTerminal);
+        assert_eq!(item.state.ls_attempts, 2);
+        assert_eq!(item.supply_windows[0].state, "supply_unavailable");
+        assert_eq!(item.supply_windows[0].expected_slots, 119);
+        assert_eq!(item.supply_windows[0].missing_slots, 119);
+        assert!(item.state.next_retry_at.is_some());
+        run(
+            &root,
+            &mut st,
+            &[],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert!(executor.calls.is_empty());
+        assert_eq!(st.isolated.get(&key(&leg)).unwrap().state.ls_attempts, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn n15_e_seven_day_retry_keeps_date_leg_for_normal_missing_slot() {
+        let root = root("n15-e-normal-slot-retry");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let leg = supply_leg();
+        let extra_missing = crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260806", "170000");
+        seed_supply_day(&root, Some(extra_missing)).await;
+        let mut st = isolated_supply_state(&leg);
+        let mut executor = Fixture::default();
+        let disposition = one(
+            &root,
+            &mut st,
+            &leg,
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(disposition, Disposition::Settled(false));
+        assert_eq!(executor.calls, [("NFLX".into(), Provider::Ls)]);
+        let item = st.isolated.get(&key(&leg)).unwrap();
+        assert_eq!(item.state.coverage_state, Coverage::SupplyUnavailable);
+        assert_eq!(st.unresolved_count, 1);
+        assert_eq!(st.failed_cold.len(), 1);
+        assert_eq!(item.supply_windows[0].state, "supply_unavailable");
+        assert_eq!(item.supply_windows[0].expected_slots, 119);
+        assert_eq!(item.supply_windows[0].missing_slots, 119);
+        assert_eq!(leg.target_date, "2026-08-06");
+        assert_eq!(leg.bucket_id, "2026-08-06");
+        assert_eq!(
+            super::incremental_minute_bounds("20260807", &leg.target_date),
+            ("20260801".into(), "20260806".into())
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn n15_e_run_rechecks_durable_supply_recovery_without_current_legs() {
+        for walk_missing in [false, true] {
+            for new_observation in [false, true] {
+                let label = format!(
+                    "n15-e-run-supply-recovery-{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                );
+                let root = root(&label);
+                let _owner = crate::series_ledger_store::test_owner(&root);
+                let leg = supply_leg();
+                seed_supply_day(&root, None).await;
+                let before = supply_retry_plan(&root, &leg, &[]).unwrap().unwrap();
+                assert_eq!(
+                    before.missing_in_policy, 119,
+                    "walk_missing={walk_missing} new_observation={new_observation}"
+                );
+                let mut st = if walk_missing {
+                    state()
+                } else {
+                    isolated_supply_state(&leg)
+                };
+                let mut first = Fixture {
+                    walk_missing,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    one(
+                        &root,
+                        &mut st,
+                        &leg,
+                        &mut first,
+                        &mut RunBudget::new(20),
+                        &policy()
+                    )
+                    .await
+                    .unwrap(),
+                    Disposition::Settled(false),
+                    "walk_missing={walk_missing} new_observation={new_observation}"
+                );
+                let item = st.isolated.get(&key(&leg)).unwrap();
+                assert_eq!(
+                    item.state.coverage_state,
+                    if walk_missing {
+                        Coverage::SupplyUnavailable
+                    } else {
+                        Coverage::MissingTerminal
+                    }
+                );
+                assert!(item.state.next_retry_at.is_some());
+                assert_eq!(st.unresolved_count, 1);
+                let mut restored: UsUpdateState =
+                    serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap())
+                        .unwrap();
+                let mut retry = Fixture::default();
+                run(
+                    &root,
+                    &mut restored,
+                    &[],
+                    &mut retry,
+                    &mut RunBudget::new(20),
+                    &policy(),
+                )
+                .await
+                .unwrap();
+                assert!(
+                    retry.calls.is_empty(),
+                    "ordinary seven-day cycle must not send"
+                );
+                if new_observation {
+                    let policy_window = crate::provider_minute_cache::supply_windows(
+                        "LS",
+                        "g3203",
+                        "NFLX",
+                        "1m",
+                        "2026-08-06",
+                    )[0];
+                    crate::us_candle_store::merge_write(
+                        &root,
+                        "1m",
+                        "NFLX",
+                        &[crate::candle::Candle::new(
+                            policy_window.start_ts,
+                            100.,
+                            101.,
+                            99.,
+                            100.,
+                            1.,
+                        )],
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    restored
+                        .isolated
+                        .get_mut(&key(&leg))
+                        .unwrap()
+                        .supply_windows[0]
+                        .policy_revision = "prior-revision".into();
+                }
+                assert!(
+                    supply_retry_plan(
+                        &root,
+                        &leg,
+                        &restored.isolated.get(&key(&leg)).unwrap().supply_windows
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .changed_evidence
+                );
+                run(
+                    &root,
+                    &mut restored,
+                    &[],
+                    &mut retry,
+                    &mut RunBudget::new(20),
+                    &policy(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(retry.calls, [("NFLX".into(), Provider::Ls)]);
+                if let Some(recovered) = restored.isolated.get(&key(&leg)) {
+                    assert_eq!(
+                        recovered.state.coverage_state,
+                        if recovered.supply_windows.is_empty() {
+                            Coverage::CompleteLs
+                        } else {
+                            Coverage::SupplyUnavailable
+                        },
+                        "walk_missing={walk_missing} new_observation={new_observation}"
+                    );
+                } else {
+                    assert_eq!(
+                        restored.unresolved_count, 0,
+                        "walk_missing={walk_missing} new_observation={new_observation}"
+                    );
+                }
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+    #[tokio::test]
+    async fn n15_e_removed_policy_window_retries_once_then_resolves_or_keeps_deadline() {
+        for fail in [false, true] {
+            let root = root("n15-e-removed-policy-window");
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            // The current artifact has no AAPL window. Model an older artifact
+            // that did by keeping its persisted 119-slot evidence at restart.
+            seed_supply_day(&root, None).await;
+            let mut old = supply_retry_plan(&root, &supply_leg(), &[])
+                .unwrap()
+                .unwrap()
+                .windows;
+            assert_eq!(old[0].missing_slots, 119);
+            old[0].id = "retired-aapl-window".into();
+            old[0].policy_revision = "retired-policy-revision".into();
+            let mut leg = supply_leg();
+            leg.symbol.symbol = "AAPL".into();
+            assert!(supply_retry_plan(&root, &leg, &old).unwrap().is_none());
+            let mut st = isolated_supply_state(&leg);
+            let item = st.isolated.get_mut(&key(&leg)).unwrap();
+            item.supply_windows = old;
+            item.state.coverage_state = Coverage::SupplyUnavailable;
+            item.state.next_retry_at = Some("2099-09-12T00:00:00Z".into());
+            persist(&root, &mut st, &RunBudget::new(20)).unwrap();
+            let mut restored: UsUpdateState =
+                serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
+            let mut executor = Fixture {
+                fail_symbol: fail.then(|| "AAPL".into()),
+                ..Default::default()
+            };
+            run(
+                &root,
+                &mut restored,
+                &[],
+                &mut executor,
+                &mut RunBudget::new(20),
+                &policy(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                !executor.calls.is_empty(),
+                "policy removal reopens before seven days"
+            );
+            let item = restored.isolated.get(&key(&leg)).unwrap();
+            assert!(item.supply_windows.is_empty());
+            if fail {
+                assert_eq!(item.state.coverage_state, Coverage::FallbackUnsupported);
+                assert!(item.state.next_retry_at.as_deref().is_some_and(|at| {
+                    chrono::DateTime::parse_from_rfc3339(at)
+                        .unwrap()
+                        .timestamp()
+                        > Utc::now().timestamp() + 6 * 86400
+                }));
+            } else {
+                assert_eq!(item.state.coverage_state, Coverage::CompleteLs);
+                assert_eq!(restored.unresolved_count, 0);
+                let sends = executor.calls.len();
+                run(
+                    &root,
+                    &mut restored,
+                    &[],
+                    &mut executor,
+                    &mut RunBudget::new(20),
+                    &policy(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    executor.calls.len(),
+                    sends,
+                    "completed coordinate must not resend"
+                );
+            }
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn n15_e_policy_revision_or_observation_reopens_settled_retry() {
+        for new_observation in [false, true] {
+            let root = root("n15-e-revision-or-observation");
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let leg = supply_leg();
+            seed_supply_day(&root, None).await;
+            let mut st = isolated_supply_state(&leg);
+            let mut executor = Fixture::default();
+            let _ = one(
+                &root,
+                &mut st,
+                &leg,
+                &mut executor,
+                &mut RunBudget::new(20),
+                &policy(),
+            )
+            .await
+            .unwrap();
+            if new_observation {
+                crate::us_candle_store::merge_write(
+                    &root,
+                    "1m",
+                    "NFLX",
+                    &[crate::candle::Candle::new(
+                        1786053600, 100., 101., 99., 100., 1.,
+                    )],
+                )
+                .await
+                .unwrap();
+            } else {
+                st.isolated.get_mut(&key(&leg)).unwrap().supply_windows[0].policy_revision =
+                    "previous-revision".into();
+            }
+            let disposition = one(
+                &root,
+                &mut st,
+                &leg,
+                &mut executor,
+                &mut RunBudget::new(20),
+                &policy(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(disposition, Disposition::Settled(new_observation));
+            assert_eq!(executor.calls, [("NFLX".into(), Provider::Ls)]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    pub(super) fn policy() -> Policy {
+        Policy {
+            deadline: None,
+            delays: [StdDuration::ZERO; 2],
+        }
+    }
+    #[derive(Default)]
+    struct Fixture {
+        calls: Vec<(String, Provider)>,
+        called_buckets: Vec<String>,
+        bad_odd: bool,
+        fail_symbol: Option<String>,
+        busy_symbol: Option<String>,
+        busy_all: bool,
+        weekend_root: Option<String>,
+        weekend_now: Option<i64>,
+        expect_resumed_queue: Option<String>,
+        windowed_sends: Vec<String>,
+        global: bool,
+        empty: bool,
+        walk_missing: bool,
+        physical_caps: Vec<(Provider, Option<u8>)>,
+    }
+    impl Executor for Fixture {
+        fn execute<'a>(
+            &'a mut self,
+            leg: &'a UpdateLeg,
+            provider: Provider,
+            budget: &'a mut RunBudget,
+            max_physical_attempts: Option<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<UpdatePeriodOutcome>> + Send + 'a>> {
+            self.calls.push((leg.symbol.symbol.clone(), provider));
+            self.called_buckets.push(leg.bucket_id.clone());
+            self.physical_caps.push((provider, max_physical_attempts));
+            budget.spend_calls(1);
+            if let Some(root) = self.expect_resumed_queue.as_deref() {
+                let queue = crate::weekend_period_queue::WeekendPeriodQueue::open(root).unwrap();
+                let item = queue
+                    .snapshot()
+                    .into_iter()
+                    .find(|item| item.key.symbol == leg.symbol.symbol)
+                    .expect("retry queue coordinate");
+                assert_eq!(
+                    item.state,
+                    crate::weekend_period_queue::PeriodQueueState::Queued,
+                    "isolated carry coordinate must reopen before provider execution"
+                );
+            }
+            let admission = match self.weekend_root.as_deref() {
+                Some(root) => crate::weekend_period_queue::admit_confirmed_period_at(
+                    root,
+                    "us",
+                    &leg.symbol.exchange,
+                    &leg.symbol.symbol,
+                    &leg.period,
+                    &leg.bucket_id,
+                    &leg.target_date,
+                    None,
+                    "America/New_York:test",
+                    "fixture",
+                    "",
+                    "test",
+                    crate::weekend_period_queue::WeekendTransportCapability {
+                        signed_start_end_window: true,
+                    },
+                    self.weekend_now.unwrap_or_else(weekend_inside),
+                )
+                .map(|_| ()),
+                None => Ok(()),
+            };
+            if self.weekend_root.is_some() && admission.is_ok() {
+                self.windowed_sends.push(leg.symbol.symbol.clone());
+            }
+            let bad = self.bad_odd && leg.symbol.symbol[1..].parse::<usize>().unwrap() % 2 == 1
+                || self.fail_symbol.as_deref() == Some(leg.symbol.symbol.as_str());
+            let busy =
+                self.busy_all || self.busy_symbol.as_deref() == Some(leg.symbol.symbol.as_str());
+            let global = self.global;
+            let empty = self.empty;
+            let walk_missing = self.walk_missing;
+            Box::pin(async move {
+                admission?;
+                if busy {
+                    return Err(
+                        anyhow::Error::new(crate::series_ledger_store::StoreError::new(
+                            crate::series_ledger_store::ErrorKind::GenerationBusy,
+                            "market calendar changed during replay",
+                        ))
+                        .context("calendar projection for coordinate"),
+                    );
+                }
+                if global {
+                    anyhow::bail!("LS credentials absent");
+                }
+                if bad {
+                    anyhow::bail!("nonpositive price fixture");
+                }
+                if empty {
+                    return Ok(UpdatePeriodOutcome::default());
+                }
+                if walk_missing {
+                    anyhow::bail!("target minute walk missing or incomplete");
+                }
+                Ok(UpdatePeriodOutcome {
+                    stored_rows: 1,
+                    proof_ids: vec!["fixture-committed-target".into()],
+                    ..Default::default()
+                })
+            })
+        }
+    }
+    fn state() -> UsUpdateState {
+        UsUpdateState {
+            campaign_id: "fixture-campaign".into(),
+            target_date: "2026-09-04".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn m2_storage_admission_preserves_state_and_sends_no_provider_retry() {
+        let root = root("m2-storage-pending");
+        let owner = crate::series_ledger_store::test_owner(&root);
+        owner.block_startup_writes("synthetic startup EIO: original cause".into());
+        let mut st = state();
+        let before = serde_json::to_value(&st).unwrap();
+        let mut executor = Fixture::default();
+        let error = run(
+            &root,
+            &mut st,
+            &[leg(0)],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap_err();
+        let source = error
+            .downcast_ref::<crate::series_ledger_store::StoreError>()
+            .unwrap();
+        assert_eq!(
+            source.kind,
+            crate::series_ledger_store::ErrorKind::StorageUnavailable
+        );
+        assert!(source
+            .detail
+            .contains("synthetic startup EIO: original cause"));
+        assert_eq!(before, serde_json::to_value(&st).unwrap());
+        assert!(executor.calls.is_empty());
+        assert!(!update_state_path(&root).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eleven_isolated_failures_do_not_pin_later_successes_or_claim_coverage() {
+        let root = root("eleven");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let legs: Vec<_> = (0..23).map(leg).collect();
+        let mut st = state();
+        let mut executor = Fixture {
+            bad_odd: true,
+            ..Default::default()
+        };
+        run(
+            &root,
+            &mut st,
+            &legs,
+            &mut executor,
+            &mut RunBudget::new(200),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st.cursor, "C22");
+        assert_eq!(st.next_leg, 23);
+        assert_eq!(st.done, 12);
+        assert_eq!(st.unresolved_count, 11);
+        assert_eq!(st.isolated.len(), 11);
+        assert!(st.execution_settled);
+        assert!(!st.coverage_complete);
+        assert_eq!(executor.calls.len(), 12 + 11 * 2);
+        assert!(st.isolated.values().all(|i| i.state.ls_attempts == 2
+            && i.state.kis_attempts == 0
+            && i.state.was_isolated));
+        let loaded = current_update_state(&root);
+        assert_eq!(loaded.cursor, "C22");
+        assert_eq!(loaded.unresolved_count, 11);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn n14_d_cal0i_terminal_isolation_does_not_pin_next_symbol_or_create_queue() {
+        let root = root("cal0i-terminal");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let legs = [weekend_leg(0, "W"), weekend_leg(1, "W")];
+        let mut st = state();
+        let mut executor = Fixture {
+            fail_symbol: Some(legs[0].symbol.symbol.clone()),
+            weekend_root: Some(root.clone()),
+            ..Default::default()
+        };
+        run(
+            &root,
+            &mut st,
+            &legs,
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((st.next_leg, st.done), (2, 1));
+        assert_eq!(
+            st.isolated[&key(&legs[0])].state.coverage_state,
+            Coverage::FallbackUnsupported
+        );
+        assert_eq!(executor.calls.len(), 3); // two LS failures, then healthy LS peer
+        assert!(executor.calls.iter().all(|(_, p)| *p == Provider::Ls));
+        assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(&root)
+            .unwrap()
+            .snapshot()
+            .is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn calreplay_busy_isolates_only_first_coordinate_without_kis() {
+        let root = root("calreplay-busy-isolation");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let legs = vec![leg(0), leg(1)];
+        let mut st = state();
+        let mut executor = Fixture {
+            busy_symbol: Some("C00".into()),
+            ..Default::default()
+        };
+        let mut budget = RunBudget::new(20);
+        run(&root, &mut st, &legs, &mut executor, &mut budget, &policy())
+            .await
+            .unwrap();
+        assert_eq!(
+            executor.calls,
+            [("C00".into(), Provider::Ls), ("C01".into(), Provider::Ls)]
+        );
+        assert_eq!(st.next_leg, 2);
+        let busy = st.isolated.get(&key(&legs[0])).unwrap();
+        assert_eq!(busy.state.last_error_class, "generation_busy");
+        assert_eq!(busy.state.coverage_state, Coverage::MissingRetryable);
+        assert_eq!(busy.state.ls_attempts, 1);
+        assert_eq!(busy.state.kis_attempts, 0);
+        assert!(busy.state.next_retry_at.is_some());
+        assert_eq!(busy.busy_retry_count, 1);
+        assert_eq!(budget.used, 2);
+        let mut st: UsUpdateState =
+            serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
+        st.isolated
+            .get_mut(&key(&legs[0]))
+            .unwrap()
+            .state
+            .next_retry_at = Some("2020-01-01T00:00:00Z".into());
+        st.next_leg = 0;
+        st.target_date = "2026-09-08".into();
+        let mut next_leg = leg(1);
+        next_leg.target_date = st.target_date.clone();
+        next_leg.bucket_id = st.target_date.clone();
+        executor.busy_symbol = None;
+        run(
+            &root,
+            &mut st,
+            &[next_leg],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(executor.calls[2], ("C00".into(), Provider::Ls));
+        assert_eq!(executor.called_buckets[2], "2026-09-04");
+        assert_eq!(executor.calls[3], ("C01".into(), Provider::Ls));
+        assert_eq!(executor.called_buckets[3], "2026-09-08");
+        assert_eq!(st.unresolved_count, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn calreplay_busy_carry_yields_budget_to_current_leg_and_recovers() {
+        let root = root("calreplay-busy-carry-budget");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let assert_backoff = |st: &UsUpdateState, count: u32, seconds: i64| {
+            let busy = st.isolated.get(&key(&leg(0))).unwrap();
+            assert_eq!(busy.busy_retry_count, count);
+            let retry =
+                chrono::DateTime::parse_from_rfc3339(busy.state.next_retry_at.as_deref().unwrap())
+                    .unwrap();
+            let attempted = chrono::DateTime::parse_from_rfc3339(&busy.state.last_seen_at).unwrap();
+            let delta_ms = (retry - attempted).num_milliseconds();
+            assert!(
+                (seconds * 1000 - 1000..=seconds * 1000 + 1000).contains(&delta_ms),
+                "Busy retry {count}: expected {seconds}s, got {delta_ms}ms"
+            );
+        };
+        let mut st = state();
+        let mut executor = Fixture {
+            busy_symbol: Some("C00".into()),
+            ..Default::default()
+        };
+        run(
+            &root,
+            &mut st,
+            &[leg(0)],
+            &mut executor,
+            &mut RunBudget::new(1),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        let mut st: UsUpdateState =
+            serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
+        assert_backoff(&st, 1, 1);
+        st.next_leg = 0;
+        st.target_date = "2026-09-08".into();
+        let mut current = leg(1);
+        current.target_date = st.target_date.clone();
+        current.bucket_id = current.target_date.clone();
+        // Make the carry due once, then withhold it so the next one-call run
+        // must spend its budget on the current coordinate, regardless of load.
+        st.isolated
+            .get_mut(&key(&leg(0)))
+            .unwrap()
+            .state
+            .next_retry_at = Some("2020-01-01T00:00:00Z".into());
+        run(
+            &root,
+            &mut st,
+            &[current.clone()],
+            &mut executor,
+            &mut RunBudget::new(1),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st.next_leg, 0);
+        assert_backoff(&st, 2, 2);
+        st.isolated
+            .get_mut(&key(&leg(0)))
+            .unwrap()
+            .state
+            .next_retry_at = Some("2099-01-01T00:00:00Z".into());
+        run(
+            &root,
+            &mut st,
+            &[current.clone()],
+            &mut executor,
+            &mut RunBudget::new(1),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st.next_leg, 1, "C01 must run despite repeated C00 Busy");
+        assert!(executor.calls.iter().any(|call| call.0 == "C01"));
+        assert_eq!(st.isolated.get(&key(&leg(0))).unwrap().busy_retry_count, 2);
+        // Remaining backoff samples inject admission contention, not fake
+        // provider sends that exhaust the finite LS/KIS attempt allowance.
+        let sent_before_admission_wait = executor.calls.len();
+        let carry = leg(0);
+        let retry_policy = policy();
+        for count in 3..=12 {
+            let guard = _owner.parse.lock().unwrap();
+            let mut budget = RunBudget::new(1);
+            let (result, ()) = tokio::join!(
+                one(
+                    &root,
+                    &mut st,
+                    &carry,
+                    &mut executor,
+                    &mut budget,
+                    &retry_policy
+                ),
+                async move {
+                    tokio::time::sleep(StdDuration::from_millis(650)).await;
+                    drop(guard);
+                }
+            );
+            assert_eq!(result.unwrap(), Disposition::Settled(false));
+            assert_eq!((budget.used, budget.remaining), (0, 1));
+            assert_eq!(executor.calls.len(), sent_before_admission_wait);
+            assert_backoff(&st, count, (1_i64 << (count - 1).min(9)).min(300));
+            let busy = &st.isolated[&key(&leg(0))];
+            assert_eq!((busy.state.ls_attempts, busy.state.kis_attempts), (2, 0));
+        }
+        st.isolated
+            .get_mut(&key(&leg(0)))
+            .unwrap()
+            .state
+            .next_retry_at = Some("2020-01-01T00:00:00Z".into());
+        executor.busy_symbol = None;
+        run(
+            &root,
+            &mut st,
+            &[current],
+            &mut executor,
+            &mut RunBudget::new(1),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(executor.calls.len(), sent_before_admission_wait);
+        assert!(executor.calls.iter().all(|(_, p)| *p == Provider::Ls));
+        assert_eq!(
+            st.isolated[&key(&leg(0))].state.coverage_state,
+            Coverage::FallbackUnsupported
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn calreplay_due_carry_after_first_64_eventually_runs() {
+        let root = root("calreplay-carry-fairness");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let mut st = state();
+        for i in 0..65 {
+            let candidate = leg(i);
+            let mut item = fresh(&st, &candidate);
+            item.state.execution_state = Execution::Settled;
+            item.state.coverage_state = Coverage::MissingRetryable;
+            item.state.was_isolated = true;
+            item.state.last_error_class = "generation_busy".into();
+            item.state.next_retry_at = Some("2020-01-01T00:00:00Z".into());
+            st.isolated.insert(key(&candidate), item);
+        }
+        let mut executor = Fixture {
+            busy_all: true,
+            ..Default::default()
+        };
+        for _ in 0..65 {
+            run(
+                &root,
+                &mut st,
+                &[],
+                &mut executor,
+                &mut RunBudget::new(1),
+                &policy(),
+            )
+            .await
+            .unwrap();
+            if executor.calls.iter().any(|call| call.0 == "C64") {
+                break;
+            }
+        }
+        assert!(executor.calls.iter().any(|call| call.0 == "C64"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn calreplay_legacy_current_leg_is_not_sent_twice_with_carry() {
+        let root = root("calreplay-legacy-current-dedup");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let mut st = state();
+        let normalized = leg(0);
+        let mut item = fresh(&st, &normalized);
+        item.state.execution_state = Execution::Settled;
+        item.state.coverage_state = Coverage::MissingRetryable;
+        item.state.was_isolated = true;
+        item.state.last_error_class = "generation_busy".into();
+        item.state.next_retry_at = Some("2020-01-01T00:00:00Z".into());
+        st.isolated.insert(key(&normalized), item);
+        persist(&root, &mut st, &RunBudget::new(20)).unwrap();
+        let mut st: UsUpdateState =
+            serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
+        let mut legacy = normalized.clone();
+        legacy.target_date.clear();
+        legacy.bucket_id.clear();
+        let mut executor = Fixture {
+            busy_symbol: Some("C00".into()),
+            ..Default::default()
+        };
+        run(
+            &root,
+            &mut st,
+            &[legacy],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(executor.calls, [("C00".into(), Provider::Ls)]);
+        assert_eq!(executor.called_buckets, [normalized.bucket_id]);
+        assert_eq!(st.next_leg, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn n14_d_cal0i_deferred_period_resumes_its_own_checkpoint() {
+        let root = root("cal0i-deferred");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let leg = weekend_leg(0, "W");
+        let mut st = state();
+        st.period_only = true;
+        let mut executor = Fixture::default();
+        let mut budget = RunBudget::new(1);
+        budget.spend_calls(1);
+        assert_eq!(
+            one(&root, &mut st, &leg, &mut executor, &mut budget, &policy())
+                .await
+                .unwrap(),
+            Disposition::Deferred
+        );
+        assert!(executor.calls.is_empty());
+        assert!(!update_state_path(&root).exists());
+        let mut restored = period_update_state(&root);
+        assert!(restored.inflight.is_some());
+        assert_eq!(
+            one(
+                &root,
+                &mut restored,
+                &leg,
+                &mut executor,
+                &mut RunBudget::new(20),
+                &policy()
+            )
+            .await
+            .unwrap(),
+            Disposition::Settled(true)
+        );
+        assert_eq!(executor.calls.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn n14_d_cal0i_isolated_coordinate_recovers_explicitly_without_queue() {
+        let root = root("cal0i-recover");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let leg = weekend_leg(0, "W");
+        let mut st = isolated_state(&leg, Coverage::MissingTerminal, 2);
+        st.isolated.get_mut(&key(&leg)).unwrap().state.next_retry_at = None;
+        st.isolated.get_mut(&key(&leg)).unwrap().state.was_isolated = true;
+        let mut executor = Fixture::default();
+        assert_eq!(
+            one(
+                &root,
+                &mut st,
+                &leg,
+                &mut executor,
+                &mut RunBudget::new(20),
+                &policy()
+            )
+            .await
+            .unwrap(),
+            Disposition::Settled(true)
+        );
+        assert_eq!(executor.calls.len(), 1);
+        assert!(st.isolated[&key(&leg)].state.coverage_state.is_complete());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn n14_d_cal0i_manual_period_uses_daily_window_not_next_weekend() {
+        let leg = weekend_leg(0, "W");
+        let mut descriptor = retry_descriptor(&leg, "missing_terminal", 2);
+        descriptor.not_before = None;
+        let at = chrono::DateTime::parse_from_rfc3339("2026-09-28T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (next, _) = super::manual_retry_window(&descriptor, at).unwrap();
+        assert_eq!(next.as_deref(), Some("2026-09-28T19:00:00+00:00"));
+    }
+
+    #[tokio::test]
+    async fn n14_d_cal0i_manual_y_retry_grants_one_ls_send_after_restart() {
+        for succeeds in [true, false] {
+            let root = root(if succeeds {
+                "cal0i-y-ok"
+            } else {
+                "cal0i-y-fail"
+            });
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let leg = weekend_leg(0, "Y");
+            let mut st = isolated_state(&leg, Coverage::FallbackUnsupported, 3);
+            let item = st.isolated.get_mut(&key(&leg)).unwrap();
+            item.state.next_retry_at = None;
+            item.state.manual_retry_id = Some("retry-y".into());
+            item.state.manual_retry_ls_budget = 1;
+            item.state.manual_retry_ls_remaining = Some(1);
+            item.state.manual_retry_kis_remaining = Some(3);
+            item.state.manual_retry_total_remaining = Some(4);
+            persist(&root, &mut st, &RunBudget::new(27)).unwrap();
+            let mut st = current_update_state(&root);
+            let mut executor = Fixture {
+                fail_symbol: (!succeeds).then(|| leg.symbol.symbol.clone()),
+                ..Default::default()
+            };
+            let disposition = one_with_cycle_reset(
+                &root,
+                &mut st,
+                &leg,
+                &mut executor,
+                &mut RunBudget::new(27),
+                &policy(),
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(disposition, Disposition::Settled(succeeds));
+            assert_eq!(executor.physical_caps, [(Provider::Ls, Some(1))]);
+            if !succeeds {
+                let failed = &st.isolated[&key(&leg)];
+                assert_eq!(failed.state.coverage_state, Coverage::FallbackUnsupported);
+                assert_eq!(failed.state.manual_retry_ls_budget, 0);
+            }
+            assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(&root)
+                .unwrap()
+                .snapshot()
+                .is_empty());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn n7s9_stage2_manual_command_reserves_provider_and_total_physical_budgets() {
+        let root = root("manual-physical-budgets");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let leg = leg(7);
+        let mut st = state();
+        let mut item = fresh(&st, &leg);
+        item.state.manual_retry_id = Some("retry-budget".into());
+        item.state.manual_retry_ls_remaining = Some(24);
+        item.state.manual_retry_kis_remaining = Some(3);
+        item.state.manual_retry_total_remaining = Some(27);
+        st.isolated.insert(key(&leg), item);
+        let mut executor = Fixture {
+            fail_symbol: Some(leg.symbol.symbol.clone()),
+            ..Default::default()
+        };
+        let _ = one_with_cycle_reset(
+            &root,
+            &mut st,
+            &leg,
+            &mut executor,
+            &mut RunBudget::new(27),
+            &policy(),
+            true,
+        )
+        .await
+        .unwrap();
+        let active = st
+            .inflight
+            .as_ref()
+            .or_else(|| st.isolated.get(&key(&leg)))
+            .unwrap();
+        let ls_reserved: u8 = executor
+            .physical_caps
+            .iter()
+            .filter(|(provider, _)| *provider == Provider::Ls)
+            .filter_map(|(_, cap)| *cap)
+            .sum();
+        let kis_calls = executor
+            .physical_caps
+            .iter()
+            .filter(|(provider, _)| *provider == Provider::Kis)
+            .count() as u8;
+        assert!(ls_reserved <= 24);
+        assert!(kis_calls <= 3);
+        assert!(ls_reserved + kis_calls <= 27);
+        assert_eq!(
+            active.state.manual_retry_ls_remaining,
+            Some(24 - ls_reserved)
+        );
+        assert_eq!(active.state.manual_retry_kis_remaining, Some(3 - kis_calls));
+        assert_eq!(
+            active.state.manual_retry_total_remaining,
+            Some(27 - ls_reserved - kis_calls)
+        );
+        let encoded = serde_json::to_string(&st).unwrap();
+        let reopened: UsUpdateState = serde_json::from_str(&encoded).unwrap();
+        let recovered = reopened
+            .inflight
+            .as_ref()
+            .or_else(|| reopened.isolated.get(&key(&leg)))
+            .unwrap();
+        assert_eq!(
+            recovered.state.manual_retry_total_remaining,
+            active.state.manual_retry_total_remaining
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn budget_cut_resumes_unsent_legs_without_repeating_completed_members() {
+        let root = root("resume");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let legs: Vec<_> = (0..4).map(leg).collect();
+        let mut st = state();
+        let mut executor = Fixture::default();
+        run(
+            &root,
+            &mut st,
+            &legs,
+            &mut executor,
+            &mut RunBudget::new(2),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st.cursor, "C01");
+        assert_eq!(st.next_leg, 2);
+        assert!(st.resume_pending);
+        assert!(!st.coverage_complete);
+        assert_eq!(st.inflight.as_ref().unwrap().state.ls_attempts, 0);
+        let mut loaded = current_update_state(&root);
+        executor.calls.clear();
+        run(
+            &root,
+            &mut loaded,
+            &legs,
+            &mut executor,
+            &mut RunBudget::new(10),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            executor
+                .calls
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .collect::<Vec<_>>(),
+            ["C02", "C03"]
+        );
+        assert_eq!(loaded.cursor, "C03");
+        assert!(loaded.coverage_complete);
+        assert!(!loaded.resume_pending);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_global_breaker_does_not_fan_out_to_kis_or_consume_unsent_attempts() {
+        let root = root("global");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let legs: Vec<_> = (0..4).map(leg).collect();
+        let mut st = state();
+        let mut executor = Fixture {
+            global: true,
+            ..Default::default()
+        };
+        run(
+            &root,
+            &mut st,
+            &legs,
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(executor.calls, [("C00".into(), Provider::Ls)]);
+        assert!(st.cursor.is_empty());
+        assert_eq!(st.next_leg, 0);
+        assert_eq!(st.isolated.len(), 1);
+        assert_eq!(st.isolated.values().next().unwrap().state.ls_attempts, 1);
+        assert_eq!(st.stopped_because, "provider_breaker");
+        assert!(!st.coverage_complete);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsupported_year_and_minute_isolation_sends_no_kis_and_never_completes() {
+        let root = root("unsupported");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let mut st = state();
+        let mut executor = Fixture {
+            bad_odd: true,
+            ..Default::default()
+        };
+        let mut year = leg(1);
+        year.period = "Y".into();
+        year.bucket_id = "2026".into();
+        year.tier = UpdateTier::BoundaryCold;
+        let mut minute = leg(3);
+        minute.period = "1m".into();
+        minute.tier = UpdateTier::Hot;
+        run(
+            &root,
+            &mut st,
+            &[year, minute],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(executor.calls.len(), 4);
+        assert!(executor.calls.iter().all(|(_, p)| *p == Provider::Ls));
+        assert!(st
+            .isolated
+            .values()
+            .all(|i| i.state.coverage_state == Coverage::FallbackUnsupported));
+        assert!(!st.coverage_complete);
+        assert_eq!(st.unresolved_count, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn window_and_checkpoint_failure_stop_before_any_transport() {
+        let root = root("window");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let mut st = state();
+        let mut executor = Fixture::default();
+        let closed = Policy {
+            deadline: Some(Instant::now()),
+            delays: [StdDuration::ZERO; 2],
+        };
+        run(
+            &root,
+            &mut st,
+            &[leg(0)],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &closed,
+        )
+        .await
+        .unwrap();
+        assert!(executor.calls.is_empty());
+        assert!(st.resume_pending);
+        assert_eq!(st.stopped_because, "window_exceeded");
+        let blocked = Path::new(&root).join("file");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        assert!(run(
+            blocked.to_str().unwrap(),
+            &mut state(),
+            &[leg(0)],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy()
+        )
+        .await
+        .is_err());
+        assert!(executor.calls.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_success_is_isolated_and_old_failed_bucket_retries_independently() {
+        let root = root("empty-retry");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let mut st = state();
+        let mut executor = Fixture {
+            empty: true,
+            ..Default::default()
+        };
+        run(
+            &root,
+            &mut st,
+            &[leg(0)],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert!(!st.coverage_complete);
+        assert_eq!(st.done, 0);
+        assert_eq!(st.unresolved_count, 1);
+        for item in st.isolated.values_mut() {
+            item.state.next_retry_at = Some("2020-01-01T00:00:00Z".into());
+        }
+        st.next_leg = 0;
+        st.done = 0;
+        executor.empty = false;
+        executor.calls.clear();
+        run(
+            &root,
+            &mut st,
+            &[leg(2)],
+            &mut executor,
+            &mut RunBudget::new(20),
+            &policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            executor
+                .calls
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .collect::<Vec<_>>(),
+            ["C00", "C02"]
+        );
+        assert_eq!(st.cursor, "C02");
+        assert_eq!(st.unresolved_count, 0);
+        assert!(st.coverage_complete);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    include!("us_candle_update/cal0_tests.rs");
+
+    fn envelope(leg: &UpdateLeg, close: &str) -> Value {
+        let raw = serde_json::to_string(&serde_json::json!({"rt_cd":"0","output2":[{
+            "xymd":"20260904","open":"100","high":"120","low":"90","clos":close,"tvol":"123"
+        }]}))
+        .unwrap();
+        serde_json::json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),
+            "request":{"method":"GET","path":"/uapi/overseas-price/v1/quotations/dailyprice","tr_id":"HHDFS76240000",
+                "query":{"AUTH":"","EXCD":"NAS","SYMB":leg.symbol.symbol,"GUBN":"0","BYMD":"20260904","MODP":"1"}}})
+    }
+    #[tokio::test]
+    async fn kis_target_rows_use_adjusted_provenance_and_wal_without_overwriting_ls() {
+        let root = root("kis-wal");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let l = leg(0);
+        let e = envelope(&l, "105");
+        let out = crate::candle_provenance::scope(seed_legacy_kis_fixture(&root, &l, &e))
+            .await
+            .unwrap();
+        assert_eq!(out.proof_ids.len(), 1);
+        let path = csv_path(&root, "D", &l.symbol.symbol);
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows[0].source, "kis");
+        assert_eq!(rows[0].price_basis, "adjusted");
+        let bar = rows[0].candle;
+        crate::candle_provenance::scope(async {
+            let raw = r#"{"g3204OutBlock1":[{"date":"20260904","open":"100","high":"120","low":"90","close":"105","volume":"123"}]}"#;
+            crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
+                provider:"ls".into(),endpoint_tr:"g3204".into(),raw_response:raw.into(),response_hash:crate::candle_csv::sha(raw.as_bytes()),
+                http_status:200,end_proof:Some(crate::candle_ingestion::EndProof::SinglePageContract),..Default::default()
+            });
+            merge_write(&root,"D",&l.symbol.symbol,&[bar]).await.unwrap();
+        }).await;
+        assert_eq!(crate::candle_csv::read(&path).unwrap()[0].source, "ls");
+        let before = std::fs::read(&path).unwrap();
+        let conflict = envelope(&l, "115");
+        let error = crate::candle_provenance::scope(seed_legacy_kis_fixture(&root, &l, &conflict))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("basis_mismatch"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut bad = e.clone();
+        bad["response_sha256"] = serde_json::json!("a".repeat(64));
+        assert!(
+            crate::candle_provenance::scope(seed_legacy_kis_fixture(&root, &l, &bad))
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[path = "us_candle_update/c0_tests.rs"]
+mod c0_tests;
+
+#[cfg(test)]
+#[path = "us_candle_store/cal0k_tests.rs"]
+mod cal0k_tests;

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mytradingdesk.local/contracts/n7s9-coordinate-evidence-v1.schema.json",
+  "title": "N7 expected coordinate evidence page v1",
+  "type": "object",
+  "required": ["schema_version", "population", "owner", "snapshot_campaign_id", "manifest_sha256", "snapshot_id", "snapshot_semantics", "snapshot_started_at", "observed_at", "target", "authority", "evidence_level", "projection_age_ms", "projection_stale", "total", "returned_count", "next_cursor", "counts", "rows"],
+  "properties": {
+    "schema_version": {"const": 1}, "population": {"const": "frozen_expected_coordinates"}, "owner": {"enum": ["kr_incremental", "us_incremental"]},
+    "snapshot_campaign_id": {"type": "string", "minLength": 1}, "manifest_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}, "snapshot_id": {"type": "string", "minLength": 1},
+    "snapshot_semantics": {"const": "materialized_coordinate_read_set"}, "snapshot_started_at": {"type": "string", "format": "date-time"}, "observed_at": {"type": "string", "format": "date-time"},
+    "target": {"type": "object", "required": ["target_date", "market_timezone"], "properties": {"target_date": {"type": "string"}, "market_timezone": {"type": "string"}}},
+    "authority": {"const": "frozen_manifest_with_coordinate_evidence"}, "evidence_level": {"const": "mixed_coordinate_evidence"}, "projection_age_ms": {"type": "integer", "minimum": 0}, "projection_stale": {"type": "boolean"},
+    "total": {"type": "integer", "minimum": 0}, "returned_count": {"type": "integer", "minimum": 0}, "next_cursor": {"type": ["string", "null"], "maxLength": 4096},
+    "counts": {"type": "object", "required": ["certified", "incomplete", "unavailable", "conflict"], "properties": {"certified": {"type": "integer", "minimum": 0}, "incomplete": {"type": "integer", "minimum": 0}, "unavailable": {"type": "integer", "minimum": 0}, "conflict": {"type": "integer", "minimum": 0}}},
+    "rows": {"type": "array", "maxItems": 200, "items": {"$ref": "#/$defs/row"}}
+  },
+  "$defs": {
+    "row": {
+      "type": "object", "required": ["row_id", "coordinate_id", "owner", "snapshot_campaign_id", "identity", "expected", "expected_reason", "reported", "ledger", "evidence", "request_binding", "retry"],
+      "properties": {
+        "row_id": {"type": "string", "pattern": "^row1:[a-f0-9]{64}$"}, "coordinate_id": {"type": "string", "pattern": "^coord1:[a-f0-9]{64}$"}, "owner": {"enum": ["kr_incremental", "us_incremental"]}, "snapshot_campaign_id": {"type": "string"},
+        "identity": {"type": "object", "required": ["asset", "market", "venue", "symbol", "timeframe", "bucket_id", "bucket_kind", "listing_exchange", "market_timezone"], "properties": {
+          "asset": {"type": "string", "minLength": 1, "maxLength": 128}, "market": {"type": "string", "minLength": 1, "maxLength": 128}, "venue": {"type": "string", "minLength": 1, "maxLength": 128}, "symbol": {"type": "string", "minLength": 1, "maxLength": 128}, "timeframe": {"type": "string", "minLength": 1, "maxLength": 32}, "bucket_id": {"type": "string", "minLength": 1, "maxLength": 128}, "bucket_kind": {"enum": ["trading_date_scope", "calendar_period"]}, "listing_exchange": {"type": ["string", "null"], "maxLength": 128}, "market_timezone": {"type": "string", "minLength": 1, "maxLength": 128}
+        }},
+        "expected": {"type": ["boolean", "null"]}, "expected_reason": {"type": ["string", "null"]}, "reported": {"type": "object"}, "ledger": {"type": "object"},
+        "evidence": {"type": "object", "required": ["coverage_state", "coverage_complete", "reason", "validation", "source_mix", "row_proof_ids", "calendar_proof_ids", "tx_ids", "tx_scope", "coordinate_snapshot_id", "observed_at"], "properties": {
+          "coverage_state": {"enum": ["complete_ls", "complete_kis", "complete_mixed", "no_trade_proved", "not_expected", "incomplete", "unavailable", "conflict"]}, "coverage_complete": {"type": "boolean"}, "reason": {"type": ["string", "null"]}, "validation": {"enum": ["verified", "not_performed", "failed", "unavailable"]}, "source_mix": {"type": ["object", "null"]},
+          "row_proof_ids": {"type": "array", "maxItems": 1024, "items": {"type": "string", "minLength": 1, "maxLength": 256}}, "calendar_proof_ids": {"type": "array", "maxItems": 1024, "items": {"type": "string", "minLength": 1, "maxLength": 256}}, "tx_ids": {"type": "array", "maxItems": 1024, "items": {"type": "string", "minLength": 1, "maxLength": 256}}, "tx_scope": {"type": ["string", "null"]}, "coordinate_snapshot_id": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^csnap1:[a-f0-9]{64}$"}]}, "observed_at": {"oneOf": [{"type": "null"}, {"type": "string", "format": "date-time"}]}
+        }},
+        "request_binding": {"type": "object", "required": ["state", "request_ids", "reason"], "properties": {"state": {"enum": ["bound", "none", "ambiguous", "legacy_unbound"]}, "request_ids": {"type": "array", "maxItems": 256, "items": {"type": "string", "minLength": 1, "maxLength": 256}}, "reason": {"type": ["string", "null"]}}},
+        "retry": {"type": "object", "required": ["supported", "eligible", "reason", "native_owner", "coordinate_revision", "not_before"], "properties": {"supported": {"type": "boolean"}, "eligible": {"type": "boolean"}, "reason": {"type": ["string", "null"]}, "native_owner": {"type": "string", "minLength": 1, "maxLength": 128}, "coordinate_revision": {"oneOf": [{"type": "null"}, {"type": "string", "pattern": "^rev1:[a-f0-9]{64}$"}]}, "not_before": {"oneOf": [{"type": "null"}, {"type": "string", "format": "date-time"}]}}}
+      }
+    }
+  }
+}

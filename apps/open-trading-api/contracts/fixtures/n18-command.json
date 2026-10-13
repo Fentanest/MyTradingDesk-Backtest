@@ -1,0 +1,32 @@
+{
+  "purpose": "Public synthetic Go/Rust digest and purpose-separated HMAC fixture; no usable credentials",
+  "command": {
+    "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "provider": "kis",
+    "profile": "prod",
+    "account": "fixture-account|01",
+    "market": "kr",
+    "venue": "KRX",
+    "phase": "after",
+    "symbol": "005930",
+    "side": "BUY",
+    "operation": "new",
+    "original_order": "",
+    "quantity": "1",
+    "price": "70000",
+    "order_type": "00",
+    "path": "/uapi/domestic-stock/v1/trading/order-cash",
+    "tr": "TTTC0802U",
+    "body_digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "credential_digest": "b77a112196c8b6021ad677b12ac73f84da9446f4343de51c575edaf8ca692507",
+    "policy_revision": "1d4e6b99d69332bea6bed5d4750880084be6d8f25d04f1dd0f0b526529f0563d",
+    "expires_at": "2026-09-14T07:01:00Z",
+    "issuer_boot": "fixture-issuer",
+    "egress": "core-engine",
+    "egress_boot": "fixture-egress",
+    "named_exemption": "n18_supervised_legacy_phase_only"
+  },
+  "command_digest": "0b67d2121cf3d6a1d813168f65f3762ab631e6d309fc4ffa1cf489601a94b350",
+  "consume_body": "{\"id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"digest\":\"0b67d2121cf3d6a1d813168f65f3762ab631e6d309fc4ffa1cf489601a94b350\",\"issuer_boot\":\"fixture-issuer\",\"egress\":\"core-engine\",\"egress_boot\":\"fixture-egress\"}",
+  "consume_signature": "80646127b12ba4ccfda4ae4d96951a53f8505a160f2fdccc2c78b92b65d0004f"
+}

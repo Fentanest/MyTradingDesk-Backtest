@@ -1,0 +1,7 @@
+Running as unit: m1-a0ac4991b2494626.service; invocation ID: ab777795d0814f7ea632c5f2812c685b
+Finished with result: success
+Main processes terminated with: code=exited/status=0
+Service runtime: 7min 10.382s
+CPU time consumed: 12min 14.491s
+Memory peak: 2.3M
+Memory swap peak: 0B

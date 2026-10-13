@@ -1,0 +1,14 @@
+{
+  "model": "gemini-3.8-flash-high",
+  "mode": "plan",
+  "exit": 0,
+  "resolver_evidence": [
+    "I0920 09:42:34.726946       1 model_resolver.go:93] Resolving model gemini-3.8-flash-high",
+    "I0920 09:42:36.726237     340 model_resolver.go:93] Resolving model gemini-3.8-flash-high",
+    "I0920 09:42:36.726491     325 model_resolver.go:93] Resolving model gemini-3.8-flash-high",
+    "I0920 09:42:36.727178       1 model_resolver.go:93] Resolving model gemini-3.8-flash-high"
+  ],
+  "task_sha256": "ae95e2310a5742fc1ead2ab11e075d92d31d955cbb4a6d4b53449df47389f03a",
+  "input_directory": "/tmp/mtd-review-20260920/gemini-input",
+  "authorization": "user explicitly approved Gemini review after initial auto-review rejection"
+}

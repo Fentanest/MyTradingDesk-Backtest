@@ -1,0 +1,472 @@
+{
+ "contract_version": "1.2",
+ "fixture": "F16",
+ "harness": "A",
+ "status": "authored_expected_trace_execution_pending",
+ "semantics": "semantics.md「SPL 1.2」절(하네스 A 추적값 항목·사건 순서·평단 규칙·강세장 판정)",
+ "signal_markers": {
+  "volume=7": "진입 조건(미보유일 때만)",
+  "volume=9": "exit 조건 = 일반 매도",
+  "volume=8": "trading scale_in(fixed_quantity)",
+  "volume=6": "trading scale_out(fixed_quantity)",
+  "그 밖": "신호 없음(volume=100)"
+ },
+ "title": "종목별 하루 매수 횟수",
+ "purpose": "종목별 독립·한도·거래일 경계·추가 매수",
+ "cases": [
+  {
+   "id": "F16-per-symbol-limit",
+   "covers": [
+    "종목별 독립",
+    "한도"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F16-per-symbol-limit"
+    },
+    "strategy": {
+     "id": "f16-per-symbol-limit",
+     "position_sizing": {
+      "basis": "fixed_qty",
+      "value": 10
+     },
+     "indicators": [],
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "volume",
+        "operator": "equal",
+        "value": 7
+       }
+      ]
+     },
+     "exit": {
+      "logic": "OR",
+      "conditions": [
+       {
+        "indicator": "volume",
+        "operator": "equal",
+        "value": 9
+       }
+      ]
+     }
+    },
+    "watch_bot": {
+     "signal_timeframe": "5m"
+    },
+    "risk": {
+     "max_daily_buys_per_symbol": 2
+    }
+   },
+   "execution": {
+    "market": "KRX",
+    "currency": "KRW",
+    "session": "J",
+    "timeframe": "5m",
+    "fill": "주문 봉의 종가로 즉시 전량 체결(하네스 A 가짜 증권사 / Rust 재생 동일), 체결 시각 = 봉 settled_at",
+    "slippage_rate_pct": 0,
+    "commission_rate_pct": 0,
+    "tax_rate_pct": 0,
+    "initial_cash": 100000000,
+    "max_volume_participation_pct": null,
+    "symbols_market": "국내 주식(KRX 정규 J), 틱 1원 구간 가격만 사용",
+    "wts_job": {
+     "buy_sizing": "고정 10주(전략 position_sizing fixed_qty 10 과 같은 값)",
+     "auto_buy": true,
+     "auto_sell": true,
+     "use_broker_stop": false,
+     "account_scope": "가짜 증권사 단일 계좌, 다른 작업 없음",
+     "max_daily_entry_orders": "삭제 대상(S4b) — 설정하지 않음"
+    }
+   },
+   "symbols": {
+    "S1": [
+     {
+      "ts": 1789948800,
+      "settled_at": 1789949100,
+      "trading_date": "2026-09-21",
+      "open": 100,
+      "high": 100,
+      "low": 100,
+      "close": 100,
+      "volume": 7
+     },
+     {
+      "ts": 1789949100,
+      "settled_at": 1789949400,
+      "trading_date": "2026-09-21",
+      "open": 101,
+      "high": 101,
+      "low": 101,
+      "close": 101,
+      "volume": 9
+     },
+     {
+      "ts": 1789949400,
+      "settled_at": 1789949700,
+      "trading_date": "2026-09-21",
+      "open": 102,
+      "high": 102,
+      "low": 102,
+      "close": 102,
+      "volume": 7
+     },
+     {
+      "ts": 1789949700,
+      "settled_at": 1789950000,
+      "trading_date": "2026-09-21",
+      "open": 103,
+      "high": 103,
+      "low": 103,
+      "close": 103,
+      "volume": 9
+     },
+     {
+      "ts": 1789950000,
+      "settled_at": 1789950300,
+      "trading_date": "2026-09-21",
+      "open": 104,
+      "high": 104,
+      "low": 104,
+      "close": 104,
+      "volume": 7
+     },
+     {
+      "ts": 1789950300,
+      "settled_at": 1789950600,
+      "trading_date": "2026-09-21",
+      "open": 105,
+      "high": 105,
+      "low": 105,
+      "close": 105,
+      "volume": 100
+     }
+    ],
+    "S2": [
+     {
+      "ts": 1789948800,
+      "settled_at": 1789949100,
+      "trading_date": "2026-09-21",
+      "open": 200,
+      "high": 200,
+      "low": 200,
+      "close": 200,
+      "volume": 100
+     },
+     {
+      "ts": 1789949100,
+      "settled_at": 1789949400,
+      "trading_date": "2026-09-21",
+      "open": 201,
+      "high": 201,
+      "low": 201,
+      "close": 201,
+      "volume": 100
+     },
+     {
+      "ts": 1789949400,
+      "settled_at": 1789949700,
+      "trading_date": "2026-09-21",
+      "open": 202,
+      "high": 202,
+      "low": 202,
+      "close": 202,
+      "volume": 100
+     },
+     {
+      "ts": 1789949700,
+      "settled_at": 1789950000,
+      "trading_date": "2026-09-21",
+      "open": 203,
+      "high": 203,
+      "low": 203,
+      "close": 203,
+      "volume": 100
+     },
+     {
+      "ts": 1789950000,
+      "settled_at": 1789950300,
+      "trading_date": "2026-09-21",
+      "open": 204,
+      "high": 204,
+      "low": 204,
+      "close": 204,
+      "volume": 7
+     },
+     {
+      "ts": 1789950300,
+      "settled_at": 1789950600,
+      "trading_date": "2026-09-21",
+      "open": 205,
+      "high": 205,
+      "low": 205,
+      "close": 205,
+      "volume": 100
+     }
+    ]
+   },
+   "lean": {
+    "result": "rejected",
+    "code": "LEAN_PROTECT_LEDGER_UNSUPPORTED",
+    "path": "risk.max_daily_buys_per_symbol"
+   }
+  },
+  {
+   "id": "F16-trading-day-boundary",
+   "covers": [
+    "거래일 경계"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F16-trading-day-boundary"
+    },
+    "strategy": {
+     "id": "f16-trading-day-boundary",
+     "position_sizing": {
+      "basis": "fixed_qty",
+      "value": 10
+     },
+     "indicators": [],
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "volume",
+        "operator": "equal",
+        "value": 7
+       }
+      ]
+     },
+     "exit": {
+      "logic": "OR",
+      "conditions": [
+       {
+        "indicator": "volume",
+        "operator": "equal",
+        "value": 9
+       }
+      ]
+     }
+    },
+    "watch_bot": {
+     "signal_timeframe": "5m"
+    },
+    "risk": {
+     "max_daily_buys_per_symbol": 1
+    }
+   },
+   "execution": {
+    "market": "KRX",
+    "currency": "KRW",
+    "session": "J",
+    "timeframe": "5m",
+    "fill": "주문 봉의 종가로 즉시 전량 체결(하네스 A 가짜 증권사 / Rust 재생 동일), 체결 시각 = 봉 settled_at",
+    "slippage_rate_pct": 0,
+    "commission_rate_pct": 0,
+    "tax_rate_pct": 0,
+    "initial_cash": 100000000,
+    "max_volume_participation_pct": null,
+    "symbols_market": "국내 주식(KRX 정규 J), 틱 1원 구간 가격만 사용",
+    "wts_job": {
+     "buy_sizing": "고정 10주(전략 position_sizing fixed_qty 10 과 같은 값)",
+     "auto_buy": true,
+     "auto_sell": true,
+     "use_broker_stop": false,
+     "account_scope": "가짜 증권사 단일 계좌, 다른 작업 없음",
+     "max_daily_entry_orders": "삭제 대상(S4b) — 설정하지 않음"
+    }
+   },
+   "symbols": {
+    "S1": [
+     {
+      "ts": 1789948800,
+      "settled_at": 1789949100,
+      "trading_date": "2026-09-21",
+      "open": 100,
+      "high": 100,
+      "low": 100,
+      "close": 100,
+      "volume": 7
+     },
+     {
+      "ts": 1789949100,
+      "settled_at": 1789949400,
+      "trading_date": "2026-09-21",
+      "open": 101,
+      "high": 101,
+      "low": 101,
+      "close": 101,
+      "volume": 9
+     },
+     {
+      "ts": 1789949400,
+      "settled_at": 1789949700,
+      "trading_date": "2026-09-21",
+      "open": 102,
+      "high": 102,
+      "low": 102,
+      "close": 102,
+      "volume": 7
+     },
+     {
+      "ts": 1790035200,
+      "settled_at": 1790035500,
+      "trading_date": "2026-09-22",
+      "open": 103,
+      "high": 103,
+      "low": 103,
+      "close": 103,
+      "volume": 7
+     },
+     {
+      "ts": 1790035500,
+      "settled_at": 1790035800,
+      "trading_date": "2026-09-22",
+      "open": 104,
+      "high": 104,
+      "low": 104,
+      "close": 104,
+      "volume": 100
+     }
+    ]
+   },
+   "lean": {
+    "result": "rejected",
+    "code": "LEAN_PROTECT_LEDGER_UNSUPPORTED",
+    "path": "risk.max_daily_buys_per_symbol"
+   }
+  },
+  {
+   "id": "F16-scale-in-counts",
+   "covers": [
+    "추가 매수"
+   ],
+   "document": {
+    "version": "1.2",
+    "metadata": {
+     "name": "F16-scale-in-counts"
+    },
+    "strategy": {
+     "id": "f16-scale-in-counts",
+     "position_sizing": {
+      "basis": "fixed_qty",
+      "value": 10
+     },
+     "indicators": [],
+     "entry": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "volume",
+        "operator": "equal",
+        "value": 7
+       }
+      ]
+     },
+     "exit": {
+      "logic": "OR",
+      "conditions": [
+       {
+        "indicator": "volume",
+        "operator": "equal",
+        "value": 9
+       }
+      ]
+     },
+     "trading": {
+      "logic": "AND",
+      "conditions": [
+       {
+        "indicator": "volume",
+        "operator": "equal",
+        "value": 8,
+        "action": "scale_in",
+        "sizing_basis": "fixed_quantity",
+        "sizing_value": 10
+       }
+      ]
+     }
+    },
+    "watch_bot": {
+     "signal_timeframe": "5m"
+    },
+    "risk": {
+     "max_daily_buys_per_symbol": 2
+    }
+   },
+   "execution": {
+    "market": "KRX",
+    "currency": "KRW",
+    "session": "J",
+    "timeframe": "5m",
+    "fill": "주문 봉의 종가로 즉시 전량 체결(하네스 A 가짜 증권사 / Rust 재생 동일), 체결 시각 = 봉 settled_at",
+    "slippage_rate_pct": 0,
+    "commission_rate_pct": 0,
+    "tax_rate_pct": 0,
+    "initial_cash": 100000000,
+    "max_volume_participation_pct": null,
+    "symbols_market": "국내 주식(KRX 정규 J), 틱 1원 구간 가격만 사용",
+    "wts_job": {
+     "buy_sizing": "고정 10주(전략 position_sizing fixed_qty 10 과 같은 값)",
+     "auto_buy": true,
+     "auto_sell": true,
+     "use_broker_stop": false,
+     "account_scope": "가짜 증권사 단일 계좌, 다른 작업 없음",
+     "max_daily_entry_orders": "삭제 대상(S4b) — 설정하지 않음"
+    }
+   },
+   "symbols": {
+    "S1": [
+     {
+      "ts": 1789948800,
+      "settled_at": 1789949100,
+      "trading_date": "2026-09-21",
+      "open": 100,
+      "high": 100,
+      "low": 100,
+      "close": 100,
+      "volume": 7
+     },
+     {
+      "ts": 1789949100,
+      "settled_at": 1789949400,
+      "trading_date": "2026-09-21",
+      "open": 101,
+      "high": 101,
+      "low": 101,
+      "close": 101,
+      "volume": 8
+     },
+     {
+      "ts": 1789949400,
+      "settled_at": 1789949700,
+      "trading_date": "2026-09-21",
+      "open": 102,
+      "high": 102,
+      "low": 102,
+      "close": 102,
+      "volume": 8
+     },
+     {
+      "ts": 1789949700,
+      "settled_at": 1789950000,
+      "trading_date": "2026-09-21",
+      "open": 103,
+      "high": 103,
+      "low": 103,
+      "close": 103,
+      "volume": 9
+     }
+    ]
+   },
+   "lean": {
+    "result": "rejected",
+    "code": "LEAN_PROTECT_LEDGER_UNSUPPORTED",
+    "path": "risk.max_daily_buys_per_symbol"
+   }
+  }
+ ]
+}

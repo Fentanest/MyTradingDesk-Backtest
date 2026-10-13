@@ -1,0 +1,769 @@
+use super::*;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::NaiveDate;
+
+    fn approx(a: f64, b: f64, eps: f64) -> bool {
+        if a.is_nan() || b.is_nan() {
+            return false;
+        }
+        (a - b).abs() < eps
+    }
+
+    fn ts(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> i64 {
+        let naive = NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_opt(hour, minute, 0))
+            .expect("valid KST wall clock");
+        crate::candle::kst_naive_to_epoch(naive)
+    }
+
+    #[test]
+    fn vwap_uses_typical_price_volume_and_guards_warmup_and_zero_volume() {
+        let candles = vec![
+            Candle::new(1, 1.0, 3.0, 1.0, 2.0, 1.0),
+            Candle::new(2, 3.0, 5.0, 3.0, 4.0, 2.0),
+            Candle::new(3, 5.0, 7.0, 5.0, 6.0, 1.0),
+        ];
+        let values = vwap(&candles, 2);
+        assert!(values[0].is_nan());
+        assert!(approx(values[1], 10.0 / 3.0, 1e-9));
+        assert!(approx(values[2], 14.0 / 3.0, 1e-9));
+        assert!(vwap(&candles, 0).iter().all(|value| value.is_nan()));
+        assert!(vwap(&candles, 4).iter().all(|value| value.is_nan()));
+
+        let zero_volume = candles
+            .iter()
+            .cloned()
+            .map(|mut candle| {
+                candle.volume = 0.0;
+                candle
+            })
+            .collect::<Vec<_>>();
+        assert!(vwap(&zero_volume, 2).iter().all(|value| value.is_nan()));
+    }
+
+    #[test]
+    fn close_only_g4_indicators_are_aligned_and_numerically_defined() {
+        let values = [1.0, 2.0, 3.0, 4.0];
+        let variances = variance(&values, 2);
+        let deviations = stddev(&values, 2);
+        assert!(variances[0].is_nan());
+        assert!(approx(variances[1], 0.25, 1e-12));
+        assert!(approx(deviations[1], 0.5, 1e-12));
+
+        let disparity_values = disparity(&values, 2);
+        assert!(approx(disparity_values[1], 2.0 / 1.5 * 100.0, 1e-12));
+
+        let apo_values = apo(&values, 2, 3);
+        assert!(apo_values[1].is_nan());
+        assert!(approx(apo_values[2], 0.5, 1e-12));
+
+        let midpoint_values = midpoint(&values, 3);
+        assert!(midpoint_values[1].is_nan());
+        assert!(approx(midpoint_values[2], 2.0, 1e-12));
+
+        for series in [
+            variance(&values, 0),
+            stddev(&values, 0),
+            disparity(&values, 0),
+            apo(&values, 0, 3),
+            midpoint(&values, 0),
+        ] {
+            assert!(series.iter().all(|value| value.is_nan()));
+        }
+    }
+
+    #[test]
+    fn ohlc_g4_indicators_obey_formulas_and_warmup() {
+        let high = [2.0, 3.0, 4.0];
+        let low = [0.0, 1.0, 2.0];
+        let close = [1.0, 2.0, 3.0];
+
+        assert!(approx(cci(&high, &low, &close, 3)[2], 100.0, 1e-9));
+        assert!(approx(williams_r(&high, &low, &close, 3)[2], -25.0, 1e-9));
+        assert!(approx(midprice(&high, &low, 3)[2], 2.0, 1e-9));
+
+        let aroon_up = aroon_line(&[1.0, 3.0, 2.0], 2, true);
+        let aroon_down = aroon_line(&[3.0, 2.0, 1.0], 2, false);
+        assert!(approx(aroon_up[2], 50.0, 1e-9));
+        assert!(approx(aroon_down[2], 100.0, 1e-9));
+        assert!(approx(
+            aroon(&[1.0, 3.0, 2.0], &[3.0, 2.0, 1.0], 2, 2)[2],
+            -50.0,
+            1e-9
+        ));
+
+        let donchian_values = donchian(&high, &low, 2);
+        assert!(approx(donchian_values.upper[2], 4.0, 1e-9));
+        assert!(approx(donchian_values.middle[2], 2.5, 1e-9));
+        assert!(approx(donchian_values.lower[2], 1.0, 1e-9));
+
+        let keltner_values = keltner(&high, &low, &close, 2, 2.0);
+        assert!(keltner_values.upper[0].is_nan());
+        assert!(keltner_values.upper[2].is_finite());
+        let acceleration_values = accbands(&high, &low, &close, 2, 4.0);
+        assert!(acceleration_values.upper[0].is_nan());
+        assert!(acceleration_values.upper[2].is_finite());
+
+        let vortex_values = vortex(&high, &low, &close, 2);
+        assert!(vortex_values.plus[1].is_nan());
+        assert!(vortex_values.plus[2].is_finite());
+        assert!(vortex_values.minus[2].is_finite());
+    }
+
+    #[test]
+    fn pivot_publishes_only_on_confirmation_bar_and_forward_fills() {
+        let highs = [1.0, 2.0, 5.0, 4.0, 3.0, 6.0, 5.0, 4.0];
+        let values = pivot(&highs, 2, 2, true);
+        assert!(values[..4].iter().all(|value| value.is_nan()));
+        assert_eq!(values[4], 5.0);
+        assert_eq!(values[5], 5.0);
+        assert_eq!(values[6], 5.0);
+        assert_eq!(values[7], 6.0);
+
+        let prefix = pivot(&highs[..5], 2, 2, true);
+        assert!(prefix
+            .iter()
+            .zip(&values[..5])
+            .all(|(left, right)| (left.is_nan() && right.is_nan()) || left == right));
+    }
+
+    #[test]
+    fn volume_g4_indicators_use_aligned_volume_and_guard_zero_denominators() {
+        let close = [1.0, 2.0, 2.0, 1.0];
+        let volume = [10.0, 20.0, 30.0, 40.0];
+        assert_eq!(obv(&close, &volume), vec![0.0, 20.0, 20.0, -20.0]);
+
+        let weighted = vwma(&close, &volume, 2);
+        assert!(weighted[0].is_nan());
+        assert!(approx(weighted[1], 5.0 / 3.0, 1e-9));
+        assert!(vwma(&close, &[0.0; 4], 2)
+            .iter()
+            .all(|value| value.is_nan()));
+
+        let movement = eom(&[2.0, 3.0, 4.0], &[0.0, 1.0, 2.0], &[100.0; 3], 2, 100.0);
+        assert!(movement[1].is_nan());
+        assert!(approx(movement[2], 2.0, 1e-9));
+    }
+
+    #[test]
+    fn definition_sensitive_g4_indicators_follow_causal_runtime_semantics() {
+        let open = [0.0; 6];
+        let high = [2.0; 6];
+        let low = [0.0; 6];
+        let close = [1.0; 6];
+        let vigor = rvi(&open, &high, &low, &close, 2);
+        assert!(vigor[3].is_nan());
+        assert!(approx(vigor[4], 0.5, 1e-9));
+
+        let ichimoku_values = ichimoku(
+            &[2.0, 3.0, 4.0],
+            &[0.0, 1.0, 2.0],
+            &[1.0, 2.0, 3.0],
+            2,
+            3,
+            3,
+        );
+        // 전환선·기준선은 이동하지 않는다.
+        assert!(approx(ichimoku_values.tenkan[2], 2.5, 1e-9));
+        assert!(approx(ichimoku_values.kijun[2], 2.0, 1e-9));
+        // 선행스팬·후행스팬은 기준선 기간(=3)만큼 뒤로 민 값이다. 봉이 3개뿐이라
+        // 아직 비교 기준이 없어 전부 NaN 이어야 한다. 이동 자체의 정확성은
+        // `ichimoku_chikou_is_the_lagged_reference_not_todays_close` 와
+        // `ichimoku_leading_spans_are_shifted_to_what_is_drawn_at_the_bar` 가 고정한다.
+        assert!(ichimoku_values.senkou_a.iter().all(|v| v.is_nan()));
+        assert!(ichimoku_values.senkou_b.iter().all(|v| v.is_nan()));
+        assert!(ichimoku_values.chikou.iter().all(|v| v.is_nan()));
+
+        let spike = augen(&[1.0, 2.0, 2.0, 4.0], 2);
+        assert!(spike[1].is_nan());
+        assert!(approx(spike[3], 2.0, 1e-9));
+
+        let volatility = volatility_ind(&[100.0, 110.0, 99.0], 2);
+        assert!(volatility[1].is_nan());
+        assert!(approx(volatility[2], 10.0, 1e-9));
+
+        let up = consecutive(&[1.0, 2.0, 3.0, 3.0, 2.0], true);
+        let down = consecutive(&[3.0, 2.0, 1.0, 1.0, 2.0], false);
+        assert!(up[0].is_nan() && down[0].is_nan());
+        assert_eq!(&up[1..], &[1.0, 2.0, 0.0, 0.0]);
+        assert_eq!(&down[1..], &[1.0, 2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn sma_basic() {
+        let s = sma(&[1.0, 2.0, 3.0, 4.0, 5.0], 3);
+        assert!(s[0].is_nan() && s[1].is_nan());
+        assert_eq!(&s[2..], &[2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn ema_converges_to_constant() {
+        let v = vec![5.0; 50];
+        let e = ema(&v, 10);
+        assert!(approx(e[49], 5.0, 1e-9));
+    }
+
+    #[test]
+    fn rsi_overbought() {
+        // strictly increasing → RSI should be 100
+        let v: Vec<f64> = (1..=30).map(|x| x as f64).collect();
+        let r = rsi(&v, 14);
+        assert!(approx(r[29], 100.0, 1e-9));
+    }
+
+    #[test]
+    fn rsi_oversold() {
+        let v: Vec<f64> = (1..=30).rev().map(|x| x as f64).collect();
+        let r = rsi(&v, 14);
+        assert!(approx(r[29], 0.0, 1e-9));
+    }
+
+    #[test]
+    fn macd_returns_aligned_lengths() {
+        let v: Vec<f64> = (1..=100).map(|x| x as f64).collect();
+        let m = macd(&v, 12, 26, 9);
+        assert_eq!(m.macd.len(), 100);
+        assert_eq!(m.signal.len(), 100);
+        assert_eq!(m.hist.len(), 100);
+        // last point must be defined
+        assert!(!m.macd[99].is_nan());
+        assert!(!m.signal[99].is_nan());
+        assert!(!m.hist[99].is_nan());
+    }
+
+    #[test]
+    fn bbands_centered_on_sma() {
+        let v: Vec<f64> = (1..=30).map(|x| x as f64).collect();
+        let b = bbands(&v, 20, 2.0);
+        let s = sma(&v, 20);
+        assert!(approx(b.middle[29], s[29], 1e-9));
+        assert!(b.upper[29] > b.middle[29]);
+        assert!(b.lower[29] < b.middle[29]);
+    }
+
+    #[test]
+    fn atr_constant_range() {
+        let h = vec![10.0; 30];
+        let l = vec![9.0; 30];
+        let c = vec![9.5; 30];
+        let a = atr(&h, &l, &c, 14);
+        assert!(approx(a[29], 1.0, 1e-9));
+    }
+
+    #[test]
+    fn stoch_extremes() {
+        let h: Vec<f64> = (1..=30).map(|x| x as f64).collect();
+        let l: Vec<f64> = (1..=30).map(|x| x as f64 - 1.0).collect();
+        let c = h.clone();
+        let (k, d) = stoch(&h, &l, &c, 14, 3);
+        assert!(approx(k[29], 100.0, 1e-9));
+        assert!(approx(d[29], 100.0, 1e-9));
+    }
+
+    #[test]
+    fn rolling_high_low() {
+        let v = vec![1.0, 5.0, 3.0, 2.0, 8.0];
+        let h = rolling_high(&v, 3);
+        let l = rolling_low(&v, 3);
+        assert_eq!(&h[2..], &[5.0, 5.0, 8.0]);
+        assert_eq!(&l[2..], &[1.0, 2.0, 2.0]);
+    }
+
+    /// **회귀 고정: 후행스팬은 죽은 출력이면 안 된다.**
+    ///
+    /// 종전 구현은 `chikou = 종가` 그대로라 `close > chikou` 가 `종가 > 종가`,
+    /// 즉 항상 거짓이었다. 후행스팬 신호의 실제 의미는 "오늘 종가가 26봉 전
+    /// 가격 위에 있나" 이므로, 비교 기준인 **26봉 전 종가**를 돌려줘야 한다.
+    #[test]
+    fn ichimoku_chikou_is_the_lagged_reference_not_todays_close() {
+        let n = 40usize;
+        let close: Vec<f64> = (0..n).map(|i| 100.0 + i as f64).collect();
+        let high: Vec<f64> = close.iter().map(|c| c + 1.0).collect();
+        let low: Vec<f64> = close.iter().map(|c| c - 1.0).collect();
+        let displacement = 26usize;
+        let out = ichimoku(&high, &low, &close, 9, displacement, 52);
+
+        // 앞쪽 26봉은 비교 기준이 없다.
+        assert!(out.chikou[..displacement].iter().all(|v| v.is_nan()));
+        // 이후는 26봉 전 종가.
+        for i in displacement..n {
+            assert_eq!(out.chikou[i], close[i - displacement], "index {i}");
+        }
+        // 상승 계열이므로 "오늘 종가 > 26봉 전 종가" 가 참이어야 한다 —
+        // 죽은 출력(종가 그대로)이면 이 단언이 깨진다.
+        assert!(close[n - 1] > out.chikou[n - 1]);
+    }
+
+    /// 선행스팬은 봉 `i` 자리에 **그려진** 구름값(26봉 전 계산분)이어야 한다.
+    /// 안 밀면 26봉 뒤에나 그려질 구름과 가격을 비교하게 되어 "구름 위"가 아니다.
+    #[test]
+    fn ichimoku_leading_spans_are_shifted_to_what_is_drawn_at_the_bar() {
+        let n = 120usize;
+        let close: Vec<f64> = (0..n)
+            .map(|i| 100.0 + (i as f64 * 0.7).sin() * 10.0)
+            .collect();
+        let high: Vec<f64> = close.iter().map(|c| c + 1.0).collect();
+        let low: Vec<f64> = close.iter().map(|c| c - 1.0).collect();
+        let (tenkan_p, kijun_p, senkou_b_p) = (9usize, 26usize, 52usize);
+        let out = ichimoku(&high, &low, &close, tenkan_p, kijun_p, senkou_b_p);
+
+        let tenkan = midprice(&high, &low, tenkan_p);
+        let kijun = midprice(&high, &low, kijun_p);
+        let raw_b = midprice(&high, &low, senkou_b_p);
+        for i in kijun_p..n {
+            let source = i - kijun_p;
+            if tenkan[source].is_nan() || kijun[source].is_nan() {
+                assert!(out.senkou_a[i].is_nan(), "index {i}");
+            } else {
+                assert_eq!(
+                    out.senkou_a[i],
+                    (tenkan[source] + kijun[source]) / 2.0,
+                    "index {i}"
+                );
+            }
+            assert_eq!(
+                out.senkou_b[i].is_nan(),
+                raw_b[source].is_nan(),
+                "index {i}"
+            );
+            if !raw_b[source].is_nan() {
+                assert_eq!(out.senkou_b[i], raw_b[source], "index {i}");
+            }
+        }
+        // 전환선·기준선은 이동하지 않는다(차트에서도 제자리).
+        // NaN != NaN 이라 Vec 통째 비교는 못 쓴다 — 비트패턴으로 대조한다.
+        let same = |left: &[f64], right: &[f64]| {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        };
+        assert!(same(&out.tenkan, &tenkan));
+        assert!(same(&out.kijun, &kijun));
+    }
+
+    #[test]
+    fn shifted_extrema_excludes_latest_bars() {
+        let highs = vec![10.0, 11.0, 15.0, 12.0, 13.0];
+        let lows = vec![7.0, 8.0, 9.0, 6.0, 10.0];
+        let high_ref = shifted_rolling_high(&highs, 3, 1);
+        let low_ref = shifted_rolling_low(&lows, 3, 1);
+        assert!(high_ref[2].is_nan());
+        assert_eq!(high_ref[3], 15.0);
+        assert_eq!(high_ref[4], 15.0);
+        assert_eq!(low_ref[3], 7.0);
+        assert_eq!(low_ref[4], 6.0);
+    }
+
+    #[test]
+    fn pullback_and_rebound_levels_follow_reference_extrema() {
+        let highs = vec![10.0, 11.0, 15.0, 12.0, 13.0];
+        let lows = vec![7.0, 8.0, 9.0, 6.0, 10.0];
+        let high_trigger = high_pullback_level(&highs, 3, 1, 10.0);
+        let low_trigger = low_rebound_level(&lows, 3, 1, 50.0);
+        assert_eq!(high_trigger[4], 13.5);
+        assert_eq!(low_trigger[4], 9.0);
+        // Breakout level lifts the same rolling-high reference (15) by +10% -> 16.5.
+        let breakout_trigger = high_breakout_level(&highs, 3, 1, 10.0);
+        assert_eq!(breakout_trigger[4], 16.5);
+    }
+
+    #[test]
+    fn roc_reports_percent_change() {
+        let r = roc(&[100.0, 110.0, 121.0], 1);
+        assert!(r[0].is_nan());
+        assert!(approx(r[1], 10.0, 1e-9));
+        assert!(approx(r[2], 10.0, 1e-9));
+    }
+
+    #[test]
+    fn momentum_reports_price_delta() {
+        let m = momentum(&[10.0, 11.0, 15.0], 2);
+        assert!(m[0].is_nan());
+        assert!(m[1].is_nan());
+        assert!(approx(m[2], 5.0, 1e-9));
+    }
+
+    #[test]
+    fn ibs_scales_close_inside_range() {
+        let i = ibs(&[10.0, 11.0], &[6.0, 7.0], &[8.0, 11.0]);
+        assert!(approx(i[0], 0.5, 1e-9));
+        assert!(approx(i[1], 1.0, 1e-9));
+    }
+
+    #[test]
+    fn volume_ratio_compares_current_bar_to_shifted_average() {
+        let ratio = volume_ratio(&[10.0, 10.0, 10.0, 30.0, 15.0], 3, 1);
+        assert!(ratio[0].is_nan());
+        assert!(ratio[1].is_nan());
+        assert!(ratio[2].is_nan());
+        assert!(approx(ratio[3], 3.0, 1e-9));
+        assert!(approx(ratio[4], 0.9, 1e-9));
+    }
+
+    #[test]
+    fn opening_range_freezes_per_session_and_resets_next_day() {
+        let candles = vec![
+            Candle::new(ts(2026, 1, 2, 9, 0), 10.0, 11.0, 9.0, 10.5, 100.0),
+            Candle::new(ts(2026, 1, 2, 9, 1), 10.5, 12.0, 8.0, 11.0, 120.0),
+            Candle::new(ts(2026, 1, 2, 9, 2), 11.0, 13.0, 10.0, 12.5, 140.0),
+            Candle::new(ts(2026, 1, 3, 9, 0), 20.0, 21.0, 19.0, 20.5, 100.0),
+            Candle::new(ts(2026, 1, 3, 9, 1), 20.5, 22.0, 18.0, 21.0, 120.0),
+        ];
+
+        let high = opening_range_high(&candles, 2);
+        let low = opening_range_low(&candles, 2);
+        let mid = opening_range_mid(&candles, 2);
+        let range_pct = opening_range_range_pct(&candles, 2);
+
+        assert!(high[0].is_nan() && low[0].is_nan());
+        assert!(approx(high[1], 12.0, 1e-9));
+        assert!(approx(low[1], 8.0, 1e-9));
+        assert!(approx(mid[2], 10.0, 1e-9));
+        assert!(approx(range_pct[2], 50.0, 1e-9));
+        assert!(high[3].is_nan() && low[3].is_nan());
+        assert!(approx(high[4], 22.0, 1e-9));
+        assert!(approx(low[4], 18.0, 1e-9));
+    }
+
+    #[test]
+    fn time_window_guard_interprets_utc_epoch_as_kst_wall_clock() {
+        let candles = vec![
+            Candle::new(ts(2026, 1, 2, 9, 0), 10.0, 11.0, 9.0, 10.5, 100.0),
+            Candle::new(ts(2026, 1, 2, 9, 30), 10.5, 11.5, 10.0, 11.0, 120.0),
+            Candle::new(ts(2026, 1, 2, 15, 5), 11.0, 11.2, 10.8, 10.9, 80.0),
+        ];
+
+        let allow_entry = time_window_guard_allow_entry(&candles, 930, 1450, 1500, false);
+        let force_exit = time_window_guard_force_exit(&candles, 930, 1450, 1500, false);
+        let overnight = time_window_guard_overnight_allowed(&candles, 930, 1450, 1500, false);
+
+        assert!(approx(allow_entry[0], 0.0, 1e-9));
+        assert!(approx(allow_entry[1], 1.0, 1e-9));
+        assert!(approx(allow_entry[2], 0.0, 1e-9));
+        assert!(approx(force_exit[0], 0.0, 1e-9));
+        assert!(approx(force_exit[1], 0.0, 1e-9));
+        assert!(approx(force_exit[2], 1.0, 1e-9));
+        assert!(approx(overnight[0], 0.0, 1e-9));
+        assert!(approx(overnight[1], 0.0, 1e-9));
+        assert!(approx(overnight[2], 0.0, 1e-9));
+    }
+
+    #[test]
+    fn rsi_regime_detects_bull_and_bear_contexts() {
+        let rising: Vec<f64> = (1..=40).map(|value| value as f64).collect();
+        let falling: Vec<f64> = (1..=40).rev().map(|value| value as f64).collect();
+
+        let bull = rsi_regime_bull(&rising, 14, 3, 60.0);
+        let bear = rsi_regime_bear(&falling, 14, 3, 40.0);
+
+        assert!(approx(bull[39], 1.0, 1e-9));
+        assert!(approx(bear[39], 1.0, 1e-9));
+    }
+
+    #[test]
+    fn range_compression_reports_recent_box_vs_baseline_box_ratio() {
+        let candles = vec![
+            Candle::new(ts(2026, 1, 2, 9, 0), 0.0, 15.0, 5.0, 10.0, 100.0),
+            Candle::new(ts(2026, 1, 2, 9, 1), 0.0, 14.0, 6.0, 10.0, 100.0),
+            Candle::new(ts(2026, 1, 2, 9, 2), 0.0, 13.0, 7.0, 10.0, 100.0),
+            Candle::new(ts(2026, 1, 2, 9, 3), 0.0, 12.0, 8.0, 10.0, 100.0),
+            Candle::new(ts(2026, 1, 2, 9, 4), 0.0, 11.0, 9.0, 10.0, 100.0),
+        ];
+
+        let compression = range_compression(&candles, 2, 2, 1);
+        assert!(compression[0].is_nan());
+        assert!(compression[1].is_nan());
+        assert!(compression[2].is_nan());
+        assert!(compression[3].is_nan());
+        assert!(approx(compression[4], 0.6, 1e-9));
+    }
+
+    #[test]
+    fn macd_divergence_detects_bull_and_bear_reversal_shapes() {
+        let bullish_prices = vec![
+            15.0, 14.0, 13.0, 12.0, 11.0, 10.0, 11.0, 10.5, 10.0, 10.8, 9.5, 10.5, 11.0,
+        ];
+        let bearish_prices = vec![
+            8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 12.0, 12.5, 12.2, 12.8, 13.2, 12.6, 12.0,
+        ];
+
+        let bull = macd_divergence_bull(&bullish_prices, 3, 6, 3, 1, 8);
+        let bear = macd_divergence_bear(&bearish_prices, 3, 6, 3, 1, 8);
+
+        assert!(approx(bull[12], 1.0, 1e-9));
+        assert!(approx(bear[12], 1.0, 1e-9));
+    }
+
+    #[test]
+    fn stochastic_divergence_detects_bull_and_bear_reversal_shapes() {
+        let bullish_candles = vec![
+            Candle::new(ts(2026, 1, 2, 9, 0), 15.2, 15.8, 14.2, 15.0, 100.0),
+            Candle::new(ts(2026, 1, 2, 9, 3), 14.2, 14.8, 13.2, 14.0, 110.0),
+            Candle::new(ts(2026, 1, 2, 9, 6), 13.2, 13.8, 12.2, 13.0, 130.0),
+            Candle::new(ts(2026, 1, 2, 9, 9), 12.2, 12.8, 11.2, 12.0, 120.0),
+            Candle::new(ts(2026, 1, 2, 9, 12), 11.2, 11.8, 10.2, 11.0, 110.0),
+            Candle::new(ts(2026, 1, 2, 9, 15), 10.2, 10.8, 9.2, 10.0, 115.0),
+            Candle::new(ts(2026, 1, 2, 9, 18), 11.2, 11.8, 10.2, 11.0, 125.0),
+            Candle::new(ts(2026, 1, 2, 9, 21), 10.7, 11.3, 9.7, 10.5, 150.0),
+            Candle::new(ts(2026, 1, 2, 9, 24), 10.1, 10.2, 9.8, 10.0, 130.0),
+            Candle::new(ts(2026, 1, 2, 9, 27), 10.9, 11.0, 10.0, 10.8, 120.0),
+            Candle::new(ts(2026, 1, 2, 9, 30), 9.7, 9.7, 7.9, 9.5, 140.0),
+            Candle::new(ts(2026, 1, 2, 9, 33), 10.7, 10.7, 9.7, 10.5, 135.0),
+            Candle::new(ts(2026, 1, 2, 9, 36), 11.2, 11.8, 10.2, 11.0, 120.0),
+        ];
+        let bearish_candles = vec![
+            Candle::new(ts(2026, 1, 3, 9, 0), 8.2, 8.8, 7.2, 8.0, 100.0),
+            Candle::new(ts(2026, 1, 3, 9, 3), 9.2, 9.8, 8.2, 9.0, 110.0),
+            Candle::new(ts(2026, 1, 3, 9, 6), 10.2, 10.8, 9.2, 10.0, 130.0),
+            Candle::new(ts(2026, 1, 3, 9, 9), 11.2, 11.8, 10.2, 11.0, 120.0),
+            Candle::new(ts(2026, 1, 3, 9, 12), 12.2, 12.8, 11.2, 12.0, 110.0),
+            Candle::new(ts(2026, 1, 3, 9, 15), 13.2, 13.8, 12.2, 13.0, 115.0),
+            Candle::new(ts(2026, 1, 3, 9, 18), 12.7, 13.3, 11.7, 12.5, 125.0),
+            Candle::new(ts(2026, 1, 3, 9, 21), 13.1, 13.1, 12.7, 12.9, 150.0),
+            Candle::new(ts(2026, 1, 3, 9, 24), 12.9, 13.5, 12.5, 12.7, 130.0),
+            Candle::new(ts(2026, 1, 3, 9, 27), 13.3, 13.9, 12.9, 13.1, 120.0),
+            Candle::new(ts(2026, 1, 3, 9, 30), 13.8, 13.8, 13.4, 13.6, 140.0),
+            Candle::new(ts(2026, 1, 3, 9, 33), 13.0, 13.6, 12.0, 12.8, 135.0),
+            Candle::new(ts(2026, 1, 3, 9, 36), 12.3, 12.9, 11.3, 12.1, 120.0),
+        ];
+
+        let bull = stochastic_divergence_bull(&bullish_candles, 3, 3, 1, 8);
+        let bear = stochastic_divergence_bear(&bearish_candles, 3, 3, 1, 8);
+
+        assert!(approx(bull[12], 1.0, 1e-9));
+        assert!(approx(bear[12], 1.0, 1e-9));
+    }
+
+    #[test]
+    fn adaptive_exit_switches_between_bull_and_normal_exit_modes() {
+        let bull_candles: Vec<Candle> = (0..40)
+            .map(|index| {
+                let close = 100.0 + index as f64;
+                Candle::new(
+                    ts(2026, 1, 2, 9, index as u32),
+                    close - 0.5,
+                    close + 1.0,
+                    close - 1.0,
+                    close,
+                    100.0,
+                )
+            })
+            .collect();
+        let bear_candles: Vec<Candle> = (0..40)
+            .map(|index| {
+                let close = 140.0 - index as f64;
+                Candle::new(
+                    ts(2026, 1, 3, 9, index as u32),
+                    close + 0.5,
+                    close + 1.0,
+                    close - 1.0,
+                    close,
+                    100.0,
+                )
+            })
+            .collect();
+
+        let bull_mode =
+            adaptive_exit_bull_mode(&bull_candles, 5, 1, 10, 14, 3, 55.0, 2.0, 4.0, 80.0);
+        let bull_allow =
+            adaptive_exit_allow_exit(&bull_candles, 5, 1, 10, 14, 3, 55.0, 2.0, 4.0, 80.0);
+        let bull_trail_pct =
+            adaptive_exit_trail_pct(&bull_candles, 5, 1, 10, 14, 3, 55.0, 2.0, 4.0, 80.0);
+        let bull_trail_level =
+            adaptive_exit_trail_level(&bull_candles, 5, 1, 10, 14, 3, 55.0, 2.0, 4.0, 80.0);
+
+        let bear_mode =
+            adaptive_exit_bull_mode(&bear_candles, 5, 1, 10, 14, 3, 55.0, 2.0, 4.0, 80.0);
+        let bear_allow =
+            adaptive_exit_allow_exit(&bear_candles, 5, 1, 10, 14, 3, 55.0, 2.0, 4.0, 80.0);
+        let bear_trail_pct =
+            adaptive_exit_trail_pct(&bear_candles, 5, 1, 10, 14, 3, 55.0, 2.0, 4.0, 80.0);
+        let bear_trail_level =
+            adaptive_exit_trail_level(&bear_candles, 5, 1, 10, 14, 3, 55.0, 2.0, 4.0, 80.0);
+
+        assert!(approx(bull_mode[39], 1.0, 1e-9));
+        assert!(approx(bull_allow[39], 0.0, 1e-9));
+        assert!(approx(bull_trail_pct[39], 4.0, 1e-9));
+        assert!(bull_trail_level[39] < bull_candles[39].high);
+
+        assert!(approx(bear_mode[39], 0.0, 1e-9));
+        assert!(approx(bear_allow[39], 1.0, 1e-9));
+        assert!(approx(bear_trail_pct[39], 2.0, 1e-9));
+        assert!(bear_trail_level[39] > bear_candles[39].high);
+    }
+
+    #[test]
+    fn rust_indicators_match_shared_cross_runtime_golden_csv() {
+        use std::collections::HashMap;
+        use std::fs;
+        use std::path::Path;
+
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/indicator-parity");
+        let csv = fs::read_to_string(fixture.join("ohlcv.csv")).expect("read parity OHLCV");
+        let mut high = Vec::new();
+        let mut low = Vec::new();
+        let mut close = Vec::new();
+        for line in csv.lines().skip(1) {
+            let fields = line
+                .split(',')
+                .map(|field| field.parse::<f64>().expect("numeric OHLCV field"))
+                .collect::<Vec<_>>();
+            assert_eq!(fields.len(), 6, "fixture row must have six columns");
+            high.push(fields[2]);
+            low.push(fields[3]);
+            close.push(fields[4]);
+        }
+
+        let macd_values = macd(&close, 12, 26, 9);
+        let bands = bbands(&close, 20, 2.0);
+        let (stoch_k, _) = stoch(&high, &low, &close, 14, 3);
+        let mut series: HashMap<&str, Vec<f64>> = HashMap::new();
+        series.insert("sma_10", sma(&close, 10));
+        series.insert("ema_10", ema(&close, 10));
+        series.insert("rsi_14", rsi(&close, 14));
+        series.insert("atr_14", atr(&high, &low, &close, 14));
+        series.insert("adx_14", adx(&high, &low, &close, 14));
+        series.insert("macd", macd_values.macd);
+        series.insert("macd_signal", macd_values.signal);
+        series.insert("bb_upper_20", bands.upper);
+        series.insert("bb_lower_20", bands.lower);
+        series.insert("stoch_k_14", stoch_k);
+        series.insert("roc_10", roc(&close, 10));
+
+        let golden: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(fixture.join("expected.json")).expect("read parity golden"),
+        )
+        .expect("parse parity golden");
+        let indices = golden["indices"]
+            .as_array()
+            .expect("golden indices")
+            .iter()
+            .map(|value| value.as_u64().expect("numeric index") as usize)
+            .collect::<Vec<_>>();
+
+        for (name, expected) in golden["values"].as_object().expect("golden values") {
+            let actual = series
+                .get(name.as_str())
+                .expect("registered indicator series");
+            for (position, expected_value) in expected
+                .as_array()
+                .expect("indicator golden array")
+                .iter()
+                .enumerate()
+            {
+                let value = actual[indices[position]];
+                if expected_value.is_null() {
+                    assert!(
+                        value.is_nan(),
+                        "{name}[{}] should be NaN, got {value}",
+                        indices[position]
+                    );
+                } else {
+                    let wanted = expected_value.as_f64().expect("numeric golden value");
+                    assert!(
+                        approx(value, wanted, 1e-9),
+                        "{name}[{}] mismatch: got {value}, wanted {wanted}",
+                        indices[position]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ema_distance_pct_tests {
+    use super::ema_distance_pct;
+
+    #[test]
+    fn ema_distance_pct_is_zero_on_flat_series() {
+        let close = vec![100.0, 100.0, 100.0, 100.0, 100.0];
+        let values = ema_distance_pct(&close, 3);
+        assert!(values[4].abs() < 1e-9);
+    }
+
+    #[test]
+    fn ema_distance_pct_turns_positive_above_ema() {
+        let close = vec![100.0, 100.0, 100.0, 110.0];
+        let values = ema_distance_pct(&close, 3);
+        assert!(values[3] > 4.0);
+        assert!(values[3] < 5.0);
+    }
+}
+
+#[cfg(test)]
+mod sar_tests {
+    use super::{sar, Candle};
+
+    fn candle(open: f64, high: f64, low: f64, close: f64) -> Candle {
+        Candle {
+            ts: chrono::Utc::now().timestamp(),
+            open,
+            high,
+            low,
+            close,
+            volume: 0.0,
+        }
+    }
+
+    #[test]
+    fn sar_stays_below_price_on_simple_uptrend() {
+        let candles = vec![
+            candle(100.0, 101.0, 99.5, 100.8),
+            candle(100.8, 102.0, 100.2, 101.7),
+            candle(101.7, 103.0, 101.0, 102.8),
+            candle(102.8, 104.0, 102.2, 103.6),
+            candle(103.6, 105.0, 103.1, 104.7),
+        ];
+        let values = sar(&candles, 0.02, 0.02, 0.2);
+        assert!(values[4].is_finite());
+        assert!(values[4] < candles[4].close);
+    }
+}
+
+#[cfg(test)]
+mod structural_count_tests {
+    use super::{higher_low_count, lower_high_count, Candle};
+
+    fn candle(high: f64, low: f64) -> Candle {
+        Candle {
+            ts: chrono::Utc::now().timestamp(),
+            open: (high + low) / 2.0,
+            high,
+            low,
+            close: (high + low) / 2.0,
+            volume: 0.0,
+        }
+    }
+
+    #[test]
+    fn lower_high_count_counts_descending_high_structure() {
+        let candles = vec![
+            candle(10.0, 8.0),
+            candle(9.5, 8.1),
+            candle(9.0, 8.2),
+            candle(8.7, 8.3),
+            candle(8.5, 8.4),
+        ];
+        let values = lower_high_count(&candles, 4, 1);
+        assert_eq!(values[4], 3.0);
+    }
+
+    #[test]
+    fn higher_low_count_counts_rising_low_structure() {
+        let candles = vec![
+            candle(10.0, 8.0),
+            candle(9.8, 8.2),
+            candle(9.6, 8.4),
+            candle(9.4, 8.6),
+            candle(9.2, 8.8),
+        ];
+        let values = higher_low_count(&candles, 4, 1);
+        assert_eq!(values[4], 3.0);
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "n160a-preparation"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+chrono = "=0.4.39"
+chrono-tz = "=0.10.4"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["raw_value"] }
+sha2 = "=0.10.9"

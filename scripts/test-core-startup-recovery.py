@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""P0 regression: count actual read-only CSV opens, not mocked recovery calls.
+
+The Rust test child only runs WAL recovery; a separate actual server checks the
+main startup path on temporary data and loopback. No broker is contacted.
+Fixture construction happens outside strace so it cannot mask a full-store read.
+Readiness follows the candle core's series-ledger admission contract; U27
+removed the WTS temporary order policy consumer.
+"""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+import urllib.error
+
+
+ROOT = Path(__file__).resolve().parents[1]
+RUST = ROOT / "apps/open-trading-api/core-engine-rust"
+RECOVERY_TEST = "candle_wal::tests::startup_recovery_child"
+
+
+
+def preserve_evidence(name, source):
+    destination = os.environ.get("P0_EVIDENCE_DIR")
+    if not destination:
+        return
+    destination = Path(destination)
+    assert destination.is_relative_to(Path(tempfile.gettempdir())), destination
+    destination.mkdir(parents=True, exist_ok=True)
+    (destination / name).write_bytes(Path(source).read_bytes())
+
+def select_test_binary(build_output):
+    candidates = {
+        item["executable"] for line in build_output.splitlines()
+        if (item := json.loads(line)).get("executable")
+        and item.get("profile", {}).get("test")
+        and item.get("target", {}).get("name") == "core-engine-rust"
+    }
+    assert len(candidates) == 1, f"expected one core test binary, got {len(candidates)}"
+    return candidates.pop()
+
+
+def assert_test_selected(binary, test_name=RECOVERY_TEST):
+    listed = subprocess.run(
+        [binary, "--list", "--exact", test_name],
+        text=True, stdout=subprocess.PIPE, check=True,
+    ).stdout
+    selected = [line for line in listed.splitlines() if line.endswith(": test")]
+    assert selected == [f"{test_name}: test"], (test_name, selected, listed)
+    print(f"recovery_test_selected={len(selected)} name={test_name}")
+
+
+def server_env(root, port):
+    return {"PATH": os.environ["PATH"], "DATA_ROOT": str(root),
+            "PORT": str(port), "RUST_LOG": "info"}
+
+
+def check_owner_busy(server_binary, data, root):
+    """A second actual process keeps liveness while admission fails closed."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    log_path = root / "owner-busy.log"
+    with log_path.open("w") as log:
+        server = subprocess.Popen([str(server_binary)], cwd=data,
+            env=server_env(data, port), stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                assert server.poll() is None, log_path.read_text()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/ready", timeout=.2) as response:
+                        raise AssertionError(f"busy owner returned {response.status}")
+                except urllib.error.HTTPError as error:
+                    payload = json.load(error)
+                    (root / "owner-busy-response.json").write_text(json.dumps(payload, indent=2) + "\n")
+                    preserve_evidence("owner-busy-response.json", root / "owner-busy-response.json")
+                    assert error.code == 503, payload
+                    assert payload["details"]["series_ledger"]["ready"] is False, payload
+                    assert "OwnerBusy" in payload["details"]["series_ledger"]["reason"], payload
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/live", timeout=.2) as live:
+                        assert live.status == 200
+                    print("actual_server owner_busy readiness=503 liveness=200 incumbent_lock_preserved=true")
+                    preserve_evidence("owner-busy.log", log_path)
+                    break
+                except OSError:
+                    time.sleep(.05)
+            else:
+                raise AssertionError(log_path.read_text())
+        finally:
+            os.killpg(server.pid, signal.SIGTERM)
+            server.wait(timeout=10)
+            preserve_evidence("owner-busy.log", log_path)
+
+
+def check_rejected_root(server_binary, root):
+    """Actual main must reject the link before creating the configured root."""
+    outside = root / "rejected-outside"
+    outside.mkdir()
+    link = root / "rejected-link"
+    link.symlink_to(outside, target_is_directory=True)
+    attempted = link / "new-root"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    log_path = root / "rejected-root.log"
+    trace = root / "rejected-root.trace"
+    with log_path.open("w") as log:
+        server = subprocess.Popen(["strace", "-f", "-y", "-e",
+            "trace=openat,mkdir,mkdirat,rename,renameat,unlink,unlinkat",
+            "-o", str(trace), str(server_binary)], cwd=root,
+            env=server_env(attempted, port), stdout=log,
+            stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                assert server.poll() is None, log_path.read_text()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/ready", timeout=.2) as response:
+                        raise AssertionError(f"rejected root returned {response.status}")
+                except urllib.error.HTTPError as error:
+                    payload = json.load(error)
+                    assert error.code == 503, payload
+                    assert payload["details"]["series_ledger"]["ready"] is False, payload
+                    assert "InvalidPath" in payload["details"]["series_ledger"]["reason"], payload
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/live", timeout=.2) as live:
+                        assert live.status == 200
+                    assert not (outside / "new-root").exists(), list(outside.iterdir())
+                    print("actual_server rejected_root readiness=503 liveness=200 outside_new_root=false")
+                    break
+                except OSError:
+                    time.sleep(.05)
+            else:
+                raise AssertionError(log_path.read_text())
+        finally:
+            os.killpg(server.pid, signal.SIGTERM)
+            server.wait(timeout=10)
+            preserve_evidence("rejected-root.log", log_path)
+            preserve_evidence("rejected-root.trace", trace)
+
+
+def check_new_namespace(test_binary, server_binary, root):
+    """Actual main reads ACTIVE/root only: no page/payload/CSV startup scan."""
+    fixture_test = "series_ledger_store::tests::m2_caller_startup_fixture_child"
+    assert_test_selected(test_binary, fixture_test)
+    data = root / "new-reader-data"
+    subprocess.run([test_binary, "--exact", fixture_test, "--nocapture"],
+                   env={**os.environ, "M2_CALLER_STARTUP_FIXTURE": str(data)}, check=True)
+    before = {str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in data.rglob("*") if p.is_file()}
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    runtime_cwd = data / "startup-cwd"
+    runtime_cwd.mkdir()
+    trace, log_path = root / "new-reader.trace", root / "new-reader.log"
+    with log_path.open("w") as log:
+        server = subprocess.Popen([
+            "strace", "-f", "-y", "-e", "trace=openat", "-o", str(trace), str(server_binary),
+        ], cwd=runtime_cwd, env=server_env(Path(".."), port), stdout=log,
+           stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                assert server.poll() is None, log_path.read_text()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health/ready", timeout=.2) as response:
+                        payload = json.load(response)
+                        assert response.status == 200, payload
+                        assert payload["series_ledger"] == {"ready": True, "selection": "New", "write": "new", "pending_count": 0, "pending_reasons": {}}, payload
+                        break
+                except OSError:
+                    time.sleep(.05)
+            else:
+                raise AssertionError(log_path.read_text())
+            # A valid New owner still starts the separate calendar bootstrap.
+            # Runtime-selected write admission also permits the bounded progress
+            # split migration; it must publish exactly its four known files.
+            calendar_failure = data / "shared/data-integrity/reconcile-failures/market_calendar-latest.json"
+            deadline = time.monotonic() + 5
+            while not calendar_failure.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            assert calendar_failure.exists(), log_path.read_text()
+            assert json.loads(calendar_failure.read_text())["last_good_retained"] is True
+            completion_root = data / "candle-store"
+            completion_files = {path.name for path in completion_root.glob("_us_progress*")}
+            assert completion_files == {
+                "_us_progress.json",
+                "_us_progress-completions.journal.jsonl",
+                "_us_progress-completions.snapshot.backup.json",
+                "_us_progress-completions.snapshot.json",
+            }, list(completion_root.glob("*"))
+            print("actual_server physical2 calendar_bootstrap=executed completion_migration=runtime-new")
+            check_owner_busy(server_binary, data, root)
+            successful = [line for line in trace.read_text().splitlines()
+                          if "O_RDONLY" in line and "= -1" not in line]
+            roots = [line for line in successful if "/metadata/roots>" in line]
+            pages = [line for line in successful if "/metadata/pages/" in line and re.search(r'"[^"/]+\.json"', line)]
+            payloads = [line for line in successful if "/series/" in line and re.search(r'"[^"/]+\.json"', line)]
+            csv = [line for line in successful if re.search(r'"[^" ]+\.csv"', line)]
+            assert roots, trace.read_text()
+            assert not pages and not payloads and not csv, (pages, payloads, csv)
+            for relative, digest in before.items():
+                assert hashlib.sha256((data / relative).read_bytes()).hexdigest() == digest, relative
+            namespace = "candle-ingestion/series-ledger-v2/"
+            after_namespace = {str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest()
+                               for p in (data / namespace).rglob("*") if p.is_file()}
+            assert after_namespace == {p: h for p, h in before.items() if p.startswith(namespace)}
+            preserve_evidence("new-reader.trace", trace)
+            preserve_evidence("new-reader.log", log_path)
+            manifest = root / "new-reader-input-hashes.json"
+            manifest.write_text(json.dumps(before, indent=2) + "\n")
+            preserve_evidence(manifest.name, manifest)
+            print(f"actual_server physical2 configured_root=.. root_opens={len(roots)} page_opens=0 payload_opens=0 csv_opens=0 readiness=200 inherited_bytes_unchanged={len(before)}")
+        finally:
+            os.killpg(server.pid, signal.SIGTERM)
+            server.wait(timeout=10)
+            preserve_evidence("new-reader.trace", trace)
+            preserve_evidence("new-reader.log", log_path)
+
+def frame(record):
+    payload = json.dumps(record, separators=(",", ":")).encode()
+    length = len(payload).to_bytes(4, "big")
+    return b"NCW2" + length + hashlib.sha256(length + payload).digest() + payload
+
+
+def main():
+    if not shutil.which("strace"):
+        raise SystemExit("startup recovery regression requires strace")
+    build = subprocess.run(
+        ["cargo", "test", "--offline", "--locked", "--no-run", "--message-format=json"],
+        cwd=RUST, text=True, stdout=subprocess.PIPE, check=True,
+    )
+    binary = select_test_binary(build.stdout)
+    assert_test_selected(binary)
+    with tempfile.TemporaryDirectory(prefix="n7d-startup-regression-") as tmp:
+        root = Path(tmp)
+        series = root / "candle-store/krx/D"
+        series.mkdir(parents=True)
+        body = b"1788220800,100,101,99,100,100\n"
+        for index in range(10_000):
+            (series / f"{index:06}.csv").write_bytes(body)
+        wal = root / "candle-ingestion/wal"
+        wal.mkdir(parents=True)
+        for referenced in (0, 1, 3):
+            for index in range(referenced):
+                coordinate = f"candle-store/krx/D/{index:06}.csv"
+                name = hashlib.sha256(coordinate.encode()).hexdigest()
+                (wal / f"{name}.coordinate").write_text(coordinate)
+                (wal / f"{name}.wal").write_bytes(frame({
+                    "kind": "PREPARE", "tx_id": f"fixture-{index}",
+                    "coordinate": coordinate, "old_sha": None,
+                    "new_sha": hashlib.sha256(body).hexdigest(),
+                    "proof_ids": [], "temp_name": f"{index:06}.csv.fixture.tmp",
+                }))
+            trace = root / "trace.log"
+            subprocess.run([
+                "strace", "-f", "-e", "trace=openat", "-o", str(trace),
+                binary, "--exact", RECOVERY_TEST,
+            ], env={**os.environ, "N7D_STARTUP_FIXTURE": str(root)},
+                stdout=subprocess.DEVNULL, check=True)
+            opened = [
+                match.group(1) for line in trace.read_text().splitlines()
+                if "O_RDONLY" in line
+                and (match := re.search(r'"([^"]+\.csv)"', line))
+            ]
+            expected = {str(series / f"{index:06}.csv") for index in range(referenced)}
+            preserve_evidence(f"wal-{referenced}.trace", trace)
+            assert set(opened) == expected, (opened, expected)
+            # SHA and row validation must use the same single canonical read.
+            assert len(opened) == referenced, opened
+            print(f"store_csv=10000 wal_coordinates={referenced} "
+                  f"distinct_csv_opened={len(set(opened))} "
+                  f"readonly_csv_opens={len(opened)} unrelated_csv_opens=0")
+
+        # Exercise the actual main path too: testing recover_all alone would
+        # miss a reintroduced timestamp-heal or series scan around that call.
+        subprocess.run(["cargo", "build", "--offline", "--locked"], cwd=RUST, check=True)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        server_trace = root / "server.trace"
+        log_path = root / "server.log"
+        # Use the artifact just built above, including an isolated validation
+        # target directory; a stale default-target binary is not evidence.
+        target = Path(os.environ.get("CARGO_TARGET_DIR", str(RUST / "target")))
+        if not target.is_absolute():
+            target = RUST / target
+        server_binary = target / "debug/core-engine-rust"
+        check_rejected_root(server_binary, root)
+        check_new_namespace(binary, server_binary, root)
+        with log_path.open("w") as log:
+            server = subprocess.Popen([
+                "strace", "-f", "-e", "trace=openat", "-o", str(server_trace),
+                str(server_binary),
+            ], cwd=root, env=server_env(root, port),
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            started = time.monotonic()
+            try:
+                while time.monotonic() - started < 10:
+                    assert server.poll() is None, log_path.read_text()
+                    try:
+                        with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/health/ready", timeout=.2,
+                        ) as response:
+                            ready = response.status == 200
+                            payload = json.load(response)
+                    except OSError:
+                        ready = False
+                    if ready and "startup full-store scan skipped" in log_path.read_text():
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError(log_path.read_text())
+                opened = {
+                    match.group(1) for line in server_trace.read_text().splitlines()
+                    if "O_RDONLY" in line and "= -1" not in line
+                    and (match := re.search(r'"([^"]+\.csv)"', line))
+                }
+                preserve_evidence("old-server.trace", server_trace)
+                preserve_evidence("old-server.log", log_path)
+                assert opened == expected, opened
+                print(f"actual_server store_csv=10000 wal_coordinates=3 "
+                      f"distinct_csv_opened={len(opened)} readiness=200 "
+                      f"elapsed_seconds={time.monotonic() - started:.3f}")
+            finally:
+                os.killpg(server.pid, signal.SIGTERM)
+                server.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    main()

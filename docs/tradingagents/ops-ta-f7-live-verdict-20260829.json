@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "owner": "Codx",
+  "observed_at_kst": "2026-08-29T10:17:07+09:00",
+  "run_id": "12f0df69f097",
+  "ticker": "000660.KS",
+  "status": "completed",
+  "production_inputs": {
+    "selected_analysts": ["market", "social", "news", "fundamentals"],
+    "context_bundle_status": "ok",
+    "context_bundle_id": "context-b89fa94f752c",
+    "llm_calls": 22,
+    "tool_calls": 0
+  },
+  "verdict": {
+    "analyst_role_boundary": "pass",
+    "bull_first_turn_no_future_bear_claim": "pass",
+    "decisive_factor_matches_source_reports": "pass",
+    "structured_exit_fields": "pass"
+  },
+  "evidence": {
+    "bull_first_turn_chars": 3314,
+    "bull_first_turn_bear_reference_count": 0,
+    "decisive_factor_source": "market_report",
+    "take_profit": 1830000.0,
+    "price_target": 1830000.0,
+    "time_horizon": "1~3개월",
+    "report_sha256": "1664c0e1805054a04637bfab852f5408415a2fd32cefe43f8744840b1dc726dd",
+    "structured_report_sha256": "af0bb09606d9a4510e9079de4b351277c2f1a49b0a36192eee099e104d91ad74",
+    "final_state_sha256": "501303cd0acfeac6698f8a92926c6e9bda3c501fff111fe166ca4f502ae48f05"
+  },
+  "notes": [
+    "네 분석가 보고서에는 최종 주문 또는 포지션 크기 결정 형식이 없었다.",
+    "Bull 1차 보고서는 Bear 1차 보고서 생성 전에 작성됐고 Bear 주장 참조가 0건이었다.",
+    "decisive_factor의 현재가, 저항·지지, ATR, SOX 선행 압력은 market_report 원자료와 일치했다.",
+    "보고서 원문은 운영 artifact에 두고 이 verdict에는 비밀값과 장문 모델 출력을 복제하지 않았다."
+  ]
+}

@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"t1901","broker_egress":false},
+  "rsp_cd":"00000",
+  "t1901OutBlock":{"hname":"KODEX 200","price":35210,"change":-120,"diff":"-0.34","volume":1234567,"open":35400,"high":35500,"low":35100,"nav":"35202.31","jnilnav":"35320.10","dprt":"0.02","leverage":"1.00","upname":"KOSPI200","upprice":"351.70","listdate":"20021014","lastdate":"","opcom_nmk":"삼성자산운용(ETF)"}
+}

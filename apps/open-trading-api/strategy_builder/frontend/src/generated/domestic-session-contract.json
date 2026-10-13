@@ -1,0 +1,345 @@
+{
+  "version": 3,
+  "timezone": "Asia/Seoul",
+  "_purpose": "국장 시간표 숫자는 boundaries에 한 번만 기록한다. official_windows는 거래 사실, projections는 Go/Rust venue phase와 desk state의 파생 표현이다.",
+  "_basis": [
+    "NXT 공식 시간표(2026-09-01 재검증): 프리 08:00~08:50, 메인 09:00:30~15:20, 15:20~15:30 접수 제한, 종가매매 15:30~16:00, 애프터 호가 15:30~/체결 15:40~20:00.",
+    "KRX는 2026-09-13까지 장후종가 15:40~16:00·시간외단일가 16:00~18:00이며, 2026-09-14부터 장후종가를 존치하고 시간외단일가를 폐지해 애프터마켓 접속매매 16:00~20:00을 적용한다.",
+    "기각: 백엔드 NXT 메인을 09:00부터 열고 desk만 09:00:30부터 여는 이중 시간표. 공식 경계가 확정됐으므로 세 구현 모두 같은 초 단위 사실에서 투영한다."
+  ],
+  "effective_selector": {
+    "field": "market_trading_date",
+    "timezone": "Asia/Seoul",
+    "default_schedule": "legacy",
+    "rules": [
+      {
+        "effective_from": "2026-09-14",
+        "schedule": "krx_aftermarket"
+      }
+    ],
+    "legacy_overrides": {
+      "boundaries": {
+        "krx_offhours_end": 64800
+      },
+      "krx_window": {
+        "code": "post_offhours_single",
+        "activity": "execution",
+        "start_boundary": "closing_price_end",
+        "end_boundary": "krx_offhours_end"
+      },
+      "krx_phase": {
+        "phase": "post_offhours_single",
+        "start_boundary": "closing_price_end",
+        "end_boundary": "krx_offhours_end"
+      },
+      "desk_window": {
+        "code": "nxt_after",
+        "label": "NXT 애프터",
+        "regular_open": false
+      }
+    }
+  },
+  "boundaries": {
+    "day_start": 0,
+    "nxt_pre_open": 28800,
+    "krx_opening_auction_open": 30600,
+    "krx_pre_offhours_close": 31200,
+    "nxt_pre_close": 31800,
+    "krx_regular_open": 32400,
+    "nxt_main_open": 32430,
+    "nxt_close_restriction_open": 55200,
+    "krx_session_close": 55800,
+    "nxt_after_order_open": 55800,
+    "nxt_after_execution_open": 56400,
+    "closing_price_end": 57600,
+    "krx_after_open": 57600,
+    "krx_after_close": 72000,
+    "nxt_after_close": 72000,
+    "day_end": 86400
+  },
+  "official_windows": {
+    "krx": [
+      {
+        "code": "opening_auction",
+        "activity": "order_entry_and_single_price_auction",
+        "start_boundary": "krx_opening_auction_open",
+        "end_boundary": "krx_regular_open"
+      },
+      {
+        "code": "pre_offhours_close",
+        "activity": "execution",
+        "start_boundary": "krx_opening_auction_open",
+        "end_boundary": "krx_pre_offhours_close"
+      },
+      {
+        "code": "regular",
+        "activity": "execution",
+        "start_boundary": "krx_regular_open",
+        "end_boundary": "nxt_close_restriction_open"
+      },
+      {
+        "code": "closing_auction",
+        "activity": "order_entry_and_single_price_auction",
+        "start_boundary": "nxt_close_restriction_open",
+        "end_boundary": "nxt_after_order_open"
+      },
+      {
+        "code": "post_offhours_close",
+        "activity": "execution",
+        "start_boundary": "nxt_after_execution_open",
+        "end_boundary": "closing_price_end"
+      },
+      {
+        "code": "krx_aftermarket",
+        "activity": "continuous_execution",
+        "start_boundary": "krx_after_open",
+        "end_boundary": "krx_after_close"
+      }
+    ],
+    "nxt": [
+      {
+        "code": "pre",
+        "activity": "execution",
+        "start_boundary": "nxt_pre_open",
+        "end_boundary": "nxt_pre_close"
+      },
+      {
+        "code": "main",
+        "activity": "execution",
+        "start_boundary": "nxt_main_open",
+        "end_boundary": "nxt_close_restriction_open"
+      },
+      {
+        "code": "restricted_order_entry",
+        "activity": "order_entry_restricted",
+        "start_boundary": "nxt_close_restriction_open",
+        "end_boundary": "nxt_after_order_open"
+      },
+      {
+        "code": "closing_price",
+        "activity": "execution",
+        "start_boundary": "nxt_after_order_open",
+        "end_boundary": "closing_price_end"
+      },
+      {
+        "code": "after_order_entry",
+        "activity": "order_entry",
+        "start_boundary": "nxt_after_order_open",
+        "end_boundary": "nxt_after_close"
+      },
+      {
+        "code": "after_execution",
+        "activity": "execution",
+        "start_boundary": "nxt_after_execution_open",
+        "end_boundary": "nxt_after_close"
+      }
+    ]
+  },
+  "projections": {
+    "evaluation_sessions": {
+      "J": {
+        "market": "kr",
+        "axis": "krx",
+        "open_boundary": "krx_regular_open",
+        "close_boundary": "krx_session_close"
+      },
+      "NX": {
+        "market": "kr",
+        "axis": "nxt",
+        "open_boundary": "nxt_pre_open",
+        "close_boundary": "nxt_after_close"
+      },
+      "UN": {
+        "market": "kr",
+        "axis": "unified",
+        "open_boundary": "nxt_pre_open",
+        "close_boundary": "nxt_after_close"
+      }
+    },
+    "venue_phase_windows": {
+      "krx": [
+        {
+          "phase": "opening_auction",
+          "start_boundary": "krx_opening_auction_open",
+          "end_boundary": "krx_regular_open"
+        },
+        {
+          "phase": "regular",
+          "start_boundary": "krx_regular_open",
+          "end_boundary": "nxt_close_restriction_open"
+        },
+        {
+          "phase": "closing_auction",
+          "start_boundary": "nxt_close_restriction_open",
+          "end_boundary": "nxt_after_order_open"
+        },
+        {
+          "phase": "post_offhours_close",
+          "start_boundary": "nxt_after_execution_open",
+          "end_boundary": "closing_price_end"
+        },
+        {
+          "phase": "krx_aftermarket",
+          "start_boundary": "krx_after_open",
+          "end_boundary": "krx_after_close"
+        }
+      ],
+      "nxt": [
+        {
+          "phase": "pre",
+          "start_boundary": "nxt_pre_open",
+          "end_boundary": "nxt_pre_close"
+        },
+        {
+          "phase": "main",
+          "start_boundary": "nxt_main_open",
+          "end_boundary": "nxt_close_restriction_open"
+        },
+        {
+          "phase": "restricted_order_entry",
+          "start_boundary": "nxt_close_restriction_open",
+          "end_boundary": "nxt_after_order_open"
+        },
+        {
+          "phase": "after",
+          "start_boundary": "nxt_after_order_open",
+          "end_boundary": "nxt_after_close"
+        }
+      ]
+    },
+    "krx_pre_offhours_window": {
+      "start_boundary": "krx_opening_auction_open",
+      "end_boundary": "krx_pre_offhours_close"
+    },
+    "desk_windows": [
+      {
+        "code": "closed_before",
+        "start_boundary": "day_start",
+        "end_boundary": "nxt_pre_open",
+        "label": "장 마감",
+        "regular_open": false,
+        "nxt_open": false,
+        "single_price": false,
+        "tradeable": false,
+        "order_entry_only": false,
+        "execution_open": false
+      },
+      {
+        "code": "nxt_pre",
+        "start_boundary": "nxt_pre_open",
+        "end_boundary": "nxt_pre_close",
+        "label": "NXT 프리마켓",
+        "regular_open": false,
+        "nxt_open": true,
+        "single_price": false,
+        "tradeable": true,
+        "order_entry_only": false,
+        "execution_open": true
+      },
+      {
+        "code": "opening_auction",
+        "start_boundary": "nxt_pre_close",
+        "end_boundary": "krx_regular_open",
+        "label": "시가 단일가",
+        "regular_open": false,
+        "nxt_open": false,
+        "single_price": true,
+        "tradeable": true,
+        "order_entry_only": true,
+        "execution_open": false
+      },
+      {
+        "code": "krx_lead",
+        "start_boundary": "krx_regular_open",
+        "end_boundary": "nxt_main_open",
+        "label": "KRX 본장",
+        "regular_open": true,
+        "nxt_open": false,
+        "single_price": false,
+        "tradeable": true,
+        "order_entry_only": false,
+        "execution_open": true
+      },
+      {
+        "code": "krx_nxt_regular",
+        "start_boundary": "nxt_main_open",
+        "end_boundary": "nxt_close_restriction_open",
+        "label": "KRX 본장 + NXT 메인",
+        "regular_open": true,
+        "nxt_open": true,
+        "single_price": false,
+        "tradeable": true,
+        "order_entry_only": false,
+        "execution_open": true
+      },
+      {
+        "code": "closing_restriction",
+        "start_boundary": "nxt_close_restriction_open",
+        "end_boundary": "nxt_after_order_open",
+        "label": "종가 단일가 · NXT 접수 제한",
+        "regular_open": false,
+        "nxt_open": false,
+        "single_price": true,
+        "tradeable": true,
+        "order_entry_only": true,
+        "execution_open": false
+      },
+      {
+        "code": "closing_price_after_order",
+        "start_boundary": "nxt_after_order_open",
+        "end_boundary": "nxt_after_execution_open",
+        "label": "종가매매 · NXT 애프터 접수",
+        "regular_open": false,
+        "nxt_open": false,
+        "single_price": false,
+        "tradeable": true,
+        "order_entry_only": true,
+        "execution_open": true
+      },
+      {
+        "code": "closing_price_after_execution",
+        "start_boundary": "nxt_after_execution_open",
+        "end_boundary": "closing_price_end",
+        "label": "종가매매 + NXT 애프터",
+        "regular_open": false,
+        "nxt_open": true,
+        "single_price": false,
+        "tradeable": true,
+        "order_entry_only": false,
+        "execution_open": true
+      },
+      {
+        "code": "nxt_after",
+        "start_boundary": "closing_price_end",
+        "end_boundary": "nxt_after_close",
+        "label": "KRX + NXT 애프터마켓",
+        "regular_open": false,
+        "nxt_open": true,
+        "single_price": false,
+        "tradeable": true,
+        "order_entry_only": false,
+        "execution_open": true
+      },
+      {
+        "code": "closed_after",
+        "start_boundary": "nxt_after_close",
+        "end_boundary": "day_end",
+        "label": "장 마감",
+        "regular_open": false,
+        "nxt_open": false,
+        "single_price": false,
+        "tradeable": false,
+        "order_entry_only": false,
+        "execution_open": false
+      }
+    ]
+  },
+  "required_boundary_probes": [
+    "nxt_main_open",
+    "nxt_close_restriction_open",
+    "nxt_after_order_open",
+    "nxt_after_execution_open",
+    "krx_after_open",
+    "krx_after_close"
+  ]
+}

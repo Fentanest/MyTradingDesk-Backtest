@@ -1,0 +1,271 @@
+version: '1.0'
+metadata:
+  name: 15분봉 MTF MA20 스토캐스틱 ATR 슈퍼사이클
+  description: 15분봉에서 20EMA 위 복귀와 스토캐스틱 골든크로스를 보되, 상위 60분 EMA와 RSI bull regime이 유지될
+    때만 진입하고 ATR trailing stop 이탈 시 정리하는 보수적 MTF pullback 전략
+  author: open_trading_api
+  tags:
+  - intraday
+  - 15m
+  - pullback
+  - stochastic
+  - ema
+  - mtf
+  - higher-tf
+  - regime
+  - atr-trail
+  - trailing
+  - volatility
+strategy:
+  id: higher_tf_ma20_stoch_atr_supercycle_15m
+  category: intraday
+  params:
+    pullback_period:
+      default: 20
+      min: 10
+      max: 80
+      type: int
+      description: 15분봉 눌림 구간에서 가격이 다시 올라타야 할 지지 EMA 기간
+    trend_period:
+      default: 60
+      min: 20
+      max: 200
+      type: int
+      description: 15분봉 기준 큰 추세가 살아있는지 확인할 장기 EMA 기간
+    atr_period:
+      default: 14
+      min: 5
+      max: 50
+      type: int
+      description: ATR trailing stop 계산에 사용할 ATR 기간
+    trail_lookback_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: 최근 고점을 몇 개의 15분봉 기준으로 따라갈지 정합니다
+    trail_multiplier:
+      default: 2.3
+      min: 0.5
+      max: 10.0
+      type: float
+      description: 최근 고점에서 ATR 몇 배만큼 아래를 trailing stop으로 둘지 정합니다
+    trail_offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: 현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다
+    k_period:
+      default: 14
+      min: 5
+      max: 30
+      type: int
+      description: 단기 되돌림 이후 반등 타이밍을 읽을 스토캐스틱 %K 기간
+    d_period:
+      default: 3
+      min: 2
+      max: 10
+      type: int
+      description: '%K 신호를 완만하게 확인할 스토캐스틱 %D 기간'
+    higher_group_bars:
+      default: 4
+      min: 2
+      max: 12
+      type: int
+      description: 15분봉 몇 개를 묶어 상위 봉으로 볼지 정합니다. 기본값 4는 60분봉입니다
+    higher_trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: 상위 봉 추세가 살아있는지 판별할 EMA 기간
+    higher_rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: 상위 봉 레짐 판별에 쓸 RSI 기간
+    higher_regime_lookback:
+      default: 8
+      min: 3
+      max: 20
+      type: int
+      description: 상위 봉에서 bull regime이 몇 개 봉 동안 유지됐는지 확인하는 길이
+    bull_floor:
+      default: 40.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: 상위 봉 RSI가 이 값 아래로 잘 무너지지 않으면 bull regime으로 봅니다
+    slope_lookback:
+      default: 3
+      min: 1
+      max: 12
+      type: int
+      description: EMA가 실제로 상승 기울기를 만드는지 비교할 최근 15분봉 수
+    rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: 레짐 판별과 과열 청산 판단에 함께 쓰는 RSI 기간
+    regime_lookback:
+      default: 10
+      min: 3
+      max: 40
+      type: int
+      description: 최근 몇 개의 15분봉 동안 강세 레짐이 이어졌는지 확인하는 길이
+    atr_long_period:
+      default: 28
+      min: 10
+      max: 80
+      type: int
+      description: 평상시 변동성과 비교할 장기 ATR 기간
+    min_atr_ratio:
+      default: 1.03
+      min: 0.8
+      max: 2.0
+      step: 0.01
+      type: float
+      description: 단기 ATR이 장기 ATR 대비 이 비율 이상일 때 변동성 확장으로 인정합니다
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: 슈퍼사이클 점수 계산에서 비교할 평균 거래량 기간
+    min_volume_ratio:
+      default: 1.1
+      min: 0.8
+      max: 4.0
+      step: 0.05
+      type: float
+      description: 평균 대비 이 배수 이상이어야 수급 확장이 있다고 봅니다
+    min_score:
+      default: 3.0
+      min: 2.0
+      max: 4.0
+      step: 0.25
+      type: float
+      description: 레짐, 기울기, 변동성, 거래량 점수가 이 값 이상이면 supercycle을 활성화합니다
+  indicators:
+  - id: time_window_guard
+    alias: session_gate
+    params:
+      allow_entry_after_hhmm: 930
+      allow_entry_before_hhmm: 1445
+      force_exit_at_hhmm: 1510
+      allow_overnight: 0
+  - id: ema
+    alias: pullback_ema
+    params:
+      period: $pullback_period
+  - id: ema
+    alias: trend_ema
+    params:
+      period: $trend_period
+  - id: stochastic
+    alias: stoch_signal
+    params:
+      k_period: $k_period
+      d_period: $d_period
+  - id: atr_trailing_stop
+    alias: atr_trail
+    params:
+      atr_period: $atr_period
+      lookback_bars: $trail_lookback_bars
+      multiplier: $trail_multiplier
+      offset_bars: $trail_offset_bars
+  - id: supercycle_regime
+    alias: supercycle
+    params:
+      trend_period: $trend_period
+      slope_lookback: $slope_lookback
+      rsi_period: $rsi_period
+      regime_lookback: $regime_lookback
+      bull_floor: $bull_floor
+      atr_period: $atr_period
+      atr_long_period: $atr_long_period
+      min_atr_ratio: $min_atr_ratio
+      volume_period: $volume_period
+      min_volume_ratio: $min_volume_ratio
+      min_score: $min_score
+  - id: higher_tf_ema
+    alias: higher_trend
+    params:
+      group_bars: $higher_group_bars
+      period: $higher_trend_period
+  - id: higher_tf_rsi_regime
+    alias: higher_regime
+    params:
+      group_bars: $higher_group_bars
+      period: $higher_rsi_period
+      lookback_bars: $higher_regime_lookback
+      bull_floor: $bull_floor
+      bear_ceiling: 60.0
+  entry:
+    logic: AND
+    conditions:
+    - indicator: session_gate
+      indicator_output: allow_entry
+      operator: greater_than
+      value: 0.5
+    - indicator: close
+      operator: greater_than
+      compare_to: trend_ema
+    - indicator: close
+      operator: greater_than
+      compare_to: pullback_ema
+    - indicator: close
+      operator: greater_than
+      compare_to: higher_trend
+    - indicator: higher_regime
+      indicator_output: bull
+      operator: greater_than
+      value: 0.5
+    - indicator: stoch_signal
+      output: k
+      operator: cross_above
+      compare_to: stoch_signal
+      compare_output: d
+    - indicator: supercycle
+      indicator_output: active
+      operator: greater_than
+      value: 0.5
+  exit:
+    logic: OR
+    conditions:
+    - indicator: session_gate
+      indicator_output: force_exit
+      operator: greater_than
+      value: 0.5
+    - indicator: close
+      operator: cross_below
+      compare_to: atr_trail
+    - indicator: stoch_signal
+      output: k
+      operator: cross_below
+      compare_to: stoch_signal
+      compare_output: d
+    - indicator: higher_regime
+      indicator_output: bear
+      operator: greater_than
+      value: 0.5
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.4
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: 09:30
+    allow_entry_before_hhmm: '14:45'
+    force_exit_at_hhmm: '15:10'
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: 15분 눌림 재가속을 ATR trailing stop 중심으로 운용하되 상위 60분 추세와 레짐이 같이 살아 있을 때만 진입하는 보수적
+    MTF 확장 전략입니다.

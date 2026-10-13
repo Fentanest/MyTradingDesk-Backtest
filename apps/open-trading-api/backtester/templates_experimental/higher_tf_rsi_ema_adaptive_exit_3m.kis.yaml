@@ -1,0 +1,253 @@
+version: "1.0"
+
+metadata:
+  name: "3분봉 MTF RSI EMA 적응형 청산"
+  description: "3분봉에서 단기 EMA 눌림 뒤 RSI 회복을 보되, 상위 15분 EMA와 RSI bull regime이 유지될 때만 진입하고 adaptive trailing으로 관리하는 보수적 MTF intraday pullback 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 3m
+    - mtf
+    - higher-tf
+    - pullback
+    - rsi
+    - ema
+    - adaptive-exit
+    - regime
+
+strategy:
+  id: higher_tf_rsi_ema_adaptive_exit_3m
+  category: intraday
+
+  params:
+    pullback_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "눌림 구간에서 가격이 다시 올라타야 할 3분봉 지지 EMA 기간"
+    trend_period:
+      default: 60
+      min: 20
+      max: 180
+      type: int
+      description: "장기 상승 추세 유지 여부를 판별할 3분봉 EMA 기간"
+    rsi_period:
+      default: 9
+      min: 3
+      max: 30
+      type: int
+      description: "눌림 이후 반등 힘과 과열 구간을 읽을 3분봉 RSI 기간"
+    rsi_reclaim:
+      default: 35
+      min: 10
+      max: 60
+      type: float
+      description: "RSI가 이 값 위로 되돌아올 때 반등 재개로 보는 기준선"
+    max_pullback_distance_pct:
+      default: 1.4
+      min: 0.1
+      max: 8
+      type: float
+      description: "진입 시점 종가가 눌림 EMA에서 너무 멀어지지 않았는지 제한할 최대 이격률"
+    regime_lookback:
+      default: 12
+      min: 3
+      max: 40
+      type: int
+      description: "최근 몇 개의 3분봉 동안 강세 레짐이 유지됐는지 확인하는 길이"
+    bull_floor:
+      default: 40.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "3분봉 RSI가 이 값 아래로 쉽게 꺾이지 않으면 강세 보호 모드로 봅니다"
+    lookback_bars:
+      default: 18
+      min: 4
+      max: 80
+      type: int
+      description: "adaptive trailing 기준을 만들 때 참고할 최근 최고가 탐색 봉 수"
+    offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다"
+    base_trail_pct:
+      default: 1.8
+      min: 0.3
+      max: 12.0
+      type: float
+      description: "일반 추세 구간에서 최근 고점 대비 허용할 기본 되돌림 비율"
+    bull_trail_pct:
+      default: 3.0
+      min: 0.5
+      max: 20.0
+      type: float
+      description: "상위 봉까지 강세 레짐이 유지되는 구간에서 허용할 더 넓은 되돌림 비율"
+    overheat_rsi:
+      default: 78.0
+      min: 50.0
+      max: 95.0
+      type: float
+      description: "강세 보호 모드가 아닐 때 이 RSI 이상이면 과열 청산 후보로 봅니다"
+    higher_group_bars:
+      default: 5
+      min: 2
+      max: 10
+      type: int
+      description: "하위 3분봉 몇 개를 묶어 상위 봉으로 볼지 정합니다. 기본값 5는 15분봉입니다"
+    higher_trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "상위 봉 추세가 살아있는지 판별할 EMA 기간"
+    higher_rsi_period:
+      default: 14
+      min: 5
+      max: 40
+      type: int
+      description: "상위 봉 레짐 판별에 쓸 RSI 기간"
+    higher_regime_lookback:
+      default: 8
+      min: 3
+      max: 20
+      type: int
+      description: "상위 봉에서 bull regime이 몇 개 봉 동안 유지됐는지 확인하는 길이"
+    higher_bull_floor:
+      default: 40.0
+      min: 20.0
+      max: 60.0
+      type: float
+      description: "상위 봉 RSI가 이 값 아래로 잘 무너지지 않으면 bull regime으로 봅니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 915
+        allow_entry_before_hhmm: 1420
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: ema
+      alias: pullback_ema
+      params:
+        period: $pullback_period
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: ema_distance_pct
+      alias: pullback_distance_pct
+      params:
+        period: $pullback_period
+    - id: rsi
+      alias: rsi_fast
+      params:
+        period: $rsi_period
+    - id: rsi_regime
+      alias: regime_guard
+      params:
+        period: $rsi_period
+        lookback_bars: $regime_lookback
+        bull_floor: $bull_floor
+        bear_ceiling: 60.0
+    - id: adaptive_exit
+      alias: adaptive_guard
+      params:
+        lookback_bars: $lookback_bars
+        offset_bars: $offset_bars
+        trend_period: $trend_period
+        rsi_period: $rsi_period
+        regime_lookback: $regime_lookback
+        bull_floor: $bull_floor
+        base_trail_pct: $base_trail_pct
+        bull_trail_pct: $bull_trail_pct
+        overheat_rsi: $overheat_rsi
+    - id: higher_tf_ema
+      alias: higher_trend
+      params:
+        group_bars: $higher_group_bars
+        period: $higher_trend_period
+    - id: higher_tf_rsi_regime
+      alias: higher_regime
+      params:
+        group_bars: $higher_group_bars
+        period: $higher_rsi_period
+        lookback_bars: $higher_regime_lookback
+        bull_floor: $higher_bull_floor
+        bear_ceiling: 60.0
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+      - indicator: close
+        operator: greater_than
+        compare_to: pullback_ema
+      - indicator: pullback_distance_pct
+        operator: less_than
+        value: $max_pullback_distance_pct
+      - indicator: close
+        operator: greater_than
+        compare_to: higher_trend
+      - indicator: regime_guard
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: higher_regime
+        indicator_output: bull
+        operator: greater_than
+        value: 0.5
+      - indicator: rsi_fast
+        operator: cross_above
+        value: $rsi_reclaim
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: pullback_ema
+      - indicator: close
+        operator: cross_below
+        compare_to: adaptive_guard
+        compare_output: trail_level
+      - indicator: adaptive_guard
+        indicator_output: overheat_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: higher_regime
+        indicator_output: bear
+        operator: greater_than
+        value: 0.5
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 2.6
+
+watch_bot:
+  signal_timeframe: 3m
+  time_window:
+    allow_entry_after_hhmm: "09:15"
+    allow_entry_before_hhmm: "14:20"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "상위 15분 문맥을 확인하는 3분 눌림 전략을 adaptive exit 중심으로 운용할 때, 장 초반 노이즈를 조금 피하고 오후 후반 신규 진입을 줄이는 보수적 MTF 확장 전략입니다."

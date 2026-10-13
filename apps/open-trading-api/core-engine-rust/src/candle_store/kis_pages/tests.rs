@@ -1,0 +1,241 @@
+use super::*;
+
+fn minute_row(time: &str) -> Value {
+    serde_json::json!({"stck_bsop_date":"20260930", "stck_cntg_hour":time,
+        "stck_oprc":"100", "stck_hgpr":"110", "stck_lwpr":"90",
+        "stck_prpr":"105", "cntg_vol":"10"})
+}
+
+#[test]
+fn p5f4_minute_end_labels_closing_print_and_ls_unchanged() {
+    let cursor = Cursor::new("1m", "20260930", "20260930").unwrap();
+    let payload = serde_json::json!({"output2":[minute_row("090000"), minute_row("153000")]});
+    let mut rows = parse_rows(&payload, &cursor).unwrap();
+    let original = rows.clone();
+    normalize_minute_storage(&mut rows, "krx").unwrap();
+    assert_eq!(rows[0].ts, original[0].ts + 60);
+    assert_eq!(rows[1], original[1]);
+    let ls = crate::ls_rest::parse_t8452_candles(&serde_json::json!({"t8452OutBlock1":[{
+        "date":"20260930", "time":"090100", "open":100, "high":110,
+        "low":90, "close":105, "jdiff_vol":10
+    }]}));
+    assert_eq!(ls, vec![rows[0]]);
+    assert_eq!(ls[0].ts, cursor.start + 541 * 60);
+}
+
+#[test]
+fn p5f4_minute_full_page_raw_cursor_proof_and_storage_boundary() {
+    let root = std::env::temp_dir().join(format!("p5f4-pages-{}", crate::candle_wal::tx_id()));
+    let task = UpdateTask { venue: "krx".into(), code: "005930".into(),
+        period: "1m".into(), key: String::new(), catch_up: None };
+    let mut cursor = Cursor::new("1m", "20260930", "20260930").unwrap();
+    cursor.inner_end = cursor.start + 720 * 60; // raw 12:00
+    let mut seen = BTreeSet::new();
+    for (oldest, newest) in [(601, 720), (540, 600)] {
+        let rows: Vec<_> = (oldest..=newest).rev()
+            .map(|m| minute_row(&format!("{:02}{:02}00", m / 60, m % 60))).collect();
+        let raw = serde_json::json!({"rt_cd":"0", "output2":rows}).to_string();
+        let envelope = serde_json::json!({"raw_response":raw,
+            "response_sha256":crate::candle_csv::sha(raw.as_bytes())});
+        let pending = prepare_page(root.to_str().unwrap(), &task, &cursor, 200, &envelope).unwrap();
+        let saved = std::fs::read_to_string(root.join(&pending.provider.raw_response_ref)).unwrap();
+        assert_eq!(saved, raw); // proof retains original times byte-for-byte
+        let pending: Pending = serde_json::from_str(&serde_json::to_string(&pending).unwrap()).unwrap();
+        let mut stored = parse_rows(&serde_json::from_str(&saved).unwrap(), &pending.page.cursor_before).unwrap();
+        normalize_minute_storage(&mut stored, "krx").unwrap();
+        assert_eq!(stored.last().unwrap().ts, cursor.inner_end + 60);
+        assert_eq!(stored.len(), (newest - oldest + 1) as usize);
+        seen.extend(stored.iter().map(|r| r.ts));
+        cursor = pending.page.cursor_after;
+        if oldest == 601 {
+            assert_eq!(cursor.inner_end, cursor.start + 600 * 60);
+            assert_eq!(cursor.query("krx", "1m").last().unwrap().1, "100000");
+        }
+    }
+    assert!(cursor.finished());
+    assert_eq!(seen, (541..=721).map(|m| cursor.start + m * 60).collect());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn p5f4_minute_normalization_conflicts_error_and_unproved_boundary_holds() {
+    let cursor = Cursor::new("1m", "20260930", "20260930").unwrap();
+    let payload = serde_json::json!({"output2":[minute_row("151900"), minute_row("152000")]});
+    let mut rows = parse_rows(&payload, &cursor).unwrap();
+    let held = normalize_minute_storage(&mut rows, "krx").unwrap();
+    assert_eq!(held, vec![cursor.start + 920 * 60]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ts, cursor.start + 920 * 60); // verified 15:19 survives held raw 15:20
+    let mut other = minute_row("090000");
+    other["cntg_vol"] = "11".into();
+    let payload = serde_json::json!({"output2":[minute_row("090000"), other]});
+    assert!(parse_rows(&payload, &cursor).unwrap_err().to_string().contains("collision"));
+    // The conflicting raw timestamps still fail, with their response proof retained.
+    let root = std::env::temp_dir().join(format!("p5f4-conflict-{}", crate::candle_wal::tx_id()));
+    let raw = serde_json::json!({"rt_cd":"0", "output2":payload["output2"]}).to_string();
+    let hash = crate::candle_csv::sha(raw.as_bytes());
+    let envelope = serde_json::json!({"raw_response":raw, "response_sha256":hash});
+    let task = UpdateTask { venue: "krx".into(), code: "005930".into(),
+        period: "1m".into(), key: String::new(), catch_up: None };
+    let error = prepare_page(root.to_str().unwrap(), &task, &cursor, 200, &envelope).err().unwrap();
+    assert!(error.to_string().contains("collision"));
+    assert_eq!(std::fs::read_to_string(root.join(format!("candle-ingestion/provider-raw/{hash}.json"))).unwrap(), raw);
+    let proofs: Vec<_> = std::fs::read_dir(root.join("candle-ingestion/provider-proofs")).unwrap().collect();
+    assert_eq!(proofs.len(), 1);
+    let proof: ProviderProof = serde_json::from_slice(&std::fs::read(proofs[0].as_ref().unwrap().path()).unwrap()).unwrap();
+    assert_eq!(proof.response_hash, hash);
+    assert_eq!(proof.cursor_before, proof.cursor_after);
+    assert!(proof.end_proof.is_none());
+    std::fs::remove_dir_all(root).unwrap();
+    let payload = serde_json::json!({"output2":[minute_row("160000")]});
+    let mut rows = parse_rows(&payload, &cursor).unwrap();
+    assert_eq!(normalize_minute_storage(&mut rows, "krx").unwrap(), vec![cursor.start + 960 * 60]);
+    assert!(rows.is_empty());
+    let mut nx = parse_rows(&serde_json::json!({"output2":[minute_row("090000")]}), &cursor).unwrap();
+    assert_eq!(normalize_minute_storage(&mut nx, "nxt").unwrap(), vec![cursor.start + 540 * 60]);
+    assert!(nx.is_empty());
+}
+
+#[test]
+fn p5f4_minute_stored_aggregation_keeps_right_boundary() {
+    let cursor = Cursor::new("1m", "20260930", "20260930").unwrap();
+    let start = cursor.start + 540 * 60;
+    let bars: Vec<_> = (1..=6).map(|m| Candle::new(start + m * 60, 100., 110., 90., 105., 10.)).collect();
+    let aggregated = aggregate_stored_minutes(&bars, 5);
+    assert_eq!(aggregated.iter().map(|c| (c.ts, c.volume)).collect::<Vec<_>>(),
+        vec![(start + 300, 50.), (start + 600, 10.)]);
+}
+
+#[test]
+fn kh1_all_five_termination_meanings() {
+    let mut c = Cursor::new("D", "20260101", "20260101").unwrap();
+    c.advance("D", 0, None, None);
+    assert_eq!(c.termination, Some(Termination::RangeComplete));
+    let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
+    c.advance("D",
+        0,
+        None,
+        Some((c.end + 86400, "measured fixture retention proof")),
+    );
+    assert_eq!(c.termination, Some(Termination::ProviderExhausted));
+    let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
+    c.advance("D", 0, None, None);
+    c.cap();
+    assert_eq!(c.termination, Some(Termination::RangeUnverified));
+    let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
+    c.cap();
+    assert_eq!(c.termination, Some(Termination::CapReached));
+    let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
+    c.advance("D", 100, Some(c.inner_end + c.unit), None);
+    assert_eq!(c.termination, Some(Termination::NoProgress));
+}
+
+#[test]
+fn kh1_full_window_inner_pages_and_restart_same_rows() {
+    let mut c = Cursor::new("1m", "20260930", "20260930").unwrap();
+    let input: Vec<_> = (0..621).map(|i| c.start + (540 + i) * 60).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let outer = c.window_start;
+    while !c.finished() {
+        let page: Vec<_> = input
+            .iter()
+            .rev()
+            .filter(|&&t| t <= c.inner_end)
+            .take(120)
+            .copied()
+            .collect();
+        seen.extend(&page);
+        c.advance("1m", page.len(), page.last().copied(), None);
+        assert_eq!(c.window_start, outer);
+        c = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    }
+    assert_eq!(seen, input.into_iter().collect());
+}
+
+#[test]
+fn kh1_short_and_empty_windows_do_not_hide_older_data() {
+    let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
+    let mut windows = vec![];
+    for count in [1, 0, 0, 1, 0] {
+        if c.finished() {
+            break;
+        }
+        windows.push((c.window_start, c.window_end));
+        c.advance("D", count, Some(c.window_start), None);
+    }
+    assert!(c.finished());
+    for pair in windows.windows(2) {
+        assert_eq!(pair[1].1, pair[0].0 - 86400);
+    }
+    assert_eq!(windows.last().unwrap().0, c.start);
+}
+
+#[test]
+fn kh1_holiday_previous_date_filtered_before_price_parse() {
+    let c = Cursor::new("1m", "20261003", "20261003").unwrap();
+    let p = serde_json::json!({"output2":[{"stck_bsop_date":"20261002"}]});
+    assert!(parse_rows(&p, &c).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn u28b_whole_bucket_pages_pending_resume_and_original_labels() {
+    let root = std::env::temp_dir().join(format!("u28b-pages-{}", crate::candle_wal::tx_id()));
+    std::fs::create_dir_all(&root).unwrap();
+    // Partial caller ranges, crossing each existing outer window size. The
+    // response limit is forced at the floor to exercise the whole-bucket probe.
+    for (period, start) in [("W", "20240103"), ("M", "20200115"), ("Y", "19900601")] {
+        let task = UpdateTask { venue: "krx".into(), code: "005930".into(),
+            period: period.into(), key: String::new(), catch_up: None };
+        let mut journal = Journal::new(period, start, "20260918").unwrap();
+        let mut labels = Vec::new();
+        let mut date = DateTime::from_timestamp(journal.cursor.start, 0).unwrap().date_naive();
+        while date <= DateTime::from_timestamp(journal.cursor.end, 0).unwrap().date_naive() {
+            // A non-start raw label is retained too (holiday Monday -> Tuesday).
+            labels.push(date.succ_opt().unwrap().format("%Y%m%d").to_string());
+            date = index_next_bucket(period, date);
+        }
+        let mut seen = BTreeSet::new();
+        let mut requests = 0;
+        let mut probed = false;
+        while !journal.cursor.finished() {
+            let cursor = &journal.cursor;
+            cursor.check_period_bounds(period).unwrap();
+            let q = cursor.query("krx", period);
+            assert_eq!(q[2].1, cursor.date(Cursor::bucket_start(period, cursor.window_start)));
+            assert_eq!(q[3].1, cursor.date(Cursor::bucket_end(period, cursor.inner_end)));
+            let in_window: Vec<_> = labels.iter().filter(|d|
+                **d >= cursor.date(cursor.window_start) && **d <= cursor.date(cursor.inner_end)).collect();
+            let mut raw_rows: Vec<_> = in_window.iter().map(|d| serde_json::json!({
+                "stck_bsop_date": d, "stck_oprc":"100", "stck_hgpr":"110",
+                "stck_lwpr":"90", "stck_clpr":"105", "acml_vol":"10"
+            })).collect();
+            if requests == 0 {
+                while raw_rows.len() < 100 { raw_rows.push(raw_rows[0].clone()); }
+            }
+            let raw = serde_json::json!({"rt_cd":"0", "output2":raw_rows}).to_string();
+            let envelope = serde_json::json!({"raw_response":raw,
+                "response_sha256":crate::candle_csv::sha(raw.as_bytes()), "request":q});
+            journal.pending = Some(prepare_page(root.to_str().unwrap(), &task, cursor, 200, &envelope).unwrap());
+            requests += 1;
+            // Persist/reload at the same boundary as normal collect_pages. A
+            // pending response is parsed without another provider request.
+            journal = serde_json::from_str(&serde_json::to_string(&journal).unwrap()).unwrap();
+            let pending = journal.pending.take().unwrap();
+            let raw = std::fs::read_to_string(root.join(&pending.provider.raw_response_ref)).unwrap();
+            let rows = parse_rows(&serde_json::from_str(&raw).unwrap(), &pending.page.cursor_before).unwrap();
+            seen.extend(rows.iter().map(|c| pending.page.cursor_before.date(c.ts)));
+            journal.cursor = pending.page.cursor_after;
+            if requests == 1 {
+                assert_eq!(journal.cursor.inner_end, Cursor::bucket_end(period, journal.cursor.window_start));
+                probed = true;
+            }
+            assert!(requests < 10);
+        }
+        assert!(probed && requests > 2);
+        assert_eq!(seen, labels.into_iter().collect());
+        let mut old = journal.cursor.clone();
+        old.inner_end -= 86400;
+        assert!(old.check_period_bounds(period).unwrap_err().to_string().contains("from-scratch"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -1,0 +1,423 @@
+name: mtd-backtest
+
+# 반복 설정은 Compose extension field에만 둔다. 서비스별 build/volume/port는
+# 배포·스토리지 경계를 한눈에 볼 수 있도록 각 서비스에 그대로 남긴다.
+# Track D 결론: 앱별 `/app/data`와 필요한 exact sub-mount만 노출한다. 거대 공용
+# `data/open-trading-api` bind, legacy compatibility bind, 구·신 경로 fallback은 기각한다.
+# BL-4 결론: lean-backtester는 credential 소비가 없어 root `.env` 전체 주입만 제거한다.
+# owner mount를 쓴다. 관측되지 않은 정적 소비자를 삭제하거나 빈/공용 store를 두는 안은 기각한다.
+# M1-B: 원장 파싱 뒤 해제된 힙이 worker별 glibc 아레나에 누적된다. Core만
+# 아레나 2개로 제한한다. 증명 본문 삭제는 재저장 해시 계약을 깨고, 주기적
+# malloc_trim은 전역 allocator 정지를 추가하므로 기각했다. 격리 재현은
+# scripts/m1-memory-probe.py가 실제 증명/원장 경로의 live bytes와 RSS를 대조한다.
+x-next-runtime-environment: &next-runtime-environment
+  NODE_ENV: production
+  NEXT_PUBLIC_API_URL: ""
+  API_GATEWAY_PROXY_TARGET: http://api-gateway:2997
+
+x-depends-on-api-gateway: &depends-on-api-gateway
+  api-gateway:
+    condition: service_started
+
+x-healthcheck-http: &healthcheck-http
+  interval: 20s
+  timeout: 5s
+  retries: 5
+
+x-healthcheck-ui: &healthcheck-ui
+  interval: 30s
+  timeout: 5s
+  retries: 3
+  start_period: 30s
+
+x-healthcheck-fast: &healthcheck-fast
+  interval: 10s
+  timeout: 3s
+  retries: 5
+
+x-healthcheck-engine: &healthcheck-engine
+  interval: 15s
+  timeout: 5s
+  retries: 5
+  start_period: 10s
+
+# 코어 전용: legacy 원장 기동 복구가 약 3분 30초(2026-09-23 배포 실측)라 10초 유예로는
+# unhealthy 로 판정돼 의존 서비스(api-gateway·UI)가 `created` 로 남았다. api-gateway 는
+# 코어 healthy 뒤에 뜨므로 짧은 유예(healthcheck-engine)를 유지한다.
+x-healthcheck-core: &healthcheck-core
+  interval: 15s
+  timeout: 5s
+  retries: 5
+  start_period: 300s
+
+# 소스 빌드 이미지 이름의 유일한 정본. 서비스는 anchor로만 참조하고,
+# scripts/source-build-images.tsv는 이 맵의 key만 공유한다. 다른 namespace/tag가
+# 필요한 일회성 작업은 배포 스크립트의 명시적 CLI 인자로만 override한다.
+x-source-images:
+  backtester-ui: &source-image-backtester-ui fentanest/mytradingdesk-backtest-backtester-ui:latest
+  lean-backtester: &source-image-lean-backtester fentanest/mytradingdesk-backtest-lean-backtester:latest
+  ls-coordinator: &source-image-ls-coordinator fentanest/mytradingdesk-backtest-ls-coordinator:latest
+  api-gateway: &source-image-api-gateway fentanest/mytradingdesk-backtest-api-gateway:latest
+  core-engine: &source-image-core-engine fentanest/mytradingdesk-backtest-core-engine:latest
+  nxt-archiver: &source-image-nxt-archiver fentanest/mytradingdesk-backtest-nxt-archiver:latest
+  web-gateway: &source-image-web-gateway fentanest/mytradingdesk-backtest-web-gateway:latest
+
+services:
+  backtester-ui:
+    image: *source-image-backtester-ui
+    pull_policy: missing
+    build:
+      context: ./apps/open-trading-api/backtester/frontend
+      dockerfile: Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unversioned}
+        NEXT_PUBLIC_API_URL: ""
+        API_GATEWAY_PROXY_TARGET: http://api-gateway:2997
+        # 단일 포트 게이트웨이 아래 경로. Next basePath 는 빌드 타임 값이라
+        # 이미지에 심어야 한다.
+        NEXT_PUBLIC_BASE_PATH: /backtest
+        # 2997 이 호스트에 안 열리므로 WS 도 같은 origin 으로 붙는다.
+        NEXT_PUBLIC_SAME_ORIGIN_WS: "1"
+    environment:
+      <<: *next-runtime-environment
+    depends_on: *depends-on-api-gateway
+    healthcheck:
+      <<: *healthcheck-ui
+      test: [ "CMD", "wget", "-qO-", "http://127.0.0.1:3000/backtest" ]
+    restart: unless-stopped
+
+  lean-backtester:
+    image: *source-image-lean-backtester
+    pull_policy: missing
+    build:
+      context: ./apps/open-trading-api/backtester
+      dockerfile: Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unversioned}
+    environment:
+      PORT: 8002
+      DATA_ROOT: /app/data
+      BACKTEST_TEMPLATE_DIR: /app/data/templates
+      KIS_MCP_DATA_DIR: /app/data/mcp
+      KIS_TOKEN_DIR: /app/data/kis-tokens
+      TRADING_API_GATEWAY_URL: http://api-gateway:2997
+      # 일봉·분봉 1차 소스. 데스크·워치봇이 쓰는 파일 캔들 스토어와 같은 곳을
+      # 백테스터도 본다 — 종전에는 백테스터만 따로 KIS 를 다시 긁었다.
+      CORE_ENGINE_URL: http://core-engine:2998
+      LEAN_WORKSPACE_ROOT: /app/data/workspace/lean
+      LEAN_ENGINE_IMAGE: ${LEAN_ENGINE_IMAGE:-quantconnect/lean:latest}
+      LEAN_BACKTEST_TIMEOUT_SECONDS: ${LEAN_BACKTEST_TIMEOUT_SECONDS:-900}
+      LEAN_IMAGE_PULL_TIMEOUT_SECONDS: ${LEAN_IMAGE_PULL_TIMEOUT_SECONDS:-1800}
+      LEAN_MAX_CONCURRENT_RUNS: ${LEAN_MAX_CONCURRENT_RUNS:-2}
+      LEAN_CONTAINER_MEMORY: ${LEAN_CONTAINER_MEMORY:-2g}
+      LEAN_CONTAINER_CPUS: ${LEAN_CONTAINER_CPUS:-2.0}
+      LEAN_CONTAINER_PIDS_LIMIT: ${LEAN_CONTAINER_PIDS_LIMIT:-512}
+      KIS_API_TIMEOUT: ${KIS_API_TIMEOUT:-60}
+      LS_PROD_URL: ""
+    volumes:
+      - ${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro
+      - ${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index:ro
+      - ${SHARED_DATA_DIR:-./data/shared}:/app/data/shared:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      <<: *healthcheck-http
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health/ready', timeout=5)" ]
+      start_period: 20s
+    restart: unless-stopped
+
+  ls-coordinator:
+    image: *source-image-ls-coordinator
+    pull_policy: missing
+    build:
+      context: ./apps/open-trading-api
+      dockerfile: ls-coordinator/Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unversioned}
+    environment:
+      PORT: 2996
+      DATA_ROOT: /app/data
+      TZ: ${TZ:-Asia/Seoul}
+      LS_PROD_URL: ${LS_PROD_URL:-https://openapi.ls-sec.co.kr:8080}
+      # 호스트 nft refresh가 현 부팅에서 exact policy/set 재검증에 성공했고 3분 이내인지 확인한다.
+      LS_EGRESS_FIREWALL_STATE_REQUIRED: "true"
+      LS_EGRESS_FIREWALL_STATE_FILE: /app/data/repair-ledger/mtd-backtest-ls-egress-firewall.state.json
+      LS_EGRESS_FIREWALL_STATE_MAX_AGE_SECONDS: "180"
+      LS_COORDINATOR_CREDENTIALS_DIR: /run/credentials/ls-coordinator
+      LS_COORDINATOR_AUTH_REQUIRED: "true"
+      LS_COORDINATOR_AUTH_KEYS: api-gateway=/run/secrets/ls_coordinator_api_gateway,core-engine=/run/secrets/ls_coordinator_core_engine,ingestion=/run/secrets/ls_coordinator_ingestion
+    secrets:
+      - ls_coordinator_api_gateway
+      - ls_coordinator_core_engine
+      - ls_coordinator_ingestion
+    ports:
+      - "127.0.0.1:${LS_COORDINATOR_PORT:-3096}:2996"
+    volumes:
+      - ${OPERATIONS_DATA_DIR:-./data/operations}:/app/data
+      - ./data/secrets/ls-coordinator/credentials:/run/credentials/ls-coordinator:ro
+    healthcheck:
+      <<: *healthcheck-fast
+      test: [ "CMD", "wget", "-qO-", "http://127.0.0.1:2996/health/ready" ]
+      # Cold start loads the transport/rate tables and waits for the host
+      # firewall source-set refresh; Track 12 measured readiness at 51s.
+      start_period: 60s
+    restart: unless-stopped
+
+  api-gateway:
+    image: *source-image-api-gateway
+    pull_policy: missing
+    build:
+      context: ./apps/open-trading-api
+      dockerfile: api-gateway-go/Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unversioned}
+    environment:
+      PORT: 2997
+      RUST_ENGINE_URL: http://core-engine:2998
+      LEAN_BACKTESTER_URL: http://lean-backtester:8002
+      LS_COORDINATOR_URL: http://ls-coordinator:2996
+      REDIS_URL: redis://redis:6379/0
+      DATA_ROOT: /app/data
+      # GATEWAY_UNUSED_TR_ROUTES defaults to register. Set observe only with
+      # deployment approval; journal: /app/data/retired-routes/observations.jsonl.
+      # N14-R1b read-only request-shape diagnosis; opt-in for the next trading day.
+      MARKET_CANDLE_CAPTURE_ENABLED: ${MARKET_CANDLE_CAPTURE_ENABLED:-false}
+      MARKET_CANDLE_CAPTURE_DIR: /app/data/diagnostics/candle-request-capture
+      API_GATEWAY_CREDENTIALS_DIR: /run/secrets/api-gateway
+      # KIS #1~3 arrive as kis-prod-app/sec-1~3 owner files on the RO mount.
+      # Optional #2/#3 are excluded by the collection pool when unpaired.
+      API_GATEWAY_REQUIRED_CREDENTIAL_FILES: ${API_GATEWAY_REQUIRED_CREDENTIAL_FILES:-}
+      KIS_COLLECTION_RPS: ${KIS_COLLECTION_RPS:-10}
+      KIS_PROD_COLLECTION_PERCENT: ${KIS_PROD_COLLECTION_PERCENT:-50}
+      KIS_PRODUCT_CODE: ${KIS_PRODUCT_CODE:-01}
+      LS_COORDINATOR_AUTH_SECRET_FILE: /run/secrets/ls_coordinator_api_gateway
+      # 선택 operator 기능: 파일 부재 시에도 Gateway는 기동하고 보호 mutation만
+      # 503 fail-closed. 프로세스 시작 때 한 번 읽으므로 회전 뒤 recreate가 필요하다.
+      OPERATOR_TOKEN_FILE: /run/secrets/api-gateway/operator-token
+    secrets:
+      - ls_coordinator_api_gateway
+    # 웹 트래픽은 web-gateway(8080) 하위 경로가 유일 경로. 직결 publish는
+    # 127.0.0.1 바인딩으로만 남긴다 — LAN 노출 금지.
+    ports:
+      - "127.0.0.1:${API_GATEWAY_PORT:-3097}:2997"
+    volumes:
+      - ${API_GATEWAY_DATA_DIR:-./data/api-gateway}:/app/data
+      - ${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data/nxt-archiver:ro
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro
+      - ${INVESTOR_FLOW_DATA_DIR:-./data/candle-store/investor-flow}:/app/data/investor-flow-store:ro
+      - ${SHARED_DATA_DIR:-./data/shared}:/app/data/shared
+      - ${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}:/app/data/diagnostics
+      - ${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester
+      - ${STRATEGY_BUILDER_DATA_DIR:-./data/strategy-builder}:/app/data/strategy-builder
+      - ./data/secrets/api-gateway:/run/secrets/api-gateway:ro
+    depends_on:
+      ls-coordinator:
+        condition: service_healthy
+      core-engine:
+        condition: service_healthy
+      lean-backtester:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck-engine
+      test: [ "CMD", "wget", "-qO-", "http://127.0.0.1:2997/health/ready" ]
+    restart: unless-stopped
+
+  core-engine:
+    image: *source-image-core-engine
+    pull_policy: missing
+    build:
+      context: ./apps/open-trading-api
+      dockerfile: core-engine-rust/Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unversioned}
+    environment:
+      PORT: 2998
+      RUST_LOG: ${RUST_LOG:-info}
+      US_CANDLE_BACKFILL_ALL: ${US_CANDLE_BACKFILL_ALL:-0}
+      US_CANDLE_UPDATE_ENABLED: ${US_CANDLE_UPDATE_ENABLED:-0}
+      US_CANDLE_UPDATE_AT_ET: ${US_CANDLE_UPDATE_AT_ET:-16:00}
+      US_CANDLE_UPDATE_COLD_ROTATION_DAYS: ${US_CANDLE_UPDATE_COLD_ROTATION_DAYS:-auto}
+      US_CANDLE_DEEPEN_ENABLED: ${US_CANDLE_DEEPEN_ENABLED:-0}
+      US_CANDLE_DEEPEN_AT_KST: ${US_CANDLE_DEEPEN_AT_KST:-05:30}
+      # glibc 시작 시 적용. 정본 고정값으로 env_file/셸의 미설정·과대값을 덮는다.
+      MALLOC_ARENA_MAX: "2"
+      DATA_ROOT: /app/data
+      API_GATEWAY_INTERNAL_URL: http://api-gateway:2997
+      CANDLE_INGESTION_SEED_ONCE: ${CANDLE_INGESTION_SEED_ONCE:-false}
+      CANDLE_INGESTION_SEED_ASSET: ${CANDLE_INGESTION_SEED_ASSET:-}
+      CANDLE_INGESTION_SEED_SYMBOL: ${CANDLE_INGESTION_SEED_SYMBOL:-}
+      # consumer_store_miss 내부 승격: provider 현지 장 마감 뒤 하루 1회, 단일 FIFO worker.
+      # 한 런/한 레그 상한은 중앙 ingestion lane을 장시간 독점하지 않는 안전계약이다.
+      CANDLE_INGESTION_AUTO_PROMOTE: ${CANDLE_INGESTION_AUTO_PROMOTE:-true}
+      CANDLE_INGESTION_RUN_REQUEST_CAP: ${CANDLE_INGESTION_RUN_REQUEST_CAP:-8}
+      CANDLE_INGESTION_RUN_WALL_SECONDS: ${CANDLE_INGESTION_RUN_WALL_SECONDS:-1800}
+      CANDLE_INGESTION_PROVIDER_CALL_CAP: ${CANDLE_INGESTION_PROVIDER_CALL_CAP:-512}
+      # N1 startup series-date reconcile is read-only and recent-31-day bounded.
+      # Any cap breach retains the last good ledger and emits a durable failure;
+      # it never publishes a partial snapshot or starts broker work itself.
+      N1_RECONCILE_MAX_SERIES: ${N1_RECONCILE_MAX_SERIES:-100000}
+      N1_RECONCILE_MAX_BYTES: ${N1_RECONCILE_MAX_BYTES:-8589934592}
+      N1_RECONCILE_MAX_ENTRIES: ${N1_RECONCILE_MAX_ENTRIES:-1000000}
+      N1_RECONCILE_MAX_WALL_SECONDS: ${N1_RECONCILE_MAX_WALL_SECONDS:-600}
+      # 캔들 DB 일일 증분 업데이트(장 마감 후 신규 봉 append). KST HH:MM.
+      # venue별로 각각 하루 1회: KRX는 15:30 마감 후, NXT는 ~20:00 애프터마켓 후.
+      # 일봉(D)은 매일, 주/월/년봉은 그 기간 마지막 거래일에만 채움(경계 자동 판정).
+      CANDLE_UPDATE_ENABLED: ${CANDLE_UPDATE_ENABLED:-true}
+      # CANDLE_UPDATE_AT_{VENUE}가 우선. 없으면 krx는 CANDLE_UPDATE_AT(16:10), nxt는 20:30.
+      CANDLE_UPDATE_AT: ${CANDLE_UPDATE_AT:-16:10}
+      # KRX 지수 D 달력 증거 등록(KST, 기본 16:12; 16:20 확정 승격 전).
+      CANDLE_INDEX_CALENDAR_EVIDENCE_AT: ${CANDLE_INDEX_CALENDAR_EVIDENCE_AT:-16:12}
+      CANDLE_UPDATE_AT_KRX: ${CANDLE_UPDATE_AT_KRX:-16:10}
+      CANDLE_UPDATE_AT_NXT: ${CANDLE_UPDATE_AT_NXT:-20:30}
+      CANDLE_UPDATE_THROTTLE_MS: ${CANDLE_UPDATE_THROTTLE_MS:-250}
+      # KIS 첫 줄은 보험이며 운영 기본 OFF. 활성화 시 저장된 과거 기록도 재조정된다.
+      N1_KR_CALENDAR_KIS_FIRST_ROW_EMERGENCY: ${N1_KR_CALENDAR_KIS_FIRST_ROW_EMERGENCY:-false}
+      # 국장 달력 확정 대기 중 당일 재시도와 거래일 경보.
+      CANDLE_UPDATE_CALENDAR_RETRY_VENUES: ${CANDLE_UPDATE_CALENDAR_RETRY_VENUES:-krx}
+      CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS: ${CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS:-300}
+      CANDLE_UPDATE_CALENDAR_RETRY_UNTIL: ${CANDLE_UPDATE_CALENDAR_RETRY_UNTIL:-23:30}
+      CANDLE_UPDATE_CALENDAR_RETRY_MAX: ${CANDLE_UPDATE_CALENDAR_RETRY_MAX:-12}
+      CANDLE_UPDATE_CALENDAR_WAIT_CRITICAL_DAYS: ${CANDLE_UPDATE_CALENDAR_WAIT_CRITICAL_DAYS:-2}
+      # D 최근 재조회 창. 1..400일만 허용하며 W/M/Y 창은 고정.
+      CANDLE_UPDATE_WINDOW_DAYS_D: ${CANDLE_UPDATE_WINDOW_DAYS_D:-30}
+      # 캔들 스토어 거래소 차원: 매일 업데이트할 venue(krx=KRX정규장/nxt=넥스트레이드).
+      # 저장 경로 candle-store/{venue}/{period}/{code}.csv. 통합(unified)은 차트 라이브로만.
+      CANDLE_UPDATE_VENUES: ${CANDLE_UPDATE_VENUES:-krx,nxt}
+      # 저장할 분봉 주기 = 1m 단일 base. 3/5/10/15분은 read 시 1m에서 집계한다
+      # (read_for_timeframe → aggregate_minute_bars). 15분봉은 더 이상 수집하지 않고,
+      # 1분봉 적재가 끝나면 기존 15m 스토어는 임시DB로 아카이브한다.
+      CANDLE_MINUTE_PERIODS: ${CANDLE_MINUTE_PERIODS:-1m}
+      # 명시적 비밀 아닌 설정으로만 주입한다.
+      # 국장과 시각이 겹치지 않는지 여기서 대조할 수 있다:
+      #   국장 KRX 16:10~다음날 03:10 KST / NXT 20:30~04:00 KST (위 CANDLE_UPDATE_AT_*)
+      #   미장 ET 16:00 = KST 05:00(EDT) / 06:00(EST) — 유휴창 04:00~08:00 안.
+      KIS_PRODUCT_CODE: ${KIS_PRODUCT_CODE:-01}
+      LS_PROD_URL: ""
+      LS_COORDINATOR_URL: http://ls-coordinator:2996
+      LS_COORDINATOR_CALLER: core-engine
+      LS_COORDINATOR_AUTH_SECRET_FILE: /run/secrets/ls_coordinator_core_engine
+      LS_COORDINATOR_INGESTION_AUTH_SECRET_FILE: /run/secrets/ls_coordinator_ingestion
+    secrets:
+      - ls_coordinator_core_engine
+      - ls_coordinator_ingestion
+    # 호스트 진단 전용(make health 등) — 127.0.0.1 바인딩만, LAN 노출 금지.
+    ports:
+      - "127.0.0.1:${CORE_ENGINE_PORT:-3098}:2998"
+    volumes:
+      - ${CORE_ENGINE_DATA_DIR:-./data/core-engine}:/app/data
+      # Keep per-run staging/backups across recreation, outside canonical DATA_ROOT.
+      - ${KIS_REIMPORT_DATA_DIR:-./data/kis-reimport}:/app/data-kis-reimport
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store
+      - ${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index
+      - ${CANDLE_DERIVATIVES_DATA_DIR:-./data/candle-store/derivatives}:/app/data/candle-store/derivatives
+      - ${CANDLE_BONDS_DATA_DIR:-./data/candle-store/bonds}:/app/data/candle-store/bonds
+      - ${INVESTOR_FLOW_DATA_DIR:-./data/candle-store/investor-flow}:/app/data/investor-flow-store
+      - ${SHARED_DATA_DIR:-./data/shared}:/app/data/shared
+      - ${SHARED_DATA_DIR:-./data/shared}/writer-authority:/app/data/shared/writer-authority:ro
+      - ${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data/nxt-archiver:ro
+      - ${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester
+      - ${OPERATIONS_DATA_DIR:-./data/operations}:/app/data/operations:ro
+    depends_on:
+      ls-coordinator:
+        # Firewall refresh needs the running core identity, so health ordering
+        # would deadlock coordinator readiness against this container.
+        condition: service_started
+    healthcheck:
+      <<: *healthcheck-core
+      test: [ "CMD-SHELL", "wget -qO- http://127.0.0.1:2998/health/ready || exit 1" ]
+    restart: unless-stopped
+
+  # NXT 일일 증분 파이프(A4): 매일 20:35 KST 이후 ① 거래소 공개 일별 원천 아카이브
+  # 증분(신규 거래일당 1콜, 정직 UA) ② candle-store/nxt/_roster.json 재생성(코어엔진
+  # A1 로스터 게이트가 mtime 캐시로 자동 반영) ③ 최신 거래일 존재 검증(warn-only —
+  # candle-store CSV 는 절대 쓰지 않는다: 엔진 per-file 락은 프로세스 내 tokio 락이라
+  # 교차 프로세스 쓰기는 20:30~04:00 NXT 갱신기와 경합한다). 스크립트가 stdlib 전용이라
+  # Python 기반 이미지에 달력 코드·근거와 IMAGE_REVISION을 함께 고정한다. 시각은 KST 고정 오프셋 산술이라
+  # TZ/tzdata 설정도 불필요하다. equity 전체 RO 위에 nxt 루트만 RW로 다시 올려
+  # `_roster.json` 원자 교체를 허용하고, 실제 캔들 소유권은 core에만 남도록 5개 CSV
+  # 버킷을 RO로 재-overlay한다. nxt 전체를 RW로만 두는 구성은 CSV 불가침을 깨므로 기각한다.
+  nxt-archiver:
+    image: *source-image-nxt-archiver
+    pull_policy: missing
+    build:
+      context: .
+      dockerfile: scripts/nxt-archiver.Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unversioned}
+    environment:
+      CANDLE_SLOT_CONTRACT_DIR: /app/contracts
+    volumes:
+      - ${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data
+      - ${SHARED_DATA_DIR:-./data/shared}:/app/data/shared:ro
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt:/app/data/candle-store/nxt
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/1m:/app/data/candle-store/nxt/1m:ro
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/D:/app/data/candle-store/nxt/D:ro
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/W:/app/data/candle-store/nxt/W:ro
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/M:/app/data/candle-store/nxt/M:ro
+      - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/Y:/app/data/candle-store/nxt/Y:ro
+      - ${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}/nxt-archiver:/app/data/diagnostics/nxt-archiver
+    command: ["python3", "/app/scripts/nxt-archive-daily.py", "--archive-root", "/app/data/archive", "--candle-root", "/app/data/candle-store", "--diagnostics-root", "/app/data/diagnostics/nxt-archiver"]
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # Track D 예외: persistence/RDB/AOF가 0인 cache라 image의 anonymous `/data` mount를
+    # 그대로 둔다. 표기 통일만 위한 tmpfs 전환은 이관 데이터 없이 검증 표면만 늘려 기각했다.
+    # maxmemory 산정 근거(2026-08-18): Redis 에 쌓이는 것은 **틱이 아니라 1분봉**이다.
+    # md:last/md:orderbook 은 종목당 고정(440B/2KB, 매 틱 덮어쓰기)이고 md:candle 만
+    # 자란다. 즉 메모리는 틱 유량이 아니라 **구독 종목 수 × 보관 봉 수**로 정해진다.
+    #
+    # 실측 per-key(코드 주석 candles.go): 25h 창에서 국장 ~780봉 65,944B, 미장 ~1,440봉
+    # 115,336B(미장이 세션이 길어 봉이 2배). 전종목 구독 시:
+    #   국장 2,584 × 65,944B ≈ 170MB + 미장 12,228 × 115,336B ≈ 1,410MB = 약 1.6GB
+    #   하드캡 최악(전 키 1,560봉) ≈ 1.8GB, 호가 14,812 × 2KB ≈ 30MB
+    # 512MB 로는 한도의 294% 라 allkeys-lru 가 **조용히 키를 지운다**(캔들 이력 유실).
+    # 전종목 부하 시험을 위해 3GB 로 올린다. 정책은 lru 유지 — OOM 으로 죽는 대신
+    # 축출되게 두고, `evicted_keys > 0` 을 오염 신호로 감시한다.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "3gb", "--maxmemory-policy", "allkeys-lru"]
+    # 호스트 진단(redis-cli, opt-in 스모크) 전용 — 127.0.0.1 바인딩만.
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
+    healthcheck:
+      <<: *healthcheck-fast
+      test: ["CMD", "redis-cli", "ping"]
+      start_period: 5s
+    restart: unless-stopped
+
+  web-gateway:
+    image: *source-image-web-gateway
+    pull_policy: missing
+    build:
+      # 입구 페이지가 frontend-shared 의 디자인 토큰을 그대로 쓰므로 리포 루트다.
+      context: .
+      dockerfile: apps/web-gateway/Dockerfile
+      args:
+        VCS_REF: ${IMAGE_REVISION:-unversioned}
+    ports:
+      - "${WEB_GATEWAY_PORT:-8081}:8080"
+    depends_on:
+      backtester-ui:
+        condition: service_healthy
+      api-gateway:
+        condition: service_started
+    healthcheck:
+      <<: *healthcheck-http
+      test: [ "CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/" ]
+      start_period: 10s
+    restart: unless-stopped
+
+secrets:
+  ls_coordinator_api_gateway:
+    file: ${LS_COORDINATOR_SECRETS_DIR:-./data/secrets/ls-coordinator}/ls-coordinator-api-gateway.key
+  ls_coordinator_core_engine:
+    file: ${LS_COORDINATOR_SECRETS_DIR:-./data/secrets/ls-coordinator}/ls-coordinator-core-engine.key
+  ls_coordinator_ingestion:
+    file: ${LS_COORDINATOR_SECRETS_DIR:-./data/secrets/ls-coordinator}/ls-coordinator-ingestion.key
+
+# A fixed bridge lets deny-first bootstrap scope rules before Docker starts.
+# Compose still owns the default network under the mtd-backtest namespace.
+networks:
+  default:
+    driver_opts:
+      com.docker.network.bridge.name: mtd-bt-ls

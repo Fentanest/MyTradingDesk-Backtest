@@ -1,0 +1,4 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/kiwoom-rest-api.xlsx","selector":"ka40007","broker_egress":false},
+  "stk_cls":"20","stk_nm":"KODEX 200","etfobjt_idex_nm":"KOSPI200","etfobjt_idex_cd":"207","objt_idex_pre_rt":"10.00","wonju_pric":"-10","etftisl_cntr_array":[{"cntr_tm":"130747","cur_prc":"+4900","pre_sig":"2","pred_pre":"+450","trde_qty":"1","stex_tp":"KRX"}],"return_code":0,"return_msg":"정상적으로 처리되었습니다"
+}

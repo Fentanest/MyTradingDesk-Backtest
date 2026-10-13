@@ -1,0 +1,9 @@
+{
+  "revision": "n14-e0-w-e-b1",
+  "max_codes": 200,
+  "max_bars": 1560,
+  "max_body_bytes": 65536,
+  "max_response_bytes": 67108864,
+  "timeout_ms": 5000,
+  "concurrency": 2
+}

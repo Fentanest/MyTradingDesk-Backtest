@@ -1,0 +1,1271 @@
+use super::*;
+use crate::candle_ingestion_fetch::{index_bucket_start, index_next_bucket};
+use crate::candle::Candle;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+struct Fixture {
+    root: std::path::PathBuf,
+    canonical: std::path::PathBuf,
+    staging: std::path::PathBuf,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("p5f1-{}", crate::candle_wal::tx_id()));
+        let canonical = root.join("canonical");
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&canonical).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        for path in [
+            "candle-store/_update.json",
+            "candle-store/_progress.json",
+            "series-date-ledger/sentinel.json",
+        ] {
+            let path = canonical.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{\"untouched\":true}").unwrap();
+        }
+        Self {
+            root,
+            canonical,
+            staging,
+        }
+    }
+    fn original(&self, coordinate: &Coordinate, rows: &[Row]) {
+        let path = self.canonical.join(coordinate.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Actual legacy six-column input: do not retroactively label it LS.
+        let bytes = rows
+            .iter()
+            .map(|r| {
+                let c = r.candle;
+                format!(
+                    "{},{},{},{},{},{}\n",
+                    c.ts, c.open, c.high, c.low, c.close, c.volume
+                )
+            })
+            .collect::<String>();
+        std::fs::write(path, bytes).unwrap();
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn row(date: &str) -> Row {
+    let ts = NaiveDate::parse_from_str(date, "%Y%m%d")
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    Row::legacy(Candle::new(ts, 100.0, 110.0, 90.0, 105.0, 10.0))
+}
+fn spec(period: &str, start: &str, target: &str) -> RunSpec {
+    RunSpec {
+        run_id: "fixed-run".into(),
+        code_version: "4fef12b0+SPLIT-P5F1".into(),
+        coordinates: vec![Coordinate {
+            venue: "krx".into(),
+            period: period.into(),
+            code: "005930".into(),
+            start: start.into(),
+            target: target.into(),
+        }],
+    }
+}
+fn snapshot(root: &Path) -> BTreeMap<String, String> {
+    fn visit(root: &Path, path: &Path, hashes: &mut BTreeMap<String, String>) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit(root, &path, hashes);
+            } else {
+                hashes.insert(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    sha(&std::fs::read(path).unwrap()),
+                );
+            }
+        }
+    }
+    let mut hashes = BTreeMap::new();
+    visit(root, root, &mut hashes);
+    hashes
+}
+
+async fn mock(
+    fixture: &Fixture,
+    rows: Vec<Row>,
+    fail_call: usize,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let manifest_path = fixture.staging.join("fixed-run/manifest.json");
+    let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/005930", axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+        let (rows, observed, manifest_path) = (rows.clone(), observed.clone(), manifest_path.clone());
+        async move {
+            let count = observed.fetch_add(1, Ordering::SeqCst) + 1;
+            let durable: Manifest = serde_json::from_slice(&std::fs::read(manifest_path).unwrap()).unwrap();
+            assert_eq!(durable.calls, count as u64, "reservation must precede delivery");
+            assert_eq!(durable.candidates[0].calls, count as u32);
+            // Match the real gateway: unified period requests need admission.
+            if q["venue"] == "UN" && matches!(q["period"].as_str(), "W" | "M" | "Y") {
+                return (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({"error":"execution_window_required"})));
+            }
+            if matches!(q["period"].as_str(), "W" | "M" | "Y") {
+                let from = NaiveDate::parse_from_str(&q["from"], "%Y%m%d").unwrap();
+                let to = NaiveDate::parse_from_str(&q["to"], "%Y%m%d").unwrap();
+                assert_eq!(from, index_bucket_start(&q["period"], from), "partial first bucket");
+                assert_eq!(to.succ_opt().unwrap(), index_next_bucket(&q["period"], index_bucket_start(&q["period"], to)), "partial last bucket");
+            }
+            if count == fail_call {
+                return (axum::http::StatusCode::BAD_GATEWAY, axum::Json(json!({"error":"synthetic failure"})));
+            }
+            let raw_rows: Vec<_> = rows.iter().rev().filter_map(|r| {
+                let date = chrono::DateTime::from_timestamp(r.candle.ts, 0).unwrap().format("%Y%m%d").to_string();
+                if date < q["from"] || date > q["to"] { return None; }
+                Some(json!({"stck_bsop_date":date,"stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"10"}))
+            }).take(100).collect();
+            let raw = json!({"rt_cd":"0","output2":raw_rows}).to_string();
+            (axum::http::StatusCode::OK, axum::Json(json!({
+                "raw_response":raw,"response_sha256":sha(raw.as_bytes()),
+                "request":{"method":"GET","path":"/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice","tr_id":"FHKST03010100",
+                    "headers":{"ignored":"not retained"},
+                    "query":{"FID_COND_MRKT_DIV_CODE":q["venue"],"FID_INPUT_ISCD":"005930","FID_INPUT_DATE_1":q["from"],"FID_INPUT_DATE_2":q["to"],"FID_PERIOD_DIV_CODE":q["period"],"FID_ORG_ADJ_PRC":"0"}}
+            })))
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{address}"), calls, server)
+}
+
+fn long_history() -> Vec<Row> {
+    let start = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    (0..201)
+        .map(|n| {
+            row(&(start + chrono::Duration::days(n))
+                .format("%Y%m%d")
+                .to_string())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn p5f1_multiple_pages_preserve_all_canonical_bytes() {
+    let f = Fixture::new();
+    let mut spec = spec("D", "20260101", "20260720");
+    let mut unsupported = spec.coordinates[0].clone();
+    unsupported.code = "ABC123".into();
+    spec.coordinates.push(unsupported);
+    let rows = long_history();
+    f.original(&spec.coordinates[0], &rows);
+    let before = snapshot(&f.canonical);
+    let (url, calls, server) = mock(&f, rows, 0).await;
+    let m = collect(&f.staging, &f.canonical, &url, &spec)
+        .await
+        .unwrap();
+    let c = &m.candidates[0];
+    assert!(c.comparison.eligible, "{:?}", c.comparison.reasons);
+    assert_eq!(
+        c.comparison.original.rows_by_source["legacy_unattributed"],
+        201
+    );
+    assert_eq!(c.comparison.candidate.rows_by_source["kis"], 201);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(c.termination, "range_complete");
+    assert_eq!(m.candidates[1].termination, "unsupported_coordinate");
+    assert_eq!(m.candidates[1].calls, 0);
+    assert_eq!(snapshot(&f.canonical), before);
+    let run = f.staging.join(&spec.run_id);
+    let candidate = parse_csv(
+        &read_fixed(
+            &run,
+            c.candidate_ref.as_ref().unwrap(),
+            c.candidate_sha256.as_ref().unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    crate::candle_provenance::verify(run.to_str().unwrap(), &c.coordinate.path(), &candidate)
+        .unwrap();
+    assert!(candidate.iter().all(|r| r.price_basis == "adjusted"));
+    assert!(std::fs::read_to_string(run.join("comparison.tsv"))
+        .unwrap()
+        .contains("백업 해시"));
+    for path in snapshot(&run).keys().filter(|p| p.ends_with(".json")) {
+        assert!(!std::fs::read_to_string(run.join(path))
+            .unwrap()
+            .contains("headers"));
+    }
+    let repeated = collect(&f.staging, &f.canonical, &url, &spec)
+        .await
+        .unwrap();
+    assert_eq!(repeated.candidates[0].candidate_sha256, c.candidate_sha256);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn p5f1_middle_failure_resume_keeps_spent_budget_and_pages() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260101", "20260720");
+    let rows = long_history();
+    f.original(&spec.coordinates[0], &rows);
+    let before = snapshot(&f.canonical);
+    let (url, calls, server) = mock(&f, rows, 2).await;
+    let first = collect(&f.staging, &f.canonical, &url, &spec)
+        .await
+        .unwrap();
+    assert_eq!(first.calls, 2);
+    assert_eq!(first.candidates[0].pages.len(), 1);
+    assert_eq!(first.candidates[0].termination, "page_fetch_failed");
+    assert!(!first.candidates[0].comparison.eligible);
+    let resumed = collect(&f.staging, &f.canonical, &url, &spec)
+        .await
+        .unwrap();
+    assert_eq!(resumed.calls, 4);
+    assert_eq!(resumed.remaining_calls, EXECUTION_CAP - 4);
+    assert_eq!(resumed.candidates[0].remaining_calls, COORDINATE_CAP - 4);
+    assert_eq!(resumed.candidates[0].pages.len(), 3);
+    assert!(resumed.candidates[0].comparison.eligible);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(snapshot(&f.canonical), before);
+    let mut changed = spec.clone();
+    changed.coordinates[0].target = "20260721".into();
+    assert!(collect(&f.staging, &f.canonical, &url, &changed)
+        .await
+        .is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    server.abort();
+}
+
+#[tokio::test]
+async fn p5f1_equal_count_and_endpoints_do_not_hide_missing_middle_date() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260901", "20260904");
+    f.original(
+        &spec.coordinates[0],
+        &[row("20260901"), row("20260902"), row("20260904")],
+    );
+    let (url, _, server) = mock(
+        &f,
+        vec![row("20260901"), row("20260903"), row("20260904")],
+        0,
+    )
+    .await;
+    let m = collect(&f.staging, &f.canonical, &url, &spec)
+        .await
+        .unwrap();
+    let result = &m.candidates[0].comparison;
+    assert_eq!(result.original.first_date, result.candidate.first_date);
+    assert_eq!(result.original.last_date, result.candidate.last_date);
+    assert_eq!(
+        result.original.rows_by_source.values().sum::<usize>(),
+        result.candidate.rows_by_source.values().sum::<usize>()
+    );
+    assert!(!result.eligible);
+    assert_eq!(result.missing_buckets, ["2026-09-02"]);
+    assert_eq!(result.new_buckets, ["2026-09-03"]);
+    assert!(result
+        .reasons
+        .contains(&"existing_dates_or_buckets_missing".into()));
+    server.abort();
+}
+
+#[test]
+fn p5f1_weekly_provider_labels_compare_by_bucket() {
+    // Comparison still validates historical artifacts; new W requests are blocked.
+    let result = compare(&spec("W", "20260907", "20260918").coordinates[0],
+        &[row("20260911"), row("20260918")],
+        &[row("20260907"), row("20260914")], true).unwrap();
+    assert!(result.eligible, "{:?}", result.reasons);
+    assert_ne!(result.original.first_date, result.candidate.first_date);
+    assert_ne!(result.original.last_date, result.candidate.last_date);
+    assert_eq!(result.original.first_bucket, result.candidate.first_bucket);
+    assert_eq!(result.original.last_bucket, result.candidate.last_bucket);
+    assert!(result.missing_buckets.is_empty());
+    assert_eq!(result.overlap_count, 2);
+}
+
+#[tokio::test]
+async fn u28b_reimport_period_requests_rejected_before_reservation_or_write() {
+    let f = Fixture::new();
+    let spec = spec("W", "20260907", "20260918");
+    f.original(&spec.coordinates[0], &[row("20260907")]);
+    let before = snapshot(&f.canonical);
+    let (url, calls, server) = mock(&f, vec![], 0).await;
+    assert!(collect(&f.staging, &f.canonical, &url, &spec).await
+        .unwrap_err().to_string().contains("reimport_daily_only"));
+    assert!(apply_coordinate(&f.staging, &f.canonical, &spec, 0).await
+        .unwrap_err().to_string().contains("reimport_daily_only"));
+    assert!(operator::closed(&spec.coordinates[0], chrono::Utc::now())
+        .unwrap_err().to_string().contains("reimport_daily_only"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(snapshot(&f.canonical), before);
+    assert!(snapshot(&f.staging).is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn p5f1_missing_last_confirmed_bucket_is_rejected() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260901", "20260902");
+    // Existing history is fully preserved, so only the target requirement can
+    // reject this completed response (Opus mutation M7).
+    f.original(&spec.coordinates[0], &[row("20260901")]);
+    let (url, _, server) = mock(&f, vec![row("20260901")], 0).await;
+    let m = collect(&f.staging, &f.canonical, &url, &spec)
+        .await
+        .unwrap();
+    let c = &m.candidates[0];
+    assert_eq!(c.termination, "range_complete");
+    assert!(c.comparison.missing_buckets.is_empty());
+    assert!(!c.comparison.eligible);
+    assert_eq!(c.comparison.reasons, ["last_confirmed_bucket_missing"]);
+    server.abort();
+}
+
+// F2 fixtures use only synthetic files and the existing loopback F1 responder.
+async fn p5f2_fixture(
+    v2: bool,
+) -> (
+    Fixture,
+    Arc<crate::series_ledger_store::StoreHandle>,
+    RunSpec,
+    crate::data_integrity_ledger::SeriesLedgerSeries,
+) {
+    use crate::data_integrity_ledger::{SeriesDateLedger, SeriesDateState};
+    let f = Fixture::new();
+    let owner = crate::series_ledger_store::test_owner(&f.canonical);
+    let spec = spec("W", "20260907", "20260918");
+    let c = &spec.coordinates[0];
+    let root = f.canonical.to_str().unwrap();
+    let old = crate::candle_provenance::attribute_with(
+        root,
+        &c.path(),
+        &[
+            row("20260904").candle,
+            row("20260911").candle,
+            row("20260918").candle,
+        ],
+        "W",
+        vec![crate::candle_ingestion::ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: "t8451".into(),
+            raw_response: "{\"fixture\":\"old-fridays\"}".into(),
+            response_hash: sha(b"{\"fixture\":\"old-fridays\"}"),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let path = f.canonical.join(c.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // The CSV has already lost the oldest bucket, but the old ledger still
+    // carries its observation. F2 must retire it without bypassing the missing-
+    // bucket admission guard on the actual CSV/candidate comparison.
+    std::fs::write(&path, old.iter().skip(1).map(Row::encode).collect::<String>()).unwrap();
+    crate::data_integrity_ledger::apply_wal_rows(
+        root,
+        &c.path(),
+        &old,
+        None,
+        &crate::series_ledger_store::legacy_write(root).unwrap(),
+    )
+    .unwrap();
+    let ledger_path = f.canonical.join("candle-ingestion/series-date-ledger.json");
+    let mut ledger: SeriesDateLedger =
+        serde_json::from_slice(&std::fs::read(&ledger_path).unwrap()).unwrap();
+    let series = &mut ledger.series[0];
+    // Expected status follows the bucket calendar, including historical coverage.
+    series.dates[0].attempt_count = 3;
+    series.dates[0].request_hash = "expected-request".into();
+    for (date, state, kind) in [
+        ("20260908", SeriesDateState::Retry, "missing-evidence"),
+        ("20260912", SeriesDateState::NoTrade, "holiday-evidence"),
+    ] {
+        let mut entry = series.dates[0].clone();
+        entry.trading_date = date.into();
+        entry.state = state;
+        entry.observed_rows = 0;
+        entry.observed_rows_hash.clear();
+        entry.proof_id = format!("{kind}-proof");
+        entry.proof_kind = kind.into();
+        entry.last_error_class = Some("retained-evidence".into());
+        series.dates.push(entry);
+    }
+    series
+        .dates
+        .sort_by(|a, b| a.trading_date.cmp(&b.trading_date));
+    let before = series.clone();
+    std::fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    if v2 {
+        crate::series_ledger_store::test_materialize_physical(&f.canonical, &ledger);
+    }
+    let (url, _, server) = mock(&f, vec![row("20260907"), row("20260914")], 0).await;
+    let m = collect_inner(&f.staging, &f.canonical, &url, &spec)
+        .await
+        .unwrap();
+    server.abort();
+    assert!(m.candidates[0].comparison.eligible);
+    (f, owner, spec, before)
+}
+
+fn p5f2_series(
+    f: &Fixture,
+    owner: &Arc<crate::series_ledger_store::StoreHandle>,
+    c: &Coordinate,
+    v2: bool,
+) -> crate::data_integrity_ledger::SeriesLedgerSeries {
+    if v2 {
+        owner
+            .try_read_view()
+            .unwrap()
+            .coordinate(&c.path())
+            .unwrap()
+            .envelope
+            .logical
+            .clone()
+    } else {
+        let ledger: crate::data_integrity_ledger::SeriesDateLedger = serde_json::from_slice(
+            &std::fs::read(f.canonical.join("candle-ingestion/series-date-ledger.json")).unwrap(),
+        )
+        .unwrap();
+        ledger
+            .series
+            .into_iter()
+            .find(|s| s.store_ref == c.path())
+            .unwrap()
+    }
+}
+
+fn p5f2_assert_projection(
+    before: &crate::data_integrity_ledger::SeriesLedgerSeries,
+    after: &crate::data_integrity_ledger::SeriesLedgerSeries,
+) {
+    use crate::data_integrity_ledger::SeriesDateState;
+    // Friday and Monday labels now share slots. Keep a genuinely removed
+    // older bucket to test observation retirement, rather than deleting the check.
+    let removed = after
+        .dates
+        .iter()
+        .find(|d| d.trading_date == "20260831")
+        .unwrap();
+    let old = before
+        .dates
+        .iter()
+        .find(|d| d.trading_date == "20260831")
+        .unwrap();
+    assert_eq!(removed.state, SeriesDateState::Retry);
+    assert_eq!(removed.observed_rows, 0);
+    assert!(removed.proof_id.is_empty() && removed.observed_rows_hash.is_empty());
+    assert_eq!(removed.proof_kind, "wal_replace_observation_removed");
+    assert_eq!(
+        (
+            removed.expected,
+            removed.attempt_count,
+            &removed.calendar_proof_id,
+            &removed.request_hash
+        ),
+        (
+            old.expected,
+            old.attempt_count,
+            &old.calendar_proof_id,
+            &old.request_hash
+        )
+    );
+    // The old in-week Retry/NoTrade date aliases collapse into the replaced
+    // bucket; they must not survive as independent stale observation slots.
+    assert_eq!(after.dates.len(), 3);
+    for date in ["20260907", "20260914"] {
+        let old = before
+            .dates
+            .iter()
+            .find(|d| d.trading_date == date)
+            .unwrap();
+        let new = after.dates.iter().find(|d| d.trading_date == date).unwrap();
+        assert_eq!(new.state, SeriesDateState::Complete);
+        assert_eq!(new.observed_rows, 1);
+        assert!(!new.proof_id.is_empty() && !new.observed_rows_hash.is_empty());
+        assert_ne!(new.observed_rows_hash, old.observed_rows_hash);
+        assert_ne!(new.proof_id, old.proof_id);
+        assert_eq!(new.proof_kind, "wal_commit_attributed");
+    }
+}
+
+#[tokio::test]
+async fn p5f2_backup_failure_prevents_wal_and_changes_zero_canonical_bytes() {
+    let (f, _owner, spec, _) = p5f2_fixture(false).await;
+    let before = snapshot(&f.canonical);
+    // An existing backup is never overwritten, even when its bytes match.
+    let attempt = f.staging.join("fixed-run/applications/0");
+    std::fs::create_dir_all(&attempt).unwrap();
+    std::fs::write(attempt.join("canonical.csv"), "prior-backup").unwrap();
+    let err = apply_coordinate_inner(&f.staging, &f.canonical, &spec, 0)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("never overwritten"));
+    assert_eq!(snapshot(&f.canonical), before);
+    assert_eq!(
+        std::fs::read_to_string(attempt.join("canonical.csv")).unwrap(),
+        "prior-backup"
+    );
+    assert!(!attempt.join("receipt.json").exists());
+}
+
+#[tokio::test]
+async fn p5f2_stale_original_hash_requires_recheck_without_wal() {
+    let (f, _owner, spec, _) = p5f2_fixture(false).await;
+    let path = f.canonical.join(spec.coordinates[0].path());
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).unwrap();
+    let before = snapshot(&f.canonical);
+    let receipt = apply_coordinate_inner(&f.staging, &f.canonical, &spec, 0)
+        .await
+        .unwrap();
+    assert_eq!(receipt.projection, "recheck_required");
+    assert!(receipt.error.unwrap().contains("original hash changed"));
+    assert!(receipt.wal_tx.is_none() && receipt.backup_ref.is_none());
+    assert_eq!(snapshot(&f.canonical), before);
+}
+
+async fn p5f2_weekly_replace(v2: bool) {
+    let (f, owner, spec, before) = p5f2_fixture(v2).await;
+    let root = f.canonical.to_str().unwrap();
+    let c = &spec.coordinates[0];
+    let old = std::fs::read(f.canonical.join(c.path())).unwrap();
+    let receipt = apply_coordinate_inner(&f.staging, &f.canonical, &spec, 0)
+        .await
+        .unwrap();
+    assert_eq!(receipt.projection, "applied", "{:?}", receipt.error);
+    assert!(receipt.wal_tx.is_some());
+    assert_eq!(receipt.original_sha256, receipt.backup_sha256);
+    let attempt = f.staging.join("fixed-run/applications/0");
+    assert_eq!(std::fs::read(attempt.join("canonical.csv")).unwrap(), old);
+    crate::candle_provenance::verify(
+        attempt.to_str().unwrap(),
+        &c.path(),
+        &parse_csv(&old).unwrap(),
+    )
+    .unwrap();
+    let after = p5f2_series(&f, &owner, c, v2);
+    p5f2_assert_projection(&before, &after);
+    crate::candle_wal::recover_all(root).unwrap();
+    assert_eq!(after, p5f2_series(&f, &owner, c, v2));
+    assert_eq!(
+        sha(&std::fs::read(f.canonical.join(c.path())).unwrap()),
+        receipt.candidate_sha256.unwrap()
+    );
+    for name in ["_update.json", "_progress.json"] {
+        assert_eq!(
+            std::fs::read_to_string(f.canonical.join("candle-store").join(name)).unwrap(),
+            "{\"untouched\":true}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn p5f2_weekly_replace_legacy() {
+    p5f2_weekly_replace(false).await;
+}
+#[tokio::test]
+async fn p5f2_weekly_replace_v2() {
+    p5f2_weekly_replace(true).await;
+}
+
+async fn p5f2_rename_faults(v2: bool) {
+    // Exactly the two requested sides of the rename commit point.
+    for after_rename in [false, true] {
+        let (f, owner, spec, before) = p5f2_fixture(v2).await;
+        let c = &spec.coordinates[0];
+        let root = f.canonical.to_str().unwrap();
+        let old = std::fs::read(f.canonical.join(c.path())).unwrap();
+        if after_rename {
+            crate::candle_wal::COMMIT_FAULT.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    f.canonical.clone(),
+                    crate::series_ledger_store::StoreError::new(
+                        crate::series_ledger_store::ErrorKind::StorageUnavailable,
+                        "F2 injected COMMIT failure",
+                    ),
+                ))
+            });
+        } else {
+            crate::candle_wal::identity_cleanup::BEFORE_RENAME.with(|slot| slot.set(true));
+        }
+        let receipt = apply_coordinate_inner(&f.staging, &f.canonical, &spec, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt.projection, "recovery_required",
+            "{:?}",
+            receipt.error
+        );
+        assert!(receipt.wal_tx.is_some());
+        let canonical = f.canonical.join(c.path());
+        let temp = canonical.with_file_name(format!(
+            "{}.{}.tmp",
+            canonical.file_name().unwrap().to_string_lossy(),
+            receipt.wal_tx.as_ref().unwrap()
+        ));
+        let unrelated_temp = canonical.with_file_name("unrelated-tx.tmp");
+        std::fs::write(&unrelated_temp, b"another transaction").unwrap();
+        assert_eq!(temp.exists(), !after_rename);
+        assert_eq!(p5f2_series(&f, &owner, c, v2), before);
+        let actual = std::fs::read(f.canonical.join(c.path())).unwrap();
+        if after_rename {
+            assert_eq!(Some(sha(&actual)), receipt.candidate_sha256);
+        } else {
+            assert_eq!(actual, old);
+        }
+        // Drop/reopen the owner: replay has no in-memory replace-mode hint.
+        drop(owner);
+        let recovered = crate::series_ledger_store::open_owner(&f.canonical).unwrap();
+        crate::candle_wal::recover_all(root).unwrap();
+        assert!(!temp.exists(), "recovery must remove only its WAL tx temp");
+        assert_eq!(
+            std::fs::read(&unrelated_temp).unwrap(),
+            b"another transaction"
+        );
+        let after = p5f2_series(&f, &recovered, c, v2);
+        if after_rename {
+            p5f2_assert_projection(&before, &after);
+        } else {
+            assert_eq!(after, before);
+        }
+        crate::candle_wal::recover_all(root).unwrap();
+        assert_eq!(after, p5f2_series(&f, &recovered, c, v2));
+        assert_eq!(
+            std::fs::read(f.staging.join("fixed-run/applications/0/canonical.csv")).unwrap(),
+            old
+        );
+    }
+}
+#[tokio::test]
+async fn p5f2_rename_faults_legacy() {
+    p5f2_rename_faults(false).await;
+}
+#[tokio::test]
+async fn p5f2_rename_faults_v2() {
+    p5f2_rename_faults(true).await;
+}
+
+// U28: new F3 operations remain testable with D; historical W replacement
+// and recovery fixtures above remain W and never enter the public apply gate.
+async fn p5f3_fixture() -> (Fixture, Arc<crate::series_ledger_store::StoreHandle>, RunSpec, ()) {
+    let f = Fixture::new();
+    let owner = crate::series_ledger_store::test_owner(&f.canonical);
+    let spec = spec("D", "20260917", "20260918");
+    f.original(&spec.coordinates[0], &[row("20260917"), row("20260918")]);
+    let (url, _, server) = mock(&f, vec![row("20260917"), row("20260918")], 0).await;
+    let m = collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+    server.abort();
+    assert!(m.candidates[0].comparison.eligible);
+    (f, owner, spec, ())
+}
+
+// F3: a frozen basis and unrelated error.
+fn p5f3_basis(f: &Fixture, spec: &RunSpec) -> (String, store_alias::UpdateProgress) {
+    use crate::candle_store as s;
+    let c = &spec.coordinates[0];
+    let mut task = c.task();
+    task.key = s::completed_key(&c.venue, &c.code, &c.period);
+    let mut p = s::UpdateProgress {
+        campaign_id: "p5f3-campaign".into(),
+        target_date: "2026-09-18".into(),
+        total: 2,
+        done: 2,
+        coordinate_revision: 7,
+        ..Default::default()
+    };
+    let id = s::coordinate_id(&p, &task);
+    let mut journal = kis_pages::Journal::new(&c.period, &c.start, &c.target).unwrap();
+    journal.calls = 9;
+    let manifest: Manifest =
+        serde_json::from_slice(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap())
+            .unwrap();
+    journal.pending = Some(manifest.candidates[0].pages[0].clone());
+    p.coordinates.insert(
+        id.clone(),
+        s::UpdateCoordinateState {
+            campaign_id: p.campaign_id.clone(),
+            venue: c.venue.clone(),
+            symbol: c.code.clone(),
+            timeframe: c.period.clone(),
+            bucket_id: s::update_bucket_id(&p.target_date, &c.period),
+            execution_state: s::UpdateExecutionState::Settled,
+            last_error_class: "basis_mismatch".into(),
+            last_error: "old scale".into(),
+            ls_attempts: 3,
+            kis_attempts: 2,
+            kis_physical_calls: 9,
+            kis_pages: Some(journal),
+            ..Default::default()
+        },
+    );
+    p.coordinates.insert(
+        "unrelated".into(),
+        s::UpdateCoordinateState {
+            last_error_class: "provider_transient".into(),
+            last_error: "keep".into(),
+            kis_physical_calls: 4,
+            ..Default::default()
+        },
+    );
+    p.failures.insert(
+        task.key.clone(),
+        s::UpdateFailure {
+            attempts: 5,
+            last_error: "old scale".into(),
+            ..Default::default()
+        },
+    );
+    p.alerts.insert(
+        "basis".into(),
+        s::UpdateAlert {
+            coordinate: id.clone(),
+            error_class: "basis_mismatch".into(),
+            count: 3,
+            ..Default::default()
+        },
+    );
+    p.alerts.insert(
+        "other".into(),
+        s::UpdateAlert {
+            coordinate: id.clone(),
+            error_class: "provider_transient".into(),
+            count: 1,
+            ..Default::default()
+        },
+    );
+    s::save_update_progress(f.canonical.to_str().unwrap(), &p).unwrap();
+    std::fs::write(
+        f.canonical.join("candle-store/_progress.json"),
+        serde_json::to_vec(&s::BackfillProgress::default()).unwrap(),
+    )
+    .unwrap();
+    (id, p)
+}
+use crate::candle_store as store_alias;
+
+#[tokio::test]
+async fn p5f3_commit_then_state_failure_recovery_no_reapply() {
+    let (f, _owner, spec, _) = p5f2_fixture(false).await;
+    let root = f.canonical.to_str().unwrap();
+    let (id, before) = p5f3_basis(&f, &spec);
+    let manifest_path = f.staging.join("fixed-run/manifest.json");
+    let manifest_before = std::fs::read(&manifest_path).unwrap();
+    let hash = sha(&manifest_before);
+    // Reconstruct an already-authorized pre-U28 W commit. New operational
+    // apply rejects W; startup recovery must still finish this saved intent.
+    let settlement = f.staging.join("fixed-run/settlement-0.json");
+    let captured = operator::capture(root, &spec.coordinates[0], &hash).unwrap();
+    std::fs::write(&settlement, serde_json::to_vec(&captured).unwrap()).unwrap();
+    let receipt = apply_coordinate_inner(&f.staging, &f.canonical, &spec, 0).await.unwrap();
+    assert_eq!(receipt.projection, "applied");
+    operator::SETTLEMENT_FAILURE.with(|slot| *slot.borrow_mut() = Some(root.into()));
+    let err = operator::settle(root, &settlement, &spec.coordinates[0], "applied").unwrap_err();
+    operator::SETTLEMENT_FAILURE.with(|slot| *slot.borrow_mut() = None);
+    assert!(err.to_string().contains("state save failure"));
+    let wal_before = snapshot(&f.canonical)
+        .into_iter()
+        .filter(|(p, _)| p.contains("wal") || p.ends_with(".csv"))
+        .collect::<BTreeMap<_, _>>();
+    // Recovery's production parent is a sibling of canonical. Point that sibling
+    // at the already-created fixture staging by moving this fixture only.
+    let sibling = f.root.join("canonical-kis-reimport");
+    std::fs::rename(&f.staging, &sibling).unwrap();
+    crate::candle_wal::recover_all(root).unwrap();
+    operator::recover(root).unwrap();
+    operator::recover(root).unwrap();
+    let after = store_alias::current_update_progress(root);
+    let state = &after.coordinates[&id];
+    assert_eq!(state.last_error_class, "");
+    assert_eq!(
+        state.coverage_state,
+        store_alias::UpdateCoverageState::CompleteKis
+    );
+    assert_eq!(
+        (
+            state.ls_attempts,
+            state.kis_attempts,
+            state.kis_physical_calls
+        ),
+        (3, 2, 9)
+    );
+    let journal = state.kis_pages.as_ref().unwrap();
+    assert!(journal.pending.is_none());
+    assert_eq!(journal.calls, 9);
+    assert_eq!(journal.cursor.termination, Some(Termination::RangeComplete));
+    assert_eq!(
+        serde_json::to_value(&after.coordinates["unrelated"]).unwrap(),
+        serde_json::to_value(&before.coordinates["unrelated"]).unwrap()
+    );
+    assert!(!after.alerts.contains_key("basis") && after.alerts.contains_key("other"));
+    assert_eq!(after.failures["krx:005930:W"].attempts, 5);
+    assert!(store_alias::load_progress(root)
+        .completed
+        .contains("krx:005930:W"));
+    assert_eq!(
+        std::fs::read(sibling.join("fixed-run/manifest.json")).unwrap(),
+        manifest_before,
+        "inspection budget/requests unchanged"
+    );
+    let wal_after = snapshot(&f.canonical)
+        .into_iter()
+        .filter(|(p, _)| p.contains("wal") || p.ends_with(".csv"))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        wal_before, wal_after,
+        "no second Replace; recovery has no broker transport"
+    );
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(sibling.join("fixed-run/settlement-0.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["basis"][0]["state"]["last_error"], "old scale");
+}
+
+#[tokio::test]
+async fn p5f3_reject_binding_busy_and_open_bucket() {
+    let (f, _owner, spec, _) = p5f3_fixture().await;
+    p5f3_basis(&f, &spec);
+    let root = f.canonical.to_str().unwrap();
+    let hash = sha(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap());
+    for (id, h) in [
+        ("../wrong", hash.as_str()),
+        ("unknown", hash.as_str()),
+        (
+            spec.run_id.as_str(),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ),
+    ] {
+        assert!(operator::apply(&f.staging, &f.canonical, id, h)
+            .await
+            .is_err());
+    }
+    let writer = store_alias::collection_gate::writer(root).unwrap();
+    assert!(
+        operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("writer_busy")
+    );
+    drop(writer);
+    let slot = store_alias::collection_gate::try_enter(root, "W", 4, 4).unwrap();
+    assert!(
+        operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+            .await
+            .is_err()
+    );
+    drop(slot);
+    let permit = crate::series_ledger_store::runtime_write(root).unwrap();
+    assert!(store_alias::collection_gate::maintenance(root).is_err());
+    drop(permit);
+    let maintenance = store_alias::collection_gate::maintenance(root).unwrap();
+    assert!(store_alias::collection_gate::writer(&format!("{root}/../canonical")).is_err());
+    assert!(store_alias::collection_gate::try_enter(root, "W", 4, 4).is_none());
+    assert!(crate::series_ledger_store::runtime_write(root).is_err());
+    assert!(store_alias::merge_write(root, "krx", "W", "005930", &[])
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("maintenance_busy"));
+
+    drop(maintenance);
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-18T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(operator::closed(&spec.coordinates[0], now).is_err());
+    assert!(!f.staging.join("fixed-run/applications").exists());
+}
+
+#[tokio::test]
+async fn p5f3_recovery_preserves_new_revision_and_pre_wal_is_unapplied() {
+    let (f, _owner, spec, _) = p5f3_fixture().await;
+    let root = f.canonical.to_str().unwrap();
+    let (id, mut before) = p5f3_basis(&f, &spec);
+    let run = f.staging.join("fixed-run");
+    let bytes = std::fs::read(run.join("manifest.json")).unwrap();
+    let hash = sha(&bytes);
+    let m: Manifest = serde_json::from_slice(&bytes).unwrap();
+    let s = operator::capture(root, &spec.coordinates[0], &hash).unwrap();
+    let path = run.join("settlement-0.json");
+    std::fs::write(&path, serde_json::to_vec(&s).unwrap()).unwrap();
+    assert_eq!(
+        operator::reconcile(&f.canonical, &run, &m, 0, &hash).unwrap(),
+        // The intent still exists, but no attempt has failed (B2/E4).
+        "not_started"
+    );
+    // A tx-less recovery_required receipt with orphan proofs is not a commit.
+    let attempt = run.join("applications/0");
+    std::fs::create_dir_all(&attempt).unwrap();
+    let receipt = ApplyReceipt {
+        run_id: spec.run_id.clone(),
+        coordinate: spec.coordinates[0].clone(),
+        manifest_sha256: hash.clone(),
+        original_sha256: m.candidates[0].original_sha256.clone(),
+        candidate_sha256: m.candidates[0].candidate_sha256.clone(),
+        backup_ref: None,
+        backup_sha256: None,
+        wal_tx: None,
+        projection: "recovery_required".into(),
+        error: None,
+    };
+    std::fs::write(
+        attempt.join("receipt.json"),
+        serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        operator::reconcile(&f.canonical, &run, &m, 0, &hash).unwrap(),
+        "not_applied"
+    );
+    operator::settle(root, &path, &spec.coordinates[0], "not_applied").unwrap();
+    assert_eq!(
+        store_alias::current_update_progress(root).coordinates[&id].last_error,
+        "old scale"
+    );
+    // A fresh settlement intent cannot clear a newer error/revision.
+    std::fs::write(&path, serde_json::to_vec(&s).unwrap()).unwrap();
+    before.coordinate_revision += 1;
+    before.coordinates.get_mut(&id).unwrap().last_error = "new basis".into();
+    store_alias::save_update_progress(root, &before).unwrap();
+    operator::settle(root, &path, &spec.coordinates[0], "applied").unwrap();
+    assert_eq!(
+        store_alias::current_update_progress(root).coordinates[&id].last_error,
+        "new basis"
+    );
+    // A purported committed image which differs from the candidate raises alarm.
+    std::fs::write(
+        f.canonical.join(spec.coordinates[0].path()),
+        "different image",
+    )
+    .unwrap();
+    assert_eq!(
+        operator::reconcile(&f.canonical, &run, &m, 0, &hash).unwrap(),
+        "binding_alarm"
+    );
+}
+
+// E1: a later ordinary write must only defer this run, across repeated restarts.
+#[tokio::test]
+async fn p5f3_f1_e1_binding_alarm_does_not_block_writers() {
+    let (f, _owner, spec, _) = p5f3_fixture().await;
+    let root = f.canonical.to_str().unwrap();
+    p5f3_basis(&f, &spec);
+    let hash = sha(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap());
+    operator::SETTLEMENT_FAILURE.with(|slot| *slot.borrow_mut() = Some(root.into()));
+    assert!(
+        operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+            .await
+            .is_err()
+    );
+    operator::SETTLEMENT_FAILURE.with(|slot| *slot.borrow_mut() = None);
+    let csv = f.canonical.join(spec.coordinates[0].path());
+    let mut bytes = std::fs::read(&csv).unwrap();
+    bytes.extend_from_slice(b"\n");
+    std::fs::write(&csv, &bytes).unwrap();
+    // The live apply path also keeps the intent pending and releases writers.
+    let live = operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+        .await
+        .unwrap();
+    assert_eq!(live["results"][0]["status"], "binding_alarm");
+    let sibling = f.root.join("canonical-kis-reimport");
+    std::fs::rename(&f.staging, &sibling).unwrap();
+    for _ in 0..3 {
+        operator::recover(root).unwrap();
+        assert!(crate::series_ledger_store::runtime_write(root).is_ok());
+        assert!(store_alias::collection_gate::writer(root).is_ok());
+    }
+    let saved: Value = serde_json::from_slice(
+        &std::fs::read(sibling.join("fixed-run/settlement-0.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["result"], "pending");
+    assert_eq!(std::fs::read(csv).unwrap(), bytes);
+}
+
+// E2: inspect-only artifacts have no settlement work and no startup veto.
+#[tokio::test]
+async fn p5f3_f1_e2_inspect_only_root_mismatch_is_ignored() {
+    let (f, _owner, _, _) = p5f3_fixture().await;
+    let sibling = f.root.join("canonical-kis-reimport");
+    std::fs::rename(&f.staging, &sibling).unwrap();
+    let path = sibling.join("fixed-run/manifest.json");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    m["canonical_root"] = json!("/elsewhere/data");
+    std::fs::write(path, serde_json::to_vec(&m).unwrap()).unwrap();
+    operator::recover(f.canonical.to_str().unwrap()).unwrap();
+    assert!(crate::series_ledger_store::runtime_write(f.canonical.to_str().unwrap()).is_ok());
+}
+
+// E4 plus server ownership: abandoned lock waits reuse this run and its budget.
+#[tokio::test]
+async fn p5f3_f1_e4_cancelled_wait_resumes_in_detached_server_task() {
+    let (f, _owner, spec, _) = p5f3_fixture().await;
+    p5f3_basis(&f, &spec);
+    let run = f.staging.join("fixed-run");
+    let manifest_bytes = std::fs::read(run.join("manifest.json")).unwrap();
+    let hash = sha(&manifest_bytes);
+    let m: Manifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let lock = crate::backfill_util::file_lock(&run.join("manifest.json"));
+    let held = lock.lock().await;
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+    )
+    .await
+    .is_err());
+    assert!(run.join("settlement-0.json").exists());
+    assert!(!run.join("applications/0").exists());
+    assert_eq!(
+        operator::reconcile(&f.canonical, &run, &m, 0, &hash).unwrap(),
+        "not_started"
+    );
+    // Dropping the request-owned handle must not cancel the server-owned task.
+    drop(
+        operator::start_apply(
+            f.staging.clone(),
+            f.canonical.clone(),
+            spec.run_id.clone(),
+            hash.clone(),
+        )
+        .unwrap(),
+    );
+    tokio::task::yield_now().await;
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while std::fs::read(run.join("application-result.json")).ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_none_or(|v| v["application"] == "applying")
+            || crate::backfill_util::file_lock(&run.join("operator-lock")).try_lock().is_err() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let outcome: Value =
+        serde_json::from_slice(&std::fs::read(run.join("application-result.json")).unwrap()).unwrap();
+    assert_eq!(outcome["application"], "complete", "{outcome}");
+    assert_eq!(outcome["outcome"]["results"][0]["status"], "applied");
+    assert_eq!(
+        std::fs::read(run.join("manifest.json")).unwrap(),
+        manifest_bytes,
+        "no new inspection/budget"
+    );
+    assert_eq!(
+        sha(&std::fs::read(f.canonical.join(spec.coordinates[0].path())).unwrap()),
+        m.candidates[0].candidate_sha256.clone().unwrap()
+    );
+    let third = operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+        .await
+        .unwrap();
+    assert_eq!(third["results"][0]["deduplicated"], true);
+}
+
+// M-a: another symbol's basis must survive this coordinate's successful apply.
+#[tokio::test]
+async fn p5f3_f1_preserves_other_coordinate_basis() {
+    let (f, _owner, spec, _) = p5f3_fixture().await;
+    let (id, mut p) = p5f3_basis(&f, &spec);
+    let mut other = spec.coordinates[0].clone();
+    other.code = "000660".into();
+    let mut task = other.task();
+    task.key = store_alias::completed_key(&other.venue, &other.code, &other.period);
+    let other_id = store_alias::coordinate_id(&p, &task);
+    let mut state = p.coordinates[&id].clone();
+    state.symbol = other.code;
+    p.coordinates.insert(other_id.clone(), state.clone());
+    p.frozen_tasks.push(task);
+    let root = f.canonical.to_str().unwrap();
+    // frozen_tasks is memory-only: persist the other basis task so M-a reaches
+    // actual settlement instead of failing on an unavailable task revision.
+    p.frozen_work_ref = crate::candle_due::freeze_work(root, &p.frozen_tasks).unwrap();
+    store_alias::save_update_progress(root, &p).unwrap();
+    let hash = sha(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap());
+    operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash)
+        .await
+        .unwrap();
+    let after = store_alias::current_update_progress(root);
+    assert_eq!(
+        serde_json::to_value(&after.coordinates[&other_id]).unwrap(),
+        serde_json::to_value(state).unwrap()
+    );
+    assert_eq!(after.coordinates[&id].last_error_class, "");
+}
+
+// M-b: reach the apply entry itself; a helper-only assertion misses removed wiring.
+#[tokio::test]
+async fn p5f3_f1_apply_rejects_open_bucket() {
+    let (f, _owner, _, _) = p5f3_fixture().await;
+    let path = f.staging.join("fixed-run/manifest.json");
+    let mut m: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    m.candidates[0].coordinate.target = "99991231".into();
+    std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    let hash = sha(&std::fs::read(&path).unwrap());
+    let error = operator::apply(&f.staging, &f.canonical, "fixed-run", &hash)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("target bucket is not closed"),
+        "{error:#}"
+    );
+    assert!(!f.staging.join("fixed-run/settlement-0.json").exists());
+}
+
+#[tokio::test]
+async fn kis_reimport_u28e_acknowledge_orphan_is_run_bound() {
+    let (f, _owner, spec, _) = p5f3_fixture().await;
+    let root = f.canonical.to_str().unwrap();
+    p5f3_basis(&f, &spec);
+    let run = f.staging.join(&spec.run_id);
+    let hash = sha(&std::fs::read(run.join("manifest.json")).unwrap());
+    let captured = operator::capture(root, &spec.coordinates[0], &hash).unwrap();
+    std::fs::write(run.join("settlement-0.json"), serde_json::to_vec(&captured).unwrap()).unwrap();
+    std::fs::create_dir_all(run.join("applications/0")).unwrap();
+    let before = snapshot(&f.canonical);
+    assert_eq!(operator::status(&f.staging, &spec.run_id).unwrap()["unsettled"][0]["reason"], "attempt_without_receipt");
+    assert!(operator::acknowledge(&f.staging, &f.canonical, &spec.run_id, &"0".repeat(64), "pre-WAL interruption checked").is_err());
+    assert!(operator::acknowledge(&f.staging, &f.canonical, &spec.run_id, &hash, "").is_err());
+    let second = f.staging.join("other-run");
+    std::fs::create_dir_all(&second).unwrap();
+    // M6: use a valid second run, so broad recovery would write its result.
+    let mut other: Manifest = serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    other.spec.run_id = "other-run".into();
+    let body = serde_json::to_vec(&other).unwrap();
+    std::fs::write(second.join("manifest.json"), &body).unwrap();
+    let other_captured = operator::capture(root, &spec.coordinates[0], &sha(&body)).unwrap();
+    std::fs::write(second.join("settlement-0.json"), serde_json::to_vec(&other_captured).unwrap()).unwrap();
+    let other_before = snapshot(&second);
+    // M9: a changed canonical cannot prove an orphan was not applied.
+    let canonical = f.canonical.join(spec.coordinates[0].path());
+    let original = std::fs::read(&canonical).unwrap();
+    std::fs::write(&canonical, b"changed canonical").unwrap();
+    let rejected = operator::acknowledge(&f.staging, &f.canonical, &spec.run_id, &hash, "checked").unwrap();
+    assert_eq!(rejected[0]["status"], "binding_alarm");
+    assert!(rejected[0]["reason"].as_str().unwrap().contains("cannot be proven not applied"));
+    assert_eq!(operator::status(&f.staging, &spec.run_id).unwrap()["unsettled"].as_array().unwrap().len(), 1);
+    std::fs::write(&canonical, original).unwrap();
+    let result = operator::acknowledge(&f.staging, &f.canonical, &spec.run_id, &hash, "pre-WAL interruption checked").unwrap();
+    assert_eq!(result[0]["status"], "not_applied");
+    assert_eq!(operator::status(&f.staging, &spec.run_id).unwrap()["unsettled"], json!([]));
+    assert_eq!(snapshot(&second), other_before, "ack must not recover another valid run");
+    let sibling = f.root.join("canonical-kis-reimport");
+    std::fs::rename(&f.staging, &sibling).unwrap();
+    assert!(!operator::summary(root).unwrap().to_string().contains("pre-WAL interruption checked"));
+    assert_eq!(operator::status(&sibling, &spec.run_id).unwrap()["acknowledgement"]["reason"], "pre-WAL interruption checked");
+    assert_eq!(snapshot(&f.canonical), before, "ack cannot replace canonical or reset budgets");
+    assert!(!operator::valid_id("period-reset"));
+}
+
+#[tokio::test]
+async fn kis_reimport_u28e_first_alarm_does_not_skip_later_settlement() {
+    let (f, _owner, spec, _) = p5f3_fixture().await;
+    let root = f.canonical.to_str().unwrap();
+    let (id, _) = p5f3_basis(&f, &spec);
+    let run = f.staging.join(&spec.run_id);
+    let mut m: Manifest = serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    let mut receipt = apply_coordinate(&f.staging, &f.canonical, &spec, 0).await.unwrap();
+    std::fs::rename(run.join("applications/0"), run.join("applications/1")).unwrap();
+    std::fs::create_dir(run.join("applications/0")).unwrap();
+    m.candidates.push(m.candidates[0].clone());
+    m.spec.coordinates.push(m.spec.coordinates[0].clone());
+    std::fs::write(run.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+    let hash = sha(&std::fs::read(run.join("manifest.json")).unwrap());
+    receipt.manifest_sha256 = hash.clone();
+    std::fs::write(run.join("applications/1/receipt.json"), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let captured = operator::capture(root, &spec.coordinates[0], &hash).unwrap();
+    for i in 0..2 { std::fs::write(run.join(format!("settlement-{i}.json")), serde_json::to_vec(&captured).unwrap()).unwrap(); }
+    let sibling = f.root.join("canonical-kis-reimport");
+    std::fs::rename(&f.staging, &sibling).unwrap();
+    operator::recover(root).unwrap();
+    let status = operator::status(&sibling, &spec.run_id).unwrap();
+    assert_eq!(status["applications"][0]["reason"], "attempt_without_receipt");
+    assert_eq!(status["applications"][1]["settlement"]["result"], "settled");
+    assert_eq!(store_alias::current_update_progress(root).coordinates[&id].last_error_class, "");
+}
+
+// Same deep-run fixture for the two response boundaries; no live broker calls.
+async fn u28e_f2_deep_run() -> (Fixture, Arc<crate::series_ledger_store::StoreHandle>, RunSpec) {
+    let (f, owner, spec, _) = p5f3_fixture().await;
+    let run = f.staging.join(&spec.run_id);
+    let mut m: Manifest = serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    let mut candidate = m.candidates[0].clone();
+    candidate.pages = vec![candidate.pages[0].clone(); 50];
+    m.candidates = vec![candidate; 101];
+    m.spec.coordinates = vec![spec.coordinates[0].clone(); 101];
+    save(&run, &m).unwrap();
+    let hash = sha(&std::fs::read(run.join("manifest.json")).unwrap());
+    let settlement = operator::capture(f.canonical.to_str().unwrap(), &spec.coordinates[0], &hash).unwrap();
+    for i in 0..101 {
+        std::fs::write(run.join(format!("settlement-{i}.json")), serde_json::to_vec(&settlement).unwrap()).unwrap();
+    }
+    (f, owner, spec)
+}
+
+#[tokio::test]
+async fn kis_reimport_u28e_f2_public_summary_size_bound() {
+    let (f, _owner, spec) = u28e_f2_deep_run().await;
+    let run = f.staging.join(&spec.run_id);
+    let manifest_bytes = std::fs::metadata(run.join("manifest.json")).unwrap().len();
+    assert!(manifest_bytes > 4 * 1024 * 1024);
+    std::fs::write(run.join("application-result.json"), json!({"application":"failed","error":"private cause"}).to_string()).unwrap();
+    std::fs::rename(&f.staging, f.root.join("canonical-kis-reimport")).unwrap();
+    let summary = operator::summary(f.canonical.to_str().unwrap()).unwrap();
+    let bytes = serde_json::to_vec(&summary).unwrap();
+    assert!(bytes.len() < 16 * 1024);
+    assert_eq!(summary[0]["coordinate_count"], 101);
+    assert_eq!(summary[0]["application_result"], "failed");
+    assert_eq!(summary[0]["applying"], false);
+    assert_eq!(summary[0]["unsettled_count"], 101);
+    assert_eq!(summary[0]["unsettled_reason_counts"]["settlement_pending"], 101);
+    assert_eq!(summary[0]["unsettled"], json!([]));
+    assert_eq!(summary[0]["unsettled_omitted"], true);
+    for key in ["manifest", "applications", "spec", "acknowledgement"] {
+        assert!(summary[0].get(key).is_none());
+    }
+    assert!(!String::from_utf8(bytes.clone()).unwrap().contains("private cause"));
+    println!("u28e_f2 public_bytes={} manifest_bytes={manifest_bytes}", bytes.len());
+}
+
+#[tokio::test]
+async fn kis_reimport_u28e_f2_authenticated_detail_size_bound() {
+    let (f, _owner, spec) = u28e_f2_deep_run().await;
+    let run = f.staging.join(&spec.run_id);
+    let hash = sha(&std::fs::read(run.join("manifest.json")).unwrap());
+    let error = "synthetic failure ".repeat(200);
+    std::fs::write(run.join("application-result.json"), json!({"application":"failed","error":error,
+        "outcome":{"results":vec![json!({"status":"failed","diagnostic":"x".repeat(2000)});1000]}}).to_string()).unwrap();
+    let detail = operator::status(&f.staging, &spec.run_id).unwrap();
+    let bytes = serde_json::to_vec(&detail).unwrap();
+    assert!(bytes.len() < 1024 * 1024);
+    assert_eq!(detail["artifact_sha256"], hash);
+    assert_eq!(detail["application_result"]["application"], "failed");
+    assert!(detail["application_result"]["error"]["message"].as_str().unwrap().starts_with("synthetic failure"));
+    assert_eq!(detail["application_result"]["error"]["truncated"], true);
+    assert_eq!(detail["unsettled_count"], 101);
+    assert!(detail.get("manifest").is_none());
+    let coordinate = operator::coordinate_status(&f.staging, &spec.run_id, 100, Some(49)).unwrap();
+    assert_eq!(coordinate["artifact_sha256"], hash);
+    assert_eq!(coordinate["coordinate"], json!(spec.coordinates[0]));
+    assert_eq!(coordinate["page_count"], 50);
+    assert_eq!(coordinate["candidate"]["pages"], json!([]));
+    assert!(coordinate["page"].is_object() && coordinate["page"].get("omitted").is_none());
+    assert_eq!(coordinate["settlement"]["result"], "pending");
+    let coordinate_bytes = serde_json::to_vec(&coordinate).unwrap().len();
+    assert!(coordinate_bytes < 1024 * 1024);
+    println!("u28e_f2 detail_bytes={} coordinate_page_bytes={coordinate_bytes}", bytes.len());
+}

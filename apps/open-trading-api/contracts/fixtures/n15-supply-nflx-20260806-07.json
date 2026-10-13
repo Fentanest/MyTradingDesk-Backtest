@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "provider": "LS",
+  "tr": "g3203",
+  "symbol": "NFLX",
+  "exchange": "82",
+  "period": "1m",
+  "preserved_raw_path": "data/core-engine/candle-ingestion/provider-raw/a4a9122ac65b131bb021b2ceb6cc59d953670c45a3fb955f387e782fb1df9ea5.json",
+  "preserved_raw_sha256": "a4a9122ac65b131bb021b2ceb6cc59d953670c45a3fb955f387e782fb1df9ea5",
+  "provider_header": { "s_time": "200000", "e_time": "180000" },
+  "observations": [
+    {
+      "et_date": "2026-08-06",
+      "unobserved_et_minutes": "18:00-19:58",
+      "latest_raw_before": "17:58:00",
+      "first_raw_after": "20:00:00",
+      "first_relabelled_row_et": "19:59:00"
+    },
+    {
+      "et_date": "2026-08-07",
+      "unobserved_et_minutes": "03:20-03:59",
+      "latest_raw_before": "03:19:00",
+      "first_raw_after": "04:01:00",
+      "first_relabelled_row_et": "04:00:00"
+    }
+  ],
+  "scope_note": "Only the two dated NFLX windows are supported. Absence in this sample is not no-trade proof or a provider-wide guarantee."
+}

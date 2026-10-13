@@ -1,0 +1,689 @@
+{
+ "contract_version": "1.2",
+ "fixture": "F19",
+ "harness": "B(WTS 전용 — 하네스 A·캔들 Rust·LEAN 대상 아님)",
+ "status": "authored_expected_relations_execution_pending",
+ "title": "같은 전략 지문 중복 차단",
+ "semantics": "semantics.md「SPL 1.2」절 전략 지문 실행 의미 경로표·중복 차단",
+ "documents": {
+  "D0": {
+   "version": "1.2",
+   "metadata": {
+    "name": "F19 기준",
+    "description": "기준 문서",
+    "author": "user",
+    "tags": [
+     "a"
+    ],
+    "created_at": "2026-09-01T00:00:00Z",
+    "updated_at": "2026-09-02T00:00:00Z"
+   },
+   "strategy": {
+    "id": "f19-base",
+    "category": "custom",
+    "version": 1,
+    "builder_mode": "stage_builder",
+    "param_groups": [
+     {
+      "id": "g1",
+      "title": "기간"
+     }
+    ],
+    "params": {
+     "period": {
+      "default": 20,
+      "type": "int",
+      "min": 2,
+      "max": 240,
+      "step": 1,
+      "label": "기간",
+      "title": "이평 기간",
+      "description": "이동평균 기간",
+      "group": "g1",
+      "runtime_input": true
+     }
+    },
+    "graph": {
+     "entry_trigger": "bar_close",
+     "entrypoints": [
+      {
+       "id": "start",
+       "trigger": "bar_close"
+      }
+     ],
+     "nodes": [
+      {
+       "id": "start",
+       "kind": "trigger",
+       "title": "bar_close",
+       "position": {
+        "x": 60,
+        "y": 90
+       },
+       "data": {
+        "mode": "trigger",
+        "trigger": "bar_close"
+       }
+      }
+     ],
+     "edges": []
+    },
+    "indicators": [
+     {
+      "id": "sma",
+      "alias": "ma",
+      "name": "이동평균",
+      "params": {
+       "period": "$period"
+      }
+     }
+    ],
+    "entry": {
+     "logic": "AND",
+     "conditions": [
+      {
+       "indicator": "close",
+       "operator": "cross_above",
+       "compare_to": "ma"
+      }
+     ]
+    },
+    "exit": {
+     "logic": "OR",
+     "conditions": [
+      {
+       "indicator": "close",
+       "operator": "cross_below",
+       "compare_to": "ma"
+      }
+     ]
+    }
+   },
+   "risk": {
+    "trailing_stop": {
+     "enabled": true,
+     "percent": 5
+    },
+    "profit_protect": {
+     "enabled": true,
+     "activation_profit_pct": 10,
+     "protect_profit_pct": 3
+    },
+    "max_daily_buys_per_symbol": 3
+   },
+   "watch_bot": {
+    "signal_timeframe": "5m",
+    "note": "메모"
+   },
+   "ui": {
+    "canvas": {
+     "x": 0,
+     "y": 0,
+     "zoom": 1,
+     "positions": {
+      "start": {
+       "x": 60,
+       "y": 90
+      }
+     }
+    }
+   }
+  },
+  "D1": {
+   "version": "1.2",
+   "metadata": {
+    "name": "F19 복제본",
+    "description": "다른 설명",
+    "author": "other",
+    "tags": [
+     "b",
+     "c"
+    ],
+    "created_at": "2026-10-01T00:00:00Z",
+    "updated_at": "2026-10-02T00:00:00Z"
+   },
+   "strategy": {
+    "id": "f19-copy",
+    "category": "momentum",
+    "version": 7,
+    "builder_mode": "stage_builder",
+    "param_groups": [
+     {
+      "id": "g1",
+      "title": "다른 묶음 제목"
+     }
+    ],
+    "params": {
+     "period": {
+      "default": 20,
+      "type": "int",
+      "min": 2,
+      "max": 240,
+      "step": 1,
+      "label": "다른 라벨",
+      "title": "다른 제목",
+      "description": "다른 설명",
+      "group": "g1",
+      "runtime_input": false
+     }
+    },
+    "graph": {
+     "entry_trigger": "bar_close",
+     "entrypoints": [
+      {
+       "id": "start",
+       "trigger": "bar_close"
+      }
+     ],
+     "nodes": [
+      {
+       "id": "start",
+       "kind": "trigger",
+       "title": "트리거",
+       "position": {
+        "x": 10,
+        "y": 10
+       },
+       "data": {
+        "mode": "trigger",
+        "trigger": "bar_close"
+       }
+      }
+     ],
+     "edges": []
+    },
+    "indicators": [
+     {
+      "id": "sma",
+      "alias": "ma",
+      "name": "MA",
+      "params": {
+       "period": "$period"
+      }
+     }
+    ],
+    "entry": {
+     "logic": "AND",
+     "conditions": [
+      {
+       "indicator": "close",
+       "operator": "cross_above",
+       "compare_to": "ma"
+      }
+     ]
+    },
+    "exit": {
+     "logic": "OR",
+     "conditions": [
+      {
+       "indicator": "close",
+       "operator": "cross_below",
+       "compare_to": "ma"
+      }
+     ]
+    }
+   },
+   "risk": {
+    "trailing_stop": {
+     "enabled": true,
+     "percent": 5
+    },
+    "profit_protect": {
+     "enabled": true,
+     "activation_profit_pct": 10,
+     "protect_profit_pct": 3
+    },
+    "max_daily_buys_per_symbol": 3
+   },
+   "watch_bot": {
+    "signal_timeframe": "5m",
+    "note": "다른 메모"
+   },
+   "ui": {
+    "canvas": {
+     "x": 5,
+     "y": 5,
+     "zoom": 2,
+     "positions": {
+      "start": {
+       "x": 10,
+       "y": 10
+      }
+     }
+    }
+   }
+  },
+  "D2": {
+   "version": "1.2",
+   "metadata": {
+    "name": "F19 기준",
+    "description": "기준 문서",
+    "author": "user",
+    "tags": [
+     "a"
+    ],
+    "created_at": "2026-09-01T00:00:00Z",
+    "updated_at": "2026-09-02T00:00:00Z"
+   },
+   "strategy": {
+    "id": "f19-base",
+    "category": "custom",
+    "version": 1,
+    "builder_mode": "stage_builder",
+    "param_groups": [
+     {
+      "id": "g1",
+      "title": "기간"
+     }
+    ],
+    "params": {
+     "period": {
+      "default": 21,
+      "type": "int",
+      "min": 2,
+      "max": 240,
+      "step": 1,
+      "label": "기간",
+      "title": "이평 기간",
+      "description": "이동평균 기간",
+      "group": "g1",
+      "runtime_input": true
+     }
+    },
+    "graph": {
+     "entry_trigger": "bar_close",
+     "entrypoints": [
+      {
+       "id": "start",
+       "trigger": "bar_close"
+      }
+     ],
+     "nodes": [
+      {
+       "id": "start",
+       "kind": "trigger",
+       "title": "bar_close",
+       "position": {
+        "x": 60,
+        "y": 90
+       },
+       "data": {
+        "mode": "trigger",
+        "trigger": "bar_close"
+       }
+      }
+     ],
+     "edges": []
+    },
+    "indicators": [
+     {
+      "id": "sma",
+      "alias": "ma",
+      "name": "이동평균",
+      "params": {
+       "period": "$period"
+      }
+     }
+    ],
+    "entry": {
+     "logic": "AND",
+     "conditions": [
+      {
+       "indicator": "close",
+       "operator": "cross_above",
+       "compare_to": "ma"
+      }
+     ]
+    },
+    "exit": {
+     "logic": "OR",
+     "conditions": [
+      {
+       "indicator": "close",
+       "operator": "cross_below",
+       "compare_to": "ma"
+      }
+     ]
+    }
+   },
+   "risk": {
+    "trailing_stop": {
+     "enabled": true,
+     "percent": 5
+    },
+    "profit_protect": {
+     "enabled": true,
+     "activation_profit_pct": 10,
+     "protect_profit_pct": 3
+    },
+    "max_daily_buys_per_symbol": 3
+   },
+   "watch_bot": {
+    "signal_timeframe": "5m",
+    "note": "메모"
+   },
+   "ui": {
+    "canvas": {
+     "x": 0,
+     "y": 0,
+     "zoom": 1,
+     "positions": {
+      "start": {
+       "x": 60,
+       "y": 90
+      }
+     }
+    }
+   }
+  },
+  "D3": {
+   "version": "1.2",
+   "metadata": {
+    "name": "F19 기준",
+    "description": "기준 문서",
+    "author": "user",
+    "tags": [
+     "a"
+    ],
+    "created_at": "2026-09-01T00:00:00Z",
+    "updated_at": "2026-09-02T00:00:00Z"
+   },
+   "strategy": {
+    "id": "f19-base",
+    "category": "custom",
+    "version": 1,
+    "builder_mode": "stage_builder",
+    "param_groups": [
+     {
+      "id": "g1",
+      "title": "기간"
+     }
+    ],
+    "params": {
+     "period": {
+      "default": 20,
+      "type": "int",
+      "min": 2,
+      "max": 240,
+      "step": 1,
+      "label": "기간",
+      "title": "이평 기간",
+      "description": "이동평균 기간",
+      "group": "g1",
+      "runtime_input": true
+     }
+    },
+    "graph": {
+     "entry_trigger": "bar_close",
+     "entrypoints": [
+      {
+       "id": "entry",
+       "trigger": "bar_close"
+      }
+     ],
+     "nodes": [
+      {
+       "id": "entry",
+       "kind": "trigger",
+       "title": "bar_close",
+       "position": {
+        "x": 60,
+        "y": 90
+       },
+       "data": {
+        "mode": "trigger",
+        "trigger": "bar_close"
+       }
+      }
+     ],
+     "edges": []
+    },
+    "indicators": [
+     {
+      "id": "sma",
+      "alias": "ma",
+      "name": "이동평균",
+      "params": {
+       "period": "$period"
+      }
+     }
+    ],
+    "entry": {
+     "logic": "AND",
+     "conditions": [
+      {
+       "indicator": "close",
+       "operator": "cross_above",
+       "compare_to": "ma"
+      }
+     ]
+    },
+    "exit": {
+     "logic": "OR",
+     "conditions": [
+      {
+       "indicator": "close",
+       "operator": "cross_below",
+       "compare_to": "ma"
+      }
+     ]
+    }
+   },
+   "risk": {
+    "trailing_stop": {
+     "enabled": true,
+     "percent": 5
+    },
+    "profit_protect": {
+     "enabled": true,
+     "activation_profit_pct": 10,
+     "protect_profit_pct": 3
+    },
+    "max_daily_buys_per_symbol": 3
+   },
+   "watch_bot": {
+    "signal_timeframe": "5m",
+    "note": "메모"
+   },
+   "ui": {
+    "canvas": {
+     "x": 0,
+     "y": 0,
+     "zoom": 1,
+     "positions": {
+      "entry": {
+       "x": 60,
+       "y": 90
+      }
+     }
+    }
+   }
+  }
+ },
+ "fingerprint_inputs": {
+  "D0@5m": {
+   "document": "D0",
+   "param_overrides": {},
+   "signal_timeframe": "5m",
+   "session": "J"
+  },
+  "D1@5m": {
+   "document": "D1",
+   "param_overrides": {},
+   "signal_timeframe": "5m",
+   "session": "J"
+  },
+  "D2@5m": {
+   "document": "D2",
+   "param_overrides": {},
+   "signal_timeframe": "5m",
+   "session": "J"
+  },
+  "D0+period21@5m": {
+   "document": "D0",
+   "param_overrides": {
+    "period": 21
+   },
+   "signal_timeframe": "5m",
+   "session": "J"
+  },
+  "D3@5m": {
+   "document": "D3",
+   "param_overrides": {},
+   "signal_timeframe": "5m",
+   "session": "J"
+  },
+  "D0@15m": {
+   "document": "D0",
+   "param_overrides": {},
+   "signal_timeframe": "15m",
+   "session": "J"
+  },
+  "D0@5m-UN": {
+   "document": "D0",
+   "param_overrides": {},
+   "signal_timeframe": "5m",
+   "session": "UN"
+  }
+ },
+ "expected_fingerprint_relations": [
+  {
+   "a": "D0@5m",
+   "b": "D1@5m",
+   "equal": true,
+   "basis": "D1 은 제외 경로(strategy.id·category·version, metadata.*, param_groups, params 표시 정보, 노드 title·position, indicators[].name, watch_bot.note, ui.*)만 다름"
+  },
+  {
+   "a": "D0@5m",
+   "b": "D2@5m",
+   "equal": false,
+   "basis": "params.period 유효값 20 vs 21(C7: 값만 달라도 다른 전략)"
+  },
+  {
+   "a": "D2@5m",
+   "b": "D0+period21@5m",
+   "equal": true,
+   "basis": "작업 param 덮어쓰기 적용 뒤 유효값이 둘 다 21"
+  },
+  {
+   "a": "D0@5m",
+   "b": "D3@5m",
+   "equal": false,
+   "basis": "실행 노드 ID(start→entry)는 보존 경로 — 실행 순서·참조 식별자"
+  },
+  {
+   "a": "D0@5m",
+   "b": "D0@15m",
+   "equal": false,
+   "basis": "작업 유효 신호 주기가 지문 입력"
+  },
+  {
+   "a": "D0@5m",
+   "b": "D0@5m-UN",
+   "equal": false,
+   "basis": "작업 세션 선택이 지문 입력"
+  }
+ ],
+ "jobs_existing": [
+  {
+   "job": "J1",
+   "fingerprint_input": "D0@5m",
+   "account_scope": "X",
+   "symbols": [
+    "A",
+    "B"
+   ],
+   "state": "enabled",
+   "created_order": 1
+  }
+ ],
+ "save_or_start_attempts": [
+  {
+   "job": "J2",
+   "fingerprint_input": "D1@5m",
+   "account_scope": "X",
+   "symbols": [
+    "B",
+    "C"
+   ],
+   "expected": {
+    "result": "rejected",
+    "code": "STRATEGY_DUPLICATE_ACTIVE",
+    "conflict_job": "J1",
+    "overlap_symbols": [
+     "B"
+    ]
+   }
+  },
+  {
+   "job": "J3",
+   "fingerprint_input": "D1@5m",
+   "account_scope": "X",
+   "symbols": [
+    "C"
+   ],
+   "expected": {
+    "result": "accepted"
+   }
+  },
+  {
+   "job": "J4",
+   "fingerprint_input": "D1@5m",
+   "account_scope": "Y",
+   "symbols": [
+    "A"
+   ],
+   "expected": {
+    "result": "accepted"
+   }
+  },
+  {
+   "job": "J5",
+   "fingerprint_input": "D2@5m",
+   "account_scope": "X",
+   "symbols": [
+    "A"
+   ],
+   "expected": {
+    "result": "accepted"
+   }
+  },
+  {
+   "job": "J6",
+   "fingerprint_input": "D0@5m",
+   "account_scope": "X",
+   "symbols": [
+    "A"
+   ],
+   "precondition": "J1 꺼짐(비활성)",
+   "expected": {
+    "result": "accepted",
+    "note": "비교 대상은 같은 계좌 범위의 다른 활성(켜짐·실행 중) 작업만"
+   }
+  }
+ ],
+ "restart_revalidation": {
+  "precondition": "기능 도입 전 저장으로 J1(먼저 만듦)·J7(나중, D1@5m, 계좌 X, 종목 [B], B 보유 5주, 미체결 없음)이 둘 다 켜져 있음",
+  "expected": [
+   {
+    "job": "J1",
+    "result": "unchanged"
+   },
+   {
+    "job": "J7",
+    "result": "buy_halt",
+    "buy_halt": {
+     "reason": "DUPLICATE_STRATEGY_FINGERPRINT"
+    },
+    "enabled": true,
+    "note": "작업 루프 유지. BUY 판단(매수 분기·우선 진입) 차단, 보호 청산·매도·체결 반영은 계속"
+   },
+   {
+    "job": "J7",
+    "after": "B 보유 0 + 미체결·결과 불명 intent 0",
+    "result": "disabled",
+    "disabled_reason": "DUPLICATE_STRATEGY_FINGERPRINT"
+   }
+  ]
+ }
+}

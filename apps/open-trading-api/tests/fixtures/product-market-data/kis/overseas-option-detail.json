@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/overseas_futureoption/opt_detail/chk_opt_detail.py","selector":"HHDFO55010100","broker_egress":false},
+  "rt_cd":"0",
+  "output":{"exch_cd":"ICE","crc_cd":"USD","tick_sz":"0.25","tick_val":"12.50","trst_mgn":"1800.00","trd_fr_date":"20260601","expr_date":"20260918","trd_to_date":"20260918","stat_tp":"1","ctrt_size":"50","stl_tp":"CASH"}
+}

@@ -1,0 +1,6 @@
+[Unit]
+Description=Alert that MyTradingDesk Backtest LS egress is fail-closed after %i failure
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger -p user.err -t mytradingdesk-backtest-ls-egress "LS egress refresh failed (%i); coordinator remains fail-closed"

@@ -1,0 +1,595 @@
+{
+  "kind": "M2 reader-first execution inputs compilation only; not production dispatch or implementation",
+  "observed_head": "20dbc926f314a2074d948c2d338adaed91542a2c",
+  "issued_baseline_index_tree": "c782bb944f5662b495c5fa34aa01d10ec3dc86da",
+  "index_matches_issued_tree": true,
+  "index_entries": 4752,
+  "caps": {
+    "os_writer_processes": 1,
+    "hot_projection_concurrency": 2,
+    "comparison_concurrency": 1,
+    "max_input_bytes": 1073741824,
+    "max_series": 100000,
+    "max_date_entries": 2000000,
+    "max_coordinate_bytes": 8388608,
+    "max_coordinate_dates": 16384,
+    "max_metadata_page_bytes": 1048576,
+    "max_metadata_root_bytes": 131072,
+    "max_metadata_lock_pin_cache_bytes": 67108864,
+    "max_hot_transient_bytes": 134217728,
+    "max_harness_rss_one_writer_bytes": 536870912,
+    "max_harness_rss_two_hot_projection_bytes": 805306368,
+    "warm_samples": 100,
+    "normal_hot_p95_ms": 250,
+    "largest_hot_p95_ms": 2000,
+    "lease_wait_p95_ms": 50,
+    "metadata_publication_lock_p95_ms": 250,
+    "max_hot_coordinate_temporaries": 2,
+    "max_metadata_publication_sets": 1,
+    "max_scratch_bytes": 4294967296,
+    "max_new_files_and_directories": 250000,
+    "cargo_build_jobs": 2,
+    "small_fault_case_deadline_seconds": 30,
+    "small_matrix_deadline_seconds": 600,
+    "import_deadline_seconds": 600,
+    "export_deadline_seconds": 600,
+    "unrelated_coordinate_payload_reads": 0,
+    "unrelated_coordinate_payload_writes": 0,
+    "date_only_full_index_rewrites": 0,
+    "hot_whole_ledger_parse_sort": 0
+  },
+  "caps_source": "/tmp/todo-execution-20260909/m2-reader-first-inputs-20260909.json",
+  "caps_source_sha256": "5755ae5f40e34d129fbb27186105d38f70420bbff2bcd1cc2282fc0ddfc5afe9",
+  "new_caps": false,
+  "sources": {
+    "docs/jobs/todo/m2-series-ledger-incremental-store-20260909.md": {
+      "exists": true,
+      "sha256": "2d41ecd9ab5949a0c1f4c387f0bc1b5a2d91156c6725b47f53d4281cb16ffa95",
+      "bytes": 39232,
+      "role": "renewed original17",
+      "tracked": false,
+      "index_sha256": null,
+      "historical_sha256": "2d41ecd9ab5949a0c1f4c387f0bc1b5a2d91156c6725b47f53d4281cb16ffa95",
+      "changed_from_original17": false
+    },
+    "docs/jobs/archive/m2-rebuttal-20260909/r2.md": {
+      "exists": true,
+      "sha256": "a4f021499176f52ff3b113a378c5522dc730b70717e34717996aa06451419876",
+      "bytes": 39893,
+      "role": "renewed original17",
+      "tracked": false,
+      "index_sha256": null,
+      "historical_sha256": "a4f021499176f52ff3b113a378c5522dc730b70717e34717996aa06451419876",
+      "changed_from_original17": false
+    },
+    "docs/jobs/archive/m2-rebuttal-20260909/r3.md": {
+      "exists": true,
+      "sha256": "1ea3395947102f0044d048938ee5acf55031ff9dc101568fc4c5abd055ad3462",
+      "bytes": 31986,
+      "role": "renewed original17",
+      "tracked": false,
+      "index_sha256": null,
+      "historical_sha256": "1ea3395947102f0044d048938ee5acf55031ff9dc101568fc4c5abd055ad3462",
+      "changed_from_original17": false
+    },
+    "docs/jobs/archive/m2-rebuttal-20260909/r4.md": {
+      "exists": true,
+      "sha256": "fdb889ca386bb8b9ebc9fec6240163458400b2f0afe57092dab983ba0944f3b5",
+      "bytes": 26540,
+      "role": "renewed original17",
+      "tracked": false,
+      "index_sha256": null,
+      "historical_sha256": "fdb889ca386bb8b9ebc9fec6240163458400b2f0afe57092dab983ba0944f3b5",
+      "changed_from_original17": false
+    },
+    "docs/jobs/todo/m2-resource-inheritance-review-20260909.md": {
+      "exists": true,
+      "sha256": "700a3d6c29dc4985504c30afe4c313fc8f25d93a79d9be363faa8af75d104e66",
+      "bytes": 5402,
+      "role": "renewed original17",
+      "tracked": false,
+      "index_sha256": null,
+      "historical_sha256": "700a3d6c29dc4985504c30afe4c313fc8f25d93a79d9be363faa8af75d104e66",
+      "changed_from_original17": false
+    },
+    "apps/open-trading-api/core-engine-rust/src/data_integrity_ledger.rs": {
+      "exists": true,
+      "sha256": "6fe231348a2116df329e56a75a0ce0cf4fb2d581db4b0d9b1f78ce14d1a45e51",
+      "bytes": 138880,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "6fe231348a2116df329e56a75a0ce0cf4fb2d581db4b0d9b1f78ce14d1a45e51",
+      "historical_sha256": "610c3508b4fe54b7b73b1ca4d8f837df8a51a097894d29ecf87ea5c11bb5eac2",
+      "changed_from_original17": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_due.rs": {
+      "exists": true,
+      "sha256": "566e5eca81bc2cd06ca7b100fcc05048b4c7897e384afa03d33bd6153d12cc3f",
+      "bytes": 10422,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "566e5eca81bc2cd06ca7b100fcc05048b4c7897e384afa03d33bd6153d12cc3f",
+      "historical_sha256": "566e5eca81bc2cd06ca7b100fcc05048b4c7897e384afa03d33bd6153d12cc3f",
+      "changed_from_original17": false
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_wal.rs": {
+      "exists": true,
+      "sha256": "2f88618454175889deea585752d2fd9b979ced9483bb56d39d8bfbaf22f7ee82",
+      "bytes": 32427,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "2f88618454175889deea585752d2fd9b979ced9483bb56d39d8bfbaf22f7ee82",
+      "historical_sha256": "2f88618454175889deea585752d2fd9b979ced9483bb56d39d8bfbaf22f7ee82",
+      "changed_from_original17": false
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_store.rs": {
+      "exists": true,
+      "sha256": "a245d4f712d757e9f68b0fba9d50d1aa98b065cf9903061497b92961a6cd767b",
+      "bytes": 238364,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "a245d4f712d757e9f68b0fba9d50d1aa98b065cf9903061497b92961a6cd767b",
+      "historical_sha256": "5c87c3513fa7b386184f18644c9c4196a431712a1bb762887c28d45be4db4968",
+      "changed_from_original17": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/us_candle_store.rs": {
+      "exists": true,
+      "sha256": "0f359f46af35ac29d7959577d84c710b1dd6023c67ebebe0e6c6625ff374c682",
+      "bytes": 364624,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "0f359f46af35ac29d7959577d84c710b1dd6023c67ebebe0e6c6625ff374c682",
+      "historical_sha256": "a80abea897b66ff4de925cd30160b263f00a2e8dbd30c8291f17b333969ce2c2",
+      "changed_from_original17": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/state.rs": {
+      "exists": true,
+      "sha256": "225cb0db3868587fa3422a4241c83e75926cc77da9f42391e651c0d146d692f7",
+      "bytes": 5967,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "225cb0db3868587fa3422a4241c83e75926cc77da9f42391e651c0d146d692f7",
+      "historical_sha256": "225cb0db3868587fa3422a4241c83e75926cc77da9f42391e651c0d146d692f7",
+      "changed_from_original17": false
+    },
+    "apps/open-trading-api/core-engine-rust/src/main.rs": {
+      "exists": true,
+      "sha256": "bb009cd2c73cac1f5689d8463bbc6d32192a76f22134935c58f963fa800ad49e",
+      "bytes": 65640,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "bb009cd2c73cac1f5689d8463bbc6d32192a76f22134935c58f963fa800ad49e",
+      "historical_sha256": "3d9d1685899af7578d53437c41ccbaac878284d85a1d85209493f5e7020f97c1",
+      "changed_from_original17": true
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_ingestion.rs": {
+      "exists": true,
+      "sha256": "664b0b1220f2d8eac7e83552a2ceae2f0ebea7f7147ce8581786d163878fbada",
+      "bytes": 151929,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "664b0b1220f2d8eac7e83552a2ceae2f0ebea7f7147ce8581786d163878fbada",
+      "historical_sha256": "664b0b1220f2d8eac7e83552a2ceae2f0ebea7f7147ce8581786d163878fbada",
+      "changed_from_original17": false
+    },
+    "apps/open-trading-api/core-engine-rust/Cargo.toml": {
+      "exists": true,
+      "sha256": "b77affdc49d86860cddc9b5c1b2eb4c3032371084d35e6cc0a923ef22774c123",
+      "bytes": 1267,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "b77affdc49d86860cddc9b5c1b2eb4c3032371084d35e6cc0a923ef22774c123",
+      "historical_sha256": "b77affdc49d86860cddc9b5c1b2eb4c3032371084d35e6cc0a923ef22774c123",
+      "changed_from_original17": false
+    },
+    "apps/open-trading-api/core-engine-rust/Cargo.lock": {
+      "exists": true,
+      "sha256": "99657a0f851d940960d3a7f563f667172118215fc8ec32416c82a0d4366e1a47",
+      "bytes": 69199,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "99657a0f851d940960d3a7f563f667172118215fc8ec32416c82a0d4366e1a47",
+      "historical_sha256": "99657a0f851d940960d3a7f563f667172118215fc8ec32416c82a0d4366e1a47",
+      "changed_from_original17": false
+    },
+    "scripts/test-core-startup-recovery.py": {
+      "exists": true,
+      "sha256": "b082416b88a6a16cd97f6c035336a48db45f9b09f124839162312548fee9e078",
+      "bytes": 5958,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "b082416b88a6a16cd97f6c035336a48db45f9b09f124839162312548fee9e078",
+      "historical_sha256": "b082416b88a6a16cd97f6c035336a48db45f9b09f124839162312548fee9e078",
+      "changed_from_original17": false
+    },
+    "tests/architecture/n1_data_ledger_contracts.py": {
+      "exists": true,
+      "sha256": "2410d770b1e84f5069770fd267e7306457d11a06f492e61124270b3bc11b44cc",
+      "bytes": 3145,
+      "role": "renewed original17",
+      "tracked": true,
+      "index_sha256": "2410d770b1e84f5069770fd267e7306457d11a06f492e61124270b3bc11b44cc",
+      "historical_sha256": "2410d770b1e84f5069770fd267e7306457d11a06f492e61124270b3bc11b44cc",
+      "changed_from_original17": false
+    },
+    "apps/open-trading-api/core-engine-rust/src/us_candle_update.rs": {
+      "exists": true,
+      "sha256": "c19467189a24ddf8d98e3e4d1a5165854f4837d313923b7520a7d996f8bad6b2",
+      "bytes": 41959,
+      "role": "C0 independent PASS and root-integrated final consumer",
+      "tracked": true,
+      "index_sha256": "c19467189a24ddf8d98e3e4d1a5165854f4837d313923b7520a7d996f8bad6b2"
+    },
+    "apps/open-trading-api/core-engine-rust/src/backfill_util.rs": {
+      "exists": true,
+      "sha256": "1acf90785c4feb996468a35b3a15d7d85cfb96eaf7db26ad9d1f9f1c8460e50d",
+      "bytes": 13243,
+      "role": "actual process-local CSV lock and atomic writer helper",
+      "tracked": true,
+      "index_sha256": "1acf90785c4feb996468a35b3a15d7d85cfb96eaf7db26ad9d1f9f1c8460e50d"
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_csv.rs": {
+      "exists": true,
+      "sha256": "08f3e77b1280f3320ffa168eb0a549b43b07955f360b80f490ad7fef1a92e473",
+      "bytes": 3599,
+      "role": "CSVv1/v2 proof reader/WAL input semantics preserved",
+      "tracked": true,
+      "index_sha256": "08f3e77b1280f3320ffa168eb0a549b43b07955f360b80f490ad7fef1a92e473"
+    },
+    "apps/open-trading-api/core-engine-rust/src/historical_reader.rs": {
+      "exists": true,
+      "sha256": "1a43230b1154331c068b8d2a1d54ff5a94e3a0339612d5d27bee27992aba7600",
+      "bytes": 31773,
+      "role": "indirect WAL commit generation reader; no series format ownership",
+      "tracked": true,
+      "index_sha256": "1a43230b1154331c068b8d2a1d54ff5a94e3a0339612d5d27bee27992aba7600"
+    },
+    "apps/open-trading-api/core-engine-rust/src/ingestion_observability.rs": {
+      "exists": true,
+      "sha256": "dc25135fca99fc2d3adb1952d3e3c4c51129734348b464b49ad43610c3d1d5fe",
+      "bytes": 72387,
+      "role": "bounded checkpoint denominator consumer; N7 L future logical reader",
+      "tracked": true,
+      "index_sha256": "dc25135fca99fc2d3adb1952d3e3c4c51129734348b464b49ad43610c3d1d5fe"
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_store/today.rs": {
+      "exists": true,
+      "sha256": "98828a013aed1b88914c2fa40597f243585376c6f8c8a7620ba063be31655f01",
+      "bytes": 4850,
+      "role": "U11 bounded raw day reader, WAL generation consumer",
+      "tracked": true,
+      "index_sha256": "98828a013aed1b88914c2fa40597f243585376c6f8c8a7620ba063be31655f01"
+    },
+    "apps/open-trading-api/core-engine-rust/src/store_routes/today.rs": {
+      "exists": true,
+      "sha256": "951145354593854ba845e6e114b9d5e083efa5eb78ae09b56cfab481acafd949",
+      "bytes": 16943,
+      "role": "U11 live adapter exact source",
+      "tracked": true,
+      "index_sha256": "951145354593854ba845e6e114b9d5e083efa5eb78ae09b56cfab481acafd949"
+    },
+    "apps/open-trading-api/core-engine-rust/src/data_integrity_ledger/live_snapshot.rs": {
+      "exists": true,
+      "sha256": "d9134d2f2a4c02752632a98897b86431d4a1f60e10883b22e04b49ccfda23706",
+      "bytes": 10337,
+      "role": "U11 market calendar snapshot; separate ledger ownership",
+      "tracked": true,
+      "index_sha256": "d9134d2f2a4c02752632a98897b86431d4a1f60e10883b22e04b49ccfda23706"
+    },
+    "apps/open-trading-api/core-engine-rust/src/candle_expectations/mod.rs": {
+      "exists": true,
+      "sha256": "50f64985efa8118fe4302e3dafdf9a7a13525d9b4cdf3901a7dfb88af9899c8d",
+      "bytes": 23173,
+      "role": "N2/U11 shared authority preserved",
+      "tracked": true,
+      "index_sha256": "50f64985efa8118fe4302e3dafdf9a7a13525d9b4cdf3901a7dfb88af9899c8d"
+    },
+    "apps/open-trading-api/core-engine-rust/src/store_routes.rs": {
+      "exists": true,
+      "sha256": "815d7c7c9f78ffcf9c5b69a3f2e8b91561b0a15cd9cd5f7e0d6eafd64a20a0ab",
+      "bytes": 107606,
+      "role": "U11/N18 router baseline preserved",
+      "tracked": true,
+      "index_sha256": "815d7c7c9f78ffcf9c5b69a3f2e8b91561b0a15cd9cd5f7e0d6eafd64a20a0ab"
+    },
+    "apps/open-trading-api/core-engine-rust/src/series_fetch.rs": {
+      "exists": true,
+      "sha256": "c9225d7d3dc676ec8fed0cac8443206dc67f7c8c8357a3f6c69e47b02ee42c77",
+      "bytes": 157615,
+      "role": "U11 source baseline preserved",
+      "tracked": true,
+      "index_sha256": "c9225d7d3dc676ec8fed0cac8443206dc67f7c8c8357a3f6c69e47b02ee42c77"
+    },
+    "apps/open-trading-api/core-engine-rust/src/n18_order_guard.rs": {
+      "exists": true,
+      "sha256": "a9b18780ea8e6cfbfe89a260a936c55cddc115667c4f34dcbe083ebab98710db",
+      "bytes": 12102,
+      "role": "N18 baseline compile/readiness dependency preserved",
+      "tracked": true,
+      "index_sha256": "a9b18780ea8e6cfbfe89a260a936c55cddc115667c4f34dcbe083ebab98710db"
+    },
+    "apps/open-trading-api/tools/n160a-preparation/artifacts-manifest.json": {
+      "exists": true,
+      "sha256": "c12b7ca62d2797b8e9fc27836b2075aca00c7f4c891279418f8cfb61a6106416",
+      "bytes": 68212,
+      "role": "integrated 0a pure artifact source manifest only, no producer connection",
+      "tracked": true,
+      "index_sha256": "c12b7ca62d2797b8e9fc27836b2075aca00c7f4c891279418f8cfb61a6106416"
+    },
+    "apps/open-trading-api/contracts/candle-slot-contract.json": {
+      "exists": true,
+      "sha256": "68537dcf76a687cb9b77d5f0ea083440716a5b2c05eca71566c0a556b3d23ffd",
+      "bytes": 4128,
+      "role": "existing session/timeframe authority unchanged",
+      "tracked": true,
+      "index_sha256": "68537dcf76a687cb9b77d5f0ea083440716a5b2c05eca71566c0a556b3d23ffd"
+    },
+    "apps/open-trading-api/contracts/us-session-contract.json": {
+      "exists": true,
+      "sha256": "e0b0a8d5f493c90410291998009a3367e8fff27e2e3530005c7299f2ea6ccd8a",
+      "bytes": 10158,
+      "role": "existing US time authority unchanged",
+      "tracked": true,
+      "index_sha256": "e0b0a8d5f493c90410291998009a3367e8fff27e2e3530005c7299f2ea6ccd8a"
+    },
+    "scripts/build-n1-missing-map.py": {
+      "exists": true,
+      "sha256": "d76860616fa74e06cac006b94a4636cd06da3e7de9b16659c5a25b86f7b123bb",
+      "bytes": 15636,
+      "role": "explicit offline N1 --series-ledger consumer, not production reader",
+      "tracked": true,
+      "index_sha256": "d76860616fa74e06cac006b94a4636cd06da3e7de9b16659c5a25b86f7b123bb"
+    },
+    "scripts/m1-ledger-bench.py": {
+      "exists": true,
+      "sha256": "3749f496e9ffbddfed9b60f1c377a467b5ab43abb3843243da96c07b5647a992",
+      "bytes": 418,
+      "role": "M1 historical exception",
+      "tracked": true,
+      "index_sha256": "3749f496e9ffbddfed9b60f1c377a467b5ab43abb3843243da96c07b5647a992"
+    },
+    "scripts/m1-ledger-bench/archive_patch.py": {
+      "exists": true,
+      "sha256": "d6d0bb80c8e2c19043f360ce5fddc3cda6897a337c118b01e0f229b509686516",
+      "bytes": 12654,
+      "role": "M1 historical exception",
+      "tracked": true,
+      "index_sha256": "d6d0bb80c8e2c19043f360ce5fddc3cda6897a337c118b01e0f229b509686516"
+    },
+    "scripts/m1-ledger-bench/m1_bench.rs": {
+      "exists": true,
+      "sha256": "b1212e2c90814244412b597095331d7975f896432662b58c24a292b9d2c871fd",
+      "bytes": 14581,
+      "role": "M1 historical exception",
+      "tracked": true,
+      "index_sha256": "b1212e2c90814244412b597095331d7975f896432662b58c24a292b9d2c871fd"
+    },
+    "scripts/m1-ledger-bench/m1b_probe.rs": {
+      "exists": true,
+      "sha256": "5f421d795f4c9145f9d1506b7fcd6e9aaec2d8f7ef0dee351afa0dff5a7b11ab",
+      "bytes": 6516,
+      "role": "M1 historical exception",
+      "tracked": true,
+      "index_sha256": "5f421d795f4c9145f9d1506b7fcd6e9aaec2d8f7ef0dee351afa0dff5a7b11ab"
+    },
+    "scripts/m1-ledger-bench/fixtures.py": {
+      "exists": true,
+      "sha256": "26b689f60a8b48f6a35f59f5eabf011761f94d5111e27295568835a72f82bc87",
+      "bytes": 19219,
+      "role": "M1 historical exception",
+      "tracked": true,
+      "index_sha256": "26b689f60a8b48f6a35f59f5eabf011761f94d5111e27295568835a72f82bc87"
+    },
+    "scripts/deploy-compose.sh": {
+      "exists": true,
+      "sha256": "967649fbd28096e860aec9af5c45f230ca4695559defca32831079b0bf79f434",
+      "bytes": 11822,
+      "role": "real deploy CLI read only during intake",
+      "tracked": true,
+      "index_sha256": "967649fbd28096e860aec9af5c45f230ca4695559defca32831079b0bf79f434"
+    },
+    "scripts/source-build-images.tsv": {
+      "exists": true,
+      "sha256": "5a49fcdb53f64fcb10ab78a8c52f353f5dc277f26dadc6ef2671e483a18b117d",
+      "bytes": 501,
+      "role": "14 services/13 build/13 images declaration",
+      "tracked": true,
+      "index_sha256": "5a49fcdb53f64fcb10ab78a8c52f353f5dc277f26dadc6ef2671e483a18b117d"
+    },
+    "scripts/validate-all.sh": {
+      "exists": true,
+      "sha256": "80602044a8bdc3fd93a547a57bb4826fc3b6279d4c9b5e3833b660cbad08407e",
+      "bytes": 6597,
+      "role": "final full includes strict, no duplicate full TZ",
+      "tracked": true,
+      "index_sha256": "80602044a8bdc3fd93a547a57bb4826fc3b6279d4c9b5e3833b660cbad08407e"
+    },
+    "scripts/tz-matrix-test.sh": {
+      "exists": true,
+      "sha256": "68f49e3e7405270911fdd406dbf1840dccd6a271d69024e55c6f209af53f1f93",
+      "bytes": 13980,
+      "role": "related actual timezone suite owner",
+      "tracked": true,
+      "index_sha256": "68f49e3e7405270911fdd406dbf1840dccd6a271d69024e55c6f209af53f1f93"
+    },
+    "scripts/nxt-calendar-cutover.py": {
+      "exists": true,
+      "sha256": "b0bda10854a30ea5eb847b23c588f08cbc56a9d2efe40c997fc3b38e68c9695a",
+      "bytes": 3294,
+      "role": "separate NXT same-C post-release binding gate",
+      "tracked": true,
+      "index_sha256": "b0bda10854a30ea5eb847b23c588f08cbc56a9d2efe40c997fc3b38e68c9695a"
+    },
+    "docker-compose.yml": {
+      "exists": true,
+      "sha256": "4671f589d89c33ffa9a2cb2d2ba9e7bb3d4b52f09e8d8d957c174ed7b0b45cc8",
+      "bytes": 49613,
+      "role": "source config only; not resolved, no env read",
+      "tracked": true,
+      "index_sha256": "4671f589d89c33ffa9a2cb2d2ba9e7bb3d4b52f09e8d8d957c174ed7b0b45cc8"
+    },
+    "apps/open-trading-api/core-engine-rust/Dockerfile": {
+      "exists": true,
+      "sha256": "6a3563fe7b3d495faab6fe17bee9e29f00853cfe632fc2602284603ec71d11e1",
+      "bytes": 2071,
+      "role": "reader-first actual image packaging owner",
+      "tracked": true,
+      "index_sha256": "6a3563fe7b3d495faab6fe17bee9e29f00853cfe632fc2602284603ec71d11e1"
+    },
+    "docs/deployment-runbook.md": {
+      "exists": true,
+      "sha256": "9bf0744eecdba2ec30baaa6e193bba5e5088d31e4bd5ae4f670c31201d92c75b",
+      "bytes": 7923,
+      "role": "current deployment authority observed; concurrent user document maintenance preserved",
+      "tracked": false,
+      "index_sha256": null
+    },
+    "PROJECT_RULES.md": {
+      "exists": true,
+      "sha256": "826983a088095c019119c825a0a4a2bd58b15daab4a8a4e394e5acc3015e3381",
+      "bytes": 29705,
+      "role": "current 20260912 authority",
+      "tracked": true,
+      "index_sha256": "b0956f2be86cc9c2358552936968fe7e78b06d92e0dd9d5057929e962bf60348"
+    },
+    "docs/jobs/todo/m2-reader-first-preparation-20260909.md": {
+      "exists": true,
+      "sha256": "b14885a954747c88c51a01e74ce58d1009722df963fe8d101b960dba7ddf47a0",
+      "bytes": 21506,
+      "role": "prior approved execution intake",
+      "tracked": false,
+      "index_sha256": null
+    },
+    "docs/jobs/todo/m2-resource-inheritance-20260909.md": {
+      "exists": true,
+      "sha256": "8f24766046399caa359113d0a1f008aad910f9efa70f7f03e9ca8bc55321e01e",
+      "bytes": 2855,
+      "role": "adopted caps provenance",
+      "tracked": false,
+      "index_sha256": null
+    },
+    "docs/jobs/todo/m2-old-reader-artifact-20260909.md": {
+      "exists": true,
+      "sha256": "060b7b77919390cb807034f3e620d5035b42553e293dc9630403372d88da8235",
+      "bytes": 8452,
+      "role": "actual old reader prerequisite report",
+      "tracked": false,
+      "index_sha256": null
+    }
+  },
+  "original17_changed_count": 4,
+  "old_reader": {
+    "artifact_manifest": "/tmp/todo-execution-20260909/m2-old-reader-tool/artifact-manifest.json",
+    "artifact_manifest_sha256": "d4099af5f417f5227bb4eb07ca6b4a2ee3cf5128ab07cf1cf33edb18f9c922af",
+    "files_verified": 38,
+    "evidence_verified": 65,
+    "image": {
+      "binary_sha256": "7e770f3cfbd33e355ca8fe68cba47b380f7316acf6c4d48199fc7697cb31961a",
+      "image_id": "sha256:090c2dfe1cb1661cf3a05bccc916950e3a98fccafddac7f364b06c169d358602",
+      "oci_manifest_digest": "sha256:db2c16ae78529d586bc2e01b7535c20b9bc4950610f17b4ffaafa1a3b62537b7",
+      "docker_archive_sha256": "fae5a9f712f6c659d2aacf259070a8032a0e7eed0fcf770e345998f7b248371e"
+    },
+    "reader_only_argv": [
+      "/m2-old-reader",
+      "full",
+      "/fixtures/full",
+      "kr",
+      "us",
+      "KR",
+      "absent"
+    ],
+    "reuse": "existing focused12 and isolated3 results, raw files/hash rechecked; not rerun or G1/latest export"
+  },
+  "consumer_scan": {
+    "path": "/tmp/todo-execution-20260909/m2-reader-first-intake-consumers-20260912.json",
+    "sha256": "3f06ea716b779f8c0cf838c266a0d7fcd614508f81ec9dba50c23a3bf56b3543"
+  },
+  "missing_implementation_artifacts": {
+    "new_reader_binary": null,
+    "reader_first_source_freeze": null,
+    "new_format_literal_fixture_manifest": null,
+    "m2_test_id_selection_actual": null,
+    "production_deploy_revision": null,
+    "new_physical_format_fixture_note": "namespace series-ledger-v2, logical schema1/physical2 and 256bucket fixed already; literal shared envelope/root/page/receipt DTO and synthetic fixtures remain to implement under canonical semantics"
+  },
+  "operational_access": false,
+  "code_changes": false,
+  "full_tests_executed": false,
+  "c0_integrated": {
+    "status": "independent_PASS_and_primary_integrated",
+    "manifest": "/tmp/todo-execution-20260909/n16c0-repair-source-manifest.json",
+    "manifest_sha256": "a369ceaf77d4b2138f01077c081c1a2bef3272d8627d4d07e388f1d60080fd05",
+    "root": "/tmp/mytradingdesk-n16c0-repair-20260909",
+    "files": {
+      "apps/open-trading-api/core-engine-rust/src/us_candle_store.rs": {
+        "sha256": "0f359f46af35ac29d7959577d84c710b1dd6023c67ebebe0e6c6625ff374c682",
+        "bytes": 364624,
+        "original_sha256": "7b64b39927aaa8da6b772e00bd366cc57573923d69626e6d2c6c830c0c3c29f0"
+      },
+      "apps/open-trading-api/core-engine-rust/src/us_candle_update.rs": {
+        "sha256": "c19467189a24ddf8d98e3e4d1a5165854f4837d313923b7520a7d996f8bad6b2",
+        "bytes": 41959,
+        "original_sha256": "ac3bc7db9908f02758d1c86372b29cafbbe2122c6879aa673e58539a1d46684f"
+      },
+      "apps/open-trading-api/core-engine-rust/src/us_candle_update/c0_tests.rs": {
+        "sha256": "2f16f589634916117c2e2633f60bd38eb00799a492b908c324a03991c58d1060",
+        "bytes": 35497,
+        "original_sha256": "1680359c9fda742cccf33ce6e18163036ea666ce31193c57c2b452c84fcac13d"
+      },
+      "apps/open-trading-api/core-engine-rust/src/us_candle_update/fixtures/legacy-regular-zero-resume.json": {
+        "sha256": "05b01b46f919a776800c64a923886aa1f550f90aade6eb3eedcee683ed707189",
+        "bytes": 297,
+        "original_sha256": "05b01b46f919a776800c64a923886aa1f550f90aade6eb3eedcee683ed707189"
+      },
+      "apps/open-trading-api/core-engine-rust/src/us_candle_update/fixtures/legacy-next-trading-date.json": {
+        "sha256": "ce9ed1a471db4b69edfce21a54e717b58c806bdda834a19cadbf77212c2cfef9",
+        "bytes": 250,
+        "original_sha256": "ce9ed1a471db4b69edfce21a54e717b58c806bdda834a19cadbf77212c2cfef9"
+      }
+    },
+    "primary_files_match": true,
+    "independent_review": {
+      "path": "docs/jobs/todo/n16c0-repair-review-20260912.md",
+      "sha256": "b86cdb9e805561ccc4e664d0628f9473496f26699f7f71e68dd39dba7d45625b"
+    }
+  },
+  "root_receipts": {
+    "second-batch-c0-integration.json": {
+      "path": "/tmp/todo-execution-20260909/second-batch-c0-integration.json",
+      "sha256": "936e04d3c11f8f4d4221acce9f87436b886c2fcd25d272eba8ae22ae0f1b97b3"
+    },
+    "second-batch-final-freeze.json": {
+      "path": "/tmp/todo-execution-20260909/second-batch-final-freeze.json",
+      "sha256": "42a35b8aad35f2e099a9b58e5d52e817943e06c763dded28fbc0ce7b9fa4a387"
+    }
+  },
+  "c0_e5_followup": {
+    "status": "independent_PASS_and_root_integrated",
+    "manifest": "/tmp/todo-execution-20260909/n16c0-e5-handoff-manifest.json",
+    "manifest_sha256": "6fd13b0d80d03807eb3d89eda02bc75d0cd9d81e5139150911b0293b5f134ea5",
+    "product_five_unchanged": true,
+    "note": "root full first run architecture264PASS/1FAIL; checker exact exception repaired and independently accepted, final index rebound. Full attempt2 running; not complete.",
+    "primary_checker_sha256": "c5a5e609d214b714df6dee2f45313c6f89d2adf051218e04cc491e035887c7df"
+  },
+  "post_write_source_changes": [],
+  "root_final_freeze_index_tree": "c782bb944f5662b495c5fa34aa01d10ec3dc86da",
+  "root_final_freeze_product_count": 369,
+  "related_sources_matching_root_freeze": {
+    "apps/open-trading-api/core-engine-rust/src/data_integrity_ledger.rs": "6fe231348a2116df329e56a75a0ce0cf4fb2d581db4b0d9b1f78ce14d1a45e51",
+    "apps/open-trading-api/core-engine-rust/src/candle_store.rs": "a245d4f712d757e9f68b0fba9d50d1aa98b065cf9903061497b92961a6cd767b",
+    "apps/open-trading-api/core-engine-rust/src/us_candle_store.rs": "0f359f46af35ac29d7959577d84c710b1dd6023c67ebebe0e6c6625ff374c682",
+    "apps/open-trading-api/core-engine-rust/src/main.rs": "bb009cd2c73cac1f5689d8463bbc6d32192a76f22134935c58f963fa800ad49e",
+    "apps/open-trading-api/core-engine-rust/src/us_candle_update.rs": "c19467189a24ddf8d98e3e4d1a5165854f4837d313923b7520a7d996f8bad6b2",
+    "apps/open-trading-api/core-engine-rust/src/candle_store/today.rs": "98828a013aed1b88914c2fa40597f243585376c6f8c8a7620ba063be31655f01",
+    "apps/open-trading-api/core-engine-rust/src/store_routes/today.rs": "951145354593854ba845e6e114b9d5e083efa5eb78ae09b56cfab481acafd949",
+    "apps/open-trading-api/core-engine-rust/src/data_integrity_ledger/live_snapshot.rs": "d9134d2f2a4c02752632a98897b86431d4a1f60e10883b22e04b49ccfda23706",
+    "apps/open-trading-api/core-engine-rust/src/candle_expectations/mod.rs": "50f64985efa8118fe4302e3dafdf9a7a13525d9b4cdf3901a7dfb88af9899c8d",
+    "apps/open-trading-api/core-engine-rust/src/store_routes.rs": "815d7c7c9f78ffcf9c5b69a3f2e8b91561b0a15cd9cd5f7e0d6eafd64a20a0ab",
+    "apps/open-trading-api/core-engine-rust/src/series_fetch.rs": "c9225d7d3dc676ec8fed0cac8443206dc67f7c8c8357a3f6c69e47b02ee42c77",
+    "apps/open-trading-api/core-engine-rust/src/n18_order_guard.rs": "a9b18780ea8e6cfbfe89a260a936c55cddc115667c4f34dcbe083ebab98710db",
+    "apps/open-trading-api/tools/n160a-preparation/artifacts-manifest.json": "c12b7ca62d2797b8e9fc27836b2075aca00c7f4c891279418f8cfb61a6106416",
+    "scripts/validate-all.sh": "80602044a8bdc3fd93a547a57bb4826fc3b6279d4c9b5e3833b660cbad08407e",
+    "docker-compose.yml": "4671f589d89c33ffa9a2cb2d2ba9e7bb3d4b52f09e8d8d957c174ed7b0b45cc8",
+    "apps/open-trading-api/core-engine-rust/Dockerfile": "6a3563fe7b3d495faab6fe17bee9e29f00853cfe632fc2602284603ec71d11e1"
+  }
+}

@@ -1,0 +1,26 @@
+version: '1.1'
+metadata: {name: F07 U10E nine patterns}
+strategy:
+  id: f07_u10e
+  candlesticks:
+    - {id: deliberation, alias: deliberation}
+    - {id: upside_tasuki_gap, alias: upside_tasuki_gap}
+    - {id: downside_tasuki_gap, alias: downside_tasuki_gap}
+    - {id: side_by_side_white_lines, alias: side_by_side_white_lines}
+    - {id: meeting_lines, alias: meeting_lines}
+    - {id: opening_marubozu, alias: opening_marubozu}
+    - {id: matching_high, alias: matching_high}
+    - {id: tweezer_top, alias: tweezer_top}
+    - {id: tweezer_bottom, alias: tweezer_bottom}
+  entry:
+    logic: OR
+    conditions:
+      - {candlestick: deliberation, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}
+      - {candlestick: upside_tasuki_gap, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}
+      - {candlestick: downside_tasuki_gap, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}
+      - {candlestick: side_by_side_white_lines, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}
+      - {candlestick: meeting_lines, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}
+      - {candlestick: opening_marubozu, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}
+      - {candlestick: matching_high, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}
+      - {candlestick: tweezer_top, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}
+      - {candlestick: tweezer_bottom, signal: detected, series_target: self, series_timeframe: 1d, candle_reference: last_closed}

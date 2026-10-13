@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">MyTradingDesk MTD monogram</title>
+  <rect width="512" height="512" fill="#245bee"/>
+  <path
+    d="M72 342V170l60 92 60-92v172 M218 170h104 M270 170v172 M348 170v172h42c58 0 58-172 0-172h-42"
+    fill="none"
+    stroke="#fff"
+    stroke-width="28"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+</svg>

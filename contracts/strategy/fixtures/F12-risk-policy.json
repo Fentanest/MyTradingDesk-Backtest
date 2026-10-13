@@ -1,0 +1,419 @@
+{
+  "status": "implemented_candidate_with_explicit_unresolved_exits",
+  "wts_commit": "c0fed0905ca6d6c4548cfa14b7c77d41c5a84792",
+  "start_ts": 1782864000,
+  "base_document": {
+    "metadata": {
+      "name": "F12"
+    },
+    "strategy": {
+      "id": "f12",
+      "indicators": [],
+      "entry": {
+        "logic": "AND",
+        "conditions": [
+          {
+            "indicator": "close",
+            "operator": "greater_than",
+            "value": 0
+          }
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "stop_loss",
+      "risk": {
+        "stop_loss": {
+          "enabled": true,
+          "percent": 5
+        }
+      },
+      "prices": [
+        100,
+        90
+      ],
+      "quantity": 10,
+      "sell_index": 1,
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 10,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 1,
+          "direction": "Sell",
+          "quantity": 10,
+          "reason": "graph exit matched: Sell"
+        }
+      ]
+    },
+    {
+      "id": "take_profit",
+      "risk": {
+        "take_profit": {
+          "enabled": true,
+          "percent": 5
+        }
+      },
+      "prices": [
+        100,
+        110
+      ],
+      "quantity": 10,
+      "sell_index": 1,
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 10,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 1,
+          "direction": "Sell",
+          "quantity": 10,
+          "reason": "graph exit matched: Sell"
+        }
+      ]
+    },
+    {
+      "id": "trailing_stop",
+      "risk": {
+        "trailing_stop": {
+          "enabled": true,
+          "percent": 5
+        }
+      },
+      "prices": [
+        100,
+        110,
+        100
+      ],
+      "quantity": 10,
+      "sell_index": 2,
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 10,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 2,
+          "direction": "Sell",
+          "quantity": 10,
+          "reason": "graph exit matched: Sell"
+        }
+      ]
+    },
+    {
+      "id": "break_even",
+      "risk": {
+        "break_even": {
+          "enabled": true,
+          "percent": 5
+        }
+      },
+      "prices": [
+        100,
+        110,
+        100
+      ],
+      "quantity": 10,
+      "sell_index": 2,
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 10,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 2,
+          "direction": "Sell",
+          "quantity": 10,
+          "reason": "graph exit matched: Sell"
+        }
+      ]
+    },
+    {
+      "id": "risk_percent",
+      "risk": {
+        "stop_loss": {
+          "enabled": true,
+          "percent": 5
+        }
+      },
+      "prices": [
+        100,
+        90
+      ],
+      "quantity": 2,
+      "sell_index": 1,
+      "sizing": {
+        "basis": "risk_pct",
+        "value": 1
+      },
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 2,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 1,
+          "direction": "Sell",
+          "quantity": 2,
+          "reason": "graph exit matched: Sell"
+        }
+      ]
+    },
+    {
+      "id": "fixed_cash_cap",
+      "risk": {
+        "max_position_size": 0.3
+      },
+      "prices": [
+        100
+      ],
+      "quantity": 3,
+      "sell_index": null,
+      "sizing": {
+        "basis": "equity_pct",
+        "value": 1,
+        "fixed_cash": 800
+      },
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 3,
+          "reason": "graph entry matched: Buy"
+        }
+      ]
+    },
+    {
+      "id": "overlap",
+      "risk": {
+        "stop_loss": {
+          "enabled": true,
+          "percent": 0
+        },
+        "take_profit": {
+          "enabled": true,
+          "percent": 0
+        },
+        "trailing_stop": {
+          "enabled": true,
+          "percent": 0
+        },
+        "break_even": {
+          "enabled": true,
+          "percent": 0
+        }
+      },
+      "prices": [
+        100,
+        100
+      ],
+      "quantity": 10,
+      "sell_index": 1,
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 10,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 1,
+          "direction": "Sell",
+          "quantity": 10,
+          "reason": "graph exit matched: Sell"
+        }
+      ]
+    },
+    {
+      "id": "request_false_zero",
+      "risk": {
+        "stop_loss": {
+          "enabled": true,
+          "percent": 0
+        },
+        "take_profit": {
+          "enabled": true,
+          "percent": 50
+        }
+      },
+      "prices": [
+        100,
+        100
+      ],
+      "quantity": 10,
+      "sell_index": 1,
+      "job": {
+        "risk": {
+          "stop_loss": {
+            "enabled": false,
+            "percent": 0
+          },
+          "take_profit": {
+            "percent": 0
+          }
+        }
+      },
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 10,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 1,
+          "direction": "Sell",
+          "quantity": 10,
+          "reason": "graph exit matched: Sell"
+        }
+      ]
+    },
+    {
+      "id": "entry_window",
+      "risk": {
+        "entry_window": {
+          "enabled": true,
+          "allow_entry_after_hhmm": "09:01",
+          "allow_entry_before_hhmm": "09:02"
+        },
+        "take_profit": {
+          "enabled": true,
+          "percent": 5
+        }
+      },
+      "prices": [
+        100,
+        100,
+        110
+      ],
+      "quantity": 10,
+      "sell_index": 2,
+      "entry_index": 1,
+      "watch_bot": {
+        "time_window": {
+          "allow_entry_after_hhmm": "09:05"
+        }
+      },
+      "job": {
+        "entry_allowed_after_hhmm": "09:01"
+      },
+      "expected_trades": [
+        {
+          "index": 1,
+          "direction": "Buy",
+          "quantity": 10,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 2,
+          "direction": "Sell",
+          "quantity": 10,
+          "reason": "graph exit matched: Sell"
+        }
+      ]
+    },
+    {
+      "id": "time_stop",
+      "risk": {
+        "time_stop": {
+          "enabled": true,
+          "force_exit_at_hhmm": "09:01"
+        },
+        "entry_window": {
+          "enabled": true,
+          "allow_overnight": false
+        },
+        "stop_loss": {
+          "enabled": true,
+          "percent": 5
+        }
+      },
+      "prices": [
+        100,
+        90
+      ],
+      "quantity": 10,
+      "sell_index": 1,
+      "entry_index": 0,
+      "expected_trades": [
+        {
+          "index": 0,
+          "direction": "Buy",
+          "quantity": 10,
+          "reason": "graph entry matched: Buy"
+        },
+        {
+          "index": 1,
+          "direction": "Sell",
+          "quantity": 10,
+          "reason": "FORCE_SELL"
+        }
+      ],
+      "job": {
+        "auto_sell": false
+      }
+    },
+    {
+      "id": "adaptive_exit",
+      "risk": {
+        "adaptive_exit": {
+          "enabled": true,
+          "activation_profit_pct": 0,
+          "base_trail_pct": 2.5,
+          "bull_trail_pct": 4.5
+        }
+      },
+      "prices": [
+        100,
+        110
+      ],
+      "quantity": 10,
+      "sell_index": null,
+      "error": "RISK_LEGACY_KEY_REMOVED: risk.adaptive_exit",
+      "entry_index": 0,
+      "expected_trades": []
+    },
+    {
+      "id": "regime_guard",
+      "risk": {
+        "regime_guard": {
+          "enabled": true,
+          "inhibit_exit_when_bull": true,
+          "bull_floor": 40,
+          "overheat_rsi": 72
+        }
+      },
+      "prices": [
+        100,
+        110
+      ],
+      "quantity": 10,
+      "sell_index": null,
+      "error": "RISK_LEGACY_KEY_REMOVED: risk.regime_guard.inhibit_exit_when_bull",
+      "entry_index": 0,
+      "expected_trades": []
+    }
+  ]
+}

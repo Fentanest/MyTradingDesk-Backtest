@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "revision": "n15-e-supply-v1-nflx-20260806-07",
+  "provider": "LS",
+  "tr": "g3203",
+  "symbols": ["NFLX"],
+  "period": "1m",
+  "evidence": {
+    "path": "apps/open-trading-api/contracts/fixtures/n15-supply-nflx-20260806-07.json",
+    "sha256": "e398681a2621596fbe11e2d1b728343ee7725cbcc414d89c135e9f3426d5324b"
+  },
+  "windows": [
+    {
+      "id": "nflx-20260806-after",
+      "trading_date": "2026-08-06",
+      "valid_date_from": "2026-08-06",
+      "valid_date_through": "2026-08-06",
+      "utc_start": "2026-08-06T22:00:00Z",
+      "utc_end_exclusive": "2026-08-06T23:59:00Z",
+      "start_ts": 1786053600,
+      "end_ts_exclusive": 1786060740,
+      "reason": "g3203_preserved_sample_after_supply_gap"
+    },
+    {
+      "id": "nflx-20260807-daytime",
+      "trading_date": "2026-08-07",
+      "valid_date_from": "2026-08-07",
+      "valid_date_through": "2026-08-07",
+      "utc_start": "2026-08-07T07:20:00Z",
+      "utc_end_exclusive": "2026-08-07T08:00:00Z",
+      "start_ts": 1786087200,
+      "end_ts_exclusive": 1786089600,
+      "reason": "g3203_preserved_sample_daytime_supply_gap"
+    }
+  ]
+}

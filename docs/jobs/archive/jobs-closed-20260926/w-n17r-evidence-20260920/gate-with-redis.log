@@ -1,0 +1,38 @@
+=== RUN   TestWriterAuthorityRequiresExplicitInitialization
+--- PASS: TestWriterAuthorityRequiresExplicitInitialization (0.00s)
+=== RUN   TestWriterAuthorityDurabilityActivationAndAtomicCommit
+--- PASS: TestWriterAuthorityDurabilityActivationAndAtomicCommit (0.01s)
+=== RUN   TestWriterAuthorityRedisLossRotatesDurableEpoch
+--- PASS: TestWriterAuthorityRedisLossRotatesDurableEpoch (0.02s)
+=== RUN   TestWriterAuthorityCommitUnknownDoesNotReplay
+--- PASS: TestWriterAuthorityCommitUnknownDoesNotReplay (0.01s)
+=== RUN   TestWriterAuthorityLateCallbackCannotMutateNewOwner
+2026/09/20 22:38:04 candle bar rejected by writer authority (__n17_late_callback__): mode=rejected_retired token=5a38eacf4d59abc85605dbc260a2aa0d:1
+--- PASS: TestWriterAuthorityLateCallbackCannotMutateNewOwner (0.01s)
+=== RUN   TestWriterAuthorityWrongTypeFailsBeforeMutation
+=== RUN   TestWriterAuthorityWrongTypeFailsBeforeMutation/root
+=== RUN   TestWriterAuthorityWrongTypeFailsBeforeMutation/active
+=== RUN   TestWriterAuthorityWrongTypeFailsBeforeMutation/snapshot
+--- PASS: TestWriterAuthorityWrongTypeFailsBeforeMutation (0.03s)
+    --- PASS: TestWriterAuthorityWrongTypeFailsBeforeMutation/root (0.01s)
+    --- PASS: TestWriterAuthorityWrongTypeFailsBeforeMutation/active (0.01s)
+    --- PASS: TestWriterAuthorityWrongTypeFailsBeforeMutation/snapshot (0.01s)
+=== RUN   TestWriterAuthorityConcurrentActivationHasOneWinner
+--- PASS: TestWriterAuthorityConcurrentActivationHasOneWinner (0.01s)
+=== RUN   TestWriterAuthorityQuiesceRemovesEpochAndFencesOldToken
+--- PASS: TestWriterAuthorityQuiesceRemovesEpochAndFencesOldToken (0.01s)
+PASS
+ok  	github.com/koreainvestment/open-trading-api/ls-market-feed	0.109s
+AUTHORITY_TEST name=TestWriterAuthorityRequiresExplicitInitialization result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityDurabilityActivationAndAtomicCommit result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityRedisLossRotatesDurableEpoch result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityCommitUnknownDoesNotReplay result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityLateCallbackCannotMutateNewOwner result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityWrongTypeFailsBeforeMutation result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityWrongTypeFailsBeforeMutation/root result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityWrongTypeFailsBeforeMutation/active result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityWrongTypeFailsBeforeMutation/snapshot result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityConcurrentActivationHasOneWinner result=PASS
+AUTHORITY_TEST name=TestWriterAuthorityQuiesceRemovesEpochAndFencesOldToken result=PASS
+AUTHORITY_SUMMARY selected=11 completed=11 skipped=0 go_test_exit=0
+N17 writer authority 실제 Redis 검사 통과

@@ -1,0 +1,19 @@
+# W-R03 실행 지시 — main 통합 회귀 중 테스트 드리프트·환경 간섭·정적 품질 수리 · 2026-09-21
+
+- 정본: 계획 v1.3 §3.1 T-R01(통합 회귀)·§11 W-R01d·W-R02, Astra 삼각측량 `task-mu9y0amq-8ixgvc`(Claude 판정: 분류 채택). 구현 허가 있음. 실행자 Sol, 검수 Astra, 판정 Claude. 기준 main `91c5c617`. **제품 동작을 바꾸지 않는다**(테스트·fixture·mock·정적 경고만). 제품 성능 회귀(장기 persistence)는 **W-R04**로 분리.
+- 병렬 공간: `git worktree add .worktrees/w-r03 -b w-r03 91c5c617`; `CARGO_TARGET_DIR=/tmp/mtd-w-r03-target CARGO_BUILD_JOBS=4`; Go GOCACHE `/tmp/mtd-w-r03-go-cache`. 다른 worktree·주 작업 공간 불변. `.env` 미열람.
+
+## 바꿀 것 (항목별 별도 커밋)
+1. **N2 계약 드리프트(Rust 15건)**: 테스트가 세션 컨텍스트 없는 구 평가 함수를 호출하거나 mock에 축 증명(`serving/bus_venue/requested_venue`)이 없어 선행 실패 — `n18_a1f_explicit_session_close_override_survives_reload`, `n18_a1f_legacy_session_close_without_close_reloads_at_1530`, `one_plan_registers_timer_quote_fill_and_dispatches_all_six_entrypoints`(세션 컨텍스트 전달), `astra_auxiliary_rejects_internal_minute_gap`, `astra_auxiliary_j_excludes_nxt_premarket`, `n7f_auxiliary_minute_merges_fresh_server_feed`, `n7f_auxiliary_minute_missing_feed_blocks_with_reason`, `round3_cold_incomplete_control`, `round3_shared_cache_cannot_promote_forming_prefix`, `round3_cycle_cache_cannot_promote_forming_prefix`, `round3_recovered_feed_replaces_forming_prefix`, `round3_single_print_settled_bar_reaches_context`, `round3_partial_settled_bar_reaches_context`(mock에 정확한 축 증명 추가), `n7f_held_correlation_reads_selected_session_cache`(fixture 키를 `kr::krx::J::005930::1m` 강화 형식으로), `n7f_evaluation_cycle_with_mock_gateway_never_sends_a_broker_request`(fixture가 오늘을 `ConfirmedClosed`로 두므로 N2 휴장 진입 차단에 맞게 기대값을 HOLD로 바꾸거나 열린 세션 fixture로 — **N2 정본의 의도를 테스트 주석에 인용**, 기대값 임의 완화 금지). 각 건마다 "제품 계약 N2 §X에 따른 기대값" 근거를 커밋 메시지·보고에.
+2. **N7S9 드리프트**: `actual_handlers_preserve_failed_terminal_and_do_not_write` — 초기 bytes 스냅샷을 `open()`(v2→v3 마이그레이션 저장) **뒤**에 찍어 GET 무변경 검사와 기동 마이그레이션을 분리.
+3. **US budget 드리프트**: `budget_stops_before_starting_a_new_leg` — N14-C 분봉 cohort 분리로 레그 순서가 `D,D,1m,…`이 된 것이 제품 의도인지 `git show ff51c969`·N14 정본으로 확인 후 기대값을 3으로(의도가 아니면 보고만 하고 수정 금지).
+4. **M2 3건 환경 간섭**(Astra 권고 1순위: fault 격리 후 `--exact --nocapture` 실패 지점 확보): `series_ledger_store/tests.rs:1768`의 프로세스 전역 import fault env가 병렬 테스트에 새어 `m2_contract_17_20…`, `_15_…`, `_14_…`가 실패하는지 **격리 실행(`--test-threads=1`)으로 먼저 확정**하고, 맞으면 fault 주입을 테스트 로컬(스코프 가드·per-test 키)로 바꿔 병렬에서도 통과; 아니면 실제 panic 원문을 보고하고 수정 금지.
+5. **Go 드리프트**: `TestN160aProductionR05USColdWarmStale` 테스트 캐시 키에 제품 키의 `view`·`includeToday`(기본 요청은 `| |true`) 반영(`market_intraday_evidence_test.go:150` vs `market_overseas_chart.go:965`).
+6. **TZ 의존 mock**: `TestN18A1FCompInterestPreflightAndGeneratedQuery` — `n18_broker_catalog_test.go:92`의 만료값을 로컬 `Now()` 대신 제품이 파싱하는 KST 명시(`auth.go:605`)로 직렬화; 4 TZ에서 동일 통과 확인(규칙 13).
+7. **Clippy 순증 72건**(9 code군: `drop_non_drop` migration.rs:864,1335; `if_same_then_else` candle_store.rs:146; `large_enum_variant` weekend_period_queue.rs:76(W-D 소유 → 보고만, 수정 금지); `needless_borrow` ls_overseas_chart.rs:2872; `nonminimal_bool` session_evaluation.rs:364; `too_many_arguments` 41/37(persistence_coverage::base·accept_observation_facts·M2 verify·replace_existing — 서명 변경 없이 구조체 인자로 묶는 최소 수정 또는 `#[allow]`+사유 주석은 금지·보고만); `dead_code` 58(M2 writer/cleanup·N16 receipt·N18 metadata·N2 구 helper — **미배선 안전 코드를 일괄 삭제하지 말고** 실제 소유 묶음(W-A1·W-N18S·M2 후속)이 쓸 항목은 보고만, 명백한 구 helper만 제거); `unused_imports` 4; `unused_variables` 1): **baseline 상향 금지**, 제품 의미를 바꾸지 않는 최소 수정으로 경고 제거. 다른 브랜치가 소유한 파일(weekend_period_queue.rs·candles.go 등)은 건드리지 않고 목록만 보고.
+
+## 검증
+- 항목별 개별 테스트 재실행(exit·선택 수) + `cargo test`(전체, `--test-threads` 기본; 장기 persistence 테스트는 `--skip workspace_six_hours…`로 제외하고 명시) + `cargo clippy` baseline 검사 + Go `./handlers` + `tz-matrix-test.sh gateway --strict`. 원로그 `/tmp/w-r03-*.log`(첫 줄 SHA). 0건 선택은 실패.
+
+## 완료·보고·커밋
+보고 `docs/jobs/todo/w-r03-implementation-report-20260921.md`(항목별 근거·기대값 변경 사유·미수정 목록). 브랜치 `w-r03` 항목별 한국어 커밋, push·main 통합 금지, `docs/jobs/**` 커밋 금지(`git add -f` 금지).

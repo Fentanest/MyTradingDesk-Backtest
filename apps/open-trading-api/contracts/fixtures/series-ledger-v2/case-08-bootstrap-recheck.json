@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "reader_id": "08",
+  "scenarios": [
+    "owner_shell_no_store",
+    "old_appears_before_exclusive",
+    "candidate_is_not_empty"
+  ],
+  "full_m2_id_complete": false
+}

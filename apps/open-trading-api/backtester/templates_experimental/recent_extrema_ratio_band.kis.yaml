@@ -1,0 +1,86 @@
+version: "1.0"
+
+metadata:
+  name: "최근 고저점 비례 밴드 복귀"
+  description: "최근 고점 하락폭을 기준으로 상단 복귀 시 진입하고, 저점 반등 비례 밴드 이탈 시 청산하는 전략"
+  author: "open_trading_api"
+  tags:
+    - extrema
+    - pullback
+    - rebound
+    - band
+    - ratio
+
+strategy:
+  id: recent_extrema_ratio_band
+  category: trend
+
+  params:
+    lookback:
+      default: 20
+      min: 5
+      max: 120
+      type: int
+      description: "최근 고저점 기준 봉 수"
+    offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "직전 완료봉 제외 개수"
+    anchor_percent:
+      default: 10.0
+      min: 1
+      max: 30
+      type: float
+      description: "최근 고점 기준 하락 비율"
+    rebound_ratio:
+      default: 0.5
+      min: 0.1
+      max: 1.5
+      step: 0.1
+      type: float
+      description: "저점 반등 비율을 고점 하락 비율에 곱할 값"
+    stop_loss_pct:
+      default: 5.0
+      min: 1
+      max: 15
+      type: float
+      description: "보조 손절 %"
+
+  indicators:
+    - id: recent_extrema_band
+      alias: extrema_band
+      params:
+        lookback_bars: $lookback
+        offset_bars: $offset_bars
+        anchor_side: high
+        anchor_percent: $anchor_percent
+        other_side_mode: ratio
+        other_side_percent: 5.0
+        other_side_ratio: $rebound_ratio
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: cross_above
+        compare_to: extrema_band
+        compare_output: high_trigger
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: close
+        operator: cross_below
+        compare_to: extrema_band
+        compare_output: low_trigger
+      - indicator: close
+        operator: less_than
+        compare_to: extrema_band
+        compare_output: low_ref
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 5.0

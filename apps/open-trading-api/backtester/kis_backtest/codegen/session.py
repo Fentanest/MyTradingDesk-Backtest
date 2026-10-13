@@ -1,0 +1,44 @@
+"""Completed-bar session aggregation emitted into the standalone LEAN algorithm."""
+import json
+from pathlib import Path
+
+FIELDS = frozenset({'open', 'high', 'low', 'close', 'volume', 'value', 'turnover', 'change_pct'})
+
+
+def session_helper(market, session, daily):
+    # Reuse the contract's ET trading-day rollover, not a second session schedule.
+    rollover = 1440
+    zone = 'Asia/Seoul'
+    if market == 'us':
+        contract = json.loads((Path(__file__).resolve().parents[3] / 'contracts/us-session-contract.json').read_text())
+        zone = contract['timezone']
+        definition = contract['projections']['evaluation_sessions'][session]
+        if definition['open_trading_date_offset_days'] == -1:
+            rollover = definition['open_min']
+    return f'''
+    def _update_session(self, symbol, bar):
+        # CSV Time is market-local for intraday; daily Time is a date label.
+        stamp = bar.Time
+        if not {daily!r} and stamp.tzinfo is not None:
+            stamp = stamp.astimezone(ZoneInfo({zone!r}))
+        day = stamp.date()
+        if not {daily!r} and stamp.hour * 60 + stamp.minute >= {rollover}:
+            day += timedelta(days=1)
+        key = ({session!r}, day)
+        prior = self.session_values.get(symbol)
+        for field in {tuple(sorted(FIELDS))!r}:
+            self.prev_values[symbol]['session.' + field] = prior.get(field) if prior else None
+        if prior is None or prior['key'] != key:
+            current = dict(key=key, open=float(bar.Open), high=float(bar.High),
+                           low=float(bar.Low), close=float(bar.Close), volume=float(bar.Volume),
+                           value=float(bar.Close) * float(bar.Volume))
+        else:
+            current = dict(prior)
+            current.update(high=max(prior['high'], float(bar.High)), low=min(prior['low'], float(bar.Low)),
+                           close=float(bar.Close), volume=prior['volume'] + float(bar.Volume),
+                           value=prior['value'] + float(bar.Close) * float(bar.Volume))
+        current['turnover'] = current['value']
+        current['change_pct'] = ((current['close'] / current['open'] - 1.0) * 100.0
+                                 if abs(current['open']) >= 1e-9 else float('nan'))
+        self.session_values[symbol] = current
+'''

@@ -1,0 +1,12 @@
+{
+  "synthetic": true,
+  "reader_id": "24",
+  "scenarios": [
+    "old_eligibility_only",
+    "physical_relayout",
+    "exact_market",
+    "denominator_hash",
+    "no_payload_reads"
+  ],
+  "full_m2_id_complete": false
+}

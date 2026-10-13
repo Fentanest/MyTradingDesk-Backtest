@@ -1,0 +1,6 @@
+# 결론: 실 compose의 nxt-archiver mount를 그대로 상속하고 네트워크만 차단해
+# 로스터 RW/CSV RO 경계를 격리 실증한다.
+# 기각: 라이브 bind root 재사용, broker egress, volume 계약의 테스트 사본화.
+services:
+  nxt-archiver:
+    network_mode: none

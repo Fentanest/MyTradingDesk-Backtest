@@ -1,0 +1,11 @@
+[Unit]
+Description=Run MyTradingDesk full candle-store quality monitor daily for %i
+
+[Timer]
+OnCalendar=*-*-* 06:30:00 Asia/Seoul
+RandomizedDelaySec=5min
+Persistent=true
+Unit=mytradingdesk-candle-quality@%i.service
+
+[Install]
+WantedBy=timers.target

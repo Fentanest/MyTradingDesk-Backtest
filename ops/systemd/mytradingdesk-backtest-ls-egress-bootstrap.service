@@ -1,0 +1,15 @@
+[Unit]
+Description=Install MyTradingDesk Backtest LS deny-first egress policy before Docker
+DefaultDependencies=no
+After=local-fs.target nftables.service ufw.service
+Before=docker.service
+OnFailure=mytradingdesk-backtest-ls-egress-alert@%n.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=LS_EGRESS_FIREWALL_STATE_GID=1000
+ExecStart=/home/better0101/projects/mytradingdesk-backtest/scripts/enforce-ls-egress-firewall.sh --bootstrap
+
+[Install]
+WantedBy=sysinit.target

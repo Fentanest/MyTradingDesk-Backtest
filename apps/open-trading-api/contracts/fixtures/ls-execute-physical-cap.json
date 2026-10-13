@@ -1,0 +1,9 @@
+{
+  "request_id": "n14-d-physical-cap-fixture",
+  "caller": "core-engine",
+  "tr": "g3204",
+  "lane": "background-repair/backfill",
+  "logical_work_id": "us:regular:AAPL:Y:2026",
+  "max_physical_attempts": 1,
+  "body": {"g3204InBlock": {"gubun": "5", "symbol": "AAPL", "exchcd": "82"}}
+}

@@ -1,0 +1,133 @@
+{
+  "broker_attempts": 0,
+  "cgroup_probe": {
+    "command": [
+      "systemd-run",
+      "--user",
+      "--wait",
+      "--pipe",
+      "--service-type=exec",
+      "--unit=m1-preflight-d73d8cbcf276",
+      "-p",
+      "MemoryMax=268435456",
+      "-p",
+      "MemoryHigh=201326592",
+      "-p",
+      "MemorySwapMax=0",
+      "-p",
+      "CPUQuota=100%",
+      "-p",
+      "TasksMax=64",
+      "-p",
+      "RuntimeMaxSec=10",
+      "/bin/sh",
+      "-c",
+      "cg=$(awk -F: '$1==\"0\"{print $3}' /proc/self/cgroup); base=/sys/fs/cgroup$cg; printf 'CGROUP=%s\\n' \"$cg\"; for f in memory.max memory.high memory.swap.max cpu.max pids.max; do printf '%s=' \"$f\"; cat \"$base/$f\"; done"
+    ],
+    "exit_code": 0,
+    "output": "Running as unit: m1-preflight-d73d8cbcf276.service; invocation ID: c7cc8f373c3a4740b75a798f5a4faed3\nCGROUP=/user.slice/user-1000.slice/user@1000.service/app.slice/m1-preflight-d73d8cbcf276.service\nmemory.max=268435456\nmemory.high=201326592\nmemory.swap.max=0\ncpu.max=100000 100000\npids.max=64\nFinished with result: success\nMain processes terminated with: code=exited/status=0\nService runtime: 7ms\nCPU time consumed: 6ms\nMemory peak: 1.7M\nMemory swap peak: 0B\n"
+  },
+  "cgroup_readback_ok": true,
+  "created_at": "2026-09-07T07:08:53.879983+00:00",
+  "external_calls": 0,
+  "fallback": null,
+  "filesystem_free_bytes": 313515180032,
+  "isolation_argv": [
+    "unshare",
+    "-Unm",
+    "--propagation",
+    "unchanged",
+    "--"
+  ],
+  "large_experiments_allowed": true,
+  "limits": {
+    "build": {
+      "memory_high": 1610612736,
+      "memory_max": 2147483648,
+      "pids": 128,
+      "wall": 1800
+    },
+    "generator": {
+      "memory_high": 201326592,
+      "memory_max": 268435456,
+      "pids": 64,
+      "wall": 180
+    },
+    "measurement_sequence": {
+      "memory_high": 1610612736,
+      "memory_max": 2147483648,
+      "pids": 128,
+      "wall": 1800
+    },
+    "measurement_single": {
+      "memory_high": 1610612736,
+      "memory_max": 2147483648,
+      "pids": 128,
+      "wall": 180
+    },
+    "smoke": {
+      "memory_high": 201326592,
+      "memory_max": 268435456,
+      "pids": 64,
+      "wall": 30
+    }
+  },
+  "mem_available_kib": 52211512,
+  "network_authority": "/proc/net/dev=lo and /proc/net/route data rows=0",
+  "network_namespace_ok": true,
+  "network_probe": {
+    "command": [
+      "systemd-run",
+      "--user",
+      "--wait",
+      "--pipe",
+      "--service-type=exec",
+      "--unit=m1-net-69e05fc1cfae",
+      "-p",
+      "MemoryMax=268435456",
+      "-p",
+      "MemoryHigh=201326592",
+      "-p",
+      "MemorySwapMax=0",
+      "-p",
+      "CPUQuota=100%",
+      "-p",
+      "TasksMax=64",
+      "-p",
+      "RuntimeMaxSec=10",
+      "unshare",
+      "-Unm",
+      "--propagation",
+      "unchanged",
+      "--",
+      "/bin/sh",
+      "-c",
+      "printf 'UID='; id -u; printf '\\nUID_MAP='; tr '\\n' ';' </proc/self/uid_map; printf '\\nGID_MAP='; tr '\\n' ';' </proc/self/gid_map; printf '\\nPROC_IFACES='; awk -F: 'NR>2 {gsub(/ /,\"\",$1); printf \"%s,\",$1}' /proc/net/dev; printf '\\nPROC_ROUTE_ROWS='; awk 'NR>1 {n++} END {print n+0}' /proc/net/route; printf 'SYS_IFACES_AUX='; ls -1 /sys/class/net | tr '\\n' ','; printf '\\n'"
+    ],
+    "exit_code": 0,
+    "output": "Running as unit: m1-net-69e05fc1cfae.service; invocation ID: edbec4cb71e94bbfa833cf07e05b3af3\nUID=65534\n\nUID_MAP=\nGID_MAP=\nPROC_IFACES=lo,\nPROC_ROUTE_ROWS=0\nSYS_IFACES_AUX=br-29ac394f405d,br-66134e9c06d1,docker0,enp6s18,lo,veth07bfca6,veth1a2217c,veth3484590,veth4c95dbe,veth4eeb639,veth5dcdbce,veth5f9bfc9,veth6cd3610,veth6dcd31e,veth7071288,veth7083ffe,veth7703bba,veth86057ad,veth957d0aa,veth95cdf8f,vethaa05ff2,vethb68c5f0,vethc2ee423,vethf78d489,vethfe3ae9f,virbr0,\nFinished with result: success\nMain processes terminated with: code=exited/status=0\nService runtime: 10ms\nCPU time consumed: 11ms\nMemory peak: 1.4M\nMemory swap peak: 0B\n"
+  },
+  "order_attempts": 0,
+  "profile": "m1-a-v2",
+  "run_root": "/tmp/m1-measure.rs7faP",
+  "runner_sha256": "3749f496e9ffbddfed9b60f1c377a467b5ab43abb3843243da96c07b5647a992",
+  "schema_version": 1,
+  "support_sha256": {
+    "archive_patch.py": "d6d0bb80c8e2c19043f360ce5fddc3cda6897a337c118b01e0f229b509686516",
+    "common.py": "137d95b745c0ec9c6882cfcd34344ce304152163d14305d266f17344adf344e1",
+    "fixtures.py": "26b689f60a8b48f6a35f59f5eabf011761f94d5111e27295568835a72f82bc87",
+    "guard.py": "0678ef29caf04475be5b81d967152940f13610cb87e93d99b58d15cd8af9e497",
+    "m1_bench.rs": "7b03695839fe0208f6eb135f21a3611946ce146a0a7ac1b7130e5b8a20f485be",
+    "m1bench.py": "8121d4192d7997207f19dbe63f3752c22aa6b6944e130bf37e9006677b0662c9",
+    "test_m1_bench.py": "2f6f55dbdb6193f43bd8fce16bd92723fd6d3bb5948f7a3ebda28a663e29fb88"
+  },
+  "sysfs_authoritative": false,
+  "tools": {
+    "cargo": "/home/better0101/.cargo/bin/cargo",
+    "prlimit": "/usr/bin/prlimit",
+    "rustc": "/home/better0101/.cargo/bin/rustc",
+    "strace": "/usr/bin/strace",
+    "systemd-run": "/usr/bin/systemd-run",
+    "unshare": "/usr/bin/unshare"
+  }
+}

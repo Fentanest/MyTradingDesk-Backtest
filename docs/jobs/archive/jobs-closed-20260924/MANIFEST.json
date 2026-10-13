@@ -1,0 +1,567 @@
+{
+ "closed_at": "2026-09-24",
+ "by": "Claude Fable 5.1",
+ "campaign": "docs/jobs/todo/todo-closeout-campaign-20260924.md",
+ "files": [
+  {
+   "file": "w-a1-astra-review-4-20260921.md",
+   "sha256": "c0dffd3aa464edea40da4af11176e0ff691b424b231b00b7e45327794a869081",
+   "bytes": 13997,
+   "from": "docs/jobs/todo/w-a1-astra-review-4-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-a1-execution-20260920.md",
+   "sha256": "6a536cee34a15979bbfc5e8b4a3b478f930bcccdcb023603ac5c9415cc4db8a1",
+   "bytes": 24421,
+   "from": "docs/jobs/todo/w-a1-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-a1-implementation-report-20260920.md",
+   "sha256": "8d447b1190dcfc78c5c631eb4d117004f76c98cd50c4601d22d05f58a534730e",
+   "bytes": 42050,
+   "from": "docs/jobs/todo/w-a1-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-a1-receipt-contract-draft-20260920.md",
+   "sha256": "2da4a8f61067db0e2dbd49383593a55b53f6414932197ec27078056223ec65d5",
+   "bytes": 30751,
+   "from": "docs/jobs/todo/w-a1-receipt-contract-draft-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-b-astra-review-20260920.md",
+   "sha256": "b0e32e035b6b5eea4c21e04269d91e315eb68e4d52fb3e6432254b9bd2908bad",
+   "bytes": 2939,
+   "from": "docs/jobs/todo/w-b-astra-review-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-b-execution-20260920.md",
+   "sha256": "d039bd33a364732a80b6ba62e7c993b6bed26fba914b065055483c004ee873ca",
+   "bytes": 9889,
+   "from": "docs/jobs/todo/w-b-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-b-implementation-report-20260920.md",
+   "sha256": "81b5c5b6a40cbfd5b49c94f8a995724b06a974190fe53226a232096d87fadb6f",
+   "bytes": 15302,
+   "from": "docs/jobs/todo/w-b-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-batch-review-20260921.md",
+   "sha256": "7808ef790702dd182a10dab2f610f611f27ebfc421b7a13bc6becb7a3285c19d",
+   "bytes": 7392,
+   "from": "docs/jobs/todo/w-batch-review-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-d-astra-review-20260921.md",
+   "sha256": "c9d9211f89670761b92e2887be40ef02a3005e66cccfb11af5c7432c7f943dcd",
+   "bytes": 7628,
+   "from": "docs/jobs/todo/w-d-astra-review-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-d-execution-20260920.md",
+   "sha256": "15b9220b10e624ee10a60daea34191f3dff8696a356fe64068ce4732bd19c90c",
+   "bytes": 20073,
+   "from": "docs/jobs/todo/w-d-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-d-implementation-report-20260920.md",
+   "sha256": "5df613040c741b6e7ffdb55bfe4332dabd6b43607e646d99cbef521db5a0a5be",
+   "bytes": 47840,
+   "from": "docs/jobs/todo/w-d-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-e-execution-20260920.md",
+   "sha256": "0fb5e4acf1cf9e7359aa1cefe39ac3e31398112fd4aa691e93aba80068efb320",
+   "bytes": 12584,
+   "from": "docs/jobs/todo/w-e-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-e-implementation-report-20260921.md",
+   "sha256": "a2b9e97c9fea8837137bdd1d8bb0a3148b52e5d51f49cd5ff061e47d964085ec",
+   "bytes": 27420,
+   "from": "docs/jobs/todo/w-e-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f1-astra-review-20260921.md",
+   "sha256": "b9b3b4741081e80e6141ecb0b81e677c59e0e5bf29aab45de21b4fd465143d78",
+   "bytes": 2455,
+   "from": "docs/jobs/todo/w-f1-astra-review-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f1-execution-20260920.md",
+   "sha256": "38234e281dbc9eb32d264faf7d1072b048c18d37f7ef7277ecbe87ac5392ff11",
+   "bytes": 9240,
+   "from": "docs/jobs/todo/w-f1-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f1-implementation-report-20260920.md",
+   "sha256": "d237a0aba378e203de70f5a782fd5cc29d81b839011b333be17896185665768f",
+   "bytes": 19668,
+   "from": "docs/jobs/todo/w-f1-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f2-execution-20260920.md",
+   "sha256": "68d8192f2764547cd4529c005c0105873872b383c73df436a69a4bbeaa759781",
+   "bytes": 3715,
+   "from": "docs/jobs/todo/w-f2-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f2-implementation-report-20260921.md",
+   "sha256": "263ec24e8096b21e7f6a44da2582f2d0b1f7e9697d48f77475129a0e6a2acccc",
+   "bytes": 8192,
+   "from": "docs/jobs/todo/w-f2-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f4-execution-20260920.md",
+   "sha256": "d69c13b3f0584266e2db4a56ae185056086a037886cbd2dadec15abe66a86fd9",
+   "bytes": 2948,
+   "from": "docs/jobs/todo/w-f4-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f4-implementation-report-20260921.md",
+   "sha256": "e58505820e7152c31f9eba46b342d9ce8810f78609ff30d4e38fa339202150d0",
+   "bytes": 9840,
+   "from": "docs/jobs/todo/w-f4-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f4-repair-20260921.md",
+   "sha256": "52e78dde52657278bb672f6bc9e7776d26ca140ba085de70c9048fb9016d2d4a",
+   "bytes": 6851,
+   "from": "docs/jobs/todo/w-f4-repair-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-f4-repair-review-20260921.md",
+   "sha256": "9086fbc80781af550955996512b4081b5b66a066dff4035de0a22425e43d4cda",
+   "bytes": 4019,
+   "from": "docs/jobs/todo/w-f4-repair-review-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-g-astra-review-20260920.md",
+   "sha256": "aa2fe659a507287cc4df561e5615505faea041b77c456face0d15a7227b1d8a3",
+   "bytes": 2505,
+   "from": "docs/jobs/todo/w-g-astra-review-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-g-execution-20260920.md",
+   "sha256": "ba2501695bd329557168dbfb6fb3bfcb124c02cfe53e2f489294065a5fa55e89",
+   "bytes": 13423,
+   "from": "docs/jobs/todo/w-g-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-g-implementation-report-20260920.md",
+   "sha256": "85c21e145f1c1443a53edd8c9f2add316f80c93fbe3b5c85162b28085c6ad3d0",
+   "bytes": 23311,
+   "from": "docs/jobs/todo/w-g-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-idxus-b-lognoise-20260921.md",
+   "sha256": "b9f5a46a5234c31653db1e65ec273b18a8f89ba36242148333c54e9ff78d3a7a",
+   "bytes": 2961,
+   "from": "docs/jobs/todo/w-idxus-b-lognoise-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-ij-astra-review-20260920.md",
+   "sha256": "60388bdd47b580e2cbcd0bf5753bfe42fb49923a2aa23b4e4429fdac539315d9",
+   "bytes": 3501,
+   "from": "docs/jobs/todo/w-ij-astra-review-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-ij-execution-20260920.md",
+   "sha256": "0949658f93e0a8f963f14ec40a8c4b94984ea3d3aba5cd3f619766993b667d86",
+   "bytes": 14208,
+   "from": "docs/jobs/todo/w-ij-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-ij-implementation-report-20260920.md",
+   "sha256": "3b94aacd780c968ca96cd50740e6575f25748a911c983d110db10992c6b89ada",
+   "bytes": 37654,
+   "from": "docs/jobs/todo/w-ij-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-index-us-advance-20260921.md",
+   "sha256": "d4e3d5732932cf4dd46468a41791030fa6e93e634cf1b3353f9ea38391e7e1a5",
+   "bytes": 5146,
+   "from": "docs/jobs/todo/w-index-us-advance-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-integration-1-execution-20260921.md",
+   "sha256": "1e9e503e87342949d87067786b991c60abba141178e34643e1efd2fba05786b0",
+   "bytes": 21879,
+   "from": "docs/jobs/todo/w-integration-1-execution-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-integration-1-report-20260921.md",
+   "sha256": "70e165e8aaacc14f658bda2c1361168f5983d10105d37dd1b72df24a0a0174eb",
+   "bytes": 58982,
+   "from": "docs/jobs/todo/w-integration-1-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-integration-2d-execution-20260921.md",
+   "sha256": "285b7e6cc80834205e36b5dacd24e520853620f1855b7e0ac331386f6b96ed90",
+   "bytes": 5339,
+   "from": "docs/jobs/todo/w-integration-2d-execution-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-integration-3-execution-20260921.md",
+   "sha256": "b65ab9305865095cccabc7d97c51bdf6b60aed68b259a57ad4762e482ab75f0e",
+   "bytes": 6738,
+   "from": "docs/jobs/todo/w-integration-3-execution-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-m2-migration-20260921.md",
+   "sha256": "84507fe73a68c38604026ebddcfcc348572ceef36450a8a35bbabc2538b627f5",
+   "bytes": 48800,
+   "from": "docs/jobs/todo/w-m2-migration-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n10p-astra-review-20260921.md",
+   "sha256": "ddca1d63234caf55e26a5ab15ecd5a2fdef81df69212bc4f369ab9c30c3e575b",
+   "bytes": 2183,
+   "from": "docs/jobs/todo/w-n10p-astra-review-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n10p-execution-20260920.md",
+   "sha256": "dfe1b893d2215e5e473c671db6eb5c28bff5827e2d05444daf4ae992bec00036",
+   "bytes": 3984,
+   "from": "docs/jobs/todo/w-n10p-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n10p-implementation-report-20260920.md",
+   "sha256": "cd2c3a2f2a482b84a162111c930d7aa5b572ef39706a48a4b3a68cbbdac47359",
+   "bytes": 11273,
+   "from": "docs/jobs/todo/w-n10p-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n15-execution-20260921.md",
+   "sha256": "65875289b00e235d8e5befaaa98e91c367fd4b903c29e18d2ca75038686f568c",
+   "bytes": 16354,
+   "from": "docs/jobs/todo/w-n15-execution-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n15-implementation-report-20260921.md",
+   "sha256": "56154be6aa02e342b16bf032f271a9b83c011c1339a8f01e6e66f644beb5a915",
+   "bytes": 39227,
+   "from": "docs/jobs/todo/w-n15-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n16c1a-index-observation-20260921.md",
+   "sha256": "0bb1e9c09b6a2bcb89caadbd3fa22e196b8185c3c817d6dda5bbbb35a3ef5400",
+   "bytes": 7695,
+   "from": "docs/jobs/todo/w-n16c1a-index-observation-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n17r-astra-review-20260920.md",
+   "sha256": "15ab4295be1563452dce3b0e66182d26d7320152276ed1962160cd8f7307f60f",
+   "bytes": 2309,
+   "from": "docs/jobs/todo/w-n17r-astra-review-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n17r-execution-20260920.md",
+   "sha256": "eb98b396dda95191c2a8f2ec263c4fd121c3c8b00d96e7c60642688867447497",
+   "bytes": 13886,
+   "from": "docs/jobs/todo/w-n17r-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n17r-implementation-report-20260920.md",
+   "sha256": "6629e3be6ea51c8dce87f45b8ce857a5456c69cc12ea48e8fdfc765e6b751032",
+   "bytes": 29539,
+   "from": "docs/jobs/todo/w-n17r-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n18-evening-clock-repair-20260921.md",
+   "sha256": "5cd8114672af0ede179900225b0cb929ea75b1283f93579dd35bbead5b384e24",
+   "bytes": 7393,
+   "from": "docs/jobs/todo/w-n18-evening-clock-repair-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n18-execution-20260920.md",
+   "sha256": "39fec31844d625d60119a1739bcda1a3d147ed21c9e2c6ad7eb1f1a5a52773e2",
+   "bytes": 1902,
+   "from": "docs/jobs/todo/w-n18-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n18s-execution-20260920.md",
+   "sha256": "6d460035625630bd159b6c504196141f4b51b4cc6cb64e198828fd3eb6753e66",
+   "bytes": 14171,
+   "from": "docs/jobs/todo/w-n18s-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n18s-implementation-report-20260921.md",
+   "sha256": "badc88559c7a89e96302417a8d78144726261f1fbff35a510206891616d84459",
+   "bytes": 37173,
+   "from": "docs/jobs/todo/w-n18s-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n2-astra-review-20260920.md",
+   "sha256": "22ee7761848c2187af0c3e3d56460071ef07f54e3fea861eb3a6c65d74eea35c",
+   "bytes": 1624,
+   "from": "docs/jobs/todo/w-n2-astra-review-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n2-execution-20260920.md",
+   "sha256": "28188586d2c08bba6fbfc45a3d3d657f11ad0579a4b40b0f54819c3c9613fd89",
+   "bytes": 3297,
+   "from": "docs/jobs/todo/w-n2-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n2-implementation-report-20260920.md",
+   "sha256": "1f3149abd616faea0f1f1893425d4374547b96e25943bfad58d53d0f100f6b82",
+   "bytes": 6254,
+   "from": "docs/jobs/todo/w-n2-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n2r-astra-review-20260920.md",
+   "sha256": "0df60997a7b9cd8c2d3998c35f1c18a641006b5b91b63dcd27caa2722788d4d1",
+   "bytes": 2957,
+   "from": "docs/jobs/todo/w-n2r-astra-review-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n2r-execution-20260920.md",
+   "sha256": "4c307d8734df18c723ce607b7e59a1660e83bd67f2f0ee1dadae5f196d19604a",
+   "bytes": 7118,
+   "from": "docs/jobs/todo/w-n2r-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n2r-implementation-report-20260920.md",
+   "sha256": "0a9b474c737c4bb18e9ce46ab9bb35953a750fdf4dc1f86732de89d7cbf6d9b8",
+   "bytes": 7391,
+   "from": "docs/jobs/todo/w-n2r-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n7s9-astra-review-20260920.md",
+   "sha256": "91b79c4eadd469c8f51960a40000c94b17afc8446ab2c238cee16bd27ed5b4b6",
+   "bytes": 3762,
+   "from": "docs/jobs/todo/w-n7s9-astra-review-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n7s9-o-execution-20260921.md",
+   "sha256": "261eeecac6552c1455af02875e1112768ac39392a04660855d1d898c7519d5a6",
+   "bytes": 5551,
+   "from": "docs/jobs/todo/w-n7s9-o-execution-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n7s9-o-implementation-report-20260921.md",
+   "sha256": "d4bd917bdbab5d8e6b75665538c465bcfa65fd2e950a5d5db8f37a6cf013731b",
+   "bytes": 8327,
+   "from": "docs/jobs/todo/w-n7s9-o-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n7s9-stage2-execution-20260920.md",
+   "sha256": "e086a85ce6f1ba72da4e37a6335e1b660003c0999d5017a8995dee1f4d34636d",
+   "bytes": 17056,
+   "from": "docs/jobs/todo/w-n7s9-stage2-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n7s9-stage2-implementation-report-20260921.md",
+   "sha256": "a93dd38f0f38577734a039b66e0f2cfb85b7cf5455fe27e9406914fd456595e3",
+   "bytes": 41516,
+   "from": "docs/jobs/todo/w-n7s9-stage2-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n9i-investigation-20260920.md",
+   "sha256": "6c5872f5788c84ec8fc1b4c5b88a7b74de33d2fd3a13807f6529776793ac77e7",
+   "bytes": 5781,
+   "from": "docs/jobs/todo/w-n9i-investigation-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-n9i-report-gemini-20260920.md",
+   "sha256": "fca4df29b723ddf61d3485900d13db887e8cda02936685e14194bbf380fe7f15",
+   "bytes": 13481,
+   "from": "docs/jobs/todo/w-n9i-report-gemini-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r01-astra-review-20260920.md",
+   "sha256": "f4159dd4896dee17f596647e9431087f4da0cf3bb789d9dd140253ccb352052a",
+   "bytes": 1841,
+   "from": "docs/jobs/todo/w-r01-astra-review-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r01-execution-20260920.md",
+   "sha256": "cd663ffec37f6f36d34ae491c06eec70bab4d87552e3c950320f793931e9325b",
+   "bytes": 6014,
+   "from": "docs/jobs/todo/w-r01-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r01-implementation-report-20260920.md",
+   "sha256": "51c6f90ca2752a5ead84400607e82507e29abb5ebe8603a67b1e51cea59b104b",
+   "bytes": 7494,
+   "from": "docs/jobs/todo/w-r01-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r01b-execution-20260920.md",
+   "sha256": "a94a46f54214fc1d116be848ed454aa3b68c7c340d948a4fecbcc664c8a0996d",
+   "bytes": 2909,
+   "from": "docs/jobs/todo/w-r01b-execution-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r01b-implementation-report-20260920.md",
+   "sha256": "b77972905eee5245d4a605b65dcb41763c0e0863e1f3f333804c9790828e2b71",
+   "bytes": 3904,
+   "from": "docs/jobs/todo/w-r01b-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r01d-implementation-report-20260920.md",
+   "sha256": "cd520f8213edec65a745361b30002b64e59cc3febe13e25002e96a5836b26a8f",
+   "bytes": 14237,
+   "from": "docs/jobs/todo/w-r01d-implementation-report-20260920.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r02-triage-20260921.md",
+   "sha256": "e2017c5d000febb866c7c78d2fedb6da588afc38dd2cb6272eb96b5a66ff6c91",
+   "bytes": 3295,
+   "from": "docs/jobs/todo/w-r02-triage-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r03-execution-20260921.md",
+   "sha256": "81adbfadaff8778a49a39f9ffbe3bbff2341686c167f6a7fb8b7f6cddb97d96a",
+   "bytes": 5451,
+   "from": "docs/jobs/todo/w-r03-execution-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r03-implementation-report-20260921.md",
+   "sha256": "1ebdc965504e4e8aa57baba37c0a28e98d9e7d5ec66e6c64b30657f744020e68",
+   "bytes": 11049,
+   "from": "docs/jobs/todo/w-r03-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r04-astra-review-b-20260921.md",
+   "sha256": "d75a5220cba70dc45798692be35ef31410b4909317d8938abd5fa07e2f05509f",
+   "bytes": 12870,
+   "from": "docs/jobs/todo/w-r04-astra-review-b-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r04-execution-20260921.md",
+   "sha256": "43bd3adab375290e5cecf15d79ebc4523c93aecc5a1432bc6cc1e37bd91cbbcd",
+   "bytes": 8190,
+   "from": "docs/jobs/todo/w-r04-execution-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r04-implementation-report-20260921.md",
+   "sha256": "d43733a774bc7d39c885d5a9a33917296798b3dad0169fbe9a599c4df66b0617",
+   "bytes": 23941,
+   "from": "docs/jobs/todo/w-r04-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r05-execution-20260921.md",
+   "sha256": "68aff2a55e79282bed58946319a5222aea46c4e29d5b36c59e4ffd8ae51a0529",
+   "bytes": 4858,
+   "from": "docs/jobs/todo/w-r05-execution-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "w-r05-implementation-report-20260921.md",
+   "sha256": "8aea7566c7b9bc634a90a8b0b278ca1f0174548834a41eaa22498fb802383402",
+   "bytes": 17930,
+   "from": "docs/jobs/todo/w-r05-implementation-report-20260921.md",
+   "closed_reason": "3주 계획 W-* 작업 — 통합 1~4차(9/21~9/23)로 main 반영·검수 종결(three-week-remediation-plan §11)"
+  },
+  {
+   "file": "n9-startup-error-analysis-20260913.md",
+   "sha256": "4fb261241a28184b07aec4411add67d890ab79e4882d1a7176d3c713a70f2ca3",
+   "bytes": 14367,
+   "from": "docs/jobs/todo/n9-startup-error-analysis-20260913.md",
+   "closed_reason": "N9 기동 오류 판정 종결(운영 조건 재정의, W-N9I)"
+  },
+  {
+   "file": "n9-connect-stagger-followup-20260913.md",
+   "sha256": "17f2f5c847e2aa61888753544a403a3724f0eb7f7c47c6cbdca1107beb0ff4af",
+   "bytes": 6097,
+   "from": "docs/jobs/todo/n9-connect-stagger-followup-20260913.md",
+   "closed_reason": "N9 기동 오류 판정 종결(운영 조건 재정의, W-N9I)"
+  },
+  {
+   "file": "execution-status-20260909.md",
+   "sha256": "79244bcf4da03899cf848a01e868f4f26a935e79b2afca0c740c350a5c03bfe9",
+   "bytes": 49182,
+   "from": "docs/jobs/todo/execution-status-20260909.md",
+   "closed_reason": "9/9~9/13 실행 현황 — 3주 계획 §11·todo-closeout 캠페인이 대체"
+  },
+  {
+   "file": "resume-plan-20260926.md",
+   "sha256": "9c8b4955cbc9d3cc290632edb3665aa9784ffcf1634b2e0822a80aa9e6071ab4",
+   "bytes": 6987,
+   "from": "docs/jobs/todo/resume-plan-20260926.md",
+   "closed_reason": "4차 통합·M2 이관 완료(9/23)로 종결, 잔여는 todo-closeout-campaign §A #20"
+  },
+  {
+   "file": "feed-keypool-plan-draft-20260923.md",
+   "sha256": "6d88e1cccbf18d1d9df6d6d7cab276f56e776003d6a8f1dee6a1bd1cdcb7182d",
+   "bytes": 8428,
+   "from": "docs/jobs/todo/feed-keypool-plan-draft-20260923.md",
+   "closed_reason": "v2 정본(feed-keypool-plan-20260923.md)이 대체"
+  }
+ ]
+}

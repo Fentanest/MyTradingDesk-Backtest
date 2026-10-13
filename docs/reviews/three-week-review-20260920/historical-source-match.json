@@ -1,0 +1,44 @@
+[
+  {
+    "unit": "n16a0",
+    "path": "apps/open-trading-api/ls-market-feed/observation.go",
+    "head_matches_frozen": true,
+    "candidate_matches_frozen": false
+  },
+  {
+    "unit": "n16a0",
+    "path": "apps/open-trading-api/ls-market-feed/observation_test.go",
+    "head_matches_frozen": true,
+    "candidate_matches_frozen": false
+  },
+  {
+    "unit": "n16a0",
+    "path": "apps/open-trading-api/ls-market-feed/testdata/observation/ls-frames.json",
+    "head_matches_frozen": true,
+    "candidate_matches_frozen": true
+  },
+  {
+    "unit": "n16a0",
+    "path": "apps/open-trading-api/ls-market-feed/candles.go",
+    "head_matches_frozen": true,
+    "candidate_matches_frozen": false
+  },
+  {
+    "unit": "n16a0",
+    "path": "apps/open-trading-api/ls-market-feed/redisbus.go",
+    "head_matches_frozen": true,
+    "candidate_matches_frozen": false
+  },
+  {
+    "unit": "n16a0",
+    "path": "apps/open-trading-api/ls-market-feed/wsmanager.go",
+    "head_matches_frozen": true,
+    "candidate_matches_frozen": false
+  },
+  {
+    "unit": "n16a0",
+    "path": "apps/open-trading-api/ls-market-feed/main.go",
+    "head_matches_frozen": true,
+    "candidate_matches_frozen": false
+  }
+]

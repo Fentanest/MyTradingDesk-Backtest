@@ -1,0 +1,146 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 VWAP 수렴 돌파"
+  description: "15분봉에서 VWAP 위 박스 수렴이 진행된 뒤 상단 돌파와 거래량 확장이 함께 나올 때 진입하는 intraday 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - vwap
+    - compression
+    - breakout
+    - volume
+
+strategy:
+  id: vwap_compression_breakout_15m
+  category: intraday
+
+  params:
+    compression_window_bars:
+      default: 4
+      min: 2
+      max: 20
+      type: int
+      description: "현재 수렴 박스를 볼 최근 15분봉 개수"
+    baseline_window_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "수렴 전 평소 박스 폭과 비교할 직전 15분봉 개수"
+    compression_threshold:
+      default: 0.6
+      min: 0.2
+      max: 1.0
+      step: 0.05
+      type: float
+      description: "최근 박스 폭이 직전 박스 폭 대비 이 비율 이하일 때 수렴으로 봅니다"
+    breakout_lookback_bars:
+      default: 4
+      min: 2
+      max: 20
+      type: int
+      description: "상단 돌파 기준이 되는 최근 박스 고가 탐색 봉 수"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "돌파 직전까지 비교할 평균 거래량 계산 기간"
+    volume_threshold:
+      default: 1.5
+      min: 1.05
+      max: 5.0
+      step: 0.05
+      type: float
+      description: "평균 대비 이 배수 이상이어야 돌파에 거래량이 붙었다고 봅니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 1000
+        allow_entry_before_hhmm: 1430
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: vwap
+      alias: intraday_vwap
+      params:
+        period: 14
+    - id: range_compression
+      alias: compression
+      params:
+        window_bars: $compression_window_bars
+        baseline_window_bars: $baseline_window_bars
+        offset_bars: 1
+    - id: highest_high
+      alias: compression_high
+      params:
+        lookback_bars: $breakout_lookback_bars
+        offset_bars: 1
+    - id: lowest_low
+      alias: compression_low
+      params:
+        lookback_bars: $breakout_lookback_bars
+        offset_bars: 1
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: greater_than
+        compare_to: intraday_vwap
+      - indicator: compression
+        operator: less_than
+        value: $compression_threshold
+      - indicator: close
+        operator: cross_above
+        compare_to: compression_high
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: intraday_vwap
+      - indicator: close
+        operator: cross_below
+        compare_to: compression_low
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.5
+  trailing_stop:
+    enabled: true
+    percent: 2.4
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "10:00"
+    allow_entry_before_hhmm: "14:30"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "수렴 돌파는 장중 박스가 충분히 만들어진 뒤가 유리해서, 장 시작 직후보다 오전 후반 이후 구간을 권장합니다."

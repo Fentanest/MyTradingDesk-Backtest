@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import React from "react";
+import fs from "node:fs";
+import ts from "typescript";
+import { renderToStaticMarkup } from "react-dom/server";
+import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
+import { coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
+
+const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
+const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
+
+test("N7S9 additive v3 preserves unavailable ECTL and 100-percent incomplete US", () => {
+  const decoded = decodeIngestionObservability(envelope());
+  assert.equal(observationPresentation(decoded.ectl).complete, false);
+  assert.equal(observationPresentation(decoded.us_incremental).complete, false);
+  assert.equal(observationPresentation(decoded.kr_incremental).complete, true);
+  assert.equal(observationPresentation(decoded.ectl).coverage, "—");
+});
+test("KR calendar wait map reaches the status label without changing coverage counts", () => {
+  const wait = { krx: { since_target_date: "2026-09-04", open_days: 2 } };
+  const decoded = decodeIngestionObservability(envelope(block({ calendar_wait: wait, reason: "calendar_wait_stalled", coverage_state: "blocked", coverage_complete: false, reported_coverage_complete: false, blocker_count: 1 })));
+  assert.equal(decoded.kr_incremental.status, "ok");
+  assert.equal(observationPresentation(decoded.kr_incremental).label, "달력 확정 대기 2일");
+  assert.equal(observationPresentation(decoded.kr_incremental).complete, false);
+  const firstDay = decodeIngestionObservability(envelope(block({ calendar_wait: { krx: { since_target_date: "2026-09-04", open_days: 0 } } })));
+  assert.equal(observationPresentation(firstDay.kr_incremental).label, "달력 확정 대기 0일");
+  assert.equal(observationPresentation(firstDay.kr_incremental).complete, false);
+  const invalid = decodeIngestionObservability(envelope(block({ calendar_wait: { krx: { since_target_date: "bad", open_days: -1 } } })));
+  assert.equal(invalid.kr_incremental.status, "protocol_error");
+});
+test("N7S9 missing types, unknown enums and one failed campaign stay isolated", () => {
+  for (const extra of [{ coverage_complete: undefined }, { total: -1 }, { coverage_state: "guessed" }, { source_updated_at: "2026-09-04T00:00:00" }]) {
+    const decoded = decodeIngestionObservability(envelope(block(extra)));
+    assert.equal(decoded.kr_incremental.status, "protocol_error");
+    assert.equal(decoded.ectl.status, "ok");
+    assert.equal(decoded.us_incremental.status, "ok");
+  }
+  assert.equal(decodeIngestionObservability(envelope(block({ harmless_extra: true }))).kr_incremental.status, "ok");
+  assert.equal(decodeIngestionObservability({ schema_version: 2 }).ectl.status, "unsupported");
+  const old = decodeIngestionObservability({ schema_version: 2, queue: { processing_rate_percent: 100 }, coverage: { r1: { rows: 0 } } });
+  assert.equal(observationPresentation(old.ectl).processing, "100.0%");
+  assert.equal(observationPresentation(old.ectl).complete, false);
+  assert.equal(decodeIngestionObservability({ schema_version: 4 }).ectl.status, "unsupported_version");
+});
+test("N7S9 decoder to shared component suppresses completion for stale, blocked and unknown", () => {
+  for (const extra of [{ projection_stale: true }, { degraded_reason: "checkpoint_io_error" }, { blocker_count: 1 }, { reported_coverage_complete: false }, { availability: "invalid" }]) {
+    const decoded = decodeIngestionObservability(envelope(block(extra)));
+    assert.equal(observationPresentation(decoded.kr_incremental).complete, false);
+    const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decoded, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
+    assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 0);
+  }
+  const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decodeIngestionObservability(envelope()), freshness: { receivedAtMs: performance.now(), readFailed: false } }));
+  assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 1);
+  assert.match(html, /이 캠페인이 기록한 완전성/);
+  assert.match(html, /2026-09-04/);
+});
+
+test("N7S9 detail decoder rejects missing durable accounting and unknown states", () => {
+  const row = { row_id: "r1", request_id: "r1", key: { asset: "equity_kr", market: "krx", symbol: "005930", timeframe: "D" }, state: "failed", durable_rows_written: 0, request_source: "user_registration", source: "ls", attempt: 1, last_timestamp: null, created_at: "2026-09-04T00:00:00Z", updated_at: "2026-09-04T00:00:00Z", last_error_class: "request-specific-class", last_error_summary: "Request processing failed; inspect private diagnostics" };
+  const page = { schema_version: 1, population: "retained_request_history", owner: "ectl", snapshot_id: "one", observed_at: "2026-09-04T00:00:00Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
+  assert.equal(decodeObservationPage(page, "ectl").rows.length, 1);
+  for (const changed of [{ ...row, state: "guessed" }, { ...row, durable_rows_written: undefined }]) assert.throws(() => decodeObservationPage({ ...page, rows: [changed] }, "ectl"), /protocol_error/);
+  assert.throws(() => decodeObservationPage({ ...page, returned_count: 2 }, "ectl"), /protocol_error/);
+});
+
+test("N7S9 actual panel refresh failure and recovery preserve facts and revoke badges", async t => {
+  let now = 1_000;
+  t.mock.method(performance, "now", () => now);
+  for (const [name, file, getter, errorSetter] of [
+    ["candle", "markets/CandleIngestionPanel.tsx", "getIngestionSummary", "setError"],
+    ["system", "system/SystemStatusPanel.tsx", "getSystemStatus", "setReadError"],
+  ]) {
+    const source = fs.readFileSync(new URL(`../../components/${file}`, import.meta.url), "utf8");
+    const anchor = "const refresh = useCallback(";
+    const start = source.indexOf(anchor) + anchor.length;
+    const end = source.indexOf("}, []);", start) + 1;
+    assert.ok(start >= anchor.length && end > start, "actual refresh selected");
+    const js = ts.transpile(`const extracted = ${source.slice(start, end)};`, { target: ts.ScriptTarget.ES2022 }).replace(/^const extracted = /, "return ");
+    let status: unknown;
+    let freshness = { receivedAtMs: null as number | null, readFailed: false };
+    let failure = false;
+    let error = "";
+    const refresh = new Function(getter, "setStatus", errorSetter, "messageOf", "setObservationFreshness", js)(
+      async () => { if (failure) throw Error("transport outage"); return name === "candle" ? decodeIngestionObservability(envelope()) : { ingestion_observability: envelope().ingestion_observability }; },
+      (value: unknown) => { status = value; },
+      (value: string) => { error = value; },
+      (cause: Error) => cause.message,
+      (value: typeof freshness | ((previous: typeof freshness) => typeof freshness)) => { freshness = typeof value === "function" ? value(freshness) : value; },
+    );
+    const view = () => name === "candle" ? status as ReturnType<typeof decodeIngestionObservability> : decodeIngestionObservability((status as { ingestion_observability: unknown }).ingestion_observability, true);
+    const green = () => (renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: view(), freshness })).match(/data-coverage-complete="true"/g) ?? []).length;
+    now = 1_000;
+    await refresh();
+    assert.equal(green(), 1, `${name} initial`);
+    const retained = JSON.stringify(status);
+    failure = true;
+    await refresh();
+    assert.equal(green(), 0, `${name} immediate transport failure`);
+    assert.equal(JSON.stringify(status), retained, "counts and original timestamps unchanged");
+    assert.equal(freshness.receivedAtMs, 1_000);
+    assert.equal(error, "transport outage");
+    failure = false;
+    now = 2_000;
+    await refresh();
+    assert.equal(green(), 1, `${name} successful refresh recovers`);
+    assert.equal(error, "");
+    assert.equal(freshness.receivedAtMs, 2_000);
+    const wall = t.mock.method(Date, "now", () => -99_999_999);
+    now = 17_000;
+    assert.equal(green(), 0, `${name} server age plus monotonic elapsed expires despite wall-clock rollback`);
+    wall.mock.restore();
+    assert.equal(JSON.stringify(status), retained);
+    t.diagnostic(`${name}: failure green=0; recovery green=1; monotonic age 15001ms green=0; facts unchanged`);
+  }
+});
+
+test("N7S9 page producer fields are required with owner-specific nullable errors", () => {
+  const coordinate = { row_id: "synthetic-row", owner: "kr_incremental", snapshot_campaign_id: "current", origin_campaign_id: "origin", asset: "equity", market: "kr", venue: "krx", symbol: "069500", timeframe: "D", bucket_id: "D:2026-09-09", execution_state: "settled", coverage_state: "complete_kis", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 1, kis: 1 }, attempts_scope: "current_persisted_retry_cycle", source: "kis", source_reason: null, proof_ids: ["one", "two"], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: null, last_error_summary: null };
+  const request = { row_id: "r1", request_id: "r1", key: { asset: "equity_kr", market: "krx", symbol: "005930", timeframe: "D" }, request_source: "user_registration", source: "ls", state: "failed", attempt: 1, durable_rows_written: 0, last_timestamp: null, created_at: "2026-09-04T00:00:00Z", updated_at: "2026-09-04T00:00:00Z", last_error_class: "request-specific-class", last_error_summary: "Request processing failed; inspect private diagnostics" };
+  for (const [owner, row] of [["kr_incremental", coordinate], ["ectl", request]] as const) {
+    const page = { schema_version: 1, population: owner === "ectl" ? "retained_request_history" : "retained_coordinate_states", owner, snapshot_id: "snapshot", observed_at: "2026-09-09T01:00:00Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
+    assert.equal(decodeObservationPage(page, owner).rows.length, 1);
+    for (const key of Object.keys(row)) {
+      const changed: Record<string, unknown> = { ...row };
+      delete changed[key];
+      assert.throws(() => decodeObservationPage({ ...page, rows: [changed] }, owner), /protocol_error/, `${owner} requires ${key}`);
+    }
+    assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, last_error_summary: 1 }] }, owner), /protocol_error/);
+    assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: 1 }] }, owner), /protocol_error/);
+    assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: "unknown-error-enum", last_error_summary: null }] }, owner), /protocol_error/);
+    if (owner === "kr_incremental") {
+      assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: "unknown-error-enum", last_error_summary: "Unknown" }] }, owner), /protocol_error/);
+      for (const value of ["none", "recovery_conflict", "basis_mismatch", "provider_global", "provider_response_invalid", "provider_transient", "nonpositive_price", "provider_empty", "integrity_rejected", "fallback_unsupported", "retry_exhausted"]) {
+        assert.equal(decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: value, last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" }] }, owner).rows.length, 1);
+      }
+      assert.equal(decodeObservationPage({ ...page, total: 2, returned_count: 2, rows: [row, { ...row, row_id: "credential-row", last_error_class: "credential_unavailable", last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" }] }, owner).rows.length, 2);
+      assert.equal(decodeObservationPage({ ...page, rows: [{ ...row, source: null, source_reason: "not_recorded" }] }, owner).rows.length, 1);
+    }
+  }
+});
+
+test("KR generation busy summary and coordinate decode together", () => {
+  const summary = decodeIngestionObservability(envelope(block({ coverage_state: "reported_incomplete", coverage_complete: false, reported_coverage_complete: false, blocker_count: 1 })));
+  assert.equal(summary.kr_incremental.status, "ok");
+  const row = { row_id: "synthetic-busy", owner: "kr_incremental", snapshot_campaign_id: "campaign-current", origin_campaign_id: "campaign-current", asset: "equity", market: "kr", venue: "krx", symbol: "000002", timeframe: "D", bucket_id: "D:2026-09-04", execution_state: "settled", coverage_state: "missing_retryable", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 0, kis: 0 }, attempts_scope: "current_persisted_retry_cycle", source: null, source_reason: "not_recorded", proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "generation_busy", last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" };
+  const page = { schema_version: 1, population: "retained_coordinate_states", owner: "kr_incremental", snapshot_id: "kr-busy", observed_at: "2026-09-05T07:10:30Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
+  assert.deepEqual(decodeObservationPage(page, "kr_incremental").rows[0], row);
+});
+
+test("KR label unverified hold summary and coordinate decode together", () => {
+  const summary = decodeIngestionObservability(envelope(block({ coverage_state: "reported_incomplete", coverage_complete: false, reported_coverage_complete: false, blocker_count: 1 })));
+  assert.equal(summary.kr_incremental.status, "ok");
+  const row = { row_id: "synthetic-held", owner: "kr_incremental", snapshot_campaign_id: "campaign-current", origin_campaign_id: "campaign-current", asset: "equity", market: "kr", venue: "krx", symbol: "000002", timeframe: "D", bucket_id: "D:2026-09-04", execution_state: "settled", coverage_state: "missing_retryable", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 0, kis: 1 }, attempts_scope: "current_persisted_retry_cycle", source: "kis", source_reason: null, proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "label_unverified", last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" };
+  const page = { schema_version: 1, population: "retained_coordinate_states", owner: "kr_incremental", snapshot_id: "kr-held", observed_at: "2026-09-05T07:10:30Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
+  assert.deepEqual(decodeObservationPage(page, "kr_incremental").rows[0], row);
+  assert.equal(coordinateStateLabel(row.last_error_class), "라벨 미확인 보류");
+});
+
+test("N7S9 all-Failed fixture satisfies contract §2.1 expectations", () => {
+  const allFailedStatus = {
+    schema_version: 3,
+    consumer_store_miss_cohort: {
+      total: 2,
+      terminal: 2,
+      complete: true,
+      terminal_complete: true,
+      coverage_complete: false,
+      coverage_state: "unavailable",
+      coverage_rate_percent: null,
+      reason: "expected_bucket_evidence_not_projected",
+    },
+    integrity_recollection_cohort: {
+      total: 1,
+      terminal: 1,
+      complete: true,
+      terminal_complete: true,
+      coverage_complete: false,
+      coverage_state: "unavailable",
+      coverage_rate_percent: null,
+      reason: "expected_bucket_evidence_not_projected",
+    },
+    queue: {
+      total: 3,
+      terminal: 3,
+      processing_rate_percent: 100,
+    },
+    ingestion_observability: {
+      schema_version: 1,
+      ectl: block({
+        authority: "ectl_request_ledger",
+        scope: "retained_request_history",
+        unit: "request",
+        market_timezone: null,
+        evidence_level: "request_state_reported",
+        coverage_state: "unavailable",
+        coverage_complete: false,
+        reported_coverage_complete: null,
+        coverage_rate_percent: null,
+        reason: "expected_bucket_evidence_not_projected",
+        terminal_complete: true,
+        processing_rate_percent: 100,
+      }),
+      kr_incremental: block({
+        coverage_state: "unavailable",
+        coverage_complete: false,
+        coverage_rate_percent: null,
+      }),
+      us_incremental: block({
+        authority: "us_update_checkpoint",
+        scope: "frozen_run_with_retained_isolation",
+        unit: "planned_leg",
+        market_timezone: "America/New_York",
+        coverage_state: "unavailable",
+        coverage_complete: false,
+        coverage_rate_percent: null,
+      }),
+    },
+  };
+  const decoded = decodeIngestionObservability(allFailedStatus);
+  assert.equal(allFailedStatus.consumer_store_miss_cohort.complete, true);
+  assert.equal(allFailedStatus.consumer_store_miss_cohort.terminal_complete, true);
+  assert.equal(allFailedStatus.consumer_store_miss_cohort.coverage_complete, false);
+  assert.equal(allFailedStatus.consumer_store_miss_cohort.coverage_state, "unavailable");
+  assert.equal(decoded.ectl.status, "ok");
+  const ectlView = observationPresentation(decoded.ectl);
+  assert.equal(ectlView.complete, false);
+  assert.equal(ectlView.processing, "100.0%");
+  assert.equal(ectlView.coverage, "—");
+});
+
+test("N15 supply unavailable US retained coordinate decodes without completing coverage", () => {
+  const row = { row_id: "synthetic-us", owner: "us_incremental", snapshot_campaign_id: "current", origin_campaign_id: "origin", asset: "equity", market: "us", venue: "regular", symbol: "AAPL", timeframe: "D", bucket_id: "D:2026-09-04", execution_state: "settled", coverage_state: "supply_unavailable", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 1, kis: 0 }, attempts_scope: "current_persisted_retry_cycle", source: "ls", source_reason: null, proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "supply_unavailable", last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" };
+  const page = { schema_version: 1, population: "retained_coordinate_states", owner: "us_incremental", snapshot_id: "us-1", observed_at: "2026-09-04T00:00:00Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
+  assert.deepEqual(decodeObservationPage(page, "us_incremental").rows[0], row);
+  assert.equal(coordinateStateLabel(row.coverage_state), "공급 부재");
+  assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, coverage_state: "unknown" }] }, "us_incremental"), /protocol_error/);
+  const us = decodeIngestionObservability(envelope()).us_incremental;
+  assert.equal(observationPresentation(us).complete, false);
+});
+
+
+test("CAL0i period owner preserves independent US coverage", () => {
+  const original = envelope();
+  const period = original.ingestion_observability.us_incremental;
+  const decoded = decodeIngestionObservability({ ...original, ingestion_observability: { ...original.ingestion_observability, us_period_incremental: period } });
+  assert.equal(decoded.us_period_incremental.status, "ok");
+  assert.equal(observationPresentation(decoded.us_period_incremental).complete, false);
+  assert.equal(decoded.us_incremental.status, "ok");
+});

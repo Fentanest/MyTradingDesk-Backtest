@@ -1,0 +1,101 @@
+{
+  "schema_version": 1,
+  "retrieved_at_kst": "2026-08-28T08:30:00+09:00",
+  "source": {
+    "provider": "KRX Open API",
+    "endpoint": "https://data-dbg.krx.co.kr/svc/apis/sto/ksq_bydd_trd",
+    "authorization": "AUTH_KEY header (secret not stored)",
+    "query_days": [
+      "20260713",
+      "20260714",
+      "20260715",
+      "20260724",
+      "20260727",
+      "20260728"
+    ]
+  },
+  "tasks": [
+    {
+      "key": "299900:2026-07-28",
+      "code": "299900",
+      "name": "위지윅스튜디오",
+      "day": "2026-07-28",
+      "official_present": true,
+      "official_volume": 0,
+      "official_ohlc": [0, 0, 0, 233],
+      "disposition": "preserved_no_trade"
+    },
+    {
+      "key": "467930:2026-07-13",
+      "code": "467930",
+      "name": "IBKS제23호스팩",
+      "day": "2026-07-13",
+      "official_present": true,
+      "official_volume": 13123,
+      "official_ohlc": [2105, 2110, 2105, 2105],
+      "disposition": "repair_required"
+    },
+    {
+      "key": "467930:2026-07-14",
+      "code": "467930",
+      "name": "IBKS제23호스팩",
+      "day": "2026-07-14",
+      "official_present": true,
+      "official_volume": 22739,
+      "official_ohlc": [2110, 2110, 2105, 2105],
+      "disposition": "repair_required"
+    },
+    {
+      "key": "467930:2026-07-28",
+      "code": "467930",
+      "name": "IBKS제23호스팩",
+      "day": "2026-07-28",
+      "official_present": false,
+      "official_volume": null,
+      "official_ohlc": null,
+      "last_official_day": "2026-07-27",
+      "last_official_volume": 77504,
+      "disposition": "preserved_outside_lifecycle"
+    },
+    {
+      "key": "469880:2026-07-13",
+      "code": "469880",
+      "name": "하나30호스팩",
+      "day": "2026-07-13",
+      "official_present": true,
+      "official_volume": 127927,
+      "official_ohlc": [2110, 2115, 2105, 2110],
+      "disposition": "repair_required"
+    },
+    {
+      "key": "469880:2026-07-14",
+      "code": "469880",
+      "name": "하나30호스팩",
+      "day": "2026-07-14",
+      "official_present": true,
+      "official_volume": 194672,
+      "official_ohlc": [2110, 2115, 2110, 2110],
+      "disposition": "repair_required"
+    },
+    {
+      "key": "469880:2026-07-15",
+      "code": "469880",
+      "name": "하나30호스팩",
+      "day": "2026-07-15",
+      "official_present": true,
+      "official_volume": 58007,
+      "official_ohlc": [2110, 2115, 2110, 2110],
+      "disposition": "repair_required"
+    },
+    {
+      "key": "469880:2026-07-28",
+      "code": "469880",
+      "name": "하나30호스팩",
+      "day": "2026-07-28",
+      "official_present": true,
+      "official_volume": 45484,
+      "official_ohlc": [2110, 2110, 2110, 2110],
+      "disposition": "repair_required"
+    }
+  ]
+}

@@ -1,0 +1,430 @@
+//! M2 new-reader verification shares a bounded transient budget; old authority is unchanged.
+//! A locally matching receipt cannot replace exact raw/proof/row verification.
+//! N7-D immutable row proofs, reusing N1's provider-raw storage without changing
+//! its layout or retention. Capture is scoped to one writer's fetch+merge future;
+//! a process-global OHLCV lookup was rejected because it mixes symbols/venues.
+//! Final proof contains content hashes, never the self-referential final row hash.
+//! Post-commit accounting lives in a separate immutable settlement document.
+//! The pre-existing Toss yield adapter retains unattributed compatibility rows;
+//! extending the LS/KIS enum or disabling unrelated history was rejected.
+
+use crate::{
+    candle::Candle,
+    candle_csv::{sha, Row},
+    candle_ingestion::ProviderProof,
+};
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    cell::RefCell,
+    future::Future,
+    path::{Path, PathBuf},
+};
+
+tokio::task_local! { static CAPTURE: RefCell<Vec<ProviderProof>>; }
+
+pub async fn scope<T>(future: impl Future<Output = T>) -> T {
+    CAPTURE.scope(RefCell::new(Vec::new()), future).await
+}
+pub fn capture(proof: ProviderProof) {
+    let _ = CAPTURE.try_with(|pages| pages.borrow_mut().push(proof));
+}
+pub fn active() -> bool {
+    CAPTURE.try_with(|_| ()).is_ok()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Proof {
+    pub schema_version: u32,
+    pub coordinate: String,
+    pub source: String,
+    pub price_basis: String,
+    pub provider_proofs: Vec<ProviderProof>,
+    pub row_content_hashes: Vec<String>,
+}
+
+pub fn path(root: &str, id: &str) -> PathBuf {
+    Path::new(root)
+        .join("candle-ingestion/row-proofs")
+        .join(format!("{id}.json"))
+}
+
+/// Publish once, refuse different contents. Same-directory hard-link publishes a
+/// fully synced inode without overwriting a concurrent publisher's final proof.
+pub fn immutable(path: &Path, bytes: &str) -> Result<()> {
+    if path.exists() {
+        if std::fs::read(path)? != bytes.as_bytes() {
+            bail!("immutable evidence collision: {}", path.display());
+        }
+        std::fs::File::open(path)?.sync_all()?;
+        return crate::backfill_util::sync_parent(path);
+    }
+    crate::candle_wal::create_parent(path)?;
+    let tmp = path.with_extension(format!("{}.tmp", crate::candle_wal::tx_id()));
+    crate::candle_wal::write_synced(&tmp, bytes.as_bytes())?;
+    match std::fs::hard_link(&tmp, path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::read(path)? != bytes.as_bytes() {
+                bail!("immutable evidence collision");
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    std::fs::remove_file(tmp)?;
+    crate::backfill_util::sync_parent(path)
+}
+
+pub fn attribute(
+    root: &str,
+    coordinate: &str,
+    candles: &[Candle],
+    period: &str,
+) -> Result<Vec<Row>> {
+    let pages = CAPTURE.try_with(|p| p.borrow().clone()).unwrap_or_default();
+    if pages.is_empty() {
+        return Ok(candles.iter().copied().map(Row::legacy).collect());
+    }
+    attribute_with(root, coordinate, candles, period, pages)
+}
+
+pub fn attribute_with(
+    root: &str,
+    coordinate: &str,
+    candles: &[Candle],
+    period: &str,
+    mut pages: Vec<ProviderProof>,
+) -> Result<Vec<Row>> {
+    let source = pages
+        .first()
+        .map(|p| p.provider.as_str())
+        .unwrap_or("")
+        .to_string();
+    // The existing Toss yield adapter is outside the LS/KIS source enum. Keep
+    // its legacy unattributed representation and immutable provider evidence;
+    // disabling that unrelated reader's history or inventing LS attribution
+    // would be a regression. It cannot satisfy N7-D provenance completeness.
+    if source == "toss"
+        && coordinate.starts_with("candle-store/bonds/bond_yield_indicator/")
+        && pages
+            .iter()
+            .all(|p| p.provider == "toss" && p.endpoint_tr == "MARKET_INDICATOR_CHART")
+    {
+        for proof in &mut pages {
+            crate::candle_ingestion::persist_provider_proof(root, "wal", proof)?;
+        }
+        return Ok(candles.iter().copied().map(Row::legacy).collect());
+    }
+    if !matches!(source.as_str(), "ls" | "kis") || pages.iter().any(|p| p.provider != source) {
+        bail!("basis_mismatch: mixed or unknown provider");
+    }
+    // These are labels for actual request contracts, not a guessed equivalence
+    // between LS/KIS minute or overseas pricing. Cross-provider mixing below is
+    // permitted for the approved domestic tuple and N7-B HHDFS76240000 only
+    // through the internal MODP=1 handler (official dailyprice sample).
+    let basis = if pages.iter().all(|p| {
+        matches!(
+            p.endpoint_tr.as_str(),
+            "t8451" | "g3204" | "FHKST03010100" | "HHDFS76240000"
+        )
+    }) {
+        "adjusted"
+    } else if crate::candle_store::minute_ncnt(period).is_some() {
+        "provider_intraday"
+    } else {
+        "provider_official"
+    };
+    for proof in &mut pages {
+        crate::candle_ingestion::persist_provider_proof(root, "wal", proof)?;
+        // Existing N1 raw files predate fsync too; make the referenced inode
+        // durable without changing their content-addressed storage contract.
+        let raw = Path::new(root).join(&proof.raw_response_ref);
+        std::fs::File::open(&raw)?.sync_all()?;
+        crate::backfill_util::sync_parent(&raw)?;
+    }
+    let mut rows: Vec<Row> = candles
+        .iter()
+        .copied()
+        .map(|c| {
+            let mut row = Row::legacy(c);
+            row.source = source.clone();
+            row.price_basis = basis.into();
+            row
+        })
+        .collect();
+    let mut hashes: Vec<_> = rows.iter().map(Row::content_hash).collect();
+    hashes.sort();
+    hashes.dedup();
+    let proof = Proof {
+        schema_version: 2,
+        coordinate: coordinate.into(),
+        source,
+        price_basis: basis.into(),
+        provider_proofs: pages,
+        row_content_hashes: hashes,
+    };
+    // Value's object keys are sorted by serde_json (without preserve_order).
+    let encoded = serde_json::to_string(&serde_json::to_value(&proof)?)?;
+    let id = sha(encoded.as_bytes());
+    immutable(&path(root, &id), &encoded)?;
+    for row in &mut rows {
+        row.proof_id = id.clone();
+        row.seal();
+    }
+    Ok(rows)
+}
+
+pub fn verify(root: &str, coordinate: &str, rows: &[Row]) -> Result<()> {
+    verify_impl(root, coordinate, rows, None)
+}
+
+pub(crate) fn verify_with_view(
+    root: &str,
+    coordinate: &str,
+    rows: &[Row],
+    view: &crate::series_ledger_store::ReadView,
+) -> Result<()> {
+    verify_impl(root, coordinate, rows, Some(view))
+}
+
+fn verify_impl(
+    root: &str,
+    coordinate: &str,
+    rows: &[Row],
+    view: Option<&crate::series_ledger_store::ReadView>,
+) -> Result<()> {
+    // New-reader proof caches reserve raw/decoded/string/hash-set capacity in
+    // the same 128MiB budget. Eight serialized bytes per retained input byte is
+    // charged together with explicit JSON container/string overhead before
+    // parsing, not a larger budget or new authority.
+    let mut memory = Vec::new();
+    let mut proofs = std::collections::HashMap::<
+        String,
+        (Proof, String, std::collections::HashSet<String>),
+    >::new();
+    for row in rows {
+        if row.source == "legacy_unattributed" {
+            continue;
+        }
+        let content = row.content_hash();
+        if !proofs.contains_key(&row.proof_id) {
+            let bytes = if let Some(view) = view {
+                let (bytes, ticket) = view.read_authority(&path(root, &row.proof_id), 8)?;
+                memory.push(ticket);
+                memory.push(view.reserve_json_authority(
+                    &bytes,
+                    std::mem::size_of::<Proof>()
+                        + std::mem::size_of::<ProviderProof>()
+                        + 4 * std::mem::size_of::<String>(),
+                )?);
+                bytes
+            } else {
+                std::fs::read(path(root, &row.proof_id))?
+            };
+            let proof: Proof = serde_json::from_slice(&bytes)?;
+            for page in &proof.provider_proofs {
+                let expected = format!("candle-ingestion/provider-raw/{}.json", page.response_hash);
+                if page.raw_response_ref != expected {
+                    bail!("provider raw hash mismatch");
+                }
+                let raw_path = Path::new(root).join(&expected);
+                let raw_hash = if let Some(view) = view {
+                    let (raw, _ticket) = view.read_authority(&raw_path, 1)?;
+                    sha(&raw)
+                } else {
+                    sha(&std::fs::read(&raw_path)?)
+                };
+                if raw_hash != page.response_hash {
+                    bail!("provider raw hash mismatch");
+                }
+            }
+            let contents = proof.row_content_hashes.iter().cloned().collect();
+            proofs.insert(row.proof_id.clone(), (proof, sha(&bytes), contents));
+        }
+        let (proof, proof_sha, contents) = &proofs[&row.proof_id];
+        if !contents.contains(&content) {
+            bail!("row content absent from proof");
+        }
+        if proof_sha != &row.proof_id {
+            bail!("proof_id mismatch");
+        }
+        if row.row_hash != sha(format!("{content}{}", row.proof_id).as_bytes()) {
+            bail!("row_hash mismatch");
+        }
+        if proof.coordinate != coordinate
+            || proof.source != row.source
+            || proof.price_basis != row.price_basis
+        {
+            bail!("proof coordinate/source/basis mismatch");
+        }
+    }
+    Ok(())
+}
+
+pub fn capture_ls(
+    body: &Value,
+    tr: &str,
+    raw: &str,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    at: &str,
+) {
+    if !active()
+        || !matches!(tr, "t8451" | "t8452" | "g3203" | "g3204" | "t1511")
+        || !(200..300).contains(&status)
+    {
+        return;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let code = payload["rsp_cd"].as_str().unwrap_or("");
+    if raw.contains("IGW00201") {
+        return;
+    }
+    let input = body
+        .as_object()
+        .and_then(|b| b.values().next())
+        .unwrap_or(&Value::Null);
+    let cont = headers
+        .get("tr_cont")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    let end = if cont == "N" {
+        Some(crate::candle_ingestion::EndProof::TrContN)
+    } else {
+        None
+    };
+    capture(ProviderProof {
+        provider: "ls".into(),
+        endpoint_tr: tr.into(),
+        request_date_start: input["sdate"].as_str().unwrap_or("").into(),
+        request_date_end: input["edate"].as_str().unwrap_or("").into(),
+        request_hash: sha(serde_json::to_string(body).unwrap_or_default().as_bytes()),
+        response_hash: sha(raw.as_bytes()),
+        raw_response: raw.into(),
+        http_status: status,
+        provider_code: code.into(),
+        provider_message: payload["rsp_msg"].as_str().unwrap_or("").into(),
+        response_at: at.into(),
+        tr_cont: cont.into(),
+        end_proof: end,
+        ..ProviderProof::default()
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn verifier_checks_content_membership_then_proof_then_final_hash() {
+        let root = std::env::temp_dir().join(format!("n7d-proof-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.to_string_lossy();
+        let c = "candle-store/krx/D/005930.csv";
+        let rows = attribute_with(
+            &root,
+            c,
+            &[Candle::new(1788220800, 100.0, 101.0, 99.0, 100.0, 1.0)],
+            "D",
+            vec![ProviderProof {
+                provider: "ls".into(),
+                endpoint_tr: "t8451".into(),
+                raw_response: "{}".into(),
+                response_hash: sha(b"{}"),
+                request_hash: sha(b"fixture"),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        verify(&root, c, &rows).unwrap();
+        let row = &rows[0];
+        assert_eq!(Row::parse(row.encode().trim()).unwrap(), *row);
+        let mut changed = row.clone();
+        changed.candle.volume = 2.0;
+        changed.seal();
+        assert!(verify(&root, c, &[changed])
+            .unwrap_err()
+            .to_string()
+            .contains("content absent"));
+        let mut changed = row.clone();
+        changed.row_hash = "0".repeat(64);
+        assert!(verify(&root, c, &[changed])
+            .unwrap_err()
+            .to_string()
+            .contains("row_hash mismatch"));
+        let file = path(&root, &row.proof_id);
+        let bytes = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{bytes} ")).unwrap();
+        assert!(verify(&root, c, &rows)
+            .unwrap_err()
+            .to_string()
+            .contains("proof_id mismatch"));
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(immutable(&file, "different").is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), bytes);
+        std::fs::remove_dir_all(root.as_ref()).unwrap();
+    }
+    #[test]
+    fn existing_toss_yield_rows_remain_readable_without_claiming_ls_kis_provenance() {
+        let root = std::env::temp_dir().join(format!("n7d-yield-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let rows = attribute_with(
+            &root.to_string_lossy(),
+            "candle-store/bonds/bond_yield_indicator/us/D/US10Y.csv",
+            &[Candle::new(1788220800, 3.0, 3.2, 2.9, 3.1, 0.0)],
+            "D",
+            vec![ProviderProof {
+                provider: "toss".into(),
+                endpoint_tr: "MARKET_INDICATOR_CHART".into(),
+                raw_response: "{}".into(),
+                response_hash: sha(b"{}"),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(rows[0].source, "legacy_unattributed");
+        assert!(rows[0].proof_id.is_empty());
+        assert_eq!(
+            Row::parse(rows[0].encode().trim()).unwrap().candle.close,
+            3.1
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fsync_order_fixture() {
+        let root = std::env::temp_dir().join(format!("n7d-fsync-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.to_string_lossy();
+        let c = "candle-store/krx/D/005930.csv";
+        let rows = attribute_with(
+            &root,
+            c,
+            &[Candle::new(1788220800, 100.0, 101.0, 99.0, 100.0, 1.0)],
+            "D",
+            vec![ProviderProof {
+                provider: "ls".into(),
+                endpoint_tr: "t8451".into(),
+                raw_response: "{}".into(),
+                response_hash: sha(b"{}"),
+                request_hash: sha(b"fixture"),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&*root);
+        crate::candle_wal::merge(
+            &crate::series_ledger_store::legacy_write(&root).unwrap(),
+            &root,
+            &Path::new(root.as_ref()).join(c),
+            rows,
+            "D",
+            crate::candle_wal::MergeMode::Upsert,
+        )
+        .unwrap();
+        println!("fsync fixture root={root}");
+        std::fs::remove_dir_all(root.as_ref()).unwrap();
+    }
+}

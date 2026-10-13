@@ -1,0 +1,74 @@
+import type { RiskManagement } from "@/types/builder";
+import { riskFieldError } from "./yamlNormalization";
+
+/** 계약 1.2 RISK_FIELD_INVALID 경로 → 화면 안내. 판정 자체는 riskFieldError(가져오기와 같은 규칙). */
+const FIELD_HINTS: Record<string, string> = {
+  "trailing_stop.bull_percent": "고점 추적 청산의 강세장 폭은 0 이상이어야 하고, 「강세장 판정」을 켰을 때만 쓸 수 있습니다.",
+  "trailing_stop.activation_profit_pct": "고점 추적 청산의 작동 수익률은 0 이상이어야 합니다.",
+  "profit_protect.activation_profit_pct": "수익 보호의 활성 수익률은 0보다 커야 합니다.",
+  "profit_protect.protect_profit_pct": "수익 보호의 보호 수익률은 0 이상이고 활성 수익률보다 작아야 합니다.",
+  "regime_guard.bull_floor": "강세장 판정의 RSI 하한은 0~100 사이여야 합니다.",
+  "regime_guard.regime_lookback": "강세장 판정의 확인 봉 수는 1 이상의 정수여야 합니다.",
+  "regime_guard.rsi_period": "강세장 판정의 RSI 기간은 1 이상의 정수여야 합니다.",
+  "regime_guard.trend_period": "강세장 판정의 추세 EMA 기간은 1 이상의 정수여야 합니다.",
+  "regime_guard.bull_sell_fraction": "강세장 일반 매도 비율은 0 초과 1 이하여야 합니다.",
+  "max_daily_buys_per_symbol": "종목별 하루 매수 횟수는 1 이상의 정수여야 합니다.",
+};
+
+/**
+ * 빌더 위험 관리 입력의 오류 문구(없으면 빈 배열). `outputRisk` 는 실제로 저장·내보내기될
+ * YAML risk(`buildYamlStrategy(state).risk` — 가져온 문서가 적은 꺼진 블록 값 포함)이며, 가져오기와
+ * 같은 계약 검사를 그대로 돌린다. 꺼진 값을 빼고 검사하지 않는다(그러면 자기 출력을 다시
+ * 가져올 때 거부된다). 1.2 이전에 저장된 빌더 상태에 켜진 채 남은 삭제 규칙도 알린다
+ * — 새 규칙으로 바꿔 주지 않는다.
+ */
+export function riskManagementErrors(risk: RiskManagement, outputRisk: unknown): string[] {
+  const errors: string[] = [];
+  const legacy = risk as unknown as { adaptiveExit?: { enabled?: boolean }; regimeGuard: Record<string, unknown> };
+  if (legacy.adaptiveExit?.enabled === true) {
+    errors.push("「적응형 청산」은 계약 1.2 에서 삭제되었습니다. 고점 추적 청산·수익 보호로 다시 설정하세요 (RISK_LEGACY_KEY_REMOVED: risk.adaptive_exit)");
+  }
+  if (risk.regimeGuard.enabled && "inhibitExitWhenBull" in legacy.regimeGuard) {
+    errors.push("옛 「레짐 가드」(강세 청산 억제)는 계약 1.2 에서 삭제되었습니다. 강세장 판정을 다시 설정하세요 (RISK_LEGACY_KEY_REMOVED: risk.regime_guard.inhibit_exit_when_bull)");
+  }
+  const error = riskFieldError(outputRisk);
+  if (error) {
+    const path = error.replace(/^RISK_FIELD_INVALID: risk\./, "");
+    errors.push(`${FIELD_HINTS[path] ?? "위험 관리 값을 확인하세요."} (${error})`);
+  }
+  return errors;
+}
+
+/** 1.2 에서 삭제된 옛 레짐 가드 하위 키. */
+const LEGACY_REGIME_GUARD_KEYS: readonly string[] = ["inhibitExitWhenBull", "overheatRsi"];
+
+export const LEGACY_RISK_CLEANUP_NOTICE = "1.2 이전 설정 중 사용하지 않던 적응형 청산·옛 레짐 가드 항목을 정리했습니다.";
+export const LEGACY_RISK_ENABLED_CLEANUP_WARNING =
+  "1.2 이전의 적응형 청산·레짐 가드 설정은 워치봇·백테스트에서 실행되지 않던 항목이라 제거했습니다. 필요하면 고점 추적 청산·수익 보호·강세장 판정 카드로 다시 설정하세요.";
+
+/**
+ * 1.2 이전 빌더 상태의 옛 위험 관리 항목을 켜짐과 무관하게 지운다(실행되지 않던 메타데이터라
+ * 실행 의미는 그대로). 옛 하위 키가 있던 켜진 레짐 가드는 옛 가드이므로 끈다 — 새 강세장 판정으로
+ * 저절로 바뀌지 않게. `enabled` 는 켜져 있던 옛 항목이 있었는지(경고 문구 구분용).
+ */
+export function pruneLegacyRisk<T>(risk: T): { risk: T; pruned: boolean; enabled: boolean } {
+  if (!risk || typeof risk !== "object") return { risk, pruned: false, enabled: false };
+  const next = { ...(risk as Record<string, unknown>) };
+  let pruned = false;
+  let enabled = false;
+  if ("adaptiveExit" in next) {
+    enabled ||= (next.adaptiveExit as { enabled?: unknown } | null)?.enabled === true;
+    delete next.adaptiveExit;
+    pruned = true;
+  }
+  const regime = next.regimeGuard as Record<string, unknown> | null | undefined;
+  if (regime && LEGACY_REGIME_GUARD_KEYS.some((key) => key in regime)) {
+    enabled ||= regime.enabled === true;
+    next.regimeGuard = {
+      ...Object.fromEntries(Object.entries(regime).filter(([key]) => !LEGACY_REGIME_GUARD_KEYS.includes(key))),
+      enabled: false,
+    };
+    pruned = true;
+  }
+  return { risk: (pruned ? next : risk) as T, pruned, enabled };
+}

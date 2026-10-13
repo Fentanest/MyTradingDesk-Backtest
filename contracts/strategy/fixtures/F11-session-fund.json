@@ -1,0 +1,391 @@
+{
+  "version": 1,
+  "fields": [
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "value",
+    "turnover",
+    "change_pct"
+  ],
+  "tolerance": {
+    "atol": 1e-09,
+    "rtol": 1e-09
+  },
+  "input_contract": "Each case is a separate selected-session candle stream; never combine KRX and NXT. Intraday ts is UTC epoch.",
+  "strategy": {
+    "version": "1.1",
+    "metadata": {
+      "name": "F11 session PIT"
+    },
+    "strategy": {
+      "id": "f11_session",
+      "entry": {
+        "logic": "AND",
+        "conditions": [
+          {
+            "indicator": "session.volume",
+            "operator": "cross_above",
+            "value": 15
+          }
+        ]
+      },
+      "exit": {
+        "logic": "AND",
+        "conditions": [
+          {
+            "indicator": "session.change_pct",
+            "operator": "less_than",
+            "value": 0
+          }
+        ]
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "F11-J",
+      "market": "krx",
+      "session": "J",
+      "timezone": "Asia/Seoul",
+      "bars": [
+        {
+          "ts": 1782864060,
+          "ohlcv": [
+            100,
+            104,
+            99,
+            101,
+            10
+          ]
+        },
+        {
+          "ts": 1782864120,
+          "ohlcv": [
+            101,
+            105,
+            100,
+            103,
+            20
+          ]
+        },
+        {
+          "ts": 1782950460,
+          "ohlcv": [
+            200,
+            201,
+            197,
+            198,
+            5
+          ]
+        },
+        {
+          "ts": 1782950520,
+          "ohlcv": [
+            198,
+            203,
+            196,
+            202,
+            20
+          ]
+        }
+      ],
+      "expected_values": [
+        [
+          100,
+          104,
+          99,
+          101,
+          10,
+          1010,
+          1010,
+          1
+        ],
+        [
+          100,
+          105,
+          99,
+          103,
+          30,
+          3070,
+          3070,
+          3
+        ],
+        [
+          200,
+          201,
+          197,
+          198,
+          5,
+          990,
+          990,
+          -1
+        ],
+        [
+          200,
+          203,
+          196,
+          202,
+          25,
+          5030,
+          5030,
+          1
+        ]
+      ],
+      "expected_signals": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ],
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "id": "F11-NX",
+      "market": "krx",
+      "session": "NX",
+      "timezone": "Asia/Seoul",
+      "bars": [
+        {
+          "ts": 1782860460,
+          "ohlcv": [
+            200,
+            208,
+            198,
+            202,
+            10
+          ]
+        },
+        {
+          "ts": 1782860520,
+          "ohlcv": [
+            202,
+            210,
+            200,
+            206,
+            20
+          ]
+        },
+        {
+          "ts": 1782946860,
+          "ohlcv": [
+            400,
+            402,
+            394,
+            396,
+            5
+          ]
+        },
+        {
+          "ts": 1782946920,
+          "ohlcv": [
+            396,
+            406,
+            392,
+            404,
+            20
+          ]
+        }
+      ],
+      "expected_values": [
+        [
+          200,
+          208,
+          198,
+          202,
+          10,
+          2020,
+          2020,
+          1
+        ],
+        [
+          200,
+          210,
+          198,
+          206,
+          30,
+          6140,
+          6140,
+          3
+        ],
+        [
+          400,
+          402,
+          394,
+          396,
+          5,
+          1980,
+          1980,
+          -1
+        ],
+        [
+          400,
+          406,
+          392,
+          404,
+          25,
+          10060,
+          10060,
+          1
+        ]
+      ],
+      "expected_signals": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ],
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "id": "F11-daytime",
+      "market": "us",
+      "session": "daytime",
+      "timezone": "America/New_York",
+      "bars": [
+        {
+          "ts": 1782964740,
+          "ohlcv": [
+            100,
+            104,
+            99,
+            101,
+            10
+          ]
+        },
+        {
+          "ts": 1782964860,
+          "ohlcv": [
+            101,
+            105,
+            100,
+            103,
+            20
+          ]
+        },
+        {
+          "ts": 1783036860,
+          "ohlcv": [
+            200,
+            201,
+            197,
+            198,
+            5
+          ]
+        },
+        {
+          "ts": 1783051260,
+          "ohlcv": [
+            198,
+            203,
+            196,
+            202,
+            20
+          ]
+        }
+      ],
+      "expected_values": [
+        [
+          100,
+          104,
+          99,
+          101,
+          10,
+          1010,
+          1010,
+          1
+        ],
+        [
+          100,
+          105,
+          99,
+          103,
+          30,
+          3070,
+          3070,
+          3
+        ],
+        [
+          200,
+          201,
+          197,
+          198,
+          5,
+          990,
+          990,
+          -1
+        ],
+        [
+          200,
+          203,
+          196,
+          202,
+          25,
+          5030,
+          5030,
+          1
+        ]
+      ],
+      "expected_signals": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ],
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    }
+  ],
+  "fund": {
+    "field": "roe",
+    "snapshots": [
+      {
+        "value": 8,
+        "source": "caller_claim",
+        "published_at": 1,
+        "available_at": 2
+      },
+      {
+        "value": 12,
+        "source": "caller_claim_revision",
+        "published_at": 3,
+        "available_at": 4
+      }
+    ],
+    "expected_error": "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE"
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"t1971","broker_egress":false},
+  "rsp_cd":"00000",
+  "t1971OutBlock":{"hotime":"130747","hname":"ELW 공식 replay","price":10,"offerho1":15,"offerrem1":1000,"bidho1":10,"bidrem1":900,"offerho2":20,"offerrem2":800,"bidho2":5,"bidrem2":700}
+}

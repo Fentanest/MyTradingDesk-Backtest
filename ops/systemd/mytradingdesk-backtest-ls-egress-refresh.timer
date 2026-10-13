@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep MyTradingDesk Backtest LS egress policy synchronized
+
+[Timer]
+OnActiveSec=1s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=mytradingdesk-backtest-ls-egress-refresh.service
+
+[Install]
+WantedBy=timers.target

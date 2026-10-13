@@ -1,0 +1,182 @@
+[
+  {
+    "archive": "docs/jobs/archive/todo-execution-20260909/observation-closures-and-fifth-feed-20260913/evidence.tar.gz",
+    "tar_match": true,
+    "members": [
+      {
+        "path": "fifth-batch-feed-first10min/integration-feed-first10min-progress.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-feed-first10min/integration-feed-first10min.json",
+        "match": true
+      },
+      {
+        "path": "gemini-observation-closure-intake/err.log",
+        "match": true
+      },
+      {
+        "path": "gemini-observation-closure-intake/gemini.log",
+        "match": true
+      },
+      {
+        "path": "gemini-observation-closure-intake/out.md",
+        "match": true
+      },
+      {
+        "path": "gemini-observation-closure-intake/result.json",
+        "match": true
+      },
+      {
+        "path": "gemini-observation-closure-intake/task.txt",
+        "match": true
+      },
+      {
+        "path": "observation-standalone-closure/attempt1-error.txt",
+        "match": true
+      },
+      {
+        "path": "observation-standalone-closure/kospi-005930.json",
+        "match": true
+      },
+      {
+        "path": "observation-standalone-closure/live-summary.json",
+        "match": true
+      },
+      {
+        "path": "observation-standalone-closure/source-check.json",
+        "match": true
+      },
+      {
+        "path": "observation-standalone-closure/us-nasdaq-AAPL.json",
+        "match": true
+      }
+    ]
+  },
+  {
+    "archive": "docs/jobs/archive/todo-execution-20260909/fifth-deploy-u7-reviews-n4-closure-20260913/evidence.tar.gz",
+    "tar_match": true,
+    "members": [
+      {
+        "path": "fifth-batch-deploy/check.log",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-deploy/deploy.log",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-deploy/results.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-deploy/verify.log",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/cutover-immediately-before-write.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/go-readiness-after-cutover.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/go-readiness-before-cutover.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/intraday-bundle-verification.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/intraday-bundle.log",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/n9-public-runtime-settings.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/nxt-readonly.log",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/nxt-write.log",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/results.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/runtime-verification.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/runtime.log",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/rust-readiness-after-cutover.json",
+        "match": true
+      },
+      {
+        "path": "fifth-batch-runtime-4424fb3c/rust-readiness-before-cutover.json",
+        "match": true
+      },
+      {
+        "path": "gemini-n4-e2-closure-intake/err.log",
+        "match": true
+      },
+      {
+        "path": "gemini-n4-e2-closure-intake/gemini.log",
+        "match": true
+      },
+      {
+        "path": "gemini-n4-e2-closure-intake/out.md",
+        "match": true
+      },
+      {
+        "path": "gemini-n4-e2-closure-intake/result.json",
+        "match": true
+      },
+      {
+        "path": "gemini-n4-e2-closure-intake/task.txt",
+        "match": true
+      },
+      {
+        "path": "gemini-u7-visual-r1/err.log",
+        "match": true
+      },
+      {
+        "path": "gemini-u7-visual-r1/gemini.log",
+        "match": true
+      },
+      {
+        "path": "gemini-u7-visual-r1/out.md",
+        "match": true
+      },
+      {
+        "path": "gemini-u7-visual-r1/result.json",
+        "match": true
+      },
+      {
+        "path": "gemini-u7-visual-r1/task.txt",
+        "match": true
+      },
+      {
+        "path": "n13-u7/root-freeze2-intake.json",
+        "match": true
+      },
+      {
+        "path": "n13-u7/root-integrated-source.json",
+        "match": true
+      },
+      {
+        "path": "n4-e2-closure-20260913.json",
+        "match": true
+      }
+    ]
+  }
+]

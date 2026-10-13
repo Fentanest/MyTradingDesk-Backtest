@@ -1,0 +1,720 @@
+{
+ "contract_version": "1.2",
+ "fixture": "F18",
+ "harness": "A(시작 전 거부)",
+ "status": "authored_expected_errors_execution_pending",
+ "title": "F18 기대 결과(경로별 오류 코드·경로)",
+ "comparison": "오류 첫 줄이 「코드: 경로」와 같거나 「코드: 경로: 상세」(상세 문구는 비교하지 않음 — 예: `expected mapping`)(§7.4 오류 종류 허용오차 0). 거부 문서는 봉 루프에 들어가지 않는다.",
+ "cases": [
+  {
+   "id": "F18-state-scope-strategy",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.state.scope"
+    },
+    "wts_save_activation": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.state.scope"
+    },
+    "rust_replay": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.state.scope"
+    },
+    "lean": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.state.scope"
+    }
+   },
+   "basis": "1.2 schema 위반이며 구현은 정해진 코드·경로로 보고"
+  },
+  {
+   "id": "F18-variable-scope-strategy",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.state.variables[0].scope"
+    },
+    "wts_save_activation": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.state.variables[0].scope"
+    },
+    "rust_replay": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.state.variables[0].scope"
+    },
+    "lean": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.state.variables[0].scope"
+    }
+   },
+   "basis": "1.2 schema 위반이며 구현은 정해진 코드·경로로 보고"
+  },
+  {
+   "id": "F18-write-mode-unknown",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.graph.nodes[2].data.write_mode"
+    },
+    "wts_save_activation": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.graph.nodes[2].data.write_mode"
+    },
+    "rust_replay": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.graph.nodes[2].data.write_mode"
+    },
+    "lean": {
+     "code": "STATE_SEMANTICS_UNRESOLVED",
+     "path": "strategy.graph.nodes[2].data.write_mode"
+    }
+   },
+   "basis": "1.2 schema 위반이며 구현은 정해진 코드·경로로 보고"
+  },
+  {
+   "id": "F18-write-mode-overwrite",
+   "schema_1_2_valid": true,
+   "expected": {
+    "builder_import": {
+     "result": "accepted"
+    },
+    "wts_save_activation": {
+     "result": "accepted",
+     "equivalent_to": "write_mode 생략(매 평가 쓰기)"
+    },
+    "rust_replay": {
+     "result": "accepted",
+     "equivalent_to": "write_mode 생략(매 평가 쓰기)"
+    },
+    "lean": {
+     "result": "rejected_existing",
+     "code": "LEAN_GRAPH_UNSUPPORTED",
+     "note": "기존 U3/U7 graph 거부; 경로는 기존 정본"
+    }
+   },
+   "basis": "1.2 schema 통과, 수용"
+  },
+  {
+   "id": "F18-legacy-adaptive-exit",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.adaptive_exit"
+    },
+    "wts_save_activation": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.adaptive_exit"
+    },
+    "rust_replay": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.adaptive_exit"
+    },
+    "lean": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.adaptive_exit"
+    }
+   },
+   "basis": "1.2 schema 위반이며 구현은 정해진 코드·경로로 보고"
+  },
+  {
+   "id": "F18-legacy-regime-fields",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.regime_guard.inhibit_exit_when_bull"
+    },
+    "wts_save_activation": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.regime_guard.inhibit_exit_when_bull"
+    },
+    "rust_replay": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.regime_guard.inhibit_exit_when_bull"
+    },
+    "lean": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.regime_guard.inhibit_exit_when_bull"
+    }
+   },
+   "basis": "1.2 schema 위반이며 구현은 정해진 코드·경로로 보고"
+  },
+  {
+   "id": "F18-bull-percent-without-regime",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.bull_percent"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.bull_percent"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.bull_percent"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.bull_percent"
+    }
+   },
+   "basis": "1.2 schema 위반이며 구현은 정해진 코드·경로로 보고"
+  },
+  {
+   "id": "F18-protect-not-below-activation",
+   "schema_1_2_valid": true,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.profit_protect.protect_profit_pct"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.profit_protect.protect_profit_pct"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.profit_protect.protect_profit_pct"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.profit_protect.protect_profit_pct"
+    }
+   },
+   "basis": "1.2 schema 로는 통과(교차 조건은 JSON Schema 로 표현 불가) — 의미 검사에서 거부"
+  },
+  {
+   "id": "F18-E01-trail-percent-string",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.percent"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.percent"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.percent"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.percent"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E01)"
+  },
+  {
+   "id": "F18-E02-trail-percent-negative",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.percent"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.percent"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.percent"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.percent"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E02)"
+  },
+  {
+   "id": "F18-E03-trail-enabled-string",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop.enabled"
+    },
+    "wts_save_activation": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop.enabled"
+    },
+    "rust_replay": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop.enabled"
+    },
+    "lean": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop.enabled"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E03)"
+  },
+  {
+   "id": "F18-E04-profit-protect-non-mapping",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.profit_protect"
+    },
+    "wts_save_activation": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.profit_protect"
+    },
+    "rust_replay": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.profit_protect"
+    },
+    "lean": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.profit_protect"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E04)"
+  },
+  {
+   "id": "F18-E05-trailing-stop-non-mapping",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop"
+    },
+    "wts_save_activation": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop"
+    },
+    "rust_replay": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop"
+    },
+    "lean": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E05)"
+  },
+  {
+   "id": "F18-E06-stop-loss-non-mapping",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.stop_loss"
+    },
+    "wts_save_activation": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.stop_loss"
+    },
+    "rust_replay": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.stop_loss"
+    },
+    "lean": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.stop_loss"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E06)"
+  },
+  {
+   "id": "F18-E07-legacy-then-field-then-scope",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.adaptive_exit"
+    },
+    "wts_save_activation": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.adaptive_exit"
+    },
+    "rust_replay": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.adaptive_exit"
+    },
+    "lean": {
+     "code": "RISK_LEGACY_KEY_REMOVED",
+     "path": "risk.adaptive_exit"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E07)"
+  },
+  {
+   "id": "F18-E08-field-before-scope",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_daily_buys_per_symbol"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_daily_buys_per_symbol"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_daily_buys_per_symbol"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_daily_buys_per_symbol"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E08)"
+  },
+  {
+   "id": "F18-E09-regime-missing-first-field",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.regime_guard.bull_floor"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.regime_guard.bull_floor"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.regime_guard.bull_floor"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.regime_guard.bull_floor"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E09)"
+  },
+  {
+   "id": "F18-E10-regime-disabled-out-of-range",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.regime_guard.bull_floor"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.regime_guard.bull_floor"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.regime_guard.bull_floor"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.regime_guard.bull_floor"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E10)"
+  },
+  {
+   "id": "F18-E11-bull-percent-bool",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.bull_percent"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.bull_percent"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.bull_percent"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.bull_percent"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E11)"
+  },
+  {
+   "id": "F18-E12-daily-buys-bool",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_daily_buys_per_symbol"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_daily_buys_per_symbol"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_daily_buys_per_symbol"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_daily_buys_per_symbol"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E12)"
+  },
+  {
+   "id": "F18-E13-daily-buys-float-integer",
+   "schema_1_2_valid": true,
+   "expected": {
+    "builder_import": {
+     "result": "accepted"
+    },
+    "wts_save_activation": {
+     "result": "accepted"
+    },
+    "rust_replay": {
+     "result": "accepted"
+    },
+    "lean": {
+     "code": "LEAN_PROTECT_LEDGER_UNSUPPORTED",
+     "path": "risk.max_daily_buys_per_symbol"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E13): 2.0 은 정수로 수용, LEAN 은 1.2 신규 의미 거부"
+  },
+  {
+   "id": "F18-E14-protect-null-activation",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.profit_protect.activation_profit_pct"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.profit_protect.activation_profit_pct"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.profit_protect.activation_profit_pct"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.profit_protect.activation_profit_pct"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E14)"
+  },
+  {
+   "id": "F18-E15-protect-enabled-string",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.profit_protect.enabled"
+    },
+    "wts_save_activation": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.profit_protect.enabled"
+    },
+    "rust_replay": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.profit_protect.enabled"
+    },
+    "lean": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.profit_protect.enabled"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E15)"
+  },
+  {
+   "id": "F18-E16-trailing-unknown-key",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "UNKNOWN_EXECUTION_KEY",
+     "path": "risk.trailing_stop.typo"
+    },
+    "wts_save_activation": {
+     "code": "UNKNOWN_EXECUTION_KEY",
+     "path": "risk.trailing_stop.typo"
+    },
+    "rust_replay": {
+     "code": "UNKNOWN_EXECUTION_KEY",
+     "path": "risk.trailing_stop.typo"
+    },
+    "lean": {
+     "code": "UNKNOWN_EXECUTION_KEY",
+     "path": "risk.trailing_stop.typo"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E16)"
+  },
+  {
+   "id": "F18-E17-structure-before-field",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "UNKNOWN_EXECUTION_KEY",
+     "path": "risk.trailing_stop.typo"
+    },
+    "wts_save_activation": {
+     "code": "UNKNOWN_EXECUTION_KEY",
+     "path": "risk.trailing_stop.typo"
+    },
+    "rust_replay": {
+     "code": "UNKNOWN_EXECUTION_KEY",
+     "path": "risk.trailing_stop.typo"
+    },
+    "lean": {
+     "code": "UNKNOWN_EXECUTION_KEY",
+     "path": "risk.trailing_stop.typo"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E17)"
+  },
+  {
+   "id": "F18-E18-activation-negative",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.activation_profit_pct"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.activation_profit_pct"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.activation_profit_pct"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.trailing_stop.activation_profit_pct"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E18)"
+  },
+  {
+   "id": "F18-E19-stop-loss-percent-string",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.stop_loss.percent"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.stop_loss.percent"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.stop_loss.percent"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.stop_loss.percent"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E19)"
+  },
+  {
+   "id": "F18-E20-break-even-percent-bool",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.break_even.percent"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.break_even.percent"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.break_even.percent"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.break_even.percent"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E20)"
+  },
+  {
+   "id": "F18-E21-max-position-size-range",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_position_size"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_position_size"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_position_size"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.max_position_size"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E21)"
+  },
+  {
+   "id": "F18-E22-existing-before-new-field",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.take_profit.percent"
+    },
+    "wts_save_activation": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.take_profit.percent"
+    },
+    "rust_replay": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.take_profit.percent"
+    },
+    "lean": {
+     "code": "RISK_FIELD_INVALID",
+     "path": "risk.take_profit.percent"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E22)"
+  },
+  {
+   "id": "F18-E23-mapping-before-field",
+   "schema_1_2_valid": false,
+   "expected": {
+    "builder_import": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop"
+    },
+    "wts_save_activation": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop"
+    },
+    "rust_replay": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop"
+    },
+    "lean": {
+     "code": "EXECUTION_TYPE_MISMATCH",
+     "path": "risk.trailing_stop"
+    }
+   },
+   "basis": "SPL-S7b 첫 오류 세 경로 통일(S6 E23)"
+  }
+ ]
+}

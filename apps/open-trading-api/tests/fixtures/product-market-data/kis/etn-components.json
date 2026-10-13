@@ -1,0 +1,6 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/etfetn/inquire_component_stock_price/chk_inquire_component_stock_price.py","selector":"FHKST121600C0","broker_egress":false},
+  "rt_cd":"0",
+  "output1":{"nav":"10234.22","etf_cnfg_issu_cnt":"1"},
+  "output2":[{"stck_shrn_iscd":"KOSPI200","hts_kor_isnm":"KOSPI 200","etf_cnfg_issu_rlim":"100.00","stck_prpr":"351.70"}]
+}

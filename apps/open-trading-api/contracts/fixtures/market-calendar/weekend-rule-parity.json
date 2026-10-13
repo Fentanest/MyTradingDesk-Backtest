@@ -1,0 +1,1081 @@
+{
+  "cases": [
+    {
+      "id": "kr-krx-20260905",
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "0542b262440250d5ac1c8aa295284676c2793b829e9a7c6c5e636d771f325a3c",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "e19a4036821dbd826233f4621b970ff4ce71c254a287008232d099b713e3e3c0"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "0542b262440250d5ac1c8aa295284676c2793b829e9a7c6c5e636d771f325a3c",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "e19a4036821dbd826233f4621b970ff4ce71c254a287008232d099b713e3e3c0"
+          ]
+        }
+      },
+      "files": {}
+    },
+    {
+      "id": "kr-krx-20260906",
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260906",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "6c5d2ebb1dc0146479970d192b0a34269c69516a809ed0690080fd9e417319c0",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260906"
+          ],
+          "source_row_hashes": [
+            "f1849e41c92c9950537299c4862fef90abb39c4767ef796131007deae2ba7a18"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260906",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "6c5d2ebb1dc0146479970d192b0a34269c69516a809ed0690080fd9e417319c0",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260906"
+          ],
+          "source_row_hashes": [
+            "f1849e41c92c9950537299c4862fef90abb39c4767ef796131007deae2ba7a18"
+          ]
+        }
+      },
+      "files": {}
+    },
+    {
+      "id": "kr-nxt-20260905",
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "nxt",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "dcc7eb4dff73be23c1a77afa48a1eadccb8f1c5a2b069718d18f05c7113048dc",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|nxt|Asia/Seoul|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "274f807ec94fd95208ac2b8e6f4863ef5e265d74884550821ec038c1bcac30b8"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "nxt",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "dcc7eb4dff73be23c1a77afa48a1eadccb8f1c5a2b069718d18f05c7113048dc",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|nxt|Asia/Seoul|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "274f807ec94fd95208ac2b8e6f4863ef5e265d74884550821ec038c1bcac30b8"
+          ]
+        }
+      },
+      "files": {}
+    },
+    {
+      "id": "kr-nxt-20260906",
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "nxt",
+        "date": "20260906",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "b932779bc4d6e5d38d57e5d9ddbd76a29783204217d7adbfe8e22dd667f90d2e",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|nxt|Asia/Seoul|20230101|20271231|20260906"
+          ],
+          "source_row_hashes": [
+            "b2327bb99072a914038720508c8c5423d799e6f05ca27b28ec15ccbeb6fc43cf"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "nxt",
+        "date": "20260906",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "b932779bc4d6e5d38d57e5d9ddbd76a29783204217d7adbfe8e22dd667f90d2e",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|nxt|Asia/Seoul|20230101|20271231|20260906"
+          ],
+          "source_row_hashes": [
+            "b2327bb99072a914038720508c8c5423d799e6f05ca27b28ec15ccbeb6fc43cf"
+          ]
+        }
+      },
+      "files": {}
+    },
+    {
+      "id": "us-regular-20260905",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "53353cb15687fa3eefdb7fd47b771e1b5758b5012f7450f9d0150750833ae6c2",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "bea0282068ce0bf92c99e70aba411992bafd0bb396da23b2acc267d8a4a6ca49"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "53353cb15687fa3eefdb7fd47b771e1b5758b5012f7450f9d0150750833ae6c2",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "bea0282068ce0bf92c99e70aba411992bafd0bb396da23b2acc267d8a4a6ca49"
+          ]
+        }
+      },
+      "files": {}
+    },
+    {
+      "id": "us-regular-20260906",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260906",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "093e1f155028f24dfbdd25d83b6e258b995c6143710acdcdf9ff97fc801c0b97",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260906"
+          ],
+          "source_row_hashes": [
+            "bde56fa3e944980b9d6ecaaec2f5524a1abcb5f7b2c63ed4c30f64eecfc05db2"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260906",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "093e1f155028f24dfbdd25d83b6e258b995c6143710acdcdf9ff97fc801c0b97",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260906"
+          ],
+          "source_row_hashes": [
+            "bde56fa3e944980b9d6ecaaec2f5524a1abcb5f7b2c63ed4c30f64eecfc05db2"
+          ]
+        }
+      },
+      "files": {}
+    },
+    {
+      "id": "reject-weekday",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260907",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "73d8152032c44b8012cdd12a162983ccacb269dd458f8118d50568ce5a85e722",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260907"
+          ],
+          "source_row_hashes": [
+            "2074994a7b5115beeec918db43add6130d9ead6bc059826398f3447044900cc2"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "reject-timezone",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "fef7f067bbfb6516d1000587eb639e770e5e99fdaf309f5bfd868b8ef0931aa6",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|UTC|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "b84643eedc2a26958b02a559550209ebca3bc81af8fb94829b5f75226b4305fd"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "reject-venue",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "daytime",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "d4a4530a9730de849ee08b0e8e8ff4fd80ba7f59de0bbbce61a5e40143675fc9",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|daytime|America/New_York|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "745065681441ee3485333051dea87116800d8fceb34aeda0f38b3eae0f1eaa36"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "reject-date",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "093e1f155028f24dfbdd25d83b6e258b995c6143710acdcdf9ff97fc801c0b97",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260906"
+          ],
+          "source_row_hashes": [
+            "bde56fa3e944980b9d6ecaaec2f5524a1abcb5f7b2c63ed4c30f64eecfc05db2"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "reject-revision",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "05939218bf3e8d57f85bd44027b59ed00499ebba101711db57d5a02cb1520fca",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v9|us|regular|America/New_York|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "ecc547e523387c54f80c7c78f26ab45f025ed10435f4f640e3631c7633c7c379"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "reject-hash",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "d77ca53c7df9c08f0b821349017776832340767fbf5a3edddad1cbc19da5b118",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "reject-id",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "bad",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "bea0282068ce0bf92c99e70aba411992bafd0bb396da23b2acc267d8a4a6ca49"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "reject-basis",
+      "entry": {
+        "basis": "rule_projected",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "53353cb15687fa3eefdb7fd47b771e1b5758b5012f7450f9d0150750833ae6c2",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "bea0282068ce0bf92c99e70aba411992bafd0bb396da23b2acc267d8a4a6ca49"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "reject-range",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "cd0203aa0c8412dfb190ddfb5bf45e11255635d9f6991771432dde1928e48630",
+          "kind": "calendar_rule_confirmed_weekend",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20260906|20271231|20260905"
+          ],
+          "source_row_hashes": [
+            "e0c3b5b8b7efee7afbaf79fd810616ad5b62e915b2c21a388fa8d6aad1fd6150"
+          ]
+        }
+      },
+      "expected": null,
+      "files": {}
+    },
+    {
+      "id": "us-agreement",
+      "entry": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "f72d63dc6e23234435215a1bc82e98864c85e24937108315ab7206c941eab37a",
+          "kind": "calendar_evidence_agreement",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-us/20260905.json",
+            "shared/market-calendar/provider-cache/ls-us/20260905.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/50bf784b6dba0ff84be58882fbae2a3d939b5e4a6a34d6e1676f827d21a703e0.json",
+            "shared/market-calendar/provider-raw/c9f760bcefacb075ed4a5f895e16a2f07fd443748605a917975f25a0bfcdec93.json"
+          ],
+          "request_hashes": [
+            "11a27ba4c111da6bdd318092fe2cc53eafa35f530ad256398385906ba0f89ace",
+            "4199038ac99c9f66ec81a3f620af066756ac6298765279082fb41c1879c6e913"
+          ],
+          "response_hashes": [
+            "50bf784b6dba0ff84be58882fbae2a3d939b5e4a6a34d6e1676f827d21a703e0",
+            "c9f760bcefacb075ed4a5f895e16a2f07fd443748605a917975f25a0bfcdec93"
+          ],
+          "end_proofs": [
+            "exact_date_single_page",
+            "tr_cont_n"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905",
+            "kis:20260905",
+            "ls:20260905"
+          ],
+          "source_row_hashes": [
+            "bea0282068ce0bf92c99e70aba411992bafd0bb396da23b2acc267d8a4a6ca49"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "f72d63dc6e23234435215a1bc82e98864c85e24937108315ab7206c941eab37a",
+          "kind": "calendar_evidence_agreement",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-us/20260905.json",
+            "shared/market-calendar/provider-cache/ls-us/20260905.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/50bf784b6dba0ff84be58882fbae2a3d939b5e4a6a34d6e1676f827d21a703e0.json",
+            "shared/market-calendar/provider-raw/c9f760bcefacb075ed4a5f895e16a2f07fd443748605a917975f25a0bfcdec93.json"
+          ],
+          "request_hashes": [
+            "11a27ba4c111da6bdd318092fe2cc53eafa35f530ad256398385906ba0f89ace",
+            "4199038ac99c9f66ec81a3f620af066756ac6298765279082fb41c1879c6e913"
+          ],
+          "response_hashes": [
+            "50bf784b6dba0ff84be58882fbae2a3d939b5e4a6a34d6e1676f827d21a703e0",
+            "c9f760bcefacb075ed4a5f895e16a2f07fd443748605a917975f25a0bfcdec93"
+          ],
+          "end_proofs": [
+            "exact_date_single_page",
+            "tr_cont_n"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905",
+            "kis:20260905",
+            "ls:20260905"
+          ],
+          "source_row_hashes": [
+            "bea0282068ce0bf92c99e70aba411992bafd0bb396da23b2acc267d8a4a6ca49"
+          ]
+        }
+      },
+      "files": {
+        "shared/market-calendar/provider-raw/50bf784b6dba0ff84be58882fbae2a3d939b5e4a6a34d6e1676f827d21a703e0.json": "{\"rt_cd\":\"0\",\"output1\":{},\"output2\":[]}",
+        "shared/market-calendar/provider-cache/kis-us/20260905.json": "{\"schema_version\": 1, \"provider\": \"kis\", \"market\": \"us\", \"venue\": \"regular\", \"date\": \"20260905\", \"endpoint\": \"/uapi/overseas-price/v1/quotations/inquire-daily-chartprice\", \"tr\": \"FHKST03030100\", \"tr_cont\": \"N\", \"request\": {\"FID_INPUT_DATE_1\": \"20260905\", \"FID_INPUT_DATE_2\": \"20260905\"}, \"request_hash\": \"11a27ba4c111da6bdd318092fe2cc53eafa35f530ad256398385906ba0f89ace\", \"attempted_at\": \"2026-09-06T00:00:00Z\", \"response_hash\": \"50bf784b6dba0ff84be58882fbae2a3d939b5e4a6a34d6e1676f827d21a703e0\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/50bf784b6dba0ff84be58882fbae2a3d939b5e4a6a34d6e1676f827d21a703e0.json\", \"schema_ok\": true, \"completed\": true, \"end_proof\": \"exact_date_single_page\", \"exact_positive_rows\": 0, \"rows_total\": 0, \"days\": [], \"error_class\": \"\"}",
+        "shared/market-calendar/provider-raw/c9f760bcefacb075ed4a5f895e16a2f07fd443748605a917975f25a0bfcdec93.json": "{\"rsp_cd\":\"00000\",\"g3204OutBlock\":{},\"g3204OutBlock1\":[]}",
+        "shared/market-calendar/provider-cache/ls-us/20260905.json": "{\"schema_version\": 1, \"provider\": \"ls\", \"market\": \"us\", \"venue\": \"regular\", \"date\": \"20260905\", \"endpoint\": \"/overseas-stock/chart\", \"tr\": \"g3204\", \"tr_cont\": \"N\", \"request\": {\"edate\": \"20260905\", \"sdate\": \"20260905\"}, \"request_hash\": \"4199038ac99c9f66ec81a3f620af066756ac6298765279082fb41c1879c6e913\", \"attempted_at\": \"2026-09-06T00:00:00Z\", \"response_hash\": \"c9f760bcefacb075ed4a5f895e16a2f07fd443748605a917975f25a0bfcdec93\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/c9f760bcefacb075ed4a5f895e16a2f07fd443748605a917975f25a0bfcdec93.json\", \"schema_ok\": true, \"completed\": true, \"end_proof\": \"tr_cont_n\", \"exact_positive_rows\": 0, \"rows_total\": 0, \"days\": [], \"error_class\": \"\"}"
+      }
+    },
+    {
+      "id": "us-conflict",
+      "entry": {
+        "basis": "unverified",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "c6159f354f9ec8a8b32c6ef73eca6ec10c9dc10ad827b5e299fee597ddcf00ee",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-us/20260905.json",
+            "shared/market-calendar/provider-cache/ls-us/20260905.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/56561432290d031a82b7dcb1f24f2bc864e9e490d3e9b5a00bff22ea98c5b632.json",
+            "shared/market-calendar/provider-raw/cd6ddc295124391d83ca45ae698dbec4041dcf4e818ec74a1a7182672e671df6.json"
+          ],
+          "request_hashes": [
+            "11a27ba4c111da6bdd318092fe2cc53eafa35f530ad256398385906ba0f89ace",
+            "4199038ac99c9f66ec81a3f620af066756ac6298765279082fb41c1879c6e913"
+          ],
+          "response_hashes": [
+            "56561432290d031a82b7dcb1f24f2bc864e9e490d3e9b5a00bff22ea98c5b632",
+            "cd6ddc295124391d83ca45ae698dbec4041dcf4e818ec74a1a7182672e671df6"
+          ],
+          "end_proofs": [
+            "exact_date_single_page",
+            "tr_cont_n"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905",
+            "kis:20260905",
+            "ls:20260905"
+          ],
+          "source_row_hashes": [
+            "bea0282068ce0bf92c99e70aba411992bafd0bb396da23b2acc267d8a4a6ca49"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "unverified",
+        "market": "us",
+        "venue": "regular",
+        "date": "20260905",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "c6159f354f9ec8a8b32c6ef73eca6ec10c9dc10ad827b5e299fee597ddcf00ee",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-us/20260905.json",
+            "shared/market-calendar/provider-cache/ls-us/20260905.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/56561432290d031a82b7dcb1f24f2bc864e9e490d3e9b5a00bff22ea98c5b632.json",
+            "shared/market-calendar/provider-raw/cd6ddc295124391d83ca45ae698dbec4041dcf4e818ec74a1a7182672e671df6.json"
+          ],
+          "request_hashes": [
+            "11a27ba4c111da6bdd318092fe2cc53eafa35f530ad256398385906ba0f89ace",
+            "4199038ac99c9f66ec81a3f620af066756ac6298765279082fb41c1879c6e913"
+          ],
+          "response_hashes": [
+            "56561432290d031a82b7dcb1f24f2bc864e9e490d3e9b5a00bff22ea98c5b632",
+            "cd6ddc295124391d83ca45ae698dbec4041dcf4e818ec74a1a7182672e671df6"
+          ],
+          "end_proofs": [
+            "exact_date_single_page",
+            "tr_cont_n"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|us|regular|America/New_York|20230101|20271231|20260905",
+            "kis:20260905",
+            "ls:20260905"
+          ],
+          "source_row_hashes": [
+            "bea0282068ce0bf92c99e70aba411992bafd0bb396da23b2acc267d8a4a6ca49"
+          ]
+        }
+      },
+      "files": {
+        "shared/market-calendar/provider-raw/56561432290d031a82b7dcb1f24f2bc864e9e490d3e9b5a00bff22ea98c5b632.json": "{\"rt_cd\":\"0\",\"output1\":{},\"output2\":[{\"date\":\"20260905\",\"close\":\"10\",\"xymd\":\"20260905\",\"clos\":\"10\"}]}",
+        "shared/market-calendar/provider-cache/kis-us/20260905.json": "{\"schema_version\": 1, \"provider\": \"kis\", \"market\": \"us\", \"venue\": \"regular\", \"date\": \"20260905\", \"endpoint\": \"/uapi/overseas-price/v1/quotations/inquire-daily-chartprice\", \"tr\": \"FHKST03030100\", \"tr_cont\": \"N\", \"request\": {\"FID_INPUT_DATE_1\": \"20260905\", \"FID_INPUT_DATE_2\": \"20260905\"}, \"request_hash\": \"11a27ba4c111da6bdd318092fe2cc53eafa35f530ad256398385906ba0f89ace\", \"attempted_at\": \"2026-09-06T00:00:00Z\", \"response_hash\": \"56561432290d031a82b7dcb1f24f2bc864e9e490d3e9b5a00bff22ea98c5b632\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/56561432290d031a82b7dcb1f24f2bc864e9e490d3e9b5a00bff22ea98c5b632.json\", \"schema_ok\": true, \"completed\": true, \"end_proof\": \"exact_date_single_page\", \"exact_positive_rows\": 1, \"rows_total\": 1, \"days\": [], \"error_class\": \"\"}",
+        "shared/market-calendar/provider-raw/cd6ddc295124391d83ca45ae698dbec4041dcf4e818ec74a1a7182672e671df6.json": "{\"rsp_cd\":\"00000\",\"g3204OutBlock\":{},\"g3204OutBlock1\":[{\"date\":\"20260905\",\"close\":\"10\",\"xymd\":\"20260905\",\"clos\":\"10\"}]}",
+        "shared/market-calendar/provider-cache/ls-us/20260905.json": "{\"schema_version\": 1, \"provider\": \"ls\", \"market\": \"us\", \"venue\": \"regular\", \"date\": \"20260905\", \"endpoint\": \"/overseas-stock/chart\", \"tr\": \"g3204\", \"tr_cont\": \"N\", \"request\": {\"edate\": \"20260905\", \"sdate\": \"20260905\"}, \"request_hash\": \"4199038ac99c9f66ec81a3f620af066756ac6298765279082fb41c1879c6e913\", \"attempted_at\": \"2026-09-06T00:00:00Z\", \"response_hash\": \"cd6ddc295124391d83ca45ae698dbec4041dcf4e818ec74a1a7182672e671df6\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/cd6ddc295124391d83ca45ae698dbec4041dcf4e818ec74a1a7182672e671df6.json\", \"schema_ok\": true, \"completed\": true, \"end_proof\": \"tr_cont_n\", \"exact_positive_rows\": 1, \"rows_total\": 1, \"days\": [], \"error_class\": \"\"}"
+      }
+    },
+    {
+      "id": "kr-agreement",
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "3c79e07b716d5451f00911ca868f61654430b321cfd46c1aa26f8ed269340b83",
+          "kind": "calendar_evidence_agreement",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260905.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/ccaf37a467543e489342ff41f3e2415bde9fe0f727f933d848bc1542fd2706fb.json"
+          ],
+          "request_hashes": [
+            "a2fede3428027029f4e16e546361e20f7e54486fada248b4ce3148ce5b49206d"
+          ],
+          "response_hashes": [
+            "ccaf37a467543e489342ff41f3e2415bde9fe0f727f933d848bc1542fd2706fb"
+          ],
+          "end_proofs": [
+            "exact_date_single_page"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260905",
+            "kis:20260905"
+          ],
+          "source_row_hashes": [
+            "e19a4036821dbd826233f4621b970ff4ce71c254a287008232d099b713e3e3c0"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "3c79e07b716d5451f00911ca868f61654430b321cfd46c1aa26f8ed269340b83",
+          "kind": "calendar_evidence_agreement",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260905.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/ccaf37a467543e489342ff41f3e2415bde9fe0f727f933d848bc1542fd2706fb.json"
+          ],
+          "request_hashes": [
+            "a2fede3428027029f4e16e546361e20f7e54486fada248b4ce3148ce5b49206d"
+          ],
+          "response_hashes": [
+            "ccaf37a467543e489342ff41f3e2415bde9fe0f727f933d848bc1542fd2706fb"
+          ],
+          "end_proofs": [
+            "exact_date_single_page"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260905",
+            "kis:20260905"
+          ],
+          "source_row_hashes": [
+            "e19a4036821dbd826233f4621b970ff4ce71c254a287008232d099b713e3e3c0"
+          ]
+        }
+      },
+      "files": {
+        "shared/market-calendar/provider-raw/ccaf37a467543e489342ff41f3e2415bde9fe0f727f933d848bc1542fd2706fb.json": "{\"rt_cd\":\"0\",\"output\":[{\"bass_dt\":\"20260905\",\"opnd_yn\":\"N\"}]}",
+        "shared/market-calendar/provider-cache/kis-kr/20260905.json": "{\"schema_version\": 1, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260905\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"tr_cont\": \"N\", \"request\": {\"BASS_DT\": \"20260905\"}, \"request_hash\": \"a2fede3428027029f4e16e546361e20f7e54486fada248b4ce3148ce5b49206d\", \"attempted_at\": \"2026-09-06T00:00:00Z\", \"response_hash\": \"ccaf37a467543e489342ff41f3e2415bde9fe0f727f933d848bc1542fd2706fb\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/ccaf37a467543e489342ff41f3e2415bde9fe0f727f933d848bc1542fd2706fb.json\", \"schema_ok\": true, \"completed\": true, \"end_proof\": \"exact_date_single_page\", \"exact_positive_rows\": 0, \"rows_total\": 0, \"days\": [{\"date\": \"20260905\", \"opnd_yn\": \"N\"}], \"error_class\": \"\", \"http_status\": 200, \"provider_code\": \"0\"}"
+      }
+    },
+    {
+      "id": "kr-conflict",
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260905",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "dca42365081646a267e612b415550c01d4cb562b205b6178f5b99c56be6d853a",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260905.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/ea907fb5d720b826bf7470422d48befad71947a8038a09407bf80f9711e43d9a.json"
+          ],
+          "request_hashes": [
+            "a2fede3428027029f4e16e546361e20f7e54486fada248b4ce3148ce5b49206d"
+          ],
+          "response_hashes": [
+            "ea907fb5d720b826bf7470422d48befad71947a8038a09407bf80f9711e43d9a"
+          ],
+          "end_proofs": [
+            "exact_date_single_page"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260905",
+            "kis:20260905"
+          ],
+          "source_row_hashes": [
+            "e19a4036821dbd826233f4621b970ff4ce71c254a287008232d099b713e3e3c0"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260905",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "dca42365081646a267e612b415550c01d4cb562b205b6178f5b99c56be6d853a",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [
+            "shared/market-calendar/provider-cache/kis-kr/20260905.json"
+          ],
+          "raw_response_refs": [
+            "shared/market-calendar/provider-raw/ea907fb5d720b826bf7470422d48befad71947a8038a09407bf80f9711e43d9a.json"
+          ],
+          "request_hashes": [
+            "a2fede3428027029f4e16e546361e20f7e54486fada248b4ce3148ce5b49206d"
+          ],
+          "response_hashes": [
+            "ea907fb5d720b826bf7470422d48befad71947a8038a09407bf80f9711e43d9a"
+          ],
+          "end_proofs": [
+            "exact_date_single_page"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260905",
+            "kis:20260905"
+          ],
+          "source_row_hashes": [
+            "e19a4036821dbd826233f4621b970ff4ce71c254a287008232d099b713e3e3c0"
+          ]
+        }
+      },
+      "files": {
+        "shared/market-calendar/provider-raw/ea907fb5d720b826bf7470422d48befad71947a8038a09407bf80f9711e43d9a.json": "{\"rt_cd\":\"0\",\"output\":[{\"bass_dt\":\"20260905\",\"opnd_yn\":\"Y\"}]}",
+        "shared/market-calendar/provider-cache/kis-kr/20260905.json": "{\"schema_version\": 1, \"provider\": \"kis\", \"market\": \"kr\", \"venue\": \"krx\", \"date\": \"20260905\", \"endpoint\": \"/uapi/domestic-stock/v1/quotations/chk-holiday\", \"tr\": \"CTCA0903R\", \"tr_cont\": \"N\", \"request\": {\"BASS_DT\": \"20260905\"}, \"request_hash\": \"a2fede3428027029f4e16e546361e20f7e54486fada248b4ce3148ce5b49206d\", \"attempted_at\": \"2026-09-06T00:00:00Z\", \"response_hash\": \"ea907fb5d720b826bf7470422d48befad71947a8038a09407bf80f9711e43d9a\", \"raw_response_ref\": \"shared/market-calendar/provider-raw/ea907fb5d720b826bf7470422d48befad71947a8038a09407bf80f9711e43d9a.json\", \"schema_ok\": true, \"completed\": true, \"end_proof\": \"exact_date_single_page\", \"exact_positive_rows\": 1, \"rows_total\": 1, \"days\": [{\"date\": \"20260905\", \"opnd_yn\": \"Y\"}], \"error_class\": \"\", \"http_status\": 200, \"provider_code\": \"0\"}"
+      }
+    },
+    {
+      "id": "nxt-agreement",
+      "entry": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "nxt",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "a7fbaabbf44c150358fe22fccef4514b02d04dd248176f455a580d69691c7611",
+          "kind": "calendar_evidence_agreement",
+          "provider_record_refs": [
+            "nxt-archiver/calendar-proofs/69b56471b836030572265ccdd8bc8e28f29a5c95f82fae2eac42827e3206e759.json"
+          ],
+          "raw_response_refs": [
+            "nxt-archiver/calendar-raw/98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f.json"
+          ],
+          "request_hashes": [],
+          "response_hashes": [
+            "98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f"
+          ],
+          "end_proofs": [
+            "cursor_exhausted"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|nxt|Asia/Seoul|20230101|20271231|20260905",
+            "nxt-archiver/calendar-raw/98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f.json"
+          ],
+          "source_row_hashes": [
+            "274f807ec94fd95208ac2b8e6f4863ef5e265d74884550821ec038c1bcac30b8",
+            "98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "confirmed",
+        "market": "kr",
+        "venue": "nxt",
+        "date": "20260905",
+        "state": "confirmed_closed",
+        "source": "calendar-rule:weekend",
+        "proof": {
+          "proof_id": "a7fbaabbf44c150358fe22fccef4514b02d04dd248176f455a580d69691c7611",
+          "kind": "calendar_evidence_agreement",
+          "provider_record_refs": [
+            "nxt-archiver/calendar-proofs/69b56471b836030572265ccdd8bc8e28f29a5c95f82fae2eac42827e3206e759.json"
+          ],
+          "raw_response_refs": [
+            "nxt-archiver/calendar-raw/98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f.json"
+          ],
+          "request_hashes": [],
+          "response_hashes": [
+            "98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f"
+          ],
+          "end_proofs": [
+            "cursor_exhausted"
+          ],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|nxt|Asia/Seoul|20230101|20271231|20260905",
+            "nxt-archiver/calendar-raw/98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f.json"
+          ],
+          "source_row_hashes": [
+            "274f807ec94fd95208ac2b8e6f4863ef5e265d74884550821ec038c1bcac30b8",
+            "98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f"
+          ]
+        }
+      },
+      "files": {
+        "nxt-archiver/calendar-candidate.json": "{\"schema_version\": 2, \"walk_ids\": [\"69b56471b836030572265ccdd8bc8e28f29a5c95f82fae2eac42827e3206e759\"], \"entries\": [{\"market\": \"kr\", \"venue\": \"nxt\", \"date\": \"20260905\", \"state\": \"confirmed_closed\", \"basis\": \"confirmed\", \"source\": \"nextrade:independent-calendar\", \"proof\": {\"proof_id\": \"084693ffd86acca72e8f4b53478e45d08bab2b65d314bbf6907f588e94d0d4e8\", \"kind\": \"nxt_saturday_rule\", \"provider_record_refs\": [\"nxt-archiver/calendar-proofs/69b56471b836030572265ccdd8bc8e28f29a5c95f82fae2eac42827e3206e759.json\"], \"raw_response_refs\": [\"nxt-archiver/calendar-raw/98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f.json\"], \"request_hashes\": [], \"response_hashes\": [\"98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f\"], \"end_proofs\": [\"cursor_exhausted\"], \"source_refs\": [\"nxt-archiver/calendar-raw/98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f.json\"], \"source_row_hashes\": [\"98c3c7af7f05bdd5f731e98875495e9945e044e7a2b3493a907f95f2834bff5f\"]}}]}"
+      },
+      "nxt_fixture": true
+    },
+    {
+      "id": "krx-index-conflict",
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260905",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "85aed51e77b19ed86b07e0d256581cbeca4f1f059638e62afaf119024ee950bf",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260905",
+            "candle-store/index/krx/D/001.csv",
+            "candle-store/index/krx/D/101.csv",
+            "candle-store/index/krx/D/301.csv"
+          ],
+          "source_row_hashes": [
+            "5441156688a909d8a2a64c3e9e82c6d2c807fdcc4b2bbfc0604a88a967c9e2d1",
+            "814060d7bef2ee127b56c17a958cf238073d225c74b71025793f97abac83e7d8",
+            "e19a4036821dbd826233f4621b970ff4ce71c254a287008232d099b713e3e3c0",
+            "ee2d46c50fca081518b25b317e9ff5b7e65bca655c273b3ada2e273166a34e5f"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "krx",
+        "date": "20260905",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "85aed51e77b19ed86b07e0d256581cbeca4f1f059638e62afaf119024ee950bf",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|krx|Asia/Seoul|20230101|20271231|20260905",
+            "candle-store/index/krx/D/001.csv",
+            "candle-store/index/krx/D/101.csv",
+            "candle-store/index/krx/D/301.csv"
+          ],
+          "source_row_hashes": [
+            "5441156688a909d8a2a64c3e9e82c6d2c807fdcc4b2bbfc0604a88a967c9e2d1",
+            "814060d7bef2ee127b56c17a958cf238073d225c74b71025793f97abac83e7d8",
+            "e19a4036821dbd826233f4621b970ff4ce71c254a287008232d099b713e3e3c0",
+            "ee2d46c50fca081518b25b317e9ff5b7e65bca655c273b3ada2e273166a34e5f"
+          ]
+        }
+      },
+      "files": {
+        "candle-store/index/krx/D/001.csv": "1788566400,100,100,100,100,10\n",
+        "candle-store/index/krx/D/101.csv": "1788566400,101,101,101,101,10\n",
+        "candle-store/index/krx/D/301.csv": "1788566400,102,102,102,102,10\n"
+      }
+    },
+    {
+      "id": "nxt-conflict",
+      "entry": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "nxt",
+        "date": "20260905",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "a1de1b07a263b172db0ae00d0f597cb37c242863f37ef6ebc72ae7dc40abb059",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|nxt|Asia/Seoul|20230101|20271231|20260905",
+            "nxt-archiver/calendar-raw/113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96.json"
+          ],
+          "source_row_hashes": [
+            "113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96",
+            "274f807ec94fd95208ac2b8e6f4863ef5e265d74884550821ec038c1bcac30b8"
+          ]
+        }
+      },
+      "expected": {
+        "basis": "unverified",
+        "market": "kr",
+        "venue": "nxt",
+        "date": "20260905",
+        "state": "unverified",
+        "source": "calendar:evidence-conflict:confirmed_open",
+        "proof": {
+          "proof_id": "a1de1b07a263b172db0ae00d0f597cb37c242863f37ef6ebc72ae7dc40abb059",
+          "kind": "calendar_evidence_conflict",
+          "provider_record_refs": [],
+          "raw_response_refs": [],
+          "request_hashes": [],
+          "response_hashes": [],
+          "end_proofs": [],
+          "source_refs": [
+            "calendar-rule:weekend|v1|kr|nxt|Asia/Seoul|20230101|20271231|20260905",
+            "nxt-archiver/calendar-raw/113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96.json"
+          ],
+          "source_row_hashes": [
+            "113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96",
+            "274f807ec94fd95208ac2b8e6f4863ef5e265d74884550821ec038c1bcac30b8"
+          ]
+        }
+      },
+      "files": {
+        "nxt-archiver/calendar-raw/113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96.json": "{\"dailyInfoList\":[{\"aggDd\":\"20260905\"}],\"page\":1,\"records\":1,\"total\":1}\n",
+        "nxt-archiver/calendar-proofs/e959efad818e3ed2d0987b0b6c3ae6ca09bf7cfa5132039261d52e3e091257bb.json": "{\"end_proof\":{\"evidence_response_hash\":\"113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96\",\"kind\":\"cursor_exhausted\"},\"pages\":[{\"page_index\":1,\"request\":{\"pageIndex\":1},\"request_hash\":\"2c6bc3cde90e916a121ef4971dcc3bcc3127da8c3e38cb3337e14a216dc6b871\",\"response_hash\":\"113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96\",\"row_count\":1}],\"source_url\":\"https://fixture.invalid/nxt/daily\",\"walk_id\":\"e959efad818e3ed2d0987b0b6c3ae6ca09bf7cfa5132039261d52e3e091257bb\"}\n",
+        "nxt-archiver/calendar-candidate.json": "{\"entries\":[{\"basis\":\"confirmed\",\"date\":\"20260905\",\"market\":\"kr\",\"proof\":{\"end_proofs\":[],\"kind\":\"nxt_daily_list\",\"proof_id\":\"09cec82f97d7209966d3df5219fc67d95d4df0fbb97048783a33cd36b036c06a\",\"provider_record_refs\":[],\"raw_response_refs\":[],\"request_hashes\":[],\"response_hashes\":[],\"source_refs\":[\"nxt-archiver/calendar-raw/113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96.json\"],\"source_row_hashes\":[\"113337f79973d3b4dbba5c7b30a1252cbf01cfb354f205e50b7db1eb27664c96\"]},\"source\":\"nxt:daily-list\",\"state\":\"confirmed_open\",\"venue\":\"nxt\"}],\"schema_version\":2,\"walk_ids\":[\"e959efad818e3ed2d0987b0b6c3ae6ca09bf7cfa5132039261d52e3e091257bb\"]}\n"
+      }
+    }
+  ]
+}

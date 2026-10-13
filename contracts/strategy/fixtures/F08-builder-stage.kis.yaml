@@ -1,0 +1,59 @@
+version: "1.1"
+metadata:
+  name: F08 legacy 단순 stage
+  description: 빌더의 bar_close 표식 추가 전후 문서 왕복
+  author: fixture
+  tags:
+    - stage
+    - legacy
+strategy:
+  id: f08_legacy_stage
+  category: trend
+  builder_mode: stage_builder
+  graph:
+    entry_trigger: bar_close
+    entrypoints:
+      - id: trigger_bar_close
+        trigger: bar_close
+    nodes:
+      - id: trigger_bar_close
+        kind: trigger
+        title: Bar Close Trigger
+        subtitle: 전략 평가 시작점
+        position:
+          x: 60
+          "y": 250
+        data:
+          mode: trigger
+          trigger: bar_close
+    edges: []
+  indicators:
+    - id: sma
+      alias: average
+      params:
+        period: 20
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: cross_above
+        compare_to: average
+  exit:
+    logic: OR
+    conditions:
+      - indicator: close
+        operator: cross_below
+        compare_to: average
+risk:
+  stop_loss:
+    enabled: true
+    percent: 5
+ui:
+  canvas:
+    x: 0
+    "y": 0
+    zoom: 0.92
+    positions:
+      trigger_bar_close:
+        x: 60
+        "y": 250

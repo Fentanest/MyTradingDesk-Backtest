@@ -1,0 +1,11 @@
+{
+  "_fixture": {"kind":"official-schema-replay","source":"examples_llm/domestic_bond/issue_info/chk_issue_info.py","selector":"CTPF1101R","broker_egress":false},
+  "rt_cd":"0",
+  "output":{
+    "pdno":"KR2033022D33","prdt_type_cd":"302","prdt_name":"국고01125-3909(19-6)",
+    "prdt_eng_name":"Korea Treasury Bond 1.125 2039-09","bond_clsf_cd":"01","bond_clsf_kor_name":"국채",
+    "papr":"10000","bond_int_dfrm_mthd_cd":"01","issu_istt_name":"대한민국정부",
+    "srfc_inrt":"1.125","issu_dt":"20190910","lstg_dt":"20190910","expd_dt":"20390910",
+    "bond_tr_stop_dvsn_cd":"00"
+  }
+}

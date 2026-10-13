@@ -1,0 +1,10 @@
+{
+  "_fixture": {"kind":"official-response-derived-canonical-store-replay","source":"ls:o3103,o3108","selector":"derivative_overseas/cme/NQU26","broker_egress":false},
+  "source":"candle-store",
+  "asset":"derivative_overseas",
+  "market":"cme",
+  "symbol":"NQU26",
+  "timeframe":"D",
+  "count":0,
+  "candles":[]
+}

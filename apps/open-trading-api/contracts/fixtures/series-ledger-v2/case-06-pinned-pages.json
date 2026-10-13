@@ -1,0 +1,9 @@
+{
+  "synthetic": true,
+  "reader_id": "06",
+  "scenarios": [
+    "old_pin_survives_publication",
+    "missing_page_is_error"
+  ],
+  "full_m2_id_complete": false
+}

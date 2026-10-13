@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "reconciled_at": "2026-09-09T03:04:05Z",
+  "window_start": "20260805",
+  "window_end": "20260909",
+  "scan_complete": false,
+  "stats": {
+    "files_discovered": 9,
+    "series_scanned": 8,
+    "bytes_read": 123456,
+    "entries_written": 40,
+    "limits": {
+      "max_series": 100,
+      "max_bytes": 1000000,
+      "max_entries": 1000,
+      "max_wall_seconds": 30
+    }
+  },
+  "series": [
+    {
+      "asset": "equity_kr",
+      "market": "kr",
+      "venue": "nxt",
+      "symbol": "005930",
+      "timeframe": "1m",
+      "eligibility": {
+        "listing_start_date": null,
+        "listing_start_proof": "",
+        "listing_end_date": null,
+        "listing_end_proof": "",
+        "eligibility_start_date": "",
+        "eligibility_start_proof": "",
+        "eligibility_end_date": null,
+        "eligibility_end_proof": ""
+      },
+      "store_ref": "candle-store/nxt/1m/005930.csv",
+      "dates": [
+        {
+          "trading_date": "20260901",
+          "state": "complete",
+          "expected": true,
+          "attempt_count": 0,
+          "next_retry_at": null,
+          "last_error_class": null,
+          "proof_id": "synthetic:proof:0:0",
+          "request_hash": "",
+          "calendar_proof_id": "synthetic:calendar",
+          "observed_rows": 0,
+          "observed_rows_hash": "synthetic:rows:0:0",
+          "proof_kind": ""
+        },
+        {
+          "trading_date": "20260902",
+          "state": "no_trade",
+          "expected": false,
+          "attempt_count": 1,
+          "next_retry_at": "2026-09-09T01:02:03Z",
+          "last_error_class": "",
+          "proof_id": "synthetic:proof:0:1",
+          "request_hash": "synthetic:request",
+          "calendar_proof_id": "synthetic:calendar",
+          "observed_rows": 10,
+          "observed_rows_hash": "synthetic:rows:0:1",
+          "proof_kind": "synthetic:no_trade"
+        },
+        {
+          "trading_date": "20260903",
+          "state": "partial",
+          "expected": true,
+          "attempt_count": 2,
+          "next_retry_at": null,
+          "last_error_class": null,
+          "proof_id": "synthetic:proof:0:2",
+          "request_hash": "synthetic:request",
+          "calendar_proof_id": "synthetic:calendar",
+          "observed_rows": 20,
+          "observed_rows_hash": "synthetic:rows:0:2",
+          "proof_kind": "synthetic:partial"
+        },
+        {
+          "trading_date": "20260904",
+          "state": "retry",
+          "expected": false,
+          "attempt_count": 3,
+          "next_retry_at": "2026-09-09T01:02:03Z",
+          "last_error_class": "",
+          "proof_id": "synthetic:proof:0:3",
+          "request_hash": "synthetic:request",
+          "calendar_proof_id": "synthetic:calendar",
+          "observed_rows": 30,
+          "observed_rows_hash": "synthetic:rows:0:3",
+          "proof_kind": "synthetic:retry"
+        },
+        {
+          "trading_date": "20260905",
+          "state": "terminal",
+          "expected": true,
+          "attempt_count": 4,
+          "next_retry_at": null,
+          "last_error_class": null,
+          "proof_id": "synthetic:proof:0:4",
+          "request_hash": "synthetic:request",
+          "calendar_proof_id": "synthetic:calendar",
+          "observed_rows": 40,
+          "observed_rows_hash": "synthetic:rows:0:4",
+          "proof_kind": "synthetic:terminal"
+        }
+      ]
+    }
+  ]
+}

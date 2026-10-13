@@ -1,0 +1,15 @@
+{
+  "head": [],
+  "candidate": [
+    {
+      "path": "strategy_builder/frontend/src/components/markets/shared/desk/DeskFeaturePanels.tsx",
+      "line": 243,
+      "excerpt": "              <circle key={`unconfirmed-${point.ts ?? i}`} data-testid=\"today-unconfirmed\" cx={x(i)} cy={y(point.value)} r=\"1.1\" fill=\"var(--ds-warning, #d97706)\" stroke=\"var(--ds-surface)\" strokeWidth=\"0.3\">"
+    },
+    {
+      "path": "strategy_builder/frontend/src/components/markets/shared/desk/DeskFeaturePanels.tsx",
+      "line": 257,
+      "excerpt": "                     background: p.attribution === \"unconfirmed\" ? \"var(--ds-warning, #d97706)\" : \"var(--ds-ink-faint)\", opacity: p.attribution === \"unconfirmed\" ? 0.7 : 0.45, borderRadius: 1,"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+.F                                                                       [100%]
+=================================== FAILURES ===================================
+_ test_image_overrides_are_cli_only_and_preserve_14_service_13_image_contract __
+
+    def test_image_overrides_are_cli_only_and_preserve_14_service_13_image_contract():
+        script = ROOT / "scripts/deploy-compose.sh"
+        result = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--check",
+                "--namespace",
+                "local/contract",
+                "--tag",
+                "test-tag",
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+>       assert result.returncode == 0, result.stderr
+               ^^^^^^^^^^^^^^^^^^^^^^
+E       AssertionError: env file /tmp/mtd-review-20260920/candidate/.env not found: stat /tmp/mtd-review-20260920/candidate/.env: no such file or directory
+
+tests/architecture/compose_contracts.py:157: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_architecture_invariants.py::test_image_overrides_are_cli_only_and_preserve_14_service_13_image_contract
+1 failed, 1 passed, 182 deselected in 0.26s

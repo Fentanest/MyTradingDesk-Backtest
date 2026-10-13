@@ -1,0 +1,151 @@
+version: "1.0"
+
+metadata:
+  name: "15분봉 시초 범위 ATR 트레일"
+  description: "15분봉에서 시초 범위 상단 돌파와 거래량 확장이 함께 나올 때 진입하되, 추세 EMA 위에서만 진입하고 ATR trailing stop 이탈 시 정리하는 ORB 확장 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 15m
+    - orb
+    - breakout
+    - volume
+    - trend
+    - atr-trail
+    - trailing
+    - volatility
+
+strategy:
+  id: opening_range_atr_trail_15m
+  category: intraday
+
+  params:
+    opening_bars:
+      default: 1
+      min: 1
+      max: 4
+      type: int
+      description: "시초 범위를 만들 첫 15분봉 수. 1이면 개장 후 첫 15분 범위를 씁니다"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "시초 범위 돌파 직전까지 비교할 평균 거래량 계산 기간"
+    volume_threshold:
+      default: 1.6
+      min: 1.1
+      max: 5.0
+      step: 0.1
+      type: float
+      description: "평균 대비 이 배수 이상이어야 시초 범위 돌파가 유효하다고 봅니다"
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "ORB 돌파가 당일 추세와 같은 방향인지 확인할 15분봉 EMA 기간"
+    atr_period:
+      default: 14
+      min: 5
+      max: 50
+      type: int
+      description: "ATR trailing stop 계산에 사용할 ATR 기간"
+    trail_lookback_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "최근 고점을 몇 개의 15분봉 기준으로 따라갈지 정합니다"
+    trail_multiplier:
+      default: 2.5
+      min: 0.5
+      max: 10.0
+      type: float
+      description: "최근 고점에서 ATR 몇 배만큼 아래를 trailing stop으로 둘지 정합니다"
+    trail_offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 915
+        allow_entry_before_hhmm: 1445
+        force_exit_at_hhmm: 1510
+        allow_overnight: 0
+    - id: opening_range
+      alias: opening_band
+      params:
+        opening_bars: $opening_bars
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: atr_trailing_stop
+      alias: atr_trail
+      params:
+        atr_period: $atr_period
+        lookback_bars: $trail_lookback_bars
+        multiplier: $trail_multiplier
+        offset_bars: $trail_offset_bars
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_above
+        compare_to: opening_band
+        compare_output: high
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: opening_band
+        compare_output: low
+      - indicator: close
+        operator: cross_below
+        compare_to: atr_trail
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.0
+
+watch_bot:
+  signal_timeframe: 15m
+  time_window:
+    allow_entry_after_hhmm: "09:15"
+    allow_entry_before_hhmm: "14:45"
+    force_exit_at_hhmm: "15:10"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "기본 ORB보다 변동성 적응이 더 필요한 구간에서, 추세 EMA 위 돌파만 취하고 ATR trailing stop으로 조금 더 유연하게 관리하고 싶을 때 적합한 15분 확장 전략입니다."

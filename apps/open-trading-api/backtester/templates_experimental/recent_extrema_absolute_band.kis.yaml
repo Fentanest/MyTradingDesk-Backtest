@@ -1,0 +1,85 @@
+version: "1.0"
+
+metadata:
+  name: "최근 고저점 절대 밴드 복귀"
+  description: "최근 고점 하락률과 최근 저점 상승률을 각각 절대 퍼센트로 두고 진입과 청산을 나누는 전략"
+  author: "open_trading_api"
+  tags:
+    - extrema
+    - pullback
+    - rebound
+    - band
+    - absolute
+
+strategy:
+  id: recent_extrema_absolute_band
+  category: trend
+
+  params:
+    lookback:
+      default: 20
+      min: 5
+      max: 120
+      type: int
+      description: "최근 고저점 기준 봉 수"
+    offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "직전 완료봉 제외 개수"
+    pullback_pct:
+      default: 10.0
+      min: 1
+      max: 30
+      type: float
+      description: "최근 고점 기준 하락 비율"
+    rebound_pct:
+      default: 5.0
+      min: 1
+      max: 20
+      type: float
+      description: "최근 저점 기준 상승 비율"
+    stop_loss_pct:
+      default: 5.0
+      min: 1
+      max: 15
+      type: float
+      description: "보조 손절 %"
+
+  indicators:
+    - id: recent_extrema_band
+      alias: extrema_band
+      params:
+        lookback_bars: $lookback
+        offset_bars: $offset_bars
+        anchor_side: high
+        anchor_percent: $pullback_pct
+        other_side_mode: absolute
+        other_side_percent: $rebound_pct
+        other_side_ratio: 0.5
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: cross_above
+        compare_to: extrema_band
+        compare_output: high_trigger
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: close
+        operator: cross_below
+        compare_to: extrema_band
+        compare_output: low_trigger
+      - indicator: close
+        operator: less_than
+        compare_to: extrema_band
+        compare_output: low_ref
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 5.0

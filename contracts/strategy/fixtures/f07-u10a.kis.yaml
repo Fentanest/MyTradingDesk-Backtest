@@ -1,0 +1,10 @@
+version: '1.1'
+metadata: {name: F07 U10A scoped doji}
+strategy:
+  id: f07_u10a
+  candlesticks:
+    - {id: doji, alias: neutral}
+  entry:
+    logic: AND
+    conditions:
+      - {candlestick: neutral, signal: bullish, series_target: kospi, series_timeframe: 1d, candle_reference: last_closed}

@@ -1,0 +1,22 @@
+version: '1.1'
+metadata:
+  name: F06 daily moving average limit
+  u4:
+    overrides: {p: 240}
+strategy:
+  id: f06_daily_ma_limit
+  params:
+    p: {type: number, default: 240}
+    tf: {type: string, default: context}
+  indicators:
+    - id: sma
+      alias: ma
+      params: {period: $params.p}
+  entry:
+    logic: AND
+    conditions:
+      - indicator: ma
+        operator: greater_than
+        value: 0
+        series_timeframe: $tf
+  exit: {logic: OR, conditions: []}

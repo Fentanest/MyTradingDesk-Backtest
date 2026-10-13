@@ -1,0 +1,978 @@
+[
+  {
+    "names": [
+      "ma",
+      "sma"
+    ],
+    "line": 365,
+    "source": "                \"ma\" | \"sma\" => indicators::sma(&close, p(0)),\n",
+    "functions": [
+      "sma"
+    ]
+  },
+  {
+    "names": [
+      "ema"
+    ],
+    "line": 366,
+    "source": "                \"ema\" => indicators::ema(&close, p(0)),\n",
+    "functions": [
+      "ema"
+    ]
+  },
+  {
+    "names": [
+      "rsi"
+    ],
+    "line": 367,
+    "source": "                \"rsi\" => indicators::rsi(&close, p(0)),\n",
+    "functions": [
+      "rsi"
+    ]
+  },
+  {
+    "names": [
+      "roc",
+      "returns"
+    ],
+    "line": 368,
+    "source": "                \"roc\" | \"returns\" => indicators::roc(&close, p(0)),\n",
+    "functions": [
+      "roc"
+    ]
+  },
+  {
+    "names": [
+      "momentum"
+    ],
+    "line": 369,
+    "source": "                \"momentum\" => indicators::momentum(&close, p(0)),\n",
+    "functions": [
+      "momentum"
+    ]
+  },
+  {
+    "names": [
+      "macd"
+    ],
+    "line": 370,
+    "source": "                \"macd\" => indicators::macd(&close, p(0), p(1), p(2)).macd,\n",
+    "functions": [
+      "macd"
+    ]
+  },
+  {
+    "names": [
+      "macd_signal"
+    ],
+    "line": 371,
+    "source": "                \"macd_signal\" => indicators::macd(&close, p(0), p(1), p(2)).signal,\n",
+    "functions": [
+      "macd"
+    ]
+  },
+  {
+    "names": [
+      "macd_hist"
+    ],
+    "line": 372,
+    "source": "                \"macd_hist\" => indicators::macd(&close, p(0), p(1), p(2)).hist,\n",
+    "functions": [
+      "macd"
+    ]
+  },
+  {
+    "names": [
+      "bb_upper"
+    ],
+    "line": 373,
+    "source": "                \"bb_upper\" => indicators::bbands(&close, p(0), pf(1)).upper,\n",
+    "functions": [
+      "bbands"
+    ]
+  },
+  {
+    "names": [
+      "bb_middle"
+    ],
+    "line": 374,
+    "source": "                \"bb_middle\" => indicators::bbands(&close, p(0), pf(1)).middle,\n",
+    "functions": [
+      "bbands"
+    ]
+  },
+  {
+    "names": [
+      "bb_lower"
+    ],
+    "line": 375,
+    "source": "                \"bb_lower\" => indicators::bbands(&close, p(0), pf(1)).lower,\n",
+    "functions": [
+      "bbands"
+    ]
+  },
+  {
+    "names": [
+      "atr"
+    ],
+    "line": 376,
+    "source": "                \"atr\" => indicators::atr(&high, &low, &close, p(0)),\n",
+    "functions": [
+      "atr"
+    ]
+  },
+  {
+    "names": [
+      "atr_trailing_stop"
+    ],
+    "line": 377,
+    "source": "                \"atr_trailing_stop\" => {\n                    indicators::atr_trailing_stop(candles, p(0), p(1).max(1), pf(2), p(3).max(1))\n                }\n",
+    "functions": [
+      "atr_trailing_stop"
+    ]
+  },
+  {
+    "names": [
+      "adx"
+    ],
+    "line": 380,
+    "source": "                \"adx\" => indicators::adx(&high, &low, &close, p(0)),\n",
+    "functions": [
+      "adx"
+    ]
+  },
+  {
+    "names": [
+      "sar"
+    ],
+    "line": 381,
+    "source": "                \"sar\" => indicators::sar(candles, pf(0), pf(1), pf(2)),\n",
+    "functions": [
+      "sar"
+    ]
+  },
+  {
+    "names": [
+      "ibs"
+    ],
+    "line": 382,
+    "source": "                \"ibs\" => indicators::ibs(&high, &low, &close),\n",
+    "functions": [
+      "ibs"
+    ]
+  },
+  {
+    "names": [
+      "vwap"
+    ],
+    "line": 383,
+    "source": "                \"vwap\" => indicators::vwap(candles, p(0)),\n",
+    "functions": [
+      "vwap"
+    ]
+  },
+  {
+    "names": [
+      "std"
+    ],
+    "line": 384,
+    "source": "                \"std\" => indicators::stddev(&close, p(0)),\n",
+    "functions": [
+      "stddev"
+    ]
+  },
+  {
+    "names": [
+      "variance"
+    ],
+    "line": 385,
+    "source": "                \"variance\" => indicators::variance(&close, p(0)),\n",
+    "functions": [
+      "variance"
+    ]
+  },
+  {
+    "names": [
+      "disparity"
+    ],
+    "line": 386,
+    "source": "                \"disparity\" => indicators::disparity(&close, p(0)),\n",
+    "functions": [
+      "disparity"
+    ]
+  },
+  {
+    "names": [
+      "apo"
+    ],
+    "line": 387,
+    "source": "                \"apo\" => indicators::apo(&close, p(0), p(1)),\n",
+    "functions": [
+      "apo"
+    ]
+  },
+  {
+    "names": [
+      "midpoint"
+    ],
+    "line": 388,
+    "source": "                \"midpoint\" => indicators::midpoint(&close, p(0)),\n",
+    "functions": [
+      "midpoint"
+    ]
+  },
+  {
+    "names": [
+      "cci"
+    ],
+    "line": 389,
+    "source": "                \"cci\" => indicators::cci(&high, &low, &close, p(0)),\n",
+    "functions": [
+      "cci"
+    ]
+  },
+  {
+    "names": [
+      "williams_r"
+    ],
+    "line": 390,
+    "source": "                \"williams_r\" => indicators::williams_r(&high, &low, &close, p(0)),\n",
+    "functions": [
+      "williams_r"
+    ]
+  },
+  {
+    "names": [
+      "midprice"
+    ],
+    "line": 391,
+    "source": "                \"midprice\" => indicators::midprice(&high, &low, p(0)),\n",
+    "functions": [
+      "midprice"
+    ]
+  },
+  {
+    "names": [
+      "aroon_up"
+    ],
+    "line": 392,
+    "source": "                \"aroon_up\" => indicators::aroon_line(&high, p(0), true),\n",
+    "functions": [
+      "aroon_line"
+    ]
+  },
+  {
+    "names": [
+      "aroon_down"
+    ],
+    "line": 393,
+    "source": "                \"aroon_down\" => indicators::aroon_line(&low, p(0), false),\n",
+    "functions": [
+      "aroon_line"
+    ]
+  },
+  {
+    "names": [
+      "aroon"
+    ],
+    "line": 394,
+    "source": "                \"aroon\" => indicators::aroon(&high, &low, p(0), p(1)),\n",
+    "functions": [
+      "aroon"
+    ]
+  },
+  {
+    "names": [
+      "donchian_upper"
+    ],
+    "line": 395,
+    "source": "                \"donchian_upper\" => indicators::donchian(&high, &low, p(0)).upper,\n",
+    "functions": [
+      "donchian"
+    ]
+  },
+  {
+    "names": [
+      "donchian_lower"
+    ],
+    "line": 396,
+    "source": "                \"donchian_lower\" => indicators::donchian(&high, &low, p(0)).lower,\n",
+    "functions": [
+      "donchian"
+    ]
+  },
+  {
+    "names": [
+      "keltner_upper"
+    ],
+    "line": 397,
+    "source": "                \"keltner_upper\" => indicators::keltner(&high, &low, &close, p(0), pf(1)).upper,\n",
+    "functions": [
+      "keltner"
+    ]
+  },
+  {
+    "names": [
+      "keltner_middle"
+    ],
+    "line": 398,
+    "source": "                \"keltner_middle\" => indicators::keltner(&high, &low, &close, p(0), pf(1)).middle,\n",
+    "functions": [
+      "keltner"
+    ]
+  },
+  {
+    "names": [
+      "keltner_lower"
+    ],
+    "line": 399,
+    "source": "                \"keltner_lower\" => indicators::keltner(&high, &low, &close, p(0), pf(1)).lower,\n",
+    "functions": [
+      "keltner"
+    ]
+  },
+  {
+    "names": [
+      "accbands_upper"
+    ],
+    "line": 400,
+    "source": "                \"accbands_upper\" => indicators::accbands(&high, &low, &close, p(0), pf(1)).upper,\n",
+    "functions": [
+      "accbands"
+    ]
+  },
+  {
+    "names": [
+      "accbands_middle"
+    ],
+    "line": 401,
+    "source": "                \"accbands_middle\" => indicators::accbands(&high, &low, &close, p(0), pf(1)).middle,\n",
+    "functions": [
+      "accbands"
+    ]
+  },
+  {
+    "names": [
+      "accbands_lower"
+    ],
+    "line": 402,
+    "source": "                \"accbands_lower\" => indicators::accbands(&high, &low, &close, p(0), pf(1)).lower,\n",
+    "functions": [
+      "accbands"
+    ]
+  },
+  {
+    "names": [
+      "vortex_plus"
+    ],
+    "line": 403,
+    "source": "                \"vortex_plus\" => indicators::vortex(&high, &low, &close, p(0)).plus,\n",
+    "functions": [
+      "vortex"
+    ]
+  },
+  {
+    "names": [
+      "vortex_minus"
+    ],
+    "line": 404,
+    "source": "                \"vortex_minus\" => indicators::vortex(&high, &low, &close, p(0)).minus,\n",
+    "functions": [
+      "vortex"
+    ]
+  },
+  {
+    "names": [
+      "pivot_high"
+    ],
+    "line": 405,
+    "source": "                \"pivot_high\" => indicators::pivot(&high, p(0), p(1), true),\n",
+    "functions": [
+      "pivot"
+    ]
+  },
+  {
+    "names": [
+      "pivot_low"
+    ],
+    "line": 406,
+    "source": "                \"pivot_low\" => indicators::pivot(&low, p(0), p(1), false),\n",
+    "functions": [
+      "pivot"
+    ]
+  },
+  {
+    "names": [
+      "obv"
+    ],
+    "line": 407,
+    "source": "                \"obv\" => indicators::obv(&close, &volume),\n",
+    "functions": [
+      "obv"
+    ]
+  },
+  {
+    "names": [
+      "vwma"
+    ],
+    "line": 408,
+    "source": "                \"vwma\" => indicators::vwma(&close, &volume, p(0)),\n",
+    "functions": [
+      "vwma"
+    ]
+  },
+  {
+    "names": [
+      "eom"
+    ],
+    "line": 409,
+    "source": "                \"eom\" => indicators::eom(&high, &low, &volume, p(0), pf(1)),\n",
+    "functions": [
+      "eom"
+    ]
+  },
+  {
+    "names": [
+      "rvi"
+    ],
+    "line": 410,
+    "source": "                \"rvi\" => indicators::rvi(&open, &high, &low, &close, p(0)),\n",
+    "functions": [
+      "rvi"
+    ]
+  },
+  {
+    "names": [
+      "ichimoku_tenkan"
+    ],
+    "line": 411,
+    "source": "                \"ichimoku_tenkan\" => {\n                    indicators::ichimoku(&high, &low, &close, p(0), p(1), p(2)).tenkan\n                }\n",
+    "functions": [
+      "ichimoku"
+    ]
+  },
+  {
+    "names": [
+      "ichimoku_kijun"
+    ],
+    "line": 414,
+    "source": "                \"ichimoku_kijun\" => {\n                    indicators::ichimoku(&high, &low, &close, p(0), p(1), p(2)).kijun\n                }\n",
+    "functions": [
+      "ichimoku"
+    ]
+  },
+  {
+    "names": [
+      "ichimoku_senkou_a"
+    ],
+    "line": 417,
+    "source": "                \"ichimoku_senkou_a\" => {\n                    indicators::ichimoku(&high, &low, &close, p(0), p(1), p(2)).senkou_a\n                }\n",
+    "functions": [
+      "ichimoku"
+    ]
+  },
+  {
+    "names": [
+      "ichimoku_senkou_b"
+    ],
+    "line": 420,
+    "source": "                \"ichimoku_senkou_b\" => {\n                    indicators::ichimoku(&high, &low, &close, p(0), p(1), p(2)).senkou_b\n                }\n",
+    "functions": [
+      "ichimoku"
+    ]
+  },
+  {
+    "names": [
+      "ichimoku_chikou"
+    ],
+    "line": 423,
+    "source": "                \"ichimoku_chikou\" => {\n                    indicators::ichimoku(&high, &low, &close, p(0), p(1), p(2)).chikou\n                }\n",
+    "functions": [
+      "ichimoku"
+    ]
+  },
+  {
+    "names": [
+      "augen"
+    ],
+    "line": 426,
+    "source": "                \"augen\" => indicators::augen(&close, p(0)),\n",
+    "functions": [
+      "augen"
+    ]
+  },
+  {
+    "names": [
+      "volatility_ind"
+    ],
+    "line": 427,
+    "source": "                \"volatility_ind\" => indicators::volatility_ind(&close, p(0)),\n",
+    "functions": [
+      "volatility_ind"
+    ]
+  },
+  {
+    "names": [
+      "consecutive_up"
+    ],
+    "line": 428,
+    "source": "                \"consecutive_up\" => indicators::consecutive(&close, true),\n",
+    "functions": [
+      "consecutive"
+    ]
+  },
+  {
+    "names": [
+      "consecutive_down"
+    ],
+    "line": 429,
+    "source": "                \"consecutive_down\" => indicators::consecutive(&close, false),\n",
+    "functions": [
+      "consecutive"
+    ]
+  },
+  {
+    "names": [
+      "volume_sma"
+    ],
+    "line": 430,
+    "source": "                \"volume_sma\" => indicators::volume_sma(&volume, p(0)),\n",
+    "functions": [
+      "volume_sma"
+    ]
+  },
+  {
+    "names": [
+      "volume_ratio"
+    ],
+    "line": 431,
+    "source": "                \"volume_ratio\" => indicators::volume_ratio(&volume, p(0), p(1).max(1)),\n",
+    "functions": [
+      "volume_ratio"
+    ]
+  },
+  {
+    "names": [
+      "volume_spike"
+    ],
+    "line": 432,
+    "source": "                \"volume_spike\" => indicators::volume_spike(&volume, p(0), pf(1)),\n",
+    "functions": [
+      "volume_spike"
+    ]
+  },
+  {
+    "names": [
+      "ema_distance_pct"
+    ],
+    "line": 433,
+    "source": "                \"ema_distance_pct\" => indicators::ema_distance_pct(&close, p(0)),\n",
+    "functions": [
+      "ema_distance_pct"
+    ]
+  },
+  {
+    "names": [
+      "ma_gap_pct"
+    ],
+    "line": 434,
+    "source": "                \"ma_gap_pct\" => indicators::ma_gap_pct(&close, p(0), p(1)),\n",
+    "functions": [
+      "ma_gap_pct"
+    ]
+  },
+  {
+    "names": [
+      "ma_gap_change_pct"
+    ],
+    "line": 435,
+    "source": "                \"ma_gap_change_pct\" => {\n                    indicators::ma_gap_change_pct(&close, p(0), p(1), p(2).max(1))\n                }\n",
+    "functions": [
+      "ma_gap_change_pct"
+    ]
+  },
+  {
+    "names": [
+      "range_compression"
+    ],
+    "line": 438,
+    "source": "                \"range_compression\" => {\n                    indicators::range_compression(candles, p(0).max(1), p(1).max(1), p(2).max(1))\n                }\n",
+    "functions": [
+      "range_compression"
+    ]
+  },
+  {
+    "names": [
+      "lower_high_count"
+    ],
+    "line": 441,
+    "source": "                \"lower_high_count\" => {\n                    indicators::lower_high_count(candles, p(0).max(2), p(1).max(1))\n                }\n",
+    "functions": [
+      "lower_high_count"
+    ]
+  },
+  {
+    "names": [
+      "higher_low_count"
+    ],
+    "line": 444,
+    "source": "                \"higher_low_count\" => {\n                    indicators::higher_low_count(candles, p(0).max(2), p(1).max(1))\n                }\n",
+    "functions": [
+      "higher_low_count"
+    ]
+  },
+  {
+    "names": [
+      "rsi_regime_bull"
+    ],
+    "line": 447,
+    "source": "                \"rsi_regime_bull\" => indicators::rsi_regime_bull(&close, p(0), p(1).max(1), pf(2)),\n",
+    "functions": [
+      "rsi_regime_bull"
+    ]
+  },
+  {
+    "names": [
+      "rsi_regime_bear"
+    ],
+    "line": 448,
+    "source": "                \"rsi_regime_bear\" => indicators::rsi_regime_bear(&close, p(0), p(1).max(1), pf(2)),\n",
+    "functions": [
+      "rsi_regime_bear"
+    ]
+  },
+  {
+    "names": [
+      "macd_divergence_bull"
+    ],
+    "line": 449,
+    "source": "                \"macd_divergence_bull\" => indicators::macd_divergence_bull(\n                    &close,\n                    p(0),\n                    p(1),\n                    p(2),\n                    p(3).max(1),\n                    p(4).max(2),\n                ),\n",
+    "functions": [
+      "macd_divergence_bull"
+    ]
+  },
+  {
+    "names": [
+      "macd_divergence_bear"
+    ],
+    "line": 457,
+    "source": "                \"macd_divergence_bear\" => indicators::macd_divergence_bear(\n                    &close,\n                    p(0),\n                    p(1),\n                    p(2),\n                    p(3).max(1),\n                    p(4).max(2),\n                ),\n",
+    "functions": [
+      "macd_divergence_bear"
+    ]
+  },
+  {
+    "names": [
+      "rsi_divergence_bull"
+    ],
+    "line": 465,
+    "source": "                \"rsi_divergence_bull\" => {\n                    indicators::rsi_divergence_bull(&close, p(0), p(1).max(1), p(2).max(2))\n                }\n",
+    "functions": [
+      "rsi_divergence_bull"
+    ]
+  },
+  {
+    "names": [
+      "rsi_divergence_bear"
+    ],
+    "line": 468,
+    "source": "                \"rsi_divergence_bear\" => {\n                    indicators::rsi_divergence_bear(&close, p(0), p(1).max(1), p(2).max(2))\n                }\n",
+    "functions": [
+      "rsi_divergence_bear"
+    ]
+  },
+  {
+    "names": [
+      "stochastic_divergence_bull"
+    ],
+    "line": 471,
+    "source": "                \"stochastic_divergence_bull\" => indicators::stochastic_divergence_bull(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2).max(1),\n                    p(3).max(2),\n                ),\n",
+    "functions": [
+      "stochastic_divergence_bull"
+    ]
+  },
+  {
+    "names": [
+      "stochastic_divergence_bear"
+    ],
+    "line": 478,
+    "source": "                \"stochastic_divergence_bear\" => indicators::stochastic_divergence_bear(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2).max(1),\n                    p(3).max(2),\n                ),\n",
+    "functions": [
+      "stochastic_divergence_bear"
+    ]
+  },
+  {
+    "names": [
+      "adaptive_exit_trail_level"
+    ],
+    "line": 485,
+    "source": "                \"adaptive_exit_trail_level\" => indicators::adaptive_exit_trail_level(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2),\n                    p(3),\n                    p(4).max(1),\n                    pf(5),\n                    pf(6),\n                    pf(7),\n                    pf(8),\n                ),\n",
+    "functions": [
+      "adaptive_exit_trail_level"
+    ]
+  },
+  {
+    "names": [
+      "adaptive_exit_inhibit_exit"
+    ],
+    "line": 497,
+    "source": "                \"adaptive_exit_inhibit_exit\" => indicators::adaptive_exit_inhibit_exit(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2),\n                    p(3),\n                    p(4).max(1),\n                    pf(5),\n                    pf(6),\n                    pf(7),\n                    pf(8),\n                ),\n",
+    "functions": [
+      "adaptive_exit_inhibit_exit"
+    ]
+  },
+  {
+    "names": [
+      "adaptive_exit_allow_exit"
+    ],
+    "line": 509,
+    "source": "                \"adaptive_exit_allow_exit\" => indicators::adaptive_exit_allow_exit(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2),\n                    p(3),\n                    p(4).max(1),\n                    pf(5),\n                    pf(6),\n                    pf(7),\n                    pf(8),\n                ),\n",
+    "functions": [
+      "adaptive_exit_allow_exit"
+    ]
+  },
+  {
+    "names": [
+      "adaptive_exit_overheat_exit"
+    ],
+    "line": 521,
+    "source": "                \"adaptive_exit_overheat_exit\" => indicators::adaptive_exit_overheat_exit(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2),\n                    p(3),\n                    p(4).max(1),\n                    pf(5),\n                    pf(6),\n                    pf(7),\n                    pf(8),\n                ),\n",
+    "functions": [
+      "adaptive_exit_overheat_exit"
+    ]
+  },
+  {
+    "names": [
+      "adaptive_exit_bull_mode"
+    ],
+    "line": 533,
+    "source": "                \"adaptive_exit_bull_mode\" => indicators::adaptive_exit_bull_mode(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2),\n                    p(3),\n                    p(4).max(1),\n                    pf(5),\n                    pf(6),\n                    pf(7),\n                    pf(8),\n                ),\n",
+    "functions": [
+      "adaptive_exit_bull_mode"
+    ]
+  },
+  {
+    "names": [
+      "adaptive_exit_trail_pct"
+    ],
+    "line": 545,
+    "source": "                \"adaptive_exit_trail_pct\" => indicators::adaptive_exit_trail_pct(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2),\n                    p(3),\n                    p(4).max(1),\n                    pf(5),\n                    pf(6),\n                    pf(7),\n                    pf(8),\n                ),\n",
+    "functions": [
+      "adaptive_exit_trail_pct"
+    ]
+  },
+  {
+    "names": [
+      "supercycle_regime_active"
+    ],
+    "line": 557,
+    "source": "                \"supercycle_regime_active\" => indicators::supercycle_regime_active(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2),\n                    p(3).max(1),\n                    pf(4),\n                    p(5),\n                    p(6),\n                    pf(7),\n                    p(8),\n                    pf(9),\n                    pf(10),\n                ),\n",
+    "functions": [
+      "supercycle_regime_active"
+    ]
+  },
+  {
+    "names": [
+      "supercycle_regime_score"
+    ],
+    "line": 571,
+    "source": "                \"supercycle_regime_score\" => indicators::supercycle_regime_score(\n                    candles,\n                    p(0),\n                    p(1).max(1),\n                    p(2),\n                    p(3).max(1),\n                    pf(4),\n                    p(5),\n                    p(6),\n                    pf(7),\n                    p(8),\n                    pf(9),\n                    pf(10),\n                ),\n",
+    "functions": [
+      "supercycle_regime_score"
+    ]
+  },
+  {
+    "names": [
+      "higher_tf_ema"
+    ],
+    "line": 585,
+    "source": "                \"higher_tf_ema\" => indicators::higher_tf_ema(candles, p(0).max(1), p(1)),\n",
+    "functions": [
+      "higher_tf_ema"
+    ]
+  },
+  {
+    "names": [
+      "higher_tf_rsi_regime_bull"
+    ],
+    "line": 586,
+    "source": "                \"higher_tf_rsi_regime_bull\" => indicators::higher_tf_rsi_regime_bull(\n                    candles,\n                    p(0).max(1),\n                    p(1),\n                    p(2).max(1),\n                    pf(3),\n                ),\n",
+    "functions": [
+      "higher_tf_rsi_regime_bull"
+    ]
+  },
+  {
+    "names": [
+      "higher_tf_rsi_regime_bear"
+    ],
+    "line": 593,
+    "source": "                \"higher_tf_rsi_regime_bear\" => indicators::higher_tf_rsi_regime_bear(\n                    candles,\n                    p(0).max(1),\n                    p(1),\n                    p(2).max(1),\n                    pf(3),\n                ),\n",
+    "functions": [
+      "higher_tf_rsi_regime_bear"
+    ]
+  },
+  {
+    "names": [
+      "stoch_k"
+    ],
+    "line": 600,
+    "source": "                \"stoch_k\" => indicators::stoch(&high, &low, &close, p(0), p(1).max(3)).0,\n",
+    "functions": [
+      "stoch"
+    ]
+  },
+  {
+    "names": [
+      "stoch_d"
+    ],
+    "line": 601,
+    "source": "                \"stoch_d\" => indicators::stoch(&high, &low, &close, p(0), p(1).max(3)).1,\n",
+    "functions": [
+      "stoch"
+    ]
+  },
+  {
+    "names": [
+      "highest",
+      "max",
+      "maximum"
+    ],
+    "line": 602,
+    "source": "                \"highest\" | \"max\" | \"maximum\" => indicators::rolling_high(&close, p(0)),\n",
+    "functions": [
+      "rolling_high"
+    ]
+  },
+  {
+    "names": [
+      "lowest",
+      "min",
+      "minimum"
+    ],
+    "line": 603,
+    "source": "                \"lowest\" | \"min\" | \"minimum\" => indicators::rolling_low(&close, p(0)),\n                // offset 0 keeps the current bar in the window (e.g. the `maximum`\n                // indicator with source=high); offset >= 1 drops the most recent\n                // bar(s) for a \"prior N bars\" reference.\n",
+    "functions": [
+      "rolling_low"
+    ]
+  },
+  {
+    "names": [
+      "highest_high"
+    ],
+    "line": 607,
+    "source": "                \"highest_high\" => indicators::shifted_rolling_high(&high, p(0), p(1)),\n",
+    "functions": [
+      "shifted_rolling_high"
+    ]
+  },
+  {
+    "names": [
+      "lowest_low"
+    ],
+    "line": 608,
+    "source": "                \"lowest_low\" => indicators::shifted_rolling_low(&low, p(0), p(1)),\n",
+    "functions": [
+      "shifted_rolling_low"
+    ]
+  },
+  {
+    "names": [
+      "opening_range_high"
+    ],
+    "line": 609,
+    "source": "                \"opening_range_high\" => indicators::opening_range_high(candles, p(0).max(1)),\n",
+    "functions": [
+      "opening_range_high"
+    ]
+  },
+  {
+    "names": [
+      "opening_range_low"
+    ],
+    "line": 610,
+    "source": "                \"opening_range_low\" => indicators::opening_range_low(candles, p(0).max(1)),\n",
+    "functions": [
+      "opening_range_low"
+    ]
+  },
+  {
+    "names": [
+      "opening_range_mid"
+    ],
+    "line": 611,
+    "source": "                \"opening_range_mid\" => indicators::opening_range_mid(candles, p(0).max(1)),\n",
+    "functions": [
+      "opening_range_mid"
+    ]
+  },
+  {
+    "names": [
+      "opening_range_range_pct"
+    ],
+    "line": 612,
+    "source": "                \"opening_range_range_pct\" => {\n                    indicators::opening_range_range_pct(candles, p(0).max(1))\n                }\n",
+    "functions": [
+      "opening_range_range_pct"
+    ]
+  },
+  {
+    "names": [
+      "time_window_guard_allow_entry"
+    ],
+    "line": 615,
+    "source": "                \"time_window_guard_allow_entry\" => indicators::time_window_guard_allow_entry(\n                    candles,\n                    p(0),\n                    p(1),\n                    p(2),\n                    pf(3) >= 0.5,\n                ),\n",
+    "functions": [
+      "time_window_guard_allow_entry"
+    ]
+  },
+  {
+    "names": [
+      "time_window_guard_force_exit"
+    ],
+    "line": 622,
+    "source": "                \"time_window_guard_force_exit\" => indicators::time_window_guard_force_exit(\n                    candles,\n                    p(0),\n                    p(1),\n                    p(2),\n                    pf(3) >= 0.5,\n                ),\n",
+    "functions": [
+      "time_window_guard_force_exit"
+    ]
+  },
+  {
+    "names": [
+      "time_window_guard_overnight_allowed"
+    ],
+    "line": 629,
+    "source": "                \"time_window_guard_overnight_allowed\" => {\n                    indicators::time_window_guard_overnight_allowed(\n                        candles,\n                        p(0),\n                        p(1),\n                        p(2),\n                        pf(3) >= 0.5,\n                    )\n                }\n",
+    "functions": [
+      "time_window_guard_overnight_allowed"
+    ]
+  },
+  {
+    "names": [
+      "high_pullback_level"
+    ],
+    "line": 638,
+    "source": "                \"high_pullback_level\" => {\n                    indicators::high_pullback_level(&high, p(0), p(1).max(1), pf(2))\n                }\n",
+    "functions": [
+      "high_pullback_level"
+    ]
+  },
+  {
+    "names": [
+      "low_rebound_level"
+    ],
+    "line": 641,
+    "source": "                \"low_rebound_level\" => {\n                    indicators::low_rebound_level(&low, p(0), p(1).max(1), pf(2))\n                }\n",
+    "functions": [
+      "low_rebound_level"
+    ]
+  },
+  {
+    "names": [
+      "high_breakout_level"
+    ],
+    "line": 644,
+    "source": "                \"high_breakout_level\" => {\n                    indicators::high_breakout_level(&high, p(0), p(1).max(1), pf(2))\n                }\n",
+    "functions": [
+      "high_breakout_level"
+    ]
+  }
+]

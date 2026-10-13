@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "envelope": ["code", "message", "details"],
+  "required": ["code", "message", "details"],
+  "codes": {
+    "400": "invalid_request",
+    "401": "unauthorized",
+    "403": "forbidden",
+    "404": "not_found",
+    "405": "method_not_allowed",
+    "409": "conflict",
+    "422": "validation_error",
+    "429": "rate_limited",
+    "500": "internal_error",
+    "502": "upstream_error",
+    "503": "service_unavailable",
+    "504": "upstream_timeout"
+  },
+  "fixtures": [
+    {
+      "service": "api-gateway",
+      "status": 400,
+      "legacy": {"status": "error", "message": "invalid payload"},
+      "expected": {"code": "invalid_request", "message": "invalid payload", "details": {"status": "error", "message": "invalid payload"}}
+    },
+    {
+      "service": "core-engine",
+      "status": 404,
+      "legacy": {"success": false, "message": "completed job not found"},
+      "expected": {"code": "not_found", "message": "completed job not found", "details": {"success": false, "message": "completed job not found"}}
+    },
+    {
+      "service": "context-service",
+      "status": 409,
+      "legacy": {"status": "unavailable", "reason": "source_maintenance", "detail": "source is draining"},
+      "expected": {"code": "conflict", "message": "source is draining", "details": {"status": "unavailable", "reason": "source_maintenance", "detail": "source is draining"}}
+    },
+    {
+      "service": "tradingagents-web",
+      "status": 422,
+      "legacy": {"detail": [{"loc": ["body", "ticker"], "msg": "Field required"}]},
+      "expected": {"code": "validation_error", "message": "request validation failed", "details": [{"loc": ["body", "ticker"], "msg": "Field required"}]}
+    },
+    {
+      "service": "lean-backtester",
+      "status": 404,
+      "legacy": {"detail": "job not found"},
+      "expected": {"code": "not_found", "message": "job not found", "details": "job not found"}
+    },
+    {
+      "service": "ls-coordinator",
+      "status": 422,
+      "legacy": {"error": "unsupported TR"},
+      "expected": {"code": "validation_error", "message": "unsupported TR", "details": {"error": "unsupported TR"}}
+    },
+    {
+      "service": "ls-market-feed",
+      "status": 500,
+      "legacy": {"status": "error", "error": "reconnect failed"},
+      "expected": {"code": "internal_error", "message": "reconnect failed", "details": {"status": "error", "error": "reconnect failed"}}
+    },
+    {
+      "service": "market-screener",
+      "status": 503,
+      "legacy": {"status": "not_ready", "redis": false},
+      "expected": {"code": "service_unavailable", "message": "Service Unavailable", "details": {"status": "not_ready", "redis": false}}
+    }
+  ],
+  "exclusions": [
+    {
+      "surface": "watch-bot 200 in-band status/message",
+      "reason": "domain result, not an HTTP transport error"
+    },
+    {
+      "surface": "explicit broker raw response pass-through",
+      "reason": "broker evidence must remain byte-identical"
+    },
+    {
+      "surface": "core-engine /api/ls/* HTTP 502 error body",
+      "reason": "existing broker-delivery contract; local 400/422/503 remain standardized"
+    },
+    {
+      "surface": "R4.2 unreadable workspace and R4.3 write failure",
+      "reason": "fail-closed 200 in-band contract remains unchanged"
+    }
+  ]
+}

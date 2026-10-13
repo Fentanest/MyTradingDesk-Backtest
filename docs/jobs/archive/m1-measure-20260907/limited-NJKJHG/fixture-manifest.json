@@ -1,0 +1,143 @@
+{
+  "manifests": [
+    {
+      "manifest": {
+        "created_at": "2026-09-07T13:42:12.296202+00:00",
+        "files": [
+          {
+            "bytes": 1008642,
+            "dates": 1392,
+            "generator_maxrss_kib": 20252,
+            "path": "/tmp/m1-measure.NJKJHG/fixtures/series/series-1000000.json",
+            "record_cap_bytes": 8388608,
+            "seed": 20260907,
+            "series": 116,
+            "sha256": "628d6a4c7a7f1dc2d9b28ee7c6b243fd8f6ff5e0dbeff1c13141b399ebf6b435",
+            "shape": "series-scale-v2",
+            "source": "schema-only-series-scale-v2",
+            "synthetic_evidence": false,
+            "target_bytes": 1000000,
+            "target_coordinates": [
+              "candle-store/krx/D/M1S00000000.csv",
+              "candle-store/krx/D/M1S00000001.csv"
+            ]
+          },
+          {
+            "bytes": 100001836,
+            "dates": 138060,
+            "generator_maxrss_kib": 20596,
+            "path": "/tmp/m1-measure.NJKJHG/fixtures/series/series-100000000.json",
+            "record_cap_bytes": 8388608,
+            "seed": 20260907,
+            "series": 11505,
+            "sha256": "43c523d7cd0a20ccbd1ca9185d19ab221a08ecb622d52a3b911d9cb1339481a9",
+            "shape": "series-scale-v2",
+            "source": "schema-only-series-scale-v2",
+            "synthetic_evidence": false,
+            "target_bytes": 100000000,
+            "target_coordinates": [
+              "candle-store/krx/D/M1S00000000.csv",
+              "candle-store/krx/D/M1S00000001.csv"
+            ]
+          },
+          {
+            "bytes": 500007676,
+            "dates": 690300,
+            "generator_maxrss_kib": 20960,
+            "path": "/tmp/m1-measure.NJKJHG/fixtures/series/series-500000000.json",
+            "record_cap_bytes": 8388608,
+            "seed": 20260907,
+            "series": 57525,
+            "sha256": "9e70fd2871bb892ef3efc84a5bfff898694f32411609eaeef4550755e35b79ce",
+            "shape": "series-scale-v2",
+            "source": "schema-only-series-scale-v2",
+            "synthetic_evidence": false,
+            "target_bytes": 500000000,
+            "target_coordinates": [
+              "candle-store/krx/D/M1S00000000.csv",
+              "candle-store/krx/D/M1S00000001.csv"
+            ]
+          }
+        ],
+        "generator_sha256": "26b689f60a8b48f6a35f59f5eabf011761f94d5111e27295568835a72f82bc87",
+        "profile": "m1-a-v2",
+        "requested": [
+          {
+            "name": "series-1000000.json",
+            "size": 1000000
+          },
+          {
+            "name": "series-100000000.json",
+            "size": 100000000
+          },
+          {
+            "name": "series-500000000.json",
+            "size": 500000000
+          }
+        ],
+        "schema_version": 1,
+        "seed": 20260907,
+        "shape": "series-scale-v2",
+        "statuses": [
+          {
+            "name": "series-1000000.json",
+            "status": "success"
+          },
+          {
+            "name": "series-100000000.json",
+            "status": "success"
+          },
+          {
+            "name": "series-500000000.json",
+            "status": "success"
+          }
+        ]
+      },
+      "source": "/tmp/m1-measure.NJKJHG/fixtures/series/fixture-manifest.json"
+    },
+    {
+      "manifest": {
+        "created_at": "2026-09-07T13:42:29.640073+00:00",
+        "files": [
+          {
+            "bytes": 536140266,
+            "dates": 744830,
+            "generator_maxrss_kib": 37808,
+            "path": "/tmp/m1-measure.NJKJHG/fixtures/summary/summary.json",
+            "record_cap_bytes": 8388608,
+            "seed": 20260907,
+            "series": 56784,
+            "sha256": "75a0b9e45b31f9f5581d64fae79eb6c25d15384d93b8c7bb03813d15663056e2",
+            "shape": "summary-shape-v2",
+            "source": "claude-v2-summary",
+            "synthetic_evidence": false,
+            "target_bytes": null,
+            "target_coordinates": [
+              "candle-store/krx/D/M1S00000000.csv",
+              "candle-store/krx/D/M1S00000001.csv"
+            ]
+          }
+        ],
+        "generator_sha256": "26b689f60a8b48f6a35f59f5eabf011761f94d5111e27295568835a72f82bc87",
+        "profile": "m1-a-v2",
+        "requested": [
+          {
+            "name": "summary.json",
+            "size": null
+          }
+        ],
+        "schema_version": 1,
+        "seed": 20260907,
+        "shape": "summary-shape-v2",
+        "statuses": [
+          {
+            "name": "summary.json",
+            "status": "success"
+          }
+        ]
+      },
+      "source": "/tmp/m1-measure.NJKJHG/fixtures/summary/fixture-manifest.json"
+    }
+  ],
+  "schema_version": 1
+}

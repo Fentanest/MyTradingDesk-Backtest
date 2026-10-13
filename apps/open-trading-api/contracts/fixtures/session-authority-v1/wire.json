@@ -1,0 +1,105 @@
+{
+  "description": "Synthetic wire shape fixtures only; repeated hashes do not certify live calendar evidence. No provider input.",
+  "cases": [
+    {
+      "id": "open",
+      "response": {
+        "schema_version": 1,
+        "market": "us",
+        "exchange": "NAS",
+        "state": "open",
+        "reason": "active_session",
+        "as_of": 1789394400,
+        "valid_until": 1789394430,
+        "active_session": "regular",
+        "trading_date": "2026-09-14",
+        "session_start_ts": 1789392600,
+        "calendar_state": "confirmed_open",
+        "basis": "confirmed",
+        "slot_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "calendar_generation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "authority_generation": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    {
+      "id": "closed",
+      "response": {
+        "schema_version": 1,
+        "market": "us",
+        "exchange": "NAS",
+        "state": "closed",
+        "reason": "closed",
+        "as_of": 1789394400,
+        "valid_until": 1789394430,
+        "active_session": null,
+        "trading_date": "2026-09-14",
+        "session_start_ts": null,
+        "calendar_state": "confirmed_closed",
+        "basis": "confirmed",
+        "slot_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "calendar_generation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "authority_generation": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    {
+      "id": "unknown",
+      "response": {
+        "schema_version": 1,
+        "market": "us",
+        "exchange": "NAS",
+        "state": "unknown",
+        "reason": "unknown",
+        "as_of": 1789394400,
+        "valid_until": 1789394430,
+        "active_session": null,
+        "trading_date": null,
+        "session_start_ts": null,
+        "calendar_state": null,
+        "basis": null,
+        "slot_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "calendar_generation": null,
+        "authority_generation": null
+      }
+    },
+    {
+      "id": "unavailable",
+      "response": {
+        "schema_version": 1,
+        "market": "us",
+        "exchange": "NAS",
+        "state": "unavailable",
+        "reason": "unavailable",
+        "as_of": 1789394400,
+        "valid_until": 1789394430,
+        "active_session": null,
+        "trading_date": null,
+        "session_start_ts": null,
+        "calendar_state": null,
+        "basis": null,
+        "slot_generation": null,
+        "calendar_generation": null,
+        "authority_generation": null
+      }
+    },
+    {
+      "id": "projected",
+      "response": {
+        "schema_version": 1,
+        "market": "us",
+        "exchange": "NAS",
+        "state": "open",
+        "reason": "active_session",
+        "as_of": 1789394400,
+        "valid_until": 1789394430,
+        "active_session": "regular",
+        "trading_date": "2026-09-14",
+        "session_start_ts": 1789392600,
+        "calendar_state": "rule_projected_open",
+        "basis": "rule_projected",
+        "slot_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "calendar_generation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "authority_generation": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    }
+  ]
+}

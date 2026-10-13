@@ -1,0 +1,17 @@
+{
+  "synthetic": true,
+  "reader_id": "17",
+  "scenarios": [
+    "all_fields",
+    "five_states",
+    "empty_eligibility",
+    "empty_dates",
+    "unknown",
+    "duplicate_key",
+    "duplicate_date",
+    "duplicate_identity",
+    "missing_nullable",
+    "wrong_type"
+  ],
+  "full_m2_id_complete": false
+}

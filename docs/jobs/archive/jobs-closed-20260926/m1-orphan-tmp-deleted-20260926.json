@@ -1,0 +1,65 @@
+{
+ "deleted_at": "2026-09-26",
+ "by": "Claude Opus 5.5",
+ "decision": "사용자 2026-09-26 「고아 파일 정리해」",
+ "reason": "M1 신규 고아 tmp — 어떤 프로세스도 열지 않음(lsof), 정본 원장 series-date-ledger.json(1,192,276,552B, 09-23 13:46)은 유지",
+ "files": [
+  {
+   "path": "data/core-engine/candle-ingestion/.series-date-ledger.json.1.1790128499102289659.tmp",
+   "bytes": 1147121026,
+   "inode": 7360605,
+   "owner": "root",
+   "mtime": "2026-09-23 10:58:01.146861221 +0900"
+  },
+  {
+   "path": "data/core-engine/candle-ingestion/.series-date-ledger.json.1.1790130573840088419.tmp",
+   "bytes": 1098011958,
+   "inode": 7360620,
+   "owner": "root",
+   "mtime": "2026-09-23 11:32:27.966590800 +0900"
+  },
+  {
+   "path": "data/core-engine/candle-ingestion/.series-date-ledger.json.1.1790137107392835692.tmp",
+   "bytes": 630836303,
+   "inode": 7360715,
+   "owner": "root",
+   "mtime": "2026-09-23 13:20:06.904860533 +0900"
+  },
+  {
+   "path": "data/core-engine/candle-ingestion/.series-date-ledger.json.1789244743154023771.tmp",
+   "bytes": 99884168,
+   "inode": 7413993,
+   "owner": "root",
+   "mtime": "2026-09-13 05:26:09.553145042 +0900"
+  },
+  {
+   "path": "data/core-engine/candle-ingestion/.series-date-ledger.json.1789436124484648534.tmp",
+   "bytes": 427383853,
+   "inode": 7415257,
+   "owner": "root",
+   "mtime": "2026-09-15 10:37:25.513483735 +0900"
+  },
+  {
+   "path": "data/core-engine/candle-ingestion/.series-date-ledger.json.1790035028869543937.tmp",
+   "bytes": 474064387,
+   "inode": 7347088,
+   "owner": "root",
+   "mtime": "2026-09-22 08:59:31.549207096 +0900"
+  },
+  {
+   "path": "data/core-engine/candle-ingestion/.series-date-ledger.json.1790118212364803452.tmp",
+   "bytes": 973282044,
+   "inode": 7360344,
+   "owner": "root",
+   "mtime": "2026-09-23 08:06:08.711647218 +0900"
+  },
+  {
+   "path": "data/core-engine/candle-ingestion/.series-date-ledger.json.1790127580659572970.tmp",
+   "bytes": 762979521,
+   "inode": 7360589,
+   "owner": "root",
+   "mtime": "2026-09-23 10:41:43.002335101 +0900"
+  }
+ ],
+ "total_bytes": 5613563260
+}

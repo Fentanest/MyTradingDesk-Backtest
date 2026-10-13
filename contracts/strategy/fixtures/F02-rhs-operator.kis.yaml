@@ -1,0 +1,88 @@
+version: '1.1'
+metadata:
+  name: F02 RHS and operator
+  u2:
+    close:
+    - 95
+    - 100
+    - 100.0000000005
+    open: 100
+    volume:
+    - 95
+    - 100
+    - 100
+    expected:
+    - - true
+      - true
+      - true
+      - false
+      - false
+      - false
+      - false
+      - true
+      - false
+    - - true
+      - true
+      - true
+      - false
+      - true
+      - true
+      - true
+      - false
+      - false
+    - - true
+      - true
+      - false
+      - false
+      - true
+      - true
+      - true
+      - false
+      - true
+strategy:
+  id: f02_rhs_operator
+  indicators:
+  - id: sma
+    alias: ma
+    params: {period: 1}
+  entry:
+    logic: OR
+    conditions:
+    - indicator: price
+      operator: greater_than
+      compare_to: ma
+      compare_scalar: 0.9
+      compare_operation: mul
+    - indicator: volume
+      operator: greater_equal
+      value: 100
+      compare_scalar: 2
+      compare_operation: div
+    - indicator: price
+      operator: less_equal
+      compare_to: open
+      compare_scalar: 0
+      compare_operation: add
+    - indicator: price
+      operator: less_than
+      compare_to: open
+      compare_scalar: 5
+      compare_operation: sub
+    - indicator: price
+      operator: equal
+      value: 100
+    - indicator: price
+      operator: equals
+      value: 100
+    - indicator: price
+      operator: ==
+      value: 100
+    - indicator: price
+      operator: not_equal
+      value: 100
+    - indicator: price
+      operator: breaks
+      value: 100
+  exit:
+    logic: OR
+    conditions: []

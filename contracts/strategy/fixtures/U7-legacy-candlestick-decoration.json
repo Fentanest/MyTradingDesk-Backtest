@@ -1,0 +1,201 @@
+{
+  "source": "Sol U7 r1 independent-wts-test.rs B1; same builder, bars and expected trace",
+  "builder_state": {
+    "algorithm": {
+      "stateVariables": [
+        {
+          "id": "ui-anchor",
+          "name": "anchor",
+          "initialValue": 0,
+          "scope": "per_symbol"
+        }
+      ],
+      "graph": {
+        "entryTrigger": "bar_close",
+        "entrypoints": [
+          {
+            "id": "start",
+            "trigger": "bar_close"
+          }
+        ],
+        "nodes": [
+          {
+            "id": "start",
+            "kind": "trigger",
+            "data": {
+              "trigger": "bar_close"
+            }
+          },
+          {
+            "id": "set",
+            "kind": "action",
+            "data": {
+              "action": "set_state"
+            }
+          },
+          {
+            "id": "stamp",
+            "kind": "state",
+            "data": {
+              "state_action": "write",
+              "variable": "anchor",
+              "write_expression": "close",
+              "write_mode": "stamp_once"
+            }
+          },
+          {
+            "id": "check",
+            "kind": "condition",
+            "data": {
+              "mode": "expression",
+              "expression": "state.anchor == 0 && close > 100",
+              "is_candlestick": true,
+              "candlestick_alias": "pattern",
+              "candlestick_signal": "detected"
+            }
+          },
+          {
+            "id": "buy",
+            "kind": "action",
+            "data": {
+              "action": "buy"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "source": "start",
+            "target": "set"
+          },
+          {
+            "source": "set",
+            "target": "stamp"
+          },
+          {
+            "source": "start",
+            "target": "check"
+          },
+          {
+            "source": "check",
+            "target": "buy",
+            "branch": "true"
+          }
+        ]
+      }
+    }
+  },
+  "document": {
+    "version": "1.1",
+    "metadata": {
+      "name": "F10"
+    },
+    "strategy": {
+      "id": "f10",
+      "builder_mode": "algorithm_graph",
+      "state": {
+        "scope": "per_symbol",
+        "variables": [
+          {
+            "id": "ui-anchor",
+            "name": "anchor",
+            "initial_value": 0,
+            "value_type": "number",
+            "scope": "per_symbol"
+          }
+        ]
+      },
+      "graph": {
+        "entrypoints": [
+          {
+            "id": "start",
+            "trigger": "bar_close"
+          }
+        ],
+        "nodes": [
+          {
+            "id": "start",
+            "kind": "trigger",
+            "data": {
+              "trigger": "bar_close"
+            }
+          },
+          {
+            "id": "set",
+            "kind": "action",
+            "data": {
+              "action": "set_state"
+            }
+          },
+          {
+            "id": "stamp",
+            "kind": "state",
+            "data": {
+              "state_action": "write",
+              "variable": "anchor",
+              "write_expression": "close",
+              "write_mode": "stamp_once"
+            }
+          },
+          {
+            "id": "check",
+            "kind": "condition",
+            "data": {
+              "mode": "expression",
+              "expression": "state.anchor == 0 && close > 100",
+              "is_candlestick": true,
+              "candlestick_alias": "pattern",
+              "candlestick_signal": "detected"
+            }
+          },
+          {
+            "id": "buy",
+            "kind": "action",
+            "data": {
+              "action": "buy"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "source": "start",
+            "target": "set"
+          },
+          {
+            "source": "set",
+            "target": "stamp"
+          },
+          {
+            "source": "start",
+            "target": "check"
+          },
+          {
+            "source": "check",
+            "target": "buy",
+            "branch": "true"
+          }
+        ],
+        "entry_trigger": "bar_close"
+      }
+    }
+  },
+  "bars": [
+    {
+      "ts": 1780300800,
+      "close": 99.0
+    },
+    {
+      "ts": 1780387200,
+      "close": 105.0
+    }
+  ],
+  "expected": [
+    {
+      "action": "Hold",
+      "anchor": 0
+    },
+    {
+      "action": "Buy",
+      "anchor": 0
+    }
+  ]
+}

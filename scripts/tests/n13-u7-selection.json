@@ -1,0 +1,10 @@
+{
+  "files": [
+    "src/components/markets/shared/desk/live/us-watchlist.test.ts"
+  ],
+  "tests": [
+    "U7 loader initial error, true empty and stale empty are distinct",
+    "U7 late success and late error cannot replace newer list; abort cannot commit",
+    "U7 ET source date/time/axis must agree; receive time alone proves nothing"
+  ]
+}

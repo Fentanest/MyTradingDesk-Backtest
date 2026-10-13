@@ -1,0 +1,580 @@
+"use client";
+
+import { useCallback, useMemo } from "react";
+import {
+  AreaChart,
+  Area,
+  Line,
+  XAxis,
+  YAxis,
+  CartesianGrid,
+  Tooltip,
+  ResponsiveContainer,
+  ReferenceLine,
+  ReferenceDot,
+} from "recharts";
+import { cn, formatCurrency, formatPercent } from "@/lib/utils";
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+
+/** Chart color constants */
+export const CHART_COLORS = {
+  strategy: "var(--ds-primary)",
+  benchmark: "var(--ds-warning)",
+  buy: "var(--ds-up)",
+  sell: "var(--ds-down)",
+  drawdown: "var(--ds-down)",
+  grid: "var(--ds-hairline)",
+  reference: "var(--ds-ink-faint)",
+  symbols: [
+    "var(--ds-sticker-purple)",
+    "var(--ds-sticker-sky)",
+    "var(--ds-sticker-orange)",
+    "var(--ds-sticker-green)",
+    "var(--ds-sticker-pink)",
+    "var(--ds-sticker-teal)",
+    "var(--ds-warning)",
+    "var(--ds-primary)",
+  ],
+} as const;
+
+export interface ChartDataPoint {
+  date: string;
+  value: number;
+  returnPct: number;
+  benchmarkPct: number | null;
+  benchmark: number | null;
+  drawdown: number;
+  [key: string]: string | number | null | undefined;
+}
+
+export interface TradeMarker {
+  date: string;
+  type: "buy" | "sell";
+  price: number;
+}
+
+export interface SymbolCurveSeries {
+  symbol: string;
+  dataKey: string;
+  color: string;
+}
+
+/** Grouped marker for rendering (same date trades aggregated) */
+interface GroupedMarker {
+  date: string;
+  type: "buy" | "sell";
+  count: number;
+}
+
+interface EquityChartProps {
+  chartData: ChartDataPoint[];
+  tradeMarkers: TradeMarker[];
+  initialCapital: number;
+  yAxisDomain: [number, number];
+  symbolSeries?: SymbolCurveSeries[];
+}
+
+/** Format axis values in Korean units (억/만) */
+function formatAxisValue(v: number): string {
+  if (v >= 100_000_000) return `${(v / 100_000_000).toFixed(1)}억`;
+  return `${Math.round(v / 10_000).toLocaleString()}만`;
+}
+
+/** Format drawdown axis (%) */
+function formatDrawdownAxis(v: number): string {
+  return `${v.toFixed(0)}%`;
+}
+
+function formatXAxisLabel(value: string): string {
+  if (value.includes("T")) {
+    return value.slice(11, 16);
+  }
+  return value.slice(5);
+}
+
+function formatTooltipLabel(value: string): string {
+  return value.includes("T") ? value.replace("T", " ") : value;
+}
+
+/** Custom tooltip for the equity chart */
+function EquityTooltipInner({
+  active,
+  payload,
+  tradeMarkers,
+  symbolSeries,
+}: {
+  active?: boolean;
+  payload?: readonly any[];
+  tradeMarkers: TradeMarker[];
+  symbolSeries: SymbolCurveSeries[];
+}) {
+  if (!active || !payload?.length) return null;
+
+  const data = payload[0].payload as ChartDataPoint;
+  const trades = tradeMarkers.filter((t) => t.date === data.date);
+  const excessReturn =
+    data.benchmarkPct !== null ? data.returnPct - data.benchmarkPct : null;
+
+  return (
+    <div className="ds-backtest-chart-tooltip">
+      <p className="ds-data-md ds-backtest-tooltip-head">
+        {formatTooltipLabel(data.date)}
+      </p>
+
+      {/* Strategy */}
+      <div className="ds-backtest-tooltip-row">
+        <span
+          className="ds-dot"
+          style={{ backgroundColor: CHART_COLORS.strategy }}
+        />
+        <span className="ds-data-md">전략</span>
+        <span className="ds-data-md ds-num ds-backtest-push">
+          {formatCurrency(data.value)}
+        </span>
+      </div>
+
+      {/* Benchmark */}
+      {data.benchmark !== null && (
+        <div className="ds-backtest-tooltip-row">
+          <span
+            className="ds-dot"
+            style={{ backgroundColor: CHART_COLORS.benchmark }}
+          />
+          <span className="ds-data-md">KOSPI</span>
+          <span className="ds-data-md ds-num ds-backtest-push">
+            {formatCurrency(data.benchmark)}
+          </span>
+        </div>
+      )}
+
+      {symbolSeries.map((series) => {
+        const value = data[series.dataKey];
+        if (typeof value !== "number" || Number.isNaN(value)) {
+          return null;
+        }
+        return (
+          <div key={series.symbol} className="ds-backtest-tooltip-row">
+            <span
+              className="ds-dot"
+              style={{ backgroundColor: series.color }}
+            />
+            <span className="ds-data-md">{series.symbol}</span>
+            <span className="ds-data-md ds-num ds-backtest-push">
+              {formatCurrency(value)}
+            </span>
+          </div>
+        );
+      })}
+
+      {/* Returns */}
+      <div className="ds-backtest-tooltip-section">
+        <div className="ds-backtest-metric-row">
+          <span className="ds-data-md">수익률</span>
+          <span
+            className={cn(
+              "ds-data-md ds-num",
+              data.returnPct >= 0 ? "ds-up" : "ds-down",
+            )}
+          >
+            {formatPercent(data.returnPct)}
+          </span>
+        </div>
+        {data.benchmarkPct !== null && (
+          <div className="ds-backtest-metric-row">
+            <span className="ds-data-md">KOSPI</span>
+            <span className="ds-data-md ds-num">
+              {formatPercent(data.benchmarkPct)}
+            </span>
+          </div>
+        )}
+        {excessReturn !== null && (
+          <div className="ds-backtest-metric-row">
+            <span className="ds-data-md">초과수익</span>
+            <span
+              className={cn(
+                "ds-data-md ds-num",
+                excessReturn >= 0 ? "ds-up" : "ds-down",
+              )}
+            >
+              {formatPercent(excessReturn)}
+            </span>
+          </div>
+        )}
+        {data.drawdown < 0 && (
+          <div className="ds-backtest-metric-row">
+            <span className="ds-data-md">낙폭</span>
+            <span className="ds-data-md ds-down ds-num">
+              {data.drawdown.toFixed(2)}%
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Trade markers */}
+      {trades.length > 0 && (
+        <div className="ds-backtest-tooltip-section">
+          {trades.map((trade, i) => (
+            <div key={i} className="ds-backtest-tooltip-row">
+              <span
+                className="ds-dot"
+                style={{
+                  backgroundColor:
+                    trade.type === "buy" ? CHART_COLORS.buy : CHART_COLORS.sell,
+                }}
+              />
+              <span className="ds-data-md">
+                {trade.type === "buy" ? "매수" : "매도"}
+              </span>
+              <span className="ds-data-md ds-num ds-backtest-push">
+                {formatCurrency(trade.price)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Drawdown tooltip */
+function DrawdownTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: readonly any[];
+}) {
+  if (!active || !payload?.length) return null;
+  const data = payload[0].payload as ChartDataPoint;
+
+  return (
+    <div className="ds-backtest-chart-tooltip">
+      <p className="ds-data-md">{formatTooltipLabel(data.date)}</p>
+      <p className="ds-data-lg ds-down ds-num">{data.drawdown.toFixed(2)}%</p>
+    </div>
+  );
+}
+
+/** Chart legend */
+function ChartLegend({
+  hasBenchmark,
+  hasTrades,
+  symbolSeries,
+}: {
+  hasBenchmark: boolean;
+  hasTrades: boolean;
+  symbolSeries: SymbolCurveSeries[];
+}) {
+  return (
+    <div className="ds-row ds-backtest-wrap ds-backtest-chart-legend">
+      <div className="ds-row">
+        <span
+          className="ds-backtest-legend-line"
+          style={{ backgroundColor: CHART_COLORS.strategy }}
+        />
+        <span className="ds-data-md">전략</span>
+      </div>
+      {hasBenchmark && (
+        <div className="ds-row">
+          <span
+            className="ds-backtest-legend-line"
+            style={{ backgroundColor: CHART_COLORS.benchmark }}
+          />
+          <span className="ds-data-md">KOSPI</span>
+        </div>
+      )}
+      {symbolSeries.map((series) => (
+        <div key={series.symbol} className="ds-row">
+          <span
+            className="ds-backtest-legend-line"
+            style={{ backgroundColor: series.color }}
+          />
+          <span className="ds-data-md">{series.symbol}</span>
+        </div>
+      ))}
+      {hasTrades && (
+        <>
+          <div className="ds-row">
+            <span
+              className="ds-dot"
+              style={{ backgroundColor: CHART_COLORS.buy }}
+            />
+            <span className="ds-data-md">매수</span>
+          </div>
+          <div className="ds-row">
+            <span
+              className="ds-dot"
+              style={{ backgroundColor: CHART_COLORS.sell }}
+            />
+            <span className="ds-data-md">매도</span>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function EquityChart({
+  chartData,
+  tradeMarkers,
+  initialCapital,
+  yAxisDomain,
+  symbolSeries = [],
+}: EquityChartProps) {
+  const hasBenchmark = useMemo(
+    () => chartData.some((d) => d.benchmark !== null),
+    [chartData],
+  );
+  const hasTrades = tradeMarkers.length > 0;
+
+  // Group markers by (date, type) → count per group, split buy/sell on same date
+  const groupedMarkers: GroupedMarker[] = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const m of tradeMarkers) {
+      const key = `${m.date}|${m.type}`;
+      map.set(key, (map.get(key) || 0) + 1);
+    }
+    return Array.from(map.entries()).map(([key, count]) => {
+      const [date, type] = key.split("|");
+      return { date, type: type as "buy" | "sell", count };
+    });
+  }, [tradeMarkers]);
+
+  const xInterval = useMemo(
+    () => Math.max(0, Math.floor(chartData.length / 8) - 1),
+    [chartData.length],
+  );
+
+  /** Drawdown Y-axis domain (always negative) */
+  const drawdownDomain = useMemo(() => {
+    const minDD = Math.min(...chartData.map((d) => d.drawdown));
+    const padding = Math.abs(minDD) * 0.15;
+    return [minDD - padding, 0];
+  }, [chartData]);
+
+  // Stable tooltip component that captures tradeMarkers via closure
+  const renderEquityTooltip = useCallback(
+    (props: any) => (
+      <EquityTooltipInner
+        {...props}
+        tradeMarkers={tradeMarkers}
+        symbolSeries={symbolSeries}
+      />
+    ),
+    [symbolSeries, tradeMarkers],
+  );
+
+  return (
+    <div className="ds-card ds-backtest-equity-card">
+      <div className="ds-backtest-chart-head">
+        <div>
+          <div className="ds-eyebrow">EQUITY CURVE</div>
+          <h3 className="ds-prose-title">자산 추이</h3>
+        </div>
+        <ChartLegend
+          hasBenchmark={hasBenchmark}
+          hasTrades={hasTrades}
+          symbolSeries={symbolSeries}
+        />
+      </div>
+
+      {/* Main equity chart */}
+      <div className="ds-backtest-equity-chart">
+        <ResponsiveContainer width="100%" height="100%">
+          <AreaChart
+            data={chartData}
+            margin={{ top: 10, right: 10, left: 0, bottom: 0 }}
+          >
+            <defs>
+              <linearGradient id="gradStrategy" x1="0" y1="0" x2="0" y2="1">
+                <stop
+                  offset="5%"
+                  stopColor={CHART_COLORS.strategy}
+                  stopOpacity={0.3}
+                />
+                <stop
+                  offset="95%"
+                  stopColor={CHART_COLORS.strategy}
+                  stopOpacity={0}
+                />
+              </linearGradient>
+              <linearGradient id="gradBenchmark" x1="0" y1="0" x2="0" y2="1">
+                <stop
+                  offset="5%"
+                  stopColor={CHART_COLORS.benchmark}
+                  stopOpacity={0.2}
+                />
+                <stop
+                  offset="95%"
+                  stopColor={CHART_COLORS.benchmark}
+                  stopOpacity={0}
+                />
+              </linearGradient>
+            </defs>
+            <CartesianGrid strokeDasharray="3 3" stroke={CHART_COLORS.grid} />
+            <XAxis
+              dataKey="date"
+              tick={{ fontSize: 10 }}
+              tickFormatter={formatXAxisLabel}
+              interval={xInterval}
+            />
+            <YAxis
+              tick={{ fontSize: 10 }}
+              tickFormatter={formatAxisValue}
+              domain={yAxisDomain}
+              width={70}
+            />
+            <Tooltip content={renderEquityTooltip} />
+            <ReferenceLine
+              y={initialCapital}
+              stroke={CHART_COLORS.reference}
+              strokeDasharray="3 3"
+              label={{
+                value: "초기자본",
+                position: "insideTopRight",
+                fontSize: 10,
+                fill: CHART_COLORS.reference,
+              }}
+            />
+            {/* KOSPI benchmark (behind) */}
+            {hasBenchmark && (
+              <Area
+                type="monotone"
+                dataKey="benchmark"
+                stroke={CHART_COLORS.benchmark}
+                fill="url(#gradBenchmark)"
+                name="KOSPI"
+                connectNulls
+              />
+            )}
+            {/* Strategy equity (front) */}
+            <Area
+              type="monotone"
+              dataKey="value"
+              stroke={CHART_COLORS.strategy}
+              fill="url(#gradStrategy)"
+              name="전략"
+            />
+            {symbolSeries.map((series) => (
+              <Line
+                key={series.symbol}
+                type="monotone"
+                dataKey={series.dataKey}
+                stroke={series.color}
+                strokeWidth={1.8}
+                dot={false}
+                connectNulls
+                activeDot={{ r: 3 }}
+                name={series.symbol}
+              />
+            ))}
+            {/* Buy/Sell markers (grouped by date+type) */}
+            {groupedMarkers.map((marker, idx) => {
+              const point = chartData.find((d) => d.date === marker.date);
+              if (!point) return null;
+
+              // Check if both buy and sell exist on the same date
+              const hasBoth = groupedMarkers.some(
+                (m) => m.date === marker.date && m.type !== marker.type,
+              );
+              // Offset y when both types on same date (buy slightly above, sell slightly below)
+              const yRange = yAxisDomain[1] - yAxisDomain[0];
+              const yOffset = hasBoth
+                ? (marker.type === "buy" ? -1 : 1) * yRange * 0.02
+                : 0;
+              // Scale dot size by trade count (5 base, +1.5 per extra, max 10)
+              const r = Math.min(5 + (marker.count - 1) * 1.5, 10);
+
+              return (
+                <ReferenceDot
+                  key={`${marker.date}-${marker.type}-${idx}`}
+                  x={marker.date}
+                  y={point.value + yOffset}
+                  r={r}
+                  fill={
+                    marker.type === "buy" ? CHART_COLORS.buy : CHART_COLORS.sell
+                  }
+                  stroke="var(--ds-surface)"
+                  strokeWidth={2}
+                  label={
+                    marker.count > 1
+                      ? {
+                          value: `${marker.count}`,
+                          position: "top",
+                          fontSize: 9,
+                          fontWeight: 600,
+                          fill:
+                            marker.type === "buy"
+                              ? CHART_COLORS.buy
+                              : CHART_COLORS.sell,
+                        }
+                      : undefined
+                  }
+                />
+              );
+            })}
+          </AreaChart>
+        </ResponsiveContainer>
+      </div>
+
+      {/* Drawdown subchart */}
+      {chartData.some((d) => d.drawdown < 0) && (
+        <>
+          <div className="ds-backtest-drawdown-head">
+            <h4 className="ds-eyebrow">DRAWDOWN</h4>
+          </div>
+          <div className="ds-backtest-drawdown-chart">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart
+                data={chartData}
+                margin={{ top: 0, right: 10, left: 0, bottom: 0 }}
+              >
+                <defs>
+                  <linearGradient id="gradDrawdown" x1="0" y1="0" x2="0" y2="1">
+                    <stop
+                      offset="5%"
+                      stopColor={CHART_COLORS.drawdown}
+                      stopOpacity={0.4}
+                    />
+                    <stop
+                      offset="95%"
+                      stopColor={CHART_COLORS.drawdown}
+                      stopOpacity={0.05}
+                    />
+                  </linearGradient>
+                </defs>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  stroke={CHART_COLORS.grid}
+                  vertical={false}
+                />
+                <XAxis
+                  dataKey="date"
+                  tick={{ fontSize: 9 }}
+                  tickFormatter={formatXAxisLabel}
+                  interval={xInterval}
+                />
+                <YAxis
+                  tick={{ fontSize: 9 }}
+                  tickFormatter={formatDrawdownAxis}
+                  domain={drawdownDomain}
+                  width={50}
+                />
+                <Tooltip content={DrawdownTooltip} />
+                <ReferenceLine y={0} stroke={CHART_COLORS.grid} />
+                <Area
+                  type="monotone"
+                  dataKey="drawdown"
+                  stroke={CHART_COLORS.drawdown}
+                  fill="url(#gradDrawdown)"
+                  strokeWidth={1.5}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

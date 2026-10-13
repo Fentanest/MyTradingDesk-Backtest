@@ -1,0 +1,61 @@
+version: "1.0"
+
+metadata:
+  name: "급등주 1분봉 돌파 — 트레일링 이익보호"
+  description: "1분봉 기준. 현재 분봉이 직전 분봉을 x% 이상 초과(급등)하면 매수하고, 고점 대비 y% 하락하면 트레일링으로 청산한다. 손절/익절도 병행한다."
+  author: "Claude"
+  tags:
+    - 급등주
+    - momentum
+    - breakout
+    - intraday
+    - trailing
+
+strategy:
+  id: surge_breakout_trailing_1m
+  category: intraday
+  builder_mode: stage_builder
+
+  params:
+    surge_pct:
+      default: 2.0
+      min: 0.3
+      max: 15.0
+      step: 0.1
+      type: float
+      description: "직전 1분봉 대비 급등 임계 % (roc 1봉). 이 이상 오른 1분봉에서 매수."
+
+  indicators:
+    - id: roc
+      alias: bar_change
+      params:
+        period: 1
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: bar_change
+        operator: greater_equal
+        value: $surge_pct
+        candle_reference: last_closed
+
+  # 청산은 아래 risk(손절·익절·트레일링)가 담당한다.
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 2.0
+  take_profit:
+    enabled: true
+    percent: 5.0
+  trailing_stop:
+    enabled: true
+    percent: 2.0
+
+watch_bot:
+  signal_timeframe: 1m
+  time_window:
+    allow_entry_after_hhmm: "09:00"
+    allow_entry_before_hhmm: "15:20"
+    allow_overnight: false
+  note: "1분봉 급등 포착. 초기 진입 수량은 watch-bot 실행 화면에서 고정 주수·비율·예수금 %로 지정."

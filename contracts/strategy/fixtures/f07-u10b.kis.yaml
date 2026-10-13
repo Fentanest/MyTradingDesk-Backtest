@@ -1,0 +1,10 @@
+version: '1.1'
+metadata: {name: F07 U10B engulfing closed offset}
+strategy:
+  id: f07_u10b
+  candlesticks:
+    - {id: engulfing, alias: reversal}
+  entry:
+    logic: AND
+    conditions:
+      - {candlestick: reversal, signal: bullish, series_target: self, series_timeframe: 1d, candle_reference: closed_offset, candle_offset_bars: 1}

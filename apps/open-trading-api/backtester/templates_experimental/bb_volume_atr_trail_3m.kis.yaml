@@ -1,0 +1,159 @@
+version: "1.0"
+
+metadata:
+  name: "3분봉 볼린저 ATR 트레일"
+  description: "3분봉에서 볼린저 상단 돌파와 거래량 급증이 함께 나올 때 진입하되, 추세 EMA 위에서만 진입하고 ATR trailing stop 이탈 시 정리하는 intraday 중간형 전략"
+  author: "open_trading_api"
+  tags:
+    - intraday
+    - 3m
+    - breakout
+    - bollinger
+    - volume
+    - atr-trail
+    - trailing
+    - trend
+    - volatility
+
+strategy:
+  id: bb_volume_atr_trail_3m
+  category: intraday
+
+  params:
+    bb_period:
+      default: 20
+      min: 10
+      max: 60
+      type: int
+      description: "상단 돌파를 계산할 3분봉 볼린저 밴드 기준 기간"
+    bb_std:
+      default: 2.0
+      min: 1.0
+      max: 4.0
+      step: 0.1
+      type: float
+      description: "돌파로 인정할 밴드 폭 민감도. 높일수록 더 강한 확장만 잡습니다"
+    volume_period:
+      default: 5
+      min: 3
+      max: 30
+      type: int
+      description: "현재 봉 직전까지의 평균 거래량을 계산할 3분봉 개수"
+    volume_threshold:
+      default: 2.0
+      min: 1.1
+      max: 5.0
+      step: 0.1
+      type: float
+      description: "평균 대비 이 배수 이상이면 돌파에 거래량이 붙었다고 봅니다"
+    trend_period:
+      default: 20
+      min: 5
+      max: 80
+      type: int
+      description: "볼린저 상단 돌파가 역추세가 아닌지 확인할 3분봉 EMA 기간"
+    atr_period:
+      default: 14
+      min: 5
+      max: 50
+      type: int
+      description: "ATR trailing stop 계산에 사용할 ATR 기간"
+    trail_lookback_bars:
+      default: 12
+      min: 4
+      max: 60
+      type: int
+      description: "최근 고점을 몇 개의 3분봉 기준으로 따라갈지 정합니다"
+    trail_multiplier:
+      default: 2.5
+      min: 0.5
+      max: 10.0
+      type: float
+      description: "최근 고점에서 ATR 몇 배만큼 아래를 trailing stop으로 둘지 정합니다"
+    trail_offset_bars:
+      default: 1
+      min: 1
+      max: 10
+      type: int
+      description: "현재 막 끝난 봉을 과도하게 반영하지 않도록 최근 완료 봉 몇 개를 제외할지 정합니다"
+
+  indicators:
+    - id: time_window_guard
+      alias: session_gate
+      params:
+        allow_entry_after_hhmm: 906
+        allow_entry_before_hhmm: 1430
+        force_exit_at_hhmm: 1512
+        allow_overnight: 0
+    - id: bollinger
+      alias: bb_3m
+      params:
+        period: $bb_period
+        std: $bb_std
+    - id: volume_ratio
+      alias: volume_burst
+      params:
+        period: $volume_period
+        offset_bars: 1
+    - id: ema
+      alias: trend_ema
+      params:
+        period: $trend_period
+    - id: atr_trailing_stop
+      alias: atr_trail
+      params:
+        atr_period: $atr_period
+        lookback_bars: $trail_lookback_bars
+        multiplier: $trail_multiplier
+        offset_bars: $trail_offset_bars
+
+  entry:
+    logic: AND
+    conditions:
+      - indicator: session_gate
+        indicator_output: allow_entry
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_above
+        compare_to: bb_3m
+        compare_output: upper
+      - indicator: volume_burst
+        operator: greater_than
+        value: $volume_threshold
+      - indicator: close
+        operator: greater_than
+        compare_to: trend_ema
+
+  exit:
+    logic: OR
+    conditions:
+      - indicator: session_gate
+        indicator_output: force_exit
+        operator: greater_than
+        value: 0.5
+      - indicator: close
+        operator: cross_below
+        compare_to: bb_3m
+        compare_output: middle
+      - indicator: close
+        operator: cross_below
+        compare_to: atr_trail
+
+risk:
+  stop_loss:
+    enabled: true
+    percent: 3.2
+
+watch_bot:
+  signal_timeframe: 3m
+  time_window:
+    allow_entry_after_hhmm: "09:06"
+    allow_entry_before_hhmm: "14:30"
+    force_exit_at_hhmm: "15:12"
+    allow_overnight: false
+  execution_costs:
+    commission_rate_pct: 0.015
+    tax_rate_pct: 0.2
+    slippage_rate_pct: 0.1
+  note: "볼린저 거래량 돌파를 쓰되 EMA trailing보다 변동성 적응이 더 필요한 구간에서, ATR trailing stop으로 조금 더 유연하게 관리하고 싶을 때 적합한 3분 확장 전략입니다."

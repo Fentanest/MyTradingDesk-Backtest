@@ -1,0 +1,6 @@
+{
+  "_fixture": {"kind":"official-response-example-replay","source":"docs/broker-apis/ls-sec-openapi-tr-field-spec.json","selector":"o3105","broker_egress":false},
+  "rsp_cd":"00000",
+  "rsp_msg":"조회완료",
+  "o3105OutBlock":{"Symbol":"CUSN23","SymbolNm":"Renminbi_USD/CNH(2023.07)","BscGdsCd":"CUS","ExchCd":"HKEX","ExchNm":"홍콩거래소","CrncyCd":"CNY","UntPrc":"0.0001","CtrtPrAmt":"100000.00","LstngYr":"2023","LstngM":"N","LstngDt":"20230116","MtrtDt":"20230717","FnlDlDt":"20230717","DlPsblCd":"1","OvsDate":"20230626","RcvTm":"103710","TrdP":"7.2011","TrdQ":1,"TotQ":1011,"OpenP":"7.2081","HighP":"7.2081","LowP":"7.1907","CloseP":"7.2081","YdiffP":"-0.0070","Diff":"-0.10","EcPrc":"7.2081"}
+}

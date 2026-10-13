@@ -1,0 +1,317 @@
+{
+  "_doc": [
+    "미장 세션 판정 계약본 — Go 와 TS 두 구현이 어긋나지 않게 하는 유일한 장치.",
+    "",
+    "왜 이 파일이 있나: 같은 시간표가 4벌 하드코딩돼 서로 어긋났고, 그중 KST 로",
+    "인코딩된 표들은 겨울(EST)에 정규장을 1시간 일찍 여는 버그를 갖고 있었다.",
+    "이제 정본은 ET 벽시계 표 하나이고, 그 표와 판정 결과를 이 파일이 고정한다.",
+    "",
+    "읽는 쪽 (둘 다 이 파일이 없으면 실패해야 한다 — skip 하면 장치가 아니다):",
+    "  Go : api-gateway-go/ussession/contract_test.go",
+    "  TS : strategy_builder/frontend/src/components/markets/shared/desk/us-session.test.ts",
+    "",
+    "구현이 하나 더 생기면(ls-market-feed sessions_us.go 등) 그 구현의 테스트도",
+    "이 파일을 읽게 해서 3벌째가 조용히 갈라지지 않게 한다.",
+    "",
+    "시간표 근거: LS OpenAPI 스펙에 미장 세션 시각 문서가 없다(GSC/GSH 에 세션",
+    "필드 없음, JIF 는 시각이 아니라 이벤트, g320x 의 s_time/e_time 은 조회 응답값).",
+    "따라서 windows 는 업계 표준값이다 — NYSE/Nasdaq 정규장 09:30~16:00 ET,",
+    "확장세션 04:00~20:00 ET, 야간(한국 주간거래) 20:00 ET 개시.",
+    "",
+    "겹치는 구간의 거래소 귀속은 따지지 않는다. LS 는 주간거래/프리/정규/애프터를",
+    "같은 GSC 채널·같은 exchcd(81/82)로 싣고 세션 필드를 주지 않으므로 시각 외에",
+    "귀속 근거가 프레임에 없다. 세션 창(시간)으로만 자른다."
+  ],
+  "version": 1,
+  "timezone": "America/New_York",
+  "projections": {
+    "evaluation_sessions": {
+      "daytime": {
+        "market": "us",
+        "axis": "daytime",
+        "open_min": 1200,
+        "open_trading_date_offset_days": -1,
+        "close_min": 240,
+        "close_trading_date_offset_days": 0
+      },
+      "premarket": {
+        "market": "us",
+        "axis": "premarket",
+        "open_min": 240,
+        "open_trading_date_offset_days": 0,
+        "close_min": 570,
+        "close_trading_date_offset_days": 0
+      },
+      "regular": {
+        "market": "us",
+        "axis": "regular",
+        "open_min": 570,
+        "open_trading_date_offset_days": 0,
+        "close_min": 960,
+        "close_trading_date_offset_days": 0
+      },
+      "after": {
+        "market": "us",
+        "axis": "after",
+        "open_min": 960,
+        "open_trading_date_offset_days": 0,
+        "close_min": 1200,
+        "close_trading_date_offset_days": 0
+      }
+    }
+  },
+  "windows": [
+    { "code": "daytime", "label": "주간거래", "start_min": 0, "end_min": 240 },
+    { "code": "premarket", "label": "프리마켓", "start_min": 240, "end_min": 570 },
+    { "code": "regular", "label": "정규장", "start_min": 570, "end_min": 960 },
+    { "code": "after", "label": "애프터마켓", "start_min": 960, "end_min": 1200 },
+    { "code": "daytime", "label": "주간거래", "start_min": 1200, "end_min": 1440 }
+  ],
+  "_cases_doc": [
+    "instant 는 RFC3339(오프셋 명시)라 어느 런타임에서 파싱해도 같은 절대 시각이다.",
+    "et 는 그 순간의 ET 벽시계(검산용), code/trading_date/open 은 기대 판정이다.",
+    "trading_date 는 거래일 — 야간(20:00~)은 익일에 속한다."
+  ],
+  "cases": [
+    {
+      "why": "프리마켓 경계 1분 전 — 아직 야간(주간거래) 구간이다",
+      "instant": "2026-08-07T03:59:00-04:00",
+      "et": "2026-08-07 03:59:00",
+      "code": "daytime",
+      "trading_date": "2026-08-07",
+      "open": true
+    },
+    {
+      "why": "프리마켓 개시 정각",
+      "instant": "2026-08-07T04:00:00-04:00",
+      "et": "2026-08-07 04:00:00",
+      "code": "premarket",
+      "trading_date": "2026-08-07",
+      "open": true
+    },
+    {
+      "why": "정규장 경계 1분 전",
+      "instant": "2026-08-07T09:29:00-04:00",
+      "et": "2026-08-07 09:29:00",
+      "code": "premarket",
+      "trading_date": "2026-08-07",
+      "open": true
+    },
+    {
+      "why": "정규장 개시 정각",
+      "instant": "2026-08-07T09:30:00-04:00",
+      "et": "2026-08-07 09:30:00",
+      "code": "regular",
+      "trading_date": "2026-08-07",
+      "open": true
+    },
+    {
+      "why": "애프터 경계 1분 전",
+      "instant": "2026-08-07T15:59:00-04:00",
+      "et": "2026-08-07 15:59:00",
+      "code": "regular",
+      "trading_date": "2026-08-07",
+      "open": true
+    },
+    {
+      "why": "애프터 개시 정각",
+      "instant": "2026-08-07T16:00:00-04:00",
+      "et": "2026-08-07 16:00:00",
+      "code": "after",
+      "trading_date": "2026-08-07",
+      "open": true
+    },
+    {
+      "why": "종전 KST 표가 after-extended 로 갈랐던 구간 — ET 로는 그냥 애프터다",
+      "instant": "2026-08-06T18:30:00-04:00",
+      "et": "2026-08-06 18:30:00",
+      "code": "after",
+      "trading_date": "2026-08-06",
+      "open": true
+    },
+    {
+      "why": "LS 실측 마지막 봉(17:58 ET)이 애프터 안에 든다",
+      "instant": "2026-08-06T17:58:00-04:00",
+      "et": "2026-08-06 17:58:00",
+      "code": "after",
+      "trading_date": "2026-08-06",
+      "open": true
+    },
+    {
+      "why": "목요일 주간거래 경계 1분 전",
+      "instant": "2026-08-06T19:59:00-04:00",
+      "et": "2026-08-06 19:59:00",
+      "code": "after",
+      "trading_date": "2026-08-06",
+      "open": true
+    },
+    {
+      "why": "목요일 20:00 — 거래일이 금요일로 넘어가는 야간 개시",
+      "instant": "2026-08-06T20:00:00-04:00",
+      "et": "2026-08-06 20:00:00",
+      "code": "daytime",
+      "trading_date": "2026-08-07",
+      "open": true
+    },
+    {
+      "why": "금요일 20:00 — 거래일이 토요일이라 야간이 열리지 않는다",
+      "instant": "2026-08-07T20:00:00-04:00",
+      "et": "2026-08-07 20:00:00",
+      "code": "closed",
+      "trading_date": "2026-08-08",
+      "open": false
+    },
+    {
+      "why": "토요일 새벽 — 금요일 야간의 연장이 아니다",
+      "instant": "2026-08-08T02:00:00-04:00",
+      "et": "2026-08-08 02:00:00",
+      "code": "closed",
+      "trading_date": "2026-08-08",
+      "open": false
+    },
+    {
+      "why": "토요일 정규장 시각 — 닫혀 있다",
+      "instant": "2026-08-08T10:00:00-04:00",
+      "et": "2026-08-08 10:00:00",
+      "code": "closed",
+      "trading_date": "2026-08-08",
+      "open": false
+    },
+    {
+      "why": "일요일 19:59 — 아직 닫혀 있다",
+      "instant": "2026-08-09T19:59:00-04:00",
+      "et": "2026-08-09 19:59:00",
+      "code": "closed",
+      "trading_date": "2026-08-09",
+      "open": false
+    },
+    {
+      "why": "★ 한국 월요일 주간거래 (KST 2026-08-10 09:00). 종전 구현은 ET 요일이 일요일이라는 이유로 통째로 막았다",
+      "instant": "2026-08-09T20:00:00-04:00",
+      "et": "2026-08-09 20:00:00",
+      "code": "daytime",
+      "trading_date": "2026-08-10",
+      "open": true
+    },
+    {
+      "why": "★ 한국 월요일 10:00 KST — 종전 구현이 첫 진입점으로 삼았으나 ET 일요일이라 false 였다",
+      "instant": "2026-08-10T10:00:00+09:00",
+      "et": "2026-08-09 21:00:00",
+      "code": "daytime",
+      "trading_date": "2026-08-10",
+      "open": true
+    },
+    {
+      "why": "자정 넘김 — 23:30 과 00:30 이 같은 거래일 같은 세션이어야 한다 (앞)",
+      "instant": "2026-08-10T23:30:00-04:00",
+      "et": "2026-08-10 23:30:00",
+      "code": "daytime",
+      "trading_date": "2026-08-11",
+      "open": true
+    },
+    {
+      "why": "자정 넘김 (뒤)",
+      "instant": "2026-08-11T00:30:00-04:00",
+      "et": "2026-08-11 00:30:00",
+      "code": "daytime",
+      "trading_date": "2026-08-11",
+      "open": true
+    },
+    {
+      "why": "야간 종료 1분 전",
+      "instant": "2026-08-11T03:59:00-04:00",
+      "et": "2026-08-11 03:59:00",
+      "code": "daytime",
+      "trading_date": "2026-08-11",
+      "open": true
+    },
+    {
+      "why": "DST 직전(EST) 금요일 정규장 개시 — ET 09:30 은 계절과 무관하다",
+      "instant": "2026-03-06T09:30:00-05:00",
+      "et": "2026-03-06 09:30:00",
+      "code": "regular",
+      "trading_date": "2026-03-06",
+      "open": true
+    },
+    {
+      "why": "★ 겨울 회귀: KST 22:30 = ET 08:30(EST). 종전 KST 표는 여기서 정규장이라 했다 — 실제로는 프리마켓",
+      "instant": "2026-03-06T08:30:00-05:00",
+      "et": "2026-03-06 08:30:00",
+      "code": "premarket",
+      "trading_date": "2026-03-06",
+      "open": true
+    },
+    {
+      "why": "DST 전환 직후(EDT) 월요일 정규장 개시 — KST 로는 한 시간 당겨졌지만 ET 판정은 같다",
+      "instant": "2026-03-09T09:30:00-04:00",
+      "et": "2026-03-09 09:30:00",
+      "code": "regular",
+      "trading_date": "2026-03-09",
+      "open": true
+    },
+    {
+      "why": "DST 시작 순간(2026-03-08 02:00 EST -> 03:00 EDT) — 일요일이라 닫혀 있다",
+      "instant": "2026-03-08T03:00:00-04:00",
+      "et": "2026-03-08 03:00:00",
+      "code": "closed",
+      "trading_date": "2026-03-08",
+      "open": false
+    },
+    {
+      "why": "DST 종료 주말 일요일 야간 — 거래일은 월요일(EST)",
+      "instant": "2026-11-01T21:00:00-05:00",
+      "et": "2026-11-01 21:00:00",
+      "code": "daytime",
+      "trading_date": "2026-11-02",
+      "open": true
+    },
+    {
+      "why": "DST 종료 직후(EST) 월요일 정규장",
+      "instant": "2026-11-02T09:30:00-05:00",
+      "et": "2026-11-02 09:30:00",
+      "code": "regular",
+      "trading_date": "2026-11-02",
+      "open": true
+    },
+    {
+      "why": "DST 종료 직전(EDT) 금요일 정규장",
+      "instant": "2026-10-30T09:30:00-04:00",
+      "et": "2026-10-30 09:30:00",
+      "code": "regular",
+      "trading_date": "2026-10-30",
+      "open": true
+    },
+    {
+      "why": "fall-back 중복 시각(01:30 이 두 번 온다) 첫 번째 — 일요일이라 닫혀 있다",
+      "instant": "2026-11-01T01:30:00-04:00",
+      "et": "2026-11-01 01:30:00",
+      "code": "closed",
+      "trading_date": "2026-11-01",
+      "open": false
+    },
+    {
+      "why": "fall-back 중복 시각 두 번째 — 판정이 흔들리지 않는다",
+      "instant": "2026-11-01T01:30:00-05:00",
+      "et": "2026-11-01 01:30:00",
+      "code": "closed",
+      "trading_date": "2026-11-01",
+      "open": false
+    },
+    {
+      "why": "UTC 로 준 순간도 같은 판정 — 서버 로컬 타임존에 좌우되지 않는다 (13:30Z = 09:30 EDT)",
+      "instant": "2026-08-07T13:30:00Z",
+      "et": "2026-08-07 09:30:00",
+      "code": "regular",
+      "trading_date": "2026-08-07",
+      "open": true
+    },
+    {
+      "why": "KST 로 준 순간 — 한국 금요일 저녁은 ET 금요일 아침 프리마켓",
+      "instant": "2026-08-07T21:00:00+09:00",
+      "et": "2026-08-07 08:00:00",
+      "code": "premarket",
+      "trading_date": "2026-08-07",
+      "open": true
+    }
+  ]
+}

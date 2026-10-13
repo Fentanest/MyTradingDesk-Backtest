@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "reader": {
+    "source": "candle_store_only",
+    "broker_fallback": "forbidden",
+    "miss_result": "typed_backfill_request",
+    "miss_endpoint": "/internal/candles/ingestion/store-misses",
+    "today_leg": "separate_interface"
+  },
+  "row": {
+    "columns": [
+      "ts",
+      "open",
+      "high",
+      "low",
+      "close",
+      "volume",
+      "source",
+      "price_basis",
+      "proof_id",
+      "row_hash"
+    ],
+    "header": false,
+    "integrity": [
+      "ts_strictly_increasing",
+      "prices_finite_and_positive",
+      "volume_finite_and_nonnegative",
+      "low_le_open_and_close_le_high"
+    ],
+    "legacy_columns": [
+      "ts",
+      "open",
+      "high",
+      "low",
+      "close",
+      "volume"
+    ],
+    "csv_version": 2,
+    "sources": [
+      "ls",
+      "kis",
+      "legacy_unattributed"
+    ],
+    "hashes": {
+      "encoding": "UTF-8 canonical scalar CSV, no newline; lowercase SHA-256 hex",
+      "row_content_hash": "sha256(ts,open,high,low,close,volume,source,price_basis)",
+      "proof_id": "sha256(compact canonical proof JSON bytes)",
+      "row_hash": "sha256(row_content_hash hex || proof_id hex)",
+      "legacy_proof_id": "empty; never provenance_complete"
+    }
+  },
+  "timestamps": {
+    "intraday": "utc_epoch_interval_start",
+    "daily_or_higher": "represented_date_utc_midnight",
+    "domestic_source_zone": "Asia/Seoul",
+    "us_source_zone": "America/New_York"
+  },
+  "request_sources": [
+    "consumer_store_miss",
+    "user_registration",
+    "seed_manifest",
+    "contract_roll"
+  ],
+  "backfill_request": {
+    "server_owned_fields": [
+      "source",
+      "idempotency_key"
+    ],
+    "consumer_fields": [
+      "key.asset",
+      "key.market",
+      "key.symbol",
+      "key.timeframe",
+      "required_start_ts",
+      "required_end_ts"
+    ],
+    "submission_effect": "durable_new_then_internal_provider_local_schedule",
+    "promotion_selector": "request_source=consumer_store_miss",
+    "public_mutation": "forbidden"
+  },
+  "execution": {
+    "worker": "singleton_fifo",
+    "restart": "resumable_failed_checkpoint_only",
+    "run_request_cap_default": 8,
+    "run_wall_seconds_default": 1800,
+    "provider_call_cap_default": 512,
+    "domestic_index_current_period": "provisional_until_16:20_Asia/Seoul_refetch",
+    "domestic_index_period_visibility": "calendar_confirmed_trading_day_or_earlier",
+    "terminal_unattainable": "failed:error_class=coverage_unattainable,resumable=false",
+    "transport": "ls-coordinator ingestion principal/lane/TR allowlist",
+    "schedules": {
+      "equity_kr": "16:10 Asia/Seoul",
+      "index_kr": "16:20 Asia/Seoul",
+      "derivative_kr": "16:30 Asia/Seoul",
+      "bond_security": "17:00 Asia/Seoul",
+      "bond_yield_indicator": "17:10 Asia/Seoul",
+      "equity_us": "16:15 America/New_York",
+      "index_us": "16:25 America/New_York",
+      "derivative_overseas": "17:15 America/Chicago"
+    }
+  },
+  "asset_classes": [
+    "equity_kr",
+    "equity_us",
+    "index_kr",
+    "index_us",
+    "derivative_kr",
+    "derivative_overseas",
+    "bond_security",
+    "bond_yield_indicator"
+  ]
+}

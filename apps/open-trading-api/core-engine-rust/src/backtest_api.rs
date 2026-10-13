@@ -1,0 +1,1267 @@
+//! Backtest HTTP handlers + job runner.
+//!
+//! Extracted from `main.rs`. Thin adapters over `EngineState::backtester` plus
+//! the strategy/graph parsing pipeline. Shared helpers that also serve other
+//! routes (`graph_plan_requires_external_series`, `new_backtest_job_id`) stay in
+//! `main.rs` and are imported here. P4b makes index replay store-only: the old
+//! context DB then LS fallback was rejected because the same backtest could use
+//! a different index series from every other consumer.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    extract::{Path, State},
+    http::{header, HeaderValue, StatusCode},
+    response::Response,
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tracing::{info, warn};
+
+use crate::state::EngineState;
+use crate::{
+    backtester, dsl, graph_plan_requires_external_series, graph_runtime, load_strategy_doc,
+    new_backtest_job_id, parser, strategy,
+};
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct BacktestRunRequest {
+    #[serde(flatten)]
+    pub(crate) risk_policy: graph_runtime::risk_policy::JobRiskPolicy,
+    #[serde(default)]
+    pub(crate) strategy_id: String,
+    #[serde(default)]
+    pub(crate) yaml_content: String,
+    pub(crate) symbols: Vec<String>,
+    pub(crate) start_date: String,
+    pub(crate) end_date: String,
+    pub(crate) initial_capital: f64,
+    #[serde(default)]
+    pub(crate) commission_rate: f64,
+    #[serde(default)]
+    pub(crate) tax_rate: f64,
+    #[serde(default)]
+    pub(crate) slippage: f64,
+    #[serde(default)]
+    pub(crate) oos_fraction: Option<f64>,
+    #[serde(default)]
+    pub(crate) bootstrap_samples: u32,
+    #[serde(default = "default_validation_seed")]
+    pub(crate) validation_seed: u64,
+    #[serde(default = "default_ruin_fraction")]
+    pub(crate) ruin_fraction: f64,
+    #[serde(default)]
+    pub(crate) max_volume_participation_pct: Option<f64>,
+    #[serde(default)]
+    pub(crate) fee_schedule: Option<String>,
+    #[serde(default = "default_fill_model")]
+    pub(crate) fill_model: String,
+    #[serde(default)]
+    pub(crate) book_snapshots:
+        BTreeMap<String, BTreeMap<String, backtester::HistoricalBookSnapshot>>,
+    #[serde(default = "default_portfolio_allocation")]
+    pub(crate) portfolio_allocation: String,
+    #[serde(default)]
+    pub(crate) rebalance_every_bars: Option<usize>,
+    #[serde(default)]
+    pub(crate) feature_observations:
+        BTreeMap<String, Vec<backtester::HistoricalFeatureObservation>>,
+    #[serde(default = "default_membership_mode")]
+    pub(crate) membership_mode: String,
+    #[serde(default = "default_backtest_interval")]
+    pub(crate) interval: String,
+    /// kr(default) | us. Required to keep store/bounds/session independent of
+    /// whether the graph happens to request a benchmark.
+    #[serde(default)]
+    pub(crate) market: String,
+    #[serde(default)]
+    pub(crate) session: Option<String>,
+    /// Trading venue for historical bars: krx(default) | nxt | unified.
+    #[serde(default)]
+    pub(crate) venue: Option<String>,
+    #[serde(default)]
+    pub(crate) param_overrides: BTreeMap<String, Value>,
+    /// Deterministic Cartesian parameter grid. Empty keeps a single run.
+    #[serde(default)]
+    pub(crate) parameter_grid: BTreeMap<String, Vec<Value>>,
+    #[serde(default = "default_grid_candidates")]
+    pub(crate) max_grid_candidates: usize,
+    #[serde(default = "default_grid_parallelism")]
+    pub(crate) max_grid_parallelism: usize,
+    // Legacy fields remain wire-compatible but are deliberately ignored. Backtest
+    // data preparation must not depend on KIS mode or an access token.
+    #[serde(default, rename = "mode")]
+    pub(crate) _mode: String,
+    #[serde(default, rename = "access_token")]
+    pub(crate) _access_token: Option<String>,
+}
+
+fn default_backtest_interval() -> String {
+    "1d".to_string()
+}
+
+fn default_validation_seed() -> u64 {
+    42
+}
+fn default_ruin_fraction() -> f64 {
+    0.5
+}
+fn default_membership_mode() -> String {
+    "warn".to_string()
+}
+fn default_fill_model() -> String {
+    "candle_close".to_string()
+}
+fn default_portfolio_allocation() -> String {
+    "equal_static".to_string()
+}
+fn default_grid_candidates() -> usize {
+    32
+}
+fn default_grid_parallelism() -> usize {
+    2
+}
+
+fn expand_parameter_grid(
+    base: &BTreeMap<String, Value>,
+    grid: &BTreeMap<String, Vec<Value>>,
+    maximum: usize,
+) -> Result<Vec<BTreeMap<String, Value>>, String> {
+    if grid.is_empty() {
+        return Ok(vec![base.clone()]);
+    }
+    let maximum = maximum.clamp(1, 64);
+    let mut rows = vec![base.clone()];
+    for (name, values) in grid {
+        if name.trim().is_empty() || values.is_empty() {
+            return Err("parameter_grid keys and value lists must be non-empty".to_string());
+        }
+        let mut next = Vec::new();
+        for row in &rows {
+            for value in values {
+                let mut candidate = row.clone();
+                candidate.insert(name.clone(), value.clone());
+                next.push(candidate);
+                if next.len() > maximum {
+                    return Err(format!("parameter grid exceeds bounded maximum {maximum}"));
+                }
+            }
+        }
+        rows = next;
+    }
+    Ok(rows)
+}
+
+/// 백테스트로 **검증할 수 없는** 조합을 막는 공용 가드.
+///
+/// `strategy_id` 경로와 `yaml_content` 경로가 각자 가드를 들고 있다가 갈라졌다.
+/// yaml 쪽만 "다중 시계열은 Rust 그래프 런타임이 네이티브로 돌린다"로 갱신되고
+/// strategy_id 쪽은 옛 거부문이 남아, **같은 전략이 파일로 넣으면 되고 저장된 id 로
+/// 넣으면 안 되는** 상태였다.
+/// 두 경로가 같은 답을 내도록 한 곳에 모은다.
+pub(crate) fn historical_replay_unsupported_reason(
+    plan: Option<&graph_runtime::model::RuntimeGraphPlan>,
+    base_timeframe: &str,
+) -> Option<String> {
+    if let Some(plan) = plan {
+        for series in graph_runtime::model::collect_indicator_series_refs(plan, base_timeframe) {
+            if !(matches!(series.target.as_str(), "self" | "kospi" | "kosdaq" | "kospi200" | "spx" | "comp" | "dji")
+                || series.target.len() == 6 && series.target.bytes().all(|b| b.is_ascii_digit())) {
+                return Some(format!("SERIES_TARGET_UNSUPPORTED: series_target={}", series.target));
+            }
+        }
+        if let Err(error) = graph_runtime::model::validate_daily_moving_average_periods(plan, base_timeframe) {
+            return Some(error);
+        }
+    }
+
+    if let Some(reason) = plan.and_then(backtester::historical_unsupported_reason) {
+        return Some(reason);
+    }
+    None
+}
+
+pub(crate) async fn backtest_run(
+    State(state): State<Arc<EngineState>>,
+    Json(req): Json<BacktestRunRequest>,
+) -> Json<Value> {
+    let market = if req.market.trim().is_empty() {
+        "kr"
+    } else {
+        req.market.trim()
+    };
+    if !matches!(market.to_ascii_lowercase().as_str(), "kr" | "us") {
+        return Json(json!({"success": false, "message": "market must be kr or us"}));
+    }
+    let Some(selected_session) = req
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Json(json!({
+            "success": false,
+            "message": "backtest requires an explicit session/market_session"
+        }));
+    };
+    let definition = match crate::session_evaluation::SessionContracts::load()
+        .map_err(|error| error.to_string())
+        .and_then(|contracts| contracts.session(selected_session).cloned())
+    {
+        Ok(definition) => definition,
+        Err(message) => return Json(json!({"success":false,"message":message})),
+    };
+    if definition.is_us() != market.eq_ignore_ascii_case("us") {
+        return Json(json!({
+            "success": false,
+            "message": "backtest session does not match market"
+        }));
+    }
+    if market.eq_ignore_ascii_case("us") {
+        let Some(session) = crate::us_session::parse_session_token(req.session.as_deref()) else {
+            return Json(json!({
+                "success": false,
+                "message": "US backtest requires session=daytime/premarket/regular/after"
+            }));
+        };
+        if session == crate::us_session::CLOSED {
+            return Json(json!({"success": false, "message": "closed is not a backtest session"}));
+        }
+        let interval = match backtester::CandleInterval::parse(&req.interval) {
+            Ok(interval) => interval,
+            Err(error) => return Json(json!({"success": false, "message": error.to_string()})),
+        };
+        // D/W/M/Y always consume official US regular-session bars. The stored
+        // job session still supplies graph timezone/trading-date semantics.
+        if let backtester::CandleInterval::Minute(minutes) = interval {
+            if !crate::us_session::session_grid_exact(minutes) {
+                return Json(json!({
+                    "success": false,
+                    "message": format!(
+                        "US {minutes}m grid crosses an ET session boundary; choose an exact grid (1/3/5/10/15/30m)"
+                    )
+                }));
+            }
+        }
+    } else {
+        let session = selected_session;
+        let expected =
+            match crate::candle_store::normalize_venue(req.venue.as_deref().unwrap_or("krx")) {
+                "nxt" => "NX",
+                "unified" => "UN",
+                _ => "J",
+            };
+        if !session.trim().eq_ignore_ascii_case(expected) {
+            return Json(json!({
+                "success": false,
+                "message": format!("KR session/venue mismatch: session={session}, expected={expected}")
+            }));
+        }
+    }
+    for (symbol, rows) in &req.feature_observations {
+        if symbol.trim().is_empty() {
+            return Json(
+                json!({"success": false, "message": "feature observation symbol is required"}),
+            );
+        }
+        for row in rows {
+            if row.field.trim().is_empty()
+                || row.source.trim().is_empty()
+                || !row.value.is_finite()
+                || row.published_at <= 0
+                || row.available_at < row.published_at
+            {
+                return Json(json!({
+                    "success": false,
+                    "message": format!(
+                        "invalid point-in-time feature observation for {symbol}: field/source/value/published_at/available_at"
+                    )
+                }));
+            }
+        }
+    }
+    if !matches!(req.fill_model.as_str(), "candle_close" | "order_book") {
+        return Json(
+            json!({"success": false, "message": "fill_model must be candle_close or order_book"}),
+        );
+    }
+    if req.fill_model == "order_book" && req.book_snapshots.is_empty() {
+        return Json(json!({
+            "success": false,
+            "message": "order_book fill_model requires timestamped book_snapshots; candle fallback is forbidden"
+        }));
+    }
+    if !matches!(
+        req.portfolio_allocation.as_str(),
+        "equal_static" | "equal_rebalance"
+    ) {
+        return Json(
+            json!({"success": false, "message": "portfolio_allocation must be equal_static or equal_rebalance"}),
+        );
+    }
+    if req.portfolio_allocation == "equal_rebalance"
+        && req.rebalance_every_bars.unwrap_or_default() == 0
+    {
+        return Json(
+            json!({"success": false, "message": "equal_rebalance requires rebalance_every_bars > 0"}),
+        );
+    }
+    let yaml_content = req.yaml_content.trim();
+    if yaml_content.is_empty() && req.strategy_id.trim().is_empty() {
+        return Json(json!({
+            "success": false,
+            "message": "provide one of: strategy_id or yaml_content",
+        }));
+    }
+    let membership_evidence = match crate::master::point_in_time_membership_evidence(
+        &state.data_root,
+        &req.symbols,
+        &req.start_date,
+        &req.end_date,
+        &req.membership_mode,
+    ) {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            return Json(json!({
+                "success": false,
+                "message": error.to_string(),
+                "error_code": "point_in_time_membership_unverified",
+            }))
+        }
+    };
+
+    if !yaml_content.is_empty() {
+        if !req.parameter_grid.is_empty() {
+            return Json(json!({
+                "success": false,
+                "message": "parameter_grid requires a saved strategy_id so every candidate uses the same canonical strategy document"
+            }));
+        }
+        let strategy_doc = match parser::parse_yaml_str(req.yaml_content.as_str()) {
+            Ok(doc) => doc,
+            Err(err) => return Json(json!({"success": false, "message": err.to_string()})),
+        };
+        let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy) {
+            Ok(prepared) => prepared,
+            Err(message) => return Json(json!({"success": false, "message": message})),
+        };
+
+        let request = backtester::RunRequest {
+            bar_settlements: BTreeMap::new(),
+            krx_instruments: BTreeMap::new(),
+            strategy_id: if req.strategy_id.trim().is_empty() {
+                format!("inline:{}", strategy_doc.metadata.name)
+            } else {
+                req.strategy_id.trim().to_string()
+            },
+            strategy_name: strategy_doc.metadata.name.clone(),
+            symbols: req.symbols.clone(),
+            start_date: req.start_date.clone(),
+            end_date: req.end_date.clone(),
+            interval: req.interval.clone(),
+            market: market.to_ascii_lowercase(),
+            session: req.session.clone(),
+            venue: req.venue.clone(),
+            initial_capital: req.initial_capital,
+            commission_rate: req.commission_rate,
+            tax_rate: req.tax_rate,
+            slippage: req.slippage,
+            oos_fraction: req.oos_fraction,
+            bootstrap_samples: req.bootstrap_samples,
+            validation_seed: req.validation_seed,
+            ruin_fraction: req.ruin_fraction,
+            max_volume_participation_pct: req.max_volume_participation_pct,
+            fee_schedule: req.fee_schedule.clone(),
+            fill_model: req.fill_model.clone(),
+            book_snapshots: req.book_snapshots.clone(),
+            portfolio_allocation: req.portfolio_allocation.clone(),
+            rebalance_every_bars: req.rebalance_every_bars,
+            membership_mode: req.membership_mode.clone(),
+            membership_evidence: membership_evidence.clone(),
+            feature_observations: req.feature_observations.clone(),
+        };
+        return enqueue_backtest_job(state, request, buy, sell, graph_plan);
+    }
+
+    let strategy_doc = match load_strategy_doc(&state, &req.strategy_id) {
+        Ok(doc) => doc,
+        Err(err) => return Json(json!({"success": false, "message": err.to_string()})),
+    };
+    let candidate_params = match expand_parameter_grid(
+        &req.param_overrides,
+        &req.parameter_grid,
+        req.max_grid_candidates,
+    ) {
+        Ok(rows) => rows,
+        Err(message) => return Json(json!({"success": false, "message": message})),
+    };
+    if candidate_params.len() > 1 {
+        if req.oos_fraction.is_none() {
+            return Json(json!({
+                "success": false,
+                "message": "parameter grid requires oos_fraction so selection uses train data only"
+            }));
+        }
+        let mut prepared = Vec::with_capacity(candidate_params.len());
+        for params in candidate_params {
+            let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy) {
+                Ok(prepared) => prepared,
+                Err(message) => return Json(json!({"success": false, "message": message})),
+            };
+            prepared.push((params, buy, sell, graph_plan));
+        }
+        let request = backtester::RunRequest {
+            bar_settlements: BTreeMap::new(),
+            krx_instruments: BTreeMap::new(),
+            strategy_id: req.strategy_id.trim().to_string(),
+            strategy_name: strategy_doc.metadata.name.clone(),
+            symbols: req.symbols.clone(),
+            start_date: req.start_date.clone(),
+            end_date: req.end_date.clone(),
+            interval: req.interval.clone(),
+            market: market.to_ascii_lowercase(),
+            session: req.session.clone(),
+            venue: req.venue.clone(),
+            initial_capital: req.initial_capital,
+            commission_rate: req.commission_rate,
+            tax_rate: req.tax_rate,
+            slippage: req.slippage,
+            oos_fraction: req.oos_fraction,
+            bootstrap_samples: req.bootstrap_samples,
+            validation_seed: req.validation_seed,
+            ruin_fraction: req.ruin_fraction,
+            max_volume_participation_pct: req.max_volume_participation_pct,
+            fee_schedule: req.fee_schedule.clone(),
+            membership_mode: req.membership_mode.clone(),
+            fill_model: req.fill_model.clone(),
+            book_snapshots: req.book_snapshots.clone(),
+            portfolio_allocation: req.portfolio_allocation.clone(),
+            rebalance_every_bars: req.rebalance_every_bars,
+            membership_evidence,
+            feature_observations: req.feature_observations.clone(),
+        };
+        return enqueue_backtest_grid_job(
+            state,
+            request,
+            prepared,
+            req.max_grid_parallelism.clamp(1, 4),
+        );
+    }
+    let params = candidate_params.into_iter().next().unwrap_or_default();
+    let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy) {
+        Ok(prepared) => prepared,
+        Err(message) => return Json(json!({"success": false, "message": message})),
+    };
+    let request = backtester::RunRequest {
+            bar_settlements: BTreeMap::new(),
+            krx_instruments: BTreeMap::new(),
+        strategy_id: req.strategy_id.trim().to_string(),
+        strategy_name: strategy_doc.metadata.name.clone(),
+        symbols: req.symbols.clone(),
+        start_date: req.start_date.clone(),
+        end_date: req.end_date.clone(),
+        interval: req.interval.clone(),
+        market: market.to_ascii_lowercase(),
+        session: req.session.clone(),
+        venue: req.venue.clone(),
+        initial_capital: req.initial_capital,
+        commission_rate: req.commission_rate,
+        tax_rate: req.tax_rate,
+        slippage: req.slippage,
+        oos_fraction: req.oos_fraction,
+        bootstrap_samples: req.bootstrap_samples,
+        validation_seed: req.validation_seed,
+        ruin_fraction: req.ruin_fraction,
+        max_volume_participation_pct: req.max_volume_participation_pct,
+        fee_schedule: req.fee_schedule.clone(),
+        fill_model: req.fill_model.clone(),
+        book_snapshots: req.book_snapshots.clone(),
+        portfolio_allocation: req.portfolio_allocation.clone(),
+        rebalance_every_bars: req.rebalance_every_bars,
+        membership_mode: req.membership_mode.clone(),
+        membership_evidence,
+        feature_observations: req.feature_observations.clone(),
+    };
+    enqueue_backtest_job(state, request, buy, sell, graph_plan)
+}
+
+// Shared preflight for raw YAML, saved documents and each grid candidate.
+type PreparedStrategy = (Option<dsl::Condition>, Option<dsl::Condition>, Option<graph_runtime::model::RuntimeGraphPlan>);
+pub(crate) fn prepare_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str) -> Result<PreparedStrategy, String> {
+    backtester::validate_historical_document(doc, overrides)?;
+    let plan = graph_runtime::model::build_plan_from_strategy(doc, overrides)?;
+    if let Some(error) = historical_replay_unsupported_reason(plan.as_ref(), interval) { return Err(error); }
+    let (buy, sell) = if plan.is_some() { (None, None) } else {
+        strategy::ensure_strategy_runtime_supported(doc)?;
+        strategy::conditions_from_strategy_with_params(doc, overrides)?
+    };
+    Ok((buy, sell, plan))
+}
+
+pub(crate) async fn backtest_jobs(State(state): State<Arc<EngineState>>) -> Json<Value> {
+    Json(json!({
+        "success": true,
+        "data": state.backtest_jobs.list(),
+    }))
+}
+
+pub(crate) async fn backtest_status(
+    State(state): State<Arc<EngineState>>,
+    Path(job_id): Path<String>,
+) -> Json<Value> {
+    match state.backtest_jobs.status(&job_id) {
+        Some(status) => Json(json!({"success": true, "data": status})),
+        None => Json(json!({"success": false, "message": format!("job not found: {job_id}")})),
+    }
+}
+
+pub(crate) async fn backtest_result(
+    State(state): State<Arc<EngineState>>,
+    Path(job_id): Path<String>,
+) -> Json<Value> {
+    match state.backtest_jobs.result(&job_id) {
+        Some(result) => Json(json!({"success": true, "job_id": job_id, "data": result})),
+        None => match state.backtest_jobs.status(&job_id) {
+            Some(status) => Json(json!({
+                "success": false,
+                "message": format!("job not completed: {job_id}"),
+                "status": status,
+            })),
+            None => Json(json!({"success": false, "message": format!("job not found: {job_id}")})),
+        },
+    }
+}
+
+pub(crate) async fn backtest_delete(
+    State(state): State<Arc<EngineState>>,
+    Path(job_id): Path<String>,
+) -> Json<Value> {
+    if state.backtest_jobs.remove(&job_id) {
+        Json(json!({"success": true, "job_id": job_id}))
+    } else {
+        Json(json!({"success": false, "message": format!("job not found: {job_id}")}))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct BacktestCompareRequest {
+    left_job_id: String,
+    right_job_id: String,
+}
+
+pub(crate) async fn backtest_compare(
+    State(state): State<Arc<EngineState>>,
+    Json(request): Json<BacktestCompareRequest>,
+) -> Json<Value> {
+    let Some(left) = state.backtest_jobs.result(request.left_job_id.trim()) else {
+        return Json(json!({"success": false, "message": "left completed job not found"}));
+    };
+    let Some(right) = state.backtest_jobs.result(request.right_job_id.trim()) else {
+        return Json(json!({"success": false, "message": "right completed job not found"}));
+    };
+    match backtester::compare(&left, &right) {
+        Ok(comparison) => Json(json!({"success": true, "data": comparison})),
+        Err(message) => Json(json!({"success": false, "message": message})),
+    }
+}
+
+pub(crate) async fn backtest_factsheet(
+    State(state): State<Arc<EngineState>>,
+    Path(job_id): Path<String>,
+) -> Response {
+    let Some(result) = state.backtest_jobs.result(&job_id) else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                "{\"success\":false,\"message\":\"completed job not found\"}",
+            ))
+            .unwrap();
+    };
+    let body = backtester::deterministic_factsheet_pdf(&result);
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/pdf"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=backtest-factsheet.pdf"),
+    );
+    response
+}
+
+fn enqueue_backtest_job(
+    state: Arc<EngineState>,
+    request: backtester::RunRequest,
+    buy: Option<dsl::Condition>,
+    sell: Option<dsl::Condition>,
+    graph_plan: Option<graph_runtime::model::RuntimeGraphPlan>,
+) -> Json<Value> {
+    let job_id = new_backtest_job_id();
+    state.backtest_jobs.submit(&request, &job_id);
+
+    let state_for_task = Arc::clone(&state);
+    let request_for_task = request.clone();
+    let job_id_for_task = job_id.clone();
+    tokio::spawn(async move {
+        state_for_task.backtest_jobs.mark_running(
+            &job_id_for_task,
+            format!("Preparing {} symbols", request_for_task.symbols.len()),
+        );
+        match execute_backtest(&state_for_task, &request_for_task, buy, sell, graph_plan).await {
+            Ok(mut result) => {
+                result.run_id = job_id_for_task.clone();
+                state_for_task
+                    .backtest_jobs
+                    .mark_running(&job_id_for_task, "Backtest finished, saving result");
+                state_for_task
+                    .backtest_jobs
+                    .save_result(&job_id_for_task, &result);
+            }
+            Err(err) => state_for_task.backtest_jobs.fail(&job_id_for_task, &err),
+        }
+    });
+
+    Json(json!({
+        "success": true,
+        "job_id": job_id,
+        "status": "pending",
+    }))
+}
+
+type PreparedGridCandidate = (
+    BTreeMap<String, Value>,
+    Option<dsl::Condition>,
+    Option<dsl::Condition>,
+    Option<graph_runtime::model::RuntimeGraphPlan>,
+);
+
+fn enqueue_backtest_grid_job(
+    state: Arc<EngineState>,
+    request: backtester::RunRequest,
+    candidates: Vec<PreparedGridCandidate>,
+    max_parallelism: usize,
+) -> Json<Value> {
+    let job_id = new_backtest_job_id();
+    let candidate_count = candidates.len();
+    state.backtest_jobs.submit(&request, &job_id);
+    let state_for_task = Arc::clone(&state);
+    let request_for_task = request.clone();
+    let job_id_for_task = job_id.clone();
+    tokio::spawn(async move {
+        state_for_task.backtest_jobs.mark_running(
+            &job_id_for_task,
+            format!(
+                "Grid validation: {} candidates, parallelism {}",
+                candidates.len(),
+                max_parallelism
+            ),
+        );
+        let mut pending = candidates.into_iter().enumerate();
+        let mut running = tokio::task::JoinSet::new();
+        let mut completed = Vec::with_capacity(candidate_count);
+        loop {
+            while running.len() < max_parallelism {
+                let Some((index, (params, buy, sell, graph_plan))) = pending.next() else {
+                    break;
+                };
+                if state_for_task
+                    .backtest_jobs
+                    .status(&job_id_for_task)
+                    .is_none()
+                {
+                    return;
+                }
+                let child_state = Arc::clone(&state_for_task);
+                let child_request = request_for_task.clone();
+                running.spawn(async move {
+                    let result =
+                        execute_backtest(&child_state, &child_request, buy, sell, graph_plan).await;
+                    (index, params, result)
+                });
+            }
+            let Some(joined) = running.join_next().await else {
+                break;
+            };
+            match joined {
+                Ok((index, params, Ok(result))) => completed.push((index, params, result)),
+                Ok((_index, _params, Err(error))) => {
+                    running.abort_all();
+                    state_for_task.backtest_jobs.fail(&job_id_for_task, &error);
+                    return;
+                }
+                Err(error) => {
+                    running.abort_all();
+                    state_for_task
+                        .backtest_jobs
+                        .fail(&job_id_for_task, &format!("grid worker failed: {error}"));
+                    return;
+                }
+            }
+        }
+        if state_for_task
+            .backtest_jobs
+            .status(&job_id_for_task)
+            .is_none()
+        {
+            return;
+        }
+        completed.sort_by_key(|row| row.0);
+        let score = |result: &backtester::BacktestResult| {
+            result
+                .validation
+                .as_ref()
+                .and_then(|summary| summary.rolling_oos.as_ref())
+                .map(|oos| oos.train_return_pct)
+                .unwrap_or(f64::NEG_INFINITY)
+        };
+        let Some(selected_position) = completed
+            .iter()
+            .enumerate()
+            .max_by(|(_, left), (_, right)| {
+                score(&left.2)
+                    .total_cmp(&score(&right.2))
+                    .then_with(|| right.0.cmp(&left.0))
+            })
+            .map(|(position, _)| position)
+        else {
+            state_for_task
+                .backtest_jobs
+                .fail(&job_id_for_task, "grid produced no result");
+            return;
+        };
+        let selected_candidate = completed[selected_position].0;
+        let selected_params = completed[selected_position].1.clone();
+        let summaries = completed
+            .iter()
+            .map(|(index, params, result)| {
+                let rolling = result
+                    .validation
+                    .as_ref()
+                    .and_then(|v| v.rolling_oos.as_ref());
+                backtester::GridCandidateSummary {
+                    candidate: *index,
+                    params: params.clone(),
+                    train_return_pct: rolling.map(|v| v.train_return_pct).unwrap_or_default(),
+                    oos_return_pct: rolling.map(|v| v.oos_return_pct),
+                    net_profit_percent: result.net_profit_percent,
+                    max_drawdown_pct: result.metrics.basic.max_drawdown,
+                    selected: *index == selected_candidate,
+                }
+            })
+            .collect();
+        let mut selected = completed.swap_remove(selected_position).2;
+        selected.run_id = job_id_for_task.clone();
+        if let Some(rolling) = selected
+            .validation
+            .as_mut()
+            .and_then(|v| v.rolling_oos.as_mut())
+        {
+            rolling.selection_mode = "grid_train_best_then_untouched_oos".to_string();
+        }
+        selected.grid_search = Some(backtester::GridSearchSummary {
+            selection_metric: "expanding_train_return_pct",
+            selected_candidate,
+            selected_params,
+            candidate_count,
+            max_parallelism,
+            cancellation_contract: "DELETE stops queued candidates and suppresses result; active bounded workers abort on peer failure",
+            result_order: "canonical Cartesian BTreeMap key order then input value order",
+            candidates: summaries,
+        });
+        state_for_task
+            .backtest_jobs
+            .save_result(&job_id_for_task, &selected);
+    });
+    Json(
+        json!({"success": true, "job_id": job_id, "status": "pending", "grid_candidates": candidate_count}),
+    )
+}
+
+/// 지수 계열 워밍업 여유(달력일). 일봉 MA200 도 익을 만큼 넉넉하게 잡는다.
+/// 남으면 백테스트 구간 밖이라 무해하고, 모자라면 구간 앞머리에서 지표가
+/// 안 익어 조건이 조용히 거짓이 된다.
+const INDEX_SERIES_LOOKBACK_DAYS: i64 = 420;
+
+/// 백테스트용 지수 계열. E2의 canonical index store가 요청 창을 모두 덮어야
+/// 하고, 부족하면 E1 `consumer_store_miss`를 남기고 명시 실패한다.
+#[allow(clippy::too_many_arguments)]
+fn series_input_error(error: String) -> String {
+    if error.starts_with("YEAR_") || error.starts_with("SERIES_") { error }
+    else { format!("SERIES_INPUT_UNAVAILABLE: {error}") }
+}
+
+async fn load_backtest_index_series(
+    state: &Arc<EngineState>,
+    code: &str,
+    target: &str,
+    timeframe: &str,
+    request: &backtester::RunRequest,
+) -> Result<Vec<crate::candle::Candle>, String> {
+    let to_ymd = |value: &str| value.replace('-', "");
+    let end = to_ymd(&request.end_date);
+    let start = chrono::NaiveDate::parse_from_str(&to_ymd(&request.start_date), "%Y%m%d")
+        .ok()
+        .and_then(|d| d.checked_sub_signed(chrono::Duration::days(INDEX_SERIES_LOOKBACK_DAYS)))
+        .map(|d| d.format("%Y%m%d").to_string())
+        .unwrap_or_else(|| to_ymd(&request.start_date));
+
+    let candles = if timeframe == "1d" {
+        crate::series_fetch::load_domestic_index_series_range(state, code, timeframe, &start, &end).await
+    } else {
+        crate::benchmark_store::read(&state.historical_candles, &state.data_root, "krx", timeframe, target)
+    }.map_err(|e| format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {e}"))?;
+    let end_ts = chrono::NaiveDate::parse_from_str(&end, "%Y%m%d").map_err(|e| e.to_string())?
+        .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let slack = match timeframe { "1w" => 10, "1mo" => 35, "1y" => 366, _ => 4 } * 86400;
+    if candles.last().is_none_or(|c| c.ts < end_ts - slack) {
+        return Err(format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: coverage through {end}"));
+    }
+    info!(
+        "backtest index series {target}@{timeframe}: candle-store {} bars ({start}~{end})",
+        candles.len()
+    );
+    Ok(candles)
+}
+
+async fn execute_backtest(
+    state: &Arc<EngineState>,
+    request: &backtester::RunRequest,
+    buy: Option<dsl::Condition>,
+    sell: Option<dsl::Condition>,
+    graph_plan: Option<graph_runtime::model::RuntimeGraphPlan>,
+) -> Result<backtester::BacktestResult, String> {
+    if let Some(message) =
+        historical_replay_unsupported_reason(graph_plan.as_ref(), &request.interval)
+    {
+        return Err(message);
+    }
+    let mut resolved_request = request.clone();
+    if !request.is_us() {
+        resolved_request.krx_instruments = backtester::krx_tick::load_instruments(&state.data_root, &request.symbols, &request.start_date, &request.end_date).map_err(|e| e.to_string())?;
+    }
+    let request = &resolved_request;
+    let benchmark_curve = request
+        .candle_interval()
+        .ok()
+        .filter(|_| !request.is_us())
+        .filter(|interval| interval.supports_benchmark())
+        .map(|_| {
+            backtester::load_benchmark_curve(
+                &state.historical_candles,
+                &state.data_root,
+                &request.start_date,
+                &request.end_date,
+            )
+        })
+        .transpose()?
+        .flatten();
+
+    // Multi-series / index graph strategies (KOSPI 일봉 regime + 종목 15분 scale_in 류):
+    // replay the live graph runtime over the persistent candle store instead of the
+    // single-series candle-store/parquet path. LEAN stays for simple strategies (Phase 4 routing).
+    let multi_series = graph_plan.as_ref().map_or(false, |plan| {
+        graph_plan_requires_external_series(plan, &request.interval)
+    });
+
+    if multi_series {
+        let plan = graph_plan
+            .as_ref()
+            .expect("multi_series implies a graph plan");
+        // `forming` 보조 계열은 백테스트로 검증할 수 없다 — 저장된 것은 마감
+        // 봉뿐이라 형성 중 부분값을 재현하려면 봉 내부 경로를 지어내야 한다.
+        // 조용히 완성 봉으로 바꿔 돌리면 실매매와 다른 전략을 검증한 셈이
+        // 되므로 막고 알린다.
+        let base_tf_for_vis =
+            graph_runtime::model::normalize_series_timeframe(&request.interval, "1d");
+        let visibility = graph_runtime::model::collect_series_visibility(plan, &base_tf_for_vis)?;
+        if let Some((series_ref, _)) = visibility
+            .iter()
+            .find(|(_, vis)| **vis == graph_runtime::model::SeriesVisibility::Forming)
+        {
+            return Err(format!(
+                "보조 계열 {} {} 이(가) `forming`(형성 중 봉)을 참조합니다 — 저장된 봉은 마감본뿐이라                  백테스트로 검증할 수 없습니다. `last_closed` 로 바꾸거나 실행 경로에서만 사용하세요.",
+                series_ref.target, series_ref.timeframe
+            ));
+        }
+        let base_tf = graph_runtime::model::normalize_series_timeframe(&request.interval, "1d");
+        // Load each non-`self` (index) series once, keyed by its (target, timeframe) ref.
+        let mut index_map: std::collections::HashMap<
+            graph_runtime::model::RuntimeSeriesRef,
+            Vec<crate::candle::Candle>,
+        > = std::collections::HashMap::new();
+        let series_refs = graph_runtime::model::collect_indicator_series_refs(plan, &base_tf);
+        for series_ref in series_refs {
+            if series_ref.target == "self" || index_map.contains_key(&series_ref) {
+                continue;
+            }
+            if let Some(code) = crate::domestic_index_code_for_target(&series_ref.target) {
+                let candles = load_backtest_index_series(
+                    state,
+                    code,
+                    &series_ref.target,
+                    &series_ref.timeframe,
+                    request,
+                )
+                .await
+                .map_err(|err| format!("지수 시계열 로드 실패 {}: {err}", series_ref.target))?;
+                index_map.insert(series_ref.clone(), candles);
+            }
+            if matches!(series_ref.target.as_str(), "spx" | "comp" | "dji") {
+                let candles = crate::benchmark_store::read(&state.historical_candles,
+                    &state.data_root, "us", &series_ref.timeframe, &series_ref.target)
+                    .map_err(|e| if e.starts_with("YEAR_") { e } else { format!("SERIES_INPUT_UNAVAILABLE: {}@{}: {e}", series_ref.target, series_ref.timeframe) })?;
+                if series_ref.timeframe == "1y" {
+                    crate::index_year::require_coverage(
+                        &candles,
+                        chrono::NaiveDate::parse_from_str(&request.start_date.replace('-', ""), "%Y%m%d").map_err(|e| e.to_string())?,
+                        chrono::NaiveDate::parse_from_str(&request.end_date.replace('-', ""), "%Y%m%d").map_err(|e| e.to_string())?,
+                    )?;
+                }
+                let end = chrono::NaiveDate::parse_from_str(&request.end_date.replace('-', ""), "%Y%m%d")
+                    .map_err(|e| e.to_string())?.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+                let slack = match series_ref.timeframe.as_str() { "1w" => 10, "1mo" => 35, "1y" => 366, _ => 4 } * 86400;
+                if candles.last().is_none_or(|c| crate::index_year::visible_at(c.ts, &series_ref.timeframe) < end - slack) {
+                    return Err(format!("SERIES_INPUT_UNAVAILABLE: {}@{}: coverage", series_ref.target, series_ref.timeframe));
+                }
+                index_map.insert(series_ref, candles);
+            } else if crate::domestic_index_code_for_target(&series_ref.target).is_none()
+                && !(series_ref.target.len() == 6 && series_ref.target.bytes().all(|b| b.is_ascii_digit())) {
+                return Err(format!("SERIES_TARGET_UNSUPPORTED: series_target={}", series_ref.target));
+            }
+        }
+        // beta/alpha benchmark series are a separate LS-only capability. Seed
+        // their persistent store before the synchronous replay loader reads it.
+        let benchmark_requests =
+            graph_runtime::model::collect_runtime_benchmark_requests(plan, &base_tf);
+        for symbol in request
+            .symbols
+            .iter()
+            .filter(|_| !benchmark_requests.is_empty())
+        {
+            let market = if request.is_us() {
+                graph_runtime::model::RuntimeBenchmarkMarket::Us
+            } else {
+                crate::series_fetch::benchmark_market_for_symbol(&state.data_root, symbol).map_err(series_input_error)?
+            };
+            let selected_session = request.session_label();
+            let session = match market {
+                graph_runtime::model::RuntimeBenchmarkMarket::Kospi
+                | graph_runtime::model::RuntimeBenchmarkMarket::Kosdaq => {
+                    match request.venue_label().as_str() {
+                        "krx" => Some("J"),
+                        "nxt" => Some("NX"),
+                        "unified" => Some("UN"),
+                        _ => None,
+                    }
+                }
+                graph_runtime::model::RuntimeBenchmarkMarket::Us => Some(selected_session.as_str()),
+            };
+            for benchmark in &benchmark_requests {
+                let required_through_ts = backtester::required_benchmark_through_ts(
+                    &state.data_root,
+                    request,
+                    plan,
+                    symbol,
+                    benchmark,
+                    &index_map,
+                ).map_err(series_input_error)?;
+                crate::series_fetch::validate_benchmark_session(
+                    market,
+                    &benchmark.timeframe,
+                    session,
+                )?;
+                let target = graph_runtime::model::resolve_runtime_benchmark_target(
+                    &benchmark.requested_target,
+                    market,
+                )?;
+                if benchmark.timeframe == "1y" {
+                    let store_market = if market == graph_runtime::model::RuntimeBenchmarkMarket::Us { "us" } else { "krx" };
+                    let candles = crate::benchmark_store::read(&state.historical_candles, &state.data_root, store_market, "1y", &target).map_err(series_input_error)?;
+                    if store_market == "us" {
+                        crate::index_year::require_coverage(
+                            &candles,
+                            chrono::NaiveDate::parse_from_str(&request.start_date.replace('-', ""), "%Y%m%d").map_err(|e| e.to_string())?,
+                            chrono::NaiveDate::parse_from_str(&request.end_date.replace('-', ""), "%Y%m%d").map_err(|e| e.to_string())?,
+                        )?;
+                    }
+                    continue;
+                }
+                crate::series_fetch::load_or_fetch_runtime_benchmark(
+                    state,
+                    market,
+                    &target,
+                    &benchmark.timeframe,
+                    benchmark.minimum_bars,
+                    required_through_ts,
+                )
+                .await.map_err(|e| format!("SERIES_INPUT_UNAVAILABLE: benchmark {target}: {e}"))?;
+            }
+        }
+        let data = backtester::build_graph_series(
+            &state.historical_candles,
+            &state.data_root,
+            request,
+            plan,
+            &index_map,
+        ).map_err(series_input_error)?;
+        // 봉 **개수**까지 찍는다. 종전에는 계열 개수만 찍어서, 지수 로드가
+        // 빈 배열을 돌려줘도 `index_series=1` 로 보였다. 그러면 지표가 영영
+        // 안 익어 조건이 조용히 거짓이 되고 거래 0건이 나오는데 로그만으로는
+        // 데이터가 있는 것처럼 읽힌다.
+        let index_detail: Vec<String> = index_map
+            .iter()
+            .map(|(series_ref, candles)| {
+                format!(
+                    "{}@{}={}",
+                    series_ref.target,
+                    series_ref.timeframe,
+                    candles.len()
+                )
+            })
+            .collect();
+        info!(
+            "multi-series backtest: symbols={} index_series=[{}] base_tf={}",
+            data.base_by_symbol.len(),
+            index_detail.join(" "),
+            base_tf
+        );
+        for (series_ref, candles) in &index_map {
+            if candles.is_empty() {
+                warn!(
+                    "multi-series backtest: index series {}@{} loaded 0 bars — 이 계열을 쓰는 조건은 평가되지 않는다",
+                    series_ref.target, series_ref.timeframe
+                );
+            }
+        }
+        let execution_request = backtester::prepare_bar_settlements(
+            &state.data_root, request, &data.base_by_symbol, graph_plan.as_ref(),
+        )?;
+        return backtester::run_with_series(
+            &execution_request,
+            &data.base_by_symbol,
+            buy.as_ref(),
+            sell.as_ref(),
+            graph_plan.as_ref(),
+            benchmark_curve.as_ref(),
+            &data.context_by_symbol,
+        )
+        .map_err(|err| err.to_string());
+    }
+
+    let load_summary = backtester::load_candle_map(&state.data_root, request)
+        .await
+        .map_err(|err| err.to_string())?;
+    info!(
+        "backtest candles loaded: symbols={} cache_hits={} cache_misses={}",
+        load_summary.candles_by_symbol.len(),
+        load_summary.cache_hits,
+        load_summary.cache_misses
+    );
+
+    let execution_request = backtester::prepare_bar_settlements(
+        &state.data_root, request, &load_summary.candles_by_symbol, graph_plan.as_ref(),
+    )?;
+    backtester::run(
+        &execution_request,
+        &load_summary.candles_by_symbol,
+        buy.as_ref(),
+        sell.as_ref(),
+        graph_plan.as_ref(),
+        benchmark_curve.as_ref(),
+    )
+    .map_err(|err| err.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuxiliaryVisibilityRequest {
+    timeframe: String,
+    labels: Vec<i64>,
+    start_date: String,
+    end_date: String,
+}
+
+/// Calendar-only read: no source collection, candle writes, or backtest execution.
+pub(crate) async fn auxiliary_visibility(
+    State(state): State<Arc<EngineState>>,
+    Json(req): Json<AuxiliaryVisibilityRequest>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    backtester::domestic_auxiliary_timestamps(&state.data_root, &req.timeframe, &req.labels,
+        &req.start_date, &req.end_date)
+        .map(|timestamps| Json(json!({"timestamps": timestamps})))
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": format!("SERIES_INPUT_UNAVAILABLE: {e}")}))))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::{expand_parameter_grid, historical_replay_unsupported_reason};
+    use crate::graph_runtime::model::{
+        RuntimeGraphEntrypoint, RuntimeGraphPlan, RuntimeRiskSettings,
+    };
+
+    #[test]
+    fn param_u4_raw_saved_grid_preflight() {
+        use serde_json::json;
+        for name in ["F03-param-resolution", "F06-daily-ma-limit"] {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../contracts/strategy/fixtures/{name}.kis.yaml"));
+            let yaml = std::fs::read_to_string(&path).unwrap();
+            let raw: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+            let overrides: BTreeMap<String, serde_json::Value> = serde_yaml::from_value(raw["metadata"]["u4"]["overrides"].clone()).unwrap();
+            let grid = BTreeMap::from([("p".to_string(), vec![overrides["p"].clone()])]);
+            let candidate = expand_parameter_grid(&overrides, &grid, 10).unwrap().remove(0);
+            for (mode, source, values) in [("raw", yaml.clone(), overrides.clone()), ("saved", std::fs::read_to_string(&path).unwrap(), overrides.clone()), ("grid", yaml.clone(), candidate)] {
+                let doc = crate::parser::parse_yaml_str(&source).unwrap();
+                let (_, _, plan) = super::prepare_strategy(&doc, &values, "1d").unwrap();
+                let plan = plan.unwrap();
+                for (key, expected) in &overrides { assert_eq!(&plan.params[key], expected, "{mode} {key}"); }
+                let indicator = plan.nodes.values().find(|n| n.kind == "indicator").unwrap();
+                assert_eq!(indicator.data["params"]["period"], values["p"]);
+                if name.starts_with("F03") {
+                    assert_eq!(indicator.data["indicator_id"], json!("ema"));
+                    assert_eq!(indicator.data["params"]["nested"], json!([42, {"enabled": false}]));
+                    assert_eq!(indicator.data["series_timeframe"], json!("15m"));
+                    let (resolved, _) = crate::param_resolution::resolve(&doc, &values).unwrap();
+                    assert_eq!(resolved.strategy.entry.unwrap().conditions[0].value.as_ref().unwrap().as_i64(), Some(42));
+                }
+                let mut invalid = doc.clone();
+                invalid.strategy.indicators.as_mut().unwrap()[0].params.insert("period".into(), serde_yaml::Value::String("$missing".into()));
+                assert!(super::prepare_strategy(&invalid, &values, "1d").unwrap_err().starts_with("PARAM_UNDEFINED"));
+                let mut wrong = values.clone(); wrong.insert("p".into(), json!("241"));
+                assert!(super::prepare_strategy(&doc, &wrong, "1d").unwrap_err().starts_with("PARAM_TYPE_MISMATCH"));
+                if name.starts_with("F06") {
+                    let mut high = values.clone(); high.insert("p".into(), json!(241));
+                    assert!(super::prepare_strategy(&doc, &high, "1d").unwrap_err().starts_with("DAILY_MA_PERIOD_EXCEEDED"));
+                    for interval in ["15m", "1w", "1mo"] { assert!(super::prepare_strategy(&doc, &high, interval).is_ok()); }
+                    high.insert("tf".into(), json!("1d"));
+                    assert!(super::prepare_strategy(&doc, &high, "15m").unwrap_err().starts_with("DAILY_MA_PERIOD_EXCEEDED"));
+                }
+            }
+        }
+    }
+
+    fn plan_with_triggers(triggers: &[&str]) -> RuntimeGraphPlan {
+        RuntimeGraphPlan {
+            entrypoints: triggers
+                .iter()
+                .enumerate()
+                .map(|(index, trigger)| RuntimeGraphEntrypoint {
+                    id: format!("trigger_{index}"),
+                    trigger: (*trigger).to_string(),
+                })
+                .collect(),
+            params: BTreeMap::new(),
+            state_defaults: BTreeMap::new(),
+            risk: RuntimeRiskSettings::default(),
+            position_sizing: None,
+            nodes: HashMap::new(),
+            incoming: HashMap::new(),
+            outgoing: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn backtest_route_rejects_live_only_entry_trigger() {
+        let quote = plan_with_triggers(&["quote_tick"]);
+        let reason = historical_replay_unsupported_reason(Some(&quote), "1m")
+            .expect("quote_tick must be rejected by the route guard");
+        assert!(reason.starts_with("HISTORICAL_EVENT_UNSUPPORTED:"));
+
+        let mixed = plan_with_triggers(&["bar_close", "order_fill"]);
+        let reason = historical_replay_unsupported_reason(Some(&mixed), "1d")
+            .expect("a mixed graph remains live-only when any entrypoint is live-only");
+        assert!(reason.starts_with("HISTORICAL_EVENT_UNSUPPORTED:"));
+
+        for trigger in ["bar_close", "session_open", "session_close"] {
+            let historical = plan_with_triggers(&[trigger]);
+            assert_eq!(
+                historical_replay_unsupported_reason(Some(&historical), "1d"),
+                None,
+                "{trigger} is reproducible from historical candles"
+            );
+        }
+    }
+
+    #[test]
+    fn parameter_grid_is_bounded_and_deterministic() {
+        let grid = BTreeMap::from([
+            (
+                "fast".to_string(),
+                vec![serde_json::json!(5), serde_json::json!(10)],
+            ),
+            (
+                "slow".to_string(),
+                vec![serde_json::json!(20), serde_json::json!(40)],
+            ),
+        ]);
+        let base = BTreeMap::from([("fixed".to_string(), serde_json::json!(1))]);
+        let expanded = expand_parameter_grid(&base, &grid, 8).expect("valid grid");
+        assert_eq!(expanded.len(), 4);
+        assert_eq!(expanded[0]["fast"], serde_json::json!(5));
+        assert_eq!(expanded[0]["slow"], serde_json::json!(20));
+        assert_eq!(expanded[3]["fast"], serde_json::json!(10));
+        assert_eq!(expanded[3]["slow"], serde_json::json!(40));
+        assert_eq!(expanded, expand_parameter_grid(&base, &grid, 8).unwrap());
+        assert!(expand_parameter_grid(&base, &grid, 3)
+            .unwrap_err()
+            .contains("bounded maximum"));
+
+        let empty_axis = BTreeMap::from([("fast".to_string(), Vec::new())]);
+        assert!(expand_parameter_grid(&base, &empty_axis, 8).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reviewer_bound_indicator_alias() {
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../contracts/strategy/fixtures/F03-param-resolution.kis.yaml"
+    ))
+    .unwrap();
+    let doc = crate::parser::parse_yaml_str(&source).unwrap();
+    let overrides = BTreeMap::from([("kind".into(), json!("max."))]);
+    let (resolved, effective) = crate::param_resolution::resolve(&doc, &overrides).unwrap();
+    let bound = prepare_strategy(&doc, &overrides, "15m");
+    let literal_doc =
+        crate::parser::parse_yaml_str(&source.replace("id: $kind", "id: max.")).unwrap();
+    let literal = prepare_strategy(&literal_doc, &BTreeMap::new(), "15m");
+    println!(
+        "bound effective kind={} resolved id={} preflight={:?}",
+        effective["kind"],
+        resolved.strategy.indicators.as_ref().unwrap()[0].id,
+        bound.as_ref().map(|_| "ok")
+    );
+    println!(
+        "literal resolved id={} preflight={:?}",
+        literal_doc.strategy.indicators.as_ref().unwrap()[0].id,
+        literal.as_ref().map(|_| "ok")
+    );
+    assert!(literal.is_ok());
+    assert!(
+        bound.is_ok(),
+        "contract alias max. must behave as maximum after binding"
+    );
+}
+
+// U8 wrapper keeps the U5 historical preflight unchanged.
+pub(crate) fn prepare_risk_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str, job: &graph_runtime::risk_policy::JobRiskPolicy) -> Result<PreparedStrategy, String> {
+    let effective_doc = job.apply(doc)?;
+    let policy = graph_runtime::risk_policy::EffectiveRiskPolicy::resolve(doc, job);
+    let intraday = backtester::CandleInterval::parse(interval).map_err(|e| e.to_string())?.is_intraday();
+    policy.validate(intraday)?;
+    let (buy, sell, mut plan) = prepare_strategy(&effective_doc, overrides, interval)?;
+    if let Some(plan) = &mut plan { plan.risk.policy = policy; }
+    Ok((buy, sell, plan))
+}
+
+#[cfg(test)]
+#[path = "backtest_api/u36_preflight_tests.rs"]
+mod u36_preflight_tests;

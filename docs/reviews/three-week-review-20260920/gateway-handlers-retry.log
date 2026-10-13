@@ -1,0 +1,134 @@
+=== RUN   TestN17RustCacheTodayExpiredRowsSurvive
+--- PASS: TestN17RustCacheTodayExpiredRowsSurvive (0.03s)
+=== RUN   TestN17RustCacheLegacyCannotRestorePresent
+--- PASS: TestN17RustCacheLegacyCannotRestorePresent (0.00s)
+=== RUN   TestN17RustCacheActualHTTPGolden
+--- PASS: TestN17RustCacheActualHTTPGolden (0.02s)
+=== RUN   TestN17RustCacheTodayStrictNegativeControls
+=== RUN   TestN17RustCacheTodayStrictNegativeControls/wrong_date
+=== RUN   TestN17RustCacheTodayStrictNegativeControls/count
+=== RUN   TestN17RustCacheTodayStrictNegativeControls/ohlcv
+=== RUN   TestN17RustCacheTodayStrictNegativeControls/present
+=== RUN   TestN17RustCacheTodayStrictNegativeControls/final
+=== RUN   TestN17RustCacheTodayStrictNegativeControls/complete
+=== RUN   TestN17RustCacheTodayStrictNegativeControls/unrelated
+=== RUN   TestN17RustCacheTodayStrictNegativeControls/old_server
+--- PASS: TestN17RustCacheTodayStrictNegativeControls (0.14s)
+    --- PASS: TestN17RustCacheTodayStrictNegativeControls/wrong_date (0.02s)
+    --- PASS: TestN17RustCacheTodayStrictNegativeControls/count (0.02s)
+    --- PASS: TestN17RustCacheTodayStrictNegativeControls/ohlcv (0.02s)
+    --- PASS: TestN17RustCacheTodayStrictNegativeControls/present (0.02s)
+    --- PASS: TestN17RustCacheTodayStrictNegativeControls/final (0.02s)
+    --- PASS: TestN17RustCacheTodayStrictNegativeControls/complete (0.02s)
+    --- PASS: TestN17RustCacheTodayStrictNegativeControls/unrelated (0.02s)
+    --- PASS: TestN17RustCacheTodayStrictNegativeControls/old_server (0.02s)
+=== RUN   TestN17RustCacheActualLegacyHTTP
+=== RUN   TestN17RustCacheActualLegacyHTTP/daily
+=== RUN   TestN17RustCacheActualLegacyHTTP/minute
+--- PASS: TestN17RustCacheActualLegacyHTTP (0.00s)
+    --- PASS: TestN17RustCacheActualLegacyHTTP/daily (0.00s)
+    --- PASS: TestN17RustCacheActualLegacyHTTP/minute (0.00s)
+=== RUN   TestN17RustCacheNoRowCannotSeed
+--- PASS: TestN17RustCacheNoRowCannotSeed (0.00s)
+=== RUN   TestN17CacheDelayedSuccessWithdrawsAuthority
+=== RUN   TestN17CacheDelayedSuccessWithdrawsAuthority/present
+=== RUN   TestN17CacheDelayedSuccessWithdrawsAuthority/not_expected
+=== RUN   TestN17CacheDelayedSuccessWithdrawsAuthority/seeded
+--- PASS: TestN17CacheDelayedSuccessWithdrawsAuthority (0.01s)
+    --- PASS: TestN17CacheDelayedSuccessWithdrawsAuthority/present (0.00s)
+    --- PASS: TestN17CacheDelayedSuccessWithdrawsAuthority/not_expected (0.00s)
+    --- PASS: TestN17CacheDelayedSuccessWithdrawsAuthority/seeded (0.00s)
+=== RUN   TestN17CacheFirstHitAndEqualityKeepOneDeadline
+    market_overseas_chart_absolute_test.go:128: first not stored
+--- FAIL: TestN17CacheFirstHitAndEqualityKeepOneDeadline (0.00s)
+=== RUN   TestN17CacheDelayedFailureRechecksStaleAndRetainsFacts
+    market_overseas_chart_absolute_test.go:184: N17_EXPIRED_HTTP={"bar_labeling":"interval_start","bar_labeling_note":"봉의 ts/local_time 은 구간 시작 시각이다.","cache":{"age_sec":35,"client_ttl_sec":0,"expires_at":1785852020,"hit":true,"reason":"LS 공급 중 — 진행 중 1m 봉이 계속 변한다. 봉 폭의 1/3(20초)까지만 신선으로 본다 · cache_authority_expired","stale_sec":900,"stored_at":1785852000,"tier":"live","ttl_sec":20},"candles":[{"ts":1786109340,"local_date":"20260807","local_time":"092900","ts_end":1786109400,"trading_date":"2026-08-07","session":"premarket","o":311.94,"h":311.94,"l":311.37,"c":311.65,"v":595,"amount":0,"origin":"store"},{"ts":1786109400,"local_date":"20260807","local_time":"093000","ts_end":1786109460,"trading_date":"2026-08-07","session":"regular","o":311.37,"h":313.42,"l":311.135,"c":312.7,"v":56235,"amount":0,"origin":"ls"}],"count":2,"current_bar_capture_coverage":null,"current_bar_finality":null,"current_bar_source":"ls_g3203","current_bar_state":"missing_retryable","current_bar_ts":null,"daytime_window_source":{},"empty_kind":"","empty_reason":"","error":"코어엔진 HTTP 503: synthetic provider timeout","exchange":"NAS","exchange_source":"unknown","exchcd":"82","expected_bucket":"","expected_source_axis":"NAS","gubun":"","include_today":false,"keysymbol":"82AAPL","live_error":"","live_leg_outcome":"bars","live_leg_rows":1,"live_rows":1,"local_date_basis":"","ls_pages":0,"market_close_local":"180000","market_hours_note":"","market_open_local":"200000","now_session":{},"period":"1m","period_seed":null,"persistence_coverage":{"coverage_complete":false,"coverage_state":"unavailable","evaluated_range":null,"excluded_live_rows":null,"generation":{"calendar":null,"slot_contract":null,"snapshot_id":null},"historical_rows":null,"identity":{"asset":"","market":"","market_timezone":"","symbol":"","timeframe":"","venue":""},"missing_buckets":null,"observed_at":null,"reason":"old_server_or_not_supported","requested_range":{"from_ts":null,"to_ts":null},"rows_sha256":null,"schema_version":1,"scope":"returned_confirmed_history","segments":[],"source_mix":null,"status":"unavailable","truncated":false},"provenance":{"kind":"store+ls","reported":true,"source":"store+ls_g3203"},"provider_captured_at":null,"provider_error_class":"","provider_error_message":"","provider_finality":"unknown","retry_at":"2026-08-04T10:00:20-04:00","session":"all","session_counts":{},"session_exact":false,"session_exact_basis":"","session_note":"","session_unlabeled":0,"session_windows":[],"skipped_reason":"","source":"store+ls_g3203","stale":true,"stale_reason":"cache_authority_expired","state_as_of":"2026-08-04T10:00:00-04:00","store_coverage":{"from":"20240102","to":"20260806"},"store_rows":1,"symbol":"AAPL","timediff":"-13","timezone":"America/New_York","total_count":2,"tr":"g3203","trading_date":"2026-08-04","truncated":false,"truncated_reason":"","intraday_evidence_result":{"error":"cache_authority_expired","evidence":null}}
+    market_overseas_chart_absolute_test.go:187: actual handler/consumer golden mismatch <nil>
+--- FAIL: TestN17CacheDelayedFailureRechecksStaleAndRetainsFacts (0.00s)
+=== RUN   TestN17CacheStaleDeadlineEqualityIsNotServed
+=== RUN   TestN17CacheStaleDeadlineEqualityIsNotServed/present
+    market_overseas_chart_absolute_test.go:232: hard deadline not bound: 0001-01-01 00:00:00 +0000 UTC 2026-08-04 10:15:00 -0400 EDT
+=== RUN   TestN17CacheStaleDeadlineEqualityIsNotServed/not_expected
+    market_overseas_chart_absolute_test.go:232: hard deadline not bound: 0001-01-01 00:00:00 +0000 UTC 2026-08-04 10:00:20 -0400 EDT
+--- FAIL: TestN17CacheStaleDeadlineEqualityIsNotServed (0.00s)
+    --- FAIL: TestN17CacheStaleDeadlineEqualityIsNotServed/present (0.00s)
+    --- FAIL: TestN17CacheStaleDeadlineEqualityIsNotServed/not_expected (0.00s)
+=== RUN   TestN17CacheHandlerLockWaitCannotRestartDeadline
+--- PASS: TestN17CacheHandlerLockWaitCannotRestartDeadline (0.02s)
+=== RUN   TestN17CacheAbsoluteStoreAndReadExclusiveBoundaries
+--- PASS: TestN17CacheAbsoluteStoreAndReadExclusiveBoundaries (0.00s)
+=== RUN   TestN17CacheClosedSupplyAndSourceHardDeadline
+--- PASS: TestN17CacheClosedSupplyAndSourceHardDeadline (0.00s)
+=== RUN   TestN17CacheGenericDurationCallerUnchanged
+--- PASS: TestN17CacheGenericDurationCallerUnchanged (0.00s)
+=== RUN   TestN17CachePastRetryKeepsOriginalDeadline
+--- PASS: TestN17CachePastRetryKeepsOriginalDeadline (0.00s)
+=== RUN   TestN14EUnavailablePolicyNeverReadsOrFallsBack
+--- PASS: TestN14EUnavailablePolicyNeverReadsOrFallsBack (0.00s)
+=== RUN   TestN14ETypedExactCodeBatchAndMetadata
+--- PASS: TestN14ETypedExactCodeBatchAndMetadata (0.00s)
+=== RUN   TestN14ERejectsDuplicateKeysAndN14FKeepsCurrentHardCap
+--- PASS: TestN14ERejectsDuplicateKeysAndN14FKeepsCurrentHardCap (0.00s)
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/J/fresh
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/J/price_missing
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/J/quote_stale
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/J/unclassified
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/J/domestic_foreign_asset
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/UN/fresh
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/UN/price_missing
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/UN/quote_stale
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/UN/unclassified
+=== RUN   TestN4ETFProjectionGatePriorityAndRawIndependence/UN/domestic_foreign_asset
+--- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence (0.23s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/J/fresh (0.05s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/J/price_missing (0.02s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/J/quote_stale (0.02s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/J/unclassified (0.03s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/J/domestic_foreign_asset (0.02s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/UN/fresh (0.02s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/UN/price_missing (0.02s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/UN/quote_stale (0.02s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/UN/unclassified (0.02s)
+    --- PASS: TestN4ETFProjectionGatePriorityAndRawIndependence/UN/domestic_foreign_asset (0.01s)
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/missing
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/null
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/empty
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/space
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/zero
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/precision
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/unknown
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/conflict
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/number
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/bool
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/object
+=== RUN   TestN4ETFProductAndLedgerSyntheticPreservation/array
+--- PASS: TestN4ETFProductAndLedgerSyntheticPreservation (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/missing (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/null (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/empty (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/space (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/zero (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/precision (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/unknown (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/conflict (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/number (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/bool (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/object (0.00s)
+    --- PASS: TestN4ETFProductAndLedgerSyntheticPreservation/array (0.00s)
+=== RUN   TestN4ETFOfficialRawExamplesAndSourceHashes
+=== RUN   TestN4ETFOfficialRawExamplesAndSourceHashes/t1901
+    n4etf_test.go:254: original source hash/location mismatch
+=== RUN   TestN4ETFOfficialRawExamplesAndSourceHashes/ka40002
+    n4etf_test.go:284: source=docs/broker-apis/kiwoom-rest-api.xlsx sha=44ff18fdc0d36a40854edb8cfd63807fce66b670289a0b68929ee46e49e83473 location=ETF종목정보요청(ka40002)!A36
+=== RUN   TestN4ETFOfficialRawExamplesAndSourceHashes/kt00015
+--- FAIL: TestN4ETFOfficialRawExamplesAndSourceHashes (0.01s)
+    --- FAIL: TestN4ETFOfficialRawExamplesAndSourceHashes/t1901 (0.01s)
+    --- PASS: TestN4ETFOfficialRawExamplesAndSourceHashes/ka40002 (0.00s)
+    --- PASS: TestN4ETFOfficialRawExamplesAndSourceHashes/kt00015 (0.00s)
+=== RUN   TestN4ETFLedgerExistingCallAndDiskRoundTrip
+--- PASS: TestN4ETFLedgerExistingCallAndDiskRoundTrip (0.01s)
+FAIL
+FAIL	github.com/koreainvestment/open-trading-api/api-gateway-go/handlers	0.478s
+FAIL

@@ -1,0 +1,86 @@
+version: '1.1'
+metadata:
+  name: F05 first valid crossing
+  u2:
+    close:
+    - 95
+    - 90
+    - 91
+    - 89
+    - missing
+    - 91
+    - 90
+    - 91
+    open: 100
+    volume:
+    - 100
+    - 100
+    - 100
+    - 100
+    - 100
+    - 100
+    - 100
+    - 100
+    expected:
+    - - false
+      - false
+      - false
+      - false
+    - - false
+      - false
+      - false
+      - false
+    - - true
+      - false
+      - false
+      - false
+    - - false
+      - true
+      - true
+      - false
+    - - false
+      - false
+      - false
+      - true
+    - - false
+      - false
+      - false
+      - false
+    - - false
+      - false
+      - false
+      - false
+    - - true
+      - false
+      - false
+      - false
+strategy:
+  id: f05_first_cross
+  entry:
+    logic: OR
+    conditions:
+    - indicator: price
+      operator: cross_above
+      compare_to: open
+      compare_scalar: 0.9
+    - indicator: price
+      operator: cross_below
+      value: 100
+      compare_scalar: 10
+      compare_operation: sub
+    - indicator: price
+      operator: cross_above
+      compare_to: open
+      compare_scalar: 0.9
+      candle_reference: closed_offset
+      candle_offset_bars: 1
+    - indicator: price
+      operator: cross_below
+      value: 100
+      compare_scalar: 10
+      compare_operation: sub
+      candle_reference: closed_offset
+      candle_offset_bars: 1
+  exit:
+    logic: OR
+    conditions: []

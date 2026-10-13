@@ -1,0 +1,511 @@
+//! Replayed calendar generations. Every file actually opened during replay,
+//! including an absent optional source, participates in the cache key.
+use super::*;
+use std::cell::RefCell;
+use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, RwLock};
+
+const MAX_REPLAY_RETRIES: usize = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileSignature {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mode: u32,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+fn signature(path: &Path) -> std::io::Result<Option<FileSignature>> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some(FileSignature {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mode: m.mode(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+type Signatures = BTreeMap<PathBuf, Option<FileSignature>>;
+thread_local! {
+    static LOADING: RefCell<Option<Signatures>> = const { RefCell::new(None) };
+}
+
+struct Recording;
+impl Recording {
+    fn start() -> Self {
+        LOADING.with(|slot| *slot.borrow_mut() = Some(BTreeMap::new()));
+        Self
+    }
+    fn finish(self) -> Signatures {
+        LOADING.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+    }
+}
+impl Drop for Recording {
+    fn drop(&mut self) {
+        LOADING.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn record(path: &Path) -> std::io::Result<()> {
+    let newly_recorded: std::io::Result<bool> = LOADING.with(|slot| {
+        let mut loading = slot.borrow_mut();
+        if let Some(files) = loading.as_mut() {
+            if !files.contains_key(path) {
+                files.insert(path.to_owned(), signature(path)?);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    });
+    let newly_recorded = newly_recorded?;
+    #[cfg(test)]
+    if newly_recorded {
+        pause_record_for_test(path);
+    }
+    #[cfg(not(test))]
+    let _ = newly_recorded;
+    Ok(())
+}
+
+pub(crate) fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    record(path.as_ref())?;
+    fs::read(path)
+}
+
+pub(super) fn open(path: impl AsRef<Path>) -> std::io::Result<File> {
+    record(path.as_ref())?;
+    File::open(path)
+}
+
+fn unchanged(files: &Signatures) -> Result<bool> {
+    for (path, before) in files {
+        if &signature(path)? != before {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+struct Cached {
+    id: u64,
+    files: Signatures,
+    ledger: Arc<MarketCalendarLedger>,
+}
+type RootCache = Arc<RwLock<Option<Cached>>>;
+static CACHES: LazyLock<Mutex<HashMap<String, RootCache>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+struct ReplayPause {
+    reached: std::sync::mpsc::Sender<()>,
+    proceed: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+static REPLAY_PAUSES: LazyLock<Mutex<HashMap<PathBuf, std::collections::VecDeque<ReplayPause>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+fn pause_record_for_test(path: &Path) {
+    let pause = REPLAY_PAUSES
+        .lock()
+        .unwrap()
+        .get_mut(path)
+        .and_then(|pauses| pauses.pop_front());
+    if let Some(pause) = pause {
+        pause.reached.send(()).unwrap();
+        pause
+            .proceed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("resume replay after atomic input replacement");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pause_next_record(
+    path: &Path,
+    reached: std::sync::mpsc::Sender<()>,
+    proceed: std::sync::mpsc::Receiver<()>,
+) {
+    REPLAY_PAUSES
+        .lock()
+        .unwrap()
+        .entry(path.to_owned())
+        .or_default()
+        .push_back(ReplayPause { reached, proceed });
+}
+
+#[cfg(test)]
+struct ReplayDelay {
+    duration: std::time::Duration,
+    started: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(test)]
+static REPLAY_DELAY: LazyLock<Mutex<HashMap<String, ReplayDelay>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) fn delay_next_replay(
+    data_root: &str,
+    duration: std::time::Duration,
+    started: std::sync::mpsc::Sender<()>,
+) {
+    REPLAY_DELAY
+        .lock()
+        .unwrap()
+        .insert(data_root.to_owned(), ReplayDelay { duration, started });
+}
+
+pub(crate) fn load(data_root: &str) -> Result<Arc<MarketCalendarLedger>> {
+    Ok(load_generation(data_root)?.0)
+}
+
+pub(crate) fn generation(data_root: &str) -> Result<u64> {
+    Ok(load_generation(data_root)?.1)
+}
+
+fn load_generation(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u64)> {
+    // This synchronous API also has indirect async callers (calendar and
+    // historical readers). A cache miss may replay under the write lock, and
+    // even a hit can wait for that replay. Tell the multithread runtime to
+    // replace its worker before either operation begins.
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| load_generation_sync(data_root))
+    } else {
+        load_generation_sync(data_root)
+    }
+}
+
+fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u64)> {
+    let root_cache = CACHES
+        .lock()
+        .map_err(|_| anyhow!("market calendar cache map poisoned"))?
+        .entry(data_root.to_owned())
+        .or_insert_with(|| Arc::new(RwLock::new(None)))
+        .clone();
+    {
+        let guard = root_cache
+            .read()
+            .map_err(|_| anyhow!("market calendar cache lock poisoned"))?;
+        if let Some(old) = guard.as_ref() {
+            if unchanged(&old.files)? {
+                return Ok((Arc::clone(&old.ledger), old.id));
+            }
+        }
+    }
+    // A root has one replay at a time; concurrent hits can stat in parallel.
+    let mut guard = root_cache
+        .write()
+        .map_err(|_| anyhow!("market calendar cache lock poisoned"))?;
+    if let Some(old) = guard.as_ref() {
+        if unchanged(&old.files)? {
+            return Ok((Arc::clone(&old.ledger), old.id));
+        }
+    }
+    #[cfg(test)]
+    if let Some(ReplayDelay { duration, started }) = REPLAY_DELAY.lock().unwrap().remove(data_root)
+    {
+        let _ = started.send(());
+        std::thread::sleep(duration);
+    }
+    for retry in 0..=MAX_REPLAY_RETRIES {
+        let recording = Recording::start();
+        let replayed = read_market_calendar_inputs(data_root).and_then(|mut ledger| {
+            replay_market_calendar(data_root, &mut ledger)?;
+            Ok(ledger)
+        });
+        let files = recording.finish();
+        // A writer can replace either the ledger or a raw proof while replay
+        // reads it. Retry even if that attempt failed to parse mixed inputs.
+        if !unchanged(&files)? {
+            if retry == MAX_REPLAY_RETRIES {
+                return Err(crate::series_ledger_store::StoreError::new(
+                    crate::series_ledger_store::ErrorKind::GenerationBusy,
+                    format!(
+                        "market calendar changed during replay after {} attempts",
+                        MAX_REPLAY_RETRIES + 1
+                    ),
+                )
+                .into());
+            }
+            continue;
+        }
+        let ledger = Arc::new(replayed?);
+        let id = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        *guard = Some(Cached {
+            id,
+            files,
+            ledger: Arc::clone(&ledger),
+        });
+        return Ok((ledger, id));
+    }
+    unreachable!("bounded replay either publishes or returns an error")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn replace_atomically(path: &Path, bytes: &[u8]) {
+        let replacement = path.with_extension("replacement");
+        fs::write(&replacement, bytes).unwrap();
+        fs::rename(replacement, path).unwrap();
+    }
+
+    fn load_with_one_replacement(
+        root: PathBuf,
+        changed_path: PathBuf,
+        replacement: Vec<u8>,
+    ) -> Arc<MarketCalendarLedger> {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+        pause_next_record(&changed_path, reached_tx, proceed_rx);
+        let worker = std::thread::spawn(move || load(root.to_str().unwrap()));
+        reached_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("replay recorded the old input");
+        replace_atomically(&changed_path, &replacement);
+        proceed_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap()
+    }
+
+    fn fixture() -> (
+        PathBuf,
+        MarketCalendarEntry,
+        serde_json::Map<String, serde_json::Value>,
+    ) {
+        let root = super::super::tests::temp_root("calperf-cache");
+        let bundle: serde_json::Value = serde_json::from_slice(
+            &fs::read(
+                calendar_contract::contract_dir()
+                    .join("fixtures/market-calendar/cal0f-kr-exact.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let case = &bundle["cases"][2]; // CAL-0f confirmed closed with a bound KIS raw file.
+        let files = case["files"].as_object().unwrap().clone();
+        for (path, raw) in &files {
+            super::super::tests::write(&root.join(path), raw.as_str().unwrap());
+        }
+        let entry: MarketCalendarEntry = serde_json::from_value(case["entry"].clone()).unwrap();
+        let ledger = MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: HOLIDAY_WRITER_REVISION.into(),
+            generated_at: "a".into(),
+            entries: vec![entry.clone()],
+        };
+        write_json_durable(&market_ledger_path(&root), &ledger).unwrap();
+        (root, entry, files)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn calperf_rs_direct_cache_loads_leave_a_worker_for_light_tasks() {
+        let (root, _, _) = fixture();
+        let name = root.to_string_lossy().into_owned();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        delay_next_replay(&name, std::time::Duration::from_millis(350), started_tx);
+        let first_root = name.clone();
+        let first = tokio::spawn(async move { generation(&first_root) });
+        tokio::task::spawn_blocking(move || {
+            started_rx.recv_timeout(std::time::Duration::from_secs(2))
+        })
+        .await
+        .unwrap()
+        .expect("cold replay started");
+        let second_root = name.clone();
+        let started_at = std::time::Instant::now();
+        let second = tokio::spawn(async move { load_market_calendar(&second_root) });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            started_at.elapsed() < std::time::Duration::from_millis(200),
+            "light async timer stalled behind direct cache calls: {:?}",
+            started_at.elapsed()
+        );
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hit_dependency_change_atomic_replace_and_public_copy() {
+        let (root, entry, files) = fixture();
+        let name = root.to_str().unwrap();
+        let first = load(name).unwrap();
+        assert_eq!(first.entries[0], entry);
+        assert!(Arc::ptr_eq(&first, &load(name).unwrap()));
+        let historical_before =
+            crate::historical_reader::HistoricalAuthorityProof::capture(name).unwrap();
+        let mut copy = load_market_calendar(name).unwrap();
+        copy.entries.clear();
+        assert_eq!(load(name).unwrap().entries.len(), 1);
+
+        let raw_path = root.join(&entry.proof.raw_response_refs[0]);
+        fs::remove_file(&raw_path).unwrap();
+        let missing = load(name).unwrap();
+        assert!(!Arc::ptr_eq(&first, &missing));
+        assert_eq!(missing.entries[0].state, CalendarState::Unverified);
+        let historical_after =
+            crate::historical_reader::HistoricalAuthorityProof::capture(name).unwrap();
+        assert_ne!(historical_before, historical_after);
+        super::super::tests::write(
+            &raw_path,
+            files[&entry.proof.raw_response_refs[0]].as_str().unwrap(),
+        );
+        assert_eq!(load(name).unwrap().entries[0], entry);
+
+        let path = market_ledger_path(&root);
+        let original = fs::read(&path).unwrap();
+        let changed = String::from_utf8(original.clone()).unwrap().replacen(
+            "\"generated_at\": \"a\"",
+            "\"generated_at\": \"b\"",
+            1,
+        );
+        assert_eq!(changed.len(), original.len());
+        let replacement = path.with_extension("replacement");
+        fs::write(&replacement, changed).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        let replaced = load(name).unwrap();
+        assert_eq!(replaced.generated_at, "b");
+        assert!(!Arc::ptr_eq(&first, &replaced));
+        let good_bytes = fs::read(&path).unwrap();
+        fs::write(&path, b"{invalid").unwrap();
+        assert!(
+            load(name).is_err(),
+            "a failed refresh must not serve last-good"
+        );
+        fs::write(&path, good_bytes).unwrap();
+        assert_eq!(load(name).unwrap().generated_at, "b");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failure_is_not_cached_and_concurrent_calls_share_generation() {
+        let (root, entry, _) = fixture();
+        let path = market_ledger_path(&root);
+        fs::write(&path, b"{invalid").unwrap();
+        assert!(load(root.to_str().unwrap()).is_err());
+        let valid = MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: HOLIDAY_WRITER_REVISION.into(),
+            generated_at: String::new(),
+            entries: vec![entry],
+        };
+        fs::write(&path, serde_json::to_vec(&valid).unwrap()).unwrap();
+        let gate = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let gate = Arc::clone(&gate);
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    gate.wait();
+                    load(root.to_str().unwrap()).unwrap()
+                })
+            })
+            .collect();
+        let generations: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(generations
+            .iter()
+            .all(|generation| Arc::ptr_eq(generation, &generations[0])));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn atomic_ledger_change_during_replay_restarts_and_publishes_new_input() {
+        let (root, _, _) = fixture();
+        let path = market_ledger_path(&root);
+        let mut ledger: MarketCalendarLedger =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        ledger.generated_at = "after-rename".into();
+        let loaded =
+            load_with_one_replacement(root.clone(), path, serde_json::to_vec(&ledger).unwrap());
+        assert_eq!(loaded.generated_at, "after-rename");
+        assert!(Arc::ptr_eq(&loaded, &load(root.to_str().unwrap()).unwrap()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn atomic_raw_proof_change_during_replay_restarts_before_publication() {
+        let (root, entry, _) = fixture();
+        let path = root.join(&entry.proof.raw_response_refs[0]);
+        let replacement = fs::read(&path).unwrap();
+        let loaded = load_with_one_replacement(root.clone(), path, replacement);
+        assert_eq!(loaded.entries[0], entry);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn continually_changing_ledger_is_generation_busy_and_not_cached() {
+        let (root, _, _) = fixture();
+        let path = market_ledger_path(&root);
+        let mut steps = Vec::new();
+        for _ in 0..=MAX_REPLAY_RETRIES {
+            let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+            let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+            pause_next_record(&path, reached_tx, proceed_rx);
+            steps.push((reached_rx, proceed_tx));
+        }
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            super::super::cached_market_calendar(worker_root.to_str().unwrap())
+        });
+        for (attempt, (reached, proceed)) in steps.into_iter().enumerate() {
+            reached
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("bounded replay attempt started");
+            let mut ledger: MarketCalendarLedger =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            ledger.generated_at = format!("attempt-{attempt}");
+            replace_atomically(&path, &serde_json::to_vec(&ledger).unwrap());
+            proceed.send(()).unwrap();
+        }
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("market calendar changed during replay"));
+        let kind = error
+            .downcast_ref::<crate::series_ledger_store::StoreError>()
+            .unwrap()
+            .kind;
+        assert_eq!(kind, crate::series_ledger_store::ErrorKind::GenerationBusy);
+        let classified = crate::candle_store::classify_attempt_error(
+            crate::candle_store::UpdateProvider::Ls,
+            error,
+        );
+        assert_eq!(
+            classified.kind,
+            crate::candle_store::UpdateErrorKind::GenerationBusy
+        );
+        assert_eq!(classified.error_class, "generation_busy");
+        assert_eq!(
+            load(root.to_str().unwrap()).unwrap().generated_at,
+            "attempt-3"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn malformed_unchanged_ledger_stays_permanent_format_error() {
+        let (root, _, _) = fixture();
+        let path = market_ledger_path(&root);
+        replace_atomically(&path, b"{invalid");
+        let error = super::super::cached_market_calendar(root.to_str().unwrap()).unwrap_err();
+        assert!(error
+            .downcast_ref::<crate::series_ledger_store::StoreError>()
+            .is_none());
+        assert!(format!("{error:#}").contains("market calendar required for WAL projection"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
