@@ -319,11 +319,11 @@ func privateDomesticEquityCandles(d *Deps) fiber.Handler {
 		from := strings.TrimSpace(c.Query("from"))
 		to := strings.TrimSpace(c.Query("to"))
 		if len(symbol) != 6 {
-			return errJSON(c, fiber.StatusBadRequest, "domestic equity symbol must be six digits")
+			return errJSON(c, fiber.StatusBadRequest, "domestic equity symbol must be six ASCII alphanumeric characters")
 		}
 		for _, character := range symbol {
-			if character < '0' || character > '9' {
-				return errJSON(c, fiber.StatusBadRequest, "domestic equity symbol must be six digits")
+			if !(character >= '0' && character <= '9' || character >= 'A' && character <= 'Z' || character >= 'a' && character <= 'z') {
+				return errJSON(c, fiber.StatusBadRequest, "domestic equity symbol must be six ASCII alphanumeric characters")
 			}
 		}
 		if venue != "J" && venue != "NX" && venue != "UN" {

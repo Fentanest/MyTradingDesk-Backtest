@@ -3802,13 +3802,14 @@ fn promote_consumer_scope(
     Ok(dispatchable)
 }
 
-fn spawn_worker(state: Arc<EngineState>) {
+pub(crate) fn spawn_worker(state: Arc<EngineState>) {
     spawn_worker_with_clock(state, Utc::now);
 }
 
 fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>) {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "ingestion_worker");
+    let Ok(collector) = crate::candle_store::collection_gate::collector(&state.data_root) else { return; };
     let ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
         Err(error) => {
@@ -3836,6 +3837,7 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
         }
     }
     tokio::spawn(async move {
+        let _collector = collector;
         let _ledger_permit = ledger_permit;
         let started = Instant::now();
         let mut dispatched = 0usize;
@@ -3844,6 +3846,7 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
             env_usize("CANDLE_INGESTION_RUN_WALL_SECONDS", 1_800).clamp(60, 7_200) as u64,
         );
         loop {
+            if crate::candle_store::collection_gate::paused(&state.data_root) { break; }
             if dispatched >= request_cap || started.elapsed() >= wall_cap {
                 tracing::info!(
                     "candle ingestion run cap reached: requests={dispatched}/{request_cap}, elapsed={:?}/{wall_cap:?}; durable wake continues queued work",

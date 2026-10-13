@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""U10/U30 serial operator runner. Default dry run performs no HTTP requests.
+Credentials are read by curl from an existing operator config, never arguments.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+import uuid
+
+
+class Stop(RuntimeError):
+    pass
+
+
+def encoded(value):
+    # encoding/json.Marshal: UTF-8 + HTML escaping, including U+2028/U+2029.
+    s = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    for a, b in [("&", r"\u0026"), ("<", r"\u003c"), (">", r"\u003e"), ("\u2028", r"\u2028"), ("\u2029", r"\u2029")]:
+        s = s.replace(a, b)
+    return s
+
+
+def intent_binding(family, action, intent, key):
+    ordered = {}
+    if family == "period-reset" and intent.get("confirmed_unreceived"):
+        ordered["confirmed_unreceived"] = intent["confirmed_unreceived"]
+    ordered.update(run_id=intent.get("run_id", ""), artifact_sha256=intent.get("artifact_sha256", ""))
+    if family == "reimport" and intent.get("reason"):
+        ordered["reason"] = intent["reason"]
+    coordinates = intent.get("coordinates", [])
+    if family == "reimport":
+        coordinates = [{k: c[k] for k in ("venue", "period", "code", "start", "target")} for c in coordinates]
+    ordered["coordinates"] = coordinates
+    if family == "period-reset" and intent.get("reason"):
+        ordered["reason"] = intent["reason"]
+    prefix = "reimport1:" if family == "reimport" else "reset1:"
+    scope = prefix + hashlib.sha256(encoded(ordered).encode()).hexdigest()
+    binding = dict(operation_class="ingestion_" + family.replace("-", "_") + "_" + action.replace("-", "_"),
+                   scope={"request_id": scope}, idempotency_key=key)
+    return ordered, binding
+
+
+def plan(document, trial=False):
+    family = document["family"]
+    if family not in ("reimport", "period-reset"):
+        raise Stop("invalid family")
+    coordinates = document["coordinates"]
+    if not coordinates or (trial and len(coordinates) not in (1, 2)):
+        raise Stop("trial requires an explicit list of 1 or 2 coordinates")
+    batches, batch, calls, seen = [], [], 0, set()
+    # Leave 25% of lifetime cap for additional pages; never reset server budgets.
+    budget = 49152
+    for c in coordinates:
+        if family == "reimport":
+            index = c["venue"] == "index/krx" and c["code"] in ("001", "101", "301")
+            equity = c["venue"] in ("krx", "nxt", "unified") and re.fullmatch(r"[A-Za-z0-9]{6}", c["code"])
+            if c["period"] != "D" or not (index or equity):
+                raise Stop("unsupported reimport coordinate")
+            start, end = (dt.datetime.strptime(c[k], "%Y%m%d").date() for k in ("start", "target"))
+            cost = math.ceil(((end - start).days + 1) / (49 if index else 90))
+            if cost < 1 or cost >= 512:
+                raise Stop("coordinate exceeds physical call budget or invalid range")
+            identity = (c["venue"], c["period"], c["code"])
+            limit = 512
+        else:
+            if not re.fullmatch(r"candle-store/(?:(?:krx|nxt|unified)/[WMY]/[A-Za-z0-9]{6}|index/krx/[WMY]/(?:001|101|301))\.csv", c):
+                raise Stop("unsupported reset coordinate; preserve excluded source bytes")
+            if c.endswith("/008500.csv"):
+                raise Stop("excluded from normal ingestion; preserve original")
+            identity, cost, limit = c, 0, 1000
+        if identity in seen:
+            raise Stop("duplicate coordinate")
+        seen.add(identity)
+        if batch and (len(batch) == limit or calls + cost > budget):
+            batches.append(dict(coordinates=batch, estimated_calls=calls))
+            batch, calls = [], 0
+        batch.append(c)
+        calls += cost
+    batches.append(dict(coordinates=batch, estimated_calls=calls))
+    return dict(family=family, batches=batches, trial=trial)
+
+
+def save(path, value):
+    path = Path(path)
+    temporary = path.with_suffix(".tmp")
+    with temporary.open("w") as stream:
+        json.dump(value, stream, ensure_ascii=False, indent=2)
+        stream.flush()
+        os.fsync(stream.fileno())
+    temporary.replace(path)
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class HTTP:
+    def __init__(self, base, config):
+        self.base, self.config = base.rstrip("/"), config
+        if not re.fullmatch(r"https?://[^/?#@]+", self.base):
+            raise Stop("base URL must be an origin without credentials")
+        if config and (Path(config).stat().st_mode & 0o077):
+            raise Stop("operator config must not be group/world readable")
+
+    def request(self, method, path, body=None):
+        cmd = ["curl", "--disable"]
+        if self.config:
+            cmd += ["--config", self.config]
+        cmd += ["--silent", "--max-time", "45", "--max-redirs", "0", "--request", method,
+                "--url", self.base + path, "--write-out", "\n%{http_code}"]
+        if body is not None:
+            cmd += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
+        result = subprocess.run(cmd, input=encoded(body) if body is not None else None, text=True, capture_output=True)
+        if result.returncode:
+            raise Stop("HTTP transport outcome unknown; preserve pending action and replay same identity")
+        raw, status = result.stdout.rsplit("\n", 1)
+        if not 200 <= int(status) < 300:
+            raise Stop("HTTP status " + status + "; next action blocked")
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise Stop("invalid HTTP JSON; outcome unknown") from None
+
+
+def health(path, disk, minimum, max_rps, max_error_rate):
+    sample = json.loads(Path(path).read_text())
+    age = time.time() - sample["observed_unix"]
+    if not 0 <= age <= 60:
+        raise Stop("health evidence stale")
+    if not math.isfinite(sample["rps"]) or sample["rps"] < 0 or sample["rps"] > max_rps:
+        raise Stop("provider flow threshold exceeded")
+    if not 0 <= sample["error_rate"] <= max_error_rate:
+        raise Stop("provider error-rate threshold exceeded")
+    if sample.get("alarm") or sample.get("calendar_ready") is not True:
+        raise Stop("provider/binding/calendar alarm")
+    if shutil.disk_usage(disk).free < minimum:
+        raise Stop("disk reserve exhausted")
+
+
+class Runner:
+    def __init__(self, path, planned, gateway, guard, poll=5, timeout=900, action_interval=10.1):
+        self.path, self.gateway, self.guard = Path(path), gateway, guard
+        self.poll, self.timeout, self.action_interval = poll, timeout, action_interval
+        digest = hashlib.sha256(encoded(planned).encode()).hexdigest()
+        self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(
+            plan_sha256=digest, bundle_id="u10-" + uuid.uuid4().hex, batches=json.loads(json.dumps(planned["batches"])), events=[], pending=None)
+        if self.state["plan_sha256"] != digest:
+            raise Stop("fixed plan changed; use original state and input")
+        self.family = planned["family"]
+        self.persist()
+
+    def persist(self):
+        save(self.path, self.state)
+
+    def event(self, name, **values):
+        self.state["events"].append(dict(at=dt.datetime.now(dt.timezone.utc).isoformat(), event=name, **values))
+        self.persist()
+
+    def drained(self):
+        status = self.gateway.request("GET", "/api/system/ops/candle-ingestion/collectors/status")
+        if status.get("paused") is not True or status.get("drained") is not True:
+            raise Stop("collectors not drained")
+
+    def collector(self, action):
+        self.guard()
+        pending = self.state.get("collector_pending")
+        if pending and pending["action"] != action:
+            raise Stop("unresolved collector action; resume original phase")
+        if not pending:
+            pending = dict(action=action, binding=dict(operation_class="ingestion_collectors_" + action,
+                scope={"request_id":"collectors"}, idempotency_key="u10-" + uuid.uuid4().hex))
+            self.state["collector_pending"] = pending
+            self.persist()
+        challenge = self.gateway.request("POST", "/api/system/ops/challenges", pending["binding"])
+        pending["challenge_id"] = challenge["challenge_id"]
+        self.persist()
+        binding = pending["binding"]
+        response = self.gateway.request("POST", "/api/system/ops/candle-ingestion/collectors/" + action,
+            dict(scope=binding["scope"], idempotency_key=binding["idempotency_key"], challenge_id=pending["challenge_id"]))
+        if response.get("paused") is not (action == "drain"):
+            raise Stop("collector state does not match requested action")
+        self.state["collector_pending"] = None
+        self.event("collectors_" + action, status=response)
+        return response
+
+    def get(self, batch):
+        return self.gateway.request("GET", "/api/system/ops/candle-ingestion/" + self.family + "/" + batch["run_id"])
+
+    def action(self, i, action, intent):
+        self.guard()
+        if action in ("inspect", "apply") and not self.state.get("pending"):
+            self.drained()
+        ordered, binding = intent_binding(self.family, action, intent, "u10-" + uuid.uuid4().hex)
+        pending = self.state.get("pending")
+        if pending:
+            if (pending["batch"], pending["action"], pending["intent"]) != (i, action, ordered):
+                raise Stop("unresolved pending action; resume original phase")
+        else:
+            pending = dict(batch=i, action=action, intent=ordered, binding=binding)
+            self.state["pending"] = pending
+            self.persist()  # before challenge and before delivery
+        # A resumed delivery may outlive the 60s challenge. A fresh challenge
+        # binds the SAME immutable intent/idempotency key; ledger deduplicates.
+        prior = [e for e in self.state["events"] if e["event"] == action]
+        if prior:
+            delay = self.action_interval - (dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(prior[-1]["at"])).total_seconds()
+            if delay > 0: time.sleep(delay)
+        self.guard()
+        response = self.gateway.request("POST", "/api/system/ops/challenges", pending["binding"])
+        pending["challenge_id"] = response["challenge_id"]
+        self.persist()
+        body = dict(intent=ordered, challenge_id=pending["challenge_id"], idempotency_key=pending["binding"]["idempotency_key"])
+        response = self.gateway.request("POST", "/api/system/ops/candle-ingestion/" + self.family + "/" + action, body)
+        batch = self.state["batches"][i]
+        if not isinstance(response.get("run_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", response["run_id"]):
+            raise Stop("missing/invalid returned run identity; pending action preserved")
+        if response.get("run_id"):
+            if batch.get("run_id") and batch["run_id"] != response["run_id"]:
+                raise Stop("run identity changed")
+            batch["run_id"] = response["run_id"]
+        self.state["pending"] = None
+        self.event(action, batch=i, run_id=batch.get("run_id"), idempotency_key=body["idempotency_key"])
+        return response
+
+    def wait(self, batch, phase):
+        deadline = time.monotonic() + self.timeout
+        previous = None
+        while time.monotonic() < deadline:
+            self.guard()
+            status = self.get(batch)
+            calls = status.get("calls")
+            self.event("observation", run_id=batch["run_id"], calls=calls,
+                       delta_calls=None if previous is None or calls is None else calls - previous,
+                       phase=phase, settled=status.get("settled_count"), observed=status.get("observed_at"))
+            previous = calls
+            if status.get("failed_count", 0) or status.get("unsettled_count", 0) and phase == "inspection":
+                raise Stop("failed or unsettled run")
+            value = status.get(phase + "_result", {}).get(phase)
+            if value in ("failed", "interrupted"):
+                raise Stop(phase + " failed/interrupted; acknowledgement requires separate diagnosis")
+            live = status.get("inspecting", False) if phase == "inspection" else status.get("applying", False)
+            if value == "complete" and not live:
+                return status
+            time.sleep(self.poll)
+        raise Stop("poll deadline; task may still be running, no cancellation asserted")
+
+    def run(self):
+        # An uncertain delivery is replayed with exactly its prior binding/key.
+        if self.state.get("pending"):
+            p = self.state["pending"]
+            self.action(p["batch"], p["action"], p["intent"])
+        for i, batch in enumerate(self.state["batches"]):
+            self.guard()
+            if batch.get("settled"):
+                self.verify_settlement(batch, self.get(batch))
+                continue
+            if "run_id" not in batch:
+                run_id = "" if self.family == "reimport" else self.state["bundle_id"] + "-" + str(i)
+                self.action(i, "inspect", dict(run_id=run_id, artifact_sha256="", coordinates=batch["coordinates"]))
+            current = self.get(batch)
+            if current.get("application_result", {}).get("application") in ("failed", "interrupted"):
+                raise Stop("apply failed/interrupted; diagnose before acknowledgement")
+            if current.get("application_result", {}).get("application") in ("applying", "complete"):
+                self.verify_settlement(batch, self.wait(batch, "application"))
+                continue
+            prior_inspect_calls = None
+            while True:
+                status = self.wait(batch, "inspection")
+                if prior_inspect_calls is not None and status.get("calls", 0) <= prior_inspect_calls:
+                    raise Stop("inspection resume made no physical progress")
+                prior_inspect_calls = status.get("calls")
+                if status["coordinate_count"] != len(batch["coordinates"]):
+                    raise Stop("coordinate count mismatch")
+                if self.family == "period-reset":
+                    break
+                details = [self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"] + "?coordinate_index=" + str(j)) for j in range(len(batch["coordinates"]))]
+                if all(d.get("eligible") is True and d.get("candidate", {}).get("termination") == "range_complete" for d in details):
+                    break
+                if any(d.get("candidate", {}).get("termination") not in ("range_complete", "runtime_window_elapsed") for d in details):
+                    raise Stop("ineligible/unsupported/cap/no-progress/provider contract failure")
+                if any(d.get("candidate", {}).get("termination") == "range_complete" and not d.get("eligible") for d in details):
+                    raise Stop("existing/target dates missing or integrity failure")
+                if not status.get("remaining_calls"):
+                    raise Stop("lifetime call cap exhausted")
+                self.action(i, "inspect", dict(run_id=batch["run_id"], artifact_sha256="", coordinates=[]))
+            artifact = status["artifact_sha256"]
+            if not re.fullmatch(r"[0-9a-f]{64}", artifact):
+                raise Stop("missing artifact hash")
+            # Same GET hash immediately before apply; no weakening or auto-ack.
+            if self.get(batch)["artifact_sha256"] != artifact:
+                raise Stop("artifact changed")
+            batch["artifact_sha256"] = artifact
+            self.persist()
+            self.action(i, "apply", dict(run_id=batch["run_id"], artifact_sha256=artifact, coordinates=[]))
+            self.verify_settlement(batch, self.wait(batch, "application"))
+
+    def verify_settlement(self, batch, status):
+        count = len(batch["coordinates"])
+        if (status.get("coordinate_count") != count or status.get("settled_count") != count
+                or status.get("unsettled_count") != 0 or status.get("failed_count", 0) != 0
+                or status.get("application_result", {}).get("application") != "complete"
+                or status.get("applying") is not False):
+            raise Stop("application not fully settled")
+        if self.family == "reimport" and status.get("applied_count") != count:
+            raise Stop("reimport skipped or unapplied coordinates")
+        if batch.get("artifact_sha256") and status["artifact_sha256"] != batch["artifact_sha256"]:
+            raise Stop("settlement artifact mismatch")
+        batch.update(settled=True, artifact_sha256=status["artifact_sha256"])
+        self.event("settled", run_id=batch["run_id"], count=count)
+
+    def receive(self):
+        if self.family != "period-reset":
+            raise Stop("receive is for reset only")
+        for batch in self.state["batches"]:
+            self.verify_settlement(batch, self.get(batch))
+        self.guard()
+        self.collector("resume")
+        # Explicit coordinates also cover retired catalogue codes; no catalogue
+        # shortcut, duplicate backfill campaign or implicit D/minute registration.
+        for batch in self.state["batches"]:
+            for coordinate in batch["coordinates"]:
+                if coordinate in batch.setdefault("registrations", {}):
+                    continue
+                self.guard()
+                parts = coordinate.split("/")
+                index = parts[1] == "index"
+                market, period, symbol = parts[-3:]
+                body = dict(asset="index_kr" if index else "equity_kr", market=market, timeframe=period, symbol=symbol[:-4])
+                response = self.gateway.request("POST", "/api/candles/ingestion/registrations", body)
+                batch["registrations"][coordinate] = response
+                self.event("registration", coordinate=coordinate)
+        self.event("receiving_started_not_coverage_complete")
+
+    def release(self, cleanup=False):
+        if self.family != "period-reset":
+            raise Stop("only reset has release/cleanup")
+        for batch in self.state["batches"]:
+            status = self.get(batch)
+            self.verify_settlement(batch, status)
+            if status.get("unreceived_count") != 0:
+                raise Stop("unreceived coordinates; explicit external disposition required")
+            if cleanup and status.get("release_confirmation", {}).get("release_confirmed") is not True:
+                raise Stop("release confirmation missing")
+        for i, batch in enumerate(self.state["batches"]):
+            action = "cleanup" if cleanup else "confirm-release"
+            self.action(i, action, dict(run_id=batch["run_id"], artifact_sha256=batch["artifact_sha256"], coordinates=[]))
+            after = self.get(batch)
+            field, flag = ("cleanup_result", "cleaned") if cleanup else ("release_confirmation", "release_confirmed")
+            if after.get(field, {}).get(flag) is not True:
+                raise Stop("release/cleanup not confirmed by GET")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("phase", choices=["plan", "drain", "run", "resume", "receive", "release", "cleanup"])
+    p.add_argument("--input", required=True)
+    p.add_argument("--state", required=True)
+    p.add_argument("--gateway")
+    p.add_argument("--auth-config")
+    p.add_argument("--execute", action="store_true")
+    p.add_argument("--trial", action="store_true")
+    p.add_argument("--health-file")
+    p.add_argument("--disk-path")
+    p.add_argument("--min-free-bytes", type=int)
+    p.add_argument("--max-rps", type=float)
+    p.add_argument("--max-error-rate", type=float, default=0)
+    p.add_argument("--release-reviewed", action="store_true")
+    args = p.parse_args()
+    planned = plan(json.loads(Path(args.input).read_text()), args.trial)
+    if not args.execute or args.phase == "plan":
+        print(json.dumps(planned, ensure_ascii=False, indent=2))
+        return
+    if not all([args.gateway, args.auth_config, args.health_file, args.disk_path,
+                args.min_free_bytes and args.min_free_bytes > 0, args.max_rps and args.max_rps > 0]):
+        raise Stop("execute requires URLs, existing auth config, fresh health evidence and disk/flow thresholds")
+    if args.phase in ("release", "cleanup") and not args.release_reviewed:
+        raise Stop("release requires completed external shipping review")
+    state = Path(args.state)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    with state.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        gateway = HTTP(args.gateway, args.auth_config)
+        guard = lambda: health(args.health_file, args.disk_path, args.min_free_bytes, args.max_rps, args.max_error_rate)
+        runner = Runner(state, planned, gateway, guard)
+        guard()
+        if args.phase == "run": runner.run()
+        elif args.phase == "receive": runner.receive()
+        elif args.phase in ("release", "cleanup"): runner.release(args.phase == "cleanup")
+        else:
+            if args.phase == "resume":
+                for batch in runner.state["batches"]:
+                    runner.verify_settlement(batch, runner.get(batch))
+            result = runner.collector(args.phase)
+            runner.event(args.phase, status=result)
+            if args.phase == "drain":
+                deadline = time.monotonic() + 900
+                while not result.get("drained") and time.monotonic() < deadline:
+                    guard()
+                    time.sleep(5)
+                    result = gateway.request("GET", "/api/system/ops/candle-ingestion/collectors/status")
+                if not result.get("drained"): raise Stop("drain deadline; latch remains closed")
+                runner.event("drained", status=result)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Stop, OSError, KeyError, ValueError) as error:
+        # No HTTP bodies, subprocess stderr or authorization config in logs.
+        print("STOP:", str(error) if isinstance(error, Stop) else type(error).__name__)
+        raise SystemExit(1)

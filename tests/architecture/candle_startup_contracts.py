@@ -40,6 +40,7 @@ CORE_ROUTES = set("""
 /api/candles/ingestion/expected-coordinates /api/candles/ingestion/registrations
 /internal/candles/ingestion/store-misses /internal/candles/ingestion/integrity-recollection
 /internal/candles/auxiliary-visibility
+/internal/candles/collectors/status /internal/candles/collectors/:action
 /internal/candles/ingestion/reimport/:action
 /internal/candles/ingestion/period-reset/:action
 /internal/candles/ingestion/control/:action /internal/candles/ingestion/coordinate-retries

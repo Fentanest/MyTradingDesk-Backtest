@@ -90,7 +90,7 @@ pub fn read(
     };
     if !matches!(venue, "krx" | "nxt" | "unified")
         || code.len() != 6
-        || !code.bytes().all(|b| b.is_ascii_digit())
+        || !code.bytes().all(|b| b.is_ascii_alphanumeric())
         || from_ts >= to_ts_exclusive
     {
         return out;

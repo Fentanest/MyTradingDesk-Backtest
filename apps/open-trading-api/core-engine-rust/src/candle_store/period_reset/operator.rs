@@ -86,6 +86,15 @@ fn inspect(root: &str, id: &str, coordinates: &[String]) -> Result<Value> {
         let mut fixed = BTreeMap::new();
         for c in coordinates {
             validate_coordinate(c)?;
+            let parts: Vec<_> = c.split('/').collect();
+            let code = parts.last().unwrap().trim_end_matches(".csv");
+            let supported = if parts[1] == "index" {
+                crate::candle_ingestion_fetch::kis_index_code(code).is_ok()
+            } else {
+                code.len() == 6 && code.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && !crate::candle_store::is_ingestion_excluded(code)
+            };
+            anyhow::ensure!(supported || !Path::new(root).join(c).try_exists()?, "reset recollection unsupported; original preserved: {c}");
             if let Some(r) = read_reset(root, c)? {
                 anyhow::bail!(
                     "coordinate already reset by execution {}; retry that same execution ID",
@@ -403,6 +412,10 @@ mod tests {
         ] {
             assert!(inspect(&root, id, &[c.into()]).is_err());
         }
+        let excluded = Path::new(&root).join("candle-store/krx/W/008500.csv");
+        fs::write(&excluded, &bytes).unwrap();
+        assert!(inspect(&root, "excluded", &["candle-store/krx/W/008500.csv".into()]).is_err());
+        assert_eq!(fs::read(&excluded).unwrap(), bytes);
         let report = inspect(&root, "run-one", &[C.into()]).unwrap();
         let hash = report["artifact_sha256"].as_str().unwrap();
         assert!(apply(&root, "run-one", &"0".repeat(64), &service).is_err());

@@ -131,6 +131,9 @@ func (b OperatorBinding) normalized() (OperatorBinding, error) {
 	if operationClass == "n18_supervised_order" && scope.RequestID == "" {
 		return OperatorBinding{}, errors.New("supervised order requires prepared request_id")
 	}
+	if strings.HasPrefix(operationClass, "ingestion_collectors_") && scope.RequestID != "collectors" {
+		return OperatorBinding{}, errors.New("collector operation requires exact collectors scope")
+	}
 	if strings.HasPrefix(operationClass, "ingestion_period_reset_") {
 		if !regexp.MustCompile(`^reset1:[a-f0-9]{64}$`).MatchString(scope.RequestID) {
 			return OperatorBinding{}, errors.New("reset requires immutable request digest")
@@ -153,7 +156,7 @@ func (b OperatorBinding) normalized() (OperatorBinding, error) {
 
 func validOperatorOperationClass(value string) bool {
 	switch value {
-	case "symbols_collect_kr", "symbols_collect_us":
+	case "ingestion_collectors_drain", "ingestion_collectors_resume", "symbols_collect_kr", "symbols_collect_us":
 		return true
 	case "ingestion_period_reset_inspect", "ingestion_period_reset_apply", "ingestion_period_reset_acknowledge", "ingestion_period_reset_confirm_release", "ingestion_period_reset_cleanup", "ingestion_reimport_acknowledge", "ingestion_reimport_inspect", "ingestion_reimport_apply", "n18_supervised_order", "credential_validation", "ingestion_start", "ingestion_pause", "ingestion_resume", "ingestion_restart", "ingestion_coordinate_retry", "portfolio_snapshot_capture", "pricing_settings_update":
 		return true

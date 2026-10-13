@@ -34,7 +34,9 @@ impl Coordinate {
         matches!(self.venue.as_str(), "krx" | "nxt" | "unified")
             && matches!(self.period.as_str(), "D" | "W" | "M" | "Y")
             && self.code.len() == 6
-            && self.code.bytes().all(|b| b.is_ascii_digit())
+            && self.code.bytes().all(|b| b.is_ascii_alphanumeric())
+            || (self.venue == "index/krx" && self.period == "D"
+                && crate::candle_ingestion_fetch::kis_index_code(&self.code).is_ok())
     }
     fn path(&self) -> String {
         format!(
@@ -52,7 +54,7 @@ impl Coordinate {
         }
     }
     fn cursor(&self) -> Result<Cursor> {
-        Cursor::new(&self.period, &self.start, &self.target)
+        kis_pages::reimport_cursor(&self.task(), &self.start, &self.target)
     }
 }
 
@@ -60,6 +62,7 @@ const DAILY_ONLY: &str = "reimport_daily_only: W/M/Y는 U30 삭제 후 정상 �
 
 fn require_daily(coordinates: &[Coordinate]) -> Result<()> {
     ensure!(coordinates.iter().all(|c| c.period == "D"), "{DAILY_ONLY}");
+    ensure!(coordinates.len() <= 512, "reimport coordinate limit: 512");
     Ok(())
 }
 
@@ -185,7 +188,7 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
         let mut c = Candidate {
             coordinate: coordinate.clone(),
             market: if supported {
-                kis_market_code(&coordinate.venue).into()
+                if coordinate.venue == "index/krx" { "U" } else { kis_market_code(&coordinate.venue) }.into()
             } else {
                 String::new()
             },
@@ -262,7 +265,7 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
 /// Check the actual echoed request and retain only public request fields.
 /// Gateway headers, URLs, error bodies and credentials never enter the manifest.
 fn public_envelope(task: &UpdateTask, cursor: &Cursor, envelope: &Value) -> Result<Value> {
-    let expected = json!({
+    let mut expected = json!({
         "method": "GET", "path": "/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice",
         "tr_id": "FHKST03010100", "query": {
             "FID_COND_MRKT_DIV_CODE": kis_market_code(&task.venue), "FID_INPUT_ISCD": task.code,
@@ -270,6 +273,13 @@ fn public_envelope(task: &UpdateTask, cursor: &Cursor, envelope: &Value) -> Resu
             "FID_PERIOD_DIV_CODE": task.period, "FID_ORG_ADJ_PRC": "0"
         }
     });
+    if task.venue == "index/krx" {
+        expected["path"] = json!("/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice");
+        expected["tr_id"] = json!("FHKUP03500100");
+        expected["query"]["FID_COND_MRKT_DIV_CODE"] = json!("U");
+        expected["query"]["FID_INPUT_ISCD"] = json!(crate::candle_ingestion_fetch::kis_index_code(&task.code)?);
+        expected["query"].as_object_mut().unwrap().remove("FID_ORG_ADJ_PRC");
+    }
     for key in ["method", "path", "tr_id", "query"] {
         ensure!(
             envelope["request"][key] == expected[key],
@@ -446,7 +456,7 @@ fn candidate_rows(run: &Path, c: &Candidate) -> Result<Vec<Row>> {
             &pending.page.response_hash,
         )?;
         let payload: Value = serde_json::from_slice(&raw)?;
-        let candles = kis_pages::parse_rows(&payload, &pending.page.cursor_before)?;
+        let candles = kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)?;
         ensure!(
             crate::candle_integrity::violations(&candles).is_empty(),
             "candidate integrity failed"
@@ -904,7 +914,7 @@ async fn apply_coordinate_inner(
         );
         ensure!(
             rows.iter()
-                .all(|r| r.source == "kis" && r.price_basis == "adjusted"),
+                .all(|r| r.source == "kis" && r.price_basis == if c.coordinate.venue == "index/krx" { "provider_official" } else { "adjusted" }),
             "candidate source/basis changed"
         );
         Ok((old, old_rows, rows))

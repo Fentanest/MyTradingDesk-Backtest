@@ -826,7 +826,7 @@ pub(super) fn complete_at_incremental_store_boundary(
 }
 
 // U16 keeps store identifiers stable; only the private provider identifier changes.
-fn kis_index_code(symbol: &str) -> Result<&'static str> {
+pub(crate) fn kis_index_code(symbol: &str) -> Result<&'static str> {
     match symbol {
         "001" => Ok("0001"),
         "301" => Ok("1001"),

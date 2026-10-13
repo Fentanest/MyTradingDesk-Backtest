@@ -473,6 +473,8 @@ async fn engine_main() -> i32 {
             "/internal/candles/ingestion/integrity-recollection",
             post(candle_ingestion::integrity_recollection_handler),
         )
+        .route("/internal/candles/collectors/status", get(candle_store::collection_gate::get_handler))
+        .route("/internal/candles/collectors/:action", post(candle_store::collection_gate::post_handler))
         .route(
             "/internal/candles/ingestion/control/:action",
             post(candle_ingestion::control_handler),

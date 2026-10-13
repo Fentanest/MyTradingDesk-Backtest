@@ -469,6 +469,10 @@ pub(super) async fn run<E: UpdateExecutor>(
         let notified = changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        if collection_gate::paused(root) {
+            stop = true;
+            progress.stopped_because = "collectors_paused".into();
+        }
         if timing.window.is_some_and(|w| started.elapsed() >= w) {
             stop = true;
             progress.stopped_because = "window_exceeded".into();
@@ -525,6 +529,12 @@ pub(super) async fn run<E: UpdateExecutor>(
                     0
                 }
             };
+            if collection_gate::paused(root) {
+                stop = true;
+                progress.stopped_because = "collectors_paused".into();
+                pending.push_front(task);
+                break;
+            }
             if timing.window.is_some_and(|w| started.elapsed() >= w) {
                 pending.push_front(task);
                 break;

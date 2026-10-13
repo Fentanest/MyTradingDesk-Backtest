@@ -576,3 +576,64 @@ func TestP5IPrivateDomesticIndexUsesOfficialCollectionTuples(t *testing.T) {
 		t.Fatalf("status %d, calls %d", res.StatusCode, calls)
 	}
 }
+
+func TestU10AlphanumericSymbolReachesOfficialKISRequest(t *testing.T) {
+	t.Parallel()
+
+	expiresAt := time.Now().In(time.FixedZone("KST", 9*60*60)).Add(2 * time.Hour).Format("2006-01-02 15:04:05")
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth2/tokenP":
+			_, _ = w.Write([]byte(`{"access_token":"TOK","access_token_token_expired":"` + expiresAt + `"}`))
+		case domesticEquityChartPath:
+			calls++
+			if r.Method != http.MethodGet || r.Header.Get("tr_id") != domesticEquityChartTR {
+				t.Fatalf("unexpected KIS tuple: %s %s %s", r.Method, r.URL.Path, r.Header.Get("tr_id"))
+			}
+			want := map[string]string{
+				"FID_COND_MRKT_DIV_CODE": "NX",
+				"FID_INPUT_ISCD":         "0000D0",
+				"FID_INPUT_DATE_1":       "20260820",
+				"FID_INPUT_DATE_2":       "20260905",
+				"FID_PERIOD_DIV_CODE":    "D",
+				"FID_ORG_ADJ_PRC":        "0",
+			}
+			if got := r.URL.Query(); len(got) != len(want) {
+				t.Fatalf("query keys=%v, want=%v", got, want)
+			} else {
+				for key, value := range want {
+					if got.Get(key) != value {
+						t.Fatalf("%s=%q, want %q", key, got.Get(key), value)
+					}
+				}
+			}
+			_, _ = w.Write([]byte(`{"rt_cd":"0","output2":[{"stck_bsop_date":"20260904","stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"123"}]}`))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
+	app := fiber.New()
+	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
+	response, err := app.Test(httptest.NewRequest(
+		http.MethodGet,
+		"/internal/candle-ingestion/domestic-equity/0000D0?venue=NX&period=D&from=20260820&to=20260905",
+		nil,
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || calls != 1 {
+		t.Fatalf("status=%d calls=%d", response.StatusCode, calls)
+	}
+	var payload map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if hash, _ := payload["response_sha256"].(string); len(hash) != 64 {
+		t.Fatalf("response proof hash=%q", hash)
+	}
+}

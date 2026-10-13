@@ -108,7 +108,7 @@ async fn mock(
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let manifest_path = fixture.staging.join("fixed-run/manifest.json");
-    let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/005930", axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+    let app = axum::Router::new().route("/internal/candle-ingestion/:family/:code", axum::routing::get(move |axum::extract::Path((family, code)): axum::extract::Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
         let (rows, observed, manifest_path) = (rows.clone(), observed.clone(), manifest_path.clone());
         async move {
             let count = observed.fetch_add(1, Ordering::SeqCst) + 1;
@@ -131,14 +131,17 @@ async fn mock(
             let raw_rows: Vec<_> = rows.iter().rev().filter_map(|r| {
                 let date = chrono::DateTime::from_timestamp(r.candle.ts, 0).unwrap().format("%Y%m%d").to_string();
                 if date < q["from"] || date > q["to"] { return None; }
-                Some(json!({"stck_bsop_date":date,"stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"10"}))
+                Some(json!({"stck_bsop_date":date,"stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"10","bstp_nmix_oprc":"100","bstp_nmix_hgpr":"110","bstp_nmix_lwpr":"90","bstp_nmix_prpr":"105"}))
             }).take(100).collect();
             let raw = json!({"rt_cd":"0","output2":raw_rows}).to_string();
+            let index = family == "domestic-index";
+            let mut query = json!({"FID_COND_MRKT_DIV_CODE":q["venue"],"FID_INPUT_ISCD":code,"FID_INPUT_DATE_1":q["from"],"FID_INPUT_DATE_2":q["to"],"FID_PERIOD_DIV_CODE":q["period"],"FID_ORG_ADJ_PRC":"0"});
+            if index { query["FID_COND_MRKT_DIV_CODE"] = json!("U"); query.as_object_mut().unwrap().remove("FID_ORG_ADJ_PRC"); }
             (axum::http::StatusCode::OK, axum::Json(json!({
                 "raw_response":raw,"response_sha256":sha(raw.as_bytes()),
-                "request":{"method":"GET","path":"/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice","tr_id":"FHKST03010100",
+                "request":{"method":"GET","path":if index {"/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice"} else {"/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice"},"tr_id":if index {"FHKUP03500100"} else {"FHKST03010100"},
                     "headers":{"ignored":"not retained"},
-                    "query":{"FID_COND_MRKT_DIV_CODE":q["venue"],"FID_INPUT_ISCD":"005930","FID_INPUT_DATE_1":q["from"],"FID_INPUT_DATE_2":q["to"],"FID_PERIOD_DIV_CODE":q["period"],"FID_ORG_ADJ_PRC":"0"}}
+                    "query":query}
             })))
         }
     }));
@@ -166,7 +169,7 @@ async fn p5f1_multiple_pages_preserve_all_canonical_bytes() {
     let f = Fixture::new();
     let mut spec = spec("D", "20260101", "20260720");
     let mut unsupported = spec.coordinates[0].clone();
-    unsupported.code = "ABC123".into();
+    unsupported.code = "ABC12_".into();
     spec.coordinates.push(unsupported);
     let rows = long_history();
     f.original(&spec.coordinates[0], &rows);
@@ -1268,4 +1271,45 @@ async fn kis_reimport_u28e_f2_authenticated_detail_size_bound() {
     let coordinate_bytes = serde_json::to_vec(&coordinate).unwrap().len();
     assert!(coordinate_bytes < 1024 * 1024);
     println!("u28e_f2 detail_bytes={} coordinate_page_bytes={coordinate_bytes}", bytes.len());
+}
+
+#[tokio::test]
+async fn u10_alpha_and_index_daily_replace_preserve_mixed_original_and_dates() {
+    for (venue, code, basis) in [("krx", "0000D0", "adjusted"), ("index/krx", "001", "provider_official")] {
+        let f = Fixture::new();
+        let _owner = crate::series_ledger_store::test_owner(&f.canonical);
+        let mut spec = spec("D", "20260101", "20260720");
+        spec.coordinates[0].venue = venue.into();
+        spec.coordinates[0].code = code.into();
+        let c = &spec.coordinates[0];
+        operator::closed(c, chrono::Utc::now()).unwrap();
+        let mut old = long_history();
+        let attributed = crate::candle_provenance::attribute_with(f.canonical.to_str().unwrap(), &c.path(),
+            &[old[0].candle], "D", vec![crate::candle_ingestion::ProviderProof {
+                provider:"ls".into(), endpoint_tr: "t8419".into(), raw_response:"{}".into(),
+                response_hash:sha(b"{}"), ..Default::default()
+            }]).unwrap();
+        old[0] = attributed[0].clone();
+        let path = f.canonical.join(c.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = old.iter().map(Row::encode).collect::<String>();
+        std::fs::write(&path, &original).unwrap();
+        let (url, calls, server) = mock(&f, long_history(), 0).await;
+        let m = collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+        server.abort();
+        assert!(m.candidates[0].comparison.eligible, "{:?}", m.candidates[0].comparison.reasons);
+        assert_eq!(m.candidates[0].comparison.original.rows_by_source["ls"], 1);
+        assert_eq!(m.candidates[0].comparison.original.rows_by_source["legacy_unattributed"], 200);
+        assert_eq!(calls.load(Ordering::SeqCst), if venue == "index/krx" {5} else {3});
+        let receipt = apply_coordinate(&f.staging, &f.canonical, &spec, 0).await.unwrap();
+        assert_eq!(receipt.projection, "applied", "{:?}", receipt.error);
+        assert_eq!(std::fs::read_to_string(f.staging.join("fixed-run/applications/0/canonical.csv")).unwrap(), original);
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.len(), 201);
+        assert!(rows.iter().all(|r| r.source == "kis" && r.price_basis == basis));
+        crate::candle_provenance::verify(f.canonical.to_str().unwrap(), &c.path(), &rows).unwrap();
+        assert!(!compare(c, &old, &rows[1..], true).unwrap().eligible);
+    }
+    assert_eq!(crate::candle_ingestion_fetch::kis_index_code("101").unwrap(), "2001");
+    assert_eq!(crate::candle_ingestion_fetch::kis_index_code("301").unwrap(), "1001");
 }

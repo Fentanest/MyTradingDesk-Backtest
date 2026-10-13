@@ -55,7 +55,7 @@ pub(crate) fn try_enter(root: &str, period: &str, healthy: usize, ceiling: usize
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
     let used = active.trs.get(tr).copied().unwrap_or(0);
-    if active.maintenance
+    if active.maintenance || paused(&root)
         || !active.waiters.is_empty()
         || active.total >= healthy.min(ceiling)
         || used >= healthy.min(ceiling)
@@ -101,7 +101,7 @@ impl Waiter {
     pub(crate) fn try_enter(&self, healthy: usize, ceiling: usize) -> Option<Slot> {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).expect("queued store");
-        if active.maintenance
+        if active.maintenance || paused(&self.root)
             || active.waiters.front() != Some(&self.ticket)
             || active.total >= healthy.min(ceiling)
         {
@@ -136,6 +136,7 @@ pub(crate) async fn enter(
         let notified = waiter.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        if paused(&state.data_root) { return None; }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
         }
@@ -232,5 +233,94 @@ impl Maintenance {
     }
     pub(crate) fn sync_scope<T>(&self, f: impl FnOnce() -> T) -> T {
         MAINTENANCE_ROOT.sync_scope(self.root.clone(), f)
+    }
+}
+
+// Durable admission latch: restart cannot silently reopen the writers. Existing
+// collectors finish their current checkpoint; maintenance remains available.
+fn pause_path(root: &str) -> PathBuf {
+    PathBuf::from(root).join("candle-ingestion/collectors-paused.json")
+}
+pub(crate) fn paused(root: &str) -> bool {
+    // Permission/read errors fail closed too.
+    pause_path(root).try_exists().unwrap_or(true)
+}
+pub(crate) fn collector(root: &str) -> Result<Writer> {
+    let root = root_key(root);
+    let mut all = ACTIVE.lock().unwrap();
+    let active = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!paused(&root) && !active.maintenance, "collectors_paused_or_maintenance");
+    active.writers += 1;
+    Ok(Writer { root })
+}
+fn control(root: &str, action: &str) -> Result<Value> {
+    let root = root_key(root);
+    let mut all = ACTIVE.lock().unwrap();
+    let active = all.entry(root.clone()).or_default();
+    match action {
+        "drain" => {
+            let path = pause_path(&root);
+            crate::candle_wal::create_parent(&path)?;
+            crate::backfill_util::write_atomic(&path, &serde_json::json!({"paused_at": Utc::now().to_rfc3339()}).to_string())?;
+            active.changed.notify_waiters();
+        }
+        "resume" => {
+            anyhow::ensure!(!active.maintenance && active.writers == 0 && active.total == 0, "collectors_not_drained");
+            let path = pause_path(&root);
+            if path.try_exists()? { std::fs::remove_file(&path)?; crate::backfill_util::sync_parent(&path)?; }
+            active.changed.notify_waiters();
+        }
+        "status" => {},
+        _ => anyhow::bail!("unknown collector action"),
+    }
+    Ok(serde_json::json!({"paused":paused(&root), "drained":paused(&root) && active.writers == 0 && active.total == 0 && !active.maintenance,
+        "writers":active.writers,"inflight":active.total,"maintenance":active.maintenance,"observed_at":Utc::now().to_rfc3339()}))
+}
+pub(crate) async fn get_handler(axum::extract::State(state): axum::extract::State<Arc<EngineState>>) -> axum::Json<Value> {
+    axum::Json(control(&state.data_root, "status").expect("status is read only"))
+}
+pub(crate) async fn post_handler(
+    axum::extract::State(state): axum::extract::State<Arc<EngineState>>,
+    axum::extract::Path(action): axum::extract::Path<String>,
+) -> std::result::Result<axum::Json<Value>, (axum::http::StatusCode, axum::Json<Value>)> {
+    if !matches!(action.as_str(), "drain" | "resume") {
+        return Err((axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error":"unknown collector action"}))));
+    }
+    let status = control(&state.data_root, &action).map_err(|e| (axum::http::StatusCode::CONFLICT, axum::Json(serde_json::json!({"error":e.to_string()}))))?;
+    if action == "resume" { crate::candle_ingestion::spawn_worker(state); }
+    Ok(axum::Json(status))
+}
+
+#[cfg(test)]
+mod u10_tests {
+    use super::*;
+    #[tokio::test]
+    async fn u10_drain_closes_admission_preserves_commit_and_requires_actual_drain() {
+        let root = std::env::temp_dir().join(format!("u10-drain-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.to_str().unwrap();
+        let collector = collector(root).unwrap();
+        let slot = try_enter(root, "D", 1, 1).unwrap();
+        let status = control(root, "drain").unwrap();
+        assert_eq!(status["drained"], false);
+        assert!(paused(root));
+        assert!(super::collector(root).is_err());
+        assert!(try_enter(root, "D", 1, 1).is_none());
+        assert!(control(root, "resume").is_err());
+        // Already admitted work may persist its final WAL/checkpoint.
+        assert!(writer(root).is_ok());
+        drop(slot);
+        drop(collector);
+        assert_eq!(control(root, "status").unwrap()["drained"], true);
+        // Latch survives loss of process memory, but maintenance is still usable.
+        ACTIVE.lock().unwrap().remove(&root_key(root));
+        assert!(super::collector(root).is_err());
+        let m = maintenance(root).unwrap();
+        m.scope(async { assert!(writer(root).is_ok()); }).await;
+        assert!(control(root, "resume").is_err());
+        drop(m);
+        assert_eq!(control(root, "resume").unwrap()["paused"], false);
+        assert!(super::collector(root).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -265,6 +265,34 @@ impl Journal {
     }
 }
 
+// U10 index D uses the same durable reservation/proof walk, with the official
+// 50-row response cap and 49-calendar-day windows. No stock price adjustment.
+pub(super) fn reimport_cursor(task: &UpdateTask, start: &str, end: &str) -> Result<Cursor> {
+    let mut c = Cursor::new(&task.period, start, end)?;
+    if task.venue == "index/krx" {
+        anyhow::ensure!(task.period == "D", "index reimport is daily only");
+        c.page_size = 50;
+        c.window_units = 49;
+        c.window_start = c.start.max(c.end - 48 * c.unit);
+    }
+    Ok(c)
+}
+pub(super) fn parse_task_rows(task: &UpdateTask, payload: &Value, cursor: &Cursor) -> Result<Vec<Candle>> {
+    if task.venue != "index/krx" { return parse_rows(payload, cursor); }
+    let mut rows = Vec::new();
+    for row in payload["output2"].as_array().context("KIS index output2 missing")? {
+        let date = NaiveDate::parse_from_str(row["stck_bsop_date"].as_str().context("KIS index date missing")?, "%Y%m%d")?;
+        let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        if ts < cursor.window_start || ts > cursor.inner_end { continue; }
+        rows.push(Candle::new(ts, kis_daily_number(row, "bstp_nmix_oprc")?,
+            kis_daily_number(row, "bstp_nmix_hgpr")?, kis_daily_number(row, "bstp_nmix_lwpr")?,
+            kis_daily_number(row, "bstp_nmix_prpr")?, kis_daily_number(row, "acml_vol")?));
+    }
+    rows.sort_by_key(|r| r.ts);
+    anyhow::ensure!(rows.windows(2).all(|w| w[0].ts != w[1].ts), "duplicate index date");
+    Ok(rows)
+}
+
 pub(super) fn parse_rows(payload: &Value, cursor: &Cursor) -> Result<Vec<Candle>> {
     let mut rows = if cursor.unit != 60 {
         parse_kis_daily_rows(payload)?
@@ -366,11 +394,10 @@ pub(super) async fn request_page(
 ) -> Result<(u16, Value)> {
     cursor.check_period_bounds(&task.period)?;
     let query = cursor.query(&task.venue, &task.period);
-    let url = format!(
-        "{}/internal/candle-ingestion/domestic-equity/{}",
-        gateway_url.trim_end_matches('/'),
-        task.code
-    );
+    let (family, code) = if task.venue == "index/krx" {
+        ("domestic-index", crate::candle_ingestion_fetch::kis_index_code(&task.code)?)
+    } else { ("domestic-equity", task.code.as_str()) };
+    let url = format!("{}/internal/candle-ingestion/{family}/{code}", gateway_url.trim_end_matches('/'));
     let mut request = PAGE_HTTP
         .get(url)
         .query(&query)
@@ -418,7 +445,9 @@ pub(super) fn prepare_page(
         "KIS page response hash mismatch"
     );
     // Preserve the original response even when parsing or label validation fails.
-    let tr = if task.period == "1m" {
+    let tr = if task.venue == "index/krx" {
+        "FHKUP03500100"
+    } else if task.period == "1m" {
         "FHKST03010230"
     } else {
         "FHKST03010100"
@@ -451,7 +480,7 @@ pub(super) fn prepare_page(
         .as_array()
         .context("KIS page output2 missing")?
         .len();
-    let mut rows = parse_rows(&payload, cursor)?;
+    let mut rows = parse_task_rows(task, &payload, cursor)?;
     let mut next = cursor.clone();
     // KH-0 measured roughly one year, not an exact per-symbol boundary. No
     // production retention proof is asserted from that approximate observation.
@@ -503,8 +532,8 @@ pub(super) async fn collect(
     require_target: bool,
 ) -> Result<UpdateProviderSuccess> {
     anyhow::ensure!(
-        task.code.len() == 6 && task.code.bytes().all(|b| b.is_ascii_digit()),
-        "kh_needs_ls_alphanumeric_unverified"
+        task.code.len() == 6 && task.code.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "invalid domestic equity code: expected six ASCII alphanumeric characters"
     );
     anyhow::ensure!(
         matches!(task.period.as_str(), "D" | "W" | "M" | "Y" | "1m"),

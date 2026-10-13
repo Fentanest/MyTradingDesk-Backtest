@@ -1,0 +1,94 @@
+# U10·U30 실행 준비 및 복구 절차
+
+P8-U10-PREP / 기준 `6ea4a230` / 2026-10-14 / Codx.
+이 문서는 후속 승인된 운영 실행용이다. 이번 작업에서는 운영 POST·challenge·수집·삭제·drain·복구를 실행하지 않았다. 코드 반영/배포와 운영 실행 승인은 별도다.
+
+## 좌표와 보존 조건
+
+- U10 `reimport`는 D만 받는다. 주식 `venue=krx|nxt|unified`, 6자리 ASCII 영숫자 코드; 지수 `venue=index/krx`, 저장 코드 `001|101|301`. 필드 순서는 venue/period/code/start/target이다. **001→0001, 301→1001, 101→2001**이며 조사서의 101/301 매핑은 정정한다.
+- 주식은 한투 FHKST03010100·수정주가 0(`adjusted`), 지수는 FHKUP03500100(`provider_official`)이다. 지수에 주식 수정주가 옵션을 붙이지 않는다. 기존 혼합 LS/KIS/미귀속 행은 원본 그대로 보관하고, 원문 proof가 있는 행은 proof도 보존한다. 과거 출처를 추정해서 LS로 바꾸지 않는다.
+- 기존 날짜 전체와 target 날짜가 후보에 없으면 apply 불가다. 빈 원본·손상·proof 누락·깊이 부족을 전체 완료로 집계하지 않는다. D·분봉은 U30 대상이 아니다.
+- U30 신규 inspect는 정상 수집 형식 밖의 **기존 파일**과 새 수집 제외 코드 `008500`을 거부한다. 없는 파일의 과거 artifact/미수신 상태 조회 호환은 유지한다. 실행기 계획은 없는 파일도 지원 형식만 받는다. 제외된 파일은 입력 원장에 별도로 남겨 보존하며 전체 완료에서 빼버리지 않는다.
+- 한투 엑셀 `kis_api_collection-20261004.xlsx`, 주식 기간 시트 B31~G31은 `FID_INPUT_ISCD`, `string`, 길이 12, 종목코드 예시다. 숫자만이라는 제한이 없어 WTS와 같은 6자리 ASCII 영숫자 검증으로 전달한다. 이것은 형식 지원 근거이며 **모든 영숫자·상장폐지·과거 NXT 코드의 실제 공급을 보증하지 않는다**. 운영 조회는 미실행이다. 지수 50건·주식 100건 한도는 날짜창 수집에 반영한다.
+
+## 실행 전 고정할 입력
+
+1. 별도 승인된 코드 배포·공식 명세/달력 준비를 확인한다. 16:10·20:30·05:00 KST 자동 갱신에 앞서 drain한다. 일정 사이에 작업이 끝날 것이라는 가정만으로 실행하지 않는다. drain latch가 다음 자동 기동도 차단한다.
+2. 원본 파일 목록·SHA256·원천별 행 수·첫 날짜·마지막 확정 날짜·카탈로그 밖/제외 목록을 새로 만든다. 기존 조사 수치는 움직이는 writer 아래의 과거 스냅샷이다. 각 U30 좌표의 재확보 가능성/미지원 처분은 운영 담당이 확인한다. 특히 옛 코드와 NXT 편출 코드가 현재 카탈로그 재수집에서 자동 복원된다고 가정하지 않는다.
+3. 아래 drain 완료 후 **복구용 전체 일관 스냅샷**을 먼저 확보한다. 형식·지수 지원 시험은 1~2좌표를 명시한 별도 입력으로 진행한다. trial 성공을 전체 완료로 확대하지 않는다.
+4. 최과거 날짜와 target은 승인된 UTC 날짜 라벨(YYYYMMDD)로 고정한다. 지수/주식 모두 현재 형성 D를 넣지 않는다. U30 달력/기간 계획 보류가 있으면 실행하지 않는다.
+
+입력 예시(설명용; 그대로 운영 실행하지 않음):
+
+```json
+{"family":"reimport","coordinates":[{"venue":"krx","period":"D","code":"0000D0","start":"20260102","target":"20261013"},{"venue":"index/krx","period":"D","code":"001","start":"19850104","target":"20261013"}]}
+```
+
+```json
+{"family":"period-reset","coordinates":["candle-store/krx/W/0000D0.csv","candle-store/index/krx/W/001.csv"]}
+```
+
+초기 U10 run ID는 빈 값으로 전송하고 서버가 반환한 ID를 보존한다. U30은 실행기 bundle ID와 순번으로 run ID를 만든다. 주식 D 90일창·지수 D 49일창 추정 합계 49,152 이하(65,536 lifetime cap의 25% 여유), 최대 512좌표씩 분할한다. 한 좌표 추정 512호출 이상은 계획 단계에서 중단한다. U30은 최대 1,000좌표씩 분할한다. 추정은 재시도/추가 페이지/실제 공급 깊이의 보장이 아니다.
+
+## 실행기
+
+`python3 scripts/u10-prep.py plan --input <고정입력.json> --state <작업진행.json>`
+
+`run --trial`도 **기본은 무송신**이다. trial은 입력 전체가 1~2좌표일 때만 허용한다. 자동으로 첫 두 좌표를 골라 범위를 줄이지 않는다. `--execute` 없는 모든 phase는 계획만 출력하고 상태 파일도 만들지 않는다.
+
+실제 실행 인자는 다음처럼 지정한다. drain/resume도 인증된 gateway의 challenge·durable intent 경계를 사용한다. 값은 인증 토큰이 아니라 파일/URL/비밀 아닌 정책값이다. 기존 curl 설정 파일은 운영자가 관리하고 0600으로 제한한다. 토큰을 명령 인자·로그·문서·입력 JSON에 넣지 않는다.
+
+```text
+python3 scripts/u10-prep.py <phase> --input <고정입력.json> --state <작업진행.json>
+  --gateway <인증된-gateway-origin>
+  --auth-config <기존-운영자-curl-config> --execute
+  --health-file <신뢰하는-최신관측.json> --disk-path <실제-보관볼륨-경로>
+  --min-free-bytes <스냅샷+보관+후보+WAL+여유-예약바이트>
+  --max-rps <승인된-총수집유량> --max-error-rate 0
+```
+
+인증 curl config는 인증 header만 담는 운영자 관리 파일이어야 한다(다른 URL, output, retry, redirect, trace 지시를 넣지 않는다). core는 기존 사설 경계에서만 접근하며 새 공개 포트를 열지 않는다. collector mutation의 operation_class는 ingestion_collectors_drain/resume, scope는 request_id=collectors 고정이다. core 내부 endpoint는 gateway가 전달하며 실행기가 직결해 인증을 우회하지 않는다. 설정 파일 내용/비밀값은 실행기가 출력하지 않는다. 오류 출력은 HTTP 상태나 고정 분류만 남긴다.
+
+`health-file`은 기존 운영 관측자가 원자적으로 갱신하는 입력이다:
+
+```json
+{"observed_unix":0,"rps":0,"error_rate":0,"calendar_ready":false,"alarm":null}
+```
+
+위 값은 **의도적으로 실행 불가인 형식 예시**다. 관측 시각(UTC epoch seconds), 해당 관측 구간 실제 물리 호출/초, 오류율, 관련 축 달력/기간 계획 준비 여부, 원본·후보·보관 hash/binding 경보를 실제 GET/관측으로 채워야 한다. 60초 넘는 자료·미래 시각·미확인 달력·경보·정책 초과·디스크 여유 부족은 다음 action을 막는다. 현재 공개 API만으로 키 전체 물리 유량을 얻는 자동 sampler는 이 변경에 포함하지 않았다. **신뢰할 최신 관측 공급자가 없으면 execute 불가**이며 값을 0으로 꾸며 통과시키지 않는다. 보관 볼륨과 canonical 볼륨이 다르면 두 볼륨 모두 사전 용량 점검하고 더 엄격한 예약을 적용한다.
+
+phase 순서:
+
+1. `drain`: gateway `POST /api/system/ops/candle-ingestion/collectors/drain`; `GET /api/system/ops/candle-ingestion/collectors/status`에서 `paused=true, drained=true`까지 기다린다. writers/inflight/maintenance가 실제 0/0/false인지 확인한다. 응답은 관측 UTC를 포함한다. 요청 취소는 작업 취소가 아니다.
+2. `run`: 각 묶음의 challenge→inspect→GET→현재 hash 고정→새 challenge→apply→GET 정산을 **직렬** 수행한다. 한 작업도 성공 근거 없이 다음 묶음으로 넘어가지 않는다. U10 300초 시한 종료만 같은 run으로 새 inspect를 발주하며, 호출 상한·no_progress·파싱·원문 오류·날짜 누락·ineligible은 중단한다. 재개 후 calls 증가가 없으면 중단한다. action별 6회/분을 위해 10.1초 간격을 둔다.
+3. U30 전체 reset 묶음이 settled인 뒤 `receive`: admission을 resume하고 **입력의 정확한 좌표마다** E-CTL registration을 전송한다. 따라서 카탈로그 밖 좌표도 등록 경로는 생기지만 실제 공급·완료는 별도다. 별도 전체 backfill을 중복 발주하지 않는다. 등록 응답(duplicate 포함)은 요청 ID 기록이며 coverage 완료가 아니다. 이 phase는 등록 발주까지만 담당한다.
+4. U10 뒤 `resume`: 모든 묶음의 applied/settled 수를 GET 재확인한 뒤 latch를 연다. E-CTL pending wake가 재개된다. 원래 paused 상태였던 개별 E-CTL 요청을 임의로 resume하지 않는다. 국장 updater/backfill은 사전 기록한 venue/period/throttle 인자로 기존 `POST /api/candles/update/start`, `POST /api/candles/backfill/start`를 명시적으로 다시 실행한다. backfill은 `force=false`; 완료 키/페이지 예산은 초기화하지 않는다. 자동 시각을 기다릴 수도 있으나 그동안 실행 중이라고 보고하지 않는다.
+5. 수신 후 run별 GET `unreceived_count=0`, KIS 출처/기간 첫날 라벨/닫힌 버킷/깊이/달력·원장 증거, D 새 basis_mismatch 재발 여부를 확인한다. 실패/무자료/미지원은 따로 판정한다. U30 receiving=0은 이 추가 출고 검사를 대신하지 않는다.
+6. **출고 검수 후** `release --release-reviewed`, GET 확인 후 `cleanup --release-reviewed`. 모든 run이 수신/정산/출고조건을 충족했는지 먼저 확인한다. 실행기는 미수신 동의를 자동 생성하지 않는다. 명시적인 미수신 예외 승인/acknowledge는 원인 확인 후 기존 운영 API 절차로 처리하고 근거를 남긴다. U10에는 HTTP cleanup이 없다.
+
+새 POST 직전 pending intent·challenge·idempotency identity를 fsync한다. 동일 state의 파일 잠금이 실행기 중복 기동을 막는다. 고정 입력을 바꾸면 재개를 거부한다. 통신 결과 불명이면 **같은 phase/입력/state**로 재실행하여 같은 identity로 재조회/재전송한다. 새 state로 다시 시작하지 않는다. 재개 때는 60초 TTL이 지난 challenge를 재사용하지 않고 같은 intent/idempotency key에 새 challenge를 발급한다. 서버의 기존 durable ledger가 중복 전달을 정산한다. 정산 충돌은 자동 acknowledge하지 않는다.
+
+상태 파일은 bundle ID, run 목록, artifact hash, 좌표, pending action, 시각별 calls 누적/관측 간 delta, settled 수, 등록 ID를 보존한다. 오래된 파일은 현재 실행 생존 증거가 아니다. 이 실행기는 전경 도구이며 대화 밖 감시 서비스/자동 재시작을 설치하지 않았다. 시간 초과·Ctrl-C·건강 중단 시 이미 발주한 inspect/apply는 서버에서 계속될 수 있다. GET으로 생존/정산을 확인하고 추가 발주만 멈춘다. 필요하면 collector drain을 별도 실행하고 실제 drain을 기다린다.
+
+## 보관 묶음과 되돌리기
+
+HTTP rollback/restore는 현재 없다. `acknowledge`는 기존 WAL과 intent의 재대조·정산이며 옛 데이터 복원이 아니다. U30 old canonical.csv만 새 reader 아래로 복사하면 기간말/기간첫날 계약과 원장/WAL/커서가 어긋난다.
+
+**실행 전 필수 복구 단위**: 모든 writer를 정지/drain한 시점의 (a) canonical 전체 root와 별도 equity/index bind, (b) physical-v2 ACTIVE·generation·WAL·legacy 원장·수집 요청/staging·updater/backfill 체크포인트를 포함한 상태 root 전체, (c) root와 분리된 `data-kis-reimport` 전체, (d) 해당 저장 계약을 읽는 코드/image revision 및 비밀 없는 mount 목록. 심볼릭 링크나 다른 파일시스템 때문에 빠진 bind가 없는지 `Mounts`만 읽어 목록화한다. 자격증명/.env는 복구 묶음에 담지 않는다. 사용자 데이터가 있는 모든 볼륨을 이 목록에 매칭한다. 스냅샷 원자성이 보장되지 않으면 후속 승인 하에 서비스를 정상 종료하고 복사한 뒤 다시 drain latch를 유지하여 시작한다. 데이터 볼륨은 삭제하지 않는다.
+
+한 상위 출고 보관 디렉터리에 `bundle.json`(base, snapshot 시각, mount 대응, 상대경로·SHA256·크기, 실행기 state, 각 run ID/artifact SHA)을 두고 아래 run 보관물을 모은다. **실행기의 state는 목록이지 실제 파일 보관 검증이 아니다.** 실행 담당이 실제 보관 복사본과 해시를 대조한 뒤 전체 삭제를 시작한다. 서버의 1,000좌표 제한 때문에 내부 run은 여러 개이며, 상위 보관 단위를 1개로 묶는다. 이 해석의 출고 승인이 없다면 U30 전체 실행은 보류한다.
+
+- U30: `data-kis-reimport/period-reset/<run_id>/manifest.json`, `shared.json`, 좌표별 `canonical.csv`, `retired.wal`, `ledger.json`; 별도 root의 `candle-ingestion/period-reset/runs/` artifact/receipt와 coordinates 상태도 포함.
+- U10: `<run_id>/originals`, response/provider/row proofs, manifest, comparison, `applications/<index>/canonical.csv`와 원본 proof, receipt, settlement. 원본/후보/WAL binding을 함께 보존.
+
+최소 정식 복구 절차(이번에 실행하지 않음):
+
+1. 추가 발주를 중단하고 drain latch를 닫는다. 서버 inspect/apply가 끝났는지 GET·실제 프로세스 확인 후, 별도 복구 승인으로 **관련 writer 서비스 전체를 정상 종료**한다. 강제 kill·receipt 삭제·WAL 잘라내기를 사용하지 않는다. 중간 충돌이면 종료 전 증거를 보존한다.
+2. 사고 시점 root/보관/상태를 별도 사건 묶음으로 보존한다. 기존 운영 경로 위로 파일을 덮어쓰지 않는다.
+3. 실행 전 전체 snapshot을 **새 격리 경로**로 복원한다. bundle manifest의 모든 해시/크기를 대조하고 mount 대응/소유권을 확인한다. 부분 artifact밖에 없다면 여기서 멈춘다: CSV+retired.wal만으로 physical-v2와 요청/checkpoint 전체를 역산하는 자동 복구는 제공하지 않는다.
+4. snapshot과 호환되는 코드 revision으로 격리 기동한다(브로커/스케줄러 송신 차단, collectors latch 유지). 기존 시작 WAL recovery·series ledger readiness를 실행하고 root/원장/CSV·proof·요청/커서가 snapshot과 정합인지 읽기 검증한다. U30 이전 기간말 라벨 snapshot은 그 라벨을 읽는 승인된 이전 코드와 함께 복원해야 하며 U28 reader에 그대로 노출하지 않는다.
+5. 복구 후보 검수 후 권한 있는 운영 담당이 정지된 서비스의 data bind를 검증된 복구 root로 교체한다. 사고 원본 root는 보존한다. 운영 GET/readiness 및 지정 표본 확인 뒤에만 writer를 명시 재개한다. 복구 성공 확인 전 snapshot·U10/U30 보관을 정리하지 않는다.
+
+전체 snapshot이 없거나 코드/달력 계약이 맞지 않으면 **되돌리기 불가/미확인**으로 보고하고 전진 수리 여부를 총괄에게 넘긴다. 이 문서는 부분 파일 복사로 복구됐다고 선언할 수 있는 근거가 아니다.
+
+서명 — Codx

@@ -690,6 +690,7 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
         }
     }
     let lock = crate::backfill_util::file_lock(&run.join("operator-lock"));
+    value["inspecting"] = json!(lock.try_lock().is_err() && value["application_result"]["application"] != "applying");
     value["applying"] =
         json!(value["application_result"]["application"] == "applying" && lock.try_lock().is_err());
     if value["application_result"]["application"] == "applying" && value["applying"] == false {
@@ -888,7 +889,10 @@ pub(crate) async fn post_handler(
         );
         tokio::spawn(async move {
             let _guard = guard;
-            let result = collect(&parent, &root, &gateway, &spec).await;
+            let result = match collection_gate::maintenance(root.to_str().unwrap()) {
+                Ok(maintenance) => maintenance.scope(collect(&parent, &root, &gateway, &spec)).await,
+                Err(e) => Err(e),
+            };
             let outcome = match result {
                 Ok(_) => json!({"inspection":"complete"}),
                 Err(e) => json!({"inspection":"failed","error":e.to_string()}),

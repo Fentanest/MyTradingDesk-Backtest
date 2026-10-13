@@ -373,3 +373,60 @@ func TestSystemOpsPeriodResetBindingAuthorizationAndActions(t *testing.T) {
 		}
 	}
 }
+
+func TestU10CollectorsRequireBoundChallengeAndReplayOnlyReads(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var posts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			if r.URL.Path != "/internal/candles/collectors/drain" {
+				t.Error("wrong collector action")
+			}
+			paths, _ := filepath.Glob(filepath.Join(control.dataRoot, "audit", "operator-ledger-*.jsonl"))
+			if len(paths) == 0 {
+				t.Error("collector crossed before durable intent")
+			}
+		} else if r.URL.Path != "/internal/candles/collectors/status" {
+			t.Error("wrong replay URL")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"paused":true,"drained":true}`)
+	}))
+	defer upstream.Close()
+	app := systemOpsTestApp(control, &Deps{RustEngine: upstream.URL})
+	binding := OperatorBinding{OperationClass: "ingestion_collectors_drain", Scope: OperatorScope{RequestID: "collectors"}, IdempotencyKey: "u10-drain-0001"}
+	body := operatorActionBody{Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey}
+	url := "/api/system/ops/candle-ingestion/collectors/drain"
+	unauthorized, err := app.Test(httptest.NewRequest(http.MethodPost, url, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthorized.Body.Close()
+	if unauthorized.StatusCode != 401 {
+		t.Fatal("unauthenticated collector control admitted")
+	}
+	response, _ := operatorJSONRequest(t, app, http.MethodPost, url, body, "")
+	if response.StatusCode < 400 || posts.Load() != 0 {
+		t.Fatal("missing challenge admitted")
+	}
+	body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+	response, _ = operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/collectors/resume", body, "")
+	if response.StatusCode < 400 || posts.Load() != 0 {
+		t.Fatal("cross-action challenge admitted")
+	}
+	for i := 0; i < 2; i++ {
+		body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+		response, result := operatorJSONRequest(t, app, http.MethodPost, url, body, "")
+		if response.StatusCode != 200 || result["drained"] != true {
+			t.Fatalf("collector result: %v", result)
+		}
+	}
+	if posts.Load() != 1 {
+		t.Fatal("collector replay mutated again")
+	}
+	binding.Scope.RequestID = "wrong-root"
+	if _, err := binding.normalized(); err == nil {
+		t.Fatal("unbound collector scope")
+	}
+}

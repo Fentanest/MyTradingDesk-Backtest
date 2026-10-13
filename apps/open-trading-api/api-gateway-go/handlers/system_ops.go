@@ -51,6 +51,8 @@ type operatorUpstreamEnvelope struct {
 type OperatorCredentialValidator func(ctx context.Context, credentialID string) string
 
 func RegisterSystemOps(g fiber.Router, d *Deps) {
+	g.Get("/candle-ingestion/collectors/status", getCandleCollectors(d))
+	g.Post("/candle-ingestion/collectors/:action", controlCandleCollectors(d))
 	registerCoordinateRetryRoutes(g, d)
 	g.Post("/candle-ingestion/period-reset/:action", maintenanceCandleIngestion(d, true))
 	g.Get("/candle-ingestion/period-reset/:run_id", getMaintenanceCandleIngestion(d, "period-reset"))
@@ -511,6 +513,55 @@ func getMaintenanceCandleIngestion(d *Deps, family string) fiber.Handler {
 		status, response, err := callCoordinateRetryRust(c.Context(), http.MethodGet, strings.TrimRight(d.RustEngine, "/")+"/internal/candles/ingestion/"+family+"/"+id+query, nil)
 		if err != nil {
 			return operatorError(c, fiber.StatusServiceUnavailable, "reimport_status_unavailable", "availability", "reimport status unavailable", true)
+		}
+		c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
+		return c.Status(status).Send(response)
+	}
+}
+
+// Collector admission is a protected operator mutation, like reimport/reset.
+// The core endpoint remains private; public callers cannot bypass challenges.
+func controlCandleCollectors(d *Deps) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		action := c.Params("action")
+		if !oneOf(action, "drain", "resume") {
+			return operatorError(c, fiber.StatusNotFound, "unknown_control_operation", "validation", "unsupported collector operation", false)
+		}
+		var body operatorActionBody
+		if strictJSON(c.Body(), &body) != nil || body.RestartMode != "" {
+			return operatorError(c, fiber.StatusBadRequest, "invalid_control_request", "validation", "invalid collector request", false)
+		}
+		binding := OperatorBinding{OperationClass: "ingestion_collectors_" + action, Scope: body.Scope, IdempotencyKey: body.IdempotencyKey}
+		requestID, replay, ok := authorizeOperatorOperation(c, d, binding, body.ChallengeID)
+		if !ok {
+			return nil
+		}
+		method, suffix := http.MethodPost, action
+		if replay != nil {
+			method, suffix = http.MethodGet, "status"
+		}
+		status, response, err := callCoordinateRetryRust(c.Context(), method, strings.TrimRight(d.RustEngine, "/")+"/internal/candles/collectors/"+suffix, nil)
+		if err != nil {
+			return operatorErrorWithRequest(c, fiber.StatusConflict, "operation_outcome_unknown", "idempotency", "collector outcome unknown; read status", true, requestID)
+		}
+		if replay == nil {
+			result := "success"
+			if status < 200 || status >= 300 {
+				result = "upstream_failure"
+			}
+			if err := d.Operator.RecordLedgerResult(operatorPrincipalFrom(c), binding, body.ChallengeID, requestID, result); err != nil {
+				return operatorErrorWithRequest(c, fiber.StatusServiceUnavailable, "ledger_result_failed", "storage", "collector result persistence failed", true, requestID)
+			}
+		}
+		c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
+		return c.Status(status).Send(response)
+	}
+}
+func getCandleCollectors(d *Deps) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		status, response, err := callCoordinateRetryRust(c.Context(), http.MethodGet, strings.TrimRight(d.RustEngine, "/")+"/internal/candles/collectors/status", nil)
+		if err != nil {
+			return operatorError(c, fiber.StatusServiceUnavailable, "collector_status_unavailable", "availability", "collector status unavailable", true)
 		}
 		c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
 		return c.Status(status).Send(response)

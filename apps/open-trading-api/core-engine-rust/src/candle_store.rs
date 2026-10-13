@@ -187,7 +187,7 @@ pub(crate) fn manual_retry_preflight(
     state: &EngineState,
     descriptor: &crate::ingestion_coordinates::RetryDescriptor,
 ) -> Result<Option<String>> {
-    let _maintenance_writer = collection_gate::writer(&state.data_root)?;
+    let _maintenance_writer = collection_gate::collector(&state.data_root)?;
     anyhow::ensure!(!UPDATE_RUNNING.load(Ordering::SeqCst), "already_running");
     anyhow::ensure!(
         !state.gateway_internal_url.is_empty(),
@@ -207,7 +207,7 @@ pub(crate) async fn manual_retry_one(
     retry_id: &str,
 ) -> Result<crate::coordinate_retry::NativeRetryOutcome> {
     period_reset::check_ready(&state.data_root, &format!("candle-store/{}/{}/{}.csv", descriptor.venue, descriptor.timeframe, descriptor.symbol))?;
-    let _maintenance_writer = collection_gate::writer(&state.data_root)?;
+    let _maintenance_writer = collection_gate::collector(&state.data_root)?;
     UPDATE_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
@@ -1892,7 +1892,7 @@ async fn run_backfill(
     throttle_ms: u64,
     force: bool,
 ) {
-    let Ok(_maintenance_writer) = collection_gate::writer(&state.data_root) else {
+    let Ok(_maintenance_writer) = collection_gate::collector(&state.data_root) else {
         return;
     };
     let _ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
@@ -1976,9 +1976,10 @@ async fn run_backfill(
     progress.done = scoped_done(&progress.completed);
     save_progress(&state.data_root, &progress);
 
-    for venue in &venues {
+    'collect: for venue in &venues {
         for symbol in &symbols {
             for period in &periods {
+                if collection_gate::paused(&state.data_root) { break 'collect; }
                 let key = completed_key(venue, &symbol.code, period);
                 if progress.completed.contains(&key) {
                     continue;
@@ -4159,10 +4160,10 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 | UpdateExecutionState::KisRetryWait
         )
     });
-    if task.code.len() != 6 || !task.code.bytes().all(|b| b.is_ascii_digit()) {
+    if task.code.len() != 6 || !task.code.bytes().all(|b| b.is_ascii_alphanumeric()) {
         *progress
             .fallback_counts
-            .entry("kh_needs_ls_alphanumeric_unverified".into())
+            .entry("invalid_domestic_equity_code".into())
             .or_default() += 1;
         settle_task(
             progress,
@@ -4792,7 +4793,7 @@ async fn run_update_with_executor<E: UpdateExecutor>(
     timing: UpdateTiming,
     executor: &mut E,
 ) -> Result<UpdateProgress> {
-    let _maintenance_writer = collection_gate::writer(data_root)?;
+    let _maintenance_writer = collection_gate::collector(data_root)?;
     let _ledger_permit = match runtime_write_after_contention(data_root).await {
         Ok(permit) => permit,
         Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
@@ -5256,6 +5257,11 @@ async fn run_update_with_executor<E: UpdateExecutor>(
         }
     } else {
         for (index, task) in tasks.iter().enumerate().skip(start_index) {
+            if collection_gate::paused(data_root) {
+                progress.stopped_because = "collectors_paused".into();
+                progress.retry_pending = true;
+                break;
+            }
             progress.current = task.key.clone();
             match run_one_update_task(data_root, &mut progress, task, executor, &timing, started)
                 .await?
@@ -5328,6 +5334,17 @@ async fn run_update_with_executor<E: UpdateExecutor>(
                 }
             }
         }
+    }
+
+    if progress.stopped_because == "collectors_paused" {
+        progress.running = false;
+        progress.execution_settled = false;
+        progress.coverage_complete = false;
+        progress.updated_at = Utc::now().to_rfc3339();
+        progress.finished_at = Some(progress.updated_at.clone());
+        recompute_update_totals(&mut progress);
+        save_update_progress(data_root, &progress)?;
+        return Ok(progress);
     }
 
     if tasks.iter().any(|task| task.venue == "krx") {

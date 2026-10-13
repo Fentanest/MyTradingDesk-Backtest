@@ -285,7 +285,7 @@ async fn kh1_gateway_redirect_is_not_a_second_page_send() {
 }
 
 #[tokio::test]
-async fn kh1_alphanumeric_keeps_ls_attempts_and_counts_ls_only_for_daily_and_minute() {
+async fn u10_alphanumeric_uses_kis_for_daily_and_minute() {
     for period in ["D", "1m"] {
         let root = temp_data_root("kh1-alphanumeric");
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -318,8 +318,8 @@ async fn kh1_alphanumeric_keeps_ls_attempts_and_counts_ls_only_for_daily_and_min
         .await
         .unwrap();
         assert_eq!(p.coordinates[&coordinate_id(&p, &task)].ls_attempts, 0);
-        assert_eq!(p.coordinates[&coordinate_id(&p, &task)].kis_attempts, 0);
-        assert_eq!(p.fallback_counts["kh_needs_ls_alphanumeric_unverified"], 1);
+        assert!(p.coordinates[&coordinate_id(&p, &task)].kis_attempts > 0);
+        assert!(!p.fallback_counts.contains_key("invalid_domestic_equity_code"));
     }
 }
 

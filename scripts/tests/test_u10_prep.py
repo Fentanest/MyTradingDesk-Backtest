@@ -1,0 +1,161 @@
+import contextlib
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location('u10_prep', Path(__file__).resolve().parents[1] / 'u10-prep.py')
+u = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(u)
+
+
+def coordinate(code='0000D0'):
+    return dict(venue='krx', period='D', code=code, start='19850101', target='20261013')
+
+
+@contextlib.contextmanager
+def server(fail_apply=False, eligible=True):
+    trace, runs, bindings, deliveries = [], {}, {}, {}
+    paused = [True]
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args): pass
+        def do_GET(self): self.respond('GET')
+        def do_POST(self): self.respond('POST')
+        def respond(self, method):
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or b'null')
+            trace.append((method, self.path, body))
+            status, result = 200, {}
+            if self.path.endswith('/collectors/status'):
+                result = dict(paused=paused[0], drained=paused[0])
+            elif self.path.endswith('/challenges'):
+                cid = 'challenge-' + str(len(bindings))
+                bindings[cid] = body
+                result = dict(challenge_id=cid)
+            elif method == 'POST' and '/collectors/' in self.path:
+                action = self.path.split('/')[-1]
+                expected = dict(operation_class='ingestion_collectors_' + action, scope=body['scope'], idempotency_key=body['idempotency_key'])
+                assert bindings[body['challenge_id']] == expected
+                assert body['scope'] == {'request_id':'collectors'}
+                paused[0] = action == 'drain'
+                result = dict(paused=paused[0], drained=paused[0])
+            elif method == 'POST':
+                family, action = self.path.split('/')[-2:]
+                intent = body['intent']
+                _, expected = u.intent_binding(family, action, intent, body['idempotency_key'])
+                assert bindings[body['challenge_id']] == expected
+                key = body['idempotency_key']
+                deliveries[key] = deliveries.get(key, 0) + 1
+                rid = intent['run_id'] or ('run-' + key)
+                if action == 'inspect':
+                    if rid not in runs:
+                        runs[rid] = dict(run_id=rid, coordinate_count=len(intent['coordinates']), calls=1, remaining_calls=65535,
+                                         artifact_sha256='a'*64, inspecting=False, applying=False, inspection_result={'inspection':'complete'},
+                                         settled_count=0, applied_count=0, unsettled_count=0, failed_count=0)
+                    result = dict(run_id=rid, inspection='accepted')
+                elif action == 'apply':
+                    runs[rid].update(application_result={'application':'complete'}, settled_count=runs[rid]['coordinate_count'], applied_count=runs[rid]['coordinate_count'])
+                    result = dict(run_id=rid, application='accepted')
+                    if fail_apply and deliveries[key] == 1:
+                        status = 503  # accepted upstream, delivery outcome unknown
+            else:
+                rid = self.path.split('/')[-1].split('?')[0]
+                if '?' in self.path:
+                    result = dict(eligible=eligible, candidate={'termination': 'range_complete' if eligible else 'cap_reached'})
+                else:
+                    result = runs[rid]
+            raw = json.dumps(result).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+    http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    worker = threading.Thread(target=http.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield 'http://127.0.0.1:' + str(http.server_port), trace, deliveries
+    finally:
+        http.shutdown()
+        http.server_close()
+        worker.join()
+
+
+class U10PrepTests(unittest.TestCase):
+    def test_split_caps_and_exclusions(self):
+        planned = u.plan(dict(family='reimport', coordinates=[coordinate(f'{i:06}') for i in range(513)]))
+        self.assertEqual(sum(len(b['coordinates']) for b in planned['batches']), 513)
+        self.assertTrue(all(len(b['coordinates']) <= 512 and b['estimated_calls'] <= 49152 for b in planned['batches']))
+        planned = u.plan(dict(family='period-reset', coordinates=[f'candle-store/krx/W/{i:06}.csv' for i in range(1001)]))
+        self.assertEqual([len(b['coordinates']) for b in planned['batches']], [1000, 1])
+        for c in ['candle-store/krx/W/008500.csv', 'candle-store/krx/D/005930.csv', 'candle-store/krx/W/AB_123.csv']:
+            with self.assertRaises(u.Stop): u.plan(dict(family='period-reset', coordinates=[c]))
+
+    def test_go_intent_order_and_html_escaping(self):
+        ordered, binding = u.intent_binding('reimport', 'inspect', dict(coordinates=[coordinate()], reason='<&>\u2028\u2029'), 'safe-key')
+        self.assertEqual(list(ordered), ['run_id', 'artifact_sha256', 'reason', 'coordinates'])
+        self.assertIn(r'"reason":"\u003c\u0026\u003e\u2028\u2029"', u.encoded(ordered))
+        ordered, _ = u.intent_binding('period-reset', 'confirm-release', dict(confirmed_unreceived=['x'], reason='r'), 'safe-key')
+        self.assertEqual(list(ordered), ['confirmed_unreceived', 'run_id', 'artifact_sha256', 'coordinates', 'reason'])
+        self.assertTrue(binding['scope']['request_id'].startswith('reimport1:'))
+
+    def test_trial_dry_run_never_challenges(self):
+        with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
+            source, state = Path(directory)/'input.json', Path(directory)/'state.json'
+            source.write_text(json.dumps(dict(family='reimport', coordinates=[coordinate()])))
+            result = subprocess.run(['python3', str(SPEC.origin), 'run', '--trial', '--input', str(source), '--state', str(state), '--gateway', base], capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(trace, [])
+            self.assertFalse(state.exists())
+            http = u.HTTP(base, None)
+            runner = u.Runner(state, u.plan(json.loads(source.read_text()), trial=True), http, lambda:None, action_interval=0)
+            self.assertTrue(runner.collector('drain')['drained'])
+            self.assertFalse(runner.collector('resume')['paused'])
+            self.assertTrue(all(path.startswith('/api/system/ops/') for _,path,_ in trace))
+
+    def test_serial_apply_unknown_delivery_resumes_same_binding(self):
+        with tempfile.TemporaryDirectory() as directory, server(fail_apply=True) as (base, trace, deliveries):
+            path = Path(directory)/'state.json'
+            planned = u.plan(dict(family='reimport', coordinates=[coordinate()]), trial=True)
+            http = u.HTTP(base, None)
+            runner = u.Runner(path, planned, http, lambda: None, poll=0, action_interval=0)
+            with self.assertRaises(u.Stop): runner.run()
+            pending = json.loads(path.read_text())['pending']
+            self.assertEqual(pending['action'], 'apply')
+            runner = u.Runner(path, planned, http, lambda: None, poll=0, action_interval=0)
+            runner.run()
+            self.assertTrue(runner.state['batches'][0]['settled'])
+            self.assertEqual(deliveries[pending['binding']['idempotency_key']], 2)
+            posts = [x[1] for x in trace if x[0] == 'POST']
+            self.assertEqual(sum(p.endswith('/inspect') for p in posts), 1)
+            # Re-running a settled batch does GET verification only.
+            before = len(posts)
+            runner.run()
+            self.assertEqual(sum(x[0]=='POST' for x in trace), before)
+
+    def test_provider_cap_blocks_apply_and_next_run(self):
+        with tempfile.TemporaryDirectory() as directory, server(eligible=False) as (base, trace, _):
+            http = u.HTTP(base, None)
+            runner = u.Runner(Path(directory)/'state.json', u.plan(dict(family='reimport', coordinates=[coordinate()])), http, lambda:None, poll=0, action_interval=0)
+            with self.assertRaises(u.Stop): runner.run()
+            self.assertFalse(any(p.endswith('/apply') for _,p,_ in trace))
+
+    def test_health_thresholds_and_freshness_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'health.json'
+            sample = dict(observed_unix=time.time(), rps=5, error_rate=0, calendar_ready=True)
+            path.write_text(json.dumps(sample))
+            u.health(path, directory, 1, 5, 0)
+            for changed in [dict(rps=6), dict(error_rate=.1), dict(observed_unix=time.time()-61), dict(calendar_ready=False), dict(alarm='binding_alarm')]:
+                path.write_text(json.dumps(sample | changed))
+                with self.assertRaises(u.Stop): u.health(path, directory, 1, 5, 0)
+            path.write_text(json.dumps(sample))
+            with self.assertRaises(u.Stop): u.health(path, directory, 10**30, 5, 0)
+
+
+if __name__ == '__main__': unittest.main()
