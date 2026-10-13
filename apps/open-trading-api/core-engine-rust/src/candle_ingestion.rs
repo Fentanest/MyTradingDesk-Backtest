@@ -640,6 +640,15 @@ impl CandleIngestionService {
         if let Some(existing) = existing_index.map(|index| &mut ledger.requests[index]) {
             let old_start = existing.required_start_ts;
             let old_end = existing.required_end_ts;
+            // Explicit user registrations pin one approved range. A duplicate
+            // must not silently inherit a wider range or an unbounded cursor.
+            if request_source == "user_registration"
+                && required_start_ts.is_some()
+                && required_end_ts.is_some()
+                && (old_start != required_start_ts || old_end != required_end_ts)
+            {
+                return Err(anyhow!("registration required range conflicts with existing request"));
+            }
             existing.required_start_ts = match (old_start, required_start_ts) {
                 (Some(left), Some(right)) => Some(left.min(right)),
                 (value @ Some(_), None) | (None, value @ Some(_)) => value,
@@ -2416,6 +2425,46 @@ pub struct RegistrationBody {
     market: String,
     symbol: String,
     timeframe: String,
+    required_start_ts: Option<i64>,
+    required_end_ts: Option<i64>,
+}
+
+impl RegistrationBody {
+    fn validate_required_range(&self, key: &IngestionKey, root: &str, now: chrono::DateTime<Utc>) -> Result<()> {
+        let (start, end) = match (self.required_start_ts, self.required_end_ts) {
+            (None, None) => return Ok(()), // Preserve legacy unbounded registration.
+            (Some(start), Some(end)) if start > 0 && start <= end => (start, end),
+            _ => return Err(anyhow!("registration requires a valid start/end pair")),
+        };
+        anyhow::ensure!(
+            matches!(key.asset.as_str(), "equity_kr" | "index_kr")
+                && matches!(key.timeframe.as_str(), "W" | "M" | "Y"),
+            "bounded registration requires domestic W/M/Y"
+        );
+        let timeframe = crate::candle_expectations::Timeframe::parse(&key.timeframe)?;
+        for ts in [start, end] {
+            let date = chrono::DateTime::from_timestamp(ts, 0)
+                .context("invalid registration date")?.date_naive();
+            anyhow::ensure!(
+                ts.rem_euclid(86_400) == 0 && timeframe.bounds(date)?.0 == date,
+                "registration range must use UTC-midnight period-first-day labels"
+            );
+        }
+        let target = chrono::DateTime::from_timestamp(end, 0).unwrap().date_naive();
+        let session = match key.market.as_str() {
+            "krx" => "J",
+            "nxt" => "NX",
+            "unified" => "UN",
+            _ => return Err(anyhow!("unsupported bounded registration market")),
+        };
+        let boundary = crate::candle_due::BoundaryPlan::load(root, session, &key.market, target, now);
+        anyhow::ensure!(
+            matches!(boundary.decisions.get(&key.timeframe),
+                Some(crate::candle_due::Decision::Due { period, .. }) if period.physical_ts == end),
+            "registration target is not a calendar-verified closed period"
+        );
+        Ok(())
+    }
 }
 
 pub async fn registration_handler(
@@ -2428,9 +2477,10 @@ pub async fn registration_handler(
         symbol: body.symbol.trim().to_ascii_uppercase(),
         timeframe: normalize_timeframe(&body.timeframe),
     };
-    state
+    body.validate_required_range(&key, &state.data_root, Utc::now())
+        .and_then(|()| state
         .candle_ingestion
-        .register(key, "user_registration")
+        .register_required(key, "user_registration", body.required_start_ts, body.required_end_ts))
         .and_then(|(request_id, duplicate)| {
             if !duplicate {
                 state.candle_ingestion.start(&ControlScope {
@@ -4554,6 +4604,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let service = CandleIngestionService::open(&root.to_string_lossy()).unwrap();
         (root, service)
+    }
+
+    #[test]
+    fn datepin_registration_requires_closed_period_first_day_labels() {
+        let (root, _) = service("datepin-validation");
+        let root_str = root.to_str().unwrap();
+        crate::candle_due::fixtures::write_ledgers_for_venues(root_str, &["005930"], &["krx", "nxt"]);
+        let _owner = crate::series_ledger_store::test_owner(root_str);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-14T03:00:00Z").unwrap().with_timezone(&Utc);
+        for (asset, market, symbol, period, start, target, forming) in [
+            ("equity_kr", "krx", "005930", "W", "20250106", "20261005", "20261012"),
+            ("equity_kr", "krx", "005930", "M", "20250101", "20260901", "20261001"),
+            ("index_kr", "krx", "001", "Y", "20250101", "20250101", "20260101"),
+        ] {
+            let key = IngestionKey { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into() };
+            let mut body: RegistrationBody = serde_json::from_value(json!({
+                "asset": asset, "market": market, "symbol": symbol, "timeframe": period,
+                "required_start_ts": integrity_date_timestamp(start).unwrap(),
+                "required_end_ts": integrity_date_timestamp(target).unwrap(),
+            })).unwrap();
+            body.validate_required_range(&key, root_str, now).unwrap();
+            if asset == "equity_kr" {
+                // Calendar rows alone do not replace NXT cutover authority.
+                for venue in ["nxt", "unified"] {
+                    let mut unready = key.clone();
+                    unready.market = venue.into();
+                    assert!(body.validate_required_range(&unready, root_str, now).is_err());
+                }
+            }
+            assert!(body.validate_required_range(&key, "/nonexistent-datepin-calendar", now).is_err());
+            body.required_end_ts = Some(integrity_date_timestamp(forming).unwrap());
+            assert!(body.validate_required_range(&key, root_str, now).is_err());
+            body.required_end_ts = Some(integrity_date_timestamp(target).unwrap() + 86_400);
+            assert!(body.validate_required_range(&key, root_str, now).is_err());
+            body.required_end_ts = None;
+            assert!(body.validate_required_range(&key, root_str, now).is_err());
+            body.required_start_ts = None;
+            body.validate_required_range(&key, "/nonexistent-datepin-calendar", now).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn datepin_registration_range_survives_reopen_and_rejects_conflicting_duplicate() {
+        let (root, service) = service("datepin-persistence");
+        let key = IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "005930".into(), timeframe: "W".into() };
+        let start = Some(integrity_date_timestamp("20250106").unwrap());
+        let end = Some(integrity_date_timestamp("20261005").unwrap());
+        let (id, duplicate) = service.register_required(key.clone(), "user_registration", start, end).unwrap();
+        assert!(!duplicate);
+        drop(service);
+        let reopened = CandleIngestionService::open(root.to_str().unwrap()).unwrap();
+        assert_eq!(reopened.register_required(key.clone(), "user_registration", start, end).unwrap(), (id.clone(), true));
+        assert!(reopened.register_required(key.clone(), "user_registration", start, end.map(|t| t + 7 * 86_400)).is_err());
+        let request = reopened.ledger.lock().unwrap().requests.iter().find(|r| r.request_id == id).unwrap().clone();
+        assert_eq!((request.required_start_ts, request.required_end_ts), (start, end));
+        assert_eq!(crate::candle_ingestion_fetch::equity_request_dates(&request, crate::candle_ingestion_fetch::MarketClock::Kst),
+                   ("20250106".into(), "20261005".into()));
+        assert_eq!(reopened.register(key.clone(), "user_registration").unwrap(), (id, true));
+        let mut legacy_key = key;
+        legacy_key.symbol = "000660".into();
+        let (legacy_id, _) = reopened.register(legacy_key.clone(), "user_registration").unwrap();
+        assert_eq!(reopened.register(legacy_key.clone(), "user_registration").unwrap(), (legacy_id, true));
+        assert!(reopened.register_required(legacy_key, "user_registration", start, end).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn datepin_reset_receiving_preserves_equity_and_index_provider_window() {
+        let queries = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+        let seen = queries.clone();
+        let app = axum::Router::new().route(
+            "/internal/candle-ingestion/:asset/:symbol",
+            axum::routing::get(move |axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>| {
+                seen.lock().unwrap().push(query);
+                async { StatusCode::INTERNAL_SERVER_ERROR } // Capture only, no candle writes.
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("datepin-wire");
+        let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        state.gateway_internal_url = url;
+        let receipt_dir = root.join("candle-ingestion/period-reset/coordinates");
+        std::fs::create_dir_all(&receipt_dir).unwrap();
+        for (asset, symbol, coordinate) in [
+            ("equity_kr", "005930", "candle-store/krx/W/005930.csv"),
+            ("index_kr", "001", "candle-store/index/krx/W/001.csv"),
+        ] {
+            std::fs::write(receipt_dir.join(format!("{}.json", crate::candle_csv::sha(coordinate.as_bytes()))),
+                json!({"execution_id":"datepin-fixture","coordinate":coordinate,"old_sha":null,
+                       "wal_sha":null,"stage":"Settled","receiving":true}).to_string()).unwrap();
+            let key = IngestionKey { asset: asset.into(), market: "krx".into(), symbol: symbol.into(), timeframe: "W".into() };
+            let ts = Some(integrity_date_timestamp("20250106").unwrap());
+            let (id, _) = state.candle_ingestion.register_required(key, "user_registration", ts, ts).unwrap();
+            let reopened = CandleIngestionService::open(root.to_str().unwrap()).unwrap();
+            let mut request = reopened.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+            request.created_at = "2030-01-01T00:00:00Z".into();
+            assert!(crate::candle_ingestion_fetch::fetch(&state, &request).await.is_err());
+            let query = queries.lock().unwrap().last().unwrap().clone();
+            assert_eq!(query["from"], "20250106", "{asset}: approved floor");
+            assert_eq!(query["to"], "20250112", "{asset}: whole closed target bucket");
+        }
+        assert_eq!(queries.lock().unwrap().len(), 2);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn offline_engine(

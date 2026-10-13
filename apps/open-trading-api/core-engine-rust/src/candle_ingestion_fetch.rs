@@ -924,7 +924,11 @@ async fn fetch_domestic_index(
                 .to_string()
         });
     let coordinate = format!("candle-store/index/krx/{period}/{}.csv", request.key.symbol);
-    if crate::candle_store::period_reset::receiving(&state.data_root, &coordinate)? { start = "19850101".into(); }
+    if crate::candle_store::period_reset::receiving(&state.data_root, &coordinate)?
+        && request.required_start_ts.is_none()
+    {
+        start = "19850101".into();
+    }
     let floor = NaiveDate::parse_from_str(&start, "%Y%m%d").map_err(anyhow::Error::from)?;
     let bucket_floor = index_bucket_start(period, floor);
     let floor = if bucket_floor < floor {

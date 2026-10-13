@@ -57,6 +57,7 @@ def plan(document, trial=False):
     if not coordinates or (trial and len(coordinates) not in (1, 2)):
         raise Stop("trial requires an explicit list of 1 or 2 coordinates")
     batches, batch, calls, seen = [], [], 0, set()
+    required_ranges = {}
     # Leave 25% of lifetime cap for additional pages; never reset server budgets.
     budget = 49152
     for c in coordinates:
@@ -72,6 +73,16 @@ def plan(document, trial=False):
             identity = (c["venue"], c["period"], c["code"])
             limit = 512
         else:
+            if isinstance(c, dict):
+                coordinate = c["coordinate"]
+                dates = [c[k] for k in ("start", "target")]
+                if any(not re.fullmatch(r"[0-9]{8}", d) for d in dates):
+                    raise Stop("reset range requires YYYYMMDD dates")
+                start, end = [dt.datetime.strptime(d, "%Y%m%d").replace(tzinfo=dt.timezone.utc) for d in dates]
+                if start > end or start.timestamp() <= 0:
+                    raise Stop("invalid reset required range")
+                required_ranges[coordinate] = dict(required_start_ts=int(start.timestamp()), required_end_ts=int(end.timestamp()))
+                c = coordinate
             if not re.fullmatch(r"candle-store/(?:(?:krx|nxt|unified)/[WMY]/[A-Za-z0-9]{6}|index/krx/[WMY]/(?:001|101|301))\.csv", c):
                 raise Stop("unsupported reset coordinate; preserve excluded source bytes")
             if c.endswith("/008500.csv"):
@@ -86,7 +97,10 @@ def plan(document, trial=False):
         batch.append(c)
         calls += cost
     batches.append(dict(coordinates=batch, estimated_calls=calls))
-    return dict(family=family, batches=batches, trial=trial)
+    result = dict(family=family, batches=batches, trial=trial)
+    if required_ranges:
+        result["required_ranges"] = required_ranges
+    return result
 
 
 def save(path, value):
@@ -156,6 +170,8 @@ class Runner:
             plan_sha256=digest, bundle_id="u10-" + uuid.uuid4().hex, batches=json.loads(json.dumps(planned["batches"])), events=[], pending=None)
         if self.state["plan_sha256"] != digest:
             raise Stop("fixed plan changed; use original state and input")
+        if "required_ranges" in planned:
+            self.state["required_ranges"] = planned["required_ranges"]
         self.family = planned["family"]
         self.persist()
 
@@ -328,6 +344,9 @@ class Runner:
     def receive(self):
         if self.family != "period-reset":
             raise Stop("receive is for reset only")
+        ranges = self.state.get("required_ranges", {})
+        if any(c not in ranges for b in self.state["batches"] for c in b["coordinates"]):
+            raise Stop("receive requires approved start/target for every coordinate")
         for batch in self.state["batches"]:
             self.verify_settlement(batch, self.get(batch))
         self.guard()
@@ -343,6 +362,7 @@ class Runner:
                 index = parts[1] == "index"
                 market, period, symbol = parts[-3:]
                 body = dict(asset="index_kr" if index else "equity_kr", market=market, timeframe=period, symbol=symbol[:-4])
+                body.update(ranges[coordinate])
                 response = self.gateway.request("POST", "/api/candles/ingestion/registrations", body)
                 batch["registrations"][coordinate] = response
                 self.event("registration", coordinate=coordinate)

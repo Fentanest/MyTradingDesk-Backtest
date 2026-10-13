@@ -44,6 +44,8 @@ def server(fail_apply=False, eligible=True):
                 assert body['scope'] == {'request_id':'collectors'}
                 paused[0] = action == 'drain'
                 result = dict(paused=paused[0], drained=paused[0])
+            elif self.path.endswith('/registrations'):
+                result = dict(request_id='registered-' + body['symbol'], duplicate=False, state='queued')
             elif method == 'POST':
                 family, action = self.path.split('/')[-2:]
                 intent = body['intent']
@@ -87,6 +89,51 @@ def server(fail_apply=False, eligible=True):
 
 
 class U10PrepTests(unittest.TestCase):
+    def test_datepin_receive_persists_and_replays_exact_approved_ranges(self):
+        coordinates = [
+            dict(coordinate='candle-store/krx/W/005930.csv', start='20250106', target='20261005'),
+            dict(coordinate='candle-store/index/krx/M/001.csv', start='20250101', target='20260901'),
+        ]
+        with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
+            path = Path(directory)/'state.json'
+            planned = u.plan(dict(family='period-reset', coordinates=coordinates))
+            runner = u.Runner(path, planned, u.HTTP(base, None), lambda:None, poll=0, action_interval=0)
+            runner.run()
+            runner.receive()
+            bodies = [b for _, p, b in trace if p.endswith('/registrations')]
+            self.assertEqual(bodies, [
+                dict(asset='equity_kr', market='krx', timeframe='W', symbol='005930',
+                     required_start_ts=1736121600, required_end_ts=1791158400),
+                dict(asset='index_kr', market='krx', timeframe='M', symbol='001',
+                     required_start_ts=1735689600, required_end_ts=1788220800),
+            ])
+            self.assertEqual(json.loads(path.read_text())['required_ranges'], planned['required_ranges'])
+            runner = u.Runner(path, planned, u.HTTP(base, None), lambda:None, action_interval=0)
+            runner.receive()
+            self.assertEqual(sum(p.endswith('/registrations') for _, p, _ in trace), 2)
+            changed = u.plan(dict(family='period-reset', coordinates=[
+                coordinates[0] | dict(target='20260928'), coordinates[1]]))
+            with self.assertRaisesRegex(u.Stop, 'fixed plan changed'):
+                u.Runner(path, changed, u.HTTP(base, None), lambda:None)
+            # Reset intent is still the existing exact list of paths.
+            inspect = next(b for _, p, b in trace if p.endswith('/inspect'))
+            self.assertEqual(inspect['intent']['coordinates'], [c['coordinate'] for c in coordinates])
+
+    def test_datepin_missing_or_invalid_range_blocks_receive(self):
+        c = 'candle-store/krx/W/005930.csv'
+        for dates in [dict(start='20250230', target='20261005'),
+                      dict(start='20261012', target='20261005'),
+                      dict(start='2025016', target='20261005')]:
+            with self.assertRaises((u.Stop, ValueError)):
+                u.plan(dict(family='period-reset', coordinates=[dict(coordinate=c, **dates)]))
+        with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
+            runner = u.Runner(Path(directory)/'state.json',
+                              u.plan(dict(family='period-reset', coordinates=[c])),
+                              u.HTTP(base, None), lambda:None)
+            with self.assertRaisesRegex(u.Stop, 'approved start/target'):
+                runner.receive()
+            self.assertEqual(trace, [])
+
     def test_resume_after_cancelled_drain_or_failed_run(self):
         with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
             source, state = Path(directory)/'input.json', Path(directory)/'state.json'

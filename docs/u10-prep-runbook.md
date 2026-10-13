@@ -17,7 +17,7 @@ P8-U10-PREP / 기준 `6ea4a230` / 2026-10-14 / Codx.
 1. 별도 승인된 코드 배포·공식 명세/달력 준비를 확인한다. 16:10·20:30·05:00 KST 자동 갱신에 앞서 drain한다. 일정 사이에 작업이 끝날 것이라는 가정만으로 실행하지 않는다. drain latch가 다음 자동 기동도 차단한다.
 2. 원본 파일 목록·SHA256·원천별 행 수·첫 날짜·마지막 확정 날짜·카탈로그 밖/제외 목록을 새로 만든다. 기존 조사 수치는 움직이는 writer 아래의 과거 스냅샷이다. 각 U30 좌표의 재확보 가능성/미지원 처분은 운영 담당이 확인한다. 특히 옛 코드와 NXT 편출 코드가 현재 카탈로그 재수집에서 자동 복원된다고 가정하지 않는다.
 3. 아래 drain 완료 후 **복구용 전체 일관 스냅샷**을 먼저 확보한다. 형식·지수 지원 시험은 1~2좌표를 명시한 별도 입력으로 진행한다. trial 성공을 전체 완료로 확대하지 않는다.
-4. 최과거 날짜와 target은 승인된 UTC 날짜 라벨(YYYYMMDD)로 고정한다. 지수/주식 모두 현재 형성 D를 넣지 않는다. U30 달력/기간 계획 보류가 있으면 실행하지 않는다.
+4. 최과거 날짜와 target은 승인된 UTC 날짜 라벨(YYYYMMDD)로 고정한다. 지수/주식 모두 현재 형성 D를 넣지 않는다. U30은 좌표별 start/target을 입력에 함께 고정하며 W는 월요일, M은 1일, Y는 1월 1일 라벨을 쓴다. target은 해당 기간의 마지막 개장일 정산까지 끝난 닫힌 기간이어야 한다. 예를 들어 2026-10-14 기준 W=20261005, M=20260901, Y=20250101은 조사 가정이며 운영 달력 확인 없이 확정값으로 쓰지 않는다. 서버는 기존 BoundaryPlan으로 target의 닫힘과 기간 첫날 라벨을 확인하고 형성 중·달력 미확인은 등록을 거부한다. U30 달력/기간 계획 보류가 있으면 reset부터 실행하지 않는다.
 
 입력 예시(설명용; 그대로 운영 실행하지 않음):
 
@@ -26,10 +26,12 @@ P8-U10-PREP / 기준 `6ea4a230` / 2026-10-14 / Codx.
 ```
 
 ```json
-{"family":"period-reset","coordinates":["candle-store/krx/W/0000D0.csv","candle-store/index/krx/W/001.csv"]}
+{"family":"period-reset","coordinates":[{"coordinate":"candle-store/krx/W/005930.csv","start":"19841231","target":"20261005"},{"coordinate":"candle-store/index/krx/M/001.csv","start":"19850101","target":"20260901"}]}
 ```
 
 초기 U10 run ID는 빈 값으로 전송하고 서버가 반환한 ID를 보존한다. U30은 실행기 bundle ID와 순번으로 run ID를 만든다. 주식 D 90일창·지수 D 49일창 추정 합계 49,152 이하(65,536 lifetime cap의 25% 여유), 최대 512좌표씩 분할한다. 한 좌표 추정 512호출 이상은 계획 단계에서 중단한다. U30은 최대 1,000좌표씩 분할한다. 추정은 재시도/추가 페이지/실제 공급 깊이의 보장이 아니다.
+
+U30 reset intent에는 기존 경로 문자열만 보낸다. start/target은 UTC 자정 epoch의 기존 required_start_ts/required_end_ts로 변환해 계획 해시와 실행기 상태에 보존하고 receive 등록에 전달한다. 서버 요청 원장과 주식 커서/지수 조회가 이 범위를 사용하며 재시작 시 현재 날짜로 바꾸지 않는다. 기존 경로 문자열 입력은 plan/resume 등 이전 상태 복구용으로 읽을 수 있으나 날짜가 하나라도 없으면 receive는 resume·등록 전에 중단한다. 고정 입력에 날짜를 사후 추가해 기존 state 해시를 바꾸지 않는다. 동일 등록의 재전달은 동일 범위를 유지하며, 기존 요청의 범위가 다르거나 무날짜이면 자동 병합하지 않고 충돌로 거부한다. 날짜 없는 일반 등록 API 동작은 유지한다.
 
 ## 실행기
 
@@ -63,7 +65,11 @@ phase 순서:
 1. `drain`: gateway `POST /api/system/ops/candle-ingestion/collectors/drain`; `GET /api/system/ops/candle-ingestion/collectors/status`에서 `paused=true, drained=true`까지 기다린다. writers/inflight/maintenance가 실제 0/0/false인지 확인한다. 응답은 관측 UTC를 포함한다. 요청 취소는 작업 취소가 아니다.
 2. `run`: 각 묶음의 challenge→inspect→GET→현재 hash 고정→새 challenge→apply→GET 정산을 **직렬** 수행한다. 한 작업도 성공 근거 없이 다음 묶음으로 넘어가지 않는다. U10 300초 시한 종료만 같은 run으로 새 inspect를 발주하며, 호출 상한·no_progress·파싱·원문 오류·날짜 누락·ineligible은 중단한다. 재개 후 calls 증가가 없으면 중단한다. action별 6회/분을 위해 10.1초 간격을 둔다.
 3. U30 전체 reset 묶음이 settled인 뒤 `receive`: admission을 resume하고 **입력의 정확한 좌표마다** E-CTL registration을 전송한다. 따라서 카탈로그 밖 좌표도 등록 경로는 생기지만 실제 공급·완료는 별도다. 별도 전체 backfill을 중복 발주하지 않는다. 등록 응답(duplicate 포함)은 요청 ID 기록이며 coverage 완료가 아니다. 이 phase는 등록 발주까지만 담당한다.
-4. `resume`: 수집기 latch를 여는 독립 동작이다. 정상 완료 뒤에는 applied/settled 수를 GET으로 별도 확인한다. 취소/실패로 run이 없거나 미완료여도 아래 중단 탈출 절차로 resume할 수 있으며, 이것을 U10/U30 성공으로 표시하지 않는다. E-CTL pending wake가 재개된다. 원래 paused 상태였던 개별 E-CTL 요청을 임의로 resume하지 않는다. 국장 updater/backfill은 사전 기록한 venue/period/throttle 인자로 기존 `POST /api/candles/update/start`, `POST /api/candles/backfill/start`를 명시적으로 다시 실행한다. backfill은 `force=false`; 완료 키/페이지 예산은 초기화하지 않는다. 자동 시각을 기다릴 수도 있으나 그동안 실행 중이라고 보고하지 않는다.
+4. `resume`: 수집기 latch를 여는 독립 동작이다. 정상 완료 뒤에는 applied/settled 수를 GET으로 별도 확인한다. 취소/실패로 run이 없거나 미완료여도 아래 중단 탈출 절차로 resume할 수 있으며, 이것을 U10/U30 성공으로 표시하지 않는다. E-CTL pending wake가 재개된다. 원래 paused 상태였던 개별 E-CTL 요청을 임의로 resume하지 않는다. 인증된 collector 재개는 gateway `POST /api/system/ops/candle-ingestion/collectors/resume`이며 위 실행기의 운영자 Bearer·challenge 경로로 호출한다. 이것이 updater/backfill을 시작하지는 않는다.
+
+   **기본은 수집기 resume 뒤 자동 일정으로 따라잡기를 기다리는 절차다.** 원문 기본 시각은 KST **KRX 16:10·NXT 20:30**, 미장은 **ET 16:00(KST 05:00 EDT / 06:00 EST)**다. 실제 활성 venue·일정 설정과 달력/수집 안전창을 확인한다(`candle_store.rs::venue_update_time`, `spawn_daily_updater`, `us_candle_store.rs`, `docker-compose.yml`). 자동 시각 대기는 실행 중이 아니며, 이미 지나간 자동 발화나 latch 해제만으로 따라잡기 완료를 보장하지 않는다. 실제 상태 GET·최신 진행 시각·기간별 증가량으로 시작과 완료를 확인한다.
+
+   **즉시 따라잡기가 필요하면 운영 담당이 기존 사설 경계(core 컨테이너 네트워크) 안에서만, 인증 진입점 마련 전까지 총괄 승인 하에** `POST http://core-engine:2998/api/candles/update` 또는 `POST http://core-engine:2998/api/candles/backfill/start`를 사용한다. 사전 기록한 venue/period/throttle 인자와 backfill `force=false`를 유지하고 완료 키/페이지 예산을 초기화하지 않는다. U30 receive와 전체 backfill을 중복 발주하지 않는다. 확인 URL은 같은 경계의 `GET http://core-engine:2998/api/candles/update/status`, `GET http://core-engine:2998/api/candles/backfill/status`다. 이 core URL은 인증된 운영 진입점이 아니다. 총괄 확인상 별도 인증 재개 진입점은 없으며 이번 작업에서 새로 만들지 않는다. 인증 없는 `/api/engine/*` 경로를 운영 재개에 사용하지 않는다.
 5. 수신 후 run별 GET `unreceived_count=0`, KIS 출처/기간 첫날 라벨/닫힌 버킷/깊이/달력·원장 증거, D 새 basis_mismatch 재발 여부를 확인한다. 실패/무자료/미지원은 따로 판정한다. U30 receiving=0은 이 추가 출고 검사를 대신하지 않는다.
 6. **출고 검수 후** `release --release-reviewed`, GET 확인 후 `cleanup --release-reviewed`. 모든 run이 수신/정산/출고조건을 충족했는지 먼저 확인한다. 실행기는 미수신 동의를 자동 생성하지 않는다. 명시적인 미수신 예외 승인/acknowledge는 원인 확인 후 기존 운영 API 절차로 처리하고 근거를 남긴다. U10에는 HTTP cleanup이 없다.
 
