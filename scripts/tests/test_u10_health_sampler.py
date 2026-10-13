@@ -87,7 +87,7 @@ class HealthSamplerTests(unittest.TestCase):
             reset = dict(family="period-reset", coordinates=["candle-store/krx/W/005930.csv"])
             self.assertEqual(sampler.calendar_targets(reset), [])
             reset["target"] = "20261013"
-            self.assertEqual(sampler.calendar_targets(reset), [("krx", "20261013")])
+            self.assertEqual(sampler.calendar_targets(reset), [("krx", "20261013", "W")])
             self.assertIn("application_failed", sampler.run_alarms(dict(run_id="fixture", coordinate_count=1,
                 unsettled_count=0, artifact_sha256="a"*64, application_result={"application":"interrupted"}), batch, "period-reset"))
 
@@ -98,12 +98,13 @@ class HealthSamplerTests(unittest.TestCase):
             input_path, state_path, health_path = (Path(folder)/n for n in ("input.json", "state.json", "health.json"))
             class Fake:
                 calendar_state = "confirmed_open"
+                period_closed = True
                 paths = []
                 def get(self, path, deadline, authenticated=False):
                     self.paths.append(path)
                     if path == "/metrics": return metrics(15, 13, 1, 15)
                     if path.startswith("/api/market-calendar?"):
-                        return json.dumps(dict(state=self.calendar_state))
+                        return json.dumps(dict(state=self.calendar_state, target_period_closed=self.period_closed))
                     return json.dumps(dict(run_id="fixture", coordinate_count=1, unsettled_count=0,
                                            failed_count=0, artifact_sha256="a"*64))
             http = Fake()
@@ -112,16 +113,17 @@ class HealthSamplerTests(unittest.TestCase):
                 ("reimport", "krx", "20261013", "confirmed_open", True),
                 ("reimport", "nxt", "20261013", "confirmed_open", True),
                 ("reimport", "index/krx", "20261013", "confirmed_open", True),
-                ("period-reset", "unified", "20261013", "confirmed_open", True),
-                ("period-reset", "index/krx", "20261013", "confirmed_open", True),
+                ("period-reset", "unified", "20261005", "confirmed_open", True),
+                ("period-reset", "index/krx", "20261005", "confirmed_open", True),
                 ("reimport", "krx", "20261014", "confirmed_open", False),
                 ("reimport", "krx", "20261015", "confirmed_open", False),
                 ("reimport", "krx", "20261013", "confirmed_closed", False),
                 ("reimport", "krx", "20261013", "unverified", False),
             ):
                 with self.subTest(family=family, venue=venue, date=date, state=state):
-                    coordinate = dict(venue=venue, target=date) if family == "reimport" else f"candle-store/{venue}/W/005930.csv"
-                    input_path.write_text(json.dumps(dict(family=family, target=date, coordinates=[coordinate])))
+                    coordinate = dict(venue=venue, period="D", target=date) if family == "reimport" else dict(
+                        coordinate=f"candle-store/{venue}/W/005930.csv", start="20250106", target=date)
+                    input_path.write_text(json.dumps(dict(family=family, coordinates=[coordinate])))
                     batch = dict(run_id="fixture", coordinates=[coordinate], artifact_sha256="a"*64)
                     state_path.write_text(json.dumps(dict(batches=[batch])))
                     http.calendar_state, http.paths = state, []
@@ -143,6 +145,30 @@ class HealthSamplerTests(unittest.TestCase):
             self.assertEqual(sample["alarm"], [])
             sampler.save(health_path, sample)
             runner.health(health_path, folder, 1, 100, 1)
+
+            # F1: use the same closed/forming W/M/Y labels as DATEPIN's Rust test.
+            for period, start, closed, forming in (
+                ("W", "20250106", "20261005", "20261012"),
+                ("M", "20250101", "20260901", "20261001"),
+                ("Y", "20250101", "20250101", "20260101"),
+            ):
+                for date, ready in ((closed, True), (forming, False)):
+                    with self.subTest(period=period, target=date):
+                        coordinate = dict(coordinate=f"candle-store/krx/{period}/005930.csv", start=start, target=date)
+                        document = dict(family="period-reset", coordinates=[coordinate])
+                        input_path.write_text(json.dumps(document))
+                        state_path.write_text(json.dumps(runner.plan(document)))
+                        http.period_closed, http.paths = ready, []
+                        sample, _ = sampler.observe(http, previous, input_path, state_path)
+                        self.assertEqual(sample["calendar_ready"], ready)
+                        self.assertTrue(any("timeframe=" + period in path for path in http.paths))
+                        self.assertEqual(sample["alarm"], [] if ready else ["calendar_target_not_closed"])
+                        sampler.save(health_path, sample)
+                        if ready:
+                            runner.health(health_path, folder, 1, 100, 1)
+                        else:
+                            with self.assertRaises(runner.Stop):
+                                runner.health(health_path, folder, 1, 100, 1)
 
     def test_foreground_get_only_atomic_output_and_stop(self):
         methods = []

@@ -111,10 +111,16 @@ def calendar_targets(document):
     targets = set()
     for coordinate in document["coordinates"]:
         if document["family"] == "reimport":
-            venue, date = coordinate["venue"], coordinate["target"]
+            venue, date, period = coordinate["venue"], coordinate["target"], "D"
         else:
-            parts = coordinate.split("/")
-            venue, date = parts[-3], document.get("target")
+            if isinstance(coordinate, dict):
+                path, date = coordinate["coordinate"], coordinate["target"]
+            else:
+                path, date = coordinate, document.get("target")
+            parts = path.split("/")
+            venue, period = parts[-3], parts[-2]
+            if period not in ("W", "M", "Y"):
+                raise Unavailable("invalid_calendar_period")
             if date is None:
                 continue
         dt.datetime.strptime(date, "%Y%m%d")
@@ -123,7 +129,7 @@ def calendar_targets(document):
         axes = ("krx", "nxt") if venue == "unified" else ("krx" if venue == "index/krx" else venue,)
         if any(axis not in ("krx", "nxt") for axis in axes):
             raise Unavailable("invalid_calendar_axis")
-        targets.update((axis, date) for axis in axes)
+        targets.update((axis, date, period) for axis in axes)
     return sorted(targets)
 
 
@@ -174,15 +180,18 @@ def observe(http, previous, input_path, state_path):
         targets = calendar_targets(document)
         if not targets:
             sample["alarm"].append("calendar_target_missing")
-        # Match reimport/operator.rs::closed: today's D is still forming,
-        # even after the regular session. Historical range/proofs are server checks.
+        # D follows reimport/operator.rs::closed. W/M/Y uses the server's
+        # BoundaryPlan, identical to DATEPIN registration (including label checks).
         today = dt.datetime.fromtimestamp(sample["observed_unix"], ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
-        for venue, date in targets:
-            status = json.loads(http.get("/api/market-calendar?" + urlencode(dict(market="kr", venue=venue, date=date)), deadline))
+        for venue, date, period in targets:
+            query = dict(market="kr", venue=venue, date=date)
+            if period != "D":
+                query["timeframe"] = period
+            status = json.loads(http.get("/api/market-calendar?" + urlencode(query), deadline))
             state = status["state"]
             confirmed = state == "confirmed_open"
-            closed = date < today
-            sample["calendars"].append(dict(venue=venue, date=date, confirmed=confirmed, closed=closed))
+            closed = date < today if period == "D" else status.get("target_period_closed") is True
+            sample["calendars"].append(dict(venue=venue, date=date, period=period, confirmed=confirmed, closed=closed))
             if not confirmed:
                 sample["alarm"].append("calendar_target_not_confirmed_open")
             if not closed:

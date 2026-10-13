@@ -4606,8 +4606,8 @@ mod tests {
         (root, service)
     }
 
-    #[test]
-    fn datepin_registration_requires_closed_period_first_day_labels() {
+    #[tokio::test]
+    async fn datepin_registration_requires_closed_period_first_day_labels() {
         let (root, _) = service("datepin-validation");
         let root_str = root.to_str().unwrap();
         crate::candle_due::fixtures::write_ledgers_for_venues(root_str, &["005930"], &["krx", "nxt"]);
@@ -4625,6 +4625,19 @@ mod tests {
                 "required_end_ts": integrity_date_timestamp(target).unwrap(),
             })).unwrap();
             body.validate_required_range(&key, root_str, now).unwrap();
+            // The sampler's GET projection must agree with the registration gate.
+            for (date, expected) in [(target.to_string(), true), (forming.to_string(), false),
+                ((chrono::NaiveDate::parse_from_str(target, "%Y%m%d").unwrap()
+                    + chrono::Duration::days(1)).format("%Y%m%d").to_string(), false)] {
+                let response = crate::market_calendar_response(root_str, &crate::MarketCalendarQuery {
+                    market: "kr".into(), venue: Some(market.into()), date,
+                    timeframe: Some(period.into()),
+                }, now);
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
+                let payload: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(payload["target_period_closed"], json!(expected), "{period}: {payload}");
+            }
             if asset == "equity_kr" {
                 // Calendar rows alone do not replace NXT cutover authority.
                 for venue in ["nxt", "unified"] {

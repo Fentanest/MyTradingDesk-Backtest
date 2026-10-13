@@ -705,6 +705,7 @@ struct MarketCalendarQuery {
     market: String,
     venue: Option<String>,
     date: String,
+    timeframe: Option<String>,
 }
 
 // Read-only by construction: the query walks the canonical ledger and retained
@@ -731,8 +732,28 @@ fn market_calendar_response(
     query: &MarketCalendarQuery,
     now: chrono::DateTime<chrono::Utc>,
 ) -> axum::response::Response {
+    if let Some(timeframe) = query.timeframe.as_deref() {
+        if !query.market.eq_ignore_ascii_case("kr") || !matches!(timeframe, "W" | "M" | "Y") {
+            return (axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"status":"error","reason":"invalid_request: domestic W/M/Y required"}))).into_response();
+        }
+    }
     match data_integrity_ledger::query_market_calendar(data_root, &query.market, query.venue.as_deref(), &query.date, now) {
-        Ok(response) => (axum::http::StatusCode::OK, Json(json!(response))).into_response(),
+        Ok(response) => {
+            let mut payload = json!(response);
+            if let Some(timeframe) = query.timeframe.as_deref() {
+                // Reuse DATEPIN's exact closure/physical-label check; no second calendar.
+                let date = chrono::NaiveDate::parse_from_str(&query.date.trim().replace('-', ""), "%Y%m%d")
+                    .expect("calendar query already validated date");
+                let venue = query.venue.as_deref().unwrap_or_default().trim().to_ascii_lowercase();
+                let session = if venue == "nxt" { "NX" } else { "J" };
+                let boundary = candle_due::BoundaryPlan::load(data_root, session, &venue, date, now);
+                let target = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+                payload["target_period_closed"] = json!(matches!(boundary.decisions.get(timeframe),
+                    Some(candle_due::Decision::Due { period, .. }) if period.physical_ts == target));
+            }
+            (axum::http::StatusCode::OK, Json(payload)).into_response()
+        },
         Err(error) if error.to_string().starts_with("invalid_request:") => (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"status":"error","reason":error.to_string()})),

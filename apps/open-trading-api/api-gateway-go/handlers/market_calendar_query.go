@@ -54,16 +54,22 @@ func marketCalendarQuery(d *Deps) fiber.Handler {
 }
 
 func validMarketCalendarQuery(values url.Values) bool {
-	if len(values) < 2 || len(values) > 3 {
+	if len(values) < 2 || len(values) > 4 {
 		return false
 	}
 	for key, entries := range values {
-		if (key != "market" && key != "venue" && key != "date") || len(entries) != 1 || strings.TrimSpace(entries[0]) != entries[0] {
+		if (key != "market" && key != "venue" && key != "date" && key != "timeframe") || len(entries) != 1 || strings.TrimSpace(entries[0]) != entries[0] {
 			return false
 		}
 	}
 	market := strings.ToLower(values.Get("market"))
 	venue := strings.ToLower(values.Get("venue"))
+	if values.Has("timeframe") {
+		timeframe := values.Get("timeframe")
+		if market != "kr" || (timeframe != "W" && timeframe != "M" && timeframe != "Y") {
+			return false
+		}
+	}
 	if (market == "kr" && venue != "krx" && venue != "nxt") || (market == "us" && venue != "" && venue != "regular") {
 		return false
 	}

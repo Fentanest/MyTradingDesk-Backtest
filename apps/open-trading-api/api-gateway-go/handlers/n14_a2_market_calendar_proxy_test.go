@@ -26,6 +26,13 @@ func TestN14A2MarketCalendarProxyPreservesUnverifiedAndTypedStatus(t *testing.T)
 			_, _ = io.WriteString(w, `{"status":"error","reason":"calendar_reader_unavailable"}`)
 			return
 		}
+		if r.URL.Query().Get("market") == "kr" {
+			if r.URL.Query().Get("timeframe") != "W" {
+				t.Errorf("period query lost: %s", r.URL.RawQuery)
+			}
+			_, _ = io.WriteString(w, `{"state":"confirmed_open","target_period_closed":false}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"schema_version":1,"market":"us","venue":"regular","date":"20260919","state":"unverified"}`)
 	}))
 	defer upstream.Close()
@@ -46,7 +53,16 @@ func TestN14A2MarketCalendarProxyPreservesUnverifiedAndTypedStatus(t *testing.T)
 	if response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("typed upstream status changed: %d", response.StatusCode)
 	}
-	if calls.Load() != 2 {
+	response, err = app.Test(httptest.NewRequest(http.MethodGet, "/api/market-calendar?market=kr&venue=krx&date=20261012&timeframe=W", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK || !strings.Contains(string(body), `"target_period_closed":false`) {
+		t.Fatalf("period projection changed: status=%d body=%s", response.StatusCode, body)
+	}
+	if calls.Load() != 3 {
 		t.Fatalf("upstream calls=%d", calls.Load())
 	}
 }
@@ -64,6 +80,7 @@ func TestN14A2MarketCalendarProxyRejectsAnythingOutsideFixedQuery(t *testing.T) 
 		"market=kr&date=20260919", "market=kr&venue=unified&date=20260919",
 		"market=us&venue=nxt&date=20260919", "market=us&date=20260230",
 		"market=us&date=20260919&path=/private", "market=us&date=20260919&date=20260920",
+		"market=us&date=20260919&timeframe=W", "market=kr&venue=krx&date=20261012&timeframe=D",
 	} {
 		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/market-calendar?"+query, nil))
 		if err != nil {
