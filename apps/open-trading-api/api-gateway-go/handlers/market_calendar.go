@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -288,7 +289,9 @@ func (s *MarketCalendarService) Start() {
 		collect := func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
-			_ = s.CollectDue(ctx, time.Now())
+			if err := s.CollectDue(ctx, time.Now()); err != nil {
+				log.Printf("[market-calendar] collection incomplete: %s", sanitizeCalendarError(err))
+			}
 		}
 		collect()
 		ticker := time.NewTicker(30 * time.Minute)
@@ -622,6 +625,7 @@ func (s *MarketCalendarService) collectUS(ctx context.Context, date string, now 
 	var collected []error
 	for _, provider := range usCalendarProviders {
 		if !s.usProviderAvailable(provider) {
+			collected = append(collected, fmt.Errorf("US calendar skipped provider=%s date=%s: coordinator query transport unavailable", provider, date))
 			continue
 		}
 		claimed, err := s.claim(provider, date, now)
@@ -649,7 +653,7 @@ var usCalendarProviders = []string{"ls-us"}
 func (s *MarketCalendarService) usProviderAvailable(provider string) bool {
 	switch provider {
 	case "ls-us":
-		return s.deps != nil && s.deps.LS != nil && s.deps.LS.Available("prod")
+		return s.deps != nil && s.deps.LS.QueryAvailable("prod")
 	default:
 		return false
 	}

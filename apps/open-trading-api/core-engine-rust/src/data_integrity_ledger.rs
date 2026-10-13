@@ -3967,6 +3967,44 @@ mod tests {
     }
 
     #[test]
+    fn p8_us_calendar_catchup_writer_reconciles_through_core() {
+        // Produced by the real Go CollectDue writer with account-free mock transport.
+        let raw = fs::read(
+            calendar_contract::contract_dir()
+                .join("fixtures/market-calendar/p8-us-calendar-catchup.json"),
+        )
+        .unwrap();
+        let fixture: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let root = temp_root("p8-us-calendar-catchup");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        seed_index_files(&root);
+        for (path, body) in fixture["files"].as_object().unwrap() {
+            write(&root.join(path), body.as_str().unwrap());
+        }
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-14T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ledger = reconcile_market_calendar(&root.to_string_lossy(), now).unwrap();
+        let dates = fixture["dates"].as_array().unwrap();
+        assert_eq!(dates.len(), 7);
+        for date in dates {
+            let date = date.as_str().unwrap();
+            let entry = ledger
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.market == "us" && entry.venue == "regular" && entry.date == date
+                })
+                .unwrap();
+            assert_eq!(entry.state, CalendarState::ConfirmedOpen, "{date}");
+            assert_eq!(entry.basis, "confirmed", "{date}");
+            assert!(!entry.proof.proof_id.is_empty(), "{date}");
+            assert_eq!(entry.source, "kis-or-ls:exact-date-positive", "{date}");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn cal0e_gateway_round_fixture_reconciles_through_core() {
         // CAL-0e fix 1: the gateway test writes these provider-cache bytes
         // through its real re-query writer (including both crash boundaries);

@@ -102,6 +102,13 @@ func (c *Client) Available(profile string) bool {
 	return err == nil
 }
 
+// QueryAvailable checks the coordinator transport used for market-data reads.
+// Order/account callers must keep using Available, including its account guard.
+func (c *Client) QueryAvailable(profile string) bool {
+	return c != nil && normalizeProfile(profile) == "prod" &&
+		c.coordinatorURL != "" && len(c.coordinatorSecret) >= 32 && c.coordinatorHTTP != nil
+}
+
 // Reconnect forces a brand-new OAuth token for the profile, discarding any cached
 // one. Used by the daily pre-open broker reconnect.
 func (c *Client) Reconnect(ctx context.Context, profile string) error {
