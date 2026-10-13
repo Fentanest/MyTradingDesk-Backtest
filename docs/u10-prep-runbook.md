@@ -8,7 +8,8 @@ P8-U10-PREP / 기준 `6ea4a230` / 2026-10-14 / Codx.
 - U10 `reimport`는 D만 받는다. 주식 `venue=krx|nxt|unified`, 6자리 ASCII 영숫자 코드; 지수 `venue=index/krx`, 저장 코드 `001|101|301`. 필드 순서는 venue/period/code/start/target이다. **001→0001, 301→1001, 101→2001**이며 조사서의 101/301 매핑은 정정한다.
 - 주식은 한투 FHKST03010100·수정주가 0(`adjusted`), 지수는 FHKUP03500100(`provider_official`)이다. 지수에 주식 수정주가 옵션을 붙이지 않는다. 기존 혼합 LS/KIS/미귀속 행은 원본 그대로 보관하고, 원문 proof가 있는 행은 proof도 보존한다. 과거 출처를 추정해서 LS로 바꾸지 않는다.
 - 기존 날짜 전체와 target 날짜가 후보에 없으면 apply 불가다. 빈 원본·손상·proof 누락·깊이 부족을 전체 완료로 집계하지 않는다. D·분봉은 U30 대상이 아니다.
-- U30 신규 inspect는 정상 수집 형식 밖의 **기존 파일**과 새 수집 제외 코드 `008500`을 거부한다. 없는 파일의 과거 artifact/미수신 상태 조회 호환은 유지한다. 실행기 계획은 없는 파일도 지원 형식만 받는다. 제외된 파일은 입력 원장에 별도로 남겨 보존하며 전체 완료에서 빼버리지 않는다.
+- **F1 보존 수리**: 영숫자 종목 W/M/Y 는 옛 값 보존, 재확보 경로는 정비 이월. `0000D0` 등 문자가 포함된 6자리 종목은 요청 형식 지원만으로 기존 파일을 삭제하지 않는다. 신규 inspect와 이전 artifact의 apply 모두 거부하며, `reset recollection unsupported or unverified; original preserved: <좌표>`가 오류 응답 또는 application 결과와 서버 경고 로그에 남는다. 숫자 6자리 종목의 기존 동작(기존 제외 코드 `008500` 보호 포함)과 지수 경로는 유지한다. 숫자 형식도 실제 공급을 보증한다는 뜻은 아니며 새 재확보 증거 체계·설정은 추가하지 않는다.
+- U30 신규 inspect는 정상 수집 형식 밖의 **기존 파일**과 새 수집 제외 코드 `008500`을 거부한다. 없는 파일의 과거 artifact/미수신 상태 조회 호환은 유지한다. 실행기 계획은 없는 파일도 지원 형식만 받는다. 적용 때도 maintenance 잠금 안에서 같은 검사를 반복하므로 이전 버전 artifact로 `008500` 기존 파일을 삭제할 수 없다. 제외된 파일은 입력 원장에 별도로 남겨 보존하며 전체 완료에서 빼버리지 않는다.
 - 한투 엑셀 `kis_api_collection-20261004.xlsx`, 주식 기간 시트 B31~G31은 `FID_INPUT_ISCD`, `string`, 길이 12, 종목코드 예시다. 숫자만이라는 제한이 없어 WTS와 같은 6자리 ASCII 영숫자 검증으로 전달한다. 이것은 형식 지원 근거이며 **모든 영숫자·상장폐지·과거 NXT 코드의 실제 공급을 보증하지 않는다**. 운영 조회는 미실행이다. 지수 50건·주식 100건 한도는 날짜창 수집에 반영한다.
 
 ## 실행 전 고정할 입력
@@ -62,13 +63,21 @@ phase 순서:
 1. `drain`: gateway `POST /api/system/ops/candle-ingestion/collectors/drain`; `GET /api/system/ops/candle-ingestion/collectors/status`에서 `paused=true, drained=true`까지 기다린다. writers/inflight/maintenance가 실제 0/0/false인지 확인한다. 응답은 관측 UTC를 포함한다. 요청 취소는 작업 취소가 아니다.
 2. `run`: 각 묶음의 challenge→inspect→GET→현재 hash 고정→새 challenge→apply→GET 정산을 **직렬** 수행한다. 한 작업도 성공 근거 없이 다음 묶음으로 넘어가지 않는다. U10 300초 시한 종료만 같은 run으로 새 inspect를 발주하며, 호출 상한·no_progress·파싱·원문 오류·날짜 누락·ineligible은 중단한다. 재개 후 calls 증가가 없으면 중단한다. action별 6회/분을 위해 10.1초 간격을 둔다.
 3. U30 전체 reset 묶음이 settled인 뒤 `receive`: admission을 resume하고 **입력의 정확한 좌표마다** E-CTL registration을 전송한다. 따라서 카탈로그 밖 좌표도 등록 경로는 생기지만 실제 공급·완료는 별도다. 별도 전체 backfill을 중복 발주하지 않는다. 등록 응답(duplicate 포함)은 요청 ID 기록이며 coverage 완료가 아니다. 이 phase는 등록 발주까지만 담당한다.
-4. U10 뒤 `resume`: 모든 묶음의 applied/settled 수를 GET 재확인한 뒤 latch를 연다. E-CTL pending wake가 재개된다. 원래 paused 상태였던 개별 E-CTL 요청을 임의로 resume하지 않는다. 국장 updater/backfill은 사전 기록한 venue/period/throttle 인자로 기존 `POST /api/candles/update/start`, `POST /api/candles/backfill/start`를 명시적으로 다시 실행한다. backfill은 `force=false`; 완료 키/페이지 예산은 초기화하지 않는다. 자동 시각을 기다릴 수도 있으나 그동안 실행 중이라고 보고하지 않는다.
+4. `resume`: 수집기 latch를 여는 독립 동작이다. 정상 완료 뒤에는 applied/settled 수를 GET으로 별도 확인한다. 취소/실패로 run이 없거나 미완료여도 아래 중단 탈출 절차로 resume할 수 있으며, 이것을 U10/U30 성공으로 표시하지 않는다. E-CTL pending wake가 재개된다. 원래 paused 상태였던 개별 E-CTL 요청을 임의로 resume하지 않는다. 국장 updater/backfill은 사전 기록한 venue/period/throttle 인자로 기존 `POST /api/candles/update/start`, `POST /api/candles/backfill/start`를 명시적으로 다시 실행한다. backfill은 `force=false`; 완료 키/페이지 예산은 초기화하지 않는다. 자동 시각을 기다릴 수도 있으나 그동안 실행 중이라고 보고하지 않는다.
 5. 수신 후 run별 GET `unreceived_count=0`, KIS 출처/기간 첫날 라벨/닫힌 버킷/깊이/달력·원장 증거, D 새 basis_mismatch 재발 여부를 확인한다. 실패/무자료/미지원은 따로 판정한다. U30 receiving=0은 이 추가 출고 검사를 대신하지 않는다.
 6. **출고 검수 후** `release --release-reviewed`, GET 확인 후 `cleanup --release-reviewed`. 모든 run이 수신/정산/출고조건을 충족했는지 먼저 확인한다. 실행기는 미수신 동의를 자동 생성하지 않는다. 명시적인 미수신 예외 승인/acknowledge는 원인 확인 후 기존 운영 API 절차로 처리하고 근거를 남긴다. U10에는 HTTP cleanup이 없다.
 
 새 POST 직전 pending intent·challenge·idempotency identity를 fsync한다. 동일 state의 파일 잠금이 실행기 중복 기동을 막는다. 고정 입력을 바꾸면 재개를 거부한다. 통신 결과 불명이면 **같은 phase/입력/state**로 재실행하여 같은 identity로 재조회/재전송한다. 새 state로 다시 시작하지 않는다. 재개 때는 60초 TTL이 지난 challenge를 재사용하지 않고 같은 intent/idempotency key에 새 challenge를 발급한다. 서버의 기존 durable ledger가 중복 전달을 정산한다. 정산 충돌은 자동 acknowledge하지 않는다.
 
 상태 파일은 bundle ID, run 목록, artifact hash, 좌표, pending action, 시각별 calls 누적/관측 간 delta, settled 수, 등록 ID를 보존한다. 오래된 파일은 현재 실행 생존 증거가 아니다. 이 실행기는 전경 도구이며 대화 밖 감시 서비스/자동 재시작을 설치하지 않았다. 시간 초과·Ctrl-C·건강 중단 시 이미 발주한 inspect/apply는 서버에서 계속될 수 있다. GET으로 생존/정산을 확인하고 추가 발주만 멈춘다. 필요하면 collector drain을 별도 실행하고 실제 drain을 기다린다.
+
+### 중단 후 수집기 다시 켜기
+
+drain 직후 취소(run ID 없음), inspect/apply 실패, receive/release/cleanup 중단 모두 **같은 입력·state로 `resume --execute`**를 실행한다. 위 공통 인증·최신 health·디스크/유량 인자를 그대로 사용한다. 건강 중단의 원인을 해결하고 실제 관측을 갱신하며 정상값을 꾸미지 않는다. 실행기는 run_id나 전체 settled를 요구하지 않고, 미완료 run·pending apply·보관·오류 기록을 그대로 보존한다. `receive`와 달리 등록·apply·cleanup을 실행하지 않는다.
+
+drain 응답이 끊겨 `collector_pending=drain`이면 같은 identity로 그 전달부터 정산한 뒤 새 resume을 요청한다. resume 응답 실패는 같은 phase로 재시도한다. gateway는 성공 기록이 없는 identity를 GET으로 확인하고 목표 latch 상태가 아니면 같은 action을 다시 전달한다. 성공한 identity의 재전달은 조회만 한다. 이후 새 drain을 수행한 경우 새 resume identity를 써야 하므로 이전 성공 기록을 지우거나 예전 HTTP 요청을 임의 재사용하지 않는다.
+
+core가 `collectors_not_drained`로 거부하면 inspect/apply 및 writer의 실제 종료를 확인하고 같은 `resume`을 재시도한다. latch를 강제로 삭제하거나 미정산 receipt를 지우지 않는다. 재개 후 collector GET의 `paused=false`를 확인한다. 실패 좌표의 WAL/원장/receipt 문제는 기존 좌표 보호와 별도 원인 확인·정산 절차로 처리하며, latch가 열렸다고 실패 작업을 완료로 바꾸지 않는다. core/gateway 자체가 내려갔으면 서비스 복구 후 같은 state로 재시도한다.
 
 ## 보관 묶음과 되돌리기
 
@@ -80,6 +89,8 @@ HTTP rollback/restore는 현재 없다. `acknowledge`는 기존 WAL과 intent의
 
 - U30: `data-kis-reimport/period-reset/<run_id>/manifest.json`, `shared.json`, 좌표별 `canonical.csv`, `retired.wal`, `ledger.json`; 별도 root의 `candle-ingestion/period-reset/runs/` artifact/receipt와 coordinates 상태도 포함.
 - U10: `<run_id>/originals`, response/provider/row proofs, manifest, comparison, `applications/<index>/canonical.csv`와 원본 proof, receipt, settlement. 원본/후보/WAL binding을 함께 보존.
+
+**되돌리기 실효성 리허설은 미실행·미확인이다.** collector latch만으로 전체 writer 정지를 입증하지 않는다. 외부 writer·별도 bind까지 포함한 전체 writer 정지와 일관 snapshot 확보가 아래 복구 절차의 전제다.
 
 최소 정식 복구 절차(이번에 실행하지 않음):
 

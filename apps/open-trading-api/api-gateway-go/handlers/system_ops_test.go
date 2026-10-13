@@ -374,6 +374,48 @@ func TestSystemOpsPeriodResetBindingAuthorizationAndActions(t *testing.T) {
 	}
 }
 
+func TestU10F1ResumeRetriesUndeliveredIntentWithSameKey(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var posts atomic.Int32
+	var paused atomic.Bool
+	paused.Store(true)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if r.URL.Path != "/internal/candles/collectors/resume" {
+				t.Error("wrong action")
+			}
+			if posts.Add(1) == 1 {
+				// The proxy failed before core received the first resume.
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			paused.Store(false)
+		}
+		fmt.Fprintf(w, `{"paused":%t,"drained":%t}`, paused.Load(), paused.Load())
+	}))
+	defer upstream.Close()
+	app := systemOpsTestApp(control, &Deps{RustEngine: upstream.URL})
+	binding := OperatorBinding{OperationClass: "ingestion_collectors_resume", Scope: OperatorScope{RequestID: "collectors"}, IdempotencyKey: "u10-f1-resume"}
+	body := operatorActionBody{Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey}
+	url := "/api/system/ops/candle-ingestion/collectors/resume"
+	body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+	response, _ := operatorJSONRequest(t, app, http.MethodPost, url, body, "")
+	if response.StatusCode != http.StatusServiceUnavailable || !paused.Load() {
+		t.Fatal("first delivery must fail before opening latch")
+	}
+	for i := 0; i < 2; i++ {
+		body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+		response, result := operatorJSONRequest(t, app, http.MethodPost, url, body, "")
+		if response.StatusCode != http.StatusOK || result["paused"] != false {
+			t.Fatalf("same-key resume stuck: %v", result)
+		}
+	}
+	if posts.Load() != 2 {
+		t.Fatal("retry must deliver once; successful replay must only read")
+	}
+}
+
 func TestU10CollectorsRequireBoundChallengeAndReplayOnlyReads(t *testing.T) {
 	control, _ := newTestOperatorControl(t)
 	var posts atomic.Int32

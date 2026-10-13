@@ -538,15 +538,29 @@ func controlCandleCollectors(d *Deps) fiber.Handler {
 		}
 		method, suffix := http.MethodPost, action
 		if replay != nil {
+			requestID = replay.RequestID
 			method, suffix = http.MethodGet, "status"
 		}
 		status, response, err := callCoordinateRetryRust(c.Context(), method, strings.TrimRight(d.RustEngine, "/")+"/internal/candles/collectors/"+suffix, nil)
+		// An intent or failed result does not prove delivery to core. Observe
+		// first, then retry the same authorized action if its latch is still unmet.
+		if replay != nil && replay.ResultClass != "success" && err == nil && status >= 200 && status < 300 {
+			var observed struct {
+				Paused *bool `json:"paused"`
+			}
+			if json.Unmarshal(response, &observed) == nil && observed.Paused != nil && *observed.Paused != (action == "drain") {
+				status, response, err = callCoordinateRetryRust(c.Context(), http.MethodPost, strings.TrimRight(d.RustEngine, "/")+"/internal/candles/collectors/"+action, nil)
+			}
+		}
 		if err != nil {
 			return operatorErrorWithRequest(c, fiber.StatusConflict, "operation_outcome_unknown", "idempotency", "collector outcome unknown; read status", true, requestID)
 		}
-		if replay == nil {
+		if replay == nil || replay.Phase == "intent" || (replay.ResultClass != "success" && status >= 200 && status < 300) {
 			result := "success"
-			if status < 200 || status >= 300 {
+			var observed struct {
+				Paused *bool `json:"paused"`
+			}
+			if status < 200 || status >= 300 || json.Unmarshal(response, &observed) != nil || observed.Paused == nil || *observed.Paused != (action == "drain") {
 				result = "upstream_failure"
 			}
 			if err := d.Operator.RecordLedgerResult(operatorPrincipalFrom(c), binding, body.ChallengeID, requestID, result); err != nil {

@@ -86,15 +86,7 @@ fn inspect(root: &str, id: &str, coordinates: &[String]) -> Result<Value> {
         let mut fixed = BTreeMap::new();
         for c in coordinates {
             validate_coordinate(c)?;
-            let parts: Vec<_> = c.split('/').collect();
-            let code = parts.last().unwrap().trim_end_matches(".csv");
-            let supported = if parts[1] == "index" {
-                crate::candle_ingestion_fetch::kis_index_code(code).is_ok()
-            } else {
-                code.len() == 6 && code.bytes().all(|b| b.is_ascii_alphanumeric())
-                    && !crate::candle_store::is_ingestion_excluded(code)
-            };
-            anyhow::ensure!(supported || !Path::new(root).join(c).try_exists()?, "reset recollection unsupported; original preserved: {c}");
+            ensure_recollection_supported(root, c)?;
             if let Some(r) = read_reset(root, c)? {
                 anyhow::bail!(
                     "coordinate already reset by execution {}; retry that same execution ID",
@@ -125,6 +117,25 @@ fn inspect(root: &str, id: &str, coordinates: &[String]) -> Result<Value> {
         )?;
         status(root, id)
     })
+}
+pub(super) fn ensure_recollection_supported(root: &str, c: &str) -> Result<()> {
+    validate_coordinate(c)?;
+    let parts: Vec<_> = c.split('/').collect();
+    let code = parts.last().unwrap().trim_end_matches(".csv");
+    let supported = if parts[1] == "index" {
+        crate::candle_ingestion_fetch::kis_index_code(code).is_ok()
+    } else {
+        // Alphanumeric request syntax alone does not prove recollection.
+        // Preserve those existing files; retain the established numeric path.
+        code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
+            && !crate::candle_store::is_ingestion_excluded(code)
+    };
+    if !supported && Path::new(root).join(c).try_exists()? {
+        let reason = format!("reset recollection unsupported or unverified; original preserved: {c}");
+        tracing::warn!(coordinate = %c, reason = %reason, "period reset refused");
+        anyhow::bail!(reason);
+    }
+    Ok(())
 }
 fn ensure_not_cleaned(root: &str, id: &str) -> Result<()> {
     anyhow::ensure!(!run(root, id).join("cleanup-result.json").exists(),
@@ -382,6 +393,80 @@ pub(crate) async fn get_handler(
 mod tests {
     use super::*;
     const C: &str = "candle-store/krx/W/005930.csv";
+    #[tokio::test]
+    async fn u10_f1_alphanumeric_original_preserved_with_failure_result() {
+        let (root, _owner) = super::super::tests::fixture();
+        let state = crate::candle_store::update_checkpoint_tests::fixture_engine(&root, None);
+        let coordinate = "candle-store/nxt/W/0000D0.csv";
+        let path = Path::new(&root).join(coordinate);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let before = fs::read(Path::new(&root).join(C)).unwrap();
+        fs::write(&path, &before).unwrap();
+        let request = |value: Value| {
+            let intent_json = value.to_string();
+            Request {
+                scope_ref: format!("reset1:{}", crate::candle_csv::sha(intent_json.as_bytes())),
+                intent_json,
+                operation_digest: "a".repeat(64),
+            }
+        };
+        let (code, Json(rejected)) = post_handler(
+            State(state.clone()), HttpPath("inspect".into()),
+            Json(request(json!({"run_id":"alpha-new","artifact_sha256":"","coordinates":[coordinate]}))),
+        ).await.unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        let reason = rejected["error"].as_str().unwrap();
+        assert!(reason.contains("unverified; original preserved"));
+        assert!(reason.contains(coordinate));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!run(&root, "alpha-new").join("artifact.json").exists());
+        // An old artifact with a matching original hash must receive the same protection.
+        let a = Artifact { run_id: "alpha-old".into(), canonical_root: root.clone(),
+            coordinates: BTreeMap::from([(coordinate.into(), hash(&path).unwrap())]) };
+        let artifact_path = run(&root, &a.run_id).join("artifact.json");
+        write(&artifact_path, &a).unwrap();
+        let digest = crate::candle_csv::sha(&fs::read(artifact_path).unwrap());
+        let Json(accepted) = post_handler(State(state), HttpPath("apply".into()),
+            Json(request(json!({"run_id":a.run_id,"artifact_sha256":digest,"coordinates":[]}))),
+        ).await.unwrap();
+        assert_eq!(accepted["application"], "accepted");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let report = status(&root, &a.run_id).unwrap();
+                if report["application_result"]["application"] == "failed" {
+                    assert_eq!(report["application_result"]["error"], reason);
+                    println!("preservation result: {}", report["application_result"]);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(read_reset(&root, coordinate).unwrap().is_none());
+        assert!(!bundle_root(&root).unwrap().join(&a.run_id).exists());
+        super::super::tests::cleanup(&root);
+    }
+    #[test]
+    fn u10_f1_old_artifact_cannot_delete_excluded_original() {
+        let (root, _owner) = super::super::tests::fixture();
+        let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
+        let coordinate = "candle-store/krx/W/008500.csv";
+        let path = Path::new(&root).join(coordinate);
+        let before = fs::read(Path::new(&root).join(C)).unwrap();
+        fs::write(&path, &before).unwrap();
+        // Exact old artifact shape, including the unchanged original hash.
+        let a = Artifact { run_id: "old-excluded".into(), canonical_root: root.clone(),
+            coordinates: BTreeMap::from([(coordinate.into(), hash(&path).unwrap())]) };
+        let artifact_path = run(&root, &a.run_id).join("artifact.json");
+        write(&artifact_path, &a).unwrap();
+        let digest = crate::candle_csv::sha(&fs::read(artifact_path).unwrap());
+        let error = apply(&root, &a.run_id, &digest, &service).unwrap_err();
+        assert!(error.to_string().contains("original preserved"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(read_reset(&root, coordinate).unwrap().is_none());
+        assert!(!bundle_root(&root).unwrap().join(&a.run_id).exists());
+        super::super::tests::cleanup(&root);
+    }
     #[test]
     fn period_reset_u28e_f2_cleaned_unapplied_run_rejects_apply() {
         let (root, _owner) = super::super::tests::fixture();

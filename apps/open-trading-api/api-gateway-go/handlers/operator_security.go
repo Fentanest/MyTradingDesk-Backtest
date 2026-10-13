@@ -554,7 +554,11 @@ func (o *OperatorControl) RecordLedgerResult(
 		return o.ledgerErr
 	}
 	existing, ok := o.idempotency[key]
-	if !ok || existing.RequestID != requestID || existing.Phase != "intent" {
+	// Collector latch retries may confirm success after an upstream failure.
+	// Other operations retain their one-result contract.
+	collectorRecovery := oneOf(binding.OperationClass, "ingestion_collectors_drain", "ingestion_collectors_resume") &&
+		existing.Phase == "result" && existing.ResultClass == "upstream_failure" && resultClass == "success"
+	if !ok || existing.RequestID != requestID || (existing.Phase != "intent" && !collectorRecovery) {
 		return errors.New("operator result has no matching durable intent")
 	}
 	if err := o.appendLedgerUnlocked(now, event); err != nil {

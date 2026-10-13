@@ -87,6 +87,39 @@ def server(fail_apply=False, eligible=True):
 
 
 class U10PrepTests(unittest.TestCase):
+    def test_resume_after_cancelled_drain_or_failed_run(self):
+        with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
+            source, state = Path(directory)/'input.json', Path(directory)/'state.json'
+            source.write_text(json.dumps(dict(family='reimport', coordinates=[coordinate()])))
+            planned = u.plan(json.loads(source.read_text()))
+            runner = u.Runner(state, planned, u.HTTP(base, None), lambda:None)
+            runner.collector('drain')
+            args = ['u10-prep.py', 'resume', '--input', str(source), '--state', str(state),
+                    '--gateway', base, '--auth-config', str(Path(directory)/'auth'), '--execute',
+                    '--health-file', str(Path(directory)/'health'), '--disk-path', directory,
+                    '--min-free-bytes', '1', '--max-rps', '1']
+            Path(args[args.index('--auth-config')+1]).touch(mode=0o600)
+            for failed in (False, True):
+                if failed:
+                    runner = u.Runner(state, planned, u.HTTP(base, None), lambda:None)
+                    runner.collector('drain')
+                    runner.state['batches'][0].update(run_id='failed-run', settled=False)
+                    runner.state['pending'] = dict(action='apply', batch=0, intent={'run_id':'failed-run'})
+                    # Drain response lost: preserve and resolve its identity first.
+                    runner.state['collector_pending'] = dict(action='drain', binding=dict(
+                        operation_class='ingestion_collectors_drain', scope={'request_id':'collectors'},
+                        idempotency_key='cancelled-drain'))
+                    runner.persist()
+                before = json.loads(state.read_text())
+                with patch('sys.argv', args), patch.object(u, 'health'):
+                    u.main()
+                after = json.loads(state.read_text())
+                self.assertIsNone(after['collector_pending'])
+                self.assertEqual(after['batches'], before['batches'])
+                self.assertEqual(after['pending'], before['pending'])
+                self.assertFalse(after['events'][-1]['status']['paused'])
+            self.assertFalse(any('/reimport/' in p for _, p, _ in trace))
+
     def test_split_caps_and_exclusions(self):
         planned = u.plan(dict(family='reimport', coordinates=[coordinate(f'{i:06}') for i in range(513)]))
         self.assertEqual(sum(len(b['coordinates']) for b in planned['batches']), 513)

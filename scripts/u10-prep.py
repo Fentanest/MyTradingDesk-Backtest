@@ -196,6 +196,13 @@ class Runner:
     def get(self, batch):
         return self.gateway.request("GET", "/api/system/ops/candle-ingestion/" + self.family + "/" + batch["run_id"])
 
+    def resume(self):
+        # Resolve an interrupted drain delivery before opening the latch. Run
+        # completion is independent: core still rejects active maintenance/writers.
+        if (self.state.get("collector_pending") or {}).get("action") == "drain":
+            self.collector("drain")
+        return self.collector("resume")
+
     def action(self, i, action, intent):
         self.guard()
         if action in ("inspect", "apply") and not self.state.get("pending"):
@@ -397,10 +404,7 @@ def main():
         elif args.phase == "receive": runner.receive()
         elif args.phase in ("release", "cleanup"): runner.release(args.phase == "cleanup")
         else:
-            if args.phase == "resume":
-                for batch in runner.state["batches"]:
-                    runner.verify_settlement(batch, runner.get(batch))
-            result = runner.collector(args.phase)
+            result = runner.resume() if args.phase == "resume" else runner.collector(args.phase)
             runner.event(args.phase, status=result)
             if args.phase == "drain":
                 deadline = time.monotonic() + 900

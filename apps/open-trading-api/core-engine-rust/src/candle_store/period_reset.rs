@@ -191,6 +191,11 @@ pub(crate) fn reset_bound_steps_live(
         // any deletion. A retry binds to the original receipt, never new KIS rows.
         for c in &coordinates {
             let prior = read_reset(root, c)?;
+            // Revalidate old operator artifacts under maintenance admission,
+            // before any coordinate is copied/deleted. Settled retries are no-ops.
+            if service.is_some() && !prior.as_ref().is_some_and(|r| r.stage == Stage::Settled) {
+                operator::ensure_recollection_supported(root, c)?;
+            }
             if let Some(r) = &prior {
                 anyhow::ensure!(r.execution_id == execution_id,
                     "coordinate already reset by execution {}; retry that same execution ID", r.execution_id);
