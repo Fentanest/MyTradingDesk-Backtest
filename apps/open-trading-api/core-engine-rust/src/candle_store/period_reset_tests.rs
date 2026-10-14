@@ -42,6 +42,129 @@ fn kis_rows(root: &str) -> Vec<crate::candle_csv::Row> {
 }
 
 #[test]
+fn u30_followup_intent_snapshot_reads_only_its_metadata_page() {
+    use crate::series_ledger_store::paths::READ_TRACE;
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let path = Path::new(&root).join(C);
+    let wal = crate::candle_wal::wal_path(&root, C);
+    let r = Reset { execution_id: "snapshot-scope".into(), coordinate: C.into(),
+        old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
+        stage: Stage::Intent, receiving: true };
+    save(&root, &r).unwrap();
+    let error = reset_steps(&root, &r.execution_id, &[C.into()], |stage| {
+        if stage == "intent" { READ_TRACE.with(|reads| reads.borrow_mut().clear()); }
+        anyhow::ensure!(stage != "before_delete", "scope stop before deletion");
+        Ok(())
+    }).unwrap_err();
+    assert_eq!(error.to_string(), "scope stop before deletion");
+    let pages: Vec<_> = READ_TRACE.with(|reads| reads.borrow().iter()
+        .filter(|p| p.contains("/pages/")).cloned().collect());
+    assert_eq!(pages.len(), 1, "a one-coordinate snapshot must not scan the full listing");
+    assert_eq!(hash(&path).unwrap(), r.old_sha);
+    assert_eq!(hash(&wal).unwrap(), r.wal_sha);
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Copied);
+    let saved = bundle_root(&root).unwrap().join(&r.execution_id)
+        .join(crate::candle_csv::sha(C.as_bytes())).join("ledger.json");
+    let snapshot: Value = serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
+    assert_eq!(snapshot["logical"], serde_json::to_value(logical.series.iter()
+        .find(|s| s.store_ref == C).unwrap()).unwrap());
+    cleanup(&root);
+}
+
+#[test]
+fn u30_followup_real_v2_snapshot_retries_only_transient_busy() {
+    use crate::series_ledger_store::{ErrorKind, StoreError};
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let path = Path::new(&root).join(C);
+    let wal = crate::candle_wal::wal_path(&root, C);
+    let mut r = Reset { execution_id: "bounded-busy".into(), coordinate: C.into(),
+        old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
+        stage: Stage::Intent, receiving: true };
+    save(&root, &r).unwrap();
+    let maintenance = collection_gate::maintenance(&root).unwrap();
+    maintenance.sync_scope(|| {
+        let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+        assert!(matches!(permit, RuntimeWritePermit::New(_)));
+        let foreign = owner.parse.lock().unwrap();
+        let mut attempts = 0;
+        let error = retry_snapshot(|| {
+            attempts += 1;
+            read_snapshot(&root, C, &permit)
+        }).unwrap_err();
+        assert_eq!(attempts, 4);
+        assert_eq!(error.downcast_ref::<StoreError>().unwrap().kind, ErrorKind::GenerationBusy);
+        drop(foreign);
+        let mut foreign = Some(owner.parse.lock().unwrap());
+        attempts = 0;
+        // Release after a real failed read, not a wall-clock sleep or a fake
+        // Busy result. Exercise the exact retry/read pair used by settle.
+        let snapshot = retry_snapshot(|| {
+            attempts += 1;
+            let result = read_snapshot(&root, C, &permit);
+            if attempts == 1 {
+                assert_eq!(result.as_ref().unwrap_err().downcast_ref::<StoreError>().unwrap().kind,
+                    ErrorKind::GenerationBusy);
+                drop(foreign.take());
+            }
+            result
+        }).unwrap().unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(snapshot["logical"]["store_ref"], C);
+        assert_eq!(hash(&path).unwrap(), r.old_sha);
+        assert_eq!(hash(&wal).unwrap(), r.wal_sha);
+        assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Intent);
+        settle(&root, &mut r, &permit, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(r.stage, Stage::Settled);
+    });
+    drop(maintenance);
+    cleanup(&root);
+}
+
+#[test]
+fn u30_followup_snapshot_absence_and_authority_errors_are_not_busy() {
+    use crate::series_ledger_store::{paths, ErrorKind, StoreError};
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+    assert!(matches!(permit, RuntimeWritePermit::New(_)));
+    assert!(read_snapshot(&root, "candle-store/krx/W/000660.csv", &permit).unwrap().is_none());
+    let view = owner.try_read_view().unwrap();
+    let bucket = usize::from_str_radix(&crate::candle_csv::sha(C.as_bytes())[..2], 16).unwrap();
+    let page_ref = view.root().unwrap().pages[bucket].path.clone();
+    drop(view);
+    let namespace = Path::new(&root).join(paths::NAMESPACE);
+    // Actual read fault, target-page digest mismatch and owner mismatch are
+    // terminal on the first attempt. None may be treated as absent metadata.
+    for (file, fault, kind) in [
+        (page_ref.as_str(), true, ErrorKind::StorageUnavailable),
+        (page_ref.as_str(), false, ErrorKind::InvalidFormat),
+        ("OWNER.json", false, ErrorKind::OwnerMismatch),
+    ] {
+        let path = namespace.join(file);
+        let before = fs::read(&path).unwrap();
+        if fault {
+            paths::READ_FAULT.with(|f| *f.borrow_mut() = Some((file.into(), libc::EIO)));
+        } else {
+            let mut altered = before.clone(); altered.push(b' ');
+            fs::write(&path, altered).unwrap();
+        }
+        let mut attempts = 0;
+        let result = retry_snapshot(|| { attempts += 1; read_snapshot(&root, C, &permit) });
+        paths::READ_FAULT.with(|f| *f.borrow_mut() = None);
+        if !fault { fs::write(&path, before).unwrap(); }
+        assert_eq!(attempts, 1);
+        assert_eq!(result.unwrap_err().downcast_ref::<StoreError>().unwrap().kind, kind);
+    }
+    assert!(read_snapshot(&root, C, &permit).unwrap().is_some());
+    cleanup(&root);
+}
+
+#[test]
 fn u30_runtime_v2_intent_snapshot_and_retry() {
     let (root, owner) = fixture();
     let logical = owner.try_read_view().unwrap().legacy_full().unwrap();

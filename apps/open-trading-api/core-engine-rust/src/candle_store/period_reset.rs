@@ -325,6 +325,44 @@ fn remove(path: &Path) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
+// Same bounded GenerationBusy policy as the v2 writer: four attempts with
+// 5/10/20 ms backoff. Only snapshot reads repeat; no copy, receipt or deletion.
+fn retry_snapshot<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    for retry in 0..4 {
+        match attempt() {
+            Err(error) if retry < 3 && error.downcast_ref::<crate::series_ledger_store::StoreError>()
+                .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy) => {
+                std::thread::sleep(std::time::Duration::from_millis(5 << retry));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+fn read_snapshot(root: &str, coordinate: &str, permit: &RuntimeWritePermit) -> Result<Option<Value>> {
+    permit.check_coordinate(Path::new(root), coordinate)?;
+    let owner = crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
+    // WAL preparation may have published metadata after permit acquisition.
+    // Keep a fresh validated snapshot rather than infer absence from its old view.
+    let view = owner.try_read_view()?;
+    Ok(match view.selection() {
+        crate::series_ledger_store::StoreSelection::Legacy => Some(serde_json::to_value(
+            view.legacy_full()?.series.into_iter().find(|s| s.store_ref == coordinate),
+        )?),
+        crate::series_ledger_store::StoreSelection::New => {
+            // The existing coordinate reader validates this bucket's digest,
+            // epoch, identity and payload binding. No all-market listing needed.
+            if view.metadata_entry(coordinate)?.is_some() {
+                Some(serde_json::to_value(view.coordinate(coordinate)?.envelope)?)
+            } else {
+                None
+            }
+        }
+        crate::series_ledger_store::StoreSelection::NoStore => None,
+    })
+}
+
 fn settle(
     root: &str,
     r: &mut Reset,
@@ -341,38 +379,7 @@ fn settle(
         step("intent")?;
         copy(root, r, &path, "canonical.csv", r.old_sha.as_deref(), step)?;
         copy(root, r, &wal, "retired.wal", r.wal_sha.as_deref(), step)?;
-        let owner = crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
-        let view = owner.try_read_view()?;
-        let snapshot = match view.selection() {
-            crate::series_ledger_store::StoreSelection::Legacy => Some(serde_json::to_value(
-                view.legacy_full()?
-                    .series
-                    .into_iter()
-                    .find(|s| s.store_ref == r.coordinate),
-            )?),
-            crate::series_ledger_store::StoreSelection::New => {
-                if view.listing("kr")?.entries().iter().any(|e| {
-                    let parts: Vec<_> = r.coordinate.split('/').collect();
-                    e.venue == "krx"
-                        && e.asset == "index_kr"
-                        && parts.len() == 5
-                        && e.timeframe == parts[3]
-                        && format!("{}.csv", e.symbol) == parts[4]
-                        || parts.len() == 4
-                            && e.asset == "equity_kr"
-                            && e.venue == parts[1]
-                            && e.timeframe == parts[2]
-                            && format!("{}.csv", e.symbol) == parts[3]
-                }) {
-                    Some(serde_json::to_value(
-                        view.coordinate(&r.coordinate)?.envelope,
-                    )?)
-                } else {
-                    None
-                }
-            }
-            crate::series_ledger_store::StoreSelection::NoStore => None,
-        };
+        let snapshot = retry_snapshot(|| read_snapshot(root, &r.coordinate, permit))?;
         let snapshot_path = bundle_root(root)?
             .join(&r.execution_id)
             .join(crate::candle_csv::sha(r.coordinate.as_bytes()))
