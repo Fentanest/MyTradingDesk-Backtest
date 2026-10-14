@@ -180,11 +180,36 @@ impl<C: Calendar> ExpectationEngine<C> {
                 date = date.succ_opt().context("date overflow")?;
             }
             if !all_closed {
-                let Some((first, _)) = opens.first() else {
+                let Some(first) = opens.first().map(|(d, _)| *d) else {
                     return Ok(unavailable("period_not_started".into(), proofs));
                 };
-                let (last, last_day) = opens.last().expect("nonempty open dates");
-                let settlement_at = self.settlement(last_day, *last, session, timeframe)?;
+                let (last, last_day) = opens.last_mut().expect("nonempty open dates");
+                // Only the actual last trading date needs a verified selected
+                // session end. Earlier date-only entries are sufficient for W/M/Y.
+                last_day.settlement_entries.clear();
+                for e in last_day.entries.iter().filter(|e| e.state.is_open()) {
+                    let schedule = self.calendar.settlement_entry(e)?;
+                    if schedule.market != e.market
+                        || schedule.venue != e.venue
+                        || schedule.date != e.date
+                        || !schedule.state.is_open()
+                    {
+                        return Ok(unavailable("calendar_coordinate_mismatch".into(), proofs));
+                    }
+                    if !crate::official_calendar::tagged(&schedule) {
+                        if let Err(error) =
+                            crate::calendar_rules::validate_live_entry(&self.contract, &schedule)
+                        {
+                            return Ok(unavailable(error.to_string(), proofs));
+                        }
+                    }
+                    last_day.settlement_entries.push(schedule);
+                }
+                let settlement_at = match self.settlement(last_day, *last, session, timeframe) {
+                    Ok(at) => at,
+                    Err(error) => return Ok(unavailable(error.to_string(), proofs)),
+                };
+                proofs.extend(last_day.proofs());
                 let state = if future_unsettled || range.as_of.timestamp() < settlement_at {
                     PeriodState::Forming
                 } else {
@@ -217,7 +242,7 @@ impl<C: Calendar> ExpectationEngine<C> {
                     .and_utc()
                     .timestamp(),
                     label: timeframe.label(start),
-                    first_trading_date: *first,
+                    first_trading_date: first,
                     last_trading_date: *last,
                     state,
                     forming_reason,
@@ -268,7 +293,11 @@ impl<C: Calendar> ExpectationEngine<C> {
                         .context("no active settlement window")
                 };
                 let ordinary_close = close(&self.contract.axes[axis])?;
-                let effective_close = close(&self.effective_windows(e)?)?;
+                let effective_close = if crate::official_calendar::tagged(e) {
+                    crate::official_calendar::close(e)?
+                } else {
+                    close(&self.effective_windows(e)?)?
+                };
                 // Preserve N1/N0's existing daily settlement lag. Shift its close
                 // with the date override; never take a closed UN component's time.
                 // US official OHLCV is regular-only, but existing finality waits for

@@ -136,6 +136,7 @@ fn write_test_market_calendar(root: &Path) {
                     state: CalendarState::ConfirmedOpen,
                     source: "test-fixture".into(),
                     proof: CalendarProof {
+                        official: None,
                         proof_id: format!("test-calendar:{market}:{venue}:{date}"),
                         kind: "test-fixture".into(),
                         provider_record_refs: vec![],

@@ -419,6 +419,9 @@ impl<C: Calendar> ExpectationEngine<C> {
     }
 
     fn effective_windows(&self, entry: &MarketCalendarEntry) -> Result<Vec<Window>> {
+        if crate::official_calendar::tagged(entry) {
+            return crate::official_calendar::windows(entry, &self.contract);
+        }
         let axis = if entry.market == "us" {
             "us"
         } else {

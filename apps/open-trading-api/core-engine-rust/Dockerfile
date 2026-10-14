@@ -43,6 +43,9 @@ COPY --from=builder /usr/src/app/target/release/core-engine-rust .
 COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json /app/contracts/
 COPY contracts/temporary-order-policy.json /app/contracts/temporary-order-policy.json
 COPY contracts/candle-slot-fixtures.json /app/contracts/
+# C2 native official replay: reviewed semantics plus the bound wire schema.
+COPY contracts/official-calendar-v1.schema.json /app/contracts/
+COPY contracts/fixtures/official-calendar/catalog.json contracts/fixtures/official-calendar/source-manifest.json /app/contracts/fixtures/official-calendar/
 COPY contracts/intraday-evidence-v1.schema.json contracts/generated/intraday-evidence-policy-v1.json /app/contracts/
 COPY contracts/index-observation-v1.schema.json /app/contracts/
 COPY docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint.sh

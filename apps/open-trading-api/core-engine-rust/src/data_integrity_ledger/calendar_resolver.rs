@@ -166,8 +166,20 @@ fn replay_holiday_evidence(
     writer: &str,
 ) -> Result<MarketCalendarEntry> {
     let weekend = weekend_rules::tagged(entry);
+    // Official agreement replay also retains pure legacy KR observations.
+    // Admission still comes from the exact bound CSV/provider/NXT raw below.
+    let kr_observation = entry.market == "kr"
+        && (entry.venue == "nxt"
+            || entry.venue == "krx"
+                && ["001", "101", "301"].iter().all(|s| {
+                    entry
+                        .proof
+                        .source_refs
+                        .contains(&format!("candle-store/index/krx/D/{s}.csv"))
+                }));
     if (!weekend
         && !kr_provider::tagged(entry)
+        && !kr_observation
         && (entry.market != "us" || entry.venue != "regular"))
         || !valid_yyyymmdd(&entry.date)
     {
@@ -354,11 +366,7 @@ fn replay_holiday_evidence(
                 direct,
             )
         } else {
-            (
-                CalendarState::Unverified,
-                "ls:unverified".into(),
-                direct,
-            )
+            (CalendarState::Unverified, "ls:unverified".into(), direct)
         };
         evidence.push(MarketCalendarEntry {
             state,
@@ -476,7 +484,9 @@ pub(super) fn validate_us_provider_raw(
     let raw = match replay_cache::read(root.join(&record.raw_response_ref)) {
         Ok(raw) => raw,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e).with_context(|| format!("read calendar raw {}", record.raw_response_ref)),
+        Err(e) => {
+            return Err(e).with_context(|| format!("read calendar raw {}", record.raw_response_ref))
+        }
     };
     Ok(sha256_hex(&raw) == record.response_hash && replay_us_record(provider, record, &raw))
 }

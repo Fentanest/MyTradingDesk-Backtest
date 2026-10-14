@@ -74,6 +74,15 @@ func cloneMarketLedger(source marketCalendarLedger) marketCalendarLedger {
 }
 
 func cloneMarketLedgerEntry(entry marketCalendarLedgerEntry) marketCalendarLedgerEntry {
+	if entry.Proof.Official != nil {
+		p := *entry.Proof.Official
+		p.Entry = oc(p.Entry)
+		if p.Observed != nil {
+			observed := cloneMarketLedgerEntry(*p.Observed)
+			p.Observed = &observed
+		}
+		entry.Proof.Official = &p
+	}
 	entry.Proof.ProviderRecordRefs = slices.Clone(entry.Proof.ProviderRecordRefs)
 	entry.Proof.RawResponseRefs = slices.Clone(entry.Proof.RawResponseRefs)
 	entry.Proof.RequestHashes = slices.Clone(entry.Proof.RequestHashes)

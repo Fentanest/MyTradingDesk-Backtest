@@ -14,6 +14,13 @@ mod candle_expectations {
     }
 }
 
+// Archived legacy readiness harness does not evaluate official inputs. The
+// C2 native consumer tests exercise that path with real source replay.
+mod official_calendar {
+    pub fn readiness(_: &std::path::Path) -> serde_json::Value {
+        serde_json::json!({"status":"harness-not-evaluated"})
+    }
+}
 mod calendar_contract;
 
 fn main() {

@@ -126,15 +126,16 @@ type marketCalendarLedger struct {
 }
 
 type marketCalendarProof struct {
-	ProofID            string   `json:"proof_id"`
-	Kind               string   `json:"kind"`
-	ProviderRecordRefs []string `json:"provider_record_refs"`
-	RawResponseRefs    []string `json:"raw_response_refs"`
-	RequestHashes      []string `json:"request_hashes"`
-	ResponseHashes     []string `json:"response_hashes"`
-	EndProofs          []string `json:"end_proofs"`
-	SourceRefs         []string `json:"source_refs"`
-	SourceRowHashes    []string `json:"source_row_hashes"`
+	Official           *officialEvidence `json:"official,omitempty"`
+	ProofID            string            `json:"proof_id"`
+	Kind               string            `json:"kind"`
+	ProviderRecordRefs []string          `json:"provider_record_refs"`
+	RawResponseRefs    []string          `json:"raw_response_refs"`
+	RequestHashes      []string          `json:"request_hashes"`
+	ResponseHashes     []string          `json:"response_hashes"`
+	EndProofs          []string          `json:"end_proofs"`
+	SourceRefs         []string          `json:"source_refs"`
+	SourceRowHashes    []string          `json:"source_row_hashes"`
 }
 
 type marketCalendarLedgerEntry struct {
@@ -220,6 +221,9 @@ func (s *MarketCalendarService) MarketLiveEntry(market, venue, date string) (mar
 	if found == nil || found.State == calendarUnverified || found.Proof.ProofID == "" {
 		return empty, fmt.Errorf("calendar_unverified")
 	}
+	if officialTagged(*found) && (!officialAdmitted(*found) || strings.HasSuffix(found.State, "open") && len(oa(found.Proof.Official.Entry["windows"])) == 0) {
+		return empty, fmt.Errorf("official schedule unavailable")
+	}
 	basis := "confirmed"
 	switch found.State {
 	case calendarConfirmedOpen, calendarConfirmedClosed:
@@ -233,7 +237,7 @@ func (s *MarketCalendarService) MarketLiveEntry(market, venue, date string) (mar
 	}
 	// A confirmed index date does not certify exchange hours. Match Rust's
 	// live schedule seam while leaving both historical readers unchanged.
-	if market == "kr" && venue == "krx" && found.State == calendarConfirmedOpen && found.BoundaryOverrides == nil {
+	if market == "kr" && venue == "krx" && found.State == calendarConfirmedOpen && found.BoundaryOverrides == nil && !officialTagged(*found) {
 		rule, err := s.krxLiveRule(date)
 		if err != nil {
 			return empty, err
@@ -1035,6 +1039,9 @@ func (s *MarketCalendarService) krDays() ([]calendarDayEvidence, error) {
 		if entry.Market != "kr" || entry.Venue != "krx" || len(entry.Date) != 8 {
 			continue
 		}
+		if entry.State == calendarUnverified && officialTagged(entry) {
+			continue
+		}
 		if entry.Proof.ProofID == "" || entry.Source == "" {
 			return nil, fmt.Errorf("canonical market calendar entry lacks proof/source")
 		}
@@ -1044,7 +1051,15 @@ func (s *MarketCalendarService) krDays() ([]calendarDayEvidence, error) {
 			openYN = "Y"
 		case calendarConfirmedClosed:
 			openYN = "N"
-		case calendarUnverified, calendarRuleOpen, calendarRuleClosed:
+		case calendarRuleOpen, calendarRuleClosed:
+			if !officialAdmitted(entry) {
+				continue
+			}
+			openYN = "N"
+			if entry.State == calendarRuleOpen {
+				openYN = "Y"
+			}
+		case calendarUnverified:
 			continue
 		default:
 			return nil, fmt.Errorf("canonical market calendar entry has unknown state %q", entry.State)
@@ -1112,6 +1127,13 @@ func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneratio
 	if !calendarVersion(MARKET_LEDGER_READ_VERSIONS, ledger.SchemaVersion) {
 		return nil, fmt.Errorf("unsupported canonical market calendar schema %d", ledger.SchemaVersion)
 	}
+	if ledger.SchemaVersion < 3 {
+		for _, entry := range ledger.Entries {
+			if officialTagged(entry) {
+				return nil, fmt.Errorf("official evidence requires ledger schema 3")
+			}
+		}
+	}
 	if ledger.SchemaVersion == 1 {
 		for i := range ledger.Entries {
 			ledger.Entries[i].BoundaryOverrides = nil
@@ -1121,6 +1143,9 @@ func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneratio
 	if ledger.SchemaVersion == 1 {
 		ledger.WriterRevision = ""
 	} else if err := s.validateLedgerHolidayObservations(&ledger); err != nil {
+		return nil, err
+	}
+	if err := s.replayOfficial(&ledger); err != nil {
 		return nil, err
 	}
 	// Never publish a generation assembled across a file replacement.

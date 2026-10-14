@@ -184,7 +184,8 @@ pub(crate) fn same_boundary_values(
 }
 
 pub(crate) fn needs_rule_schedule(date: &MarketCalendarEntry) -> bool {
-    date.market == "kr"
+    !crate::official_calendar::tagged(date)
+        && date.market == "kr"
         && date.venue == "krx"
         && date.state == CalendarState::ConfirmedOpen
         && date.boundary_overrides.is_none()
@@ -246,6 +247,14 @@ pub(crate) fn validate_live_entry(contract: &Contract, entry: &MarketCalendarEnt
         || !entry.state.is_confirmed() && entry.basis != "rule_projected"
     {
         bail!("calendar_basis_mismatch");
+    }
+    if crate::official_calendar::tagged(entry) {
+        if !crate::official_calendar::admitted(entry) {
+            bail!("official date unverified");
+        }
+        if entry.state.is_open() {
+            crate::official_calendar::windows(entry, contract)?;
+        }
     }
     data_integrity_ledger::validate_boundary(contract, entry)?;
     Ok(())

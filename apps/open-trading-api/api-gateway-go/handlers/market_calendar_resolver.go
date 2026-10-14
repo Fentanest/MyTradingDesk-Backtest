@@ -186,7 +186,9 @@ func (s *MarketCalendarService) replayHolidayEntry(entry marketCalendarLedgerEnt
 func (s *MarketCalendarService) replayHolidayEvidence(entry marketCalendarLedgerEntry, writer string) (marketCalendarLedgerEntry, error) {
 	date, dateErr := time.Parse("20060102", entry.Date)
 	weekend := weekendRuleTagged(entry)
-	if (!weekend && !krProviderTagged(entry) && (entry.Market != "us" || entry.Venue != "regular")) || dateErr != nil || date.Format("20060102") != entry.Date {
+	// Pure legacy KR agreement components are replayed only from their bound raw.
+	krObservation := entry.Market == "kr" && (entry.Venue == "nxt" || entry.Venue == "krx" && containsString(entry.Proof.SourceRefs, "candle-store/index/krx/D/001.csv") && containsString(entry.Proof.SourceRefs, "candle-store/index/krx/D/101.csv") && containsString(entry.Proof.SourceRefs, "candle-store/index/krx/D/301.csv"))
+	if (!weekend && !krProviderTagged(entry) && !krObservation && (entry.Market != "us" || entry.Venue != "regular")) || dateErr != nil || date.Format("20060102") != entry.Date {
 		return invalidHolidayEntry(entry), nil
 	}
 	published := entry.Proof

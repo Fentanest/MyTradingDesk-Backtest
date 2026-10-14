@@ -46,6 +46,7 @@ pub(crate) fn entry(
         boundary_overrides: None,
         holiday_observation: None,
         proof: CalendarProof {
+            official: None,
             proof_id: format!("test:{market}:{venue}:{day}:{state:?}"),
             kind: "deterministic_fixture".into(),
             provider_record_refs: vec![],

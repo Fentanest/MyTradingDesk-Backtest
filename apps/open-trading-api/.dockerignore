@@ -12,6 +12,11 @@
 !core-engine-rust/**
 !contracts/
 !contracts/candle-ingestion-seed-manifest.json
+!contracts/official-calendar-v1.schema.json
+!contracts/fixtures/
+!contracts/fixtures/official-calendar/
+!contracts/fixtures/official-calendar/catalog.json
+!contracts/fixtures/official-calendar/source-manifest.json
 !backtester/
 !backtester/templates/
 !backtester/templates/**

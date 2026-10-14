@@ -6,6 +6,7 @@ use super::*;
 use std::sync::{LazyLock, Mutex, Weak};
 
 pub struct LiveSnapshot {
+    root: String,
     pub contract: Contract,
     ledger_generation: Arc<MarketCalendarLedger>,
     entries: BTreeMap<(String, String, String), MarketCalendarEntry>,
@@ -30,7 +31,8 @@ impl LiveSnapshot {
         Ok(entry.clone())
     }
     pub fn is_current(&self) -> Result<bool> {
-        Ok(signatures(&self.files)? == self.signature)
+        Ok(signatures(&self.files)? == self.signature
+            && Arc::ptr_eq(&self.ledger_generation, &replay_cache::load(&self.root)?))
     }
 }
 struct Cached {
@@ -241,6 +243,7 @@ fn load_with_hook(data_root: &str, after_replay: impl FnOnce()) -> Result<Arc<Li
     }
     let signature = generation_before;
     let current = Arc::new(LiveSnapshot {
+        root: data_root.into(),
         contract,
         ledger_generation,
         entries,

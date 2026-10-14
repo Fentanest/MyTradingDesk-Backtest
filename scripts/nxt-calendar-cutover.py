@@ -11,9 +11,34 @@ accepting a supplied wrong basis was rejected. No reader restart is needed
 to run this host-side publisher repair.
 """
 import argparse
+from datetime import datetime, timezone
+import official_calendar as official
 import json
 from pathlib import Path
 import nxt_calendar as calendar
+
+
+def official_payload(root, contract, rust, go):
+    generation=json.loads((root/'nxt-archiver/official-calendar.json').read_bytes())
+    official.validate(generation, root/'nxt-archiver', contract)
+    revision=rust.get('reader_revision')
+    hashes={'candle_slot_contract_sha256':calendar.digest(contract.read_bytes()),
+            'schedule_contract_sha256':calendar.digest((contract.parent/'domestic-session-contract.json').read_bytes()),
+            'official_schema_sha256':calendar.digest((contract.parent/'official-calendar-v1.schema.json').read_bytes())}
+    for reader in (rust, go):
+        if reader.get('status')!='healthy' or not revision or revision in ('unversioned','source-checkout') or reader.get('reader_revision')!=revision:
+            raise RuntimeError('both current official readers must be healthy')
+        if reader.get('market_ledger_read_versions') != [1,2,3] or reader.get('market_ledger_write_version') != 3 or reader.get('provider_cache_read_versions') != [1,2]:
+            raise RuntimeError('official ledger/schema capability missing')
+        if any(reader.get(k)!=v for k,v in hashes.items()):
+            raise RuntimeError('official reader contract mismatch')
+        inputs=reader.get('official_calendar',{})
+        if inputs.get('status') not in ('ready','binding_required') or inputs.get('generation_sha256')!=generation['generation_sha256']:
+            raise RuntimeError('official input generation not verified by reader')
+    if generation['producer_revision']!=revision:
+        raise RuntimeError('official producer revision mismatch')
+    return dict(schema_version=4, mode='official', verified_at=datetime.now(timezone.utc).isoformat(),
+                producer_revision=revision, reader_revisions=dict(rust=revision,go=revision), **hashes)
 
 
 def main():
@@ -21,10 +46,34 @@ def main():
     parser.add_argument('--data-root',type=Path,required=True)
     parser.add_argument('--rust-readiness',type=Path,required=True)
     parser.add_argument('--go-readiness',type=Path,required=True)
-    parser.add_argument('--watermark',required=True)
+    parser.add_argument('--mode',choices=('legacy','official'),default='legacy')
+    parser.add_argument('--watermark')
+    parser.add_argument('--rollback-binding',type=Path)
     parser.add_argument('--contract',type=Path,required=True)
     parser.add_argument('--write',action='store_true')
     args=parser.parse_args()
+    rust=json.loads(args.rust_readiness.read_bytes())
+    go=json.loads(args.go_readiness.read_bytes())
+    destination=args.data_root/'shared/market-calendar/nxt-cutover.json'
+    if args.mode=='official':
+        if args.watermark or args.rollback_binding:
+            raise RuntimeError('official mode does not use a watermark or legacy rollback')
+        if rust.get('status') not in ('ok','healthy','ready') or go.get('status') not in ('ok','healthy','ready'):
+            raise RuntimeError('service readiness is not healthy')
+        payload=official_payload(args.data_root,args.contract,rust['calendar_reader'],go['calendar_reader'])
+        if args.write:
+            if destination.exists():
+                old=destination.read_bytes()
+                calendar.atomic(destination.with_name('nxt-cutover.backup-'+calendar.digest(old)+'.json'),old,immutable=True)
+            ledger=destination.with_name('market-ledger.json')
+            if ledger.exists():
+                old=ledger.read_bytes()
+                calendar.atomic(ledger.with_name('market-ledger.backup-'+calendar.digest(old)+'.json'),old,immutable=True)
+            calendar.atomic(destination,calendar.encode(payload))
+        print(json.dumps({'written':args.write,**payload},ensure_ascii=False))
+        return
+    if not args.watermark:
+        raise RuntimeError('legacy mode requires --watermark')
     root=args.data_root/'nxt-archiver'
     result=json.loads((root/'calendar-candidate.json').read_bytes())
     manifests=[]
@@ -45,6 +94,10 @@ def main():
     if result != reconstructed:
         raise RuntimeError('candidate differs from raw evidence replay')
     ledger=json.loads((args.data_root/'shared/market-calendar/market-ledger.json').read_bytes())
+    if ledger.get('schema_version')==3:
+        if any(e.get('proof',{}).get('official') or e.get('source','').startswith('official:') for e in ledger['entries']):
+            raise RuntimeError('restore the preserved legacy ledger before legacy rollback')
+        ledger={**ledger,'schema_version':2}
     calendar.verify_projection(result,ledger,args.watermark)
     for e in result['entries']:
         for h in e['proof']['source_row_hashes']:calendar.read_raw(root,h)
@@ -52,7 +105,17 @@ def main():
     go=json.loads(args.go_readiness.read_bytes())
     if rust.get('status') not in ['ok','healthy','ready'] or go.get('status') not in ['ok','healthy','ready']:
         raise RuntimeError('service readiness is not healthy')
-    payload=calendar.cutover_payload(result,manifests[-1],rust['calendar_reader'],go['calendar_reader'],args.watermark)
+    readers=[]
+    for reader in (rust['calendar_reader'],go['calendar_reader']):
+        if reader.get('market_ledger_read_versions')==[1,2,3]:
+            reader={**reader,'market_ledger_read_versions':[1,2]}
+        readers.append(reader)
+    payload=calendar.cutover_payload(result,manifests[-1],*readers,args.watermark)
+    if args.rollback_binding:
+        previous=json.loads(args.rollback_binding.read_bytes())
+        if previous.get('schema_version')!=3 or any(previous.get(k)!=payload[k] for k in ('watermark','walk_ids','candle_slot_contract_sha256','reader_revisions')):
+            raise RuntimeError('rollback binding differs from current verified legacy inputs')
+        payload=previous
     if args.write:
         calendar.atomic(args.data_root/'shared/market-calendar/nxt-cutover.json',calendar.encode(payload))
     print(json.dumps({'written':args.write,**payload},ensure_ascii=False))

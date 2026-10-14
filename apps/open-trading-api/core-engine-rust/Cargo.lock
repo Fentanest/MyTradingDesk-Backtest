@@ -437,6 +437,7 @@ dependencies = [
  "hmac",
  "libc",
  "parquet",
+ "regex-automata",
  "reqwest",
  "rust_decimal",
  "serde",

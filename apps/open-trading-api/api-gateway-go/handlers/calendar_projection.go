@@ -137,6 +137,13 @@ func ProjectMarketSession(reader LiveCalendarReader, market string, now time.Tim
 			p.Venues[axis] = v
 			continue
 		}
+		// Native official replay has already established this exact NXT
+		// continuous schedule. Use it locally; never persist a legacy proof cast.
+		if officialAdmitted(e) && axis == "nxt" && strings.HasSuffix(e.State, "open") {
+			var windows []boundaryWindow
+			_ = json.Unmarshal(oj(e.Proof.Official.Entry["windows"]), &windows)
+			e.BoundaryOverrides = &boundaryOverrides{Timezone: "Asia/Seoul", Windows: windows}
+		}
 		basis := "confirmed"
 		if e.State == calendarRuleOpen || e.State == calendarRuleClosed {
 			basis = "rule_projected"

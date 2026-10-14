@@ -195,7 +195,10 @@ def observe(http, previous, input_path, state_path):
                 query["timeframe"] = period
             status = json.loads(http.get("/api/market-calendar?" + urlencode(query), deadline))
             state = status["state"]
-            confirmed = state == "confirmed_open"
+            official = status.get("official_schedule") or {}
+            confirmed = state == "confirmed_open" or (
+                state == "rule_projected_open" and official.get("date_admissible") is True
+                and official.get("evidence_scope") == "published_schedule")
             closed = date < today if period == "D" else status.get("target_period_closed") is True
             sample["calendars"].append(dict(venue=venue, date=date, period=period, confirmed=confirmed, closed=closed))
             if period == "D" and not confirmed:

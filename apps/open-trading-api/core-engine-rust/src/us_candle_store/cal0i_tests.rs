@@ -40,6 +40,7 @@ fn fixture(symbols: usize) -> (Fixture, UpdatePlan) {
             },
             source: "cal0i-offline".into(),
             proof: CalendarProof {
+                official: None,
                 proof_id: format!("cal0i:{day}"),
                 kind: "fixture".into(),
                 provider_record_refs: vec![],

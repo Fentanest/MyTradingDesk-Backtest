@@ -52,6 +52,7 @@ mod benchmark_store;
 mod index_year;
 mod c1_preparation;
 mod calendar_contract;
+mod official_calendar;
 mod calendar_rules;
 #[cfg(test)]
 mod calperf_benchmark;

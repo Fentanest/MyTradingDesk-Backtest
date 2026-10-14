@@ -23,6 +23,7 @@ pub struct LedgerCalendar {
     entries: BTreeMap<(String, String, NaiveDate), MarketCalendarEntry>,
     contract: Contract,
     cutoff: Option<NaiveDate>,
+    official_mode: bool,
     rule_error: Option<String>,
     rules: BTreeMap<(String, String, String), MarketCalendarEntry>,
 }
@@ -70,6 +71,7 @@ impl LedgerCalendar {
             entries,
             contract,
             cutoff,
+            official_mode: crate::official_calendar::binding(data_root).is_ok(),
             rules,
             rule_error,
         })
@@ -85,14 +87,17 @@ impl Calendar for LedgerCalendar {
         Ok(crate::calendar_rules::schedule_entry(date, &self.rules).clone())
     }
     fn entry(&self, market: &str, venue: &str, date: NaiveDate) -> Result<MarketCalendarEntry> {
-        if venue == "nxt" && self.cutoff.is_none_or(|c| date > c) {
+        if venue == "nxt" && !self.official_mode && self.cutoff.is_none_or(|c| date > c) {
             bail!("nxt_calendar_unready");
         }
         let entry = self
             .entries
             .get(&(market.into(), venue.into(), date))
             .context("calendar_unverified")?;
-        if !entry.state.is_confirmed() || entry.proof.proof_id.is_empty() {
+        if !(entry.state.is_confirmed() || crate::official_calendar::admitted(entry))
+            || entry.proof.proof_id.is_empty()
+            || venue == "nxt" && self.official_mode && !crate::official_calendar::admitted(entry)
+        {
             bail!("calendar_unverified");
         }
         validate_boundary(&self.contract, entry)?;
@@ -151,9 +156,7 @@ pub(super) struct Day {
 }
 impl Day {
     pub fn open(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.state == CalendarState::ConfirmedOpen)
+        self.entries.iter().any(|e| e.state.is_open())
     }
     pub fn proofs(&self) -> Vec<DateProof> {
         self.entries
@@ -197,7 +200,9 @@ impl<C: Calendar> ExpectationEngine<C> {
             {
                 bail!("calendar_coordinate_mismatch");
             }
-            if !e.state.is_confirmed() || e.proof.proof_id.is_empty() {
+            if !(e.state.is_confirmed() || crate::official_calendar::admitted(&e))
+                || e.proof.proof_id.is_empty()
+            {
                 bail!(if session == MarketSession::Un {
                     "unified_calendar_incomplete"
                 } else {
@@ -206,14 +211,17 @@ impl<C: Calendar> ExpectationEngine<C> {
             }
             // Injected authorities must obey the same N1 boundary proof contract.
             validate_boundary(&self.contract, &e)?;
-            if boundaries
+            if boundaries && crate::official_calendar::tagged(&e) && e.state.is_open() {
+                crate::official_calendar::windows(&e, &self.contract)?;
+            } else if boundaries
                 && e.state == CalendarState::ConfirmedOpen
                 && e.boundary_overrides.is_none()
                 && *venue != "nxt"
             {
                 bail!("boundary_history_unverified");
             }
-            if !boundaries && e.state == CalendarState::ConfirmedOpen {
+
+            if !boundaries && e.state.is_open() && !crate::official_calendar::tagged(&e) {
                 let schedule = self.calendar.settlement_entry(&e)?;
                 if schedule.market != e.market
                     || schedule.venue != e.venue
@@ -257,6 +265,7 @@ mod tests {
             entries,
             contract: Contract::load().unwrap(),
             cutoff: Some(cutoff),
+            official_mode: false,
             rules: BTreeMap::new(),
         };
         assert_eq!(

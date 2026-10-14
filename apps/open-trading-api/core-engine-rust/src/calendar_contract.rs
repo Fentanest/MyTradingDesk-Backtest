@@ -12,8 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const MARKET_LEDGER_READ_VERSIONS: &[u32] = &[1, 2];
-pub const MARKET_LEDGER_WRITE_VERSION: u32 = 2;
+pub const MARKET_LEDGER_READ_VERSIONS: &[u32] = &[1, 2, 3];
+pub const MARKET_LEDGER_WRITE_VERSION: u32 = 3;
 pub const PROVIDER_CACHE_READ_VERSIONS: &[u32] = &[1, 2];
 // Gateway owns this artifact's writer; kept explicit for readiness parity.
 pub const PROVIDER_CACHE_WRITE_VERSION: u32 = 2;
@@ -466,7 +466,7 @@ pub fn readiness() -> Value {
                     serde_json::json!({"status":"unavailable","reason":"nxt_calendar_unready"})
                 }
             };
-            serde_json::json!({"status":"healthy","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"live_nxt_calendar":crate::candle_expectations::project_live_calendar(&root,"kr","nxt",&chrono::Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string())})
+            serde_json::json!({"status":"healthy","reader_revision":revision(),"market_ledger_read_versions":MARKET_LEDGER_READ_VERSIONS,"market_ledger_write_version":MARKET_LEDGER_WRITE_VERSION,"provider_cache_read_versions":PROVIDER_CACHE_READ_VERSIONS,"provider_cache_write_version":PROVIDER_CACHE_WRITE_VERSION,"candle_slot_contract_sha256":c.sha256,"boundary_proof_write_sha256":c.boundary_proof_write_sha256,"boundary_proof_read_sha256":c.boundary_proof_read_sha256,"nxt_calendar":nxt,"official_schema_sha256":fs::read(contract_dir().join("official-calendar-v1.schema.json")).map(|b|hash(&b)).unwrap_or_default(),"schedule_contract_sha256":fs::read(contract_dir().join("domestic-session-contract.json")).map(|b|hash(&b)).unwrap_or_default(),"official_calendar":crate::official_calendar::readiness(Path::new(&root)),"live_nxt_calendar":crate::candle_expectations::project_live_calendar(&root,"kr","nxt",&chrono::Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string())})
         }
         Err(e) => serde_json::json!({"status":"unavailable","reason":e.to_string()}),
     }

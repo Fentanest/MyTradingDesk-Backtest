@@ -129,6 +129,8 @@ impl CalendarState {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CalendarProof {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official: Option<crate::official_calendar::OfficialEvidence>,
     pub proof_id: String,
     pub kind: String,
     pub provider_record_refs: Vec<String>,
@@ -282,6 +284,8 @@ pub struct MarketCalendarQueryResponse {
     pub refresh_status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holiday_observation: Option<HolidayObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub official_schedule: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -562,7 +566,11 @@ async fn reconcile_calendar_poll_once<R: Send + 'static>(
 }
 
 fn calendar_seed_revision(root: &Path) -> Option<Vec<std::time::SystemTime>> {
-    let mut paths = vec![root.join("nxt-archiver/calendar-rule-projection.json")];
+    let mut paths = vec![
+        root.join("nxt-archiver/calendar-rule-projection.json"),
+        root.join("nxt-archiver/official-calendar.json"),
+        root.join("shared/market-calendar/nxt-cutover.json"),
+    ];
     paths.extend(
         CALENDAR_EVIDENCE_INDEX_SYMBOLS
             .map(|symbol| root.join(format!("candle-store/index/krx/D/{symbol}.csv"))),
@@ -586,10 +594,11 @@ pub fn reconcile_market_calendar(
     let root = Path::new(data_root);
     let mut entries = BTreeMap::<(String, String, String), MarketCalendarEntry>::new();
 
-    for (date, hashes) in index_intersection(
+    for (date, hashes) in index_intersection_with_missing(
         &CALENDAR_EVIDENCE_INDEX_SYMBOLS
             .map(|symbol| root.join(format!("candle-store/index/krx/D/{symbol}.csv"))),
         None,
+        crate::official_calendar::binding(root).is_ok(),
     )? {
         let refs = CALENDAR_EVIDENCE_INDEX_SYMBOLS
             .iter()
@@ -612,12 +621,13 @@ pub fn reconcile_market_calendar(
         );
     }
 
-    for (date, hashes) in index_intersection(
+    for (date, hashes) in index_intersection_with_missing(
         &[
             root.join("candle-store/index/us/D/SPI@SPX.csv"),
             root.join("candle-store/index/us/D/DJI@DJI.csv"),
         ],
         Some("20120101"),
+        crate::official_calendar::binding(root).is_ok(),
     )? {
         let refs = vec![
             "candle-store/index/us/D/SPI@SPX.csv".to_string(),
@@ -654,7 +664,8 @@ pub fn reconcile_market_calendar(
         accumulator.extend(family.into_values());
     }
     weekend_rules::collect(root, now, &mut accumulator)?;
-    let entries = accumulator.finalize();
+    let mut entries = accumulator.finalize();
+    crate::official_calendar::collect(root, now, &mut entries)?;
     crate::calendar_rules::record_resolved_mismatches(root, &entries)?;
     if entries.is_empty() {
         return Err(anyhow!("no valid market-calendar evidence was found"));
@@ -684,9 +695,27 @@ fn index_intersection(
     paths: &[PathBuf],
     minimum_date: Option<&str>,
 ) -> Result<BTreeMap<String, Vec<String>>> {
+    index_intersection_with_missing(paths, minimum_date, false)
+}
+fn index_intersection_with_missing(
+    paths: &[PathBuf],
+    minimum_date: Option<&str>,
+    allow_absent: bool,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let mut sources = Vec::with_capacity(paths.len());
     for path in paths {
-        sources.push(read_valid_daily_rows(path)?);
+        sources.push(match read_valid_daily_rows(path) {
+            Ok(rows) => rows,
+            Err(error)
+                if allow_absent
+                    && error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                BTreeMap::new()
+            }
+            Err(error) => return Err(error),
+        });
     }
     let Some(first) = sources.first() else {
         return Ok(BTreeMap::new());
@@ -803,12 +832,18 @@ fn apply_us_provider_cache(
         // A legacy manifest may claim completion for an LS error payload.
         // Use the reader's raw validation before either open or closed promotion.
         let ls_valid = match ls.get(&date) {
-            Some((_, record)) => calendar_resolver::validate_us_provider_raw(root, "ls-us", record)?,
+            Some((_, record)) => {
+                calendar_resolver::validate_us_provider_raw(root, "ls-us", record)?
+            }
             None => false,
         };
-        let positive = kis.get(&date).is_some_and(|(_, record)| {
-            record.schema_ok && record.exact_positive_rows > 0
-        }) || (ls_valid && ls.get(&date).is_some_and(|(_, record)| record.exact_positive_rows > 0));
+        let positive = kis
+            .get(&date)
+            .is_some_and(|(_, record)| record.schema_ok && record.exact_positive_rows > 0)
+            || (ls_valid
+                && ls
+                    .get(&date)
+                    .is_some_and(|(_, record)| record.exact_positive_rows > 0));
         let ls_zero = ls.get(&date).is_some_and(|(_, record)| {
             ls_valid && record.completed && record.error_class.is_empty() && record.exact_positive_rows == 0
         });
@@ -1253,6 +1288,7 @@ fn calendar_proof(
     source_row_hashes: Vec<String>,
 ) -> CalendarProof {
     finalize_calendar_proof(CalendarProof {
+        official: None,
         proof_id: String::new(),
         kind: kind.to_string(),
         provider_record_refs: Vec::new(),
@@ -1270,6 +1306,7 @@ fn provider_calendar_proof(
     observations: &[(String, ProviderCalendarRecord)],
 ) -> CalendarProof {
     let mut proof = CalendarProof {
+        official: None,
         proof_id: String::new(),
         kind: kind.to_string(),
         provider_record_refs: observations.iter().map(|(path, _)| path.clone()).collect(),
@@ -1309,6 +1346,7 @@ fn combine_calendar_proofs_kind(
     right: &CalendarProof,
 ) -> CalendarProof {
     let mut proof = CalendarProof {
+        official: None,
         proof_id: String::new(),
         kind: kind.into(),
         provider_record_refs: left
@@ -1401,6 +1439,9 @@ fn read_market_calendar_inputs(data_root: &str) -> Result<MarketCalendarLedger> 
     if !MARKET_LEDGER_READ_VERSIONS.contains(&ledger.schema_version) {
         return Err(anyhow!("unsupported market calendar ledger schema"));
     }
+    if ledger.schema_version < 3 && ledger.entries.iter().any(crate::official_calendar::tagged) {
+        return Err(anyhow!("official evidence requires ledger schema 3"));
+    }
     if ledger.schema_version == 1 {
         for entry in &mut ledger.entries {
             entry.boundary_overrides = None;
@@ -1414,24 +1455,36 @@ fn read_market_calendar_inputs(data_root: &str) -> Result<MarketCalendarLedger> 
 
 fn replay_market_calendar(data_root: &str, ledger: &mut MarketCalendarLedger) -> Result<()> {
     if ledger.schema_version == 1 {
-        return Ok(());
+        return crate::official_calendar::replay(Path::new(data_root),ledger);
     }
     let root = Path::new(data_root);
     for entry in &mut ledger.entries {
         if weekend_rules::tagged(entry)
             || kr_provider::tagged(entry)
             || entry.holiday_observation.is_some()
-            || entry
-                .proof
-                .provider_record_refs
-                .iter()
-                .any(|r| r.contains(FINNHUB_HOLIDAY_PROVIDER)
-                    || r.starts_with("shared/market-calendar/provider-cache/ls-us/"))
+            || entry.proof.provider_record_refs.iter().any(|r| {
+                r.contains(FINNHUB_HOLIDAY_PROVIDER)
+                    || r.starts_with("shared/market-calendar/provider-cache/ls-us/")
+            })
         {
             *entry = replay_holiday_entry(root, entry, &ledger.writer_revision)?;
         }
     }
+    crate::official_calendar::replay(root, ledger)?;
     Ok(())
+}
+
+pub(crate) fn replay_official_observation(
+    root: &Path,
+    e: &MarketCalendarEntry,
+    writer: &str,
+) -> Result<MarketCalendarEntry> {
+    if crate::official_calendar::tagged(e) {
+        return Err(anyhow!("nested official observation"));
+    }
+    let replayed=replay_holiday_entry(root,e,writer)?;
+    validate_boundary(&Contract::load()?,&replayed)?;
+    Ok(replayed)
 }
 
 fn validate_holiday_observation(
@@ -1557,6 +1610,7 @@ pub fn query_market_calendar(
             coverage: snapshot_coverage,
             refresh_status,
             holiday_observation: None,
+            official_schedule: None,
         });
     };
     let reason = if entry.proof.kind == "calendar_evidence_conflict" {
@@ -1597,6 +1651,11 @@ pub fn query_market_calendar(
         coverage,
         refresh_status,
         holiday_observation: entry.holiday_observation.clone(),
+        official_schedule: if crate::official_calendar::tagged(entry) {
+            Some(crate::official_calendar::query_health(root, entry, now))
+        } else {
+            None
+        },
     })
 }
 
@@ -1659,9 +1718,9 @@ pub fn market_date_entry(
         return Err(anyhow!("invalid calendar date"));
     }
     if (market, venue) == ("kr", "nxt") {
-        let c = calendar_contract::load_cutover(Path::new(data_root))
-            .map_err(|_| anyhow!("nxt_calendar_unready"))?;
-        if date > c.watermark.as_str() {
+        let official = crate::official_calendar::binding(Path::new(data_root)).is_ok();
+        let legacy = calendar_contract::load_cutover(Path::new(data_root)).ok();
+        if !official && legacy.is_none_or(|c| date > c.watermark.as_str()) {
             return Err(anyhow!("nxt_calendar_unready"));
         }
     }
@@ -1677,8 +1736,17 @@ pub fn market_date_entry(
     if matches.next().is_some() {
         return Err(anyhow!("duplicate calendar date"));
     }
-    if !entry.state.is_confirmed() || entry.proof.proof_id.is_empty() {
+    if !(entry.state.is_confirmed() || crate::official_calendar::admitted(&entry))
+        || entry.proof.proof_id.is_empty()
+    {
         return Err(anyhow!("calendar_unverified"));
+    }
+    if market == "kr"
+        && venue == "nxt"
+        && crate::official_calendar::binding(Path::new(data_root)).is_ok()
+        && !crate::official_calendar::admitted(&entry)
+    {
+        return Err(anyhow!("official date unverified"));
     }
     validate_boundary(&Contract::load()?, &entry)?;
     Ok(entry)
@@ -1696,7 +1764,9 @@ pub fn market_boundary_entry(
     date: &str,
 ) -> Result<MarketCalendarEntry> {
     let entry = market_date_entry(data_root, market, venue, date)?;
-    if entry.state == CalendarState::ConfirmedOpen
+    if entry.state.is_open() && crate::official_calendar::tagged(&entry) {
+        crate::official_calendar::windows(&entry, &Contract::load()?)?;
+    } else if entry.state == CalendarState::ConfirmedOpen
         && entry.boundary_overrides.is_none()
         && (market, venue) != ("kr", "nxt")
     {
@@ -1735,6 +1805,9 @@ pub(crate) fn write_market_ledger(
         return Err(anyhow!(
             "market ledger writer revision is below N14-A minimum"
         ));
+    }
+    if ledger.schema_version < 3 && ledger.entries.iter().any(crate::official_calendar::tagged) {
+        return Err(anyhow!("official evidence requires schema 3"));
     }
     let contract = Contract::load()?;
     let mut seen = BTreeSet::new();
@@ -2684,7 +2757,8 @@ fn confirmed_open_dates(
 ) -> HashMap<(String, String), Vec<(String, String)>> {
     let mut out = HashMap::<(String, String), Vec<(String, String)>>::new();
     for entry in &calendar.entries {
-        if entry.state == CalendarState::ConfirmedOpen
+        if (entry.state == CalendarState::ConfirmedOpen
+            || crate::official_calendar::admitted(entry) && entry.state.is_open())
             && entry.date.as_str() >= start
             && entry.date.as_str() <= end
         {
@@ -3577,7 +3651,7 @@ mod tests {
     fn calendar_seed_revision_changes_when_index_csv_changes() {
         let root = temp_root("seed-revision");
         let before = calendar_seed_revision(&root).unwrap();
-        assert_eq!(before.len(), 4);
+        assert_eq!(before.len(), 6);
         let path = root.join("candle-store/index/krx/D/101.csv");
         write(&path, &candle_line("20260903", 1.0));
         let after = calendar_seed_revision(&root).unwrap();

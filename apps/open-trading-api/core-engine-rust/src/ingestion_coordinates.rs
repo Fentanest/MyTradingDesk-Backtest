@@ -758,7 +758,7 @@ fn calendar_proof_linked(
             })
         })
         .is_some_and(|candidate| {
-            candidate.state.is_confirmed()
+            (candidate.state.is_confirmed() || crate::official_calendar::admitted(candidate))
                 && candidate.state.is_open()
                 && candidate.proof.proof_id == entry.calendar_proof_id
         })
@@ -1931,6 +1931,7 @@ mod tests {
                     state: crate::data_integrity_ledger::CalendarState::ConfirmedOpen,
                     source: "fixture".into(),
                     proof: crate::data_integrity_ledger::CalendarProof {
+                        official: None,
                         proof_id: format!("calendar-{date}"),
                         kind: "fixture".into(),
                         provider_record_refs: vec![],
