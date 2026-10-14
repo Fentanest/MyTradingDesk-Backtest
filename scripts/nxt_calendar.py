@@ -599,8 +599,13 @@ def weekend_agreement(candidate: dict, canonical: dict) -> bool:
 
 
 def verify_projection(result: dict, ledger: dict, watermark: str) -> None:
-    if ledger["schema_version"] != 2:
-        raise RuntimeError("v2 writer projection not published")
+    # C2's v3 envelope can carry unchanged legacy NXT observations. It does
+    # not turn official schedules into this raw-walk projection or relax its
+    # exact row/proof comparison below. Old v2 projections stay readable.
+    if ledger["schema_version"] not in (2, 3):
+        raise RuntimeError("supported v2/v3 writer projection not published")
+    if ledger["schema_version"] == 3 and ledger.get("writer_revision") != "n14-holiday-observation-writer-v1":
+        raise RuntimeError("v3 writer revision mismatch")
     actual = {}
     for entry in ledger["entries"]:
         if entry["market"] == "kr" and entry["venue"] == "nxt":
@@ -614,6 +619,10 @@ def verify_projection(result: dict, ledger: dict, watermark: str) -> None:
         canonical = actual.get(day)
         if canonical is None:
             raise RuntimeError(f"canonical NXT projection differs from verified candidate: date={day} missing canonical entry")
+        proof = canonical.get("proof", {})
+        if (proof.get("official") is not None or canonical.get("source", "").startswith("official:")
+                or proof.get("kind", "").startswith("official_")):
+            raise RuntimeError("official NXT evidence requires official cutover verification")
         for owner, row in (("candidate", entry), ("canonical", canonical)):
             missing = sorted(PROJECTION_REQUIRED_KEYS - row.keys())
             unknown = sorted(row.keys() - PROJECTION_REQUIRED_KEYS - PROJECTION_OPTIONAL_KEYS)

@@ -6925,6 +6925,29 @@ mod tests {
             "request_hash": format!("{provider}-{date}-{name}-{round}-q"),
             "response_hash": format!("{provider}-{date}-{name}-{round}-r"),
         });
+        if provider == "kis-us" && completed {
+            // The calendar reader replays the gateway's exact request/raw;
+            // synthetic counters and non-hash placeholders cannot prove a day.
+            let request = BTreeMap::from([
+                ("FID_INPUT_DATE_1", date), ("FID_INPUT_DATE_2", date),
+            ]);
+            let payload = json!({"rt_cd":"0","output1":{},"output2":
+                if positive > 0 { vec![json!({"stck_bsop_date":date,"ovrs_nmix_prpr":"1"})] }
+                else { Vec::<Value>::new() }});
+            let raw = serde_json::to_vec(&payload).unwrap();
+            let hash = crate::candle_csv::sha(&raw);
+            let reference = format!("shared/market-calendar/provider-raw/{hash}.json");
+            cal0e_write(&root.join(&reference), std::str::from_utf8(&raw).unwrap());
+            record["request_hash"] = json!(crate::candle_csv::sha(&serde_json::to_vec(&request).unwrap()));
+            record["request"] = json!(request);
+            record["response_hash"] = json!(hash);
+            record["raw_response_ref"] = json!(reference);
+            record["endpoint"] = json!("/uapi/overseas-price/v1/quotations/inquire-daily-chartprice");
+            record["tr"] = json!("FHKST03030100");
+            record["tr_cont"] = json!("N");
+            record["http_status"] = json!(200);
+            record["end_proof"] = json!("exact_date_single_page");
+        }
         if !round.is_empty() {
             record["requery_round"] = json!(round);
         }
@@ -8062,11 +8085,26 @@ mod official_registration_tests {
     use super::*;
     #[test]
     fn official_registration_survives_auxiliary_replace() {
+        // Match the existing U28C/CAL0H fixture process isolation.
+        let test = "candle_ingestion::official_registration_tests::official_registration_survives_auxiliary_replace";
+        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("C2_OFFICIAL_FIXTURE", test)
+                .env("IMAGE_REVISION", "source-checkout")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines().chain(String::from_utf8_lossy(&output.stderr).lines()) {
+                println!("[isolated {test}] {line}");
+            }
+            assert!(output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "isolated fixture failed or selected no test: {test}");
+            return;
+        }
         let root=std::env::temp_dir().join(format!("p8-f1-registration-{}",std::process::id()));
         assert!(!root.exists());std::fs::create_dir_all(root.join("nxt-archiver/calendar-raw")).unwrap();
         let dir=crate::calendar_contract::contract_dir();let package=dir.join("fixtures/official-calendar");
         let p:Value=serde_json::from_slice(&std::fs::read(package.join("parity.json")).unwrap()).unwrap();
-        let prior=std::env::var("IMAGE_REVISION").ok();std::env::set_var("IMAGE_REVISION",p["wire"]["producer_revision"].as_str().unwrap());
         std::fs::write(root.join("nxt-archiver/official-calendar.json"),serde_json::to_vec(&p["wire"]).unwrap()).unwrap();
         let m:Value=serde_json::from_slice(&std::fs::read(package.join("source-manifest.json")).unwrap()).unwrap();
         for a in m["assets"].as_array().unwrap(){std::fs::copy(package.join(a["path"].as_str().unwrap()),root.join(format!("nxt-archiver/calendar-raw/{}.json",a["sha256"].as_str().unwrap()))).unwrap();}
@@ -8089,6 +8127,6 @@ mod official_registration_tests {
                 assert_eq!(body.validate_required_range(&key,root.to_str().unwrap(),now).is_ok(),admit,"registration {day}");
             }
         }
-        if let Some(v)=prior{std::env::set_var("IMAGE_REVISION",v)}else{std::env::remove_var("IMAGE_REVISION")};std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

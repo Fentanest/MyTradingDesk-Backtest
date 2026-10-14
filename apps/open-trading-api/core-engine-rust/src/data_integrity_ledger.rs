@@ -1799,7 +1799,9 @@ pub(crate) fn write_market_ledger(
     max_bytes: u64,
     max_entries: usize,
 ) -> Result<()> {
-    if ledger.schema_version == MARKET_LEDGER_WRITE_VERSION
+    // v3 adds official evidence; it does not retire v2's new-write guards.
+    // Metadata-free persisted v2 remains a reader compatibility case only.
+    if matches!(ledger.schema_version, 2 | 3)
         && ledger.writer_revision != HOLIDAY_WRITER_REVISION
     {
         return Err(anyhow!(
@@ -1819,7 +1821,7 @@ pub(crate) fn write_market_ledger(
         if weekend_rules::tagged(e) {
             weekend_rules::restore(e)?;
         }
-        if ledger.schema_version == MARKET_LEDGER_WRITE_VERSION {
+        if matches!(ledger.schema_version, 2 | 3) {
             if let Some(observation) = &e.holiday_observation {
                 validate_holiday_observation(root, &e.market, &e.venue, &e.date, observation)?;
             }
@@ -4764,6 +4766,16 @@ mod tests {
             CalendarState::Unverified
         );
 
+        // Both supported observation schemas must reject tampered raw on write.
+        for schema_version in [2, 3] {
+            let mut tampered = ledger.clone();
+            tampered.schema_version = schema_version;
+            assert_eq!(
+                write_market_ledger(&root, &tampered, 1_000_000, 10_000)
+                    .unwrap_err().to_string(),
+                "holiday raw hash mismatch",
+            );
+        }
         let mut old_v2 = MarketCalendarLedger {
             schema_version: 2,
             writer_revision: String::new(),

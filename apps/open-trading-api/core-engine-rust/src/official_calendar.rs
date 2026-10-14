@@ -1341,9 +1341,30 @@ mod consumer_tests {
     };
     #[test]
     fn official_calendar_writer_reader_periods_and_raw() {
+        // Match the existing U28C/CAL0H fixture process isolation.
+        let test =
+            "official_calendar::consumer_tests::official_calendar_writer_reader_periods_and_raw";
+        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("C2_OFFICIAL_FIXTURE", test)
+                .env("IMAGE_REVISION", "c2-test")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout
+                .lines()
+                .chain(String::from_utf8_lossy(&output.stderr).lines())
+            {
+                println!("[isolated {test}] {line}");
+            }
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "isolated fixture failed or selected no test: {test}"
+            );
+            return;
+        }
         let (root, p) = super::tests::fixture();
-        let prior = std::env::var("IMAGE_REVISION").ok();
-        std::env::set_var("IMAGE_REVISION", "c2-test");
         let mut wire = p["wire"].clone();
         wire["producer_revision"] = json!("c2-test");
         wire.as_object_mut().unwrap().remove("generation_sha256");
@@ -1679,20 +1700,35 @@ mod consumer_tests {
         )
         .unwrap();
         assert!(ledger::load_market_calendar(root.to_str().unwrap()).is_err());
-        if let Some(v) = prior {
-            std::env::set_var("IMAGE_REVISION", v)
-        } else {
-            std::env::remove_var("IMAGE_REVISION")
-        };
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     #[ignore = "requires Root-approved offline capture"]
     fn official_calendar_captured_history_replay() {
+        // Match the existing U28C/CAL0H fixture process isolation.
+        let test = "official_calendar::consumer_tests::official_calendar_captured_history_replay";
+        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture", "--ignored"])
+                .env("C2_OFFICIAL_FIXTURE", test)
+                .env("IMAGE_REVISION", "c2-history")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout
+                .lines()
+                .chain(String::from_utf8_lossy(&output.stderr).lines())
+            {
+                println!("[isolated {test}] {line}");
+            }
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "isolated fixture failed or selected no test: {test}"
+            );
+            return;
+        }
         let capture = std::env::var("P8_F1_HISTORY").expect("approved offline capture required");
         let (root, p) = super::tests::fixture();
-        let prior = std::env::var("IMAGE_REVISION").ok();
-        std::env::set_var("IMAGE_REVISION", "c2-history");
         let mut wire = p["wire"].clone();
         wire["producer_revision"] = json!("c2-history");
         wire.as_object_mut().unwrap().remove("generation_sha256");
@@ -1743,11 +1779,6 @@ mod consumer_tests {
             );
         }
         println!("native_raw_replayed=2912 before_after_date_admissible=2912 differences=0");
-        if let Some(v) = prior {
-            std::env::set_var("IMAGE_REVISION", v)
-        } else {
-            std::env::remove_var("IMAGE_REVISION")
-        };
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -1757,11 +1788,29 @@ mod f1_review_writer_probe {
     use super::*;
     #[test]
     fn retained_conflict_after_auxiliary_loss_and_reconcile() {
+        // Match the existing U28C/CAL0H fixture process isolation.
+        let test = "official_calendar::f1_review_writer_probe::retained_conflict_after_auxiliary_loss_and_reconcile";
+        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("C2_OFFICIAL_FIXTURE", test)
+                .env("IMAGE_REVISION", "source-checkout")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout
+                .lines()
+                .chain(String::from_utf8_lossy(&output.stderr).lines())
+            {
+                println!("[isolated {test}] {line}");
+            }
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "isolated fixture failed or selected no test: {test}"
+            );
+            return;
+        }
         let (root, p) = super::tests::fixture();
-        std::env::set_var(
-            "IMAGE_REVISION",
-            p["wire"]["producer_revision"].as_str().unwrap(),
-        );
         let dir = calendar_contract::contract_dir();
         let shared = root.join("shared/market-calendar");
         std::fs::create_dir_all(&shared).unwrap();

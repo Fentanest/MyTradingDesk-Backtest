@@ -254,6 +254,14 @@ class NxtCalendarTest(unittest.TestCase):
             c.cutover_payload(wrong,m,ready,ready,'20250307')
         ledger={'schema_version':2,'entries':copy.deepcopy(r['entries'])}
         c.verify_projection(r,ledger,'20250307')
+        v3=dict(ledger,schema_version=3,writer_revision='n14-holiday-observation-writer-v1')
+        c.verify_projection(r,v3,'20250307')
+        with self.assertRaisesRegex(RuntimeError,'writer revision'):
+            c.verify_projection(r,dict(v3,writer_revision=''),'20250307')
+        official=copy.deepcopy(v3)
+        official['entries'][0]['proof']['official']={'entry':{}}
+        with self.assertRaisesRegex(RuntimeError,'official cutover'):
+            c.verify_projection({'entries':official['entries']},official,'20250307')
         ledger['entries'][0]['state']='unverified'
         with self.assertRaisesRegex(RuntimeError,'differs'):
             c.verify_projection(r,ledger,'20250307')
@@ -323,6 +331,7 @@ class NxtCalendarTest(unittest.TestCase):
         result=c.candidate(self.root,m,{},CONTRACT,persist=False)
         ledger={'schema_version':2,'entries':copy.deepcopy(result['entries'])}
         ledger['entries'][1]['future_evidence']=True
+        ledger['entries'][1]['proof']['official']={'entry':{}}
         c.verify_projection(result,ledger,'20250304')
         ledger['entries'].pop(0)
         with self.assertRaisesRegex(RuntimeError,'date=20250304 missing canonical entry'):
@@ -581,9 +590,21 @@ class OfficialCalendarTest(unittest.TestCase):
             self.o.validate(self.generation, self.root, CONTRACT)
             parity = json.loads((self.package/'parity.json').read_bytes())
             self.assertEqual(self.generation['generation_sha256'],parity['generation_sha256'])
+            self.assertEqual(self.generation['generated_at'],parity['bootstrap_generated_at'])
+            self.assertEqual(self.generation['catalog_sha256'],parity['catalog_sha256'])
+            self.assertEqual(c.digest((self.package/'source-manifest.json').read_bytes()),parity['source_manifest_sha256'])
             for case in parity['cases']:
                 row = self.row(self.generation, case['venue'], case['date'])
-                self.assertEqual({k:row[k] for k in ['state','windows','reason']}, case['expected'])
+                expected = dict(case['expected'])
+                if 'reason' not in expected:
+                    # C2-F1's historical cases declare state/windows only.
+                    # Still assert the reason, including unknown special clocks.
+                    self.assertEqual(case['venue'], 'krx')
+                    self.assertLess(case['date'], '20250101')
+                    expected['reason'] = ('special_clock_source_missing'
+                        if expected['state'].endswith('open') and not expected['windows']
+                        else 'published_schedule')
+                self.assertEqual({k:row[k] for k in ['state','windows','reason']}, expected)
             for case in parity['read_cases']:
                 self.assertEqual(self.o.decision(self.generation,case['venue'],case['date'],self.o.datetime.fromisoformat(case['now'])),case['expected'])
             self.assertFalse((self.root/'calendar-candidate.json').exists())

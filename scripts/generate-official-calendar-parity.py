@@ -23,6 +23,10 @@ with tempfile.TemporaryDirectory() as tmp:
         actual=index[case['venue'],case['date']]
         assert all(actual[k]==v for k,v in case['expected'].items()),case
     parity['wire']=generation
+    parity['bootstrap_generated_at']=generation['generated_at']
+    parity['catalog_sha256']=generation['catalog_sha256']
+    parity['generation_sha256']=generation['generation_sha256']
+    parity['source_manifest_sha256']=calendar.digest((path.parent/'source-manifest.json').read_bytes())
     for case in parity['read_cases']:
-        case['expected']=official.decision(generation,case['venue'],case['date'],datetime.fromisoformat(case['now']))
+        assert case['expected']==official.decision(generation,case['venue'],case['date'],datetime.fromisoformat(case['now'])),case
     path.write_bytes(calendar.encode(parity))
