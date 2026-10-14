@@ -1,3 +1,15 @@
+## 2026-10-15 Codx — Candle 공식 달력 통합 소스·full 수리 검수 취합
+
+승인된 제품 후보는 `0bc266e82d76854ca5ab92cf92ad9eb5026a0d44`다. 사용자 승인으로 Codx가 총괄 대행했으며 Astra 구현/Sol 독립검수 예외와 기존 서명을 유지한다. [C2-F2 감사](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/official-calendar-c2-f2-review-20261014/root-source-audit.md), [full 수리 source 검수](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/candle-full-repair-review-20261015/report.md), [고정 결과 JSON](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/candle-full-repair-review-20261015/result.json), [full 입력 재사용 범위](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/candle-full-repair-review-20261015/full-input-reuse.json), [배정/Jev 원기록](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/jev-routing-log.md)을 연결한다. 이 문서 취합은 제품 알고리즘의 추가 변경이나 전체 full 통과 판정이 아니다.
+
+- 공식 권위는 검증된 규정·연간표·시행일·공식 원문으로 판정하며 key 없는 bootstrap이 실제 수집이나 미래 실제 체결 확정을 뜻하지 않는다. 과거 공식 자료·2016 첫 기간/UTF8/목록·2912 날짜의 유효 증거는 불변 입력 범위에서 재사용하고 특별시간 unknown은 숨기지 않는다.
+- 저장본 metadata-free v2 판독과 신규 schema2/3 write의 revision/holiday raw 검증을 구분한다. v1 별도 처리, official 증거의 legacy 위장 거부, duplicate/boundary/weekend/cap와 read1/2/3·write3·cache1/2 계약은 유지한다. 원장 충돌은 현재 공식 권위·관측 좌표/방향/시간·raw 재생 일치 없이 삭제하지 않는다.
+- US 합성 fixture는 replay 가능한 KIS raw·요청/SHA/종결 증거를 갖추도록 수리했고 midnight/weekend advance=2 및 증거 없는 advance=0·중복 방지 기대는 유지했다. IGW40011 qrycnt 타입 오류와 LS 5xx는 확정 휴장 근거가 아니다. 생산 US parser/reader·advance 알고리즘은 해당 fixture 수리로 바뀌지 않았다.
+- 수리 source 검수는 Rust unique8/Python unique3의 실제 유효 범위와 독립 표본2를 확인했다. 공식 fixture 3개의 exact 자식 실행은 부모 건수와 중복 합산하지 않는다. ignored 역사 새 harness 미실행을 과거 2912 증거로 대체해 실행했다고 쓰지 않는다. 최종 full은 변경된 ledger/verifier 전체 영향, 기존 gateway의 archived JSON 누락과 미도달 shell/Rust/P0/clippy/Go/Ruff/TypeScript/discovery/frontend 단계를 별도로 닫아야 한다. 현재 full의 원명령·source/fixture SHA·선택/pass/fail/skip·exit는 `.sol-logs/P8-CANDLE-FINAL-GATE/`가 정본이다.
+- [snapshot 최종 보고서](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/u10-exec/snapshot-final-20261015/report.md)의 원본/사본 manifest SHA는 `6a2ee0a9bf5935980320393481e1127e01bce634263ec2aca638dced783dfc9b`, 파일바이트 `106357053363`, 항목 `1312139`다. SHA/size/metadata 불일치0과 483 비지원 nonempty D/4920 영문자 W/M/Y 보존이 확인됐다. 비밀·token·env는 제외했고 현재 8개 candle 서비스의 stopped/paused는 계획된 출고 대기다. 복구 리허설·U10 stage1 전체 완료·새 image/runtime 인수로 확대하지 않는다.
+
+후속은 Root 최종 gate 뒤 최종 source image7 build와 실제 main/env/프로젝트 디렉터리 `/home/better0101/projects/mytradingdesk-backtest`, 포트3097/3098에서의 기동·official 전환·손실 가드·고정입력·별도 trial이다. 이 검사 작업은 이를 실행하지 않으며 본실행11D/23WMY와 WTS 통합 판정도 하지 않는다.
+
 - 2026-09-27 Codx: CAL-0f 구현 판단(정식 검수 아님) — 하루 1회 송신을 유지하고 BASS_DT exact-date 첫 페이지를 채택했다. 완료/스키마 캐시 플래그를 신뢰하거나 연속 조회를 늘리는 대신 HTTP·요청 튜플·요청 해시·원본 해시·페이지 스키마를 양 언어에서 재검증한다. 다른 날짜 행과 원본 없는 emergency 우회는 증거에서 제외한다. 운영 사본 9/22~25 공통 fixture, 9/24·25 재조정·원본 불변·충돌·재생 검사는 `.sol-logs/CAL-0f/CAL-0f-report.md`에 기록한다. Opus 정식 검수·통합·배포는 별도다.
 
 ## 2026-09-29 Codx — CAL-0k 보정 2 구현 근거(정식 검수 아님)
