@@ -541,12 +541,7 @@ fn replay_us_record(provider: &str, record: &ProviderCalendarRecord, raw: &[u8])
             return false;
         }
         let code = string(&payload, &["rsp_cd"]);
-        if code == "IGW40011" {
-            return r.completed
-                && r.end_proof == "provider_no_data"
-                && r.exact_positive_rows == 0
-                && r.rows_total == 0;
-        }
+        // IGW40011 can report a qrycnt type error, not a completed empty query.
         if !matches!(code.as_str(), "00000" | "00001" | "00136")
             || payload.get("g3204OutBlock").is_none()
         {
@@ -588,6 +583,101 @@ fn replay_us_record(provider: &str, record: &ProviderCalendarRecord, raw: &[u8])
         && rows.len() == r.rows_total
         && complete == r.completed
         && end == r.end_proof
+}
+
+#[cfg(test)]
+#[test]
+fn p8_us_calendar_type_error_and_normal_replay_contract() {
+    // Same HTTP 200 payloads and claimed metadata as the Go mock contract test.
+    for (kind, raw, rows, end, expected) in [
+        (
+            "qrycnt-error",
+            r#"{"rsp_cd":"IGW40011","rsp_msg":"요청건수(최대-압축:2000비압축:500)(qrycnt) data type을 확인하세요."}"#,
+            0,
+            "provider_no_data",
+            CalendarState::Unverified,
+        ),
+        (
+            "zero",
+            r#"{"rsp_cd":"00000","rsp_msg":"ok","g3204OutBlock":{"cts_date":"99999999"},"g3204OutBlock1":[]}"#,
+            0,
+            "tr_cont_n",
+            CalendarState::ConfirmedClosed,
+        ),
+        (
+            "positive",
+            r#"{"rsp_cd":"00000","rsp_msg":"ok","g3204OutBlock":{"cts_date":"99999999"},"g3204OutBlock1":[{"date":"20261005","close":"650.10"}]}"#,
+            1,
+            "tr_cont_n",
+            CalendarState::ConfirmedOpen,
+        ),
+    ] {
+        let root = super::tests::temp_root(&format!("p8-us-type-{kind}"));
+        let request = BTreeMap::from([
+            ("sdate".into(), "20261005".into()),
+            ("edate".into(), "20261005".into()),
+            ("qrycnt".into(), "500".into()),
+        ]);
+        let response_hash = sha256_hex(raw.as_bytes());
+        let record = ProviderCalendarRecord {
+            schema_version: 2,
+            provider: "ls".into(),
+            market: "us".into(),
+            venue: "regular".into(),
+            date: "20261005".into(),
+            endpoint: "/overseas-stock/chart".into(),
+            tr: "g3204".into(),
+            tr_cont: "N".into(),
+            http_status: 200,
+            request_hash: sha256_hex(&serde_json::to_vec(&request).unwrap()),
+            request,
+            raw_response_ref: format!("shared/market-calendar/provider-raw/{response_hash}.json"),
+            response_hash,
+            schema_ok: true,
+            completed: true,
+            end_proof: end.into(),
+            exact_positive_rows: rows,
+            rows_total: rows,
+            ..Default::default()
+        };
+        let reference = "shared/market-calendar/provider-cache/ls-us/20261005.json";
+        write_json_durable(&root.join(reference), &record).unwrap();
+        super::tests::write(&root.join(&record.raw_response_ref), raw);
+        let entry = MarketCalendarEntry {
+            market: "us".into(),
+            venue: "regular".into(),
+            date: record.date.clone(),
+            state: if rows > 0 {
+                CalendarState::ConfirmedOpen
+            } else {
+                CalendarState::ConfirmedClosed
+            },
+            basis: "confirmed".into(),
+            source: "ls:exact-date-zero".into(),
+            proof: provider_calendar_proof(
+                "us_exact_date_provider",
+                &[(reference.into(), record.clone())],
+            ),
+            boundary_overrides: None,
+            holiday_observation: None,
+        };
+        let replayed = replay_holiday_entry(&root, &entry, "").unwrap();
+        let mut ledger = MarketCalendarLedger {
+            schema_version: 2,
+            writer_revision: HOLIDAY_WRITER_REVISION.into(),
+            generated_at: "2026-10-06T00:13:00Z".into(),
+            entries: vec![entry],
+        };
+        replay_market_calendar(root.to_str().unwrap(), &mut ledger).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(replayed.state, expected, "{kind}: ledger reader");
+        assert_eq!(
+            replay_us_record("ls-us", &record, raw.as_bytes()),
+            kind != "qrycnt-error",
+            "{kind}: raw replay"
+        );
+        assert_eq!(ledger.entries[0].state, expected, "{kind}: ledger replay dispatch");
+    }
 }
 
 #[cfg(test)]

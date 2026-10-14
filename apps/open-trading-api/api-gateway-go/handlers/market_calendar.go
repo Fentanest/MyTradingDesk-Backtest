@@ -671,7 +671,10 @@ func (s *MarketCalendarService) requestUSProvider(
 			"symbol": "SPY", "gubun": "2", "qrycnt": "500", "comp_yn": "N",
 			"sdate": date, "edate": date, "cts_date": "", "cts_info": "",
 		}
-		body := map[string]any{"g3204InBlock": stringMapAny(query)}
+		inBlock := stringMapAny(query)
+		// g3204 requires a JSON number; retain the string metadata/hash contract.
+		inBlock["qrycnt"] = 500
+		body := map[string]any{"g3204InBlock": inBlock}
 		record := newCalendarProviderRecord("ls", "us", "regular", date, "/overseas-stock/chart", usLSCalendarTR, query, now)
 		raw, parsed, callErr := s.deps.LS.Call(ctx, "prod", "", usLSCalendarTR, body)
 		fillLSRecord(&record, raw, parsed, callErr)
@@ -810,12 +813,7 @@ func parseUSKISResponse(record *calendarProviderRecord, raw []byte) {
 
 func parseUSLSResponse(record *calendarProviderRecord, payload map[string]any) {
 	record.ExpectedOutBlocks = []string{"g3204OutBlock", "g3204OutBlock1"}
-	if record.ProviderCode == "IGW40011" {
-		record.SchemaOK = true
-		record.Completed = true
-		record.EndProof = "provider_no_data"
-		return
-	}
+	// IGW40011 can report a qrycnt type error, not a completed empty query.
 	if !lsResponseCodeForCalendar(record.ProviderCode) {
 		record.ErrorClass = "provider_code"
 		record.Error = "LS US calendar returned a non-success rsp_cd"
