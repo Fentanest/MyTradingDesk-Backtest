@@ -373,7 +373,7 @@ def validate(generation: dict, root: Path, contract: Path) -> None:
         raise ValueError('official generation hash/schema mismatch')
     package = contract.parent/'fixtures/official-calendar'
     approved = json.loads((package/'catalog.json').read_bytes())
-    # Runtime can update only KRX annual sources and extend the requested years.
+    # Runtime can update parsed annual data and extend the requested years.
     known = copy.deepcopy(doc['catalog'])
     for venue in ('krx', 'nxt'):
         known['venues'][venue]['annual'] = approved['venues'][venue]['annual']
@@ -417,17 +417,15 @@ def validate(generation: dict, root: Path, contract: Path) -> None:
         if annual != {'sources': ['krx-annual-'+year]}:
             raise ValueError('KRX annual source binding')
     for year, annual in doc['catalog']['venues']['nxt']['annual'].items():
-        if annual == approved['venues']['nxt']['annual'].get(year):
-            continue
         ids = ['kasi-annual-'+year, 'kasi-publication-'+year] + holiday_laws(year)
         if annual['sources'] != ids:
             raise ValueError('NXT annual source binding')
-        if any(doc['failures'].get(id, {}).get('reason') == 'raw_integrity' for id in ids):
-            continue
-        parsed = kasi_year(c.read_raw(root, doc['sources'][ids[0]]['raw_sha256']), year)
-        kasi_year(c.read_raw(root, doc['sources'][ids[1]]['raw_sha256']), year, True)
-        if annual['holidays'] != parsed['holidays']:
-            raise ValueError('NXT annual extraction mismatch')
+        if doc['failures'].get(ids[0], {}).get('reason') != 'raw_integrity':
+            parsed = kasi_year(c.read_raw(root, doc['sources'][ids[0]]['raw_sha256']), year)
+            if annual['holidays'] != parsed['holidays']:
+                raise ValueError('NXT annual extraction mismatch')
+        if doc['failures'].get(ids[1], {}).get('reason') != 'raw_integrity':
+            kasi_year(c.read_raw(root, doc['sources'][ids[1]]['raw_sha256']), year, True)
     rebuilt = build(root, contract, doc['catalog'], doc['sources'], doc['failures'], doc['generated_at'])
     rebuilt['producer_revision'] = doc['producer_revision']
     rebuilt.pop('generation_sha256')
@@ -461,13 +459,16 @@ def transient(error: Exception) -> bool:
             or (isinstance(error, URLError) and not isinstance(error, HTTPError)))
 
 
-def collect_notices(fetch, root: Path | None = None) -> dict[str, bytes]:
+def collect_notices(fetch, root: Path | None = None, result: dict[str, bytes] | None = None) -> dict[str, bytes]:
+    # The caller retains received responses even if a later request fails.
+    if result is None:
+        result = {}
     def get(url):
         raw = public_bytes(fetch(url))
         if root is not None:
             c.save_raw(root, raw)
         return raw
-    result, seen, total = {}, [], None
+    seen, total = [], None
     for page in range(1, 101):
         raw = get(NXT+'/menu/notice/menuList.do?pageIndex='+str(page))
         count, ids = notice_page(raw)
@@ -608,29 +609,30 @@ def refresh(root: Path, contract: Path, fetch=None, now: datetime | None = None)
             failures.pop('nxt-annual-'+year, None)
         except Exception as error:
             fail('nxt-annual-'+year, error, 'nxt', year+'0101', year+'1231')
+    notices = {}
+    start = now.astimezone(c.KST).strftime('%Y%m%d')
+    end = max(catalog['venues']['nxt']['annual'])+'1231'
     try:
-        notices = collect_notices(fetch, root)
+        notices = collect_notices(fetch, root, notices)
+    except Exception as error:
+        fail('nxt-notices', error, 'nxt', start, end, [])
+    else:
+        # Only a completed collection can establish that a source is missing.
         expected = {s for s in specs if s.startswith(('nxt-list-', 'nxt-notice-', 'nxt-file-'))}
-        start = now.astimezone(c.KST).strftime('%Y%m%d')
-        end = max(catalog['venues']['nxt']['annual'])+'1231'
         for id in expected - set(notices):
             fail(id, ValueError('listed source missing'), 'nxt', start, end)
-        for id, raw in notices.items():
-            if id not in specs:
-                scopes = notice_change_scopes(notice_body(raw)['title']+' '+notice_body(raw)['text'], start, end) if id.startswith('nxt-notice-') else []
-                fail(id, ValueError('new notice requires relevance/source review'), 'nxt', start, end, scopes, raw)
-                continue
-            try:
-                accept(id, raw)
-            except Exception as error:
-                scopes = source_scopes(catalog, id)
-                if not scopes and id.startswith('nxt-notice-'):
-                    body = notice_body(raw)
-                    scopes = notice_change_scopes(body['title']+' '+body['text'], start, end)
-                fail(id, error, 'nxt', start, end, scopes, raw)
         failures.pop('nxt-notices', None)
-    except Exception as error:
-        fail('nxt-notices', error, 'nxt', now.astimezone(c.KST).strftime('%Y%m%d'), max(catalog['venues']['nxt']['annual'])+'1231', [])
+    for id, raw in notices.items():
+        scopes = source_scopes(catalog, id)
+        try:
+            if not scopes and id.startswith('nxt-notice-'):
+                body = notice_body(raw)
+                scopes = notice_change_scopes(body['title']+' '+body['text'], start, end)
+            if id not in specs:
+                raise ValueError('new notice requires relevance/source review')
+            accept(id, raw)
+        except Exception as error:
+            fail(id, error, 'nxt', start, end, scopes, raw)
     for id in catalog['refresh_sources']:
         raw = None
         try:

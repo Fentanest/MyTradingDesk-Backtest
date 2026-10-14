@@ -672,6 +672,60 @@ class OfficialCalendarTest(unittest.TestCase):
         self.assertEqual(row['state'],'rule_projected_open')
         self.assertEqual(row['windows'],[])
 
+    def test_official_observed_notice_change_survives_later_timeout(self):
+        notices = self.o.collect_notices(self.fetch)
+        ids = [id for id in notices if id.startswith('nxt-notice-')]
+        self.assertLess(ids.index('nxt-notice-31'), ids.index('nxt-notice-2'))
+        changed_url = self.specs['nxt-notice-31']['url']
+        later_url = self.specs['nxt-notice-2']['url']
+        events = []
+        def fetch(url, form=None):
+            if url == later_url:
+                events.append('timeout')
+                raise TimeoutError('isolated unrelated later notice')
+            raw = self.fetch(url, form)
+            if url == changed_url:
+                self.assertIn(b'10:00:30', raw)
+                raw = raw.replace(b'10:00:30', b'11:00:30')
+                events.append(c.digest(self.o.public_bytes(raw)))
+            return raw
+        result = self.o.refresh(self.root, CONTRACT, fetch, self.now)
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[1], 'timeout')
+        self.assertTrue((self.root/'calendar-raw'/(events[0]+'.json')).exists())
+        self.o.validate(result, self.root, CONTRACT)
+        self.assertEqual(self.row(result, 'nxt', '20260102')['state'], 'unverified')
+        self.assertEqual(result['failures']['nxt-notice-31']['candidate_raw_sha256'], events[0])
+        status = json.loads((self.root/'official-calendar-status.json').read_bytes())
+        self.assertEqual(status['sources']['nxt-notices']['state'], 'transient')
+        self.assertFalse(self.o.decision(result, 'nxt', '20260102', self.now, status)['schedule_admissible'])
+        self.assertNotIn('nxt-notice-2', result['failures'])
+        for venue in ('krx', 'nxt'):
+            self.assertTrue(self.o.decision(result, venue, '20261015', self.now, status)['schedule_admissible'])
+
+    def test_official_packaged_annual_must_match_rehashed_raw(self):
+        spec = self.specs['kasi-annual-2025']
+        raw = (self.package/spec['path']).read_bytes()
+        self.assertIn('5월 6일'.encode(), raw)
+        changed = raw.replace('5월 6일'.encode(), '5월 7일'.encode())
+        parsed = self.o.kasi_year(changed, '2025')
+        self.assertIn('20250507', parsed['holidays'])
+        self.assertNotIn('20250506', parsed['holidays'])
+        sources = copy.deepcopy(self.generation['sources'])
+        previous = sources[spec['id']]
+        sources[spec['id']] = self.o.source_record(self.root, spec, changed, previous['collected_at'])
+        sources[spec['id']]['verified_at'] = previous['verified_at']
+        catalog = copy.deepcopy(self.generation['catalog'])
+        candidate = self.o.build(self.root, CONTRACT, catalog, sources, {}, self.generation['generated_at'])
+        with self.assertRaisesRegex(ValueError, 'NXT annual extraction mismatch'):
+            self.o.validate(candidate, self.root, CONTRACT)
+        # The same parsed correction is valid when the catalog is bound to it.
+        catalog['venues']['nxt']['annual']['2025']['holidays'] = parsed['holidays']
+        candidate = self.o.build(self.root, CONTRACT, catalog, sources, {}, self.generation['generated_at'])
+        self.o.validate(candidate, self.root, CONTRACT)
+        self.assertEqual(self.row(candidate, 'nxt', '20250506')['state'], 'rule_projected_open')
+        self.assertEqual(self.row(candidate, 'nxt', '20250507')['state'], 'rule_projected_closed')
+
     def test_official_ordinary_krx_dates_and_rule_year_end(self):
         self.assertFalse(self.generation['catalog']['venues']['krx']['notice_review']['complete'])
         for day in ('20250103','20260105','20261015'):
