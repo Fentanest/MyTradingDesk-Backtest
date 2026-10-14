@@ -1,5 +1,5 @@
-//! KH-1: core-owned request windows and inner pages. A short page completes
-//! only its window, never proves provider exhaustion. Raw responses are saved
+//! KH-1: core-owned request windows and inner pages. A short daily suffix must
+//! walk its remaining prefix; no short page proves provider exhaustion. Raw responses are saved
 //! before merge; pending commits replay without buying the page again.
 use super::*;
 use crate::candle_ingestion::{EndProof, ProviderProof};
@@ -142,6 +142,19 @@ impl Cursor {
             if !evidence.is_empty() && self.inner_end < floor {
                 self.termination = Some(Termination::ProviderExhausted);
                 return "provider_exhausted: verified retention boundary";
+            }
+        }
+        // U10's observed D pages can return a short suffix even when earlier
+        // rows are supplied by the same query restricted to the remaining prefix.
+        if period == "D" && raw_count > 0 && raw_count < self.page_size {
+            self.short_seen = true;
+            let Some(oldest) = oldest.filter(|&v| v >= self.window_start && v <= self.inner_end) else {
+                self.termination = Some(Termination::NoProgress);
+                return "no_progress: short daily page has no in-window rows";
+            };
+            if oldest > self.window_start {
+                self.inner_end = oldest - self.unit;
+                return "inner_page: short daily suffix; prefix remains unverified";
             }
         }
         if raw_count >= self.page_size {
