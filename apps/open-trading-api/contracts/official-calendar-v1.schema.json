@@ -139,10 +139,12 @@
       }
     },
     "failures": {
-      "type": "object"
+      "type": "object",
+      "description": "Base semantic failures revoke only their scopes. Auxiliary monitor failures have empty scopes and do not revoke coverage."
     },
     "coverage": {
-      "type": "object"
+      "type": "object",
+      "description": "Validated published schedule ranges; fetch age alone never expires coverage."
     },
     "review_pending": {
       "type": "array",
@@ -260,7 +262,8 @@
                   },
                   "last_verified_at": {
                     "type": "string",
-                    "format": "date-time"
+                    "format": "date-time",
+                    "description": "Minimum verification of actual dependent evidence; as_of/data age, not a 24-hour admission deadline."
                   },
                   "rule_edition": {
                     "type": [

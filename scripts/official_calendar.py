@@ -23,7 +23,7 @@ import krx_calendar as k
 
 NXT = 'https://www.nextrade.co.kr'
 REFRESH_SECONDS = 1800
-MAX_AGE_SECONDS = 86400
+STALE_AFTER_SECONDS = 86400  # Display only; never expires supported coverage.
 
 
 def public_bytes(raw: bytes) -> bytes:
@@ -60,6 +60,16 @@ def notice_page(raw: bytes) -> tuple[int, list[str]]:
     return int(total[1]), ids
 
 
+def list_titles(raw: bytes) -> dict[str, str]:
+    titles = {}
+    for id, body in re.findall(r'<a\b[^>]*data-nttNo="(\d+)"[^>]*>(.*?)</a>', raw.decode(), re.S):
+        title = re.search(r'<strong[^>]*class="tit"[^>]*>(.*?)</strong>', body, re.S)
+        if not title:
+            raise ValueError('NXT list title missing')
+        titles[id] = plain(title[1])
+    return titles
+
+
 def kasi_year(raw: bytes, year: str, publication: bool = False) -> dict:
     text = raw.decode()
     if not re.search(r'name="search_year"[^>]*value="'+year+'"', text):
@@ -75,6 +85,10 @@ def kasi_year(raw: bytes, year: str, publication: bool = False) -> dict:
     days = []
     for cell in re.findall(r'<td[^>]*>(.*?)</td>', tables[0], re.S):
         cell = plain(cell)
+        if re.match(r'\*\s*\d+월', cell):
+            if '국경일이지만 공휴일 아님' not in plain(text):
+                raise ValueError('KASI unexplained non-holiday marker')
+            continue
         matches = re.findall(r'(\d+)월\s*(\d+)일', cell)
         values = [c.valid_date(f'{year}{int(m):02}{int(d):02}') for m, d in matches]
         if '~' in cell and len(values) == 2:
@@ -97,7 +111,7 @@ def semantic(raw: bytes, parser: str) -> bytes:
         return c.encode(notice_body(raw))
     if parser == 'nxt_list':
         total, ids = notice_page(raw)
-        return c.encode({'total': total, 'ids': ids})
+        return c.encode({'total': total, 'ids': ids, 'titles': list_titles(raw)})
     if parser == 'krx_rule':
         text = raw.decode()
         # Full law including effective appendix; history/navigation is monitored
@@ -170,6 +184,7 @@ def bootstrap(root: Path, contract: Path) -> dict:
                 failures[id] = dict(kind='semantic', venue=scope['venue'],
                                     start=scope.get('start', '20250101'),
                                     end=scope.get('end', '99991231'), reason='raw_integrity',
+                                    scopes=source_scopes(previous['catalog'], id),
                                     axis='schedule' if scope.get('kind') == 'time_rule' else 'date')
         if failures != previous['failures']:
             previous = build(root, contract, previous['catalog'], previous['sources'], failures,
@@ -202,13 +217,49 @@ def pending(venue: str, start: str, end: str, axis: str, reason: str) -> dict:
     return dict(venue=venue, start=start, end=end, axis=axis, reason=reason)
 
 
+def affects(failure: dict, venue: str, day: str, axis: str) -> bool:
+    return (failure.get('kind') == 'semantic' and failure['venue'] == venue
+            and any(s['axis'] == axis and s['start'] <= day <= s['end']
+                    for s in failure.get('scopes', [failure])))
+
+
+def source_scopes(catalog: dict, id: str) -> list[dict]:
+    """Only actual dependencies revoke dates/windows; inventories are monitors."""
+    scopes = []
+    for v in catalog['venues'].values():
+        for year, annual in v['annual'].items():
+            if id in annual['sources']:
+                scopes.append(dict(start=year+'0101', end=year+'1231', axis='date'))
+        for group, key, axis in [('rules', 'date_sources', 'date'), ('schedules', 'sources', 'schedule')]:
+            for rule in v[group]:
+                if id in rule[key]:
+                    scopes.append(dict(start=rule['start'], end=rule['end'], axis=axis))
+        for notice in v['notices']:
+            if id in notice['sources']:
+                scopes.append(dict(start=notice['date'], end=notice['date'], axis='date'))
+    return scopes
+
+
+def nxt_year_end(year: str, annual: dict, notices: list[dict]) -> str:
+    # Both preserved editions, Article 4(4): Dec 31, or the preceding trading
+    # day when Dec 31 is a public holiday or Saturday. Sunday is a holiday.
+    day = datetime.strptime(year+'1231', '%Y%m%d')
+    closed = set(annual['holidays']) | {n['date'] for n in notices if n['state'].endswith('closed')}
+    while day.weekday() >= 5 or day.strftime('%Y%m%d') in closed:
+        # An explicit Dec 31 year-end closure is the result, not a reason to
+        # move it again. Other explicit closures still affect the prior day.
+        if day.strftime('%m%d') == '1231' and day.weekday() < 5 and year+'1231' not in annual['holidays']:
+            break
+        day -= timedelta(days=1)
+    return day.strftime('%Y%m%d')
+
+
 def entry_for(day: str, venue: str, catalog: dict, sources: dict, failures: dict, root: Path) -> dict:
     v = catalog['venues'][venue]
     year = day[:4]
     row = dict(venue=venue, date=day, state='unverified', windows=[], reason='outside_evidence', proof=None)
     for failure in failures.values():
-        if (failure.get('kind') == 'semantic' and failure.get('axis', 'date') == 'date'
-                and failure['venue'] == venue and failure['start'] <= day <= failure['end']):
+        if affects(failure, venue, day, 'date'):
             return dict(row, reason='source_review_pending')
     dependencies = []
     state, windows, kind = 'unverified', [], 'official_schedule_v1'
@@ -231,7 +282,11 @@ def entry_for(day: str, venue: str, catalog: dict, sources: dict, failures: dict
             # Independent statutory dates; no KRX annual import.
             closed = day in annual['holidays'] or datetime.strptime(day, '%Y%m%d').weekday() >= 5
             closed |= rule['labor_day'] and day[4:] == '0501'
-            closed |= day[4:] == '1231'
+            year_end = nxt_year_end(year, annual, v['notices'])
+            closed |= day == year_end
+            if day == year_end and day[4:] != '1231':
+                dependencies += [s for n in v['notices'] if year_end < n['date'] <= year+'1231'
+                                 for s in n['sources']]
             state = 'rule_projected_closed' if closed else 'rule_projected_open'
     if notices:
         dependencies += [s for n in notices for s in n['sources']]
@@ -242,10 +297,6 @@ def entry_for(day: str, venue: str, catalog: dict, sources: dict, failures: dict
     if state == 'unverified':
         return row
     if kind == 'official_schedule_v1':
-        monitor = v['notice_review']
-        if not monitor['complete'] or not monitor['start'] <= day <= monitor['end']:
-            return dict(row, reason='notice_coverage_missing')
-        dependencies += monitor['sources']
         # No ordinary clock until that exact effective edition is available.
         clock = next((r for r in v['schedules'] if r['start'] <= day <= r['end']), None)
         if state.endswith('open') and clock:
@@ -259,18 +310,14 @@ def entry_for(day: str, venue: str, catalog: dict, sources: dict, failures: dict
             if state.endswith('open'):
                 windows, reason = [], block['reason']
     # Known changed source revokes its dependent range, unlike a network outage.
-    bad_clocks = {id for id, f in failures.items() if f.get('kind') == 'semantic'
-                  and f.get('axis') == 'schedule' and f['venue'] == venue and f['start'] <= day <= f['end']}
+    bad_clocks = {id for id, f in failures.items() if affects(f, venue, day, 'schedule')}
     if bad_clocks and state.endswith('open'):
         windows, reason = [], 'schedule_source_review_pending'
         dependencies = [s for s in dependencies if s not in bad_clocks]
     dependencies = sorted(set(dependencies))
     if any(s not in sources for s in dependencies):
         return dict(row, reason='source_missing')
-    freshness = dependencies if venue == 'krx' else catalog['freshness_sources']['nxt'] + (annual['sources'][:2] if annual else [])
-    freshness = [s for s in freshness if s not in bad_clocks and not (failures.get(s, {}).get('kind') == 'semantic'
-                 and not failures[s]['start'] <= day <= failures[s]['end'])]
-    verified = min(sources[s]['verified_at'] for s in freshness)
+    verified = min(sources[s]['verified_at'] for s in dependencies)
     proof = dict(kind=kind, evidence_scope='published_schedule', venue=venue, date=day,
                  year=year, source_ids=dependencies, last_verified_at=verified,
                  rule_edition=None if not rule else rule['id'],
@@ -344,6 +391,8 @@ def validate(generation: dict, root: Path, contract: Path) -> None:
                 raise ValueError('raw quarantine scope mismatch')
             if failure.get('axis') != ('schedule' if scope.get('kind') == 'time_rule' else 'date'):
                 raise ValueError('raw quarantine axis mismatch')
+            if failure.get('scopes') != source_scopes(doc['catalog'], id):
+                raise ValueError('raw quarantine dependency mismatch')
         if id.startswith('krx-annual-'):
             year = id.removeprefix('krx-annual-')
             if (source['request'] != k.request_identity(k.HOLIDAY_URL, k.holiday_form(year))
@@ -386,17 +435,24 @@ def validate(generation: dict, root: Path, contract: Path) -> None:
         raise ValueError('official contract/entry/coverage mismatch')
 
 
-def decision(generation: dict, venue: str, day: str, now: datetime) -> dict:
-    """Called only after validate; freshness is checked at read time by C2/W1."""
+def decision(generation: dict, venue: str, day: str, now: datetime, status: dict | None = None) -> dict:
+    """Called after validate; age/refresh health describe, never expire, evidence."""
     row = next((e for e in generation['entries'] if e['venue'] == venue and e['date'] == day), None)
+    failures = {id: f for id, f in generation['failures'].items() if f['venue'] == venue}
+    if status and status.get('generation_sha256') == generation['generation_sha256']:
+        failures.update({id: a for id, a in status['sources'].items()
+                         if a.get('venue') == venue and a['state'] != 'verified'})
+    health = dict(as_of=None, age_seconds=None, stale=False, degraded=bool(failures), failures=failures)
     if not row or not row['proof']:
-        return {'date_admissible': False, 'schedule_admissible': False, 'reason': row['reason'] if row else 'outside_evidence'}
+        return dict(health, date_admissible=False, schedule_admissible=False, reason=row['reason'] if row else 'outside_evidence')
     verified = datetime.fromisoformat(row['proof']['last_verified_at'])
-    historical = day < verified.astimezone(c.KST).strftime('%Y%m%d')
-    if not historical and (now < verified or (now-verified).total_seconds() > MAX_AGE_SECONDS):
-        return {'date_admissible': False, 'schedule_admissible': False, 'reason': 'stale'}
-    return {'date_admissible': True, 'schedule_admissible': bool(row['windows']) or row['state'].endswith('closed'),
-            'reason': row['reason']}
+    age = int((now-verified).total_seconds())
+    health.update(as_of=verified.isoformat(), age_seconds=age, stale=age > STALE_AFTER_SECONDS,
+                  degraded=bool(failures) or age > STALE_AFTER_SECONDS)
+    if now < verified:
+        return dict(health, date_admissible=False, schedule_admissible=False, reason='verification_in_future')
+    return dict(health, date_admissible=True,
+                schedule_admissible=bool(row['windows']) or row['state'].endswith('closed'), reason=row['reason'])
 
 
 def transient(error: Exception) -> bool:
@@ -451,6 +507,31 @@ def holiday_laws(year: str) -> list[str]:
     return ['law2023-body.html'] if year < '2026' else ['law2023-body.html', 'law-body.html'] if year == '2026' else ['law-body.html']
 
 
+def notice_change_scopes(text: str, start: str, end: str) -> list[dict]:
+    """Detect calendar relevance, never interpret new notice clocks as authority.
+
+    Only full explicit dates narrow the review range. A relevant change without
+    an unambiguous date keeps the retained forward horizon pending with a reason.
+    """
+    text = re.sub(r'\(20\d{2}\.\d{2}\.\d{2}\)\(\d{2}:\d{2}\)$', '', text)
+    if not re.search(r'휴장|매매거래시간|거래\s*시간|시장\s*운영|업무규정|업무규정시행세칙', text):
+        return []
+    axis = 'date' if re.search(r'휴장|시장\s*운영|업무규정', text) else 'schedule'
+    found = re.findall(r'(20\d{2})[.년/-]\s*(\d{1,2})[.월/-]\s*(\d{1,2})(?:일|\b)', text)
+    try:
+        days = sorted({c.valid_date(f'{y}{int(m):02}{int(d):02}') for y, m, d in found})
+    except ValueError:
+        days = []
+    # Ranges/effective amendments cannot be reduced to isolated start dates.
+    if days and not re.search(r'부터|까지|시행|개정|[~∼]', text):
+        return [dict(start=d, end=d, axis=axis, reason='related_notice_date_pending') for d in days]
+    years = re.findall(r'(20\d{2})년', text)
+    if not days and years:
+        start, end = min(years)+'0101', max(years)+'1231'
+    return [dict(start=min(days) if days else start, end=end, axis=axis,
+                 reason='related_change_effective_range_unresolved')]
+
+
 def refresh(root: Path, contract: Path, fetch=None, now: datetime | None = None) -> dict:
     """Failure metadata is separate; pure network failure leaves generation intact."""
     now = now or datetime.now(timezone.utc)
@@ -474,16 +555,25 @@ def refresh(root: Path, contract: Path, fetch=None, now: datetime | None = None)
         record['verified_at'] = at
         sources[id] = record
         failures.pop(id, None)
-        attempts[id] = {'last_attempt': at, 'last_success': at, 'state': 'verified'}
+        attempts[id] = {'last_attempt': at, 'last_success': at, 'state': 'verified', 'venue': spec['scope']['venue']}
 
-    def fail(id, error, venue, start, end):
+    def fail(id, error, venue, start, end, scopes=None, raw=None):
         kind = 'transient' if transient(error) else 'semantic'
         attempts[id] = {'last_attempt': at, 'last_success': sources.get(id, {}).get('verified_at'),
-                        'state': kind, 'error': type(error).__name__}
+                        'state': kind, 'error': type(error).__name__, 'venue': venue}
         if kind == 'semantic':
+            if scopes is None:
+                scopes = source_scopes(catalog, id)
+                if id.startswith(('krx-annual-', 'nxt-annual-')):
+                    scopes = [dict(start=start, end=end, axis='date')]
+            if not scopes and failures.get(id, {}).get('kind') == 'semantic':
+                scopes = failures[id]['scopes']  # An unreadable monitor cannot clear a known change.
             if failures.get(id, {}).get('reason') != 'raw_integrity':
-                failures[id] = dict(kind=kind, venue=venue, start=start, end=end, reason=type(error).__name__,
-                                    axis='schedule' if specs.get(id, {}).get('scope', {}).get('kind') == 'time_rule' else 'date')
+                failures[id] = dict(kind=kind if scopes else 'monitor', venue=venue,
+                                    start=start, end=end, scopes=scopes, reason=type(error).__name__,
+                                    axis='date')
+                if raw is not None:
+                    failures[id]['candidate_raw_sha256'] = c.save_raw(root, public_bytes(raw))
 
     years = sorted(set(catalog['venues']['krx']['annual']) | {str(now.astimezone(c.KST).year), str(now.astimezone(c.KST).year+1)})
     for year in years:
@@ -521,38 +611,65 @@ def refresh(root: Path, contract: Path, fetch=None, now: datetime | None = None)
     try:
         notices = collect_notices(fetch, root)
         expected = {s for s in specs if s.startswith(('nxt-list-', 'nxt-notice-', 'nxt-file-'))}
-        if set(notices) != expected:
-            # Preserve all new public responses, but never interpret a new title.
-            for raw in notices.values():
-                c.save_raw(root, public_bytes(raw))
-            raise ValueError('NXT notice inventory changed')
+        start = now.astimezone(c.KST).strftime('%Y%m%d')
+        end = max(catalog['venues']['nxt']['annual'])+'1231'
+        for id in expected - set(notices):
+            fail(id, ValueError('listed source missing'), 'nxt', start, end)
         for id, raw in notices.items():
+            if id not in specs:
+                scopes = notice_change_scopes(notice_body(raw)['title']+' '+notice_body(raw)['text'], start, end) if id.startswith('nxt-notice-') else []
+                fail(id, ValueError('new notice requires relevance/source review'), 'nxt', start, end, scopes, raw)
+                continue
             try:
                 accept(id, raw)
             except Exception as error:
-                affected = [n['date'] for n in catalog['venues']['nxt']['notices'] if id in n['sources']]
-                start = min(affected) if affected else now.astimezone(c.KST).strftime('%Y%m%d')
-                end = max(affected) if affected else max(catalog['venues']['nxt']['annual'])+'1231'
-                fail(id, error, 'nxt', start, end)
+                scopes = source_scopes(catalog, id)
+                if not scopes and id.startswith('nxt-notice-'):
+                    body = notice_body(raw)
+                    scopes = notice_change_scopes(body['title']+' '+body['text'], start, end)
+                fail(id, error, 'nxt', start, end, scopes, raw)
         failures.pop('nxt-notices', None)
     except Exception as error:
-        last_complete = min(prior['sources'][s]['verified_at'] for s in catalog['freshness_sources']['nxt'])
-        fail('nxt-notices', error, 'nxt', datetime.fromisoformat(last_complete).astimezone(c.KST).strftime('%Y%m%d'), max(catalog['venues']['nxt']['annual'])+'1231')
+        fail('nxt-notices', error, 'nxt', now.astimezone(c.KST).strftime('%Y%m%d'), max(catalog['venues']['nxt']['annual'])+'1231', [])
     for id in catalog['refresh_sources']:
+        raw = None
         try:
             spec = specs[id]
             raw = fetch(spec['url'], spec['request']['body'] if spec['request']['method']=='POST' else None)
             accept(id, raw)
         except Exception as error:
             spec = specs[id]
-            fail(id, error, spec['scope']['venue'], spec['scope'].get('start', '20250101'), spec['scope'].get('end', '20271231'))
+            scopes = source_scopes(catalog, id)
+            start = now.astimezone(c.KST).strftime('%Y%m%d')
+            end = max(catalog['venues'][spec['scope']['venue']]['annual'])+'1231'
+            if raw is not None and id.startswith('krx-monitor-'):
+                try:
+                    old = json.loads(c.read_raw(root, sources[id]['raw_sha256']))['output']['OutBlock_1']
+                    known = {(r['BBS_SEQ'], r['TITLE']) for r in old}
+                    for row in json.loads(raw)['output']['OutBlock_1']:
+                        title = row['TITLE']
+                        if (row['BBS_SEQ'], title) not in known and re.search(r'유가증권|코스닥|증권시장|연초 개장|주식시장', title):
+                            scopes += notice_change_scopes(title, start, end)
+                except (ValueError, KeyError, TypeError):
+                    pass  # Unreadable auxiliary inventory is not lost base evidence.
+            if raw is not None and id.startswith('nxt-reg-list-'):
+                try:
+                    old = list_titles(c.read_raw(root, sources[id]['raw_sha256']))
+                    for no, title in list_titles(raw).items():
+                        if old.get(no) != title:
+                            scopes += notice_change_scopes(title, start, end)
+                except (ValueError, UnicodeError):
+                    pass
+            fail(id, error, spec['scope']['venue'], start, end, scopes, raw)
     changed = sources != prior['sources'] or failures != prior['failures'] or catalog != prior['catalog']
     result = build(root, contract, catalog, sources, failures, at) if changed else prior
     if changed:
         validate(result, root, contract)
         c.atomic(path, c.encode(result))
+    old_status_path = root/'official-calendar-status.json'
+    old_status = json.loads(old_status_path.read_bytes()) if old_status_path.exists() else {}
     status = dict(last_attempt=at, generation_sha256=result['generation_sha256'], sources=attempts,
-                  last_success=at if attempts and all(a['state']=='verified' for a in attempts.values()) else None)
+                  last_success=at if attempts and all(a['state']=='verified' for a in attempts.values()) else old_status.get('last_success'))
     c.atomic(root/'official-calendar-status.json', c.encode(status))
     return result
 

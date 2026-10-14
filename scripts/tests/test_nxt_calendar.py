@@ -579,10 +579,13 @@ class OfficialCalendarTest(unittest.TestCase):
         import os
         with patch.dict(os.environ, {}, clear=True), patch.object(c, 'walk', side_effect=AssertionError('walk forbidden')):
             self.o.validate(self.generation, self.root, CONTRACT)
-            cases = json.loads((self.package/'parity.json').read_bytes())['cases']
-            for case in cases:
+            parity = json.loads((self.package/'parity.json').read_bytes())
+            self.assertEqual(self.generation['generation_sha256'],parity['generation_sha256'])
+            for case in parity['cases']:
                 row = self.row(self.generation, case['venue'], case['date'])
                 self.assertEqual({k:row[k] for k in ['state','windows','reason']}, case['expected'])
+            for case in parity['read_cases']:
+                self.assertEqual(self.o.decision(self.generation,case['venue'],case['date'],self.o.datetime.fromisoformat(case['now'])),case['expected'])
             self.assertFalse((self.root/'calendar-candidate.json').exists())
         corrupt = copy.deepcopy(self.generation)
         corrupt['entries'][0]['state'] = 'confirmed_open'
@@ -597,21 +600,31 @@ class OfficialCalendarTest(unittest.TestCase):
         self.assertEqual(self.row(isolated,'nxt','20251013')['state'],'rule_projected_open')
         self.assertEqual(self.row(isolated,'krx','20251006')['state'],'unverified')
 
-    def test_official_network_failure_last_good_and_read_time_expiry(self):
+    def test_official_network_failure_last_good_and_read_time_age(self):
         good = self.o.refresh(self.root,CONTRACT,self.fetch,self.now)
         before = (self.root/'official-calendar.json').read_bytes()
         raws = {p.name:p.read_bytes() for p in (self.root/'calendar-raw').iterdir()}
         def timeout(*args):raise TimeoutError('isolated fixture')
-        result = self.o.refresh(self.root,CONTRACT,timeout,self.now+self.o.timedelta(hours=1))
+        result = self.o.refresh(self.root,CONTRACT,timeout,self.now+self.o.timedelta(hours=49))
         self.assertEqual(before,(self.root/'official-calendar.json').read_bytes())
         self.assertEqual(good['generation_sha256'],result['generation_sha256'])
         self.assertEqual(raws,{p.name:p.read_bytes() for p in (self.root/'calendar-raw').iterdir()})
         day = (self.now.astimezone(c.KST)+self.o.timedelta(days=1)).strftime('%Y%m%d')
         self.assertTrue(self.o.decision(result,'nxt',day,self.now+self.o.timedelta(hours=23))['date_admissible'])
-        self.assertFalse(self.o.decision(result,'nxt',day,self.now+self.o.timedelta(hours=25))['date_admissible'])
+        status=json.loads((self.root/'official-calendar-status.json').read_bytes())
+        for venue in ('nxt','krx'):
+            result_day=self.o.decision(result,venue,day,self.now+self.o.timedelta(hours=49),status)
+            self.assertTrue(result_day['date_admissible'])
+            self.assertTrue(result_day['schedule_admissible'])
+            self.assertTrue(result_day['stale'])
+            self.assertTrue(result_day['degraded'])
+            self.assertTrue(result_day['failures'])
+            self.assertGreaterEqual(result_day['age_seconds'],49*3600)
+            self.assertFalse(self.o.decision(result,venue,'20280103',self.now)['date_admissible'])
         self.assertTrue(self.o.decision(result,'nxt','20251013',self.now+self.o.timedelta(days=30))['date_admissible'])
         status=json.loads((self.root/'official-calendar-status.json').read_bytes())
-        self.assertIsNone(status['last_success'])
+        self.assertEqual(status['last_success'],self.now.isoformat())
+        self.assertTrue(all(a['last_success']==self.now.isoformat() for id,a in status['sources'].items() if id in good['sources']))
         self.assertNotIn(b'Z'*172,b''.join(raws.values()))
 
     def test_official_bad_annual_and_unpublished_next_year_are_isolated(self):
@@ -638,6 +651,7 @@ class OfficialCalendarTest(unittest.TestCase):
             return raw.replace(b'10:00:30',b'11:00:30') if url==spec['url'] else raw
         result=self.o.refresh(self.root,CONTRACT,changed,self.now)
         self.assertEqual(self.row(result,'nxt','20260102')['state'],'unverified')
+        self.assertEqual(self.row(result,'nxt','20260101')['state'],'rule_projected_closed')
         self.assertEqual(self.row(result,'nxt','20260105')['state'],'rule_projected_open')
         # One source corpus with a duplicate incompatible explicit declaration.
         catalog=copy.deepcopy(self.generation['catalog'])
@@ -657,6 +671,58 @@ class OfficialCalendarTest(unittest.TestCase):
         row=self.row(result,'nxt','20261015')
         self.assertEqual(row['state'],'rule_projected_open')
         self.assertEqual(row['windows'],[])
+
+    def test_official_ordinary_krx_dates_and_rule_year_end(self):
+        self.assertFalse(self.generation['catalog']['venues']['krx']['notice_review']['complete'])
+        for day in ('20250103','20260105','20261015'):
+            row=self.row(self.generation,'krx',day)
+            self.assertEqual(row['state'],'rule_projected_open')
+            self.assertEqual(row['windows'][0],dict(window_code='regular',start='09:00:00',end='15:30:00'))
+            self.assertNotIn('krx-monitor-times',row['proof']['source_ids'])
+        self.assertEqual(self.row(self.generation,'krx','20260103')['state'],'rule_projected_closed')
+        self.assertEqual(self.row(self.generation,'krx','20260102')['windows'],[])
+        # KASI's starred 2025 Constitution Day is explicitly NOT a holiday.
+        self.assertEqual(self.row(self.generation,'nxt','20250717')['state'],'rule_projected_open')
+        self.assertEqual(self.row(self.generation,'nxt','20260717')['state'],'confirmed_closed')
+        # Synthetic annual coverage exercises Article 4(4), not an assertion
+        # that a 2028/2029 annual publication has already been obtained.
+        catalog=copy.deepcopy(self.generation['catalog'])
+        nxt=catalog['venues']['nxt']
+        nxt['annual']['2028']=dict(nxt['annual']['2027'],holidays=['20281229'])
+        self.assertEqual(self.o.entry_for('20281228','nxt',catalog,self.generation['sources'],{},self.root)['state'],'rule_projected_closed')
+        self.assertEqual(self.o.entry_for('20281227','nxt',catalog,self.generation['sources'],{},self.root)['state'],'rule_projected_open')
+        self.assertEqual(self.o.nxt_year_end('2029',{'holidays':[]},[]),'20291231')
+
+    def test_official_monitor_failure_and_new_notice_are_scoped(self):
+        def broken_monitor(url,form=None):
+            if url==self.specs['krx-monitor-times']['url']:return b'{}'
+            return self.fetch(url,form)
+        result=self.o.refresh(self.root,CONTRACT,broken_monitor,self.now)
+        self.assertEqual(self.row(result,'krx','20261015')['state'],'rule_projected_open')
+        self.assertEqual(result['failures']['krx-monitor-times']['kind'],'monitor')
+        notices=self.o.collect_notices(self.fetch)
+        notices['nxt-notice-999']='<h2 class="tit">General news</h2><div class="board-bx" id="conDiv">Office news<!-- E : 관리자'.encode()
+        with patch.object(self.o,'collect_notices',return_value=notices):
+            result=self.o.refresh(self.root,CONTRACT,self.fetch,self.now)
+        self.assertEqual(self.row(result,'nxt','20261015')['state'],'rule_projected_open')
+        notices['nxt-notice-999']='<h2 class="tit">2026년 10월 20일 휴장 안내</h2><div class="board-bx" id="conDiv">휴장 안내<!-- E : 관리자'.encode()
+        with patch.object(self.o,'collect_notices',return_value=notices):
+            result=self.o.refresh(self.root,CONTRACT,self.fetch,self.now)
+        self.assertEqual(self.row(result,'nxt','20261020')['state'],'unverified')
+        self.assertEqual(self.row(result,'nxt','20261021')['state'],'rule_projected_open')
+        self.assertTrue(result['failures']['nxt-notice-999']['candidate_raw_sha256'])
+        # Rule-list change is relevant even before its effective date is read.
+        url=self.specs['nxt-reg-list-1']['url']
+        def changed_rule_list(u,form=None):
+            raw=self.fetch(u,form)
+            return raw.replace(b'data-nttNo="21"',b'data-nttNo="999"') if u==url else raw
+        result=self.o.refresh(self.root,CONTRACT,changed_rule_list,self.now)
+        self.assertEqual(self.row(result,'nxt','20261015')['state'],'unverified')
+        self.assertEqual(result['failures']['nxt-reg-list-1']['scopes'][0]['reason'],'related_change_effective_range_unresolved')
+        def unreadable_rule_list(u,form=None):
+            return b'{}' if u==url else self.fetch(u,form)
+        result=self.o.refresh(self.root,CONTRACT,unreadable_rule_list,self.now)
+        self.assertEqual(self.row(result,'nxt','20261015')['state'],'unverified')
 
     def test_official_archive_refresh_precedes_failed_walk(self):
         module=runpy.run_path(str(CONTRACT.parents[3]/'scripts/nxt-archive.py'))
