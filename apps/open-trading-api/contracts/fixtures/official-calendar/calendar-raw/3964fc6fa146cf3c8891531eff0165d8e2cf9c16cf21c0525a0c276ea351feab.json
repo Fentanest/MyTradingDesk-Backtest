@@ -1,0 +1,454 @@
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+<html  style="overflow: hidden;">
+<head>
+<meta charset="utf-8" http-equiv="Pragma" content="no-cache">
+<meta charset="utf-8" http-equiv="Cache-Control" content="No-Cache">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta http-equiv="X-UA-Compatible" content="IE=Edge,chrome=1">
+
+
+   
+<title>KRX 법무포털</title>
+<meta charset="utf-8">
+<link rel="stylesheet" type="text/css" href="/resources/krx/css3/common.css">
+<link rel="stylesheet" type="text/css" href="/resources/krx/css3/layout.css">
+<link rel="stylesheet" type="text/css" href="/resources/krx/css3/sub.css">
+<link rel="stylesheet" type="text/css" href="/resources/krx/css3/table.css">
+<link rel="stylesheet" type="text/css" href="/resources/krx/css3/popup.css">
+
+<link rel="stylesheet" type="text/css" href="/resources/css/fontawesome-free-6.5.1-web/css/all.css">
+
+
+
+<link rel="stylesheet" type="text/css" href="/webjars/extjs/3.4.1.1/resources/css/ext-all.css" />
+
+<!-- jquery -->
+
+
+<link rel="stylesheet" href="/webjars/jquery-ui/1.11.4/jquery-ui.min.css">
+
+<link rel="stylesheet" type="text/css" href="/resources/krxout/css/extgrid.css" />
+
+
+<style>
+.x-grid3-row-over {
+    cursor:pointer;
+}
+.list_navi li.active {
+    background: #5e7eff;
+    color: #fff;
+}
+input[type='checkbox'] {
+    accent-color: #5e7eff;
+}
+
+.popTT {
+	background: #5E7EFF;
+}
+
+
+.subTT::before{
+	background: #5E7EFF;
+}
+
+.pop_infoTable th {
+	background: #eff2fd;
+}
+
+.countT #gcnt{color: #5E7EFF;}
+</style>
+</head>
+<form name="regulationF" method="post">
+	<input type="hidden" name="bookid">
+	<input type="hidden" name="noformyn">
+	<input type="hidden" name="gbnid">
+	<input type="hidden" name="mtype">
+	<input type="hidden" name="searchForm">
+	<input type="hidden" name="Menucd">
+	
+</form>
+
+
+
+
+
+
+ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<link rel="stylesheet" href="/resources/mnview/css/font-awesome-4.7.0/css/font-awesome.min.css">
+<link rel="stylesheet" href="/resources/mnview/css/view13pt.css">
+<link rel="stylesheet" href="/resources/mnview/css/viewEtc.css">
+<link rel="stylesheet" href="/resources/css/bonTop.css">
+<style type="text/css">
+	body{
+		scrollbar-shadow-color:#c9d0d9;
+		scrollbar-highlight-color:#FFFFFF;
+		scrollbar-face-color:#9ebfeb;
+		scrollbar-3dlight-color:#9EBFEB;
+		scrollbar-darkshadow-color:#9EBFEB;
+		scrollbar-track-color:#FFFFFF;
+		scrollbar-arrow-color:#FFFFFF;
+		margin:0;
+	}
+	#pop_container {
+		background:#e9edf2 url(/resources/krx/images/logo.png) no-repeat top right;
+		padding:10px 0 0 0;
+		width: fit-content;
+	}
+	.popW {
+	    overflow-y: hidden;
+	}
+	#pop_container h1 {
+		color:#293853;
+		font-family:Malgun Gothic, Dotum;
+		background:url(/resources/images/icon/caption_bullet5.gif) no-repeat 5px top;
+		margin:0;
+		padding:10px 0;
+		padding-left:19px;
+		font-size:15px;
+	}
+	#contents_box {
+		background:#fff;
+		border:1px solid #9fb0cd;
+		margin-left:auto;
+		margin-right:auto;
+		padding:5px;
+		line-height:1.7em;
+		color:#777;
+		overflow-y: auto;
+	}
+	#printjo{
+		float: right;
+	    margin-right: 130px;
+	    margin-top: -30px;
+	}
+</style>
+
+<body style="overflow-y: hidden;">
+
+<div id="pop_container">
+   	<h1 style="font-size:17px;">
+   		개정조문
+	</h1>
+	<a href="javascript:printJo();" class="funBtn" id="printjo"><i class="fa fa-print" aria-hidden="true"></i> 인쇄하기</a>
+	<div id="contents_box">
+<table id="contents_box_t" style="border:1px solid #CCC" cellspacing="0" cellpadding="0">
+	<tr>
+
+<?xml version="1.0" encoding="EUC-KR"?><html><head></head><body leftmargin="0" topmargin="0" marginwidth="0" marginheight="0"><p class="title">코스닥시장 업무규정</p><p class="jang" style="color:#408E9E; border-bottom: #CCC 1px solid;font-weight: normal;">[일부개정 2019. 4. 3 규정 제1653호 &lt;시행일 : 2019. 4. 29&gt;]</p>
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        <div id="206071696"><div id="jo"><a name="bon4" style="padding-top:10px"><strong>제4조(시장의 구분 및 매매거래시간)</strong></a>① 시장은 다음 각 호의 시장으로 구분한다. <span class="jotag2">&lt;개정 2009. 10. 21., 2011. 3. 2., 2013. 2. 22., 2013. 9. 11.&gt;</span><br/><div id="ho">1. 주식시장 <span class="jotag2"/><br/></div><div id="ho">1의2. 삭제 <span class="jotag2">&lt;2013. 9. 11.&gt;</span><br/></div><div id="ho">2. 삭제 <span class="jotag2">&lt;2013. 2. 22.&gt;</span><br/></div><div id="ho">3. 신주인수권증권시장 <span class="jotag2"/><br/></div><div id="ho">4. 신주인수권증서시장 <span class="jotag2"/><br/></div><div id="hang">② 제1항제1호의 시장에는 정규시장 외에 시간외시장을 둔다. <span class="jotag2">&lt;신설 2009. 10. 21., 2013. 2. 22., 2013. 9. 11.&gt;</span><br/></div><div id="hang">③ 시장의 매매거래시간은 다음 각 호와 같이 한다. <span class="jotag2">&lt;개정 2005. 5. 13., 2009. 10. 21., 2010. 7. 21., 2010. 12. 1., 2013. 2. 22., 2013. 9. 11., 2014. 6. 18., 2015. 4. 29., 2016. 6. 8., 2019. 4. 3.&gt;</span><br/></div><div id="ho">1. 정규시장 : 오전 9시부터 오후 3시 30분(제18조제1항제2호의 장종료시의 가격을 결정하는 경우에는 오후 3시 30분 이후 당해 가격이 결정되는 시점)까지로 하되, 제19조의3에 따른 장중경쟁대량매매는 오전 9시부터 오후 3시까지로 한다. <span class="jotag2"/><br/></div><div id="ho">2. 시간외매매시장 : 시간외시장의 경우 다음 각목의 시간 <span class="jotag2"/><br/></div><div id="mok"><span style='background-color: #f1d0a7;'>가. </span><span style='background-color: #f1d0a7;'>장개시전 시간외시장: 오전 8시부터 오전 9시까지로 하되, 제20조에 따른 시간외종가매매는 오전 8시 30분부터 오전 8시 40분까지로 한다.</span> <span class="jotag2"/><br/></div><div id="mok">나. 장종료후 시간외시장 : 오후 3시 40분부터 오후 6시(최종 가격을 결정하는 경우에는 오후 6시 이후 당해 가격이 결정되는 시점)까지로 하되, 제20조에 따른 시간외종가매매는 오후 3시 40분부터 오후 4시까지로 하고, 제21조의3에 따른 시간외단일가매매는 오후 4시 이후부터 오후 6시(최종 가격을 결정하는 경우에는 오후 6시 이후 당해 가격이 결정되는 시점)까지로 한다. <span class="jotag2"/><br/></div><div id="hang">④ 거래소는 전산장애 발생 등으로 인하여 시장관리상 필요하다고 인정하여 세칙으로 정하는 경우에는 제3항의 시간을 임시로 변경할 수 있다. <span class="jotag2">&lt;개정 2009. 10. 21.&gt;</span><br/></div></div></div>
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+            
+        
+          
+    </body></html>
+	
+
+	</tr>
+</table>
+</div>
+</div>
+
+
+</body>
+
+
+
+
+
+</html>
+
+
+
+

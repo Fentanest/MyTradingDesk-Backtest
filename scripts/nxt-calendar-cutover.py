@@ -18,6 +18,56 @@ from pathlib import Path
 import nxt_calendar as calendar
 
 
+def official_transition_check(root, generation):
+    """Refuse loss before any binding/backup write; evidence grade is not direction.
+
+    Check every previously accepted domestic coordinate, including official rule
+    rows on a repeated migration. Native readers independently replay the inputs;
+    this conservative guard does not claim to validate legacy raw observations.
+    """
+    ledger=json.loads((root/'shared/market-calendar/market-ledger.json').read_bytes())
+    rows={(e['venue'],e['date']):e for e in generation['entries']}
+    failures=[]
+    checked=0
+    seen=set()
+    now=datetime.now(timezone.utc)
+    for old in ledger['entries']:
+        if old['market']!='kr':
+            continue
+        state=old['state']
+        accepted=state in ('confirmed_open','confirmed_closed') or (
+            state in ('rule_projected_open','rule_projected_closed') and old.get('proof',{}).get('official'))
+        if not accepted:
+            continue
+        checked+=1
+        key=(old['venue'],old['date'])
+        new=rows.get(key)
+        reason=None
+        if key in seen:
+            reason='duplicate_accepted_coordinate'
+        elif not official.decision(generation,*key,now)['date_admissible']:
+            reason='date_unavailable'
+        elif state.endswith('open') != new['state'].endswith('open'):
+            reason='date_direction_conflict'
+        else:
+            previous_windows=(old.get('boundary_overrides') or {}).get('windows',[])
+            previous_windows=previous_windows or (old.get('proof',{}).get('official') or {}).get('entry',{}).get('windows',[])
+            # Only preserve clocks the prior consumer actually had, not a new
+            # minute-clock prerequisite on every historical date-only row.
+            for window in previous_windows:
+                if not any(all(w.get(k)==window.get(k) for k in ('window_code','start','end')) for w in new['windows']):
+                    reason='previous_schedule_unavailable_or_changed'
+                    break
+        seen.add(key)
+        if reason:
+            failures.append(dict(venue=key[0],date=key[1],reason=reason))
+    result=dict(checked=checked,losses=len(failures),differences=failures,
+                start=min((d for _,d in seen),default=None),end=max((d for _,d in seen),default=None))
+    if failures:
+        raise RuntimeError('official transition refused: '+json.dumps(result,sort_keys=True))
+    return result
+
+
 def official_payload(root, contract, rust, go):
     generation=json.loads((root/'nxt-archiver/official-calendar.json').read_bytes())
     official.validate(generation, root/'nxt-archiver', contract)
@@ -37,6 +87,7 @@ def official_payload(root, contract, rust, go):
             raise RuntimeError('official input generation not verified by reader')
     if generation['producer_revision']!=revision:
         raise RuntimeError('official producer revision mismatch')
+    official_transition_check(root,generation)
     return dict(schema_version=4, mode='official', verified_at=datetime.now(timezone.utc).isoformat(),
                 producer_revision=revision, reader_revisions=dict(rust=revision,go=revision), **hashes)
 

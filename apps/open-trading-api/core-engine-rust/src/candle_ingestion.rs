@@ -8055,3 +8055,39 @@ mod tests {
         assert!(validate_operator_scope(&body.scope).is_ok());
     }
 }
+
+// C2-F1 exercises the actual registration gate against native official inputs.
+#[cfg(test)]
+mod official_registration_tests {
+    use super::*;
+    #[test]
+    fn official_registration_survives_auxiliary_replace() {
+        let root=std::env::temp_dir().join(format!("p8-f1-registration-{}",std::process::id()));
+        assert!(!root.exists());std::fs::create_dir_all(root.join("nxt-archiver/calendar-raw")).unwrap();
+        let dir=crate::calendar_contract::contract_dir();let package=dir.join("fixtures/official-calendar");
+        let p:Value=serde_json::from_slice(&std::fs::read(package.join("parity.json")).unwrap()).unwrap();
+        let prior=std::env::var("IMAGE_REVISION").ok();std::env::set_var("IMAGE_REVISION",p["wire"]["producer_revision"].as_str().unwrap());
+        std::fs::write(root.join("nxt-archiver/official-calendar.json"),serde_json::to_vec(&p["wire"]).unwrap()).unwrap();
+        let m:Value=serde_json::from_slice(&std::fs::read(package.join("source-manifest.json")).unwrap()).unwrap();
+        for a in m["assets"].as_array().unwrap(){std::fs::copy(package.join(a["path"].as_str().unwrap()),root.join(format!("nxt-archiver/calendar-raw/{}.json",a["sha256"].as_str().unwrap()))).unwrap();}
+        let shared=root.join("shared/market-calendar");std::fs::create_dir_all(&shared).unwrap();
+        let revision=p["wire"]["producer_revision"].clone();
+        let b=json!({"schema_version":4,"mode":"official","producer_revision":revision,"reader_revisions":{"go":revision,"rust":revision},"verified_at":"2026-10-14T00:00:00Z","candle_slot_contract_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("candle-slot-contract.json")).unwrap()),"schedule_contract_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("domestic-session-contract.json")).unwrap()),"official_schema_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("official-calendar-v1.schema.json")).unwrap())});
+        std::fs::write(shared.join("nxt-cutover.json"),serde_json::to_vec(&b).unwrap()).unwrap();
+        let now=chrono::DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z").unwrap().with_timezone(&Utc);
+        let rows=format!("{},1,1,1,1,1\n{},1,1,1,1,1\n",integrity_date_timestamp("20261009").unwrap(),integrity_date_timestamp("20261013").unwrap());
+        let seed=root.join("candle-store/index/krx/D");std::fs::create_dir_all(&seed).unwrap();
+        for symbol in ["001","101","301"] {std::fs::write(seed.join(format!("{symbol}.csv")),&rows).unwrap();}
+        crate::data_integrity_ledger::reconcile_market_calendar(root.to_str().unwrap(),now).unwrap();
+        let key=IngestionKey{asset:"index_kr".into(),market:"krx".into(),symbol:"001".into(),timeframe:"W".into()};
+        for raw in [Some(rows.clone()),Some(rows.replace(",1,1,1,1,1",",2,2,2,2,2")),None,Some(rows.clone())] {
+            for symbol in ["001","101","301"] {let path=seed.join(format!("{symbol}.csv"));if let Some(v)=&raw {std::fs::write(path,v).unwrap();}else{std::fs::remove_file(path).unwrap();}}
+            for (day,admit) in [("20261012",true),("20261005",false)] {
+                let ts=integrity_date_timestamp(day).unwrap();
+                let body:RegistrationBody=serde_json::from_value(json!({"asset":"index_kr","market":"krx","symbol":"001","timeframe":"W","required_start_ts":ts,"required_end_ts":ts})).unwrap();
+                assert_eq!(body.validate_required_range(&key,root.to_str().unwrap(),now).is_ok(),admit,"registration {day}");
+            }
+        }
+        if let Some(v)=prior{std::env::set_var("IMAGE_REVISION",v)}else{std::env::remove_var("IMAGE_REVISION")};std::fs::remove_dir_all(root).unwrap();
+    }
+}

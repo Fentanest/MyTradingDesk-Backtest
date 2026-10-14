@@ -1039,7 +1039,7 @@ func (s *MarketCalendarService) krDays() ([]calendarDayEvidence, error) {
 		if entry.Market != "kr" || entry.Venue != "krx" || len(entry.Date) != 8 {
 			continue
 		}
-		if entry.State == calendarUnverified && officialTagged(entry) {
+		if entry.State == calendarUnverified {
 			continue
 		}
 		if entry.Proof.ProofID == "" || entry.Source == "" {

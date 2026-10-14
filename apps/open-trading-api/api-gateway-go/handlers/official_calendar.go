@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 type officialObject = map[string]any
@@ -79,7 +80,7 @@ func officialDays(start, end string) []string {
 }
 func officialKRX(raw []byte, year string) ([]string, error) {
 	var doc officialObject
-	if json.Unmarshal(raw, &doc) != nil {
+	if !utf8.Valid(raw) || json.Unmarshal(raw, &doc) != nil {
 		return nil, fmt.Errorf("KRX annual JSON")
 	}
 	rows := oa(doc["block1"])
@@ -818,8 +819,18 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 		var mode officialObject
 		_ = json.Unmarshal(raw, &mode)
 		if mode["schema_version"] == float64(4) || mode["mode"] == "official" {
+			c, ce := readOfficialCalendar(root, slotContractDir(), s.readLedgerReplayFile)
+			b, be := readOfficialBinding(root, s.readLedgerReplayFile)
 			for i, e := range ledger.Entries {
 				if e.Market == "kr" && !officialTagged(e) {
+					// Project from independently verified official bytes during the
+					// binding-to-writer interval; legacy labels grant no authority.
+					if ce == nil && be == nil && b["producer_revision"] == c.doc["producer_revision"] {
+						want := c.ledgerEntry(e.Venue, e.Date, time.Now())
+						reconcileOfficialObservation(&want, e)
+						ledger.Entries[i] = want
+						continue
+					}
 					e.State = calendarUnverified
 					e.Basis = calendarUnverified
 					e.Proof.ProofID = ""
@@ -844,7 +855,7 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 			if o := e.Proof.Official; o != nil && o.Observed != nil {
 				if officialTagged(*o.Observed) {
 					valid = false
-				} else {
+				} else if officialObservationConflict(expected, *o.Observed) {
 					var observed marketCalendarLedgerEntry
 					var err error
 					observed, err = s.replayHolidayEntry(*o.Observed, ledger.WriterRevision)
@@ -857,6 +868,10 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 						expected.Source = "official:conflict"
 						expected.Proof.Official.verified = false
 					}
+				} else {
+					// Agreement is retained metadata, not a replayed authority or
+					// a dependency on the current U10 Replace target CSV.
+					expected.Proof.Official.Observed = o.Observed
 				}
 			}
 			valid = valid && reflect.DeepEqual(oc(e), oc(expected))
@@ -873,6 +888,19 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 		ledger.Entries[i] = e
 	}
 	return nil
+}
+
+func officialObservationConflict(e, o marketCalendarLedgerEntry) bool {
+	return o.Proof.Kind == "calendar_evidence_conflict" || officialClockConflict(e, o) ||
+		calendarConfirmed(o.State) && e.State != calendarUnverified &&
+			(strings.HasSuffix(o.State, "open") != strings.HasSuffix(e.State, "open"))
+}
+
+func reconcileOfficialObservation(e *marketCalendarLedgerEntry, o marketCalendarLedgerEntry) {
+	if officialObservationConflict(*e, o) {
+		e.State, e.Basis, e.Source = calendarUnverified, calendarUnverified, "official:conflict"
+		e.Proof.Official.verified = false
+	}
 }
 func readOfficialBinding(root string, read func(string) ([]byte, error)) (officialObject, error) {
 	raw, e := read(filepath.Join(root, "shared/market-calendar/nxt-cutover.json"))

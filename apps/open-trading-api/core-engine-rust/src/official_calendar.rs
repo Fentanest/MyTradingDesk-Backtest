@@ -915,6 +915,7 @@ pub fn binding(root: &Path) -> Result<Value> {
     Ok(b)
 }
 pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
+    let had_tagged = l.entries.iter().any(tagged);
     let requested = if l.entries.iter().any(|e| e.market == "kr") {
         read(root.join("shared/market-calendar/nxt-cutover.json"))
             .ok()
@@ -923,19 +924,32 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
     } else {
         false
     };
+    let c = OfficialCalendar::load(root);
+    let b = binding(root);
     for e in &mut l.entries {
         if requested && e.market == "kr" && !tagged(e) {
+            if let Some(mut want) = c
+                .as_ref()
+                .ok()
+                .filter(|c| {
+                    b.as_ref()
+                        .is_ok_and(|b| b["producer_revision"] == c.doc["producer_revision"])
+                })
+                .and_then(|c| c.ledger_entry(&e.venue, &e.date, Utc::now()).ok())
+            {
+                reconcile_observed(&mut want, e);
+                *e = want;
+                continue;
+            }
             e.state = CalendarState::Unverified;
             e.basis = "unverified".into();
             e.proof.proof_id.clear();
             e.boundary_overrides = None;
         }
     }
-    if !l.entries.iter().any(tagged) {
+    if !had_tagged {
         return Ok(());
     };
-    let c = OfficialCalendar::load(root);
-    let b = binding(root);
     for e in &mut l.entries {
         if !tagged(e) {
             continue;
@@ -951,18 +965,22 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
             .and_then(|c| c.ledger_entry(&e.venue, &e.date, Utc::now()).ok());
         if let Some(mut want) = expected {
             if let Some(o) = e.proof.official.as_ref().and_then(|p| p.observed.as_ref()) {
-                let checked = ledger::replay_official_observation(root, o, &l.writer_revision);
-                if checked
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| serde_json::to_value(v).ok())
-                    != serde_json::to_value(o).ok()
-                {
-                    e.state = CalendarState::Unverified;
-                    e.basis = "unverified".into();
-                    e.proof.official = None;
-                    e.source = "official:invalid-observation".into();
-                    continue;
+                // A matching observation is auxiliary metadata. Only an actual
+                // conflict requires replay; never certify missing auxiliary raw.
+                if tagged(o) || observation_conflict(&want, o) {
+                    let checked = ledger::replay_official_observation(root, o, &l.writer_revision);
+                    if checked
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| serde_json::to_value(v).ok())
+                        != serde_json::to_value(o).ok()
+                    {
+                        e.state = CalendarState::Unverified;
+                        e.basis = "unverified".into();
+                        e.proof.official = None;
+                        e.source = "official:invalid-observation".into();
+                        continue;
+                    }
                 }
                 want.proof.official.as_mut().unwrap().observed = Some(o.clone());
                 reconcile_observed(&mut want, o);
@@ -1000,20 +1018,24 @@ pub fn collect(
             .get(&key)
             .filter(|e| e.state.is_confirmed() || e.proof.kind == "calendar_evidence_conflict")
         {
-            e.proof.official.as_mut().unwrap().observed = Some(Box::new(observed.clone()));
-            reconcile_observed(&mut e, observed)
+            if observation_conflict(&e, observed) {
+                e.proof.official.as_mut().unwrap().observed = Some(Box::new(observed.clone()));
+                reconcile_observed(&mut e, observed)
+            }
         };
         entries.insert(key, e);
     }
     Ok(())
 }
-fn reconcile_observed(e: &mut MarketCalendarEntry, o: &MarketCalendarEntry) {
-    if o.proof.kind == "calendar_evidence_conflict"
+fn observation_conflict(e: &MarketCalendarEntry, o: &MarketCalendarEntry) -> bool {
+    o.proof.kind == "calendar_evidence_conflict"
         || clock_conflict(e, o)
         || o.state.is_confirmed()
             && e.state != CalendarState::Unverified
             && o.state.is_open() != e.state.is_open()
-    {
+}
+fn reconcile_observed(e: &mut MarketCalendarEntry, o: &MarketCalendarEntry) {
+    if observation_conflict(e, o) {
         e.state = CalendarState::Unverified;
         e.basis = "unverified".into();
         e.source = "official:conflict".into();
@@ -1176,7 +1198,7 @@ mod tests {
             plain("<b>&copy;&NotEqualTilde;&#x80;&#1;</b><unfinished"),
             "©≂̸€ <unfinished"
         );
-        let (root, p) = fixture();
+        let (root, p) = super::tests::fixture();
         let c = OfficialCalendar::load(&root).unwrap();
         assert_eq!(
             digest(&p["canonical_sample"]["value"]),
@@ -1318,6 +1340,7 @@ mod consumer_tests {
         for (session, venue, tf, label) in [
             ("J", "krx", "W", "20261005"),
             ("J", "krx", "Y", "20250101"),
+            ("J", "krx", "Y", "20160101"),
             ("NX", "nxt", "Y", "20250101"),
         ] {
             let d = date(label).unwrap();
@@ -1395,7 +1418,7 @@ mod consumer_tests {
             }
         }
         // Existing observation agrees with an open and contradicts an explicit
-        // holiday. Both retain their raw chain through the official writer.
+        // holiday. Only the conflict remains an approval dependency.
         let mut rows = String::new();
         for day in ["20261009", "20261013"] {
             rows.push_str(&format!(
@@ -1418,6 +1441,28 @@ mod consumer_tests {
         assert!(
             ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261009").is_err()
         );
+        // U10 Replace, absence and restored raw must not revoke independent
+        // official agreement. A real conflict remains quarantined throughout.
+        for replacement in [
+            Some(rows.replace(",1,1,1,1,1", ",2,2,2,2,2")),
+            None,
+            Some(rows.clone()),
+        ] {
+            for symbol in ["001", "101", "301"] {
+                let path = seeds.join(format!("{symbol}.csv"));
+                if let Some(raw) = &replacement {
+                    std::fs::write(path, raw).unwrap();
+                } else {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            assert!(
+                ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261013").is_ok()
+            );
+            assert!(
+                ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261009").is_err()
+            );
+        }
         binding["reader_revisions"]["rust"] = json!("different");
         std::fs::write(shared.join("nxt-cutover.json"), canonical(&binding)).unwrap();
         assert!(
@@ -1442,6 +1487,70 @@ mod consumer_tests {
         )
         .unwrap();
         assert!(ledger::load_market_calendar(root.to_str().unwrap()).is_err());
+        if let Some(v) = prior {
+            std::env::set_var("IMAGE_REVISION", v)
+        } else {
+            std::env::remove_var("IMAGE_REVISION")
+        };
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    #[ignore = "requires Root-approved offline capture"]
+    fn official_calendar_captured_history_replay() {
+        let capture = std::env::var("P8_F1_HISTORY").expect("approved offline capture required");
+        let (root, p) = super::tests::fixture();
+        let prior = std::env::var("IMAGE_REVISION").ok();
+        std::env::set_var("IMAGE_REVISION", "c2-history");
+        let mut wire = p["wire"].clone();
+        wire["producer_revision"] = json!("c2-history");
+        wire.as_object_mut().unwrap().remove("generation_sha256");
+        wire["generation_sha256"] = json!(digest(&wire));
+        std::fs::write(
+            root.join("nxt-archiver/official-calendar.json"),
+            canonical(&wire),
+        )
+        .unwrap();
+        for name in [
+            "shared/market-calendar/market-ledger.json",
+            "candle-store/index/krx/D/001.csv",
+            "candle-store/index/krx/D/101.csv",
+            "candle-store/index/krx/D/301.csv",
+        ] {
+            let dest = root.join(name);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(Path::new(&capture).join(name), dest).unwrap();
+        }
+        let before = ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+        assert_eq!(before.entries.len(), 2912);
+        for e in &before.entries {
+            let checked =
+                ledger::replay_official_observation(&root, e, &before.writer_revision).unwrap();
+            assert_eq!(checked, *e, "native raw replay {}", e.date);
+            assert!(
+                ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", &e.date).is_ok(),
+                "before {}",
+                e.date
+            );
+        }
+        let dir = calendar_contract::contract_dir();
+        let b = json!({"schema_version":4,"mode":"official","producer_revision":"c2-history","reader_revisions":{"rust":"c2-history","go":"c2-history"},"verified_at":"2026-10-14T00:00:00Z","candle_slot_contract_sha256":hash(&std::fs::read(dir.join("candle-slot-contract.json")).unwrap()),"schedule_contract_sha256":hash(&std::fs::read(dir.join("domestic-session-contract.json")).unwrap()),"official_schema_sha256":hash(&std::fs::read(dir.join("official-calendar-v1.schema.json")).unwrap())});
+        std::fs::write(
+            root.join("shared/market-calendar/nxt-cutover.json"),
+            canonical(&b),
+        )
+        .unwrap();
+        for e in &before.entries {
+            let after =
+                ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", &e.date).unwrap();
+            assert!(admitted(&after), "after {}", e.date);
+            assert_eq!(
+                e.state.is_open(),
+                after.state.is_open(),
+                "direction {}",
+                e.date
+            );
+        }
+        println!("native_raw_replayed=2912 before_after_date_admissible=2912 differences=0");
         if let Some(v) = prior {
             std::env::set_var("IMAGE_REVISION", v)
         } else {

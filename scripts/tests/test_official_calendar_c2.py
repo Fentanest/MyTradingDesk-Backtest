@@ -1,4 +1,4 @@
-"""C2 transition checks; fixed C1 source bytes are never modified."""
+"""C2 transition checks against the reviewed packaged source inputs."""
 import copy
 import importlib.util
 import json
@@ -38,9 +38,31 @@ class OfficialC2Tests(unittest.TestCase):
                         schedule_contract_sha256=generation['schedule_contract_sha256'],
                         official_schema_sha256=generation['schema_sha256'],
                         official_calendar=dict(status='binding_required',generation_sha256=generation['generation_sha256']))
+            calendar.atomic(root/'shared/market-calendar/market-ledger.json',calendar.encode(dict(schema_version=2,entries=[])))
             payload=cutover.official_payload(root,CONTRACT,reader,reader)
             self.assertEqual((payload['schema_version'],payload['mode']),(4,'official'))
             self.assertNotIn('watermark',payload)
+            ledger=root/'shared/market-calendar/market-ledger.json'
+            legacy=dict(market='kr',venue='krx',date='20160905',state='confirmed_open')
+            ledger.write_bytes(calendar.encode(dict(entries=[legacy])))
+            self.assertEqual(cutover.official_transition_check(root,generation)['losses'],0)
+            # Same date/direction remains usable when evidence grade changes.
+            official_row={**legacy,'state':'rule_projected_open','proof':{'official':{'entry':{}}}}
+            ledger.write_bytes(calendar.encode(dict(entries=[official_row])))
+            self.assertEqual(cutover.official_transition_check(root,generation)['checked'],1)
+            readiness=root/'ready.json'
+            readiness.write_bytes(calendar.encode(dict(status='healthy',calendar_reader=reader)))
+            binding=ledger.with_name('nxt-cutover.json')
+            binding.write_bytes(b'{"schema_version":3}')
+            for day,reason in [('20150907','date_unavailable'),('20160914','date_direction_conflict')]:
+                ledger.write_bytes(calendar.encode(dict(entries=[dict(legacy,date=day)])))
+                before={p.name:p.read_bytes() for p in ledger.parent.iterdir()}
+                argv=['cutover','--data-root',str(root),'--contract',str(CONTRACT),
+                      '--rust-readiness',str(readiness),'--go-readiness',str(readiness),'--mode','official','--write']
+                with patch.object(sys,'argv',argv),self.assertRaisesRegex(RuntimeError,reason):
+                    cutover.main()
+                self.assertEqual(before,{p.name:p.read_bytes() for p in ledger.parent.iterdir()})
+            ledger.write_bytes(calendar.encode(dict(entries=[])))
             for change in ({'reader_revision':'other'},{'market_ledger_read_versions':[1,2]},
                            {'official_calendar':dict(status='input_unavailable')},{'official_schema_sha256':'0'*64}):
                 with self.subTest(change=change), self.assertRaises(RuntimeError):

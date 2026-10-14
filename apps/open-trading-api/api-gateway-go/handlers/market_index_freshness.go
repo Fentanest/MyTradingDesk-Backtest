@@ -45,6 +45,27 @@ func latestConfirmedKRXTradingDay(ctx context.Context, d *Deps, now time.Time) (
 			continue
 		}
 		closeAt := date.Add(15*time.Hour + 30*time.Minute)
+		if day.Date >= now.In(kstZone).Format("20060102") {
+			if day.Date > now.In(kstZone).Format("20060102") {
+				continue
+			}
+			entry, err := d.MarketCalendar.MarketDateEntry("kr", "krx", day.Date)
+			if err != nil {
+				return indexCalendarBoundary{}, err
+			}
+			if officialTagged(entry) {
+				end := ""
+				for _, w := range oa(entry.Proof.Official.Entry["windows"]) {
+					if oo(w)["window_code"] == "regular" {
+						end = osText(oo(w)["end"])
+					}
+				}
+				closeAt, err = time.ParseInLocation("20060102 15:04:05", day.Date+" "+end, kstZone)
+				if err != nil {
+					return indexCalendarBoundary{}, fmt.Errorf("KRX regular schedule unavailable for %s", day.Date)
+				}
+			}
+		}
 		if now.Before(closeAt.Add(indexCalendarFinalityWait)) {
 			continue
 		}
