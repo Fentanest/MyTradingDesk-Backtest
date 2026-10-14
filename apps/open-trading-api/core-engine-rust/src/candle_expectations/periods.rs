@@ -137,7 +137,19 @@ impl<C: Calendar> ExpectationEngine<C> {
             let mut unverified_count = 0usize;
             let mut first_unverified = None;
             let mut all_closed = true;
-            let mut date = start;
+            // Only the first NXT W/M/Y bucket crosses the existing N1 launch
+            // boundary. Prelaunch dates are outside its observation domain;
+            // keep the bucket label, daily checks and wholly earlier periods.
+            let launch = calendar::nxt_launch_date();
+            let mut date = if session == MarketSession::Nx
+                && timeframe != Timeframe::D
+                && start < launch
+                && launch <= end
+            {
+                launch
+            } else {
+                start
+            };
             while date <= end {
                 match self.day(session, date, false) {
                     Ok(day) => {

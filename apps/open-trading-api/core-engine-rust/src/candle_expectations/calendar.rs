@@ -4,6 +4,11 @@ use super::*;
 use crate::data_integrity_ledger::{load_market_calendar, validate_boundary};
 pub use crate::data_integrity_ledger::{CalendarProof, CalendarState, MarketCalendarEntry};
 
+/// NXT's opening date is part of the existing N1 cutover contract.
+pub(super) fn nxt_launch_date() -> NaiveDate {
+    NaiveDate::from_ymd_opt(2025, 3, 4).unwrap()
+}
+
 /// Inject a deterministic authority for backtests; never infer open weekdays.
 pub trait Calendar {
     fn entry(&self, market: &str, venue: &str, date: NaiveDate) -> Result<MarketCalendarEntry>;
@@ -166,11 +171,10 @@ impl<C: Calendar> ExpectationEngine<C> {
         date: NaiveDate,
         boundaries: bool,
     ) -> Result<Day> {
-        // NXT's opening date is part of the existing N1 cutover contract.
         let venues: &[&str] = match session {
             MarketSession::J => &["krx"],
             MarketSession::Nx => &["nxt"],
-            MarketSession::Un if date < NaiveDate::from_ymd_opt(2025, 3, 4).unwrap() => &["krx"],
+            MarketSession::Un if date < nxt_launch_date() => &["krx"],
             MarketSession::Un => &["krx", "nxt"],
             _ => &["regular"],
         };

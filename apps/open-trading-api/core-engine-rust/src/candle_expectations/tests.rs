@@ -685,6 +685,165 @@ fn periods_venue_isolation_us_regular_equivalence_and_prelaunch_un() {
 }
 
 #[test]
+fn periods_nxt_first_buckets_keep_labels_and_only_use_launch_onward_proofs() {
+    use crate::candle_due::{BoundaryPlan, Decision};
+    // Existing synthetic authority, deliberately with no KRX or prelaunch rows.
+    let mut c = period_calendar("20250304", "20251231");
+    c.0.retain(|(market, venue, _), _| market == "kr" && venue == "nxt");
+    let e = engine(c);
+    for (tf, start, last, label) in [
+        ("W", "20250303", "20250307", "2025-W10"),
+        ("M", "20250301", "20250331", "2025-03"),
+        ("Y", "20250101", "20251231", "2025"),
+    ] {
+        let r = range(start, start, "2026-01-02T12:00:00+09:00");
+        let outcome = e.expected_periods("NX", "nxt", tf, r).unwrap();
+        let PeriodOutcome::Available {
+            periods,
+            calendar_proof,
+        } = &outcome
+        else {
+            panic!("{tf}: {outcome:?}");
+        };
+        assert_eq!(periods.len(), 1);
+        let p = &periods[0];
+        assert_eq!(p.state, PeriodState::Closed);
+        assert_eq!(p.first_trading_date, date("20250304"));
+        assert_eq!(p.last_trading_date, date(last));
+        assert_eq!(
+            p.physical_ts,
+            date(start)
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        );
+        assert_eq!(p.label, label);
+        let end = Timeframe::parse(tf).unwrap().bounds(date(start)).unwrap().1;
+        assert_eq!(
+            calendar_proof.dates.len(),
+            (end - date("20250304")).num_days() as usize + 1
+        );
+        assert!(calendar_proof
+            .dates
+            .iter()
+            .all(|p| p.venue == "nxt" && p.date >= date("20250304")));
+        // Registration/GET share Decision::from_outcome and require the unchanged key.
+        assert!(
+            matches!(Decision::from_outcome(outcome.clone()), Decision::Due { period, .. }
+            if period.physical_ts == p.physical_ts)
+        );
+        assert_eq!(
+            BoundaryPlan::completed_periods_with_engine(
+                &e,
+                "NX",
+                "nxt",
+                tf,
+                date(start),
+                0,
+                r.as_of,
+            ),
+            *periods
+        );
+    }
+}
+
+#[test]
+fn periods_nxt_first_week_preserves_holes_formation_and_settlement() {
+    use crate::candle_due::Decision;
+    let c = period_calendar("20250304", "20250309");
+    let r = range("20250303", "20250303", "2025-03-10T12:00:00+09:00");
+    // Missing the launch date must not clamp to the first observed later row.
+    for missing in [true, false] {
+        let mut broken = c.clone();
+        let key = ("kr".into(), "nxt".into(), date("20250304"));
+        if missing {
+            broken.0.remove(&key);
+        } else {
+            broken.0.get_mut(&key).unwrap().state = CalendarState::Unverified;
+        }
+        assert!(
+            matches!(engine(broken).expected_periods("NX", "nxt", "W", r).unwrap(),
+            PeriodOutcome::Unavailable { reason, .. } if reason == "calendar_incomplete")
+        );
+    }
+    let e = engine(c);
+    for (now, reason) in [
+        ("2025-03-04T21:00:00+09:00", FormingReason::NotYetEnded),
+        (
+            "2025-03-07T19:59:00+09:00",
+            FormingReason::SettlementPending,
+        ),
+    ] {
+        let outcome = e
+            .expected_periods(
+                "NX",
+                "nxt",
+                "W",
+                DateRange {
+                    as_of: instant(now),
+                    ..r
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(Decision::from_outcome(outcome), Decision::Forming { reason: got } if got == reason)
+        );
+    }
+    let future_hole = engine(period_calendar("20250304", "20250304"))
+        .expected_periods(
+            "NX",
+            "nxt",
+            "W",
+            DateRange {
+                as_of: instant("2025-03-04T21:00:00+09:00"),
+                ..r
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        Decision::from_outcome(future_hole),
+        Decision::BoundaryWaitCalendar { .. }
+    ));
+}
+
+#[test]
+fn periods_nxt_launch_scope_keeps_other_axes_daily_and_prelaunch_fail_closed() {
+    let e = engine(period_calendar("20250304", "20251231"));
+    let r = range("20250303", "20250303", "2026-01-02T12:00:00+09:00");
+    for (session, venue) in [("J", "krx"), ("UN", "unified"), ("regular", "regular")] {
+        assert!(matches!(
+            e.expected_periods(session, venue, "W", r).unwrap(),
+            PeriodOutcome::Unavailable { .. }
+        ));
+    }
+    assert!(matches!(
+        e.expected_periods("NX", "nxt", "D", r).unwrap(),
+        PeriodOutcome::Unavailable { .. }
+    ));
+    assert!(matches!(
+        e.expected_slots("NX", date("20250303"), "1m").unwrap(),
+        SlotOutcome::Unavailable { .. }
+    ));
+    for (tf, start) in [("W", "20250224"), ("M", "20250201"), ("Y", "20240101")] {
+        assert!(matches!(
+            e.expected_periods(
+                "NX",
+                "nxt",
+                tf,
+                DateRange {
+                    start: date(start),
+                    end: date(start),
+                    ..r
+                }
+            )
+            .unwrap(),
+            PeriodOutcome::Unavailable { .. }
+        ));
+    }
+}
+
+#[test]
 fn periods_un_missing_axis_is_unavailable_and_future_missing_is_forming() {
     let mut c = period_calendar("20260831", "20260906");
     c.0.remove(&("kr".into(), "nxt".into(), date("20260902")));
