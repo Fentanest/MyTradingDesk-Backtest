@@ -23,7 +23,7 @@ import (
 // CAL-0e fixtures: fake KIS REST and LS coordinator, no network, temp data root.
 
 type usReply struct {
-	kind string // "zero", "positive", "5xx"
+	kind string // "zero", "positive", "5xx", "qrycnt-error"
 }
 
 type usCalendarFixture struct {
@@ -91,6 +91,14 @@ func newUSCalendarFixture(t *testing.T, kisReply, lsReply func(date string, call
 		if in["keysymbol"] != "81SPY" || in["edate"] != date {
 			t.Errorf("unexpected LS g3204 block %v", in)
 		}
+		if in["qrycnt"] != float64(500) {
+			t.Errorf("wire qrycnt must be JSON number 500, got %T(%v)", in["qrycnt"], in["qrycnt"])
+		}
+		for key, value := range in {
+			if _, ok := value.(string); key != "qrycnt" && !ok {
+				t.Errorf("wire %s must remain a string, got %T", key, value)
+			}
+		}
 		f.lsUS[date]++
 		status, payload := 200, `{"rsp_cd":"00000","rsp_msg":"ok","g3204OutBlock":{"cts_date":"99999999"},"g3204OutBlock1":[]}`
 		switch f.ls(date, f.lsUS[date]).kind {
@@ -98,6 +106,8 @@ func newUSCalendarFixture(t *testing.T, kisReply, lsReply func(date string, call
 			payload = `{"rsp_cd":"00000","rsp_msg":"ok","g3204OutBlock":{"cts_date":"99999999"},"g3204OutBlock1":[{"date":"` + date + `","close":"650.10"}]}`
 		case "5xx":
 			status, payload = 500, `{"rsp_cd":"","rsp_msg":"fixture broker 500"}`
+		case "qrycnt-error":
+			payload = `{"rsp_cd":"IGW40011","rsp_msg":"요청건수(최대-압축:2000비압축:500)(qrycnt) data type을 확인하세요."}`
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"request_id": request.RequestID, "tr": request.TR, "status": status,
@@ -167,6 +177,78 @@ func cal0eET(t *testing.T, year int, month time.Month, day, hour, minute int) ti
 
 func cal0eAlways(kind string) func(string, int) usReply {
 	return func(string, int) usReply { return usReply{kind: kind} }
+}
+
+func TestP8USCalendarWireAndReplayContract(t *testing.T) {
+	for _, tc := range []struct{ kind, state string }{
+		{"qrycnt-error", calendarUnverified},
+		{"zero", calendarConfirmedClosed},
+		{"positive", calendarConfirmedOpen},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			f := newUSCalendarFixture(t, cal0eAlways("zero"), cal0eAlways(tc.kind))
+			record, raw, err := f.service.requestUSProvider(context.Background(), "ls-us", "20261005", cal0eET(t, 2026, 10, 5, 20, 13))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The retained request is a string descriptor, not the typed wire body.
+			request, _ := json.Marshal(record.Request)
+			if record.Request["qrycnt"] != "500" || calendarHash(request) != record.RequestHash {
+				t.Fatal("metadata string request/hash contract changed")
+			}
+			if got := classifyUSCalendar(&record, nil); got != tc.state {
+				t.Errorf("producer state=%s want=%s", got, tc.state)
+			}
+			if tc.kind == "qrycnt-error" {
+				if record.SchemaOK || record.Completed || record.ErrorClass != "provider_code" {
+					t.Error("HTTP 200 type error was accepted as normal completion")
+				}
+				// Reproduce a legacy cache falsely claiming valid no-data completion.
+				record.SchemaOK, record.Completed, record.ErrorClass = true, true, ""
+				record.EndProof = "provider_no_data"
+			}
+			if err := f.service.persistRecord("ls-us", record, raw); err != nil {
+				t.Fatal(err)
+			}
+			cached, err := f.service.readRecord("ls-us", record.Date)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := replayUSCalendarRecord("ls-us", *cached, raw); got != (tc.kind != "qrycnt-error") {
+				t.Errorf("raw replay accepted=%v", got)
+			}
+			ref := "shared/market-calendar/provider-cache/ls-us/" + record.Date + ".json"
+			entry := marketCalendarLedgerEntry{Market: "us", Venue: "regular", Date: record.Date,
+				State: classifyUSCalendar(cached, nil), Basis: "confirmed",
+				Proof: providerCalendarProof("us_exact_date_provider", []string{ref}, []calendarProviderRecord{*cached})}
+			got, err := f.service.replayHolidayEntry(entry, "")
+			if err != nil || got.State != tc.state {
+				t.Fatalf("ledger reader state=%s want=%s err=%v", got.State, tc.state, err)
+			}
+			ledger := marketCalendarLedger{SchemaVersion: 2, Entries: []marketCalendarLedgerEntry{entry}}
+			if err := f.service.validateLedgerHolidayObservations(&ledger); err != nil {
+				t.Fatal(err)
+			}
+			if ledger.Entries[0].State != tc.state {
+				t.Errorf("ledger replay dispatch state=%s want=%s", ledger.Entries[0].State, tc.state)
+			}
+			// Exercise the saved-ledger entry point, including old cache schema.
+			if tc.kind == "zero" {
+				cached.SchemaVersion = 1
+				if err := f.service.persistRecord("ls-us", *cached, raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			encoded, _ := json.Marshal(marketCalendarLedger{SchemaVersion: 2, Entries: []marketCalendarLedgerEntry{entry}})
+			if err := os.WriteFile(filepath.Join(f.service.root, "market-ledger.json"), encoded, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := f.service.readMarketLedger()
+			if err != nil || len(loaded.Entries) != 1 || loaded.Entries[0].State != tc.state {
+				t.Fatalf("saved ledger reader=%#v want=%s err=%v", loaded, tc.state, err)
+			}
+		})
+	}
 }
 
 func TestCAL0eRequeryEligibility(t *testing.T) {
@@ -322,7 +404,7 @@ func seedUSRecord(t *testing.T, s *MarketCalendarService, provider, date, kind s
 	if provider == "kis-us" {
 		record = newCalendarProviderRecord("kis", "us", "regular", date, usCalendarPath, usCalendarTR, map[string]string{"FID_INPUT_DATE_1": date}, at)
 	} else {
-		record = newCalendarProviderRecord("ls", "us", "regular", date, "/overseas-stock/chart", usLSCalendarTR, map[string]string{"sdate": date}, at)
+		record = newCalendarProviderRecord("ls", "us", "regular", date, "/overseas-stock/chart", usLSCalendarTR, map[string]string{"sdate": date, "edate": date}, at)
 	}
 	switch kind {
 	case "zero":
@@ -334,6 +416,17 @@ func seedUSRecord(t *testing.T, s *MarketCalendarService, provider, date, kind s
 	case "5xx":
 		record.ErrorClass, record.Error = "provider_or_transport", "ls request failed: status=500 result=http_5xx"
 		raw = []byte(fmt.Sprintf(`{"seed":"5xx","provider":%q,"date":%q}`, provider, date))
+	}
+	if provider == "ls-us" && (kind == "zero" || kind == "positive") {
+		rows := []any{}
+		if kind == "positive" {
+			rows = append(rows, map[string]any{"date": date, "close": "650.10"})
+		}
+		payload := map[string]any{"rsp_cd": "00000", "g3204OutBlock": map[string]any{"cts_date": "99999999"}, "g3204OutBlock1": rows}
+		raw, _ = json.Marshal(payload)
+		record.HTTPStatus, record.ProviderCode, record.TRCont = 200, "00000", "N"
+		record.ExactPositiveRows = 0
+		parseUSLSResponse(&record, payload)
 	}
 	if err := s.persistRecord(provider, record, raw); err != nil {
 		t.Fatal(err)
@@ -510,6 +603,14 @@ func snapshotUSDate(t *testing.T, s *MarketCalendarService, date string) map[str
 			}
 			rel, _ := filepath.Rel(dataRoot, path)
 			files[filepath.ToSlash(rel)] = string(raw)
+			var record calendarProviderRecord
+			if json.Unmarshal(raw, &record) == nil && record.RawResponseRef != "" {
+				response, err := os.ReadFile(filepath.Join(dataRoot, record.RawResponseRef))
+				if err != nil {
+					t.Fatal(err)
+				}
+				files[record.RawResponseRef] = string(response)
+			}
 		}
 	}
 	return files

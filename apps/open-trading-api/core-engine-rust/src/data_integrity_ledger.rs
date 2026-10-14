@@ -800,11 +800,17 @@ fn apply_us_provider_cache(
             .flatten()
             .map(|(record_ref, record)| (record_ref.clone(), record.clone()))
             .collect::<Vec<_>>();
-        let positive = observations
-            .iter()
-            .any(|(_, record)| record.schema_ok && record.exact_positive_rows > 0);
+        // A legacy manifest may claim completion for an LS error payload.
+        // Use the reader's raw validation before either open or closed promotion.
+        let ls_valid = match ls.get(&date) {
+            Some((_, record)) => calendar_resolver::validate_us_provider_raw(root, "ls-us", record)?,
+            None => false,
+        };
+        let positive = kis.get(&date).is_some_and(|(_, record)| {
+            record.schema_ok && record.exact_positive_rows > 0
+        }) || (ls_valid && ls.get(&date).is_some_and(|(_, record)| record.exact_positive_rows > 0));
         let ls_zero = ls.get(&date).is_some_and(|(_, record)| {
-            record.schema_ok && record.completed && record.exact_positive_rows == 0
+            ls_valid && record.completed && record.error_class.is_empty() && record.exact_positive_rows == 0
         });
         // Positive rows and seed intersections each prove open. LS zero-row
         // evidence remains independent for the final confirmed-conflict resolver.
@@ -1419,7 +1425,8 @@ fn replay_market_calendar(data_root: &str, ledger: &mut MarketCalendarLedger) ->
                 .proof
                 .provider_record_refs
                 .iter()
-                .any(|r| r.contains(FINNHUB_HOLIDAY_PROVIDER))
+                .any(|r| r.contains(FINNHUB_HOLIDAY_PROVIDER)
+                    || r.starts_with("shared/market-calendar/provider-cache/ls-us/"))
         {
             *entry = replay_holiday_entry(root, entry, &ledger.writer_revision)?;
         }
@@ -3780,6 +3787,25 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    // Real LS wire evidence for legacy cache tests; counters alone are not proof.
+    fn ls_zero_record(root: &Path, date: &str) -> ProviderCalendarRecord {
+        let raw = r#"{"rsp_cd":"00000","g3204OutBlock":{"cts_date":"99999999"},"g3204OutBlock1":[]}"#;
+        let response_hash = sha256_hex(raw.as_bytes());
+        let request = BTreeMap::from([("sdate".into(), date.into()), ("edate".into(), date.into())]);
+        let record = ProviderCalendarRecord {
+            schema_version: 1,
+            provider: "ls".into(), market: "us".into(), venue: "regular".into(), date: date.into(),
+            endpoint: "/overseas-stock/chart".into(), tr: "g3204".into(), tr_cont: "N".into(),
+            http_status: 200, schema_ok: true, completed: true, end_proof: "tr_cont_n".into(),
+            request_hash: sha256_hex(&serde_json::to_vec(&request).unwrap()), request,
+            raw_response_ref: format!("shared/market-calendar/provider-raw/{response_hash}.json"),
+            response_hash,
+            ..Default::default()
+        };
+        write(&root.join(&record.raw_response_ref), raw);
+        record
+    }
+
     #[test]
     fn market_ledger_uses_opnd_yn_and_requires_completed_ls_zero_proof() {
         let root = temp_root("market");
@@ -3787,18 +3813,8 @@ mod tests {
         seed_index_files(&root);
         let provider_root = root.join("shared/market-calendar/provider-cache");
         cal0f_tests::write_record(&root, "20260904", "N");
-        for (provider, positive) in [("ls-us", 0)] {
-            let record = serde_json::json!({
-                "schema_version":1,"provider":provider,"date":"20260903","schema_ok":true,
-                "completed":true,"end_proof":"terminal","exact_positive_rows":positive,
-                "request_hash":format!("{provider}-q"),"response_hash":format!("{provider}-r")
-            });
-            write_json_durable(
-                &provider_root.join(format!("{provider}/20260903.json")),
-                &record,
-            )
-            .unwrap();
-        }
+        let zero = ls_zero_record(&root, "20260903");
+        write_json_durable(&provider_root.join("ls-us/20260903.json"), &zero).unwrap();
         let ledger = reconcile_market_calendar(&root.to_string_lossy(), Utc::now()).unwrap();
         let state = |market: &str, venue: &str, date: &str| {
             ledger
@@ -3818,10 +3834,9 @@ mod tests {
         );
 
         for (schema_ok, completed) in [(true, false), (false, true)] {
-            let invalid = serde_json::json!({
-                "schema_version":1,"provider":"ls","date":"20260903",
-                "schema_ok":schema_ok,"completed":completed,"exact_positive_rows":0
-            });
+            let mut invalid = zero.clone();
+            invalid.schema_ok = schema_ok;
+            invalid.completed = completed;
             write_json_durable(&provider_root.join("ls-us/20260903.json"), &invalid).unwrap();
             let ledger = reconcile_market_calendar(&root.to_string_lossy(), Utc::now()).unwrap();
             assert_eq!(
@@ -3829,10 +3844,6 @@ mod tests {
                 CalendarState::Unverified
             );
         }
-        let zero = serde_json::json!({
-            "schema_version":1,"provider":"ls","date":"20260903","schema_ok":true,
-            "completed":true,"exact_positive_rows":0,"requery_round":"ls-only"
-        });
         write_json_durable(&provider_root.join("ls-us/20260903.json"), &zero).unwrap();
 
         let positive = serde_json::json!({
@@ -3957,7 +3968,7 @@ mod tests {
         .unwrap();
         write_json_durable(
             &provider_root.join("ls-us/20260924.json"),
-            &zero("ls", "a3"),
+            &ls_zero_record(&root, "20260924"),
         )
         .unwrap();
         let closed =
