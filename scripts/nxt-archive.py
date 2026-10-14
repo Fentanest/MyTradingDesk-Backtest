@@ -168,13 +168,12 @@ def main() -> int:
 
     os.makedirs(raw_dir, exist_ok=True)
     calendar_root = Path(a.out).parent
+    import official_calendar
+    official_calendar.safe_refresh(calendar_root, Path(a.contract))
     days, walk_manifest = trading_days(calendar_root, a.calendar_until, a.sleep)
     evidence_path = Path(a.calendar_evidence) if a.calendar_evidence else calendar_root / "calendar-evidence.json"
     evidence = (json.loads(evidence_path.read_bytes()) if a.calendar_evidence
                 else nxt_calendar.projection_evidence(calendar_root, Path(a.contract)))
-    if not a.calendar_evidence:
-        import krx_calendar
-        evidence = krx_calendar.refresh(calendar_root, evidence)
     calendar_candidate = nxt_calendar.candidate(calendar_root, walk_manifest, evidence, Path(a.contract))
     nxt_calendar.atomic(calendar_root / "calendar-backfill.json", nxt_calendar.encode(
         nxt_calendar.backfill_manifest(calendar_candidate, walk_manifest, evidence)))

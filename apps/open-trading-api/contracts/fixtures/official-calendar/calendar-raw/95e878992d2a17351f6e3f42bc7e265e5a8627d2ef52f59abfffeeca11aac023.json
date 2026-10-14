@@ -1,0 +1,2382 @@
+﻿
+
+
+
+
+
+
+
+
+
+
+
+
+
+<!DOCTYPE html>
+<!--[if gt ie 8]>-->
+	<html lang="ko" class="no-js">
+<!--<![endif]-->
+<!--[if lte IE 8]> 
+	<html lang="ko" id="ie8" class="no-js">
+<![endif]-->
+ <!-- 태그 라이브러리 설정 -->
+ <!-- 태그 라이브러리 설정 --> 
+<head>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=Edge" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="description" content="">
+<meta name="author" content="">
+<meta name="keyword" content="">
+<link rel="shortcut icon" href="/resources/images/favicon.ico">
+
+
+
+<title>
+	
+		
+		
+		
+			
+				
+				
+				
+					
+					
+						
+						
+						월력요항 | 달력자료(월력요항) | 천문우주정보 | 코스모스 허브
+					
+					
+				
+			
+			
+		
+	
+	
+	
+</title>
+
+<link href="/resources/css/bootstrap.css?Ver=test1" rel="stylesheet">
+<link href="/resources/css/datepicker.css?Ver=test1" rel="stylesheet">
+<link href="/resources/css/common.css?Ver=test1" rel="stylesheet">
+
+<!-- 뉴버전 추가 및 수정 -->
+<link href="/resources/css/font-awesome.min.css?Ver=test1" rel="stylesheet">
+<link href="/resources/css/fontawesome.min.css" rel="stylesheet">
+
+<!-- 새로추가 -->
+<link href="/resources/css/bootstrap-icons.css" rel="stylesheet">
+<link href="/resources/css/theme-setting.css" rel="stylesheet">
+
+<link href="/resources/css/gray.css?Ver=test1" rel="stylesheet">
+<link href="/resources/css/print.css?Ver=test1" rel="stylesheet">
+
+<script type="text/javascript" src="/resources/js/jquery.min.js"></script>
+<script type="text/javascript" src="/resources/js/jquery.easing.js"></script>
+<script type="text/javascript" src="/resources/js/common.js"></script>
+<script type="text/javascript" src="/resources/js/nav.js"></script>
+<script type="text/javascript" src="/resources/js/content.js"></script>
+<script type="text/javascript" src="/resources/js/jquery.matchHeight-min.js"></script>
+
+<script type="text/javascript" src="/resources/js/mask.js"></script>
+<script type="text/javascript" src="/resources/js/bootstrap-datepicker.js"></script>
+<script type="text/javascript" src="/resources/js/jquery.validate.min.js"></script> 
+<script type="text/javascript" src="/resources/js/jquery.validate.bootstrap.popover.min.js"></script> 
+<script type="text/javascript" src="/resources/js/recruitCommon.js"></script>
+<script type="text/javascript" src="/resources/js/validateCommon.js"></script>
+
+<script type="text/javascript" src="/resources/sns/kasiSns.js"></script>
+
+<!--[if IE 7]>
+	<link href="/resources/css/font-awesome-ie7.min.css" rel="stylesheet">
+	<link href="/resources/css/bootstrap-ie7.css" rel="stylesheet">
+<![endif]-->
+<!--[if lt IE 9]>
+	<script src="/resources/js/html5shiv.js"></script>
+	<script src="/resources/js/respond.min.js"></script>
+<![endif]-->
+
+<!--[if gt ie 8]><!-->
+	<link href="/resources/css/kr_layout.css?Ver=test1" rel="stylesheet">
+	<link href="/resources/css/kr_layout-responsive.css?Ver=test1" rel="stylesheet">
+	<link href="/resources/css/kr_content-type.css" rel="stylesheet">
+	<link href="/resources/css/kr_content-type-responsive.css?Ver=test1" rel="stylesheet">
+	<link href="/resources/css/contents-board.css?Ver=test1" rel="stylesheet">
+	<link href="/resources/css/contents-board-responsive.css?Ver=test1" rel="stylesheet">
+<!--<![endif]-->
+<!--[if lte IE 8]> 
+	<link href="/resources/css/kr_layout-ie8.css" rel="stylesheet">
+	<link href="/resources/css/kr_content-type-ie8.css" rel="stylesheet">
+	<link href="/resources/css/contents-board-ie8.css" rel="stylesheet">
+<![endif]-->
+
+<link href="/resources/css/kr_access.css?Ver=test1" rel="stylesheet">
+
+<script type="text/javascript">
+	(function(H){H.className=H.className.replace(/\bno-js\b/,'js')})(document.documentElement)
+	
+	document.addEventListener("DOMContentLoaded", function () {
+	    const tab = document.getElementById("depth4Tab");
+	
+	    if (tab && tab.querySelectorAll("li").length === 0) {
+	        tab.style.display = "none";
+	    }
+	});
+</script>
+
+
+
+
+
+
+
+
+<script type="text/javascript" src="/resources/js/common.js"></script>
+	<script type="text/javascript" src="/resources/js/bbsCommon.js"></script>
+	<script>
+		$(function(){
+			var tooltipTriggerList = [].slice.call(document.querySelectorAll('[data-bs-toggle="tooltip"]'))
+			var tooltipList = tooltipTriggerList.map(function (tooltipTriggerEl) {
+			  return new bootstrap.Tooltip(tooltipTriggerEl)
+			});
+		});
+		
+		
+		// 연도검색
+		function search(){
+			var selected = $('#search_year').val();
+			var almanacForm = $('#almanacBoard');
+			almanacForm.submit();
+			
+		}
+		
+		// 연도검색2
+		function search2(){
+			var selected = $('#dropdownMenuYear').val();
+			
+			$.ajax({
+				url : "/kor/life/post/almanac",
+				data: {
+					search_year : selected,
+					bbs_uniq_id	 : "almanac"
+				},
+				type : "GET",
+				success : function(res){
+					var html = $(res).find('#almanacContent').html();
+					
+					$('#almanacContent').empty();
+					$('#almanacContent').html(html);
+				},
+				error : function(request, status, error){
+					alert("code = "+request.status+" message = "+request.responseText+" error = "+error);
+				}
+			})
+		}
+		
+		// 버튼 연도 설정	
+		function fn_setSearchYear ( year ) {
+			$('#dropdownMenuYear').html(year+'년<span class="arr"></span>');
+			$("#search_year").val(year);
+		}
+
+		$(function(){
+
+			var crudModal = "";
+
+			if (crudModal == "C") {
+				$("#confirm_modal").modal("show");
+				
+			}else if(crudModal == "U"){
+				$('#modalTitle').text("수정에 성공하였습니다.");
+				$('#modalContent').text("");
+				$("#confirm_modal").modal("show");
+				
+			}else if(crudModal == "D"){
+				$('#modalTitle').text("삭제에 성공하였습니다.");
+				$('#modalContent').text("");
+				$("#confirm_modal").modal("show");
+				
+			}else if(crudModal == "E"){
+				$('#modalTitle').text("요청 처리중 문제가 발생했습니다.");
+				$('#modalContent').text("같은 현상이 반복된다면 관리자에게 문의해주세요");
+				$("#confirm_modal").modal("show");
+				
+
+			}
+			
+
+		});
+		
+		// 메뉴 숨김
+		$(document).ready(function () {
+		    $('.tab_accordion_wr').hide();
+		});
+	</script>
+</head>
+<body>
+<!-- accessibility -->
+<div id="accessibility">
+	<a href="#sub_container">본문 바로가기</a>
+	<a href="#gnb">대메뉴 바로가기</a>
+</div>
+<!-- //accessibility -->
+
+<!-- wrap -->
+<div id="sub_wrap" role="main">
+    
+	<!-- header -->
+	
+		
+		
+		
+			
+
+
+<script type="text/javascript" src="/resources/js/search/search.js"></script>
+<script type="text/javascript">
+	$(function(){
+		if($(".depth_3").length || $(".tab").length || $(".step").length){
+			$(".depth_3 li a, .tab li a, .step li .cont").matchHeight({
+	    	    byRow: true,
+	    	    property: 'height',
+	    	    target: null,
+	    	    remove: false
+	    	});
+		}
+	
+		// 전체메뉴
+		$('.header_btn_menu').on('click', function (e) {
+	        e.stopPropagation();
+	        $('.all_menu_wr').toggleClass('active');
+	    });
+	    $('#header_wrap').on('mouseleave', function () {
+	        $('.all_menu_wr').removeClass('active');
+	    });
+	    $('.nav-menu > a').on('mouseenter focus', function () {
+	        $('.all_menu_wr').removeClass('active');
+	    });
+
+    });
+	
+	$(window).on('scroll', function () {
+	    if ($(window).scrollTop() > 200) {
+	        $('#header_wrap').addClass('active');
+	    } else {
+	        $('#header_wrap').removeClass('active');
+	    }
+	});
+</script>
+
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+    
+    
+    
+
+
+<!-- header start -->
+<header id="header_wrap">
+    <div class="header grab">
+        <h1>
+        	<a class="navbar-brand" href="/index">
+        		<img class="header_logo_b" src="/resources/images/kas_astro_logo_new.png?ver=261012" alt="KASI 한국천문연구원 코스모스 허브" />
+        		<img class="header_logo_w" src="/resources/images/kas_astro_logo_new_w.png?ver=261012" alt="KASI 한국천문연구원 코스모스 허브" />
+       		</a>
+      	</h1>
+
+        <nav id="gnb">
+            <h2 class="sr-only">주메뉴</h2> 
+            <!-- nav -->
+            <div id="nav" class="nav">
+				
+					
+					<div class="nav-menu" >
+						<a class="active" href="/kor/life/pageView/9" onfocus="menuMouseOver(this, 1)" onmouseover="menuMouseOver(this, 1)" >
+							천문우주정보
+							<span class="line"></span>
+						</a>
+						<div class="nav_depth">
+							<div class="nav_depth_wr">
+								<div class="nav_depth_con_tit">천문우주정보</div>
+								<div class="nav_depth_con">
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/life/pageView/9">일출일몰시각계산</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/life/pageView/6">월별 해/달 출몰시각</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/life/pageView/8">음양력변환계산</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/life/pageView/5">월별음양력</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/life/post/calendarData">달력자료(월력요항)</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/life/pageView/7">월별천문현상</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/life/pageView/10">태양고도/방위각계산</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/almanac/pageView/26">역서</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/almanac/pageView/6472">고천문기록 검색</a></div>
+											
+										
+									
+								
+								</div>
+							</div>
+						</div>
+					</div>
+                
+					
+					<div class="nav-menu" >
+						<a  href="/kor/pageView/6453" onfocus="menuMouseOver(this, 2)" onmouseover="menuMouseOver(this, 2)" >
+							천문우주지식
+							<span class="line"></span>
+						</a>
+						<div class="nav_depth">
+							<div class="nav_depth_wr">
+								<div class="nav_depth_con_tit">천문우주지식</div>
+								<div class="nav_depth_con">
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6453">별자리</a></div>
+											
+										
+									
+								
+									
+										
+											
+											
+												
+													
+													
+													
+												 
+											
+												
+													
+													
+													
+												 
+											
+												
+													
+													
+													
+												 
+											
+												
+													
+													
+													
+												
+							               			
+							               			<div class="nav_depth_con_txt"><a href="/kor/post/se2021_2030">일식</a></div>
+							               		 
+											
+												
+													
+													
+													
+												 
+											
+												
+													
+													
+													
+												 
+											
+										
+										
+									
+								
+									
+										
+											
+											
+												
+													
+													
+													
+												 
+											
+												
+													
+													
+													
+												 
+											
+												
+													
+													
+													
+												 
+											
+												
+													
+													
+													
+												
+							               			
+							               			<div class="nav_depth_con_txt"><a href="/kor/post/le2021_2030">월식</a></div>
+							               		 
+											
+												
+													
+													
+													
+												 
+											
+												
+													
+													
+													
+												 
+											
+										
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/post/solarSystemOverview">천문우주과학</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6460">천문우주 뉴스</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6461">천문 갤러리</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6462">천문우주 영상</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6463">천문용어 검색</a></div>
+											
+										
+									
+								
+								</div>
+							</div>
+						</div>
+					</div>
+                
+					
+					<div class="nav-menu" >
+						<a  href="/kor/post/eventCalender" onfocus="menuMouseOver(this, 3)" onmouseover="menuMouseOver(this, 3)" >
+							시민천문학
+							<span class="line"></span>
+						</a>
+						<div class="nav_depth">
+							<div class="nav_depth_wr">
+								<div class="nav_depth_con_tit">시민천문학</div>
+								<div class="nav_depth_con">
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/post/eventCalender">천문이벤트캘린더</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6464">우리나라 천문대</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6471">은하분류 프로젝트</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/post/suggestions">천문현상 제보</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/post/amateur_guide">아마추어 천문학 가이드</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6465">천문커리어 가이드</a></div>
+											
+										
+									
+								
+								</div>
+							</div>
+						</div>
+					</div>
+                
+					
+					<div class="nav-menu" >
+						<a  href="/kor/pageView/6467" onfocus="menuMouseOver(this, 4)" onmouseover="menuMouseOver(this, 4)" >
+							모두의 우주
+							<span class="line"></span>
+						</a>
+						<div class="nav_depth">
+							<div class="nav_depth_wr">
+								<div class="nav_depth_con_tit">모두의 우주</div>
+								<div class="nav_depth_con">
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/pageView/6467">지금, 하늘</a></div>
+											
+										
+									
+								
+									
+										
+										
+											
+												<div class="nav_depth_con_txt"><a href="/kor/post/researchData">연구 데이터</a></div>
+											
+										
+									
+								
+								</div>
+							</div>
+						</div>
+					</div>
+                
+            </div>
+        </nav>
+        <div class="header_btn_wr">
+        	
+            <!-- 통합검색 
+            <form name="searchForm_main" id="searchForm_main" class="form-horizontal" method="post">
+				<div class="head-search">
+					<label for="head-search-input" class="sr-only">통합검색</label>
+					<input class="form-control" type="text" name="keyword" id="search_txt" placeholder="검색어를 입력하세요">
+					<a tabindex="0" id="head-search-i" onclick="allSearch('main','header');" onkeypress="this.onclick;" class="head-search-btn"><i class="bi bi-search"></i><span class="sr-only">검색</span></a>
+				</div>
+				<input type="hidden" id="searchTerm_main" name="searchTerm_main" value=""/>
+			</form>
+			 //통합검색 -->
+			
+			<!-- 전체 메뉴 -->
+			<button type="button" class="header_btn header_btn_menu">
+                <span class="sr-only">Toggle navigation</span>
+                <i class="bi bi-list"></i>
+            </button>
+            
+			<!-- 소셜미디어 -->
+			<span class="header_btn_list">
+		    	<a class="header_btn youtube" href="https://youtube.com/@kasi9184?si=X-jL7l3K9FNZb0OC" target="_blank" title="천문연 유튜브로 이동(새창)"><img src="/resources/images/sns_youtube.png" alt="유튜브"></a>
+		    	<a class="header_btn twit" href="https://www.instagram.com/kasi__star" target="_blank" title="천문연 인스타그램으로 이동(새창)"><img src="/resources/images/sns_insta.png" alt="인스타그램"></a>
+		    	<a class="header_btn face" href="https://www.facebook.com/kasipr" target="_blank" title="천문연 페이스북으로 이동(새창)"><img src="/resources/images/sns_facebook.png" alt="페이스북"></a>
+	    	</span>
+	    	
+	    	<!-- 관련사이트 -->
+	    	<div class="header_btn_dropdown dropdown">
+        		<button class="dropdown-toggle" type="button" id="dropdownMenuButton1" data-bs-toggle="dropdown" aria-expanded="false">관련 사이트</button>
+        		<ul class="dropdown-menu" aria-labelledby="dropdownMenuButton1">
+	        		 
+				        <li>
+				            <a class="dropdown-item"
+				               href="http://www.moi.go.kr"
+				               target="_blank">
+				               
+				               행정자치부 <i class="bi bi-box-arrow-up-right"></i>
+				            </a>
+				        </li>
+				    
+				        <li>
+				            <a class="dropdown-item"
+				               href="http://www.nia.or.kr"
+				               target="_blank">
+				               
+				               NIA 한국정보문화진흥원 <i class="bi bi-box-arrow-up-right"></i>
+				            </a>
+				        </li>
+				    
+				        <li>
+				            <a class="dropdown-item"
+				               href="https://www.kasi.re.kr"
+				               target="_blank">
+				               
+				               KASI 한국천문연구원 <i class="bi bi-box-arrow-up-right"></i>
+				            </a>
+				        </li>
+				    
+				        <li>
+				            <a class="dropdown-item"
+				               href="http://www.data.go.kr"
+				               target="_blank">
+				               
+				               DATE.GO.KR 공공데이터포털 <i class="bi bi-box-arrow-up-right"></i>
+				            </a>
+				        </li>
+				    
+				        <li>
+				            <a class="dropdown-item"
+				               href="http://www.ntis.go.kr"
+				               target="_blank">
+				               
+				               ntis 국가과학기술지식정보서비스 <i class="bi bi-box-arrow-up-right"></i>
+				            </a>
+				        </li>
+				    
+				        <li>
+				            <a class="dropdown-item"
+				               href="http://www.moe.go.kr"
+				               target="_blank">
+				               
+				               교육과학기술부 <i class="bi bi-box-arrow-up-right"></i>
+				            </a>
+				        </li>
+				    
+				        <li>
+				            <a class="dropdown-item"
+				               href="http://www.nst.re.kr"
+				               target="_blank">
+				               
+				               nst 국가과학기술연구회 <i class="bi bi-box-arrow-up-right"></i>
+				            </a>
+				        </li>
+				    
+				        <li>
+				            <a class="dropdown-item"
+				               href="http://www.zeus.go.kr/cloud?organCd=200702080212"
+				               target="_blank">
+				               
+				               ZEUS 장비활용서비스 <i class="bi bi-box-arrow-up-right"></i>
+				            </a>
+				        </li>
+				    
+			    </ul>
+        		<!-- <ul class="dropdown-menu" aria-labelledby="dropdownMenuButton1">
+        			<li><a class="dropdown-item" href="#">관련 사이트명 01</a></li>
+       				<li><a class="dropdown-item" href="#">관련 사이트명 02</a></li>
+       				<li><a class="dropdown-item" href="#">관련 사이트명 03</a></li>
+     			</ul> -->
+    		</div>
+    		
+    		
+			<button type="button" class="header_btn header_btn_mobile" data-bs-toggle="modal" data-bs-target="#mobileMenu">
+                <span class="sr-only">Toggle navigation</span>
+                <i class="bi bi-list"></i>
+            </button>
+        </div>
+    </div>
+
+    
+    
+        
+            
+                
+                
+                
+            
+            
+            
+            
+        
+    
+        
+    
+        
+    
+        
+    
+	
+    
+    
+    <!-- 전체메뉴 -->
+    <div class="all_menu_wr">
+    	<div class="all_menu_con">
+    		
+	    	<div class="all_menu_nav">
+	    		<div class="all_menu_tit">천문우주정보</div>
+	    		<div class="all_menu_dept">
+	    		
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/life/pageView/9">일출일몰시각계산</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/life/pageView/6">월별 해/달 출몰시각</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/life/pageView/8">음양력변환계산</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/life/pageView/5">월별음양력</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/life/post/calendarData">달력자료(월력요항)</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/life/pageView/7">월별천문현상</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/life/pageView/10">태양고도/방위각계산</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/almanac/pageView/26">역서</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/almanac/pageView/6472">고천문기록 검색</a></div>
+							
+						
+					
+				
+	    		</div>
+    		</div>
+			
+	    	<div class="all_menu_nav">
+	    		<div class="all_menu_tit">천문우주지식</div>
+	    		<div class="all_menu_dept">
+	    		
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6453">별자리</a></div>
+							
+						
+					
+				
+	    			
+						
+							
+							
+								
+									
+									
+									
+								 
+							
+								
+									
+									
+									
+								 
+							
+								
+									
+									
+									
+								 
+							
+								
+									
+									
+									
+								
+			               			
+			               			<div class="all_menu_dept_txt"><a href="/kor/post/se2021_2030">일식</a></div>
+			               		 
+							
+								
+									
+									
+									
+								 
+							
+								
+									
+									
+									
+								 
+							
+						
+						
+					
+				
+	    			
+						
+							
+							
+								
+									
+									
+									
+								 
+							
+								
+									
+									
+									
+								 
+							
+								
+									
+									
+									
+								 
+							
+								
+									
+									
+									
+								
+			               			
+			               			<div class="all_menu_dept_txt"><a href="/kor/post/le2021_2030">월식</a></div>
+			               		 
+							
+								
+									
+									
+									
+								 
+							
+								
+									
+									
+									
+								 
+							
+						
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/post/solarSystemOverview">천문우주과학</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6460">천문우주 뉴스</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6461">천문 갤러리</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6462">천문우주 영상</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6463">천문용어 검색</a></div>
+							
+						
+					
+				
+	    		</div>
+    		</div>
+			
+	    	<div class="all_menu_nav">
+	    		<div class="all_menu_tit">시민천문학</div>
+	    		<div class="all_menu_dept">
+	    		
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/post/eventCalender">천문이벤트캘린더</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6464">우리나라 천문대</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6471">은하분류 프로젝트</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/post/suggestions">천문현상 제보</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/post/amateur_guide">아마추어 천문학 가이드</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6465">천문커리어 가이드</a></div>
+							
+						
+					
+				
+	    		</div>
+    		</div>
+			
+	    	<div class="all_menu_nav">
+	    		<div class="all_menu_tit">모두의 우주</div>
+	    		<div class="all_menu_dept">
+	    		
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/pageView/6467">지금, 하늘</a></div>
+							
+						
+					
+				
+	    			
+						
+						
+							
+								<div class="all_menu_dept_txt"><a href="/kor/post/researchData">연구 데이터</a></div>
+							
+						
+					
+				
+	    		</div>
+    		</div>
+			
+		</div>
+    </div>
+    <!-- //전체메뉴 -->
+
+</header>
+<!-- header end -->
+
+
+<!-- Phones&Tablets menu -->
+<div class="modal fade mobile-menu-modal" id="mobileMenu" tabindex="-1" aria-hidden="true">
+	<div class="modal-dialog modal-dialog-slide">
+		<div class="modal-content">
+      		<div class="modal-header">
+      			<h2><a class="navbar-brand" href="/index"><img src="/resources/images/kas_astro_logo_new.png" alt="KASI 한국천문연구원 코스모스 허브"></a></h2>
+        		<!-- <div class="head-search">
+	            	<label for="head-search-input" class="sr-only">통합검색</label>
+	            	<input class="form-control" type="text" name="keyword" id="head-search-input" placeholder="검색어를 입력하세요">
+	            	<a tabindex="0" id="head-search-i" onclick="javascript:fnSearch();" onkeypress="this.onclick;" class="head-search-btn"><i class="bi bi-search"></i><span class="sr-only">검색</span></a>
+	            </div> -->
+        		<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="닫기"></button>
+      		</div>
+      		<div class="modal-body">
+      			<div class="accordion">
+	      			
+	      			<div class="mobile-menu-list accordion-item">
+	      				<h2 class="accordion-header"><button class="mobile-menu-tit accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#mobile-menu-0">천문우주정보</button></h2>
+		    			<div class="mobile-menu-dept accordion-collapse collapse" id="mobile-menu-0">
+	    				
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/life/pageView/9">일출일몰시각계산</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/life/pageView/6">월별 해/달 출몰시각</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/life/pageView/8">음양력변환계산</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/life/pageView/5">월별음양력</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/life/post/calendarData">달력자료(월력요항)</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/life/pageView/7">월별천문현상</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/life/pageView/10">태양고도/방위각계산</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/almanac/pageView/26">역서</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/almanac/pageView/6472">고천문기록 검색</a></div>
+							
+						
+		    			</div>
+	      			</div>
+	      			
+	      			<div class="mobile-menu-list accordion-item">
+	      				<h2 class="accordion-header"><button class="mobile-menu-tit accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#mobile-menu-1">천문우주지식</button></h2>
+		    			<div class="mobile-menu-dept accordion-collapse collapse" id="mobile-menu-1">
+	    				
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6453">별자리</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/post/se1991_2000">일식</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/post/le1991_2000">월식</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/post/solarSystemOverview">천문우주과학</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6460">천문우주 뉴스</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6461">천문 갤러리</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6462">천문우주 영상</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6463">천문용어 검색</a></div>
+							
+						
+		    			</div>
+	      			</div>
+	      			
+	      			<div class="mobile-menu-list accordion-item">
+	      				<h2 class="accordion-header"><button class="mobile-menu-tit accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#mobile-menu-2">시민천문학</button></h2>
+		    			<div class="mobile-menu-dept accordion-collapse collapse" id="mobile-menu-2">
+	    				
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/post/eventCalender">천문이벤트캘린더</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6464">우리나라 천문대</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6471">은하분류 프로젝트</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/post/suggestions">천문현상 제보</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/post/amateur_guide">아마추어 천문학 가이드</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6465">천문커리어 가이드</a></div>
+							
+						
+		    			</div>
+	      			</div>
+	      			
+	      			<div class="mobile-menu-list accordion-item">
+	      				<h2 class="accordion-header"><button class="mobile-menu-tit accordion-button collapsed" type="button" data-bs-toggle="collapse" data-bs-target="#mobile-menu-3">모두의 우주</button></h2>
+		    			<div class="mobile-menu-dept accordion-collapse collapse" id="mobile-menu-3">
+	    				
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/pageView/6467">지금, 하늘</a></div>
+							
+						
+							
+								<div class="accordion-body mobile-menu-dept-txt"><a href="/kor/post/researchData">연구 데이터</a></div>
+							
+						
+		    			</div>
+	      			</div>
+	      			
+      			</div>
+      		</div>
+      		<div class="modal-footer">
+      			<!-- 관련사이트 -->
+      			<div class="header_btn_dropdown dropdown">
+	        		<button class="dropdown-toggle" type="button" id="dropdownMenuButton1" data-bs-toggle="dropdown" aria-expanded="false">관련 사이트</button>
+	        		<ul class="dropdown-menu" aria-labelledby="dropdownMenuButton1">
+		        		 
+					        <li>
+					            <a class="dropdown-item"
+					               href="http://www.moi.go.kr"
+					               target="_blank">
+					               
+					               행정자치부 <i class="bi bi-box-arrow-up-right"></i>
+					            </a>
+					        </li>
+					    
+					        <li>
+					            <a class="dropdown-item"
+					               href="http://www.nia.or.kr"
+					               target="_blank">
+					               
+					               NIA 한국정보문화진흥원 <i class="bi bi-box-arrow-up-right"></i>
+					            </a>
+					        </li>
+					    
+					        <li>
+					            <a class="dropdown-item"
+					               href="https://www.kasi.re.kr"
+					               target="_blank">
+					               
+					               KASI 한국천문연구원 <i class="bi bi-box-arrow-up-right"></i>
+					            </a>
+					        </li>
+					    
+					        <li>
+					            <a class="dropdown-item"
+					               href="http://www.data.go.kr"
+					               target="_blank">
+					               
+					               DATE.GO.KR 공공데이터포털 <i class="bi bi-box-arrow-up-right"></i>
+					            </a>
+					        </li>
+					    
+					        <li>
+					            <a class="dropdown-item"
+					               href="http://www.ntis.go.kr"
+					               target="_blank">
+					               
+					               ntis 국가과학기술지식정보서비스 <i class="bi bi-box-arrow-up-right"></i>
+					            </a>
+					        </li>
+					    
+					        <li>
+					            <a class="dropdown-item"
+					               href="http://www.moe.go.kr"
+					               target="_blank">
+					               
+					               교육과학기술부 <i class="bi bi-box-arrow-up-right"></i>
+					            </a>
+					        </li>
+					    
+					        <li>
+					            <a class="dropdown-item"
+					               href="http://www.nst.re.kr"
+					               target="_blank">
+					               
+					               nst 국가과학기술연구회 <i class="bi bi-box-arrow-up-right"></i>
+					            </a>
+					        </li>
+					    
+					        <li>
+					            <a class="dropdown-item"
+					               href="http://www.zeus.go.kr/cloud?organCd=200702080212"
+					               target="_blank">
+					               
+					               ZEUS 장비활용서비스 <i class="bi bi-box-arrow-up-right"></i>
+					            </a>
+					        </li>
+					    
+				    </ul>
+	    		</div>
+      			<!-- //관련사이트 -->
+	    		<!-- 소셜미디어 -->
+	    		<div class="header_btn_list">
+			    	<a class="header_btn youtube" href="https://youtube.com/@kasi9184?si=X-jL7l3K9FNZb0OC" target="_blank" title="천문연 유튜브로 이동(새창)"><img src="/resources/images/sns_youtube.png" alt="유튜브"></a>
+			    	<a class="header_btn twit" href="https://www.instagram.com/kasi__star" target="_blank" title="천문연 인스타그램으로 이동(새창)"><img src="/resources/images/sns_insta.png" alt="인스타그램"></a>
+			    	<a class="header_btn face" href="https://www.facebook.com/kasipr" target="_blank" title="천문연 페이스북으로 이동(새창)"><img src="/resources/images/sns_facebook.png" alt="페이스북"></a>
+		    	</div>
+		    	<!-- //소셜미디어 -->
+      		</div>
+    	</div>
+	</div>
+</div>
+<!-- //Phones&Tablets menu -->
+		
+	
+
+	<!-- //header -->
+	
+	
+		
+			
+
+
+<section class="sub_top">
+
+
+
+
+<!-- menu bar -->
+ 
+<div id="location_wrap">
+   	<div class="grab">
+        <div class="location">
+            <div class="home">
+                <a href="/index"><i class="bi bi-house-fill"></i><span class="sr-only">홈으로 이동</span></a>
+            </div>
+            
+
+
+
+
+    
+        
+    
+
+    
+
+    
+
+    
+
+
+
+<div class="dropdown" onfocusin="showNavMenu(this);">
+    
+        
+            <button class="dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false"><span>천문우주정보</span></button>
+            
+            
+            
+            
+        
+    
+        
+    
+        
+    
+        
+    
+    <ul class="dropdown-menu">
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/pageView/9">천문우주정보</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/pageView/6453">천문우주지식</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/post/eventCalender">시민천문학</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/pageView/6467">모두의 우주</a></li>
+            
+        
+    </ul>
+</div>
+
+
+
+    
+        
+        
+
+
+
+
+    
+
+    
+
+    
+
+    
+
+    
+        
+    
+
+    
+
+    
+
+    
+
+    
+
+
+
+<div class="dropdown" onfocusin="showNavMenu(this);">
+    
+        
+    
+        
+    
+        
+    
+        
+    
+        
+            <button class="dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false"><span>달력자료(월력요항)</span></button>
+            
+                
+                <script type="text/javascript">
+                    $(function(){
+                        $("#container").addClass("h4wrap");
+                    });
+                </script>
+            
+            
+            
+            
+        
+    
+        
+    
+        
+    
+        
+    
+        
+    
+    <ul class="dropdown-menu">
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/pageView/9">일출일몰시각계산</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/pageView/6">월별 해/달 출몰시각</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/pageView/8">음양력변환계산</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/pageView/5">월별음양력</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/post/calendarData">달력자료(월력요항)</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/pageView/7">월별천문현상</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/pageView/10">태양고도/방위각계산</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/almanac/pageView/26">역서</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/almanac/pageView/6472">고천문기록 검색</a></li>
+            
+        
+    </ul>
+</div>
+
+
+
+    
+
+    
+
+    
+
+    
+
+    
+        
+        
+
+
+
+
+    
+
+    
+        
+    
+
+
+
+<div class="dropdown" onfocusin="showNavMenu(this);">
+    
+        
+    
+        
+            <button class="dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false"><span>월력요항</span></button>
+            
+            
+            
+                <script type="text/javascript">
+                </script>
+            
+            
+                
+            
+        
+    
+    <ul class="dropdown-menu">
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/post/calendarData">달력자료</a></li>
+            
+        
+            
+                <li><a class="dropdown-item" href="/kor/life/post/almanac">월력요항</a></li>
+            
+        
+    </ul>
+</div>
+
+
+
+    
+
+    
+        
+        
+
+
+
+
+
+
+
+
+        
+        
+            
+        
+    
+
+        
+            
+        
+        
+    
+
+    
+
+    
+
+    
+
+    
+
+        
+        
+    
+
+    
+
+    
+
+    
+
+        </div>
+       </div>
+</div>
+
+
+
+
+
+
+</section>
+		
+		
+		
+		
+	 
+	
+	
+	
+
+    <section id="container" class="container">
+		
+		<div class="sub_container " id="sub_container">
+			<!-- 페이지 타이틀 -->
+			<div id="printtitle" class="">
+				<div class="container_tit_wr">
+				
+					<div class="tit_nav">
+						
+							
+							
+								<h3>월력요항</h3>
+							
+						
+					</div>
+				
+				<div class="sns_box">
+
+
+					<div class="dropdown">
+		        		<button class="dropdown-toggle" type="button" id="dropdownMenuButton1" data-bs-toggle="dropdown" aria-expanded="false"><i class="bi bi-share"></i></button>
+		        		<ul class="dropdown-menu" aria-labelledby="dropdownMenuButton1">
+<!-- 	                		<li> -->
+
+<!-- 			                </li> -->
+		        			<li>
+		        				<a class="dropdown-item facebook" href="javascript:sendFaceBook('','/kor/life/post/almanac')" title="페이스북으로 퍼가기(새창열림)">
+		        					<i class="bi bi-facebook"></i> Facebook
+		        				</a>
+			                </li>
+		       				<li>
+			       				<a class="dropdown-item twitter" href="javascript:sendTwitter('','/kor/life/post/almanac')" title="X(구 트위터)로 퍼가기(새창열림)">
+		       						<i class="bi bi-twitter-x"></i> X(구 트위터)
+	       						</a>
+	                		</li>
+	                		<li>
+	                			<a class="dropdown-item blog" href="javascript:sendNaverBlog('','/kor/life/post/almanac')" title="네이버 블로그로 퍼가기(새창열림)">
+	                				<img class="no" src="/resources/images/sns_share_blog.png" alt="네이버 블로그">
+	                				<img class="on" src="/resources/images/sns_share_blog-on.png" alt="네이버 블로그"> 네이버
+                				</a>
+	                		</li>
+		     			</ul>
+		    		</div>
+	                <a class="print" href="javascript:void(0);" onclick="javascript:printContents();" title="프린트하기(새창열림)"><i class="bi bi-printer"></i><span class="sr-only">Print</span></a>
+
+		        </div>
+		        
+		        </div>
+   			</div> 	
+			
+			<!-- 천문우주과학 탭메뉴 -->
+			<div class="tab_accordion_wr accordion">
+				
+				
+					
+						
+							
+						
+							
+						
+							
+						
+							
+						
+							
+								
+									
+									
+										
+										<div class="tab_accordion_list accordion-item">
+											<h2 class="accordion-header">
+												
+													
+													
+														<a class="accordion-button"
+														   href="/kor/life/post/calendarData"
+														   style="background-image:none!important;"
+														   >
+															달력자료
+														   
+														</a>
+													
+												
+											</h2>
+											
+										</div>
+									
+								
+									
+									
+										
+										<div class="tab_accordion_list accordion-item">
+											<h2 class="accordion-header">
+												
+													
+													
+														<a class="accordion-button active"
+														   href="/kor/life/post/almanac"
+														   style="background-image:none!important;"
+														   aria-current="page">
+															월력요항
+														   
+														</a>
+													
+												
+											</h2>
+											
+										</div>
+									
+								
+							
+						
+							
+						
+							
+						
+							
+						
+							
+						
+					
+				
+					
+				
+					
+				
+					
+				
+			</div>
+			<!-- //천문우주과학 탭메뉴 -->
+			
+			
+		    <div id="printbody">
+				
+		        <div class="content_body">
+					<div class="modal fade bs-example-modal-sm" tabindex="-1" role="dialog" aria-labelledby="mySmallModalLabel" aria-hidden="true">
+	<div class="modal-dialog modal-sm">
+		<div class="modal-content">
+			<div class="modal-header">
+				<h4 class="modal-title">Permission denied!</h4>
+			<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+			</div>
+			<div class="modal-body">
+				<p>이용이 거부 되었습니다.</p>
+				<p>Permission denied please try again</p>
+				<p><a href="/" class="alert-link">Start Page</a></p>
+			</div>
+			<div class="modal-footer">
+				<button type="button" class="btn btn-default" data-bs-dismiss="modal">Close</button>
+			</div>
+		</div>
+	</div>
+</div>
+
+<div class="modal fade bs-delete-modal-sm-" tabindex="-1" role="dialog" aria-labelledby="mySmallModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+		<div class="modal-header">
+			<h4 class="modal-title">Delete Article!</h4>
+			<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+		</div>
+		<div class="modal-body">
+			
+			<p>정말로 삭제 하시겠습니까?</p>
+			<p>Do you really want to delete?</p>
+		</div>
+		<div class="modal-footer">
+			<button type="button" class="btn btn-default" onclick="javascript:$('#deleteForm').submit();" data-bs-dismiss="modal">OK</button>
+			<button type="button" class="btn btn-default" data-bs-dismiss="modal" onclick="$('.bs-delete-modal-sm-').modal('hide');">Cancel</button>
+		</div>
+    </div>
+  </div>
+</div>
+
+
+
+	
+	
+		
+<!-- 버튼링크 설정 -->
+
+	<!-- 이전글버튼 -->
+	
+	
+	<!-- 다음글버튼 -->
+	
+
+	<!-- 취소버튼 -->
+	
+	
+	<!-- 등록버튼 -->
+	
+    
+	<!-- 추천하기버튼 -->
+	
+	
+	<!-- 승인하기버튼 -->
+	
+	
+	<!-- 수정버튼 -->
+	
+	
+	<!-- 삭제버튼 -->
+	
+	
+	<!-- 답변버튼 -->
+	
+	
+	<!-- 비밀번호체크 -->
+	
+	
+	
+	
+	
+<!-- 버튼링크 설정 -->
+	
+
+
+    
+    
+    
+    <div class="contents_tab_wr">
+    
+    	<!-- 달력자료/월력요항 -->
+ 	    <ul class="depth_3 convert_tab_wr convert_tab_wr02">
+        	<li ><a href="/kor/life/post/calendarData">달력자료</a></li>
+	        <li class="active"><a href="/kor/life/post/almanac">월력요항</a></li>
+	    </ul> 
+		
+		
+		<div class="contents_wr contents_wr02">
+	        <div class="contents_left border-gray border-radius-20">
+		        
+		        
+		        
+		        <!-- 검색키워드 저장 -->
+				
+		            
+		            
+		            
+		                
+		                    
+		                    
+		                
+		            
+		        
+				
+				<div class="con-text">
+<!-- 					<p class="con-h3">■ 자료 정보</p> -->
+					
+						<p class="con-sub">공식 발표된 음력, 24기, 기타 명절, 국경일과 공휴일, 기념일 등의 달력 제작의 기준이 되는 정보를 확인하세요.</p>
+					
+				</div>
+				
+				<div class="con-text">
+					<!-- 연도 입력 폼 -->
+					<form id="almanacBoard" name="almanacBoard" method="get" action="/kor/life/post/almanac">
+						<input id="search_year" name="search_year" type="hidden" value="2025">
+					</form>
+					<!-- 연도검색 -->
+					<p class="con-h4">연도 선택</p>
+					<div class="form-group">
+					    <select class="form-contrtol form-select" id="dropdownMenuYear">
+					        
+					        
+								<option value="2027"
+								    >
+								    2027년
+								</option>
+					        
+								<option value="2026"
+								    >
+								    2026년
+								</option>
+					        
+								<option value="2025"
+								    selected>
+								    2025년
+								</option>
+					        
+								<option value="2024"
+								    >
+								    2024년
+								</option>
+					        
+								<option value="2023"
+								    >
+								    2023년
+								</option>
+					        
+								<option value="2022"
+								    >
+								    2022년
+								</option>
+					        
+								<option value="2021"
+								    >
+								    2021년
+								</option>
+					        
+								<option value="2020"
+								    >
+								    2020년
+								</option>
+					        
+								<option value="2019"
+								    >
+								    2019년
+								</option>
+					        
+								<option value="2018"
+								    >
+								    2018년
+								</option>
+					        
+								<option value="2017"
+								    >
+								    2017년
+								</option>
+					        
+								<option value="2016"
+								    >
+								    2016년
+								</option>
+					        
+								<option value="2015"
+								    >
+								    2015년
+								</option>
+					        
+								<option value="2014"
+								    >
+								    2014년
+								</option>
+					        
+								<option value="2013"
+								    >
+								    2013년
+								</option>
+					        
+								<option value="2012"
+								    >
+								    2012년
+								</option>
+					        
+								<option value="2011"
+								    >
+								    2011년
+								</option>
+					        
+								<option value="2010"
+								    >
+								    2010년
+								</option>
+					        
+								<option value="2009"
+								    >
+								    2009년
+								</option>
+					        
+								<option value="2008"
+								    >
+								    2008년
+								</option>
+					        
+								<option value="2007"
+								    >
+								    2007년
+								</option>
+					        
+								<option value="2006"
+								    >
+								    2006년
+								</option>
+					        
+								<option value="2005"
+								    >
+								    2005년
+								</option>
+					        
+								<option value="2004"
+								    >
+								    2004년
+								</option>
+					        
+					    </select>
+					</div>
+					<div class="search_btn pt-2">
+						<button onclick="javascript:search2()" id="search" class="btn btn-blue">검색</button>
+					</div>
+				</div>
+				<!-- 연도검색 END -->
+				
+				<!-- 게시글소개부분 -->
+		        
+		        <div class="con-text mb-0">
+			        <p class="con-h4">안내 정보</p>
+			        <div class="con-box-wr">
+						<div class="con-box"><p>※ 2019년까지는 한국천문연구원이 발표했으며, 2020년부터 과학기술정보통신부, 2024년부터는 우주항공청이 매년 관보에 게재하여 발표하고 있습니다.</p>
+<p>※ 2004년 이후 발표된 월력요항을 제공합니다. 2020년 이후는 월력요항이 게재된 관보 링크를 제공합니다.</p></div>
+						<a href="#" class="con-box-more"><i class="bi bi-chevron-down"></i></a>
+					</div>
+				</div>
+				
+				<script>
+				document.querySelectorAll('.con-box-more').forEach(btn => {
+				  btn.addEventListener('click', function(e) {
+				    e.preventDefault();
+				
+				    const wrapper = this.closest('.con-box-wr');
+				    const box = wrapper.querySelector('.con-box');
+				
+				    if (box.classList.contains('open')) {
+				      box.style.height = '65px';
+				      box.classList.remove('open');
+				    } else {
+				      box.style.height = box.scrollHeight + 'px';
+				      box.classList.add('open');
+				    }
+	
+				    wrapper.classList.toggle('open');
+				  });
+				});
+				</script>
+	        </div>
+	        <div class="contents_right_wr">
+		        <div class="contents_right contents_right_top_tab">
+		        	<!-- 탭인가? -->
+			        
+					<div id="almanacContent">
+				        
+				        	<div class="bbs_almanac" role="tablist" aria-multiselectable="true">
+				      			<div class="panel panel-default">
+				      				
+									<div class="bbs_almanac_con contents-right-box panel-group">
+										<div id="heading_almanac">
+										  	<h2 class="boardlist_tit">
+												
+
+
+
+
+
+
+
+
+
+2025년 월력요항
+												
+							               	</h2>
+										</div>
+					                   	<div id="collapse_almanac">
+					                   		<div class="panel-body">	
+						                   			
+													
+												
+												<p><br></p><grammarly-desktop-integration data-grammarly-shadow-root="true"></grammarly-desktop-integration>
+												<br/>
+											</div>
+											
+												<div class="bordList_file_wr bordList_file_wr_center" style="text-align:center;">
+													<button type="button" class="btn btn-red" id="gwanboLink" onclick="window.open('https://gwanbo.go.kr/ezpdf/customLayout.jsp?contentId=I0000000000000001718691575469000&tocId=I0000000000000001718610362021000&isTocOrder=N&name=%25EC%259A%25B0%25EC%25A3%25BC%25ED%2595%25AD%25EA%25B3%25B5%25EC%25B2%25AD%25EA%25B3%25B5%25EA%25B3%25A0%25EC%25A0%259C2024-1%25ED%2598%25B8&#40;2025%25EB%2585%2584%25EC%259B%2594%25EB%25A0%25A5%25EC%259A%2594%25ED%2595%25AD&#41;')" >대한민국 전자관보로 이동 <i class="bi bi-box-arrow-up-right"></i></button>
+												</div>
+											
+											
+					                    </div>
+				                    </div>
+				                    
+								</div>
+							</div>
+						
+						<!-- 게시글 없을 경우 -->
+						
+					</div>
+			        
+			        <!-- 게시글 작성 버튼 -->
+			        
+				</div>
+			</div>
+		</div>
+		
+	</div>
+    
+
+<div id="confirm_modal" class="modal fade modal_notice modal_notice4" tabindex="-1" role="dialog" aria-labelledby="mySmallModalLabel" aria-hidden="true" style="display: none;">
+	<div class="modal-dialog">
+		<div class="modal-content type4">
+			<div class="modal-body">
+				<strong id="modalTitle">게시글이 등록되었습니다.</strong>
+				<p id="modalContent"></p>
+				<button type="button" class="btn black" data-dismiss="modal">확 인</button>
+			</div>
+		</div>
+	</div>
+</div>
+				</div>
+			</div>
+	
+
+
+
+
+
+
+
+
+
+
+
+			
+<!-- 			<button type="button" id="cntTop" title="페이지 상단으로 이동"><i class="fa-solid fa-arrow-up"></i></button> -->
+		 </div>
+	</section>
+
+	<!-- footer -->
+	
+
+
+<!-- 
+<div class="quick_wr">
+	<div class="quick_con box-shadow-blue border-gray">
+		<div class="quick_btn_wr"><div class="quick_btn"><i class="bi bi-arrow-right-short"></i></div></div>
+		<div class="quick_tit">Quick Menu</div>
+		<div class="guick_list guick_list_img"><a href="/kor/pageView/6467"><img src="/resources/images/quick_ico.png" alt="">지금, 하늘</a></div>
+	</div>
+	
+	<button class="btn-top" type="button"><i class="bi bi-arrow-up"></i><span>TOP</span></button>
+</div>
+<script>
+	//스크롤 내리면 버튼 보이기
+	$(window).on('scroll', function () {
+	  if ($(this).scrollTop() > 200) {
+	    $('.btn-top').fadeIn();
+	  } else {
+	    $('.btn-top').fadeOut();
+	  }
+	});
+	
+	// 클릭하면 맨 위로 이동
+	$('.btn-top').on('click', function () {
+	  $('html, body').animate({ scrollTop: 0 }, 300);
+	});
+	
+	$(function () {
+	  const QuickMenu = document.querySelector('.quick_wr');
+	  const QuickBtn = document.querySelector('.quick_btn');
+
+	  // 버튼 클릭 (토글)
+	  QuickBtn.addEventListener('click', () => {
+		  QuickMenu.classList.toggle('active');
+	  });
+
+	  // 화면 크기 체크 함수
+	  function checkWidth() {
+	    if (window.innerWidth <= 1200) {
+	    	QuickMenu.classList.add('active');
+	    } else {
+	    	QuickMenu.classList.remove('active');
+	    }
+	  }
+
+	  // 최초 실행 (페이지 로드시)
+	  checkWidth();
+
+	  // 리사이즈 될 때마다 실행
+	  window.addEventListener('resize', checkWidth);
+	});
+</script>
+ -->
+<button class="btn-top" type="button"><i class="bi bi-arrow-up"></i><span>TOP</span></button> 
+<script>
+	//스크롤 내리면 버튼 보이기
+	$(window).on('scroll', function () {
+	  if ($(this).scrollTop() > 200) {
+	    $('.btn-top').fadeIn();
+	  } else {
+	    $('.btn-top').fadeOut();
+	  }
+	});
+	// 클릭하면 맨 위로 이동
+	$('.btn-top').on('click', function () {
+	  $('html, body').animate({ scrollTop: 0 }, 300);
+	});
+	
+</script>
+
+<!--footer start-->
+<footer class="footer">
+	<div class="grab">
+		<div class="footer_wr">
+			<a class="ft_logo color-basic" href="/index" target="_blank"><img src="/resources/images/kas_astro_logo_new.png" alt="한국천문연구원 코스모스 허브"></a>
+			<div class="txt color-basic">
+				<p class="add">(34055) 대전광역시 유성구 대덕대로 776, 한국천문연구원</p>
+				<p><b>전화</b>080-373-3333(무료) / 042-865-3333(유료)</p>
+				<p><b>천문정보 ARS</b>042-865-3332</p>
+				<p><b>팩스</b>042-861-5610</p>
+			</div>
+		</div>
+		<div class="footer_bottom">
+			<div class="link color-basic">
+				<a class="color-blue" href="https://www.kasi.re.kr/kor/post/privacy" target="_blank" title="새창으로 열림">개인정보처리방침 <i class="bi bi-box-arrow-up-right"></i></a>
+				<a href="https://www.kasi.re.kr/kor/pageView/134" target="_blank" title="새창으로 열림">저작권정책 <i class="bi bi-box-arrow-up-right"></i></a>
+				<a href="/kor/post/suggestions">천문현상 제보</a>
+				<a href="https://www.kasi.re.kr/" target="_blank" title="새창으로 열림">한국천문연구원 홈페이지 바로가기 <i class="bi bi-box-arrow-up-right"></i></a>
+			</div>
+			<p class="copyright color-gray">Copyright (C) Korea Astronomy and Space Science Institute. All Rights Reserved.</p>
+		</div>
+	</div>
+</footer>
+<!--footer end-->
+
+<script>
+  (function(i,s,o,g,r,a,m){i['GoogleAnalyticsObject']=r;i[r]=i[r]||function(){
+  (i[r].q=i[r].q||[]).push(arguments)},i[r].l=1*new Date();a=s.createElement(o),
+  m=s.getElementsByTagName(o)[0];a.async=1;a.src=g;m.parentNode.insertBefore(a,m)
+  })(window,document,'script','https://www.google-analytics.com/analytics.js','ga');
+  ga('create', 'UA-98871218-1', 'auto');
+  ga('send', 'pageview');
+</script>
+<!-- <script>
+  (function(i,s,o,g,r,a,m){i['GoogleAnalyticsObject']=r;i[r]=i[r]||function(){
+  (i[r].q=i[r].q||[]).push(arguments)},i[r].l=1*new Date();a=s.createElement(o),
+  m=s.getElementsByTagName(o)[0];a.async=1;a.src=g;m.parentNode.insertBefore(a,m)
+  })(window,document,'script','//www.google-analytics.com/analytics.js','ga');
+
+  ga('create', 'UA-71702148-6', 'auto');
+  ga('send', 'pageview');
+</script> -->
+
+
+<!-- familySiteModal -->
+<!-- <div class="modal Submodal familySiteModal fade" id="familySiteModal" tabindex="-1" role="dialog" aria-labelledby="myModalLabel" aria-hidden="true"> -->
+<!--   <div class="modal-dialog"> -->
+<!-- 	 <h3 class="h3_title_noimg">관련 사이트</h3> -->
+<!--      <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button> -->
+<!-- 	    <ul> -->
+<!-- 	     <li><a href="http://www.mopas.go.kr" target="_blank"><img src="/resources/images/content/footer_site_1.jpg" alt="행정안전부"></a></li> -->
+<!-- 	     <li><a href="http://www.nia.or.kr" target="_blank"><img src="/resources/images/content/footer_site_2.jpg"  alt="한국정보문화진흥원"></a></li> -->
+<!-- 	     <li><a href="http://www.kasi.re.kr" target="_blank"><img src="/resources/images/content/footer_site_3.jpg"  alt="한국천문연구원"></a></li> -->
+<!-- 	     <li><a href="http://www.data.go.kr" target="_blank"><img src="/resources/images/content/footer_site_4.jpg"  alt="공공데이터포털"></a></li> -->
+<!-- 	     <li><a href="http://www.ntis.go.kr" target="_blank"><img src="/resources/images/content/footer_site_5.jpg"  alt="국가과학기술 종합정보서비스"></a></li> -->
+<!-- 	     <li><a href="http://www.mest.go.kr" target="_blank"><img src="/resources/images/content/footer_site_6.jpg"  alt="교육과학기술부"></a></li> -->
+<!-- 	     <li><a href="http://www.nst.re.kr" target="_blank"><img src="/resources/images/content/footer_site_7.jpg"  alt="국가과학기술연구회"></a></li> -->
+<!-- 	     <li><a href="http://www.zeus.go.kr/cloud?organCd=200702080212" target="_blank"><img src="/resources/images/content/footer_site_1.jpg"  alt="ZEUS"></a></li> -->
+<!-- 	    </ul> -->
+<!--   </div> -->
+<!-- </div> -->
+<!-- //familySiteModal -->
+
+<!-- siteMapModal -->
+<!-- <div class="modal Submodal siteMapModal fade" id="siteMapModal" tabindex="-1" role="dialog" aria-labelledby="myModalLabel" aria-hidden="true"> -->
+<!--   <div class="modal-dialog"> -->
+<!--      <h3 class="h3_title_noimg">사이트맵</h3> -->
+<!--      <button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button> -->
+	 
+<!--   </div> -->
+<!-- </div>	 -->
+<!-- //siteMapModal -->
+	<!-- //footer -->
+
+</div>
+<!-- //wrap -->
+
+<script type="text/javascript" src="/resources/js/bootstrap.bundle.min.js"></script>
+<script type="text/javascript">
+	$(function(){
+		$("#location_wrap .dropdown").hover(function(){$(this).addClass("open");}, function(){$(this).removeClass("open");});
+		$(".depth_3, .tab").css("display","flex");
+		
+		$("img[title]").each(function(){
+			$(this).removeAttr('title');
+		});
+	});
+	
+	window.addEventListener('DOMContentLoaded', () => {
+	    if (window.innerWidth <= 1000) {
+	        document.querySelectorAll('.tab_accordion_dept.show').forEach(el => {
+	            el.classList.remove('show');
+	        });
+
+	        document.querySelectorAll('.accordion-button:not(.collapsed)').forEach(btn => {
+// 	            btn.classList.add('collapsed');
+				btn.classList.add('btn_active')
+	            btn.setAttribute('aria-expanded', 'false');
+	        });
+	    }
+	});
+</script>
+</body>
+</html>

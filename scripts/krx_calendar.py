@@ -206,7 +206,6 @@ def refresh(root: Path, evidence: dict, fetch=None) -> dict:
     for year in sorted(krx.get("official_holidays", {})):
         try:
             otp_raw = fetch(OTP_URL, OTP_FORM)
-            otp = capture(root, OTP_URL, OTP_FORM, otp_raw, "http")
             token = otp_raw.decode("ascii").strip()
             # The same verified endpoint returns 216 bytes for a fresh cookie
             # and 172 on subsequent requests. Its token length is not a schema.
@@ -216,9 +215,11 @@ def refresh(root: Path, evidence: dict, fetch=None) -> dict:
             raw = fetch(HOLIDAY_URL, form)
             record = capture(root, HOLIDAY_URL, form, raw, "http")
             holidays(raw, year)
-            krx["official_holidays"][year] = {**record, "otp_manifest_hash": otp["manifest_hash"]}
+            krx["official_holidays"][year] = record
         except Exception as error:
-            krx["official_holidays"][year] = {"error": type(error).__name__}
+            # Legacy projection still refuses errors; retain the last-good
+            # immutable response and request binding for recovery/replay.
+            krx["official_holidays"][year] = {**krx["official_holidays"][year], "error": type(error).__name__}
             print(f"KRX {year} 휴장일 원천 실패 — 해당 연도 unverified: {type(error).__name__}", flush=True)
     try:
         raw = fetch(BOARD_URL, BOARD_FORM)
@@ -234,7 +235,7 @@ def refresh(root: Path, evidence: dict, fetch=None) -> dict:
             print("KRX 매매거래시간 공지 제목 변경 — 본문·시각 수기 검토 필요", flush=True)
         krx["notice_monitor"] = record
     except Exception as error:
-        krx["notice_monitor"] = {"error": type(error).__name__}
+        krx["notice_monitor"] = {**krx.get("notice_monitor", {}), "error": type(error).__name__}
         print(f"KRX 공지 원천 실패 — KRX unverified: {type(error).__name__}", flush=True)
     evidence["krx"] = krx
     c.atomic(root / "calendar-evidence.json", c.encode(evidence))

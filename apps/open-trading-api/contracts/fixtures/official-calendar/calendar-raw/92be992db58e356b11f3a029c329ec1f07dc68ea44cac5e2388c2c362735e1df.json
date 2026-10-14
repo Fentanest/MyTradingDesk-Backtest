@@ -1,0 +1,378 @@
+
+
+
+
+
+
+
+
+
+
+
+
+    
+
+
+<head>
+	<title>코스모스 허브 |
+		
+			 월력요항 | 달력자료(월력요항) | 천문우주정보
+			
+		
+	</title>
+	
+	
+	
+</head>
+<body>
+
+
+
+
+		
+
+
+
+
+<div class="modal fade bs-example-modal-sm" tabindex="-1" role="dialog" aria-labelledby="mySmallModalLabel" aria-hidden="true">
+	<div class="modal-dialog modal-sm">
+		<div class="modal-content">
+			<div class="modal-header">
+				<h4 class="modal-title">Permission denied!</h4>
+			<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+			</div>
+			<div class="modal-body">
+				<p>이용이 거부 되었습니다.</p>
+				<p>Permission denied please try again</p>
+				<p><a href="/" class="alert-link">Start Page</a></p>
+			</div>
+			<div class="modal-footer">
+				<button type="button" class="btn btn-default" data-bs-dismiss="modal">Close</button>
+			</div>
+		</div>
+	</div>
+</div>
+
+<div class="modal fade bs-delete-modal-sm-" tabindex="-1" role="dialog" aria-labelledby="mySmallModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+		<div class="modal-header">
+			<h4 class="modal-title">Delete Article!</h4>
+			<button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+		</div>
+		<div class="modal-body">
+			
+			<p>정말로 삭제 하시겠습니까?</p>
+			<p>Do you really want to delete?</p>
+		</div>
+		<div class="modal-footer">
+			<button type="button" class="btn btn-default" onclick="javascript:$('#deleteForm').submit();" data-bs-dismiss="modal">OK</button>
+			<button type="button" class="btn btn-default" data-bs-dismiss="modal" onclick="$('.bs-delete-modal-sm-').modal('hide');">Cancel</button>
+		</div>
+    </div>
+  </div>
+</div>
+
+
+
+	
+	
+		
+<!-- 버튼링크 설정 -->
+
+	<!-- 이전글버튼 -->
+	
+	
+	<!-- 다음글버튼 -->
+	
+
+	<!-- 취소버튼 -->
+	
+	
+	<!-- 등록버튼 -->
+	
+    
+	<!-- 추천하기버튼 -->
+	
+	
+	<!-- 승인하기버튼 -->
+	
+	
+	<!-- 수정버튼 -->
+	
+	
+	<!-- 삭제버튼 -->
+	
+	
+	<!-- 답변버튼 -->
+	
+	
+	<!-- 비밀번호체크 -->
+	
+	
+	
+	
+	
+<!-- 버튼링크 설정 -->
+	
+
+
+    
+    
+    
+    <div class="contents_tab_wr">
+    
+    	<!-- 달력자료/월력요항 -->
+ 	    <ul class="depth_3 convert_tab_wr convert_tab_wr02">
+        	<li ><a href="/kor/life/post/calendarData">달력자료</a></li>
+	        <li class="active"><a href="/kor/life/post/almanac">월력요항</a></li>
+	    </ul> 
+		
+		
+		<div class="contents_wr contents_wr02">
+	        <div class="contents_left border-gray border-radius-20">
+		        
+		        
+		        
+		        <!-- 검색키워드 저장 -->
+				
+		            
+		            
+		            
+		                
+		                    
+		                    
+		                
+		            
+		        
+				
+				<div class="con-text">
+<!-- 					<p class="con-h3">■ 자료 정보</p> -->
+					
+						<p class="con-sub">공식 발표된 음력, 24기, 기타 명절, 국경일과 공휴일, 기념일 등의 달력 제작의 기준이 되는 정보를 확인하세요.</p>
+					
+				</div>
+				
+				<div class="con-text">
+					<!-- 연도 입력 폼 -->
+					<form id="almanacBoard" name="almanacBoard" method="get" action="/life/post/almanac">
+						<input id="search_year" name="search_year" type="hidden" value="2027">
+					</form>
+					<!-- 연도검색 -->
+					<p class="con-h4">연도 선택</p>
+					<div class="form-group">
+					    <select class="form-contrtol form-select" id="dropdownMenuYear">
+					        
+					        
+								<option value="2027"
+								    selected>
+								    2027년
+								</option>
+					        
+								<option value="2026"
+								    >
+								    2026년
+								</option>
+					        
+								<option value="2025"
+								    >
+								    2025년
+								</option>
+					        
+								<option value="2024"
+								    >
+								    2024년
+								</option>
+					        
+								<option value="2023"
+								    >
+								    2023년
+								</option>
+					        
+								<option value="2022"
+								    >
+								    2022년
+								</option>
+					        
+								<option value="2021"
+								    >
+								    2021년
+								</option>
+					        
+								<option value="2020"
+								    >
+								    2020년
+								</option>
+					        
+								<option value="2019"
+								    >
+								    2019년
+								</option>
+					        
+								<option value="2018"
+								    >
+								    2018년
+								</option>
+					        
+								<option value="2017"
+								    >
+								    2017년
+								</option>
+					        
+								<option value="2016"
+								    >
+								    2016년
+								</option>
+					        
+								<option value="2015"
+								    >
+								    2015년
+								</option>
+					        
+								<option value="2014"
+								    >
+								    2014년
+								</option>
+					        
+								<option value="2013"
+								    >
+								    2013년
+								</option>
+					        
+								<option value="2012"
+								    >
+								    2012년
+								</option>
+					        
+								<option value="2011"
+								    >
+								    2011년
+								</option>
+					        
+								<option value="2010"
+								    >
+								    2010년
+								</option>
+					        
+								<option value="2009"
+								    >
+								    2009년
+								</option>
+					        
+								<option value="2008"
+								    >
+								    2008년
+								</option>
+					        
+								<option value="2007"
+								    >
+								    2007년
+								</option>
+					        
+								<option value="2006"
+								    >
+								    2006년
+								</option>
+					        
+								<option value="2005"
+								    >
+								    2005년
+								</option>
+					        
+								<option value="2004"
+								    >
+								    2004년
+								</option>
+					        
+					    </select>
+					</div>
+					<div class="search_btn pt-2">
+						<button onclick="javascript:search2()" id="search" class="btn btn-blue">검색</button>
+					</div>
+				</div>
+				<!-- 연도검색 END -->
+				
+				<!-- 게시글소개부분 -->
+		        
+		        <div class="con-text mb-0">
+			        <p class="con-h4">안내 정보</p>
+			        <div class="con-box-wr">
+						<div class="con-box"><p>※ 2019년까지는 한국천문연구원이 발표했으며, 2020년부터 과학기술정보통신부, 2024년부터는 우주항공청이 매년 관보에 게재하여 발표하고 있습니다.</p>
+<p>※ 2004년 이후 발표된 월력요항을 제공합니다. 2020년 이후는 월력요항이 게재된 관보 링크를 제공합니다.</p></div>
+						<a href="#" class="con-box-more"><i class="bi bi-chevron-down"></i></a>
+					</div>
+				</div>
+				
+				
+	        </div>
+	        <div class="contents_right_wr">
+		        <div class="contents_right contents_right_top_tab">
+		        	<!-- 탭인가? -->
+			        
+					<div id="almanacContent">
+				        
+				        	<div class="bbs_almanac" role="tablist" aria-multiselectable="true">
+				      			<div class="panel panel-default">
+				      				
+									<div class="bbs_almanac_con contents-right-box panel-group">
+										<div id="heading_almanac">
+										  	<h2 class="boardlist_tit">
+												
+
+
+
+
+
+
+
+
+
+2027년 월력요항
+												
+							               	</h2>
+										</div>
+					                   	<div id="collapse_almanac">
+					                   		<div class="panel-body">	
+						                   			
+													
+												
+												<p>2027년 월력요항</p>
+												<br/>
+											</div>
+											
+												<div class="bordList_file_wr bordList_file_wr_center" style="text-align:center;">
+													<button type="button" class="btn btn-red" id="gwanboLink" onclick="window.open('https://www.gwanbo.go.kr/ezpdf/customLayout.jsp?contentId=I0000000000000001782374733940000&tocId=I0000000000000001782199865342000&isTocOrder=N&name=%25EC%259A%25B0%25EC%25A3%25BC%25ED%2595%25AD%25EA%25B3%25B5%25EC%25B2%25AD%25EA%25B3%25B5%25EA%25B3%25A0%25EC%25A0%259C2026-0078%25ED%2598%25B8&#40;2027%25EB%2585%2584%25EC%259B%2594%25EB%25A0%25A5%25EC%259A%2594%25ED%2595%25AD&#41;')" >대한민국 전자관보로 이동 <i class="bi bi-box-arrow-up-right"></i></button>
+												</div>
+											
+											
+					                    </div>
+				                    </div>
+				                    
+								</div>
+							</div>
+						
+						<!-- 게시글 없을 경우 -->
+						
+					</div>
+			        
+			        <!-- 게시글 작성 버튼 -->
+			        
+				</div>
+			</div>
+		</div>
+		
+	</div>
+    
+
+<div id="confirm_modal" class="modal fade modal_notice modal_notice4" tabindex="-1" role="dialog" aria-labelledby="mySmallModalLabel" aria-hidden="true" style="display: none;">
+	<div class="modal-dialog">
+		<div class="modal-content type4">
+			<div class="modal-body">
+				<strong id="modalTitle">게시글이 등록되었습니다.</strong>
+				<p id="modalContent"></p>
+				<button type="button" class="btn black" data-dismiss="modal">확 인</button>
+			</div>
+		</div>
+	</div>
+</div>
+</body>

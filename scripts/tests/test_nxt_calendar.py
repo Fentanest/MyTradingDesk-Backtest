@@ -543,4 +543,145 @@ class KrxRuleProjectionTest(unittest.TestCase):
         self.assertEqual(len(entry['proof']['request_hashes']),4)
         self.assertNotIn('boundary_overrides',entry)
 
+
+class OfficialCalendarTest(unittest.TestCase):
+    def setUp(self):
+        import official_calendar as official
+        self.o = official
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.package = CONTRACT.parent/'fixtures/official-calendar'
+        self.manifest = json.loads((self.package/'source-manifest.json').read_bytes())
+        self.specs = {s['id']: s for s in self.manifest['assets']}
+        self.generation = official.bootstrap(self.root, CONTRACT)
+        self.now = official.datetime.fromisoformat(self.generation['catalog']['reviewed_at']) + official.timedelta(hours=2)
+
+    def fetch(self, url, form=None):
+        import krx_calendar as k
+        if url == k.OTP_URL:
+            return b'Z'*172  # Must never appear in any preserved raw.
+        if url == k.HOLIDAY_URL:
+            id = 'krx-annual-'+form['search_bas_yy']
+            if id not in self.specs:
+                return b'{"block1":[]}'
+            return (self.package/self.specs[id]['path']).read_bytes()
+        for spec in self.specs.values():
+            request = spec['request']
+            if url == request['url'] and (form or {}) == request['body']:
+                return (self.package/spec['path']).read_bytes()
+        raise ValueError('fixture source unpublished')
+
+    def row(self, generation, venue, day):
+        return next(e for e in generation['entries'] if (e['venue'],e['date']) == (venue,day))
+
+    def test_official_bootstrap_parity_without_keys_or_walk(self):
+        import os
+        with patch.dict(os.environ, {}, clear=True), patch.object(c, 'walk', side_effect=AssertionError('walk forbidden')):
+            self.o.validate(self.generation, self.root, CONTRACT)
+            cases = json.loads((self.package/'parity.json').read_bytes())['cases']
+            for case in cases:
+                row = self.row(self.generation, case['venue'], case['date'])
+                self.assertEqual({k:row[k] for k in ['state','windows','reason']}, case['expected'])
+            self.assertFalse((self.root/'calendar-candidate.json').exists())
+        corrupt = copy.deepcopy(self.generation)
+        corrupt['entries'][0]['state'] = 'confirmed_open'
+        with self.assertRaises(ValueError):self.o.validate(corrupt,self.root,CONTRACT)
+        raw = self.generation['sources']['krx-annual-2025']['raw_sha256']
+        (self.root/'calendar-raw'/(raw+'.json')).write_bytes(b'corrupted')
+        with self.assertRaises(RuntimeError):self.o.validate(self.generation,self.root,CONTRACT)
+        # A corrupted KRX annual quarantines that year, preserving NXT.
+        c.atomic(self.root/'official-calendar.json',c.encode(self.generation))
+        isolated=self.o.bootstrap(self.root,CONTRACT)
+        self.o.validate(isolated,self.root,CONTRACT)
+        self.assertEqual(self.row(isolated,'nxt','20251013')['state'],'rule_projected_open')
+        self.assertEqual(self.row(isolated,'krx','20251006')['state'],'unverified')
+
+    def test_official_network_failure_last_good_and_read_time_expiry(self):
+        good = self.o.refresh(self.root,CONTRACT,self.fetch,self.now)
+        before = (self.root/'official-calendar.json').read_bytes()
+        raws = {p.name:p.read_bytes() for p in (self.root/'calendar-raw').iterdir()}
+        def timeout(*args):raise TimeoutError('isolated fixture')
+        result = self.o.refresh(self.root,CONTRACT,timeout,self.now+self.o.timedelta(hours=1))
+        self.assertEqual(before,(self.root/'official-calendar.json').read_bytes())
+        self.assertEqual(good['generation_sha256'],result['generation_sha256'])
+        self.assertEqual(raws,{p.name:p.read_bytes() for p in (self.root/'calendar-raw').iterdir()})
+        day = (self.now.astimezone(c.KST)+self.o.timedelta(days=1)).strftime('%Y%m%d')
+        self.assertTrue(self.o.decision(result,'nxt',day,self.now+self.o.timedelta(hours=23))['date_admissible'])
+        self.assertFalse(self.o.decision(result,'nxt',day,self.now+self.o.timedelta(hours=25))['date_admissible'])
+        self.assertTrue(self.o.decision(result,'nxt','20251013',self.now+self.o.timedelta(days=30))['date_admissible'])
+        status=json.loads((self.root/'official-calendar-status.json').read_bytes())
+        self.assertIsNone(status['last_success'])
+        self.assertNotIn(b'Z'*172,b''.join(raws.values()))
+
+    def test_official_bad_annual_and_unpublished_next_year_are_isolated(self):
+        import krx_calendar as k
+        original=self.generation['sources']['krx-annual-2026']['raw_sha256']
+        def empty(url,form=None):
+            if url==k.HOLIDAY_URL and form['search_bas_yy']=='2026':return b'{"block1":[]}'
+            return self.fetch(url,form)
+        result=self.o.refresh(self.root,CONTRACT,empty,self.now)
+        self.assertEqual(self.row(result,'krx','20260924')['state'],'unverified')
+        self.assertEqual(self.row(result,'krx','20251006')['state'],'confirmed_closed')
+        self.assertEqual(self.row(result,'nxt','20251013')['state'],'rule_projected_open')
+        self.assertEqual(result['sources']['krx-annual-2026']['raw_sha256'],original)
+        with self.assertRaises(ValueError):k.holidays(c.read_raw(self.root,original),'2025')
+        result=self.o.refresh(self.root,CONTRACT,self.fetch,self.o.datetime(2027,12,1,tzinfo=self.o.timezone.utc))
+        self.assertEqual(self.row(result,'krx','20271231')['state'],'confirmed_closed')
+        self.assertIn('krx-annual-2028',result['failures'])
+        self.assertEqual(self.row(result,'krx','20260924')['state'],'confirmed_closed')
+
+    def test_official_changed_notice_effective_boundary_and_conflict(self):
+        spec=self.specs['nxt-notice-31']
+        def changed(url,form=None):
+            raw=self.fetch(url,form)
+            return raw.replace(b'10:00:30',b'11:00:30') if url==spec['url'] else raw
+        result=self.o.refresh(self.root,CONTRACT,changed,self.now)
+        self.assertEqual(self.row(result,'nxt','20260102')['state'],'unverified')
+        self.assertEqual(self.row(result,'nxt','20260105')['state'],'rule_projected_open')
+        # One source corpus with a duplicate incompatible explicit declaration.
+        catalog=copy.deepcopy(self.generation['catalog'])
+        notice=next(n for n in catalog['venues']['nxt']['notices'] if n['date']=='20260102')
+        catalog['venues']['nxt']['notices'].append(dict(notice,state='confirmed_closed',windows=[]))
+        row=self.o.entry_for('20260102','nxt',catalog,self.generation['sources'],{},self.root)
+        self.assertEqual(row['reason'],'official_conflict')
+        before=self.row(self.generation,'nxt','20260913')['proof']['rule_edition']
+        after=self.row(self.generation,'nxt','20260914')['proof']['rule_edition']
+        self.assertNotEqual(before,after)
+        self.assertEqual(self.row(self.generation,'nxt','20261119')['windows'],[])
+        clock_spec=self.specs['nxt-bylaw']
+        def changed_clock(url,form=None):
+            raw=self.fetch(url,form)
+            return raw+b'\nchanged edition' if url==clock_spec['url'] else raw
+        result=self.o.refresh(self.root,CONTRACT,changed_clock,self.now)
+        row=self.row(result,'nxt','20261015')
+        self.assertEqual(row['state'],'rule_projected_open')
+        self.assertEqual(row['windows'],[])
+
+    def test_official_archive_refresh_precedes_failed_walk(self):
+        module=runpy.run_path(str(CONTRACT.parents[3]/'scripts/nxt-archive.py'))
+        main=module['main']
+        def fail_walk(*args):raise RuntimeError('walk fixture fails')
+        with patch.dict(main.__globals__,trading_days=fail_walk), patch.object(self.o,'Transport',return_value=self.fetch), patch('sys.argv',['nxt-archive.py','--out',str(self.root/'archive'),'--contract',str(CONTRACT),'--calendar-only']):
+            with self.assertRaisesRegex(RuntimeError,'walk fixture fails'):main()
+        self.assertTrue((self.root/'official-calendar.json').exists())
+
+    def test_official_existing_daemon_refreshes_during_wait_and_recovers(self):
+        module=runpy.run_path(str(CONTRACT.parents[3]/'scripts/nxt-archive-daily.py'))
+        wait=module['wait_with_rule_refresh']
+        clock=[0.0]; calls=[]
+        def tick(seconds):clock[0]+=seconds
+        def refresh(root,contract):
+            calls.append(clock[0])
+            if len(calls)==1:
+                # Real failure/retention path; next scheduled call recovers.
+                def down(*args):raise TimeoutError('fixture')
+                self.o.refresh(root,contract,down,self.now)
+            else:self.o.refresh(root,contract,self.fetch,self.now+self.o.timedelta(minutes=30))
+        with patch.object(self.o,'safe_refresh',side_effect=refresh), patch.object(c,'refresh_rule_projection'), patch.object(c,'projection_evidence',return_value={}), patch.object(wait.__globals__['time'],'monotonic',side_effect=lambda:clock[0]), patch.object(wait.__globals__['time'],'sleep',side_effect=tick):
+            wait(1801,str(self.root/'archive'))
+        self.assertEqual(calls,[0.0,1800.0])
+        status=json.loads((self.root/'official-calendar-status.json').read_bytes())
+        self.assertTrue(all(x['state']=='verified' for x in status['sources'].values()))
+
 if __name__=='__main__':unittest.main()

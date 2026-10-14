@@ -286,15 +286,20 @@ def run_once(archive_root: str, candle_root: str, diagnostics_root: str) -> None
 
 
 def wait_with_rule_refresh(seconds: float, archive_root: str) -> None:
-    # New raw notices are admitted through the reviewed evidence catalog. Its
-    # content hash, not a second HTTP collector, triggers the offline projection.
+    # Official HTTP collection is independent of archive/walk success. Existing
+    # local legacy projection checks retain their separate 30-second cadence.
     import nxt_calendar
+    import official_calendar
     from pathlib import Path
     root = Path(archive_root).parent
     contract = Path(os.environ.get("CANDLE_SLOT_CONTRACT_DIR", str(Path(SCRIPT_DIR).parent / "apps/open-trading-api/contracts"))) / "candle-slot-contract.json"
     deadline = time.monotonic() + seconds
     previous = None
+    next_official = 0.0
     while True:
+        if time.monotonic() >= next_official:
+            official_calendar.safe_refresh(root, contract)
+            next_official = time.monotonic() + official_calendar.REFRESH_SECONDS
         try:
             evidence = nxt_calendar.projection_evidence(root, contract)
             candidate = root / "calendar-candidate.json"

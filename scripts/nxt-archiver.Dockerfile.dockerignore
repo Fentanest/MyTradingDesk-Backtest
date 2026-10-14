@@ -5,6 +5,7 @@
 !scripts/nxt-roster-build.py
 !scripts/nxt_calendar.py
 !scripts/krx_calendar.py
+!scripts/official_calendar.py
 !apps/
 !apps/open-trading-api/
 !apps/open-trading-api/contracts/
@@ -12,3 +13,5 @@
 !apps/open-trading-api/contracts/fixtures/
 !apps/open-trading-api/contracts/fixtures/nxt-calendar/
 !apps/open-trading-api/contracts/fixtures/nxt-calendar/**
+!apps/open-trading-api/contracts/fixtures/official-calendar/
+!apps/open-trading-api/contracts/fixtures/official-calendar/**
