@@ -1142,7 +1142,8 @@ func (s *MarketCalendarService) validateLedgerHolidayObservations(ledger *market
 	for i, entry := range ledger.Entries {
 		replay := weekendRuleTagged(entry) || krProviderTagged(entry) || entry.HolidayObservation != nil
 		for _, ref := range entry.Proof.ProviderRecordRefs {
-			replay = replay || strings.Contains(ref, finnhubHolidayProvider)
+			replay = replay || strings.Contains(ref, finnhubHolidayProvider) ||
+				strings.HasPrefix(ref, "shared/market-calendar/provider-cache/ls-us/")
 		}
 		if !replay {
 			continue

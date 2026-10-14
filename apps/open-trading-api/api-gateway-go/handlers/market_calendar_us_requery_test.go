@@ -232,6 +232,21 @@ func TestP8USCalendarWireAndReplayContract(t *testing.T) {
 			if ledger.Entries[0].State != tc.state {
 				t.Errorf("ledger replay dispatch state=%s want=%s", ledger.Entries[0].State, tc.state)
 			}
+			// Exercise the saved-ledger entry point, including old cache schema.
+			if tc.kind == "zero" {
+				cached.SchemaVersion = 1
+				if err := f.service.persistRecord("ls-us", *cached, raw); err != nil {
+					t.Fatal(err)
+				}
+			}
+			encoded, _ := json.Marshal(marketCalendarLedger{SchemaVersion: 2, Entries: []marketCalendarLedgerEntry{entry}})
+			if err := os.WriteFile(filepath.Join(f.service.root, "market-ledger.json"), encoded, 0o640); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := f.service.readMarketLedger()
+			if err != nil || len(loaded.Entries) != 1 || loaded.Entries[0].State != tc.state {
+				t.Fatalf("saved ledger reader=%#v want=%s err=%v", loaded, tc.state, err)
+			}
 		})
 	}
 }
@@ -389,7 +404,7 @@ func seedUSRecord(t *testing.T, s *MarketCalendarService, provider, date, kind s
 	if provider == "kis-us" {
 		record = newCalendarProviderRecord("kis", "us", "regular", date, usCalendarPath, usCalendarTR, map[string]string{"FID_INPUT_DATE_1": date}, at)
 	} else {
-		record = newCalendarProviderRecord("ls", "us", "regular", date, "/overseas-stock/chart", usLSCalendarTR, map[string]string{"sdate": date}, at)
+		record = newCalendarProviderRecord("ls", "us", "regular", date, "/overseas-stock/chart", usLSCalendarTR, map[string]string{"sdate": date, "edate": date}, at)
 	}
 	switch kind {
 	case "zero":
@@ -401,6 +416,17 @@ func seedUSRecord(t *testing.T, s *MarketCalendarService, provider, date, kind s
 	case "5xx":
 		record.ErrorClass, record.Error = "provider_or_transport", "ls request failed: status=500 result=http_5xx"
 		raw = []byte(fmt.Sprintf(`{"seed":"5xx","provider":%q,"date":%q}`, provider, date))
+	}
+	if provider == "ls-us" && (kind == "zero" || kind == "positive") {
+		rows := []any{}
+		if kind == "positive" {
+			rows = append(rows, map[string]any{"date": date, "close": "650.10"})
+		}
+		payload := map[string]any{"rsp_cd": "00000", "g3204OutBlock": map[string]any{"cts_date": "99999999"}, "g3204OutBlock1": rows}
+		raw, _ = json.Marshal(payload)
+		record.HTTPStatus, record.ProviderCode, record.TRCont = 200, "00000", "N"
+		record.ExactPositiveRows = 0
+		parseUSLSResponse(&record, payload)
 	}
 	if err := s.persistRecord(provider, record, raw); err != nil {
 		t.Fatal(err)
@@ -577,6 +603,14 @@ func snapshotUSDate(t *testing.T, s *MarketCalendarService, date string) map[str
 			}
 			rel, _ := filepath.Rel(dataRoot, path)
 			files[filepath.ToSlash(rel)] = string(raw)
+			var record calendarProviderRecord
+			if json.Unmarshal(raw, &record) == nil && record.RawResponseRef != "" {
+				response, err := os.ReadFile(filepath.Join(dataRoot, record.RawResponseRef))
+				if err != nil {
+					t.Fatal(err)
+				}
+				files[record.RawResponseRef] = string(response)
+			}
 		}
 	}
 	return files
