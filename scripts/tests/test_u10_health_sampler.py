@@ -42,8 +42,97 @@ class HealthSamplerTests(unittest.TestCase):
             sampler.flow(None, after)
         idle = sampler.flow(before, dict(before, uptime=15))
         self.assertEqual((idle["rps"], idle["error_rate"]), (0, -1))
+        self.assertFalse(idle["idle_observed"])  # An existing request is still inflight.
         with self.assertRaises(KeyError):
             sampler.parse_metrics(metrics().replace(sampler.PREFIX + "inflight 1", ""))
+
+    def test_observed_idle_starts_and_resumes_without_provider_success(self):
+        from scripts.tests.test_u10_prep import server
+        with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
+            folder = Path(directory)
+            source, state, health = (folder/n for n in ("input.json", "state.json", "health.json"))
+            document = dict(family="reimport", coordinates=[dict(
+                venue="krx", period="D", code="005930", start="20260102", target="20261013")])
+            source.write_text(json.dumps(document))
+            state.write_text('{"batches":[{"coordinates":[]}]}')
+            class Observer:
+                uptime = 15
+                def get(self, path, deadline, authenticated=False):
+                    return metrics(10, 10, 0, self.uptime) if path == "/metrics" else '{"state":"confirmed_open"}'
+            observer = Observer()
+            previous = sampler.parse_metrics(metrics(10, 10, 0, 10))
+            execution = runner.Runner(folder/"runner.json", runner.plan(document), runner.HTTP(base, None),
+                lambda: runner.health(health, folder, 1, 100, 0), poll=0, action_interval=0)
+            for uptime, action in ((15, execution.run), (20, execution.resume)):
+                observer.uptime = uptime
+                sample, previous = sampler.observe(observer, previous, source, state)
+                self.assertIs(sample["idle_observed"], True)
+                self.assertEqual((sample["rps"], sample["error_rate"], sample["attempts_delta"],
+                                  sample["completed_delta"], sample["counters"]["inflight"]), (0, -1, 0, 0, 0))
+                self.assertEqual(sample["alarm"], ["no_completed_requests"])
+                sampler.save(health, sample)
+                action()
+                self.assertEqual(json.loads(health.read_text()), sample)
+            self.assertTrue(execution.state["batches"][0]["settled"])
+            self.assertIsNone(execution.state["collector_pending"])
+            self.assertIs(execution.state["events"][-1]["status"]["paused"], False)
+            bindings = [body for _, path, body in trace if path.endswith("/challenges")]
+            self.assertEqual(bindings[-1]["operation_class"], "ingestion_collectors_resume")
+            self.assertTrue(any(path.endswith("/inspect") for _, path, _ in trace))
+            self.assertTrue(any(path.endswith("/collectors/resume") for _, path, _ in trace))
+
+    def test_idle_exception_keeps_observation_and_health_blocks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source, state, health = (folder/n for n in ("input.json", "state.json", "health.json"))
+            document = dict(family="reimport", coordinates=[dict(
+                venue="krx", period="D", code="005930", start="20260102", target="20261013")])
+            source.write_text(json.dumps(document))
+            state.write_text('{"batches":[{"coordinates":[]}]}')
+            class Observer:
+                raw = metrics(10, 10, 0, 15)
+                def get(self, path, deadline, authenticated=False):
+                    return self.raw if path == "/metrics" else '{"state":"confirmed_open"}'
+            observer = Observer()
+            previous = sampler.parse_metrics(metrics(10, 10, 0, 10))
+            idle, _ = sampler.observe(observer, previous, source, state)
+            gateway = unittest.mock.Mock()
+            execution = runner.Runner(folder/"runner.json", runner.plan(document), gateway,
+                lambda: runner.health(health, folder, 1, 1, 0))
+            # Each is one required rejection boundary, not a product of variants.
+            for baseline, raw in (
+                (None, observer.raw),
+                (previous, metrics(10, 10, 0, 15, "22222222-2222-2222-2222-222222222222")),
+                (previous, observer.raw.replace(sampler.PREFIX + "inflight 0", "")),
+                (previous, observer.raw.replace(sampler.PREFIX + "inflight 0", sampler.PREFIX + "inflight 1")),
+                (previous, metrics(9, 9, 0, 15)),
+                (previous, metrics(10, 10, 0, 10)),
+                (previous, observer.raw.replace("unbounded_attempts_total 0", "unbounded_attempts_total 1")),
+                (sampler.parse_metrics(metrics()), metrics(uptime=15)),
+                (previous, metrics(11, 10, 0, 15)),
+                (previous, metrics(11, 10, 1, 15)),
+                (previous, metrics(20, 20, 0, 15)),
+            ):
+                with self.subTest(baseline=baseline, raw=raw):
+                    observer.raw = raw
+                    sample, _ = sampler.observe(observer, baseline, source, state)
+                    self.assertIsNot(sample.get("idle_observed"), True)
+                    sampler.save(health, sample)
+                    with self.assertRaises(runner.Stop): execution.resume()
+            for change in (
+                dict(idle_observed=False),  # rps=0/error_rate=-1 alone is insufficient.
+                dict(observed_unix=time.time()-61),
+                dict(observed_unix=time.time()+60),
+                dict(calendar_ready=False),
+                dict(alarm=["no_completed_requests", "artifact_changed"]),
+            ):
+                with self.subTest(change=change):
+                    sampler.save(health, idle | change)
+                    with self.assertRaises(runner.Stop): execution.resume()
+            sampler.save(health, idle)
+            with self.assertRaisesRegex(runner.Stop, "disk reserve exhausted"):
+                runner.health(health, folder, 10**30, 1, 0)
+            gateway.request.assert_not_called()
 
     def test_get_observation_alarm_and_outage_recovery(self):
         with tempfile.TemporaryDirectory() as folder:

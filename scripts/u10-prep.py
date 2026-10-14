@@ -153,9 +153,18 @@ def health(path, disk, minimum, max_rps, max_error_rate):
         raise Stop("health evidence stale")
     if not math.isfinite(sample["rps"]) or sample["rps"] < 0 or sample["rps"] > max_rps:
         raise Stop("provider flow threshold exceeded")
-    if not 0 <= sample["error_rate"] <= max_error_rate:
+    # Trusted sampler output only: rps=0/error_rate=-1 alone is not idle proof.
+    # Preserve the unknown error rate and exempt only its no-completion alarm.
+    idle = (sample.get("idle_observed") is True
+            and sample.get("flow_scope") == "gateway_kis_business_http_do"
+            and sample["rps"] == 0 and sample["error_rate"] == -1
+            and sample.get("attempts_delta") == sample.get("completed_delta") == 0
+            and 0 < sample.get("interval_seconds", 0) <= 60
+            and sample.get("counters", {}).get("inflight") == 0
+            and sample.get("alarm") == ["no_completed_requests"])
+    if not 0 <= sample["error_rate"] <= max_error_rate and not idle:
         raise Stop("provider error-rate threshold exceeded")
-    if sample.get("alarm") or sample.get("calendar_ready") is not True:
+    if (sample.get("alarm") and not idle) or sample.get("calendar_ready") is not True:
         raise Stop("provider/binding/calendar alarm")
     if shutil.disk_usage(disk).free < minimum:
         raise Stop("disk reserve exhausted")

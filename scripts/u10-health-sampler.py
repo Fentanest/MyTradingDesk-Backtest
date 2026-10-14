@@ -68,9 +68,14 @@ def flow(previous, current):
     if delta["unbounded_attempts_total"] or (previous["inflight"] and previous["unbounded_attempts_total"]):
         raise Unavailable("physical_send_scope_unverified")
     completed = sum(delta[k] for k in RESULTS)
+    # Only reached after two complete, same-generation metrics observations.
+    # No completed sample remains unknown, not a provider success observation.
+    idle_observed = (delta["attempts_total"] == completed == 0
+                     and previous["inflight"] == current["inflight"] == 0)
     return dict(rps=delta["attempts_total"] / elapsed,
                 error_rate=(completed - delta["success"]) / completed if completed else -1,
-                interval_seconds=elapsed, attempts_delta=delta["attempts_total"], completed_delta=completed)
+                interval_seconds=elapsed, attempts_delta=delta["attempts_total"], completed_delta=completed,
+                idle_observed=idle_observed)
 
 
 class HTTP:
