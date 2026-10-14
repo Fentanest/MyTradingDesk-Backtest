@@ -1424,7 +1424,7 @@ pub fn load_market_calendar(data_root: &str) -> Result<MarketCalendarLedger> {
 
 // U11 captures raw dependency identity before the existing authoritative replay.
 // Splitting the reader preserves one bounded parse and the public reader semantics.
-fn read_market_calendar_inputs(data_root: &str) -> Result<MarketCalendarLedger> {
+pub(crate) fn read_market_calendar_inputs(data_root: &str) -> Result<MarketCalendarLedger> {
     let mut raw = String::new();
     replay_cache::open(market_ledger_path(Path::new(data_root)))?
         .take(calendar_contract::MAX_MARKET_BYTES + 1)

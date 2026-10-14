@@ -8082,6 +8082,7 @@ mod official_registration_tests {
         let key=IngestionKey{asset:"index_kr".into(),market:"krx".into(),symbol:"001".into(),timeframe:"W".into()};
         for raw in [Some(rows.clone()),Some(rows.replace(",1,1,1,1,1",",2,2,2,2,2")),None,Some(rows.clone())] {
             for symbol in ["001","101","301"] {let path=seed.join(format!("{symbol}.csv"));if let Some(v)=&raw {std::fs::write(path,v).unwrap();}else{std::fs::remove_file(path).unwrap();}}
+            crate::data_integrity_ledger::reconcile_market_calendar(root.to_str().unwrap(),now).unwrap();
             for (day,admit) in [("20261012",true),("20261005",false)] {
                 let ts=integrity_date_timestamp(day).unwrap();
                 let body:RegistrationBody=serde_json::from_value(json!({"asset":"index_kr","market":"krx","symbol":"001","timeframe":"W","required_start_ts":ts,"required_end_ts":ts})).unwrap();

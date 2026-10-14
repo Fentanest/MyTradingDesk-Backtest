@@ -1011,6 +1011,20 @@ pub fn collect(
     if binding(root)?["producer_revision"] != c.doc["producer_revision"] {
         bail!("official producer revision")
     };
+    // Read the bounded stored input, not the reader's replayed copy: replay
+    // deliberately strips invalid observations, which are still unresolved here.
+    let previous =
+        match ledger::read_market_calendar_inputs(root.to_str().context("calendar root")?) {
+            Ok(previous) => Some(previous),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
     for (venue, day) in c.entries.keys() {
         let key = ("kr".into(), venue.clone(), day.clone());
         let mut e = c.ledger_entry(venue, day, now)?;
@@ -1024,6 +1038,67 @@ pub fn collect(
             }
         };
         entries.insert(key, e);
+    }
+    if let Some(previous) = previous {
+        for old in &previous.entries {
+            if old.market != "kr" || !tagged(old) {
+                continue;
+            }
+            let observed = old
+                .proof
+                .official
+                .as_ref()
+                .and_then(|p| p.observed.as_deref());
+            let marked =
+                old.source == "official:conflict" || old.source == "official:invalid-observation";
+            if !marked && observed.is_none() {
+                continue;
+            }
+            let current = c.ledger_entry(&old.venue, &old.date, now).ok();
+            let unresolved = marked
+                || observed.is_some_and(|o| {
+                    old.state == CalendarState::Unverified
+                        || current.as_ref().is_none_or(|e| observation_conflict(e, o))
+                });
+            if !unresolved {
+                continue;
+            }
+            // A retained marker is a reason to quarantine, never proof of a
+            // fact. Resolve only against current official authority AND an
+            // exact replay of the old observation. Missing/replaced CSV is not
+            // resolution, even if a changed schedule now appears to agree.
+            let resolved = observed.zip(current.as_ref()).is_some_and(|(o, e)| {
+                admitted(e)
+                    && o.state.is_confirmed()
+                    // Date authority alone cannot resolve a retained clock
+                    // conflict when the current schedule is still unknown.
+                    && (o.boundary_overrides.is_none()
+                        || e.proof.official.as_ref().is_some_and(|p| {
+                            !arr(&p.entry["windows"]).is_empty()
+                        }))
+                    && (o.market.as_str(), o.venue.as_str(), o.date.as_str())
+                        == (old.market.as_str(), old.venue.as_str(), old.date.as_str())
+                    && !tagged(o)
+                    && !observation_conflict(e, o)
+                    && ledger::replay_official_observation(root, o, &previous.writer_revision)
+                        .is_ok_and(|checked| checked == *o)
+            });
+            if !resolved {
+                // Preserve the original generation and raw references for a
+                // later replay; do not certify them under this generation.
+                let mut retained = old.clone();
+                retained.state = CalendarState::Unverified;
+                retained.basis = "unverified".into();
+                retained.boundary_overrides = None;
+                if let Some(proof) = &mut retained.proof.official {
+                    proof.verified = false;
+                }
+                entries.insert(
+                    (old.market.clone(), old.venue.clone(), old.date.clone()),
+                    retained,
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -1456,6 +1531,7 @@ mod consumer_tests {
                     std::fs::remove_file(path).unwrap();
                 }
             }
+            ledger::reconcile_market_calendar(root.to_str().unwrap(), now).unwrap();
             assert!(
                 ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261013").is_ok()
             );
@@ -1463,6 +1539,122 @@ mod consumer_tests {
                 ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261009").is_err()
             );
         }
+        // Synthetic source correction: remove the holiday from the annual raw,
+        // rebuild its bound entries, and verify the native generation loader.
+        // This is a test correction, not a change to the approved source assets.
+        let annual = "krx-annual-2026";
+        let raw_path = root.join(format!(
+            "nxt-archiver/calendar-raw/{}.json",
+            text(&wire["sources"][annual]["raw_sha256"])
+        ));
+        let mut corrected: Value =
+            serde_json::from_slice(&std::fs::read(raw_path).unwrap()).unwrap();
+        corrected["block1"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|r| r["calnd_dd"] != "2026-10-09");
+        let raw = canonical(&corrected);
+        let raw_hash = hash(&raw);
+        std::fs::write(
+            root.join(format!("nxt-archiver/calendar-raw/{raw_hash}.json")),
+            &raw,
+        )
+        .unwrap();
+        wire["sources"][annual]["raw_sha256"] = json!(raw_hash);
+        wire["sources"][annual]["semantic_sha256"] = json!(hash(&semantic(&raw, "bytes").unwrap()));
+        let holidays = BTreeMap::from([("2026".into(), krx(&raw, "2026").unwrap())]);
+        let corrected_rows: Vec<_> = arr(&wire["entries"])
+            .iter()
+            .map(|r| {
+                if r["venue"] == "krx" && text(&r["date"]).starts_with("2026") {
+                    entry(
+                        text(&r["date"]),
+                        "krx",
+                        &wire["catalog"],
+                        &wire["sources"],
+                        &wire["failures"],
+                        &holidays,
+                    )
+                    .unwrap()
+                } else {
+                    r.clone()
+                }
+            })
+            .collect();
+        wire["coverage"] = coverage(&corrected_rows).unwrap();
+        wire["entries"] = json!(corrected_rows);
+        wire.as_object_mut().unwrap().remove("generation_sha256");
+        wire["generation_sha256"] = json!(digest(&wire));
+        std::fs::write(
+            root.join("nxt-archiver/official-calendar.json"),
+            canonical(&wire),
+        )
+        .unwrap();
+        let corrected_calendar = OfficialCalendar::load(&root).unwrap();
+        assert!(corrected_calendar
+            .ledger_entry("krx", "20261009", now)
+            .unwrap()
+            .state
+            .is_open());
+        for symbol in ["001", "101", "301"] {
+            std::fs::remove_file(seeds.join(format!("{symbol}.csv"))).unwrap();
+        }
+        ledger::reconcile_market_calendar(root.to_str().unwrap(), now).unwrap();
+        assert!(
+            ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261009").is_err(),
+            "source correction cannot certify a lost opposing observation"
+        );
+        for symbol in ["001", "101", "301"] {
+            std::fs::write(seeds.join(format!("{symbol}.csv")), &rows).unwrap();
+        }
+        ledger::reconcile_market_calendar(root.to_str().unwrap(), now).unwrap();
+        let resolved =
+            ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261009").unwrap();
+        assert!(admitted(&resolved) && resolved.state.is_open());
+        println!("source_correction=verified; missing_observation=quarantined; restored_observation=resolved");
+
+        // An arbitrary persisted marker may retain quarantine, but cannot be
+        // promoted to verified conflict evidence or admission by reconciliation.
+        let mut marked = ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+        let marker = marked
+            .entries
+            .iter_mut()
+            .find(|e| e.venue == "krx" && e.date == "20261014")
+            .unwrap();
+        marker.state = CalendarState::Unverified;
+        marker.basis = "unverified".into();
+        marker.source = "official:conflict".into();
+        let mut unproven = marker.clone();
+        unproven.proof.official = None;
+        unproven.proof.kind = "unproven".into();
+        unproven.source = "unproven".into();
+        // The replay API returns an Unverified sentinel for invalid input.
+        // Replaying that sentinel again is byte-equal, but is not validation.
+        let unproven =
+            ledger::replay_official_observation(&root, &unproven, &marked.writer_revision).unwrap();
+        assert!(!unproven.state.is_confirmed());
+        assert_eq!(
+            ledger::replay_official_observation(&root, &unproven, &marked.writer_revision).unwrap(),
+            unproven
+        );
+        marker.proof.official.as_mut().unwrap().observed = Some(Box::new(unproven));
+        std::fs::write(
+            shared.join("market-ledger.json"),
+            serde_json::to_vec(&marked).unwrap(),
+        )
+        .unwrap();
+        let republished = ledger::reconcile_market_calendar(root.to_str().unwrap(), now).unwrap();
+        let marker = republished
+            .entries
+            .iter()
+            .find(|e| e.venue == "krx" && e.date == "20261014")
+            .unwrap();
+        assert!(!admitted(marker));
+        assert!(
+            ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261014").is_err()
+        );
+        assert!(ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261013").is_ok());
+        println!("marker_with_unverified_replay=unverified; neighboring_normal_date=admitted");
         binding["reader_revisions"]["rust"] = json!("different");
         std::fs::write(shared.join("nxt-cutover.json"), canonical(&binding)).unwrap();
         assert!(
@@ -1557,5 +1749,69 @@ mod consumer_tests {
             std::env::remove_var("IMAGE_REVISION")
         };
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod f1_review_writer_probe {
+    use super::*;
+    #[test]
+    fn retained_conflict_after_auxiliary_loss_and_reconcile() {
+        let (root, p) = super::tests::fixture();
+        std::env::set_var(
+            "IMAGE_REVISION",
+            p["wire"]["producer_revision"].as_str().unwrap(),
+        );
+        let dir = calendar_contract::contract_dir();
+        let shared = root.join("shared/market-calendar");
+        std::fs::create_dir_all(&shared).unwrap();
+        let rev = p["wire"]["producer_revision"].clone();
+        let b = json!({"schema_version":4,"mode":"official","producer_revision":rev,"reader_revisions":{"rust":rev,"go":rev},"verified_at":"2026-10-14T00:00:00Z","candle_slot_contract_sha256":hash(&std::fs::read(dir.join("candle-slot-contract.json")).unwrap()),"schedule_contract_sha256":hash(&std::fs::read(dir.join("domestic-session-contract.json")).unwrap()),"official_schema_sha256":hash(&std::fs::read(dir.join("official-calendar-v1.schema.json")).unwrap())});
+        std::fs::write(shared.join("nxt-cutover.json"), canonical(&b)).unwrap();
+        let seeds = root.join("candle-store/index/krx/D");
+        std::fs::create_dir_all(&seeds).unwrap();
+        let ts = date("20261009")
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        for symbol in ["001", "101", "301"] {
+            std::fs::write(
+                seeds.join(format!("{symbol}.csv")),
+                format!("{ts},1,1,1,1,1\n"),
+            )
+            .unwrap();
+        }
+        let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        ledger::reconcile_market_calendar(root.to_str().unwrap(), now).unwrap();
+        assert!(
+            ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261009").is_err()
+        );
+        for symbol in ["001", "101", "301"] {
+            std::fs::remove_file(seeds.join(format!("{symbol}.csv"))).unwrap();
+        }
+        assert!(
+            ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261009").is_err()
+        );
+        println!("before_reconcile=quarantined; auxiliary_raw=absent");
+        let second = ledger::reconcile_market_calendar(root.to_str().unwrap(), now).unwrap();
+        let row = second
+            .entries
+            .iter()
+            .find(|e| e.market == "kr" && e.venue == "krx" && e.date == "20261009")
+            .unwrap();
+        let admitted_after =
+            ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261009").is_ok();
+        println!(
+            "after_reconcile_state={:?}; observed={}; reader_admitted={}",
+            row.state,
+            row.proof.official.as_ref().unwrap().observed.is_some(),
+            admitted_after
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(!admitted_after,"retained known conflict silently cleared solely by auxiliary raw loss + writer reconcile");
     }
 }
