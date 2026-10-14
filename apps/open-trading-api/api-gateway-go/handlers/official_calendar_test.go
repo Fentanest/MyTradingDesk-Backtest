@@ -175,3 +175,58 @@ func TestOfficialCalendarReaderBindingAndRaw(t *testing.T) {
 		t.Fatal("official proof in legacy ledger admitted")
 	}
 }
+
+func TestOfficialNXTHistoricalClockBoundaryReader(t *testing.T) {
+	root, p := officialTestRoot(t)
+	wire := oo(p["wire"])
+	rev := osText(wire["producer_revision"])
+	t.Setenv("IMAGE_REVISION", rev)
+	now, _ := time.Parse(time.RFC3339, "2026-10-18T00:00:00Z")
+	c, err := readOfficialCalendar(root, slotContractDir(), os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(root, "shared/market-calendar")
+	if err = os.MkdirAll(shared, 0755); err != nil {
+		t.Fatal(err)
+	}
+	contract, _ := loadSlotContract()
+	binding := officialObject{"schema_version": 4, "mode": "official", "producer_revision": rev, "reader_revisions": officialObject{"rust": rev, "go": rev}, "verified_at": now.Format(time.RFC3339), "candle_slot_contract_sha256": contract.hash, "schedule_contract_sha256": officialScheduleHash(), "official_schema_sha256": officialSchemaHash()}
+	if err = os.WriteFile(filepath.Join(shared, "nxt-cutover.json"), oj(binding), 0644); err != nil {
+		t.Fatal(err)
+	}
+	entries := []marketCalendarLedgerEntry{}
+	for _, day := range []string{"20250307", "20250331", "20250818", "20261013"} {
+		entries = append(entries, c.ledgerEntry("nxt", day, now))
+	}
+	if err = os.WriteFile(filepath.Join(shared, "market-ledger.json"), oj(marketCalendarLedger{SchemaVersion: 3, WriterRevision: finnhubHolidayWriterRevision, Entries: entries}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	service := &MarketCalendarService{root: shared}
+	for _, day := range []string{"20250307", "20250331", "20261013"} {
+		e, err := service.MarketBoundaryEntry("kr", "nxt", day)
+		if err != nil {
+			t.Fatalf("%s: %v", day, err)
+		}
+		ws := oa(e.Proof.Official.Entry["windows"])
+		if len(ws) != 3 || oo(ws[1])["start"] != "09:00:30" || oo(ws[2])["start"] != "15:40:00" || oo(ws[2])["end"] != "20:00:00" {
+			t.Fatalf("%s clocks: %v", day, ws)
+		}
+	}
+	if _, err = service.MarketBoundaryEntry("kr", "nxt", "20250818"); err == nil {
+		t.Fatal("unreviewed historical edition admitted")
+	}
+	h := osText(oo(oo(wire["sources"])["nxt-bylaw-amend-250325"])["raw_sha256"])
+	if err = os.Remove(filepath.Join(root, "nxt-archiver/calendar-raw", h+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = service.MarketBoundaryEntry("kr", "nxt", "20250307"); err == nil {
+		t.Fatal("missing historical amendment admitted")
+	}
+	if _, err = service.MarketBoundaryEntry("kr", "nxt", "20250331"); err != nil {
+		t.Fatalf("unaffected March edition: %v", err)
+	}
+	if _, err = service.MarketBoundaryEntry("kr", "nxt", "20261013"); err != nil {
+		t.Fatalf("unaffected current edition: %v", err)
+	}
+}
