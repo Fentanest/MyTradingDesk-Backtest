@@ -1,5 +1,41 @@
 use super::*;
 
+#[test]
+fn u10_short_daily_suffix_preserves_prefix_and_serialized_cursor() {
+    // Synthetic mechanism test using the observed page boundaries, not prices
+    // copied from the live response. A short response can expose another suffix.
+    let mut journal = Journal::new("D", "19850104", "19850221").unwrap();
+    for (rows, oldest, next_end) in [
+        (9, "19850209", "19850208"),
+        (5, "19850204", "19850203"),
+    ] {
+        let ts = Cursor::new("D", oldest, oldest).unwrap().start;
+        journal.cursor.advance("D", rows, Some(ts), None);
+        journal.calls += 1;
+        journal = serde_json::from_str(&serde_json::to_string(&journal).unwrap()).unwrap();
+        assert!(!journal.cursor.finished());
+        assert_eq!(journal.cursor.date(journal.cursor.inner_end), next_end);
+        assert_eq!(journal.cursor.date(journal.cursor.window_start), "19850104");
+    }
+    assert_eq!(journal.calls, 2);
+    let mut capped = journal.cursor.clone();
+    capped.cap();
+    assert_eq!(capped.termination, Some(Termination::RangeUnverified));
+    // Reaching the original floor completes the range; an empty prefix may
+    // complete traversal too, while reimport's missing-date comparison remains.
+    let mut empty = journal.cursor.clone();
+    empty.advance("D", 0, None, None);
+    assert!(empty.finished());
+    let floor = journal.cursor.start;
+    journal.cursor.advance("D", 3, Some(floor), None);
+    assert!(journal.cursor.finished());
+    for oldest in [None, Some(floor + 90 * 86400)] {
+        let mut stalled = Cursor::new("D", "19850104", "19850221").unwrap();
+        stalled.advance("D", 5, oldest, None);
+        assert_eq!(stalled.termination, Some(Termination::NoProgress));
+    }
+}
+
 fn minute_row(time: &str) -> Value {
     serde_json::json!({"stck_bsop_date":"20260930", "stck_cntg_hour":time,
         "stck_oprc":"100", "stck_hgpr":"110", "stck_lwpr":"90",

@@ -40,6 +40,81 @@ fn kis_rows(root: &str) -> Vec<crate::candle_csv::Row> {
     )
     .unwrap()
 }
+
+#[test]
+fn u30_runtime_v2_intent_snapshot_and_retry() {
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let canonical = Path::new(&root).join(C);
+    let wal = crate::candle_wal::wal_path(&root, C);
+    let before = fs::read(&canonical).unwrap();
+    let before_wal = fs::read(&wal).unwrap();
+    // Reproduce the retained Intent, using the real runtime New permit. No
+    // foreign reader is running; this distinguishes self-reentry from contention.
+    let r = Reset {
+        execution_id: "v2-intent".into(), coordinate: C.into(),
+        old_sha: hash(&canonical).unwrap(), wal_sha: hash(&wal).unwrap(),
+        stage: Stage::Intent, receiving: true,
+    };
+    save(&root, &r).unwrap();
+    assert!(matches!(crate::series_ledger_store::runtime_write(&root).unwrap(), RuntimeWritePermit::New(_)));
+    reset_steps(&root, "v2-intent", &[C.into()], |stage| {
+        anyhow::ensure!(stage != "before_delete", "offline before_delete stop");
+        Ok(())
+    }).unwrap_err();
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Copied);
+    assert_eq!(fs::read(&canonical).unwrap(), before);
+    assert_eq!(fs::read(&wal).unwrap(), before_wal);
+    let image = bundle_root(&root).unwrap().join("v2-intent")
+        .join(crate::candle_csv::sha(C.as_bytes()));
+    let snapshot: Value = serde_json::from_slice(&fs::read(image.join("ledger.json")).unwrap()).unwrap();
+    assert_eq!(snapshot["logical"]["store_ref"], C);
+    assert_eq!(snapshot["logical"]["dates"], serde_json::to_value(&logical.series.iter().find(|s| s.store_ref == C).unwrap().dates).unwrap());
+    reset(&root, "v2-intent", &[C.into()]).unwrap();
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Settled);
+    assert!(!canonical.exists());
+    assert!(!wal.exists());
+    assert_eq!(fs::read(image.join("canonical.csv")).unwrap(), before);
+    assert_eq!(fs::read(image.join("retired.wal")).unwrap(), before_wal);
+    let view = owner.try_read_view().unwrap();
+    let after = view.coordinate(C).unwrap();
+    assert!(after.envelope.logical.dates.is_empty());
+    assert!(after.envelope.projection_receipt.is_none());
+    drop((after, view));
+    reset(&root, "v2-intent", &[C.into()]).unwrap();
+    cleanup(&root);
+}
+
+#[test]
+fn u30_runtime_v2_foreign_parser_blocks_intent_without_deletion() {
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let path = Path::new(&root).join(C);
+    let wal = crate::candle_wal::wal_path(&root, C);
+    let before = (fs::read(&path).unwrap(), fs::read(&wal).unwrap());
+    let mut r = Reset { execution_id: "foreign-parser".into(), coordinate: C.into(),
+        old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
+        stage: Stage::Intent, receiving: true };
+    save(&root, &r).unwrap();
+    let maintenance = collection_gate::maintenance(&root).unwrap();
+    maintenance.sync_scope(|| {
+        let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+        assert!(matches!(permit, RuntimeWritePermit::New(_)));
+        let foreign = owner.parse.lock().unwrap();
+        let error = settle(&root, &mut r, &permit, None, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(error.to_string(), "GenerationBusy: parser occupied");
+        assert_eq!(r.stage, Stage::Intent);
+        assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Intent);
+        assert_eq!((fs::read(&path).unwrap(), fs::read(&wal).unwrap()), before);
+        drop(foreign);
+        settle(&root, &mut r, &permit, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(r.stage, Stage::Settled);
+    });
+    drop(maintenance);
+    cleanup(&root);
+}
 #[test]
 fn u28d_copy_failure_keeps_original_and_rejects_other_coordinates() {
     let (root, _owner) = fixture();
