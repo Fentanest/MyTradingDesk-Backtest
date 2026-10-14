@@ -170,6 +170,41 @@ class HealthSamplerTests(unittest.TestCase):
                             with self.assertRaises(runner.Stop):
                                 runner.health(health_path, folder, 1, 100, 1)
 
+    def test_period_holiday_label_uses_server_closure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            input_path, state_path, health_path = (Path(folder)/n for n in ("input.json", "state.json", "health.json"))
+            input_path.write_text(json.dumps(dict(family="period-reset", coordinates=[dict(
+                coordinate="candle-store/krx/W/005930.csv", start="20250106", target="20261005")])))
+            state_path.write_text(json.dumps(dict(batches=[dict(coordinates=[])])))
+            previous = sampler.parse_metrics(metrics())
+            class Fake:
+                calendar = {}
+                def get(self, path, deadline, authenticated=False):
+                    if path == "/metrics":
+                        return metrics(15, 13, 1, 15)
+                    self_case.assertEqual(path, "/api/market-calendar?market=kr&venue=krx&date=20261005&timeframe=W")
+                    return json.dumps(self.calendar)
+            self_case, http = self, Fake()
+            for calendar, ready in (
+                (dict(state="confirmed_closed", target_period_closed=True), True),
+                (dict(state="confirmed_closed", target_period_closed=False), False),
+                (dict(state="confirmed_closed"), False),
+                (dict(state="rule_projected_closed", target_period_closed=False), False),
+                (dict(state="unverified", target_period_closed=False), False),
+            ):
+                with self.subTest(calendar=calendar):
+                    http.calendar = calendar
+                    sample, _ = sampler.observe(http, previous, input_path, state_path)
+                    self.assertEqual(sample["calendar_ready"], ready)
+                    self.assertFalse(sample["calendars"][0]["confirmed"])
+                    self.assertEqual(sample["alarm"], [] if ready else ["calendar_target_not_closed"])
+                    sampler.save(health_path, sample)
+                    if ready:
+                        runner.health(health_path, folder, 1, 100, 1)
+                    else:
+                        with self.assertRaises(runner.Stop):
+                            runner.health(health_path, folder, 1, 100, 1)
+
     def test_foreground_get_only_atomic_output_and_stop(self):
         methods = []
         class Handler(BaseHTTPRequestHandler):

@@ -182,6 +182,7 @@ def observe(http, previous, input_path, state_path):
             sample["alarm"].append("calendar_target_missing")
         # D follows reimport/operator.rs::closed. W/M/Y uses the server's
         # BoundaryPlan, identical to DATEPIN registration (including label checks).
+        # A period-first-day label may be a confirmed holiday, not an open day.
         today = dt.datetime.fromtimestamp(sample["observed_unix"], ZoneInfo("Asia/Seoul")).strftime("%Y%m%d")
         for venue, date, period in targets:
             query = dict(market="kr", venue=venue, date=date)
@@ -192,11 +193,12 @@ def observe(http, previous, input_path, state_path):
             confirmed = state == "confirmed_open"
             closed = date < today if period == "D" else status.get("target_period_closed") is True
             sample["calendars"].append(dict(venue=venue, date=date, period=period, confirmed=confirmed, closed=closed))
-            if not confirmed:
+            if period == "D" and not confirmed:
                 sample["alarm"].append("calendar_target_not_confirmed_open")
             if not closed:
                 sample["alarm"].append("calendar_target_not_closed")
-        sample["calendar_ready"] = bool(targets) and all(c["confirmed"] and c["closed"] for c in sample["calendars"])
+        sample["calendar_ready"] = bool(targets) and all(
+            c["closed"] and (c["period"] != "D" or c["confirmed"]) for c in sample["calendars"])
         state = json.loads(Path(state_path).read_text())
         batches = state["batches"]
         # The state is a run inventory, not evidence of current binding validity.

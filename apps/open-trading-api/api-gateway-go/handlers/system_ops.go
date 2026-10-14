@@ -487,6 +487,47 @@ func maintenanceCandleIngestion(d *Deps, reset bool) fiber.Handler {
 func getReimportCandleIngestion(d *Deps) fiber.Handler {
 	return getMaintenanceCandleIngestion(d, "reimport")
 }
+
+// Only the reimport status GET returns a list. Keep the object-only mutation,
+// replay, run-detail and period-reset paths on callCoordinateRetryRust.
+func getReimportStatusRust(parent context.Context, target string) (int, []byte, error) {
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer response.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(response.Body, coordinateRetryResponseCap+1))
+	if err != nil {
+		return 0, nil, err
+	}
+	if len(payload) > coordinateRetryResponseCap {
+		return 0, nil, errors.New("reimport status response too large")
+	}
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		var runs []map[string]any
+		if json.Unmarshal(payload, &runs) != nil || runs == nil {
+			return 0, nil, errors.New("invalid reimport status list")
+		}
+		for _, run := range runs {
+			if run == nil {
+				return 0, nil, errors.New("invalid reimport status entry")
+			}
+		}
+	} else {
+		var envelope map[string]any
+		if json.Unmarshal(payload, &envelope) != nil || envelope == nil {
+			return 0, nil, errors.New("invalid reimport status error")
+		}
+	}
+	return response.StatusCode, payload, nil
+}
+
 func getMaintenanceCandleIngestion(d *Deps, family string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		id := c.Params("run_id")
@@ -510,7 +551,15 @@ func getMaintenanceCandleIngestion(d *Deps, family string) fiber.Handler {
 				}
 			}
 		}
-		status, response, err := callCoordinateRetryRust(c.Context(), http.MethodGet, strings.TrimRight(d.RustEngine, "/")+"/internal/candles/ingestion/"+family+"/"+id+query, nil)
+		target := strings.TrimRight(d.RustEngine, "/") + "/internal/candles/ingestion/" + family + "/" + id + query
+		var status int
+		var response []byte
+		var err error
+		if family == "reimport" && id == "status" {
+			status, response, err = getReimportStatusRust(c.Context(), target)
+		} else {
+			status, response, err = callCoordinateRetryRust(c.Context(), http.MethodGet, target, nil)
+		}
 		if err != nil {
 			return operatorError(c, fiber.StatusServiceUnavailable, "reimport_status_unavailable", "availability", "reimport status unavailable", true)
 		}

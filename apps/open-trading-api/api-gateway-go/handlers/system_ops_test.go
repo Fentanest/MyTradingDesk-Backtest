@@ -221,6 +221,62 @@ func TestSystemOpsManualValidationIsProtectedAndExcludesKiwoom(t *testing.T) {
 	}
 }
 
+func TestU10PreflightMaintenanceGET(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, body string
+		upstream, want   int
+		unauthenticated  bool
+	}{
+		{"empty-list", "reimport/status", `[]`, 200, 200, false},
+		{"run-list", "reimport/status", `[{"run_id":"fixed-run","unsettled_count":0}]`, 200, 200, false},
+		{"malformed", "reimport/status", `[`, 200, 503, false},
+		{"null", "reimport/status", `null`, 200, 503, false},
+		{"wrong-shape", "reimport/status", `{}`, 200, 503, false},
+		{"core-error", "reimport/status", `{"error":"status unavailable"}`, 409, 409, false},
+		{"detail", "reimport/fixed-run?coordinate_index=100&page_index=49", `{"run_id":"fixed-run"}`, 200, 200, false},
+		{"detail-rejects-array", "reimport/fixed-run", `[]`, 200, 503, false},
+		{"reset-list", "period-reset/status", `{"runs":[],"unsettled_count":0}`, 200, 200, false},
+		{"reset-detail", "period-reset/fixed-run", `{"run_id":"fixed-run"}`, 200, 200, false},
+		{"auth", "reimport/status", `[]`, 200, 401, true},
+		{"list-index", "reimport/status?coordinate_index=0", `[]`, 200, 400, false},
+		{"page-without-coordinate", "reimport/fixed-run?page_index=0", `{}`, 200, 400, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != http.MethodGet || r.URL.RequestURI() != "/internal/candles/ingestion/"+tc.path {
+					t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.RequestURI())
+				}
+				w.WriteHeader(tc.upstream)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer core.Close()
+			control, _ := newTestOperatorControl(t)
+			app := systemOpsTestApp(control, &Deps{RustEngine: core.URL})
+			request := httptest.NewRequest(http.MethodGet, "/api/system/ops/candle-ingestion/"+tc.path, nil)
+			if !tc.unauthenticated {
+				request.Header.Set("Authorization", "Bearer "+testOperatorToken)
+			}
+			response, err := app.Test(request, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			if err != nil || response.StatusCode != tc.want {
+				t.Fatalf("status=%d want=%d body=%s err=%v", response.StatusCode, tc.want, body, err)
+			}
+			if tc.want == tc.upstream && (string(body) != tc.body || !strings.HasPrefix(response.Header.Get("Content-Type"), "application/json")) {
+				t.Fatalf("upstream JSON not preserved: %s", body)
+			}
+			if (tc.want == 400 || tc.want == 401) && calls.Load() != 0 {
+				t.Fatal("rejected request reached core")
+			}
+		})
+	}
+}
+
 func TestP5F3ReimportOperatorBindingAndReplay(t *testing.T) {
 	var posts atomic.Int32
 	var detailGets atomic.Int32
