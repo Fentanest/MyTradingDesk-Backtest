@@ -763,6 +763,40 @@ fn p5f3_basis(f: &Fixture, spec: &RunSpec) -> (String, store_alias::UpdateProgre
 use crate::candle_store as store_alias;
 
 #[tokio::test]
+async fn u10_runtime_apply_recovers_only_its_coordinate_v2() {
+    use crate::series_ledger_store::paths::READ_TRACE;
+    let (f, owner, spec, _) = p5f3_fixture().await;
+    let root = f.canonical.to_str().unwrap();
+    let other = "candle-store/krx/D/000660.csv";
+    let other_path = f.canonical.join(other);
+    let rows = crate::candle_provenance::attribute_with(root, other,
+        &[row("20260917").candle], "D", vec![crate::candle_ingestion::ProviderProof {
+            provider: "ls".into(), endpoint_tr: "t8451".into(),
+            raw_response: "{}".into(), response_hash: sha(b"{}"), ..Default::default()
+        }]).unwrap();
+    crate::candle_wal::merge(&owner.try_legacy_write().unwrap(), root, &other_path,
+        rows, "D", crate::candle_wal::MergeMode::Upsert).unwrap();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(&f.canonical, &logical);
+    let other_wal = crate::candle_wal::wal_path(root, other);
+    let before = [std::fs::read(&other_path).unwrap(), std::fs::read(&other_wal).unwrap()];
+    let other_payload = owner.try_read_view().unwrap()
+        .metadata_entry(other).unwrap().unwrap().payload_ref;
+    let run = f.staging.join(&spec.run_id);
+    let manifest = std::fs::read(run.join("manifest.json")).unwrap();
+    let hash = sha(&manifest);
+    READ_TRACE.with(|reads| reads.borrow_mut().clear());
+    let result = operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash).await.unwrap();
+    assert_eq!(result["results"][0]["status"], "applied");
+    assert!(READ_TRACE.with(|reads| !reads.borrow().contains(&other_payload)),
+        "runtime apply recovered an unrelated coordinate");
+    assert_eq!(before, [std::fs::read(&other_path).unwrap(), std::fs::read(&other_wal).unwrap()]);
+    assert_eq!(std::fs::read(run.join("manifest.json")).unwrap(), manifest);
+    let again = operator::apply(&f.staging, &f.canonical, &spec.run_id, &hash).await.unwrap();
+    assert_eq!(again["results"][0]["deduplicated"], true);
+}
+
+#[tokio::test]
 async fn p5f3_commit_then_state_failure_recovery_no_reapply() {
     let (f, _owner, spec, _) = p5f2_fixture(false).await;
     let root = f.canonical.to_str().unwrap();
