@@ -1176,11 +1176,22 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
 /// or writers. One corrupt coordinate never stops unrelated recoveries.
 pub fn recover_all(root: &str) -> Result<()> {
     crate::candle_store::period_reset::recover_all(root)?;
+    recover_wals(root, None)
+}
+
+/// Runtime reimport retains recovery/isolation semantics without inspecting
+/// another coordinate's WAL. Pending resets remain gated by check_ready below.
+pub(crate) fn recover_coordinates(root: &str, coordinates: &[String]) -> Result<()> {
+    let selected: BTreeSet<_> = coordinates.iter().map(|c| wal_path(root, c)).collect();
+    recover_wals(root, Some(&selected))
+}
+
+fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>) -> Result<()> {
     let owner = StoreHandle::for_registered_root(Path::new(root))?;
     let view = owner.try_read_view()?;
     if view.selection() == StoreSelection::New {
         drop(view);
-        return recover_new_wal(root, &owner.try_new_write()?);
+        return recover_new_wal(root, &owner.try_new_write()?, selected);
     }
     drop(view);
     let permit = owner.try_legacy_write()?;
@@ -1201,7 +1212,9 @@ pub fn recover_all(root: &str) -> Result<()> {
     // is mapped through the durable coordinate descriptor beside each journal.
     for item in fs::read_dir(dir)? {
         let path = item?.path();
-        if path.extension().and_then(|x| x.to_str()) != Some("wal") {
+        if path.extension().and_then(|x| x.to_str()) != Some("wal")
+            || selected.is_some_and(|paths| !paths.contains(&path))
+        {
             continue;
         }
         wal_files += 1;
@@ -1749,7 +1762,7 @@ mod tests {
         let parser = owner.parse.lock().unwrap();
         // The real New scan has already acquired its permit, exactly the
         // boundary where runtime recovery can contend with another reader.
-        let error = recover_new_wal(&root, &permit).unwrap_err();
+        let error = recover_new_wal(&root, &permit, None).unwrap_err();
         assert_eq!(error.downcast_ref::<StoreError>().unwrap().kind, ErrorKind::GenerationBusy);
         drop(parser);
         let startup = crate::series_ledger_store::Startup { owner: Some(owner.clone()), error: None };
@@ -2385,7 +2398,7 @@ pub(crate) fn test_committed_unapplied(
 /// and invalid tails remain untouched. Share runtime's CSV lock, after
 /// generation admission and before the projection lock; never wait synchronously
 /// on a Tokio writer that may need this runtime thread to finish.
-fn recover_new_wal(root: &str, permit: &NewWritePermit) -> Result<()> {
+fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeSet<PathBuf>>) -> Result<()> {
     let result = (|| {
         let entries = match fs::read_dir(directory(root)) {
             Ok(entries) => entries,
@@ -2394,7 +2407,9 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit) -> Result<()> {
         };
         for entry in entries {
             let path = entry?.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("wal") {
+            if path.extension().and_then(|x| x.to_str()) != Some("wal")
+                || selected.is_some_and(|paths| !paths.contains(&path))
+            {
                 continue;
             }
             let descriptor = (|| {

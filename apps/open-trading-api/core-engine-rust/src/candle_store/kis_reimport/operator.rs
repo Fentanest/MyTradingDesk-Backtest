@@ -352,18 +352,12 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Resul
             for c in m.candidates.iter().filter(|c| c.comparison.eligible) {
                 closed(&c.coordinate, chrono::Utc::now())?;
             }
-            // Startup already recovers the store before readers start. Runtime
-            // apply must recover only its eligible coordinates: a store-wide
-            // scan competes with unrelated readers for the shared parser.
-            // Keep generation admission -> CSV lock -> WAL recovery ordering,
-            // including an existing attempt that F3 must reconcile, not reapply.
-            for c in m.candidates.iter().filter(|c| c.comparison.eligible) {
-                let permit = crate::series_ledger_store::runtime_write(root_str)?;
-                let coordinate = c.coordinate.path();
-                let lock = crate::backfill_util::file_lock(&root.join(&coordinate));
-                let _csv = lock.lock().await;
-                crate::candle_wal::prepare_period_reset(root_str, &coordinate, &permit)?;
-            }
+            // Keep startup recovery semantics, but never rescan unrelated WALs
+            // while live readers share the parser with this bounded apply.
+            let coordinates: Vec<_> = m.candidates.iter()
+                .filter(|c| c.comparison.eligible)
+                .map(|c| c.coordinate.path()).collect();
+            crate::candle_wal::recover_coordinates(root_str, &coordinates)?;
             let mut results = vec![];
             for (i, c) in m.candidates.iter().enumerate() {
                 if !c.comparison.eligible {

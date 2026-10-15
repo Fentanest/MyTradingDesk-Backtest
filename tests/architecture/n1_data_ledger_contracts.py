@@ -383,7 +383,7 @@ M2_RAW_ACCESS_OWNERS = {
 
 def _m2_check_repo_sources(sources):
     import re
-    pattern = re.compile(r"series-date-ledger\.json|candle_wal::(?:merge(?:_runtime)?|commit|recover_coordinate|recover_all)\(")
+    pattern = re.compile(r"series-date-ledger\.json|candle_wal::(?:merge(?:_runtime)?|commit|recover_coordinate|recover_coordinates|recover_all)\(")
     matched = {path for path, source in sources.items() if pattern.search(source)}
     assert matched, "no executable ownership selected"
     assert matched == set(M2_RAW_ACCESS_OWNERS), {
