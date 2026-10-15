@@ -1,3 +1,10 @@
+## 2026-10-16 Codx — Candle U10 복구 수리 검수·적용·원 설정 복원
+
+- 고정 제품 `9d331266e9e6bd230e3f286d4cb8a81d1085b0d3`는 `98fc70c5` 기준 4파일/66줄 추가·9줄 삭제다. 독립 Sol 검수에서 첫 후보 `5efa63f9`의 B1(F3 E1 복구 오류 계약)·B2(정확 WAL 소유자 검사) 두 결함을 수리한 뒤 [후속 소스 검수](/home/better0101/projects/mytradingdesk-backtest-wt/rv-u10-scoped-recovery/.sol-logs/P8-U10-SCOPED-REVIEW-F1/result.json)를 통과했다. 새 scope 회귀는 1건이며 Rust 6건·scanner 4건의 실제 PASS와 입력·로그 SHA를 확인해 재사용했다. clippy 0·baseline 0, 신규·증가 경고 0이다. 기존 full/TZ 등은 영향 없는 유효 증거만 범위별 재사용했으며 새 literal full 통과나 원격 push를 주장하지 않는다.
+- 실제 7이미지 build exit0과 로컬 main `ce77a8fd`의 기존 문서 2개·제품 4파일 보존을 확인했다. 첫 동일 9d Core의 healthy를 인수하고 binding 1회 뒤 whole ledger/generation 불변을 확인했다. 기본 nonloss는 4467건/보호 4449건/손실 0이었다. 후속 정상 projection은 generation 5478개 entry/proof·방향·clock 일치를 확인했고, 최종 write-free는 5416건/보호 5416건/손실 0·차이 0이었다. write-free 전후 whole ledger/generation/binding SHA는 같다.
+- 원래 같은 U10 run/artifact의 실제 적용은 새 inspection 없이 calls 489·applied 2·settled 2·unsettled 0으로 성공했다. 두 canonical은 각 candidate SHA, 두 application backup은 original SHA와 일치하며 원 manifest·artifact·US113·U30 현재 CSV와 원 백업을 보존했다. 마지막 Core만 교체해 auto3 원값 true/1/1·RUST_LOG=info·SEEDfalse와 이전 actual env fingerprint를 복원했다. 최종 교체 Core의 native healthy·양 reader/generation·보존 인수: **2026-10-16 04:32:14 KST 읽기 전용 인수 완료(동일 Core instance/restart 0·Go/Rust 9d·같은 현재 generation/binding·보호 126파일 일치, [실제 인수](/home/better0101/projects/mytradingdesk-backtest-wt/rv-u10-scoped-recovery/.sol-logs/P8-CANDLE-9D-RELEASE-PREP/final-restore/final-native-acceptance.json))**.
+- U30 역사 깊이 품질 차단은 별도 backlog로 유지한다. 장시간 기동·실패 원문·PID·관측 이력은 [진행 기록](/home/better0101/projects/mytradingdesk/PROGRESS-2026-10-15.md)과 [운영 산출물](/home/better0101/projects/mytradingdesk-backtest-wt/rv-u10-scoped-recovery/.sol-logs/P8-CANDLE-9D-RELEASE-PREP/final-restore/final-restore-coldstart-handoff.json)에 보존하며 영구 문서에 로그를 옮기지 않는다.
+
 ## 2026-10-15 Codx — Candle nft 호환·부팅 복구 후 인수
 
 - 기존 nft 1.1.6 출력의 선언 유형 순서만 달라졌다. Sol의 정규화 3줄과 합성 회귀 1건을 독립 Astra가 고정 SHA로 검수했다. 전체 script에서 해당 부분 외 바이트 불변, 기존 fixture·Go consumer 지문 유지, 실제 kernel JSON을 새 함수로 읽어 기존 기대 SHA 일치를 확인했다. Jev의 근거 부족 원결과는 보존하고 전체 원문·실행 영수증으로 보충했다.
