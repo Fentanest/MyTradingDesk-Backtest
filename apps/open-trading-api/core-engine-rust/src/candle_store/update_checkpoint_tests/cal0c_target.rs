@@ -741,8 +741,7 @@ async fn cal0c_h6_legacy_saturday_state_recovers_through_request_and_merge() {
     assert_eq!((p.total, p.done, p.errors), (1, 1, 0));
     assert!(p.coverage_complete);
     let sent = provider.requests.lock().unwrap().clone();
-    assert_eq!(sent.len(), 1);
-    assert_daily_chart_request(&sent[0], "20260827", "20260926");
+    assert_daily_suffix_then_empty_prefix(&sent, "20260827", "20260926", "20260904");
     let expected = confirmed_open_ts(&calendar, "20260827", "20260923");
     let actual = stored_ts(&root);
     let missing: Vec<_> = expected.difference(&actual).collect();
@@ -782,7 +781,7 @@ async fn cal0c_h6_legacy_saturday_state_recovers_through_request_and_merge() {
     .await
     .unwrap();
     assert_eq!(p.daily_targets["krx"].basis, "settled");
-    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_eq!(*provider.requests.lock().unwrap(), sent, "settled Sunday sends no additional page");
     provider.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }
@@ -828,7 +827,8 @@ async fn cal0c_h6_1610_unconfirmed_then_1620_confirmed_collects_today_via_kr2() 
         first.daily_targets["krx"],
         target("2026-09-22", "catch_up", "wait")
     );
-    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+    assert_daily_suffix_then_empty_prefix(&provider.requests.lock().unwrap(),
+        "20260824", "20260923", "20260904");
     let waiting = marker(&root, "krx");
     assert_eq!(waiting.date, "2026-09-23");
     assert!(!waiting.waiting_since.is_empty());
@@ -878,7 +878,11 @@ async fn cal0c_h6_1610_unconfirmed_then_1620_confirmed_collects_today_via_kr2() 
         second.daily_targets["krx"],
         target("2026-09-23", "today_due", "due")
     );
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    let sent = provider.requests.lock().unwrap().clone();
+    assert_eq!(sent.len(), 4);
+    for walk in sent.chunks_exact(2) {
+        assert_daily_suffix_then_empty_prefix(walk, "20260824", "20260923", "20260904");
+    }
     assert!(marker(&root, "krx").waiting_since.is_empty());
     let expected = confirmed_open_ts(&calendar, "20260824", "20260923");
     assert!(expected.contains(&today_ts));
@@ -1187,10 +1191,14 @@ async fn cal0c_r2_f01_target_row_missing_success_stays_pending_until_provider_re
     .await
     .unwrap();
     assert_eq!(first.daily_targets["krx"].date, "2026-09-23");
-    // 수리 4: the target-less success took the ordinary LS retry (2 requests)
-    // and KIS path; the fixture KIS has nothing, so the coordinate is isolated.
+    // Two target-less attempts each exhaust their suffix + empty prefix.
+    // The target still stays pending; extra page traversal is not coverage.
     assert_eq!((first.done, first.errors), (1, 1));
-    assert_eq!(provider.requests.lock().unwrap().len(), 2);
+    let failed_requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(failed_requests.len(), 4);
+    for walk in failed_requests.chunks_exact(2) {
+        assert_daily_suffix_then_empty_prefix(walk, "20260827", "20260926", "20260904");
+    }
     assert_eq!(first.fallback_counts["kis_queued"], 1);
     let entry = &first.daily_coverage["krx:D"];
     assert_eq!(entry.pending, BTreeSet::from(["000001".to_string()]));
@@ -1218,11 +1226,15 @@ async fn cal0c_r2_f01_target_row_missing_success_stays_pending_until_provider_re
     .await
     .unwrap();
     assert_eq!(second.daily_targets["krx"].retry_periods, ["D"]);
-    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    let recovered_requests = provider.requests.lock().unwrap().clone();
+    assert_eq!(recovered_requests.len(), 6);
+    assert_eq!(recovered_requests[..4], failed_requests);
+    assert_daily_suffix_then_empty_prefix(&recovered_requests[4..],
+        "20260828", "20260927", "20260904");
     assert!(stored_ts(&root).contains(&target_ts));
     assert!(second.daily_coverage["krx:D"].pending.is_empty());
     assert!(second.daily_coverage["krx:D"].misses.is_empty());
-    // Covered now: no third request.
+    // Covered now: the third campaign sends no additional page.
     let mut replay = Replay(&provider.state, sunday);
     let third = run_update_with_executor(
         &root,
@@ -1236,7 +1248,7 @@ async fn cal0c_r2_f01_target_row_missing_success_stays_pending_until_provider_re
     .await
     .unwrap();
     assert_eq!(third.daily_targets["krx"].basis, "settled");
-    assert_eq!(provider.requests.lock().unwrap().len(), 3);
+    assert_eq!(*provider.requests.lock().unwrap(), recovered_requests);
     provider.server.abort();
     let _ = std::fs::remove_dir_all(root);
 }
