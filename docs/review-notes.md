@@ -1,3 +1,10 @@
+## 2026-10-15 Codx — Candle nft 호환·부팅 복구 후 인수
+
+- 기존 nft 1.1.6 출력의 선언 유형 순서만 달라졌다. Sol의 정규화 3줄과 합성 회귀 1건을 독립 Astra가 고정 SHA로 검수했다. 전체 script에서 해당 부분 외 바이트 불변, 기존 fixture·Go consumer 지문 유지, 실제 kernel JSON을 새 함수로 읽어 기존 기대 SHA 일치를 확인했다. Jev의 근거 부족 원결과는 보존하고 전체 원문·실행 영수증으로 보충했다.
+- 지정 통합 Sol의 main 적용은 GitRO exit128이었다. 승인된 Root 정확명령 대행으로 script/test 두 파일만 로컬 955fff01에 반영했다. 기존 정상 refresh와 다음 timer 모두 exit0, boot ID·기대 지문·state ready·coordinator healthy를 인수했다. 기존 bootstrap 고정 state-file host drop-in도 이번 부팅에서 정상 기동했다. 부팅 수리와 NFT 수리 네 파일은 원 작업 브랜치 caa1d071에 보존했고 사용자 .codex 설정 변경은 제외했다.
+- 제품 runtime e26과 원격은 그대로다. core는 동일 PID로 약 40분간 기동 복구를 진행한 뒤 healthy가 됐다. U30 원 run의 receipt는 이번 재부팅 전 13:38 mtime의 Settled/receiving=true이며 원 CSV/WAL 백업 두 SHA가 일치한다. 새 GET에서 applying=false·unsettled0·paused/drained·writers/inflight0을 확인했다. 수신 완료와 ACK 성공으로 확대하지 않으며 ACK를 반복하지 않는다.
+- 소스 검수는 WTS `.worktrees/rv-nft-order-20261015/.sol-logs/P8-NFT-ORDER-REVIEW/candle-result.json`, 운영 인수는 WTS `.git/agent-ops/recovery-20261015/nft-host-recovery-acceptance.json`, 상세 원문은 Candle `p8-official-integ/.sol-logs/P8-CANDLE-NFT-HOST-RECOVERY/`에 보존했다. 신규 제품 full·U10/U30 시험·US 나머지 5일은 별도 미완료 작업이다.
+
 ## 2026-10-15 Codx — Candle 공식 달력 통합 소스·full 수리 검수 취합
 
 승인된 제품 후보는 `0bc266e82d76854ca5ab92cf92ad9eb5026a0d44`다. 사용자 승인으로 Codx가 총괄 대행했으며 Astra 구현/Sol 독립검수 예외와 기존 서명을 유지한다. [C2-F2 감사](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/official-calendar-c2-f2-review-20261014/root-source-audit.md), [full 수리 source 검수](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/candle-full-repair-review-20261015/report.md), [고정 결과 JSON](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/candle-full-repair-review-20261015/result.json), [full 입력 재사용 범위](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/candle-full-repair-review-20261015/full-input-reuse.json), [배정/Jev 원기록](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/jev-routing-log.md)을 연결한다. 이 문서 취합은 제품 알고리즘의 추가 변경이나 전체 full 통과 판정이 아니다.
