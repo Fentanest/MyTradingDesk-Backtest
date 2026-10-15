@@ -5934,8 +5934,10 @@ mod update_checkpoint_tests {
         assert_eq!(second.errors, usize::from(omit_day));
         assert_eq!(second.coverage_complete, !omit_day);
         let sent = requests.lock().unwrap();
-        assert_eq!(sent.len(), if omit_day { 2 } else { 1 });
-        assert_daily_chart_request(&sent[0], "20260824", "20260923");
+        assert_eq!(sent.len(), if omit_day { 4 } else { 2 });
+        for walk in sent.chunks_exact(2) {
+            assert_daily_suffix_then_empty_prefix(walk, "20260824", "20260923", "20260904");
+        }
         let actual: std::collections::BTreeSet<_> = read_candles(&root, "krx", "D", "000001")
             .iter()
             .map(|c| c.ts)
@@ -5964,6 +5966,20 @@ mod update_checkpoint_tests {
         assert_eq!(request["period"], "D");
         assert_eq!(request["from"], sdate);
         assert_eq!(request["to"], edate);
+    }
+
+    // A short D suffix does not finish its window: verify the precise next
+    // prefix and its empty response, rather than merely increasing call counts.
+    fn assert_daily_suffix_then_empty_prefix(sent: &[Value], from: &str, to: &str, first: &str) {
+        assert_eq!(sent.len(), 2);
+        assert_daily_chart_request(&sent[0], from, to);
+        let dates = sent[0]["returned_dates"].as_array().unwrap();
+        assert!(!dates.is_empty() && dates.len() < 100);
+        assert_eq!(dates.iter().map(|d| d.as_str().unwrap()).min(), Some(first));
+        let prefix_end = NaiveDate::parse_from_str(first, "%Y%m%d").unwrap()
+            .pred_opt().unwrap().format("%Y%m%d").to_string();
+        assert_daily_chart_request(&sent[1], from, &prefix_end);
+        assert_eq!(sent[1]["returned_dates"], serde_json::json!([]));
     }
 
     /// Loopback t8451 provider. `last_date` (YYYYMMDD, shared) caps the rows it
@@ -6031,7 +6047,6 @@ mod update_checkpoint_tests {
             move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String,String>>| {
                 let (seen,cap,minutes,rows) = (seen.clone(),cap.clone(),minutes.clone(),rows.clone());
                 async move {
-                    seen.lock().unwrap().push(serde_json::to_value(&q).unwrap());
                     let cap = cap.lock().unwrap().clone();
                     let from = &q["from"]; let to = &q["to"];
                     let payload: Vec<Value> = if q["period"] == "1m" {
@@ -6040,6 +6055,12 @@ mod update_checkpoint_tests {
                     } else { rows.iter().map(|r| &r.candle).map(|c|(DateTime::from_timestamp(c.ts,0).unwrap().format("%Y%m%d").to_string(),c))
                         .filter(|(d,_)| d >= from && d <= to && d <= &cap)
                         .map(|(d,c)|serde_json::json!({"stck_bsop_date":d,"stck_oprc":c.open.to_string(),"stck_hgpr":c.high.to_string(),"stck_lwpr":c.low.to_string(),"stck_clpr":c.close.to_string(),"acml_vol":c.volume.to_string()})).collect() };
+                    let mut request = serde_json::to_value(&q).unwrap();
+                    if q["period"] == "D" {
+                        request["returned_dates"] = serde_json::json!(payload.iter()
+                            .map(|row| row["stck_bsop_date"].clone()).collect::<Vec<_>>());
+                    }
+                    seen.lock().unwrap().push(request);
                     let raw = serde_json::json!({"rt_cd":"0","output2":payload}).to_string();
                     axum::Json(serde_json::json!({"request":q,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"raw_response":raw}))
                 }
@@ -6695,9 +6716,8 @@ mod update_checkpoint_tests {
         .await
         .unwrap();
         let sent = provider.requests.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0]["from"].as_str().unwrap() <= prior_compact.as_str());
-        assert!(sent[0]["to"].as_str().unwrap() >= target_compact.as_str());
+        let from = (target - chrono::Duration::days(30)).format("%Y%m%d").to_string();
+        assert_daily_suffix_then_empty_prefix(&sent, &from, &target_compact, &prior_compact);
         drop(sent);
         let rows = read_candles(&root, "krx", "D", "000001");
         assert_eq!(

@@ -176,6 +176,16 @@ class U10PrepTests(unittest.TestCase):
         for c in ['candle-store/krx/W/008500.csv', 'candle-store/krx/D/005930.csv', 'candle-store/krx/W/AB_123.csv']:
             with self.assertRaises(u.Stop): u.plan(dict(family='period-reset', coordinates=[c]))
 
+    def test_daily_estimate_reserves_prefix_pages_without_changing_range(self):
+        c = dict(venue='krx', period='D', code='005930', start='19850104', target='20261014')
+        planned = u.plan(dict(family='reimport', coordinates=[c]), trial=True)
+        self.assertEqual(planned['batches'][0]['coordinates'], [c])
+        self.assertEqual(planned['batches'][0]['estimated_calls'], 340)
+        many = [dict(c, code=f'{i:06}') for i in range(145)]
+        planned = u.plan(dict(family='reimport', coordinates=many))
+        self.assertEqual([len(b['coordinates']) for b in planned['batches']], [144, 1])
+        self.assertEqual([b['estimated_calls'] for b in planned['batches']], [48960, 340])
+
     def test_go_intent_order_and_html_escaping(self):
         ordered, binding = u.intent_binding('reimport', 'inspect', dict(coordinates=[coordinate()], reason='<&>\u2028\u2029'), 'safe-key')
         self.assertEqual(list(ordered), ['run_id', 'artifact_sha256', 'reason', 'coordinates'])

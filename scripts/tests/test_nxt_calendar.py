@@ -584,6 +584,20 @@ class OfficialCalendarTest(unittest.TestCase):
     def row(self, generation, venue, day):
         return next(e for e in generation['entries'] if (e['venue'],e['date']) == (venue,day))
 
+    def test_official_nxt_historical_clock_scope_and_raw(self):
+        for day in ['20250307','20250331','20261013']:
+            self.assertTrue(self.o.decision(self.generation,'nxt',day,self.now)['schedule_admissible'])
+        self.assertEqual(self.row(self.generation,'nxt','20250304')['windows'][0]['start'],'10:00:00')
+        self.assertEqual(self.row(self.generation,'nxt','20250818')['reason'],'historical_time_edition_missing')
+        self.assertFalse(self.o.decision(self.generation,'nxt','20250818',self.now)['schedule_admissible'])
+        c.atomic(self.root/'official-calendar.json',c.encode(self.generation))
+        h=self.generation['sources']['nxt-bylaw-amend-250325']['raw_sha256']
+        (self.root/'calendar-raw'/(h+'.json')).unlink()
+        replayed=self.o.bootstrap(self.root,CONTRACT)
+        self.assertFalse(self.o.decision(replayed,'nxt','20250307',self.now)['schedule_admissible'])
+        self.assertTrue(self.o.decision(replayed,'nxt','20250331',self.now)['schedule_admissible'])
+        self.assertTrue(self.o.decision(replayed,'nxt','20261013',self.now)['schedule_admissible'])
+
     def test_official_bootstrap_parity_without_keys_or_walk(self):
         import os
         with patch.dict(os.environ, {}, clear=True), patch.object(c, 'walk', side_effect=AssertionError('walk forbidden')):

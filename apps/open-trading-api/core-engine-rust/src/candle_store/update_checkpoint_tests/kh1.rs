@@ -462,13 +462,22 @@ async fn kh1_legacy_without_kis_target_is_provider_empty_and_runs_halt_classific
         std::fs::write(&path, legacy).unwrap();
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = seen.clone();
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = requests.clone();
         let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:code",
-            axum::routing::get(move || { let observed = observed.clone(); async move {
+            axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let observed = observed.clone(); let captured = captured.clone(); async move {
                 observed.fetch_add(1, Ordering::SeqCst);
                 let mut dates = vec!["20260902", "20260903"];
                 if target_present { dates.push("20260904"); }
-                let rows: Vec<_> = dates.into_iter().map(|date| serde_json::json!({"stck_bsop_date":date,
+                let rows: Vec<_> = dates.into_iter()
+                    .filter(|date| *date >= q["from"].as_str() && *date <= q["to"].as_str())
+                    .map(|date| serde_json::json!({"stck_bsop_date":date,
                     "stck_oprc":"100", "stck_hgpr":"101", "stck_lwpr":"99", "stck_clpr":"100", "acml_vol":"2"})).collect();
+                let mut request = serde_json::to_value(&q).unwrap();
+                request["returned_dates"] = serde_json::json!(rows.iter()
+                    .map(|row| row["stck_bsop_date"].clone()).collect::<Vec<_>>());
+                captured.lock().unwrap().push(request);
                 let raw = serde_json::json!({"rt_cd":"0", "output2":rows}).to_string();
                 axum::Json(serde_json::json!({"request":{}, "response_sha256":crate::candle_csv::sha(raw.as_bytes()), "raw_response":raw}))
             }}));
@@ -504,6 +513,14 @@ async fn kh1_legacy_without_kis_target_is_provider_empty_and_runs_halt_classific
             assert_eq!(c.ls_attempts, 0);
             assert_eq!(executor.status_calls, 0);
             assert!(executor.kis_classes.is_empty());
+            assert_daily_suffix_then_empty_prefix(&requests.lock().unwrap(),
+                "20260805", "20260904", "20260902");
+            let journal = c.kis_pages.as_ref().unwrap();
+            assert_eq!(journal.calls, 2);
+            assert_eq!(c.kis_physical_calls, 2);
+            assert_eq!(journal.cursor.termination, Some(Termination::RangeComplete));
+            assert!(journal.pending.is_none());
+            assert_eq!(journal.pages.len(), 2);
             let rows = crate::candle_csv::read(&path).unwrap();
             assert_eq!(rows[0].source, "legacy_unattributed");
             assert_eq!(rows[0].candle.ts, 1788220800);
@@ -512,6 +529,10 @@ async fn kh1_legacy_without_kis_target_is_provider_empty_and_runs_halt_classific
             handle.abort();
             continue;
         }
+        let sent = requests.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1); // target absence is rejected before paging/merge
+        assert_daily_chart_request(&sent[0], "20260805", "20260904");
+        assert_eq!(sent[0]["returned_dates"], serde_json::json!(["20260902", "20260903"]));
         let expected = "provider_empty";
         assert_eq!(
             executor.kis_classes,

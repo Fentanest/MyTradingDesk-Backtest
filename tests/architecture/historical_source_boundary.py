@@ -153,6 +153,11 @@ TRANSPORT_ALLOWLIST = {
         "N1 calendar evidence owner",
         "one daily CTCA0903R plus exact-date KIS DJI and LS SPY evidence; immutable cache only",
     ),
+    "apps/open-trading-api/api-gateway-go/cmd/us-calendar-recovery/main.go": Allowance(
+        "P8-US-BOUNDED-RECOVERY maintenance owner (Codx)",
+        "reviewed seven-date CLI: Root-approved packet permits one additional logical 07 per date; "
+        "default no-send, native calendar producer through signed LS coordinator only; automatic six-attempt policy unchanged",
+    ),
     "apps/open-trading-api/api-gateway-go/handlers/system_ops.go": Allowance(
         "Phase-3 operator validation owner",
         "authenticated two-step manual probe with fixed KIS quote and Toss bond-yield target; no arbitrary URL or automatic schedule",
@@ -645,6 +650,7 @@ def test_repo_scanner_rejects_empty_and_unallowlisted_synthetic_sources(tmp_path
         "apps/open-trading-api/core-engine-rust/src/series_ledger_store/other.rs",
         "runtime/nested/tests.rs",
         "apps/open-trading-api/api-gateway-go/handlers/testdata/other.json",
+        "apps/open-trading-api/api-gateway-go/cmd/us-calendar-recovery/other.go",
         "runtime/nested/n17-expired-overseas.json",
         "bin/extensionless-history",
     ):

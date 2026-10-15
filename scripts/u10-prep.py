@@ -67,7 +67,10 @@ def plan(document, trial=False):
             if c["period"] != "D" or not (index or equity):
                 raise Stop("unsupported reimport coordinate")
             start, end = (dt.datetime.strptime(c[k], "%Y%m%d").date() for k in ("start", "target"))
-            cost = math.ceil(((end - start).days + 1) / (49 if index else 90))
+            # D short suffixes need a prefix request too. Reserve one per
+            # nominal window; repeated short suffixes can cost more and still
+            # obey the unchanged server coordinate/execution caps.
+            cost = 2 * math.ceil(((end - start).days + 1) / (49 if index else 90))
             if cost < 1 or cost >= 512:
                 raise Stop("coordinate exceeds physical call budget or invalid range")
             identity = (c["venue"], c["period"], c["code"])

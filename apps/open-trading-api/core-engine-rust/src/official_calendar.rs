@@ -1864,3 +1864,152 @@ mod f1_review_writer_probe {
         assert!(!admitted_after,"retained known conflict silently cleared solely by auxiliary raw loss + writer reconcile");
     }
 }
+
+#[cfg(test)]
+mod historical_clock_tests {
+    use super::*;
+    use crate::candle_expectations::{
+        DateRange, ExpectationEngine, LedgerCalendar, PeriodOutcome, PeriodState,
+    };
+
+    #[test]
+    fn official_nxt_historical_first_periods() {
+        let test =
+            "official_calendar::historical_clock_tests::official_nxt_historical_first_periods";
+        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("C2_OFFICIAL_FIXTURE", test)
+                .env("IMAGE_REVISION", "source-checkout")
+                .env("CANDLE_UPDATE_AT_NXT", "20:30")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout
+                .lines()
+                .chain(String::from_utf8_lossy(&output.stderr).lines())
+            {
+                println!("[isolated {test}] {line}");
+            }
+            assert!(output.status.success() && stdout.contains("test result: ok. 1 passed;"));
+            return;
+        }
+        let (root, p) = super::tests::fixture();
+        let dir = calendar_contract::contract_dir();
+        let shared = root.join("shared/market-calendar");
+        std::fs::create_dir_all(&shared).unwrap();
+        let rev = p["wire"]["producer_revision"].clone();
+        let binding = json!({"schema_version":4,"mode":"official","producer_revision":rev,"reader_revisions":{"rust":rev,"go":rev},"verified_at":"2026-10-15T00:00:00Z","candle_slot_contract_sha256":hash(&std::fs::read(dir.join("candle-slot-contract.json")).unwrap()),"schedule_contract_sha256":hash(&std::fs::read(dir.join("domestic-session-contract.json")).unwrap()),"official_schema_sha256":hash(&std::fs::read(dir.join("official-calendar-v1.schema.json")).unwrap())});
+        std::fs::write(shared.join("nxt-cutover.json"), canonical(&binding)).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        ledger::reconcile_market_calendar(root.to_str().unwrap(), now).unwrap();
+        let engine = ExpectationEngine::with_calendar(
+            LedgerCalendar::load(&root, Contract::load().unwrap()).unwrap(),
+            &dir,
+            0,
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Expectations fixed from historical Article 8 before importing sources:
+        // close 20:00 KST + existing 30-minute settlement; bucket labels unchanged.
+        for (tf, label, last, settlement) in [
+            ("W", "20250303", "20250307", "2025-03-07T11:30:00Z"),
+            ("M", "20250301", "20250331", "2025-03-31T11:30:00Z"),
+        ] {
+            let d = date(label).unwrap();
+            let settled = DateTime::parse_from_rfc3339(settlement)
+                .unwrap()
+                .with_timezone(&Utc);
+            for (as_of, state) in [
+                (settled - chrono::Duration::seconds(1), PeriodState::Forming),
+                (settled, PeriodState::Closed),
+            ] {
+                let outcome = engine
+                    .expected_periods(
+                        "NX",
+                        "nxt",
+                        tf,
+                        DateRange {
+                            start: d,
+                            end: d,
+                            as_of,
+                        },
+                    )
+                    .unwrap();
+                let PeriodOutcome::Available { periods, .. } = outcome else {
+                    panic!("{tf}: {outcome:?}")
+                };
+                assert_eq!(periods.len(), 1);
+                let period = &periods[0];
+                assert_eq!(
+                    period.physical_ts,
+                    d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()
+                );
+                assert_eq!(period.first_trading_date, date("20250304").unwrap());
+                assert_eq!(period.last_trading_date, date(last).unwrap());
+                assert_eq!(period.settlement_at, settled.timestamp());
+                assert_eq!(period.state, state);
+            }
+            let response = crate::market_calendar_response(
+                root.to_str().unwrap(),
+                &crate::MarketCalendarQuery {
+                    market: "kr".into(),
+                    venue: Some("nxt".into()),
+                    date: label.into(),
+                    timeframe: Some(tf.into()),
+                },
+                now,
+            );
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let raw = runtime
+                .block_on(axum::body::to_bytes(response.into_body(), 1 << 20))
+                .unwrap();
+            let body: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(body["official_schedule"]["reason"], "not_launched");
+            assert_eq!(body["target_period_closed"], true);
+            println!("first_{tf}: physical={label} first=20250304 last={last} settlement={settlement}; daily_label=not_launched period_closed=true");
+        }
+        let c = OfficialCalendar::load(&root).unwrap();
+        assert_eq!(
+            c.entries[&("nxt".into(), "20250304".into())]["windows"][0]["start"],
+            "10:00:00"
+        );
+        assert!(windows(
+            &c.ledger_entry("nxt", "20250818", now).unwrap(),
+            &Contract::load().unwrap()
+        )
+        .is_err());
+        let h = text(&p["wire"]["sources"]["nxt-bylaw-amend-250325"]["raw_sha256"]);
+        std::fs::remove_file(root.join(format!("nxt-archiver/calendar-raw/{h}.json"))).unwrap();
+        let c = OfficialCalendar::load(&root).unwrap();
+        assert!(windows(
+            &c.ledger_entry("nxt", "20250307", now).unwrap(),
+            &Contract::load().unwrap()
+        )
+        .is_err());
+        assert_eq!(
+            close(&c.ledger_entry("nxt", "20250331", now).unwrap()).unwrap(),
+            20 * 3600
+        );
+        assert_eq!(
+            close(&c.ledger_entry("nxt", "20261013", now).unwrap()).unwrap(),
+            20 * 3600
+        );
+        let engine = ExpectationEngine::with_calendar(
+            LedgerCalendar::load(&root, Contract::load().unwrap()).unwrap(),
+            &dir,
+            0,
+        )
+        .unwrap();
+        let d = date("20250303").unwrap();
+        assert!(
+            !matches!(engine.expected_periods("NX","nxt","W",DateRange{start:d,end:d,as_of:now}).unwrap(),PeriodOutcome::Available{periods,..} if periods.iter().any(|p|p.state==PeriodState::Closed))
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

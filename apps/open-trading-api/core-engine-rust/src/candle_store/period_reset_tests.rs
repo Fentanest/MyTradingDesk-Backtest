@@ -40,6 +40,204 @@ fn kis_rows(root: &str) -> Vec<crate::candle_csv::Row> {
     )
     .unwrap()
 }
+
+#[test]
+fn u30_followup_intent_snapshot_reads_only_its_metadata_page() {
+    use crate::series_ledger_store::paths::READ_TRACE;
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let path = Path::new(&root).join(C);
+    let wal = crate::candle_wal::wal_path(&root, C);
+    let r = Reset { execution_id: "snapshot-scope".into(), coordinate: C.into(),
+        old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
+        stage: Stage::Intent, receiving: true };
+    save(&root, &r).unwrap();
+    let error = reset_steps(&root, &r.execution_id, &[C.into()], |stage| {
+        if stage == "intent" { READ_TRACE.with(|reads| reads.borrow_mut().clear()); }
+        anyhow::ensure!(stage != "before_delete", "scope stop before deletion");
+        Ok(())
+    }).unwrap_err();
+    assert_eq!(error.to_string(), "scope stop before deletion");
+    let pages: Vec<_> = READ_TRACE.with(|reads| reads.borrow().iter()
+        .filter(|p| p.contains("/pages/")).cloned().collect());
+    assert_eq!(pages.len(), 1, "a one-coordinate snapshot must not scan the full listing");
+    assert_eq!(hash(&path).unwrap(), r.old_sha);
+    assert_eq!(hash(&wal).unwrap(), r.wal_sha);
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Copied);
+    let saved = bundle_root(&root).unwrap().join(&r.execution_id)
+        .join(crate::candle_csv::sha(C.as_bytes())).join("ledger.json");
+    let snapshot: Value = serde_json::from_slice(&fs::read(saved).unwrap()).unwrap();
+    assert_eq!(snapshot["logical"], serde_json::to_value(logical.series.iter()
+        .find(|s| s.store_ref == C).unwrap()).unwrap());
+    cleanup(&root);
+}
+
+#[test]
+fn u30_followup_real_v2_snapshot_retries_only_transient_busy() {
+    use crate::series_ledger_store::{ErrorKind, StoreError};
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let path = Path::new(&root).join(C);
+    let wal = crate::candle_wal::wal_path(&root, C);
+    let mut r = Reset { execution_id: "bounded-busy".into(), coordinate: C.into(),
+        old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
+        stage: Stage::Intent, receiving: true };
+    save(&root, &r).unwrap();
+    let maintenance = collection_gate::maintenance(&root).unwrap();
+    maintenance.sync_scope(|| {
+        let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+        assert!(matches!(permit, RuntimeWritePermit::New(_)));
+        let foreign = owner.parse.lock().unwrap();
+        let mut attempts = 0;
+        let error = retry_snapshot(|| {
+            attempts += 1;
+            read_snapshot(&root, C, &permit)
+        }).unwrap_err();
+        assert_eq!(attempts, 4);
+        assert_eq!(error.downcast_ref::<StoreError>().unwrap().kind, ErrorKind::GenerationBusy);
+        drop(foreign);
+        let mut foreign = Some(owner.parse.lock().unwrap());
+        attempts = 0;
+        // Release after a real failed read, not a wall-clock sleep or a fake
+        // Busy result. Exercise the exact retry/read pair used by settle.
+        let snapshot = retry_snapshot(|| {
+            attempts += 1;
+            let result = read_snapshot(&root, C, &permit);
+            if attempts == 1 {
+                assert_eq!(result.as_ref().unwrap_err().downcast_ref::<StoreError>().unwrap().kind,
+                    ErrorKind::GenerationBusy);
+                drop(foreign.take());
+            }
+            result
+        }).unwrap().unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(snapshot["logical"]["store_ref"], C);
+        assert_eq!(hash(&path).unwrap(), r.old_sha);
+        assert_eq!(hash(&wal).unwrap(), r.wal_sha);
+        assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Intent);
+        settle(&root, &mut r, &permit, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(r.stage, Stage::Settled);
+    });
+    drop(maintenance);
+    cleanup(&root);
+}
+
+#[test]
+fn u30_followup_snapshot_absence_and_authority_errors_are_not_busy() {
+    use crate::series_ledger_store::{paths, ErrorKind, StoreError};
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+    assert!(matches!(permit, RuntimeWritePermit::New(_)));
+    assert!(read_snapshot(&root, "candle-store/krx/W/000660.csv", &permit).unwrap().is_none());
+    let view = owner.try_read_view().unwrap();
+    let bucket = usize::from_str_radix(&crate::candle_csv::sha(C.as_bytes())[..2], 16).unwrap();
+    let page_ref = view.root().unwrap().pages[bucket].path.clone();
+    drop(view);
+    let namespace = Path::new(&root).join(paths::NAMESPACE);
+    // Actual read fault, target-page digest mismatch and owner mismatch are
+    // terminal on the first attempt. None may be treated as absent metadata.
+    for (file, fault, kind) in [
+        (page_ref.as_str(), true, ErrorKind::StorageUnavailable),
+        (page_ref.as_str(), false, ErrorKind::InvalidFormat),
+        ("OWNER.json", false, ErrorKind::OwnerMismatch),
+    ] {
+        let path = namespace.join(file);
+        let before = fs::read(&path).unwrap();
+        if fault {
+            paths::READ_FAULT.with(|f| *f.borrow_mut() = Some((file.into(), libc::EIO)));
+        } else {
+            let mut altered = before.clone(); altered.push(b' ');
+            fs::write(&path, altered).unwrap();
+        }
+        let mut attempts = 0;
+        let result = retry_snapshot(|| { attempts += 1; read_snapshot(&root, C, &permit) });
+        paths::READ_FAULT.with(|f| *f.borrow_mut() = None);
+        if !fault { fs::write(&path, before).unwrap(); }
+        assert_eq!(attempts, 1);
+        assert_eq!(result.unwrap_err().downcast_ref::<StoreError>().unwrap().kind, kind);
+    }
+    assert!(read_snapshot(&root, C, &permit).unwrap().is_some());
+    cleanup(&root);
+}
+
+#[test]
+fn u30_runtime_v2_intent_snapshot_and_retry() {
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let canonical = Path::new(&root).join(C);
+    let wal = crate::candle_wal::wal_path(&root, C);
+    let before = fs::read(&canonical).unwrap();
+    let before_wal = fs::read(&wal).unwrap();
+    // Reproduce the retained Intent, using the real runtime New permit. No
+    // foreign reader is running; this distinguishes self-reentry from contention.
+    let r = Reset {
+        execution_id: "v2-intent".into(), coordinate: C.into(),
+        old_sha: hash(&canonical).unwrap(), wal_sha: hash(&wal).unwrap(),
+        stage: Stage::Intent, receiving: true,
+    };
+    save(&root, &r).unwrap();
+    assert!(matches!(crate::series_ledger_store::runtime_write(&root).unwrap(), RuntimeWritePermit::New(_)));
+    reset_steps(&root, "v2-intent", &[C.into()], |stage| {
+        anyhow::ensure!(stage != "before_delete", "offline before_delete stop");
+        Ok(())
+    }).unwrap_err();
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Copied);
+    assert_eq!(fs::read(&canonical).unwrap(), before);
+    assert_eq!(fs::read(&wal).unwrap(), before_wal);
+    let image = bundle_root(&root).unwrap().join("v2-intent")
+        .join(crate::candle_csv::sha(C.as_bytes()));
+    let snapshot: Value = serde_json::from_slice(&fs::read(image.join("ledger.json")).unwrap()).unwrap();
+    assert_eq!(snapshot["logical"]["store_ref"], C);
+    assert_eq!(snapshot["logical"]["dates"], serde_json::to_value(&logical.series.iter().find(|s| s.store_ref == C).unwrap().dates).unwrap());
+    reset(&root, "v2-intent", &[C.into()]).unwrap();
+    assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Settled);
+    assert!(!canonical.exists());
+    assert!(!wal.exists());
+    assert_eq!(fs::read(image.join("canonical.csv")).unwrap(), before);
+    assert_eq!(fs::read(image.join("retired.wal")).unwrap(), before_wal);
+    let view = owner.try_read_view().unwrap();
+    let after = view.coordinate(C).unwrap();
+    assert!(after.envelope.logical.dates.is_empty());
+    assert!(after.envelope.projection_receipt.is_none());
+    drop((after, view));
+    reset(&root, "v2-intent", &[C.into()]).unwrap();
+    cleanup(&root);
+}
+
+#[test]
+fn u30_runtime_v2_foreign_parser_blocks_intent_without_deletion() {
+    let (root, owner) = fixture();
+    let logical = owner.try_read_view().unwrap().legacy_full().unwrap();
+    crate::series_ledger_store::test_materialize_physical(Path::new(&root), &logical);
+    let path = Path::new(&root).join(C);
+    let wal = crate::candle_wal::wal_path(&root, C);
+    let before = (fs::read(&path).unwrap(), fs::read(&wal).unwrap());
+    let mut r = Reset { execution_id: "foreign-parser".into(), coordinate: C.into(),
+        old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
+        stage: Stage::Intent, receiving: true };
+    save(&root, &r).unwrap();
+    let maintenance = collection_gate::maintenance(&root).unwrap();
+    maintenance.sync_scope(|| {
+        let permit = crate::series_ledger_store::runtime_write(&root).unwrap();
+        assert!(matches!(permit, RuntimeWritePermit::New(_)));
+        let foreign = owner.parse.lock().unwrap();
+        let error = settle(&root, &mut r, &permit, None, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(error.to_string(), "GenerationBusy: parser occupied");
+        assert_eq!(r.stage, Stage::Intent);
+        assert_eq!(read_reset(&root, C).unwrap().unwrap().stage, Stage::Intent);
+        assert_eq!((fs::read(&path).unwrap(), fs::read(&wal).unwrap()), before);
+        drop(foreign);
+        settle(&root, &mut r, &permit, None, &mut |_| Ok(())).unwrap();
+        assert_eq!(r.stage, Stage::Settled);
+    });
+    drop(maintenance);
+    cleanup(&root);
+}
 #[test]
 fn u28d_copy_failure_keeps_original_and_rejects_other_coordinates() {
     let (root, _owner) = fixture();
