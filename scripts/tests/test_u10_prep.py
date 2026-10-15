@@ -20,7 +20,7 @@ def coordinate(code='0000D0'):
 
 
 @contextlib.contextmanager
-def server(fail_apply=False, eligible=True):
+def server(fail_apply=False, eligible=True, status_override=None):
     trace, runs, bindings, deliveries = [], {}, {}, {}
     paused = [True]
     class Handler(BaseHTTPRequestHandler):
@@ -70,7 +70,7 @@ def server(fail_apply=False, eligible=True):
                 if '?' in self.path:
                     result = dict(eligible=eligible, candidate={'termination': 'range_complete' if eligible else 'cap_reached'})
                 else:
-                    result = runs[rid]
+                    result = status_override if status_override is not None else runs[rid]
             raw = json.dumps(result).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
@@ -89,6 +89,30 @@ def server(fail_apply=False, eligible=True):
 
 
 class U10PrepTests(unittest.TestCase):
+    def test_recovered_reset_receive_preserves_failed_history_without_ack(self):
+        coordinate = dict(coordinate='candle-store/krx/W/005930.csv', start='20250106', target='20261005')
+        status = dict(run_id='recovered-run', artifact_sha256='a'*64, coordinate_count=1,
+                      settled_count=1, unsettled_count=0, unsettled=[], unsettled_omitted=False,
+                      applying=False, inspection_result={'inspection':'complete'},
+                      application_result={'application':'failed', 'error':'GenerationBusy: parser occupied'})
+        original = json.dumps(status, sort_keys=True)
+        with tempfile.TemporaryDirectory() as directory, server(status_override=status) as (base, trace, _):
+            runner = u.Runner(Path(directory)/'state.json',
+                              u.plan(dict(family='period-reset', coordinates=[coordinate])),
+                              u.HTTP(base, None), lambda:None, action_interval=0)
+            batch = runner.state['batches'][0]
+            batch.update(run_id=status['run_id'], artifact_sha256=status['artifact_sha256'])
+            runner.persist()
+            runner.receive()
+            self.assertEqual(json.dumps(status, sort_keys=True), original)
+            event = next(e for e in runner.state['events'] if e['event']=='settled')
+            self.assertEqual(event['historical_application_result'], status['application_result'])
+            posts = [p for method,p,_ in trace if method=='POST']
+            self.assertEqual(sum(p.endswith('/registrations') for p in posts), 1)
+            self.assertFalse(any(p.endswith(('/acknowledge','/apply','/inspect')) for p in posts))
+            body = next(b for _,p,b in trace if p.endswith('/registrations'))
+            self.assertEqual((body['required_start_ts'],body['required_end_ts']), (1736121600,1791158400))
+
     def test_datepin_receive_persists_and_replays_exact_approved_ranges(self):
         coordinates = [
             dict(coordinate='candle-store/krx/W/005930.csv', start='20250106', target='20261005'),
