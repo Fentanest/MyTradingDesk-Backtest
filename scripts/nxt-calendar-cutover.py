@@ -18,6 +18,43 @@ from pathlib import Path
 import nxt_calendar as calendar
 
 
+def retained_prelaunch_weekend(old, new, generation):
+    """A preserved pure rule outside NXT's validated lifetime is not lost authority."""
+    if (old.get('market'),old.get('venue'),old.get('state'),old.get('source')) != (
+            'kr','nxt','confirmed_closed','calendar-rule:weekend'):
+        return False
+    if (set(old)-{'market','venue','date','state','source','basis','proof','boundary_overrides','holiday_observation'}
+            or old.get('basis','confirmed')!='confirmed'
+            or old.get('boundary_overrides') is not None or old.get('holiday_observation') is not None):
+        return False
+    try:
+        day=calendar.valid_date(old['date'])
+        launch=calendar.valid_date(generation['catalog']['venues']['nxt']['launch'])
+        if day>=launch or datetime.strptime(day,'%Y%m%d').weekday()<5:
+            return False
+        # Missing coverage is never the exemption: require the validated
+        # official entry to explicitly identify this day as not launched.
+        if not new or (new['state'],new['reason'],new['windows'],new['proof']) != ('unverified','not_launched',[],None):
+            return False
+        proof=old['proof']
+        if len(proof['source_refs'])!=1:
+            return False
+        material=proof['source_refs'][0];parts=material.split('|')
+        if len(parts)!=8 or parts[:5]!=['calendar-rule:weekend','v1','kr','nxt','Asia/Seoul'] or parts[7]!=day:
+            return False
+        start,end=map(calendar.valid_date,parts[5:7])
+        if not start<=day<=end:
+            return False
+        # Existing Rust CalendarProof serialization, not a new proof authority.
+        expected=dict(proof_id='',kind='calendar_rule_confirmed_weekend',provider_record_refs=[],
+                      raw_response_refs=[],request_hashes=[],response_hashes=[],end_proofs=[],
+                      source_refs=[material],source_row_hashes=[calendar.digest(material.encode())])
+        expected['proof_id']=calendar.digest(json.dumps(expected,ensure_ascii=False,separators=(',',':')).encode())
+        return proof==expected
+    except (KeyError,TypeError,ValueError,AttributeError):
+        return False
+
+
 def official_transition_check(root, generation):
     """Refuse loss before any binding/backup write; evidence grade is not direction.
 
@@ -28,6 +65,7 @@ def official_transition_check(root, generation):
     ledger=json.loads((root/'shared/market-calendar/market-ledger.json').read_bytes())
     rows={(e['venue'],e['date']):e for e in generation['entries']}
     failures=[]
+    classified=[]
     checked=0
     seen=set()
     now=datetime.now(timezone.utc)
@@ -45,6 +83,10 @@ def official_transition_check(root, generation):
         reason=None
         if key in seen:
             reason='duplicate_accepted_coordinate'
+        elif retained_prelaunch_weekend(old,new,generation):
+            classified.append(dict(venue=key[0],date=key[1],reason='retained_prelaunch_derived_weekend',
+                                   launch=generation['catalog']['venues']['nxt']['launch'],
+                                   source=old['source'],proof_id=old['proof']['proof_id']))
         elif not official.decision(generation,*key,now)['date_admissible']:
             reason='date_unavailable'
         elif state.endswith('open') != new['state'].endswith('open'):
@@ -62,13 +104,15 @@ def official_transition_check(root, generation):
         if reason:
             failures.append(dict(venue=key[0],date=key[1],reason=reason))
     result=dict(checked=checked,losses=len(failures),differences=failures,
+                protected_checked=checked-len(classified),baseline_classification_count=len(classified),
+                baseline_classifications=classified,
                 start=min((d for _,d in seen),default=None),end=max((d for _,d in seen),default=None))
     if failures:
         raise RuntimeError('official transition refused: '+json.dumps(result,sort_keys=True))
     return result
 
 
-def official_payload(root, contract, rust, go):
+def official_payload(root, contract, rust, go, transition_diagnostics=None):
     generation=json.loads((root/'nxt-archiver/official-calendar.json').read_bytes())
     official.validate(generation, root/'nxt-archiver', contract)
     revision=rust.get('reader_revision')
@@ -87,7 +131,9 @@ def official_payload(root, contract, rust, go):
             raise RuntimeError('official input generation not verified by reader')
     if generation['producer_revision']!=revision:
         raise RuntimeError('official producer revision mismatch')
-    official_transition_check(root,generation)
+    transition=official_transition_check(root,generation)
+    if transition_diagnostics is not None:
+        transition_diagnostics.update(transition)
     return dict(schema_version=4, mode='official', verified_at=datetime.now(timezone.utc).isoformat(),
                 producer_revision=revision, reader_revisions=dict(rust=revision,go=revision), **hashes)
 
@@ -111,7 +157,8 @@ def main():
             raise RuntimeError('official mode does not use a watermark or legacy rollback')
         if rust.get('status') not in ('ok','healthy','ready') or go.get('status') not in ('ok','healthy','ready'):
             raise RuntimeError('service readiness is not healthy')
-        payload=official_payload(args.data_root,args.contract,rust['calendar_reader'],go['calendar_reader'])
+        transition={}
+        payload=official_payload(args.data_root,args.contract,rust['calendar_reader'],go['calendar_reader'],transition)
         if args.write:
             if destination.exists():
                 old=destination.read_bytes()
@@ -121,7 +168,7 @@ def main():
                 old=ledger.read_bytes()
                 calendar.atomic(ledger.with_name('market-ledger.backup-'+calendar.digest(old)+'.json'),old,immutable=True)
             calendar.atomic(destination,calendar.encode(payload))
-        print(json.dumps({'written':args.write,**payload},ensure_ascii=False))
+        print(json.dumps({'written':args.write,**payload,'transition_check':transition},ensure_ascii=False))
         return
     if not args.watermark:
         raise RuntimeError('legacy mode requires --watermark')
