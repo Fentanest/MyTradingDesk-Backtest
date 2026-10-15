@@ -352,7 +352,12 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Resul
             for c in m.candidates.iter().filter(|c| c.comparison.eligible) {
                 closed(&c.coordinate, chrono::Utc::now())?;
             }
-            crate::candle_wal::recover_all(root_str)?;
+            // Keep startup recovery semantics, but never rescan unrelated WALs
+            // while live readers share the parser with this bounded apply.
+            let coordinates: Vec<_> = m.candidates.iter()
+                .filter(|c| c.comparison.eligible)
+                .map(|c| c.coordinate.path()).collect();
+            crate::candle_wal::recover_coordinates(root_str, &coordinates)?;
             let mut results = vec![];
             for (i, c) in m.candidates.iter().enumerate() {
                 if !c.comparison.eligible {

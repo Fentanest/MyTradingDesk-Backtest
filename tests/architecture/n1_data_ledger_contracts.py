@@ -163,7 +163,10 @@ def _m2_check_new_wal_redo(sources):
     # Exact call arguments prove acquisition/borrowing, not just the presence of
     # a permit-looking token somewhere before a mutation in the same function.
     startup = _m2_function(source, "recover_all")
-    assert "return recover_new_wal(root, &owner.try_new_write()?);" in startup
+    assert "crate::candle_store::period_reset::recover_all(root)?;" in startup
+    assert "recover_wals(root, None)" in startup
+    admitted = _m2_function(source, "recover_wals")
+    assert "return recover_new_wal(root, &owner.try_new_write()?, selected);" in admitted
     recovery = _m2_function(source, "recover_new_wal")
     assert "permit: &NewWritePermit" in recovery
     assert "if let Err(error) = recover_new_coordinate(root, &c, permit, &path) {" in recovery
@@ -309,7 +312,7 @@ def test_m2_boundary_scanner_rejects_unguarded_redo():
     sources = {name: (base / name).read_text() for name in M2_GUARDED}
     original = sources["candle_wal.rs"]
     for name, before, after in (
-        ("recover_all", "&owner.try_new_write()?", "&rogue_unchecked_permit()"),
+        ("recover_wals", "&owner.try_new_write()?", "&rogue_unchecked_permit()"),
         ("commit_new", "permit.check_coordinate(Path::new(root), &c)?;", ""),
         ("recover_new_wal", "validate_recovery_scope(root, &c, permit, &path)?;", ""),
         ("validate_recovery_scope", "permit.check_coordinate(Path::new(root), c)?;", ""),
@@ -383,7 +386,7 @@ M2_RAW_ACCESS_OWNERS = {
 
 def _m2_check_repo_sources(sources):
     import re
-    pattern = re.compile(r"series-date-ledger\.json|candle_wal::(?:merge(?:_runtime)?|commit|recover_coordinate|recover_all)\(")
+    pattern = re.compile(r"series-date-ledger\.json|candle_wal::(?:merge(?:_runtime)?|commit|recover_coordinate|recover_coordinates|recover_all)\(")
     matched = {path for path, source in sources.items() if pattern.search(source)}
     assert matched, "no executable ownership selected"
     assert matched == set(M2_RAW_ACCESS_OWNERS), {
