@@ -173,6 +173,32 @@ def health(path, disk, minimum, max_rps, max_error_rate):
         raise Stop("disk reserve exhausted")
 
 
+def recovered_reset_application(status, batch):
+    """Only bound current receipts can classify a reset failure as history.
+
+    Kept identical in the two standalone operator scripts; neither imports a
+    deployed copy of the other. This never changes the server failure result.
+    """
+    coordinates = batch.get("coordinates")
+    artifact = batch.get("artifact_sha256")
+    inspection = status.get("inspection_result") or {}
+    application = status.get("application_result") or {}
+    return (isinstance(coordinates, list) and len(coordinates) > 0
+            and all(isinstance(c, str) and c for c in coordinates)
+            and len(set(coordinates)) == len(coordinates)
+            and isinstance(batch.get("run_id"), str) and bool(batch["run_id"])
+            and status.get("run_id") == batch["run_id"]
+            and isinstance(artifact, str) and re.fullmatch(r"[a-f0-9]{64}", artifact) is not None
+            and status.get("artifact_sha256") == artifact
+            and all(type(status.get(k)) is int for k in ("coordinate_count", "settled_count", "unsettled_count"))
+            and status["coordinate_count"] == status["settled_count"] == len(coordinates)
+            and status["unsettled_count"] == 0 and status.get("failed_count", 0) == 0
+            and status.get("unsettled") == [] and status.get("unsettled_omitted") is False
+            and status.get("applying") is False
+            and inspection.get("inspection") == "complete" and not inspection.get("error")
+            and application.get("application") in ("failed", "interrupted"))
+
+
 class Runner:
     def __init__(self, path, planned, gateway, guard, poll=5, timeout=900, action_interval=10.1):
         self.path, self.gateway, self.guard = Path(path), gateway, guard
@@ -341,17 +367,23 @@ class Runner:
 
     def verify_settlement(self, batch, status):
         count = len(batch["coordinates"])
-        if (status.get("coordinate_count") != count or status.get("settled_count") != count
+        historical = self.family == "period-reset" and recovered_reset_application(status, batch)
+        if (count == 0 or not batch.get("run_id") or status.get("run_id") != batch["run_id"]
+                or any(type(status.get(k)) is not int for k in ("coordinate_count", "settled_count", "unsettled_count"))
+                or status.get("coordinate_count") != count or status.get("settled_count") != count
                 or status.get("unsettled_count") != 0 or status.get("failed_count", 0) != 0
-                or status.get("application_result", {}).get("application") != "complete"
+                or (status.get("application_result", {}).get("application") != "complete" and not historical)
                 or status.get("applying") is not False):
             raise Stop("application not fully settled")
         if self.family == "reimport" and status.get("applied_count") != count:
             raise Stop("reimport skipped or unapplied coordinates")
-        if batch.get("artifact_sha256") and status["artifact_sha256"] != batch["artifact_sha256"]:
+        artifact = batch.get("artifact_sha256")
+        if (not isinstance(artifact, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact)
+                or status.get("artifact_sha256") != artifact):
             raise Stop("settlement artifact mismatch")
         batch.update(settled=True, artifact_sha256=status["artifact_sha256"])
-        self.event("settled", run_id=batch["run_id"], count=count)
+        history = dict(historical_application_result=dict(status["application_result"])) if historical else {}
+        self.event("settled", run_id=batch["run_id"], count=count, **history)
 
     def receive(self):
         if self.family != "period-reset":

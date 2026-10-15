@@ -138,9 +138,38 @@ def calendar_targets(document):
     return sorted(targets)
 
 
+def recovered_reset_application(status, batch):
+    """Only bound current receipts can classify a reset failure as history.
+
+    Kept identical in the two standalone operator scripts; neither imports a
+    deployed copy of the other. This never changes the server failure result.
+    """
+    coordinates = batch.get("coordinates")
+    artifact = batch.get("artifact_sha256")
+    inspection = status.get("inspection_result") or {}
+    application = status.get("application_result") or {}
+    return (isinstance(coordinates, list) and len(coordinates) > 0
+            and all(isinstance(c, str) and c for c in coordinates)
+            and len(set(coordinates)) == len(coordinates)
+            and isinstance(batch.get("run_id"), str) and bool(batch["run_id"])
+            and status.get("run_id") == batch["run_id"]
+            and isinstance(artifact, str) and re.fullmatch(r"[a-f0-9]{64}", artifact) is not None
+            and status.get("artifact_sha256") == artifact
+            and all(type(status.get(k)) is int for k in ("coordinate_count", "settled_count", "unsettled_count"))
+            and status["coordinate_count"] == status["settled_count"] == len(coordinates)
+            and status["unsettled_count"] == 0 and status.get("failed_count", 0) == 0
+            and status.get("unsettled") == [] and status.get("unsettled_omitted") is False
+            and status.get("applying") is False
+            and inspection.get("inspection") == "complete" and not inspection.get("error")
+            and application.get("application") in ("failed", "interrupted"))
+
+
 def run_alarms(status, batch, family):
     reasons = []
-    if status["run_id"] != batch["run_id"] or status["coordinate_count"] != len(batch["coordinates"]):
+    historical = family == "period-reset" and recovered_reset_application(status, batch)
+    if (not batch["coordinates"] or status["run_id"] != batch["run_id"]
+            or type(status["coordinate_count"]) is not int
+            or status["coordinate_count"] != len(batch["coordinates"])):
         reasons.append("run_identity_mismatch")
     for key in (("unsettled_count", "failed_count") if family == "reimport" else ("unsettled_count",)):
         if type(status[key]) is not int or status[key] < 0:
@@ -150,7 +179,8 @@ def run_alarms(status, batch, family):
     for phase in ("inspection", "application"):
         saved = status.get(phase + "_result") or {}
         if saved.get(phase) in ("failed", "interrupted") or saved.get("error"):
-            reasons.append(phase + "_failed")
+            if phase != "application" or not historical:
+                reasons.append(phase + "_failed")
     artifact = status.get("artifact_sha256")
     if not isinstance(artifact, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact):
         reasons.append("artifact_unavailable")
@@ -220,7 +250,10 @@ def observe(http, previous, input_path, state_path):
                 raise Unavailable("invalid_run_id")
             status = json.loads(http.get("/api/system/ops/candle-ingestion/" + document["family"] + "/" + batch["run_id"], deadline, True))
             reasons = run_alarms(status, batch, document["family"])
-            sample["runs"].append(dict(run_id=batch["run_id"], alarms=reasons))
+            observation = dict(run_id=batch["run_id"], alarms=reasons)
+            if document["family"] == "period-reset" and recovered_reset_application(status, batch):
+                observation["historical_application_result"] = dict(status["application_result"])
+            sample["runs"].append(observation)
             sample["alarm"].extend(reasons)
     except (Unavailable, KeyError, ValueError, OSError, TypeError, AttributeError, IndexError):
         sample["alarm"].append("calendar_or_run_observation_unavailable")

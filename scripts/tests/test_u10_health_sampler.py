@@ -30,6 +30,63 @@ def metrics(attempts=10, success=8, failed=1, uptime=10, generation="11111111-11
 
 
 class HealthSamplerTests(unittest.TestCase):
+    def test_recovered_reset_sample_keeps_history_without_application_alarm(self):
+        status = dict(run_id='recovered-run', artifact_sha256='a'*64, coordinate_count=1,
+                      settled_count=1, unsettled_count=0, unsettled=[], unsettled_omitted=False,
+                      applying=False, inspection_result={'inspection':'complete'},
+                      application_result={'application':'failed','error':'GenerationBusy: parser occupied'})
+        original = json.dumps(status, sort_keys=True)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            document = dict(family='period-reset', coordinates=[dict(coordinate='candle-store/krx/W/005930.csv', start='20250106', target='20261005')])
+            batch = dict(run_id=status['run_id'], artifact_sha256=status['artifact_sha256'], coordinates=[document['coordinates'][0]['coordinate']])
+            (folder/'input.json').write_text(json.dumps(document))
+            (folder/'state.json').write_text(json.dumps(dict(batches=[batch])))
+            class Fake:
+                def get(self, path, deadline, authenticated=False):
+                    if path == '/metrics': return metrics(15,14,1,15)
+                    if path.startswith('/api/market-calendar?'):
+                        return json.dumps(dict(state='confirmed_closed', target_period_closed=True))
+                    return json.dumps(status)
+            sample, _ = sampler.observe(Fake(), sampler.parse_metrics(metrics(10,9,1,10)), folder/'input.json', folder/'state.json')
+            self.assertEqual(sample['alarm'], [])
+            self.assertEqual(sample['runs'][0]['historical_application_result'], status['application_result'])
+            self.assertEqual(json.dumps(status, sort_keys=True), original)
+            sampler.save(folder/'health.json', sample)
+            runner.health(folder/'health.json', folder, 1, 10, 0)
+
+    def test_recovered_reset_boundaries_match_both_consumers(self):
+        status = dict(run_id='recovered-run', artifact_sha256='a'*64, coordinate_count=1,
+                      settled_count=1, unsettled_count=0, unsettled=[], unsettled_omitted=False,
+                      applying=False, inspection_result={'inspection':'complete'},
+                      application_result={'application':'failed','error':'GenerationBusy: parser occupied'})
+        batch = dict(run_id='recovered-run', artifact_sha256='a'*64, coordinates=['candle-store/krx/W/005930.csv'])
+        cases = [
+            ('zero', {'coordinate_count':0,'settled_count':0,'application_result':{'application':'complete'}}, {'coordinates':[]}),
+            ('partial', {'settled_count':0}, {}),
+            ('count', {'coordinate_count':2}, {}),
+            ('unsettled', {'unsettled_count':1}, {}),
+            ('applying', {'applying':True}, {}),
+            ('identity', {'run_id':'different'}, {}),
+            ('artifact', {'artifact_sha256':'b'*64}, {}),
+            ('unpinned', {}, {'artifact_sha256':None}),
+            ('missing_evidence', {'settled_count':None}, {}),
+            ('hidden_pending', {'unsettled_omitted':True}, {}),
+            ('pending_list', {'unsettled':[{'stage':'Intent'}]}, {}),
+            ('inspection', {'inspection_result':{'inspection':'failed'}}, {}),
+            ('invalid_count', {'settled_count':True}, {}),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            execution = runner.Runner(Path(folder)/'state.json', dict(family='period-reset', batches=[batch]), None, lambda:None)
+            for name, change, batch_change in cases:
+                with self.subTest(name=name):
+                    observed, expected = status | change, batch | batch_change
+                    with self.assertRaises(runner.Stop): execution.verify_settlement(expected.copy(), observed)
+                    self.assertTrue(sampler.run_alarms(observed, expected, 'period-reset'))
+            execution.family = 'reimport'
+            with self.assertRaises(runner.Stop): execution.verify_settlement(batch.copy(), status | {'applied_count':1})
+            self.assertIn('application_failed', sampler.run_alarms(status | {'failed_count':0}, batch, 'reimport'))
+
     def test_send_deltas_and_fail_closed_boundaries(self):
         before = sampler.parse_metrics(metrics())
         after = sampler.parse_metrics(metrics(15, 11, 2, 15))

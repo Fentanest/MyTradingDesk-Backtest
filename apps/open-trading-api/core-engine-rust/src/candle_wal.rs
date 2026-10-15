@@ -1730,6 +1730,42 @@ mod tests {
     const DAY: i64 = 1788220800; // 2026-09-01T00:00:00Z (date, never host timezone).
 
     #[test]
+    fn u10_runtime_recovery_parser_busy_does_not_latch_global_trust() {
+        let (_fixture, owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let path = series(&root);
+        let c = coordinate(&root, &path).unwrap();
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.)]);
+        {
+            let permit = owner.try_new_write().unwrap();
+            let lock = crate::backfill_util::file_lock(&path);
+            let _csv = lock.try_lock().unwrap();
+            commit_new(&permit, &root, &path, &rows).unwrap();
+        }
+        let permit = owner.try_new_write().unwrap();
+        let entry = permit.view().metadata_entry(&c).unwrap().unwrap();
+        let files = [path, wal_path(&root, &c), Path::new(&root)
+            .join(crate::series_ledger_store::paths::NAMESPACE).join(entry.payload_ref)];
+        let before: Vec<_> = files.iter().map(|p| fs::read(p).unwrap()).collect();
+        let parser = owner.parse.lock().unwrap();
+        // The real New scan has already acquired its permit, exactly the
+        // boundary where runtime recovery can contend with another reader.
+        let error = recover_new_wal(&root, &permit).unwrap_err();
+        assert_eq!(error.downcast_ref::<StoreError>().unwrap().kind, ErrorKind::GenerationBusy);
+        drop(parser);
+        let startup = crate::series_ledger_store::Startup { owner: Some(owner.clone()), error: None };
+        let readiness = startup.readiness();
+        println!("runtime parser contention readiness after release: {readiness}");
+        assert!(owner.check_startup_write().is_ok(), "runtime contention latched: {error:#}");
+        assert_eq!(readiness["ready"], true);
+        assert_eq!(before, files.iter().map(|p| fs::read(p).unwrap()).collect::<Vec<_>>());
+        drop(permit);
+        recover_all(&root).unwrap();
+        assert_eq!(startup.readiness()["ready"], true);
+        assert_eq!(owner.recovery_status()["pending_count"], 0);
+        assert_eq!(before, files.iter().map(|p| fs::read(p).unwrap()).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn p5b_kis_transition_preserves_legacy_segment_and_updates_kis_days() {
         let root = root("p5b-cutover");
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -2402,7 +2438,15 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit) -> Result<()> {
         Ok(())
     })();
     if let Err(error) = &result {
-        permit.handle().block_startup_writes(format!("{error:#}"));
+        // Runtime scans (e.g. reimport apply) may race a reader's parser.
+        // Return that typed contention without revoking global admission.
+        // EngineState startup still latches every returned recovery failure.
+        if !error
+            .downcast_ref::<StoreError>()
+            .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
+        {
+            permit.handle().block_startup_writes(format!("{error:#}"));
+        }
     }
     result
 }

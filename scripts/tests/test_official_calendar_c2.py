@@ -1,6 +1,9 @@
 """C2 transition checks against the reviewed packaged source inputs."""
 import copy
+from contextlib import redirect_stdout
+from datetime import datetime
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -17,7 +20,79 @@ cutover=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cutover)
 CONTRACT=ROOT/'apps/open-trading-api/contracts/candle-slot-contract.json'
 
+def weekend_row(day, venue='nxt'):
+    material=f'calendar-rule:weekend|v1|kr|{venue}|Asia/Seoul|20150101|20301231|{day}'
+    proof=dict(proof_id='',kind='calendar_rule_confirmed_weekend',provider_record_refs=[],
+               raw_response_refs=[],request_hashes=[],response_hashes=[],end_proofs=[],
+               source_refs=[material],source_row_hashes=[calendar.digest(material.encode())])
+    proof['proof_id']=calendar.digest(json.dumps(proof,ensure_ascii=False,separators=(',',':')).encode())
+    return dict(market='kr',venue=venue,date=day,state='confirmed_closed',basis='confirmed',
+                source='calendar-rule:weekend',proof=proof)
+
 class OfficialC2Tests(unittest.TestCase):
+    def test_prelaunch_weekends_classified_without_ledger_or_payload_rewrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            with patch.dict('os.environ',{'IMAGE_REVISION':'prelaunch-test'}):
+                generation=official.bootstrap(root/'nxt-archiver',CONTRACT)
+            calendar.atomic(root/'nxt-archiver/official-calendar.json',calendar.encode(generation))
+            days=[d for d in official.dates('20250101','20250303') if datetime.strptime(d,'%Y%m%d').weekday()>=5]
+            self.assertEqual(len(days),18)
+            ledger=root/'shared/market-calendar/market-ledger.json'
+            calendar.atomic(ledger,calendar.encode(dict(entries=[weekend_row(d) for d in days])))
+            before=ledger.read_bytes()
+            result=cutover.official_transition_check(root,generation)
+            self.assertEqual((result['checked'],result['protected_checked'],result['losses']),(18,0,0))
+            self.assertEqual(result['baseline_classification_count'],18)
+            self.assertEqual([r['date'] for r in result['baseline_classifications']],days)
+            self.assertTrue(all(r['reason']=='retained_prelaunch_derived_weekend' and r['launch']=='20250304'
+                                for r in result['baseline_classifications']))
+            reader=dict(status='healthy',reader_revision='prelaunch-test',market_ledger_read_versions=[1,2,3],
+                        market_ledger_write_version=3,provider_cache_read_versions=[1,2],
+                        candle_slot_contract_sha256=calendar.digest(CONTRACT.read_bytes()),
+                        schedule_contract_sha256=generation['schedule_contract_sha256'],
+                        official_schema_sha256=generation['schema_sha256'],
+                        official_calendar=dict(status='binding_required',generation_sha256=generation['generation_sha256']))
+            payload=cutover.official_payload(root,CONTRACT,reader,reader)
+            self.assertNotIn('transition_check',payload)
+            readiness=root/'ready.json';readiness.write_bytes(calendar.encode(dict(status='healthy',calendar_reader=reader)))
+            output=io.StringIO()
+            with patch.object(sys,'argv',['cutover','--data-root',str(root),'--contract',str(CONTRACT),
+                                          '--rust-readiness',str(readiness),'--go-readiness',str(readiness),'--mode','official']),redirect_stdout(output):
+                cutover.main()
+            result=json.loads(output.getvalue())
+            self.assertFalse(result['written'])
+            self.assertEqual(result['transition_check']['baseline_classification_count'],18)
+            self.assertEqual(ledger.read_bytes(),before)
+            self.assertFalse(ledger.with_name('nxt-cutover.json').exists())
+
+    def test_prelaunch_classifier_never_exempts_protected_or_malformed_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);generation=official.bootstrap(root/'nxt-archiver',CONTRACT)
+            original=weekend_row('20250104')
+            cases=[dict(original,state='confirmed_open'),weekend_row('20250106'),
+                   weekend_row('20300105'),weekend_row('20150103','krx'),weekend_row('20250104','other'),
+                   weekend_row('20250132'),dict(original,boundary_overrides={'windows':[{'start':'09:00:00','end':'15:30:00'}]}),
+                   dict(original,holiday_observation={})]
+            for field,value in [('provider_record_refs',['provider']),('raw_response_refs',['raw']),
+                                ('official',{'entry':{}}),('proof_id','bad'),('source_refs',[])]:
+                row=copy.deepcopy(original);row['proof'][field]=value;cases.append(row)
+            missing=copy.deepcopy(original);del missing['proof']['end_proofs'];cases.append(missing)
+            ledger=root/'shared/market-calendar/market-ledger.json'
+            for i,row in enumerate(cases):
+                with self.subTest(case=i):
+                    calendar.atomic(ledger,calendar.encode(dict(entries=[row])))
+                    before=ledger.read_bytes()
+                    with self.assertRaises(RuntimeError):cutover.official_transition_check(root,generation)
+                    self.assertEqual(ledger.read_bytes(),before)
+            calendar.atomic(ledger,calendar.encode(dict(entries=[original,original])))
+            with self.assertRaisesRegex(RuntimeError,'duplicate_accepted_coordinate'):
+                cutover.official_transition_check(root,generation)
+            # An ordinary postlaunch weekend uses the protected baseline path.
+            calendar.atomic(ledger,calendar.encode(dict(entries=[weekend_row('20250308')])))
+            result=cutover.official_transition_check(root,generation)
+            self.assertEqual((result['protected_checked'],result['baseline_classification_count']),(1,0))
+
     def test_parity_and_revision_bound_transition_without_watermark(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
