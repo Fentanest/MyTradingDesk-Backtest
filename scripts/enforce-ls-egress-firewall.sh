@@ -249,7 +249,9 @@ normalized_static_policy() {
       elif .set then {set:(.set|del(.handle,.elem))}
       elif .chain then {chain:(.chain|del(.handle))}
       elif .rule then {rule:(.rule|del(.handle)|.expr |= map(select(has("counter")|not)))}
-      else empty end]
+      else empty end] |
+    [.[] | select(.table)] + [.[] | select(.set)] +
+    [.[] | select(.chain)] + [.[] | select(.rule)]
   '
 }
 
