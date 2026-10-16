@@ -455,7 +455,11 @@ def publish_rule_projection(root: Path, manifest: dict, evidence: dict, contract
     cutoff = manifest["requested_range"]["end"]
     cutover = rule_cutover_path(root)
     if cutover.exists():
-        cutoff = valid_date(json.loads(cutover.read_bytes())["watermark"])
+        binding = json.loads(cutover.read_bytes())
+        # Official schema 4 binds readers/contracts, not a confirmed-through
+        # date. Keep this legacy projection anchored to the completed walk.
+        if binding.get("schema_version") != 4 or binding.get("mode") != "official":
+            cutoff = valid_date(binding["watermark"])
     horizon = max((valid_date(c["end"]) for c in coverage), default=cutoff)
     if (datetime.strptime(horizon, "%Y%m%d") - datetime.strptime(cutoff, "%Y%m%d")).days > 3660:
         raise RuntimeError("rule horizon exceeds bounded calendar projection")

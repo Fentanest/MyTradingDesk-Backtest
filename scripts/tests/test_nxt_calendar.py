@@ -416,6 +416,24 @@ class RuleProjectionTest(unittest.TestCase):
         self.evidence = json.loads((FIXTURES / 'calendar-evidence.json').read_bytes())
     def tearDown(self):
         self.temp.cleanup()
+    def test_rule_projection_reads_official_binding_and_legacy_watermark(self):
+        # Read-only snapshot of the 2026-10-16 operating schema-4 binding.
+        official=json.loads((Path(__file__).parent/'fixtures/nxt-cutover-official.json').read_bytes())
+        self.assertEqual((official['schema_version'],official['mode']),(4,'official'))
+        self.assertNotIn('watermark',official)
+        cutover=self.root/'shared/market-calendar/nxt-cutover.json'
+        manifest={'walk_id':'a'*64,'requested_range':{'end':'20261015'}}
+        for binding,cutoff,first in [(official,'20261015','20261016'),
+                                     ({'schema_version':3,'watermark':'20261014'},'20261014','20261015')]:
+            with self.subTest(schema=binding['schema_version']):
+                c.atomic(cutover,c.encode(binding))
+                result=c.publish_rule_projection(self.root,manifest,self.evidence,CONTRACT)
+                self.assertEqual(result['confirmed_through'],cutoff)
+                self.assertEqual(min(e['date'] for e in result['entries']),first)
+                self.assertEqual({e['venue'] for e in result['entries']},{'nxt','krx'})
+                self.assertTrue(all(e['basis'] in ('rule_projected','unverified') for e in result['entries']))
+                self.assertEqual(json.loads((self.root/'calendar-rule-projection.json').read_bytes()),result)
+                self.assertEqual(json.loads(cutover.read_bytes()),binding)
     def test_current_and_future_rule_basis_never_claims_confirmed(self):
         self.assertEqual(c.project_rule_day('20260907','nxt',self.evidence,self.root)[0], 'rule_projected_open')
         self.assertEqual(c.project_rule_day('20260906','nxt',self.evidence,self.root)[0], 'rule_projected_closed')
