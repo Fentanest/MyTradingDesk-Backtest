@@ -1412,6 +1412,59 @@ async fn u28b_f1_m6_unified_requires_closed_period_plan_before_admission() {
 }
 
 #[tokio::test]
+async fn k2_u30_weekly_calendar_gap_and_missing_closed_period_retry() {
+    use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
+    let root = temp_data_root("k2-u30-weekly");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["005930"]);
+    let calendar = |start: &str| {
+        let entries: Vec<_> = crate::candle_expectations::tests::period_calendar(start, "19850113")
+            .0.into_values().collect();
+        std::fs::write(Path::new(&root).join("shared/market-calendar/market-ledger.json"),
+            serde_json::to_vec(&serde_json::json!({"schema_version":2,
+                "generated_at":"2026-10-16T00:00:00Z", "entries":entries})).unwrap()).unwrap();
+    };
+    // U30 raw history started 19850104, but calendar coverage excluded old
+    // buckets. Synthetic prices; preserve that observed provider date/weekly label.
+    calendar("19850107");
+    let gateway = kis_gateway(vec!["19850104".into(), "19850111".into()]).await;
+    let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+    let request = IngestionRequest {
+        request_id: "k2-u30-weekly".into(),
+        key: IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "005930".into(), timeframe: "W".into() },
+        source: "kis".into(), request_source: "consumer_store_miss".into(), seed_depth_days: 30,
+        required_start_ts: Some(candle("1984-12-31").ts), required_end_ts: Some(candle("1985-01-07").ts),
+        resolver: None, state: RequestState::Running, attempt: 1, progress_percent: 0,
+        checkpoint: Checkpoint::default(), error: None, restarted_from: None,
+        created_at: "2026-10-16T00:00:00Z".into(), updated_at: "2026-10-16T00:00:00Z".into(),
+    };
+    let first = super::super::kis_pages::fetch_queue(&state, &request).await;
+    assert!(first.is_err(), "U30: excluded historical bucket must not become Complete");
+    assert!(first.err().unwrap().cause.contains("boundary_wait_calendar"));
+    assert!(Path::new(&root).join("candle-ingestion/provider-raw").is_dir());
+
+    calendar("19841231");
+    let missing = kis_gateway(vec!["19850111".into()]).await;
+    let missing_state = fixture_engine_with_gateway(&root, None, &missing.url);
+    let second = super::super::kis_pages::fetch_queue(&missing_state, &request).await;
+    assert!(second.is_err(), "a closed period absent from a short page is incomplete");
+    assert!(second.err().unwrap().cause.contains("period_missing"));
+
+    // Retry the unchanged checkpoint after evidence and rows are both available.
+    let result = super::super::kis_pages::fetch_queue(&state, &request).await.unwrap();
+    let FetchOutcome::Complete { rows, .. } = result else { panic!("expected complete history") };
+    assert_eq!(rows.rows.iter().map(|c| crate::candle_ingestion_fetch::index_bucket_start("W", DateTime::from_timestamp(c.ts, 0).unwrap().date_naive()).to_string())
+        .collect::<Vec<_>>(), ["1984-12-31", "1985-01-07"]);
+    let queries = gateway.queries.lock().unwrap();
+    assert_eq!(queries.len(), 2);
+    assert_eq!(queries[0], queries[1], "failed page must remain retryable");
+    drop(queries);
+    gateway.server.abort();
+    missing.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn u28b_f1_m7_queue_excludes_unclosed_bucket() {
     use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
     use chrono::Datelike;
@@ -1427,7 +1480,10 @@ async fn u28b_f1_m7_queue_excludes_unclosed_bucket() {
         &closed.format("%Y%m%d").to_string(), &end.format("%Y%m%d").to_string()).0.into_values().collect();
     std::fs::write(Path::new(&root).join("shared/market-calendar/market-ledger.json"),
         serde_json::to_vec(&serde_json::json!({"schema_version":2,"generated_at":Utc::now().to_rfc3339(),"entries":entries})).unwrap()).unwrap();
-    let gateway = kis_gateway(vec![closed.format("%Y%m%d").to_string(), unclosed.format("%Y%m%d").to_string()]).await;
+    // The intervening current week may already be closed on Friday evening.
+    // Supply it too so this fixture tests formation, not a missing closed week.
+    let gateway = kis_gateway(vec![closed.format("%Y%m%d").to_string(),
+        monday.format("%Y%m%d").to_string(), unclosed.format("%Y%m%d").to_string()]).await;
     let state = fixture_engine_with_gateway(&root, None, &gateway.url);
     let request = IngestionRequest {
         request_id: "u28b-f1-m7".into(),
@@ -1440,7 +1496,11 @@ async fn u28b_f1_m7_queue_excludes_unclosed_bucket() {
     };
     let result = super::super::kis_pages::fetch_queue(&state, &request).await.unwrap();
     let FetchOutcome::Complete { rows, .. } = result else { panic!("expected completed page") };
-    assert_eq!(rows.rows.iter().map(|c| c.ts).collect::<Vec<_>>(), [candle(&closed.to_string()).ts]);
+    let mut expected = vec![candle(&closed.to_string()).ts];
+    if crate::candle_due::BoundaryPlan::load(&root, "J", "krx", monday, Utc::now()).due("W") {
+        expected.push(candle(&monday.to_string()).ts);
+    }
+    assert_eq!(rows.rows.iter().map(|c| c.ts).collect::<Vec<_>>(), expected);
     assert_eq!(gateway.queries.lock().unwrap().len(), 1);
     gateway.server.abort();
     std::fs::remove_dir_all(root).unwrap();
