@@ -913,6 +913,16 @@ pub(crate) async fn fetch_queue(
     crate::candle_ingestion::FetchError,
 > {
     use crate::candle_ingestion::{FetchOutcome, FetchedSeed};
+    // dispatch_next durably increments attempt before each page, including
+    // failures. Checkpoint restart/recovery never refunds this conservative
+    // coordinate budget, so calendar gaps cannot buy the same page forever.
+    if request.attempt > COORDINATE_CAP {
+        return Err(anyhow!(
+            "kis_queue_cap_reached: {}:{}:{}; dispatch attempt {} exceeds {}; range incomplete",
+            request.key.market, request.key.symbol, request.key.timeframe,
+            request.attempt, COORDINATE_CAP
+        ).into());
+    }
     let venue = match request.key.market.as_str() {
         "krx" | "J" => "krx",
         "nxt" | "NX" => "nxt",

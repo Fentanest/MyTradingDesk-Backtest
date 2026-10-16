@@ -4032,6 +4032,7 @@ fn record_ingestion_failure(
     let label_unverified = error.to_string().contains("label_unverified");
     let coverage_unattainable = error.to_string().contains("coverage_unattainable");
     let finalization_stale = error.to_string().contains("finalization_stale");
+    let queue_cap_reached = error.to_string().contains("kis_queue_cap_reached");
     let source_hold = error.chain().any(|cause| {
         cause.to_string().contains("U16 legacy") || cause.to_string().contains("basis_mismatch")
     });
@@ -4044,11 +4045,14 @@ fn record_ingestion_failure(
             "finalization_stale"
         } else if coverage_unattainable {
             "coverage_unattainable"
+        } else if queue_cap_reached {
+            "cap_reached"
         } else {
             "ingestion_failed"
         },
         &format!("{error:#}"),
-        !label_unverified && !coverage_unattainable && !finalization_stale && !source_hold,
+        !label_unverified && !coverage_unattainable && !finalization_stale && !source_hold
+            && !queue_cap_reached,
     )
 }
 
@@ -4976,6 +4980,79 @@ mod tests {
             0,
             "retired t8429/t8409/t1511 must never send"
         );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn k2_f1_queue_calendar_gap_retry_cap_survives_restart() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol", axum::routing::get(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let raw = json!({"rt_cd":"0", "output2":[{
+                    "stck_bsop_date":"19850104", "stck_oprc":"100", "stck_hgpr":"101",
+                    "stck_lwpr":"99", "stck_clpr":"100", "acml_vol":"2"
+                }]}).to_string();
+                axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("k2-f1-retry-cap");
+        let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        state.gateway_internal_url = url;
+        let (id, _) = state.candle_ingestion.register_required(IngestionKey {
+            asset:"equity_kr".into(), market:"krx".into(), symbol:"005930".into(), timeframe:"W".into()
+        }, "consumer_store_miss", Some(integrity_date_timestamp("19841231").unwrap()),
+            Some(integrity_date_timestamp("19841231").unwrap())).unwrap();
+        let scope = ControlScope { request_id: Some(id.clone()), ..ControlScope::default() };
+        state.candle_ingestion.start(&scope).unwrap();
+        // Persist the boundary fixture instead of issuing 511 redundant HTTP calls.
+        // COORDINATE_CAP is 512; dispatch reserves the last allowed attempt.
+        {
+            let mut ledger = state.candle_ingestion.ledger.lock().unwrap();
+            ledger.requests[0].attempt = 511;
+            persist_locked(&state.candle_ingestion.path, &ledger).unwrap();
+        }
+        let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+        assert_eq!(request.attempt, 512);
+        // Missing historical calendar: the last allowed page is still fetched,
+        // but cannot advance the checkpoint or claim completion.
+        let error = crate::candle_store::kis_pages::fetch_queue(&state, &request).await.err().unwrap();
+        assert!(error.cause.contains("boundary_wait_calendar"), "{}", error.cause);
+        record_ingestion_failure(&state.candle_ingestion, &id, &error.into()).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(root.join("candle-ingestion/provider-raw").is_dir());
+        state.candle_ingestion = Arc::new(CandleIngestionService::open(root.to_str().unwrap()).unwrap());
+        let failed = state.candle_ingestion.snapshot().remove(0);
+        assert_eq!(failed.state, RequestState::Failed);
+        assert_eq!(failed.attempt, 512);
+        assert_eq!(failed.checkpoint, request.checkpoint);
+        assert_eq!(state.candle_ingestion.restart(&scope, RestartMode::Checkpoint).unwrap(), vec![id.clone()]);
+        let retry = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+        assert_eq!(retry.attempt, 513);
+        let error = crate::candle_store::kis_pages::fetch_queue(&state, &retry).await.err().unwrap();
+        assert!(error.cause.contains("kis_queue_cap_reached"), "{}", error.cause);
+        record_ingestion_failure(&state.candle_ingestion, &id, &error.into()).unwrap();
+        // Reopen once more: the daily promoter's checkpoint restart must not
+        // revive the exhausted coordinate, and its diagnostic remains durable.
+        let reopened = CandleIngestionService::open(root.to_str().unwrap()).unwrap();
+        let exhausted = reopened.snapshot().remove(0);
+        assert_eq!(exhausted.state, RequestState::Failed);
+        assert_eq!(exhausted.checkpoint, request.checkpoint);
+        assert_eq!(exhausted.progress_percent, 0);
+        let error = exhausted.error.unwrap();
+        assert_eq!(error.error_class, "cap_reached");
+        assert!(error.message.contains("kis_queue_cap_reached"));
+        assert!(!error.resumable);
+        assert!(reopened.restart(&scope, RestartMode::Checkpoint).unwrap().is_empty());
+        assert_eq!(reopened.start(&scope).unwrap(), 0);
+        assert!(reopened.dispatch_next().unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "exhausted page must not be sent again");
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
