@@ -449,6 +449,7 @@ func TestKH1CorePageRangeAndOldTarget(t *testing.T) {
 
 func TestP5BInvestorFlowUsesOfficialTupleAndRawFields(t *testing.T) {
 	calls := 0
+	wantCode := "005930"
 	expires := time.Now().In(time.FixedZone("KST", 9*3600)).Add(time.Hour).Format("2006-01-02 15:04:05")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth2/tokenP" {
@@ -457,7 +458,7 @@ func TestP5BInvestorFlowUsesOfficialTupleAndRawFields(t *testing.T) {
 		}
 		calls++
 		q := r.URL.Query()
-		if r.Method != http.MethodGet || r.Header.Get("tr_id") != "FHPTJ04160001" || r.URL.Path != "/uapi/domestic-stock/v1/quotations/investor-trade-by-stock-daily" || q.Get("FID_INPUT_ISCD") != "005930" || q.Get("FID_INPUT_DATE_1") != "20261006" || q.Get("FID_ETC_CLS_CODE") != "1" || q.Get("FID_ORG_ADJ_PRC") != "" || q.Get("FID_COND_MRKT_DIV_CODE") != "J" || r.Header.Get("tr_cont") != "N" {
+		if r.Method != http.MethodGet || r.Header.Get("tr_id") != "FHPTJ04160001" || r.URL.Path != "/uapi/domestic-stock/v1/quotations/investor-trade-by-stock-daily" || q.Get("FID_INPUT_ISCD") != wantCode || q.Get("FID_INPUT_DATE_1") != "20261006" || q.Get("FID_ETC_CLS_CODE") != "1" || q.Get("FID_ORG_ADJ_PRC") != "" || q.Get("FID_COND_MRKT_DIV_CODE") != "J" || r.Header.Get("tr_cont") != "N" {
 			t.Errorf("incorrect official request: %s", r.URL)
 		}
 		w.Header().Set("tr_cont", "M")
@@ -466,18 +467,34 @@ func TestP5BInvestorFlowUsesOfficialTupleAndRawFields(t *testing.T) {
 	defer server.Close()
 	app := fiber.New()
 	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(auth.NewManager(&config.Config{MyApp: "fixture", MySec: "fixture", ProdUrl: server.URL}))})
-	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/investor-flow/005930?venue=J&date=20261006&cont=N", nil))
-	if err != nil {
-		t.Fatal(err)
+	for i, code := range []string{"005930", "0000D0"} {
+		wantCode = code
+		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/investor-flow/"+code+"?venue=J&date=20261006&cont=N", nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		err = json.NewDecoder(response.Body).Decode(&payload)
+		response.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.StatusCode != 200 || calls != i+1 || payload["tr_cont"] != "M" || payload["source"] != "kis" || !strings.Contains(fmt.Sprint(payload["raw_response"]), `"etc_orgt_ntby_vol":"7"`) {
+			t.Fatalf("code=%s status=%d sends=%d response=%v", code, response.StatusCode, calls, payload)
+		}
 	}
-	defer response.Body.Close()
-	var payload map[string]any
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
-		t.Fatal(err)
-	}
-	if response.StatusCode != 200 || calls != 1 || payload["tr_cont"] != "M" || payload["source"] != "kis" || !strings.Contains(fmt.Sprint(payload["raw_response"]), `"etc_orgt_ntby_vol":"7"`) {
-		t.Fatalf("status=%d sends=%d response=%v", response.StatusCode, calls, payload)
-	}
+	t.Run("reject invalid symbols", func(t *testing.T) {
+		for _, code := range []string{"0000D00", "0000D!"} {
+			response, err := app.Test(httptest.NewRequest(http.MethodGet, "/internal/candle-ingestion/investor-flow/"+code+"?venue=J&date=20261006&cont=N", nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusBadRequest || calls != 2 {
+				t.Fatalf("code=%s status=%d sends=%d", code, response.StatusCode, calls)
+			}
+		}
+	})
 }
 
 func TestP5BInvestorReaderPreservesSeparateRawSeries(t *testing.T) {
