@@ -21,6 +21,12 @@ class Stop(RuntimeError):
     pass
 
 
+class ApplicationRecheck(Stop):
+    def __init__(self, runs):
+        super().__init__("application alarm requires bound settlement recheck")
+        self.runs = runs
+
+
 def encoded(value):
     # encoding/json.Marshal: UTF-8 + HTML escaping, including U+2028/U+2029.
     s = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
@@ -183,6 +189,8 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
             and sample.get("counters", {}).get("inflight") == 0
             and sample.get("alarm") == ["no_completed_requests"])
     alarms = sample.get("alarm", [])
+    application_recheck = (waiting and "application_failed" in alarms
+                           and set(alarms) <= {"application_failed", "unsettled_count", "no_completed_requests"})
     failures = sample.get("observation_failures", [])
     observation_wait = (waiting and "observation_temporarily_unavailable" in alarms
                         and bool(failures) and all(
@@ -192,6 +200,7 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
     # Only GET polling may wait on these verified, still-unknown observations.
     pending = (waiting and bool(alarms)
                and set(alarms) <= ({"no_completed_requests", "artifact_pending", "application_pending"}
+                                   | ({"application_failed", "unsettled_count"} if application_recheck else set())
                                    | ({"observation_temporarily_unavailable"} if observation_wait else set()))
                and sample.get("flow_scope") == "gateway_kis_business_http_do"
                and 0 < sample.get("interval_seconds", 0) <= 60
@@ -217,6 +226,8 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
         raise Stop("provider/binding/calendar alarm")
     if shutil.disk_usage(disk).free < minimum:
         raise Stop("disk reserve exhausted")
+    if application_recheck:
+        raise ApplicationRecheck(sample.get("runs", []))
     return (idle or not pending) and not http_wait
 
 
@@ -297,10 +308,10 @@ class Runner:
         self.event("collectors_" + action, status=response)
         return response
 
-    def get(self, batch, deadline=None):
+    def get(self, batch, deadline=None, guard=None):
         return self.gateway.request("GET", "/api/system/ops/candle-ingestion/" + self.family + "/" + batch["run_id"],
                                     deadline=time.monotonic() + self.timeout if deadline is None else deadline,
-                                    guard=lambda: self.guard(waiting=True))
+                                    guard=guard if guard is not None else lambda: self.guard(waiting=True))
 
     def resume(self):
         # Resolve an interrupted drain delivery before opening the latch. Run
@@ -349,10 +360,24 @@ class Runner:
     def wait(self, batch, phase):
         deadline = time.monotonic() + self.timeout
         previous = None
+        recheck = False
+
+        def guard():
+            nonlocal recheck
+            try:
+                return self.guard(waiting=True)
+            except ApplicationRecheck as error:
+                if (phase != "application" or self.family != "reimport"
+                        or not batch.get("artifact_sha256")
+                        or {r.get("run_id") for r in error.runs if r.get("alarms")} != {batch["run_id"]}):
+                    raise
+                recheck = True
+                return True  # Read permission only; completion requires recheck below.
+
         while time.monotonic() < deadline:
-            self.guard(waiting=True)
-            status = self.get(batch, deadline)
-            ready = self.guard(waiting=True)
+            guard()
+            status = self.get(batch, deadline, guard)
+            ready = guard()
             if time.monotonic() >= deadline:
                 break
             if status.get("run_id") != batch["run_id"]:
@@ -362,6 +387,9 @@ class Runner:
                        delta_calls=None if previous is None or calls is None else calls - previous,
                        phase=phase, settled=status.get("settled_count"), observed=status.get("observed_at"))
             previous = calls
+            if (phase == "application" and self.family == "reimport"
+                    and (recheck or status.get("application_result", {}).get("application") == "interrupted")):
+                return self.recheck_application(batch, deadline, guard)
             if status.get("failed_count", 0) or status.get("unsettled_count", 0) and phase == "inspection":
                 raise Stop("failed or unsettled run")
             value = status.get(phase + "_result", {}).get(phase)
@@ -376,6 +404,40 @@ class Runner:
             time.sleep(min(self.poll, max(0, deadline - time.monotonic())))
         raise Stop("poll deadline; task may still be running, no cancellation asserted")
 
+    def recheck_application(self, batch, deadline, guard):
+        # A torn result/lock snapshot is not completion evidence. Read again,
+        # then require the same pinned apply's counts AND coordinate receipts.
+        status = self.get(batch, deadline, guard)
+        if (status.get("application_result", {}).get("error")
+                or status.get("inspection_result", {}).get("error")
+                or status.get("inspection_result", {}).get("inspection") != "complete"):
+            raise Stop("application recheck retains failure")
+        self.verify_settlement(batch, status, record=False)
+        excluded = {e["index"] for e in batch.get("excluded_provider_integrity", [])}
+        for j, coordinate in enumerate(batch["coordinates"]):
+            detail = self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"]
+                                          + "?coordinate_index=" + str(j), deadline=deadline, guard=guard)
+            receipt, settlement = detail.get("receipt") or {}, detail.get("settlement") or {}
+            if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
+                    or detail.get("coordinate") != coordinate
+                    or detail.get("artifact_sha256") != batch["artifact_sha256"]
+                    or receipt.get("error") or settlement.get("error")
+                    or detail.get("application", {}).get("reason")
+                    or (j not in excluded and (receipt.get("projection") != "applied"
+                        or receipt.get("run_id") != batch["run_id"]
+                        or receipt.get("coordinate") != coordinate
+                        or receipt.get("manifest_sha256") != batch["artifact_sha256"]
+                        or settlement.get("result") not in ("settled", "unchanged_revision_or_already_settled")
+                        or settlement.get("manifest_sha256") != batch["artifact_sha256"]))
+                    or (j in excluded and (receipt or settlement or detail.get("eligible") is not False
+                        or detail.get("failure_summary") != ["candidate_integrity_or_proof_failed"]))):
+                raise Stop("application coordinate settlement mismatch")
+        if guard() is False:
+            raise Stop("application recheck observation still unavailable")
+        if time.monotonic() >= deadline:
+            raise Stop("poll deadline; task may still be running, no cancellation asserted")
+        return status
+
     def run(self):
         # An uncertain delivery is replayed with exactly its prior binding/key.
         if self.state.get("pending"):
@@ -385,6 +447,11 @@ class Runner:
             if batch.get("settled") or batch.get("processed"):
                 self.guard()
                 self.verify_settlement(batch, self.get(batch))
+                continue
+            if (self.family == "reimport" and batch.get("artifact_sha256")
+                    and any(e["event"] == "apply" and e.get("run_id") == batch.get("run_id")
+                            for e in self.state["events"])):
+                self.verify_settlement(batch, self.wait(batch, "application"))
                 continue
             if "run_id" not in batch:
                 run_id = "" if self.family == "reimport" else self.state["bundle_id"] + "-" + str(i)
@@ -478,7 +545,7 @@ class Runner:
                 or self.state.get("page_fetch_failure_count", 0) >= 10):
             raise Stop("page_fetch_failed consecutive/cumulative limit reached")
 
-    def verify_settlement(self, batch, status):
+    def verify_settlement(self, batch, status, record=True):
         count = len(batch["coordinates"])
         excluded = batch.get("excluded_provider_integrity", []) if self.family == "reimport" else []
         applied_count = count - len(excluded)
@@ -497,6 +564,8 @@ class Runner:
                 or status.get("artifact_sha256") != artifact
                 or any(e["artifact_sha256"] != artifact or e["run_id"] != batch["run_id"] for e in excluded)):
             raise Stop("settlement artifact mismatch")
+        if not record:
+            return
         batch.update(settled=not excluded, processed=True, applied_count=status.get("applied_count", 0),
                      artifact_sha256=status["artifact_sha256"])
         history = dict(historical_application_result=dict(status["application_result"])) if historical else {}

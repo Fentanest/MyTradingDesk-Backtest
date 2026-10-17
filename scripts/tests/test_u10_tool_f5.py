@@ -94,6 +94,72 @@ class U10ToolF5Tests(unittest.TestCase):
                 self.assertEqual(trace, ['GET', 'GET'])
                 self.assertEqual(samples[-1]['alarm'], [])
 
+    def test_interrupted_apply_rechecks_completion_or_stops(self):
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent), tempfile.TemporaryDirectory() as directory:
+                folder = Path(directory)
+                health = folder / 'health.json'
+                batch = dict(run_id='fixture', coordinates=[coordinate()], artifact_sha256='a' * 64)
+                status = dict(run_id='fixture', coordinate_count=1, artifact_sha256='a' * 64,
+                              inspection_result={'inspection': 'complete'},
+                              application_result={'application': 'applying'}, applying=True,
+                              settled_count=0, applied_count=0, unsettled_count=1, failed_count=0)
+                trace, deadlines = [], []
+                observation = dict(status)
+
+                def guard(waiting=False):
+                    alarms = sampler.run_alarms(observation, batch, 'reimport')
+                    sampler.save(health, dict(observed_unix=u.time.time(), calendar_ready=True,
+                                 flow_scope='gateway_kis_business_http_do', alarm=alarms,
+                                 runs=[dict(run_id='fixture', alarms=alarms)],
+                                 **sampler.flow(sampler.parse_metrics(metrics(10, 10, 0, 10)),
+                                                sampler.parse_metrics(metrics(11, 11, 0, 15)))))
+                    return u.health(health, folder, 1, 10, 0, waiting=waiting)
+
+                case = self
+
+                class Fake:
+                    def request(self, method, path, **kwargs):
+                        case.assertEqual(method, 'GET')
+                        kwargs['guard']()
+                        trace.append(path)
+                        deadlines.append(kwargs['deadline'])
+                        if '?coordinate_index=' in path:
+                            return dict(run_id='fixture', index=0, coordinate=coordinate(),
+                                        artifact_sha256='a' * 64,
+                                        receipt=dict(run_id='fixture', coordinate=coordinate(),
+                                                     manifest_sha256='a' * 64, projection='applied', error=None),
+                                        settlement=dict(manifest_sha256='a' * 64, result='settled'))
+                        if len(trace) == 2:
+                            status.update(applying=False, application_result={'application': 'interrupted'})
+                            observation.update(status)
+                        if len(trace) == 3 and not persistent:
+                            status.update(application_result={'application': 'complete'},
+                                          applied_count=1, settled_count=1, unsettled_count=0)
+                            # The sampler may still hold the torn snapshot while
+                            # fresh authenticated run/coordinate GETs are complete.
+                        return dict(status)
+
+                runner = u.Runner(folder / 'state.json', dict(family='reimport', batches=[batch]),
+                                  Fake(), guard, poll=0)
+                runner.event('apply', batch=0, run_id='fixture')
+                if persistent:
+                    with self.assertRaisesRegex(u.Stop, 'application not fully settled'):
+                        runner.run()
+                    self.assertFalse(runner.state['batches'][0].get('processed', False))
+                    self.assertEqual(len(trace), 3)
+                else:
+                    runner.run()
+                    self.assertTrue(runner.state['batches'][0]['settled'])
+                    self.assertEqual(runner.state['summary']['applied_count'], 1)
+                    self.assertEqual(len(trace), 4)
+                    self.assertTrue(trace[-1].endswith('?coordinate_index=0'))
+                self.assertEqual(len(set(deadlines)), 1)
+                # Neither a recheck nor its success authorizes another POST.
+                with self.assertRaises(u.Stop):
+                    runner.action(0, 'apply', dict(run_id='fixture', artifact_sha256='a' * 64, coordinates=[]))
+                self.assertEqual(len(trace), 3 if persistent else 4)
+
 
 if __name__ == '__main__':
     unittest.main()
