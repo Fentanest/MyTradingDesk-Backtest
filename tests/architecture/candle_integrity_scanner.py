@@ -3,7 +3,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/scan-candle-integrity.py"
@@ -55,7 +58,7 @@ def test_scanner_recurses_new_asset_families_and_classifies_required_failures(tm
     bad.write_text(
         "86400,10,12,9,11,0\n"
         "172800,-10,12,9,11,0\n"
-        "259200,11,10,9,11,0\n"
+        "259200,11,10,9,11,1\n"
         "345600,10,12,9,11,-1\n"
         "259200,10,12,9,11,0\n",
         encoding="utf-8",
@@ -70,6 +73,52 @@ def test_scanner_recurses_new_asset_families_and_classifies_required_failures(tm
         "timestamp_not_strictly_increasing": 1,
     }
     assert set(report["by_family"]) == {"equity"}
+
+    # Reuse P8-ZEROVOL-ACCEPT's two counterexamples across direct store consumers.
+    consumers = {}
+    for name, filename in (
+        ("candle_csv_validation", "candle_csv_validation.py"),
+        ("monitor_candle_store_quality", "monitor-candle-store-quality.py"),
+    ):
+        spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / filename)
+        assert spec and spec.loader
+        consumer = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = consumer
+        spec.loader.exec_module(consumer)
+        consumers[name] = consumer
+    validator = consumers["candle_csv_validation"]
+    monitor = consumers["monitor_candle_store_quality"]
+    zero_store = tmp_path / "zerovol"
+    zero_path = zero_store / "equity/krx/D/0000Y0.csv"
+    zero_path.parent.mkdir(parents=True)
+    ts = int(datetime(2026, 10, 16, tzinfo=timezone.utc).timestamp())
+    for volume in (0, 1):
+        raw = f"{ts},102235,102235,102235,102250,{volume}"
+        zero_path.write_text(raw + "\n", encoding="utf-8")
+        scanned = module.scan(zero_store, 20, workers=1)
+        assert scanned["scanned_files"] == 1
+        assert scanned["anomaly_rows"] == volume
+        assert scanned["by_reason"] == ({"ohlc_outside_range": 1} if volume else {})
+        quality = monitor.scan(zero_store / "equity")
+        assert quality["counts"]["rows"] == 1
+        assert quality["status"] == ("review" if volume else "healthy")
+        assert quality["counts"].get("date_bar_ohlc_envelope_candidate", 0) == volume
+        if volume:
+            with pytest.raises(validator.LocalStoreDataError) as rejected:
+                validator.parse_candle_row(
+                    raw, origin="local_store", error_type=validator.LocalStoreDataError
+                )
+            assert rejected.value.detail == "close_outside_low_high"
+        else:
+            accepted = validator.parse_candle_row(
+                raw, origin="local_store", error_type=validator.LocalStoreDataError
+            )
+            assert accepted.values == (ts, 102235, 102235, 102235, 102250, 0)
+            assert accepted.raw == raw
+    contract = json.loads(
+        (ROOT / "apps/open-trading-api/contracts/historical-candle-contract.json").read_text()
+    )
+    assert "volume_positive_implies_low_le_open_and_close_le_high" in contract["row"]["integrity"]
 
 
 def test_scanner_exclusions_are_narrow_and_quarantine_requires_a_reason(tmp_path: Path):
@@ -271,7 +320,7 @@ def test_repair_uses_paired_venue_and_checked_g3204_without_price_coercion(tmp_p
         path.parent.mkdir(parents=True, exist_ok=True)
     krx.write_text("86400,-10,12,9,11,0\n172800,11,13,10,12,1\n", encoding="utf-8")
     nxt.write_text("86400,10,12,9,11,0\n172800,11,13,10,12,1\n", encoding="utf-8")
-    us.write_text("86400,20,19,18,19,0\n172800,21,22,20,21,1\n", encoding="utf-8")
+    us.write_text("86400,20,19,18,19,1\n172800,21,22,20,21,1\n", encoding="utf-8")
     before = scanner.scan(tmp_path, 20, workers=1)
     scan_report = tmp_path / "before.json"
     scan_report.write_text(json.dumps(before), encoding="utf-8")

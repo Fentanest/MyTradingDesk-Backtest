@@ -273,7 +273,7 @@ def parse_candle_row(
         detail = "close_outside_low_high"
     else:
         detail = ""
-    if detail:
+    if volume_decimal > 0 and detail:
         _raise(
             error_type,
             origin=origin,

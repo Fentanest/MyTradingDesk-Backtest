@@ -112,7 +112,7 @@ def _reason(
         return "nonfinite_volume", timestamp
     if volume < 0:
         return "negative_volume", timestamp
-    if low > min(open_value, close) or max(open_value, close) > high:
+    if volume > 0 and (low > min(open_value, close) or max(open_value, close) > high):
         return "ohlc_outside_range", timestamp
     if period == "D" and timestamp % 86_400 != 0:
         return "daily_stamp_not_utc_midnight", timestamp

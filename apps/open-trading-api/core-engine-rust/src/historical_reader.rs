@@ -890,7 +890,9 @@ fn parse_row(line: &str) -> Result<Candle, String> {
     if candle.volume < 0.0 {
         return Err("negative_volume".to_string());
     }
-    if candle.low > candle.open.min(candle.close) || candle.open.max(candle.close) > candle.high {
+    if candle.volume > 0.0
+        && (candle.low > candle.open.min(candle.close) || candle.open.max(candle.close) > candle.high)
+    {
         return Err("ohlc_outside_range".to_string());
     }
     Ok(candle)
@@ -1019,12 +1021,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let path = key().store_path(&root.to_string_lossy()).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "100,10,9,8,9,0\n").unwrap();
+        std::fs::write(&path, "100,10,9,8,9,1\n").unwrap();
         let sink = RecordingSink::default();
         let result = read_required(&root.to_string_lossy(), key(), None, None, &sink);
         assert!(matches!(
             result,
             Err(HistoricalReadError::InvalidStore { .. })
+        ));
+        assert!(sink.0.lock().unwrap().is_empty());
+        // P8-ZEROVOL-ACCEPT: replay the same 0000Y0 V0/V1 counterexamples.
+        let mut zero_key = key();
+        zero_key.symbol = "0000Y0".into();
+        let zero_path = zero_key.store_path(&root.to_string_lossy()).unwrap();
+        let ts = chrono::NaiveDate::from_ymd_opt(2026, 10, 16)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        std::fs::write(&zero_path, format!("{ts},102235,102235,102235,102250,0\n")).unwrap();
+        assert_eq!(
+            read_required(&root.to_string_lossy(), zero_key.clone(), None, None, &sink).unwrap(),
+            vec![Candle::new(ts, 102235.0, 102235.0, 102235.0, 102250.0, 0.0)]
+        );
+        std::fs::write(&zero_path, format!("{ts},102235,102235,102235,102250,1\n")).unwrap();
+        assert!(matches!(
+            read_required(&root.to_string_lossy(), zero_key, None, None, &sink),
+            Err(HistoricalReadError::InvalidStore { reason, .. }) if reason == "ohlc_outside_range"
         ));
         assert!(sink.0.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);

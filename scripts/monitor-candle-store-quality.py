@@ -146,10 +146,10 @@ def scan(root: Path, sample_limit: int = 100) -> dict[str, Any]:
                         if is_intraday
                         else "date_bar_zero_price_candidate"
                     )
-                elif high < max(open_, close, low) or low > min(open_, close, high):
+                elif volume > 0 and (high < max(open_, close, low) or low > min(open_, close, high)):
                     # Adjusted historical date bars can mix adjustment axes;
                     # keep those in the lifecycle review lane. Intraday OHLC
-                    # outside its own envelope is always structurally invalid.
+                    # with positive volume outside its envelope is structurally invalid.
                     reason = (
                         "ohlc_envelope"
                         if is_intraday

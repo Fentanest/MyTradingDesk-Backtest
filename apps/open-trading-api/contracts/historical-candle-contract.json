@@ -25,7 +25,7 @@
       "ts_strictly_increasing",
       "prices_finite_and_positive",
       "volume_finite_and_nonnegative",
-      "low_le_open_and_close_le_high"
+      "volume_positive_implies_low_le_open_and_close_le_high"
     ],
     "legacy_columns": [
       "ts",

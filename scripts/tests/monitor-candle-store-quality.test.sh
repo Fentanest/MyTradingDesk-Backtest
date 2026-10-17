@@ -33,7 +33,7 @@ test "$(wc -l < "$work/audit.jsonl")" -eq 2
 rm "$work/store/krx/D/bad.csv"
 printf '%s\n' \
   '3,0,0,0,0,0' \
-  '4,10,10,10,11,0' > "$work/store/krx/D/date-review.csv"
+  '4,10,10,10,11,1' > "$work/store/krx/D/date-review.csv"
 python3 "$repo_root/scripts/monitor-candle-store-quality.py" \
   --store "$work/store" --output "$work/out.json" --journal "$work/audit.jsonl" --fail-on-alert
 jq -e '.status == "review" and .structural_alerts == 0 and .coverage_gap_candidates == 1 and .counts.date_bar_zero_price_candidate == 1 and .counts.date_bar_ohlc_envelope_candidate == 1 and .coverage_candidates_are_not_automatic_corruption == true' "$work/out.json" >/dev/null
