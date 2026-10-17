@@ -149,7 +149,7 @@ class HTTP:
             raise Stop("invalid HTTP JSON; outcome unknown") from None
 
 
-def health(path, disk, minimum, max_rps, max_error_rate):
+def health(path, disk, minimum, max_rps, max_error_rate, waiting=False):
     sample = json.loads(Path(path).read_text())
     age = time.time() - sample["observed_unix"]
     if not 0 <= age <= 60:
@@ -165,12 +165,23 @@ def health(path, disk, minimum, max_rps, max_error_rate):
             and 0 < sample.get("interval_seconds", 0) <= 60
             and sample.get("counters", {}).get("inflight") == 0
             and sample.get("alarm") == ["no_completed_requests"])
-    if not 0 <= sample["error_rate"] <= max_error_rate and not idle:
+    alarms = sample.get("alarm", [])
+    # Only GET polling may wait on these verified, still-unknown observations.
+    pending = (waiting and bool(alarms)
+               and set(alarms) <= {"no_completed_requests", "artifact_pending"}
+               and sample.get("flow_scope") == "gateway_kis_business_http_do"
+               and 0 < sample.get("interval_seconds", 0) <= 60
+               and type(sample.get("attempts_delta")) is int and sample["attempts_delta"] >= 0
+               and (0 <= sample["error_rate"] <= max_error_rate
+                    or (sample["error_rate"] == -1 and sample.get("completed_delta") == 0
+                        and "no_completed_requests" in alarms)))
+    if not 0 <= sample["error_rate"] <= max_error_rate and not idle and not pending:
         raise Stop("provider error-rate threshold exceeded")
-    if (sample.get("alarm") and not idle) or sample.get("calendar_ready") is not True:
+    if (alarms and not idle and not pending) or sample.get("calendar_ready") is not True:
         raise Stop("provider/binding/calendar alarm")
     if shutil.disk_usage(disk).free < minimum:
         raise Stop("disk reserve exhausted")
+    return idle or not pending
 
 
 def recovered_reset_application(status, batch):
@@ -297,8 +308,10 @@ class Runner:
         deadline = time.monotonic() + self.timeout
         previous = None
         while time.monotonic() < deadline:
-            self.guard()
+            ready = self.guard(waiting=True)
             status = self.get(batch)
+            if status.get("run_id") != batch["run_id"]:
+                raise Stop("run identity changed")
             calls = status.get("calls")
             self.event("observation", run_id=batch["run_id"], calls=calls,
                        delta_calls=None if previous is None or calls is None else calls - previous,
@@ -311,7 +324,10 @@ class Runner:
                 raise Stop(phase + " failed/interrupted; acknowledgement requires separate diagnosis")
             live = status.get("inspecting", False) if phase == "inspection" else status.get("applying", False)
             if value == "complete" and not live:
-                return status
+                if not re.fullmatch(r"[a-f0-9]{64}", status.get("artifact_sha256") or ""):
+                    raise Stop("missing artifact hash")
+                if ready is not False:
+                    return status
             time.sleep(self.poll)
         raise Stop("poll deadline; task may still be running, no cancellation asserted")
 
@@ -321,8 +337,8 @@ class Runner:
             p = self.state["pending"]
             self.action(p["batch"], p["action"], p["intent"])
         for i, batch in enumerate(self.state["batches"]):
-            self.guard()
-            if batch.get("settled"):
+            if batch.get("settled") or batch.get("processed"):
+                self.guard()
                 self.verify_settlement(batch, self.get(batch))
                 continue
             if "run_id" not in batch:
@@ -345,12 +361,24 @@ class Runner:
                 if self.family == "period-reset":
                     break
                 details = [self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"] + "?coordinate_index=" + str(j)) for j in range(len(batch["coordinates"]))]
-                if all(d.get("eligible") is True and d.get("candidate", {}).get("termination") == "range_complete" for d in details):
-                    break
                 if any(d.get("candidate", {}).get("termination") not in ("range_complete", "runtime_window_elapsed") for d in details):
                     raise Stop("ineligible/unsupported/cap/no-progress/provider contract failure")
-                if any(d.get("candidate", {}).get("termination") == "range_complete" and not d.get("eligible") for d in details):
-                    raise Stop("existing/target dates missing or integrity failure")
+                excluded = []
+                for j, detail in enumerate(details):
+                    if detail.get("candidate", {}).get("termination") == "range_complete" and not detail.get("eligible"):
+                        if detail.get("failure_summary") != ["candidate_integrity_or_proof_failed"]:
+                            raise Stop("existing/target dates missing or integrity failure")
+                        if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
+                                or detail.get("coordinate") != batch["coordinates"][j]
+                                or detail.get("artifact_sha256") != status.get("artifact_sha256")):
+                            raise Stop("excluded coordinate artifact mismatch")
+                        excluded.append(dict(index=j, coordinate=detail["coordinate"],
+                                             reason=detail["failure_summary"][0], run_id=batch["run_id"],
+                                             artifact_sha256=detail["artifact_sha256"]))
+                batch["excluded_provider_integrity"] = excluded
+                self.persist()
+                if all(d.get("candidate", {}).get("termination") == "range_complete" for d in details):
+                    break
                 if not status.get("remaining_calls"):
                     raise Stop("lifetime call cap exhausted")
                 self.action(i, "inspect", dict(run_id=batch["run_id"], artifact_sha256="", coordinates=[]))
@@ -364,26 +392,35 @@ class Runner:
             self.persist()
             self.action(i, "apply", dict(run_id=batch["run_id"], artifact_sha256=artifact, coordinates=[]))
             self.verify_settlement(batch, self.wait(batch, "application"))
+        self.state["summary"] = dict(
+            applied_count=sum(b.get("applied_count", 0) for b in self.state["batches"]),
+            incomplete_count=sum(len(b.get("excluded_provider_integrity", [])) for b in self.state["batches"]))
+        self.persist()
 
     def verify_settlement(self, batch, status):
         count = len(batch["coordinates"])
+        excluded = batch.get("excluded_provider_integrity", []) if self.family == "reimport" else []
+        applied_count = count - len(excluded)
         historical = self.family == "period-reset" and recovered_reset_application(status, batch)
         if (count == 0 or not batch.get("run_id") or status.get("run_id") != batch["run_id"]
                 or any(type(status.get(k)) is not int for k in ("coordinate_count", "settled_count", "unsettled_count"))
-                or status.get("coordinate_count") != count or status.get("settled_count") != count
+                or status.get("coordinate_count") != count or status.get("settled_count") != applied_count
                 or status.get("unsettled_count") != 0 or status.get("failed_count", 0) != 0
                 or (status.get("application_result", {}).get("application") != "complete" and not historical)
                 or status.get("applying") is not False):
             raise Stop("application not fully settled")
-        if self.family == "reimport" and status.get("applied_count") != count:
+        if self.family == "reimport" and status.get("applied_count") != applied_count:
             raise Stop("reimport skipped or unapplied coordinates")
         artifact = batch.get("artifact_sha256")
         if (not isinstance(artifact, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact)
-                or status.get("artifact_sha256") != artifact):
+                or status.get("artifact_sha256") != artifact
+                or any(e["artifact_sha256"] != artifact or e["run_id"] != batch["run_id"] for e in excluded)):
             raise Stop("settlement artifact mismatch")
-        batch.update(settled=True, artifact_sha256=status["artifact_sha256"])
+        batch.update(settled=not excluded, processed=True, applied_count=status.get("applied_count", 0),
+                     artifact_sha256=status["artifact_sha256"])
         history = dict(historical_application_result=dict(status["application_result"])) if historical else {}
-        self.event("settled", run_id=batch["run_id"], count=count, **history)
+        self.event("incomplete" if excluded else "settled", run_id=batch["run_id"],
+                   count=applied_count, incomplete_count=len(excluded), **history)
 
     def receive(self):
         if self.family != "period-reset":
@@ -461,10 +498,12 @@ def main():
     with state.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         gateway = HTTP(args.gateway, args.auth_config)
-        guard = lambda: health(args.health_file, args.disk_path, args.min_free_bytes, args.max_rps, args.max_error_rate)
+        guard = lambda waiting=False: health(args.health_file, args.disk_path, args.min_free_bytes, args.max_rps, args.max_error_rate, waiting=waiting)
         runner = Runner(state, planned, gateway, guard)
-        guard()
-        if args.phase == "run": runner.run()
+        if args.phase != "run": guard()
+        if args.phase == "run":
+            runner.run()
+            print(json.dumps(runner.state["summary"]))
         elif args.phase == "receive": runner.receive()
         elif args.phase in ("release", "cleanup"): runner.release(args.phase == "cleanup")
         else:

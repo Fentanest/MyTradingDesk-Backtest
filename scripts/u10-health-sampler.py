@@ -183,7 +183,12 @@ def run_alarms(status, batch, family):
                 reasons.append(phase + "_failed")
     artifact = status.get("artifact_sha256")
     if not isinstance(artifact, str) or not re.fullmatch(r"[a-f0-9]{64}", artifact):
-        reasons.append("artifact_unavailable")
+        pending = (family == "reimport" and not reasons and artifact is None
+                   and not batch.get("artifact_sha256") and status.get("inspecting") is True
+                   and status.get("applying") is False
+                   and (status.get("inspection_result") or {}).get("inspection") != "complete"
+                   and not status.get("application_result"))
+        reasons.append("artifact_pending" if pending else "artifact_unavailable")
     elif batch.get("artifact_sha256") and artifact != batch["artifact_sha256"]:
         reasons.append("artifact_changed")
     return reasons

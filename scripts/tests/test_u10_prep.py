@@ -99,7 +99,7 @@ class U10PrepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, server(status_override=status) as (base, trace, _):
             runner = u.Runner(Path(directory)/'state.json',
                               u.plan(dict(family='period-reset', coordinates=[coordinate])),
-                              u.HTTP(base, None), lambda:None, action_interval=0)
+                              u.HTTP(base, None), lambda **_:None, action_interval=0)
             batch = runner.state['batches'][0]
             batch.update(run_id=status['run_id'], artifact_sha256=status['artifact_sha256'])
             runner.persist()
@@ -121,7 +121,7 @@ class U10PrepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
             path = Path(directory)/'state.json'
             planned = u.plan(dict(family='period-reset', coordinates=coordinates))
-            runner = u.Runner(path, planned, u.HTTP(base, None), lambda:None, poll=0, action_interval=0)
+            runner = u.Runner(path, planned, u.HTTP(base, None), lambda **_:None, poll=0, action_interval=0)
             runner.run()
             runner.receive()
             bodies = [b for _, p, b in trace if p.endswith('/registrations')]
@@ -132,13 +132,13 @@ class U10PrepTests(unittest.TestCase):
                      required_start_ts=1735689600, required_end_ts=1788220800),
             ])
             self.assertEqual(json.loads(path.read_text())['required_ranges'], planned['required_ranges'])
-            runner = u.Runner(path, planned, u.HTTP(base, None), lambda:None, action_interval=0)
+            runner = u.Runner(path, planned, u.HTTP(base, None), lambda **_:None, action_interval=0)
             runner.receive()
             self.assertEqual(sum(p.endswith('/registrations') for _, p, _ in trace), 2)
             changed = u.plan(dict(family='period-reset', coordinates=[
                 coordinates[0] | dict(target='20260928'), coordinates[1]]))
             with self.assertRaisesRegex(u.Stop, 'fixed plan changed'):
-                u.Runner(path, changed, u.HTTP(base, None), lambda:None)
+                u.Runner(path, changed, u.HTTP(base, None), lambda **_:None)
             # Reset intent is still the existing exact list of paths.
             inspect = next(b for _, p, b in trace if p.endswith('/inspect'))
             self.assertEqual(inspect['intent']['coordinates'], [c['coordinate'] for c in coordinates])
@@ -153,7 +153,7 @@ class U10PrepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
             runner = u.Runner(Path(directory)/'state.json',
                               u.plan(dict(family='period-reset', coordinates=[c])),
-                              u.HTTP(base, None), lambda:None)
+                              u.HTTP(base, None), lambda **_:None)
             with self.assertRaisesRegex(u.Stop, 'approved start/target'):
                 runner.receive()
             self.assertEqual(trace, [])
@@ -163,7 +163,7 @@ class U10PrepTests(unittest.TestCase):
             source, state = Path(directory)/'input.json', Path(directory)/'state.json'
             source.write_text(json.dumps(dict(family='reimport', coordinates=[coordinate()])))
             planned = u.plan(json.loads(source.read_text()))
-            runner = u.Runner(state, planned, u.HTTP(base, None), lambda:None)
+            runner = u.Runner(state, planned, u.HTTP(base, None), lambda **_:None)
             runner.collector('drain')
             args = ['u10-prep.py', 'resume', '--input', str(source), '--state', str(state),
                     '--gateway', base, '--auth-config', str(Path(directory)/'auth'), '--execute',
@@ -172,7 +172,7 @@ class U10PrepTests(unittest.TestCase):
             Path(args[args.index('--auth-config')+1]).touch(mode=0o600)
             for failed in (False, True):
                 if failed:
-                    runner = u.Runner(state, planned, u.HTTP(base, None), lambda:None)
+                    runner = u.Runner(state, planned, u.HTTP(base, None), lambda **_:None)
                     runner.collector('drain')
                     runner.state['batches'][0].update(run_id='failed-run', settled=False)
                     runner.state['pending'] = dict(action='apply', batch=0, intent={'run_id':'failed-run'})
@@ -227,7 +227,7 @@ class U10PrepTests(unittest.TestCase):
             self.assertEqual(trace, [])
             self.assertFalse(state.exists())
             http = u.HTTP(base, None)
-            runner = u.Runner(state, u.plan(json.loads(source.read_text()), trial=True), http, lambda:None, action_interval=0)
+            runner = u.Runner(state, u.plan(json.loads(source.read_text()), trial=True), http, lambda **_:None, action_interval=0)
             self.assertTrue(runner.collector('drain')['drained'])
             self.assertFalse(runner.collector('resume')['paused'])
             self.assertTrue(all(path.startswith('/api/system/ops/') for _,path,_ in trace))
@@ -237,11 +237,11 @@ class U10PrepTests(unittest.TestCase):
             path = Path(directory)/'state.json'
             planned = u.plan(dict(family='reimport', coordinates=[coordinate()]), trial=True)
             http = u.HTTP(base, None)
-            runner = u.Runner(path, planned, http, lambda: None, poll=0, action_interval=0)
+            runner = u.Runner(path, planned, http, lambda **_: None, poll=0, action_interval=0)
             with self.assertRaises(u.Stop): runner.run()
             pending = json.loads(path.read_text())['pending']
             self.assertEqual(pending['action'], 'apply')
-            runner = u.Runner(path, planned, http, lambda: None, poll=0, action_interval=0)
+            runner = u.Runner(path, planned, http, lambda **_: None, poll=0, action_interval=0)
             runner.run()
             self.assertTrue(runner.state['batches'][0]['settled'])
             self.assertEqual(deliveries[pending['binding']['idempotency_key']], 2)
@@ -255,7 +255,7 @@ class U10PrepTests(unittest.TestCase):
     def test_provider_cap_blocks_apply_and_next_run(self):
         with tempfile.TemporaryDirectory() as directory, server(eligible=False) as (base, trace, _):
             http = u.HTTP(base, None)
-            runner = u.Runner(Path(directory)/'state.json', u.plan(dict(family='reimport', coordinates=[coordinate()])), http, lambda:None, poll=0, action_interval=0)
+            runner = u.Runner(Path(directory)/'state.json', u.plan(dict(family='reimport', coordinates=[coordinate()])), http, lambda **_:None, poll=0, action_interval=0)
             with self.assertRaises(u.Stop): runner.run()
             self.assertFalse(any(p.endswith('/apply') for _,p,_ in trace))
 

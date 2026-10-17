@@ -119,7 +119,7 @@ class HealthSamplerTests(unittest.TestCase):
             observer = Observer()
             previous = sampler.parse_metrics(metrics(10, 10, 0, 10))
             execution = runner.Runner(folder/"runner.json", runner.plan(document), runner.HTTP(base, None),
-                lambda: runner.health(health, folder, 1, 100, 0), poll=0, action_interval=0)
+                lambda **kw: runner.health(health, folder, 1, 100, 0, **kw), poll=0, action_interval=0)
             for uptime, action in ((15, execution.run), (20, execution.resume)):
                 observer.uptime = uptime
                 sample, previous = sampler.observe(observer, previous, source, state)
