@@ -2590,9 +2590,7 @@ fn parse_series_line(line: &str, key: &SeriesKey) -> Result<Option<(String, f64,
         || high <= 0.0
         || low <= 0.0
         || close <= 0.0
-        || high < open.max(close)
-        || low > open.min(close)
-        || high < low
+        || (volume > 0.0 && (high < open.max(close) || low > open.min(close) || high < low))
     {
         return Err(anyhow!("invalid candle OHLC for {}", key.symbol));
     }
@@ -4135,6 +4133,24 @@ mod tests {
     #[test]
     fn series_reconcile_separates_complete_retry_partial_and_daily_no_trade() {
         let root = temp_root("series");
+        // P8-ZEROVOL-ACCEPT: the store recheck uses the same V0/V1 counterexamples.
+        let zero_key = series_key_from_path(
+            &root,
+            &root.join("candle-store/krx/D/0000Y0.csv"),
+        )
+        .unwrap();
+        let ts = day_ts("20261016");
+        let zero_line = format!("{ts},102235,102235,102235,102250,0");
+        assert_eq!(
+            parse_series_line(&zero_line, &zero_key).unwrap().unwrap(),
+            ("20261016".into(), 0.0, sha256_hex(zero_line.as_bytes()))
+        );
+        assert_eq!(
+            parse_series_line(&format!("{ts},102235,102235,102235,102250,1"), &zero_key)
+                .unwrap_err()
+                .to_string(),
+            "invalid candle OHLC for 0000Y0"
+        );
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_catalogs(&root);
         let calendar = MarketCalendarLedger {

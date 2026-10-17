@@ -1,7 +1,9 @@
 //! Candle ingestion integrity boundary shared by every OHLCV writer (Track E-DQ).
 //!
 //! A batch is accepted only when every row has finite positive prices,
-//! non-negative finite volume, `low <= min(open, close) <= max(open, close) <= high`,
+//! non-negative finite volume, and (only for positive volume)
+//! `low <= min(open, close) <= max(open, close) <= high`,
+//! preserving zero-volume provider prices without correction,
 //! and strictly increasing source timestamps. Rejection is typed and the whole
 //! batch is recorded under `_quarantine/rejected-writes` before the caller can
 //! touch the canonical CSV. Partial-row salvage inside a writer was rejected:
@@ -161,7 +163,9 @@ pub fn violations(rows: &[Candle]) -> Vec<CandleViolation> {
             Some(ViolationKind::NonfiniteVolume)
         } else if row.volume < 0.0 {
             Some(ViolationKind::NegativeVolume)
-        } else if row.low > row.open.min(row.close) || row.open.max(row.close) > row.high {
+        } else if row.volume > 0.0
+            && (row.low > row.open.min(row.close) || row.open.max(row.close) > row.high)
+        {
             Some(ViolationKind::OhlcOutsideRange)
         } else {
             None
@@ -372,6 +376,57 @@ mod tests {
         Candle::new(ts, 10.0, 12.0, 9.0, 11.0, 3.0)
     }
 
+    #[tokio::test]
+    async fn zerovol_0000y0_is_stored_unchanged() {
+        let dir = std::env::temp_dir().join(format!("zerovol-accept-{}", std::process::id()));
+        let root = dir.to_string_lossy().to_string();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let ts = chrono::NaiveDate::from_ymd_opt(2026, 10, 16)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let row = Candle::new(ts, 102235.0, 102235.0, 102235.0, 102250.0, 0.0);
+        assert!(violations(&[row]).is_empty());
+        assert_eq!(
+            crate::candle_store::merge_write(&root, "krx", "D", "0000Y0", &[row])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::candle_store::read_candles(&root, "krx", "D", "0000Y0"),
+            vec![row]
+        );
+        assert!(!dir.join("candle-store/_quarantine/rejected-writes").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zerovol_positive_volume_range_violation_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("zerovol-reject-{}", std::process::id()));
+        let root = dir.to_string_lossy().to_string();
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let ts = chrono::NaiveDate::from_ymd_opt(2026, 10, 16)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp();
+        let row = Candle::new(ts, 102235.0, 102235.0, 102235.0, 102250.0, 1.0);
+        assert_eq!(violations(&[row])[0].kind, ViolationKind::OhlcOutsideRange);
+        let error = crate::candle_store::merge_write(&root, "krx", "D", "0000Y0", &[row])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<IntegrityError>(),
+            Some(IntegrityError::Rejected { .. })
+        ));
+        assert!(!dir.join("candle-store/krx/D/0000Y0.csv").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn contract_detects_each_required_violation() {
         let rows = [
@@ -379,7 +434,7 @@ mod tests {
             valid(1),
             Candle::new(3, -1.0, 2.0, 1.0, 1.0, 0.0),
             Candle::new(4, 1.0, 1.0, 1.0, 1.0, -1.0),
-            Candle::new(5, 3.0, 2.0, 1.0, 1.5, 0.0),
+            Candle::new(5, 3.0, 2.0, 1.0, 1.5, 1.0),
         ];
         assert_eq!(
             violations(&rows)
@@ -403,7 +458,7 @@ mod tests {
             &root.to_string_lossy(),
             "equity/krx/D/005930",
             "fixture",
-            &[Candle::new(1, 10.0, 9.0, 8.0, 9.0, 0.0)],
+            &[Candle::new(1, 10.0, 9.0, 8.0, 9.0, 1.0)],
         );
         let IntegrityError::Rejected { quarantine, .. } = result.unwrap_err() else {
             panic!("expected typed rejection");
@@ -458,9 +513,9 @@ mod tests {
         let ts = 1_700_000_000;
         let close = 1_000.0;
         let epsilon = close * 0.0005;
-        let boundary = Candle::new(ts, 1_001.0, 1_002.0, close + epsilon, close, 0.0);
-        let exceeded = Candle::new(ts, 1_001.0, 1_002.0, close + epsilon + 0.01, close, 0.0);
-        let open_invalid = Candle::new(ts, 1_003.0, 1_002.0, close, 1_001.0, 0.0);
+        let boundary = Candle::new(ts, 1_001.0, 1_002.0, close + epsilon, close, 1.0);
+        let exceeded = Candle::new(ts, 1_001.0, 1_002.0, close + epsilon + 0.01, close, 1.0);
+        let open_invalid = Candle::new(ts, 1_003.0, 1_002.0, close, 1_001.0, 1.0);
         let evidence = BTreeSet::from([ts]);
 
         assert!(violations_with_index_us_evidence(
