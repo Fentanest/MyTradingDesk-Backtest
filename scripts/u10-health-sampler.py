@@ -80,8 +80,8 @@ def flow(previous, current):
     delta = {k: current[k] - previous[k] for k in keys}
     if any(v < 0 for v in delta.values()):
         raise Unavailable("counter_decreased")
-    # A pre-existing non-hardened Do could still redirect/retry in this window.
-    if delta["unbounded_attempts_total"] or (previous["inflight"] and previous["unbounded_attempts_total"]):
+    # The counter is lifetime history; total inflight cannot identify its scope.
+    if delta["unbounded_attempts_total"] > 0:
         raise Unavailable("physical_send_scope_unverified")
     completed = sum(delta[k] for k in RESULTS)
     # Only reached after two complete, same-generation metrics observations.
@@ -214,6 +214,13 @@ def run_alarms(status, batch, family):
         reasons.append("artifact_pending" if pending else "artifact_unavailable")
     elif batch.get("artifact_sha256") and artifact != batch["artifact_sha256"]:
         reasons.append("artifact_changed")
+    # Unsettled receipts are normal while the bound application is still live.
+    # Keep them blocking for new actions; only GET polling may wait for settlement.
+    if (reasons == ["unsettled_count"] and batch.get("artifact_sha256") == artifact
+            and status.get("applying") is True
+            and (status.get("application_result") or {}).get("application") == "applying"
+            and (status.get("inspection_result") or {}).get("inspection") == "complete"):
+        reasons = ["application_pending"]
     return reasons
 
 

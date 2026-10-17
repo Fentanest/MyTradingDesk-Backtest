@@ -191,7 +191,7 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
                             for f in failures))
     # Only GET polling may wait on these verified, still-unknown observations.
     pending = (waiting and bool(alarms)
-               and set(alarms) <= ({"no_completed_requests", "artifact_pending"}
+               and set(alarms) <= ({"no_completed_requests", "artifact_pending", "application_pending"}
                                    | ({"observation_temporarily_unavailable"} if observation_wait else set()))
                and sample.get("flow_scope") == "gateway_kis_business_http_do"
                and 0 < sample.get("interval_seconds", 0) <= 60
