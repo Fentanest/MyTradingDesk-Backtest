@@ -1,5 +1,6 @@
 //! KH-1: core-owned request windows and inner pages. A short daily suffix must
-//! walk its remaining prefix; no short page proves provider exhaustion. Raw responses are saved
+//! walk its remaining prefix unless calendar authority proves it closed;
+//! no short page proves provider exhaustion. Raw responses are saved
 //! before merge; pending commits replay without buying the page again.
 use super::*;
 use crate::candle_ingestion::{EndProof, ProviderProof};
@@ -137,6 +138,7 @@ impl Cursor {
         raw_count: usize,
         oldest: Option<i64>,
         retention: Option<(i64, &str)>,
+        prefix_closed: bool,
     ) -> &'static str {
         if let Some((floor, evidence)) = retention {
             if !evidence.is_empty() && self.inner_end < floor {
@@ -152,7 +154,7 @@ impl Cursor {
                 self.termination = Some(Termination::NoProgress);
                 return "no_progress: short daily page has no in-window rows";
             };
-            if oldest > self.window_start {
+            if oldest > self.window_start && !prefix_closed {
                 self.inner_end = oldest - self.unit;
                 return "inner_page: short daily suffix; prefix remains unverified";
             }
@@ -494,6 +496,26 @@ pub(super) fn prepare_page(
         .context("KIS page output2 missing")?
         .len();
     let mut rows = parse_task_rows(task, &payload, cursor)?;
+    // A short suffix alone cannot prove exhaustion (U10). Only the existing
+    // selected-venue calendar may retire its unreturned prefix without a probe.
+    // N1 listing_start_date is the first stored row, NOT a proven listing date.
+    let prefix_calendar = if task.period == "D" && count < cursor.page_size {
+        rows.first().filter(|r| r.ts > cursor.window_start).and_then(|oldest| {
+            use crate::candle_expectations::{DateRange, ExpectationEngine, PeriodOutcome};
+            let engine = ExpectationEngine::load(Path::new(proof_root), 0).ok()?;
+            match engine.expected_periods(
+                update_session(&task.venue), &task.venue, "D",
+                DateRange {
+                    start: DateTime::from_timestamp(cursor.window_start, 0)?.date_naive(),
+                    end: DateTime::from_timestamp(oldest.ts - cursor.unit, 0)?.date_naive(),
+                    as_of: Utc::now(),
+                },
+            ).ok()? {
+                PeriodOutcome::KnownClosed { calendar_proof } => Some(calendar_proof),
+                _ => None, // Open, missing or unverified dates retain U10's probe.
+            }
+        })
+    } else { None };
     let mut next = cursor.clone();
     // KH-0 measured roughly one year, not an exact per-symbol boundary. No
     // production retention proof is asserted from that approximate observation.
@@ -509,6 +531,7 @@ pub(super) fn prepare_page(
         if previous_date { 0 } else { count },
         rows.first().map(|r| r.ts),
         None,
+        prefix_calendar.is_some(),
     );
     let held = if task.period == "1m" {
         normalize_minute_storage(&mut rows, &task.venue)?
@@ -517,6 +540,8 @@ pub(super) fn prepare_page(
     let reason = if !held.is_empty() {
         format!("{reason}; label_unverified: 라벨 미확인 보류 {}/{}/{} date={} raw_ts={held:?}; P8 원문 대조 필요",
             task.venue, task.code, task.period, cursor.date(cursor.window_start))
+    } else if let Some(calendar) = prefix_calendar {
+        format!("{reason}; prefix verified closed: {}", serde_json::to_string(&calendar)?)
     } else { reason.to_string() };
     proof.cursor_after = serde_json::to_string(&next)?;
     proof.provider_message = reason.clone();
