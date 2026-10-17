@@ -2017,7 +2017,7 @@ mod tests {
         let unsafe_error = read("..").await.unwrap_err();
         assert_eq!(unsafe_error.0, StatusCode::BAD_REQUEST);
         assert_eq!(unsafe_error.1 .0["code"], "unsafe_component");
-        std::fs::write(&path, "100,10,9,8,9,0\n").unwrap();
+        std::fs::write(&path, "100,10,9,8,9,1\n").unwrap();
         let invalid = read("krx").await.unwrap_err();
         assert_eq!(invalid.0, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(invalid.1 .0["code"], "historical_read_failed");
