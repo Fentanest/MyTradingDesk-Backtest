@@ -52,6 +52,8 @@ python3 scripts/u10-prep.py <phase> --input <고정입력.json> --state <작업�
 
 인증 curl config는 인증 header만 담는 운영자 관리 파일이어야 한다(다른 URL, output, retry, redirect, trace 지시를 넣지 않는다). core는 기존 사설 경계에서만 접근하며 새 공개 포트를 열지 않는다. collector mutation의 operation_class는 ingestion_collectors_drain/resume, scope는 request_id=collectors 고정이다. core 내부 endpoint는 gateway가 전달하며 실행기가 직결해 인증을 우회하지 않는다. 설정 파일 내용/비밀값은 실행기가 출력하지 않는다. 오류 출력은 HTTP 상태나 고정 분류만 남긴다.
 
+읽기 GET(run 상태·좌표 상세·collector 상태)의 HTTP 503 또는 연결/읽기 시간 초과(curl 28)는 기존 poll deadline 안에서 최대 6회·10초 간격으로 재관측하며 매 시도 health 가드와 남은 요청 시간 한도를 적용한다(단독 GET/상세 묶음은 기존 runner timeout 사용); 미회복·다른 HTTP 오류·파싱/identity/artifact 불일치는 STOP이고 POST 재시도·신규 발주 가드·pending/idempotency 정산은 변경하지 않는다.
+
 `health-file`은 기존 운영 관측자가 원자적으로 갱신하는 입력이다:
 
 ```json

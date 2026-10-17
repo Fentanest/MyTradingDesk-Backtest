@@ -16,7 +16,7 @@ class FakeGateway:
         self.uptime = 10
         self.failure = None
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, **_):
         self.trace.append((method, path, body))
         if path.endswith('/collectors/status'):
             return dict(paused=True, drained=True)

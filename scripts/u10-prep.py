@@ -129,7 +129,7 @@ class HTTP:
         if config and (Path(config).stat().st_mode & 0o077):
             raise Stop("operator config must not be group/world readable")
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, *, deadline=None, guard=None):
         cmd = ["curl", "--disable"]
         if self.config:
             cmd += ["--config", self.config]
@@ -137,12 +137,29 @@ class HTTP:
                 "--url", self.base + path, "--write-out", "\n%{http_code}"]
         if body is not None:
             cmd += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
-        result = subprocess.run(cmd, input=encoded(body) if body is not None else None, text=True, capture_output=True)
-        if result.returncode:
-            raise Stop("HTTP transport outcome unknown; preserve pending action and replay same identity")
-        raw, status = result.stdout.rsplit("\n", 1)
-        if not 200 <= int(status) < 300:
-            raise Stop("HTTP status " + status + "; next action blocked")
+        # Only bounded read observations may retry. POST delivery and its
+        # pending/idempotency reconciliation remain single-attempt.
+        for attempt in range(7):
+            if method == "GET" and deadline is not None:
+                if guard is not None:
+                    guard()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise Stop("poll deadline; task may still be running, no cancellation asserted")
+                cmd[cmd.index("--max-time") + 1] = str(min(45, remaining))
+            result = subprocess.run(cmd, input=encoded(body) if body is not None else None, text=True, capture_output=True)
+            raw, status = ("", "000") if result.returncode else result.stdout.rsplit("\n", 1)
+            transient = result.returncode == 28 or (not result.returncode and status == "503")
+            if method == "GET" and deadline is not None and transient and attempt < 6:
+                time.sleep(min(10, max(0, deadline - time.monotonic())))
+                continue
+            if result.returncode:
+                raise Stop("HTTP transport outcome unknown; preserve pending action and replay same identity")
+            if not 200 <= int(status) < 300:
+                raise Stop("HTTP status " + status + "; next action blocked")
+            if method == "GET" and deadline is not None and time.monotonic() >= deadline:
+                raise Stop("poll deadline; task may still be running, no cancellation asserted")
+            break
         try:
             return json.loads(raw)
         except ValueError:
@@ -232,7 +249,8 @@ class Runner:
         self.persist()
 
     def drained(self):
-        status = self.gateway.request("GET", "/api/system/ops/candle-ingestion/collectors/status")
+        status = self.gateway.request("GET", "/api/system/ops/candle-ingestion/collectors/status",
+                                      deadline=time.monotonic() + self.timeout, guard=self.guard)
         if status.get("paused") is not True or status.get("drained") is not True:
             raise Stop("collectors not drained")
 
@@ -258,8 +276,10 @@ class Runner:
         self.event("collectors_" + action, status=response)
         return response
 
-    def get(self, batch):
-        return self.gateway.request("GET", "/api/system/ops/candle-ingestion/" + self.family + "/" + batch["run_id"])
+    def get(self, batch, deadline=None):
+        return self.gateway.request("GET", "/api/system/ops/candle-ingestion/" + self.family + "/" + batch["run_id"],
+                                    deadline=time.monotonic() + self.timeout if deadline is None else deadline,
+                                    guard=lambda: self.guard(waiting=True))
 
     def resume(self):
         # Resolve an interrupted drain delivery before opening the latch. Run
@@ -308,8 +328,9 @@ class Runner:
         deadline = time.monotonic() + self.timeout
         previous = None
         while time.monotonic() < deadline:
+            self.guard(waiting=True)
+            status = self.get(batch, deadline)
             ready = self.guard(waiting=True)
-            status = self.get(batch)
             if status.get("run_id") != batch["run_id"]:
                 raise Stop("run identity changed")
             calls = status.get("calls")
@@ -360,7 +381,9 @@ class Runner:
                     raise Stop("coordinate count mismatch")
                 if self.family == "period-reset":
                     break
-                details = [self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"] + "?coordinate_index=" + str(j)) for j in range(len(batch["coordinates"]))]
+                deadline = time.monotonic() + self.timeout
+                details = [self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"] + "?coordinate_index=" + str(j),
+                                                deadline=deadline, guard=lambda: self.guard(waiting=True)) for j in range(len(batch["coordinates"]))]
                 if any(d.get("candidate", {}).get("termination") not in ("range_complete", "runtime_window_elapsed") for d in details):
                     raise Stop("ineligible/unsupported/cap/no-progress/provider contract failure")
                 excluded = []
@@ -514,7 +537,8 @@ def main():
                 while not result.get("drained") and time.monotonic() < deadline:
                     guard()
                     time.sleep(5)
-                    result = gateway.request("GET", "/api/system/ops/candle-ingestion/collectors/status")
+                    result = gateway.request("GET", "/api/system/ops/candle-ingestion/collectors/status",
+                                             deadline=deadline, guard=guard)
                 if not result.get("drained"): raise Stop("drain deadline; latch remains closed")
                 runner.event("drained", status=result)
 
