@@ -892,10 +892,11 @@ pub(crate) async fn post_handler(
                         .starts_with("settlement-")))),
             "applied/attempted run cannot collect again"
         );
-        tokio::spawn(async move {
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let result = match collection_gate::maintenance(root.to_str().unwrap()) {
-                Ok(maintenance) => maintenance.scope(collect(&parent, &root, &gateway, &spec)).await,
+                Ok(maintenance) => runtime.block_on(maintenance.scope(collect(&parent, &root, &gateway, &spec))),
                 Err(e) => Err(e),
             };
             let outcome = match result {
