@@ -1435,7 +1435,8 @@ pub fn exchcd_for_symbol(data_root: &str, symbol: &str) -> Option<String> {
 /// - 이번에 안 보인 기존 종목은 **삭제가 아니라 `active=false`** (히스토리 보존)
 /// - `exchcd` 는 `normalize_exchcd` 로 정규화 — g3190 마스터
 ///   (`ls_overseas_symbols_US_0.json`)가 실측 `items: []` 로 비어 있어 쓸 수 없다
-/// - 기존 정본의 읽기/파싱 실패는 오류로 중단한다(부재만 첫 생성으로 허용).
+/// - 읽기/파싱 실패는 이번 refresh만 중단한다(부재만 첫 생성으로 허용).
+/// - 쓰기 실패는 경고 후 기존 목록으로 계속하며 빈 목록은 쓰지 않는다.
 pub fn refresh_universe_manifest(data_root: &str) -> Result<Vec<UsSymbol>> {
     let discovered: Vec<(String, String, &'static str)> = discover_from_watchlist(data_root)
         .into_iter()
@@ -1463,9 +1464,9 @@ fn merge_universe(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).context("us universe catalog read failed"),
     };
-    let had_symbols = !previous.is_empty();
     let mut existing: BTreeMap<String, UsSymbol> = previous
-        .into_iter()
+        .iter()
+        .cloned()
         .map(|s| (s.symbol.clone(), s))
         .collect();
     for s in existing.values_mut() {
@@ -1509,12 +1510,15 @@ fn merge_universe(
         }
     }
     let out: Vec<UsSymbol> = existing.into_values().collect();
-    anyhow::ensure!(
-        !out.is_empty() || !had_symbols,
-        "us universe: refusing to replace a nonempty catalog with an empty result"
-    );
+    if out.is_empty() {
+        tracing::warn!("us universe: skipping empty catalog write; retaining previous catalog");
+        return Ok(previous);
+    }
     let text = serde_json::to_string_pretty(&out)?;
-    crate::backfill_util::write_atomic(&path, &text)?;
+    if let Err(error) = crate::backfill_util::write_atomic(&path, &text) {
+        tracing::warn!("us universe: catalog write failed; retaining previous catalog: {error:#}");
+        return Ok(previous);
+    }
     Ok(out)
 }
 
@@ -3036,10 +3040,8 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
     let daily_symbols = match active_universe(&state.data_root) {
         Ok(symbols) => symbols,
         Err(error) => {
-            progress.running = false;
-            progress.stopped_because = format!("catalog_unavailable:{error:#}");
-            progress.finished_at = Some(Utc::now().to_rfc3339());
-            save_progress(&state.data_root, &progress);
+            // Keep the durable checkpoint eligible for startup resume.
+            tracing::warn!("us candle backfill: catalog unavailable; skipping this run: {error:#}");
             return;
         }
     };
@@ -4843,12 +4845,9 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32) {
         let universe = match refresh_universe_manifest(&state.data_root) {
             Ok(symbols) => symbols,
             Err(error) => {
-                st.running = false;
-                st.coverage_complete = false;
-                st.execution_settled = false;
-                st.stopped_because = format!("catalog_unavailable:{error:#}");
-                st.finished_at = Some(Utc::now().to_rfc3339());
-                save_update_state(&state.data_root, &st);
+                tracing::warn!(
+                    "us candle update: catalog unavailable; skipping this run: {error:#}"
+                );
                 update_metrics::early_exit("catalog_unavailable");
                 return;
             }
@@ -5822,10 +5821,7 @@ async fn run_deepen(
     let catalog = match catalog {
         Ok(symbols) => symbols,
         Err(error) => {
-            progress_before.running = false;
-            progress_before.stopped_because = format!("catalog_unavailable:{error:#}");
-            progress_before.finished_at = Some(Utc::now().to_rfc3339());
-            save_progress(&state.data_root, &progress_before);
+            tracing::warn!("us candle deepen: catalog unavailable; skipping this run: {error:#}");
             return;
         }
     };
@@ -7380,6 +7376,116 @@ mod tests {
         let error = merge_universe(&root, vec![("KO".into(), "NYS".into(), "feed")]).unwrap_err();
         assert!(error.to_string().contains("catalog parse failed"));
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn universe_manifest_backfill_write_failure_preserves_resume() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tmp_root("universe-backfill-resume");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        merge_universe(&root, vec![("AAPL".into(), "NAS".into(), "feed")]).unwrap();
+        let path = manifest_path(&root);
+        let original = std::fs::read(&path).unwrap();
+        let mut progress = UsProgress {
+            running: true,
+            periods: vec!["D".into()],
+            ..Default::default()
+        };
+        progress
+            .resume_edate
+            .insert("us:AAPL:D".into(), "20260901".into());
+        save_progress(&root, &progress);
+
+        // An offline endpoint pauses at the fetch boundary, so dropping the run
+        // models interruption after refresh without sending a provider request.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let signal = reached.clone();
+        let app = axum::Router::new().fallback(move || {
+            let signal = signal.clone();
+            async move {
+                signal.notify_one();
+                std::future::pending::<axum::http::StatusCode>().await
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
+                "http://{address}"
+            ))),
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+            ),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let opts = BackfillOptions {
+            periods: vec!["D".into()],
+            ..Default::default()
+        };
+        let watchlist = Path::new(&root).join(env_str(
+            "US_CANDLE_WATCHLIST_PATH",
+            "shared/market-trends/watchlists/default/prod.json",
+        ));
+        std::fs::create_dir_all(watchlist.parent().unwrap()).unwrap();
+        std::fs::write(
+            &watchlist,
+            r#"{"overseas":[{"symbol":"AAPL","exchange":"NAS"}]}"#,
+        )
+        .unwrap();
+        let checkpoint = serde_json::to_value(load_progress(&root)).unwrap();
+        std::fs::write(&path, b"[broken").unwrap();
+        run_backfill(state.clone(), opts.clone()).await;
+        assert_eq!(
+            serde_json::to_value(load_progress(&root)).unwrap(),
+            checkpoint
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"[broken");
+        std::fs::write(&path, &original).unwrap();
+
+        let parent = path.parent().unwrap();
+        let permissions = std::fs::metadata(parent).unwrap().permissions();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(crate::backfill_util::write_atomic(&path, "must not replace catalog").is_err());
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = reached.notified() => {},
+                _ = run_backfill(state.clone(), opts.clone()) => panic!("refresh stopped backfill"),
+            }
+        })
+        .await;
+        std::fs::set_permissions(parent, permissions).unwrap();
+        first.expect("backfill reaches fetch despite catalog write failure");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let interrupted = load_progress(&root);
+        assert!(interrupted.running, "startup resume remains eligible");
+        assert_eq!(interrupted.current, "us:AAPL:D");
+        assert_eq!(interrupted.resume_edate["us:AAPL:D"], "20260901");
+        assert!(interrupted.finished_at.is_none());
+        assert!(interrupted.stopped_because.is_empty());
+
+        // The next invocation reaches the same unfinished leg after writes recover.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = reached.notified() => {},
+                _ = run_backfill(state, opts) => panic!("next backfill did not resume"),
+            }
+        })
+        .await
+        .expect("next invocation advances to fetch");
+        assert!(load_progress(&root).running);
+        assert_eq!(load_progress(&root).current, "us:AAPL:D");
+        server.abort();
+        let _ = server.await;
         let _ = std::fs::remove_dir_all(&root);
     }
 
