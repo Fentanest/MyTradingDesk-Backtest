@@ -166,7 +166,7 @@ class HTTP:
             raise Stop("invalid HTTP JSON; outcome unknown") from None
 
 
-def health(path, disk, minimum, max_rps, max_error_rate, waiting=False):
+def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fetch_wait=False):
     sample = json.loads(Path(path).read_text())
     age = time.time() - sample["observed_unix"]
     if not 0 <= age <= 60:
@@ -192,13 +192,21 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False):
                and (0 <= sample["error_rate"] <= max_error_rate
                     or (sample["error_rate"] == -1 and sample.get("completed_delta") == 0
                         and "no_completed_requests" in alarms)))
-    if not 0 <= sample["error_rate"] <= max_error_rate and not idle and not pending:
+    # A single measured HTTP failure may wait for a healthy sample, never send.
+    # Other failures, alarms and the configured error-rate limit stay blocking.
+    http_wait = (waiting and page_fetch_wait and not alarms
+                 and sample.get("flow_scope") == "gateway_kis_business_http_do"
+                 and 0 < sample.get("interval_seconds", 0) <= 60
+                 and sample.get("http_failure_delta") == 1
+                 and type(sample.get("completed_delta")) is int and sample["completed_delta"] > 0
+                 and sample["error_rate"] == 1 / sample["completed_delta"])
+    if not 0 <= sample["error_rate"] <= max_error_rate and not idle and not pending and not http_wait:
         raise Stop("provider error-rate threshold exceeded")
     if (alarms and not idle and not pending) or sample.get("calendar_ready") is not True:
         raise Stop("provider/binding/calendar alarm")
     if shutil.disk_usage(disk).free < minimum:
         raise Stop("disk reserve exhausted")
-    return idle or not pending
+    return (idle or not pending) and not http_wait
 
 
 def recovered_reset_application(status, batch):
@@ -384,8 +392,9 @@ class Runner:
                 deadline = time.monotonic() + self.timeout
                 details = [self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"] + "?coordinate_index=" + str(j),
                                                 deadline=deadline, guard=lambda: self.guard(waiting=True)) for j in range(len(batch["coordinates"]))]
-                if any(d.get("candidate", {}).get("termination") not in ("range_complete", "runtime_window_elapsed") for d in details):
+                if any(d.get("candidate", {}).get("termination") not in ("range_complete", "runtime_window_elapsed", "page_fetch_failed") for d in details):
                     raise Stop("ineligible/unsupported/cap/no-progress/provider contract failure")
+                self.page_fetch_failures(batch, status, details)
                 excluded = []
                 for j, detail in enumerate(details):
                     if detail.get("candidate", {}).get("termination") == "range_complete" and not detail.get("eligible"):
@@ -419,6 +428,39 @@ class Runner:
             applied_count=sum(b.get("applied_count", 0) for b in self.state["batches"]),
             incomplete_count=sum(len(b.get("excluded_provider_integrity", [])) for b in self.state["batches"]))
         self.persist()
+
+    def page_fetch_failures(self, batch, status, details):
+        failures = batch.setdefault("page_fetch_failures", {})
+        for j, detail in enumerate(details):
+            candidate = detail.get("candidate", {})
+            key = str(j)
+            if candidate.get("termination") != "page_fetch_failed":
+                # A deadline before reaching this coordinate is not recovery.
+                if key in failures and (candidate.get("termination") == "range_complete"
+                                        or candidate.get("calls", 0) > failures[key]["calls"]):
+                    failures[key]["consecutive"] = 0
+                continue
+            if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
+                    or detail.get("coordinate") != batch["coordinates"][j]
+                    or detail.get("artifact_sha256") != status["artifact_sha256"]
+                    or candidate.get("pending", True) is not None
+                    or not isinstance(candidate.get("cursor"), dict)
+                    or candidate["cursor"].get("termination", True) is not None
+                    or type(candidate.get("calls")) is not int or candidate["calls"] <= 0
+                    or not candidate.get("remaining_calls")
+                    or status.get("applying") is not False or status.get("application_result")
+                    or status.get("applied_count") or status.get("settled_count")):
+                raise Stop("page_fetch_failed resume binding/budget mismatch")
+            prior = failures.get(key, {})
+            # Re-reading the same failed reservation (including process re-entry)
+            # must not count it twice or reset a previously reached stop limit.
+            if candidate["calls"] != prior.get("calls"):
+                failures[key] = dict(calls=candidate["calls"], consecutive=prior.get("consecutive", 0) + 1)
+                self.state["page_fetch_failure_count"] = self.state.get("page_fetch_failure_count", 0) + 1
+        self.persist()
+        if (any(f["consecutive"] >= 3 for f in failures.values())
+                or self.state.get("page_fetch_failure_count", 0) >= 10):
+            raise Stop("page_fetch_failed consecutive/cumulative limit reached")
 
     def verify_settlement(self, batch, status):
         count = len(batch["coordinates"])
@@ -521,7 +563,8 @@ def main():
     with state.with_suffix(".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         gateway = HTTP(args.gateway, args.auth_config)
-        guard = lambda waiting=False: health(args.health_file, args.disk_path, args.min_free_bytes, args.max_rps, args.max_error_rate, waiting=waiting)
+        guard = lambda waiting=False: health(args.health_file, args.disk_path, args.min_free_bytes, args.max_rps, args.max_error_rate,
+                                            waiting=waiting, page_fetch_wait=args.phase == "run" and planned["family"] == "reimport")
         runner = Runner(state, planned, gateway, guard)
         if args.phase != "run": guard()
         if args.phase == "run":

@@ -75,6 +75,7 @@ def flow(previous, current):
     return dict(rps=delta["attempts_total"] / elapsed,
                 error_rate=(completed - delta["success"]) / completed if completed else -1,
                 interval_seconds=elapsed, attempts_delta=delta["attempts_total"], completed_delta=completed,
+                http_failure_delta=delta["http_failure"],
                 idle_observed=idle_observed)
 
 

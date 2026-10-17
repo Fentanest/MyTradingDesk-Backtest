@@ -1,0 +1,136 @@
+import copy
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+
+from test_u10_prep import coordinate, u
+from test_u10_health_sampler import metrics, sampler
+from test_u10_tool_f1 import FakeGateway
+
+
+class PageFailureGateway(FakeGateway):
+    """Existing run with 120 saved pages and its 121st reservation failed."""
+    def __init__(self, persistent=False):
+        super().__init__([coordinate('000150')])
+        self.persistent = persistent
+        self.cursor = dict(next_to='20040514', termination=None)
+        self.pages = list(range(120))
+        self.reservations = []
+        self.candidate = dict(termination='page_fetch_failed', calls=121, remaining_calls=391,
+                              cursor=self.cursor, pending=None)
+        self.status = dict(run_id='fixture', coordinate_count=1, calls=3977, remaining_calls=61559,
+                           artifact_sha256='a'*64, inspecting=False, applying=False,
+                           inspection_result={'inspection': 'complete'},
+                           settled_count=0, applied_count=0, unsettled_count=0, failed_count=0)
+
+    def request(self, method, path, body=None, **kwargs):
+        if method == 'POST' and path.endswith('/inspect'):
+            assert body['intent'] == dict(run_id='fixture', artifact_sha256='', coordinates=[])
+            self.trace.append((method, path, body))
+            self.inspects += 1
+            self.candidate['calls'] += 1
+            self.candidate['remaining_calls'] -= 1
+            self.status['calls'] += 1
+            self.status['remaining_calls'] -= 1
+            self.reservations.append(copy.deepcopy(self.candidate))
+            if not self.persistent:
+                self.pages.append(self.candidate['calls'])
+                self.cursor['termination'] = 'range_complete'
+                self.candidate['termination'] = 'range_complete'
+            self.status['artifact_sha256'] = str(self.inspects)*64
+            return dict(run_id='fixture')
+        if '?coordinate_index=' in path:
+            self.trace.append((method, path, body))
+            return dict(run_id='fixture', index=0, coordinate=self.coordinates[0],
+                        artifact_sha256=self.status['artifact_sha256'],
+                        eligible=not self.persistent and self.inspects > 0,
+                        candidate=copy.deepcopy(self.candidate))
+        return super().request(method, path, body, **kwargs)
+
+
+class U10ToolF3Tests(unittest.TestCase):
+    def exercise(self, folder, persistent):
+        gateway = PageFailureGateway(persistent)
+        source, state, health = (folder/n for n in ('input.json', 'state.json', 'health.json'))
+        document = dict(family='reimport', coordinates=gateway.coordinates)
+        source.write_text(json.dumps(document))
+        planned = u.plan(document)
+        failed_samples, observations = [], {}
+
+        def guard(waiting=False):
+            calls = gateway.candidate['calls']
+            count = observations.get(calls, 0)
+            observations[calls] = count + 1
+            failed = gateway.candidate['termination'] == 'page_fetch_failed'
+            # Read the same bad window twice, then a fresh idle window.
+            # Historical failures remain in the counters of the idle window.
+            total_failed = 7 + gateway.inspects
+            current = sampler.parse_metrics(metrics(200, 200-total_failed, total_failed, 20))
+            previous = sampler.parse_metrics(metrics(196, 197-total_failed, total_failed-1, 15)) if failed and count < 2 else dict(current, uptime=15)
+            sample = dict(observed_unix=time.time(), calendar_ready=True,
+                          flow_scope='gateway_kis_business_http_do', counters=current,
+                          **sampler.flow(previous, current))
+            sample['alarm'] = ['no_completed_requests'] if sample['idle_observed'] else []
+            sampler.save(health, sample)
+            if sample['error_rate'] > 0:
+                self.assertEqual(sample['error_rate'], .25)
+                with self.assertRaisesRegex(u.Stop, 'error-rate threshold'):
+                    u.health(health, folder, 1, 10, 0, page_fetch_wait=True)
+                failed_samples.append(sample)
+            return u.health(health, folder, 1, 10, 0, waiting=waiting, page_fetch_wait=True)
+
+        runner = u.Runner(state, planned, gateway, guard, poll=0, action_interval=0)
+        runner.state['batches'][0]['run_id'] = 'fixture'
+        runner.persist()
+        identity = (runner.state['bundle_id'], runner.state['plan_sha256'])
+        if persistent:
+            with self.assertRaisesRegex(u.Stop, 'page_fetch_failed consecutive/cumulative limit'):
+                runner.run()
+        else:
+            runner.run()
+        self.assertEqual(identity, (runner.state['bundle_id'], runner.state['plan_sha256']))
+        self.assertIsNone(runner.state['pending'])
+        self.assertTrue(failed_samples)
+        self.assertTrue(all(s['counters']['http_failure'] >= 7 for s in failed_samples))
+        self.assertEqual(gateway.pages[:120], list(range(120)))
+        self.assertTrue(all(r['cursor'] == dict(next_to='20040514', termination=None)
+                            and r['pending'] is None for r in gateway.reservations))
+        posts = [(p, b) for method, p, b in gateway.trace if method == 'POST']
+        self.assertEqual(sum(p.endswith('/challenges') for p, _ in posts),
+                         sum(p.endswith(('/inspect', '/apply')) for p, _ in posts))
+        keys = [b['idempotency_key'] for p, b in posts if p.endswith(('/inspect', '/apply'))]
+        self.assertEqual(len(keys), len(set(keys)))
+        return runner, gateway, planned, guard
+
+    def test_page_fetch_failed_resumes_same_run_cursor_and_budget_then_completes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner, gateway, _, _ = self.exercise(Path(directory), False)
+            self.assertEqual(gateway.inspects, 1)
+            self.assertEqual((gateway.candidate['calls'], gateway.candidate['remaining_calls']), (122, 390))
+            self.assertEqual((gateway.status['calls'], gateway.status['remaining_calls']), (3978, 61558))
+            self.assertEqual(gateway.pages, list(range(120)) + [122])
+            self.assertEqual(runner.state['page_fetch_failure_count'], 1)
+            self.assertTrue(runner.state['batches'][0]['settled'])
+            self.assertEqual(runner.state['summary'], dict(applied_count=1, incomplete_count=0))
+
+    def test_consecutive_page_fetch_failure_limit_stops_and_survives_reentry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner, gateway, planned, guard = self.exercise(Path(directory), True)
+            self.assertEqual(gateway.inspects, 2)  # Third failure stops before a fourth reservation.
+            self.assertEqual((gateway.candidate['calls'], gateway.candidate['remaining_calls']), (123, 389))
+            self.assertEqual((gateway.status['calls'], gateway.status['remaining_calls']), (3979, 61557))
+            self.assertEqual(runner.state['page_fetch_failure_count'], 3)
+            self.assertEqual(runner.state['batches'][0]['page_fetch_failures']['0'], dict(calls=123, consecutive=3))
+            self.assertFalse(any(p.endswith('/apply') for _, p, _ in gateway.trace))
+            posts = sum(m == 'POST' for m, _, _ in gateway.trace)
+            runner = u.Runner(runner.path, planned, gateway, guard, poll=0, action_interval=0)
+            with self.assertRaisesRegex(u.Stop, 'page_fetch_failed consecutive/cumulative limit'):
+                runner.run()
+            self.assertEqual(sum(m == 'POST' for m, _, _ in gateway.trace), posts)
+            self.assertEqual(runner.state['page_fetch_failure_count'], 3)
+
+
+if __name__ == '__main__':
+    unittest.main()
