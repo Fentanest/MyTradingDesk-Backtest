@@ -6637,6 +6637,52 @@ mod update_checkpoint_tests {
     }
 
     #[tokio::test]
+    async fn p8_a2_daily_30_day_window_closed_prefix_uses_one_call() {
+        let root = temp_data_root("p8-a2-closed-prefix");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["000001"]);
+        use_real_writer_ledger(&root);
+        let mut entries: Vec<_> = crate::candle_expectations::tests::period_calendar(
+            "20260816", "20260915",
+        ).0.into_values().collect();
+        // Synthetic holiday after the opening Sunday; all later open dates
+        // have provider rows. This is a complete normal 30-day update window.
+        for entry in &mut entries {
+            if entry.date == "20260817" {
+                entry.state = crate::data_integrity_ledger::CalendarState::ConfirmedClosed;
+            }
+        }
+        let rows: Vec<_> = entries.iter()
+            .filter(|e| e.market == "kr" && e.venue == "krx" && e.state.is_open())
+            .map(|e| crate::candle_csv::Row::legacy(Candle::new(
+                NaiveDate::parse_from_str(&e.date, "%Y%m%d").unwrap()
+                    .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp(),
+                10., 11., 9., 10., 1.,
+            )))
+            .collect();
+        let expected = rows.len();
+        std::fs::write(
+            Path::new(&root).join("shared/market-calendar/market-ledger.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version":2, "generated_at":"2026-09-15T07:21:00Z", "entries":entries
+            })).unwrap(),
+        ).unwrap();
+        let provider = provider(&root, rows).await;
+        let now = DateTime::parse_from_rfc3339("2026-09-15T16:21:00+09:00")
+            .unwrap().with_timezone(&Utc);
+        collect_kis_fixture_at(&provider.state, "krx", "000001", "D",
+            "2026-09-15", false, None, now, None).await.unwrap();
+        let sent = provider.requests.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_daily_chart_request(&sent[0], "20260816", "20260915");
+        assert_eq!(sent[0]["returned_dates"][0], "20260818");
+        assert_eq!(read_candles(&root, "krx", "D", "000001").len(), expected);
+        drop(sent);
+        provider.server.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn confirmed_today_fetches_and_merges_past_unverified_daily_rows() {
         use chrono::{Datelike as _, TimeZone as _};
         let root = temp_data_root("daily-past-unverified-merge");
