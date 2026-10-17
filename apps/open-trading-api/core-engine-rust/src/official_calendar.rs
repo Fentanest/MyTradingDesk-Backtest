@@ -888,6 +888,63 @@ pub fn tagged(e: &MarketCalendarEntry) -> bool {
         || e.source.starts_with("official:")
         || e.proof.kind.starts_with("official_")
 }
+
+// A clean published copy may cross generations, but its old proof only checks
+// stored format. Authority and the entire returned entry come from current raw.
+// Same-generation mismatches and every retained observation still replay.
+fn generation_refreshable(e: &MarketCalendarEntry, current: &MarketCalendarEntry) -> Result<bool> {
+    let Some(o) = e.proof.official.as_ref() else {
+        return Ok(false);
+    };
+    if o.observed.is_some()
+        || e.source != "official:published_schedule"
+        || !admitted(current)
+        || o.generation_sha256 == current.proof.official.as_ref().unwrap().generation_sha256
+        || o.generation_sha256.len() != 64
+        || !o
+            .generation_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Ok(false);
+    }
+    let mut r = o.entry.clone();
+    let p = &r["proof"];
+    if !p.is_object()
+        || r["venue"] != e.venue
+        || r["date"] != e.date
+        || r["state"] != serde_json::to_value(e.state)?
+        || p["venue"] != e.venue
+        || p["date"] != e.date
+        || p["evidence_scope"] != "published_schedule"
+        || p["schedule_revision"] != digest(&r["windows"])
+    {
+        return Ok(false);
+    }
+    let kind = match e.state {
+        CalendarState::ConfirmedOpen | CalendarState::ConfirmedClosed => "official_explicit_v1",
+        CalendarState::RuleProjectedOpen | CalendarState::RuleProjectedClosed => {
+            "official_schedule_v1"
+        }
+        CalendarState::Unverified => return Ok(false),
+    };
+    let proof_id = p["proof_sha256"].clone();
+    if p["kind"] != kind {
+        return Ok(false);
+    }
+    r["proof"].as_object_mut().unwrap().remove("proof_sha256");
+    if proof_id != digest(&r) {
+        return Ok(false);
+    }
+    let mut previous = current.clone();
+    previous.state = e.state;
+    previous.basis = e.state.basis().into();
+    previous.proof.kind = kind.into();
+    previous.proof.proof_id = text(&proof_id).into();
+    previous.proof.official = Some(o.clone());
+    Ok(serde_json::to_value(e)? == serde_json::to_value(previous)?)
+}
+
 pub fn binding(root: &Path) -> Result<Value> {
     let b: Value =
         serde_json::from_slice(&read(root.join("shared/market-calendar/nxt-cutover.json"))?)?;
@@ -964,6 +1021,10 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
             })
             .and_then(|c| c.ledger_entry(&e.venue, &e.date, Utc::now()).ok());
         if let Some(mut want) = expected {
+            if generation_refreshable(e, &want)? {
+                *e = want;
+                continue;
+            }
             if let Some(o) = e.proof.official.as_ref().and_then(|p| p.observed.as_ref()) {
                 // A matching observation is auxiliary metadata. Only an actual
                 // conflict requires replay; never certify missing auxiliary raw.
@@ -1339,6 +1400,133 @@ mod consumer_tests {
     use crate::candle_expectations::{
         DateRange, ExpectationEngine, LedgerCalendar, PeriodOutcome, PeriodState, SlotOutcome,
     };
+    #[test]
+    fn official_calendar_generation_ahead_of_ledger() {
+        let test =
+            "official_calendar::consumer_tests::official_calendar_generation_ahead_of_ledger";
+        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("C2_OFFICIAL_FIXTURE", test)
+                .env("IMAGE_REVISION", "source-checkout")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout
+                .lines()
+                .chain(String::from_utf8_lossy(&output.stderr).lines())
+            {
+                println!("[isolated {test}] {line}");
+            }
+            assert!(output.status.success() && stdout.contains("test result: ok. 1 passed;"));
+            return;
+        }
+        let (root, p) = super::tests::fixture();
+        let mut wire = p["wire"].clone();
+        let shared = root.join("shared/market-calendar");
+        std::fs::create_dir_all(&shared).unwrap();
+        let mut b = json!({"schema_version":4,"mode":"official","producer_revision":"source-checkout","reader_revisions":{"rust":"source-checkout","go":"source-checkout"},"verified_at":"2026-10-14T00:00:00Z"});
+        for (key, file) in [
+            ("candle_slot_contract_sha256", "candle-slot-contract.json"),
+            ("schedule_contract_sha256", "domestic-session-contract.json"),
+            ("official_schema_sha256", "official-calendar-v1.schema.json"),
+        ] {
+            b[key] = json!(hash(
+                &std::fs::read(calendar_contract::contract_dir().join(file)).unwrap()
+            ));
+        }
+        std::fs::write(shared.join("nxt-cutover.json"), canonical(&b)).unwrap();
+        let c = OfficialCalendar::load(&root).unwrap();
+        let old = ledger::MarketCalendarLedger {
+            schema_version: 3,
+            writer_revision: String::new(),
+            generated_at: Utc::now().to_rfc3339(),
+            entries: ["krx", "nxt"]
+                .iter()
+                .map(|v| c.ledger_entry(v, "20261013", Utc::now()).unwrap())
+                .collect(),
+        };
+        let ledger_path = shared.join("market-ledger.json");
+        let write_ledger = |l: &ledger::MarketCalendarLedger| {
+            std::fs::write(&ledger_path, serde_json::to_vec(l).unwrap()).unwrap();
+        };
+        let read_entry = |venue: &str| {
+            ledger::market_date_entry(root.to_str().unwrap(), "kr", venue, "20261013")
+        };
+        write_ledger(&old);
+        assert!(admitted(&read_entry("krx").unwrap()));
+        // G2 refreshes KRX verification only; the persisted ledger stays at G1.
+        for s in wire["sources"].as_object_mut().unwrap().values_mut() {
+            if s["scope"]["venue"] == "krx" {
+                s["verified_at"] = json!("2026-10-15T00:00:00Z");
+            }
+        }
+        for r in wire["entries"].as_array_mut().unwrap() {
+            if r["venue"] == "krx" && !r["proof"].is_null() {
+                r["proof"]["last_verified_at"] = json!("2026-10-15T00:00:00Z");
+                r["proof"].as_object_mut().unwrap().remove("proof_sha256");
+                r["proof"]["proof_sha256"] = json!(digest(r));
+            }
+        }
+        wire.as_object_mut().unwrap().remove("generation_sha256");
+        wire["generation_sha256"] = json!(digest(&wire));
+        std::fs::write(
+            root.join("nxt-archiver/official-calendar.json"),
+            canonical(&wire),
+        )
+        .unwrap();
+        let current = OfficialCalendar::load(&root).unwrap();
+        assert_ne!(
+            old.entries[0].proof.official.as_ref().unwrap().entry,
+            current.entries[&("krx".into(), "20261013".into())]
+        );
+        assert_eq!(
+            old.entries[1].proof.official.as_ref().unwrap().entry,
+            current.entries[&("nxt".into(), "20261013".into())]
+        );
+        let mut projected = old.clone();
+        for e in &mut projected.entries {
+            *e = current.ledger_entry(&e.venue, &e.date, Utc::now()).unwrap();
+            let got = read_entry(&e.venue).expect("current authority lost while ledger is G1");
+            assert!(admitted(&got));
+            assert_eq!(got, *e);
+            assert_eq!(
+                query_health(&root, &got, Utc::now())["as_of"],
+                e.proof.official.as_ref().unwrap().entry["proof"]["last_verified_at"]
+            );
+        }
+        write_ledger(&projected);
+        for want in &projected.entries {
+            assert_eq!(
+                read_entry(&want.venue).unwrap(),
+                *want,
+                "writer catch-up changed result"
+            );
+        }
+        // Same-generation tampering and malformed/marked G1 still fail closed.
+        for input in [&projected, &old] {
+            let mut bad = input.clone();
+            bad.entries[0].proof.proof_id = "tampered".into();
+            write_ledger(&bad);
+            assert!(read_entry("krx").is_err());
+        }
+        let mut marked = old.clone();
+        marked.entries[0].source = "official:conflict".into();
+        write_ledger(&marked);
+        assert!(read_entry("krx").is_err());
+        write_ledger(&old);
+        let h = text(&wire["sources"]["krx-annual-2026"]["raw_sha256"]);
+        std::fs::write(
+            root.join(format!("nxt-archiver/calendar-raw/{h}.json")),
+            b"tampered",
+        )
+        .unwrap();
+        assert!(
+            read_entry("krx").is_err(),
+            "G1 ledger hid damaged current raw"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn official_calendar_writer_reader_periods_and_raw() {
         // Match the existing U28C/CAL0H fixture process isolation.

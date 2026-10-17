@@ -804,6 +804,43 @@ func (c *officialCalendar) ledgerEntry(venue, day string, now time.Time) marketC
 	e.Basis = calendarBasis(e.State)
 	return e
 }
+
+// Only a clean, self-consistent published copy may cross generations. Its old
+// proof is a format check, never authority: replay returns the current raw-backed
+// entry in full. Same-generation mismatches and all observations still replay.
+func officialGenerationRefreshable(e, current marketCalendarLedgerEntry) bool {
+	o := e.Proof.Official
+	if o == nil || o.Observed != nil || e.Source != "official:published_schedule" ||
+		!officialAdmitted(current) || o.Generation == current.Proof.Official.Generation ||
+		len(o.Generation) != 64 || strings.Trim(o.Generation, "0123456789abcdef") != "" {
+		return false
+	}
+	r := oc(o.Entry)
+	p := oo(r["proof"])
+	if p == nil || r["venue"] != e.Venue || r["date"] != e.Date || r["state"] != e.State ||
+		p["venue"] != e.Venue || p["date"] != e.Date || p["evidence_scope"] != "published_schedule" ||
+		p["schedule_revision"] != oh(r["windows"]) {
+		return false
+	}
+	kind := "official_schedule_v1"
+	if calendarConfirmed(e.State) {
+		kind = "official_explicit_v1"
+	} else if e.State != calendarRuleOpen && e.State != calendarRuleClosed {
+		return false
+	}
+	proofID := p["proof_sha256"]
+	delete(p, "proof_sha256")
+	if p["kind"] != kind || proofID != oh(r) {
+		return false
+	}
+	previous := current
+	previous.State, previous.Basis = e.State, calendarBasis(e.State)
+	previous.Proof = canonicalCalendarProof(marketCalendarProof{Kind: kind})
+	previous.Proof.ProofID = osText(proofID)
+	previous.Proof.Official = o
+	return oe(e, previous)
+}
+
 func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) error {
 	tagged := false
 	for _, e := range ledger.Entries {
@@ -852,6 +889,10 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 		valid := err == nil && be == nil && ledger.SchemaVersion == 3 && binding["producer_revision"] == c.doc["producer_revision"]
 		if valid {
 			expected := c.ledgerEntry(e.Venue, e.Date, time.Now())
+			if officialGenerationRefreshable(e, expected) {
+				ledger.Entries[i] = expected
+				continue
+			}
 			if o := e.Proof.Official; o != nil && o.Observed != nil {
 				if officialTagged(*o.Observed) {
 					valid = false

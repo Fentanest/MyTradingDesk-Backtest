@@ -85,6 +85,104 @@ func TestOfficialCalendarC1Parity(t *testing.T) {
 	}
 }
 
+func TestOfficialCalendarGenerationAheadOfLedger(t *testing.T) {
+	root, p := officialTestRoot(t)
+	wire := oc(p["wire"])
+	rev := osText(wire["producer_revision"])
+	t.Setenv("IMAGE_REVISION", rev)
+	write := func(path string, v any) {
+		t.Helper()
+		if err := os.WriteFile(path, oj(v), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	load := func() *officialCalendar {
+		t.Helper()
+		c, err := readOfficialCalendar(root, slotContractDir(), os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	shared := filepath.Join(root, "shared/market-calendar")
+	if err := os.MkdirAll(shared, 0755); err != nil {
+		t.Fatal(err)
+	}
+	slot, _ := loadSlotContract()
+	write(filepath.Join(shared, "nxt-cutover.json"), officialObject{"schema_version": 4, "mode": "official", "producer_revision": rev, "reader_revisions": officialObject{"rust": rev, "go": rev}, "verified_at": "2026-10-14T00:00:00Z", "candle_slot_contract_sha256": slot.hash, "schedule_contract_sha256": officialScheduleHash(), "official_schema_sha256": officialSchemaHash()})
+	c := load()
+	old := marketCalendarLedger{SchemaVersion: 3, Entries: []marketCalendarLedgerEntry{c.ledgerEntry("krx", "20261013", time.Now()), c.ledgerEntry("nxt", "20261013", time.Now())}}
+	ledgerPath := filepath.Join(shared, "market-ledger.json")
+	write(ledgerPath, old)
+	service := &MarketCalendarService{root: shared}
+	if _, err := service.MarketDateEntry("kr", "krx", "20261013"); err != nil {
+		t.Fatal(err)
+	}
+	// Publish G2 with refreshed KRX verification; NXT's entry is unchanged.
+	for _, v := range oo(wire["sources"]) {
+		s := oo(v)
+		if oo(s["scope"])["venue"] == "krx" {
+			s["verified_at"] = "2026-10-15T00:00:00Z"
+		}
+	}
+	for _, v := range oa(wire["entries"]) {
+		r := oo(v)
+		if r["venue"] == "krx" && r["proof"] != nil {
+			proof := oo(r["proof"])
+			proof["last_verified_at"] = "2026-10-15T00:00:00Z"
+			delete(proof, "proof_sha256")
+			proof["proof_sha256"] = oh(r)
+		}
+	}
+	delete(wire, "generation_sha256")
+	wire["generation_sha256"] = oh(wire)
+	write(filepath.Join(root, "nxt-archiver/official-calendar.json"), wire)
+	current := load()
+	if oe(old.Entries[0].Proof.Official.Entry, current.entries[[2]string{"krx", "20261013"}]) || !oe(old.Entries[1].Proof.Official.Entry, current.entries[[2]string{"nxt", "20261013"}]) {
+		t.Fatal("fixture must change KRX proof and preserve NXT entry")
+	}
+	projected := marketCalendarLedger{SchemaVersion: 3}
+	for _, venue := range []string{"krx", "nxt"} {
+		want := current.ledgerEntry(venue, "20261013", time.Now())
+		got, err := service.MarketDateEntry("kr", venue, "20261013")
+		if err != nil || !officialAdmitted(got) || !oe(got, want) {
+			t.Fatalf("%s lost current authority while ledger is G1: %v", venue, err)
+		}
+		projected.Entries = append(projected.Entries, want)
+	}
+	// G2 writer catch-up must produce exactly the same reader result.
+	write(ledgerPath, projected)
+	for _, want := range projected.Entries {
+		got, err := service.MarketDateEntry("kr", want.Venue, want.Date)
+		if err != nil || !oe(got, want) {
+			t.Fatal("writer catch-up changed the reader result", err)
+		}
+	}
+	// Neither same-generation tampering nor malformed/marked G1 is repairable.
+	for _, input := range []marketCalendarLedger{projected, old} {
+		bad := cloneMarketLedger(input)
+		bad.Entries[0].Proof.ProofID = "tampered"
+		write(ledgerPath, bad)
+		if _, err := service.MarketDateEntry("kr", "krx", "20261013"); err == nil {
+			t.Fatal("tampered ledger admitted")
+		}
+	}
+	marked := cloneMarketLedger(old)
+	marked.Entries[0].Source = "official:conflict"
+	write(ledgerPath, marked)
+	if _, err := service.MarketDateEntry("kr", "krx", "20261013"); err == nil {
+		t.Fatal("stored conflict repaired by generation change")
+	}
+	write(ledgerPath, old)
+	h := osText(oo(oo(wire["sources"])["krx-annual-2026"])["raw_sha256"])
+	if err := os.WriteFile(filepath.Join(root, "nxt-archiver/calendar-raw", h+".json"), []byte("tampered"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.MarketDateEntry("kr", "krx", "20261013"); err == nil {
+		t.Fatal("G1 ledger hid damaged current raw")
+	}
+}
+
 func TestOfficialCalendarReaderBindingAndRaw(t *testing.T) {
 	root, p := officialTestRoot(t)
 	t.Setenv("IMAGE_REVISION", "c2-test")
