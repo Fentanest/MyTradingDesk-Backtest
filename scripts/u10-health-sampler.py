@@ -25,6 +25,22 @@ class Unavailable(Exception):
     pass
 
 
+class ObservationUnavailable(Unavailable):
+    def __init__(self, kind, *, http_status=None, timeout=False, elapsed_seconds=0):
+        super().__init__(kind)
+        self.details = dict(kind=kind, http_status=http_status, timeout=timeout,
+                            elapsed_seconds=elapsed_seconds)
+
+
+def observation_failure(sample, endpoint, error, alarm):
+    # Only fixed endpoint labels and classified failures, never URLs/bodies/errors.
+    details = (error.details if isinstance(error, ObservationUnavailable) else
+               dict(kind="invalid_observation", http_status=None, timeout=False))
+    sample["observation_failures"].append(dict(endpoint=endpoint, **details))
+    transient = endpoint in ("calendar", "run") and (details["timeout"] or details["http_status"] == 503)
+    sample["alarm"].append("observation_temporarily_unavailable" if transient else alarm)
+
+
 def parse_metrics(raw):
     values = {}
     for line in raw.splitlines():
@@ -89,7 +105,8 @@ class HTTP:
             raise Unavailable("auth_config_permissions")
 
     def get(self, path, deadline, authenticated=False):
-        remaining = deadline - time.monotonic()
+        started = time.monotonic()
+        remaining = deadline - started
         if remaining <= 0:
             raise Unavailable("cycle_deadline")
         cmd = ["curl", "--disable"]
@@ -103,12 +120,17 @@ class HTTP:
         try:
             response = subprocess.run(cmd, capture_output=True, text=True, timeout=remaining + 1)
         except subprocess.TimeoutExpired:
-            raise Unavailable("get_timeout") from None
+            raise ObservationUnavailable("timeout", timeout=True,
+                                         elapsed_seconds=time.monotonic() - started) from None
+        elapsed = time.monotonic() - started
+        raw, separator, status = response.stdout.rpartition("\n")
+        code = int(status) if separator and re.fullmatch(r"[1-5][0-9]{2}", status) else None
         if response.returncode:
-            raise Unavailable("get_transport_failed")
-        raw, status = response.stdout.rsplit("\n", 1)
-        if status != "200":
-            raise Unavailable("get_status_failed")
+            raise ObservationUnavailable("timeout" if response.returncode == 28 else "transport",
+                                         http_status=code, timeout=response.returncode == 28,
+                                         elapsed_seconds=elapsed)
+        if code != 200:
+            raise ObservationUnavailable("http_status", http_status=code, elapsed_seconds=elapsed)
         return raw
 
 
@@ -197,7 +219,7 @@ def run_alarms(status, batch, family):
 
 def observe(http, previous, input_path, state_path):
     sample = dict(observed_unix=time.time(), rps=-1, error_rate=-1, calendar_ready=False,
-                  alarm=[],
+                  alarm=[], observation_failures=[],
                   flow_scope="gateway_kis_business_http_do", calendars=[], runs=[])
     deadline = time.monotonic() + 10
     current = None
@@ -210,8 +232,9 @@ def observe(http, previous, input_path, state_path):
                 sample["alarm"].append("no_completed_requests")
         except Unavailable as error:
             sample["alarm"].append(str(error))
-    except (Unavailable, KeyError, ValueError, OSError, TypeError):
-        sample["alarm"].append("metrics_unavailable")
+    except (Unavailable, KeyError, ValueError, OSError, TypeError) as error:
+        observation_failure(sample, "metrics", error, "metrics_unavailable")
+    endpoint = "input"
     try:
         raw = Path(input_path).read_bytes()
         document = json.loads(raw)
@@ -229,6 +252,7 @@ def observe(http, previous, input_path, state_path):
             query = dict(market="kr", venue=venue, date=date)
             if period != "D":
                 query["timeframe"] = period
+            endpoint = "calendar"
             status = json.loads(http.get("/api/market-calendar?" + urlencode(query), deadline))
             state = status["state"]
             official = status.get("official_schedule") or {}
@@ -243,6 +267,7 @@ def observe(http, previous, input_path, state_path):
                 sample["alarm"].append("calendar_target_not_closed")
         sample["calendar_ready"] = bool(targets) and all(
             c["closed"] and (c["period"] != "D" or c["confirmed"]) for c in sample["calendars"])
+        endpoint = "state"
         state = json.loads(Path(state_path).read_text())
         batches = state["batches"]
         # The state is a run inventory, not evidence of current binding validity.
@@ -254,6 +279,7 @@ def observe(http, previous, input_path, state_path):
                 continue
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", batch["run_id"]):
                 raise Unavailable("invalid_run_id")
+            endpoint = "run"
             status = json.loads(http.get("/api/system/ops/candle-ingestion/" + document["family"] + "/" + batch["run_id"], deadline, True))
             reasons = run_alarms(status, batch, document["family"])
             observation = dict(run_id=batch["run_id"], alarms=reasons)
@@ -261,8 +287,8 @@ def observe(http, previous, input_path, state_path):
                 observation["historical_application_result"] = dict(status["application_result"])
             sample["runs"].append(observation)
             sample["alarm"].extend(reasons)
-    except (Unavailable, KeyError, ValueError, OSError, TypeError, AttributeError, IndexError):
-        sample["alarm"].append("calendar_or_run_observation_unavailable")
+    except (Unavailable, KeyError, ValueError, OSError, TypeError, AttributeError, IndexError) as error:
+        observation_failure(sample, endpoint, error, "calendar_or_run_observation_unavailable")
     return sample, current
 
 

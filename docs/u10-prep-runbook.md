@@ -82,6 +82,7 @@ python3 scripts/u10-health-sampler.py --gateway <gateway-origin>
 - **역할 분담:** health는 유량·오류율·target 달력·run 상태를 관측한다. 서버 U10 inspect/apply는 원본·후보·proof/hash·닫힌 D·기존 날짜 전체 포함 여부를 재검증하고 실패하면 교체를 거부한다(`kis_reimport.rs:332,490,863`, `kis_reimport/operator.rs:69,82,350`). U30은 별도 period-reset의 artifact/좌표·보관 검증과 수신 경로를 따른다. 실행 전 일관 snapshot manifest가 보관 범위와 파일 해시를 증명한다. live 원본/후보/보관 전체의 주기적 재해시는 health 범위 밖이므로 상시 `live_hash_binding_unverified` 경보를 만들지 않는다. health 통과가 snapshot 검증·서버 검사·출고 검수를 대신하지 않는다.
 
 - **U10 공급자 HTTP 실패 재개(F3)**: 단일 HTTP 실패 건강 표본은 기존 deadline 안에서 GET만 대기하고 정상/검증된 idle 표본 뒤에만 POST한다(오류율 상한 불변); `page_fetch_failed`는 run·artifact·좌표·빈 pending·미종료 cursor·잔여 예산·적용 미착수를 확인해 같은 run의 다음 inspect로 이어 받으며 커서/누적 예산/state를 초기화하지 않는다. 같은 좌표 3회 연속 또는 전체 state 누적 10회 실패에서 STOP하고 재기동에도 횟수를 보존한다(동일 calls 관측 중복 제외); 그 외 실패·POST 단일 시도·pending/idempotency는 그대로다. 새 sampler의 `http_failure_delta`가 없으면 기존 오류율 차단을 유지한다.
+- **관측 일시 불가(F4)**: sampler의 `observation_failures`는 고정 endpoint 분류(metrics/calendar/run/input/state), HTTP 상태·timeout·GET 경과시간을 비밀 없이 기록한다; 기존 run GET 대기는 달력/run timeout·503만 기존 poll deadline 안에서 재관측하고 지속하면 STOP하며, 실제 달력 불허·잘못된 관측·stale·유량/오류율/디스크 차단은 유지한다. 미확인 표본을 정상으로 바꾸지 않고 신규 inspect/apply/drain/resume 및 challenge POST 직전 정상 관측·달력을 다시 확인하며, 완료 표본 없음(-1)은 실제 오류율 초과와 별도 중단 사유로 남긴다.
 
 phase 순서:
 

@@ -139,7 +139,7 @@ class HTTP:
             cmd += ["--header", "Content-Type: application/json", "--data-binary", "@-"]
         # Only bounded read observations may retry. POST delivery and its
         # pending/idempotency reconciliation remain single-attempt.
-        for attempt in range(7):
+        while True:
             if method == "GET" and deadline is not None:
                 if guard is not None:
                     guard()
@@ -150,7 +150,7 @@ class HTTP:
             result = subprocess.run(cmd, input=encoded(body) if body is not None else None, text=True, capture_output=True)
             raw, status = ("", "000") if result.returncode else result.stdout.rsplit("\n", 1)
             transient = result.returncode == 28 or (not result.returncode and status == "503")
-            if method == "GET" and deadline is not None and transient and attempt < 6:
+            if method == "GET" and deadline is not None and transient:
                 time.sleep(min(10, max(0, deadline - time.monotonic())))
                 continue
             if result.returncode:
@@ -183,9 +183,16 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
             and sample.get("counters", {}).get("inflight") == 0
             and sample.get("alarm") == ["no_completed_requests"])
     alarms = sample.get("alarm", [])
+    failures = sample.get("observation_failures", [])
+    observation_wait = (waiting and "observation_temporarily_unavailable" in alarms
+                        and bool(failures) and all(
+                            f.get("endpoint") in ("calendar", "run")
+                            and (f.get("timeout") is True or f.get("http_status") == 503)
+                            for f in failures))
     # Only GET polling may wait on these verified, still-unknown observations.
     pending = (waiting and bool(alarms)
-               and set(alarms) <= {"no_completed_requests", "artifact_pending"}
+               and set(alarms) <= ({"no_completed_requests", "artifact_pending"}
+                                   | ({"observation_temporarily_unavailable"} if observation_wait else set()))
                and sample.get("flow_scope") == "gateway_kis_business_http_do"
                and 0 < sample.get("interval_seconds", 0) <= 60
                and type(sample.get("attempts_delta")) is int and sample["attempts_delta"] >= 0
@@ -201,8 +208,12 @@ def health(path, disk, minimum, max_rps, max_error_rate, waiting=False, page_fet
                  and type(sample.get("completed_delta")) is int and sample["completed_delta"] > 0
                  and sample["error_rate"] == 1 / sample["completed_delta"])
     if not 0 <= sample["error_rate"] <= max_error_rate and not idle and not pending and not http_wait:
+        if sample["error_rate"] == -1:
+            raise Stop("provider error rate unavailable: no completed request sample")
         raise Stop("provider error-rate threshold exceeded")
-    if (alarms and not idle and not pending) or sample.get("calendar_ready") is not True:
+    calendar_wait = (pending and observation_wait
+                     and any(f.get("endpoint") == "calendar" for f in failures))
+    if (alarms and not idle and not pending) or (sample.get("calendar_ready") is not True and not calendar_wait):
         raise Stop("provider/binding/calendar alarm")
     if shutil.disk_usage(disk).free < minimum:
         raise Stop("disk reserve exhausted")
@@ -272,10 +283,12 @@ class Runner:
                 scope={"request_id":"collectors"}, idempotency_key="u10-" + uuid.uuid4().hex))
             self.state["collector_pending"] = pending
             self.persist()
+        self.guard()
         challenge = self.gateway.request("POST", "/api/system/ops/challenges", pending["binding"])
         pending["challenge_id"] = challenge["challenge_id"]
         self.persist()
         binding = pending["binding"]
+        self.guard()
         response = self.gateway.request("POST", "/api/system/ops/candle-ingestion/collectors/" + action,
             dict(scope=binding["scope"], idempotency_key=binding["idempotency_key"], challenge_id=pending["challenge_id"]))
         if response.get("paused") is not (action == "drain"):
@@ -320,6 +333,7 @@ class Runner:
         pending["challenge_id"] = response["challenge_id"]
         self.persist()
         body = dict(intent=ordered, challenge_id=pending["challenge_id"], idempotency_key=pending["binding"]["idempotency_key"])
+        self.guard()
         response = self.gateway.request("POST", "/api/system/ops/candle-ingestion/" + self.family + "/" + action, body)
         batch = self.state["batches"][i]
         if not isinstance(response.get("run_id"), str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", response["run_id"]):
@@ -339,6 +353,8 @@ class Runner:
             self.guard(waiting=True)
             status = self.get(batch, deadline)
             ready = self.guard(waiting=True)
+            if time.monotonic() >= deadline:
+                break
             if status.get("run_id") != batch["run_id"]:
                 raise Stop("run identity changed")
             calls = status.get("calls")
@@ -357,7 +373,7 @@ class Runner:
                     raise Stop("missing artifact hash")
                 if ready is not False:
                     return status
-            time.sleep(self.poll)
+            time.sleep(min(self.poll, max(0, deadline - time.monotonic())))
         raise Stop("poll deadline; task may still be running, no cancellation asserted")
 
     def run(self):
