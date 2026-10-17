@@ -783,7 +783,9 @@ async fn health_ready(
         .await
         .unwrap_or_else(|error| json!({"status":"unavailable","reason":error.to_string()}));
     payload["store_migration"] = json!(data_integrity_ledger::store_migration_status());
-    health_ready_response(payload, &ledger)
+    tokio::task::spawn_blocking(move || health_ready_response(payload, &ledger))
+        .await
+        .expect("series ledger readiness task")
 }
 
 fn health_ready_response(

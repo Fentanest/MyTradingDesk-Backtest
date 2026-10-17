@@ -277,7 +277,10 @@ fn control(root: &str, action: &str) -> Result<Value> {
         "writers":active.writers,"inflight":active.total,"maintenance":active.maintenance,"observed_at":Utc::now().to_rfc3339()}))
 }
 pub(crate) async fn get_handler(axum::extract::State(state): axum::extract::State<Arc<EngineState>>) -> axum::Json<Value> {
-    axum::Json(control(&state.data_root, "status").expect("status is read only"))
+    let root = state.data_root.clone();
+    axum::Json(tokio::task::spawn_blocking(move || control(&root, "status").expect("status is read only"))
+        .await
+        .expect("collector status task"))
 }
 pub(crate) async fn post_handler(
     axum::extract::State(state): axum::extract::State<Arc<EngineState>>,

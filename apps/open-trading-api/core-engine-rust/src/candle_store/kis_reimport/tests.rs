@@ -164,6 +164,72 @@ fn long_history() -> Vec<Row> {
         .collect()
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn inspect_blocked_on_manifest_does_not_block_collector_status() {
+    use crate::candle_store::collection_gate;
+    use axum::extract::{Path as HttpPath, State};
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let parent = f.canonical.with_file_name("canonical-kis-reimport");
+    let spec = spec("D", "20260101", "20260102");
+    let run = parent.join(&spec.run_id);
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(parent.join("fixed-run.intent.json"), serde_json::to_vec(&spec).unwrap()).unwrap();
+    let fifo = run.join("manifest.json");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // Exercise collect's actual synchronous read without a production test hook.
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let mut file = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+        let _ = entered_tx.send(());
+        // A real thread releases even if the async executor regresses and stalls.
+        let released_by_status = release_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        file.write_all(b"{}").unwrap();
+        released_by_status
+    });
+    let state = Arc::new(crate::state::EngineState {
+        candles: crate::candle::CandleStore::new(),
+        historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+        fundamentals: crate::fundamentals::FundamentalsStore::new(),
+        http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        ls_auth: None,
+        candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(f.canonical.to_str().unwrap()).unwrap()),
+        data_root: f.canonical.to_str().unwrap().into(),
+        gateway_internal_url: "http://127.0.0.1:9".into(),
+        backtest_jobs: crate::backtester::JobStore::new(),
+    });
+    let intent = json!({"run_id":spec.run_id,"artifact_sha256":"","coordinates":[]}).to_string();
+    let request = serde_json::from_value(json!({
+        "scope_ref":format!("reimport1:{}", sha(intent.as_bytes())),
+        "intent_json":intent,"operation_digest":"a".repeat(64)
+    })).unwrap();
+    let accepted = operator::post_handler(State(state.clone()), HttpPath("inspect".into()), axum::Json(request)).await.unwrap();
+    assert_eq!(accepted.0["inspection"], "accepted");
+    entered_rx.await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(2), collection_gate::get_handler(State(state))).await;
+    let busy = crate::backfill_util::file_lock(&run.join("operator-lock")).try_lock().is_err();
+    let _ = release_tx.send(());
+    let released_by_status = writer.join().unwrap();
+    // Wait for the detached inspection's report and guard release before cleanup.
+    let lock = crate::backfill_util::file_lock(&run.join("operator-lock"));
+    let _guard = tokio::time::timeout(Duration::from_secs(2), lock.lock()).await.unwrap();
+    assert!(released_by_status, "status must finish before the blocking read is released");
+    assert!(busy, "inspection must still own the operator lock during status");
+    let status = status.expect("status must respond while inspect is blocked").0;
+    assert_eq!(status["maintenance"], true);
+    assert_eq!(status["writers"], 0);
+    assert_eq!(status["inflight"], 0);
+    let outcome: Value = serde_json::from_slice(&std::fs::read(run.join("inspection-result.json")).unwrap()).unwrap();
+    assert_eq!(outcome["inspection"], "failed", "synthetic invalid manifest must finish normally");
+    assert!(collection_gate::maintenance(f.canonical.to_str().unwrap()).is_ok());
+}
+
 #[tokio::test]
 async fn p5f1_multiple_pages_preserve_all_canonical_bytes() {
     let f = Fixture::new();
