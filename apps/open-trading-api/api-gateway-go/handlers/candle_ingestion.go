@@ -419,7 +419,7 @@ func privateUSEquityCandles(_ *Deps) fiber.Handler {
 func privateInvestorFlow(d *Deps) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		code, date, venue := c.Params("symbol"), c.Query("date"), c.Query("venue", "J")
-		if !(len(code) == 6 && strings.Trim(code, "0123456789") == "") || !validYYYYMMDD(date) || (venue != "J" && venue != "NX" && venue != "UN") {
+		if !(len(code) == 6 && strings.Trim(code, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz") == "") || !validYYYYMMDD(date) || (venue != "J" && venue != "NX" && venue != "UN") {
 			return errJSON(c, fiber.StatusBadRequest, "invalid investor-flow coordinate")
 		}
 		cont := c.Query("cont")
