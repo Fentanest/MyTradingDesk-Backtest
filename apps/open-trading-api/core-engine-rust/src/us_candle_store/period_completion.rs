@@ -464,7 +464,7 @@ pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Re
         );
         legs
     } else {
-        let universe = refresh_universe_manifest(&state.data_root);
+        let universe = refresh_universe_manifest(&state.data_root)?;
         let universe_plan = plan_update_universe(&universe, "", 1, max_symbols(), &[]);
         st.campaign_id = format!("us-period-{}", now.timestamp_millis());
         st.target_date = now
