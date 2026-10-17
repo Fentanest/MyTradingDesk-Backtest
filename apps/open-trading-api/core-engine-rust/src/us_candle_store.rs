@@ -1435,7 +1435,9 @@ pub fn exchcd_for_symbol(data_root: &str, symbol: &str) -> Option<String> {
 /// - 이번에 안 보인 기존 종목은 **삭제가 아니라 `active=false`** (히스토리 보존)
 /// - `exchcd` 는 `normalize_exchcd` 로 정규화 — g3190 마스터
 ///   (`ls_overseas_symbols_US_0.json`)가 실측 `items: []` 로 비어 있어 쓸 수 없다
-pub fn refresh_universe_manifest(data_root: &str) -> Vec<UsSymbol> {
+/// - 읽기/파싱 실패는 이번 refresh만 중단한다(부재만 첫 생성으로 허용).
+/// - 쓰기 실패는 경고 후 기존 목록으로 계속하며 빈 목록은 쓰지 않는다.
+pub fn refresh_universe_manifest(data_root: &str) -> Result<Vec<UsSymbol>> {
     let discovered: Vec<(String, String, &'static str)> = discover_from_watchlist(data_root)
         .into_iter()
         .map(|(sym, ex)| (sym, ex, "watchlist"))
@@ -1448,14 +1450,23 @@ pub fn refresh_universe_manifest(data_root: &str) -> Vec<UsSymbol> {
     merge_universe(data_root, discovered)
 }
 
-/// [`refresh_universe_manifest`] 의 순수 병합부. 발견 소스를 인자로 받아 테스트가
+/// [`refresh_universe_manifest`] 의 병합·저장부. 발견 소스를 인자로 받아 테스트가
 /// 프로세스 전역 환경변수를 건드리지 않고 규약(append-only)만 검증할 수 있게 한다.
 fn merge_universe(
     data_root: &str,
     discovered: Vec<(String, String, &'static str)>,
-) -> Vec<UsSymbol> {
-    let mut existing: BTreeMap<String, UsSymbol> = load_universe(data_root)
-        .into_iter()
+) -> Result<Vec<UsSymbol>> {
+    // A writer must distinguish first creation from an unreadable/corrupt catalog.
+    // The permissive lookup reader would turn either failure into an empty base.
+    let path = manifest_path(data_root);
+    let previous: Vec<UsSymbol> = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).context("us universe catalog parse failed")?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).context("us universe catalog read failed"),
+    };
+    let mut existing: BTreeMap<String, UsSymbol> = previous
+        .iter()
+        .cloned()
         .map(|s| (s.symbol.clone(), s))
         .collect();
     for s in existing.values_mut() {
@@ -1499,12 +1510,16 @@ fn merge_universe(
         }
     }
     let out: Vec<UsSymbol> = existing.into_values().collect();
-    if let Ok(text) = serde_json::to_string_pretty(&out) {
-        if let Err(err) = crate::backfill_util::write_atomic(&manifest_path(data_root), &text) {
-            tracing::warn!("us universe 매니페스트 기록 실패: {err}");
-        }
+    if out.is_empty() {
+        tracing::warn!("us universe: skipping empty catalog write; retaining previous catalog");
+        return Ok(previous);
     }
-    out
+    let text = serde_json::to_string_pretty(&out)?;
+    if let Err(error) = crate::backfill_util::write_atomic(&path, &text) {
+        tracing::warn!("us universe: catalog write failed; retaining previous catalog: {error:#}");
+        return Ok(previous);
+    }
+    Ok(out)
 }
 
 /// 이번 런이 실제로 돌 종목 — 활성분만, `US_CANDLE_MAX_SYMBOLS` 상한 적용.
@@ -1528,9 +1543,9 @@ fn backfill_all_symbols() -> bool {
     )
 }
 
-fn active_universe(data_root: &str) -> Vec<UsSymbol> {
+fn active_universe(data_root: &str) -> Result<Vec<UsSymbol>> {
     let all = backfill_all_symbols();
-    let mut out: Vec<UsSymbol> = refresh_universe_manifest(data_root)
+    let mut out: Vec<UsSymbol> = refresh_universe_manifest(data_root)?
         .into_iter()
         .filter(|s| all || s.active)
         .collect();
@@ -1545,7 +1560,7 @@ fn active_universe(data_root: &str) -> Vec<UsSymbol> {
         );
         out.truncate(cap);
     }
-    out
+    Ok(out)
 }
 
 /// 분봉 레그가 돌 종목만 남긴다. **`US_CANDLE_BACKFILL_ALL` 을 따르지 않는다.**
@@ -3022,7 +3037,14 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
     }
     let mut budget = RunBudget::new(opts.max_calls);
     let mut progress = load_progress(&state.data_root);
-    let daily_symbols = active_universe(&state.data_root);
+    let daily_symbols = match active_universe(&state.data_root) {
+        Ok(symbols) => symbols,
+        Err(error) => {
+            // Keep the durable checkpoint eligible for startup resume.
+            tracing::warn!("us candle backfill: catalog unavailable; skipping this run: {error:#}");
+            return;
+        }
+    };
     let daily_scope: HashSet<String> = daily_symbols
         .iter()
         .map(|symbol| symbol.symbol.clone())
@@ -4820,7 +4842,16 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32) {
     let plan = if resuming {
         st.frozen_plan.clone().expect("resuming snapshot")
     } else {
-        let universe = refresh_universe_manifest(&state.data_root);
+        let universe = match refresh_universe_manifest(&state.data_root) {
+            Ok(symbols) => symbols,
+            Err(error) => {
+                tracing::warn!(
+                    "us candle update: catalog unavailable; skipping this run: {error:#}"
+                );
+                update_metrics::early_exit("catalog_unavailable");
+                return;
+            }
+        };
         let mut minute_members = match minute_cohort::resolve(
             &state.data_root,
             minute_reference.as_deref(),
@@ -5782,10 +5813,21 @@ async fn run_deepen(
             return;
         }
     };
-    let cohort = if reference.is_none() {
+    let catalog = if reference.is_none() {
         active_universe(&state.data_root)
     } else {
-        let catalog = refresh_universe_manifest(&state.data_root);
+        refresh_universe_manifest(&state.data_root)
+    };
+    let catalog = match catalog {
+        Ok(symbols) => symbols,
+        Err(error) => {
+            tracing::warn!("us candle deepen: catalog unavailable; skipping this run: {error:#}");
+            return;
+        }
+    };
+    let cohort = if reference.is_none() {
+        catalog
+    } else {
         match minute_cohort::resolve(&state.data_root, reference.as_deref(), &catalog) {
             Ok(symbols) => symbols,
             Err(error) => {
@@ -7294,7 +7336,8 @@ mod tests {
                 pair("AAPL", "NAS", "feed"),
                 pair("SPY", "AMS", "feed"),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(first.len(), 3);
         let aapl = first.iter().find(|s| s.symbol == "AAPL").unwrap();
         assert_eq!(aapl.exchcd, "82", "NAS 는 나스닥 82");
@@ -7311,13 +7354,161 @@ mod tests {
         );
         assert!(first.iter().all(|s| s.active));
         // KO 를 소스에서 뺀다 → 지워지지 않고 active=false.
-        let second = merge_universe(&root, vec![pair("AAPL", "NAS", "watchlist")]);
+        let second = merge_universe(&root, vec![pair("AAPL", "NAS", "watchlist")]).unwrap();
         assert_eq!(second.len(), 3, "빠진 종목도 매니페스트에 남는다");
         assert!(!second.iter().find(|s| s.symbol == "KO").unwrap().active);
         assert!(!second.iter().find(|s| s.symbol == "SPY").unwrap().active);
         assert!(second.iter().find(|s| s.symbol == "AAPL").unwrap().active);
         // 디스크에도 그대로 남는다(다음 프로세스가 이어받는다).
         assert_eq!(load_universe(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn universe_manifest_parse_failure_preserves_file() {
+        let root = tmp_root("universe-corrupt");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let path = manifest_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = b"[{\"symbol\":\"AAPL\"";
+        std::fs::write(&path, original).unwrap();
+        // Even a discovered symbol must not replace a corrupt base with a partial list.
+        let error = merge_universe(&root, vec![("KO".into(), "NYS".into(), "feed")]).unwrap_err();
+        assert!(error.to_string().contains("catalog parse failed"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn universe_manifest_backfill_write_failure_preserves_resume() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tmp_root("universe-backfill-resume");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        merge_universe(&root, vec![("AAPL".into(), "NAS".into(), "feed")]).unwrap();
+        let path = manifest_path(&root);
+        let original = std::fs::read(&path).unwrap();
+        let mut progress = UsProgress {
+            running: true,
+            periods: vec!["D".into()],
+            ..Default::default()
+        };
+        progress
+            .resume_edate
+            .insert("us:AAPL:D".into(), "20260901".into());
+        save_progress(&root, &progress);
+
+        // An offline endpoint pauses at the fetch boundary, so dropping the run
+        // models interruption after refresh without sending a provider request.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let signal = reached.clone();
+        let app = axum::Router::new().fallback(move || {
+            let signal = signal.clone();
+            async move {
+                signal.notify_one();
+                std::future::pending::<axum::http::StatusCode>().await
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
+                "http://{address}"
+            ))),
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+            ),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let opts = BackfillOptions {
+            periods: vec!["D".into()],
+            ..Default::default()
+        };
+        let watchlist = Path::new(&root).join(env_str(
+            "US_CANDLE_WATCHLIST_PATH",
+            "shared/market-trends/watchlists/default/prod.json",
+        ));
+        std::fs::create_dir_all(watchlist.parent().unwrap()).unwrap();
+        std::fs::write(
+            &watchlist,
+            r#"{"overseas":[{"symbol":"AAPL","exchange":"NAS"}]}"#,
+        )
+        .unwrap();
+        let checkpoint = serde_json::to_value(load_progress(&root)).unwrap();
+        std::fs::write(&path, b"[broken").unwrap();
+        run_backfill(state.clone(), opts.clone()).await;
+        assert_eq!(
+            serde_json::to_value(load_progress(&root)).unwrap(),
+            checkpoint
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"[broken");
+        std::fs::write(&path, &original).unwrap();
+
+        let parent = path.parent().unwrap();
+        let permissions = std::fs::metadata(parent).unwrap().permissions();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(crate::backfill_util::write_atomic(&path, "must not replace catalog").is_err());
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = reached.notified() => {},
+                _ = run_backfill(state.clone(), opts.clone()) => panic!("refresh stopped backfill"),
+            }
+        })
+        .await;
+        std::fs::set_permissions(parent, permissions).unwrap();
+        first.expect("backfill reaches fetch despite catalog write failure");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let interrupted = load_progress(&root);
+        assert!(interrupted.running, "startup resume remains eligible");
+        assert_eq!(interrupted.current, "us:AAPL:D");
+        assert_eq!(interrupted.resume_edate["us:AAPL:D"], "20260901");
+        assert!(interrupted.finished_at.is_none());
+        assert!(interrupted.stopped_because.is_empty());
+
+        // The next invocation reaches the same unfinished leg after writes recover.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                _ = reached.notified() => {},
+                _ = run_backfill(state, opts) => panic!("next backfill did not resume"),
+            }
+        })
+        .await
+        .expect("next invocation advances to fetch");
+        assert!(load_progress(&root).running);
+        assert_eq!(load_progress(&root).current, "us:AAPL:D");
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn universe_manifest_no_discovery_preserves_existing_symbols() {
+        let root = tmp_root("universe-no-discovery");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        let path = manifest_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = serde_json::json!([{
+            "symbol": "AAPL", "exchcd": "82", "exchange": "NAS",
+            "active": true, "source": ["master"], "exchcd_source": "master"
+        }]);
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let out = merge_universe(&root, vec![]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].symbol, "AAPL");
+        assert!(!out[0].active);
+        let mut expected = original;
+        expected[0]["active"] = serde_json::json!(false);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, expected, "기존 행과 마스터 근거는 보존한다");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7337,7 +7528,8 @@ mod tests {
                 ("AAPL".to_string(), "NAS".to_string(), "watchlist"),
                 ("KO".to_string(), "NYS".to_string(), "watchlist"),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(exchcd_for_symbol(&root, "KO").as_deref(), Some("81"));
         assert_eq!(exchcd_for_symbol(&root, "AAPL").as_deref(), Some("82"));
         assert_eq!(
@@ -8698,7 +8890,8 @@ mod tests {
         )
         .unwrap();
         // 피드가 여전히 `NYS:WMT`(81)로 말한다 — 그래도 조회 축은 마스터 것이다.
-        let out = merge_universe(&root, vec![("WMT".to_string(), "NYS".to_string(), "feed")]);
+        let out =
+            merge_universe(&root, vec![("WMT".to_string(), "NYS".to_string(), "feed")]).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(
             out[0].exchcd, "82",
@@ -8726,7 +8919,8 @@ mod tests {
             r#"[{"symbol":"KO","exchcd":"82","exchange":"NAS","active":true,"source":["feed"]}]"#,
         )
         .unwrap();
-        let out = merge_universe(&root, vec![("KO".to_string(), "NYS".to_string(), "feed")]);
+        let out =
+            merge_universe(&root, vec![("KO".to_string(), "NYS".to_string(), "feed")]).unwrap();
         assert_eq!(out[0].exchcd, "81");
         assert_eq!(out[0].exchange, "NYS");
         let _ = std::fs::remove_dir_all(&root);
