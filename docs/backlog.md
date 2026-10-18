@@ -1755,3 +1755,12 @@ LS g3203 공급 창은 **ET 20:00 개시 → 익일 18:00 종료**이며 그 두
 - **KH-1 r2 비차단(2026-10-03, `opus-review-KH-1-r2.md`):** ① 재기동·재트리거마다 실행 시간 상한 300초 재생성(총 호출은 영속 상한이 막음, worker 점유만 늘어남) ② target 이 첫 창 밖이면 사전 target 검사 미실행(저널 89일+ 지연 재개 때만) ③ 정산 끝난 좌표에 거부된 pending 잔존(작음). r1 비차단 4(KIS 1m basis·분 라벨)는 KH-2/V44 로 이월.
 - **엔진 시험 간헐 실패(2026-10-14, d16d8e3a 전체 검사):** `candle_wal::n15_display_storage_tests::ax_producer_replay_boundaries_restart_and_display_writer_hash_invariance` 가 TZ=Pacific/Kiritimati 전체 묶음에서 1회 `series_ledger_store.rs:127` `open_owner(root).unwrap()` 실패. 단독 3회·엔진 전체 같은 존 2회 통과 → 시간대 결함 아님, 병렬 실행 중 원장 소유 경합 의심. 시간대 행렬 분류기는 이를 「시간대 결함」으로 표시(오분류). 원인 조사·수리 필요(비차단). 로그 WTS docs/jobs/todo/split-review/spl/p8/candle-validate-u10obs.log·candle-engine-kiritimati-rerun.log.*. — Claude
 - **K2 r2 비차단(2026-10-16, review-P8-K2-r2):** 기존 WAL 끝이 Abort 인 좌표는 상한 실패(Failed/cap_reached) 뒤 재기동 시 candle_wal.rs:1249 requeue_wal_abort 가 Failed→New·체크포인트·오류 초기화 → 일일 승격으로 다시 Queued. attempt 는 보존돼 송신 전 상한에서 다시 막힘(추가 호출 0, 거짓 완료 없음) — 재기동 때 상태·진단이 한 번 흔들리는 문제. 운영자 복구는 restart_mode=from_scratch. — Claude
+
+## 2026-10-18 정리(Claude)
+- **U10 F3 누적 한도 정지(10/18 20:07)** — page_fetch_failed 누적 10(10번째 krx/D/001440 1985~2026). 계속 방식(영구 실패 좌표 제외·일시 오류 분리) 결정 대기 — 진단 P8-U10-F3-DIAG.
+- **U10 제외 좌표 원문 정정** — 공급자 OHLC 무결성 제외(cont12 기준 13건, 000020·000080·000100·000220·000270·000320 등) 원문 정정 후속.
+- **달력 조회 3초 timeout** — U10 cont10 06:30:44·06:31:09 KST, cont12 19:22(F4 회복). handler/권위 조회 지연 원인 조사, 실패 관측에 venue/target 기록.
+- **미장 갱신 공급자 무결성 실패 28좌표(54회 반복)** — ls_g3204 OHLC 범위 위반 17·비양수 가격 2·응답 블록 누락 9(P8-US-STUCK-DIAG F9·F10). 격리 보존 중, 정정 경로 필요.
+- **미장 수집 경로가 공용 pause(drain) 미연결** — `us_candle_store/collection_gate.rs` admission 에 pause 검사 없음(maintenance 만). U10 drain 계약과 어긋남 — 미장도 drain 대상으로 할지 결정 후 국소 수리(P8-US-STUCK-DIAG 제안).
+- **000240 거래량 충돌(10/17 이월)** — 대조·해소 미착수.
+- **공식 달력 새 판 원천 4종 refresh_sources 누락(NXT stale 약 3.7일)** — 자체 달력 생성 폐기·새 달력 저장소 소비 계획에서 정리.
