@@ -87,6 +87,7 @@ class ImportTest(unittest.TestCase):
         # Re-download, another year's newer check and a newer held attempt never extend 2026.
         again = m.fetch(self.store, publication(rows, [scope("krx", 2026), scope("krx", 2027)]), now=later)
         other = m.fetch(self.store, publication(rows, [scope("krx", 2026), scope("krx", 2027, checked=later.isoformat())], "G2"), now=later)
+        self.assertEqual(again["current"], first["current"])  # C3: stable proof on re-download
         self.assertEqual(again["scope_success"]["krx-2026"]["last_valid_checked_at"], clock)
         self.assertEqual(other["scope_success"]["krx-2026"]["last_valid_checked_at"], clock)
         self.assertEqual(other["scope_success"]["krx-2027"]["last_valid_checked_at"], m.iso(later))
@@ -105,6 +106,8 @@ class ImportTest(unittest.TestCase):
         for key in [("kr", "krx", "20261020"), ("kr", "nxt", "20261020"), ("kr", "krx", "20260910")]:
             self.assertEqual((entries[key]["state"], entries[key]["special"], entries[key]["boundary_overrides"]),
                              ("confirmed_open", False, None), key)
+        self.assertEqual(m.ext_close(entries[("kr", "krx", "20261020")], self.contracts), 20 * 3600)
+        self.assertEqual(m.ext_close(entries[("kr", "krx", "20260910")], self.contracts), 15 * 3600 + 30 * 60)
         self.assertEqual([w["window_code"] for w in entries[("kr", "nxt", "20261020")]["windows"]],
                          ["pre", "main", "after_execution"])
         self.assertEqual(entries[("kr", "krx", "20261020")]["windows"][1], {"window_code": "regular", "start": "09:00:00", "end": "15:20:00"})

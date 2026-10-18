@@ -469,7 +469,7 @@ pub fn bootstrap(state: Arc<EngineState>) {
         Ok(c) => tracing::info!(watermark=%c.watermark, "NXT cutover metadata loaded"),
         Err(e) => tracing::info!("NXT calendar unavailable until verified cutover: {e}"),
     }
-    let market = match reconcile_market_calendar(&data_root, Utc::now()) {
+    let market = match load_market_calendar(&data_root) {
         Ok(ledger) => Some(ledger),
         Err(error) => {
             let _ = record_reconcile_failure(&data_root, "market_calendar", &error);
@@ -517,39 +517,7 @@ pub fn bootstrap(state: Arc<EngineState>) {
         tracing::info!("N1 series-date checkpoint retained; startup full-store scan skipped");
     }
 
-    tokio::spawn(async move {
-        // Gateway starts after core readiness and performs its first provider
-        // collection immediately. Give that write one minute, then refresh the
-        // projection every 30 minutes without ever calling a provider here.
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        loop {
-            // Capture before reconciliation: a CSV replaced during the run must
-            // still wake the following poll.
-            let root = data_root.clone();
-            let (revision, result) =
-                reconcile_calendar_poll_once(Path::new(&data_root), move || {
-                    reconcile_market_calendar(&root, Utc::now())
-                })
-                .await;
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => {
-                    let _ = record_reconcile_failure(&data_root, "market_calendar", &error);
-                    tracing::error!("N1 periodic market calendar reconcile failed: {error:#}");
-                }
-                Err(error) => tracing::error!("N1 market calendar task failed: {error}"),
-            }
-            let started = Instant::now();
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                if started.elapsed() >= Duration::from_secs(30 * 60)
-                    || calendar_seed_revision(Path::new(&data_root)) != revision
-                {
-                    break;
-                }
-            }
-        }
-    });
+    crate::official_calendar::import::producer::start(data_root);
 }
 
 pub(crate) const CALENDAR_EVIDENCE_INDEX_SYMBOLS: [&str; 3] = ["001", "101", "301"];
@@ -594,6 +562,12 @@ pub fn reconcile_market_calendar(
     now: DateTime<Utc>,
 ) -> Result<MarketCalendarLedger> {
     let root = Path::new(data_root);
+    // Defense for retained operator/legacy callers: never regenerate an imported ledger.
+    if root.join("shared/market-calendar/import/state.json").exists()
+        || read_market_calendar_inputs(data_root).is_ok_and(|l| l.entries.iter().any(crate::official_calendar::import::tagged))
+    {
+        return load_market_calendar(data_root);
+    }
     let mut entries = BTreeMap::<(String, String, String), MarketCalendarEntry>::new();
 
     for (date, hashes) in index_intersection_with_missing(
@@ -1822,7 +1796,13 @@ pub(crate) fn write_market_ledger(
         if !seen.insert((&e.market, &e.venue, &e.date)) {
             return Err(anyhow!("duplicate market calendar date"));
         }
-        validate_boundary(&contract, e)?;
+        // Imported unknowns must be durable denial rows. Reader admission still
+        // rejects them; only the writer permits an unverified row with no clock.
+        if e.state == CalendarState::Unverified && crate::official_calendar::import::tagged(e) {
+            if e.boundary_overrides.is_some() { return Err(anyhow!("unverified import has boundaries")); }
+        } else {
+            validate_boundary(&contract, e)?;
+        }
         if weekend_rules::tagged(e) {
             weekend_rules::restore(e)?;
         }

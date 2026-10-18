@@ -238,3 +238,18 @@ Installing those files is a separately authorized P3 operation, not this tool's
 responsibility. Existing unavailable historical states remain unavailable.
 
 — Codx
+
+## CALIMP P3 producer (2026-10-19)
+
+The core integrity startup owns public import at startup and 06:30/07:30/12:00/
+18:00 KST. Its old C1/rule reconciliation and gateway/Python automatic collectors
+are stopped, with definitions retained until P4. An existing validated frozen
+archive is required for publication. Both Go and Rust independently replay
+external bytes and projections; import NXT authority does not need C1 binding.
+Same-manifest re-downloads preserve the proof's `downloaded_at`. Latest scope
+revocations are published before fetching year files, even on subsequent failure.
+Each file is atomically replaced; readers withhold mismatched generations during
+publication/crash recovery. The next successful scheduled/startup import repairs that gap.
+Readiness counts the entire mixed ledger so import rows cannot hide invalid C1
+rows. Rollback and slot-contract rebinding follow `docs/deployment-runbook.md`.
+— Codx

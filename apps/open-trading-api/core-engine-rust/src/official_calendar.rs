@@ -1325,11 +1325,13 @@ pub fn krx_after_close(e: &MarketCalendarEntry) -> Result<Option<i64>> {
 }
 pub fn readiness(root: &Path) -> Value {
     if let Ok(l) = ledger::load_market_calendar(root.to_str().unwrap_or("")) {
-        let rows: Vec<_> = l.entries.iter().filter(|e| import::tagged(e)).collect();
-        if !rows.is_empty() {
-            return json!({"status":if rows.iter().all(|e|admitted(e)) {"ready"}else{"degraded"},
+        let rows: Vec<_> = l.entries.iter().collect();
+        if rows.iter().any(|e| import::tagged(e)) {
+            let valid = |e: &MarketCalendarEntry| if tagged(e) { admitted(e) } else { e.state.is_confirmed() && !e.proof.proof_id.is_empty() };
+            return json!({"status":if rows.iter().all(|e|valid(e)) {"ready"}else{"degraded"},
                 "reader":"market-calendar-import-v1","rows":rows.len(),
-                "unverified":rows.iter().filter(|e|!admitted(e)).count(),
+                "legacy_rows":rows.iter().filter(|e| !import::tagged(e)).count(),
+                "unverified":rows.iter().filter(|e|!valid(e)).count(),
                 "warnings":rows.iter().filter(|e|import::health(e,Utc::now())["stale"]==true).count()});
         }
     }

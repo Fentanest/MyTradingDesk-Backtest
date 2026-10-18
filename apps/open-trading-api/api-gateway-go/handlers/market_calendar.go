@@ -1016,6 +1016,15 @@ func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneratio
 	if !g.unchanged() {
 		return nil, fmt.Errorf("calendar evidence changed during validation")
 	}
+	for _, e := range ledger.Entries {
+		if e.Proof.Kind == calendarImport && officialAdmitted(e) {
+			at, _ := time.Parse(time.RFC3339Nano, osText(e.Proof.Official.Entry["last_valid_checked_at"]))
+			expiry := at.Add(7*24*time.Hour + time.Nanosecond)
+			if g.expiresAt.IsZero() || expiry.Before(g.expiresAt) {
+				g.expiresAt = expiry
+			}
+		}
+	}
 	g.ledger = ledger
 	g.index = make(map[[3]string]marketLedgerLookup, len(ledger.Entries))
 	for _, entry := range ledger.Entries {

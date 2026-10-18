@@ -1,6 +1,7 @@
 //! CALIMP P2: opt-in row proofs. No producer switch and no network I/O.
 //! Hash the bundle bytes, then recompute the P1 projection before admission.
 use super::*;
+pub mod producer;
 
 pub const IMPORT: &str = "market-calendar-import-v1";
 pub const FROZEN: &str = "market-calendar-frozen-v1";
@@ -41,6 +42,10 @@ impl Bundle {
     pub fn load(root: &Path) -> Result<Self> {
         let store = root.join(STORE);
         let state = json_file(store.join("state.json"))?;
+        Self::with_state(root, state)
+    }
+    fn with_state(root: &Path, state: Value) -> Result<Self> {
+        let store = root.join(STORE);
         let id = text(&state["current"]["bundle"]);
         if !is_hash(id) {
             bail!("import bundle identity")

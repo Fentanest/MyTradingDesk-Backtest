@@ -66,7 +66,7 @@ func main() {
 		CredentialRecorder: credentialRecorder,
 	}
 	deps.MarketCalendar = handlers.NewMarketCalendarService(deps)
-	deps.MarketCalendar.Start()
+	// CALIMP P3: readers remain; legacy calendar collectors no longer start.
 	app := fiber.New(fiber.Config{
 		AppName:     "open-trading-api gateway",
 		ReadTimeout: 30 * time.Second,

@@ -782,6 +782,13 @@ func officialAdmitted(e marketCalendarLedgerEntry) bool {
 	if p == nil || !p.verified || e.State == calendarUnverified {
 		return false
 	}
+	if e.Proof.Kind == calendarFrozen {
+		return true
+	}
+	if e.Proof.Kind == calendarImport {
+		at, err := time.Parse(time.RFC3339Nano, osText(p.Entry["last_valid_checked_at"]))
+		return err == nil && !time.Now().Before(at) && time.Since(at) <= 7*24*time.Hour
+	}
 	at, err := time.Parse(time.RFC3339Nano, osText(oo(p.Entry["proof"])["last_verified_at"]))
 	return err == nil && !time.Now().Before(at)
 }
@@ -842,9 +849,10 @@ func officialGenerationRefreshable(e, current marketCalendarLedgerEntry) bool {
 }
 
 func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) error {
+	s.replayImported(ledger)
 	tagged := false
 	for _, e := range ledger.Entries {
-		tagged = tagged || officialTagged(e)
+		tagged = tagged || officialTagged(e) && !importTagged(e)
 	}
 	root := filepath.Dir(filepath.Dir(s.root))
 	hasKR := false
@@ -883,7 +891,7 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 	c, err := readOfficialCalendar(root, slotContractDir(), s.readLedgerReplayFile)
 	binding, be := readOfficialBinding(root, s.readLedgerReplayFile)
 	for i, e := range ledger.Entries {
-		if !officialTagged(e) {
+		if !officialTagged(e) || importTagged(e) {
 			continue
 		}
 		valid := err == nil && be == nil && ledger.SchemaVersion == 3 && binding["producer_revision"] == c.doc["producer_revision"]

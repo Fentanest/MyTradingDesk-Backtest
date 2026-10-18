@@ -127,6 +127,8 @@
 - 2026-10-22 Claude: AU-B-OPS — backtester·nxt-archiver 이미지를 Python 3.14(slim/alpine)로 올리고, 호스트 도구의 기본 연결 주소를 WTS 포트(2996/2997/2998/6379)에서 캔들 게시 포트(3096/3097/3098/6380, 환경 변수로 변경)로 바꿨다. w-readme-candle 의 keepalive·status 수리본을 반영(브랜치 병합 아님). N1 계획 생성기의 소유자 분류는 원천표 갱신 결정이 필요해 보류.
 - 2026-10-19 Codx: TEST-HYGIENE-CANDLE — N13 U11 원본 응답 6개와 intraday 문서 실행 summary를 추적 fixture로 이관하고, 병렬 spawn의 일시적 flock FD 상속에 노출된 WF1 재시작 시험 2개를 exact-test 자식으로 격리했다. 기존 기대값·제품 동작을 유지하며 출고 전 전체 검사는 별도다.
 - 2026-10-19 Codx: DEPLOY-KEYS-F2 — 키 파일의 짧은 쓰기를 완료하거나 교체 전에 실패하도록 수리했다. `.env` 인라인 주석·빈 값 보존과 보간 거부를 적용하고, 실제 배포 분기의 지문 전달·실패 후 재실행을 합성 fixture로 확인했다. 첫 지문 라벨 도입과 직접 Compose 기동의 기본값도 문서화했다.
+
+- 2026-10-19 Codx: CALIMP-P3-CANDLE — 코어의 기동·06:30/07:30/12:00/18:00 KST 외부 달력 import, 실패 묶음 보존·즉시 scope 강등, Go import/frozen 재검증을 연결했다. C1 자동 수집·재결속·원장 재생성 기동을 정지하고 동일 묶음 proof 시각을 고정했다. 운영 전환·출고·정식 검수는 별도다.
 - 2026-10-19 Codx: CALIMP-P2-CANDLE reader 구현 — 외부 묶음/원본 행 해시와 Python 동형 변환 재계산, 날짜별 격리, 48시간 경고·7일 만료, 과거 공식 판정 동결 이관 도구를 추가했다. 기존 C1 경로와 생산 입력은 유지하며 운영 전환·출고·정식 검수는 별도다.
 - 2026-10-19 Codx: P8-U10-F6 — U10 감사 실패 누계와 미해결 STOP 계수를 분리하고, 신규 공개 시세 page fetch 실패의 허용 필드·본문 해시를 불변 보존한다. inspect 회차의 좌표 요약을 한 manifest 읽기로 묶어 반복 파싱을 줄였다. 기존 input/state/run·물리 예산·원자 저장·apply 결속을 유지하며 운영 반영은 별도다.
 - 2026-10-16 Codx: Candle U10 runtime reimport 복구 범위 수리 — 같은 artifact 적용 전에 전역 WAL을 재순회해 실패하던 경로를 eligible 좌표의 WAL만 읽도록 좁히고, startup의 전체 복구와 기존 legacy/v2 복구·격리·기존 attempt 정산 의미를 공유한다. 제품 `9d331266`의 실제 동일 artifact 적용은 calls 489를 유지한 채 applied 2·settled 2·unsettled 0으로 완료됐다. 누적 변경은 4파일/66줄 추가·9줄 삭제이며, 새 scope 회귀 1건과 직접 관련 기존 검사로 확인했다.

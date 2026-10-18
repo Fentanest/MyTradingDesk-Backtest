@@ -170,7 +170,8 @@ def fetch(store, get=http_get, now=None):
                                                "evidence_generation": scope.get("evidence_generation"),
                                                "generation_id": manifest["generation_id"]}
         state["current"] = {"bundle": bundle_id, "generation_id": manifest["generation_id"],
-                            "downloaded_at": iso(now),
+                            "downloaded_at": (state.get("current") or {}).get("downloaded_at")
+                            if (state.get("current") or {}).get("bundle") == bundle_id else iso(now),
                             "files": {item["path"]: item["sha256"] for item in manifest["files"]}}
         state["bundle_scopes"] = view
         state["pending_downgrades"] = {}
@@ -230,7 +231,7 @@ class Contracts:
                                    else bounds[w["end_boundary"]] for w in slot[axis] if w["emission"] != "None")
                          for axis in ("krx", "nxt")}
         # periods.rs: an official day with a KRX after-market window counts its lag from this end.
-        self.krx_after_close = next(bounds[w["end_boundary"]] for w in slot["krx"] if w["code"] == "krx_aftermarket")
+        self.krx_after_close = max(bounds[w["end_boundary"]] for w in slot["krx"] if w["code"] == "krx_aftermarket")
         selector = self.kr["effective_selector"]
         self.effective_from = selector["rules"][0]["effective_from"].replace("-", "")
         self.legacy_boundaries = selector["legacy_overrides"]["boundaries"]
@@ -555,6 +556,8 @@ def ext_close(entry, contracts):
         return None
     overrides = entry["boundary_overrides"]
     if overrides is None:
+        if entry["venue"] == "krx" and entry["date"] >= contracts.effective_from:
+            return contracts.krx_after_close
         return contracts.kr_close[entry["venue"]]
     return max(secs(w["end"]) for w in overrides["windows"])  # SinglePrint point is its end too
 

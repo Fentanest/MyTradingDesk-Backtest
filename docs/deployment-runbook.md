@@ -193,3 +193,97 @@ judgments are what change. If the coherent backup is missing, stop the switch
 and retain the new reader; do not synthesize historical proof or refresh its age.
 
 — Codx
+
+## CALIMP P3 producer switch and rollback (2026-10-19)
+
+This is a deployment procedure for a separately authorized integration owner;
+CALIMP-P3-CANDLE itself performs no production writes or restarts.
+
+The **core-engine** owns both public download and ledger publication, in the
+existing integrity worker startup. It fetches immediately, then at **06:30,
+07:30, 12:00 and 18:00 Asia/Seoul**. The old startup/periodic reconciler is no
+longer scheduled. Retained explicit legacy reconcile calls cannot overwrite a
+ledger containing import/frozen proofs or an import state file. Go calendar
+collectors and the Python archiver's C1 refresh/rebind/candidate generation no
+longer start. The independent NXT price-list page walk remains available until
+P4 replaces that input; it neither uses C1 date authority nor writes the market
+ledger. C1 modules and their manual/offline tests are retained for P4.
+
+Before enabling this image, prepare and review the P2 frozen history archive
+under `shared/market-calendar/frozen-history.json`. Without a valid archive the
+producer retains its previous state/ledger and reports an import failure. A
+missing archive must not be replaced with an empty file to force transition.
+The candidate ledger contains frozen official records before 20260101 and external
+import records from 20260101 onward. Pre-cutover non-official US/index evidence,
+which P2 does not freeze, is retained unchanged with its existing proof/replay;
+it is not regenerated. An old official date missing from the archive blocks
+publication instead of silently deleting that date. A missing/unknown external date remains
+unverified; no weekday/index/provider reconstruction fills it.
+
+Every manifest file hash must pass before a bundle is installed. The producer
+publishes new held/stale scopes to `import/state.json` **before** downloading
+its year files; a subsequent failed year download retains those revocations.
+Failure retains the prior bundle and ledger. `last_attempt` records the failure;
+`last_success_download_at` is a separate transport clock. Re-downloading the
+same manifest preserves `current.downloaded_at`, which is part of each row's
+proof. Scope expiry still follows its own valid `last_checked_at`.
+
+State and ledger use durable atomic file replacements, **not a joint filesystem
+transaction**. They are built and validated before publication. During the short
+replacement interval or a process crash between replacements, readers reject
+mismatched projections instead of mixing generations. A failed ledger write
+attempt restores the prior state (including pending revocations); a successful startup/next
+scheduled fetch rebuilds the matching ledger after a crash. If transport is
+still unavailable after that crash, the mismatched dates remain blocked until
+a successful fetch or the authorized coherent-snapshot rollback. Check a coherent
+state/ledger pair before admitting the transition as complete. Retain the last
+good immutable bundle directories; do not run cleanup during cutover.
+
+Deployment verification: compare `state.current.bundle` and each imported
+`proof.official.generation_sha256`, replay both Go and Rust, check readiness
+(including legacy/unverified rows), date GET, KRX index regular close, minute
+expectations, collection boundary_wait and U10 `target_period_closed` for W/M/Y.
+Held/stale and >7-day expiry must revoke the affected scope. US early-close
+daytime is unknown; premarket and the approved 13:00–17:00 after remain usable.
+An unknown phase must not authorize orders. Run the final full gate and obtain
+Opus 5.5 review/Claude audit before any integration or deployment.
+
+Rollback: stop the new producer in the separately approved switch window,
+restore the saved **prior images plus legacy ledger/C1 generation/raw/binding/
+contracts** together, and remove the new `import/state.json` from the active
+rollback tree by moving it into the preserved cutover backup. Never leave an
+import marker or new proofs under the previous reader. Replay the restored
+snapshot with the prior reader, including historical windows and W/M/Y, before
+resuming the prior producer. If that coherent backup is absent, retain the new
+reader and fix the candidate; do not synthesize a legacy binding. No OHLCV
+rewrite belongs to this migration.
+
+### Frozen slot-contract rebinding
+
+A changed candle-slot contract invalidates the frozen archive by design. On an
+isolated copy, retain the old archive, old contract and ledger hashes. Under the
+old reader/contract record each historical date/state, resolved windows,
+resolved close and W/M/Y outcomes. Review the new contract's effect on those
+**historical** resolutions. If they are not identical, stop and obtain a
+historical migration decision; changing only a SHA is not a repair.
+
+If equivalence is established, copy the archive, set `slot_contract_sha256` to
+SHA-256 of the exact new slot-contract bytes, remove `content_sha256`, then
+recompute it over sorted compact UTF-8 JSON without LF (`ensure_ascii=False`).
+Preserve `migrated_at`, original binding raw/hash, source ledger hash and every
+entry/resolved value. Record old/new content and contract hashes with the
+approval and equivalence evidence in the deployment record. Rebuild the candidate
+ledger through the P3 producer on that isolated copy so frozen official
+`generation_sha256` references the new archive; never patch only the archive in
+an active tree. Replay with both readers and compare historical windows, closes
+and W/M/Y to the recorded baseline. Install the archive/ledger/contract/image set
+together in the approved stopped-writer window; rollback restores the old set.
+
+Network precheck is read-only: inspect the core's Compose network and the host
+nft rules. Repository policy `mtd_backtest_ls_egress` limits 8080/9443, with
+forward policy accept; public raw.githubusercontent.com uses HTTPS 443. No
+endpoint inventory/host rule change is implied by P3. If another host policy
+blocks 443, the operator must review an exact source-network-to-public-GitHub
+HTTPS allowance; do not add GitHub addresses to the LS broker allowlist.
+
+— Codx

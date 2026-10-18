@@ -72,6 +72,8 @@ run_in_dir() {
   (cd "${ROOT}/${directory}" && "$@")
 }
 
+run_step "CALIMP importer" "${TEST_PYTHON}" -m unittest discover -s "${ROOT}/scripts/tests" -p test_market_calendar_import.py
+
 run_step "저장소 계약 정본" env MTD_TEST_PYTHON="${TEST_PYTHON}" \
   "${ROOT}/scripts/verify-repository-contracts.sh"
 
