@@ -31,6 +31,10 @@ REQUIRED = {"krx": ("opening_auction", "regular", "closing_auction"),
             "nxt": ("pre", "main", "after_execution")}
 CODE_MAP = {("nxt", "after"): "after_execution"}
 US_ZONE, KR_ZONE = "America/New_York", "Asia/Seoul"
+KST = dt.timezone(dt.timedelta(hours=9))
+# Daily settlement times (candle_store::venue_settle_hhmm); compose defaults
+# CANDLE_UPDATE_AT_KRX 16:10 / CANDLE_UPDATE_AT_NXT 20:30.
+SETTLE = {"krx": 16 * 3600 + 10 * 60, "nxt": 20 * 3600 + 30 * 60}
 # Plan v0.3 §3 approved supplement for a 13:00 ET early close (after 13:00~17:00 ET).
 EARLY_CLOSE, EARLY_CLOSE_AFTER = 13 * 3600, (13 * 3600, 17 * 3600)
 
@@ -217,6 +221,12 @@ class Contracts:
         self.kr = json.loads((Path(directory) / "domestic-session-contract.json").read_text())
         us = json.loads((Path(directory) / "us-session-contract.json").read_text())
         self.us = {w["code"]: (w["start_min"] * 60, w["end_min"] * 60) for w in us["windows"] if w["code"] != "daytime"}
+        slot = json.loads((Path(directory) / "candle-slot-contract.json").read_text())["candle_slot_windows"]
+        bounds = self.kr["boundaries"]
+        # periods.rs ordinary close: SinglePrint → its boundary point, Continuous → end.
+        self.kr_close = {axis: max(bounds[w["boundary"]] if w["emission"] == "SinglePrintAtBoundary"
+                                   else bounds[w["end_boundary"]] for w in slot[axis] if w["emission"] != "None")
+                         for axis in ("krx", "nxt")}
         selector = self.kr["effective_selector"]
         self.effective_from = selector["rules"][0]["effective_from"].replace("-", "")
         self.legacy_boundaries = selector["legacy_overrides"]["boundaries"]
@@ -443,6 +453,10 @@ def prod_view(response, market, venue, date, contracts):
         return view
     entry = official.get("entry") or {}
     windows = entry.get("windows") or []
+    # official_calendar::close(): KRX regular/krx_aftermarket ends, NXT every end.
+    ends = [secs(w["end"]) for w in windows
+            if venue != "krx" or w["window_code"] in ("regular", "krx_aftermarket")]
+    view["close"] = max(ends) if ends else None
     if not windows or health.get("schedule_admissible") is not True:
         view["session"] = "unverified:" + str(entry.get("reason") or health.get("reason"))
     elif venue == "krx":
@@ -528,42 +542,64 @@ def period_keys(date):
     return {"W": f"{iso_year}-W{week:02d}", "M": date[:6], "Y": date[:4]}
 
 
-def period_outcome(days, as_of, session_ok):
-    """W/M/Y outcome as the period consumer sees it at `as_of` (periods.rs):
-    any unverified date on or before as_of anywhere in the period → unavailable;
-    remaining future dates → forming; otherwise the last trading date needs a
-    verified session end."""
-    if any(effective not in ("open", "closed") and date <= as_of for date, effective in days):
+def ext_close(entry, contracts):
+    """Session end of a converted KR row as the non-official path would read it
+    (candle_expectations effective_windows → periods.rs close)."""
+    if entry["state"] != "confirmed_open":
+        return None
+    overrides = entry["boundary_overrides"]
+    if overrides is None:
+        return contracts.kr_close[entry["venue"]]
+    return max(secs(w["end"]) for w in overrides["windows"])  # SinglePrint point is its end too
+
+
+def period_outcome(days, as_of, close_of, lag):
+    """W/M/Y outcome in periods.rs order at instant `as_of`:
+    1) a date on/before today that is unverified → unavailable (anywhere in the period);
+    2) later non-closed dates → future_unsettled;
+    3) no open date up to today → known_closed (all closed) or period_not_started;
+    4) the last open date up to today needs a verified session end, else unavailable;
+    5) forming while dates remain or before session end + settlement lag, else closed."""
+    today = as_of.astimezone(KST).strftime("%Y%m%d")
+    if any(effective not in ("open", "closed") and date <= today for date, effective in days):
         return "unavailable:calendar_incomplete"
-    if any(date > as_of and effective != "closed" for date, effective in days):
-        return "forming"
-    opens = [date for date, effective in days if effective == "open"]
+    future_unsettled = any(date > today and effective != "closed" for date, effective in days)
+    opens = [date for date, effective in days if date <= today and effective == "open"]
     if not opens:
-        return "known_closed"
-    if not session_ok(opens[-1]):
+        return "unavailable:period_not_started" if future_unsettled else "known_closed"
+    last = opens[-1]
+    close = close_of(last)
+    if close is None:
         return "unavailable:settlement_unverified"
-    return "closed:" + opens[-1]
+    day = dt.datetime.strptime(last, "%Y%m%d").replace(tzinfo=KST)
+    settlement_at = day + dt.timedelta(seconds=close + lag)
+    if future_unsettled or as_of < settlement_at:
+        return f"forming:{last}"
+    return f"closed:{last}"
 
 
-def compare_periods(entries, prod, contracts, today):
+def compare_periods(entries, prod, contracts, now):
     rows = []
     for venue in ("krx", "nxt"):
-        ext, live, ext_ok, live_ok, periods = {}, {}, {}, {}, {}
+        ext, live, ext_closes, live_closes, periods = {}, {}, {}, {}, {}
         for e in entries:
             if e["market"] != "kr" or e["venue"] != venue:
                 continue
             view = prod_view(prod.get(f"kr/{venue}/{e['date']}", {"error": "x"}), "kr", venue, e["date"], contracts)
             ext[e["date"]], live[e["date"]] = effective_of(e), view["effective"]
-            ext_ok[e["date"]], live_ok[e["date"]] = known(ext_session(e)), known(view["session"])
+            ext_closes[e["date"]], live_closes[e["date"]] = ext_close(e, contracts), view.get("close")
             for frame, label in period_keys(e["date"]).items():
                 periods.setdefault((frame, label), []).append(e["date"])
         for (frame, label), dates in sorted(periods.items()):
             dates.sort()
+            # "At end": just before midnight after the period's last date in the data.
+            end = dt.datetime.strptime(dates[-1], "%Y%m%d").replace(tzinfo=KST) + dt.timedelta(hours=23, minutes=59)
+            lag = max(SETTLE[venue] - contracts.kr_close[venue], 0)
             outcome = {}
-            for side, judged, ok in (("prod", live, live_ok), ("ext", ext, ext_ok)):
+            for side, judged, closes in (("prod", live, live_closes), ("ext", ext, ext_closes)):
                 days = [(d, judged[d]) for d in dates]
-                outcome[f"{side}_now"] = period_outcome(days, today, ok.get)
-                outcome[f"{side}_at_end"] = period_outcome(days, dates[-1], ok.get)
+                outcome[f"{side}_now"] = period_outcome(days, now, closes.get, lag)
+                outcome[f"{side}_at_end"] = period_outcome(days, end, closes.get, lag)
             if outcome["prod_now"] != outcome["ext_now"] or outcome["prod_at_end"] != outcome["ext_at_end"]:
                 rows.append(dict({"venue": venue, "timeframe": frame, "period": label,
                                   "judgment_change": ["U10 target_period_closed", "W/M/Y 확정 시점"],
@@ -604,7 +640,7 @@ def shadow_compare(store, core, out, snapshot=None, now=None, get=http_get, cont
             write_atomic(Path(snapshot), json.dumps(prod, sort_keys=True).encode())
     today = now.astimezone(dt.timezone(dt.timedelta(hours=9))).strftime("%Y%m%d")
     diffs = compare(entries, prod, contracts, today)
-    periods = compare_periods(entries, prod, contracts, today)
+    periods = compare_periods(entries, prod, contracts, now)
     counts = {}
     for d in diffs:
         bucket = counts.setdefault(d["date"][:4], {}).setdefault(f"{d['market']}/{d['venue']}", {})
