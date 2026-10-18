@@ -1,3 +1,10 @@
+## 2026-10-19 Codx — P8-U10-F6 국소 구현 근거(정식 검수 대기)
+
+- 실제 고정 input·cont12 정지 state·db4365949bb3 manifest를 읽어 작업 폴더의 사본에서 검사했다. 감사 누계10·001440 미해결1·calls27414/잔여38122를 유지하고 STOP하지 않으며 원본 세 파일 해시 불변·네트워크0이다. 운영 재개 검증은 아니다.
+- 신규 실패는 공개 시세 HTTP 상태·broker code·본문 원바이트 SHA-256·Retry-After·transport/read/parse 분류를 예약·커서·UTC 관측 시각과 불변 결속한다. 자유문 본문·인증·계좌 필드는 저장하지 않는다. 일반 수집 요청은 기존 오류 경로를 유지한다.
+- 저장 빈도 축소는 채택하지 않았다. 인증 좌표 요약 GET으로 작은 합성 manifest(21,933 bytes, 12좌표)의 전체 파싱12→1회·25.052→3.535ms를 측정했다. 운영216좌표는 코드상216→1회이며 전체 수집 속도 실측이나 ETA가 아니다.
+- Python34·Rust28·Go25(named/subtest 포함, 최상위9) 통과, 입력 해시·명령·로그·실패 이력은 `.sol-logs/P8-U10-F6/report.md` 및 영수증 참조. 공용 Git 디렉터리 쓰기 제한으로 검사 영수증만 worktree 내부에 저장했다. 다른 모델/Jev 호출은 사용자 금지로0이며 Opus 정식 검수·총괄 최종 검사·운영 반영은 별도다.
+
 ## 2026-10-16 Codx — Candle U10 복구 수리 검수·적용·원 설정 복원
 
 - 고정 제품 `9d331266e9e6bd230e3f286d4cb8a81d1085b0d3`는 `98fc70c5` 기준 4파일/66줄 추가·9줄 삭제다. 독립 Sol 검수에서 첫 후보 `5efa63f9`의 B1(F3 E1 복구 오류 계약)·B2(정확 WAL 소유자 검사) 두 결함을 수리한 뒤 [후속 소스 검수](/home/better0101/projects/mytradingdesk-backtest-wt/rv-u10-scoped-recovery/.sol-logs/P8-U10-SCOPED-REVIEW-F1/result.json)를 통과했다. 새 scope 회귀는 1건이며 Rust 6건·scanner 4건의 실제 PASS와 입력·로그 SHA를 확인해 재사용했다. clippy 0·baseline 0, 신규·증가 경고 0이다. 기존 full/TZ 등은 영향 없는 유효 증거만 범위별 재사용했으며 새 literal full 통과나 원격 push를 주장하지 않는다.

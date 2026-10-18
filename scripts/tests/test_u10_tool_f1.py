@@ -37,6 +37,11 @@ class FakeGateway:
             self.status.update(application_result={'application': 'complete'},
                                settled_count=len(self.applied), applied_count=len(self.applied))
             return dict(run_id='fixture')
+        if path.endswith('?coordinates=true'):
+            base = path.split('?')[0]
+            return dict(run_id='fixture', artifact_sha256=self.status['artifact_sha256'],
+                        coordinates=[self.request('GET', base + '?coordinate_index=' + str(j))
+                                     for j in range(len(self.coordinates))])
         if '?coordinate_index=' in path:
             index = int(path.split('=')[-1])
             excluded = index == 0 and self.reason is not None

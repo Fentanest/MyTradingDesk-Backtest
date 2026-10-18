@@ -654,3 +654,42 @@ func TestU10AlphanumericSymbolReachesOfficialKISRequest(t *testing.T) {
 		t.Fatalf("response proof hash=%q", hash)
 	}
 }
+
+func TestU10F6PublicPageFailureEvidence(t *testing.T) {
+	raw := `{"rt_cd":"1","msg_cd":"EGW00201","msg1":"synthetic-private-message","account":"synthetic-private-account"}`
+	expires := time.Now().In(time.FixedZone("KST", 9*3600)).Add(time.Hour).Format("2006-01-02 15:04:05")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth2/tokenP" {
+			fmt.Fprintf(w, `{"access_token":"synthetic-private-token","access_token_token_expired":"%s"}`, expires)
+			return
+		}
+		w.Header().Set("Retry-After", "17")
+		w.Header().Set("Authorization", "synthetic-private-header")
+		w.WriteHeader(500)
+		fmt.Fprint(w, raw)
+	}))
+	defer server.Close()
+	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
+	app := fiber.New()
+	RegisterCandleIngestion(app.Group("/internal/candle-ingestion"), &Deps{KIS: kis.NewClient(manager)})
+	request := httptest.NewRequest(http.MethodGet,
+		"/internal/candle-ingestion/domestic-equity/001440?venue=J&period=D&from=19860219&to=19860224", nil)
+	request.Header.Set("X-MTD-Page-Failure-Evidence", "1")
+	response, err := app.Test(request, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var payload map[string]any
+	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(payload)
+	if strings.Contains(string(encoded), "synthetic-private") || response.Header.Get("Authorization") != "" {
+		t.Fatal("private evidence leaked")
+	}
+	failure := payload["page_failure"].(map[string]any)
+	if response.StatusCode != 503 || response.Header.Get("Retry-After") != "17" || failure["http_status"] != float64(500) || failure["msg_cd"] != "EGW00201" || failure["classification"] != "http" || len(failure["body_sha256"].(string)) != 64 {
+		t.Fatalf("missing evidence: %v", payload)
+	}
+}

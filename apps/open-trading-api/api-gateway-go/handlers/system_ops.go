@@ -536,6 +536,12 @@ func getMaintenanceCandleIngestion(d *Deps, family string) fiber.Handler {
 		}
 		query := ""
 		if family == "reimport" {
+			if raw := c.Query("coordinates"); raw != "" {
+				if raw != "true" || id == "status" || c.Query("coordinate_index") != "" || c.Query("page_index") != "" {
+					return operatorError(c, fiber.StatusBadRequest, "invalid_detail_index", "validation", "invalid coordinate summary query", false)
+				}
+				query = "?coordinates=true"
+			}
 			for _, key := range []string{"coordinate_index", "page_index"} {
 				if raw := c.Query(key); raw != "" {
 					index, err := strconv.ParseUint(raw, 10, 32)

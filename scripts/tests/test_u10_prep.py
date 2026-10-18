@@ -21,7 +21,7 @@ def coordinate(code='0000D0'):
 
 @contextlib.contextmanager
 def server(fail_apply=False, eligible=True, status_override=None):
-    trace, runs, bindings, deliveries = [], {}, {}, {}
+    trace, runs, bindings, deliveries, coordinates = [], {}, {}, {}, {}
     paused = [True]
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args): pass
@@ -56,6 +56,7 @@ def server(fail_apply=False, eligible=True, status_override=None):
                 rid = intent['run_id'] or ('run-' + key)
                 if action == 'inspect':
                     if rid not in runs:
+                        coordinates[rid] = intent['coordinates']
                         runs[rid] = dict(run_id=rid, coordinate_count=len(intent['coordinates']), calls=1, remaining_calls=65535,
                                          artifact_sha256='a'*64, inspecting=False, applying=False, inspection_result={'inspection':'complete'},
                                          settled_count=0, applied_count=0, unsettled_count=0, failed_count=0)
@@ -67,7 +68,12 @@ def server(fail_apply=False, eligible=True, status_override=None):
                         status = 503  # accepted upstream, delivery outcome unknown
             else:
                 rid = self.path.split('/')[-1].split('?')[0]
-                if '?' in self.path:
+                if self.path.endswith('?coordinates=true'):
+                    result = dict(run_id=rid, artifact_sha256='a'*64, coordinates=[
+                        dict(run_id=rid, artifact_sha256='a'*64, index=i, coordinate=c, eligible=eligible,
+                             candidate={'termination': 'range_complete' if eligible else 'cap_reached'})
+                        for i, c in enumerate(coordinates[rid])])
+                elif '?' in self.path:
                     result = dict(eligible=eligible, candidate={'termination': 'range_complete' if eligible else 'cap_reached'})
                 else:
                     result = status_override if status_override is not None else runs[rid]

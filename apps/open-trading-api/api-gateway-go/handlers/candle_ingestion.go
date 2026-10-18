@@ -292,17 +292,17 @@ func privateDomesticIndexCandles(d *Deps) fiber.Handler {
 			if retry := headers.Get("Retry-After"); retry != "" {
 				c.Set("Retry-After", retry)
 			}
-			return errJSON(c, fiber.StatusServiceUnavailable, describeKISError(err, raw))
+			return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "", describeKISError(err, raw))
 		}
 		payload, err := parseKISBody(raw)
 		if err != nil {
-			return errJSON(c, fiber.StatusBadGateway, "invalid KIS index JSON")
+			return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", "invalid KIS index JSON")
 		}
 		if err := ensureKISResult(payload); err != nil {
-			return errJSON(c, fiber.StatusServiceUnavailable, err.Error())
+			return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "broker", err.Error())
 		}
 		if _, ok := payload["output2"].([]any); !ok {
-			return errJSON(c, fiber.StatusBadGateway, "KIS index output2 must be an array")
+			return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", "KIS index output2 must be an array")
 		}
 		return c.JSON(fiber.Map{
 			"request":  fiber.Map{"method": http.MethodGet, "path": path, "tr_id": tr, "query": query},
@@ -381,17 +381,17 @@ func privateDomesticEquityCandles(d *Deps) fiber.Handler {
 			if retryAfter := headers.Get("Retry-After"); retryAfter != "" {
 				c.Set("Retry-After", retryAfter)
 			}
-			return errJSON(c, fiber.StatusServiceUnavailable, describeKISError(err, raw))
+			return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "", describeKISError(err, raw))
 		}
 		payload, err := parseKISBody(raw)
 		if err != nil {
-			return errJSON(c, fiber.StatusBadGateway, "KIS domestic-equity chart response is not JSON")
+			return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", "KIS domestic-equity chart response is not JSON")
 		}
 		if err := ensureKISResult(payload); err != nil {
-			return errJSON(c, fiber.StatusServiceUnavailable, err.Error())
+			return ingestionPageFailure(c, fiber.StatusServiceUnavailable, raw, headers, "broker", err.Error())
 		}
 		if _, ok := payload["output2"]; !ok {
-			return errJSON(c, fiber.StatusBadGateway, "KIS domestic-equity chart response missing output2")
+			return ingestionPageFailure(c, fiber.StatusBadGateway, raw, headers, "parse", "KIS domestic-equity chart response missing output2")
 		}
 		return c.JSON(fiber.Map{
 			"request": fiber.Map{
@@ -588,4 +588,56 @@ func RegisterCandleIngestionPublic(g fiber.Router, d *Deps) {
 	g.Post("/registrations", func(c *fiber.Ctx) error {
 		return proxyToRust(c, d, fiber.MethodPost, "/api/candles/ingestion/registrations")
 	})
+}
+
+// U10 failure evidence is restricted to public quote metadata and body hashes.
+// Free-form msg1/error text can echo credentials; it is never returned here.
+func ingestionPageFailure(c *fiber.Ctx, status int, raw []byte, headers http.Header, class, legacyMessage string) error {
+	if c.Get("X-MTD-Page-Failure-Evidence") != "1" {
+		return errJSON(c, status, legacyMessage)
+	}
+	providerStatus, _ := strconv.Atoi(headers.Get("X-MTD-HTTP-Status"))
+	var body map[string]any
+	parseErr := json.Unmarshal(raw, &body)
+	if class == "" {
+		switch {
+		case providerStatus == 0:
+			class = "transport_or_read"
+		case providerStatus < 200 || providerStatus >= 300:
+			class = "http"
+		case parseErr != nil:
+			class = "parse"
+		case asString(body["rt_cd"]) != "0":
+			class = "broker"
+		default:
+			class = "parse"
+		}
+	}
+	failure := fiber.Map{"classification": class}
+	if providerStatus >= 100 && providerStatus <= 599 {
+		failure["http_status"] = providerStatus
+	}
+	if raw != nil {
+		failure["body_sha256"] = fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
+	if code, ok := body["msg_cd"].(string); ok && len(code) > 0 && len(code) <= 16 {
+		valid := true
+		for _, ch := range code {
+			if !(ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9') {
+				valid = false
+			}
+		}
+		if valid {
+			failure["msg_cd"] = code
+		}
+	}
+	// Preserve only valid Retry-After values, never arbitrary header text.
+	c.Response().Header.Del("Retry-After")
+	retry := headers.Get("Retry-After")
+	if seconds, err := strconv.ParseUint(retry, 10, 32); err == nil {
+		c.Set("Retry-After", strconv.FormatUint(seconds, 10))
+	} else if date, err := http.ParseTime(retry); err == nil {
+		c.Set("Retry-After", date.UTC().Format(http.TimeFormat))
+	}
+	return c.Status(status).JSON(fiber.Map{"error": "KIS public page fetch failed", "page_failure": failure})
 }

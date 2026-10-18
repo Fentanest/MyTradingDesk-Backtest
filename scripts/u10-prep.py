@@ -473,8 +473,13 @@ class Runner:
                 if self.family == "period-reset":
                     break
                 deadline = time.monotonic() + self.timeout
-                details = [self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"] + "?coordinate_index=" + str(j),
-                                                deadline=deadline, guard=lambda: self.guard(waiting=True)) for j in range(len(batch["coordinates"]))]
+                snapshot = self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"] + "?coordinates=true",
+                                                deadline=deadline, guard=lambda: self.guard(waiting=True))
+                details = snapshot.get("coordinates", [])
+                if (snapshot.get("run_id") != batch["run_id"]
+                        or snapshot.get("artifact_sha256") != status.get("artifact_sha256")
+                        or len(details) != len(batch["coordinates"])):
+                    raise Stop("coordinate snapshot binding mismatch")
                 if any(d.get("candidate", {}).get("termination") not in ("range_complete", "runtime_window_elapsed", "page_fetch_failed") for d in details):
                     raise Stop("ineligible/unsupported/cap/no-progress/provider contract failure")
                 self.page_fetch_failures(batch, status, details)
@@ -517,10 +522,16 @@ class Runner:
         for j, detail in enumerate(details):
             candidate = detail.get("candidate", {})
             key = str(j)
+            if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
+                    or detail.get("coordinate") != batch["coordinates"][j]
+                    or detail.get("artifact_sha256") != status["artifact_sha256"]):
+                raise Stop("page_fetch_failed recovery binding mismatch")
             if candidate.get("termination") != "page_fetch_failed":
-                # A deadline before reaching this coordinate is not recovery.
+                # A reservation or pending response alone is not recovery. A
+                # committed page after the failed reservation is evidence; old
+                # states need no migration when the coordinate completed.
                 if key in failures and (candidate.get("termination") == "range_complete"
-                                        or candidate.get("calls", 0) > failures[key]["calls"]):
+                        or (candidate.get("last_successful_call", 0) > failures[key]["calls"])):
                     failures[key]["consecutive"] = 0
                 continue
             if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
@@ -535,6 +546,8 @@ class Runner:
                     or status.get("applied_count") or status.get("settled_count")):
                 raise Stop("page_fetch_failed resume binding/budget mismatch")
             prior = failures.get(key, {})
+            if candidate.get("last_successful_call", 0) > prior.get("calls", 0):
+                prior["consecutive"] = 0
             # Re-reading the same failed reservation (including process re-entry)
             # must not count it twice or reset a previously reached stop limit.
             if candidate["calls"] != prior.get("calls"):
@@ -542,8 +555,9 @@ class Runner:
                 self.state["page_fetch_failure_count"] = self.state.get("page_fetch_failure_count", 0) + 1
         self.persist()
         if (any(f["consecutive"] >= 3 for f in failures.values())
-                or self.state.get("page_fetch_failure_count", 0) >= 10):
-            raise Stop("page_fetch_failed consecutive/cumulative limit reached")
+                or sum(f["consecutive"] for b in self.state["batches"]
+                       for f in b.get("page_fetch_failures", {}).values()) >= 10):
+            raise Stop("page_fetch_failed consecutive/unresolved limit reached")
 
     def verify_settlement(self, batch, status, record=True):
         count = len(batch["coordinates"])

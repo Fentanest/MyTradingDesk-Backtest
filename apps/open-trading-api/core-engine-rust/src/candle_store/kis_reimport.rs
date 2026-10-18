@@ -125,6 +125,8 @@ pub(crate) struct Candidate {
     pub candidate_ref: Option<String>,
     pub calls: u32,
     pub remaining_calls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_successful_call: Option<u32>,
     pub termination: String,
     pub comparison: Comparison,
     cursor: Option<Cursor>,
@@ -203,6 +205,7 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
             cursor: None,
             pending: None,
             pages: vec![],
+            last_successful_call: None,
         };
         if !supported {
             c.termination = "unsupported_coordinate".into();
@@ -663,7 +666,7 @@ async fn collect_inner(
                 manifest.remaining_calls = EXECUTION_CAP - manifest.calls;
                 save(&run, &manifest)?; // No send before durable reservation, no refunds.
                 let task = manifest.candidates[i].coordinate.task();
-                let response = kis_pages::request_page(gateway_url, &task, &cursor, None).await;
+                let response = kis_pages::request_page(gateway_url, &task, &cursor, None, true).await;
                 let (status, envelope) = match response {
                     Ok((status, envelope)) => match public_envelope(&task, &cursor, &envelope) {
                         Ok(envelope) => (status, envelope),
@@ -672,7 +675,18 @@ async fn collect_inner(
                             break;
                         }
                     },
-                    Err(_) => {
+                    Err(error) => {
+                        let failure = error.downcast_ref::<kis_pages::PageFetchFailure>()
+                            .cloned().unwrap_or_else(|| kis_pages::PageFetchFailure::new("request_contract", None, None, None));
+                        let c = &manifest.candidates[i];
+                        let evidence = json!({"run_id":spec.run_id,"spec_sha256":manifest.spec_sha256,
+                            "coordinate_index":i,"coordinate":c.coordinate,"reservation":c.calls,
+                            "cursor":cursor,"observed_at":chrono::Utc::now().to_rfc3339(),
+                            "failure":failure});
+                        crate::candle_provenance::immutable(
+                            &run.join(format!("failures/{i}-{}.json", c.calls)),
+                            &serde_json::to_string(&evidence)?,
+                        )?;
                         manifest.candidates[i].termination = "page_fetch_failed".into();
                         break;
                     }
@@ -720,6 +734,7 @@ async fn collect_inner(
                         _ => "collecting",
                     }
                     .into();
+                    c.last_successful_call = Some(c.calls);
                     c.pages.push(page);
                     c.pending = None;
                     save(&run, &manifest)?;

@@ -126,7 +126,7 @@ async fn mock(
                 assert_eq!(to.succ_opt().unwrap(), index_next_bucket(&q["period"], index_bucket_start(&q["period"], to)), "partial last bucket");
             }
             if count == fail_call {
-                return (axum::http::StatusCode::BAD_GATEWAY, axum::Json(json!({"error":"synthetic failure"})));
+                return (axum::http::StatusCode::BAD_GATEWAY, axum::Json(json!({"error":"synthetic-private-text", "page_failure":{"http_status":500,"classification":"http","msg_cd":"EGW00201","body_sha256":"a".repeat(64)}, "authorization":"synthetic-private-header","account":"synthetic-private-account"})));
             }
             let raw_rows: Vec<_> = rows.iter().rev().filter_map(|r| {
                 let date = chrono::DateTime::from_timestamp(r.candle.ts, 0).unwrap().format("%Y%m%d").to_string();
@@ -300,9 +300,23 @@ async fn p5f1_middle_failure_resume_keeps_spent_budget_and_pages() {
     assert_eq!(first.candidates[0].pages.len(), 1);
     assert_eq!(first.candidates[0].termination, "page_fetch_failed");
     assert!(!first.candidates[0].comparison.eligible);
+    let failure_path = f.staging.join(&spec.run_id).join("failures/0-2.json");
+    let failure_bytes = std::fs::read_to_string(&failure_path).unwrap();
+    assert!(!failure_bytes.contains("synthetic-private"));
+    let evidence: Value = serde_json::from_str(&failure_bytes).unwrap();
+    assert_eq!(evidence["coordinate"], json!(spec.coordinates[0]));
+    assert_eq!(evidence["reservation"], 2);
+    assert_eq!(evidence["cursor"], json!(first.candidates[0].cursor));
+    assert!(chrono::DateTime::parse_from_rfc3339(evidence["observed_at"].as_str().unwrap()).is_ok());
+    assert_eq!(evidence["failure"]["http_status"], 502);
+    assert_eq!(evidence["failure"]["provider"]["http_status"], 500);
+    assert_eq!(evidence["failure"]["provider"]["msg_cd"], "EGW00201");
+    assert_eq!(evidence["failure"]["body_sha256"].as_str().unwrap().len(), 64);
     let resumed = collect(&f.staging, &f.canonical, &url, &spec)
         .await
         .unwrap();
+    assert_eq!(std::fs::read_to_string(failure_path).unwrap(), failure_bytes);
+    assert_eq!(resumed.candidates[0].last_successful_call, Some(4));
     assert_eq!(resumed.calls, 4);
     assert_eq!(resumed.remaining_calls, EXECUTION_CAP - 4);
     assert_eq!(resumed.candidates[0].remaining_calls, COORDINATE_CAP - 4);
@@ -1412,4 +1426,43 @@ async fn u10_alpha_and_index_daily_replace_preserve_mixed_original_and_dates() {
     }
     assert_eq!(crate::candle_ingestion_fetch::kis_index_code("101").unwrap(), "2001");
     assert_eq!(crate::candle_ingestion_fetch::kis_index_code("301").unwrap(), "1001");
+}
+
+#[test]
+fn u10_f6_failure_metadata_and_summary_cost() {
+    let error = kis_pages::PageFetchFailure::new("parse", Some(200), Some("17"), Some(b"not JSON synthetic-private\xff"));
+    let saved = serde_json::to_value(&error).unwrap();
+    assert_eq!(saved["classification"], "parse");
+    assert_eq!(saved["body_sha256"], sha(b"not JSON synthetic-private\xff"));
+    assert_eq!(saved["retry_after"], "17");
+    assert!(!saved.to_string().contains("synthetic-private"));
+    assert_eq!(super::super::retry_after_seconds(&error.to_string()), Some(17));
+    let error = kis_pages::PageFetchFailure::new("transport", None, Some("synthetic-private"), None);
+    assert!(serde_json::to_value(error).unwrap()["retry_after"].is_null());
+
+    let f = Fixture::new();
+    let mut spec = spec("D", "20260101", "20260102");
+    spec.coordinates = (0..12).map(|i| Coordinate { code: format!("{i:06}"), ..spec.coordinates[0].clone() }).collect();
+    for c in &spec.coordinates { f.original(c, &[row("20260101")]); }
+    let run = f.staging.join(&spec.run_id);
+    std::fs::create_dir(&run).unwrap();
+    let m = initialize(&run, &f.canonical, &spec).unwrap();
+    save(&run, &m).unwrap();
+    let bytes_before = std::fs::read(run.join("manifest.json")).unwrap();
+    // Legacy v2 input omits the additive field, and remains byte-for-byte intact.
+    assert!(!String::from_utf8_lossy(&bytes_before).contains("last_successful_call"));
+    let start = std::time::Instant::now();
+    let old: Vec<_> = (0..12).map(|i| operator::coordinate_status(&f.staging, &spec.run_id, i, None).unwrap()).collect();
+    let before = start.elapsed();
+    let start = std::time::Instant::now();
+    let batch = operator::coordinate_summaries(&f.staging, &spec.run_id).unwrap();
+    let after = start.elapsed();
+    for (i, detail) in old.iter().enumerate() {
+        for key in ["run_id", "artifact_sha256", "index", "coordinate", "eligible", "failure_summary"] {
+            assert_eq!(detail[key], batch["coordinates"][i][key]);
+        }
+        assert_eq!(batch["coordinates"][i]["candidate"]["calls"], detail["candidate"]["calls"]);
+    }
+    assert_eq!(std::fs::read(run.join("manifest.json")).unwrap(), bytes_before);
+    println!("u10_f6 manifest_bytes={} coordinates=12 full_parses_before=12 full_parses_after=1 elapsed_before_us={} elapsed_after_us={}", bytes_before.len(), before.as_micros(), after.as_micros());
 }

@@ -397,8 +397,45 @@ pub(super) async fn fetch(
     admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
 ) -> Result<Pending> {
     let (status, envelope) =
-        request_page(&state.gateway_internal_url, task, cursor, admission).await?;
+        request_page(&state.gateway_internal_url, task, cursor, admission, false).await?;
     prepare_page(&state.data_root, task, cursor, status, &envelope)
+}
+
+// Only public response metadata is retained. Never serialize reqwest errors,
+// request headers, URLs, or arbitrary provider message/body strings.
+#[derive(Clone, Debug, Serialize, thiserror::Error)]
+#[error("KIS page {classification} status={http_status:?} retry_after_seconds={}", .retry_after.as_deref().unwrap_or(""))]
+pub(super) struct PageFetchFailure {
+    classification: String,
+    http_status: Option<u16>,
+    retry_after: Option<String>,
+    body_sha256: Option<String>,
+    provider: Value,
+}
+impl PageFetchFailure {
+    pub(super) fn new(class: &str, status: Option<u16>, retry: Option<&str>, body: Option<&[u8]>) -> Self {
+        let retry_after = retry.filter(|s| !s.is_empty() && s.len() <= 64
+            && (s.bytes().all(|b| b.is_ascii_digit()) || chrono::DateTime::parse_from_rfc2822(s).is_ok()))
+            .map(str::to_owned);
+        let mut provider = serde_json::json!({});
+        if let Some(v) = body.and_then(|b| serde_json::from_slice::<Value>(b).ok()) {
+            let p = &v["page_failure"];
+            if let Some(n) = p["http_status"].as_u64().filter(|n| (100..=599).contains(n)) {
+                provider["http_status"] = n.into();
+            }
+            for (key, max, allowed) in [("msg_cd", 16, false), ("body_sha256", 64, true)] {
+                if let Some(v) = p[key].as_str().filter(|s| !s.is_empty() && s.len() <= max
+                    && s.bytes().all(|b| if allowed { b.is_ascii_hexdigit() } else { b.is_ascii_uppercase() || b.is_ascii_digit() })) {
+                    provider[key] = v.into();
+                }
+            }
+            if let Some(v) = p["classification"].as_str().filter(|s| matches!(*s, "http" | "broker" | "parse" | "transport_or_read")) {
+                provider["classification"] = v.into();
+            }
+        }
+        Self { classification: class.into(), http_status: status, retry_after,
+            body_sha256: body.map(crate::candle_csv::sha), provider }
+    }
 }
 
 pub(super) async fn request_page(
@@ -406,6 +443,7 @@ pub(super) async fn request_page(
     task: &UpdateTask,
     cursor: &Cursor,
     admission: Option<&crate::weekend_period_queue::PeriodAdmission>,
+    preserve_failure: bool,
 ) -> Result<(u16, Value)> {
     cursor.check_period_bounds(&task.period)?;
     let query = cursor.query(&task.venue, &task.period);
@@ -423,7 +461,13 @@ pub(super) async fn request_page(
             .header("X-MTD-Execution-Window-Start", a.window.start_utc)
             .header("X-MTD-Execution-Window-End", a.window.end_utc);
     }
-    let response = request.send().await.context("KIS page gateway transport")?;
+    if preserve_failure {
+        request = request.header("X-MTD-Page-Failure-Evidence", "1");
+    }
+    let response = request.send().await.map_err(|error| {
+        if preserve_failure { anyhow::Error::from(PageFetchFailure::new("transport", None, None, None)) }
+        else { anyhow::Error::from(error).context("KIS page gateway transport") }
+    })?;
     let status = response.status();
     let retry = response
         .headers()
@@ -431,15 +475,20 @@ pub(super) async fn request_page(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = response.text().await?;
-    anyhow::ensure!(
-        status.is_success(),
-        "KIS page status={} body={} retry_after_seconds={}",
-        status.as_u16(),
-        body.chars().take(200).collect::<String>(),
-        retry
-    );
-    Ok((status.as_u16(), serde_json::from_str(&body)?))
+    if !preserve_failure {
+        let body = response.text().await?;
+        anyhow::ensure!(status.is_success(), "KIS page status={} body={} retry_after_seconds={}",
+            status.as_u16(), body.chars().take(200).collect::<String>(), retry);
+        return Ok((status.as_u16(), serde_json::from_str(&body)?));
+    }
+    let body = response.bytes().await
+        .map_err(|_| PageFetchFailure::new("read", Some(status.as_u16()), Some(&retry), None))?;
+    if !status.is_success() {
+        return Err(PageFetchFailure::new("http", Some(status.as_u16()), Some(&retry), Some(&body)).into());
+    }
+    let envelope = serde_json::from_slice(&body)
+        .map_err(|_| PageFetchFailure::new("parse", Some(status.as_u16()), Some(&retry), Some(&body)))?;
+    Ok((status.as_u16(), envelope))
 }
 
 pub(super) fn prepare_page(

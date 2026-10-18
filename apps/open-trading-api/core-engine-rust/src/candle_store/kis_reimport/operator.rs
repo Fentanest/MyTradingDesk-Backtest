@@ -733,6 +733,8 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
 pub(crate) struct DetailQuery {
     coordinate_index: Option<usize>,
     page_index: Option<usize>,
+    #[serde(default)]
+    coordinates: bool,
 }
 pub(super) fn coordinate_status(parent: &Path, id: &str, index: usize, page: Option<usize>) -> Result<Value> {
     ensure!(valid_id(id), "invalid run ID");
@@ -754,6 +756,26 @@ pub(super) fn coordinate_status(parent: &Path, id: &str, index: usize, page: Opt
         value["page_index"] = json!(page);
         value["page"] = bounded(json!(pages.get(page).context("page index out of range")?),DETAIL_BYTES)?;
     }
+    Ok(value)
+}
+
+// One immutable manifest snapshot per inspection round; no cache or new
+// persistence format. Proofs stay on disk and individual detail GETs remain.
+pub(super) fn coordinate_summaries(parent: &Path, id: &str) -> Result<Value> {
+    ensure!(valid_id(id), "invalid run ID");
+    let bytes = std::fs::read(parent.join(id).join("manifest.json"))?;
+    let m: Manifest = serde_json::from_slice(&bytes)?;
+    let hash = sha(&bytes);
+    let coordinates: Vec<_> = m.candidates.iter().enumerate().map(|(index, c)| {
+        json!({"run_id":id,"artifact_sha256":hash,"index":index,
+            "coordinate":c.coordinate,"eligible":c.comparison.eligible,
+            "failure_summary":c.comparison.reasons,
+            "candidate":{"termination":c.termination,"calls":c.calls,
+                "remaining_calls":c.remaining_calls,"cursor":c.cursor,"pending":c.pending,
+                "last_successful_call":c.last_successful_call.unwrap_or(0)}})
+    }).collect();
+    let value = json!({"run_id":id,"artifact_sha256":hash,"coordinates":coordinates});
+    ensure!(serde_json::to_vec(&value)?.len() <= 1024 * 1024, "coordinate summary too large");
     Ok(value)
 }
 
@@ -782,11 +804,13 @@ pub(crate) async fn get_handler(
     let root = state.data_root.clone();
     tokio::task::spawn_blocking(move || {
         ensure!(query.page_index.is_none() || query.coordinate_index.is_some(), "page query requires coordinate index");
+        ensure!(!query.coordinates || (id != "status" && query.coordinate_index.is_none() && query.page_index.is_none()), "invalid coordinate summary query");
         if id == "status" {
             ensure!(query.coordinate_index.is_none(), "coordinate query requires run ID");
             summary(&root)
         } else {
             let p = parent(Path::new(&root))?;
+            if query.coordinates { return coordinate_summaries(&p, &id); }
             match query.coordinate_index {
                 Some(index) => coordinate_status(&p, &id, index, query.page_index),
                 None => status(&p, &id),

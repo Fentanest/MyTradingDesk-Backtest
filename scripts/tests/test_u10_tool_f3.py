@@ -86,7 +86,7 @@ class U10ToolF3Tests(unittest.TestCase):
         runner.persist()
         identity = (runner.state['bundle_id'], runner.state['plan_sha256'])
         if persistent:
-            with self.assertRaisesRegex(u.Stop, 'page_fetch_failed consecutive/cumulative limit'):
+            with self.assertRaisesRegex(u.Stop, 'page_fetch_failed consecutive/unresolved limit'):
                 runner.run()
         else:
             runner.run()
@@ -126,10 +126,45 @@ class U10ToolF3Tests(unittest.TestCase):
             self.assertFalse(any(p.endswith('/apply') for _, p, _ in gateway.trace))
             posts = sum(m == 'POST' for m, _, _ in gateway.trace)
             runner = u.Runner(runner.path, planned, gateway, guard, poll=0, action_interval=0)
-            with self.assertRaisesRegex(u.Stop, 'page_fetch_failed consecutive/cumulative limit'):
+            with self.assertRaisesRegex(u.Stop, 'page_fetch_failed consecutive/unresolved limit'):
                 runner.run()
             self.assertEqual(sum(m == 'POST' for m, _, _ in gateway.trace), posts)
             self.assertEqual(runner.state['page_fetch_failure_count'], 3)
+
+    def test_legacy_ten_audit_failures_nine_recovered_one_unresolved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            coords = [coordinate(f'{i:06}') for i in range(9)] + [coordinate('001440')]
+            planned = u.plan(dict(family='reimport', coordinates=coords))
+            path = Path(directory)/'state.json'
+            runner = u.Runner(path, planned, None, lambda **_: None)
+            batch = runner.state['batches'][0]
+            batch.update(run_id='db4365949bb3-fixture', page_fetch_failures={
+                str(i): dict(calls=335, consecutive=1) for i in range(10)})
+            runner.state['page_fetch_failure_count'] = 10
+            runner.persist()
+            runner = u.Runner(path, planned, None, lambda **_: None)
+            batch = runner.state['batches'][0]
+            status = dict(artifact_sha256='a'*64, applying=False)
+            details = [dict(run_id=batch['run_id'], index=i, coordinate=c,
+                            artifact_sha256='a'*64, candidate=dict(
+                                termination='range_complete' if i < 9 else 'page_fetch_failed',
+                                calls=336 if i < 9 else 335, remaining_calls=177,
+                                cursor=dict(termination=None), pending=None)) for i, c in enumerate(coords)]
+            identity = (runner.state['bundle_id'], runner.state['plan_sha256'], batch['run_id'])
+            runner.page_fetch_failures(batch, status, details)
+            self.assertEqual(runner.state['page_fetch_failure_count'], 10)
+            self.assertEqual(sum(f['consecutive'] for f in batch['page_fetch_failures'].values()), 1)
+            self.assertEqual(batch['page_fetch_failures']['9'], dict(calls=335, consecutive=1))
+            self.assertEqual(identity, (runner.state['bundle_id'], runner.state['plan_sha256'], batch['run_id']))
+            # A spent reservation with no committed response is not recovery.
+            details[9]['candidate'].update(termination='runtime_window_elapsed', calls=336)
+            runner.page_fetch_failures(batch, status, details)
+            self.assertEqual(batch['page_fetch_failures']['9']['consecutive'], 1)
+            # A committed retry is recovery even before coordinate completion.
+            details[9]['candidate']['last_successful_call'] = 336
+            runner.page_fetch_failures(batch, status, details)
+            self.assertEqual(batch['page_fetch_failures']['9']['consecutive'], 0)
+            self.assertEqual(runner.state['page_fetch_failure_count'], 10)
 
 
 if __name__ == '__main__':
