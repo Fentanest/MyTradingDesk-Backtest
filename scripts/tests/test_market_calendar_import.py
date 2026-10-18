@@ -70,6 +70,14 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(bad["scope_success"], good["scope_success"])
         entry = self.convert(bad)[("kr", "krx", "20261020")]
         self.assertEqual((entry["state"], entry["reason"]), ("unverified", "scope_held:krx-2026"))
+        # A newer valid manifest whose year file fails does not release the hold.
+        closed = {2026: [row("20261020", "krx", "closed")]}
+        retry = m.fetch(self.store, publication(closed, [scope("krx", 2026)], "G3", corrupt="calendar-2026.json"), now=NOW)
+        self.assertFalse(retry["last_attempt"]["ok"])
+        self.assertEqual(self.convert(retry)[("kr", "krx", "20261020")]["reason"], "scope_held:krx-2026")
+        # Only a verified bundle releases it, and then its own rows apply.
+        fixed = m.fetch(self.store, publication(closed, [scope("krx", 2026)], "G3"), now=NOW)
+        self.assertEqual(self.convert(fixed)[("kr", "krx", "20261020")]["state"], "confirmed_closed")
 
     def test_success_clock_only_from_valid_scope_and_expires_after_seven_days(self):
         rows = {2026: [row("20261020", "krx")], 2027: [row("20270105", "krx")]}
@@ -137,16 +145,21 @@ class ImportTest(unittest.TestCase):
                          ("confirmed_open", None))
         self.assertEqual(entries[("us", "regular", "20261021")]["reason"], "us_venue_mismatch")
         early_entry = entries[("us", "regular", "20261127")]
-        self.assertEqual([w["window_code"] for w in early_entry["boundary_overrides"]["windows"]], ["premarket", "regular"])
-        self.assertIn("after", early_entry["unverified_windows"])
+        self.assertEqual(early_entry["boundary_overrides"]["windows"],
+                         [{"window_code": "premarket", "start": "04:00:00", "end": "09:30:00"},
+                          {"window_code": "regular", "start": "09:30:00", "end": "13:00:00"},
+                          {"window_code": "after", "start": "13:00:00", "end": "17:00:00"}])
+        self.assertEqual(early_entry["unverified_windows"], ["daytime_previous", "daytime_current"])
         published = entries[("us", "regular", "20270105")]
         self.assertEqual((published["state"], published["us_source"], published["us_unpublished"]),
                          ("confirmed_open", ["nyse"], ["nasdaq"]))
 
-    def test_shadow_compare_separates_judgment_categories_and_period_close(self):
+    def test_shadow_compare_separates_date_session_and_period_judgments(self):
         m.fetch(self.store, publication({2026: [row("20261229", "krx"), row("20261230", "krx", "unknown"), row("20261231", "krx", "closed"),
-                                                row("20261020", "krx"), row("20261021", "krx", "closed")]},
-                                        [scope("krx", 2026)]), now=NOW)
+                                                row("20261020", "krx"), row("20261021", "krx", "closed"),
+                                                row("20261118", "krx"), row("20261119", "krx", "unknown"), row("20261130", "krx"),
+                                                row("20260102", "nyse"), row("20260102", "nasdaq")]},
+                                        [scope("krx", 2026), scope("nyse", 2026), scope("nasdaq", 2026)]), now=NOW)
 
         def official(state, windows, schedule_ok=True):
             return {"state": state, "basis": "rule_projected" if state.startswith("rule") else "confirmed",
@@ -158,20 +171,32 @@ class ImportTest(unittest.TestCase):
                 "kr/krx/20261230": official("rule_projected_open", ordinary),
                 "kr/krx/20261231": official("rule_projected_closed", []),
                 "kr/krx/20261020": official("confirmed_open", [], schedule_ok=False),
-                "kr/krx/20261021": official("confirmed_open", ordinary)}
+                "kr/krx/20261021": official("confirmed_open", ordinary),
+                "kr/krx/20261118": official("confirmed_open", ordinary),
+                "kr/krx/20261119": official("confirmed_open", ordinary),
+                "kr/krx/20261130": official("confirmed_open", ordinary),
+                # Date-confirmed but no boundary evidence: not an equal session judgment.
+                "us/regular/20260102": {"state": "confirmed_open", "basis": "confirmed", "reason": "calendar_evidence",
+                                        "proof": {"proof_id": "p", "kind": "ls_us_spx_dji_intersection"}}}
         snapshot = self.store / "prod.json"
         snapshot.write_text(json.dumps(prod))
         report = m.shadow_compare(self.store, "unused", self.store / "out.json", snapshot, now=NOW, contracts=self.contracts)
         by_date = {d["date"]: d for d in report["diffs"]}
         self.assertEqual({d: by_date[d]["category"] for d in by_date},
-                         {"20261020": "schedule", "20261021": "open_closed", "20261230": "verification", "20261231": "basis_only"})
-        self.assertNotIn("20261229", by_date)
+                         {"20261020": "schedule", "20261021": "open_closed", "20261119": "verification",
+                          "20261230": "verification", "20261231": "basis_only", "20260102": "schedule"})
+        self.assertEqual(by_date["20260102"]["prod"]["session"], "unverified:no_boundary_evidence")
         self.assertTrue(all(not d["stored_ohlcv_change"] for d in report["diffs"]))
         self.assertEqual(by_date["20261231"]["judgment_change"], [])
-        self.assertIn({"venue": "krx", "timeframe": "Y", "period": "2026", "prod_last_open": "20261230",
-                       "ext_last_open": "undecidable", "judgment_change": ["U10 target_period_closed", "W/M/Y 확정 시점"],
-                       "stored_ohlcv_change": False}, report["period_diffs"])
-
+        periods = {(p["timeframe"], p["period"]): p for p in report["period_diffs"]}
+        # Mid-period unverified (11/19) makes November unavailable, not "closed on 11/30".
+        self.assertEqual((periods[("M", "202611")]["prod_at_end"], periods[("M", "202611")]["ext_at_end"]),
+                         ("closed:20261130", "unavailable:calendar_incomplete"))
+        self.assertEqual(periods[("M", "202611")]["ext_now"], "forming")
+        self.assertEqual(periods[("Y", "2026")]["ext_at_end"], "unavailable:calendar_incomplete")
+        # October: prod's last open date (10/21) is open in prod but closed externally; 10/20 lacks prod session end.
+        self.assertEqual((periods[("M", "202610")]["prod_at_end"], periods[("M", "202610")]["ext_at_end"]),
+                         ("closed:20261021", "closed:20261020"))
 
 if __name__ == "__main__":
     unittest.main()

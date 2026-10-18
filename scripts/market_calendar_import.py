@@ -31,6 +31,8 @@ REQUIRED = {"krx": ("opening_auction", "regular", "closing_auction"),
             "nxt": ("pre", "main", "after_execution")}
 CODE_MAP = {("nxt", "after"): "after_execution"}
 US_ZONE, KR_ZONE = "America/New_York", "Asia/Seoul"
+# Plan v0.3 §3 approved supplement for a 13:00 ET early close (after 13:00~17:00 ET).
+EARLY_CLOSE, EARLY_CLOSE_AFTER = 13 * 3600, (13 * 3600, 17 * 3600)
 
 
 class BundleError(Exception):
@@ -71,7 +73,8 @@ def load_state(store):
         return json.loads((Path(store) / "state.json").read_text())
     except FileNotFoundError:
         return {"schema_version": 1, "current": None, "last_success_download_at": None,
-                "scope_success": {}, "latest_manifest": None, "last_attempt": None}
+                "scope_success": {}, "latest_manifest": None, "bundle_scopes": {},
+                "pending_downgrades": {}, "last_attempt": None}
 
 
 def save_state(store, state):
@@ -94,6 +97,27 @@ def parse_manifest(raw):
     return manifest
 
 
+def scope_view(manifest):
+    return {scope_key(s["venue"], s["year"]): {k: s.get(k) for k in ("included", "validity", "reason", "last_checked_at")}
+            for s in manifest["scopes"]}
+
+
+def scope_ok(scope):
+    return bool(scope) and scope.get("validity") == "valid" and bool(scope.get("included"))
+
+
+def effective_scopes(state):
+    """Installed bundle's scopes, lowered by any held/stale seen since that bundle.
+
+    A downgrade applies as soon as a manifest shows it; it is released only when
+    a later bundle (manifest + every file) verifies and is installed.
+    """
+    scopes = {k: dict(v) for k, v in (state.get("bundle_scopes") or {}).items()}
+    for key, scope in (state.get("pending_downgrades") or {}).items():
+        scopes[key] = dict(scope)
+    return scopes
+
+
 def fetch(store, get=http_get, now=None):
     """Download manifest + year files; install only when every manifest sha256 matches."""
     now = now or utc_now()
@@ -103,12 +127,13 @@ def fetch(store, get=http_get, now=None):
     try:
         manifest_raw = get(BASE_URL + "manifest.json")
         manifest = parse_manifest(manifest_raw)
-        # A newer manifest's held/stale scopes apply immediately, even if the
-        # bundle below fails: old valid rows must not hide the latest validity.
-        state["latest_manifest"] = {
-            "sha256": sha(manifest_raw), "generation_id": manifest["generation_id"], "fetched_at": iso(now),
-            "scopes": {scope_key(s["venue"], s["year"]): {k: s.get(k) for k in ("included", "validity", "reason", "last_checked_at")}
-                       for s in manifest["scopes"]}}
+        view = scope_view(manifest)
+        state["latest_manifest"] = {"sha256": sha(manifest_raw), "generation_id": manifest["generation_id"],
+                                    "fetched_at": iso(now), "scopes": view}
+        # Held/stale apply immediately, even if the bundle below fails: old valid
+        # rows must not hide the latest validity. A valid scope here releases
+        # nothing until the matching bundle verifies (below).
+        state.setdefault("pending_downgrades", {}).update({k: v for k, v in view.items() if not scope_ok(v)})
         files = {}
         for item in manifest["files"]:
             raw = get(BASE_URL + item["path"])
@@ -141,6 +166,8 @@ def fetch(store, get=http_get, now=None):
         state["current"] = {"bundle": bundle_id, "generation_id": manifest["generation_id"],
                             "downloaded_at": iso(now),
                             "files": {item["path"]: item["sha256"] for item in manifest["files"]}}
+        state["bundle_scopes"] = view
+        state["pending_downgrades"] = {}
         state["last_success_download_at"] = iso(now)
         state["last_attempt"]["ok"] = True
     except (BundleError, OSError, ValueError, KeyError, TypeError) as error:
@@ -248,7 +275,7 @@ def unpublished_hold(scope, venue, year):
 
 def convert_bundle(manifest, files, state, now, contracts):
     """External rows → this repository's calendar concepts (dates ≥ CUTOVER only)."""
-    scopes = (state.get("latest_manifest") or {}).get("scopes") or {}
+    scopes = effective_scopes(state)
     current = state.get("current") or {}
     rows = {}
     duplicates = set()
@@ -270,7 +297,7 @@ def convert_bundle(manifest, files, state, now, contracts):
     def gate(venue, year):
         key = scope_key(venue, year)
         scope = scopes.get(key)
-        if not scope or scope.get("validity") != "valid" or not scope.get("included"):
+        if not scope_ok(scope):
             return f"scope_{(scope or {}).get('validity') or 'absent'}:{key}", None
         freshness, _ = scope_freshness(state, key, now)
         return (f"scope_expired:{key}", None) if freshness == "expired" else (None, freshness)
@@ -361,12 +388,18 @@ def convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts):
     if (regular[1], regular[2]) == contracts.us["regular"]:
         return [dict(base, state="confirmed_open", reason="external_open", special=False,
                      windows=as_windows([regular]), boundary_overrides=None)]
-    # Special (early close): external regular + contract premarket; daytime and
-    # after have no evidence in this repository and stay unverified (not invented).
+    # Special day: external regular + contract premarket (04:00~09:30). Plan v0.3 §3
+    # approves after 13:00~17:00 ET only when the regular session ends at 13:00;
+    # daytime always stays unverified (no evidence, never invented).
     windows = [("premarket",) + contracts.us["premarket"], regular]
+    unverified_windows = ["daytime_previous", "daytime_current"]
+    if regular[2] == EARLY_CLOSE:
+        windows.append(("after",) + EARLY_CLOSE_AFTER)
+    else:
+        unverified_windows.insert(1, "after")
     return [dict(base, state="confirmed_open", reason="external_open", special=True, windows=as_windows(windows),
                  boundary_overrides={"timezone": US_ZONE, "windows": as_windows(windows)},
-                 unverified_windows=["daytime_previous", "after", "daytime_current"])]
+                 unverified_windows=unverified_windows)]
 
 
 # ---------------------------------------------------------------- shadow compare
@@ -383,9 +416,9 @@ def prod_query(base, market, venue, date, get=http_get):
 
 
 def prod_view(response, market, venue, date, contracts):
-    """Effective production judgment from a GET /api/market-calendar response."""
+    """Production judgment from GET /api/market-calendar: date and session kept apart."""
     if "error" in response or "state" not in response:
-        return {"effective": "read_failure", "basis": None, "schedule": None, "reason": response.get("error")}
+        return {"effective": "read_failure", "basis": None, "session": None, "reason": response.get("error")}
     state = response["state"]
     proof = response.get("proof") or {}
     official = proof.get("official")
@@ -396,55 +429,72 @@ def prod_view(response, market, venue, date, contracts):
         admitted = state in ("confirmed_open", "confirmed_closed") and bool(proof.get("proof_id"))
     open_class = "open" if state.endswith("_open") else "closed" if state.endswith("_closed") else "unverified"
     view = {"effective": open_class if admitted else "unverified", "state": state,
-            "basis": response.get("basis"), "reason": response.get("reason"), "schedule": None}
-    if official and open_class == "open":
-        windows = (official.get("entry") or {}).get("windows") or []
-        if not windows or health.get("schedule_admissible") is not True:
-            view["schedule"] = "missing:" + str((official.get("entry") or {}).get("reason") or health.get("reason"))
-        elif venue == "krx":
-            regular = next((w for w in windows if w["window_code"] == "regular"), None)
-            # This repository's reader treats KRX regular 09:00~15:30 as the ordinary contract day.
-            view["schedule"] = "ordinary" if regular and (regular["start"], regular["end"]) == ("09:00:00", "15:30:00") \
-                else "special:" + json.dumps(windows, sort_keys=True)
-        else:
-            normalized = sorted((w["window_code"], secs(w["start"]), secs(w["end"])) for w in windows)
-            normalized.sort(key=lambda w: (w[1], w[2]))
-            view["schedule"] = "ordinary" if normalized == contracts.kr_required(venue, date) \
-                else "special:" + json.dumps(as_windows(normalized))
+            "basis": response.get("basis"), "reason": response.get("reason"), "session": None}
     observation = response.get("holiday_observation") or {}
     if observation.get("kind") == "early_close":
-        view["schedule"] = f"early_close_observation:{observation.get('regular_close_local')}"
+        view["observation"] = f"early_close:{observation.get('regular_close_local')}"
+    if view["effective"] != "open":
+        return view
+    if not official:
+        # Writers outside tests never attach boundary_overrides to non-official
+        # rows, so minute consumers reject them (boundary_history_unverified).
+        # A date-open row is not a verified session.
+        view["session"] = "unverified:no_boundary_evidence"
+        return view
+    entry = official.get("entry") or {}
+    windows = entry.get("windows") or []
+    if not windows or health.get("schedule_admissible") is not True:
+        view["session"] = "unverified:" + str(entry.get("reason") or health.get("reason"))
+    elif venue == "krx":
+        regular = next((w for w in windows if w["window_code"] == "regular"), None)
+        # This repository's reader admits KRX regular 09:00~15:30 as the ordinary contract day only.
+        view["session"] = "ordinary" if regular and (regular["start"], regular["end"]) == ("09:00:00", "15:30:00") \
+            else "special:" + json.dumps(windows, sort_keys=True)
+    else:
+        normalized = sorted(((w["window_code"], secs(w["start"]), secs(w["end"])) for w in windows),
+                            key=lambda w: (w[1], w[2]))
+        view["session"] = "ordinary" if normalized == contracts.kr_required(venue, date) \
+            else "special:" + json.dumps(as_windows(normalized))
     return view
 
 
-def ext_schedule(entry):
+def ext_session(entry):
     if entry["state"] != "confirmed_open":
         return None
     return "special:" + json.dumps(entry["windows"]) if entry["special"] else "ordinary"
 
 
+def known(session):
+    return session is not None and not session.startswith("unverified")
+
+
+def effective_of(entry):
+    return {"confirmed_open": "open", "confirmed_closed": "closed"}.get(entry["state"], "unverified")
+
+
 IMPACT = {
     "kr": {"date": ["boundary_wait(수집 스케줄러 market_date_entry)", "봉 기대치(D·분봉 슬롯)",
                     "U10 target_period_closed(해당 W/M/Y)"],
-           "schedule": ["봉 기대치(분봉 슬롯·세션 경계)", "boundary_wait(세션 경계)"]},
+           "schedule": ["봉 기대치(분봉 슬롯·세션 경계)", "boundary_wait(세션 경계)", "W/M/Y 마지막 거래일 종료 경계"]},
     "us": {"date": ["boundary_wait(index_us 확정일·market_date_entry)", "봉 기대치(D·US 분봉 주말/결손 판정)"],
-           "schedule": ["봉 기대치(분봉 슬롯·조기폐장 경계)"]},
+           "schedule": ["봉 기대치(분봉 슬롯·경계, boundary_history_unverified)", "조기폐장 경계"]},
 }
 
 
 def compare(entries, prod, contracts, today):
-    """Date × venue comparison. P1 changes no stored OHLCV; differences are judgments."""
+    """Date × venue. Date judgment first; for open dates the session judgment
+    separately — missing session evidence on either side is never "equal".
+    P1 changes no stored OHLCV; differences are judgment candidates."""
     diffs = []
-    ext_by = {(e["market"], e["venue"], e["date"]): e for e in entries}
-    for (market, venue, date), entry in sorted(ext_by.items()):
+    for entry in sorted(entries, key=lambda e: (e["market"], e["venue"], e["date"])):
+        market, venue, date = entry["market"], entry["venue"], entry["date"]
         view = prod_view(prod.get(f"{market}/{venue}/{date}", {"error": "not_queried"}), market, venue, date, contracts)
-        ext_effective = {"confirmed_open": "open", "confirmed_closed": "closed"}.get(entry["state"], "unverified")
+        ext_effective, session = effective_of(entry), ext_session(entry)
         if view["effective"] == "read_failure":
             category = "read_failure"
         elif ext_effective != view["effective"]:
             category = "open_closed" if {ext_effective, view["effective"]} == {"open", "closed"} else "verification"
-        elif ext_effective == "open" and ext_schedule(entry) != view["schedule"] and not (
-                market == "us" and view["schedule"] is None and not entry["special"]):
+        elif ext_effective == "open" and not (known(session) and known(view["session"]) and session == view["session"]):
             category = "schedule"
         elif ext_effective != "unverified" and view["basis"] != "confirmed":
             category = "basis_only"
@@ -454,8 +504,9 @@ def compare(entries, prod, contracts, today):
             IMPACT[market]["schedule" if category == "schedule" else "date"]
         diffs.append({
             "market": market, "venue": venue, "date": date, "category": category,
-            "prod": view, "ext": {"state": entry["state"], "reason": entry["reason"],
-                                  "schedule": ext_schedule(entry), "us_source": entry.get("us_source")},
+            "prod": view, "ext": {"state": entry["state"], "reason": entry["reason"], "session": session,
+                                  "us_source": entry.get("us_source")},
+            "basis_differs": view.get("basis") not in (None, "confirmed") and ext_effective != "unverified",
             "past_date": date < today,
             "stored_ohlcv_change": False,
             "judgment_change": judgment,
@@ -465,9 +516,10 @@ def compare(entries, prod, contracts, today):
 
 
 def cause(market, venue, category, view, entry):
+    def head(text):
+        return (text or "-").split(":")[0] if not (text or "").startswith("unverified") else text
     return f"{market}/{venue}|{category}|prod={view['effective']}:{view.get('state')}:{view.get('reason')}" \
-           f":{(view.get('schedule') or '-').split(':')[0]}|ext={entry['state']}:{entry['reason']}" \
-           f":{(ext_schedule(entry) or '-').split(':')[0]}"
+           f":{head(view.get('session'))}|ext={entry['state']}:{entry['reason']}:{head(ext_session(entry))}"
 
 
 def period_keys(date):
@@ -476,37 +528,46 @@ def period_keys(date):
     return {"W": f"{iso_year}-W{week:02d}", "M": date[:6], "Y": date[:4]}
 
 
-def period_closes(judgments):
-    """Last open date per W/M/Y; a later unverified date makes it undecidable."""
-    periods = {}
-    for date, effective in sorted(judgments.items()):
-        for frame, key in period_keys(date).items():
-            periods.setdefault((frame, key), []).append((date, effective))
-    out = {}
-    for key, days in periods.items():
-        last_open = max((d for d, e in days if e == "open"), default=None)
-        blocked = any(e not in ("open", "closed") for d, e in days if last_open is None or d > last_open)
-        out[key] = "undecidable" if blocked else last_open
-    return out
+def period_outcome(days, as_of, session_ok):
+    """W/M/Y outcome as the period consumer sees it at `as_of` (periods.rs):
+    any unverified date on or before as_of anywhere in the period → unavailable;
+    remaining future dates → forming; otherwise the last trading date needs a
+    verified session end."""
+    if any(effective not in ("open", "closed") and date <= as_of for date, effective in days):
+        return "unavailable:calendar_incomplete"
+    if any(date > as_of and effective != "closed" for date, effective in days):
+        return "forming"
+    opens = [date for date, effective in days if effective == "open"]
+    if not opens:
+        return "known_closed"
+    if not session_ok(opens[-1]):
+        return "unavailable:settlement_unverified"
+    return "closed:" + opens[-1]
 
 
-def compare_periods(entries, prod, contracts):
+def compare_periods(entries, prod, contracts, today):
     rows = []
     for venue in ("krx", "nxt"):
-        ext, live = {}, {}
+        ext, live, ext_ok, live_ok, periods = {}, {}, {}, {}, {}
         for e in entries:
-            if e["market"] == "kr" and e["venue"] == venue:
-                ext[e["date"]] = {"confirmed_open": "open", "confirmed_closed": "closed"}.get(e["state"], "unverified")
-                live[e["date"]] = prod_view(prod.get(f"kr/{venue}/{e['date']}", {"error": "x"}), "kr", venue,
-                                            e["date"], contracts)["effective"]
-        ext_close, live_close = period_closes(ext), period_closes(live)
-        for key in sorted(ext_close):
-            frame, label = key
-            if ext_close[key] != live_close.get(key):
-                rows.append({"venue": venue, "timeframe": frame, "period": label,
-                             "prod_last_open": live_close.get(key), "ext_last_open": ext_close[key],
-                             "judgment_change": ["U10 target_period_closed", "W/M/Y 확정 시점"],
-                             "stored_ohlcv_change": False})
+            if e["market"] != "kr" or e["venue"] != venue:
+                continue
+            view = prod_view(prod.get(f"kr/{venue}/{e['date']}", {"error": "x"}), "kr", venue, e["date"], contracts)
+            ext[e["date"]], live[e["date"]] = effective_of(e), view["effective"]
+            ext_ok[e["date"]], live_ok[e["date"]] = known(ext_session(e)), known(view["session"])
+            for frame, label in period_keys(e["date"]).items():
+                periods.setdefault((frame, label), []).append(e["date"])
+        for (frame, label), dates in sorted(periods.items()):
+            dates.sort()
+            outcome = {}
+            for side, judged, ok in (("prod", live, live_ok), ("ext", ext, ext_ok)):
+                days = [(d, judged[d]) for d in dates]
+                outcome[f"{side}_now"] = period_outcome(days, today, ok.get)
+                outcome[f"{side}_at_end"] = period_outcome(days, dates[-1], ok.get)
+            if outcome["prod_now"] != outcome["ext_now"] or outcome["prod_at_end"] != outcome["ext_at_end"]:
+                rows.append(dict({"venue": venue, "timeframe": frame, "period": label,
+                                  "judgment_change": ["U10 target_period_closed", "W/M/Y 확정 시점"],
+                                  "stored_ohlcv_change": False}, **outcome))
     return rows
 
 
@@ -543,7 +604,7 @@ def shadow_compare(store, core, out, snapshot=None, now=None, get=http_get, cont
             write_atomic(Path(snapshot), json.dumps(prod, sort_keys=True).encode())
     today = now.astimezone(dt.timezone(dt.timedelta(hours=9))).strftime("%Y%m%d")
     diffs = compare(entries, prod, contracts, today)
-    periods = compare_periods(entries, prod, contracts)
+    periods = compare_periods(entries, prod, contracts, today)
     counts = {}
     for d in diffs:
         bucket = counts.setdefault(d["date"][:4], {}).setdefault(f"{d['market']}/{d['venue']}", {})
@@ -556,7 +617,9 @@ def shadow_compare(store, core, out, snapshot=None, now=None, get=http_get, cont
         "prod_read_failures": sum(1 for v in prod.values() if "error" in v),
         "counts": counts, "groups": group(diffs), "period_diffs": periods, "diffs": diffs,
         "notes": ["P1 그림자: 저장 OHLCV 변경 없음(stored_ohlcv_change=false). 차이는 판정 변경 후보이며 P2·P3 전에는 운영에 반영되지 않는다.",
-                  "basis_only: 개폐·받아들임 판정은 같고 운영 근거 등급이 rule_projected 인 경우(판정 변경 없음)."],
+                  "basis_only: 개폐·받아들임 판정은 같고 운영 근거 등급이 rule_projected 인 경우(판정 변경 없음).",
+                  "schedule: 둘 다 개장인데 세션이 다르거나 어느 한쪽 세션 근거가 없는 경우(정보 부족은 같음으로 보지 않음).",
+                  "period_diffs: *_now 는 평가 시점(KST 오늘), *_at_end 는 기간 마지막 날 기준. 기간 안 어디든 지난 미확인은 unavailable."],
     }
     write_atomic(Path(out), json.dumps(report, ensure_ascii=False, indent=1).encode())
     return report
@@ -571,8 +634,9 @@ def summary(report):
     for g in report["groups"]:
         lines.append(f"- [{g['count']}] {g['cause']} (연도 {g['years']}, 과거 {g['past']}) 예: {', '.join(g['representative'])}")
     lines.append(f"기간 종료(W/M/Y) 차이: {len(report['period_diffs'])}건")
-    for p in report["period_diffs"][:20]:
-        lines.append(f"- {p['venue']} {p['timeframe']} {p['period']}: 운영 {p['prod_last_open']} → 외부 {p['ext_last_open']}")
+    for p in report["period_diffs"]:
+        lines.append(f"- {p['venue']} {p['timeframe']} {p['period']}: 현재 운영 {p['prod_now']} / 외부 {p['ext_now']}"
+                     f"; 기간 끝 기준 운영 {p['prod_at_end']} / 외부 {p['ext_at_end']}")
     return "\n".join(lines)
 
 
