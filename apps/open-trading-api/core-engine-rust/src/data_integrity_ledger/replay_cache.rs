@@ -98,6 +98,7 @@ struct Cached {
     id: u64,
     files: Signatures,
     ledger: Arc<MarketCalendarLedger>,
+    expires_at: Option<i64>,
 }
 type RootCache = Arc<RwLock<Option<Cached>>>;
 static CACHES: LazyLock<Mutex<HashMap<String, RootCache>>> =
@@ -200,7 +201,7 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
             .read()
             .map_err(|_| anyhow!("market calendar cache lock poisoned"))?;
         if let Some(old) = guard.as_ref() {
-            if unchanged(&old.files)? {
+            if old.expires_at.is_none_or(|at| Utc::now().timestamp() < at) && unchanged(&old.files)? {
                 return Ok((Arc::clone(&old.ledger), old.id));
             }
         }
@@ -210,7 +211,7 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
         .write()
         .map_err(|_| anyhow!("market calendar cache lock poisoned"))?;
     if let Some(old) = guard.as_ref() {
-        if unchanged(&old.files)? {
+        if old.expires_at.is_none_or(|at| Utc::now().timestamp() < at) && unchanged(&old.files)? {
             return Ok((Arc::clone(&old.ledger), old.id));
         }
     }
@@ -247,6 +248,7 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
         *guard = Some(Cached {
             id,
             files,
+            expires_at: ledger.entries.iter().filter(|e| e.state != CalendarState::Unverified).filter_map(crate::official_calendar::import::expires).min(),
             ledger: Arc::clone(&ledger),
         });
         return Ok((ledger, id));

@@ -1717,13 +1717,6 @@ pub fn market_date_entry(
     if !valid_yyyymmdd(date) {
         return Err(anyhow!("invalid calendar date"));
     }
-    if (market, venue) == ("kr", "nxt") {
-        let official = crate::official_calendar::binding(Path::new(data_root)).is_ok();
-        let legacy = calendar_contract::load_cutover(Path::new(data_root)).ok();
-        if !official && legacy.is_none_or(|c| date > c.watermark.as_str()) {
-            return Err(anyhow!("nxt_calendar_unready"));
-        }
-    }
     let ledger = replay_cache::load(data_root)?;
     let mut matches = ledger
         .entries
@@ -1735,6 +1728,13 @@ pub fn market_date_entry(
         .clone();
     if matches.next().is_some() {
         return Err(anyhow!("duplicate calendar date"));
+    }
+    if (market, venue) == ("kr", "nxt") && !crate::official_calendar::import::tagged(&entry) {
+        let official = crate::official_calendar::binding(Path::new(data_root)).is_ok();
+        let legacy = calendar_contract::load_cutover(Path::new(data_root)).ok();
+        if !official && legacy.is_none_or(|c| date > c.watermark.as_str()) {
+            return Err(anyhow!("nxt_calendar_unready"));
+        }
     }
     if !(entry.state.is_confirmed() || crate::official_calendar::admitted(&entry))
         || entry.proof.proof_id.is_empty()
@@ -1777,6 +1777,9 @@ pub fn market_boundary_entry(
 
 // N2 snapshot readers reuse this validator instead of duplicating N1 proof rules.
 pub(crate) fn validate_boundary(contract: &Contract, e: &MarketCalendarEntry) -> Result<()> {
+    if crate::official_calendar::import::tagged(e) && !crate::official_calendar::admitted(e) {
+        return Err(anyhow!("calendar_unverified"));
+    }
     if let Some(b) = &e.boundary_overrides {
         if !e.state.is_open() || e.proof.source_refs.len() != e.proof.source_row_hashes.len() {
             return Err(anyhow!("invalid boundary evidence"));

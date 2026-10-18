@@ -279,6 +279,20 @@ impl Contract {
             legacy_krx_windows,
         })
     }
+    /// CALIMP's optional windows use the date's effective domestic schedule.
+    pub fn date_windows(&self, axis: &str, date: &str) -> Result<Vec<Window>> {
+        if axis != "krx" || date >= self.domestic_effective_from.as_str() {
+            return Ok(self.axes[axis].clone());
+        }
+        let raw = crate::data_integrity_ledger::replay_cache::read(contract_dir().join("domestic-session-contract.json"))?;
+        let doc: serde_json::Value = serde_json::from_slice(&raw)?;
+        let legacy = &doc["effective_selector"]["legacy_overrides"];
+        let end = legacy["boundaries"][legacy["krx_window"]["end_boundary"].as_str().context("legacy end")?].as_i64().context("legacy clock")?;
+        let mut windows = self.legacy_krx_windows.clone();
+        for w in &mut windows { if w.code == "post_offhours_single" { w.end = end; } }
+        Ok(windows)
+    }
+
     pub fn validate(
         &self,
         market: &str,
