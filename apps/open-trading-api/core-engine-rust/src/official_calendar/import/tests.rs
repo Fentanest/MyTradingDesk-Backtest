@@ -31,7 +31,12 @@ fn fixture() -> (std::path::PathBuf, Value, Bundle) {
     // First check the exact Python vectors, then move only publication clocks
     // so consumer tests do not become stale seven days after fixture creation.
     for r in arr(&v["entries"]) {
-        b.entry(r, timestamp(&v["now"]).unwrap()).unwrap();
+        let result = b.entry(r, timestamp(&v["now"]).unwrap());
+        if r["state"] == "unverified" {
+            assert!(result.is_err(), "{r}");
+        } else {
+            result.unwrap();
+        }
     }
     let now = Utc::now();
     let checked = (now - chrono::Duration::hours(1)).to_rfc3339();
@@ -60,7 +65,9 @@ fn fixture() -> (std::path::PathBuf, Value, Bundle) {
     write(root.join(STORE).join("state.json"), &state);
     v["now"] = json!(now.to_rfc3339());
     for r in v["entries"].as_array_mut().unwrap() {
-        r["proof"]["downloaded_at"] = json!(now.to_rfc3339());
+        if r["state"] != "unverified" {
+            r["proof"]["downloaded_at"] = json!(now.to_rfc3339());
+        }
     }
     let b = Bundle::load(&root).unwrap();
     (root, v, b)
@@ -101,6 +108,10 @@ fn import_accepts_shared_python_vectors_and_consumers() {
     let now = timestamp(&v["now"]).unwrap();
     let mut entries = vec![];
     for r in arr(&v["entries"]) {
+        if r["state"] == "unverified" {
+            assert!(b.entry(r, now).is_err(), "{r}");
+            continue;
+        }
         let e = b.entry(r, now).unwrap_or_else(|e| panic!("{r}: {e:#}"));
         assert!(admitted_at(&e, now));
         entries.push(e);
@@ -263,6 +274,7 @@ fn import_period_closure_and_scheduler_boundary_wait() {
         &ledger(
             arr(&v["entries"])
                 .iter()
+                .filter(|r| r["state"] != "unverified")
                 .map(|r| b.entry(r, now).unwrap())
                 .collect(),
         ),

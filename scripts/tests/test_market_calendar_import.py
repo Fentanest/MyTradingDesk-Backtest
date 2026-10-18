@@ -28,9 +28,9 @@ def row(date, venue, status="open", sessions=None, special=None):
             "sources": [], "sessions": sessions if status == "open" else []}
 
 
-def scope(venue, year, checked="2026-10-18T11:00:00+00:00", validity="valid", included=True, reason=None):
+def scope(venue, year, checked="2026-10-18T11:00:00+00:00", validity="valid", included=True, reason=None, **extra):
     return {"venue": venue, "year": year, "included": included, "validity": validity, "reason": reason,
-            "last_checked_at": checked, "evidence_generation": "e" * 64 if included else None}
+            "last_checked_at": checked, "evidence_generation": "e" * 64 if included else None, **extra}
 
 
 def publication(rows_by_year, scopes, generation="G1", corrupt=None):
@@ -139,7 +139,10 @@ class ImportTest(unittest.TestCase):
                        row("20261127", "nasdaq", sessions=early, special="early_close")],
                 2027: [row("20270105", "nyse")]}
         m.fetch(self.store, publication(rows, [scope("nyse", 2026), scope("nasdaq", 2026), scope("nyse", 2027),
-                                               scope("nasdaq", 2027, validity="held", included=False, reason="nasdaq-2027-annual")]), now=NOW)
+                                               scope("nasdaq", 2027, validity="held", included=False, reason="nasdaq-2027-annual",
+                                                     unpublished=True, unpublished_evidence=[{"source_id": "nasdaq-2027-annual",
+                                                         "fetched_at": NOW.isoformat(), "raw_sha256": "a" * 64,
+                                                         "rule": "annual_not_published"}])]), now=NOW)
         entries = self.convert()
         self.assertEqual((entries[("us", "regular", "20261020")]["state"], entries[("us", "regular", "20261020")]["boundary_overrides"]),
                          ("confirmed_open", None))
@@ -227,10 +230,10 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, 16, 0, tzinfo=m.KST), close_of, lag), "forming:20260102")
         self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, 16, 10, tzinfo=m.KST), close_of, lag), "closed:20260102")
 
-if __name__ == "__main__":
-    unittest.main()
-
 class ReaderVectorTest(unittest.TestCase):
     def test_shared_reader_vectors_match_python_converter(self):
         from generate_market_calendar_reader_fixture import generate, OUT
         self.assertEqual(json.loads(OUT.read_text()), generate())
+
+if __name__ == "__main__":
+    unittest.main()

@@ -102,7 +102,8 @@ def parse_manifest(raw):
 
 
 def scope_view(manifest):
-    return {scope_key(s["venue"], s["year"]): {k: s.get(k) for k in ("included", "validity", "reason", "last_checked_at")}
+    return {scope_key(s["venue"], s["year"]): {k: s.get(k) for k in ("included", "validity", "reason", "last_checked_at",
+                                                               "unpublished", "unpublished_evidence")}
             for s in manifest["scopes"]}
 
 
@@ -277,10 +278,10 @@ def unverified(market, venue, date, reason, **extra):
                  "reason": reason, "special": None, "windows": [], "boundary_overrides": None}, **extra)
 
 
-def unpublished_hold(scope, venue, year):
+def unpublished_hold(scope):
     # §7-2 exception only for "annual evidence not yet published" holds.
-    return bool(scope) and scope.get("validity") == "held" and not scope.get("included") \
-        and scope.get("reason") == f"{venue}-{year}-annual"
+    return bool(scope) and scope.get("validity") == "held" and scope.get("unpublished") is True \
+        and isinstance(scope.get("unpublished_evidence"), list) and bool(scope["unpublished_evidence"])
 
 
 def convert_bundle(manifest, files, state, now, contracts):
@@ -358,7 +359,7 @@ def convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts):
     used, held, freshness = [], [], "fresh"
     for venue in ("nyse", "nasdaq"):
         scope = scopes.get(scope_key(venue, year))
-        if unpublished_hold(scope, venue, year):
+        if unpublished_hold(scope):
             held.append(venue)
             continue
         blocked, venue_freshness = gate(venue, year)

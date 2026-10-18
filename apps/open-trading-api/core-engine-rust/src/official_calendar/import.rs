@@ -179,8 +179,10 @@ impl Bundle {
             let s = self.scope(v, d.year());
             if market == "us"
                 && s["validity"] == "held"
-                && s["included"] == false
-                && s["reason"] == format!("{v}-{}-annual", d.year())
+                && s["unpublished"] == true
+                && s["unpublished_evidence"]
+                    .as_array()
+                    .is_some_and(|evidence| !evidence.is_empty())
             {
                 held.push(v);
                 continue;

@@ -25,11 +25,22 @@ def generate():
     for venue in ('nyse','nasdaq'):
         r=row('20261127',venue); r['sessions'][0]['end']='13:00:00';rows.append(r)
     with tempfile.TemporaryDirectory() as tmp:
-        state=m.fetch(tmp,publication({2026:rows,2027:[row('20270105','nyse')]},
+        state=m.fetch(tmp,publication({2026:rows,2027:[row('20270105','nyse')],
+            2028:[row('20280105','nyse')],2029:[row('20290105','nyse')]},
             [scope(v,2026) for v in ('krx','nxt','nyse','nasdaq')]+[
-                scope('nyse',2027),scope('nasdaq',2027,validity='held',included=False,reason='nasdaq-2027-annual')]),now=NOW)
+                scope('nyse',2027),scope('nasdaq',2027,validity='held',included=False,reason='nasdaq-2027-annual',
+                    unpublished=True,unpublished_evidence=[{'source_id':'nasdaq-2027-annual',
+                        'fetched_at':NOW.isoformat(),'raw_sha256':'a'*64,'rule':'annual_not_published'}]),
+                scope('nyse',2028),scope('nasdaq',2028,validity='held',included=False,
+                    reason='nasdaq-2028-annual; annual publication pending',unpublished=True,
+                    unpublished_evidence=[{'source_id':'nasdaq-2028-annual','fetched_at':NOW.isoformat(),
+                        'raw_sha256':'b'*64,'rule':'annual_not_published'}]),
+                scope('nyse',2029),scope('nasdaq',2029,validity='held',included=False,reason='nasdaq-2029-annual')]),now=NOW)
         manifest,files=m.load_bundle(tmp,state)
         entries=m.convert_bundle(manifest,files,state,NOW,m.Contracts())
+        by_date={e['date']:e for e in entries if e['market']=='us'}
+        assert by_date['20280105']['state']=='confirmed_open' and by_date['20280105']['us_source']==['nyse']
+        assert by_date['20290105']['state']=='unverified'
         bundle=Path(tmp)/'bundles'/state['current']['bundle']
         return {'now':NOW.isoformat(),'files':{str(p.relative_to(tmp)):p.read_text() for p in sorted(Path(tmp).rglob('*.json'))},'entries':entries}
 
