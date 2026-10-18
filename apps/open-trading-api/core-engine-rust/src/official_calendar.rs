@@ -1,5 +1,7 @@
 //! Native replay of C1's published schedules, never observed trades or candle
 //! completeness. The private admission marker is lost on deserialization.
+pub mod import;
+
 use crate::{
     calendar_contract::{self, hash, Contract, Window},
     data_integrity_ledger::{self as ledger, CalendarProof, CalendarState, MarketCalendarEntry},
@@ -877,6 +879,7 @@ pub struct OfficialEvidence {
     health_failures: Value,
 }
 pub fn admitted(e: &MarketCalendarEntry) -> bool {
+    if import::tagged(e) { return import::admitted_at(e, Utc::now()); }
     e.proof.official.as_ref().is_some_and(|p| {
         p.verified
             && DateTime::parse_from_rfc3339(text(&p.entry["proof"]["last_verified_at"]))
@@ -972,7 +975,8 @@ pub fn binding(root: &Path) -> Result<Value> {
     Ok(b)
 }
 pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
-    let had_tagged = l.entries.iter().any(tagged);
+    import::replay(root, l);
+    let had_tagged = l.entries.iter().any(|e| tagged(e) && !import::tagged(e));
     let requested = if l.entries.iter().any(|e| e.market == "kr") {
         read(root.join("shared/market-calendar/nxt-cutover.json"))
             .ok()
@@ -1008,7 +1012,7 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) -> Result<()> {
         return Ok(());
     };
     for e in &mut l.entries {
-        if !tagged(e) {
+        if !tagged(e) || import::tagged(e) {
             continue;
         };
         let expected = c
@@ -1221,6 +1225,7 @@ fn clock_conflict(e: &MarketCalendarEntry, o: &MarketCalendarEntry) -> bool {
 // A schedule interval is not an emission declaration. KRX auctions keep the
 // installed slot contract; NXT intervals replace only their named continuous axis.
 pub fn windows(e: &MarketCalendarEntry, c: &Contract) -> Result<Vec<Window>> {
+    if import::tagged(e) { return import::windows(e, c); }
     if !admitted(e) {
         bail!("official date unverified")
     };
@@ -1274,6 +1279,7 @@ pub fn windows(e: &MarketCalendarEntry, c: &Contract) -> Result<Vec<Window>> {
     Ok(out)
 }
 pub fn close(e: &MarketCalendarEntry) -> Result<i64> {
+    if import::tagged(e) { return import::close(e, false); }
     if !admitted(e) {
         bail!("official date unverified")
     };
@@ -1292,6 +1298,15 @@ pub fn close(e: &MarketCalendarEntry) -> Result<i64> {
         .context("official_schedule_unverified")
 }
 pub fn readiness(root: &Path) -> Value {
+    if let Ok(l) = ledger::load_market_calendar(root.to_str().unwrap_or("")) {
+        let rows: Vec<_> = l.entries.iter().filter(|e| import::tagged(e)).collect();
+        if !rows.is_empty() {
+            return json!({"status":if rows.iter().all(|e|admitted(e)) {"ready"}else{"degraded"},
+                "reader":"market-calendar-import-v1","rows":rows.len(),
+                "unverified":rows.iter().filter(|e|!admitted(e)).count(),
+                "warnings":rows.iter().filter(|e|import::health(e,Utc::now())["stale"]==true).count()});
+        }
+    }
     let b = binding(root);
     match OfficialCalendar::load(root) {
         Ok(c) => {
@@ -1370,6 +1385,7 @@ mod tests {
 }
 
 pub fn query_health(root: &Path, e: &MarketCalendarEntry, now: DateTime<Utc>) -> Value {
+    if import::tagged(e) { return import::health(e, now); }
     let Some(p) = e.proof.official.as_ref() else {
         return json!({"date_admissible":false,"schedule_admissible":false,"reason":"official_calendar_unverified","evidence_scope":"published_schedule"});
     };

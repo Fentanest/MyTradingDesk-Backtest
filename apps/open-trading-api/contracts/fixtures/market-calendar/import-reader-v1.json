@@ -1,0 +1,1013 @@
+{
+ "entries": [
+  {
+   "boundary_overrides": {
+    "timezone": "Asia/Seoul",
+    "windows": [
+     {
+      "end": "10:00:00",
+      "start": "09:30:00",
+      "window_code": "opening_auction"
+     },
+     {
+      "end": "15:20:00",
+      "start": "10:00:00",
+      "window_code": "regular"
+     },
+     {
+      "end": "15:30:00",
+      "start": "15:20:00",
+      "window_code": "closing_auction"
+     }
+    ]
+   },
+   "date": "20260102",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "f248f9e72d5e26569d48eae6f2104c17f40c86c3f7ccad540b889f68e9c89d5f"
+    ]
+   },
+   "reason": "external_open",
+   "special": true,
+   "state": "confirmed_open",
+   "venue": "krx",
+   "windows": [
+    {
+     "end": "10:00:00",
+     "start": "09:30:00",
+     "window_code": "opening_auction"
+    },
+    {
+     "end": "15:20:00",
+     "start": "10:00:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "15:30:00",
+     "start": "15:20:00",
+     "window_code": "closing_auction"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": {
+    "timezone": "Asia/Seoul",
+    "windows": [
+     {
+      "end": "15:20:00",
+      "start": "10:00:30",
+      "window_code": "main"
+     },
+     {
+      "end": "20:00:00",
+      "start": "15:40:00",
+      "window_code": "after_execution"
+     }
+    ]
+   },
+   "date": "20260102",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "f72cbeb76c68c83bb052ee74880cd5a517bbf14e7dfbf459e3a6234b647481ab"
+    ]
+   },
+   "reason": "external_open",
+   "special": true,
+   "state": "confirmed_open",
+   "venue": "nxt",
+   "windows": [
+    {
+     "end": "15:20:00",
+     "start": "10:00:30",
+     "window_code": "main"
+    },
+    {
+     "end": "20:00:00",
+     "start": "15:40:00",
+     "window_code": "after_execution"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20260911",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "3b87c30dc142b3b992d4cebb0a0878bbc2b878c231f0f08fd04a80cdb3ee8624"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "krx",
+   "windows": [
+    {
+     "end": "09:00:00",
+     "start": "08:30:00",
+     "window_code": "opening_auction"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "15:30:00",
+     "start": "15:20:00",
+     "window_code": "closing_auction"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20260914",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "975da1f861bfe0318de029e95a3dfa15ec66776ee1d9b578cf2ce0eee00360e8"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "krx",
+   "windows": [
+    {
+     "end": "09:00:00",
+     "start": "08:30:00",
+     "window_code": "opening_auction"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "15:30:00",
+     "start": "15:20:00",
+     "window_code": "closing_auction"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261012",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "a93209109ee71de2be50a22a33e4793b374ea2e2097ec40f203b5fb13bcd2f08"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "krx",
+   "windows": [
+    {
+     "end": "09:00:00",
+     "start": "08:30:00",
+     "window_code": "opening_auction"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "15:30:00",
+     "start": "15:20:00",
+     "window_code": "closing_auction"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261012",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "713988c1328b53154125bc546b9d4dd1bfafe2dae84ef660ef0b5419869ffe7f"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "nxt",
+   "windows": [
+    {
+     "end": "08:50:00",
+     "start": "08:00:00",
+     "window_code": "pre"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:30",
+     "window_code": "main"
+    },
+    {
+     "end": "20:00:00",
+     "start": "15:40:00",
+     "window_code": "after_execution"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261012",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "5337fb8e2fa41b1ba87d8ef794267187a547590e6b08fbb9f211b74721fe2234",
+     "d553d29bdea5d9e2299592bb2d85cac916d7597c92cefdece8a38e2acdcf93b6"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "us_source": [
+    "nyse",
+    "nasdaq"
+   ],
+   "us_unpublished": [],
+   "venue": "regular",
+   "windows": [
+    {
+     "end": "16:00:00",
+     "start": "09:30:00",
+     "window_code": "regular"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261013",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "1d9f1886941f94c30a9c6704c61cec132c210aad988585419da1d2c9045774b6"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "krx",
+   "windows": [
+    {
+     "end": "09:00:00",
+     "start": "08:30:00",
+     "window_code": "opening_auction"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "15:30:00",
+     "start": "15:20:00",
+     "window_code": "closing_auction"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261013",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "ac3d74adf06daee4acf8d2cb1b29e5fd1c45fad6be71999132bbd4e8d40cce93"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "nxt",
+   "windows": [
+    {
+     "end": "08:50:00",
+     "start": "08:00:00",
+     "window_code": "pre"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:30",
+     "window_code": "main"
+    },
+    {
+     "end": "20:00:00",
+     "start": "15:40:00",
+     "window_code": "after_execution"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261013",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "e7640b31d0fbaf50c35cbea2ee5d16eb227a5d7e6fe8343c3b1ad62db8419d46",
+     "8af6a7b99a7c30a97a7c1901a8937a61df9499fdec93d8df314a0f24a0b4df2d"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "us_source": [
+    "nyse",
+    "nasdaq"
+   ],
+   "us_unpublished": [],
+   "venue": "regular",
+   "windows": [
+    {
+     "end": "16:00:00",
+     "start": "09:30:00",
+     "window_code": "regular"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261014",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "e691bf2967428b627a20139e7ea3f47d5a6761c47a64450a228f284535d919da"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "krx",
+   "windows": [
+    {
+     "end": "09:00:00",
+     "start": "08:30:00",
+     "window_code": "opening_auction"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "15:30:00",
+     "start": "15:20:00",
+     "window_code": "closing_auction"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261014",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "2798ec25c2b3d85868d96c95883536aa2042702ebb47ccd0cd2c0f513b70d7b2"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "nxt",
+   "windows": [
+    {
+     "end": "08:50:00",
+     "start": "08:00:00",
+     "window_code": "pre"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:30",
+     "window_code": "main"
+    },
+    {
+     "end": "20:00:00",
+     "start": "15:40:00",
+     "window_code": "after_execution"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261014",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "a6115431b2796c361fba0e0ae00f76eab9dbb62357263ac787cb63adf4c74c41",
+     "0cf7887c94b16ea35dd1ed79866c5f1ac967e9aaa8a70a795a6ebae32974cdbb"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "us_source": [
+    "nyse",
+    "nasdaq"
+   ],
+   "us_unpublished": [],
+   "venue": "regular",
+   "windows": [
+    {
+     "end": "16:00:00",
+     "start": "09:30:00",
+     "window_code": "regular"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261015",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "1b5083ef7728015ae3cb19ed7385fc729b54cae4b061d3671ff09f8d83eb4ba5"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "krx",
+   "windows": [
+    {
+     "end": "09:00:00",
+     "start": "08:30:00",
+     "window_code": "opening_auction"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "15:30:00",
+     "start": "15:20:00",
+     "window_code": "closing_auction"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261015",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "2d86bda47c8f38c66a9bbb51841324a8b592f0e6896844062051b9e543a41fb8"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "nxt",
+   "windows": [
+    {
+     "end": "08:50:00",
+     "start": "08:00:00",
+     "window_code": "pre"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:30",
+     "window_code": "main"
+    },
+    {
+     "end": "20:00:00",
+     "start": "15:40:00",
+     "window_code": "after_execution"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261015",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "0f83970b5c1e8f6f947fb8b5c926441ff5d5682c646c5438d794e02861106775",
+     "621d2088245dbacc8a9b30e25d789189e7acf840b5c2f133cc0d7b22c484094c"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "us_source": [
+    "nyse",
+    "nasdaq"
+   ],
+   "us_unpublished": [],
+   "venue": "regular",
+   "windows": [
+    {
+     "end": "16:00:00",
+     "start": "09:30:00",
+     "window_code": "regular"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261016",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "244570c984fec4c47a6636c3219faf3c91c98969c199fadd3c3487c821726511"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "krx",
+   "windows": [
+    {
+     "end": "09:00:00",
+     "start": "08:30:00",
+     "window_code": "opening_auction"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "15:30:00",
+     "start": "15:20:00",
+     "window_code": "closing_auction"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261016",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "9146b98566f1ec23cf8162187eb9808ac1d94470ff4f72188dcc9741cd91f2d8"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "venue": "nxt",
+   "windows": [
+    {
+     "end": "08:50:00",
+     "start": "08:00:00",
+     "window_code": "pre"
+    },
+    {
+     "end": "15:20:00",
+     "start": "09:00:30",
+     "window_code": "main"
+    },
+    {
+     "end": "20:00:00",
+     "start": "15:40:00",
+     "window_code": "after_execution"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261016",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "9745174850402b15278363753e2c1e0b80b9e2250ba46a4ab5ec665c11b5d42d",
+     "c234971365ab75b462f1b1b391f4dc46c504ed30f5df9164a2c5d91336b8db10"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "us_source": [
+    "nyse",
+    "nasdaq"
+   ],
+   "us_unpublished": [],
+   "venue": "regular",
+   "windows": [
+    {
+     "end": "16:00:00",
+     "start": "09:30:00",
+     "window_code": "regular"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261017",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "faadfb632063f5b90bb9f1287d7820d87f467fa6167d6d68160947cc5cd8728d"
+    ]
+   },
+   "reason": "external_closed",
+   "special": false,
+   "state": "confirmed_closed",
+   "venue": "krx",
+   "windows": []
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261017",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "b37f8cb675568ae4844c61c1a8cf14c385532ec21d9805a77a634d0839dd73e7"
+    ]
+   },
+   "reason": "external_closed",
+   "special": false,
+   "state": "confirmed_closed",
+   "venue": "nxt",
+   "windows": []
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261017",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "f0ff52e1e7cbbc990ad90ffa5d0816a3846ca89c8a098baa76fb5ac7444959f2",
+     "31b72d8785aa54d9f4b1369c26a0dc76c1104a4bfb640665d19ba18468d9fe48"
+    ]
+   },
+   "reason": "external_closed",
+   "special": false,
+   "state": "confirmed_closed",
+   "us_source": [
+    "nyse",
+    "nasdaq"
+   ],
+   "us_unpublished": [],
+   "venue": "regular",
+   "windows": []
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261018",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "a69de0ae882243e2d64fd9dfa6e795786d2e0bee77aabdec7388a39dbe418e19"
+    ]
+   },
+   "reason": "external_closed",
+   "special": false,
+   "state": "confirmed_closed",
+   "venue": "krx",
+   "windows": []
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261018",
+   "freshness": "fresh",
+   "market": "kr",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "a0fb10699380b0df1e62316c6bc1ed20b7122f4a384b83cef926d127fdbc2d10"
+    ]
+   },
+   "reason": "external_closed",
+   "special": false,
+   "state": "confirmed_closed",
+   "venue": "nxt",
+   "windows": []
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20261018",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "cb9a9d86135625cf2164081122dac9be09d9b7798b53eb1170231a8774864409",
+     "8781eaad7b7856d393bef6958e6ef561f2335041b1069bfdc8233f7e2944aac0"
+    ]
+   },
+   "reason": "external_closed",
+   "special": false,
+   "state": "confirmed_closed",
+   "us_source": [
+    "nyse",
+    "nasdaq"
+   ],
+   "us_unpublished": [],
+   "venue": "regular",
+   "windows": []
+  },
+  {
+   "boundary_overrides": {
+    "timezone": "America/New_York",
+    "windows": [
+     {
+      "end": "09:30:00",
+      "start": "04:00:00",
+      "window_code": "premarket"
+     },
+     {
+      "end": "13:00:00",
+      "start": "09:30:00",
+      "window_code": "regular"
+     },
+     {
+      "end": "17:00:00",
+      "start": "13:00:00",
+      "window_code": "after"
+     }
+    ]
+   },
+   "date": "20261127",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "e0bf5912edcd8a06a610502c1ea543df08ea8b7c8c685847c59f7a67f1bba4a0",
+     "0b64a301a7db54f20fa3e76d54da3a54aada936fefd47abe2d488eb8269a3aba"
+    ]
+   },
+   "reason": "external_open",
+   "special": true,
+   "state": "confirmed_open",
+   "unverified_windows": [
+    "daytime_previous",
+    "daytime_current"
+   ],
+   "us_source": [
+    "nyse",
+    "nasdaq"
+   ],
+   "us_unpublished": [],
+   "venue": "regular",
+   "windows": [
+    {
+     "end": "09:30:00",
+     "start": "04:00:00",
+     "window_code": "premarket"
+    },
+    {
+     "end": "13:00:00",
+     "start": "09:30:00",
+     "window_code": "regular"
+    },
+    {
+     "end": "17:00:00",
+     "start": "13:00:00",
+     "window_code": "after"
+    }
+   ]
+  },
+  {
+   "boundary_overrides": null,
+   "date": "20270105",
+   "freshness": "fresh",
+   "market": "us",
+   "proof": {
+    "converter_version": "calimp-p1-v1",
+    "downloaded_at": "2026-10-18T12:00:00+00:00",
+    "file_sha256": [
+     "553ec1d9dba63cd00c6534a296432dc1b1eb3191b83f12940f84fcaaf8df3288"
+    ],
+    "generation_id": "G1",
+    "kind": "market-calendar-import-v1",
+    "source_row_sha256": [
+     "e933037ea13f0f3b3b001c5701b635d8b5ada46815de8baa5fd6aefb0e6eb9dd"
+    ]
+   },
+   "reason": "external_open",
+   "special": false,
+   "state": "confirmed_open",
+   "us_source": [
+    "nyse"
+   ],
+   "us_unpublished": [
+    "nasdaq"
+   ],
+   "venue": "regular",
+   "windows": [
+    {
+     "end": "16:00:00",
+     "start": "09:30:00",
+     "window_code": "regular"
+    }
+   ]
+  }
+ ],
+ "files": {
+  "bundles/3ad96e1d4a819a00333d2403b6594248d551e0f074c0853e16e3e9ef8497acc5/calendar-2026.json": "[{\"date\": \"20261012\", \"venue\": \"krx\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"closing_auction\", \"start\": \"15:20:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"opening_auction\", \"start\": \"08:30:00\", \"end\": \"09:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"regular\", \"start\": \"09:00:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261012\", \"venue\": \"nxt\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"after\", \"start\": \"15:40:00\", \"end\": \"20:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"main\", \"start\": \"09:00:30\", \"end\": \"15:20:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"pre\", \"start\": \"08:00:00\", \"end\": \"08:50:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261012\", \"venue\": \"nyse\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261012\", \"venue\": \"nasdaq\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261013\", \"venue\": \"krx\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"closing_auction\", \"start\": \"15:20:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"opening_auction\", \"start\": \"08:30:00\", \"end\": \"09:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"regular\", \"start\": \"09:00:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261013\", \"venue\": \"nxt\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"after\", \"start\": \"15:40:00\", \"end\": \"20:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"main\", \"start\": \"09:00:30\", \"end\": \"15:20:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"pre\", \"start\": \"08:00:00\", \"end\": \"08:50:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261013\", \"venue\": \"nyse\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261013\", \"venue\": \"nasdaq\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261014\", \"venue\": \"krx\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"closing_auction\", \"start\": \"15:20:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"opening_auction\", \"start\": \"08:30:00\", \"end\": \"09:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"regular\", \"start\": \"09:00:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261014\", \"venue\": \"nxt\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"after\", \"start\": \"15:40:00\", \"end\": \"20:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"main\", \"start\": \"09:00:30\", \"end\": \"15:20:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"pre\", \"start\": \"08:00:00\", \"end\": \"08:50:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261014\", \"venue\": \"nyse\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261014\", \"venue\": \"nasdaq\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261015\", \"venue\": \"krx\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"closing_auction\", \"start\": \"15:20:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"opening_auction\", \"start\": \"08:30:00\", \"end\": \"09:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"regular\", \"start\": \"09:00:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261015\", \"venue\": \"nxt\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"after\", \"start\": \"15:40:00\", \"end\": \"20:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"main\", \"start\": \"09:00:30\", \"end\": \"15:20:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"pre\", \"start\": \"08:00:00\", \"end\": \"08:50:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261015\", \"venue\": \"nyse\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261015\", \"venue\": \"nasdaq\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261016\", \"venue\": \"krx\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"closing_auction\", \"start\": \"15:20:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"opening_auction\", \"start\": \"08:30:00\", \"end\": \"09:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"regular\", \"start\": \"09:00:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261016\", \"venue\": \"nxt\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"after\", \"start\": \"15:40:00\", \"end\": \"20:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"main\", \"start\": \"09:00:30\", \"end\": \"15:20:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"pre\", \"start\": \"08:00:00\", \"end\": \"08:50:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261016\", \"venue\": \"nyse\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261016\", \"venue\": \"nasdaq\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261017\", \"venue\": \"krx\", \"status\": \"closed\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": []}, {\"date\": \"20261017\", \"venue\": \"nxt\", \"status\": \"closed\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": []}, {\"date\": \"20261017\", \"venue\": \"nyse\", \"status\": \"closed\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": []}, {\"date\": \"20261017\", \"venue\": \"nasdaq\", \"status\": \"closed\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": []}, {\"date\": \"20261018\", \"venue\": \"krx\", \"status\": \"closed\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": []}, {\"date\": \"20261018\", \"venue\": \"nxt\", \"status\": \"closed\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": []}, {\"date\": \"20261018\", \"venue\": \"nyse\", \"status\": \"closed\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": []}, {\"date\": \"20261018\", \"venue\": \"nasdaq\", \"status\": \"closed\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": []}, {\"date\": \"20260102\", \"venue\": \"krx\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"opening_auction\", \"start\": \"09:30:00\", \"end\": \"10:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"regular\", \"start\": \"10:00:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"closing_auction\", \"start\": \"15:20:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20260102\", \"venue\": \"nxt\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"main\", \"start\": \"10:00:30\", \"end\": \"15:20:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"after\", \"start\": \"15:40:00\", \"end\": \"20:00:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20260911\", \"venue\": \"krx\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"closing_auction\", \"start\": \"15:20:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"opening_auction\", \"start\": \"08:30:00\", \"end\": \"09:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"regular\", \"start\": \"09:00:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20260914\", \"venue\": \"krx\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"closing_auction\", \"start\": \"15:20:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"opening_auction\", \"start\": \"08:30:00\", \"end\": \"09:00:00\", \"tz\": \"Asia/Seoul\"}, {\"code\": \"regular\", \"start\": \"09:00:00\", \"end\": \"15:30:00\", \"tz\": \"Asia/Seoul\"}]}, {\"date\": \"20261127\", \"venue\": \"nyse\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"13:00:00\", \"tz\": \"America/New_York\"}]}, {\"date\": \"20261127\", \"venue\": \"nasdaq\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"13:00:00\", \"tz\": \"America/New_York\"}]}]",
+  "bundles/3ad96e1d4a819a00333d2403b6594248d551e0f074c0853e16e3e9ef8497acc5/calendar-2027.json": "[{\"date\": \"20270105\", \"venue\": \"nyse\", \"status\": \"open\", \"special\": null, \"reason\": null, \"notes\": [], \"sources\": [], \"sessions\": [{\"code\": \"regular\", \"start\": \"09:30:00\", \"end\": \"16:00:00\", \"tz\": \"America/New_York\"}]}]",
+  "bundles/3ad96e1d4a819a00333d2403b6594248d551e0f074c0853e16e3e9ef8497acc5/manifest.json": "{\"schema_version\": 1, \"generation_id\": \"G1\", \"created_at\": \"2026-10-19T00:00:00+00:00\", \"files\": [{\"path\": \"calendar-2026.json\", \"year\": 2026, \"sha256\": \"702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d\"}, {\"path\": \"calendar-2027.json\", \"year\": 2027, \"sha256\": \"553ec1d9dba63cd00c6534a296432dc1b1eb3191b83f12940f84fcaaf8df3288\"}], \"scopes\": [{\"venue\": \"krx\", \"year\": 2026, \"included\": true, \"validity\": \"valid\", \"reason\": null, \"last_checked_at\": \"2026-10-18T11:00:00+00:00\", \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}, {\"venue\": \"nxt\", \"year\": 2026, \"included\": true, \"validity\": \"valid\", \"reason\": null, \"last_checked_at\": \"2026-10-18T11:00:00+00:00\", \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}, {\"venue\": \"nyse\", \"year\": 2026, \"included\": true, \"validity\": \"valid\", \"reason\": null, \"last_checked_at\": \"2026-10-18T11:00:00+00:00\", \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}, {\"venue\": \"nasdaq\", \"year\": 2026, \"included\": true, \"validity\": \"valid\", \"reason\": null, \"last_checked_at\": \"2026-10-18T11:00:00+00:00\", \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}, {\"venue\": \"nyse\", \"year\": 2027, \"included\": true, \"validity\": \"valid\", \"reason\": null, \"last_checked_at\": \"2026-10-18T11:00:00+00:00\", \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}, {\"venue\": \"nasdaq\", \"year\": 2027, \"included\": false, \"validity\": \"held\", \"reason\": \"nasdaq-2027-annual\", \"last_checked_at\": \"2026-10-18T11:00:00+00:00\", \"evidence_generation\": null}]}",
+  "state.json": "{\n \"bundle_scopes\": {\n  \"krx-2026\": {\n   \"included\": true,\n   \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n   \"reason\": null,\n   \"validity\": \"valid\"\n  },\n  \"nasdaq-2026\": {\n   \"included\": true,\n   \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n   \"reason\": null,\n   \"validity\": \"valid\"\n  },\n  \"nasdaq-2027\": {\n   \"included\": false,\n   \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n   \"reason\": \"nasdaq-2027-annual\",\n   \"validity\": \"held\"\n  },\n  \"nxt-2026\": {\n   \"included\": true,\n   \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n   \"reason\": null,\n   \"validity\": \"valid\"\n  },\n  \"nyse-2026\": {\n   \"included\": true,\n   \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n   \"reason\": null,\n   \"validity\": \"valid\"\n  },\n  \"nyse-2027\": {\n   \"included\": true,\n   \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n   \"reason\": null,\n   \"validity\": \"valid\"\n  }\n },\n \"current\": {\n  \"bundle\": \"3ad96e1d4a819a00333d2403b6594248d551e0f074c0853e16e3e9ef8497acc5\",\n  \"downloaded_at\": \"2026-10-18T12:00:00+00:00\",\n  \"files\": {\n   \"calendar-2026.json\": \"702007be8c2ada9ee01bdb8ecf47a868ec237a39e680c78a1ba522f1e1c56d3d\",\n   \"calendar-2027.json\": \"553ec1d9dba63cd00c6534a296432dc1b1eb3191b83f12940f84fcaaf8df3288\"\n  },\n  \"generation_id\": \"G1\"\n },\n \"last_attempt\": {\n  \"at\": \"2026-10-18T12:00:00+00:00\",\n  \"error\": null,\n  \"ok\": true\n },\n \"last_success_download_at\": \"2026-10-18T12:00:00+00:00\",\n \"latest_manifest\": {\n  \"fetched_at\": \"2026-10-18T12:00:00+00:00\",\n  \"generation_id\": \"G1\",\n  \"scopes\": {\n   \"krx-2026\": {\n    \"included\": true,\n    \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n    \"reason\": null,\n    \"validity\": \"valid\"\n   },\n   \"nasdaq-2026\": {\n    \"included\": true,\n    \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n    \"reason\": null,\n    \"validity\": \"valid\"\n   },\n   \"nasdaq-2027\": {\n    \"included\": false,\n    \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n    \"reason\": \"nasdaq-2027-annual\",\n    \"validity\": \"held\"\n   },\n   \"nxt-2026\": {\n    \"included\": true,\n    \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n    \"reason\": null,\n    \"validity\": \"valid\"\n   },\n   \"nyse-2026\": {\n    \"included\": true,\n    \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n    \"reason\": null,\n    \"validity\": \"valid\"\n   },\n   \"nyse-2027\": {\n    \"included\": true,\n    \"last_checked_at\": \"2026-10-18T11:00:00+00:00\",\n    \"reason\": null,\n    \"validity\": \"valid\"\n   }\n  },\n  \"sha256\": \"3ad96e1d4a819a00333d2403b6594248d551e0f074c0853e16e3e9ef8497acc5\"\n },\n \"pending_downgrades\": {},\n \"schema_version\": 1,\n \"scope_success\": {\n  \"krx-2026\": {\n   \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\n   \"generation_id\": \"G1\",\n   \"last_valid_checked_at\": \"2026-10-18T11:00:00+00:00\"\n  },\n  \"nasdaq-2026\": {\n   \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\n   \"generation_id\": \"G1\",\n   \"last_valid_checked_at\": \"2026-10-18T11:00:00+00:00\"\n  },\n  \"nxt-2026\": {\n   \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\n   \"generation_id\": \"G1\",\n   \"last_valid_checked_at\": \"2026-10-18T11:00:00+00:00\"\n  },\n  \"nyse-2026\": {\n   \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\n   \"generation_id\": \"G1\",\n   \"last_valid_checked_at\": \"2026-10-18T11:00:00+00:00\"\n  },\n  \"nyse-2027\": {\n   \"evidence_generation\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\n   \"generation_id\": \"G1\",\n   \"last_valid_checked_at\": \"2026-10-18T11:00:00+00:00\"\n  }\n }\n}"
+ },
+ "now": "2026-10-18T12:00:00+00:00"
+}

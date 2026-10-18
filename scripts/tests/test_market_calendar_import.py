@@ -200,3 +200,8 @@ class ImportTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ReaderVectorTest(unittest.TestCase):
+    def test_shared_reader_vectors_match_python_converter(self):
+        from generate_market_calendar_reader_fixture import generate, OUT
+        self.assertEqual(json.loads(OUT.read_text()), generate())

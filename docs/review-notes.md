@@ -289,3 +289,15 @@ N4 정본이 허용한 정상 종료 상태에 따라 E2 조사를 ‘미입증�
 ## 2026-10-07 Codx — SPLIT-P6-U7-F2 구현 근거(정식 검수 아님)
 
 옛 graph의 left/right_indicator_output은 실행기가 읽던 별칭이 아니었다. 분리 전 interpreter는 지표 노드 output의 alias 캐시를 읽었으므로 정본 left/right_output으로 변환하면 새 의미가 생긴다. 역사 생성기의 kind별 장식만 제거하고, 같은 승인 표본에서 확인한 typed state null 거부도 기존 미설정 의미로 수리했다. 원문 키 51개·실제 생성 입력·역사 plan/판정·검사 증거는 `.sol-logs/SPLIT/p6-u7-f2-report.md`에 보존한다.
+
+
+## 2026-10-19 Codx — CALIMP-P2-CANDLE 구현 근거(정식 검수 아님)
+
+새 proof는 schema3 원장 행이 명시했을 때만 읽는다. 외부 bundle이 존재한다는 이유로
+기존 원장을 교체하지 않는다. manifest/file/행 해시뿐 아니라 Python 변환 결과와
+Rust 재계산 전체 투영을 대조하며 실패 날짜만 미확인이다. 특수일 경계는 기존
+boundary_overrides 소비자에도 같은 값으로 전달한다. scope 만료는 파일 변화 없는
+replay 캐시에서도 갱신한다. 동결 도구는 기존 C1 판독기의 날짜/상태/창/종료 시각과
+미확인 값을 별도 파일로 보존하며 원본에 쓰지 않는다. 이전 replay 고정 코드의
+혼합 원장 거부를 원복 근거로 시험하고, 이전 전체 이미지 운영 검증과는 구분한다.
+상세 입력·명령·검사 수·권한 제한은 `.sol-logs/CALIMP-P2-CANDLE/report.md`.

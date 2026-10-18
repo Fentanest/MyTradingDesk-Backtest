@@ -147,6 +147,13 @@ mod series_ledger_store;
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--freeze-calendar-history") {
+        let result = if args.len() == 3 {
+            official_calendar::import::freeze(std::path::Path::new(&args[1]), std::path::Path::new(&args[2]))
+        } else { Err(anyhow::anyhow!("usage: --freeze-calendar-history INPUT_DATA_ROOT NEW_OUTPUT_DIRECTORY")) };
+        match result { Ok(n) => println!("frozen {n} official rows"), Err(e) => { eprintln!("{e:#}"); std::process::exit(1); } }
+        return;
+    }
     if option_env!("CARGO_BIN_NAME") == Some("core-engine-rust")
         && args.first().is_some_and(|a| a == "--us-ticker-cleanup")
     {

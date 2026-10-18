@@ -87,13 +87,14 @@ impl Calendar for LedgerCalendar {
         Ok(crate::calendar_rules::schedule_entry(date, &self.rules).clone())
     }
     fn entry(&self, market: &str, venue: &str, date: NaiveDate) -> Result<MarketCalendarEntry> {
-        if venue == "nxt" && !self.official_mode && self.cutoff.is_none_or(|c| date > c) {
-            bail!("nxt_calendar_unready");
-        }
         let entry = self
             .entries
             .get(&(market.into(), venue.into(), date))
             .context("calendar_unverified")?;
+        if venue == "nxt" && !crate::official_calendar::import::tagged(entry)
+            && !self.official_mode && self.cutoff.is_none_or(|c| date > c) {
+            bail!("nxt_calendar_unready");
+        }
         if !(entry.state.is_confirmed() || crate::official_calendar::admitted(entry))
             || entry.proof.proof_id.is_empty()
             || venue == "nxt" && self.official_mode && !crate::official_calendar::admitted(entry)
@@ -208,6 +209,14 @@ impl<C: Calendar> ExpectationEngine<C> {
                 } else {
                     "calendar_unverified"
                 });
+            }
+            if boundaries && crate::official_calendar::import::tagged(&e) {
+                if let Some(p) = &e.proof.official {
+                    if p.entry["projection"]["unverified_windows"].as_array().is_some_and(|ws|
+                        ws.iter().any(|w| session.window_matches(w.as_str().unwrap_or("")))) {
+                        bail!("boundary_history_unverified");
+                    }
+                }
             }
             // Injected authorities must obey the same N1 boundary proof contract.
             validate_boundary(&self.contract, &e)?;

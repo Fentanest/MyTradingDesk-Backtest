@@ -161,3 +161,46 @@ inspect/복구·재기동으로 경계를 재확인하기 전 임의로 해제�
 인수와 compose 의존 서비스 기동을 확인한다. 합성 fixture/HTTP 테스트 결과로 이 실기동을
 대체하지 않는다. 운영 데이터·Docker 접근이 금지된 구현 잡은 이를 필수 이월로 보고한다.
 — Codx
+
+## CALIMP P2 → P3: reader-first and historical proof migration
+
+2026-10-19 P2 prepares readers and an offline migration command only. **No P2
+production write, POST, restart or deployment is authorized.** U10 and periodic
+collection keep their current inputs. The previous NXT/C1 rebind procedure above
+continues to apply while a date still uses legacy official evidence.
+
+Before removing C1 generation/rebinding in P3, the integration owner must:
+
+1. Retain the prior reader image/revision and a coherent backup of the legacy
+   market ledger, C1 raw/generation, binding and contracts. Keep the matching
+   producer stopped during the separately approved switch/rollback window.
+2. Run the P2 `--freeze-calendar-history INPUT_DATA_ROOT NEW_OUTPUT_DIRECTORY`
+   command against an approved read-only capture with a valid legacy binding.
+   Use the capture's `IMAGE_REVISION` and contract files; never relabel a binding
+   to bypass validation. The output directory must be new and outside the input.
+   Compare date/state, resolved windows/unknowns, close and W/M/Y results before
+   installing the archive and candidate ledger. Map `frozen-history.json` to
+   `shared/market-calendar/frozen-history.json` and `market-calendar-ledger.json`
+   to `shared/market-calendar/market-ledger.json` in the approved candidate only.
+   The tool does not install them.
+3. Complete P1 difference adjudication and formal P2 review. Prepare the imported
+   schema-3 row proofs with the exact P1 projection and immutable external
+   bundles/state under `shared/market-calendar/import`. The P2 reader consumes
+   only rows explicitly tagged with the new proof; it does not overlay production
+   from a merely downloaded bundle. Any refresh/writer scheduling remains P3.
+4. Under separate deployment permission, deploy readers with legacy data first;
+   verify the same judgments. Only then install the frozen file, imported bundle
+   and candidate ledger as a coherent generation. Verify date GET/readiness,
+   boundary_wait, minute windows and U10 target_period_closed. Defer producer
+   removal to P4. Do not let the old C1 reconciler overwrite a new-proof ledger.
+
+Rollback **before** producer transition can restore the prior image and its
+matching legacy binding. Rollback **after** transition requires the saved legacy
+ledger/C1 raw/binding/contract set as well as the image: the previous reader does
+not understand import/frozen proofs and withholds their dates. New-format data
+must not be left under an old reader and called a successful rollback. Storage
+OHLCV is not migrated by this command; calendar authority and completeness
+judgments are what change. If the coherent backup is missing, stop the switch
+and retain the new reader; do not synthesize historical proof or refresh its age.
+
+— Codx
