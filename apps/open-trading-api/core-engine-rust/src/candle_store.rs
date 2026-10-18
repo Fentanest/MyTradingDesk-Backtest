@@ -102,6 +102,31 @@ static PROGRESS: Mutex<Option<BackfillProgress>> = Mutex::new(None);
 /// from [`RUNNING`]: a deep backfill must never starve the daily updater again,
 /// while two daily/manual update runs must not race one resume cursor.
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// KR-FIRE-LOSS: (data root, venue) scheduled fires not yet admitted by a run.
+/// A fire is consumed only after writer/ledger admission; a drain or maintenance
+/// rejection leaves it pending for the same-day retry poll. Not an execution lock.
+static FIRE_PENDING: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+fn mark_fire_pending(data_root: &str, venues: &[String]) {
+    let mut pending = FIRE_PENDING.lock().unwrap();
+    for venue in venues {
+        pending.insert((data_root.to_string(), normalize_venue(venue).to_string()));
+    }
+}
+
+fn clear_fire_pending(data_root: &str, venues: &[String]) {
+    let mut pending = FIRE_PENDING.lock().unwrap();
+    for venue in venues {
+        pending.remove(&(data_root.to_string(), normalize_venue(venue).to_string()));
+    }
+}
+
+fn fire_pending(data_root: &str, venue: &str) -> bool {
+    FIRE_PENDING
+        .lock()
+        .unwrap()
+        .contains(&(data_root.to_string(), normalize_venue(venue).to_string()))
+}
 
 /// Full coordinate states replace sparse failures in MK-2. Keep direct readers
 /// bounded while admitting the largest existing all-period KR campaigns.
@@ -4808,14 +4833,24 @@ async fn run_update_with_executor<E: UpdateExecutor>(
     let previous_wait = previous.calendar_wait.clone();
     let previous_daily_coverage = previous.daily_coverage.clone();
     let previous_period_exhausted = previous.period_exhausted.clone();
+    let kst = crate::util::kst_offset();
+    let today = now.with_timezone(&kst).format("%Y-%m-%d").to_string();
     // Only a process-interrupted running campaign resumes. A settled campaign with
     // coverage gaps starts a fresh campaign so one bad key never pins the universe.
-    let resuming = previous.running;
+    // KR-FIRE-LOSS: a collector drain interrupts like a process stop, so a same-day
+    // trigger for the same venues resumes it. Other stops (window_exceeded,
+    // provider_breaker, ...) keep starting fresh.
+    let resuming = previous.running
+        || (previous.stopped_because == "collectors_paused"
+            && previous.target_date == today
+            && previous.venues == requested_venues);
     let venues = if resuming && !previous.venues.is_empty() {
         previous.venues.clone()
     } else {
         requested_venues
     };
+    // Admission passed: this run consumes the scheduled fire of the venues it runs.
+    clear_fire_pending(data_root, &venues);
     let periods = if resuming && !previous.periods.is_empty() {
         previous.periods.clone()
     } else {
@@ -4826,11 +4861,10 @@ async fn run_update_with_executor<E: UpdateExecutor>(
     } else {
         requested_throttle_ms
     };
-    let kst = crate::util::kst_offset();
     let target_date = if resuming && !previous.target_date.is_empty() {
         previous.target_date.clone()
     } else {
-        now.with_timezone(&kst).format("%Y-%m-%d").to_string()
+        today
     };
     let mut progress = if resuming {
         previous
@@ -5244,6 +5278,9 @@ async fn run_update_with_executor<E: UpdateExecutor>(
         save_update_progress(data_root, &progress)?;
         parallel_update::run(data_root, &mut progress, &tasks, executor, &timing, started).await?;
         if !progress.stopped_because.is_empty() {
+            if progress.stopped_because == "collectors_paused" {
+                mark_fire_pending(data_root, &progress.venues);
+            }
             progress.running = false;
             progress.retry_pending = true;
             progress.current.clear();
@@ -5337,6 +5374,8 @@ async fn run_update_with_executor<E: UpdateExecutor>(
     }
 
     if progress.stopped_because == "collectors_paused" {
+        // The drained remainder stays pending for the same-day retry poll.
+        mark_fire_pending(data_root, &progress.venues);
         progress.running = false;
         progress.execution_settled = false;
         progress.coverage_complete = false;
@@ -5668,20 +5707,22 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         .unwrap_or(250);
     let retry_venues =
         std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_VENUES").unwrap_or_else(|_| "krx".into());
+    // The same-day retry window (fire time .. until) and poll cadence are shared by
+    // the calendar retry and the KR-FIRE-LOSS pending-fire retry.
+    let poll_secs = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(300);
+    let until = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_UNTIL")
+        .ok()
+        .map(|s| crate::backfill_util::parse_hhmm_or(&s, (23, 30)))
+        .unwrap_or((23, 30));
     for venue in default_update_venues() {
         let (hh, mm) = parse_hhmm(&venue_update_time(&venue));
         if retry_venues.split(',').any(|item| item.trim() == venue) {
             let retry_state = state.clone();
             let retry_venue = venue.clone();
-            let poll_secs = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(300);
-            let until = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_UNTIL")
-                .ok()
-                .map(|s| crate::backfill_util::parse_hhmm_or(&s, (23, 30)))
-                .unwrap_or((23, 30));
             let max_attempts = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_MAX")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
@@ -5754,6 +5795,10 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 // day is never silently abandoned; once the update starts, the
                 // outer loop resumes waiting for the next scheduled fire time (the
                 // ~30-day D window re-covers any late start).
+                let fire_date = Utc::now()
+                    .with_timezone(&crate::util::kst_offset())
+                    .date_naive();
+                mark_fire_pending(&state.data_root, std::slice::from_ref(&venue));
                 while !spawn_update(
                     state.clone(),
                     vec![venue.clone()],
@@ -5765,15 +5810,69 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                     );
                     tokio::time::sleep(std::time::Duration::from_secs(600)).await;
                 }
+                // KR-FIRE-LOSS: a task start is not admission. Until a run admits
+                // this venue (or the same-day window closes) keep retrying.
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
+                    let now_kst = Utc::now()
+                        .with_timezone(&crate::util::kst_offset())
+                        .naive_local();
+                    let keep = pending_fire_tick(
+                        &state.data_root,
+                        &venue,
+                        fire_date,
+                        now_kst,
+                        until,
+                        || {
+                            spawn_update(
+                                state.clone(),
+                                vec![venue.clone()],
+                                periods.clone(),
+                                throttle_ms,
+                            )
+                        },
+                    );
+                    if !keep {
+                        break;
+                    }
+                }
             }
         });
     }
+}
+
+/// One poll of the same-day pending-fire retry. Returns false once the window
+/// (fire date, up to `until` KST) has closed: the fire is left for the next
+/// scheduled fire, never replayed on a later date. Skips a drain; `spawn` keeps
+/// the UPDATE_RUNNING exclusion and admission inside the run decides consumption.
+fn pending_fire_tick(
+    data_root: &str,
+    venue: &str,
+    fire_date: NaiveDate,
+    now_kst: chrono::NaiveDateTime,
+    until: (u32, u32),
+    spawn: impl FnOnce() -> bool,
+) -> bool {
+    if now_kst.date() != fire_date || (now_kst.hour(), now_kst.minute()) > until {
+        if fire_pending(data_root, venue) {
+            tracing::warn!(
+                "candle daily update for {venue} ({fire_date}) was not admitted inside its retry window; next scheduled fire takes over"
+            );
+        }
+        return false;
+    }
+    let ready = fire_pending(data_root, venue) && !collection_gate::paused(data_root);
+    if ready && spawn() {
+        tracing::info!("candle daily update for {venue}: pending scheduled fire retried");
+    }
+    true
 }
 
 #[cfg(test)]
 mod update_checkpoint_tests {
     mod cal0c_target;
     mod cal0h_periods;
+    mod fire_loss;
     mod halt1;
     mod kh1;
     mod mk2;
