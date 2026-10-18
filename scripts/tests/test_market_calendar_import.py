@@ -1,0 +1,177 @@
+"""CALIMP-P1 shadow importer: bundle, freshness clock, conversion, comparison. Offline."""
+import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import market_calendar_import as m
+
+NOW = dt.datetime(2026, 10, 19, 0, 0, tzinfo=dt.timezone.utc)
+KST, ET = "Asia/Seoul", "America/New_York"
+KRX_ORDINARY = [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST},
+                {"code": "opening_auction", "start": "08:30:00", "end": "09:00:00", "tz": KST},
+                {"code": "regular", "start": "09:00:00", "end": "15:30:00", "tz": KST}]
+NXT_ORDINARY = [{"code": "after", "start": "15:40:00", "end": "20:00:00", "tz": KST},
+                {"code": "main", "start": "09:00:30", "end": "15:20:00", "tz": KST},
+                {"code": "pre", "start": "08:00:00", "end": "08:50:00", "tz": KST}]
+
+
+def row(date, venue, status="open", sessions=None, special=None):
+    if sessions is None:
+        sessions = {"krx": KRX_ORDINARY, "nxt": NXT_ORDINARY}.get(
+            venue, [{"code": "regular", "start": "09:30:00", "end": "16:00:00", "tz": ET}])
+    return {"date": date, "venue": venue, "status": status, "special": special, "reason": None, "notes": [],
+            "sources": [], "sessions": sessions if status == "open" else []}
+
+
+def scope(venue, year, checked="2026-10-18T11:00:00+00:00", validity="valid", included=True, reason=None):
+    return {"venue": venue, "year": year, "included": included, "validity": validity, "reason": reason,
+            "last_checked_at": checked, "evidence_generation": "e" * 64 if included else None}
+
+
+def publication(rows_by_year, scopes, generation="G1", corrupt=None):
+    files = {f"calendar-{y}.json": json.dumps(rows).encode() for y, rows in rows_by_year.items()}
+    manifest = {"schema_version": 1, "generation_id": generation, "created_at": NOW.isoformat(),
+                "files": [{"path": n, "year": int(n[9:13]), "sha256": hashlib.sha256(raw).hexdigest()}
+                          for n, raw in files.items()], "scopes": scopes}
+    served = {m.BASE_URL + "manifest.json": json.dumps(manifest).encode()}
+    served.update({m.BASE_URL + n: (b"tampered" if n == corrupt else raw) for n, raw in files.items()})
+    return lambda url: served[url]
+
+
+class ImportTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.store = Path(self.dir.name)
+        self.contracts = m.Contracts()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def convert(self, state=None, now=NOW):
+        state = state or m.load_state(self.store)
+        manifest, files = m.load_bundle(self.store, state)
+        return {(e["market"], e["venue"], e["date"]): e
+                for e in m.convert_bundle(manifest, files, state, now, self.contracts)}
+
+    def test_failed_bundle_keeps_previous_bundle_but_reflects_new_hold(self):
+        good = m.fetch(self.store, publication({2026: [row("20261020", "krx")]}, [scope("krx", 2026)]), now=NOW)
+        self.assertTrue(good["last_attempt"]["ok"])
+        held = [scope("krx", 2026, checked="2026-10-19T00:00:00+00:00", validity="held")]
+        bad = m.fetch(self.store, publication({2026: [row("20261020", "krx", "closed")]}, held, "G2",
+                                              corrupt="calendar-2026.json"), now=NOW)
+        self.assertFalse(bad["last_attempt"]["ok"])
+        self.assertIn("sha256 mismatch", bad["last_attempt"]["error"])
+        self.assertEqual(bad["current"], good["current"])  # previous bundle retained
+        self.assertEqual(bad["scope_success"], good["scope_success"])
+        entry = self.convert(bad)[("kr", "krx", "20261020")]
+        self.assertEqual((entry["state"], entry["reason"]), ("unverified", "scope_held:krx-2026"))
+
+    def test_success_clock_only_from_valid_scope_and_expires_after_seven_days(self):
+        rows = {2026: [row("20261020", "krx")], 2027: [row("20270105", "krx")]}
+        first = m.fetch(self.store, publication(rows, [scope("krx", 2026), scope("krx", 2027)]), now=NOW)
+        clock = first["scope_success"]["krx-2026"]["last_valid_checked_at"]
+        later = NOW + dt.timedelta(days=3)
+        # Re-download, another year's newer check and a newer held attempt never extend 2026.
+        again = m.fetch(self.store, publication(rows, [scope("krx", 2026), scope("krx", 2027)]), now=later)
+        other = m.fetch(self.store, publication(rows, [scope("krx", 2026), scope("krx", 2027, checked=later.isoformat())], "G2"), now=later)
+        self.assertEqual(again["scope_success"]["krx-2026"]["last_valid_checked_at"], clock)
+        self.assertEqual(other["scope_success"]["krx-2026"]["last_valid_checked_at"], clock)
+        self.assertEqual(other["scope_success"]["krx-2027"]["last_valid_checked_at"], m.iso(later))
+        self.assertEqual(other["last_success_download_at"], m.iso(later))
+        self.assertEqual(m.scope_freshness(other, "krx-2026", NOW + dt.timedelta(days=3))[0], "warn")
+        expired = self.convert(other, now=NOW + dt.timedelta(days=8))
+        self.assertEqual(expired[("kr", "krx", "20261020")]["reason"], "scope_expired:krx-2026")
+        self.assertEqual(expired[("kr", "krx", "20270105")]["state"], "confirmed_open")
+
+    def test_kr_ordinary_day_normalizes_to_contract_and_keeps_nil_overrides(self):
+        m.fetch(self.store, publication({2025: [row("20251230", "krx")], 2026: [row("20261020", "krx"), row("20261020", "nxt"),
+                row("20260905", "krx", "closed"), row("20260910", "krx")]},
+                [scope("krx", 2025), scope("krx", 2026), scope("nxt", 2026)]), now=NOW)
+        entries = self.convert()
+        self.assertNotIn(("kr", "krx", "20251230"), entries)  # before cutover: frozen history
+        for key in [("kr", "krx", "20261020"), ("kr", "nxt", "20261020"), ("kr", "krx", "20260910")]:
+            self.assertEqual((entries[key]["state"], entries[key]["special"], entries[key]["boundary_overrides"]),
+                             ("confirmed_open", False, None), key)
+        self.assertEqual([w["window_code"] for w in entries[("kr", "nxt", "20261020")]["windows"]],
+                         ["pre", "main", "after_execution"])
+        self.assertEqual(entries[("kr", "krx", "20261020")]["windows"][1], {"window_code": "regular", "start": "09:00:00", "end": "15:20:00"})
+        self.assertEqual(entries[("kr", "krx", "20260905")]["state"], "confirmed_closed")
+        self.assertEqual(entries[("kr", "krx", "20261020")]["proof"]["kind"], "market-calendar-import-v1")
+
+    def test_kr_special_day_opens_only_external_sessions_and_unknown_stays_unverified(self):
+        year_open_krx = [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST},
+                         {"code": "opening_auction", "start": "09:30:00", "end": "10:00:00", "tz": KST},
+                         {"code": "regular", "start": "10:00:00", "end": "15:30:00", "tz": KST}]
+        year_open_nxt = [{"code": "after", "start": "15:40:00", "end": "20:00:00", "tz": KST},
+                         {"code": "main", "start": "10:00:30", "end": "15:20:00", "tz": KST}]
+        m.fetch(self.store, publication({2026: [row("20260102", "krx", sessions=year_open_krx, special="year_open"),
+                                                row("20260102", "nxt", sessions=year_open_nxt, special="year_open"),
+                                                row("20261119", "krx", "unknown")]},
+                                        [scope("krx", 2026), scope("nxt", 2026)]), now=NOW)
+        entries = self.convert()
+        krx = entries[("kr", "krx", "20260102")]
+        self.assertTrue(krx["special"])
+        self.assertEqual(krx["boundary_overrides"]["windows"],
+                         [{"window_code": "opening_auction", "start": "09:30:00", "end": "10:00:00"},
+                          {"window_code": "regular", "start": "10:00:00", "end": "15:20:00"},
+                          {"window_code": "closing_auction", "start": "15:20:00", "end": "15:30:00"}])
+        nxt = entries[("kr", "nxt", "20260102")]
+        self.assertEqual([w["window_code"] for w in nxt["boundary_overrides"]["windows"]], ["main", "after_execution"])
+        self.assertEqual(entries[("kr", "krx", "20261119")]["state"], "unverified")
+
+    def test_us_venues_agree_mismatch_or_use_published_side_when_other_unpublished(self):
+        early = [{"code": "regular", "start": "09:30:00", "end": "13:00:00", "tz": ET}]
+        rows = {2026: [row("20261020", "nyse"), row("20261020", "nasdaq"), row("20261021", "nyse"),
+                       row("20261021", "nasdaq", "closed"), row("20261127", "nyse", sessions=early, special="early_close"),
+                       row("20261127", "nasdaq", sessions=early, special="early_close")],
+                2027: [row("20270105", "nyse")]}
+        m.fetch(self.store, publication(rows, [scope("nyse", 2026), scope("nasdaq", 2026), scope("nyse", 2027),
+                                               scope("nasdaq", 2027, validity="held", included=False, reason="nasdaq-2027-annual")]), now=NOW)
+        entries = self.convert()
+        self.assertEqual((entries[("us", "regular", "20261020")]["state"], entries[("us", "regular", "20261020")]["boundary_overrides"]),
+                         ("confirmed_open", None))
+        self.assertEqual(entries[("us", "regular", "20261021")]["reason"], "us_venue_mismatch")
+        early_entry = entries[("us", "regular", "20261127")]
+        self.assertEqual([w["window_code"] for w in early_entry["boundary_overrides"]["windows"]], ["premarket", "regular"])
+        self.assertIn("after", early_entry["unverified_windows"])
+        published = entries[("us", "regular", "20270105")]
+        self.assertEqual((published["state"], published["us_source"], published["us_unpublished"]),
+                         ("confirmed_open", ["nyse"], ["nasdaq"]))
+
+    def test_shadow_compare_separates_judgment_categories_and_period_close(self):
+        m.fetch(self.store, publication({2026: [row("20261229", "krx"), row("20261230", "krx", "unknown"), row("20261231", "krx", "closed"),
+                                                row("20261020", "krx"), row("20261021", "krx", "closed")]},
+                                        [scope("krx", 2026)]), now=NOW)
+
+        def official(state, windows, schedule_ok=True):
+            return {"state": state, "basis": "rule_projected" if state.startswith("rule") else "confirmed",
+                    "reason": "annual_rule_projection",
+                    "proof": {"proof_id": "p", "official": {"entry": {"windows": windows, "reason": "published_schedule"}}},
+                    "official_schedule": {"date_admissible": True, "schedule_admissible": schedule_ok}}
+        ordinary = [{"window_code": "regular", "start": "09:00:00", "end": "15:30:00"}]
+        prod = {"kr/krx/20261229": official("confirmed_open", ordinary),
+                "kr/krx/20261230": official("rule_projected_open", ordinary),
+                "kr/krx/20261231": official("rule_projected_closed", []),
+                "kr/krx/20261020": official("confirmed_open", [], schedule_ok=False),
+                "kr/krx/20261021": official("confirmed_open", ordinary)}
+        snapshot = self.store / "prod.json"
+        snapshot.write_text(json.dumps(prod))
+        report = m.shadow_compare(self.store, "unused", self.store / "out.json", snapshot, now=NOW, contracts=self.contracts)
+        by_date = {d["date"]: d for d in report["diffs"]}
+        self.assertEqual({d: by_date[d]["category"] for d in by_date},
+                         {"20261020": "schedule", "20261021": "open_closed", "20261230": "verification", "20261231": "basis_only"})
+        self.assertNotIn("20261229", by_date)
+        self.assertTrue(all(not d["stored_ohlcv_change"] for d in report["diffs"]))
+        self.assertEqual(by_date["20261231"]["judgment_change"], [])
+        self.assertIn({"venue": "krx", "timeframe": "Y", "period": "2026", "prod_last_open": "20261230",
+                       "ext_last_open": "undecidable", "judgment_change": ["U10 target_period_closed", "W/M/Y 확정 시점"],
+                       "stored_ohlcv_change": False}, report["period_diffs"])
+
+
+if __name__ == "__main__":
+    unittest.main()

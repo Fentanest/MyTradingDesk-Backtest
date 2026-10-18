@@ -1,0 +1,610 @@
+#!/usr/bin/env python3
+"""CALIMP-P1 shadow importer for the external market calendar (plan v0.3 §2·§3·§5).
+
+Shadow only. `fetch` writes a verified bundle under --store; `convert` and
+`shadow-compare` read it. Nothing in the core loader, ledger projection, NXT
+binding, admission or ingestion scheduler reads this output (P2/P3). The
+production calendar is read with GET /api/market-calendar only.
+"""
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+
+BASE_URL = "https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v1/"
+CUTOVER = "20260101"
+CONVERTER_VERSION = "calimp-p1-v1"
+# §7-4: warn after the existing 48h stale threshold; scope unverified after 7 days.
+WARN_AFTER = dt.timedelta(hours=48)
+EXPIRE_AFTER = dt.timedelta(days=7)
+CONTRACT_DIR = Path(__file__).resolve().parents[1] / "apps/open-trading-api/contracts"
+YEAR_FILE = re.compile(r"calendar-(\d{4})\.json")
+# Sessions the external calendar guarantees, in this repository's contract names.
+REQUIRED = {"krx": ("opening_auction", "regular", "closing_auction"),
+            "nxt": ("pre", "main", "after_execution")}
+CODE_MAP = {("nxt", "after"): "after_execution"}
+US_ZONE, KR_ZONE = "America/New_York", "Asia/Seoul"
+
+
+class BundleError(Exception):
+    pass
+
+
+def sha(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def iso(at):
+    return at.astimezone(dt.timezone.utc).isoformat()
+
+
+def parse_at(text):
+    return dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def http_get(url, timeout=30):
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return response.read()
+
+
+def write_atomic(path, raw):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".")
+    with os.fdopen(fd, "wb") as out:
+        out.write(raw)
+    os.replace(tmp, path)
+
+
+def load_state(store):
+    try:
+        return json.loads((Path(store) / "state.json").read_text())
+    except FileNotFoundError:
+        return {"schema_version": 1, "current": None, "last_success_download_at": None,
+                "scope_success": {}, "latest_manifest": None, "last_attempt": None}
+
+
+def save_state(store, state):
+    write_atomic(Path(store) / "state.json", json.dumps(state, indent=1, sort_keys=True).encode())
+
+
+def scope_key(venue, year):
+    return f"{venue}-{year}"
+
+
+def parse_manifest(raw):
+    manifest = json.loads(raw)
+    if manifest.get("schema_version") != 1 or not isinstance(manifest.get("files"), list) \
+            or not isinstance(manifest.get("scopes"), list) or not manifest.get("generation_id"):
+        raise BundleError("manifest schema")
+    for item in manifest["files"]:
+        match = YEAR_FILE.fullmatch(str(item.get("path", "")))
+        if not match or int(match.group(1)) != item.get("year") or len(str(item.get("sha256", ""))) != 64:
+            raise BundleError(f"manifest file entry: {item.get('path')!r}")
+    return manifest
+
+
+def fetch(store, get=http_get, now=None):
+    """Download manifest + year files; install only when every manifest sha256 matches."""
+    now = now or utc_now()
+    store = Path(store)
+    state = load_state(store)
+    state["last_attempt"] = {"at": iso(now), "ok": False, "error": None}
+    try:
+        manifest_raw = get(BASE_URL + "manifest.json")
+        manifest = parse_manifest(manifest_raw)
+        # A newer manifest's held/stale scopes apply immediately, even if the
+        # bundle below fails: old valid rows must not hide the latest validity.
+        state["latest_manifest"] = {
+            "sha256": sha(manifest_raw), "generation_id": manifest["generation_id"], "fetched_at": iso(now),
+            "scopes": {scope_key(s["venue"], s["year"]): {k: s.get(k) for k in ("included", "validity", "reason", "last_checked_at")}
+                       for s in manifest["scopes"]}}
+        files = {}
+        for item in manifest["files"]:
+            raw = get(BASE_URL + item["path"])
+            if sha(raw) != item["sha256"]:
+                raise BundleError(f"sha256 mismatch: {item['path']}")
+            if not isinstance(json.loads(raw), list):
+                raise BundleError(f"year file is not a row list: {item['path']}")
+            files[item["path"]] = raw
+        bundle_id = sha(manifest_raw)
+        final = store / "bundles" / bundle_id
+        if not final.exists():
+            (store / "bundles").mkdir(parents=True, exist_ok=True)
+            tmp = Path(tempfile.mkdtemp(dir=store / "bundles", prefix=".incoming-"))
+            (tmp / "manifest.json").write_bytes(manifest_raw)
+            for name, raw in files.items():
+                (tmp / name).write_bytes(raw)
+            os.replace(tmp, final)
+        for scope in manifest["scopes"]:
+            # §2: only a valid scope's own last_checked_at counts as success.
+            # held/stale, another year's publication or a re-download never extend it.
+            if scope.get("validity") != "valid" or not scope.get("included"):
+                continue
+            key = scope_key(scope["venue"], scope["year"])
+            checked = min(parse_at(scope["last_checked_at"]), now)
+            previous = state["scope_success"].get(key)
+            if previous is None or checked > parse_at(previous["last_valid_checked_at"]):
+                state["scope_success"][key] = {"last_valid_checked_at": iso(checked),
+                                               "evidence_generation": scope.get("evidence_generation"),
+                                               "generation_id": manifest["generation_id"]}
+        state["current"] = {"bundle": bundle_id, "generation_id": manifest["generation_id"],
+                            "downloaded_at": iso(now),
+                            "files": {item["path"]: item["sha256"] for item in manifest["files"]}}
+        state["last_success_download_at"] = iso(now)
+        state["last_attempt"]["ok"] = True
+    except (BundleError, OSError, ValueError, KeyError, TypeError) as error:
+        state["last_attempt"]["error"] = f"{type(error).__name__}: {error}"
+    save_state(store, state)
+    return state
+
+
+def scope_freshness(state, key, now):
+    success = state.get("scope_success", {}).get(key)
+    if not success:
+        return "expired", None
+    age = now - parse_at(success["last_valid_checked_at"])
+    return ("expired" if age > EXPIRE_AFTER else "warn" if age > WARN_AFTER else "fresh"), age
+
+
+def load_bundle(store, state):
+    current = state.get("current")
+    if not current:
+        raise BundleError("no verified bundle")
+    root = Path(store) / "bundles" / current["bundle"]
+    manifest_raw = (root / "manifest.json").read_bytes()
+    if sha(manifest_raw) != current["bundle"]:
+        raise BundleError("stored manifest changed")
+    files = {}
+    for name, digest in current["files"].items():
+        raw = (root / name).read_bytes()
+        if sha(raw) != digest:
+            raise BundleError(f"stored file changed: {name}")
+        files[name] = raw
+    return json.loads(manifest_raw), files
+
+
+def secs(clock):
+    hours, minutes, seconds = (int(part) for part in clock.split(":"))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def clock(seconds):
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
+class Contracts:
+    """Required session windows from this repository's session contracts."""
+
+    def __init__(self, directory=CONTRACT_DIR):
+        self.kr = json.loads((Path(directory) / "domestic-session-contract.json").read_text())
+        us = json.loads((Path(directory) / "us-session-contract.json").read_text())
+        self.us = {w["code"]: (w["start_min"] * 60, w["end_min"] * 60) for w in us["windows"] if w["code"] != "daytime"}
+        selector = self.kr["effective_selector"]
+        self.effective_from = selector["rules"][0]["effective_from"].replace("-", "")
+        self.legacy_boundaries = selector["legacy_overrides"]["boundaries"]
+
+    def kr_required(self, venue, date):
+        # The date's own schedule: pre-2026-09-14 legacy boundaries stay in force.
+        bounds = dict(self.kr["boundaries"])
+        if date < self.effective_from:
+            bounds.update(self.legacy_boundaries)
+        windows = [(w["code"], bounds[w["start_boundary"]], bounds[w["end_boundary"]])
+                   for w in self.kr["official_windows"][venue] if w["code"] in REQUIRED[venue]]
+        return sorted(windows, key=lambda w: (w[1], w[2]))
+
+
+def normalize_kr(venue, sessions):
+    out = []
+    for session in sessions:
+        if session.get("tz") != KR_ZONE:
+            raise ValueError("session timezone")
+        code = CODE_MAP.get((venue, session["code"]), session["code"])
+        if code not in REQUIRED[venue]:
+            raise ValueError(f"unsupported session code {session['code']}")
+        out.append([code, secs(session["start"]), secs(session["end"])])
+    auction = next((w for w in out if w[0] == "closing_auction"), None)
+    for window in out:
+        # KRX continuous trading ends where the closing auction begins (15:20 rule).
+        if venue == "krx" and window[0] == "regular" and auction and window[2] > auction[1]:
+            window[2] = auction[1]
+    out.sort(key=lambda w: (w[1], w[2]))
+    previous = None
+    for code, start, end in out:
+        if start >= end or (previous is not None and start < previous):
+            raise ValueError("overlapping or empty sessions")
+        previous = end
+    return [tuple(w) for w in out]
+
+
+def as_windows(windows):
+    return [{"window_code": code, "start": clock(start), "end": clock(end)} for code, start, end in windows]
+
+
+def canonical(row):
+    return json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def unverified(market, venue, date, reason, **extra):
+    return dict({"market": market, "venue": venue, "date": date, "state": "unverified",
+                 "reason": reason, "special": None, "windows": [], "boundary_overrides": None}, **extra)
+
+
+def unpublished_hold(scope, venue, year):
+    # §7-2 exception only for "annual evidence not yet published" holds.
+    return bool(scope) and scope.get("validity") == "held" and not scope.get("included") \
+        and scope.get("reason") == f"{venue}-{year}-annual"
+
+
+def convert_bundle(manifest, files, state, now, contracts):
+    """External rows → this repository's calendar concepts (dates ≥ CUTOVER only)."""
+    scopes = (state.get("latest_manifest") or {}).get("scopes") or {}
+    current = state.get("current") or {}
+    rows = {}
+    duplicates = set()
+    file_of = {}
+    for name, raw in files.items():
+        for row in json.loads(raw):
+            key = (row.get("venue"), row.get("date"))
+            if key in rows:
+                duplicates.add(key)
+            rows[key] = row
+            file_of[key] = name
+
+    def proof(used):
+        return {"kind": "market-calendar-import-v1", "generation_id": current.get("generation_id"),
+                "file_sha256": sorted({current["files"][file_of[k]] for k in used}),
+                "source_row_sha256": [sha(canonical(rows[k])) for k in used],
+                "converter_version": CONVERTER_VERSION, "downloaded_at": current.get("downloaded_at")}
+
+    def gate(venue, year):
+        key = scope_key(venue, year)
+        scope = scopes.get(key)
+        if not scope or scope.get("validity") != "valid" or not scope.get("included"):
+            return f"scope_{(scope or {}).get('validity') or 'absent'}:{key}", None
+        freshness, _ = scope_freshness(state, key, now)
+        return (f"scope_expired:{key}", None) if freshness == "expired" else (None, freshness)
+
+    entries = []
+    dates = sorted({d for (_, d) in rows if d and d >= CUTOVER})
+    for date in dates:
+        year = int(date[:4])
+        for venue in ("krx", "nxt"):
+            key = (venue, date)
+            if key not in rows:
+                continue
+            if key in duplicates:
+                entries.append(unverified("kr", venue, date, "duplicate_row"))
+                continue
+            row = rows[key]
+            blocked, freshness = gate(venue, year)
+            if blocked:
+                entries.append(unverified("kr", venue, date, blocked))
+                continue
+            base = {"market": "kr", "venue": venue, "date": date, "freshness": freshness, "proof": proof([key])}
+            if row["status"] == "closed" and not row["sessions"]:
+                entries.append(dict(base, state="confirmed_closed", reason="external_closed", special=False,
+                                    windows=[], boundary_overrides=None))
+                continue
+            if row["status"] != "open":
+                entries.append(unverified("kr", venue, date, f"external_{row['status']}", proof=base["proof"]))
+                continue
+            try:
+                windows = normalize_kr(venue, row["sessions"])
+            except (ValueError, KeyError) as error:
+                entries.append(unverified("kr", venue, date, f"invalid_sessions:{error}", proof=base["proof"]))
+                continue
+            special = windows != contracts.kr_required(venue, date)
+            entries.append(dict(base, state="confirmed_open", reason="external_open", special=special,
+                                windows=as_windows(windows),
+                                # Ordinary days keep nil so the contract fills optional sessions;
+                                # special days open only the externally published sessions.
+                                boundary_overrides={"timezone": KR_ZONE, "windows": as_windows(windows)} if special else None))
+        entries.extend(convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts))
+    return entries
+
+
+def convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts):
+    present = [v for v in ("nyse", "nasdaq") if (v, date) in rows]
+    if not present:
+        return []
+    used, held, freshness = [], [], "fresh"
+    for venue in ("nyse", "nasdaq"):
+        scope = scopes.get(scope_key(venue, year))
+        if unpublished_hold(scope, venue, year):
+            held.append(venue)
+            continue
+        blocked, venue_freshness = gate(venue, year)
+        if blocked:
+            return [unverified("us", "regular", date, blocked)]
+        if (venue, date) not in rows:
+            return [unverified("us", "regular", date, f"row_missing:{venue}")]
+        if (venue, date) in duplicates:
+            return [unverified("us", "regular", date, "duplicate_row")]
+        used.append(venue)
+        freshness = "warn" if venue_freshness == "warn" else freshness
+    if not used:
+        return [unverified("us", "regular", date, "no_published_venue")]
+    keys = [(v, date) for v in used]
+    extra = {"freshness": freshness, "proof": proof(keys), "us_source": used, "us_unpublished": held}
+    base = dict({"market": "us", "venue": "regular", "date": date}, **extra)
+    candidates = []
+    for key in keys:
+        row = rows[key]
+        try:
+            sessions = sorted((s["code"], secs(s["start"]), secs(s["end"])) for s in row["sessions"]
+                              if s.get("tz") == US_ZONE)
+            if len(sessions) != len(row["sessions"]) or any(code != "regular" for code, _, _ in sessions):
+                raise ValueError("unsupported US session")
+        except (ValueError, KeyError) as error:
+            return [unverified("us", "regular", date, f"invalid_sessions:{error}", **extra)]
+        candidates.append((row["status"], sessions))
+    if any(candidate != candidates[0] for candidate in candidates):
+        return [unverified("us", "regular", date, "us_venue_mismatch", **extra)]
+    status, sessions = candidates[0]
+    if status == "closed" and not sessions:
+        return [dict(base, state="confirmed_closed", reason="external_closed", special=False,
+                     windows=[], boundary_overrides=None)]
+    if status != "open" or len(sessions) != 1:
+        return [unverified("us", "regular", date, f"external_{status}", **extra)]
+    regular = sessions[0]
+    if (regular[1], regular[2]) == contracts.us["regular"]:
+        return [dict(base, state="confirmed_open", reason="external_open", special=False,
+                     windows=as_windows([regular]), boundary_overrides=None)]
+    # Special (early close): external regular + contract premarket; daytime and
+    # after have no evidence in this repository and stay unverified (not invented).
+    windows = [("premarket",) + contracts.us["premarket"], regular]
+    return [dict(base, state="confirmed_open", reason="external_open", special=True, windows=as_windows(windows),
+                 boundary_overrides={"timezone": US_ZONE, "windows": as_windows(windows)},
+                 unverified_windows=["daytime_previous", "after", "daytime_current"])]
+
+
+# ---------------------------------------------------------------- shadow compare
+
+def prod_query(base, market, venue, date, get=http_get):
+    params = {"market": market, "date": date}
+    if market == "kr":
+        params["venue"] = venue
+    url = base.rstrip("/") + "/api/market-calendar?" + urllib.parse.urlencode(params)
+    try:
+        return json.loads(get(url, timeout=10))
+    except Exception as error:  # read failure is recorded, never treated as a state
+        return {"error": f"{type(error).__name__}: {error}"}
+
+
+def prod_view(response, market, venue, date, contracts):
+    """Effective production judgment from a GET /api/market-calendar response."""
+    if "error" in response or "state" not in response:
+        return {"effective": "read_failure", "basis": None, "schedule": None, "reason": response.get("error")}
+    state = response["state"]
+    proof = response.get("proof") or {}
+    official = proof.get("official")
+    health = response.get("official_schedule") or {}
+    if official:
+        admitted = health.get("date_admissible") is True
+    else:
+        admitted = state in ("confirmed_open", "confirmed_closed") and bool(proof.get("proof_id"))
+    open_class = "open" if state.endswith("_open") else "closed" if state.endswith("_closed") else "unverified"
+    view = {"effective": open_class if admitted else "unverified", "state": state,
+            "basis": response.get("basis"), "reason": response.get("reason"), "schedule": None}
+    if official and open_class == "open":
+        windows = (official.get("entry") or {}).get("windows") or []
+        if not windows or health.get("schedule_admissible") is not True:
+            view["schedule"] = "missing:" + str((official.get("entry") or {}).get("reason") or health.get("reason"))
+        elif venue == "krx":
+            regular = next((w for w in windows if w["window_code"] == "regular"), None)
+            # This repository's reader treats KRX regular 09:00~15:30 as the ordinary contract day.
+            view["schedule"] = "ordinary" if regular and (regular["start"], regular["end"]) == ("09:00:00", "15:30:00") \
+                else "special:" + json.dumps(windows, sort_keys=True)
+        else:
+            normalized = sorted((w["window_code"], secs(w["start"]), secs(w["end"])) for w in windows)
+            normalized.sort(key=lambda w: (w[1], w[2]))
+            view["schedule"] = "ordinary" if normalized == contracts.kr_required(venue, date) \
+                else "special:" + json.dumps(as_windows(normalized))
+    observation = response.get("holiday_observation") or {}
+    if observation.get("kind") == "early_close":
+        view["schedule"] = f"early_close_observation:{observation.get('regular_close_local')}"
+    return view
+
+
+def ext_schedule(entry):
+    if entry["state"] != "confirmed_open":
+        return None
+    return "special:" + json.dumps(entry["windows"]) if entry["special"] else "ordinary"
+
+
+IMPACT = {
+    "kr": {"date": ["boundary_wait(수집 스케줄러 market_date_entry)", "봉 기대치(D·분봉 슬롯)",
+                    "U10 target_period_closed(해당 W/M/Y)"],
+           "schedule": ["봉 기대치(분봉 슬롯·세션 경계)", "boundary_wait(세션 경계)"]},
+    "us": {"date": ["boundary_wait(index_us 확정일·market_date_entry)", "봉 기대치(D·US 분봉 주말/결손 판정)"],
+           "schedule": ["봉 기대치(분봉 슬롯·조기폐장 경계)"]},
+}
+
+
+def compare(entries, prod, contracts, today):
+    """Date × venue comparison. P1 changes no stored OHLCV; differences are judgments."""
+    diffs = []
+    ext_by = {(e["market"], e["venue"], e["date"]): e for e in entries}
+    for (market, venue, date), entry in sorted(ext_by.items()):
+        view = prod_view(prod.get(f"{market}/{venue}/{date}", {"error": "not_queried"}), market, venue, date, contracts)
+        ext_effective = {"confirmed_open": "open", "confirmed_closed": "closed"}.get(entry["state"], "unverified")
+        if view["effective"] == "read_failure":
+            category = "read_failure"
+        elif ext_effective != view["effective"]:
+            category = "open_closed" if {ext_effective, view["effective"]} == {"open", "closed"} else "verification"
+        elif ext_effective == "open" and ext_schedule(entry) != view["schedule"] and not (
+                market == "us" and view["schedule"] is None and not entry["special"]):
+            category = "schedule"
+        elif ext_effective != "unverified" and view["basis"] != "confirmed":
+            category = "basis_only"
+        else:
+            continue
+        judgment = [] if category == "basis_only" else \
+            IMPACT[market]["schedule" if category == "schedule" else "date"]
+        diffs.append({
+            "market": market, "venue": venue, "date": date, "category": category,
+            "prod": view, "ext": {"state": entry["state"], "reason": entry["reason"],
+                                  "schedule": ext_schedule(entry), "us_source": entry.get("us_source")},
+            "past_date": date < today,
+            "stored_ohlcv_change": False,
+            "judgment_change": judgment,
+            "cause": cause(market, venue, category, view, entry),
+        })
+    return diffs
+
+
+def cause(market, venue, category, view, entry):
+    return f"{market}/{venue}|{category}|prod={view['effective']}:{view.get('state')}:{view.get('reason')}" \
+           f":{(view.get('schedule') or '-').split(':')[0]}|ext={entry['state']}:{entry['reason']}" \
+           f":{(ext_schedule(entry) or '-').split(':')[0]}"
+
+
+def period_keys(date):
+    day = dt.date(int(date[:4]), int(date[4:6]), int(date[6:]))
+    iso_year, week, _ = day.isocalendar()
+    return {"W": f"{iso_year}-W{week:02d}", "M": date[:6], "Y": date[:4]}
+
+
+def period_closes(judgments):
+    """Last open date per W/M/Y; a later unverified date makes it undecidable."""
+    periods = {}
+    for date, effective in sorted(judgments.items()):
+        for frame, key in period_keys(date).items():
+            periods.setdefault((frame, key), []).append((date, effective))
+    out = {}
+    for key, days in periods.items():
+        last_open = max((d for d, e in days if e == "open"), default=None)
+        blocked = any(e not in ("open", "closed") for d, e in days if last_open is None or d > last_open)
+        out[key] = "undecidable" if blocked else last_open
+    return out
+
+
+def compare_periods(entries, prod, contracts):
+    rows = []
+    for venue in ("krx", "nxt"):
+        ext, live = {}, {}
+        for e in entries:
+            if e["market"] == "kr" and e["venue"] == venue:
+                ext[e["date"]] = {"confirmed_open": "open", "confirmed_closed": "closed"}.get(e["state"], "unverified")
+                live[e["date"]] = prod_view(prod.get(f"kr/{venue}/{e['date']}", {"error": "x"}), "kr", venue,
+                                            e["date"], contracts)["effective"]
+        ext_close, live_close = period_closes(ext), period_closes(live)
+        for key in sorted(ext_close):
+            frame, label = key
+            if ext_close[key] != live_close.get(key):
+                rows.append({"venue": venue, "timeframe": frame, "period": label,
+                             "prod_last_open": live_close.get(key), "ext_last_open": ext_close[key],
+                             "judgment_change": ["U10 target_period_closed", "W/M/Y 확정 시점"],
+                             "stored_ohlcv_change": False})
+    return rows
+
+
+def group(diffs):
+    groups = {}
+    for d in diffs:
+        g = groups.setdefault(d["cause"], {"cause": d["cause"], "category": d["category"], "count": 0,
+                                           "years": {}, "dates": [], "past": 0, "judgment_change": d["judgment_change"]})
+        g["count"] += 1
+        g["years"][d["date"][:4]] = g["years"].get(d["date"][:4], 0) + 1
+        g["past"] += d["past_date"]
+        g["dates"].append(d["date"])
+    for g in groups.values():
+        g["representative"] = g["dates"][:3] + (["…", g["dates"][-1]] if len(g["dates"]) > 3 else [])
+        del g["dates"]
+    return sorted(groups.values(), key=lambda g: (-g["count"], g["cause"]))
+
+
+def shadow_compare(store, core, out, snapshot=None, now=None, get=http_get, contracts=None):
+    now = now or utc_now()
+    contracts = contracts or Contracts()
+    state = load_state(store)
+    manifest, files = load_bundle(store, state)
+    entries = convert_bundle(manifest, files, state, now, contracts)
+    prod = None
+    if snapshot and Path(snapshot).exists():
+        prod = json.loads(Path(snapshot).read_text())
+    if prod is None:
+        prod = {}
+        for e in entries:
+            key = f"{e['market']}/{e['venue']}/{e['date']}"
+            prod[key] = prod_query(core, e["market"], e["venue"], e["date"], get=get)
+        if snapshot:
+            write_atomic(Path(snapshot), json.dumps(prod, sort_keys=True).encode())
+    today = now.astimezone(dt.timezone(dt.timedelta(hours=9))).strftime("%Y%m%d")
+    diffs = compare(entries, prod, contracts, today)
+    periods = compare_periods(entries, prod, contracts)
+    counts = {}
+    for d in diffs:
+        bucket = counts.setdefault(d["date"][:4], {}).setdefault(f"{d['market']}/{d['venue']}", {})
+        bucket[d["category"]] = bucket.get(d["category"], 0) + 1
+    report = {
+        "generated_at": iso(now), "converter_version": CONVERTER_VERSION, "core": core,
+        "bundle": state["current"], "latest_manifest": state.get("latest_manifest"),
+        "scope_freshness": {k: scope_freshness(state, k, now)[0] for k in sorted(state.get("scope_success", {}))},
+        "entries": len(entries), "prod_reads": len(prod),
+        "prod_read_failures": sum(1 for v in prod.values() if "error" in v),
+        "counts": counts, "groups": group(diffs), "period_diffs": periods, "diffs": diffs,
+        "notes": ["P1 그림자: 저장 OHLCV 변경 없음(stored_ohlcv_change=false). 차이는 판정 변경 후보이며 P2·P3 전에는 운영에 반영되지 않는다.",
+                  "basis_only: 개폐·받아들임 판정은 같고 운영 근거 등급이 rule_projected 인 경우(판정 변경 없음)."],
+    }
+    write_atomic(Path(out), json.dumps(report, ensure_ascii=False, indent=1).encode())
+    return report
+
+
+def summary(report):
+    lines = [f"외부 generation {report['bundle']['generation_id']} · 변환 {report['entries']}행 · 운영 GET {report['prod_reads']}건(실패 {report['prod_read_failures']})"]
+    for year, axes in sorted(report["counts"].items()):
+        lines.append(f"{year}: " + "; ".join(f"{axis} " + ", ".join(f"{k}={v}" for k, v in sorted(c.items()))
+                                            for axis, c in sorted(axes.items())))
+    lines.append("원인 묶음:")
+    for g in report["groups"]:
+        lines.append(f"- [{g['count']}] {g['cause']} (연도 {g['years']}, 과거 {g['past']}) 예: {', '.join(g['representative'])}")
+    lines.append(f"기간 종료(W/M/Y) 차이: {len(report['period_diffs'])}건")
+    for p in report["period_diffs"][:20]:
+        lines.append(f"- {p['venue']} {p['timeframe']} {p['period']}: 운영 {p['prod_last_open']} → 외부 {p['ext_last_open']}")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    f = sub.add_parser("fetch")
+    f.add_argument("--store", required=True)
+    c = sub.add_parser("convert")
+    c.add_argument("--store", required=True)
+    c.add_argument("--out", required=True)
+    s = sub.add_parser("shadow-compare")
+    s.add_argument("--store", required=True)
+    s.add_argument("--core", default="http://127.0.0.1:3098")
+    s.add_argument("--out", required=True)
+    s.add_argument("--snapshot", help="reuse/save the production GET snapshot")
+    args = parser.parse_args(argv)
+    if args.command == "fetch":
+        state = fetch(args.store)
+        print(json.dumps(state["last_attempt"], ensure_ascii=False))
+        return 0 if state["last_attempt"]["ok"] else 1
+    if args.command == "convert":
+        state = load_state(args.store)
+        manifest, files = load_bundle(args.store, state)
+        entries = convert_bundle(manifest, files, state, utc_now(), Contracts())
+        write_atomic(Path(args.out), json.dumps(entries, ensure_ascii=False, indent=1).encode())
+        print(f"{len(entries)} entries")
+        return 0
+    report = shadow_compare(args.store, args.core, args.out, args.snapshot)
+    print(summary(report))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
