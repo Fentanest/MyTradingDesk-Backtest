@@ -350,24 +350,22 @@ async fn engine_main() -> i32 {
             );
         }
     }
-    // 미장 증분도 배포·OOM·재부팅으로 `_us_update.json.running=true`가 남으면
-    // 마지막으로 fsync된 회전 커서에서 멱등 재실행한다. 상태 파일은 백필과 분리돼
-    // 있어 양쪽의 periods/예산을 서로 덮어쓰지 않는다.
+    // Daily checkpoint recovery is owned by spawn_daily_updater's 30s loop,
+    // ahead of its immediate D retry. Only a standalone period resume stays here.
     let us_update_checkpoint = us_candle_store::current_update_state(&state.data_root);
     if ledger_writable
-        && (us_update_checkpoint.running
-            || us_candle_store::period_update_state(&state.data_root).resume_pending)
+        && !us_update_checkpoint.running
+        && !us_update_checkpoint.resume_pending
+        && us_candle_store::period_update_state(&state.data_root).resume_pending
     {
         // 0은 NO_CALL_GUARD다. 크래시 재개라고 새 호출 상한을 발명하면 정상 실행과
         // 재개 실행의 종료 계약이 달라지고, 폐기한 400콜 quota가 되살아난다.
         let max_calls = us_update_checkpoint.budget_max;
-        // A pending period slice alone must not reopen an already settled D.
-        let trigger = if us_update_checkpoint.running || us_update_checkpoint.resume_pending {
-            "restart_daily"
-        } else {
-            "period_resume_after_daily"
-        };
-        if us_candle_store::spawn_update_with_trigger(state.clone(), max_calls, trigger) {
+        if us_candle_store::spawn_update_with_trigger(
+            state.clone(),
+            max_calls,
+            "period_resume_after_daily",
+        ) {
             info!(
                 "us candle update: resuming interrupted run from durable cursor '{}' \
                  (previous current='{}', max_calls={max_calls})",

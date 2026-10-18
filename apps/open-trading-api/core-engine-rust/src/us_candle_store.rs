@@ -4472,7 +4472,42 @@ async fn run_update_with_trigger(state: Arc<EngineState>, max_calls: u32, trigge
 }
 
 async fn run_update(state: Arc<EngineState>, max_calls: u32) {
-    run_daily_update(state.clone(), max_calls).await;
+    run_update_at(state, max_calls, Utc::now(), false).await;
+}
+
+async fn run_update_at(
+    state: Arc<EngineState>,
+    max_calls: u32,
+    now: chrono::DateTime<Utc>,
+    automatic: bool,
+) {
+    // Admission failures must not consume a scheduled/startup request or rewrite
+    // its frozen checkpoint. Keep the existing 30s loop responsible for retry.
+    if automatic && !domestic_idle_window_open(now) {
+        return;
+    }
+    let admission_started = tokio::time::Instant::now();
+    let permit =
+        match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                if error.kind != crate::series_ledger_store::ErrorKind::GenerationBusy {
+                    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+                }
+                tracing::warn!("candle writer admission pending: {error}");
+                update_metrics::early_exit("ledger_admission_pending");
+                return;
+            }
+        };
+    let started = now + chrono::Duration::from_std(admission_started.elapsed()).unwrap_or_default();
+    if automatic && !domestic_idle_window_open(started) {
+        return;
+    }
+    if domestic_idle_window_open(started) {
+        DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+    }
+    run_daily_update(state.clone(), max_calls, started).await;
+    drop(permit);
     run_period_after_daily(&state, max_calls).await;
 }
 
@@ -4615,17 +4650,7 @@ fn replacement_is_pending(st: &UsUpdateState) -> bool {
         })
 }
 
-async fn run_daily_update(state: Arc<EngineState>, max_calls: u32) {
-    let _ledger_permit =
-        match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
-            Ok(permit) => permit,
-            Err(error) => {
-                tracing::warn!("candle writer admission pending: {error}");
-                update_metrics::early_exit("ledger_admission_pending");
-                return;
-            }
-        };
-    let started = Utc::now();
+async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chrono::DateTime<Utc>) {
     let now = started.timestamp();
     let Ok(mut st) = checked_update_state(&state.data_root, false) else {
         return;
@@ -5230,6 +5255,9 @@ fn warn_if_rotation_does_not_fit(
 /// 예산을 키우면 한 런이 길어져 스케줄 발화와 수동 트리거가 겹칠 수 있고, 겹치면
 /// 같은 레그를 두 번 사서 국장을 두 배로 민다.
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+// A missed trigger may precede any checkpoint. It is not a second execution
+// lock; UPDATE_RUNNING still serializes daily, D retry and period work.
+static DAILY_UPDATE_PENDING: AtomicBool = AtomicBool::new(false);
 
 struct ManualUpdateGuard(&'static AtomicBool);
 impl Drop for ManualUpdateGuard {
@@ -5539,12 +5567,36 @@ pub(crate) fn spawn_update_with_trigger(
     max_calls: u32,
     trigger: &'static str,
 ) -> bool {
+    spawn_update_with_trigger_at(state, max_calls, trigger, Utc::now())
+}
+
+fn spawn_update_with_trigger_at(
+    state: Arc<EngineState>,
+    max_calls: u32,
+    trigger: &'static str,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    if matches!(trigger, "restart_daily" | "scheduled_et") {
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    }
+    let automatic = matches!(
+        trigger,
+        "restart_daily" | "scheduled_et" | "daily_resume_pending"
+    );
+    if automatic && !domestic_idle_window_open(now) {
+        return false;
+    }
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_update");
-    let started = crate::backfill_util::spawn_exclusive(
-        &UPDATE_RUNNING,
-        run_update_with_trigger(state, max_calls, trigger),
-    );
+    let queued = tokio::time::Instant::now();
+    let started = crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
+        if automatic {
+            let now = now + chrono::Duration::from_std(queued.elapsed()).unwrap_or_default();
+            run_update_at(state, max_calls, now, true).await;
+        } else {
+            run_update_with_trigger(state, max_calls, trigger).await;
+        }
+    });
     if !started {
         update_metrics::trigger_skipped(
             trigger,
@@ -5553,6 +5605,23 @@ pub(crate) fn spawn_update_with_trigger(
         tracing::warn!("us candle update: 직전 갱신 런이 아직 도는 중 — 이번 트리거는 건너뛴다");
     }
     started
+}
+
+fn spawn_pending_daily_update(
+    state: Arc<EngineState>,
+    max_calls: u32,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    if !DAILY_UPDATE_PENDING.load(Ordering::SeqCst) || !domestic_idle_window_open(now) {
+        return false;
+    }
+    let checkpoint = current_update_state(&state.data_root);
+    let max_calls = if checkpoint.running || checkpoint.resume_pending {
+        checkpoint.budget_max
+    } else {
+        max_calls
+    };
+    spawn_update_with_trigger_at(state, max_calls, "daily_resume_pending", now)
 }
 
 /// 딥닝 한 레그의 결과. **"자료 없음"과 "LS 가 edate 를 무시함"을 절대 같은 값으로
@@ -6014,34 +6083,26 @@ pub fn spawn_deepen(
 /// 두 스위치는 독립이다. 하나를 끈다고 다른 스케줄러까지 사라지면 운영 설정의 의미가
 /// 달라지므로 각각 자기 task만 만든다. 값은 프로세스 시작 시 1회만 읽는다.
 pub fn spawn_daily_updater(state: Arc<EngineState>) {
-    if env_bool("US_CANDLE_UPDATE_ENABLED", false) {
+    let update_enabled = env_bool("US_CANDLE_UPDATE_ENABLED", false);
+    let checkpoint = current_update_state(&state.data_root);
+    let resume_daily = checkpoint.running || checkpoint.resume_pending;
+    // Publish startup recovery before the immediate D retry can acquire the gate.
+    // Startup recovery remains enabled independently of the daily schedule switch.
+    if resume_daily {
+        DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
+    }
+    let update_calls = env_u32("US_CANDLE_UPDATE_RUNAWAY_MAX_CALLS", NO_CALL_GUARD);
+    if update_enabled {
         let (uh, um) = crate::backfill_util::parse_hhmm_or(
             &env_str("US_CANDLE_UPDATE_AT_ET", US_UPDATE_AT_ET_DEFAULT),
             US_UPDATE_AT_ET_DEFAULT_HM,
         );
-        let update_calls = env_u32("US_CANDLE_UPDATE_RUNAWAY_MAX_CALLS", NO_CALL_GUARD);
         let update_state = state.clone();
         tokio::spawn(async move {
             loop {
                 // 매 회차 다시 계산한다 — DST 전환일 간격은 23h/25h 다.
                 tokio::time::sleep(wait_until_next_et_hhmm(uh, um)).await;
                 spawn_update_with_trigger(update_state.clone(), update_calls, "scheduled_et");
-            }
-        });
-        let retry_state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                // 재기동 뒤에도 `_us_update.json`의 retry_at을 이어받는다. 같은
-                // UPDATE_RUNNING gate를 써 정규 런과 같은 파일/심볼을 동시에 쓰지 않는다.
-                let daily_started = spawn_due_daily_retries(retry_state.clone(), update_calls);
-                if !daily_started && period_update_state(&retry_state.data_root).resume_pending {
-                    spawn_update_with_trigger(
-                        retry_state.clone(),
-                        update_calls,
-                        "period_resume_after_daily",
-                    );
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             }
         });
         // 요구 4 — 이 한 줄이 "스케줄이 먹었다"의 유일한 부팅 증거이자, 발화가
@@ -6061,6 +6122,14 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         } else {
             tracing::warn!("{line} — **유휴창 밖이다**(국장 배치/장중과 LS 게이트 경합)");
         }
+    }
+    if update_enabled || resume_daily {
+        let retry_state = state.clone();
+        tokio::spawn(async move {
+            while daily_retry_tick(retry_state.clone(), update_calls, update_enabled, Utc::now()) {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
     }
     if env_bool("US_CANDLE_DEEPEN_ENABLED", false) {
         let (dh, dm) = crate::backfill_util::parse_hhmm_or(
@@ -6087,6 +6156,30 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
             call_guard_summary(deepen_calls)
         );
     }
+}
+
+// Return whether the existing 30-second loop should keep waiting.
+fn daily_retry_tick(
+    state: Arc<EngineState>,
+    max_calls: u32,
+    update_enabled: bool,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    // Pending only takes priority when it starts; outside its window, D retry
+    // and period resume retain their existing admission rules.
+    if spawn_pending_daily_update(state.clone(), max_calls, now) {
+        return true;
+    }
+    if update_enabled {
+        let daily_started = spawn_due_daily_retries(state.clone(), max_calls);
+        if !daily_started && period_update_state(&state.data_root).resume_pending {
+            spawn_update_with_trigger(state, max_calls, "period_resume_after_daily");
+        }
+        return true;
+    }
+    // Schedule OFF still permits boot recovery: wait for its window/admission,
+    // then stop after the pending request has been consumed.
+    DAILY_UPDATE_PENDING.load(Ordering::SeqCst)
 }
 
 /// 미장 일봉 계열 봉이 **미확정(진행 중)** 인가 — ET 기준.
@@ -8946,6 +9039,10 @@ mod tests {
         assert_eq!(bar_labeling_note_for("1m"), us_session::BAR_LABELING_NOTE);
     }
 }
+
+#[cfg(test)]
+#[path = "us_candle_store/resume_scheduler_tests.rs"]
+mod resume_scheduler_tests;
 
 #[cfg(test)]
 mod resume_on_boot_tests {
