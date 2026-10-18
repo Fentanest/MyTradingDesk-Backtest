@@ -192,11 +192,40 @@ class ImportTest(unittest.TestCase):
         # Mid-period unverified (11/19) makes November unavailable, not "closed on 11/30".
         self.assertEqual((periods[("M", "202611")]["prod_at_end"], periods[("M", "202611")]["ext_at_end"]),
                          ("closed:20261130", "unavailable:calendar_incomplete"))
-        self.assertEqual(periods[("M", "202611")]["ext_now"], "forming")
+        self.assertEqual(periods[("M", "202611")]["ext_now"], "unavailable:period_not_started")
         self.assertEqual(periods[("Y", "2026")]["ext_at_end"], "unavailable:calendar_incomplete")
         # October: prod's last open date (10/21) is open in prod but closed externally; 10/20 lacks prod session end.
         self.assertEqual((periods[("M", "202610")]["prod_at_end"], periods[("M", "202610")]["ext_at_end"]),
                          ("closed:20261021", "closed:20261020"))
+
+    def test_period_checks_last_open_session_end_before_forming_and_waits_for_settlement(self):
+        year_open = [{"code": "closing_auction", "start": "15:20:00", "end": "15:30:00", "tz": KST},
+                     {"code": "opening_auction", "start": "09:30:00", "end": "10:00:00", "tz": KST},
+                     {"code": "regular", "start": "10:00:00", "end": "15:30:00", "tz": KST}]
+        m.fetch(self.store, publication({2026: [row("20260101", "krx", "closed"),
+                                                row("20260102", "krx", sessions=year_open, special="year_open"),
+                                                row("20260105", "krx")]}, [scope("krx", 2026)]), now=NOW)
+
+        def official(state, windows):
+            return {"state": state, "basis": "confirmed", "reason": "calendar_evidence",
+                    "proof": {"proof_id": "p", "official": {"entry": {"windows": windows, "reason": "x"}}},
+                    "official_schedule": {"date_admissible": True, "schedule_admissible": bool(windows)}}
+        prod = {"kr/krx/20260101": official("confirmed_closed", []),
+                "kr/krx/20260102": official("confirmed_open", []),  # year-open clock unverified
+                "kr/krx/20260105": official("confirmed_open", [{"window_code": "regular", "start": "09:00:00", "end": "15:30:00"}])}
+        snapshot = self.store / "prod.json"
+        snapshot.write_text(json.dumps(prod))
+        at = dt.datetime(2026, 1, 2, 12, 0, tzinfo=m.KST)  # Archived-input counterexample, evaluated 2026-01-02.
+        report = m.shadow_compare(self.store, "unused", self.store / "out.json", snapshot, now=at, contracts=self.contracts)
+        month = {(p["timeframe"], p["period"]): p for p in report["period_diffs"]}[("M", "202601")]
+        # Future January dates do not hide the missing session end of the last open date so far.
+        self.assertEqual((month["prod_now"], month["ext_now"]), ("unavailable:settlement_unverified", "forming:20260102"))
+        # A date-only "closed" is not returned before session end + settlement lag (15:30 + 40m).
+        days = [("20260101", "closed"), ("20260102", "open")]
+        close_of = {"20260102": 15 * 3600 + 30 * 60}.get
+        lag = m.SETTLE["krx"] - self.contracts.kr_close["krx"]
+        self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, 16, 0, tzinfo=m.KST), close_of, lag), "forming:20260102")
+        self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, 16, 10, tzinfo=m.KST), close_of, lag), "closed:20260102")
 
 if __name__ == "__main__":
     unittest.main()
