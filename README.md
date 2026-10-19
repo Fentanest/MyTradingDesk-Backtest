@@ -169,20 +169,29 @@ cp .env.example .env
 직접 복사하지 않아도 다음 단계의 `init-dev-env.sh`가 `.env`가 없을 때 같은 템플릿으로
 최초 1회 생성합니다. 이미 있는 `.env`는 바꾸지 않습니다.
 
-최소한 아래 항목은 채워야 합니다.
+시세 수집 키(조회 전용 — 계좌·주문 키는 넣지 않음)는 번호를 붙여 채웁니다.
 
-- KIS: `KIS_PROD_APP`, `KIS_PROD_SEC`, `KIS_HTS_ID`, `KIS_PROD_ACCOUNT`, `KIS_PRODUCT_CODE` (브로커 모의계좌 실행은 지원하지 않음)
-- LLM: `OPENAI_API_KEY` 또는 사용하는 Provider 키
-- 데이터 소스: 필요 시 `ALPHA_VANTAGE_API_KEY`, `OPENDART_API_KEY`, `KRX_OPENAPI_KEY`, `BOK_ECOS_API_KEY`
+| 증권사 | 변수 | 비고 |
+|---|---|---|
+| 한국투자증권 | `KIS_PROD_APP_1`·`KIS_PROD_SEC_1` (필수), `_2`·`_3` (선택) | 국장 일봉·원본 재수신. 키 하나당 조회 한도가 따로라 키를 늘리면 수집이 빨라짐 |
+| LS증권 | `LS_PROD_APP_1`·`LS_PROD_SEC_1` (필수), `_2`·`_3` (선택) | 미장 일봉 갱신. TR 별 초당 한도가 키마다 따로 |
 
-루트 `.env`는 다음 모두의 단일 소스입니다.
+- 번호마다 앱키·시크릿을 **둘 다** 채워야 그 번호가 수집 풀에 들어갑니다.
+- 같은 앱키를 두 번호에 넣거나 다른 프로그램(예: 매매 화면)과 같은 키를 함께 쓰면 한도를 나눠 쓰게 되고 토큰 발급이 충돌합니다. 키마다 별도로 발급합니다.
+- 선택: `FINNHUB_API_KEY`(미장 휴일 보조 근거).
 
-- `docker compose`
-- `scripts/build-images.sh`
-- `scripts/push-images.sh`
-- TradingAgents Web/CLI
-- Go API Gateway
-- Rust Core Engine
+### 2-1. 키를 서비스에 넣기(최초·추가·교체 공통)
+
+`.env` 의 키는 컨테이너에 그대로 넘기지 않고, 다음 명령이 서비스별 비밀 파일로 옮깁니다(값은 출력하지 않음, 권한 0600).
+
+```bash
+./scripts/init-dev-env.sh          # 처음 설치 — 아래 materializer 까지 함께 실행
+python3 scripts/materialize-owner-secret-files.py   # 키를 추가·교체했을 때
+```
+
+- 옮겨지는 곳: 한투 `data/secrets/api-gateway/kis-prod-{app,sec}-N`, LS `data/secrets/ls-coordinator/credentials/ls-prod-{app,sec}-N`.
+- 비밀 파일은 기동할 때만 읽으므로, 옮긴 뒤 두 서비스를 다시 만들어야 합니다(파일만 바뀌면 일반 배포는 컨테이너를 다시 만들지 않음): `docker compose up -d --force-recreate api-gateway ls-coordinator`. 수집 갱신 시각(국장 16:10·20:30, 미장 05:00~09:00)은 피합니다.
+- 옮긴 뒤 `.env` 의 키 값은 지워도 됩니다(파일이 정본). 남겨 두면 다음 materializer 실행 때 같은 값으로 다시 씁니다.
 
 ### 3. 개발 환경 초기화
 
