@@ -154,7 +154,10 @@ def test_deployment_tree_has_one_ls_rest_domain_and_credential_owner():
         "apps/open-trading-api/ls-coordinator/egress_test.go",
         # Fixed public key-name inventory, no credential value consumer.
         "scripts/verify-env-contracts.py",
+        # DEPLOY-KEYS tests write synthetic .env keys; they never read a real credential.
+        "tests/architecture/compose_contracts.py",
         "tests/architecture/ls_coordinator_contracts.py",
+        "tests/architecture/mk4_kis_pool_contracts.py",
     }
     # MK-1 numbered keys serve WS and the closed REST chart pool under one owner.
     assert ws_credential_owners == {

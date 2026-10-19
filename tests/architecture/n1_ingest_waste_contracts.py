@@ -28,7 +28,8 @@ def _function(source: str, name: str, next_marker: str = "\nfn ") -> str:
 def test_domestic_period_and_nxt_worksets_are_bounded_before_transport():
     source = KR_STORE.read_text(encoding="utf-8")
     due = (KR_STORE.parent / "candle_due.rs").read_text(encoding="utf-8")
-    update = _function(source, "run_update_with_executor", "\nasync fn ")
+    # KR-FIRE-LOSS moved the admitted update body behind the executor wrapper.
+    update = _function(source, "run_update_admitted", "\nasync fn ")
     tasks = _function(source, "update_tasks_at")
 
     assert "engine.expected_periods" in due
