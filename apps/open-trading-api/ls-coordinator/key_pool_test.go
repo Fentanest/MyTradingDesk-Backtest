@@ -332,38 +332,102 @@ func TestMK1RestoreLegacyFingerprintCircuitAndHealth(t *testing.T) {
 	}
 }
 func TestMK1SlowTokenPreparationDoesNotBurst(t *testing.T) {
+	const interval = 40 * time.Millisecond
+	var oauth, business atomic.Int64
 	var mu sync.Mutex
-	var sent []time.Time
-	e, _ := testEgress(t, func(w http.ResponseWriter, r *http.Request) {
+	var events []map[string]any
+	entered, resume := make(chan struct{}), make(chan struct{})
+	var release sync.Once
+	defer release.Do(func() { close(resume) })
+	e, _ := testEgressWithLedgerFailure(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth2/token" {
-			time.Sleep(80 * time.Millisecond)
+			if oauth.Add(1) == 1 {
+				close(entered)
+			}
+			<-resume
 			mockToken(w, r)
 			return
 		}
-		mu.Lock()
-		sent = append(sent, time.Now())
-		mu.Unlock()
+		business.Add(1)
 		_, _ = w.Write([]byte(`{"rsp_cd":"00000"}`))
+	}, func(event map[string]any) error {
+		if event["tr"] == "t8451" {
+			mu.Lock()
+			events = append(events, event)
+			mu.Unlock()
+		}
+		return nil
 	})
-	e.coordinator.stateOp(func(_ map[string]*trState) { e.coordinator.rates["t8451"] = 40 * time.Millisecond })
+	e.coordinator.stateOp(func(_ map[string]*trState) { e.coordinator.rates["t8451"] = interval })
 	var wg sync.WaitGroup
 	for n := 0; n < 3; n++ {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			if _, err := e.Execute(context.Background(), chartRequest(fmt.Sprint(n))); err != nil {
-				t.Error(err)
+			out, err := e.Execute(context.Background(), chartRequest(fmt.Sprint(n)))
+			if err != nil || out.Result != "success" || out.Attempts != 1 {
+				t.Errorf("request: %+v err=%v", out, err)
 			}
 		}(n)
 	}
-	wg.Wait()
-	if len(sent) != 3 {
-		t.Fatal(sent)
-	}
-	for n := 1; n < len(sent); n++ {
-		if sent[n].Sub(sent[n-1]) < 39*time.Millisecond {
-			t.Fatal("token delay caused burst")
+	<-entered
+	e.coordinator.stateOp(func(states map[string]*trState) {
+		state := poolState(states, keyFingerprint(e.appKey), "t8451")
+		// Advance the scheduling observation beyond the early grant's interval,
+		// while OAuth is still blocked. Ownership must prevent another grant.
+		later := state.nextAllowed.Add(2 * interval)
+		waiting := &pending{ctx: context.Background(), lane: LaneInteractive, enqueued: later, request: AcquireRequest{TR: "t8451"}}
+		index, _, _ := e.coordinator.choosePool([]*pending{waiting}, states, later)
+		if state.owner == "" || index != -1 {
+			t.Error("token preparation did not retain the held permit")
 		}
+		// Expire the early reservation without sleeping. BeginSend must replace
+		// it with a full interval measured from the send boundary.
+		state.nextAllowed = time.Now().Add(-interval)
+	})
+	release.Do(func() { close(resume) })
+	wg.Wait()
+	if oauth.Load() != 1 || business.Load() != 3 {
+		t.Fatalf("oauth=%d business=%d", oauth.Load(), business.Load())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var due, sendStarted time.Time
+	grants, reservations := 0, 0
+	awaitingReservation := false
+	for _, event := range events {
+		at, err := time.Parse(time.RFC3339Nano, event["timestamp"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch event["kind"] {
+		case "grant":
+			grants++
+			if at.Before(due) {
+				t.Fatalf("grant before previous send interval: grant=%v due=%v", at, due)
+			}
+		case "send_started":
+			sendStarted = at
+			awaitingReservation = true
+		case "rate_state":
+			// Completion reports also persist rate_state. Count only the first
+			// reservation after each send_started, before its transport begins.
+			if !awaitingReservation {
+				continue
+			}
+			awaitingReservation = false
+			due, err = time.Parse(time.RFC3339Nano, event["next_allowed"].(string))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reservations++
+			if sendStarted.IsZero() || due.Before(sendStarted.Add(interval)) {
+				t.Fatalf("send did not reserve the full interval: send=%v due=%v", sendStarted, due)
+			}
+		}
+	}
+	if grants != 3 || reservations != 3 {
+		t.Fatalf("grants=%d send reservations=%d", grants, reservations)
 	}
 }
 func TestMK1DuplicateSlotsShareOAuthFlight(t *testing.T) {

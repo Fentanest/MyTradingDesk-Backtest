@@ -6,9 +6,7 @@ use std::sync::{
 };
 
 async fn with_retry_clock(future: impl Future<Output = ()>) {
-    let utc = "2026-10-19T00:00:00Z"
-        .parse::<chrono::DateTime<Utc>>()
-        .unwrap();
+    let utc = Utc::now();
     RETRY_CLOCK
         .scope((utc, tokio::time::Instant::now()), future)
         .await;

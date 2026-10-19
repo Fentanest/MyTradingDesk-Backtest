@@ -16,21 +16,35 @@ func TestMK1Fix1CancelledTokenLeaderPoisonsProd(t *testing.T) {
 	var oauth, business atomic.Int64
 	e, _ := testEgress(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth2/token" {
-			n := oauth.Add(1)
-			if n == 1 {
-				time.Sleep(300 * time.Millisecond)
-			}
 			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600}`))
 			return
 		}
 		business.Add(1)
 		_, _ = w.Write([]byte(`{"rsp_cd":"00000","CSPAT00601OutBlock2":{"OrdNo":"12345"}}`))
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	// Hold the first OAuth transport until cancellation. A successful token can
+	// never win a sleep/deadline race and populate the cache in this fixture.
+	started := make(chan struct{})
+	base := http.DefaultTransport
+	e.http.Transport = mkTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/oauth2/token" && oauth.Add(1) == 1 {
+			close(started)
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}
+		return base.RoundTrip(r)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	a := chartRequest("cancelled-leader")
-	_, errA := e.Execute(ctx, a)
-	if !errors.Is(errA, context.DeadlineExceeded) {
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.Execute(ctx, chartRequest("cancelled-leader"))
+		done <- err
+	}()
+	<-started
+	cancel()
+	errA := <-done
+	if !errors.Is(errA, context.Canceled) {
 		t.Fatalf("cancel error=%v", errA)
 	}
 	if !e.pool.healthy(keyFingerprint(e.appKey)) {
