@@ -1,0 +1,115 @@
+{
+  "generated_at": "2026-06-05T16:44:38.269213+00:00",
+  "backtest": {
+    "kind": "backtest",
+    "mode": "executed",
+    "total": 7,
+    "passed": 7,
+    "failed": 0,
+    "runs": [
+      {
+        "strategy_id": "bb_volume_breakout_3m",
+        "job_id": "lean-20260605164253-c94d20bc",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "ma20_stoch_pullback_15m",
+        "job_id": "lean-20260605164307-be5d9741",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "macd_bull_divergence_3m",
+        "job_id": "lean-20260605164321-9483dc5d",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "opening_range_reclaim_3m",
+        "job_id": "lean-20260605164335-f487eaea",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "orb_supercycle_trail_15m",
+        "job_id": "lean-20260605164349-e4734dd3",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "rsi_ema_pullback_3m",
+        "job_id": "lean-20260605164403-5b78c901",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "vwap_compression_breakout_15m",
+        "job_id": "lean-20260605164417-dc2d032c",
+        "status": "passed",
+        "issues": []
+      }
+    ],
+    "overall_status": "passed"
+  },
+  "watchbot": {
+    "kind": "watchbot",
+    "mode": "executed",
+    "total": 7,
+    "passed": 7,
+    "failed": 0,
+    "runs": [
+      {
+        "strategy_id": "bb_volume_breakout_3m",
+        "job_id": "watch_smoke-bb-volume-breakout-3m_1780677871759",
+        "stock_code": "005930",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "ma20_stoch_pullback_15m",
+        "job_id": "watch_smoke-ma20-stoch-pullback-15m_1780677872577",
+        "stock_code": "005930",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "macd_bull_divergence_3m",
+        "job_id": "watch_smoke-macd-bull-divergence-3m_1780677873095",
+        "stock_code": "005930",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "opening_range_reclaim_3m",
+        "job_id": "watch_smoke-opening-range-reclaim-3m_1780677873609",
+        "stock_code": "005930",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "orb_supercycle_trail_15m",
+        "job_id": "watch_smoke-orb-supercycle-trail-15m_1780677875404",
+        "stock_code": "005930",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "rsi_ema_pullback_3m",
+        "job_id": "watch_smoke-rsi-ema-pullback-3m_1780677875959",
+        "stock_code": "005930",
+        "status": "passed",
+        "issues": []
+      },
+      {
+        "strategy_id": "vwap_compression_breakout_15m",
+        "job_id": "watch_smoke-vwap-compression-breakout-15m_1780677876473",
+        "stock_code": "005930",
+        "status": "passed",
+        "issues": []
+      }
+    ],
+    "overall_status": "passed"
+  },
+  "overall_status": "passed"
+}

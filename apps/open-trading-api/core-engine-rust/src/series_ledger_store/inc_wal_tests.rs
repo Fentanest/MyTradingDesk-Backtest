@@ -1776,8 +1776,36 @@ fn wf1_other(c: &str, same_bucket: bool) -> String {
         .unwrap()
 }
 
+// A concurrent Command spawn briefly inherits every open flock FD until exec,
+// even with O_CLOEXEC. These restart cases drop and immediately reopen owners;
+// create their stores after exec in an exact-test child so unrelated tests'
+// subprocesses cannot temporarily retain their locks. Keep real fail-closed
+// owner behavior and every case assertion, without sleeps or retries.
+fn restart_case_in_child(name: &str) -> bool {
+    let test = format!("series_ledger_store::tests::inc_wal::{name}");
+    if std::env::var("SERIES_LEDGER_RESTART_CHILD").as_deref() == Ok(test.as_str()) {
+        return false;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture", "--test-threads=1"])
+        .env("SERIES_LEDGER_RESTART_CHILD", &test)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "isolated restart case {test} failed: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    print!("{stdout}");
+    true
+}
+
 #[test]
 fn wf1_publication_stage_failures_restart_and_durable_terminal() {
+    if restart_case_in_child("wf1_publication_stage_failures_restart_and_durable_terminal") {
+        return;
+    }
     for target in [
         paths::payload_ref(&epoch(), COORDINATE),
         "metadata/pages/".into(),
@@ -1978,6 +2006,9 @@ fn wf1_evidence_read_distinguishes_not_found_from_io_failure() {
 
 #[test]
 fn wf1_candidate_binding_and_wal_authority_fail_closed() {
+    if restart_case_in_child("wf1_candidate_binding_and_wal_authority_fail_closed") {
+        return;
+    }
     for mode in [
         "payload_missing",
         "page_missing",

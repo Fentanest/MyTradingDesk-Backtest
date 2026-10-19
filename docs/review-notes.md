@@ -1,3 +1,9 @@
+## 2026-10-19 Codx — TEST-HYGIENE-CANDLE 국소 수리(정식 검수 미실행)
+
+- N13 U11 읽기 6파일(514,570 bytes)은 지정 원본과 바이트 SHA 동일하며, intraday_document 9파일의 ignored report 읽기는 추적 baseline `/summary` 전체 객체를 fixture 하나로 복구했다. skip·기대값 약화 없이 Python AST의 경로 대입 외 동일성과 Rust 사례 본문 동일성을 확인했다.
+- 두 WF1 owner reopen 실패는 병렬 owner-admission의 clone→exec 사이 inherited flock FD로 확정했다. 서로 다른 worktree 내부 root에서 OwnerBusy/EAGAIN(11)을 포착했고 execve 3초 지연 trace가 원인을 분리했다. 각 WF1의 store를 exec 후 exact-test 자식에서 생성하도록 격리했고 제품 lock/원장 동작은 수정하지 않았다.
+- 자연 UTC Rust 스위트는 전후 각4회 모두110통과/기존ignored1(실패0/4→0/4); 같은 exec 지연 제어 조건30회는 WF1 포함 스위트 실패30/30→0/30(개별59/60→0/60)이다. Go는 최상위7/하위포함15, 이관 Python은11 통과했다. 중단한 before-05는 표본에서 제외했다. [보고서](../.sol-logs/TEST-HYGIENE-CANDLE/report.md), [원문·탐색·명령 근거](../.sol-logs/TEST-HYGIENE-CANDLE/evidence.md), [최종 검사 요약](../.sol-logs/TEST-HYGIENE-CANDLE/verification-summary.json)을 참조한다.
+- 사용자 다른 모델 금지로 Jev/정식 검수는 미실행이며 이 결과는 통합 후보 validate-all --full 통과가 아니다. 공용 Git index.lock 읽기 전용으로 보존 커밋이 막혀 변경만 남겼다. 운영 쓰기·push·출고는 수행하지 않았다.
 ## 2026-10-19 Codx — DEPLOY-KEYS-F2 국소 수리(정식 재검수 대기)
 
 - `os.write`의 반환 길이를 소비해 전부 쓰고, 중간 실패·0바이트 쓰기에서는 교체 전에 오류를 내며 기존 파일과 임시 파일 정리 계약을 유지한다. `.env` 주석 제거 후 빈 값은 보존하고 `$` 값은 모든 파일 쓰기 전에 거부한다.
