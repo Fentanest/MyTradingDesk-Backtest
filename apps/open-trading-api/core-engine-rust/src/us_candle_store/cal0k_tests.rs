@@ -12,7 +12,8 @@ struct Profile {
     calls: Arc<Mutex<Vec<String>>>,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
-    slow_first: bool,
+    wait_for_peer_commits: usize,
+    pause_before_store: bool,
     busy_first: bool,
     global_first: bool,
     exhaust_first: bool,
@@ -22,7 +23,8 @@ struct Profile {
     stored: Arc<tokio::sync::Notify>,
     completed: Arc<Mutex<Vec<String>>>,
     check_daily_barrier: bool,
-    parser_busy_on_dispatch_ms: u64,
+    parser_busy_on_dispatch: bool,
+    parser: Arc<Mutex<Option<ParserBlock>>>,
     parser_busy_started: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Profile {
@@ -34,7 +36,8 @@ impl Profile {
             calls: Default::default(),
             active: Default::default(),
             peak: Default::default(),
-            slow_first: false,
+            wait_for_peer_commits: 0,
+            pause_before_store: false,
             busy_first: false,
             global_first: false,
             exhaust_first: false,
@@ -44,7 +47,8 @@ impl Profile {
             stored: Default::default(),
             completed: Default::default(),
             check_daily_barrier: false,
-            parser_busy_on_dispatch_ms: 0,
+            parser_busy_on_dispatch: false,
+            parser: Default::default(),
             parser_busy_started: Default::default(),
         }
     }
@@ -54,10 +58,8 @@ impl Executor for Profile {
         self.parallel.then(|| self.clone())
     }
     fn healthy_keys(&self, _: &str) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
-        if self.parser_busy_on_dispatch_ms > 0
-            && !self.parser_busy_started.swap(true, Ordering::SeqCst)
-        {
-            block_parser(&self.root, self.parser_busy_on_dispatch_ms);
+        if self.parser_busy_on_dispatch && !self.parser_busy_started.swap(true, Ordering::SeqCst) {
+            *self.parser.lock().unwrap() = Some(hold_parser(&self.root));
         }
         Box::pin(async { self.keys.load(Ordering::SeqCst) })
     }
@@ -95,12 +97,19 @@ impl Executor for Profile {
             let _running = Running(self.active.clone());
             let timer = update_metrics::timer(update_metrics::Phase::CoordinatorRpc);
             let first = leg.symbol.symbol == "C00";
-            tokio::time::sleep(StdDuration::from_millis(if first && self.slow_first {
-                3000
-            } else {
-                40
-            }))
-            .await;
+            if first {
+                // Crash/barrier fixtures wait for durable peers, not a wall-clock
+                // head start that can expire before the observer is scheduled.
+                while self.wait_for_peer_commits > 0
+                    && parallel_update::load(&self.root, false)?.done < self.wait_for_peer_commits
+                {
+                    tokio::time::sleep(StdDuration::from_millis(10)).await;
+                }
+                if self.pause_before_store {
+                    std::future::pending::<()>().await;
+                }
+            }
+            tokio::time::sleep(StdDuration::from_millis(40)).await;
             update_metrics::coordinator(
                 collection_tr(&leg.period),
                 1,
@@ -204,19 +213,6 @@ impl Drop for Store {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-fn block_parser(root: &str, millis: u64) {
-    let owner =
-        crate::series_ledger_store::StoreHandle::for_registered_root(std::path::Path::new(root))
-            .unwrap();
-    let (ready, started) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _guard = owner.parse.lock().unwrap();
-        ready.send(()).unwrap();
-        std::thread::sleep(StdDuration::from_millis(millis));
-    });
-    started.recv().unwrap();
 }
 
 struct ParserBlock {
@@ -380,7 +376,8 @@ async fn cal0k_restart_uses_out_of_order_journal_and_wal_without_duplicate_send(
         let legs: Vec<_> = (0..4).map(super::tests::leg).collect();
         let mut st = campaign(&f.root, &legs);
         let mut executor = Profile::new(&f.root, 2, true);
-        executor.slow_first = true;
+        executor.wait_for_peer_commits = 3;
+        executor.pause_before_store = !after_store;
         executor.crash_after_store = after_store;
         let notify = executor.stored.clone();
         let mut budget = RunBudget::new(0);
@@ -407,7 +404,8 @@ async fn cal0k_restart_uses_out_of_order_journal_and_wal_without_duplicate_send(
         );
         assert!(chrono::DateTime::parse_from_rfc3339(&recovered.updated_at).is_ok());
         let calls_before = executor.calls.lock().unwrap().clone();
-        executor.slow_first = false;
+        executor.wait_for_peer_commits = 0;
+        executor.pause_before_store = false;
         executor.crash_after_store = false;
         run_inner(
             &f.root,
@@ -463,27 +461,24 @@ async fn cal0k_busy_exhaustion_and_breaker_match_serial() {
         }
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn usbusy_admission_once_retries_without_provider_resend() {
     let f = Store::new();
     let leg = super::tests::leg(0);
     let mut st = campaign(&f.root, std::slice::from_ref(&leg));
     let mut e = Profile::new(&f.root, 1, false);
+    let calls = e.calls.clone();
     let mut budget = RunBudget::new(0);
-    block_parser(&f.root, 12);
-    assert_eq!(
-        incremental::one(
-            &f.root,
-            &mut st,
-            &leg,
-            &mut e,
-            &mut budget,
-            &super::tests::policy()
-        )
-        .await
-        .unwrap(),
-        incremental::Disposition::Settled(true)
-    );
+    let parser = hold_parser(&f.root);
+    let policy = super::tests::policy();
+    {
+        let run = incremental::one(&f.root, &mut st, &leg, &mut e, &mut budget, &policy);
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(calls.lock().unwrap().is_empty());
+        drop(parser);
+        assert_eq!(run.await.unwrap(), incremental::Disposition::Settled(true));
+    }
     assert_eq!(e.calls.lock().unwrap().len(), 1);
     assert_eq!(budget.used, 1);
     assert!(st.isolated.is_empty());
@@ -629,7 +624,7 @@ async fn usbusy_non_busy_admission_error_keeps_inflight_intent() {
     assert_eq!(budget.used, 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn usbusy_four_parallel_workers_isolate_without_duplicate_writes() {
     let f = Store::new();
     let legs: Vec<_> = (0..4).map(super::tests::leg).collect();
@@ -637,7 +632,7 @@ async fn usbusy_four_parallel_workers_isolate_without_duplicate_writes() {
     let denominator = st.denominator.clone();
     let frozen = st.frozen_work_ref.clone();
     let mut e = Profile::new(&f.root, 4, true);
-    e.parser_busy_on_dispatch_ms = 3000;
+    e.parser_busy_on_dispatch = true;
     let mut budget = RunBudget::new(0);
     run_inner(
         &f.root,
@@ -670,8 +665,7 @@ async fn usbusy_four_parallel_workers_isolate_without_duplicate_writes() {
     for item in recovered.isolated.values_mut() {
         item.state.next_retry_at = Some((Utc::now() - Duration::seconds(1)).to_rfc3339());
     }
-    tokio::time::sleep(StdDuration::from_millis(3100)).await;
-    e.parser_busy_on_dispatch_ms = 0;
+    drop(e.parser.lock().unwrap().take());
     for leg in &legs {
         assert_eq!(
             incremental::one(
@@ -706,28 +700,55 @@ async fn usbusy_four_parallel_workers_isolate_without_duplicate_writes() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn usbusy_two_parallel_workers_continue_after_simultaneous_busy() {
     let f = Store::new();
     let legs: Vec<_> = (0..2).map(super::tests::leg).collect();
     let mut st = campaign(&f.root, &legs);
     let mut e = Profile::new(&f.root, 2, true);
-    e.parser_busy_on_dispatch_ms = 650;
+    e.parser_busy_on_dispatch = true;
+    let parser = e.parser.clone();
+    let calls = e.calls.clone();
     let mut budget = RunBudget::new(0);
-    run_inner(
-        &f.root,
-        &mut st,
-        &legs,
-        &mut e,
-        &mut budget,
-        &super::tests::policy(),
-    )
-    .await
-    .unwrap();
-    assert_eq!((st.next_leg, st.done, st.errors), (2, 0, 2));
-    assert_eq!(st.stopped_because, "partial_failures");
-    assert!(e.calls.lock().unwrap().is_empty());
-    assert_eq!(budget.used, 0);
+    let policy = super::tests::policy();
+    {
+        let run = run_inner(&f.root, &mut st, &legs, &mut e, &mut budget, &policy);
+        tokio::pin!(run);
+        // Paused Tokio time keeps both workers in their first admission wait,
+        // even if filesystem work or host scheduling takes longer than 650ms.
+        assert!(futures::poll!(&mut run).is_pending());
+        assert!(parser.lock().unwrap().is_some());
+        assert!(calls.lock().unwrap().is_empty());
+        let ticket = collection_gate::Ticket::new(&f.root, "D");
+        assert!(
+            ticket.enter(2).is_none(),
+            "both worker slots must be occupied"
+        );
+        drop(ticket);
+        drop(parser.lock().unwrap().take());
+        run.await.unwrap();
+    }
+    assert_eq!((st.next_leg, st.done, st.errors), (2, 2, 0));
+    assert_eq!(st.stopped_because, "finished");
+    assert!(st.isolated.is_empty());
+    assert_eq!(budget.used, 2);
+    let calls = e.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for leg in &legs {
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call.starts_with(&key(leg)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            crate::candle_csv::read(&csv_path(&f.root, &leg.period, &leg.symbol.symbol))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }
 #[tokio::test]
 async fn cal0k_health_zero_one_two_and_fifo_cancel() {
@@ -889,7 +910,7 @@ async fn cal0k_slow_daily_finishes_before_minute_stage() {
     }
     let mut st = campaign(&f.root, &legs);
     let mut e = Profile::new(&f.root, 4, true);
-    e.slow_first = true;
+    e.wait_for_peer_commits = 1;
     e.check_daily_barrier = true;
     run_inner(
         &f.root,
@@ -954,7 +975,7 @@ async fn cal0k_crash_child() {
     let legs: Vec<_> = (0..4).map(super::tests::leg).collect();
     let mut st = campaign(&root, &legs);
     let mut e = Profile::new(&root, 2, true);
-    e.slow_first = true;
+    e.wait_for_peer_commits = 3;
     e.hard_exit = true;
     run_inner(
         &root,
@@ -1026,6 +1047,27 @@ async fn cal0k_hard_process_restart_has_zero_duplicate_sends() {
 
 #[test]
 fn cal0k_fix1_12k_poll_reads_and_cached_corruption() {
+    // READ_CACHE holds four roots process-wide. Other tests may evict this
+    // fixture between warm-cache measurements; use the existing subprocess
+    // pattern so the I/O assertions measure this root's updates, not eviction.
+    if std::env::var("CAL0K_CACHE_CHILD").as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "us_candle_store::incremental::cal0k_tests::cal0k_fix1_12k_poll_reads_and_cached_corruption",
+                "--nocapture",
+            ])
+            .env("CAL0K_CACHE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cache fixture child failed: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let f = Store::new();
     let legs: Vec<_> = (0..12_000).map(super::tests::leg).collect();
     let mut st = campaign(&f.root, &legs);
@@ -1075,36 +1117,47 @@ fn cal0k_fix1_12k_poll_reads_and_cached_corruption() {
 }
 
 // Astra R1 counterexamples retained as offline regressions.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn review_usbusy_resume_uses_frozen_campaign_dispatch() {
     let f = Store::new();
     let legs: Vec<_> = (0..8).map(super::tests::leg).collect();
     let mut st = campaign(&f.root, &legs);
     let mut e = Profile::new(&f.root, 4, true);
-    e.parser_busy_on_dispatch_ms = 1500;
-    let slice = incremental::Policy {
-        deadline: Some(Instant::now() + StdDuration::from_millis(200)),
-        delays: [StdDuration::ZERO; 2],
-    };
-    run_inner(
-        &f.root,
-        &mut st,
-        &legs,
-        &mut e,
-        &mut RunBudget::new(0),
-        &slice,
-    )
-    .await
-    .unwrap();
-    assert_eq!((st.next_leg, st.done, st.errors), (4, 0, 4));
-    assert!(e.calls.lock().unwrap().is_empty());
-    assert!(st.resume_pending && !st.execution_settled);
+    e.parser_busy_on_dispatch = true;
+    let keys = e.keys.clone();
+    let policy = super::tests::policy();
+    let mut budget = RunBudget::new(0);
+    {
+        let run = run_inner(&f.root, &mut st, &legs, &mut e, &mut budget, &policy);
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        // Admit exactly the first wave; interrupt after its durable isolation.
+        // No wall-clock deadline can expire before those workers are dispatched.
+        keys.store(0, Ordering::SeqCst);
+        tokio::select! {
+            _ = &mut run => panic!("remaining frozen members must wait for healthy keys"),
+            _ = async {
+                loop {
+                    if parallel_update::load(&f.root, false).unwrap().errors == 4 {
+                        break;
+                    }
+                    tokio::time::sleep(StdDuration::from_millis(100)).await;
+                }
+            } => {}
+        }
+    }
     let mut recovered = parallel_update::load(&f.root, false).unwrap();
+    assert_eq!(
+        (recovered.next_leg, recovered.done, recovered.errors),
+        (4, 0, 4)
+    );
+    assert!(e.calls.lock().unwrap().is_empty());
+    assert!(recovered.resume_pending && !recovered.execution_settled);
     for item in recovered.isolated.values_mut() {
         item.state.next_retry_at = Some((Utc::now() - Duration::seconds(1)).to_rfc3339());
     }
-    tokio::time::sleep(StdDuration::from_millis(1600)).await;
-    e.parser_busy_on_dispatch_ms = 0;
+    drop(e.parser.lock().unwrap().take());
+    keys.store(4, Ordering::SeqCst);
     // The real resume path thaws this same manifest, not [] or direct one().
     let (_, frozen_legs): (UpdatePlan, Vec<UpdateLeg>) =
         crate::candle_due::thaw_work(&f.root, &recovered.frozen_work_ref).unwrap();
@@ -1177,15 +1230,16 @@ async fn review_usbusy_admission_keeps_exhausted_ls_budget() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn review_usbusy_period_entry_retries_one_busy() {
     let f = Store::new();
     let state = review_usbusy_engine(&f);
-    let guard = f._owner.parse.lock().unwrap();
-    let (result, ()) = tokio::join!(period_completion::run_campaign(&state, 0), async move {
-        tokio::time::sleep(StdDuration::from_millis(12)).await;
-        drop(guard);
-    });
+    let parser = hold_parser(&f.root);
+    let run = period_completion::run_campaign(&state, 0);
+    tokio::pin!(run);
+    assert!(futures::poll!(&mut run).is_pending());
+    drop(parser);
+    let result = run.await;
     eprintln!("period entry: {result:?}");
     assert!(
         !result.unwrap_err().chain().any(|e| e
@@ -1229,7 +1283,7 @@ fn review_usbusy_engine(f: &Store) -> Arc<EngineState> {
     })
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn review_usbusy_manual_preflight_retries_and_bounds_persistent_busy() {
     let f = Store::new();
     let state = review_usbusy_engine(&f);
@@ -1256,19 +1310,18 @@ async fn review_usbusy_manual_preflight_retries_and_bounds_persistent_busy() {
     let at = chrono::DateTime::parse_from_rfc3339("2026-10-02T22:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
-    for millis in [12, 650] {
-        let guard = f._owner.parse.lock().unwrap();
-        let (result, ()) = tokio::join!(
-            manual_retry_preflight_at(&state, &descriptor, at),
-            async move {
-                tokio::time::sleep(StdDuration::from_millis(millis)).await;
-                drop(guard);
-            }
-        );
-        if millis == 12 {
+    for transient in [true, false] {
+        let parser = hold_parser(&f.root);
+        let run = manual_retry_preflight_at(&state, &descriptor, at);
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        if transient {
+            drop(parser);
+            let result = run.await;
             assert!(result.is_ok(), "transient preflight Busy: {result:?}");
         } else {
-            assert_eq!(result.unwrap_err().to_string(), "storage_unavailable");
+            assert_eq!(run.await.unwrap_err().to_string(), "storage_unavailable");
+            drop(parser);
         }
         assert!(!native_update_path(&f.root, true).exists());
     }
