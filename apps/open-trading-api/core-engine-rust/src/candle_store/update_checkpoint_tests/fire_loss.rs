@@ -31,7 +31,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn tick(state: &Arc<EngineState>, now: chrono::NaiveDateTime) -> bool {
-    scheduled_fire_tick(state, "krx", &scheduled_periods(), 0, today(), now, (23, 30))
+    scheduled_fire_tick(state, "krx", &scheduled_periods(), 0, today(), now, (16, 10))
 }
 
 async fn gate_released() {
@@ -132,18 +132,46 @@ async fn fire_loss_busy_gate_then_one_campaign_and_late_start_exits_under_gate()
 }
 
 #[tokio::test]
-async fn fire_loss_outside_window_starts_nothing() {
+async fn fire_loss_after_next_fire_previous_fire_starts_nothing() {
     let _serial = serial();
     let root = temp_data_root("fire-loss-window");
     let _owner = crate::series_ledger_store::test_owner(&root);
     let state = fixture_engine(&root, None);
     gate_released().await;
-    let next_day = (today() + Duration::days(1)).and_hms_opt(16, 0, 0).unwrap();
-    assert!(!tick(&state, at(23, 31)));
-    assert!(!tick(&state, next_day));
+    let next_fire = (today() + Duration::days(1)).and_hms_opt(16, 10, 0).unwrap();
+    assert!(!tick(&state, next_fire));
+    assert!(!tick(&state, next_fire + Duration::hours(1)));
     gate_released().await;
     assert_eq!(saved(&root), None);
     assert!(!scheduled_done(&root, "krx", today()));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn fire_loss_nxt_starts_after_krx_holds_gate_past_midnight() {
+    let _serial = serial();
+    let root = temp_data_root("fire-loss-nxt");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let nxt_tick = |now| scheduled_fire_tick(&state, "nxt", &scheduled_periods(), 0, today(), now, (20, 30));
+    gate_released().await;
+    // A long KRX campaign holds the shared gate from before 20:30 past 23:30.
+    let (krx_done, krx_running) = tokio::sync::oneshot::channel::<()>();
+    assert!(crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
+        let _ = krx_running.await;
+    }));
+    assert!(nxt_tick(at(20, 30)));
+    assert!(nxt_tick(at(23, 35)), "still owed after 23:30");
+    assert_eq!(saved(&root), None);
+    // KRX finishes at 00:30; the next NXT poll starts the scheduled run.
+    krx_done.send(()).unwrap();
+    gate_released().await;
+    let after_midnight = (today() + Duration::days(1)).and_hms_opt(0, 35, 0).unwrap();
+    assert!(nxt_tick(after_midnight));
+    gate_released().await;
+    let p = current_update_progress(&root);
+    assert_eq!(p.venues, vec!["nxt".to_string()]);
+    assert_eq!(p.periods, scheduled_periods());
     let _ = std::fs::remove_dir_all(root);
 }
 

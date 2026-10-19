@@ -5742,22 +5742,20 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         .unwrap_or(250);
     let retry_venues =
         std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_VENUES").unwrap_or_else(|_| "krx".into());
-    // The same-day retry window (fire time .. until) and poll cadence are shared by
-    // the calendar retry and the KR-FIRE-LOSS pending-fire retry.
-    let poll_secs = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|v| *v > 0)
-        .unwrap_or(300);
-    let until = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_UNTIL")
-        .ok()
-        .map(|s| crate::backfill_util::parse_hhmm_or(&s, (23, 30)))
-        .unwrap_or((23, 30));
     for venue in default_update_venues() {
         let (hh, mm) = parse_hhmm(&venue_update_time(&venue));
         if retry_venues.split(',').any(|item| item.trim() == venue) {
             let retry_state = state.clone();
             let retry_venue = venue.clone();
+            let poll_secs = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(300);
+            let until = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_UNTIL")
+                .ok()
+                .map(|s| crate::backfill_util::parse_hhmm_or(&s, (23, 30)))
+                .unwrap_or((23, 30));
             let max_attempts = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_MAX")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
@@ -5816,43 +5814,54 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         }
         let state = state.clone();
         tokio::spawn(async move {
+            let now_kst = || Utc::now().with_timezone(&crate::util::kst_offset()).naive_local();
+            let mut wait_for_fire = true;
             loop {
-                tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(hh, mm)).await;
+                if wait_for_fire {
+                    tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(hh, mm)).await;
+                }
                 // Closed dates must still evaluate W/M/Y through N2.
                 let periods = scheduled_periods();
-                // KR-FIRE-LOSS: a task start is not completion. From the fire time
-                // to `until` on the same KST date, each poll starts the scheduled
-                // run unless it already finished today or collectors are drained.
+                // KR-FIRE-LOSS: a task start is not completion. Until this venue's
+                // next fire time, each poll starts the scheduled run unless it
+                // already finished for this fire date or collectors are drained;
+                // a start after midnight computes its target at run time (catch-up),
+                // and a long run of the other venue only delays it (07-10 lesson).
                 // spawn_update no longer consults the backfill RUNNING lock, so a
                 // backfill does not block it (per-file locks inside merge_write).
-                let fire_date = Utc::now()
-                    .with_timezone(&crate::util::kst_offset())
-                    .date_naive();
-                loop {
-                    let now_kst = Utc::now()
-                        .with_timezone(&crate::util::kst_offset())
-                        .naive_local();
-                    if !scheduled_fire_tick(
-                        &state,
-                        &venue,
-                        &periods,
-                        throttle_ms,
-                        fire_date,
-                        now_kst,
-                        until,
-                    ) {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
+                let fire_date = now_kst().date();
+                while scheduled_fire_tick(
+                    &state,
+                    &venue,
+                    &periods,
+                    throttle_ms,
+                    fire_date,
+                    now_kst(),
+                    (hh, mm),
+                ) {
+                    tokio::time::sleep(std::time::Duration::from_secs(SCHEDULED_RETRY_POLL_SECS))
+                        .await;
                 }
+                // Past the next fire time, that fire takes over right away.
+                wait_for_fire = now_kst() < next_fire_after(fire_date, (hh, mm));
             }
         });
     }
 }
 
-/// One scheduler poll for `fire_date`. Returns false (stop polling) once the
-/// day's scheduled update finished or the same-day window (fire date, up to
-/// `until` KST) closed; outside it nothing starts and the next fire takes over.
+/// Poll cadence of an unfinished scheduled fire (not a setting).
+const SCHEDULED_RETRY_POLL_SECS: u64 = 300;
+
+/// The venue's next scheduled fire after `fire_date`'s fire (KST).
+fn next_fire_after(fire_date: NaiveDate, (hh, mm): (u32, u32)) -> chrono::NaiveDateTime {
+    (fire_date + Duration::days(1))
+        .and_hms_opt(hh, mm, 0)
+        .expect("valid fire time")
+}
+
+/// One scheduler poll for the fire of `fire_date` at `fire_hm` KST. Returns false
+/// (stop polling) once that fire's scheduled update finished or the venue's next
+/// fire time arrived; from then on nothing starts for it and the next fire owns it.
 fn scheduled_fire_tick(
     state: &Arc<EngineState>,
     venue: &str,
@@ -5860,14 +5869,14 @@ fn scheduled_fire_tick(
     throttle_ms: u64,
     fire_date: NaiveDate,
     now_kst: chrono::NaiveDateTime,
-    until: (u32, u32),
+    fire_hm: (u32, u32),
 ) -> bool {
     if scheduled_done(&state.data_root, venue, fire_date) {
         return false;
     }
-    if now_kst.date() != fire_date || (now_kst.hour(), now_kst.minute()) > until {
+    if now_kst >= next_fire_after(fire_date, fire_hm) {
         tracing::warn!(
-            "candle daily update for {venue} ({fire_date}) did not finish inside its retry window; next scheduled fire takes over"
+            "candle daily update for {venue} ({fire_date}) did not finish before its next scheduled fire; that fire takes over"
         );
         return false;
     }
