@@ -4,6 +4,15 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Mutex,
 };
+
+async fn with_retry_clock(future: impl Future<Output = ()>) {
+    let utc = "2026-10-19T00:00:00Z"
+        .parse::<chrono::DateTime<Utc>>()
+        .unwrap();
+    RETRY_CLOCK
+        .scope((utc, tokio::time::Instant::now()), future)
+        .await;
+}
 #[derive(Clone)]
 struct Profile {
     root: String,
@@ -100,11 +109,17 @@ impl Executor for Profile {
             if first {
                 // Crash/barrier fixtures wait for durable peers, not a wall-clock
                 // head start that can expire before the observer is scheduled.
-                while self.wait_for_peer_commits > 0
-                    && parallel_update::load(&self.root, false)?.done < self.wait_for_peer_commits
-                {
-                    tokio::time::sleep(StdDuration::from_millis(10)).await;
-                }
+                tokio::time::timeout(StdDuration::from_secs(15), async {
+                    while self.wait_for_peer_commits > 0
+                        && parallel_update::load(&self.root, false)?.done
+                            < self.wait_for_peer_commits
+                    {
+                        tokio::time::sleep(StdDuration::from_millis(10)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .expect("peer commits did not reach the fixture barrier")?;
                 if self.pause_before_store {
                     std::future::pending::<()>().await;
                 }
@@ -369,7 +384,7 @@ async fn cal0k_profile_and_serial_parallel_bytes_denominator_summary() {
         assert_eq!(executor.calls.lock().unwrap().len(), 24);
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cal0k_restart_uses_out_of_order_journal_and_wal_without_duplicate_send() {
     for after_store in [false, true] {
         let f = Store::new();
@@ -387,6 +402,7 @@ async fn cal0k_restart_uses_out_of_order_journal_and_wal_without_duplicate_send(
             tokio::pin!(run);
             tokio::select! {
                 _ = &mut run => panic!("fixture should still own the first coordinate"),
+                _ = tokio::time::sleep(StdDuration::from_secs(15)) => panic!("restart checkpoint was not observed"),
                 _ = async { if after_store { notify.notified().await; } else { loop {
                     tokio::time::sleep(StdDuration::from_millis(10)).await;
                     if parallel_update::load(&f.root, false).unwrap().done == 3 { break; }
@@ -750,7 +766,7 @@ async fn usbusy_two_parallel_workers_continue_after_simultaneous_busy() {
         );
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cal0k_health_zero_one_two_and_fifo_cancel() {
     let f = Store::new();
     let legs: Vec<_> = (0..8).map(super::tests::leg).collect();
@@ -967,7 +983,7 @@ async fn cal0k_checkpoint_write_amplification_with_carried_isolations() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 #[ignore = "CAL-0k subprocess helper; invoked by hard-restart test"]
 async fn cal0k_crash_child() {
     let root = std::env::var("CAL0K_CRASH_ROOT").expect("subprocess fixture root");
@@ -989,7 +1005,7 @@ async fn cal0k_crash_child() {
     .unwrap();
     panic!("fixture did not exit at the WAL/checkpoint gap");
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cal0k_hard_process_restart_has_zero_duplicate_sends() {
     let root = std::env::temp_dir()
         .join(format!("cal0k-hard-{}", crate::candle_wal::tx_id()))
@@ -1060,10 +1076,15 @@ fn cal0k_fix1_12k_poll_reads_and_cached_corruption() {
             .env("CAL0K_CACHE_CHILD", "1")
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
+            output.status.success()
+                && stdout.lines().any(|line| line == "running 1 test")
+                && stdout.lines().any(|line| line.starts_with(
+                    "test result: ok. 1 passed; 0 failed; 0 ignored;"
+                )),
             "cache fixture child failed: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
+            stdout,
             String::from_utf8_lossy(&output.stderr)
         );
         return;
@@ -1136,6 +1157,7 @@ async fn review_usbusy_resume_uses_frozen_campaign_dispatch() {
         keys.store(0, Ordering::SeqCst);
         tokio::select! {
             _ = &mut run => panic!("remaining frozen members must wait for healthy keys"),
+            _ = tokio::time::sleep(StdDuration::from_secs(15)) => panic!("Busy isolation checkpoint was not observed"),
             _ = async {
                 loop {
                     if parallel_update::load(&f.root, false).unwrap().errors == 4 {
@@ -1761,57 +1783,59 @@ async fn review_fix1_completed_carry_recovery_is_frozen_and_idempotent() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn us_update_speed_retry_wait_releases_slot_and_preserves_cycle() {
-    use crate::candle_store::UpdateExecutionState as Execution;
-    let f = Store::new();
-    let legs = [super::tests::leg(0), super::tests::leg(1)];
-    let mut st = campaign(&f.root, &legs);
-    let mut executor = Profile::new(&f.root, 1, true);
-    executor.transient_first = true;
-    let calls = executor.calls.clone();
-    let completed = executor.completed.clone();
-    let policy = Policy {
-        deadline: None,
-        delays: [StdDuration::from_secs(2); 2],
-    };
-    let mut budget = RunBudget::new(8);
-    tokio::time::timeout(StdDuration::from_secs(15), async {
-        let running = run(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy);
-        tokio::pin!(running);
-        tokio::select! {
-            result = &mut running => panic!("campaign ended before backoff observation: {result:?}"),
-            _ = async {
-                while !completed.lock().unwrap().contains(&"C01:D".to_string()) {
-                    tokio::time::sleep(StdDuration::from_millis(10)).await;
-                }
-            } => {}
-        }
-        assert_eq!(calls.lock().unwrap().len(), 2, "healthy peer must overtake retry");
-        let saved = parallel_update::load(&f.root, false).unwrap();
-        let pending = &saved.isolated[&key(&legs[0])];
-        assert_eq!(pending.state.execution_state, Execution::LsRetryWait);
-        assert_eq!(pending.state.ls_attempts, 1);
-        assert_eq!(pending.state.last_error_class, "provider_transient");
-        assert!(pending.state.commit_intent.is_some());
-        assert!(pending.state.next_retry_at.is_some());
-        assert!(!saved.journal.settled.contains_key(&key(&legs[0])));
-        assert_eq!(saved.done, 1);
-        let ticket = collection_gate::Ticket::new(&f.root, "D");
-        let slot = ticket.enter(1).expect("retry backoff must release admission");
-        drop(slot);
-        drop(ticket);
-        // Both 503 waits retain their durable attempt count; the third send
-        // succeeds instead of restarting a fresh retry cycle on each admission.
-        running.await.unwrap();
-    }).await.unwrap();
-    let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 4);
-    assert!(calls[0].contains("C00") && calls[1].contains("C01"));
-    assert_eq!(st.isolated[&key(&legs[0])].state.ls_attempts, 3);
-    assert_eq!(st.errors, 2);
-    assert_eq!(budget.used, 4);
-    assert!(st.coverage_complete);
+    with_retry_clock(async {
+        use crate::candle_store::UpdateExecutionState as Execution;
+        let f = Store::new();
+        let legs = [super::tests::leg(0), super::tests::leg(1)];
+        let mut st = campaign(&f.root, &legs);
+        let mut executor = Profile::new(&f.root, 1, true);
+        executor.transient_first = true;
+        let calls = executor.calls.clone();
+        let completed = executor.completed.clone();
+        let policy = Policy {
+            deadline: None,
+            delays: [StdDuration::from_secs(2); 2],
+        };
+        let mut budget = RunBudget::new(8);
+        tokio::time::timeout(StdDuration::from_secs(15), async {
+            let running = run(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy);
+            tokio::pin!(running);
+            tokio::select! {
+                result = &mut running => panic!("campaign ended before backoff observation: {result:?}"),
+                _ = async {
+                    while !completed.lock().unwrap().contains(&"C01:D".to_string()) {
+                        tokio::time::sleep(StdDuration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+            assert_eq!(calls.lock().unwrap().len(), 2, "healthy peer must overtake retry");
+            let saved = parallel_update::load(&f.root, false).unwrap();
+            let pending = &saved.isolated[&key(&legs[0])];
+            assert_eq!(pending.state.execution_state, Execution::LsRetryWait);
+            assert_eq!(pending.state.ls_attempts, 1);
+            assert_eq!(pending.state.last_error_class, "provider_transient");
+            assert!(pending.state.commit_intent.is_some());
+            assert!(pending.state.next_retry_at.is_some());
+            assert!(!saved.journal.settled.contains_key(&key(&legs[0])));
+            assert_eq!(saved.done, 1);
+            let ticket = collection_gate::Ticket::new(&f.root, "D");
+            let slot = ticket.enter(1).expect("retry backoff must release admission");
+            drop(slot);
+            drop(ticket);
+            // Both 503 waits retain their durable attempt count; the third send
+            // succeeds instead of restarting a fresh retry cycle on each admission.
+            running.await.unwrap();
+        }).await.unwrap();
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0].contains("C00") && calls[1].contains("C01"));
+        assert_eq!(st.isolated[&key(&legs[0])].state.ls_attempts, 3);
+        assert_eq!(st.errors, 2);
+        assert_eq!(budget.used, 4);
+        assert!(st.coverage_complete);
+    }).await;
 }
 
 #[tokio::test]
@@ -1849,39 +1873,39 @@ async fn us_update_speed_historical_isolation_follows_current_campaign() {
     assert!(st.isolated[&key(&old)].state.coverage_state.is_complete());
 }
 
-#[tokio::test]
-async fn us_update_speed_due_retry_precedes_fresh_before_window_end() {
-    let f = Store::new();
-    let legs: Vec<_> = (0..30).map(super::tests::leg).collect();
-    let mut st = campaign(&f.root, &legs);
-    let mut executor = Profile::new(&f.root, 1, true);
-    executor.transient_first = true;
-    let calls = executor.calls.clone();
-    // 50ms retry backoff; window closes long before 30 x 40ms fresh legs finish.
-    let policy = Policy {
-        deadline: Some(std::time::Instant::now() + StdDuration::from_millis(700)),
-        delays: [StdDuration::from_millis(50); 2],
-    };
-    let mut budget = RunBudget::new(64);
-    run(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy)
+#[tokio::test(start_paused = true)]
+async fn us_update_speed_due_retry_precedes_fresh() {
+    with_retry_clock(async {
+        let f = Store::new();
+        let legs: Vec<_> = (0..4).map(super::tests::leg).collect();
+        let mut st = campaign(&f.root, &legs);
+        let mut executor = Profile::new(&f.root, 1, true);
+        executor.transient_first = true;
+        // Each send takes 40ms of virtual time. C00 retries at 90ms; C01
+        // finishes at 80ms and C02 at 120ms. The fourth send must be C00,
+        // ahead of fresh C03. A fixed send budget replaces the real deadline.
+        let policy = Policy {
+            deadline: None,
+            delays: [StdDuration::from_millis(50); 2],
+        };
+        let mut budget = RunBudget::new(4);
+        tokio::time::timeout(
+            StdDuration::from_secs(15),
+            run(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy),
+        )
         .await
+        .expect("retry priority fixture did not settle")
         .unwrap();
-    let calls = calls.lock().unwrap();
-    let c00: Vec<usize> = calls
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.contains("C00"))
-        .map(|(i, _)| i)
-        .collect();
-    eprintln!(
-        "REVIEW total_calls={} c00_call_indexes={:?} stopped={} c00_ls_attempts={}",
-        calls.len(),
-        c00,
-        st.stopped_because,
-        st.isolated[&key(&legs[0])].state.ls_attempts
-    );
-    assert!(
-        c00.len() >= 2,
-        "due transient retry (50ms backoff) never re-sent before window end: {c00:?}"
-    );
+        let calls = executor.calls.lock().unwrap();
+        let expected: Vec<_> = [0, 1, 2, 0]
+            .iter()
+            .map(|&index| format!("{}:{:?}", key(&legs[index]), Provider::Ls))
+            .collect();
+        assert_eq!(*calls, expected, "due retry must precede fresh C03");
+        assert_eq!(st.isolated[&key(&legs[0])].state.ls_attempts, 2);
+        assert_eq!(budget.used, 4);
+        assert_eq!(st.stopped_because, "runaway_guard");
+        assert!(!csv_path(&f.root, "D", "C03").exists());
+    })
+    .await;
 }

@@ -173,6 +173,23 @@ pub(super) struct Policy {
     pub deadline: Option<Instant>,
     pub delays: [StdDuration; 2],
 }
+
+// Only the provider retry cycle uses this test clock. Production continues to
+// read UTC; scoped tests advance UTC with Tokio's paused monotonic clock.
+#[cfg(test)]
+tokio::task_local! {
+    static RETRY_CLOCK: (chrono::DateTime<Utc>, tokio::time::Instant);
+}
+
+pub(super) fn retry_now() -> chrono::DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = RETRY_CLOCK.try_with(|(utc, start)| {
+        *utc + Duration::from_std(start.elapsed()).expect("test retry clock overflow")
+    }) {
+        return now;
+    }
+    Utc::now()
+}
 impl Policy {
     pub fn production(seconds: u64) -> Self {
         Self {
@@ -676,7 +693,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             .next_retry_at
             .as_deref()
             .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-            .and_then(|at| (at.with_timezone(&Utc) - Utc::now()).to_std().ok())
+            .and_then(|at| (at.with_timezone(&Utc) - retry_now()).to_std().ok())
             .unwrap_or_default();
         update_metrics::retry_wait(wait, !policy.permits(wait));
         // Persist the complete retry cycle before returning the worker's
@@ -1038,7 +1055,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                     let delay = policy.delays[(attempts.saturating_sub(1) as usize).min(1)]
                         .max(StdDuration::from_secs(error.retry_after_secs.unwrap_or(0)));
                     item.state.next_retry_at =
-                        Some((Utc::now() + Duration::from_std(delay)?).to_rfc3339());
+                        Some((retry_now() + Duration::from_std(delay)?).to_rfc3339());
                 } else if provider == Provider::Ls && error.kind == ErrorKind::RecoveryConflict {
                     item.state.execution_state = Execution::Settled;
                     item.state.coverage_state = Coverage::RecoveryConflict;

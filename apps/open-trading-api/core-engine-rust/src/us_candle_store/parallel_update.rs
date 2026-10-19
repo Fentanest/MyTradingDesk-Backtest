@@ -429,7 +429,7 @@ pub(super) async fn run<E: Executor>(
                         .get(&incremental::key(&leg))
                         .and_then(|item| item.state.next_retry_at.as_deref())
                         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                        .is_none_or(|at| at <= Utc::now())
+                        .is_none_or(|at| at <= incremental::retry_now())
                 })
             };
             let fresh = fresh && retry_position.is_none();
