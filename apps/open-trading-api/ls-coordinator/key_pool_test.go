@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -352,6 +353,26 @@ func TestMK1SlowTokenPreparationDoesNotBurst(t *testing.T) {
 		_, _ = w.Write([]byte(`{"rsp_cd":"00000"}`))
 	}, func(event map[string]any) error {
 		if event["tr"] == "t8451" {
+			if event["kind"] == "rate_state" {
+				// rate_state has no permit ID or cause. Observe only BeginSend's
+				// synchronous append, never an interleaved completion/Release.
+				var pcs [16]uintptr
+				frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+				reservation := false
+				for {
+					frame, more := frames.Next()
+					if strings.HasSuffix(frame.Function, "(*Coordinator).BeginSend.func1") {
+						reservation = true
+						break
+					}
+					if !more {
+						break
+					}
+				}
+				if !reservation {
+					return nil
+				}
+			}
 			mu.Lock()
 			events = append(events, event)
 			mu.Unlock()
@@ -403,17 +424,23 @@ func TestMK1SlowTokenPreparationDoesNotBurst(t *testing.T) {
 		switch event["kind"] {
 		case "grant":
 			grants++
+			if awaitingReservation {
+				t.Fatal("grant before pending send reservation")
+			}
 			if at.Before(due) {
 				t.Fatalf("grant before previous send interval: grant=%v due=%v", at, due)
 			}
 		case "send_started":
+			if awaitingReservation {
+				t.Fatal("send before pending send reservation")
+			}
 			sendStarted = at
 			awaitingReservation = true
 		case "rate_state":
-			// Completion reports also persist rate_state. Count only the first
-			// reservation after each send_started, before its transport begins.
+			// Only BeginSend records reach here. Held ownership prevents another
+			// grant/send until this reservation has been persisted.
 			if !awaitingReservation {
-				continue
+				t.Fatal("reservation without a pending send")
 			}
 			awaitingReservation = false
 			due, err = time.Parse(time.RFC3339Nano, event["next_allowed"].(string))
@@ -426,7 +453,7 @@ func TestMK1SlowTokenPreparationDoesNotBurst(t *testing.T) {
 			}
 		}
 	}
-	if grants != 3 || reservations != 3 {
+	if grants != 3 || reservations != 3 || awaitingReservation {
 		t.Fatalf("grants=%d send reservations=%d", grants, reservations)
 	}
 }
