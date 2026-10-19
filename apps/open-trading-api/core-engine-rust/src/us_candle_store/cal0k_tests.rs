@@ -16,6 +16,7 @@ struct Profile {
     busy_first: bool,
     global_first: bool,
     exhaust_first: bool,
+    transient_first: bool,
     crash_after_store: bool,
     hard_exit: bool,
     stored: Arc<tokio::sync::Notify>,
@@ -37,6 +38,7 @@ impl Profile {
             busy_first: false,
             global_first: false,
             exhaust_first: false,
+            transient_first: false,
             crash_after_store: false,
             hard_exit: false,
             stored: Default::default(),
@@ -118,6 +120,19 @@ impl Executor for Profile {
             }
             if first && self.global_first {
                 anyhow::bail!("status=401: fixture credential rejected");
+            }
+            if first
+                && self.transient_first
+                && self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|call| call.starts_with(&key(leg)))
+                    .count()
+                    <= 2
+            {
+                anyhow::bail!("status=503: fixture temporarily unavailable");
             }
             if first && self.exhaust_first {
                 anyhow::bail!("ls_no_data_without_proof: fixture empty");
@@ -1211,7 +1226,6 @@ fn review_usbusy_engine(f: &Store) -> Arc<EngineState> {
         gateway_internal_url: "http://127.0.0.1:1".into(),
 
         backtest_jobs: crate::backtester::JobStore::new(),
-
     })
 }
 
@@ -1692,4 +1706,129 @@ async fn review_fix1_completed_carry_recovery_is_frozen_and_idempotent() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn us_update_speed_retry_wait_releases_slot_and_preserves_cycle() {
+    use crate::candle_store::UpdateExecutionState as Execution;
+    let f = Store::new();
+    let legs = [super::tests::leg(0), super::tests::leg(1)];
+    let mut st = campaign(&f.root, &legs);
+    let mut executor = Profile::new(&f.root, 1, true);
+    executor.transient_first = true;
+    let calls = executor.calls.clone();
+    let completed = executor.completed.clone();
+    let policy = Policy {
+        deadline: None,
+        delays: [StdDuration::from_secs(2); 2],
+    };
+    let mut budget = RunBudget::new(8);
+    tokio::time::timeout(StdDuration::from_secs(15), async {
+        let running = run(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy);
+        tokio::pin!(running);
+        tokio::select! {
+            result = &mut running => panic!("campaign ended before backoff observation: {result:?}"),
+            _ = async {
+                while !completed.lock().unwrap().contains(&"C01:D".to_string()) {
+                    tokio::time::sleep(StdDuration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert_eq!(calls.lock().unwrap().len(), 2, "healthy peer must overtake retry");
+        let saved = parallel_update::load(&f.root, false).unwrap();
+        let pending = &saved.isolated[&key(&legs[0])];
+        assert_eq!(pending.state.execution_state, Execution::LsRetryWait);
+        assert_eq!(pending.state.ls_attempts, 1);
+        assert_eq!(pending.state.last_error_class, "provider_transient");
+        assert!(pending.state.commit_intent.is_some());
+        assert!(pending.state.next_retry_at.is_some());
+        assert!(!saved.journal.settled.contains_key(&key(&legs[0])));
+        assert_eq!(saved.done, 1);
+        let ticket = collection_gate::Ticket::new(&f.root, "D");
+        let slot = ticket.enter(1).expect("retry backoff must release admission");
+        drop(slot);
+        drop(ticket);
+        // Both 503 waits retain their durable attempt count; the third send
+        // succeeds instead of restarting a fresh retry cycle on each admission.
+        running.await.unwrap();
+    }).await.unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert!(calls[0].contains("C00") && calls[1].contains("C01"));
+    assert_eq!(st.isolated[&key(&legs[0])].state.ls_attempts, 3);
+    assert_eq!(st.errors, 2);
+    assert_eq!(budget.used, 4);
+    assert!(st.coverage_complete);
+}
+
+#[tokio::test]
+async fn us_update_speed_historical_isolation_follows_current_campaign() {
+    use crate::candle_store::{UpdateCoverageState as Coverage, UpdateExecutionState as Execution};
+    let f = Store::new();
+    let legs = [super::tests::leg(1)];
+    let mut st = campaign(&f.root, &legs);
+    let old = super::tests::leg(0);
+    let mut item = incremental::fresh(&st, &old);
+    item.state.execution_state = Execution::Settled;
+    item.state.coverage_state = Coverage::FallbackUnsupported;
+    item.state.was_isolated = true;
+    item.state.ls_attempts = 2;
+    item.state.next_retry_at = Some("2026-01-01T00:00:00Z".into());
+    st.isolated.insert(key(&old), item);
+    let mut executor = Profile::new(&f.root, 1, true);
+    run(
+        &f.root,
+        &mut st,
+        &legs,
+        &mut executor,
+        &mut RunBudget::new(8),
+        &super::tests::policy(),
+    )
+    .await
+    .unwrap();
+    let calls = executor.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("C01") && calls[1].contains("C00"));
+    assert_eq!(
+        st.done, 1,
+        "old isolation is outside the frozen denominator"
+    );
+    assert!(st.isolated[&key(&old)].state.coverage_state.is_complete());
+}
+
+#[tokio::test]
+async fn us_update_speed_due_retry_precedes_fresh_before_window_end() {
+    let f = Store::new();
+    let legs: Vec<_> = (0..30).map(super::tests::leg).collect();
+    let mut st = campaign(&f.root, &legs);
+    let mut executor = Profile::new(&f.root, 1, true);
+    executor.transient_first = true;
+    let calls = executor.calls.clone();
+    // 50ms retry backoff; window closes long before 30 x 40ms fresh legs finish.
+    let policy = Policy {
+        deadline: Some(std::time::Instant::now() + StdDuration::from_millis(700)),
+        delays: [StdDuration::from_millis(50); 2],
+    };
+    let mut budget = RunBudget::new(64);
+    run(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy)
+        .await
+        .unwrap();
+    let calls = calls.lock().unwrap();
+    let c00: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.contains("C00"))
+        .map(|(i, _)| i)
+        .collect();
+    eprintln!(
+        "REVIEW total_calls={} c00_call_indexes={:?} stopped={} c00_ls_attempts={}",
+        calls.len(),
+        c00,
+        st.stopped_because,
+        st.isolated[&key(&legs[0])].state.ls_attempts
+    );
+    assert!(
+        c00.len() >= 2,
+        "due transient retry (50ms backoff) never re-sent before window end: {c00:?}"
+    );
 }

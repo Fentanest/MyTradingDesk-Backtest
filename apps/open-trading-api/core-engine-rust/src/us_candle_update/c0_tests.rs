@@ -296,7 +296,6 @@ fn engine(root: &str) -> Arc<EngineState> {
         gateway_internal_url: "http://broker-forbidden.invalid".into(),
 
         backtest_jobs: crate::backtester::JobStore::new(),
-
     })
 }
 #[tokio::test]
@@ -398,11 +397,11 @@ async fn n16c0_fail_isolate_and_call_cap_preserved() {
     let mut m = Mock::new(false);
     m.bad_minute = true;
     drive(&root, &mut st, &legs, &mut m, 3).await;
-    assert_eq!(m.calls, vec!["AAPL:1m:Ls", "AAPL:1m:Ls", "MSFT:D:Ls"]);
+    assert_eq!(m.calls, vec!["AAPL:1m:Ls", "MSFT:D:Ls"]);
     assert_eq!(st.unresolved_count, 1);
     assert_eq!(st.done, 1);
     assert!(!st.coverage_complete);
-    assert_eq!(st.calls_used, 3);
+    assert_eq!(st.calls_used, 2);
     let (root, _cleanup) = fixture_root("cap");
     let mut st = bind(&root, &legs, None);
     let mut m = Mock::new(false);
@@ -504,7 +503,7 @@ async fn n16c0_failed_recheck_does_not_pin_unrelated_members() {
     let mut m = Mock::new(false);
     m.bad_minute = true;
     drive(&root, &mut st, &legs, &mut m, 3).await;
-    assert_eq!(m.calls, ["AAPL:1m:Ls", "AAPL:1m:Ls", "MSFT:D:Ls"]);
+    assert_eq!(m.calls, ["AAPL:1m:Ls", "MSFT:D:Ls"]);
     assert_eq!(st.done, 2);
     assert_eq!(st.unresolved_count, 1);
     assert!(!st.coverage_complete);

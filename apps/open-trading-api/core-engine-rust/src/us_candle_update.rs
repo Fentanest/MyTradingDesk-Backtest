@@ -2,6 +2,9 @@
 //! A busy coordinate admission is isolated before provider retry state or sends.
 //! UB-F1: resume reconciles proven completed carry with its current false journal
 //! before retry selection; journal and done are checkpointed together, without sends.
+//! US-UPDATE-SPEED: durable retry waits yield parallel admission; bounded
+//! historical isolation runs after the current campaign. Explicit integrity
+//! rejection skips backoff; ambiguous and transient responses retain retries.
 //! N7-B serial incremental executor. A failed prefix is not a rotation cursor:
 //! persist the isolated coordinate first, then settle execution and keep coverage
 //! incomplete. Retry work is bounded independently, never discarded at a cap.
@@ -438,6 +441,7 @@ pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) ->
 #[derive(Debug, PartialEq)]
 pub(super) enum Disposition {
     Settled(bool),
+    RetryWait,
     Deferred,
     Breaker,
 }
@@ -675,6 +679,18 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             .and_then(|at| (at.with_timezone(&Utc) - Utc::now()).to_std().ok())
             .unwrap_or_default();
         update_metrics::retry_wait(wait, !policy.permits(wait));
+        // Persist the complete retry cycle before returning the worker's
+        // admission slot. The scheduler revisits it after fresh coordinates;
+        // no attempt or commit intent is reset while waiting.
+        if !wait.is_zero()
+            && parallel_update::active()
+            && !budget.exhausted()
+            && policy.permits(StdDuration::ZERO)
+        {
+            st.isolated.insert(id, item);
+            persist(root, st, budget)?;
+            return Ok(Disposition::RetryWait);
+        }
         if budget.exhausted() || !policy.permits(wait) {
             retry_weekend_queue(
                 root,
@@ -997,7 +1013,19 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 } else {
                     item.state.kis_attempts
                 };
-                let retry_limit = if provider == Provider::Ls && one_ls_attempt_only {
+                // Keep ambiguous/empty responses on their existing retry policy.
+                // Only explicit, deterministic validation failures skip backoff.
+                let deterministic_rejection = error.kind == ErrorKind::Deterministic
+                    && matches!(
+                        error.error_class.as_str(),
+                        "integrity_rejected"
+                            | "nonpositive_price"
+                            | "basis_mismatch"
+                            | "label_unverified"
+                    );
+                let retry_limit = if deterministic_rejection
+                    || (provider == Provider::Ls && one_ls_attempt_only)
+                {
                     1
                 } else if error.kind == ErrorKind::Transient {
                     3
@@ -1382,31 +1410,6 @@ async fn run_inner<E: Executor>(
         persist(root, st, budget)?;
     }
     retries.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
-    for (_, _, _, leg) in retries
-        .into_iter()
-        .take(UPDATE_COLD_RETRY_MAX)
-        .take(if recheck_paused { 0 } else { usize::MAX })
-    {
-        let complete =
-            one(root, st, &leg, executor, budget, policy).await? == Disposition::Settled(true);
-        let id = key(&leg);
-        if complete && current.contains(&id) {
-            if !st.journal.settled.get(&id).copied().unwrap_or(false) {
-                st.done += 1;
-            }
-            if st.journal.campaign == st.campaign_id {
-                st.journal.settled.insert(id, true);
-            }
-            persist(root, st, budget)?;
-        }
-        if !complete
-            && (budget.exhausted()
-                || !policy.permits(StdDuration::ZERO)
-                || st.stopped_because == "provider_breaker")
-        {
-            break;
-        }
-    }
     let parallel = !recheck_paused && executor.fork().is_some() && st.stopped_because.is_empty();
     if parallel {
         parallel_update::run(root, st, legs, executor, budget, policy).await?;
@@ -1429,6 +1432,38 @@ async fn run_inner<E: Executor>(
                 persist(root, st, budget)?;
             }
             _ => break,
+        }
+    }
+    // Historical isolation must not delay the current frozen campaign.
+    // Keep its bounded serial policy, using only the remaining run window.
+    for (_, _, _, leg) in retries.into_iter().take(UPDATE_COLD_RETRY_MAX).take(
+        if recheck_paused || !st.stopped_because.is_empty() || st.next_leg < legs.len() {
+            0
+        } else {
+            usize::MAX
+        },
+    ) {
+        if budget.exhausted() || !policy.permits(StdDuration::ZERO) {
+            break;
+        }
+        let complete =
+            one(root, st, &leg, executor, budget, policy).await? == Disposition::Settled(true);
+        let id = key(&leg);
+        if complete && current.contains(&id) {
+            if !st.journal.settled.get(&id).copied().unwrap_or(false) {
+                st.done += 1;
+            }
+            if st.journal.campaign == st.campaign_id {
+                st.journal.settled.insert(id, true);
+            }
+            persist(root, st, budget)?;
+        }
+        if !complete
+            && (budget.exhausted()
+                || !policy.permits(StdDuration::ZERO)
+                || st.stopped_because == "provider_breaker")
+        {
+            break;
         }
     }
     st.running = false;
@@ -2204,6 +2239,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn us_update_speed_deterministic_rejection_isolates_without_backoff() {
+        let root = root("speed-deterministic");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let leg = leg(0);
+        let mut st = state();
+        let mut executor = Fixture {
+            fail_symbol: Some(leg.symbol.symbol.clone()),
+            ..Default::default()
+        };
+        let mut budget = RunBudget::new(8);
+        let result = tokio::time::timeout(
+            StdDuration::from_secs(2),
+            one(
+                &root,
+                &mut st,
+                &leg,
+                &mut executor,
+                &mut budget,
+                &Policy::production(600),
+            ),
+        )
+        .await
+        .expect("deterministic rejection must not sleep for 60 seconds")
+        .unwrap();
+        assert_eq!(result, Disposition::Settled(false));
+        assert_eq!(executor.calls.len(), 1);
+        let item = &st.isolated[&key(&leg)];
+        assert_eq!(item.state.ls_attempts, 1);
+        assert_eq!(item.state.kis_attempts, 0);
+        assert_eq!(item.state.last_error_class, "nonpositive_price");
+        assert_eq!(item.state.coverage_state, Coverage::FallbackUnsupported);
+        assert!(item.state.was_isolated && !item.state.proof_ids.is_empty());
+        assert!(
+            item.state.next_retry_at.is_some(),
+            "preserve later isolation recovery"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn eleven_isolated_failures_do_not_pin_later_successes_or_claim_coverage() {
         let root = root("eleven");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
@@ -2230,8 +2305,8 @@ mod tests {
         assert_eq!(st.isolated.len(), 11);
         assert!(st.execution_settled);
         assert!(!st.coverage_complete);
-        assert_eq!(executor.calls.len(), 12 + 11 * 2);
-        assert!(st.isolated.values().all(|i| i.state.ls_attempts == 2
+        assert_eq!(executor.calls.len(), 12 + 11);
+        assert!(st.isolated.values().all(|i| i.state.ls_attempts == 1
             && i.state.kis_attempts == 0
             && i.state.was_isolated));
         let loaded = current_update_state(&root);
@@ -2266,7 +2341,7 @@ mod tests {
             st.isolated[&key(&legs[0])].state.coverage_state,
             Coverage::FallbackUnsupported
         );
-        assert_eq!(executor.calls.len(), 3); // two LS failures, then healthy LS peer
+        assert_eq!(executor.calls.len(), 2); // immediate isolation, then healthy LS peer
         assert!(executor.calls.iter().all(|(_, p)| *p == Provider::Ls));
         assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(&root)
             .unwrap()
@@ -2325,10 +2400,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(executor.calls[2], ("C00".into(), Provider::Ls));
-        assert_eq!(executor.called_buckets[2], "2026-09-04");
-        assert_eq!(executor.calls[3], ("C01".into(), Provider::Ls));
-        assert_eq!(executor.called_buckets[3], "2026-09-08");
+        assert_eq!(executor.calls[2], ("C01".into(), Provider::Ls));
+        assert_eq!(executor.called_buckets[2], "2026-09-08");
+        assert_eq!(executor.calls[3], ("C00".into(), Provider::Ls));
+        assert_eq!(executor.called_buckets[3], "2026-09-04");
         assert_eq!(st.unresolved_count, 0);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2373,8 +2448,8 @@ mod tests {
         let mut current = leg(1);
         current.target_date = st.target_date.clone();
         current.bucket_id = current.target_date.clone();
-        // Make the carry due once, then withhold it so the next one-call run
-        // must spend its budget on the current coordinate, regardless of load.
+        // Even due carry must yield the one-call allowance to current work.
+        // The next run then retries carry without resending the completed leg.
         st.isolated
             .get_mut(&key(&leg(0)))
             .unwrap()
@@ -2390,13 +2465,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(st.next_leg, 0);
-        assert_backoff(&st, 2, 2);
-        st.isolated
-            .get_mut(&key(&leg(0)))
-            .unwrap()
-            .state
-            .next_retry_at = Some("2099-01-01T00:00:00Z".into());
+        assert_eq!(st.next_leg, 1);
+        assert_eq!(st.isolated[&key(&leg(0))].busy_retry_count, 1);
+        assert_eq!(executor.calls.last().unwrap().0, "C01");
         run(
             &root,
             &mut st,
@@ -2409,29 +2480,32 @@ mod tests {
         .unwrap();
         assert_eq!(st.next_leg, 1, "C01 must run despite repeated C00 Busy");
         assert!(executor.calls.iter().any(|call| call.0 == "C01"));
-        assert_eq!(st.isolated.get(&key(&leg(0))).unwrap().busy_retry_count, 2);
+        assert_backoff(&st, 2, 2);
+        st.isolated
+            .get_mut(&key(&leg(0)))
+            .unwrap()
+            .state
+            .next_retry_at = Some("2099-01-01T00:00:00Z".into());
         // Remaining backoff samples inject admission contention, not fake
         // provider sends that exhaust the finite LS/KIS attempt allowance.
         let sent_before_admission_wait = executor.calls.len();
         let carry = leg(0);
         let retry_policy = policy();
         for count in 3..=12 {
+            // Keep contention until admission actually finishes. A fixed
+            // release timer can win under load and turn this into a no-op.
             let guard = _owner.parse.lock().unwrap();
             let mut budget = RunBudget::new(1);
-            let (result, ()) = tokio::join!(
-                one(
-                    &root,
-                    &mut st,
-                    &carry,
-                    &mut executor,
-                    &mut budget,
-                    &retry_policy
-                ),
-                async move {
-                    tokio::time::sleep(StdDuration::from_millis(650)).await;
-                    drop(guard);
-                }
-            );
+            let result = one(
+                &root,
+                &mut st,
+                &carry,
+                &mut executor,
+                &mut budget,
+                &retry_policy,
+            )
+            .await;
+            drop(guard);
             assert_eq!(result.unwrap(), Disposition::Settled(false));
             assert_eq!((budget.used, budget.remaining), (0, 1));
             assert_eq!(executor.calls.len(), sent_before_admission_wait);
@@ -2840,7 +2914,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(executor.calls.len(), 4);
+        assert_eq!(executor.calls.len(), 2);
         assert!(executor.calls.iter().all(|(_, p)| *p == Provider::Ls));
         assert!(st
             .isolated
@@ -2935,7 +3009,7 @@ mod tests {
                 .iter()
                 .map(|(s, _)| s.as_str())
                 .collect::<Vec<_>>(),
-            ["C00", "C02"]
+            ["C02", "C00"]
         );
         assert_eq!(st.cursor, "C02");
         assert_eq!(st.unresolved_count, 0);
