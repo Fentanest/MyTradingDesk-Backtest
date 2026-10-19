@@ -1,4 +1,5 @@
 //! CAL-0k: bounded futures, coordinate journals before batched snapshots.
+//! Retry waits release workers; fresh coordinates lead within the D barrier.
 //! No detached task can outlive the campaign gate. Recovery projects only the
 //! contiguous settled prefix; completion beyond a hole remains authoritative.
 use super::*;
@@ -6,7 +7,7 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use incremental::{Executor, Isolation, Policy};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{LazyLock, Mutex},
 };
 
@@ -392,6 +393,7 @@ pub(super) async fn run<E: Executor>(
     template.errors = 0;
     let mut workers = FuturesUnordered::new();
     let mut next = st.next_leg;
+    let mut retry_wait = VecDeque::<usize>::new();
     let mut ticket = None;
     let mut daily_barrier_passed = false;
     let mut failure = None;
@@ -400,25 +402,54 @@ pub(super) async fn run<E: Executor>(
     loop {
         let stopped = !shared.lock().unwrap().stopped_because.is_empty()
             || !policy.permits(std::time::Duration::ZERO);
-        while !stopped && workers.len() < collection_gate::cap() && next < legs.len() {
+        while !stopped
+            && workers.len() < collection_gate::cap()
+            && (next < legs.len() || !retry_wait.is_empty())
+        {
             if limited && available == 0 {
                 if workers.is_empty() {
                     shared.lock().unwrap().stopped_because = "runaway_guard".into();
                 }
                 break;
             }
-            let leg = incremental::normalized_legacy_leg(st, &legs[next]);
+            // Fresh coordinates lead. Pending D retries still belong to the
+            // D barrier, so minute work cannot overtake them.
+            let at_daily_barrier =
+                next < legs.len() && legs[next].period != "D" && !daily_barrier_passed;
+            if at_daily_barrier && workers.is_empty() && retry_wait.is_empty() {
+                daily_barrier_passed = true;
+            }
+            let fresh = next < legs.len() && (!at_daily_barrier || daily_barrier_passed);
+            let retry_position = if fresh {
+                None
+            } else {
+                let state = shared.lock().unwrap();
+                retry_wait.iter().position(|index| {
+                    let leg = incremental::normalized_legacy_leg(st, &legs[*index]);
+                    state
+                        .isolated
+                        .get(&incremental::key(&leg))
+                        .and_then(|item| item.state.next_retry_at.as_deref())
+                        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                        .is_none_or(|at| at <= Utc::now())
+                })
+            };
+            let index = if fresh {
+                next
+            } else if let Some(position) = retry_position {
+                retry_wait[position]
+            } else {
+                break;
+            };
+            let leg = incremental::normalized_legacy_leg(st, &legs[index]);
             let id = incremental::key(&leg);
             if shared.lock().unwrap().journal.settled.contains_key(&id) {
-                next += 1;
-                continue;
-            }
-            // D barrier: even a quick final D may not let minutes overtake an earlier slow D.
-            if leg.period != "D" && !daily_barrier_passed {
-                if !workers.is_empty() {
-                    break;
+                if fresh {
+                    next += 1;
+                } else {
+                    retry_wait.remove(retry_position.unwrap());
                 }
-                daily_barrier_passed = true;
+                continue;
             }
             let coordinate = collection_gate::coordinate(root, &leg);
             let Ok(guard) = coordinate.try_lock_owned() else {
@@ -478,6 +509,7 @@ pub(super) async fn run<E: Executor>(
                 }))
                 .await;
                 (
+                    index,
                     result,
                     if limited {
                         local_budget.remaining.max(0)
@@ -487,15 +519,22 @@ pub(super) async fn run<E: Executor>(
                 )
             });
             update_metrics::inflight(workers.len());
-            next += 1;
+            if fresh {
+                next += 1;
+            } else {
+                retry_wait.remove(retry_position.unwrap());
+            }
         }
-        if workers.is_empty() && (stopped || next == legs.len()) {
+        if workers.is_empty() && (stopped || (next == legs.len() && retry_wait.is_empty())) {
             break;
         }
         tokio::select! {
             result = workers.next(), if !workers.is_empty() => {
-                if let Some((result, unused)) = result {
+                if let Some((index, result, unused)) = result {
                     available += unused;
+                    if matches!(result, Ok(incremental::Disposition::RetryWait)) {
+                        retry_wait.push_back(index);
+                    }
                     if let Err(e) = result {
                         shared.lock().unwrap().stopped_because = "worker_failed".into();
                         failure = Some(e);

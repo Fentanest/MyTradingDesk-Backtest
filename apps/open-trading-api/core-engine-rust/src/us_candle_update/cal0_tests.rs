@@ -66,7 +66,7 @@ fn cal0_candidate_time_models_are_not_an_operational_cause_verdict() {
 }
 
 #[tokio::test]
-async fn cal0_actual_serial_retry_and_fallback_are_timed_without_state_changes() {
+async fn cal0_actual_deterministic_isolation_is_timed_without_backoff() {
     let root = root("cal0-backoff");
     let _owner = crate::series_ledger_store::test_owner(&root);
     let mut st = state();
@@ -89,15 +89,15 @@ async fn cal0_actual_serial_retry_and_fallback_are_timed_without_state_changes()
     ))
     .await;
     result.unwrap();
-    // Two deterministic LS failures + one KIS failure, then a later LS success.
+    // One explicit deterministic LS rejection, then a later LS success; no KIS send.
     assert_eq!(
         fixture.calls.iter().map(|(_, p)| *p).collect::<Vec<_>>(),
-        [Provider::Ls, Provider::Ls, Provider::Ls]
+        [Provider::Ls, Provider::Ls]
     );
-    assert_eq!((metrics.ls_executions, metrics.kis_executions), (3, 0));
-    assert_eq!(metrics.updater_error_nonpositive_price, 2);
-    assert_eq!(metrics.retry_after_absent, 2);
-    assert!(metrics.backoff_ms >= 15, "{metrics:?}");
+    assert_eq!((metrics.ls_executions, metrics.kis_executions), (2, 0));
+    assert_eq!(metrics.updater_error_nonpositive_price, 1);
+    assert_eq!(metrics.retry_after_absent, 1);
+    assert_eq!(metrics.backoff_ms, 0, "{metrics:?}");
     assert!(metrics.elapsed_ms >= metrics.backoff_ms);
     assert_eq!((st.next_leg, st.done, st.unresolved_count), (2, 1, 1));
     assert!(st.execution_settled && !st.resume_pending && !st.coverage_complete);
