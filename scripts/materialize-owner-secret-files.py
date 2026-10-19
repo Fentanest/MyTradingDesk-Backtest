@@ -62,7 +62,8 @@ def atomic_write_secret(path: Path, value: str) -> bool:
             raise SystemExit(f"refusing non-regular credential target: {path}")
         if stat.S_IMODE(existing.st_mode) != 0o600:
             raise SystemExit(f"existing credential file mode must be 0600: {path}")
-        return False
+        if path.read_bytes() == value.encode("utf-8"):
+            return False
     temporary = path.with_name(f".{path.name}.tmp-{os.getpid()}")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(temporary, flags, 0o600)
@@ -80,6 +81,8 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--env-file", type=Path, default=Path(".env"))
     parser.add_argument("--secrets-root", type=Path, default=Path("data/secrets"))
+    parser.add_argument("--changed-services", action="store_true",
+                        help="print only changed service names, one per line")
     args = parser.parse_args()
     values = parse_env(args.env_file)
     counts: dict[str, int] = {}
@@ -97,7 +100,12 @@ def main() -> int:
     summary = ", ".join(
         f"{service}={count}" for service, count in sorted(counts.items())
     )
-    print(f"materialized credential files (values suppressed): {summary}")
+    if args.changed_services:
+        for service, count in sorted(counts.items()):
+            if count:
+                print(service)
+    else:
+        print(f"materialized credential files (values suppressed): {summary}")
     return 0
 
 

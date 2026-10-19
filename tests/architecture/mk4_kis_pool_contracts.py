@@ -8,6 +8,42 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 
+def test_materializer_reports_only_changed_services_and_preserves_empty_keys(tmp_path, monkeypatch, capsys):
+    spec = importlib.util.spec_from_file_location("deploy_materializer", ROOT / "scripts/materialize-owner-secret-files.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    operator = tmp_path / ".env"
+    secrets = tmp_path / "secrets"
+    monkeypatch.setattr("sys.argv", ["materializer", "--env-file", str(operator),
+                                   "--secrets-root", str(secrets), "--changed-services"])
+    operator.write_text("KIS_PROD_APP_1=synthetic-kis-old\nLS_PROD_SEC_3=synthetic-ls\n")
+    assert module.main() == 0
+    assert capsys.readouterr().out == "api-gateway\nls-coordinator\n"
+    gateway = secrets / "api-gateway/kis-prod-app-1"
+    coordinator = secrets / "ls-coordinator/credentials/ls-prod-sec-3"
+    original_stats = [(path.stat().st_ino, path.stat().st_mtime_ns)
+                      for path in (gateway, coordinator)]
+
+    assert module.main() == 0
+    assert capsys.readouterr().out == ""
+    assert [(path.stat().st_ino, path.stat().st_mtime_ns)
+            for path in (gateway, coordinator)] == original_stats
+
+    operator.write_text('KIS_PROD_APP_1=synthetic-kis-new\nLS_PROD_SEC_3=""\n')
+    assert module.main() == 0
+    assert capsys.readouterr().out == "api-gateway\n"
+    assert gateway.read_text() == "synthetic-kis-new"
+    assert gateway.stat().st_ino != original_stats[0][0]
+    assert gateway.stat().st_mode & 0o777 == 0o600
+    assert coordinator.read_text() == "synthetic-ls"
+    assert (coordinator.stat().st_ino, coordinator.stat().st_mtime_ns) == original_stats[1]
+
+    operator.write_text("KIS_PROD_APP_1=\n")
+    assert module.main() == 0
+    assert capsys.readouterr().out == ""
+    assert gateway.read_text() == "synthetic-kis-new"
+    assert coordinator.read_text() == "synthetic-ls"
+
 def test_mk4_owner_materializer_and_shared_mounts(tmp_path, monkeypatch, capsys):
     spec = importlib.util.spec_from_file_location("mk4_materializer", ROOT / "scripts/materialize-owner-secret-files.py")
     module = importlib.util.module_from_spec(spec)

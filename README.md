@@ -182,16 +182,15 @@ cp .env.example .env
 
 ### 2-1. 키를 서비스에 넣기(최초·추가·교체 공통)
 
-`.env` 의 키는 컨테이너에 그대로 넘기지 않고, 다음 명령이 서비스별 비밀 파일로 옮깁니다(값은 출력하지 않음, 권한 0600).
+`.env` 에 수집 키를 넣고 다음 배포 명령 한 번을 실행합니다.
 
 ```bash
-./scripts/init-dev-env.sh          # 처음 설치 — 아래 materializer 까지 함께 실행
-python3 scripts/materialize-owner-secret-files.py   # 키를 추가·교체했을 때
+bash scripts/deploy-compose.sh
 ```
 
 - 옮겨지는 곳: 한투 `data/secrets/api-gateway/kis-prod-{app,sec}-N`, LS `data/secrets/ls-coordinator/credentials/ls-prod-{app,sec}-N`.
-- 비밀 파일은 기동할 때만 읽으므로, 옮긴 뒤 두 서비스를 다시 만들어야 합니다(파일만 바뀌면 일반 배포는 컨테이너를 다시 만들지 않음): `docker compose up -d --force-recreate api-gateway ls-coordinator`. 수집 갱신 시각(국장 16:10·20:30, 미장 05:00~09:00)은 피합니다.
-- 옮긴 뒤 `.env` 의 키 값은 지워도 됩니다(파일이 정본). 남겨 두면 다음 materializer 실행 때 같은 값으로 다시 씁니다.
+- 배포가 키를 서비스별 비밀 파일로 옮기고(값 출력 없음, 권한 0600), 키 파일이 바뀐 서비스만 강제로 다시 만듭니다. 수집 갱신 시각(국장 16:10·20:30, 미장 05:00~09:00)은 피합니다.
+- `.env` 에 키가 없거나 값이 비어 있으면 기존 비밀 파일을 보존합니다. 같은 값이면 파일을 다시 쓰지 않고, 새 값이면 교체합니다. 옮긴 뒤 `.env` 의 키 값은 지워도 됩니다(파일이 정본).
 
 ### 3. 개발 환경 초기화
 
