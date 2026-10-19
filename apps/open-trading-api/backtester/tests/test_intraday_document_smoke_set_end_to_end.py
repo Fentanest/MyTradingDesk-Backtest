@@ -13,8 +13,7 @@ DOCUMENT_PATH = (
 )
 TEMPLATES_DIR = REPO_ROOT / "apps/open-trading-api/backtester/templates_experimental"
 SUMMARY_PATH = (
-    REPO_ROOT
-    / "apps/open-trading-api/backtester/validation/reports/20260606T_doc_core_execute_r2/summary.json"
+    Path(__file__).resolve().parent / "fixtures/intraday-document/20260606T_doc_core_execute_r2/summary.json"
 )
 
 DOCUMENT_REQUIRED_SMOKE_SET = {

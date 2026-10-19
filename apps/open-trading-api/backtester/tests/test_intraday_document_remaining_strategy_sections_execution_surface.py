@@ -8,7 +8,7 @@ DOC_PATH = REPO_ROOT / "docs/implementation-plan-20260605-intraday-strategy-watc
 MA20_TEMPLATE_PATH = REPO_ROOT / "apps/open-trading-api/backtester/templates_experimental/ma20_stoch_pullback_15m.kis.yaml"
 ORB_TEMPLATE_PATH = REPO_ROOT / "apps/open-trading-api/backtester/templates_experimental/orb_supercycle_trail_15m.kis.yaml"
 MATRIX_PATH = REPO_ROOT / "apps/open-trading-api/backtester/validation/intraday_preset_matrix.json"
-SUMMARY_PATH = REPO_ROOT / "apps/open-trading-api/backtester/validation/reports/20260606T_doc_core_execute_r2/summary.json"
+SUMMARY_PATH = Path(__file__).resolve().parent / "fixtures/intraday-document/20260606T_doc_core_execute_r2/summary.json"
 
 
 def _read(path: Path) -> str:

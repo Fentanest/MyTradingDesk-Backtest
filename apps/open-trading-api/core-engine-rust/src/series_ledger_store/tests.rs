@@ -111,7 +111,8 @@ fn resolver() -> IdentityResolver {
     Arc::new(crate::data_integrity_ledger::series_identity_for_store_ref)
 }
 fn owner(t: &Temp) -> Arc<StoreHandle> {
-    StoreHandle::open_owner(t.path(), &Caps::default(), resolver()).unwrap()
+    StoreHandle::open_owner(t.path(), &Caps::default(), resolver())
+        .unwrap_or_else(|error| panic!("open_owner root={}: {error:?}", t.path().display()))
 }
 fn write(path: impl AsRef<Path>, bytes: &[u8]) {
     let p = path.as_ref();

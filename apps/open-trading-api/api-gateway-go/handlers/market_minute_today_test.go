@@ -227,7 +227,7 @@ func TestN13U11TodayQueryContract(t *testing.T) {
 	}
 }
 func TestN13U11Retained3mResponsesShowDateAndLimitDefect(t *testing.T) {
-	root := filepath.Join("..", "..", "..", "..", "docs", "jobs", "archive", "n13-rebuttal-20260907", "u11-raw")
+	root := filepath.Join("testdata", "n13-u11-raw")
 	for _, session := range []string{"J", "NX", "UN"} {
 		pair := map[int][]minuteOutCandle{}
 		todayCount := map[int]int{}

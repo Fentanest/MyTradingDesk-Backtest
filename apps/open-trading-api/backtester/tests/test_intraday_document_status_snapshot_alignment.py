@@ -10,10 +10,7 @@ DOC_PATH = (
 )
 VALIDATION_ROOT = Path(__file__).resolve().parents[1] / "validation"
 SUMMARY_PATH = (
-    VALIDATION_ROOT
-    / "reports"
-    / "20260606T_doc_core_execute_r2"
-    / "summary.json"
+    Path(__file__).resolve().parent / "fixtures/intraday-document/20260606T_doc_core_execute_r2/summary.json"
 )
 BASELINE_PATH = VALIDATION_ROOT / "baselines" / "20260606T_doc_core_execute_r2.json"
 COMPARISON_PATH = (
