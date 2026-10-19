@@ -182,16 +182,18 @@ cp .env.example .env
 
 ### 2-1. 키를 서비스에 넣기(최초·추가·교체 공통)
 
-`.env` 의 키는 컨테이너에 그대로 넘기지 않고, 다음 명령이 서비스별 비밀 파일로 옮깁니다(값은 출력하지 않음, 권한 0600).
+`.env` 에 수집 키를 넣고 다음 배포 명령 한 번을 실행합니다.
 
 ```bash
-./scripts/init-dev-env.sh          # 처음 설치 — 아래 materializer 까지 함께 실행
-python3 scripts/materialize-owner-secret-files.py   # 키를 추가·교체했을 때
+bash scripts/deploy-compose.sh
 ```
 
 - 옮겨지는 곳: 한투 `data/secrets/api-gateway/kis-prod-{app,sec}-N`, LS `data/secrets/ls-coordinator/credentials/ls-prod-{app,sec}-N`.
-- 비밀 파일은 기동할 때만 읽으므로, 옮긴 뒤 두 서비스를 다시 만들어야 합니다(파일만 바뀌면 일반 배포는 컨테이너를 다시 만들지 않음): `docker compose up -d --force-recreate api-gateway ls-coordinator`. 수집 갱신 시각(국장 16:10·20:30, 미장 05:00~09:00)은 피합니다.
-- 옮긴 뒤 `.env` 의 키 값은 지워도 됩니다(파일이 정본). 남겨 두면 다음 materializer 실행 때 같은 값으로 다시 씁니다.
+- 배포가 키를 서비스별 비밀 파일로 옮기고(값 출력 없음, 권한 0600), 파일 메타데이터 지문을 Compose에 전달해 키 파일이 바뀐 서비스를 의존 서비스 준비 순서에 맞춰 다시 만듭니다. 중간 실패 뒤 같은 명령을 재시도해도 반영됩니다. 수집 갱신 시각(국장 16:10·20:30, 미장 05:00~09:00)은 피합니다.
+- `.env` 에 키가 없거나 값이 비어 있으면 기존 비밀 파일을 보존합니다. 같은 값이면 파일을 다시 쓰지 않고, 새 값이면 교체합니다. 옮긴 뒤 `.env` 의 키 값은 지워도 됩니다(파일이 정본).
+- 따옴표 없는 값의 공백 뒤 `#`는 주석으로 처리합니다. 값에 `$`가 있으면 보간하지 않고 오류로 중단하므로 키는 보간 없는 실제 값으로 넣습니다.
+- 첫 배포에서는 지문 라벨 도입으로 대상 서비스(api-gateway·ls-coordinator)가 한 번 다시 만들어집니다.
+- `deploy-compose.sh`를 거치지 않고 `docker compose up`을 실행하면 지문이 기본값 `unmaterialized`로 바뀌어 대상 서비스가 다시 만들어지고, materializer는 실행되지 않습니다. 기동은 `bash scripts/deploy-compose.sh`로 합니다.
 
 ### 3. 개발 환경 초기화
 

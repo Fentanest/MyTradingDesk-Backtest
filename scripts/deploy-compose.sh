@@ -287,11 +287,18 @@ case "${MODE}" in
     build_args=(build)
     [[ "${NO_CACHE_REQUESTED}" == "0" ]] || build_args+=(--no-cache)
     compose "${build_args[@]}" "${BUILD_SERVICES[@]}"
+    python3 scripts/materialize-owner-secret-files.py
+    # 파일 값 대신 메타데이터 지문을 Compose 설정에 넣는다. 이전 시도가 파일
+    # 교체 후 실패했어도 실행 중 컨테이너와 라벨이 다르면 up이 재생성한다.
+    API_GATEWAY_SECRET_FILES_FINGERPRINT="$(python3 scripts/secret-files-fingerprint.py data/secrets/api-gateway)"
+    LS_COORDINATOR_SECRET_FILES_FINGERPRINT="$(python3 scripts/secret-files-fingerprint.py data/secrets/ls-coordinator/credentials)"
+    export API_GATEWAY_SECRET_FILES_FINGERPRINT LS_COORDINATOR_SECRET_FILES_FINGERPRINT
     # core 자동 승격이 재시작된 coordinator의 구 firewall identity를 보지
     # 않도록 coordinator를 먼저 교체한다. core도 먼저 시작하여 host refresh가
     # 필요로 하는 source identity를 콜드 기동에서도 제공한다.
     compose up -d --no-deps ls-coordinator core-engine
     wait_for_coordinator_firewall_ready
+    # gateway 재생성은 Compose의 coordinator/core/lean healthy 의존을 따른다.
     compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-600}"
     verify_images
     verify_running_containers
