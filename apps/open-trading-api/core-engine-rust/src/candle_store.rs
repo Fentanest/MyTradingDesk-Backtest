@@ -4801,6 +4801,7 @@ fn record_venue_calendar_waits(
     Ok(())
 }
 
+#[cfg(test)]
 async fn run_update_with_executor<E: UpdateExecutor>(
     data_root: &str,
     requested_venues: Vec<String>,
