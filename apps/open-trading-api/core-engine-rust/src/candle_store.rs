@@ -5906,10 +5906,12 @@ fn spawn_scheduled_update(
         let result =
             run_update_tracked(&state, vec![venue.clone()], periods.clone(), throttle_ms, &mut admitted)
                 .await;
-        // An admitted run that lost its durable state (None) is not replayed,
-        // as before. A drained, other-venue or narrower resumed campaign is.
+        // Only a returned, admitted result that is not drained, is this venue's
+        // and covers the scheduled periods finishes the fire. An error (None)
+        // is retried by the next poll, bounded by the 300 s cadence and the
+        // venue's next fire time.
         let finished = admitted
-            && result.as_ref().map_or(true, |progress| {
+            && result.as_ref().is_some_and(|progress| {
                 progress.stopped_because != "collectors_paused"
                     && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(&venue))
                     && periods.iter().all(|period| progress.periods.contains(period))

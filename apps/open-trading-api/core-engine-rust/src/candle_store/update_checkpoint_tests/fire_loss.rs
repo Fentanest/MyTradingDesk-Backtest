@@ -176,6 +176,31 @@ async fn fire_loss_nxt_starts_after_krx_holds_gate_past_midnight() {
 }
 
 #[tokio::test]
+async fn fire_loss_admitted_run_with_save_failure_is_retried() {
+    let _serial = serial();
+    let root = temp_data_root("fire-loss-save-error");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    // A read-only checkpoint directory makes the admitted run's save fail, so
+    // the run returns an error after admission.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = update_progress_path(&root).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    gate_released().await;
+    assert!(tick(&state, at(16, 10)));
+    gate_released().await;
+    assert_eq!(saved(&root), None);
+    assert!(!scheduled_done(&root, "krx", today()), "error leaves no done marker");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(tick(&state, at(16, 15)));
+    gate_released().await;
+    assert_eq!(current_update_progress(&root).periods, scheduled_periods());
+    assert!(scheduled_done(&root, "krx", today()));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
 async fn fire_loss_manual_d_only_run_leaves_no_done_marker() {
     let _serial = serial();
     let root = temp_data_root("fire-loss-manual");
