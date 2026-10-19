@@ -102,6 +102,23 @@ static PROGRESS: Mutex<Option<BackfillProgress>> = Mutex::new(None);
 /// from [`RUNNING`]: a deep backfill must never starve the daily updater again,
 /// while two daily/manual update runs must not race one resume cursor.
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
+/// KR-FIRE-LOSS: (data root, venue) -> KST fire date whose scheduled update
+/// finished. Only the scheduled run writes it, after admission, when it ended
+/// with any stop but collectors_paused and covered the full scheduled periods.
+/// Manual or narrower runs never touch it. Not an execution lock.
+static SCHEDULED_DONE: Mutex<BTreeMap<(String, String), NaiveDate>> = Mutex::new(BTreeMap::new());
+#[cfg(test)]
+static UPDATE_GATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn scheduled_done(data_root: &str, venue: &str, date: NaiveDate) -> bool {
+    let key = (data_root.to_string(), normalize_venue(venue).to_string());
+    SCHEDULED_DONE.lock().unwrap().get(&key) == Some(&date)
+}
+
+fn mark_scheduled_done(data_root: &str, venue: &str, date: NaiveDate) {
+    let key = (data_root.to_string(), normalize_venue(venue).to_string());
+    SCHEDULED_DONE.lock().unwrap().insert(key, date);
+}
 
 /// Full coordinate states replace sparse failures in MK-2. Keep direct readers
 /// bounded while admitting the largest existing all-period KR campaigns.
@@ -4793,6 +4810,32 @@ async fn run_update_with_executor<E: UpdateExecutor>(
     timing: UpdateTiming,
     executor: &mut E,
 ) -> Result<UpdateProgress> {
+    let mut admitted = false;
+    run_update_admitted(
+        data_root,
+        requested_venues,
+        requested_periods,
+        requested_throttle_ms,
+        now,
+        timing,
+        executor,
+        &mut admitted,
+    )
+    .await
+}
+
+/// `admitted` turns true only once collector and ledger admission both passed.
+#[allow(clippy::too_many_arguments)]
+async fn run_update_admitted<E: UpdateExecutor>(
+    data_root: &str,
+    requested_venues: Vec<String>,
+    requested_periods: Vec<String>,
+    requested_throttle_ms: u64,
+    now: chrono::DateTime<Utc>,
+    timing: UpdateTiming,
+    executor: &mut E,
+    admitted: &mut bool,
+) -> Result<UpdateProgress> {
     let _maintenance_writer = collection_gate::collector(data_root)?;
     let _ledger_permit = match runtime_write_after_contention(data_root).await {
         Ok(permit) => permit,
@@ -4804,13 +4847,22 @@ async fn run_update_with_executor<E: UpdateExecutor>(
         }
         Err(error) => return Err(error.into()),
     };
+    *admitted = true;
     let previous = parallel_update::load(data_root)?;
     let previous_wait = previous.calendar_wait.clone();
     let previous_daily_coverage = previous.daily_coverage.clone();
     let previous_period_exhausted = previous.period_exhausted.clone();
+    let kst = crate::util::kst_offset();
+    let today = now.with_timezone(&kst).format("%Y-%m-%d").to_string();
     // Only a process-interrupted running campaign resumes. A settled campaign with
     // coverage gaps starts a fresh campaign so one bad key never pins the universe.
-    let resuming = previous.running;
+    // KR-FIRE-LOSS: a collector drain interrupts like a process stop, so a same-day
+    // trigger for the same venues resumes it. Other stops (window_exceeded,
+    // provider_breaker, ...) keep starting fresh.
+    let resuming = previous.running
+        || (previous.stopped_because == "collectors_paused"
+            && previous.target_date == today
+            && previous.venues == requested_venues);
     let venues = if resuming && !previous.venues.is_empty() {
         previous.venues.clone()
     } else {
@@ -4826,11 +4878,10 @@ async fn run_update_with_executor<E: UpdateExecutor>(
     } else {
         requested_throttle_ms
     };
-    let kst = crate::util::kst_offset();
     let target_date = if resuming && !previous.target_date.is_empty() {
         previous.target_date.clone()
     } else {
-        now.with_timezone(&kst).format("%Y-%m-%d").to_string()
+        today
     };
     let mut progress = if resuming {
         previous
@@ -5399,14 +5450,32 @@ async fn run_update(
     requested_periods: Vec<String>,
     requested_throttle_ms: u64,
 ) {
+    let mut admitted = false;
+    run_update_tracked(
+        &state,
+        requested_venues,
+        requested_periods,
+        requested_throttle_ms,
+        &mut admitted,
+    )
+    .await;
+}
+
+async fn run_update_tracked(
+    state: &Arc<EngineState>,
+    requested_venues: Vec<String>,
+    requested_periods: Vec<String>,
+    requested_throttle_ms: u64,
+    admitted: &mut bool,
+) -> Option<UpdateProgress> {
     let venues_for_timing = requested_venues.clone();
     let timing = UpdateTiming::production(&venues_for_timing, requested_throttle_ms);
     let mut executor = ProductionUpdateExecutor {
-        state: &state,
+        state,
         allow_rebase: true,
         max_physical_attempts: None,
     };
-    if let Err(error) = run_update_with_executor(
+    match run_update_admitted(
         &state.data_root,
         requested_venues,
         requested_periods,
@@ -5414,12 +5483,17 @@ async fn run_update(
         Utc::now(),
         timing,
         &mut executor,
+        admitted,
     )
     .await
     {
-        tracing::error!(
-            "candle daily update aborted because durable state could not be preserved: {error:#}"
-        );
+        Ok(progress) => Some(progress),
+        Err(error) => {
+            tracing::error!(
+                "candle daily update aborted because durable state could not be preserved: {error:#}"
+            );
+            None
+        }
     }
 }
 
@@ -5740,40 +5814,119 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         }
         let state = state.clone();
         tokio::spawn(async move {
+            let now_kst = || Utc::now().with_timezone(&crate::util::kst_offset()).naive_local();
+            let mut wait_for_fire = true;
             loop {
-                tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(hh, mm)).await;
+                if wait_for_fire {
+                    tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(hh, mm)).await;
+                }
                 // Closed dates must still evaluate W/M/Y through N2.
                 let periods = scheduled_periods();
-                // spawn_update no longer consults the backfill RUNNING lock, so it
-                // starts immediately even while a (possibly multi-day or hung)
-                // backfill runs — the two serialize per-file inside merge_write.
-                // The retry below is defensive only: should spawning ever fail
-                // again, keep retrying every 10 min WITHOUT a give-up bound — the
-                // old "72 attempts then break" permanently dropped the whole day,
-                // and two starved weeks of that froze the krx stores at 07-10. The
-                // day is never silently abandoned; once the update starts, the
-                // outer loop resumes waiting for the next scheduled fire time (the
-                // ~30-day D window re-covers any late start).
-                while !spawn_update(
-                    state.clone(),
-                    vec![venue.clone()],
-                    periods.clone(),
+                // KR-FIRE-LOSS: a task start is not completion. Until this venue's
+                // next fire time, each poll starts the scheduled run unless it
+                // already finished for this fire date or collectors are drained;
+                // a start after midnight computes its target at run time (catch-up),
+                // and a long run of the other venue only delays it (07-10 lesson).
+                // spawn_update no longer consults the backfill RUNNING lock, so a
+                // backfill does not block it (per-file locks inside merge_write).
+                let fire_date = now_kst().date();
+                while scheduled_fire_tick(
+                    &state,
+                    &venue,
+                    &periods,
                     throttle_ms,
+                    fire_date,
+                    now_kst(),
+                    (hh, mm),
                 ) {
-                    tracing::warn!(
-                        "candle daily update for {venue} did not start; retrying in 10 min"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(SCHEDULED_RETRY_POLL_SECS))
+                        .await;
                 }
+                // Past the next fire time, that fire takes over right away.
+                wait_for_fire = now_kst() < next_fire_after(fire_date, (hh, mm));
             }
         });
     }
+}
+
+/// Poll cadence of an unfinished scheduled fire (not a setting).
+const SCHEDULED_RETRY_POLL_SECS: u64 = 300;
+
+/// The venue's next scheduled fire after `fire_date`'s fire (KST).
+fn next_fire_after(fire_date: NaiveDate, (hh, mm): (u32, u32)) -> chrono::NaiveDateTime {
+    (fire_date + Duration::days(1))
+        .and_hms_opt(hh, mm, 0)
+        .expect("valid fire time")
+}
+
+/// One scheduler poll for the fire of `fire_date` at `fire_hm` KST. Returns false
+/// (stop polling) once that fire's scheduled update finished or the venue's next
+/// fire time arrived; from then on nothing starts for it and the next fire owns it.
+fn scheduled_fire_tick(
+    state: &Arc<EngineState>,
+    venue: &str,
+    periods: &[String],
+    throttle_ms: u64,
+    fire_date: NaiveDate,
+    now_kst: chrono::NaiveDateTime,
+    fire_hm: (u32, u32),
+) -> bool {
+    if scheduled_done(&state.data_root, venue, fire_date) {
+        return false;
+    }
+    if now_kst >= next_fire_after(fire_date, fire_hm) {
+        tracing::warn!(
+            "candle daily update for {venue} ({fire_date}) did not finish before its next scheduled fire; that fire takes over"
+        );
+        return false;
+    }
+    if !collection_gate::paused(&state.data_root)
+        && spawn_scheduled_update(state.clone(), venue.to_string(), periods.to_vec(), throttle_ms, fire_date)
+    {
+        tracing::info!("candle daily update for {venue}: scheduled run started");
+    }
+    true
+}
+
+/// The scheduled run. Re-checks the day's marker while UPDATE_RUNNING is held (a
+/// scheduled run that finished after the poll's read makes this exit), and marks
+/// the day done only when this admitted run finished the full scheduled request.
+fn spawn_scheduled_update(
+    state: Arc<EngineState>,
+    venue: String,
+    periods: Vec<String>,
+    throttle_ms: u64,
+    fire_date: NaiveDate,
+) -> bool {
+    crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
+        if scheduled_done(&state.data_root, &venue, fire_date) {
+            return;
+        }
+        let mut admitted = false;
+        let result =
+            run_update_tracked(&state, vec![venue.clone()], periods.clone(), throttle_ms, &mut admitted)
+                .await;
+        // Only a returned, admitted result that is not drained, is this venue's
+        // and covers the scheduled periods finishes the fire. An error (None)
+        // is retried by the next poll, bounded by the 300 s cadence and the
+        // venue's next fire time.
+        let finished = admitted
+            && result.as_ref().is_some_and(|progress| {
+                progress.stopped_because != "collectors_paused"
+                    && progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(&venue))
+                    && periods.iter().all(|period| progress.periods.contains(period))
+            });
+        if finished {
+            mark_scheduled_done(&state.data_root, &venue, fire_date);
+        }
+    })
 }
 
 #[cfg(test)]
 mod update_checkpoint_tests {
     mod cal0c_target;
     mod cal0h_periods;
+    mod fire_loss;
     mod halt1;
     mod kh1;
     mod mk2;
@@ -6587,6 +6740,7 @@ mod update_checkpoint_tests {
 
     #[tokio::test]
     async fn calendar_retry_spawn_gate_persists_only_accepted_attempt() {
+        let _serial = UPDATE_GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = temp_data_root("retry-spawn-gate");
         let state = fixture_engine(&root, None);
         let date = "2026-09-04";
