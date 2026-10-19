@@ -8,9 +8,12 @@
 from __future__ import annotations
 
 import csv
+import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -132,6 +135,101 @@ def test_deploy_stages_coordinator_until_current_firewall_identity_is_ready():
         assert services[service]["labels"]["com.mytradingdesk.secret-files-fingerprint"] == "${" + variable + ":-unmaterialized}"
     for dependency in ("ls-coordinator", "core-engine", "lean-backtester"):
         assert services["api-gateway"]["depends_on"][dependency]["condition"] == "service_healthy"
+
+
+def _deploy_fixture(tmp_path, *, fail_first=False):
+    """Run the real deploy branch in a synthetic repository; never invoke Docker."""
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    for name in ("deploy-compose.sh", "materialize-owner-secret-files.py",
+                 "secret-files-fingerprint.py", "source-build-images.tsv"):
+        shutil.copy2(ROOT / "scripts" / name, scripts / name)
+    (tmp_path / ".env").write_text(
+        "KIS_PROD_APP_1=synthetic-kis\nLS_PROD_APP_1=synthetic-ls\n")
+    config = {"services": {
+        name: {"image": service["image"], "build": {"args": {"VCS_REF": "fixture-revision"}}}
+        for name, service in _load_compose()["services"].items() if "build" in service
+    }}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text(
+        '#!/bin/sh\ncase "$1" in rev-parse) echo fixture-revision;; cat-file) exit 0;; *) exit 90;; esac\n')
+    (bin_dir / "docker").write_text(f"#!{sys.executable}\n" + r'''
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == "compose":
+    if "config" in args:
+        print(Path("config.json").read_text())
+    elif "up" in args:
+        record = {"args": args, "fingerprints": [os.environ.get(name) for name in (
+            "API_GATEWAY_SECRET_FILES_FINGERPRINT", "LS_COORDINATOR_SECRET_FILES_FINGERPRINT")]}
+        with Path("calls.jsonl").open("a") as log:
+            log.write(json.dumps(record) + "\n")
+        if Path("fail-first").exists():
+            Path("fail-first").unlink()
+            sys.exit(42)
+    elif "ps" in args:
+        print(args[-1])
+    elif "build" not in args:
+        sys.exit(91)
+elif args[:2] == ["image", "inspect"]:
+    print("fixture-revision")
+elif args[0] == "inspect":
+    print("healthy" if ".State.Health" in args[2] else
+          "running" if ".State.Status" in args[2] else "fixture-revision")
+else:
+    sys.exit(92)
+''')
+    for path in bin_dir.iterdir():
+        path.chmod(0o755)
+    if fail_first:
+        (tmp_path / "fail-first").touch()
+    env = {"PATH": str(bin_dir) + os.pathsep + os.defpath,
+           "TMPDIR": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
+    return scripts, env
+
+
+def _run_fixture_deploy(directory, env):
+    return subprocess.run(["bash", "scripts/deploy-compose.sh"], cwd=directory,
+                          env=env, text=True, capture_output=True, check=False)
+
+
+def _fixture_fingerprints(directory):
+    return [subprocess.check_output(
+        [sys.executable, str(directory / "scripts/secret-files-fingerprint.py"),
+         str(directory / "data/secrets" / owner)], text=True).strip()
+        for owner in ("api-gateway", "ls-coordinator/credentials")]
+
+
+def test_deploy_passes_calculated_fingerprints_to_compose(tmp_path):
+    _, env = _deploy_fixture(tmp_path)
+    result = _run_fixture_deploy(tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    expected = _fixture_fingerprints(tmp_path)
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    assert len(calls) == 2
+    assert all(call["fingerprints"] == expected for call in calls)
+    assert "--no-deps" in calls[0]["args"]
+    assert "--wait" in calls[1]["args"]
+
+
+def test_deploy_retries_with_same_fingerprints_after_partial_failure(tmp_path):
+    _, env = _deploy_fixture(tmp_path, fail_first=True)
+    first = _run_fixture_deploy(tmp_path, env)
+    assert first.returncode == 42, first.stderr
+    expected = _fixture_fingerprints(tmp_path)
+    target = tmp_path / "data/secrets/api-gateway/kis-prod-app-1"
+    before = target.stat()
+    retry = _run_fixture_deploy(tmp_path, env)
+    assert retry.returncode == 0, retry.stderr
+    assert "api-gateway=0, ls-coordinator=0" in retry.stdout
+    assert (target.stat().st_ino, target.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    assert len(calls) == 3
+    assert all(call["fingerprints"] == expected for call in calls)
+    assert "--wait" in calls[-1]["args"]
 
 
 def test_manual_image_build_path_always_passes_the_actual_revision():

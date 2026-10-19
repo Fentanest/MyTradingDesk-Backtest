@@ -90,6 +90,80 @@ def test_materializer_cleans_temporary_file_when_replace_fails(tmp_path, monkeyp
     assert target.read_text() == "synthetic-old"
 
 
+def test_materializer_short_writes_failure_and_retry_preserve_target(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("short_write_materializer", ROOT / "scripts/materialize-owner-secret-files.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    target = tmp_path / "kis-prod-app-1"
+    assert module.atomic_write_secret(target, "synthetic-old")
+    original = target.stat()
+    real_write = module.os.write
+    calls = 0
+    def interrupted_write(fd, data):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_write(fd, data[:2])
+        raise OSError("injected mid-write failure")
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "write", interrupted_write)
+        with pytest.raises(OSError, match="injected mid-write failure"):
+            module.atomic_write_secret(target, "synthetic-new")
+    assert target.read_text() == "synthetic-old"
+    assert (target.stat().st_ino, target.stat().st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
+    assert list(tmp_path.iterdir()) == [target]
+    # A zero-byte write must fail instead of looping forever or replacing the target.
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "write", lambda fd, data: 0)
+        with pytest.raises(OSError, match="no progress"):
+            module.atomic_write_secret(target, "synthetic-new")
+    assert target.read_text() == "synthetic-old"
+    assert list(tmp_path.iterdir()) == [target]
+    # Retry on the same path, still forcing genuine short writes.
+    with monkeypatch.context() as patch:
+        patch.setattr(module.os, "write", lambda fd, data: real_write(fd, data[:2]))
+        assert module.atomic_write_secret(target, "synthetic-new")
+    assert target.read_text() == "synthetic-new"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_materializer_inline_comments_and_interpolation_fail_before_writes(tmp_path, monkeypatch, capsys):
+    spec = importlib.util.spec_from_file_location("env_materializer", ROOT / "scripts/materialize-owner-secret-files.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    operator = tmp_path / ".env"
+    secrets = tmp_path / "secrets"
+    monkeypatch.setattr("sys.argv", ["materializer", "--env-file", str(operator),
+                                   "--secrets-root", str(secrets)])
+    operator.write_text("KIS_PROD_APP_1=synthetic-old\n")
+    assert module.main() == 0
+    target = secrets / "api-gateway/kis-prod-app-1"
+    original = target.stat()
+    operator.write_text('KIS_PROD_APP_1= # preserve $COMMENT\n'
+                        'LS_PROD_APP_1=synthetic-ls # memo\n'
+                        'LS_PROD_SEC_1=synthetic#literal\n'
+                        'KIS_PROD_SEC_1="synthetic # quoted" # memo\n')
+    assert module.main() == 0
+    assert target.read_text() == "synthetic-old"
+    assert (target.stat().st_ino, target.stat().st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
+    assert (secrets / "ls-coordinator/credentials/ls-prod-app-1").read_text() == "synthetic-ls"
+    assert (secrets / "ls-coordinator/credentials/ls-prod-sec-1").read_text() == "synthetic#literal"
+    assert (secrets / "api-gateway/kis-prod-sec-1").read_text() == "synthetic # quoted"
+    before = {path: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+              for path in secrets.rglob("*") if path.is_file()}
+    capsys.readouterr()
+    for interpolation in ("${TOKEN}", "$TOKEN"):
+        operator.write_text(f"KIS_PROD_APP_1=synthetic-new\nLS_PROD_APP_1={interpolation}\n")
+        with pytest.raises(SystemExit, match="interpolation is not supported for LS_PROD_APP_1") as error:
+            module.main()
+        assert interpolation not in str(error.value)
+        assert {path: (path.read_bytes(), path.stat().st_ino, path.stat().st_mtime_ns)
+                for path in secrets.rglob("*") if path.is_file()} == before
+        assert not list(secrets.rglob(".*.tmp-*"))
+        assert not capsys.readouterr().out
+
+
 def test_mk4_owner_materializer_and_shared_mounts(tmp_path, monkeypatch, capsys):
     spec = importlib.util.spec_from_file_location("mk4_materializer", ROOT / "scripts/materialize-owner-secret-files.py")
     module = importlib.util.module_from_spec(spec)

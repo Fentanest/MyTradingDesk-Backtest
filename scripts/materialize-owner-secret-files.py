@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import re
 import stat
 from pathlib import Path
 
@@ -43,11 +44,15 @@ def parse_env(path: Path) -> dict[str, str]:
         key, raw_value = line.split("=", 1)
         key = key.strip()
         value = raw_value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        if value.startswith(("\"", "'")):
             try:
                 value = ast.literal_eval(value)
             except (SyntaxError, ValueError):
                 raise SystemExit(f"invalid quoted value for {key}") from None
+        else:
+            value = re.split(r"\s+#", raw_value, maxsplit=1)[0].strip()
+        if "$" in value:
+            raise SystemExit(f"interpolation is not supported for {key}; use a literal value without '$'")
         values[key] = value
     return values
 
@@ -69,7 +74,12 @@ def atomic_write_secret(path: Path, value: str) -> bool:
     fd = os.open(temporary, flags, 0o600)
     try:
         try:
-            os.write(fd, value.encode("utf-8"))
+            remaining = memoryview(value.encode("utf-8"))
+            while remaining:
+                written = os.write(fd, remaining)
+                if written <= 0:
+                    raise OSError("credential write made no progress")
+                remaining = remaining[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
