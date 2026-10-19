@@ -1,4 +1,4 @@
-//! CALIMP P2: opt-in row proofs. No producer switch and no network I/O.
+//! CALIMP: raw-backed imported and frozen row proofs.
 //! Hash the bundle bytes, then recompute the P1 projection before admission.
 use super::*;
 pub mod producer;
@@ -24,6 +24,15 @@ fn json_file(path: impl AsRef<Path>) -> Result<Value> {
 }
 fn timestamp(v: &Value) -> Result<DateTime<Utc>> {
     Ok(DateTime::parse_from_rfc3339(text(v))?.with_timezone(&Utc))
+}
+// Past means strictly before today in the market's own timezone (A/C).
+fn past(market: &str, day: &str, now: DateTime<Utc>) -> bool {
+    let zone = match market {
+        "kr" => chrono_tz::Asia::Seoul,
+        "us" => chrono_tz::America::New_York,
+        _ => return false,
+    };
+    date(day).is_ok_and(|d| d < now.with_timezone(&zone).date_naive())
 }
 fn is_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -116,8 +125,14 @@ impl Bundle {
             .cloned()
             .unwrap_or(Value::Null)
     }
-    fn gate(&self, venue: &str, year: i32, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
-        let s = self.scope(venue, year);
+    fn gate(
+        &self,
+        market: &str,
+        venue: &str,
+        day: &str,
+        now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>> {
+        let s = self.scope(venue, date(day)?.year());
         if s["validity"] != "valid" || s["included"] != true {
             bail!("import scope held/stale/absent")
         }
@@ -125,10 +140,69 @@ impl Bundle {
         // manifest's own last_checked_at and download time bound the authority.
         let at = timestamp(&s["last_checked_at"])?
             .min(timestamp(&self.state["current"]["downloaded_at"])?);
-        if now < at || (now - at).num_seconds() > EXPIRE {
+        if now < at || (!past(market, day, now) && (now - at).num_seconds() > EXPIRE) {
             bail!("import scope expired/future")
         }
         Ok(at)
+    }
+    fn missing(&self, market: &str, venue: &str, day: &str) -> bool {
+        let venues = if market == "us" {
+            vec!["nyse", "nasdaq"]
+        } else {
+            vec![venue]
+        };
+        venues.iter().any(|v| {
+            let s = self.scope(v, date(day).map(|d| d.year()).unwrap_or(0));
+            let unpublished = market == "us"
+                && s["validity"] == "held"
+                && s["unpublished"] == true
+                && !arr(&s["unpublished_evidence"]).is_empty();
+            !unpublished && !self.rows.contains_key(&(v.to_string(), day.to_string()))
+        })
+    }
+    // B: only a missing past row may use its original immutable bundle. Explicit
+    // revocations still win, and the caller compares the entire replayed proof.
+    fn for_entry<'a>(
+        &'a self,
+        root: &Path,
+        e: &MarketCalendarEntry,
+        now: DateTime<Utc>,
+        retained: &'a mut BTreeMap<String, Bundle>,
+    ) -> Result<&'a Bundle> {
+        if !past(&e.market, &e.date, now) || !self.missing(&e.market, &e.venue, &e.date) {
+            return Ok(self);
+        }
+        for v in if e.market == "us" {
+            vec!["nyse", "nasdaq"]
+        } else {
+            vec![e.venue.as_str()]
+        } {
+            let s = self.scope(v, date(&e.date)?.year());
+            if !s.is_null() && (s["validity"] != "valid" || s["included"] != true) {
+                bail!("retained import scope revoked")
+            }
+        }
+        let proof = e.proof.official.as_ref().context("retained proof")?;
+        let id = &proof.generation_sha256;
+        if !is_hash(id) {
+            bail!("retained bundle identity")
+        }
+        if !retained.contains_key(id) {
+            let m = json_file(
+                root.join(STORE)
+                    .join("bundles")
+                    .join(id)
+                    .join("manifest.json"),
+            )?;
+            let files: serde_json::Map<String, Value> = arr(&m["files"])
+                .iter()
+                .map(|f| (text(&f["path"]).into(), f["sha256"].clone()))
+                .collect();
+            let state = json!({"current":{"bundle":id,"generation_id":m["generation_id"],
+                "files":files,"downloaded_at":proof.entry["projection"]["proof"]["downloaded_at"]}});
+            retained.insert(id.clone(), Self::with_state(root, state)?);
+        }
+        Ok(&retained[id])
     }
     fn required(&self, venue: &str, day: &str) -> Result<Vec<Value>> {
         let mut bounds = self.kr["boundaries"].clone();
@@ -192,7 +266,7 @@ impl Bundle {
                 held.push(v);
                 continue;
             }
-            at = at.min(self.gate(v, d.year(), now)?);
+            at = at.min(self.gate(market, v, day, now)?);
             let key = (v.to_string(), day.to_string());
             if self.duplicates.contains(&key) {
                 bail!("import duplicate row")
@@ -425,18 +499,41 @@ pub fn admitted_at(e: &MarketCalendarEntry, now: DateTime<Utc>) -> bool {
         p.verified
             && e.state != CalendarState::Unverified
             && (e.proof.kind == FROZEN
-                || timestamp(&p.entry["last_valid_checked_at"])
-                    .is_ok_and(|at| at <= now && (now - at).num_seconds() <= EXPIRE))
+                || timestamp(&p.entry["last_valid_checked_at"]).is_ok_and(|at| {
+                    at <= now
+                        && (past(&e.market, &e.date, now) || (now - at).num_seconds() <= EXPIRE)
+                }))
     })
 }
 pub fn expires(e: &MarketCalendarEntry) -> Option<i64> {
-    (e.proof.kind == IMPORT)
-        .then(|| {
-            timestamp(&e.proof.official.as_ref()?.entry["last_valid_checked_at"])
-                .ok()
-                .map(|at| at.timestamp() + EXPIRE + 1)
-        })
-        .flatten()
+    use chrono::TimeZone;
+    let now = Utc::now();
+    if e.proof.kind != IMPORT || past(&e.market, &e.date, now) {
+        return None;
+    }
+    let zone = if e.market == "us" {
+        chrono_tz::America::New_York
+    } else {
+        chrono_tz::Asia::Seoul
+    };
+    let midnight = zone
+        .from_local_datetime(
+            &now.with_timezone(&zone)
+                .date_naive()
+                .succ_opt()?
+                .and_hms_opt(0, 0, 0)?,
+        )
+        .single()?
+        .timestamp();
+    // Also replay expired/unverified rows when today becomes a past date.
+    let expiry = e
+        .proof
+        .official
+        .as_ref()
+        .and_then(|p| timestamp(&p.entry["last_valid_checked_at"]).ok())
+        .map(|at| at.timestamp() + EXPIRE + 1)
+        .filter(|at| *at > now.timestamp() && e.state != CalendarState::Unverified);
+    Some(expiry.map_or(midnight, |at| at.min(midnight)))
 }
 pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) {
     let bundle = l
@@ -449,6 +546,8 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) {
         .iter()
         .any(|e| e.proof.kind == FROZEN)
         .then(|| load_frozen(root));
+    let now = Utc::now();
+    let mut retained = BTreeMap::new();
     for e in l.entries.iter_mut().filter(|e| tagged(e)) {
         let expected = (|| -> Result<MarketCalendarEntry> {
             let p = e.proof.official.as_ref().context("import proof absent")?;
@@ -458,7 +557,8 @@ pub fn replay(root: &Path, l: &mut ledger::MarketCalendarLedger) {
                     .context("import bundle absent")?
                     .as_ref()
                     .map_err(|e| anyhow::anyhow!("{e}"))?
-                    .entry(&p.entry["projection"], Utc::now())?,
+                    .for_entry(root, e, now, &mut retained)?
+                    .entry(&p.entry["projection"], now)?,
                 FROZEN => {
                     let doc = frozen
                         .as_ref()
@@ -587,7 +687,7 @@ pub fn health(e: &MarketCalendarEntry, now: DateTime<Utc>) -> Value {
     let p = e.proof.official.as_ref();
     let at = p.and_then(|p| timestamp(&p.entry["last_valid_checked_at"]).ok());
     let age = at.map(|at| (now - at).num_seconds());
-    json!({"kind":e.proof.kind,"date_admissible":admitted_at(e,now),"stale":age.is_some_and(|a|a>48*3600),
+    json!({"kind":e.proof.kind,"date_admissible":admitted_at(e,now),"stale":!past(&e.market, &e.date, now) && age.is_some_and(|a|a>48*3600),
         "age_seconds":age,"as_of":at,"failures":p.map(|p|&p.health_failures)})
 }
 

@@ -192,7 +192,8 @@ fn conversion_mismatch_and_missing_bundle_isolate_dates() {
 fn import_freshness_warning_expiry_and_held_cache_invalidation() {
     let (root, v, b) = fixture();
     let now = timestamp(&v["now"]).unwrap();
-    let e = b.entry(&select(&v, "krx", "20261012"), now).unwrap();
+    let mut e = b.entry(&select(&v, "krx", "20261012"), now).unwrap();
+    e.date = (now + chrono::Duration::days(30)).format("%Y%m%d").to_string();
     let at = timestamp(&e.proof.official.as_ref().unwrap().entry["last_valid_checked_at"]).unwrap();
     assert_eq!(health(&e, at + chrono::Duration::hours(48))["stale"], false);
     assert_eq!(
@@ -207,7 +208,8 @@ fn import_freshness_warning_expiry_and_held_cache_invalidation() {
         &e,
         at + chrono::Duration::days(7) + chrono::Duration::seconds(1)
     ));
-    assert_eq!(expires(&e), Some(at.timestamp() + EXPIRE + 1));
+    assert!(expires(&e).is_some_and(|expiry| expiry > now.timestamp() && expiry <= at.timestamp() + EXPIRE + 1));
+    e.date = "20261012".into();
     let nxt = b.entry(&select(&v, "nxt", "20261012"), now).unwrap();
     save(&root, &ledger(vec![e, nxt]));
     assert!(ledger::load_market_calendar(root.to_str().unwrap())
@@ -248,10 +250,32 @@ fn import_freshness_warning_expiry_and_held_cache_invalidation() {
     state = b.state.clone();
     state["current"]["bundle"] = json!(id);
     write(root.join(STORE).join("state.json"), &state);
-    let aged = Bundle::load(&root)
-        .unwrap()
-        .entry(&select(&v, "krx", "20261012"), Utc::now())
-        .unwrap();
+    // Use a future coordinate for expiration; past rows now have no deadline.
+    let mut aged_bundle = Bundle::load(&root).unwrap();
+    let day = (Utc::now() + chrono::Duration::days(30)).format("%Y%m%d").to_string();
+    let mut rows: Vec<Value> = serde_json::from_slice(&fs::read(dir.join("calendar-2026.json")).unwrap()).unwrap();
+    let mut row = rows.iter().find(|r| r["venue"] == "krx" && r["date"] == "20261012").unwrap().clone();
+    row["date"] = json!(day);
+    rows.push(row);
+    let raw = serde_json::to_vec(&rows).unwrap();
+    for f in aged_bundle.manifest["files"].as_array_mut().unwrap() {
+        if f["path"] == "calendar-2026.json" { f["sha256"] = json!(hash(&raw)); }
+    }
+    let manifest_raw = serde_json::to_vec(&aged_bundle.manifest).unwrap();
+    let id = hash(&manifest_raw);
+    let new_dir = root.join(STORE).join("bundles").join(&id);
+    fs::create_dir_all(&new_dir).unwrap();
+    for f in arr(&aged_bundle.manifest["files"]) {
+        fs::copy(dir.join(text(&f["path"])),new_dir.join(text(&f["path"]))).unwrap();
+    }
+    fs::write(new_dir.join("calendar-2026.json"), &raw).unwrap();
+    fs::write(new_dir.join("manifest.json"), manifest_raw).unwrap();
+    state["current"]["bundle"] = json!(id);
+    state["current"]["files"]["calendar-2026.json"] = json!(hash(&raw));
+    write(root.join(STORE).join("state.json"), &state);
+    let aged_bundle = Bundle::load(&root).unwrap();
+    let (row, _) = aged_bundle.projection("kr", "krx", &day, Utc::now()).unwrap();
+    let aged = aged_bundle.entry(&row, Utc::now()).unwrap();
     save(&root, &ledger(vec![aged]));
     assert!(super::super::admitted(
         &ledger::load_market_calendar(root.to_str().unwrap())
@@ -568,3 +592,5 @@ fn producer_switch_failure_retention_and_legacy_reconcile_guard() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+mod f1;

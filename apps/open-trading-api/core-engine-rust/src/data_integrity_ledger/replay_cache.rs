@@ -291,7 +291,7 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
         *guard = Some(Cached {
             id,
             files,
-            expires_at: ledger.entries.iter().filter(|e| e.state != CalendarState::Unverified).filter_map(crate::official_calendar::import::expires).min(),
+            expires_at: ledger.entries.iter().filter_map(crate::official_calendar::import::expires).min(),
             ledger: Arc::clone(&ledger),
         });
         return Ok((ledger, id));

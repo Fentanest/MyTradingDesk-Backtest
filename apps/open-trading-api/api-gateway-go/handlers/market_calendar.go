@@ -1016,10 +1016,26 @@ func (s *MarketCalendarService) marketLedgerGeneration() (*marketLedgerGeneratio
 	if !g.unchanged() {
 		return nil, fmt.Errorf("calendar evidence changed during validation")
 	}
+	now := time.Now()
 	for _, e := range ledger.Entries {
-		if e.Proof.Kind == calendarImport && officialAdmitted(e) {
-			at, _ := time.Parse(time.RFC3339Nano, osText(e.Proof.Official.Entry["last_valid_checked_at"]))
-			expiry := at.Add(7*24*time.Hour + time.Nanosecond)
+		if e.Proof.Kind == calendarImport && !importPast(e.Market, e.Date, now) {
+			zone := "Asia/Seoul"
+			if e.Market == "us" {
+				zone = "America/New_York"
+			}
+			loc, err := time.LoadLocation(zone)
+			if err != nil {
+				return nil, err
+			}
+			local := now.In(loc)
+			expiry := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, loc)
+			if officialAdmittedAt(e, now) {
+				at, _ := time.Parse(time.RFC3339Nano, osText(e.Proof.Official.Entry["last_valid_checked_at"]))
+				deadline := at.Add(7*24*time.Hour + time.Nanosecond)
+				if deadline.After(now) && deadline.Before(expiry) {
+					expiry = deadline
+				}
+			}
 			if g.expiresAt.IsZero() || expiry.Before(g.expiresAt) {
 				g.expiresAt = expiry
 			}

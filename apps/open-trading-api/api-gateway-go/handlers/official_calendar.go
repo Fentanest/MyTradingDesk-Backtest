@@ -778,6 +778,9 @@ type officialEvidence struct {
 }
 
 func officialAdmitted(e marketCalendarLedgerEntry) bool {
+	return officialAdmittedAt(e, time.Now())
+}
+func officialAdmittedAt(e marketCalendarLedgerEntry, now time.Time) bool {
 	p := e.Proof.Official
 	if p == nil || !p.verified || e.State == calendarUnverified {
 		return false
@@ -787,7 +790,7 @@ func officialAdmitted(e marketCalendarLedgerEntry) bool {
 	}
 	if e.Proof.Kind == calendarImport {
 		at, err := time.Parse(time.RFC3339Nano, osText(p.Entry["last_valid_checked_at"]))
-		return err == nil && !time.Now().Before(at) && time.Since(at) <= 7*24*time.Hour
+		return err == nil && !now.Before(at) && (importPast(e.Market, e.Date, now) || now.Sub(at) <= 7*24*time.Hour)
 	}
 	at, err := time.Parse(time.RFC3339Nano, osText(oo(p.Entry["proof"])["last_verified_at"]))
 	return err == nil && !time.Now().Before(at)

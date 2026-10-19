@@ -164,7 +164,10 @@ Before removing C1 generation/rebinding in P3, the integration owner must:
    market ledger, C1 raw/generation, binding and contracts. Keep the matching
    producer stopped during the separately approved switch/rollback window.
 2. Run the P2 `--freeze-calendar-history INPUT_DATA_ROOT NEW_OUTPUT_DIRECTORY`
-   command against an approved read-only capture with a valid legacy binding.
+   command only against the actual ledger or a **complete** approved read-only
+   copy, including `provider-cache` and `provider-raw`, with a valid legacy binding.
+   동결 도구는 provider-cache·provider-raw를 포함한 실제 원장(또는 완전한 사본)에서만
+   실행한다. 불완전 사본에서 실행하면 증거 누락으로 생긴 **미확인이 그대로 굳는다**.
    Use the capture's `IMAGE_REVISION` and contract files; never relabel a binding
    to bypass validation. The output directory must be new and outside the input.
    Compare date/state, resolved windows/unknowns, close and W/M/Y results before
@@ -201,7 +204,9 @@ CALIMP-P3-CANDLE itself performs no production writes or restarts.
 
 The **core-engine** owns both public download and ledger publication, in the
 existing integrity worker startup. It fetches immediately, then at **06:30,
-07:30, 12:00 and 18:00 Asia/Seoul**. The old startup/periodic reconciler is no
+07:30, 12:00 and 18:00 Asia/Seoul**. If the startup request fails, it retries
+at five-minute intervals up to twelve times; the first success stops those
+retries, and exhaustion returns to the scheduled times. The old startup/periodic reconciler is no
 longer scheduled. Retained explicit legacy reconcile calls cannot overwrite a
 ledger containing import/frozen proofs or an import state file. Go calendar
 collectors and the Python archiver's C1 refresh/rebind/candidate generation no
@@ -217,8 +222,16 @@ The candidate ledger contains frozen official records before 20260101 and extern
 import records from 20260101 onward. Pre-cutover non-official US/index evidence,
 which P2 does not freeze, is retained unchanged with its existing proof/replay;
 it is not regenerated. An old official date missing from the archive blocks
-publication instead of silently deleting that date. A missing/unknown external date remains
-unverified; no weekday/index/provider reconstruction fills it.
+publication instead of silently deleting that date. Freshness (48-hour warning,
+seven-day expiry) applies only to today and future dates in Asia/Seoul or
+America/New_York. A previously verified past row omitted from a later bundle
+keeps its original proof and bundle; explicit held/stale revocations still apply.
+Other missing/unknown dates remain unverified; no weekday/index/provider
+reconstruction fills them.
+
+Bundle cleanup retains every bundle referenced by state or the ledger (including
+retained past rows), plus the three most recently received bundles. A cleanup
+failure stops cleanup only; it never rolls back a successful publication.
 
 Every manifest file hash must pass before a bundle is installed. The producer
 publishes new held/stale scopes to `import/state.json` **before** downloading

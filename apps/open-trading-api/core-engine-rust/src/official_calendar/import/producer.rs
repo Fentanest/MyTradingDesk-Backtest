@@ -102,7 +102,14 @@ pub(super) fn install(
             }
         }
     }
-    candidate["pending_downgrades"] = json!({});
+    // An omitted scope cannot release an earlier explicit revocation.
+    for scope in arr(&m["scopes"]) {
+        if scope["validity"] == "valid" && scope["included"] == true {
+            if let Some(pending) = candidate["pending_downgrades"].as_object_mut() {
+                pending.remove(&format!("{}-{}", text(&scope["venue"]), scope["year"]));
+            }
+        }
+    }
     candidate["last_success_download_at"] = json!(now);
     candidate["last_attempt"] = json!({"at":now,"ok":true,"error":null});
     let l = build(root, Bundle::with_state(root, candidate.clone())?, now)?;
@@ -118,10 +125,17 @@ pub(super) fn install(
         return Err(e);
     }
     *state = candidate;
+    if let Err(e) = prune(root) {
+        tracing::warn!("CALIMP bundle cleanup stopped: {e:#}");
+    }
     Ok(())
 }
 
-fn build(root: &Path, bundle: Bundle, now: DateTime<Utc>) -> Result<ledger::MarketCalendarLedger> {
+pub(super) fn build(
+    root: &Path,
+    bundle: Bundle,
+    now: DateTime<Utc>,
+) -> Result<ledger::MarketCalendarLedger> {
     // No automatic history fabrication. A reviewed P2 archive is a prerequisite.
     let frozen = load_frozen(root)?;
     let mut entries = arr(&frozen["entries"])
@@ -131,14 +145,37 @@ fn build(root: &Path, bundle: Bundle, now: DateTime<Utc>) -> Result<ledger::Mark
     // P2 freezes official history only. Preserve other historical evidence
     // byte-for-byte instead of deleting the old US/index date coverage.
     let ledger_path = root.join("shared/market-calendar/market-ledger.json");
+    let mut retained = BTreeMap::new();
     if ledger_path.exists() {
         let previous =
             ledger::read_market_calendar_inputs(root.to_str().context("root encoding")?)?;
-        for e in previous
-            .entries
-            .into_iter()
-            .filter(|e| e.date.as_str() < "20260101")
-        {
+        for e in previous.entries {
+            if e.date.as_str() >= "20260101" {
+                if e.proof.kind == IMPORT
+                    && past(&e.market, &e.date, now)
+                    && bundle.missing(&e.market, &e.venue, &e.date)
+                {
+                    let checked = bundle
+                        .for_entry(root, &e, now, &mut retained)
+                        .and_then(|old| {
+                            old.entry(
+                                &e.proof.official.as_ref().context("proof")?.entry["projection"],
+                                now,
+                            )
+                        });
+                    // Preserve source/proof even on revocation; never invent a verified row.
+                    let mut kept = e.clone();
+                    if !checked.is_ok_and(|want| {
+                        serde_json::to_value(want).ok() == serde_json::to_value(&e).ok()
+                    }) {
+                        kept.state = CalendarState::Unverified;
+                        kept.basis = "unverified".into();
+                        kept.boundary_overrides = None;
+                    }
+                    entries.push(kept);
+                }
+                continue;
+            }
             if entries
                 .iter()
                 .any(|f| (&f.market, &f.venue, &f.date) == (&e.market, &e.venue, &e.date))
@@ -167,6 +204,12 @@ fn build(root: &Path, bundle: Bundle, now: DateTime<Utc>) -> Result<ledger::Mark
         })
         .collect();
     for (market, venue, day) in coordinates {
+        if entries
+            .iter()
+            .any(|e| e.market == market && e.venue == venue && e.date == day)
+        {
+            continue;
+        }
         date(day)?; // Invalid coordinates reject the candidate, not every consumer snapshot.
         let entry = match bundle
             .projection(market, venue, day, now)
@@ -188,6 +231,49 @@ fn build(root: &Path, bundle: Bundle, now: DateTime<Utc>) -> Result<ledger::Mark
         entries,
     };
     Ok(l)
+}
+
+// Read all references before removing anything. Any read/delete error stops
+// cleanup only; successful publication remains successful.
+pub(super) fn prune(root: &Path) -> Result<()> {
+    let state = json_file(root.join(STORE).join("state.json"))?;
+    let l = ledger::read_market_calendar_inputs(root.to_str().context("root encoding")?)?;
+    let mut keep = BTreeSet::new();
+    let current = text(&state["current"]["bundle"]);
+    if !is_hash(current) {
+        bail!("cleanup state identity")
+    }
+    keep.insert(current.to_string());
+    for e in &l.entries {
+        if e.proof.kind == IMPORT {
+            let id = &e
+                .proof
+                .official
+                .as_ref()
+                .context("cleanup row proof")?
+                .generation_sha256;
+            if !is_hash(id) {
+                bail!("cleanup row identity")
+            }
+            keep.insert(id.clone());
+        }
+    }
+    let mut bundles = vec![];
+    for entry in fs::read_dir(root.join(STORE).join("bundles"))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_hash(&name) && entry.file_type()?.is_dir() {
+            bundles.push((entry.metadata()?.modified()?, name, entry.path()));
+        }
+    }
+    bundles.sort_by(|a, b| b.cmp(a));
+    keep.extend(bundles.iter().take(3).map(|(_, id, _)| id.clone()));
+    for (_, id, path) in bundles {
+        if !keep.contains(&id) {
+            fs::remove_dir_all(path)?;
+        }
+    }
+    Ok(())
 }
 
 async fn download(client: &reqwest::Client, name: &str) -> Result<Vec<u8>> {
@@ -229,6 +315,11 @@ pub async fn refresh(root: &Path) -> Result<()> {
     if let Err(e) = &result {
         state["last_attempt"] = json!({"at":now,"ok":false,"error":e.to_string()});
         save_state(root, &state)?;
+        // A complete candidate may have been stored before ledger construction
+        // failed. Bound these unreferenced bundles on failed attempts too.
+        if let Err(cleanup) = prune(root) {
+            tracing::warn!("CALIMP bundle cleanup stopped: {cleanup:#}");
+        }
     }
     result
 }
@@ -254,16 +345,58 @@ pub(super) fn next_fetch(now: DateTime<Utc>) -> DateTime<Utc> {
     }
     unreachable!()
 }
+// The initial request is followed by at most twelve five-minute retries.
+// A success permanently ends the startup retry phase for this process.
+fn next_attempt(now: DateTime<Utc>, ok: bool, retries: &mut Option<u8>) -> DateTime<Utc> {
+    if ok {
+        *retries = None;
+    }
+    if let Some(left) = retries.as_mut() {
+        if *left > 0 {
+            *left -= 1;
+            return now + chrono::Duration::minutes(5);
+        }
+        *retries = None;
+    }
+    next_fetch(now)
+}
 pub fn start(data_root: String) {
     tokio::spawn(async move {
+        let mut retries = Some(12);
         loop {
-            if let Err(e) = refresh(Path::new(&data_root)).await {
+            let result = refresh(Path::new(&data_root)).await;
+            if let Err(e) = &result {
                 tracing::error!(
                     "CALIMP refresh failed; previous bundle retained, revocations applied: {e:#}"
                 );
             }
             let now = Utc::now();
-            tokio::time::sleep((next_fetch(now) - now).to_std().unwrap()).await;
+            tokio::time::sleep(
+                (next_attempt(now, result.is_ok(), &mut retries) - now)
+                    .to_std()
+                    .unwrap(),
+            )
+            .await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn startup_retry_limit_and_success_stop() {
+        let mut now = timestamp(&json!("2027-01-08T00:00:00Z")).unwrap();
+        let mut retries = Some(12);
+        for _ in 0..12 {
+            let next = next_attempt(now, false, &mut retries);
+            assert_eq!((next - now).num_minutes(), 5);
+            now = next;
+        }
+        assert_eq!(next_attempt(now, false, &mut retries), next_fetch(now));
+        let mut retries = Some(12);
+        now = next_attempt(now, false, &mut retries);
+        assert_eq!(next_attempt(now, true, &mut retries), next_fetch(now));
+        assert_eq!(next_attempt(now, false, &mut retries), next_fetch(now));
+    }
 }

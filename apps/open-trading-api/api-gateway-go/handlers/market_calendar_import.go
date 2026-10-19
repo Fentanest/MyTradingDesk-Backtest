@@ -14,6 +14,18 @@ import (
 const calendarImport = "market-calendar-import-v1"
 const calendarFrozen = "market-calendar-frozen-v1"
 
+func importPast(market, day string, now time.Time) bool {
+	zone := "Asia/Seoul"
+	if market == "us" {
+		zone = "America/New_York"
+	} else if market != "kr" {
+		return false
+	}
+	loc, err := time.LoadLocation(zone)
+	d, de := time.Parse("20060102", day)
+	return err == nil && de == nil && d.Format("20060102") == day && day < now.In(loc).Format("20060102")
+}
+
 func importTagged(e marketCalendarLedgerEntry) bool {
 	return e.Proof.Kind == calendarImport || e.Proof.Kind == calendarFrozen || e.Proof.Official != nil && (e.Proof.Official.Entry["kind"] == calendarImport || e.Proof.Official.Entry["kind"] == calendarFrozen)
 }
@@ -51,6 +63,9 @@ func (s *MarketCalendarService) importBundle() (*importBundle, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.importBundleWithState(state)
+}
+func (s *MarketCalendarService) importBundleWithState(state officialObject) (*importBundle, error) {
 	current := oo(state["current"])
 	id := osText(current["bundle"])
 	if len(id) != 64 || strings.Trim(id, "0123456789abcdefABCDEF") != "" {
@@ -114,6 +129,62 @@ func (b *importBundle) scope(venue string, year int) officialObject {
 	}
 	return nil
 }
+func (b *importBundle) forEntry(s *MarketCalendarService, e marketCalendarLedgerEntry, now time.Time, retained map[string]*importBundle) (*importBundle, error) {
+	if !importPast(e.Market, e.Date, now) {
+		return b, nil
+	}
+	venues := []string{e.Venue}
+	if e.Market == "us" {
+		venues = []string{"nyse", "nasdaq"}
+	}
+	d, err := time.Parse("20060102", e.Date)
+	if err != nil {
+		return nil, err
+	}
+	missing := false
+	for _, v := range venues {
+		scope := b.scope(v, d.Year())
+		unpublished := e.Market == "us" && scope["validity"] == "held" && scope["unpublished"] == true && len(oa(scope["unpublished_evidence"])) > 0
+		if !unpublished && b.rows[[2]string{v, e.Date}] == nil {
+			missing = true
+		}
+	}
+	if !missing {
+		return b, nil
+	}
+	for _, v := range venues {
+		scope := b.scope(v, d.Year())
+		if scope != nil && (scope["validity"] != "valid" || scope["included"] != true) {
+			return nil, fmt.Errorf("retained import scope revoked")
+		}
+	}
+	if e.Proof.Official == nil {
+		return nil, fmt.Errorf("retained proof absent")
+	}
+	id := e.Proof.Official.Generation
+	if len(id) != 64 || strings.Trim(id, "0123456789abcdefABCDEF") != "" {
+		return nil, fmt.Errorf("retained identity")
+	}
+	if old := retained[id]; old != nil {
+		return old, nil
+	}
+	m, err := s.importJSON(filepath.Join(s.root, "import/bundles", id, "manifest.json"))
+	if err != nil {
+		return nil, err
+	}
+	files := officialObject{}
+	for _, fv := range oa(m["files"]) {
+		f := oo(fv)
+		files[osText(f["path"])] = f["sha256"]
+	}
+	proof := oo(oo(e.Proof.Official.Entry["projection"])["proof"])
+	old, err := s.importBundleWithState(officialObject{"current": officialObject{"bundle": id, "generation_id": m["generation_id"], "files": files, "downloaded_at": proof["downloaded_at"]}})
+	if err == nil {
+		retained[id] = old
+	}
+	return old, err
+}
+
 func (b *importBundle) usWindow(code string) any {
 	for _, v := range oa(b.us["windows"]) {
 		w := oo(v)
@@ -152,7 +223,7 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		if downloaded.Before(checked) {
 			checked = downloaded
 		}
-		if e != nil || de != nil || scope["validity"] != "valid" || scope["included"] != true || now.Before(checked) || now.Sub(checked) > 7*24*time.Hour {
+		if e != nil || de != nil || scope["validity"] != "valid" || scope["included"] != true || now.Before(checked) || (!importPast(market, day, now) && now.Sub(checked) > 7*24*time.Hour) {
 			return fail()
 		}
 		if checked.Before(at) {
@@ -366,6 +437,8 @@ func (s *MarketCalendarService) replayImported(l *marketCalendarLedger) {
 			f, fe = s.frozenDocument()
 		}
 	}
+	retained := map[string]*importBundle{}
+	now := time.Now()
 	for i, e := range l.Entries {
 		if !importTagged(e) {
 			continue
@@ -373,10 +446,13 @@ func (s *MarketCalendarService) replayImported(l *marketCalendarLedger) {
 		var material officialObject
 		generation := ""
 		if e.Proof.Kind == calendarImport && b != nil {
-			r, at, err := b.projection(e.Market, e.Venue, e.Date, time.Now())
+			source, err := b.forEntry(s, e, now, retained)
 			if err == nil {
-				material = officialObject{"kind": calendarImport, "projection": r, "last_valid_checked_at": at.Format(time.RFC3339Nano)}
-				generation = osText(oo(b.state["current"])["bundle"])
+				r, at, err := source.projection(e.Market, e.Venue, e.Date, now)
+				if err == nil {
+					material = officialObject{"kind": calendarImport, "projection": r, "last_valid_checked_at": at.Format(time.RFC3339Nano)}
+					generation = osText(oo(source.state["current"])["bundle"])
+				}
 			}
 		}
 		if e.Proof.Kind == calendarFrozen && f != nil {
