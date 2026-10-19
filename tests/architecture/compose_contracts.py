@@ -117,6 +117,21 @@ def test_deploy_stages_coordinator_until_current_firewall_identity_is_ready():
     assert deploy_case < source.index(staged, deploy_case)
     assert source.index(staged, deploy_case) < source.index(ready, deploy_case)
     assert source.index(ready, deploy_case) < source.index(full, deploy_case)
+    materialize = "python3 scripts/materialize-owner-secret-files.py"
+    fingerprints = "export API_GATEWAY_SECRET_FILES_FINGERPRINT LS_COORDINATOR_SECRET_FILES_FINGERPRINT"
+    assert deploy_case < source.index(materialize) < source.index(fingerprints)
+    assert source.index(fingerprints) < source.index(staged, deploy_case)
+    assert "--changed-services" not in source
+    assert "--force-recreate" not in source
+    assert "--no-deps api-gateway" not in source
+    services = _load_compose()["services"]
+    for service, variable in (
+        ("api-gateway", "API_GATEWAY_SECRET_FILES_FINGERPRINT"),
+        ("ls-coordinator", "LS_COORDINATOR_SECRET_FILES_FINGERPRINT"),
+    ):
+        assert services[service]["labels"]["com.mytradingdesk.secret-files-fingerprint"] == "${" + variable + ":-unmaterialized}"
+    for dependency in ("ls-coordinator", "core-engine", "lean-backtester"):
+        assert services["api-gateway"]["depends_on"][dependency]["condition"] == "service_healthy"
 
 
 def test_manual_image_build_path_always_passes_the_actual_revision():

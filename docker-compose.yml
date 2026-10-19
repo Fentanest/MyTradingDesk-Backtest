@@ -129,6 +129,8 @@ services:
   ls-coordinator:
     image: *source-image-ls-coordinator
     pull_policy: missing
+    labels:
+      com.mytradingdesk.secret-files-fingerprint: ${LS_COORDINATOR_SECRET_FILES_FINGERPRINT:-unmaterialized}
     build:
       context: ./apps/open-trading-api
       dockerfile: ls-coordinator/Dockerfile
@@ -166,6 +168,8 @@ services:
   api-gateway:
     image: *source-image-api-gateway
     pull_policy: missing
+    labels:
+      com.mytradingdesk.secret-files-fingerprint: ${API_GATEWAY_SECRET_FILES_FINGERPRINT:-unmaterialized}
     build:
       context: ./apps/open-trading-api
       dockerfile: api-gateway-go/Dockerfile

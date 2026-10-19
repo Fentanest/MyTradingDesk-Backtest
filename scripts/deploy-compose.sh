@@ -287,24 +287,18 @@ case "${MODE}" in
     build_args=(build)
     [[ "${NO_CACHE_REQUESTED}" == "0" ]] || build_args+=(--no-cache)
     compose "${build_args[@]}" "${BUILD_SERVICES[@]}"
-    changed_services="$(python3 scripts/materialize-owner-secret-files.py --changed-services)"
-    recreate_gateway=0
-    for service in ${changed_services}; do
-      case "${service}" in
-        ls-coordinator) compose up -d --no-deps --force-recreate ls-coordinator ;;
-        api-gateway) recreate_gateway=1 ;;
-      esac
-    done
+    python3 scripts/materialize-owner-secret-files.py
+    # 파일 값 대신 메타데이터 지문을 Compose 설정에 넣는다. 이전 시도가 파일
+    # 교체 후 실패했어도 실행 중 컨테이너와 라벨이 다르면 up이 재생성한다.
+    API_GATEWAY_SECRET_FILES_FINGERPRINT="$(python3 scripts/secret-files-fingerprint.py data/secrets/api-gateway)"
+    LS_COORDINATOR_SECRET_FILES_FINGERPRINT="$(python3 scripts/secret-files-fingerprint.py data/secrets/ls-coordinator/credentials)"
+    export API_GATEWAY_SECRET_FILES_FINGERPRINT LS_COORDINATOR_SECRET_FILES_FINGERPRINT
     # core 자동 승격이 재시작된 coordinator의 구 firewall identity를 보지
     # 않도록 coordinator를 먼저 교체한다. core도 먼저 시작하여 host refresh가
     # 필요로 하는 source identity를 콜드 기동에서도 제공한다.
     compose up -d --no-deps ls-coordinator core-engine
     wait_for_coordinator_firewall_ready
-    # --force-recreate는 지정한 서비스에만 적용하고, gateway는 coordinator
-    # 준비 뒤 교체한다. 비밀 파일이 같으면 기존 up 경로만 실행한다.
-    if [[ "${recreate_gateway}" == "1" ]]; then
-      compose up -d --no-deps --force-recreate api-gateway
-    fi
+    # gateway 재생성은 Compose의 coordinator/core/lean healthy 의존을 따른다.
     compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-600}"
     verify_images
     verify_running_containers
