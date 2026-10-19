@@ -102,22 +102,35 @@ static PROGRESS: Mutex<Option<BackfillProgress>> = Mutex::new(None);
 /// from [`RUNNING`]: a deep backfill must never starve the daily updater again,
 /// while two daily/manual update runs must not race one resume cursor.
 static UPDATE_RUNNING: AtomicBool = AtomicBool::new(false);
-/// KR-FIRE-LOSS: (data root, venue) scheduled fires not yet admitted by a run.
-/// A fire is consumed only after writer/ledger admission; a drain or maintenance
-/// rejection leaves it pending for the same-day retry poll. Not an execution lock.
-static FIRE_PENDING: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+/// KR-FIRE-LOSS: (data root, venue) -> periods of scheduled fires not yet
+/// admitted by a run. A fire is consumed only by an admitted run whose periods
+/// cover it; a drain or maintenance rejection leaves it pending for the same-day
+/// retry poll. Not an execution lock.
+static FIRE_PENDING: Mutex<BTreeMap<(String, String), BTreeSet<String>>> =
+    Mutex::new(BTreeMap::new());
 
-fn mark_fire_pending(data_root: &str, venues: &[String]) {
+fn fire_key(data_root: &str, venue: &str) -> (String, String) {
+    (data_root.to_string(), normalize_venue(venue).to_string())
+}
+
+fn mark_fire_pending(data_root: &str, venues: &[String], periods: &[String]) {
     let mut pending = FIRE_PENDING.lock().unwrap();
     for venue in venues {
-        pending.insert((data_root.to_string(), normalize_venue(venue).to_string()));
+        let entry = pending.entry(fire_key(data_root, venue)).or_default();
+        entry.extend(periods.iter().cloned());
     }
 }
 
-fn clear_fire_pending(data_root: &str, venues: &[String]) {
+fn clear_fire_pending(data_root: &str, venues: &[String], periods: &[String]) {
     let mut pending = FIRE_PENDING.lock().unwrap();
     for venue in venues {
-        pending.remove(&(data_root.to_string(), normalize_venue(venue).to_string()));
+        let key = fire_key(data_root, venue);
+        if pending
+            .get(&key)
+            .is_some_and(|wanted| wanted.iter().all(|period| periods.contains(period)))
+        {
+            pending.remove(&key);
+        }
     }
 }
 
@@ -125,7 +138,7 @@ fn fire_pending(data_root: &str, venue: &str) -> bool {
     FIRE_PENDING
         .lock()
         .unwrap()
-        .contains(&(data_root.to_string(), normalize_venue(venue).to_string()))
+        .contains_key(&fire_key(data_root, venue))
 }
 
 /// Full coordinate states replace sparse failures in MK-2. Keep direct readers
@@ -4849,13 +4862,15 @@ async fn run_update_with_executor<E: UpdateExecutor>(
     } else {
         requested_venues
     };
-    // Admission passed: this run consumes the scheduled fire of the venues it runs.
-    clear_fire_pending(data_root, &venues);
     let periods = if resuming && !previous.periods.is_empty() {
         previous.periods.clone()
     } else {
         requested_periods
     };
+    // Admission passed: this run consumes a pending scheduled fire only when its
+    // actual venues and periods cover the scheduled request (a D-only manual run
+    // or a resumed narrower campaign leaves it pending).
+    clear_fire_pending(data_root, &venues, &periods);
     let throttle_ms = if resuming && previous.throttle_ms > 0 {
         previous.throttle_ms
     } else {
@@ -5279,7 +5294,7 @@ async fn run_update_with_executor<E: UpdateExecutor>(
         parallel_update::run(data_root, &mut progress, &tasks, executor, &timing, started).await?;
         if !progress.stopped_because.is_empty() {
             if progress.stopped_because == "collectors_paused" {
-                mark_fire_pending(data_root, &progress.venues);
+                mark_fire_pending(data_root, &progress.venues, &progress.periods);
             }
             progress.running = false;
             progress.retry_pending = true;
@@ -5375,7 +5390,7 @@ async fn run_update_with_executor<E: UpdateExecutor>(
 
     if progress.stopped_because == "collectors_paused" {
         // The drained remainder stays pending for the same-day retry poll.
-        mark_fire_pending(data_root, &progress.venues);
+        mark_fire_pending(data_root, &progress.venues, &progress.periods);
         progress.running = false;
         progress.execution_settled = false;
         progress.coverage_complete = false;
@@ -5798,13 +5813,7 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 let fire_date = Utc::now()
                     .with_timezone(&crate::util::kst_offset())
                     .date_naive();
-                mark_fire_pending(&state.data_root, std::slice::from_ref(&venue));
-                while !spawn_update(
-                    state.clone(),
-                    vec![venue.clone()],
-                    periods.clone(),
-                    throttle_ms,
-                ) {
+                while !fire_scheduled(&state, &venue, &periods, throttle_ms) {
                     tracing::warn!(
                         "candle daily update for {venue} did not start; retrying in 10 min"
                     );
@@ -5817,20 +5826,14 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                     let now_kst = Utc::now()
                         .with_timezone(&crate::util::kst_offset())
                         .naive_local();
-                    let keep = pending_fire_tick(
-                        &state.data_root,
+                    let keep = scheduled_retry_tick(
+                        &state,
                         &venue,
+                        &periods,
+                        throttle_ms,
                         fire_date,
                         now_kst,
                         until,
-                        || {
-                            spawn_update(
-                                state.clone(),
-                                vec![venue.clone()],
-                                periods.clone(),
-                                throttle_ms,
-                            )
-                        },
                     );
                     if !keep {
                         break;
@@ -5841,10 +5844,52 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
     }
 }
 
+/// The scheduled fire itself: record it pending, then try to start the run.
+fn fire_scheduled(
+    state: &Arc<EngineState>,
+    venue: &str,
+    periods: &[String],
+    throttle_ms: u64,
+) -> bool {
+    mark_fire_pending(&state.data_root, &[venue.to_string()], periods);
+    spawn_update(state.clone(), vec![venue.to_string()], periods.to_vec(), throttle_ms)
+}
+
+/// One scheduler poll after the fire (the production `pending_fire_tick` wiring).
+fn scheduled_retry_tick(
+    state: &Arc<EngineState>,
+    venue: &str,
+    periods: &[String],
+    throttle_ms: u64,
+    fire_date: NaiveDate,
+    now_kst: chrono::NaiveDateTime,
+    until: (u32, u32),
+) -> bool {
+    pending_fire_tick(&state.data_root, venue, fire_date, now_kst, until, || {
+        spawn_pending_fire_update(state.clone(), venue.to_string(), periods.to_vec(), throttle_ms)
+    })
+}
+
+/// Pending-fire retry start. The fire is re-checked while UPDATE_RUNNING is held:
+/// a run that admitted (and cleared) it between the poll's read and this start
+/// already finished, so this task exits instead of a duplicate same-day campaign.
+fn spawn_pending_fire_update(
+    state: Arc<EngineState>,
+    venue: String,
+    periods: Vec<String>,
+    throttle_ms: u64,
+) -> bool {
+    crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
+        if fire_pending(&state.data_root, &venue) {
+            run_update(state, vec![venue], periods, throttle_ms).await;
+        }
+    })
+}
+
 /// One poll of the same-day pending-fire retry. Returns false once the window
 /// (fire date, up to `until` KST) has closed: the fire is left for the next
 /// scheduled fire, never replayed on a later date. Skips a drain; `spawn` keeps
-/// the UPDATE_RUNNING exclusion and admission inside the run decides consumption.
+/// the UPDATE_RUNNING exclusion and re-checks the fire under it.
 fn pending_fire_tick(
     data_root: &str,
     venue: &str,
