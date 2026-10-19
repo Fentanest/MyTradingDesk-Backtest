@@ -321,7 +321,8 @@ def convert_bundle(manifest, files, state, now, contracts):
         if checked > now:
             return f"scope_future:{key}", None
         zone = KR_ZONE if venue in ("krx", "nxt") else US_ZONE
-        if date < now.astimezone(ZoneInfo(zone)).strftime("%Y%m%d"):
+        last_covered = checked.astimezone(ZoneInfo(zone)).date() + dt.timedelta(days=7)
+        if date < now.astimezone(ZoneInfo(zone)).strftime("%Y%m%d") and date <= last_covered.strftime("%Y%m%d"):
             return None, "fresh"
         age = now - checked
         freshness = "expired" if age > EXPIRE_AFTER else "warn" if age > WARN_AFTER else "fresh"

@@ -174,6 +174,11 @@
 - 추가 시험 4건·직접 관련 기존 시험 6건이 통과했다. 지문 계산 삭제·변경 건수가 0인 재시도의 지문 전달 생략·단일 쓰기 복원·기존 파서 복원·보간 거부 제거 변이 5건은 각각 선택 1건에서 실패했다. 실제 docker 대신 fixture 실행 파일만 호출했다.
 - 명령·exit·건수·입력 해시·되돌림 diff는 `.sol-logs/DEPLOY-KEYS/f2/evidence.md`, 6줄 인계 요약은 `.sol-logs/DEPLOY-KEYS/report-f2.md`에 보존한다. 운영 비밀 접근·실제 배포·다른 모델 호출 없이 지정 수리만 수행했다.
 
+## 2026-10-19 Codx — CALIMP-P3-CANDLE-F2 구현 근거(정식 검수 대기)
+
+- A′는 시장 현지 마지막 valid 확인일+7일까지만 과거 만료·경고를 면제한다. D는 저장된 projection/전체 행 대조로 재생만으로 unknown을 승격하지 않으며, E는 Rust producer의 기존 행별 실패 강등을 유지하고, 정상 보존행에는 재검증 결과의 runtime verified 값을 이어받아 writer의 전체 설치 중단을 수리했다. Rust replay cache는 import 재생과 expires를 그대로 호출한다.
+- 추가 반례·되돌림 변이·지정 세 언어 검사·입력 해시는 `.sol-logs/CALIMP-P3-CANDLE/report-f2.md`에 기록한다. 사용자 금지에 따라 다른 모델/Jev·운영 접근·출고는 실행하지 않는다. held 뒤 누락 연도 복구 한계는 런북·backlog에만 이월한다.
+
 ## 2026-10-19 Codx — CALIMP-P3-CANDLE-F1 수리 근거(정식 재검수 대기)
 
 - 지난 날짜에도 7일 만료를 적용하고 새 묶음의 누락 행을 삭제하던 원인을 수정했다. KR KST·US America/New_York의 오늘 이전만 만료·48시간 경고에서 제외하며, held/stale와 무결성 검증은 유지한다. 누락된 지난 행은 원 proof/묶음을 재검증하고 최신 철회를 적용하며, 누락 미래 행은 미확인이다. 자정에는 캐시도 재평가한다.

@@ -1795,3 +1795,5 @@ LS g3203 공급 창은 **ET 20:00 개시 → 익일 18:00 종료**이며 그 두
 
 
 - 2026-10-19 Codx / CALIMP-P3-CANDLE: P4에서 C1·legacy reconcile 수동 경로/시험을 제거할 때 NXT 가격 목록 page-walk 날짜 입력부터 import로 분리한다. P3는 자동 기동만 정지. 출고 전 Opus 5.5 정식 검수·Claude 감사·전체 필수 검사, 승인된 운영 복제본의 동결 범위/기존 reader 원복 및 core 컨테이너의 실제 HTTPS 발신 확인은 통합 담당 이월. 상세 `.sol-logs/CALIMP-P3-CANDLE/report.md`.
+
+- CALIMP-P3-F2 비차단 이월: held 철회 뒤 해당 연도가 묶음에서 빠지면 영구 미확인(외부 재발행 시 복구); 이번 구현 금지·후속 운영 기록. — Codx

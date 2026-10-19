@@ -77,7 +77,7 @@ func importF1Entry(t *testing.T, b *importBundle, market, venue, day string, now
 }
 func TestImportF1PastFutureAndMidnight(t *testing.T) {
 	s := NewMarketCalendarService(&Deps{DataRoot: t.TempDir()})
-	b := importF1Bundle(t, s, [][2]string{{"krx", "20261230"}, {"krx", "20270110"}, {"krx", "20270107"}, {"nyse", "20270107"}, {"nasdaq", "20270107"}}, "2026-12-30T00:00:00Z")
+	b := importF1Bundle(t, s, [][2]string{{"krx", "20261230"}, {"krx", "20270110"}, {"krx", "20270107"}, {"nyse", "20270107"}, {"nasdaq", "20270107"}}, "2026-12-31T06:00:00Z")
 	now := importF1Time("2027-01-08T00:00:00Z")
 	e := importF1Entry(t, b, "kr", "krx", "20261230", now)
 	if !officialAdmittedAt(e, now) {
@@ -86,7 +86,7 @@ func TestImportF1PastFutureAndMidnight(t *testing.T) {
 	if _, _, err := b.projection("kr", "krx", "20270110", now); err == nil {
 		t.Fatal("future accepted")
 	}
-	future := importF1Entry(t, b, "kr", "krx", "20270110", importF1Time("2026-12-30T00:00:00Z"))
+	future := importF1Entry(t, b, "kr", "krx", "20270110", importF1Time("2026-12-31T06:00:00Z"))
 	if officialAdmittedAt(future, now) {
 		t.Fatal("expired future admitted")
 	}
@@ -135,5 +135,44 @@ func TestImportF1RetainedReplayAndRevocation(t *testing.T) {
 	importF1Write(t, filepath.Join(s.root, "import/bundles", id, "calendar-2026.json"), []byte("[]"))
 	if _, err := s.MarketDateEntry("kr", "krx", "20260102"); err == nil {
 		t.Fatal("damaged retained bundle admitted")
+	}
+}
+
+func TestImportF2StoppedScopeHorizon(t *testing.T) {
+	s := NewMarketCalendarService(&Deps{DataRoot: t.TempDir()})
+	checked := importF1Time("2026-10-18T11:00:00Z")
+	b := importF1Bundle(t, s, [][2]string{{"krx", "20261025"}, {"krx", "20261026"}}, "2026-10-18T11:00:00Z")
+	now := importF1Time("2027-01-19T00:00:00Z")
+	covered := importF1Entry(t, b, "kr", "krx", "20261025", checked)
+	uncovered := importF1Entry(t, b, "kr", "krx", "20261026", checked)
+	if _, _, err := b.projection("kr", "krx", "20261025", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.projection("kr", "krx", "20261026", now); err == nil {
+		t.Fatal("stopped scope gate")
+	}
+	if !officialAdmittedAt(covered, now) || officialAdmittedAt(uncovered, now) {
+		t.Fatal("stopped scope admission")
+	}
+}
+
+func TestImportF2PublishedUnknownStaysUnknown(t *testing.T) {
+	s := NewMarketCalendarService(&Deps{DataRoot: t.TempDir()})
+	b := importF1Bundle(t, s, [][2]string{{"krx", "20260108"}}, "2026-01-01T11:00:00Z")
+	if _, _, err := b.projection("kr", "krx", "20260108", importF1Time("2026-01-08T12:00:00Z")); err == nil {
+		t.Fatal("publication must be unknown")
+	}
+	// The producer's durable denial row, without an invented valid clock.
+	e, err := importEntry(officialObject{"kind": calendarImport, "projection": officialObject{"market": "kr", "venue": "krx", "date": "20260108", "state": calendarUnverified, "reason": "import scope expired/future"}}, osText(oo(b.state["current"])["bundle"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.projection("kr", "krx", "20260108", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	l := marketCalendarLedger{Entries: []marketCalendarLedgerEntry{e}}
+	s.replayImported(&l)
+	if l.Entries[0].State != calendarUnverified || officialAdmitted(l.Entries[0]) {
+		t.Fatal("published unknown promoted")
 	}
 }

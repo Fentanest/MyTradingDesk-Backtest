@@ -34,6 +34,22 @@ fn past(market: &str, day: &str, now: DateTime<Utc>) -> bool {
     };
     date(day).is_ok_and(|d| d < now.with_timezone(&zone).date_naive())
 }
+// A': a stopped publisher cannot certify dates beyond its last valid local day + 7.
+fn past_covered(market: &str, day: &str, now: DateTime<Utc>, checked: DateTime<Utc>) -> bool {
+    let zone = match market {
+        "kr" => chrono_tz::Asia::Seoul,
+        "us" => chrono_tz::America::New_York,
+        _ => return false,
+    };
+    past(market, day, now)
+        && date(day).is_ok_and(|d| {
+            checked
+                .with_timezone(&zone)
+                .date_naive()
+                .checked_add_days(chrono::Days::new(7))
+                .is_some_and(|last| d <= last)
+        })
+}
 fn is_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -140,7 +156,7 @@ impl Bundle {
         // manifest's own last_checked_at and download time bound the authority.
         let at = timestamp(&s["last_checked_at"])?
             .min(timestamp(&self.state["current"]["downloaded_at"])?);
-        if now < at || (!past(market, day, now) && (now - at).num_seconds() > EXPIRE) {
+        if now < at || (!past_covered(market, day, now, at) && (now - at).num_seconds() > EXPIRE) {
             bail!("import scope expired/future")
         }
         Ok(at)
@@ -501,7 +517,7 @@ pub fn admitted_at(e: &MarketCalendarEntry, now: DateTime<Utc>) -> bool {
             && (e.proof.kind == FROZEN
                 || timestamp(&p.entry["last_valid_checked_at"]).is_ok_and(|at| {
                     at <= now
-                        && (past(&e.market, &e.date, now) || (now - at).num_seconds() <= EXPIRE)
+                        && (past_covered(&e.market, &e.date, now, at) || (now - at).num_seconds() <= EXPIRE)
                 }))
     })
 }
@@ -525,7 +541,8 @@ pub fn expires(e: &MarketCalendarEntry) -> Option<i64> {
         )
         .single()?
         .timestamp();
-    // Also replay expired/unverified rows when today becomes a past date.
+    // Re-evaluate at market midnight; replay still compares the stored publication
+    // and cannot promote a published unknown merely because its date has passed.
     let expiry = e
         .proof
         .official
@@ -687,7 +704,7 @@ pub fn health(e: &MarketCalendarEntry, now: DateTime<Utc>) -> Value {
     let p = e.proof.official.as_ref();
     let at = p.and_then(|p| timestamp(&p.entry["last_valid_checked_at"]).ok());
     let age = at.map(|at| (now - at).num_seconds());
-    json!({"kind":e.proof.kind,"date_admissible":admitted_at(e,now),"stale":!past(&e.market, &e.date, now) && age.is_some_and(|a|a>48*3600),
+    json!({"kind":e.proof.kind,"date_admissible":admitted_at(e,now),"stale":at.is_some_and(|at| !past_covered(&e.market, &e.date, now, at) && (now-at).num_seconds()>48*3600),
         "age_seconds":age,"as_of":at,"failures":p.map(|p|&p.health_failures)})
 }
 

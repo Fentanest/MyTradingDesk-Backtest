@@ -223,8 +223,10 @@ import records from 20260101 onward. Pre-cutover non-official US/index evidence,
 which P2 does not freeze, is retained unchanged with its existing proof/replay;
 it is not regenerated. An old official date missing from the archive blocks
 publication instead of silently deleting that date. Freshness (48-hour warning,
-seven-day expiry) applies only to today and future dates in Asia/Seoul or
-America/New_York. A previously verified past row omitted from a later bundle
+seven-day expiry) is waived for past dates only when the date is at most the
+last valid scope confirmation day + 7 calendar days in Asia/Seoul or America/New_York.
+A published unknown remains unknown until republication. A failed retained-row
+replay leaves only that row unverified; publication continues. A previously verified past row omitted from a later bundle
 keeps its original proof and bundle; explicit held/stale revocations still apply.
 Other missing/unknown dates remain unverified; no weekday/index/provider
 reconstruction fills them.
@@ -300,3 +302,5 @@ blocks 443, the operator must review an exact source-network-to-public-GitHub
 HTTPS allowance; do not add GitHub addresses to the LS broker allowlist.
 
 — Codx
+
+- CALIMP-P3-F2 비차단 이월: held 철회 뒤 해당 연도가 묶음에서 빠지면 영구 미확인으로 남으며 외부 재발행 시 복구한다(이번 구현 제외). — Codx

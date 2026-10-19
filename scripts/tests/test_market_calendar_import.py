@@ -98,7 +98,7 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(expired[("kr", "krx", "20270105")]["state"], "confirmed_open")
 
     def test_f1_past_future_held_and_market_midnight(self):
-        checked = "2026-12-30T00:00:00Z"
+        checked = "2026-12-31T06:00:00Z"
         now = m.parse_at("2027-01-08T00:00:00Z")
         rows = {2026: [row("20261230", "krx")], 2027: [row("20270110", "krx"),
                 row("20270107", "krx"), row("20270107", "nyse"), row("20270107", "nasdaq")]}
@@ -115,6 +115,14 @@ class ImportTest(unittest.TestCase):
         self.assertEqual(after[("us", "regular", "20270107")]["state"], "confirmed_open")
         state["pending_downgrades"] = {"krx-2026": scope("krx", 2026, validity="held")}
         self.assertEqual(self.convert(state, now)[("kr", "krx", "20261230")]["state"], "unverified")
+
+    def test_f2_stopped_scope_horizon(self):
+        checked = "2026-10-18T11:00:00Z"
+        m.fetch(self.store, publication({2026: [row("20261025", "krx"), row("20261026", "krx")]},
+                [scope("krx", 2026, checked=checked)]), now=m.parse_at(checked))
+        entries = self.convert(now=m.parse_at("2027-01-19T00:00:00Z"))
+        self.assertEqual(entries[("kr", "krx", "20261025")]["state"], "confirmed_open")
+        self.assertEqual(entries[("kr", "krx", "20261026")]["state"], "unverified")
 
     def test_kr_ordinary_day_normalizes_to_contract_and_keeps_nil_overrides(self):
         m.fetch(self.store, publication({2025: [row("20251230", "krx")], 2026: [row("20261020", "krx"), row("20261020", "nxt"),

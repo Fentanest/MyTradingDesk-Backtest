@@ -106,9 +106,9 @@ fn market_midnight_boundary() {
             row("nyse", "20270107"),
             row("nasdaq", "20270107"),
         ],
-        "2026-12-30T00:00:00Z",
+        "2026-12-31T06:00:00Z",
     );
-    publish_at(&root, &mut state, &m, &f, at("2026-12-30T00:00:00Z"));
+    publish_at(&root, &mut state, &m, &f, at("2026-12-31T06:00:00Z"));
     let b = Bundle::load(&root).unwrap();
     let before = at("2027-01-08T04:59:59Z");
     let after = at("2027-01-08T05:00:00Z");
@@ -187,6 +187,10 @@ fn omitted_year_preserves_past_proof_only() {
                     .iter()
                     .find(|e| e.date == day)
                     .expect("past missing");
+                if day == "20261230" {
+                    assert_eq!(e.state, CalendarState::Unverified, "outside last valid day + 7");
+                    continue;
+                }
                 assert_eq!(
                     serde_json::to_value(e).unwrap(),
                     serde_json::to_value(old.entries.iter().find(|e| e.date == day).unwrap())
@@ -266,5 +270,117 @@ fn cleanup_retains_references_and_recent_three() {
     fs::write(ledger_path(&root), b"broken").unwrap();
     assert!(producer::prune(&root).is_err());
     assert!(extra.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn f2_stopped_scope_horizon() {
+    let root = root();
+    let mut state = json!({});
+    let checked = at("2026-10-18T11:00:00Z");
+    let now = at("2027-01-19T00:00:00Z");
+    let (m, f) = publication(
+        vec![row("krx", "20261025"), row("krx", "20261026")],
+        "2026-10-18T11:00:00Z",
+    );
+    publish_at(&root, &mut state, &m, &f, checked);
+    let b = Bundle::load(&root).unwrap();
+    let covered = b
+        .entry(
+            &b.projection("kr", "krx", "20261025", checked).unwrap().0,
+            checked,
+        )
+        .unwrap();
+    let uncovered = b
+        .entry(
+            &b.projection("kr", "krx", "20261026", checked).unwrap().0,
+            checked,
+        )
+        .unwrap();
+    assert!(b.projection("kr", "krx", "20261025", now).is_ok());
+    assert!(
+        b.projection("kr", "krx", "20261026", now).is_err(),
+        "stopped scope gate"
+    );
+    assert!(admitted_at(&covered, now));
+    assert!(!admitted_at(&uncovered, now), "stopped scope admission");
+    assert_eq!(health(&covered, now)["stale"], false);
+    assert_eq!(health(&uncovered, now)["stale"], true);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn f2_published_unknown_stays_unknown() {
+    let root = root();
+    let mut state = json!({});
+    let (m, f) = publication(vec![row("krx", "20260108")], "2026-01-01T11:00:00Z");
+    // Still Jan 8 in Seoul, but more than 7 * 24 hours since confirmation.
+    publish_at(&root, &mut state, &m, &f, at("2026-01-08T12:00:00Z"));
+    let mut l = ledger::read_market_calendar_inputs(root.to_str().unwrap()).unwrap();
+    assert_eq!(l.entries[0].state, CalendarState::Unverified);
+    assert!(Bundle::load(&root)
+        .unwrap()
+        .projection("kr", "krx", "20260108", Utc::now())
+        .is_ok());
+    replay(&root, &mut l);
+    assert_eq!(
+        l.entries[0].state,
+        CalendarState::Unverified,
+        "published unknown promoted"
+    );
+    let cached = ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+    assert_eq!(cached.entries[0].state, CalendarState::Unverified);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn f2_damaged_retained_row_does_not_stop_install() {
+    let root = root();
+    let mut state = json!({});
+    let (m, f) = publication(
+        vec![row("krx", "20260102"), row("krx", "20260103")],
+        "2026-01-02T00:00:00Z",
+    );
+    publish_at(&root, &mut state, &m, &f, at("2026-01-02T00:00:00Z"));
+    let mut l = ledger::read_market_calendar_inputs(root.to_str().unwrap()).unwrap();
+    l.entries
+        .iter_mut()
+        .find(|e| e.date == "20260102")
+        .unwrap()
+        .proof
+        .official
+        .as_mut()
+        .unwrap()
+        .entry["projection"]["reason"] = json!("damaged");
+    save(&root, &l);
+    let checked = Utc::now().to_rfc3339();
+    let (m, f) = publication(vec![row("krx", "20270110")], &checked);
+    producer::install(
+        &root,
+        &mut state,
+        &m,
+        &serde_json::to_vec(&m).unwrap(),
+        &f,
+        Utc::now(),
+    )
+    .unwrap();
+    assert_eq!(state["current"]["generation_id"], checked);
+    let published = ledger::read_market_calendar_inputs(root.to_str().unwrap()).unwrap();
+    let loaded = ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+    for l in [&published, &loaded] {
+        assert_eq!(l.entries.len(), 3);
+        for e in &l.entries {
+            assert_eq!(
+                e.state,
+                if e.date == "20260102" {
+                    CalendarState::Unverified
+                } else {
+                    CalendarState::ConfirmedClosed
+                },
+                "{}",
+                e.date
+            );
+        }
+    }
     fs::remove_dir_all(root).unwrap();
 }

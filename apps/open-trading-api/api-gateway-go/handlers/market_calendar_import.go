@@ -26,6 +26,19 @@ func importPast(market, day string, now time.Time) bool {
 	return err == nil && de == nil && d.Format("20060102") == day && day < now.In(loc).Format("20060102")
 }
 
+// A': compare calendar days in the market zone, including across DST.
+func importPastCovered(market, day string, now, checked time.Time) bool {
+	if !importPast(market, day, now) {
+		return false
+	}
+	zone := "Asia/Seoul"
+	if market == "us" {
+		zone = "America/New_York"
+	}
+	loc, err := time.LoadLocation(zone)
+	return err == nil && day <= checked.In(loc).AddDate(0, 0, 7).Format("20060102")
+}
+
 func importTagged(e marketCalendarLedgerEntry) bool {
 	return e.Proof.Kind == calendarImport || e.Proof.Kind == calendarFrozen || e.Proof.Official != nil && (e.Proof.Official.Entry["kind"] == calendarImport || e.Proof.Official.Entry["kind"] == calendarFrozen)
 }
@@ -223,7 +236,7 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		if downloaded.Before(checked) {
 			checked = downloaded
 		}
-		if e != nil || de != nil || scope["validity"] != "valid" || scope["included"] != true || now.Before(checked) || (!importPast(market, day, now) && now.Sub(checked) > 7*24*time.Hour) {
+		if e != nil || de != nil || scope["validity"] != "valid" || scope["included"] != true || now.Before(checked) || (!importPastCovered(market, day, now, checked) && now.Sub(checked) > 7*24*time.Hour) {
 			return fail()
 		}
 		if checked.Before(at) {

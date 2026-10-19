@@ -165,12 +165,16 @@ pub(super) fn build(
                         });
                     // Preserve source/proof even on revocation; never invent a verified row.
                     let mut kept = e.clone();
-                    if !checked.is_ok_and(|want| {
-                        serde_json::to_value(want).ok() == serde_json::to_value(&e).ok()
-                    }) {
-                        kept.state = CalendarState::Unverified;
-                        kept.basis = "unverified".into();
-                        kept.boundary_overrides = None;
+                    match checked {
+                        Ok(want) if serde_json::to_value(&want).ok() == serde_json::to_value(&e).ok() => {
+                            // verified is runtime-only: use the replayed row for writer admission.
+                            kept = want;
+                        }
+                        _ => {
+                            kept.state = CalendarState::Unverified;
+                            kept.basis = "unverified".into();
+                            kept.boundary_overrides = None;
+                        }
                     }
                     entries.push(kept);
                 }
