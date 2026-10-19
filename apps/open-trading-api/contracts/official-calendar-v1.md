@@ -175,3 +175,66 @@ The referenced assets and catalog let Go/Rust rebuild identical inputs without
 Python at runtime. Validation is offline; no broker, key, preview or live order.
 
 — Codx
+
+## CALIMP P2 reader extension (2026-10-19)
+
+The C1 envelope and revision binding above remain unchanged and supported until
+P3. P2 does not enable a producer, fetch data at startup, or overwrite any ledger.
+A schema-3 market ledger may explicitly carry these additional proof kinds in
+`proof.kind` and `proof.official.entry.kind`:
+
+- `market-calendar-import-v1`: `official.generation_sha256` is the SHA-256 of
+  the external manifest bytes. `official.entry` contains `kind`, `projection`
+  (the P1 converter row, without its time-varying `freshness`) and
+  `last_valid_checked_at`. `proof_id` hashes that material as sorted, compact
+  UTF-8 JSON **without LF**, matching the P1 source-row canonicalization.
+  The reader loads `shared/market-calendar/import/state.json` and its immutable
+  `bundles/<manifest-sha256>/{manifest.json,calendar-YYYY.json}`. It verifies
+  the manifest identity, every declared file hash, the exact file inventory,
+  generation, source row hashes and the entire recomputed projection. The Rust
+  conversion and Python P1 use `fixtures/market-calendar/import-reader-v1.json`;
+  regenerate using `scripts/tests/generate_market_calendar_reader_fixture.py`.
+- `market-calendar-frozen-v1`: generation is `content_sha256` of
+  `shared/market-calendar/frozen-history.json` with that field absent (same
+  compact/no-LF canonicalization). Its records include the original replayed
+  entry, date/state, resolved minute windows and resolved settlement close.
+  A null resolution retains the original unavailable result. The archive binds
+  migration time, original binding bytes/hash, source ledger hash and slot
+  contract hash. It is limited to dates **before 20260101**, does not expire,
+  and does not require C1 raw or live binding after migration.
+
+These records use `source=official:<kind>` and the existing private in-memory
+admission marker. Deserialization alone never grants authority. A missing or
+changed bundle, bad hash, changed projection or absent frozen proof makes the
+referencing date unverified; independent C1 or frozen/import rows still replay.
+New NXT proofs supply their own authority instead of requiring a C1 cutover.
+The old C1 producer and binding paths are untouched; a mixed ledger does not
+make an unproven legacy NXT date admissible.
+
+Conversion normalizes NXT after→after_execution, trims KRX regular to the
+closing auction start, and sorts by time before comparing the effective-date
+session contract. Ordinary dates supplement optional contract windows. Special
+KR dates use only published windows. US NYSE/Nasdaq must agree; only an excluded
+`held` scope with reason `<venue>-<year>-annual` permits using the published
+peer. Early close at 13:00 ET preserves contract premarket and 13:00–17:00 after;
+daytime stays unverified, not known-closed. Slot emission stays contract-owned.
+
+Import freshness is re-evaluated on admission and at replay-cache expiry.
+Use the installed valid scope's own `last_checked_at`, capped by download time;
+never trust another scope's generation time or extend age on a redownload.
+Pending held/stale downgrades revoke the affected scope even when download
+failed. More than 48 hours warns; more than 7 days is unverified. This P2 clock
+is distinct from the retained C1 24-hour warning-only rule. Readiness exposes
+new-proof row counts, unverified counts and warnings; date API health retains
+proof kind and failure reason. W/M/Y uses verified composition and the final
+trading date's verified close, with the existing settlement lag.
+
+The offline migration command is:
+`core-engine-rust --freeze-calendar-history INPUT_DATA_ROOT NEW_OUTPUT_DIRECTORY`.
+It enters before service startup, never loads credentials, requires a new
+output directory outside the input root, and writes `frozen-history.json` plus
+`market-calendar-ledger.json` there. It checks input stability before output.
+Installing those files is a separately authorized P3 operation, not this tool's
+responsibility. Existing unavailable historical states remain unavailable.
+
+— Codx

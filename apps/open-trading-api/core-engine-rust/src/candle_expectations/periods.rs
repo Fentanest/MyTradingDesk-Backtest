@@ -294,7 +294,9 @@ impl<C: Calendar> ExpectationEngine<C> {
                 };
                 let ordinary_close = close(&self.contract.axes[axis])?;
                 let effective_close = if crate::official_calendar::tagged(e) {
-                    crate::official_calendar::close(e)?
+                    if crate::official_calendar::import::tagged(e) {
+                        crate::official_calendar::import::close(e, e.market == "us" && timeframe != Timeframe::D)?
+                    } else { crate::official_calendar::close(e)? }
                 } else {
                     close(&self.effective_windows(e)?)?
                 };
