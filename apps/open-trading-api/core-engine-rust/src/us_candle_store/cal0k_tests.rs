@@ -1795,3 +1795,40 @@ async fn us_update_speed_historical_isolation_follows_current_campaign() {
     );
     assert!(st.isolated[&key(&old)].state.coverage_state.is_complete());
 }
+
+#[tokio::test]
+async fn us_update_speed_due_retry_precedes_fresh_before_window_end() {
+    let f = Store::new();
+    let legs: Vec<_> = (0..30).map(super::tests::leg).collect();
+    let mut st = campaign(&f.root, &legs);
+    let mut executor = Profile::new(&f.root, 1, true);
+    executor.transient_first = true;
+    let calls = executor.calls.clone();
+    // 50ms retry backoff; window closes long before 30 x 40ms fresh legs finish.
+    let policy = Policy {
+        deadline: Some(std::time::Instant::now() + StdDuration::from_millis(700)),
+        delays: [StdDuration::from_millis(50); 2],
+    };
+    let mut budget = RunBudget::new(64);
+    run(&f.root, &mut st, &legs, &mut executor, &mut budget, &policy)
+        .await
+        .unwrap();
+    let calls = calls.lock().unwrap();
+    let c00: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.contains("C00"))
+        .map(|(i, _)| i)
+        .collect();
+    eprintln!(
+        "REVIEW total_calls={} c00_call_indexes={:?} stopped={} c00_ls_attempts={}",
+        calls.len(),
+        c00,
+        st.stopped_because,
+        st.isolated[&key(&legs[0])].state.ls_attempts
+    );
+    assert!(
+        c00.len() >= 2,
+        "due transient retry (50ms backoff) never re-sent before window end: {c00:?}"
+    );
+}

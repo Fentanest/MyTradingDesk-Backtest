@@ -1,5 +1,5 @@
 //! CAL-0k: bounded futures, coordinate journals before batched snapshots.
-//! Retry waits release workers; fresh coordinates lead within the D barrier.
+//! Retry waits release workers; due retries lead within the D barrier.
 //! No detached task can outlive the campaign gate. Recovery projects only the
 //! contiguous settled prefix; completion beyond a hole remains authoritative.
 use super::*;
@@ -412,17 +412,15 @@ pub(super) async fn run<E: Executor>(
                 }
                 break;
             }
-            // Fresh coordinates lead. Pending D retries still belong to the
-            // D barrier, so minute work cannot overtake them.
+            // Due retries lead; fresh coordinates use slots during backoff.
+            // Pending D retries keep minute work behind the D barrier.
             let at_daily_barrier =
                 next < legs.len() && legs[next].period != "D" && !daily_barrier_passed;
             if at_daily_barrier && workers.is_empty() && retry_wait.is_empty() {
                 daily_barrier_passed = true;
             }
             let fresh = next < legs.len() && (!at_daily_barrier || daily_barrier_passed);
-            let retry_position = if fresh {
-                None
-            } else {
+            let retry_position = {
                 let state = shared.lock().unwrap();
                 retry_wait.iter().position(|index| {
                     let leg = incremental::normalized_legacy_leg(st, &legs[*index]);
@@ -434,10 +432,11 @@ pub(super) async fn run<E: Executor>(
                         .is_none_or(|at| at <= Utc::now())
                 })
             };
-            let index = if fresh {
-                next
-            } else if let Some(position) = retry_position {
+            let fresh = fresh && retry_position.is_none();
+            let index = if let Some(position) = retry_position {
                 retry_wait[position]
+            } else if fresh {
+                next
             } else {
                 break;
             };
