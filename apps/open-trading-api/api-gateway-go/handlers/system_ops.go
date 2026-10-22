@@ -263,7 +263,7 @@ func callECTL(ctx context.Context, baseURL, action string, binding OperatorBindi
 
 func manualCredentialIDAllowed(credentialID string) bool {
 	switch credentialID {
-	case "kis", "ls", "toss", "finnhub", "opendart-context", "sec-client-identity", "alpha-vantage", "opendart-tradingagents":
+	case "kis", "ls":
 		return true
 	default:
 		return false
@@ -291,11 +291,6 @@ func (d *Deps) validateOperatorCredential(ctx context.Context, credentialID stri
 			return "unavailable"
 		}
 		_, _, err = d.LS.Call(ctx, "prod", "", "t1102", map[string]any{"t1102InBlock": map[string]any{"shcode": "005930"}})
-	case "toss":
-		if d.Toss == nil {
-			return "unavailable"
-		}
-		_, _, err = d.Toss.MarketIndicatorCandles(ctx, "prod", "KR_BOND_10Y", 1, "")
 	default:
 		return "unavailable"
 	}
@@ -303,28 +298,6 @@ func (d *Deps) validateOperatorCredential(ctx context.Context, credentialID stri
 		return "validation_failure"
 	}
 	return "success"
-}
-
-func callOwnerCredentialValidation(ctx context.Context, baseURL, path string) error {
-	if strings.TrimSpace(baseURL) == "" {
-		return errors.New("owner unavailable")
-	}
-	timeoutContext, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	request, err := http.NewRequestWithContext(timeoutContext, http.MethodPost, strings.TrimRight(baseURL, "/")+path, nil)
-	if err != nil {
-		return err
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64*1024))
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return errors.New("owner validation failed")
-	}
-	return nil
 }
 
 func sanitizeResultClass(value string) string {

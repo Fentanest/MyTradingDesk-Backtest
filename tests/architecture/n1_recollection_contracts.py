@@ -108,6 +108,8 @@ def test_recollection_plan_separates_terminal_f_and_non_ls_ownership(tmp_path: P
     assert records[("KR123", "D")]["owner"] == "blocked_non_ls_provider"
     assert records[("KR_BOND_10Y", "D")]["owner"] == "blocked_non_ls_provider"
     assert records[("KR_BOND_10Y", "D")]["dispatchable"] is False
+    # P1: 코어와 같이 채권 금리 원천은 명시적으로 없다(토스 제거).
+    assert records[("KR_BOND_10Y", "D")]["provider"] == "unavailable:bond_yield_indicator"
     # 현행 원천표: 국장 지수도 한투(코어 provider_for 와 동일), 토스 행은 없다.
     assert records[("KS11", "D")]["provider"] == "kis:FHKUP03500100,FHKUP03500200"
     assert records[("KS11", "D")]["owner"] == "b_ls_recollection"

@@ -16,11 +16,13 @@ func TestKISOriginVocabularyIncludesAutomaticReadOrigins(t *testing.T) {
 	t.Parallel()
 
 	for input, want := range map[string]string{
-		" INGESTION ":    "ingestion",
-		"market_data":    "market_data",
-		"portfolio_read": "portfolio_read",
-		"calendar":       "calendar",
-		"unknown":        "unclassified",
+		" INGESTION ": "ingestion",
+		"market_data": "market_data",
+		"calendar":    "calendar",
+		"unknown":     "unclassified",
+		// P1-F1: the WTS order/account origins no longer exist.
+		"execution":      "unclassified",
+		"portfolio_read": "unclassified",
 	} {
 		if got := KISOrigin(WithKISOrigin(context.Background(), input)); got != want {
 			t.Fatalf("KISOrigin(%q) = %q, want %q", input, got, want)
@@ -195,12 +197,12 @@ func TestTokenPOutboundObserverReceivesCallerOrigin(t *testing.T) {
 	manager := NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
 	observed := make(chan OutboundObservation, 1)
 	manager.SetOutboundObserver(func(observation OutboundObservation) { observed <- observation })
-	ctx := WithKISOrigin(context.Background(), "execution")
+	ctx := WithKISOrigin(context.Background(), "manual")
 	if _, err := manager.Token(ctx, "alice", "prod"); err != nil {
 		t.Fatal(err)
 	}
 	observation := <-observed
-	if observation.Origin != "execution" || observation.Path != "/oauth2/tokenP" || observation.StatusCode != http.StatusOK {
+	if observation.Origin != "manual" || observation.Path != "/oauth2/tokenP" || observation.StatusCode != http.StatusOK {
 		t.Fatalf("unexpected tokenP observation: %+v", observation)
 	}
 }

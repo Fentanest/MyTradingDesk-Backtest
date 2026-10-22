@@ -373,9 +373,6 @@ func TestBondIngestionValidatorsAreExact(t *testing.T) {
 	if !validBondSecuritySymbol("KR2033022D33") || validBondSecuritySymbol("KR/2033") {
 		t.Fatal("bond security validator contract changed")
 	}
-	if !validBondYieldSymbol("KR_BOND_30Y") || validBondYieldSymbol("US_BOND_30Y") {
-		t.Fatal("bond yield allowlist contract changed")
-	}
 }
 
 func TestPublicCandleIngestionHasNoControlMutations(t *testing.T) {
@@ -495,41 +492,6 @@ func TestP5BInvestorFlowUsesOfficialTupleAndRawFields(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestP5BInvestorReaderPreservesSeparateRawSeries(t *testing.T) {
-	calls := 0
-	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if r.URL.Query().Get("unit") != "value" {
-			t.Errorf("unexpected quantity merge: %s", r.URL)
-		}
-		fmt.Fprint(w, `{"series":[{"source":"ls","rows":[{"date":"20261002","close":100,"investors":{"foreign_total":5}}]},{"source":"kis","equivalence_verified":false,"rows":{"20261005":{"frgn_ntby_tr_pbmn":"007","etc_orgt_ntby_vol":"3"}}}]}`)
-	}))
-	defer core.Close()
-	app := fiber.New()
-	app.Get("/fixture", func(c *fiber.Ctx) error {
-		history, _, series, err := fetchInvestorTradeHistory(&Deps{RustEngine: core.URL}, c, "005930", "J")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(history) != 1 || history[0]["source"] != "ls" || len(series) != 2 {
-			t.Fatalf("source partition lost: %v %v", history, series)
-		}
-		raw := series[1].(map[string]any)["rows"].(map[string]any)["20261005"].(map[string]any)
-		if raw["frgn_ntby_tr_pbmn"] != "007" || raw["etc_orgt_ntby_vol"] != "3" {
-			t.Fatalf("KIS raw fields normalized: %v", raw)
-		}
-		return c.SendStatus(http.StatusOK)
-	})
-	response, err := app.Test(httptest.NewRequest(http.MethodGet, "/fixture", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	if response.StatusCode != http.StatusOK || calls != 1 {
-		t.Fatalf("status=%d calls=%d", response.StatusCode, calls)
-	}
 }
 
 func TestP5IPrivateDomesticIndexUsesOfficialCollectionTuples(t *testing.T) {

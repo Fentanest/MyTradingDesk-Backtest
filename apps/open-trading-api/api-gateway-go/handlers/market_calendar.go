@@ -68,7 +68,6 @@ const (
 	finnhubHolidayProofDomain    = "n14-holiday-observation-v1"
 	finnhubHolidayWriterRevision = "n14-holiday-observation-writer-v1"
 	finnhubHolidayMaxBytes       = 1 << 20
-	finnhubRefreshFreshness      = 48 * time.Hour
 )
 
 type holidayCoverage struct {
@@ -190,8 +189,6 @@ type calendarProviderRecord struct {
 }
 
 type MarketCalendarService struct {
-	ruleMu          sync.Mutex
-	ruleCache       *krxRuleGeneration
 	ledgerMu        sync.Mutex
 	ledgerCache     *marketLedgerGeneration
 	ledgerLoading   *marketLedgerGeneration
@@ -204,58 +201,6 @@ type MarketCalendarService struct {
 	credentialsDir  string
 	kisCampaignNow  func() time.Time
 	kisCampaignWait func(context.Context, time.Duration) error
-}
-
-// N1 live-date seam: rule-projected rows are an explicit lower evidence grade.
-// MarketDateEntry/MarketBoundaryEntry keep their confirmed-only historical gate.
-func (s *MarketCalendarService) MarketLiveEntry(market, venue, date string) (marketCalendarLedgerEntry, error) {
-	var empty marketCalendarLedgerEntry
-	parsed, err := time.ParseInLocation("20060102", date, time.UTC)
-	if err != nil || parsed.Format("20060102") != date {
-		return empty, fmt.Errorf("invalid calendar date")
-	}
-	found, err := s.marketLedgerEntry(market, venue, date)
-	if err != nil {
-		return empty, err
-	}
-	if found == nil || found.State == calendarUnverified || found.Proof.ProofID == "" {
-		return empty, fmt.Errorf("calendar_unverified")
-	}
-	if officialTagged(*found) && (!officialAdmitted(*found) || strings.HasSuffix(found.State, "open") && len(oa(found.Proof.Official.Entry["windows"])) == 0) {
-		return empty, fmt.Errorf("official schedule unavailable")
-	}
-	basis := "confirmed"
-	switch found.State {
-	case calendarConfirmedOpen, calendarConfirmedClosed:
-	case calendarRuleOpen, calendarRuleClosed:
-		basis = "rule_projected"
-	default:
-		return empty, fmt.Errorf("unknown calendar state")
-	}
-	if found.Basis != "" && found.Basis != basis || basis == "rule_projected" && found.Basis != basis {
-		return empty, fmt.Errorf("calendar_basis_mismatch")
-	}
-	// A confirmed index date does not certify exchange hours. Match Rust's
-	// live schedule seam while leaving both historical readers unchanged.
-	if market == "kr" && venue == "krx" && found.State == calendarConfirmedOpen && found.BoundaryOverrides == nil && !officialTagged(*found) {
-		rule, err := s.krxLiveRule(date)
-		if err != nil {
-			return empty, err
-		}
-		if rule != nil {
-			found = rule
-			basis = "rule_projected"
-		}
-	}
-	c, err := loadSlotContract()
-	if err != nil {
-		return empty, err
-	}
-	if err = c.validate(*found); err != nil {
-		return empty, err
-	}
-	found.Basis = basis
-	return *found, nil
 }
 
 func NewMarketCalendarService(deps *Deps) *MarketCalendarService {
@@ -1016,69 +961,6 @@ func (s *MarketCalendarService) readRecord(provider, date string) (*calendarProv
 	return &record, nil
 }
 
-func (s *MarketCalendarService) USState(date string) string {
-	ledger, err := s.readMarketLedger()
-	if err != nil {
-		return calendarUnverified
-	}
-	for _, entry := range ledger.Entries {
-		if entry.Market == "us" && entry.Venue == "regular" && entry.Date == date {
-			return entry.State
-		}
-	}
-	return calendarUnverified
-}
-
-func (s *MarketCalendarService) krDays() ([]calendarDayEvidence, error) {
-	ledger, err := s.readMarketLedger()
-	if err != nil {
-		return nil, err
-	}
-	days := make(map[string]calendarDayEvidence)
-	for _, entry := range ledger.Entries {
-		if entry.Market != "kr" || entry.Venue != "krx" || len(entry.Date) != 8 {
-			continue
-		}
-		if entry.State == calendarUnverified {
-			continue
-		}
-		if entry.Proof.ProofID == "" || entry.Source == "" {
-			return nil, fmt.Errorf("canonical market calendar entry lacks proof/source")
-		}
-		openYN := ""
-		switch entry.State {
-		case calendarConfirmedOpen:
-			openYN = "Y"
-		case calendarConfirmedClosed:
-			openYN = "N"
-		case calendarRuleOpen, calendarRuleClosed:
-			if !officialAdmitted(entry) {
-				continue
-			}
-			openYN = "N"
-			if entry.State == calendarRuleOpen {
-				openYN = "Y"
-			}
-		case calendarUnverified:
-			continue
-		default:
-			return nil, fmt.Errorf("canonical market calendar entry has unknown state %q", entry.State)
-		}
-		if _, exists := days[entry.Date]; exists {
-			return nil, fmt.Errorf("canonical market calendar has duplicate KR date %s", entry.Date)
-		}
-		days[entry.Date] = calendarDayEvidence{
-			Date: entry.Date, OpenYN: openYN, Source: entry.Source, ProofID: entry.Proof.ProofID,
-		}
-	}
-	out := make([]calendarDayEvidence, 0, len(days))
-	for _, day := range days {
-		out = append(out, day)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
-	return out, nil
-}
-
 func (s *MarketCalendarService) readMarketLedger() (marketCalendarLedger, error) {
 	s.ledgerMu.Lock()
 	defer s.ledgerMu.Unlock()
@@ -1087,24 +969,6 @@ func (s *MarketCalendarService) readMarketLedger() (marketCalendarLedger, error)
 		return marketCalendarLedger{}, err
 	}
 	return cloneMarketLedger(g.ledger), nil
-}
-
-func (s *MarketCalendarService) marketLedgerEntry(market, venue, date string) (*marketCalendarLedgerEntry, error) {
-	s.ledgerMu.Lock()
-	defer s.ledgerMu.Unlock()
-	g, err := s.marketLedgerGeneration()
-	if err != nil {
-		return nil, err
-	}
-	match, ok := g.index[[3]string{market, venue, date}]
-	if !ok {
-		return nil, nil
-	}
-	if match.duplicate {
-		return nil, fmt.Errorf("duplicate calendar date")
-	}
-	entry := cloneMarketLedgerEntry(match.entry)
-	return &entry, nil
 }
 
 // ledgerMu must be held by the caller.

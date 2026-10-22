@@ -9,7 +9,6 @@ ENV GOSUMDB=sum.golang.org
 
 # go.mod 와 go.sum 만 먼저 복사해 의존성 레이어를 고정
 COPY api-gateway-go/go.mod api-gateway-go/go.sum* ./
-COPY order-guard-go/ /src/order-guard-go/
 RUN go mod download
 
 # 소스 복사
@@ -31,8 +30,6 @@ ENV TZ=Asia/Seoul
 
 WORKDIR /app
 COPY --from=builder /src/api-gateway-go/api-gateway ./
-COPY contracts/temporary-order-policy.json /app/contracts/temporary-order-policy.json
-COPY contracts/cost-pricing-defaults.json /app/contracts/cost-pricing-defaults.json
 COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json /app/contracts/
 COPY contracts/candle-slot-fixtures.json /app/contracts/
 # C2 native official replay: reviewed semantics plus the bound wire schema.

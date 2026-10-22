@@ -134,11 +134,8 @@ func TestMK1ProdFailureNeverRoutesOrdersOrAccountsToExtra(t *testing.T) {
 	for _, tr := range []string{"CSPAT00801", "COSAT00301", "COSAT00311", "t0424", "t0425", "CSPAQ12200", "COSAQ00102", "COSOQ00201", "COSOQ02701"} {
 		// Additional rates are configured before any request under scheduler ownership.
 		e.coordinator.stateOp(func(_ map[string]*trState) { e.coordinator.rates[tr] = time.Millisecond })
-		lane := "execution"
-		if !e.contracts[tr].Order {
-			lane = "interactive"
-		}
-		req := executeFixture(tr, lane, map[string]any{tr + "InBlock1": map[string]string{}})
+		// P1: order/account TRs are absent from every table, in any lane.
+		req := executeFixture(tr, "execution", map[string]any{tr + "InBlock1": map[string]string{}})
 		req.RequestID = tr
 		if _, err := e.Execute(context.Background(), req); err == nil || !strings.Contains(err.Error(), "no transport allowlist entry") {
 			t.Fatalf("%s was not rejected before admission: %v", tr, err)

@@ -11,8 +11,10 @@ package handlers
 // mounted below /internal, never the browser API. Conclusion (2026-09-02): the
 // KIS bond chart uses only the official B/ISIN query pair and header continuation;
 // date/period guesses were rejected because the current official sample has no
-// such fields. The KIS origin gate and Toss symbol/rate gate independently
-// re-check the exact daily-bond contracts. V1a/BL-3 add one temporary
+// such fields. The KIS origin gate re-checks the exact daily-bond contract.
+// P1 (2026-10-22): the Toss bond-yield route is removed; the candle project has
+// no Toss credential and Toss is outside its direct-call allow-list.
+// V1a/BL-3 add one temporary
 // evidence-only overseas-index query: its handler fixes N, maps only official
 // master/example symbols, accepts D/W and exactly 27 approved logical tuples,
 // and derives narrow target-centered date windows. An attempted target-ending D
@@ -516,33 +518,6 @@ func bondSecurityRows(payload map[string]any) (string, []any) {
 	return "", nil
 }
 
-func privateBondYieldCandles(d *Deps) fiber.Handler {
-	return func(c *fiber.Ctx) error {
-		symbol := strings.ToUpper(strings.TrimSpace(c.Params("symbol")))
-		if !validBondYieldSymbol(symbol) {
-			return errJSON(c, fiber.StatusBadRequest, "unsupported bond yield symbol")
-		}
-		count, err := strconv.Atoi(c.Query("count", "200"))
-		if err != nil || count < 1 || count > 200 {
-			return errJSON(c, fiber.StatusBadRequest, "count must be 1..200")
-		}
-		if d == nil || d.Toss == nil {
-			return errJSON(c, fiber.StatusServiceUnavailable, "Toss ingestion client unavailable")
-		}
-		payload, metadata, err := d.Toss.MarketIndicatorCandles(
-			c.Context(), "prod", symbol, count, c.Query("before"),
-		)
-		if err != nil {
-			return errJSON(c, fiber.StatusServiceUnavailable, err.Error())
-		}
-		var decoded any
-		if err := json.Unmarshal(payload, &decoded); err != nil {
-			return errJSON(c, fiber.StatusBadGateway, "Toss candle response is not JSON")
-		}
-		return c.JSON(fiber.Map{"payload": decoded, "metadata": metadata})
-	}
-}
-
 func validBondSecuritySymbol(symbol string) bool {
 	if len(symbol) < 10 || len(symbol) > 20 {
 		return false
@@ -555,15 +530,6 @@ func validBondSecuritySymbol(symbol string) bool {
 	return true
 }
 
-func validBondYieldSymbol(symbol string) bool {
-	switch symbol {
-	case "KR_BOND_2Y", "KR_BOND_3Y", "KR_BOND_5Y", "KR_BOND_10Y", "KR_BOND_20Y", "KR_BOND_30Y":
-		return true
-	default:
-		return false
-	}
-}
-
 func RegisterCandleIngestion(g fiber.Router, d *Deps) {
 	g.Get("/domestic-halt/ready", privateHaltReady(d))
 	g.Get("/domestic-halt/:symbol", privateHaltStatus(d))
@@ -572,7 +538,6 @@ func RegisterCandleIngestion(g fiber.Router, d *Deps) {
 	g.Get("/us-equity/:symbol", privateUSEquityCandles(d))
 	g.Get("/investor-flow/:symbol", privateInvestorFlow(d))
 	g.Get("/bond-security/:symbol", privateBondSecurityCandles(d))
-	g.Get("/bond-yield/:symbol", privateBondYieldCandles(d))
 	g.Get("/dq/overseas-index/:symbol", privateOverseasIndexEvidence(d))
 }
 

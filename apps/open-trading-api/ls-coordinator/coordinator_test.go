@@ -180,8 +180,14 @@ func TestOfficialRateTableKeepsTRContractsSeparate(t *testing.T) {
 	if rates["t8412"] != 1100*time.Millisecond || rates["t8451"] != 1100*time.Millisecond || rates["g3204"] != 1100*time.Millisecond {
 		t.Fatalf("1/s chart safety interval drifted: %+v", rates)
 	}
-	if rates["g3101"] != 110*time.Millisecond || rates["CSPAT00601"] != 110*time.Millisecond {
-		t.Fatalf("10/s quote/order rate was replaced by chart limit: %+v", rates)
+	if rates["g3101"] != 110*time.Millisecond {
+		t.Fatalf("10/s quote rate was replaced by chart limit: %+v", rates)
+	}
+	// P1: order/account TRs have no rate entry because they have no contract.
+	for _, tr := range []string{"CSPAT00601", "CSPAT00701", "CSPAT00801", "COSAT00301", "COSAT00311", "CSPAQ12200", "t0424", "t0425", "COSAQ00102", "COSOQ00201", "COSOQ02701"} {
+		if _, ok := rates[tr]; ok {
+			t.Fatalf("order/account TR %s still has a rate entry", tr)
+		}
 	}
 	for _, tr := range []string{"t2216", "t8461", "t8464", "t8465", "t8466", "o3103", "o3108", "o3117"} {
 		if rates[tr] != 1100*time.Millisecond {

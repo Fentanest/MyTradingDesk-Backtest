@@ -192,12 +192,11 @@ func expectedDuration(lane Lane, rawMS int64) time.Duration {
 // The local broker specification is the source for these per-TR rates. Each
 // interval carries a 10% safety margin (1/s => 1100ms). There is deliberately no
 // invented provider-wide 1/s bucket: doing so would replace the separate 10/s
-// order/quote contracts with the chart limit.
+// quote contracts with the chart limit.
 func officialRateTable() map[string]time.Duration {
 	ratesPerSecond := map[string]int{
 		"oauth2-token": 1,
-		"t0424":        2, "t0425": 2,
-		"t1405": 1, "t1101": 10, "t1102": 10, "t1511": 10,
+		"t1405":        1, "t1101": 10, "t1102": 10, "t1511": 10,
 		"t1514": 1, "t1602": 1, "t1665": 1, "t1702": 1, "t1752": 1,
 		"t1926": 1, "t1927": 1, "t1941": 1,
 		"t1901": 1, "t1904": 1, "t1950": 10, "t1971": 10, "t2541": 1,
@@ -211,9 +210,6 @@ func officialRateTable() map[string]time.Duration {
 		"g3203": 1, "g3204": 1,
 		"o3103": 1, "o3108": 1, "o3117": 1, "o3139": 10,
 		"o3101": 1, "o3105": 2, "o3106": 1,
-		"CSPAQ12200": 1, "CSPAT00601": 10, "CSPAT00701": 3, "CSPAT00801": 3,
-		"COSAQ00102": 1, "COSAT00301": 10, "COSAT00311": 10,
-		"COSOQ00201": 1, "COSOQ02701": 1,
 	}
 	out := make(map[string]time.Duration, len(ratesPerSecond))
 	for tr, rate := range ratesPerSecond {

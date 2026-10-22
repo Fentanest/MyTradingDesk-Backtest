@@ -21,10 +21,10 @@ func TestMetricsCollectorRendersPrometheusText(t *testing.T) {
 		120*time.Millisecond,
 	)
 	collector.observeFailure(
-		"execution",
+		"ingestion",
 		"vps",
 		"POST",
-		"/uapi/overseas-stock/v1/trading/order",
+		"/uapi/overseas-stock/v1/quotations/fixture",
 		"VTTS0308U",
 		"transport",
 		250*time.Millisecond,
@@ -33,7 +33,7 @@ func TestMetricsCollectorRendersPrometheusText(t *testing.T) {
 	rendered := collector.render()
 	for _, expected := range []string{
 		`open_trading_api_kis_requests_total{origin="market_data",mode="prod",method="GET",category="domestic_stock",tr_id="FHKST01010100",status_code="200",rt_cd="0"} 1`,
-		`open_trading_api_kis_failures_total{origin="execution",mode="vps",method="POST",category="overseas_stock",tr_id="VTTS0308U",status_code="transport",rt_cd="unknown",failure="transport"} 1`,
+		`open_trading_api_kis_failures_total{origin="ingestion",mode="vps",method="POST",category="overseas_stock",tr_id="VTTS0308U",status_code="transport",rt_cd="unknown",failure="transport"} 1`,
 		`open_trading_api_kis_request_duration_seconds_bucket{origin="market_data",mode="prod",method="GET",category="domestic_stock",tr_id="FHKST01010100",le="0.25"} 1`,
 	} {
 		if !strings.Contains(rendered, expected) {

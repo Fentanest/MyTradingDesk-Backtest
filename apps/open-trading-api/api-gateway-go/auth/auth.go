@@ -76,17 +76,15 @@ func KISOrigin(ctx context.Context) string {
 }
 
 func normalizeOrigin(origin string) string {
+	// P1-F1: the WTS execution (unchecked order/account) and portfolio_read
+	// (account balance) origins are removed; they normalize to unclassified.
 	switch strings.ToLower(strings.TrimSpace(origin)) {
-	case "execution":
-		return "execution"
 	case "manual":
 		return "manual"
 	case "market_data":
 		return "market_data"
 	case "ingestion":
 		return "ingestion"
-	case "portfolio_read":
-		return "portfolio_read"
 	case "calendar":
 		return "calendar"
 	default:
@@ -137,7 +135,10 @@ type diskTokenCache struct {
 	Token             TokenResponse `json:"token"`
 }
 
-// NewManager creates a new auth manager. cfg may be nil; calls then return a typed error.
+// NewManager builds a purely in-memory manager. Production uses
+// NewManagerWithTokenCache; this constructor is kept for the gateway, KIS and
+// calendar tests that exercise live code without a token cache (P1 keeps it
+// although it is not reachable from main).
 func NewManager(cfg *config.Config) *Manager {
 	return newManager(cfg, "")
 }
@@ -169,8 +170,8 @@ func newManager(cfg *config.Config, cacheDir string) *Manager {
 // Token returns a valid access token for (user, mode). Uses cached value when valid.
 func (m *Manager) Token(ctx context.Context, user, mode string) (string, error) {
 	origin := KISOrigin(ctx)
-	if origin != "execution" && origin != "manual" && origin != "market_data" && origin != "ingestion" && origin != "portfolio_read" && origin != "calendar" {
-		return "", fmt.Errorf("KIS token origin %q is denied; only explicit execution, manual, or client-allowlisted market-data/ingestion/portfolio/calendar requests are allowed", origin)
+	if origin != "manual" && origin != "market_data" && origin != "ingestion" && origin != "calendar" {
+		return "", fmt.Errorf("KIS token origin %q is denied; only explicit manual or client-allowlisted market-data/ingestion/calendar requests are allowed", origin)
 	}
 	if m.cfg == nil {
 		return "", fmt.Errorf("config not loaded: missing KIS environment variables")
@@ -330,32 +331,6 @@ func (m *Manager) issueToken(ctx context.Context, mode string) (TokenResponse, e
 		return empty, fmt.Errorf("token decode: %w", err)
 	}
 	return token, nil
-}
-
-// Invalidate drops cached tokens for the given user (mode="" wipes both).
-func (m *Manager) Invalidate(user, mode string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if mode == "" {
-		for k := range m.cache {
-			if k.user == user {
-				delete(m.cache, k)
-			}
-		}
-		delete(m.sessionOn, user)
-		if user == "" {
-			m.removeDiskToken("prod")
-		}
-		return
-	}
-	normalized, ok := normalizeMode(mode)
-	if !ok {
-		return
-	}
-	delete(m.cache, cacheKey{user: user, mode: normalized})
-	if user == "" {
-		m.removeDiskToken(normalized)
-	}
 }
 
 func appKeyFingerprint(appKey string) string {
