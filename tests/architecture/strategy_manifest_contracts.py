@@ -30,8 +30,6 @@ def test_graph_node_kind_tables_match_canonical_schema():
     py = ast.parse((base / "backtester/kis_backtest/file/normalization.py").read_text())
     actual = next(ast.literal_eval(node.value) for node in py.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "NODE_DATA_KEYS_BY_KIND" for t in node.targets))
     assert actual == expected
-    ts = (base / "strategy_builder/frontend/src/lib/builder/yamlNormalization.ts").read_text()
-    assert json.loads(re.search(r'NODE_DATA_KEYS_BY_KIND: Record<string, string> = (\{.*?\});', ts, re.S)[1]) == expected
     rust = (base / "core-engine-rust/src/parser_normalization.rs").read_text().split("pub(crate) fn node_data_keys", 1)[1].split("fn default_normalization", 1)[0]
     assert dict(re.findall(r'"(\w+)" => Ok\("([^"]+)"\)', rust)) == expected
 
@@ -39,7 +37,6 @@ def test_graph_node_kind_tables_match_canonical_schema():
     expected_legacy = schema["x-normalization"]["legacy_candlestick_decoration_normalization"]["remove_keys"]
     actual_legacy = next(ast.literal_eval(node.value) for node in py.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "LEGACY_CANDLESTICK_DECORATION_KEYS" for t in node.targets))
     assert list(actual_legacy) == expected_legacy
-    assert json.loads(re.search(r'LEGACY_CANDLESTICK_DECORATION_KEYS = (\[.*?\]);', ts)[1]) == expected_legacy
     rust_source = (base / "core-engine-rust/src/parser_normalization.rs").read_text()
     assert json.loads(re.search(r'LEGACY_CANDLESTICK_DECORATION_KEYS: \[&str; 3\] =\s*(\[.*?\]);', rust_source)[1]) == expected_legacy
 
@@ -47,7 +44,6 @@ def test_graph_node_kind_tables_match_canonical_schema():
     expected_builder = schema["x-normalization"]["legacy_builder_decoration_normalization"]["remove_keys_by_kind"]
     actual_builder = next(ast.literal_eval(node.value) for node in py.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "LEGACY_BUILDER_DECORATION_KEYS" for t in node.targets))
     assert actual_builder == expected_builder
-    assert json.loads(re.search(r'LEGACY_BUILDER_DECORATION_KEYS: Record<string, string> = (\{.*?\});', ts, re.S)[1]) == expected_builder
     rust_builder = rust_source.split("pub(crate) fn legacy_builder_decoration_keys", 1)[1].split("pub(crate) fn node_data_keys", 1)[0]
     assert dict(re.findall(r'"(\w+)" => "([^"]+)"', rust_builder)) == expected_builder
     manifest = json.loads((CONTRACT / "manifest.json").read_text())

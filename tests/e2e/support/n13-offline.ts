@@ -142,7 +142,6 @@ function fixtureFor(method: string, url: URL) {
 
 export const test = base.extend<{ n13Network: NetworkCounters }>({
   n13Network: [async ({ context }, use, testInfo) => {
-    let customStrategies: unknown[] = [];
     const counters: NetworkCounters = {
       fixtureRequests: 0,
       deniedReads: 0,
@@ -177,18 +176,6 @@ export const test = base.extend<{ n13Network: NetworkCounters }>({
       if (pathname === "/api/workspace/backtester/stocks" && request.method() === "GET") {
         counters.fixtureRequests += 1;
         return route.fulfill(json({ status: "success", data: { user: "n13-fixture", mode: "prod", count: 0, entries: [] } }));
-      }
-      if (pathname === "/api/workspace/strategy-builder/custom-strategies") {
-        if (request.method() === "POST") {
-          const body = request.postDataJSON() as { strategies?: unknown[] };
-          customStrategies = Array.isArray(body.strategies) ? body.strategies : [];
-        } else if (request.method() !== "GET") {
-          counters.deniedMutations += 1;
-          counters.deniedMutationRequests.push(`${request.method()} ${url.pathname}${url.search}`);
-          return route.fulfill(json({ error: "n13_custom_strategy_method_denied" }, 405));
-        }
-        counters.fixtureRequests += 1;
-        return route.fulfill(json({ status: "success", data: { user: "n13-fixture", mode: "prod", count: customStrategies.length, strategies: customStrategies } }));
       }
       const match = fixtureFor(request.method(), url);
       if (match.kind === "fixture") {

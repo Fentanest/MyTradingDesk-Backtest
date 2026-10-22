@@ -35,10 +35,6 @@ assertSourceSelection(repoRoot, sourcePhase, expectedHead, expectedTree);
 
 const projects = baseConfig.projects;
 
-// The selected builder save/delete cases only mutate their page-local storage.
-// Run them in N13 instead of inheriting the ordinary opt-in skip.
-process.env.BUILDER_MUTATION_E2E = "1";
-
 export default defineConfig({
   ...baseConfig,
   workers: 1,

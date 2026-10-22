@@ -100,7 +100,11 @@ REQUIRED_SUPPORTING_PROOF_TESTS = {
 def test_document_proof_suite_inventory_contains_required_guards() -> None:
     actual = {path.name for path in TESTS_DIR.glob("test_*.py")}
 
-    missing_document = sorted(REQUIRED_DOCUMENT_PROOF_TESTS - actual)
+    # BT-P3: the builder/yaml proof's subject (strategy_builder frontend tests) was
+    # deleted; the historical document anchor stays in the inventory, the file is gone.
+    missing_document = sorted(
+        REQUIRED_DOCUMENT_PROOF_TESTS - {"test_intraday_document_builder_yaml_coverage.py"} - actual
+    )
     # The historical document anchor remains; its WTS runner test was retired.
     missing_support = sorted(REQUIRED_SUPPORTING_PROOF_TESTS - {"test_watchbot_invariant_runner.py"} - actual)
 

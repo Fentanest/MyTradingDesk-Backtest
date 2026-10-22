@@ -15,7 +15,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY_PATH = ROOT / "tr_registry.json"
 FRONTEND_OUTPUTS = [
-    ROOT / "strategy_builder/frontend/src/lib/api/generated",
     ROOT / "backtester/frontend/src/lib/api/generated",
 ]
 

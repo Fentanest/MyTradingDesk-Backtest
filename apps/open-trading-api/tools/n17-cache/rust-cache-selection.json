@@ -48,12 +48,6 @@
     "TestN17RustCacheNoRowCannotSeed"
   ],
   "go_cases": 55,
-  "ts_files": [
-    "src/lib/api/n17-rust-cache.test.ts",
-    "src/components/markets/shared/desk/live/today-intraday.test.ts",
-    "src/components/markets/shared/desk/live/intraday-evidence.test.ts"
-  ],
-  "ts_count": 14,
   "fixtures": [
     {
       "path": "apps/open-trading-api/api-gateway-go/handlers/testdata/n17-rust-today-expired.json",
@@ -66,10 +60,6 @@
     {
       "path": "apps/open-trading-api/api-gateway-go/handlers/testdata/n17-rust-minute-expired.json",
       "sha256": "9b964930b56b14fdcd1c129376962055982ed95319477ce576d12f162130c80f"
-    },
-    {
-      "path": "apps/open-trading-api/strategy_builder/frontend/src/lib/api/fixtures/n17-rust-today-expired.json",
-      "sha256": "1523663672985281dbae84d73f7e0854eb6f5e894027ebb1395b780b9695eae3"
     }
   ],
   "rust_r1": [

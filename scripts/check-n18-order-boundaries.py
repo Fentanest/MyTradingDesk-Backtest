@@ -52,16 +52,11 @@ EXCEPTIONS = {
         "tests/architecture/healthcheck_contracts.py",
         "tests/architecture/kis_minimization_contracts.py",
     ]),
-    "excluded_library": ("Backtester/strategy-builder library code never wired to a runtime sender; attaching it needs new gate intake", [
+    "excluded_library": ("Backtester library code never wired to a runtime sender; attaching it needs new gate intake", [
         BASE + "backtester/kis_backtest/client.py",
         BASE + "backtester/kis_backtest/providers/base.py",
         BASE + "backtester/kis_backtest/providers/kis/brokerage.py",
         BASE + "backtester/kis_backtest/providers/kis/constants.py",
-        # P3 deletes strategy_builder/; remove these four lines with it.
-        BASE + "strategy_builder/core/order_executor.py",
-        BASE + "strategy_builder/core/data_fetcher.py",
-        BASE + "strategy_builder/frontend/src/components/markets/shared/overseas-market-utils.ts",
-        BASE + "strategy_builder/frontend/src/components/markets/shared/us-session.test.ts",
     ]),
     "excluded_sample": ("Vendored KIS examples and legacy samples (N18 §3-5 direct sample exclusion)", [
         BASE + "legacy/rest/kis_api.py",

@@ -421,14 +421,13 @@ def test_validate_all_keeps_explicit_language_boundaries() -> None:
     for package in (
         "apps/open-trading-api/backtester/frontend",
         "apps/open-trading-api/frontend-shared",
-        "apps/open-trading-api/strategy_builder/frontend",
         "tests/e2e",
     ):
         assert package in source
     assert "TypeScript: tests/e2e test discovery" in source
     assert (
-        'run_in_dir "strategy_builder frontend tests" \\\n'
-        "  apps/open-trading-api/strategy_builder/frontend npm run test"
+        'run_in_dir "backtester frontend tests" \\\n'
+        "  apps/open-trading-api/backtester/frontend npm run test"
     ) in source
 
     broker_index_source = (ROOT / "scripts/verify-api-spec-index.py").read_text(
@@ -453,9 +452,7 @@ def test_generated_drift_gate_pins_outputs_and_deleted_openapi_policy() -> None:
     assert "generated_domestic_stock_quote.go" not in source
     assert "gen_go_handler.py" not in source
     assert "backtester/frontend/src/lib/api/generated/base.ts" in source
-    assert "strategy_builder/frontend/src/lib/api/generated/base.ts" in source
     assert "backtester/frontend/src/generated/frontend-shared/api/client-core.ts" in source
-    assert "strategy_builder/frontend/src/generated/frontend-shared/api/client-core.ts" in source
     assert "domestic-session-contract.json" in source
     assert "us-session-contract.json" in source
     assert "ls-market-event-contract.json" in source

@@ -28,13 +28,9 @@ DEFAULT_OPENAPI_OUTPUT = OPEN_API_ROOT / "docs/openapi.yaml"
 # Repository-relative, file-level allowlist. Do not replace with directory
 # paths, wildcard pathspecs, or values discovered from the working tree.
 EXPECTED_GENERATED_PATHS = (
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/domestic-session-contract.json",
     "apps/open-trading-api/contracts/generated/intraday-evidence-policy-v1.json",
     "apps/open-trading-api/core-engine-rust/src/generated_intraday_bundle.rs",
     "apps/open-trading-api/api-gateway-go/intraday/generated_bundle.go",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/intraday-evidence/intraday-evidence-v1.schema.json",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/intraday-evidence/us-session-contract.json",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/intraday-evidence/policy-v1.json",
 
     "apps/open-trading-api/tr_registry.json",
     "apps/open-trading-api/backtester/frontend/src/lib/api/generated/base.ts",
@@ -46,15 +42,6 @@ EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/backtester/frontend/src/lib/api/generated/index.ts",
     "apps/open-trading-api/backtester/frontend/src/lib/api/generated/overseasFutureoptionQuote.ts",
     "apps/open-trading-api/backtester/frontend/src/lib/api/generated/overseasStockQuote.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/base.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/domesticBondQuote.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/domesticFutureoptionQuote.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/domesticStockQuote.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/elwQuote.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/etfetnQuote.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/index.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/overseasFutureoptionQuote.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/lib/api/generated/overseasStockQuote.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/api/client-core.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/cache/session-cache.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/design/primitives.css",
@@ -68,19 +55,6 @@ EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/ui/icons.tsx",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/utils/desk-format.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/utils/technical-indicators.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/api/client-core.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/cache/session-cache.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/design/primitives.css",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/design/tokens.css",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/design/tokens.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/hooks/use-ds-theme.tsx",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/nav/GlobalNavRail.tsx",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/nav/ServiceSwitcher.tsx",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/nav/services.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/types/builder-shared.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/ui/icons.tsx",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/utils/desk-format.ts",
-    "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/utils/technical-indicators.ts",
 )
 
 class ContractError(RuntimeError):
@@ -332,7 +306,6 @@ def run(label: str, *command: str, cwd: Path = OPEN_API_ROOT, quiet: bool = Fals
 def collect_actual_outputs() -> set[str]:
     actual: set[str] = set()
     single_outputs = (
-        OPEN_API_ROOT / "strategy_builder/frontend/src/generated/domestic-session-contract.json",
         OPEN_API_ROOT / "tr_registry.json",
         OPEN_API_ROOT / "contracts/generated/intraday-evidence-policy-v1.json",
         OPEN_API_ROOT / "core-engine-rust/src/generated_intraday_bundle.rs",
@@ -355,11 +328,8 @@ def collect_actual_outputs() -> set[str]:
             actual.add(path.relative_to(REPO_ROOT).as_posix())
 
     generated_trees = (
-        OPEN_API_ROOT / "strategy_builder/frontend/src/generated/intraday-evidence",
         OPEN_API_ROOT / "backtester/frontend/src/lib/api/generated",
-        OPEN_API_ROOT / "strategy_builder/frontend/src/lib/api/generated",
         OPEN_API_ROOT / "backtester/frontend/src/generated/frontend-shared",
-        OPEN_API_ROOT / "strategy_builder/frontend/src/generated/frontend-shared",
     )
     for tree in generated_trees:
         for path in tree.rglob("*"):
@@ -385,7 +355,6 @@ def require_tools() -> None:
         require(shutil.which(tool) is not None, f"필수 생성 도구를 찾을 수 없습니다: {tool}")
 
 def regenerate() -> None:
-    run("Domestic session contract mirrors", sys.executable, "tools/codegen/gen_domestic_session_contract.py")
     run("N16 schema and content binding bundle", sys.executable, "tools/codegen/gen_intraday_evidence_bundle.py")
     run(
         "TR registry",

@@ -393,11 +393,6 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "M1-B memory measurement owner (Codx)",
         "archive-only synthetic proof/WAL workload in a network-isolated child; no broker transport",
     ),
-    "apps/open-trading-api/strategy_builder/core/data_fetcher.py": (
-        "broker_explorer",
-        "legacy strategy-builder compatibility owner",
-        "explicit Track E exclusion; not wired into canonical desk/backtest consumers",
-    ),
     "apps/open-trading-api/backtester/kis_backtest/providers/kis/constants.py": (
         "broker_explorer",
         "disabled KIS data-provider owner",
@@ -609,13 +604,8 @@ def test_m2_n17_fixture_exceptions_remain_exact_and_test_owned() -> None:
         assert "ls_history_identifier" in _markers((ROOT / relative).read_text(encoding="utf-8"))
         assert _file_classification(relative) == "test_fixture"
         assert _file_classification(relative.with_name("other" + relative.suffix)) is None
-    # P1: the Go consumer (market_overseas_chart_absolute_test.go) was deleted
-    # with the unregistered WTS chart handler; the strategy-builder TS test is
-    # the remaining consumer until P3 deletes strategy_builder/.
-    for consumer in (
-        "apps/open-trading-api/strategy_builder/frontend/src/lib/api/overseas-market-cache-authority.test.ts",
-    ):
-        assert fixture.name in (ROOT / consumer).read_text(encoding="utf-8")
+    # P1 deleted the Go consumer and P3 the strategy-builder TS consumer; the
+    # fixture itself stays allowlisted above (no live consumer remains).
 
 def test_repo_scanner_rejects_empty_and_unallowlisted_synthetic_sources(tmp_path, monkeypatch) -> None:
     # Run the actual repository walk and exact-set assertion on an isolated

@@ -97,9 +97,6 @@ docs/jobs/done/**
 docs/archive/jobs-archive-*.tar.gz
 docs/archive/jobs-archive-*.tar.gz.sha256
 
-# Runtime data mount for strategy_builder (KIS tokens, postgres, etc.).
-# Placed after the `!data/` negations above so it wins (last match wins).
-apps/open-trading-api/strategy_builder/data/
 # Runtime state created by isolated backtester/provider tests is not source.
 apps/open-trading-api/backtester/data/
 
