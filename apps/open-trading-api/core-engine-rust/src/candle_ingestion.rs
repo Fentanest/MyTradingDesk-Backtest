@@ -3349,11 +3349,14 @@ struct PromotionSchedule {
 /// `ingestion` principal/lane/TR allowlist; the clock only decides when durable
 /// demand is promoted. Runs are singleton, FIFO, request-capped and wall-capped.
 const PROMOTION_SCHEDULES: [PromotionSchedule; 8] = [
+    // KRX 일봉 거래량은 하루 전체(애프터 16:00~20:00 포함)라 국장 종목은
+    // candle_store::KR_DAILY_SETTLE_FLOOR(20:10) 뒤에 승격한다(2026-10-22 사용자 최종 결정).
+    // 지수는 정규장 값이라 16:20 유지.
     PromotionSchedule {
         asset: "equity_kr",
         clock: PromotionClock::Seoul,
-        hour: 16,
-        minute: 10,
+        hour: crate::candle_store::KR_DAILY_SETTLE_FLOOR.0,
+        minute: crate::candle_store::KR_DAILY_SETTLE_FLOOR.1,
     },
     PromotionSchedule {
         asset: "index_kr",
@@ -6799,12 +6802,15 @@ mod tests {
             .copied()
             .find(|schedule| schedule.asset == "equity_kr")
             .unwrap();
-        let before = chrono::Utc.with_ymd_and_hms(2026, 9, 2, 7, 9, 0).unwrap();
-        let due = chrono::Utc.with_ymd_and_hms(2026, 9, 2, 7, 10, 0).unwrap();
-        assert_eq!(
-            promotion_local_stamp(seoul, before),
-            ("20260902".into(), false)
-        );
+        // 국장 종목: 20:09 KST(11:09 UTC) 전, 20:10 KST 부터 승격 — 16:10·16:11 은 아직 아니다.
+        for (h, m) in [(7, 9), (7, 10), (7, 11), (11, 9)] {
+            let early = chrono::Utc.with_ymd_and_hms(2026, 9, 2, h, m, 0).unwrap();
+            assert_eq!(
+                promotion_local_stamp(seoul, early),
+                ("20260902".into(), false)
+            );
+        }
+        let due = chrono::Utc.with_ymd_and_hms(2026, 9, 2, 11, 10, 0).unwrap();
         assert_eq!(promotion_local_stamp(seoul, due), ("20260902".into(), true));
 
         let new_york = PROMOTION_SCHEDULES
