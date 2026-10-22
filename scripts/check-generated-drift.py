@@ -34,14 +34,12 @@ EXPECTED_GENERATED_PATHS = (
 
     "apps/open-trading-api/tr_registry.json",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/api/client-core.ts",
-    "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/cache/session-cache.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/design/primitives.css",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/design/tokens.css",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/design/tokens.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/hooks/use-ds-theme.tsx",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/ui/icons.tsx",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/utils/desk-format.ts",
-    "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/utils/technical-indicators.ts",
 )
 
 class ContractError(RuntimeError):

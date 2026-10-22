@@ -14,17 +14,9 @@
       "types": "./dist/api/client-core.d.ts",
       "default": "./dist/api/client-core.js"
     },
-    "./cache/session-cache": {
-      "types": "./dist/cache/session-cache.d.ts",
-      "default": "./dist/cache/session-cache.js"
-    },
     "./utils/desk-format": {
       "types": "./dist/utils/desk-format.d.ts",
       "default": "./dist/utils/desk-format.js"
-    },
-    "./utils/technical-indicators": {
-      "types": "./dist/utils/technical-indicators.d.ts",
-      "default": "./dist/utils/technical-indicators.js"
     }
   },
   "devDependencies": {

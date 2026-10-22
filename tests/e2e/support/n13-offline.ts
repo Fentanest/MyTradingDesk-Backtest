@@ -29,112 +29,16 @@ function json(body: unknown, status = 200) {
   return { status, contentType: "application/json", body: JSON.stringify(body) };
 }
 
-function quoteFixture(url: URL) {
-  const market = url.searchParams.get("market") ?? "regular";
-  const codes = (url.searchParams.get("codes") ?? "005930").split(",").filter(Boolean);
-  if (url.searchParams.get("include_stale") === "true") {
-    const canonicalMarket = market === "kr" ? "kr" : "us";
-    const axis = canonicalMarket === "kr"
-      ? url.searchParams.get("venue") ?? "unified"
-      : url.searchParams.get("session") ?? "regular";
-    return {
-      source: "n13-offline",
-      market: canonicalMarket,
-      quote_axis: axis,
-      quotes: codes.map((code, index) => ({
-        kind: "snapshot",
-        market: canonicalMarket,
-        symbol: code,
-        quote_axis: axis,
-        price: /^[0-9]{6}$/.test(code) ? 80_000 + index * 100 : 250 + index,
-        source: "feed_snapshot",
-        price_date: "2026-09-07",
-        quoted_at: "2026-09-07T01:00:00Z",
-        observed_at: "2026-09-07T01:00:01Z",
-        stale_reason: "n13_offline_fixture",
-        durable_at: "2026-09-07T01:00:02Z",
-      })),
-    };
-  }
-  return {
-    source: "n13-offline",
-    quotes: codes.map((code, index) => ({
-      code,
-      market: /^[0-9]{6}$/.test(code) ? "kospi" : "us",
-      feed_mode: market === "J" ? "krx" : market === "NX" ? "nxt" : market === "UN" ? "unified" : market,
-      price: /^[0-9]{6}$/.test(code) ? 80_000 + index * 100 : 250 + index,
-      change: 1_000,
-      change_pct: 1.25,
-      trade_volume: 10,
-      acc_volume: 1_000,
-      turnover: 80_000_000,
-      open: /^[0-9]{6}$/.test(code) ? 79_000 : 248,
-      high: /^[0-9]{6}$/.test(code) ? 81_000 : 252,
-      low: /^[0-9]{6}$/.test(code) ? 78_500 : 247,
-      trade_time: "100000",
-      session: market,
-      recv_ts: Date.now(),
-      present: true,
-      strength: 101,
-    })),
-  };
-}
-
-function orderbookFixture(url: URL) {
-  const code = (url.searchParams.get("codes") ?? "005930").split(",")[0];
-  const us = !/^[0-9]{6}$/.test(code);
-  const basePrice = us ? 250 : 80_000;
-  const unit = us ? 0.1 : 100;
-  const askPrices = Array.from({ length: 10 }, (_, index) => basePrice + unit * (10 - index));
-  const bidPrices = Array.from({ length: 10 }, (_, index) => basePrice - unit * (index + 1));
-  const quantities = Array.from({ length: 10 }, (_, index) => (index + 1) * 10);
-  return {
-    source: "n13-offline",
-    orderbooks: [{
-      stock_code: code,
-      market: url.searchParams.get("market") ?? "UN",
-      ask_prices: askPrices,
-      ask_volumes: quantities,
-      bid_prices: bidPrices,
-      bid_volumes: [...quantities].reverse(),
-      total_ask_volume: 550,
-      total_bid_volume: 550,
-      hotime: "100000",
-      tz: us ? "America/New_York" : "Asia/Seoul",
-      date: "20260907",
-      recv_ts: Date.now(),
-      present: true,
-    }],
-  };
-}
-
 const deniedReadOwners: Array<[RegExp, string]> = [
-  [/^\/api\/(context|symbols)(\/|$)/, "desk ancillary read"],
-  [/^\/api\/(domestic-stock|overseas-stock)\/(quote|account|order)(\/|$)/, "desk broker-shaped fixture denial"],
-  [/^\/api\/overseas-stock\/capabilities(\/|$)/, "desk overseas capability read"],
-  [/^\/api\/markets\/overseas\/session-authority(\/|$)/, "desk US session authority read"],
-  [/^\/api\/markets\/(trends|realtime\/(vi|market-status|investor|minute-candles|daily-candles))(\/|$)/, "desk optional market read"],
-  [/^\/api\/markets\/realtime\/(investor-stream|status)(\/|$)/, "desk optional stream status read"],
-  [/^\/api\/markets\/overseas\/candles(\/|$)/, "desk overseas candle read"],
-  [/^\/api\/account(\/|$)/, "desk account read"],
+  [/^\/api\/symbols(\/|$)/, "symbol search read"],
   [/^\/api\/backtest(\/|$)/, "backtester inactive job read"],
-  [/^\/api\/auto-trading\/(dry-run|live-order)(\/|$)/, "workspace inactive job read"],
-  [/^\/api\/execution\/providers(\/|$)/, "desk execution provider read"],
-  [/^\/api\/trading-agents\/reports\/lookup(\/|$)/, "desk analysis report read"],
 ];
 
 function fixtureFor(method: string, url: URL) {
-  const pathname = url.pathname.replace(/^\/(trading|backtest|watch-live)(?=\/api\/)/, "");
+  const pathname = url.pathname.replace(/^\/(backtest)(?=\/api\/)/, "");
   if (method !== "GET") return { kind: "mutation" as const, pathname };
-  if (pathname === "/api/auth/status") return { kind: "fixture" as const, response: json({ authenticated: false, mode: "prod", mode_display: "실전투자", can_switch_mode: false, cooldown_remaining: 0 }) };
   if (pathname === "/api/strategies") return { kind: "fixture" as const, response: json({ strategies: [] }) };
   if (pathname === "/api/files/templates") return { kind: "fixture" as const, response: json({ success: true, data: [], templates: [], total: 0 }) };
-  if (pathname === "/api/markets/watchlists/domestic") return { kind: "fixture" as const, response: json({ status: "success", data: { market: "domestic", configured: true, count: 1, entries: [{ code: "005930", name: "삼성전자", exchange: "kospi" }] } }) };
-  if (pathname === "/api/markets/watchlists/overseas") return { kind: "fixture" as const, response: json({ status: "success", data: { market: "overseas", configured: true, count: 1, entries: [{ symbol: "AAPL", name: "Apple", exchange: "NAS", daytimeExchange: "BAQ", orderExchange: "NASD", productTypeCode: "512", sector: "Technology", realtimeKey: "AAPL", daytimeRealtimeKey: "RBAQAAPL" }] } }) };
-  if (pathname === "/api/markets/realtime/prices") return { kind: "fixture" as const, response: json(quoteFixture(url)) };
-  if (pathname === "/api/markets/realtime/auction-indication") return { kind: "fixture" as const, response: json({ schema_version: 1, capabilities: [], items: [] }) };
-  if (pathname === "/api/markets/realtime/orderbook") return { kind: "fixture" as const, response: json(orderbookFixture(url)) };
-  if (pathname === "/api/markets/realtime/stream" || pathname === "/api/markets/realtime/orderbook-stream") return { kind: "fixture" as const, response: { status: 204, body: "" } };
   const denied = deniedReadOwners.find(([pattern]) => pattern.test(pathname));
   if (denied) return { kind: "denied-read" as const, pathname, owner: denied[1] };
   return { kind: "unknown" as const, pathname };
@@ -172,7 +76,7 @@ export const test = base.extend<{ n13Network: NetworkCounters }>({
         return route.abort("blockedbyclient");
       }
       if (!url.pathname.includes("/api/") && url.pathname !== "/api") return route.continue();
-      const pathname = url.pathname.replace(/^\/(trading|backtest|watch-live)(?=\/api\/)/, "");
+      const pathname = url.pathname.replace(/^\/(backtest)(?=\/api\/)/, "");
       if (pathname === "/api/workspace/backtester/stocks" && request.method() === "GET") {
         counters.fixtureRequests += 1;
         return route.fulfill(json({ status: "success", data: { user: "n13-fixture", mode: "prod", count: 0, entries: [] } }));

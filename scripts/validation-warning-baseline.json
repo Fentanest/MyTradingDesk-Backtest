@@ -1919,7 +1919,7 @@
         "I"
       ],
       "captured_at_head": "70de748460217207cbfc71f45e8c887e5d0c3d63",
-      "violation_count": 4020,
+      "violation_count": 4015,
       "violations": {
         "MCP/KIS Code Assistant MCP/server.py|I001|3c0ef09b5a2eeedc": 1,
         "MCP/KIS Code Assistant MCP/src/prompts/prompt.py|I001|f42b14ad10cfe039": 1,
@@ -2813,7 +2813,6 @@
         "backtester/tests/test_intraday_branch_family_coverage.py|I001|6d69f2ac09017b8a": 1,
         "backtester/tests/test_intraday_document_adaptive_exit_execution_surface.py|I001|6d69f2ac09017b8a": 1,
         "backtester/tests/test_intraday_document_alias_mapping.py|I001|6d69f2ac09017b8a": 1,
-        "backtester/tests/test_intraday_document_builder_yaml_coverage.py|I001|6d69f2ac09017b8a": 1,
         "backtester/tests/test_intraday_document_common_operational_requirements_mapping.py|I001|0c3d3cd81acccdcf": 1,
         "backtester/tests/test_intraday_document_compatibility_and_completed_bar_coverage.py|I001|0c3d3cd81acccdcf": 1,
         "backtester/tests/test_intraday_document_completion_audit_meta_inventory.py|I001|0c3d3cd81acccdcf": 1,
@@ -5164,10 +5163,6 @@
         "tools/capture_kis_fixtures.py|UP006|db7e3f36af08fd50": 1,
         "tools/capture_kis_fixtures.py|UP006|f4f229e9ee186d66": 1,
         "tools/capture_kis_fixtures.py|UP035|c2eddcc0aba5a0b2": 2,
-        "tools/codegen/gen_go_handler.py|UP031|27b8614b9c3a490d": 1,
-        "tools/codegen/gen_go_handler.py|UP031|8b418aa66399d534": 1,
-        "tools/codegen/gen_go_handler.py|UP031|b2d360ad174f1a89": 1,
-        "tools/codegen/gen_go_handler.py|UP031|f64e8a8d200ba72c": 1,
         "tools/codegen/gen_intraday_evidence_bundle.py|I001|44e5a9c72790fd2e": 1,
         "tools/n160a-preparation/run-production.py|I001|f6f26fecff279d7a": 1,
         "tools/n160a-preparation/run.py|I001|a83f3034fd82cad5": 1,

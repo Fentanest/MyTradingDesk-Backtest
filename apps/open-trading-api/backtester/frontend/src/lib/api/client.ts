@@ -6,18 +6,14 @@ import {
   ApiHttpError,
   type ApiErrorPayload,
   extractErrorMessage,
-  getStoredValue,
   inferApiBase,
-  inferWsBase,
   mergeJsonHeaders,
   parseJsonResponse,
-  resolveApiUrl,
   type SharedApiRequestOptions,
 } from "@/generated/frontend-shared/api/client-core";
 
 // P2: Frontend 3001 → API Gateway(3097 호스트 게시, 컨테이너 내부 2997)
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
-export const TRADE_MODE_STORAGE_KEY = "kis-auth-mode";
 export const USER_ID_STORAGE_KEY = "kis-auth-user-id";
 
 export interface ApiResponse<T> {
@@ -49,18 +45,6 @@ async function handleResponse<T>(response: Response): Promise<T> {
     }
     throw error;
   }
-}
-
-export function buildApiUrl(path: string): string {
-  return resolveApiUrl(API_BASE, path);
-}
-
-export function getStoredTradeMode(): string | null {
-  return getStoredValue(TRADE_MODE_STORAGE_KEY);
-}
-
-export function getStoredUserId(): string | null {
-  return getStoredValue(USER_ID_STORAGE_KEY);
 }
 
 function mergeHeaders(
@@ -128,10 +112,6 @@ export async function apiGetBlob(path: string): Promise<Blob> {
     throw new Error(await extractErrorMessage(res, "Download Error"));
   }
   return res.blob();
-}
-
-export function getWsBase(): string {
-  return inferWsBase(API_BASE);
 }
 
 export { API_BASE };

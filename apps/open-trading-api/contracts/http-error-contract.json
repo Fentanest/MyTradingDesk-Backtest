@@ -30,18 +30,6 @@
       "expected": {"code": "not_found", "message": "completed job not found", "details": {"success": false, "message": "completed job not found"}}
     },
     {
-      "service": "context-service",
-      "status": 409,
-      "legacy": {"status": "unavailable", "reason": "source_maintenance", "detail": "source is draining"},
-      "expected": {"code": "conflict", "message": "source is draining", "details": {"status": "unavailable", "reason": "source_maintenance", "detail": "source is draining"}}
-    },
-    {
-      "service": "tradingagents-web",
-      "status": 422,
-      "legacy": {"detail": [{"loc": ["body", "ticker"], "msg": "Field required"}]},
-      "expected": {"code": "validation_error", "message": "request validation failed", "details": [{"loc": ["body", "ticker"], "msg": "Field required"}]}
-    },
-    {
       "service": "lean-backtester",
       "status": 404,
       "legacy": {"detail": "job not found"},
@@ -52,25 +40,9 @@
       "status": 422,
       "legacy": {"error": "unsupported TR"},
       "expected": {"code": "validation_error", "message": "unsupported TR", "details": {"error": "unsupported TR"}}
-    },
-    {
-      "service": "ls-market-feed",
-      "status": 500,
-      "legacy": {"status": "error", "error": "reconnect failed"},
-      "expected": {"code": "internal_error", "message": "reconnect failed", "details": {"status": "error", "error": "reconnect failed"}}
-    },
-    {
-      "service": "market-screener",
-      "status": 503,
-      "legacy": {"status": "not_ready", "redis": false},
-      "expected": {"code": "service_unavailable", "message": "Service Unavailable", "details": {"status": "not_ready", "redis": false}}
     }
   ],
   "exclusions": [
-    {
-      "surface": "watch-bot 200 in-band status/message",
-      "reason": "domain result, not an HTTP transport error"
-    },
     {
       "surface": "explicit broker raw response pass-through",
       "reason": "broker evidence must remain byte-identical"

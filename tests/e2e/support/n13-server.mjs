@@ -132,7 +132,7 @@ const gateway = http.createServer((request, response) => {
     response.end(JSON.stringify(stats));
     return;
   }
-  if (url.pathname === "/api" || url.pathname.startsWith("/api/") || /\/(trading|backtest|watch-live)\/api\//.test(url.pathname)) {
+  if (url.pathname === "/api" || url.pathname.startsWith("/api/") || /\/backtest\/api\//.test(url.pathname)) {
     stats.unexpected_request_count += 1;
     stats.denied_api_requests.push(`${request.method} ${url.pathname}${url.search}`);
     persistStats();
