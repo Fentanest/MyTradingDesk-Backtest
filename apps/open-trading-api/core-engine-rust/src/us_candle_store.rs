@@ -1258,8 +1258,9 @@ pub struct UsSymbol {
     pub exchcd: String,
     /// 원본 거래소 토큰(NAS/NYS/AMS). `normalize_exchcd` 로 81/82 에 접히기 전 값.
     pub exchange: String,
-    /// 지금도 워치리스트/피드 유니버스에 있는가. **빠져도 지우지 않는다** —
-    /// 사용자가 종목을 뺐다고 과거 히스토리를 고아로 만들 이유가 없다.
+    /// 종전 WTS 관심종목·피드 발견 표시. 발견 코드는 제거됐고(PLAN-v0.3 §3.1)
+    /// 값은 **동결**이다 — 아무 코드도 쓰지 않는다. 수집 대상은
+    /// [`crate::collection_targets`] 가 정한다.
     pub active: bool,
     /// 어디서 발견됐는가(`watchlist` / `feed` / `master`).
     pub source: Vec<String>,
@@ -1268,7 +1269,7 @@ pub struct UsSymbol {
     /// # 왜 필요한가 — 5필드 왕복이 마스터 판정을 매 런 지웠다
     /// [`crate::us_master::promote_to_universe`] 는 KIS 마스터로 `exchcd` 를 고치면서
     /// `exchcd_source="master"` 와 `exchcd_conflict`(무엇에서 무엇으로 바뀌었나)를
-    /// 함께 적는다. 그런데 [`merge_universe`] 가 같은 파일을 `Vec<UsSymbol>` 로
+    /// 함께 적는다. 그런데 종전 발견 병합(`merge_universe`, 제거됨)이 같은 파일을 `Vec<UsSymbol>` 로
     /// 역/직렬화하면서 그 두 필드를 **왕복에서 통째로 날려 버렸고**, 이어서
     /// `entry.exchcd` 를 발견 토큰으로 무조건 덮어써 판정 자체도 되돌렸다.
     /// 실측 사례가 `WMT` 다: `.env` 의 `NYS:WMT` 때문에 81 로 조회돼 25종 중 유일하게
@@ -1280,75 +1281,6 @@ pub struct UsSymbol {
     /// 보존된다(us_master 모듈 문서가 후속 과제로 남겨 둔 바로 그 근본 해결이다).
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-/// `exchcd` 의 정본이 KIS 마스터인가 — [`UsSymbol::extra`] 의 `exchcd_source` 로 본다.
-///
-/// 마스터가 정본이면 발견 토큰(`.env` `LS_FEED_OVERSEAS_SYMBOLS`, 워치리스트
-/// `overseas[].exchange`)이 조회 축을 덮지 못한다. **단일 진실원이 하나여야 한다** —
-/// 지금까지는 두 곳이 매 런 서로를 덮어썼다.
-pub(crate) fn exchcd_owned_by_master(sym: &UsSymbol) -> bool {
-    sym.extra
-        .get("exchcd_source")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        == Some("master")
-}
-
-fn discover_from_watchlist(data_root: &str) -> Vec<(String, String)> {
-    let rel = env_str(
-        "US_CANDLE_WATCHLIST_PATH",
-        "shared/market-trends/watchlists/default/prod.json",
-    );
-    let path = Path::new(data_root).join(rel);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return vec![];
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return vec![];
-    };
-    doc.get("overseas")
-        .and_then(|v| v.as_array())
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|row| {
-                    let symbol = row.get("symbol")?.as_str()?.trim().to_string();
-                    let exchange = row
-                        .get("exchange")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_ascii_uppercase();
-                    Some((symbol, exchange))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// `NAS:AAPL,NYS:KO,AMS:SPY` 형식 파싱 → `(심볼, 거래소 토큰)`. 접두사가 없으면
-/// 거래소는 빈 문자열이고 `normalize_exchcd` 의 기본값(나스닥 82)으로 떨어진다.
-fn parse_feed_symbols(raw: &str) -> Vec<(String, String)> {
-    raw.split(',')
-        .filter_map(|tok| {
-            let tok = tok.trim();
-            if tok.is_empty() {
-                return None;
-            }
-            match tok.split_once(':') {
-                Some((ex, sym)) => Some((sym.trim().to_string(), ex.trim().to_ascii_uppercase())),
-                None => Some((tok.to_string(), String::new())),
-            }
-        })
-        .collect()
-}
-
-/// 피드 유니버스(`LS_FEED_OVERSEAS_SYMBOLS`, `NAS:AAPL,NYS:KO,...`).
-///
-/// **피드 프로세스에 의존하지 않는다** — 같은 `.env` 를 읽을 뿐이고, 값이 없으면
-/// 워치리스트만으로 돈다(없는 목록을 지어내지 않는다).
-fn discover_from_feed_env() -> Vec<(String, String)> {
-    parse_feed_symbols(&std::env::var("LS_FEED_OVERSEAS_SYMBOLS").unwrap_or_default())
 }
 
 /// 매니페스트를 읽는다(없으면 빈 목록).
@@ -1389,12 +1321,12 @@ const UNIVERSE_EXCHCD_MEMO_TTL: std::time::Duration = std::time::Duration::from_
 /// `exchange` 파라미터 없이 부르면 NYSE 종목(실측: GE·IBM·KO)이 나스닥 축으로
 /// 조회돼 **사유 없는 0봉**이 된다(실측: `IBM?period=1d` 0봉 / `&exchange=NYS` 200봉).
 ///
-/// 매니페스트는 워치리스트 `overseas[].exchange` 와 피드 유니버스(`NAS:AAPL,NYS:KO`)
-/// 에서 이미 종목별 거래소를 접어 두고 있으므로(`merge_universe`), **LS 콜 0 으로**
+/// 매니페스트는 KIS 마스터 승격(`us_master`)이 이미 종목별 거래소를 접어 두고
+/// 있으므로, **LS 콜 0 으로**
 /// 그 구멍을 메울 수 있다. 매니페스트에 없는 종목은 `None` 이고, 호출부가 종전
 /// 기본값으로 떨어지되 그 사실을 응답에 남긴다(조용한 폴백 금지).
 ///
-/// `active=false`(워치리스트에서 빠진 종목)도 답한다 — 거래소는 종목의 고정 속성이라
+/// `active=false` 종목도 답한다 — 거래소는 종목의 고정 속성이라
 /// 구독 여부와 무관하고, 히스토리 조회에서 오히려 필요하다.
 pub fn exchcd_for_symbol(data_root: &str, symbol: &str) -> Option<String> {
     let key = normalize_symbol(symbol)?;
@@ -1429,97 +1361,20 @@ pub fn exchcd_for_symbol(data_root: &str, symbol: &str) -> Option<String> {
     index.get(&key).cloned()
 }
 
-/// 워치리스트 ∪ 피드 유니버스로 매니페스트를 **append-only** 갱신하고 돌려준다.
+/// 매니페스트를 **엄격하게** 읽는다 — 부재는 빈 목록(첫 생성 전), 읽기·형식 오류는
+/// 오류다(관대한 [`load_universe`] 와 달리 손상을 빈 집합으로 바꾸지 않는다).
 ///
-/// - 새로 보인 종목은 추가(`active=true`)
-/// - 이번에 안 보인 기존 종목은 **삭제가 아니라 `active=false`** (히스토리 보존)
-/// - `exchcd` 는 `normalize_exchcd` 로 정규화 — g3190 마스터
-///   (`ls_overseas_symbols_US_0.json`)가 실측 `items: []` 로 비어 있어 쓸 수 없다
-/// - 읽기/파싱 실패는 이번 refresh만 중단한다(부재만 첫 생성으로 허용).
-/// - 쓰기 실패는 경고 후 기존 목록으로 계속하며 빈 목록은 쓰지 않는다.
-pub fn refresh_universe_manifest(data_root: &str) -> Result<Vec<UsSymbol>> {
-    let discovered: Vec<(String, String, &'static str)> = discover_from_watchlist(data_root)
-        .into_iter()
-        .map(|(sym, ex)| (sym, ex, "watchlist"))
-        .chain(
-            discover_from_feed_env()
-                .into_iter()
-                .map(|(sym, ex)| (sym, ex, "feed")),
-        )
-        .collect();
-    merge_universe(data_root, discovered)
-}
-
-/// [`refresh_universe_manifest`] 의 병합·저장부. 발견 소스를 인자로 받아 테스트가
-/// 프로세스 전역 환경변수를 건드리지 않고 규약(append-only)만 검증할 수 있게 한다.
-fn merge_universe(
-    data_root: &str,
-    discovered: Vec<(String, String, &'static str)>,
-) -> Result<Vec<UsSymbol>> {
-    // A writer must distinguish first creation from an unreadable/corrupt catalog.
-    // The permissive lookup reader would turn either failure into an empty base.
+/// 이 함수는 매니페스트를 **쓰지 않는다**. 종전 `merge_universe` 는 WTS 관심종목
+/// 파일·`LS_FEED_OVERSEAS_SYMBOLS` 발견분으로 매 런 `active` 를 다시 썼다. 수집 대상은
+/// 이제 [`crate::collection_targets`] 가 정하고, `active` 는 읽기 전용 동결값이다
+/// (PLAN-v0.3 §3.1 — 주말 입장 식별자에 쓰이는 값이 바뀌지 않는다).
+pub fn read_universe_manifest(data_root: &str) -> Result<Vec<UsSymbol>> {
     let path = manifest_path(data_root);
-    let previous: Vec<UsSymbol> = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).context("us universe catalog parse failed")?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).context("us universe catalog read failed"),
-    };
-    let mut existing: BTreeMap<String, UsSymbol> = previous
-        .iter()
-        .cloned()
-        .map(|s| (s.symbol.clone(), s))
-        .collect();
-    for s in existing.values_mut() {
-        s.active = false;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).context("us universe catalog parse failed"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).context("us universe catalog read failed"),
     }
-    for (raw_symbol, exchange, source) in discovered {
-        let Some(symbol) = normalize_symbol(&raw_symbol) else {
-            tracing::debug!("us universe: 티커 형식이 아니라 건너뜀: {raw_symbol}");
-            continue;
-        };
-        let exchcd = crate::ls_overseas_chart::normalize_exchcd(Some(&exchange)).to_string();
-        let entry = existing.entry(symbol.clone()).or_insert(UsSymbol {
-            symbol,
-            exchcd: exchcd.clone(),
-            exchange: exchange.clone(),
-            active: true,
-            source: vec![],
-            extra: BTreeMap::new(),
-        });
-        entry.active = true;
-        // **`exchcd` 의 정본이 마스터면 덮지 않는다.** 종전에는 조건 없이
-        // `entry.exchcd = exchcd` 라, KIS 마스터가 고친 축(실측 WMT 82)을 `.env` 의
-        // 거래소 토큰(`NYS:WMT` → 81)이 매 런 되돌렸다. 발견 토큰은 "이 종목이
-        // 유니버스에 있다"의 근거이지 조회 축의 근거가 아니다.
-        if exchcd_owned_by_master(entry) {
-            if entry.exchcd != exchcd {
-                tracing::debug!(
-                    "us universe: {} 거래소 토큰 {exchange}({exchcd}) 는 마스터 판정 {} 를 덮지 않는다",
-                    entry.symbol,
-                    entry.exchcd
-                );
-            }
-        } else {
-            entry.exchcd = exchcd;
-            if !exchange.is_empty() {
-                entry.exchange = exchange;
-            }
-        }
-        if !entry.source.iter().any(|s| s == source) {
-            entry.source.push(source.to_string());
-        }
-    }
-    let out: Vec<UsSymbol> = existing.into_values().collect();
-    if out.is_empty() {
-        tracing::warn!("us universe: skipping empty catalog write; retaining previous catalog");
-        return Ok(previous);
-    }
-    let text = serde_json::to_string_pretty(&out)?;
-    if let Err(error) = crate::backfill_util::write_atomic(&path, &text) {
-        tracing::warn!("us universe: catalog write failed; retaining previous catalog: {error:#}");
-        return Ok(previous);
-    }
-    Ok(out)
 }
 
 /// 이번 런이 실제로 돌 종목 — 활성분만, `US_CANDLE_MAX_SYMBOLS` 상한 적용.
@@ -1545,7 +1400,7 @@ fn backfill_all_symbols() -> bool {
 
 fn active_universe(data_root: &str) -> Result<Vec<UsSymbol>> {
     let all = backfill_all_symbols();
-    let mut out: Vec<UsSymbol> = refresh_universe_manifest(data_root)?
+    let mut out: Vec<UsSymbol> = read_universe_manifest(data_root)?
         .into_iter()
         .filter(|s| all || s.active)
         .collect();
@@ -1591,7 +1446,7 @@ fn active_universe(data_root: &str) -> Result<Vec<UsSymbol>> {
 ///
 /// # 왜 상위 N 을 따로 고르지 않는가
 /// `active` 는 `LS_FEED_OVERSEAS_SYMBOLS`(피드 구독) ∪ 워치리스트에서 발견된
-/// 집합이라([`refresh_universe_manifest`]) **사용자가 실제로 화면에서 보는 종목
+/// 집합이라(종전 발견 병합) **사용자가 실제로 화면에서 보는 종목
 /// 전부**와 사실상 같다. 별도 선정 기준을 새로 만들면 그 기준이 곧 또 하나의
 /// 추측이 된다.
 ///
@@ -4867,7 +4722,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     let plan = if resuming {
         st.frozen_plan.clone().expect("resuming snapshot")
     } else {
-        let universe = match refresh_universe_manifest(&state.data_root) {
+        let universe = match read_universe_manifest(&state.data_root) {
             Ok(symbols) => symbols,
             Err(error) => {
                 tracing::warn!(
@@ -5885,7 +5740,7 @@ async fn run_deepen(
     let catalog = if reference.is_none() {
         active_universe(&state.data_root)
     } else {
-        refresh_universe_manifest(&state.data_root)
+        read_universe_manifest(&state.data_root)
     };
     let catalog = match catalog {
         Ok(symbols) => symbols,
@@ -7411,52 +7266,6 @@ mod tests {
         assert_eq!(normalize_symbol(&"A".repeat(17)), None);
     }
 
-    /// 매니페스트는 append-only 다 — 워치리스트에서 빠진 종목이 사라지지 않고
-    /// `active=false` 로 남는다(히스토리가 고아가 되지 않게).
-    ///
-    /// 발견 소스를 인자로 넘긴다(`merge_universe`) — 프로세스 전역 환경변수를
-    /// 건드리면 병렬 테스트가 서로를 흔든다.
-    #[test]
-    fn universe_manifest_is_append_only() {
-        let root = tmp_root("universe");
-        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-        let pair = |s: &str, e: &str, src: &'static str| (s.to_string(), e.to_string(), src);
-        let first = merge_universe(
-            &root,
-            vec![
-                pair("AAPL", "NAS", "watchlist"),
-                pair("KO", "NYS", "watchlist"),
-                pair("AAPL", "NAS", "feed"),
-                pair("SPY", "AMS", "feed"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(first.len(), 3);
-        let aapl = first.iter().find(|s| s.symbol == "AAPL").unwrap();
-        assert_eq!(aapl.exchcd, "82", "NAS 는 나스닥 82");
-        assert_eq!(aapl.source, vec!["watchlist", "feed"], "합집합이 기록된다");
-        assert_eq!(
-            first.iter().find(|s| s.symbol == "KO").unwrap().exchcd,
-            "81",
-            "NYS 는 뉴욕/아멕스 81"
-        );
-        assert_eq!(
-            first.iter().find(|s| s.symbol == "SPY").unwrap().exchcd,
-            "81",
-            "AMS(아멕스)도 81 로 접힌다 — normalize_exchcd 가 NYSE/AMEX/ARCA 를 묶는다"
-        );
-        assert!(first.iter().all(|s| s.active));
-        // KO 를 소스에서 뺀다 → 지워지지 않고 active=false.
-        let second = merge_universe(&root, vec![pair("AAPL", "NAS", "watchlist")]).unwrap();
-        assert_eq!(second.len(), 3, "빠진 종목도 매니페스트에 남는다");
-        assert!(!second.iter().find(|s| s.symbol == "KO").unwrap().active);
-        assert!(!second.iter().find(|s| s.symbol == "SPY").unwrap().active);
-        assert!(second.iter().find(|s| s.symbol == "AAPL").unwrap().active);
-        // 디스크에도 그대로 남는다(다음 프로세스가 이어받는다).
-        assert_eq!(load_universe(&root).len(), 3);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     #[test]
     fn universe_manifest_parse_failure_preserves_file() {
         let root = tmp_root("universe-corrupt");
@@ -7465,8 +7274,8 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = b"[{\"symbol\":\"AAPL\"";
         std::fs::write(&path, original).unwrap();
-        // Even a discovered symbol must not replace a corrupt base with a partial list.
-        let error = merge_universe(&root, vec![("KO".into(), "NYS".into(), "feed")]).unwrap_err();
+        // A corrupt catalog is an error, never an empty universe, and is not rewritten.
+        let error = read_universe_manifest(&root).unwrap_err();
         assert!(error.to_string().contains("catalog parse failed"));
         assert_eq!(std::fs::read(&path).unwrap(), original);
         let _ = std::fs::remove_dir_all(&root);
@@ -7474,14 +7283,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn universe_manifest_backfill_write_failure_preserves_resume() {
-        use std::os::unix::fs::PermissionsExt;
-
+    async fn universe_manifest_backfill_read_failure_preserves_resume() {
         let root = tmp_root("universe-backfill-resume");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-        merge_universe(&root, vec![("AAPL".into(), "NAS".into(), "feed")]).unwrap();
         let path = manifest_path(&root);
-        let original = std::fs::read(&path).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = br#"[{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":true,"source":["feed"]}]"#.to_vec();
+        std::fs::write(&path, &original).unwrap();
         let mut progress = UsProgress {
             running: true,
             periods: vec!["D".into()],
@@ -7525,16 +7333,6 @@ mod tests {
             periods: vec!["D".into()],
             ..Default::default()
         };
-        let watchlist = Path::new(&root).join(env_str(
-            "US_CANDLE_WATCHLIST_PATH",
-            "shared/market-trends/watchlists/default/prod.json",
-        ));
-        std::fs::create_dir_all(watchlist.parent().unwrap()).unwrap();
-        std::fs::write(
-            &watchlist,
-            r#"{"overseas":[{"symbol":"AAPL","exchange":"NAS"}]}"#,
-        )
-        .unwrap();
         let checkpoint = serde_json::to_value(load_progress(&root)).unwrap();
         std::fs::write(&path, b"[broken").unwrap();
         run_backfill(state.clone(), opts.clone()).await;
@@ -7545,20 +7343,15 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"[broken");
         std::fs::write(&path, &original).unwrap();
 
-        let parent = path.parent().unwrap();
-        let permissions = std::fs::metadata(parent).unwrap().permissions();
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o555)).unwrap();
-        assert!(crate::backfill_util::write_atomic(&path, "must not replace catalog").is_err());
-        let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::select! {
                 _ = reached.notified() => {},
-                _ = run_backfill(state.clone(), opts.clone()) => panic!("refresh stopped backfill"),
+                _ = run_backfill(state.clone(), opts.clone()) => panic!("catalog read stopped backfill"),
             }
         })
-        .await;
-        std::fs::set_permissions(parent, permissions).unwrap();
-        first.expect("backfill reaches fetch despite catalog write failure");
-        assert_eq!(std::fs::read(&path).unwrap(), original);
+        .await
+        .expect("backfill reaches fetch after the catalog recovers");
+        assert_eq!(std::fs::read(&path).unwrap(), original, "backfill never rewrites the catalog");
         let interrupted = load_progress(&root);
         assert!(interrupted.running, "startup resume remains eligible");
         assert_eq!(interrupted.current, "us:AAPL:D");
@@ -7583,8 +7376,8 @@ mod tests {
     }
 
     #[test]
-    fn universe_manifest_no_discovery_preserves_existing_symbols() {
-        let root = tmp_root("universe-no-discovery");
+    fn universe_manifest_read_keeps_active_frozen() {
+        let root = tmp_root("universe-frozen");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = manifest_path(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -7593,15 +7386,13 @@ mod tests {
             "active": true, "source": ["master"], "exchcd_source": "master"
         }]);
         std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
-        let out = merge_universe(&root, vec![]).unwrap();
+        let out = read_universe_manifest(&root).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].symbol, "AAPL");
-        assert!(!out[0].active);
-        let mut expected = original;
-        expected[0]["active"] = serde_json::json!(false);
+        assert!(out[0].active, "발견 코드가 없으니 active 는 동결값 그대로다");
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved, expected, "기존 행과 마스터 근거는 보존한다");
+        assert_eq!(saved, original, "읽기는 매니페스트를 쓰지 않는다");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7615,12 +7406,12 @@ mod tests {
     fn manifest_answers_symbol_to_exchcd_without_ls_calls() {
         let root = tmp_root("exchcd-index");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-        merge_universe(
-            &root,
-            vec![
-                ("AAPL".to_string(), "NAS".to_string(), "watchlist"),
-                ("KO".to_string(), "NYS".to_string(), "watchlist"),
-            ],
+        let path = manifest_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"[{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":false,"source":["master"]},
+                {"symbol":"KO","exchcd":"81","exchange":"NYS","active":false,"source":["master"]}]"#,
         )
         .unwrap();
         assert_eq!(exchcd_for_symbol(&root, "KO").as_deref(), Some("81"));
@@ -7639,61 +7430,6 @@ mod tests {
             exchcd_for_symbol(&root, "../etc/passwd"),
             None,
             "티커 형식이 아니면 색인을 타지 않는다"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// 피드 유니버스 문자열 파싱 — `.env:200 LS_FEED_OVERSEAS_SYMBOLS` 실제 값 모양.
-    #[test]
-    fn feed_universe_string_parses_exchange_prefixes() {
-        let got = parse_feed_symbols("NAS:AAPL, NYS:KO ,AMS:SPY,,TSLA");
-        assert_eq!(
-            got,
-            vec![
-                ("AAPL".to_string(), "NAS".to_string()),
-                ("KO".to_string(), "NYS".to_string()),
-                ("SPY".to_string(), "AMS".to_string()),
-                // 접두사 없는 토큰은 거래소 미상 → normalize_exchcd 기본값(82).
-                ("TSLA".to_string(), String::new()),
-            ]
-        );
-        assert!(parse_feed_symbols("").is_empty());
-        assert_eq!(
-            crate::ls_overseas_chart::normalize_exchcd(Some("")),
-            "82",
-            "미상 거래소는 피드(`overseasExchange`)와 같은 기본값이어야 한다"
-        );
-    }
-
-    /// 워치리스트 파싱은 실제 파일 모양(`overseas[].symbol/exchange`)을 읽는다.
-    /// 없는 파일/깨진 JSON 은 빈 목록이다 — 지어내지 않는다.
-    #[test]
-    fn watchlist_discovery_reads_the_overseas_block() {
-        let root = tmp_root("watchlist");
-        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-        assert!(
-            discover_from_watchlist(&root).is_empty(),
-            "파일 없음 = 빈 목록"
-        );
-        let wl = Path::new(&root).join("shared/market-trends/watchlists/default");
-        std::fs::create_dir_all(&wl).unwrap();
-        std::fs::write(wl.join("prod.json"), "{ torn").unwrap();
-        assert!(
-            discover_from_watchlist(&root).is_empty(),
-            "깨진 JSON = 빈 목록"
-        );
-        std::fs::write(
-            wl.join("prod.json"),
-            r#"{"overseas":[{"symbol":"AAPL","exchange":"NAS"},{"symbol":"GE","exchange":"NYS"}]}"#,
-        )
-        .unwrap();
-        let got = discover_from_watchlist(&root);
-        assert_eq!(
-            got,
-            vec![
-                ("AAPL".to_string(), "NAS".to_string()),
-                ("GE".to_string(), "NYS".to_string())
-            ]
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8959,63 +8695,6 @@ mod tests {
         assert_eq!(read.len(), 2);
         assert_eq!(read[1].ts, bar_ts(2026, 8, 31), "늦은 라벨이 대표 행이다");
         assert_eq!(read[1].close, 8.0, "확정 봉의 값이 남아야 한다");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// **`exchcd` 의 정본은 하나여야 한다.** 마스터가 고친 축을 발견 토큰이 매 런
-    /// 되돌리면(실측 WMT: 마스터 82 ↔ `.env` `NYS:WMT` 81) 그 종목은 영원히 0봉이고
-    /// 다음 수집이 같은 충돌을 처음처럼 보고한다.
-    ///
-    /// 되돌리기 검증: `merge_universe` 의 `exchcd_owned_by_master` 분기를 지우거나
-    /// `UsSymbol::extra` 를 없애면 실패한다.
-    #[test]
-    fn master_owned_exchcd_survives_a_universe_merge_roundtrip() {
-        let root = tmp_root("us-universe-master");
-        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(manifest_path(&root).parent().expect("manifest parent")).unwrap();
-        std::fs::write(
-            manifest_path(&root),
-            r#"[{"symbol":"WMT","exchcd":"82","exchange":"NAS","active":true,
-                 "source":["feed","master"],"exchcd_source":"master",
-                 "exchcd_conflict":{"was":"81","was_from":["feed"]},
-                 "name_en":"Walmart Inc"}]"#,
-        )
-        .unwrap();
-        // 피드가 여전히 `NYS:WMT`(81)로 말한다 — 그래도 조회 축은 마스터 것이다.
-        let out =
-            merge_universe(&root, vec![("WMT".to_string(), "NYS".to_string(), "feed")]).unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(
-            out[0].exchcd, "82",
-            "마스터 판정이 발견 토큰에 덮이면 안 된다"
-        );
-        assert!(out[0].active, "발견됐으니 활성이다");
-        // 근거 필드가 왕복에서 살아남아야 한다(살아남지 않으면 다음 런이 다시 덮는다).
-        assert_eq!(
-            out[0].extra.get("exchcd_source").and_then(|v| v.as_str()),
-            Some("master")
-        );
-        assert!(out[0].extra.contains_key("exchcd_conflict"));
-        assert!(out[0].extra.contains_key("name_en"), "확장 필드도 보존된다");
-        // 디스크에 다시 쓴 파일도 같아야 한다.
-        let again = load_universe(&root);
-        assert_eq!(again[0].exchcd, "82");
-        assert_eq!(
-            again[0].extra.get("exchcd_source").and_then(|v| v.as_str()),
-            Some("master")
-        );
-
-        // 마스터 정본이 아니면 종전대로 발견 토큰이 축을 정한다.
-        std::fs::write(
-            manifest_path(&root),
-            r#"[{"symbol":"KO","exchcd":"82","exchange":"NAS","active":true,"source":["feed"]}]"#,
-        )
-        .unwrap();
-        let out =
-            merge_universe(&root, vec![("KO".to_string(), "NYS".to_string(), "feed")]).unwrap();
-        assert_eq!(out[0].exchcd, "81");
-        assert_eq!(out[0].exchange, "NYS");
         let _ = std::fs::remove_dir_all(&root);
     }
 

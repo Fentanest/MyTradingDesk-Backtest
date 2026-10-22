@@ -58,6 +58,7 @@ mod calendar_rules;
 mod calperf_benchmark;
 mod candle;
 mod candlestick;
+mod collection_targets;
 mod candle_cache_budget;
 mod candle_csv;
 mod candle_due;
@@ -225,6 +226,13 @@ async fn engine_main() -> i32 {
         if let Err(error) = candle_store::kis_reimport::operator::recover(&state.data_root) {
             tracing::error!("reimport settlement recovery failed: {error:#}");
             // Settlement alarms belong to the affected run, not root admission.
+        }
+    }
+    // PLAN-v0.3 §3.1: the collection-target migration record (kr/us = all) is
+    // written before any campaign below can start or resume.
+    if root_admitted {
+        if let Err(error) = collection_targets::ensure_migrated(&state.data_root) {
+            tracing::error!("collection targets migration failed: {error:#}");
         }
     }
     let ledger_writable = series_ledger_store::runtime_write(&state.data_root).is_ok();
@@ -419,6 +427,7 @@ async fn engine_main() -> i32 {
 
     let app = Router::new()
         .merge(us_session_authority::routes(state.data_root.clone()))
+        .merge(collection_targets::routes(state.data_root.clone()))
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
         .route("/api/health", get(health))
