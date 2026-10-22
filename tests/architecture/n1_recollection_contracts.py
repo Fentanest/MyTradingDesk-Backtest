@@ -59,6 +59,7 @@ def test_recollection_plan_separates_terminal_f_and_non_ls_ownership(tmp_path: P
         _row("equity_us", "us", "regular", "MSFT", "W", "20260903", "retry"),
         _row("bond_security", "kr", "krx", "KR123", "D", "20260903", "retry"),
         _row("index_kr", "kr", "krx", "KS11", "D", "20260903", "retry"),
+        _row("bond_yield_indicator", "kr", "krx", "KR_BOND_10Y", "D", "20260903", "retry"),
     ]
     missing.write_text("".join(_canonical(row) for row in rows), encoding="utf-8")
     missing_hash = hashlib.sha256(missing.read_bytes()).hexdigest()
@@ -105,6 +106,8 @@ def test_recollection_plan_separates_terminal_f_and_non_ls_ownership(tmp_path: P
     assert records[("AAPL", "D")]["owner"] == "f_us_daily_prefilter"
     assert records[("MSFT", "W")]["owner"] == "b_ls_recollection"
     assert records[("KR123", "D")]["owner"] == "blocked_non_ls_provider"
+    assert records[("KR_BOND_10Y", "D")]["owner"] == "blocked_non_ls_provider"
+    assert records[("KR_BOND_10Y", "D")]["dispatchable"] is False
     # 현행 원천표: 국장 지수도 한투(코어 provider_for 와 동일), 토스 행은 없다.
     assert records[("KS11", "D")]["provider"] == "kis:FHKUP03500100,FHKUP03500200"
     assert records[("KS11", "D")]["owner"] == "b_ls_recollection"

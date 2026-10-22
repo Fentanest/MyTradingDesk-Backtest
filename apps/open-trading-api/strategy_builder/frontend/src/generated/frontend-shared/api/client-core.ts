@@ -132,7 +132,7 @@ export function inferWsBase(apiBase: string): string {
   if (typeof window === "undefined") return "ws://127.0.0.1:3097";
 
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  // 단일 포트 게이트웨이 뒤에서는 3097 이 호스트에 열려 있지 않다. 같은
+  // 단일 포트 게이트웨이 뒤에서는 3097(127.0.0.1 에만 게시)을 브라우저가 직접 쓰지 않는다. 같은
   // origin(`/api/realtime`)으로 붙어야 하고, nginx 가 업그레이드를 넘긴다.
   // 게이트웨이를 안 거치는 개발 실행은 종전대로 3097(호스트 게시 포트) 직결이다.
   if (process.env.NEXT_PUBLIC_SAME_ORIGIN_WS === "1") {
