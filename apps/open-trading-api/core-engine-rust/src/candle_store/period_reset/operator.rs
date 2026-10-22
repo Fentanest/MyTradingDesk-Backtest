@@ -572,6 +572,7 @@ mod tests {
         let (root, _owner) = super::super::tests::fixture();
         let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
         let key = crate::data_integrity_ledger::wal_ingestion_key(&root, C).unwrap();
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         service.register(key, "consumer_store_miss").unwrap();
         let absent = "candle-store/krx/W/000001.csv".to_string();
         let report = inspect(&root, "exception", &[C.into(), absent.clone()]).unwrap();
@@ -652,6 +653,7 @@ mod tests {
         let (root, _owner) = super::super::tests::fixture();
         let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
         let key = crate::data_integrity_ledger::wal_ingestion_key(&root, C).unwrap();
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         service.register(key, "consumer_store_miss").unwrap();
         let report = inspect(&root, "state-fail", &[C.into()]).unwrap();
         let hash = report["artifact_sha256"].as_str().unwrap();

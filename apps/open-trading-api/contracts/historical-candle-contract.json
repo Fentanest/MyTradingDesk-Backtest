@@ -59,7 +59,8 @@
     "consumer_store_miss",
     "user_registration",
     "seed_manifest",
-    "contract_roll"
+    "contract_roll",
+    "collection_target"
   ],
   "backfill_request": {
     "server_owned_fields": [

@@ -2948,6 +2948,13 @@ fn current_nxt_roster_for_update(
     ))
 }
 
+/// 현행 NXT 로스터(최근 거래일 거래분)에 `code` 가 있는가. 로스터가 없거나 낡았으면
+/// `None`(모름) — 수집 대상 추가 즉시 적재가 nxt 키를 등록할지 판정한다(PLAN-v0.3 §3.2).
+pub(crate) fn nxt_roster_current_lists(data_root: &str, code: &str) -> Option<bool> {
+    current_nxt_roster_for_update(data_root, crate::util::today_kst_date())
+        .map(|(codes, _)| codes.contains(code.trim()))
+}
+
 /// Build a stable update order. Sorting keeps `next_key` restart-safe. A missing
 /// NXT roster becomes an explicit NXT-only scope block; it never erases KRX work.
 fn update_tasks_at(

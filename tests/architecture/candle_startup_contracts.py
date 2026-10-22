@@ -63,14 +63,15 @@ def test_core_candle_startup_has_zero_wts_entries():
     assert not (set(routes) & WTS_CORE_ROUTES)
     assert re.findall(r'\.merge\(([^\n]+)', main) == [
         'us_session_authority::routes(state.data_root.clone()))',
-        'collection_targets::routes(state.data_root.clone()))',
+        'collection_targets::routes(state.clone()))',
     ]
     assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/us_session_authority.rs")) == [
         "/api/overseas/session-authority"
     ]
     # PLAN-v0.3 §3.1 (BT-C1): candle-only collection-target store; no WTS consumer.
     assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/collection_targets.rs")) == [
-        "/api/collection-targets/:market", "/api/collection-targets/:market/mode",
+        "/api/collection-targets/:market", "/api/collection-targets/:market/progress",
+        "/api/collection-targets/:market/mode",
         "/api/collection-targets/:market/symbols", "/api/collection-targets/:market/symbols/:code",
     ]
     for forbidden in ("state.watch_bot", "spawn_realtime_demand_export", "run_job_loop", "ws::ws_handler"):

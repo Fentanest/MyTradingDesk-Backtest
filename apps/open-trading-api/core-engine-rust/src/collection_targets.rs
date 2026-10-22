@@ -8,13 +8,15 @@
 //!   (사용자 결정 2026-10-22 9번). 첫 미장 캠페인보다 먼저 불린다(`main.rs`).
 //! - 파일이 없거나 깨졌으면 **모름**이다. 빈 목록으로 읽지 않는다(모름≠0).
 //!
-//! 이 모듈은 저장·이행·조회/변경 API 만 맡는다. 추가 즉시 적재·빼기 은퇴(C2),
-//! 정기 작업 연결(C3), 휴지통(C4)은 이 저장소를 읽는 쪽에서 붙인다.
+//! C2(§3.2): equity 새 적재의 **입구 판정** [`equity_admission`](수집 대상 ∧ ¬휴지통)을
+//! 여기 한 곳에 둔다. 추가 → 새 요청 즉시 시작, 빼기(목록 모드에서 대상 밖이 됨) →
+//! 그 종목 equity 요청을 `target_removed` 로 은퇴, 종목별 진행 읽기 API.
+//! 정기 작업 연결(C3), 휴지통 기록·필터(C4)는 이 판정을 쓰는 쪽에서 붙인다.
 
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -47,6 +49,23 @@ impl Market {
         match self {
             Self::Kr => "kr",
             Self::Us => "us",
+        }
+    }
+
+    /// 적재 원장의 equity 자산 이름.
+    pub(crate) fn equity_asset(self) -> &'static str {
+        match self {
+            Self::Kr => "equity_kr",
+            Self::Us => "equity_us",
+        }
+    }
+
+    /// equity 자산 → 시장. 지수·채권·파생은 수집 대상 메뉴 밖이다(계획 범위 밖).
+    pub(crate) fn from_equity_asset(asset: &str) -> Option<Self> {
+        match asset {
+            "equity_kr" => Some(Self::Kr),
+            "equity_us" => Some(Self::Us),
+            _ => None,
         }
     }
 
@@ -112,6 +131,133 @@ pub(crate) fn load(data_root: &str, market: Market) -> Result<CollectionTargets>
 fn write(data_root: &str, market: Market, doc: &CollectionTargets) -> Result<()> {
     let text = serde_json::to_string_pretty(doc)?;
     crate::backfill_util::write_atomic(&path(data_root, market), &text)
+}
+
+/// [`TARGETS_LOCK`] 을 잡는다. 순서: 이 잠금 → 적재 원장 잠금(등록·은퇴 모두 같은 순서).
+pub(crate) fn lock() -> Result<MutexGuard<'static, ()>> {
+    TARGETS_LOCK
+        .lock()
+        .map_err(|_| anyhow!("collection targets lock poisoned"))
+}
+
+// ---------------------------------------------------------------------------
+// 입구 판정(C2, PLAN-v0.3 §3.2) — equity 새 적재 = 수집 대상 ∧ ¬휴지통
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Admission {
+    Admitted,
+    /// 목록 모드에서 목록 밖, 또는 마스터·매니페스트 밖, 또는 수집 제외 종목.
+    NotTarget,
+    Trashed,
+    /// 대상 파일·마스터를 읽을 수 없음 — 모름은 허용이 아니다.
+    Unknown(String),
+}
+
+impl Admission {
+    /// 거부 사유(결손 응답에 싣는 짧은 문구 — 내부 경로는 싣지 않는다). 허용이면 `None`.
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::Admitted => None,
+            Self::NotTarget => Some("수집 대상 아님"),
+            Self::Trashed => Some("휴지통"),
+            Self::Unknown(_) => Some("수집 대상 확인 불가"),
+        }
+    }
+}
+
+/// 입구 판정이 equity 새 적재를 거부했다(요청을 만들지 않았다).
+#[derive(Debug)]
+pub(crate) struct NotCollected {
+    pub reason: String,
+}
+
+impl std::fmt::Display for NotCollected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not_collected: {}", self.reason)
+    }
+}
+
+impl std::error::Error for NotCollected {}
+
+/// 거부 오류에서 사유를 꺼낸다(원장 등록 경로의 `anyhow` 오류).
+pub(crate) fn not_collected_reason(error: &anyhow::Error) -> Option<&str> {
+    error
+        .downcast_ref::<NotCollected>()
+        .map(|refusal| refusal.reason.as_str())
+}
+
+/// 문자열로만 전달되는 경로(결손 요청 sink)에서 거부 사유를 꺼낸다.
+pub(crate) fn not_collected_in_message(message: &str) -> Option<&str> {
+    message
+        .find("not_collected: ")
+        .map(|start| &message[start + "not_collected: ".len()..])
+}
+
+/// 휴지통 판정 — C4 가 휴지통 기록(`data/shared/candle-trash`)을 만들기 전까지는
+/// 휴지통이 없으므로 항상 `false` 다(자리만 두는 것이 아니라 「휴지통 없음」 동작).
+fn is_trashed(_data_root: &str, _market: Market, _code: &str) -> bool {
+    false
+}
+
+/// 잠금을 쥔 쪽이 부르는 판정. 실효 집합 = 전체 모드면 마스터(미장 매니페스트) 전부,
+/// 목록 모드면 목록 ∩ 마스터. 국장 수집 제외 종목은 언제나 대상 밖.
+fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
+    let Some(code) = normalize_code(market, raw) else {
+        return Admission::NotTarget;
+    };
+    if market == Market::Kr && crate::candle_store::is_ingestion_excluded(&code) {
+        return Admission::NotTarget;
+    }
+    let doc = match load(data_root, market) {
+        Ok(doc) => doc,
+        Err(error) => return Admission::Unknown(format!("{error:#}")),
+    };
+    if doc.mode == Mode::List && !doc.symbols.iter().any(|row| row.code == code) {
+        return Admission::NotTarget;
+    }
+    match known_symbols(data_root, market) {
+        Ok(known) if known.contains_key(&code) => {}
+        Ok(_) => return Admission::NotTarget,
+        Err(TargetError::Unavailable(detail)) => return Admission::Unknown(detail),
+        Err(other) => return Admission::Unknown(format!("{other:?}")),
+    }
+    if is_trashed(data_root, market, &code) {
+        return Admission::Trashed;
+    }
+    Admission::Admitted
+}
+
+/// equity 새 적재 입구 판정 — 원장 등록(모든 요청 출처·WAL Abort 재큐)이 부른다.
+/// 잠금을 쥔 채 판정하고, 허용이면 잠금을 돌려준다(호출자는 요청을 원장에 넣을 때까지
+/// 쥔다 — 빼기 은퇴와 엇갈려 대상 밖 요청이 남지 않게). 지수·채권·파생은 판정 밖.
+pub(crate) fn admit_equity_locked(
+    data_root: &str,
+    market: Market,
+    code: &str,
+) -> Result<MutexGuard<'static, ()>> {
+    let (guard, admission) = match lock() {
+        Ok(guard) => {
+            let admission = admission_locked(data_root, market, code);
+            (Some(guard), admission)
+        }
+        Err(error) => (None, Admission::Unknown(format!("{error:#}"))),
+    };
+    if let Admission::Unknown(detail) = &admission {
+        tracing::warn!(market = market.as_str(), code, "collection target admission unknown: {detail}");
+    }
+    match (admission.refusal(), guard) {
+        (None, Some(guard)) => Ok(guard),
+        (reason, _) => Err(anyhow::Error::new(NotCollected {
+            reason: reason.unwrap_or("수집 대상 확인 불가").to_string(),
+        })),
+    }
+}
+
+/// 변경 뒤 문서 기준으로 그 종목이 여전히 대상인가(은퇴 판정용 — 마스터는 보지 않는다:
+/// 목록 변경이 대상에서 빼는 종목만 은퇴시키고, 마스터 밖 종목은 입구에서 이미 막힌다).
+pub(crate) fn listed_or_all(doc: &CollectionTargets, code: &str) -> bool {
+    doc.mode == Mode::All || doc.symbols.iter().any(|row| row.code == code)
 }
 
 /// 이행 기록 — 파일이 없는 시장만 `mode:"all"` 로 만든다. 있는 파일은 건드리지
@@ -197,37 +343,46 @@ fn unavailable(error: anyhow::Error) -> TargetError {
 }
 
 /// 잠금 아래에서 읽고·바꾸고·쓴다. `apply` 가 `false` 를 돌려주면 바뀐 것이 없어
-/// 쓰지 않는다(판도 그대로).
+/// 쓰지 않는다(판도 그대로). `before_write` 는 바뀐 문서로 **쓰기 전에, 같은 잠금
+/// 아래에서** 불린다 — 빼기 은퇴가 실패하면 대상 파일도 바꾸지 않는다(다시 시도가
+/// 같은 은퇴를 반복해 수렴한다).
 fn mutate(
     data_root: &str,
     market: Market,
     apply: impl FnOnce(&mut CollectionTargets) -> Result<bool, TargetError>,
+    before_write: impl FnOnce(&CollectionTargets) -> Result<(), TargetError>,
 ) -> Result<(CollectionTargets, bool), TargetError> {
-    let _guard = TARGETS_LOCK
-        .lock()
-        .map_err(|_| TargetError::Unavailable("collection targets lock poisoned".into()))?;
+    let _guard = lock().map_err(unavailable)?;
     let mut doc = load(data_root, market).map_err(unavailable)?;
     if !apply(&mut doc)? {
         return Ok((doc, false));
     }
+    before_write(&doc)?;
     doc.version += 1;
     doc.updated_at = now_rfc3339();
     write(data_root, market, &doc).map_err(unavailable)?;
     Ok((doc, true))
 }
 
+/// 모드 변경. `retire` 는 바뀐 문서로 불린다(목록 모드가 되면 목록 밖 종목의 요청 은퇴).
 pub(crate) fn set_mode(
     data_root: &str,
     market: Market,
     mode: Mode,
+    retire: impl FnOnce(&CollectionTargets) -> Result<(), TargetError>,
 ) -> Result<(CollectionTargets, bool), TargetError> {
-    mutate(data_root, market, |doc| {
-        if doc.mode == mode {
-            return Ok(false);
-        }
-        doc.mode = mode;
-        Ok(true)
-    })
+    mutate(
+        data_root,
+        market,
+        |doc| {
+            if doc.mode == mode {
+                return Ok(false);
+            }
+            doc.mode = mode;
+            Ok(true)
+        },
+        retire,
+    )
 }
 
 /// 국장 코드 형식(마스터 대조 전 거름). 신형 영숫자 코드(예: `0009K0`)도 받는다.
@@ -325,62 +480,229 @@ pub(crate) fn add_symbols(
     }
     let mut added = Vec::new();
     let mut already = Vec::new();
-    let (doc, _) = mutate(data_root, market, |doc| {
-        let now = now_rfc3339();
-        for (code, exchange) in wanted {
-            if doc.symbols.iter().any(|row| row.code == code) {
-                already.push(code);
-                continue;
+    let (doc, _) = mutate(
+        data_root,
+        market,
+        |doc| {
+            let now = now_rfc3339();
+            for (code, exchange) in wanted {
+                if doc.symbols.iter().any(|row| row.code == code) {
+                    already.push(code);
+                    continue;
+                }
+                doc.symbols.push(TargetSymbol {
+                    code: code.clone(),
+                    exchange,
+                    added_at: now.clone(),
+                });
+                added.push(code);
             }
-            doc.symbols.push(TargetSymbol {
-                code: code.clone(),
-                exchange,
-                added_at: now.clone(),
-            });
-            added.push(code);
-        }
-        Ok(!added.is_empty())
-    })?;
+            Ok(!added.is_empty())
+        },
+        |_| Ok(()),
+    )?;
     Ok((doc, added, already))
 }
 
+/// 빼기. `retire` 는 바뀐 문서로 불린다(목록 모드면 그 종목 요청 은퇴, 전체 모드면
+/// 여전히 대상이라 은퇴할 것이 없다).
 pub(crate) fn remove_symbol(
     data_root: &str,
     market: Market,
     raw: &str,
+    retire: impl FnOnce(&CollectionTargets) -> Result<(), TargetError>,
 ) -> Result<CollectionTargets, TargetError> {
     let code = normalize_code(market, raw)
         .ok_or_else(|| TargetError::BadRequest("종목 코드 형식 오류".into()))?;
-    let (doc, _) = mutate(data_root, market, |doc| {
-        let before = doc.symbols.len();
-        doc.symbols.retain(|row| row.code != code);
-        if doc.symbols.len() == before {
-            return Err(TargetError::NotListed(code.clone()));
-        }
-        Ok(true)
-    })?;
+    let (doc, _) = mutate(
+        data_root,
+        market,
+        |doc| {
+            let before = doc.symbols.len();
+            doc.symbols.retain(|row| row.code != code);
+            if doc.symbols.len() == before {
+                return Err(TargetError::NotListed(code.clone()));
+            }
+            Ok(true)
+        },
+        retire,
+    )?;
     Ok(doc)
+}
+
+// ---------------------------------------------------------------------------
+// 추가 즉시 적재·빼기 은퇴·종목별 진행(C2, PLAN-v0.3 §3.2)
+// ---------------------------------------------------------------------------
+
+/// 추가 즉시 적재가 등록하는 봉(국장 krx·nxt, 미장 us 공통).
+const TARGET_TIMEFRAMES: [&str; 5] = ["D", "W", "M", "Y", "1m"];
+/// 추가 즉시 적재가 만드는 요청의 출처(원장 중복 판정은 출처별이다).
+pub(crate) const TARGET_REQUEST_SOURCE: &str = "collection_target";
+
+/// 추가된 종목의 등록 키: 국장 `krx`×봉 + `nxt`×봉(현행 NXT 로스터에 있을 때만),
+/// 미장 `us`×봉. 로스터를 모르면 nxt 는 등록하지 않고 그 사실을 돌려준다.
+fn target_keys(
+    data_root: &str,
+    market: Market,
+    code: &str,
+) -> (Vec<crate::candle_ingestion::IngestionKey>, Option<&'static str>) {
+    let markets: Vec<&str> = match market {
+        Market::Us => vec!["us"],
+        Market::Kr => match crate::candle_store::nxt_roster_current_lists(data_root, code) {
+            Some(true) => vec!["krx", "nxt"],
+            Some(false) => vec!["krx"],
+            None => return (keys_for(market, &["krx"], code), Some("nxt_roster_unavailable")),
+        },
+    };
+    (keys_for(market, &markets, code), None)
+}
+
+fn keys_for(
+    market: Market,
+    venues: &[&str],
+    code: &str,
+) -> Vec<crate::candle_ingestion::IngestionKey> {
+    venues
+        .iter()
+        .flat_map(|venue| {
+            TARGET_TIMEFRAMES.iter().map(move |timeframe| crate::candle_ingestion::IngestionKey {
+                asset: market.equity_asset().to_string(),
+                market: venue.to_string(),
+                symbol: code.to_string(),
+                timeframe: timeframe.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// 추가된 종목마다 등록 키를 **새 요청**으로 등록하고 바로 시작한다. 은퇴(`target_removed`)
+/// 요청은 중복 판정에서 빠지므로 다시 추가하면 새 요청이 생긴다.
+fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes: &[String]) -> Value {
+    let mut rows = Vec::new();
+    let mut started = 0usize;
+    for code in codes {
+        let (keys, nxt_note) = target_keys(&state.data_root, market, code);
+        for key in keys {
+            let mut row = json!({"code": code, "market": key.market, "timeframe": key.timeframe});
+            match state
+                .candle_ingestion
+                .register(key, TARGET_REQUEST_SOURCE)
+                .and_then(|(request_id, duplicate)| {
+                    if !duplicate {
+                        started += state.candle_ingestion.start(&crate::candle_ingestion::ControlScope {
+                            request_id: Some(request_id.clone()),
+                            ..Default::default()
+                        })?;
+                    }
+                    Ok((request_id, duplicate))
+                }) {
+                Ok((request_id, duplicate)) => {
+                    row["request_id"] = json!(request_id);
+                    row["duplicate"] = json!(duplicate);
+                }
+                Err(error) => {
+                    row["refused"] = json!(not_collected_reason(&error)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{error:#}")));
+                }
+            }
+            rows.push(row);
+        }
+        if let Some(note) = nxt_note {
+            rows.push(json!({"code": code, "market": "nxt", "skipped": note}));
+        }
+    }
+    if started > 0 {
+        crate::candle_ingestion::spawn_worker(state.clone());
+    }
+    Value::Array(rows)
+}
+
+/// 바뀐 문서 기준으로 대상 밖이 된 종목의 equity 요청을 은퇴시킨다.
+fn retire_hook(
+    state: &Arc<crate::state::EngineState>,
+    market: Market,
+) -> impl FnOnce(&CollectionTargets) -> Result<(), TargetError> {
+    let ingestion = state.candle_ingestion.clone();
+    move |doc| {
+        ingestion
+            .retire_target_removed(market.equity_asset(), |code| listed_or_all(doc, code))
+            .map(|_| ())
+            .map_err(unavailable)
+    }
+}
+
+/// 종목별 진행: 추가 즉시 적재 요청(은퇴 제외, 봉·거래소별 최신)으로 대기·진행·완료·실패,
+/// 요청이 없으면 미확인(`unknown`). 목록의 종목만 돌려준다.
+fn progress(
+    market: Market,
+    doc: &CollectionTargets,
+    requests: &[crate::candle_ingestion::IngestionRequest],
+) -> Value {
+    use crate::candle_ingestion::RequestState;
+    let symbols: Vec<Value> = doc
+        .symbols
+        .iter()
+        .map(|row| {
+            let mut latest: std::collections::BTreeMap<(String, String), &crate::candle_ingestion::IngestionRequest> =
+                std::collections::BTreeMap::new();
+            for request in requests.iter().filter(|request| {
+                request.key.asset == market.equity_asset()
+                    && request.key.symbol == row.code
+                    && request.request_source == TARGET_REQUEST_SOURCE
+                    && !crate::candle_ingestion::is_retired(request)
+            }) {
+                // 원장은 추가 순서다 — 뒤의 것이 최신.
+                latest.insert((request.key.market.clone(), request.key.timeframe.clone()), request);
+            }
+            let states: Vec<RequestState> = latest.values().map(|request| request.state).collect();
+            let state = if states.is_empty() {
+                "unknown"
+            } else if states.contains(&RequestState::Failed) {
+                "failed"
+            } else if states.iter().any(|s| matches!(s, RequestState::Running | RequestState::Pausing)) {
+                "running"
+            } else if states.iter().all(|s| *s == RequestState::Completed) {
+                "completed"
+            } else {
+                "waiting"
+            };
+            let legs: Vec<Value> = latest
+                .values()
+                .map(|request| {
+                    json!({
+                        "market": request.key.market,
+                        "timeframe": request.key.timeframe,
+                        "state": request.state,
+                        "progress_percent": request.progress_percent,
+                        "request_id": request.request_id,
+                        "error_class": request.error.as_ref().map(|error| error.error_class.clone()),
+                    })
+                })
+                .collect();
+            json!({"code": row.code, "state": state, "requests": legs})
+        })
+        .collect();
+    json!({"mode": doc.mode, "symbols": symbols})
 }
 
 // ---------------------------------------------------------------------------
 // HTTP (게이트웨이가 중계하고, 변경은 게이트웨이에서 운영자 챌린지를 거친다)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct RouteState {
-    root: String,
-}
+type RouteState = Arc<crate::state::EngineState>;
 
-pub(crate) fn routes<S: Clone + Send + Sync + 'static>(root: String) -> Router<S> {
+pub(crate) fn routes<S: Clone + Send + Sync + 'static>(state: RouteState) -> Router<S> {
     Router::new()
         .route("/api/collection-targets/:market", get(get_handler))
+        .route("/api/collection-targets/:market/progress", get(progress_handler))
         .route("/api/collection-targets/:market/mode", put(mode_handler))
         .route("/api/collection-targets/:market/symbols", post(add_handler))
         .route(
             "/api/collection-targets/:market/symbols/:code",
             delete(remove_handler),
         )
-        .with_state(RouteState { root })
+        .with_state(state)
 }
 
 fn parse_market(raw: &str) -> Result<Market, TargetError> {
@@ -411,9 +733,27 @@ async fn get_handler(
         Ok(market) => market,
         Err(error) => return error.into_response(),
     };
-    let root = state.root;
+    let root = state.data_root.clone();
     match blocking(move || load(&root, market).map_err(unavailable)).await {
         Ok(doc) => ok_body(market, &doc, json!({})),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn progress_handler(
+    State(state): State<RouteState>,
+    UrlPath(market): UrlPath<String>,
+) -> (StatusCode, Json<Value>) {
+    let market = match parse_market(&market) {
+        Ok(market) => market,
+        Err(error) => return error.into_response(),
+    };
+    let root = state.data_root.clone();
+    match blocking(move || load(&root, market).map_err(unavailable)).await {
+        Ok(doc) => {
+            let body = progress(market, &doc, &state.candle_ingestion.snapshot());
+            ok_body(market, &doc, json!({"progress": body}))
+        }
         Err(error) => error.into_response(),
     }
 }
@@ -432,8 +772,9 @@ async fn mode_handler(
         Ok(market) => market,
         Err(error) => return error.into_response(),
     };
-    let root = state.root;
-    match blocking(move || set_mode(&root, market, body.mode)).await {
+    let root = state.data_root.clone();
+    let retire = retire_hook(&state, market);
+    match blocking(move || set_mode(&root, market, body.mode, retire)).await {
         Ok((doc, changed)) => ok_body(market, &doc, json!({"changed": changed})),
         Err(error) => error.into_response(),
     }
@@ -453,11 +794,18 @@ async fn add_handler(
         Ok(market) => market,
         Err(error) => return error.into_response(),
     };
-    let root = state.root;
-    match blocking(move || add_symbols(&root, market, &body.codes)).await {
-        Ok((doc, added, already)) => {
-            ok_body(market, &doc, json!({"added": added, "already": already}))
-        }
+    match blocking(move || {
+        let (doc, added, already) = add_symbols(&state.data_root, market, &body.codes)?;
+        let registrations = register_added(&state, market, &added);
+        Ok((doc, added, already, registrations))
+    })
+    .await
+    {
+        Ok((doc, added, already, registrations)) => ok_body(
+            market,
+            &doc,
+            json!({"added": added, "already": already, "registrations": registrations}),
+        ),
         Err(error) => error.into_response(),
     }
 }
@@ -470,11 +818,50 @@ async fn remove_handler(
         Ok(market) => market,
         Err(error) => return error.into_response(),
     };
-    let root = state.root;
-    match blocking(move || remove_symbol(&root, market, &code)).await {
+    let root = state.data_root.clone();
+    let retire = retire_hook(&state, market);
+    match blocking(move || remove_symbol(&root, market, &code, retire)).await {
         Ok(doc) => ok_body(market, &doc, json!({})),
         Err(error) => error.into_response(),
     }
+}
+
+/// 시험 고정물: 수집 대상 「전체」 이행 + 주어진 종목을 국장 마스터·미장 매니페스트에
+/// 더한다(이미 있는 파일은 보존하고 빠진 종목만 덧붙인다). 입구 판정을 지나야 하는
+/// 기존 equity 등록 시험이 쓴다.
+#[cfg(test)]
+pub(crate) fn test_admit(root: impl AsRef<Path>, kr: &[&str], us: &[&str]) {
+    let root = root.as_ref().to_string_lossy().into_owned();
+    std::fs::create_dir_all(&root).unwrap();
+    ensure_migrated(&root).unwrap();
+    let append = |path: PathBuf, key: &str, codes: &[&str], row: &dyn Fn(&str) -> Value| {
+        if codes.is_empty() {
+            return;
+        }
+        let mut rows: Vec<Value> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        for code in codes {
+            if !rows.iter().any(|existing| existing[key] == *code) {
+                rows.push(row(code));
+            }
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&rows).unwrap()).unwrap();
+    };
+    append(
+        Path::new(&root).join("shared/catalog/kr/symbols.json"),
+        "code",
+        kr,
+        &|code| json!({"code": code, "name": code, "market": "KOSPI"}),
+    );
+    append(
+        crate::us_candle_store::manifest_path(&root),
+        "symbol",
+        us,
+        &|code| json!({"symbol": code, "exchcd": "82", "exchange": "NAS", "active": false, "source": ["master"]}),
+    );
 }
 
 #[cfg(test)]
@@ -529,7 +916,7 @@ mod tests {
         std::fs::remove_file(&broken).unwrap();
         ensure_migrated(&root).unwrap();
         assert_eq!(load(&root, Market::Kr).unwrap().mode, Mode::All);
-        set_mode(&root, Market::Us, Mode::List).unwrap();
+        set_mode(&root, Market::Us, Mode::List, |_| Ok(())).unwrap();
         ensure_migrated(&root).unwrap();
         assert_eq!(load(&root, Market::Us).unwrap().mode, Mode::List, "재기동이 사용자 선택을 되돌리지 않는다");
         let _ = std::fs::remove_dir_all(&root);
@@ -566,12 +953,103 @@ mod tests {
         assert!(added.is_empty());
         assert_eq!(already, vec!["AAPL"]);
 
-        let doc = remove_symbol(&root, Market::Us, "AAPL").unwrap();
+        let doc = remove_symbol(&root, Market::Us, "AAPL", |_| Ok(())).unwrap();
         assert!(doc.symbols.is_empty());
         assert!(matches!(
-            remove_symbol(&root, Market::Us, "AAPL"),
+            remove_symbol(&root, Market::Us, "AAPL", |_| Ok(())),
             Err(TargetError::NotListed(_))
         ));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// C2: 입구 판정(모든 출처·WAL Abort), 빼기 = `target_removed` 은퇴(실행 중 포함,
+    /// 늦은 결과·from-scratch 재시작이 되살리지 않음), 다시 추가 = 새 요청, 종목별 진행.
+    #[test]
+    fn admission_retirement_and_readd_creates_a_new_request() {
+        use crate::candle_ingestion::{
+            CandleIngestionService, Checkpoint, ControlScope, IngestionKey, RequestState,
+            RestartMode,
+        };
+        let root = root("c2");
+        write_masters(&root);
+        ensure_migrated(&root).unwrap();
+        let service = CandleIngestionService::open(&root).unwrap();
+        let key = |asset: &str, market: &str, symbol: &str| IngestionKey {
+            asset: asset.into(),
+            market: market.into(),
+            symbol: symbol.into(),
+            timeframe: "D".into(),
+        };
+        let refusal = |result: anyhow::Result<(String, bool)>| {
+            not_collected_reason(&result.unwrap_err()).map(str::to_string)
+        };
+        let retire = |doc: &CollectionTargets| {
+            service
+                .retire_target_removed("equity_us", |code| listed_or_all(doc, code))
+                .map(|_| ())
+                .map_err(unavailable)
+        };
+        let state_of = |id: &str| {
+            service.snapshot().into_iter().find(|request| request.request_id == id).unwrap()
+        };
+
+        // 전체 모드: 매니페스트·마스터 안은 허용, 밖·수집 제외는 거부. 지수는 판정 밖.
+        let (miss, _) = service.register(key("equity_us", "us", "AAPL"), "consumer_store_miss").unwrap();
+        for (asset, market, symbol) in [("equity_us", "us", "MSFT"), ("equity_kr", "krx", "008500")] {
+            assert_eq!(
+                refusal(service.register(key(asset, market, symbol), "consumer_store_miss")).as_deref(),
+                Some("수집 대상 아님")
+            );
+        }
+        service.register(key("index_kr", "krx", "001"), "consumer_store_miss").unwrap();
+
+        // 목록 모드로 바꾸면 목록 밖 AAPL 요청은 은퇴, 어느 입구로도 새 요청이 안 생긴다.
+        set_mode(&root, Market::Us, Mode::List, retire).unwrap();
+        assert_eq!(state_of(&miss).error.unwrap().error_class, "target_removed");
+        let before = service.snapshot().len();
+        assert_eq!(
+            refusal(service.register(key("equity_us", "us", "AAPL"), TARGET_REQUEST_SOURCE)).as_deref(),
+            Some("수집 대상 아님")
+        );
+        service.requeue_wal_abort(key("equity_us", "us", "AAPL")).unwrap();
+        assert_eq!(service.snapshot().len(), before, "WAL Abort 재큐도 대상 밖이면 요청 없음");
+
+        // 추가 → 새 요청 → 완료 → 빼기 → 은퇴(완료도) → 다시 추가 → 새 요청.
+        add_symbols(&root, Market::Us, &["AAPL".into()]).unwrap();
+        let (first, duplicate) = service.register(key("equity_us", "us", "AAPL"), TARGET_REQUEST_SOURCE).unwrap();
+        assert!(!duplicate);
+        let scope = ControlScope { request_id: Some(first.clone()), ..Default::default() };
+        service.start(&scope).unwrap();
+        assert_eq!(service.dispatch_next().unwrap().unwrap().request_id, first);
+        service.checkpoint(&first, Checkpoint::default(), 100, true).unwrap();
+        assert_eq!(state_of(&first).state, RequestState::Completed);
+        remove_symbol(&root, Market::Us, "AAPL", retire).unwrap();
+        assert_eq!(state_of(&first).state, RequestState::Failed);
+        assert!(service.restart(&ControlScope { all: true, ..Default::default() }, RestartMode::FromScratch)
+            .unwrap()
+            .is_empty(), "은퇴 요청은 from-scratch 재시작으로 되살아나지 않는다");
+        add_symbols(&root, Market::Us, &["AAPL".into()]).unwrap();
+        let (second, duplicate) = service.register(key("equity_us", "us", "AAPL"), TARGET_REQUEST_SOURCE).unwrap();
+        assert!(!duplicate && second != first, "다시 추가는 새 요청");
+
+        // 실행 중 빼기: 늦은 체크포인트·실패가 은퇴를 덮지 않는다.
+        service.start(&ControlScope { request_id: Some(second.clone()), ..Default::default() }).unwrap();
+        assert_eq!(service.dispatch_next().unwrap().unwrap().request_id, second);
+        remove_symbol(&root, Market::Us, "AAPL", retire).unwrap();
+        assert_eq!(service.checkpoint(&second, Checkpoint::default(), 100, true).unwrap(), RequestState::Failed);
+        service.fail(&second, "fetch_or_write", "ingestion_failed", "late", true).unwrap();
+        assert_eq!(state_of(&second).error.unwrap().error_class, "target_removed");
+
+        // 종목별 진행: 다시 추가한 AAPL 은 대기, 요청 없는 종목은 미확인.
+        add_symbols(&root, Market::Us, &["AAPL".into()]).unwrap();
+        let (third, _) = service.register(key("equity_us", "us", "AAPL"), TARGET_REQUEST_SOURCE).unwrap();
+        let mut doc = load(&root, Market::Us).unwrap();
+        doc.symbols.push(TargetSymbol { code: "ZZZZ".into(), exchange: None, added_at: String::new() });
+        let view = progress(Market::Us, &doc, &service.snapshot());
+        assert_eq!(view["symbols"][0]["state"], "waiting");
+        assert_eq!(view["symbols"][0]["requests"][0]["request_id"], third.as_str());
+        assert_eq!(view["symbols"][1]["state"], "unknown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

@@ -306,6 +306,7 @@ fn cal0j_checkpoint_failure_leaves_old_campaign_retryable() {
 #[tokio::test]
 async fn cal0j_prepare_only_wal_uses_existing_abort_recovery_after_replacement() {
     let f = Fixture::new();
+    crate::collection_targets::test_admit(&f.root, &[], &["AAPL"]);
     let mut st = old_campaign(&f.root);
     let mut item = incremental::fresh(&st, &st.frozen_legs[0]);
     item.state.execution_state = crate::candle_store::UpdateExecutionState::LsInflight;

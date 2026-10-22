@@ -245,6 +245,19 @@ fn historical_read_error_response(
                 "request": request,
             })),
         ),
+        // 입구 판정 거부: 결손은 그대로(fail-closed), 요청 없이 사유만 싣는다.
+        crate::historical_reader::HistoricalReadError::RequestRejected(message)
+            if crate::collection_targets::not_collected_in_message(&message).is_some() =>
+        {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "code": "candle_store_miss",
+                    "message": "canonical candle-store coverage is unavailable",
+                    "not_collected": crate::collection_targets::not_collected_in_message(&message),
+                })),
+            )
+        }
         crate::historical_reader::HistoricalReadError::UnsafeComponent(value) => (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -1127,6 +1140,7 @@ async fn candles_read_legacy(
         || required_end_ts
             .is_some_and(|required| candles.last().is_none_or(|row| row.ts < required));
     let mut store_miss_request = None;
+    let mut not_collected = None;
     if venue == "krx"
         && candle_store::minute_ncnt(&period).is_none()
         && (candles.is_empty() || coverage_short)
@@ -1143,7 +1157,12 @@ async fn candles_read_legacy(
             state.candle_ingestion.as_ref(),
         ) {
             Ok(request) => store_miss_request = Some(request),
-            Err(error) => tracing::warn!("candle-store miss request rejected: {error}"),
+            Err(error) => {
+                let message = error.to_string();
+                not_collected = crate::collection_targets::not_collected_in_message(&message)
+                    .map(str::to_string);
+                tracing::warn!("candle-store miss request rejected: {message}");
+            }
         }
         if coverage_short {
             candles.clear();
@@ -1539,6 +1558,8 @@ async fn candles_read_legacy(
         // E1 typed request echo. Null means the requested historical range was
         // served (or the NXT roster supplied a truthful empty-axis decision).
         "backfill_request": store_miss_request,
+        // PLAN-v0.3 §3.2: 결손이지만 요청을 만들지 않은 사유(수집 대상 아님·휴지통·확인 불가).
+        "not_collected": not_collected,
     });
     if let Some(admission) = minute_admission.as_object() {
         for (key, value) in admission {
@@ -1978,6 +1999,7 @@ mod tests {
         let path = root.join("candle-store/krx/D/005930.csv");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "100,9,10,8,9,0\n200,10,11,9,10,1\n").unwrap();
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let state = n7s9_2f_engine(&root, None);
         let query = || HistoricalCandlesQuery {
             timeframe: Some("D".into()),
@@ -2025,6 +2047,20 @@ mod tests {
         let missing = read("krx").await.unwrap_err();
         assert_eq!(missing.0, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(missing.1 .0["code"], "candle_store_miss");
+        // PLAN-v0.3 §3.2: 수집 대상 밖이면 결손 요청을 만들지 않고 응답에 사유를 싣는다.
+        let requests_before = state.candle_ingestion.snapshot().len();
+        crate::collection_targets::set_mode(
+            &root.to_string_lossy(),
+            crate::collection_targets::Market::Kr,
+            crate::collection_targets::Mode::List,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let refused = read("krx").await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.1 .0["code"], "candle_store_miss");
+        assert_eq!(refused.1 .0["not_collected"], "수집 대상 아님");
+        assert_eq!(state.candle_ingestion.snapshot().len(), requests_before);
         std::fs::remove_dir_all(root).unwrap();
     }
 

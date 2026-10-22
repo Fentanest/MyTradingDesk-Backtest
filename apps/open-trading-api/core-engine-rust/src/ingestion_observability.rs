@@ -1305,6 +1305,7 @@ impl PageQuery {
                     "user_registration",
                     "contract_roll",
                     "integrity_recollection",
+                    "collection_target",
                 ]),
                 "asset" => Some(&[
                     "equity_kr",

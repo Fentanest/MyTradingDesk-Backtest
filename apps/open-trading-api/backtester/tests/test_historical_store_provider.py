@@ -117,6 +117,26 @@ async def test_range_miss_posts_typed_request_and_raises_with_idempotency(tmp_pa
     assert captured["required_end_ts"] == 1704067200
 
 
+@pytest.mark.asyncio
+async def test_range_miss_outside_collection_targets_carries_the_refusal(tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, json={"status": "not_collected", "reason": "수집 대상 아님"})
+
+    store = HistoricalCandleStore(tmp_path, "http://core.test", transport=httpx.MockTransport(handler))
+    with pytest.raises(CandleStoreRangeError) as raised:
+        await store.fetch_equity(
+            market="us",
+            symbol="TSLA",
+            timeframe="D",
+            start_date=date(2020, 1, 1),
+            end_date=date(2024, 1, 1),
+        )
+
+    assert raised.value.request_id is None
+    assert raised.value.not_collected == "수집 대상 아님"
+    assert "not_collected=수집 대상 아님" in str(raised.value)
+
+
 def _v2(line: str) -> str:
     import hashlib
     content = line + ",ls,adjusted"

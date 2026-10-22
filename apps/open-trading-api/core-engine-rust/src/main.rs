@@ -427,7 +427,7 @@ async fn engine_main() -> i32 {
 
     let app = Router::new()
         .merge(us_session_authority::routes(state.data_root.clone()))
-        .merge(collection_targets::routes(state.data_root.clone()))
+        .merge(collection_targets::routes(state.clone()))
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
         .route("/api/health", get(health))

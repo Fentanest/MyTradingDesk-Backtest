@@ -958,8 +958,6 @@ mod tests {
         let manifest = seed_manifest().unwrap();
         assert_eq!(manifest.schema_version, 1);
         for asset in [
-            AssetClass::EquityKr,
-            AssetClass::EquityUs,
             AssetClass::IndexKr,
             AssetClass::IndexUs,
             AssetClass::DerivativeKr,
@@ -969,6 +967,11 @@ mod tests {
         ] {
             assert!(manifest.seeds.iter().any(|seed| seed.asset == asset));
         }
+        // PLAN-v0.3 §3.2: equity 적재는 수집 대상 메뉴가 유일한 입력이다 — 고정 시드 없음.
+        assert!(!manifest
+            .seeds
+            .iter()
+            .any(|seed| matches!(seed.asset, AssetClass::EquityKr | AssetClass::EquityUs)));
         for seed in &manifest.seeds {
             assert!(!seed.source.trim().is_empty());
             assert!(!seed.timeframes.is_empty());

@@ -6122,6 +6122,40 @@ mod tests {
             .timestamp()
     }
 
+    /// C2(PLAN-v0.3 §3.2): 수집 대상 추가가 즉시 등록하는 미장 W/M/Y 적재는 페치 결과를
+    /// 이 필터로 거른 뒤 저장한다(`candle_ingestion_fetch::fetch_overseas_equity`) —
+    /// 형성 중인 이번 주·달·해 봉은 저장하지 않고 마감된 기간 봉만 남긴다(9/29 결정).
+    #[test]
+    fn target_period_registration_never_stores_forming_buckets() {
+        // 2026-10-21(수) ET 21:00 — 그날은 정산됐지만 주·월·해는 진행 중.
+        let now = et_epoch(NaiveDate::from_ymd_opt(2026, 10, 21).unwrap().and_hms_opt(21, 0, 0).unwrap());
+        let bar = |ts: i64| OverseasCandle {
+            ts,
+            local_date: String::new(),
+            local_time: String::new(),
+            trading_date: String::new(),
+            session: None,
+            open: 1.0,
+            high: 1.0,
+            low: 1.0,
+            close: 1.0,
+            volume: 1.0,
+            amount: 0.0,
+        };
+        let forming = bar_ts(2026, 10, 21);
+        for (period, closed) in [
+            ("W", bar_ts(2026, 10, 16)),
+            ("M", bar_ts(2026, 9, 30)),
+            ("Y", bar_ts(2025, 12, 31)),
+        ] {
+            let kept: Vec<i64> = settled_store_bars(&[bar(closed), bar(forming)], period, now)
+                .iter()
+                .map(|candle| candle.ts)
+                .collect();
+            assert_eq!(kept, vec![closed], "{period}: 형성 중 기간 봉은 저장하지 않는다");
+        }
+    }
+
     /// 일봉 계열 LS 봉 한 개(테스트 픽스처). 값은 필터 판정과 무관하다.
     fn daily_overseas_bar(ts: i64, local_date: &str) -> OverseasCandle {
         OverseasCandle {
