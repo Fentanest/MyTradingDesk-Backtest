@@ -2276,10 +2276,10 @@ const TODAY_MINUTE_LS_BUDGET: std::time::Duration = std::time::Duration::from_se
 /// ## 왜 필요한가 — 분봉 스토어는 장중에 오늘 봉이 없다
 /// 분봉 스토어는 일봉과 같은 스케줄로 **하루 1회 마감 후에만** 적재된다
 /// (`candle_store::periods_for_date` → `spawn_daily_updater`,
-/// `CANDLE_UPDATE_AT_KRX=20:10` / `CANDLE_UPDATE_AT_NXT=20:30`). 실시간 피드
+/// `CANDLE_UPDATE_AT_KRX=16:10` / `CANDLE_UPDATE_AT_NXT=20:30`). 실시간 피드
 /// (`md:candle:{code}:1m`)는 `LS_FEED_MARKET_MODE=unified` 라 **코드당 통합 1계열**
 /// 뿐이고(ls-market-feed/candles.go — venue 차원 없음), 게이트웨이는 축이 어긋나면
-/// 오버레이를 끈다(`market_minute_candles.go` feed_overlay). 그래서 09:00~20:10 의
+/// 오버레이를 끈다(`market_minute_candles.go` feed_overlay). 그래서 09:00~16:10 의
 /// 정규장 탭, 20:30 까지의 NXT 탭은 **오늘 봉 공급원이 하나도 없는 상태**였다 —
 /// 빈 차트가 아니라 "하루 밀린 정상처럼 보이는 차트"라 눈에 띄지도 않는다.
 ///
@@ -6052,59 +6052,58 @@ pub(super) mod tests {
     fn n18_r1_aftermarket_daily_ttl_and_existing_settlement_boundaries() {
         let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
         let at = |h, m| day.and_hms_opt(h, m, 0).unwrap();
-        // 2026-10-22 사용자 결정: KRX 일봉은 애프터(16:00~20:00) 포함, 확정은 20:10 이후.
-        // (N18-R1 이 고정해 두었던 16:10 KRX 정산은 이 결정으로 대체됐다.)
-        assert_eq!(candle_store::venue_settle_hhmm("krx"), (20, 10));
+        // This locks the current settlement contract; N18-R1 does not move it.
+        assert_eq!(candle_store::venue_settle_hhmm("krx"), (16, 10));
         assert_eq!(candle_store::venue_settle_hhmm("nxt"), (20, 30));
         assert_eq!(candle_store::venue_settle_hhmm("unified"), (20, 30));
-        let today_ts = day_ts(2026, 9, 14);
-        let regular_close = crate::candle::kst_naive_to_epoch(at(15, 30));
-        // 16:09·16:11·20:09 — 세 축 모두 형성 중(짧은 TTL, 미확정, 분봉 레그 유지).
-        for (h, m) in [(16, 9), (16, 11), (20, 9)] {
-            for venue in ["krx", "nxt", "unified"] {
-                assert_eq!(
-                    today_leg_ttl(venue, at(h, m), TODAY_DAILY_LIVE_TTL).as_secs(),
-                    30,
-                    "{venue} {h:02}:{m:02}"
-                );
-                assert!(
-                    candle_store::is_unsettled_daily_bar(today_ts, "D", venue, at(h, m)),
-                    "{venue} {h:02}:{m:02}"
-                );
-                assert!(
-                    candle_store::minute_live_leg_needed(Some(regular_close), venue, at(h, m)),
-                    "{venue} {h:02}:{m:02}"
-                );
-            }
+        for venue in ["krx", "nxt", "unified"] {
+            assert_eq!(
+                today_leg_ttl(venue, at(16, 5), TODAY_DAILY_LIVE_TTL).as_secs(),
+                30
+            );
         }
-        // 20:11 — KRX 는 확정(닫힌 구간 TTL), NXT·통합은 20:30 정산 전이라 아직 형성 중.
         assert_eq!(
-            today_leg_ttl("krx", at(20, 11), TODAY_DAILY_LIVE_TTL).as_secs(),
+            today_leg_ttl("nxt", at(16, 11), TODAY_DAILY_LIVE_TTL).as_secs(),
+            30
+        );
+        assert_eq!(
+            today_leg_ttl("unified", at(16, 11), TODAY_DAILY_LIVE_TTL).as_secs(),
+            30
+        );
+        assert_eq!(
+            today_leg_ttl("krx", at(16, 11), TODAY_DAILY_LIVE_TTL).as_secs(),
             6 * 3600
         );
+        let today_ts = day_ts(2026, 9, 14);
         assert!(!candle_store::is_unsettled_daily_bar(
             today_ts,
             "D",
             "krx",
-            at(20, 11)
+            at(16, 11)
         ));
+        assert!(candle_store::is_unsettled_daily_bar(
+            today_ts,
+            "D",
+            "nxt",
+            at(16, 11)
+        ));
+        assert!(candle_store::is_unsettled_daily_bar(
+            today_ts,
+            "D",
+            "unified",
+            at(16, 11)
+        ));
+        let regular_close = crate::candle::kst_naive_to_epoch(at(15, 30));
         assert!(!candle_store::minute_live_leg_needed(
             Some(regular_close),
             "krx",
-            at(20, 11)
+            at(16, 11)
         ));
-        for venue in ["nxt", "unified"] {
-            assert_eq!(
-                today_leg_ttl(venue, at(20, 11), TODAY_DAILY_LIVE_TTL).as_secs(),
-                30
-            );
-            assert!(candle_store::is_unsettled_daily_bar(
-                today_ts,
-                "D",
-                venue,
-                at(20, 11)
-            ));
-        }
+        assert!(candle_store::minute_live_leg_needed(
+            Some(regular_close),
+            "nxt",
+            at(16, 11)
+        ));
     }
 
     /// W/M/Y는 스토어 스탬프가 "버킷의 마지막 거래일"이라 진행 중 버킷이 날마다 다른

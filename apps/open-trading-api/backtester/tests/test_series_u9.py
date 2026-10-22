@@ -183,8 +183,8 @@ async def test_u9_canonical_year_reader_consumption_only(tmp_path):
     assert path.read_bytes() == before
     assert not (tmp_path / 'candle-store/index/us/Y').exists()
 
-    # Existing u28c Rust settlement regression: 2026-09-07 week, Friday 20:10 KST (after the KRX after-market).
-    label, settled = 1788739200, 1789125000
+    # Existing u28c Rust settlement regression: 2026-09-07 week, Friday 16:10 KST.
+    label, settled = 1788739200, 1789110600
     def clock_response(request):
         assert request.url.path == '/internal/candles/auxiliary-visibility'
         assert json.loads(request.content)['labels'] == [label]

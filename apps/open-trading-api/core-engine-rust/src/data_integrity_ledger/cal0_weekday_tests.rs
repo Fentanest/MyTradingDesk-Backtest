@@ -205,10 +205,9 @@ fn set_rule_close(root: &Path, close: &str) {
 #[test]
 fn cal0_rule_early_and_late_close_drive_due_and_live_without_historical_promotion() {
     use crate::candle_expectations::ExpectationEngine;
-    // KRX settlement lag = 20:10 - 15:30 (after-market, 2026-10-22), shifted with the close.
     for (close, settle) in [
-        ("13:00:00", "2026-09-23T17:40:00+09:00"),
-        ("16:30:00", "2026-09-23T21:10:00+09:00"),
+        ("13:00:00", "2026-09-23T13:40:00+09:00"),
+        ("16:30:00", "2026-09-23T17:10:00+09:00"),
     ] {
         let root = tests::temp_root("cal0-hours");
         install(&root);
@@ -242,7 +241,7 @@ fn cal0_rule_early_and_late_close_drive_due_and_live_without_historical_promotio
         assert_eq!(slots.calendar_basis.as_deref(), Some("rule_projected"));
         assert_eq!(
             slots.end_ts,
-            Some((at - chrono::Duration::minutes(280)).timestamp())
+            Some((at - chrono::Duration::minutes(40)).timestamp())
         );
         assert!(market_boundary_entry(root.to_str().unwrap(), "kr", "krx", "20260923").is_err());
         // A new rule generation invalidates even a still-retained ledger snapshot.

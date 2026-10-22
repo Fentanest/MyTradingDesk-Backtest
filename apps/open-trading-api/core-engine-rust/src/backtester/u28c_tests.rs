@@ -144,7 +144,7 @@ async fn u28c_weekly_loader_filters_before_end_and_rejects_old_parquet() {
     req.end_date = "2026-09-11".into();
     let loaded = load_candle_map(f.root(), &req).await.unwrap();
     let candles = &loaded.candles_by_symbol["005930"];
-    assert_eq!(candles[0].ts, at("2026-09-11T20:10:00+09:00").timestamp());
+    assert_eq!(candles[0].ts, at("2026-09-11T16:10:00+09:00").timestamp());
     assert_eq!(candles[0].close, 200.);
     let result = crate::backtester::run(
         &req,
@@ -186,7 +186,7 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
         "candle_slot_contract_sha256":crate::calendar_contract::Contract::load().unwrap().sha256,
         "reader_revisions":{"rust":"u28c-fixture","go":"u28c-fixture"}
     }).to_string());
-    let settlement = at("2026-09-11T20:10:00+09:00").timestamp();
+    let settlement = at("2026-09-11T16:10:00+09:00").timestamp();
     let raw = vec![
         bar(ts("20260824"), 50.),
         bar(ts("20260831"), 50.),
@@ -235,7 +235,7 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
             .filter(|t| t.direction == "Buy")
             .collect();
         assert_eq!(buys.len(), 1);
-        assert_eq!(buys[0].time, "2026-09-11T11:10:00");
+        assert_eq!(buys[0].time, "2026-09-11T07:10:00");
         let daily_req = request("1d", "2026-09-14");
         let daily =
             crate::backtester::build_graph_series(&cache, f.root(), &daily_req, &plan, &indices)
@@ -328,9 +328,9 @@ fn u28c_calendar_authority_forming_unknown_and_unchanged_us_week() {
     }
     let e = engine(calendar.clone());
     for (tf, label, expected) in [
-        ("1w", "20260907", "2026-09-10T20:10:00+09:00"),
-        ("1mo", "20261201", "2026-12-30T20:10:00+09:00"),
-        ("1y", "20260101", "2026-12-30T20:10:00+09:00"),
+        ("1w", "20260907", "2026-09-10T16:10:00+09:00"),
+        ("1mo", "20261201", "2026-12-30T16:10:00+09:00"),
+        ("1y", "20260101", "2026-12-30T16:10:00+09:00"),
     ] {
         let raw = vec![bar(ts(label), 200.)];
         let settled = at(expected);

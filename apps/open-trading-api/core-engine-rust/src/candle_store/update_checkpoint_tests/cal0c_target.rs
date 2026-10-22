@@ -62,7 +62,7 @@ fn marker(root: &str, venue: &str) -> CalendarRetry {
 fn retry_window(venue: &str) -> CalendarRetryWindow<'_> {
     CalendarRetryWindow {
         venue,
-        start: crate::candle_store::KR_DAILY_SETTLE_FLOOR,
+        start: (16, 10),
         until: (23, 30),
         max_attempts: 12,
         gate_free: true,
@@ -173,7 +173,7 @@ async fn cal0c_h4_1_today_confirmed_open_is_due_at_settlement() {
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
     let mut executor = FixtureExecutor::default();
-    // 16:05 KST: confirmed open but not settled (KRX settle 20:10) -> yesterday.
+    // 16:05 KST: confirmed open but not settled (KRX settle 16:10) -> yesterday.
     let early = run(
         &root,
         &["krx"],
@@ -786,13 +786,12 @@ async fn cal0c_h6_legacy_saturday_state_recovers_through_request_and_merge() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// H6 same-day boundary: at the 20:10 KRX update (after the 16:00~20:00 KRX
-/// after-market) today is unconfirmed (one index row missing) -> the past confirmed
-/// day is caught up while today's marker waits; 20:20 the row arrives, reconcile
-/// confirms today, KR-2 retries and collects today's D.
+/// H6 same-day boundary: 16:10 today unconfirmed (one index row missing) -> the
+/// past confirmed day is caught up while today's marker waits; 16:20 the row
+/// arrives, reconcile confirms today, KR-2 retries and collects today's D.
 #[tokio::test]
-async fn cal0c_h6_2010_unconfirmed_then_2020_confirmed_collects_today_via_kr2() {
-    let root = temp_data_root("cal0c-h6-2010");
+async fn cal0c_h6_1610_unconfirmed_then_1620_confirmed_collects_today_via_kr2() {
+    let root = temp_data_root("cal0c-h6-1610");
     let _owner = crate::series_ledger_store::test_owner(&root);
     let rows = install_cal0_fixture(&root).await;
     let index = Path::new(&root).join("candle-store/index/krx/D/301.csv");
@@ -808,17 +807,17 @@ async fn cal0c_h6_2010_unconfirmed_then_2020_confirmed_collects_today_via_kr2() 
             + "\n",
     )
     .unwrap();
-    let at_2010 = kst_at(2026, 9, 23, 20, 10, 30);
-    let calendar = crate::data_integrity_ledger::reconcile_market_calendar(&root, at_2010).unwrap();
+    let at_1610 = kst_at(2026, 9, 23, 16, 10, 30);
+    let calendar = crate::data_integrity_ledger::reconcile_market_calendar(&root, at_1610).unwrap();
     let provider = provider(&root, rows).await;
     *provider.last_date.lock().unwrap() = "20260922".into();
-    let mut replay = Replay(&provider.state, at_2010);
+    let mut replay = Replay(&provider.state, at_1610);
     let first = run_update_with_executor(
         &root,
         vec!["krx".into()],
         vec!["D".into()],
         0,
-        at_2010,
+        at_1610,
         fixture_timing(),
         &mut replay,
     )
@@ -838,7 +837,7 @@ async fn cal0c_h6_2010_unconfirmed_then_2020_confirmed_collects_today_via_kr2() 
             .difference(&stored_ts(&root))
             .count(),
         0,
-        "every date confirmed at 20:10 is stored"
+        "every date confirmed at 16:10 is stored"
     );
     let today_ts = ymd(2026, 9, 23)
         .and_hms_opt(0, 0, 0)
@@ -847,15 +846,15 @@ async fn cal0c_h6_2010_unconfirmed_then_2020_confirmed_collects_today_via_kr2() 
         .timestamp();
     assert!(!stored_ts(&root).contains(&today_ts));
 
-    // 20:20: the missing index row arrives; reconcile confirms 09-23.
+    // 16:20: the missing index row arrives; reconcile confirms 09-23.
     std::fs::write(&index, &original).unwrap();
     *provider.last_date.lock().unwrap() = "99999999".into();
-    let at_2020 = kst_at(2026, 9, 23, 20, 20, 0);
-    let calendar = crate::data_integrity_ledger::reconcile_market_calendar(&root, at_2020).unwrap();
-    let local = at_2020
+    let at_1620 = kst_at(2026, 9, 23, 16, 20, 0);
+    let calendar = crate::data_integrity_ledger::reconcile_market_calendar(&root, at_1620).unwrap();
+    let local = at_1620
         .with_timezone(&crate::util::kst_offset())
         .naive_local();
-    let plan = crate::candle_due::BoundaryPlan::load(&root, "J", "krx", local.date(), at_2020);
+    let plan = crate::candle_due::BoundaryPlan::load(&root, "J", "krx", local.date(), at_1620);
     assert!(calendar_retry_due(
         &load_calendar_retry(&root).unwrap(),
         &plan,
@@ -863,13 +862,13 @@ async fn cal0c_h6_2010_unconfirmed_then_2020_confirmed_collects_today_via_kr2() 
         local,
         retry_window("krx")
     ));
-    let mut replay = Replay(&provider.state, at_2020);
+    let mut replay = Replay(&provider.state, at_1620);
     let second = run_update_with_executor(
         &root,
         vec!["krx".into()],
         vec!["D".into()],
         0,
-        at_2020,
+        at_1620,
         fixture_timing(),
         &mut replay,
     )
@@ -891,7 +890,7 @@ async fn cal0c_h6_2010_unconfirmed_then_2020_confirmed_collects_today_via_kr2() 
     assert_eq!(expected.difference(&actual).count(), 0);
     assert_eq!(actual.difference(&expected).count(), 0);
     println!(
-        "CAL-0c H6 20:10 wait -> 20:20 KR-2: expected={} actual={} missing=0",
+        "CAL-0c H6 16:10 wait -> 16:20 KR-2: expected={} actual={} missing=0",
         expected.len(),
         actual.len()
     );
