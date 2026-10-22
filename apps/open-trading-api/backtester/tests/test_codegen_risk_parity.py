@@ -89,7 +89,7 @@ def test_entry_anchor_is_the_actual_fill_price() -> None:
     """
     code = _generate()
     assert "def OnOrderEvent(self, order_event):" in code
-    assert "self.entry_prices[symbol] = average * (1 + 0.00015)" in code
+    assert "self.entry_prices[symbol] = average * (1 + self._commission(symbol))" in code
     # 봉 종가로 잡던 옛 경로가 남아 있으면 안 된다.
     assert "self.entry_prices[symbol] = price" not in code
 
@@ -118,7 +118,9 @@ def test_no_order_event_handler_without_risk() -> None:
 
 
 def test_commission_rate_flows_into_the_anchor() -> None:
-    assert "average * (1 + 0.001)" in _generate(commission=0.001)
+    code = _generate(commission=0.001)
+    assert "average * (1 + self._commission(symbol))" in code
+    assert 'get(getattr(symbol, "Value", symbol), 0.001)' in code
 
 
 def test_break_even_close_peak_is_separate_from_trailing_fill_peak() -> None:
@@ -138,7 +140,7 @@ def test_break_even_close_peak_is_separate_from_trailing_fill_peak() -> None:
             document["risk"]["trailing_stop"] = {"enabled": True, "percent": 5}
         schema = StrategyFileLoader.load_schema_from_string(yaml.safe_dump(document))
         generator = LeanCodeGenerator(schema, CodeGenConfig(commission_rate=0, slippage=0.001))
-        stub = SimpleNamespace(indicators={"S": {}}, Portfolio={"S": SimpleNamespace(Quantity=10, AveragePrice=1001)})
+        stub = SimpleNamespace(indicators={"S": {}}, Portfolio={"S": SimpleNamespace(Quantity=10, AveragePrice=1001)}, _commission=lambda _symbol: 0)
         init, checks, updates = generator._generate_risk_management()
         local = {"self": stub, "symbol": "S", "price": 1000, "holdings": 10, "exit_signal": False}
         exec(textwrap.dedent(init), local)

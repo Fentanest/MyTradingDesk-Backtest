@@ -9,4 +9,5 @@ def build_submit_request() -> BacktestRunRequest:
         symbols=["005930"],
         start_date="2024-05-01",
         end_date="2024-05-03",
+        broker="kiwoom",
     )

@@ -448,7 +448,9 @@ def test_generated_drift_gate_pins_outputs_and_deleted_openapi_policy() -> None:
     assert "EXPECTED_GENERATED_PATHS = (" in source
     assert "git\",\n            \"diff\",\n            \"--exit-code\",\n            \"--\"," in source
     assert "apps/open-trading-api/tr_registry.json" in source
-    assert "generated_domestic_stock_quote.go" in source
+    # P1: the unregistered gateway quote handlers are no longer generated.
+    assert "generated_domestic_stock_quote.go" not in source
+    assert "gen_go_handler.py" not in source
     assert "backtester/frontend/src/lib/api/generated/base.ts" in source
     assert "backtester/frontend/src/generated/frontend-shared/api/client-core.ts" in source
     assert "domestic-session-contract.json" in source

@@ -1,12 +1,23 @@
 #!/usr/bin/env python3
-"""N18 source inventory and packaging gate (Codx).
+"""N18 order-signal negative gate (P1, 2026-10-22; Claude).
 
-Search every tracked/new repository source with an executable extension. Exact
-reviewed paths below own the exceptions; discovering a path never approves it.
-Library/sample exclusions are not a claim that those paths are protected.
-Runtime counter tests, rather than grep, prove that admitted senders run gates.
+The candle/backtest project sends no orders. P1 deleted the WTS order path
+(order-guard-go, gateway n18_supervised/Kiwoom/Toss, coordinator order and
+account TRs, temporary order policy). This gate keeps the result:
+
+* every tracked/new source file with an executable extension is searched for
+  order signals; a match is allowed only at an exact reviewed path below whose
+  occurrence is non-sending (a rejection/absence test, a vendored KIS sample,
+  or a library that the runtime never wires);
+* an exception whose file is gone or no longer matches is stale and fails, so
+  the list can only shrink with the code ("검사 대상이 아직 존재하는가");
+* the deleted order artifacts (order-guard module, order policy contract and
+  its image copies, go.mod bindings) must stay absent;
+* the coordinator caller secret stays with its two owners.
+
+The gate fails closed: any unreviewed match is a failure. Runtime transport
+rejection is proven by the coordinator/gateway Go tests, not by this grep.
 """
-import hashlib
 import json
 import re
 import subprocess
@@ -17,102 +28,130 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "apps/open-trading-api/"
 EXTENSIONS = {".go", ".rs", ".py", ".ts", ".tsx", ".js", ".mjs", ".cjs", ".sh", ".bash"}
-SIGNAL = re.compile(r"submit_order\(|submit_cancel\(|submit_raw_post\(|PrepareSupervised|SubmitSupervised|n18_supervised|/stock/order|/api/dostk/ordr|/api/v1/orders|/uapi/domestic-stock/v1/trading/order-")
+SIGNAL = re.compile(
+    r"submit_order\(|submit_cancel\(|submit_raw_post\(|PrepareSupervised|SubmitSupervised|n18_supervised"
+    r"|/stock/order|/overseas-stock/order|/api/dostk/ordr|/api/v1/orders|/uapi/domestic-stock/v1/trading/order-"
+    r"|CSPAT00[678]01|COSAT003[01]1|orderguard|order-guard-go"
+    # P1-F1: KIS domestic/overseas order paths and broker account TRs/paths.
+    r"|/uapi/(?:domestic|overseas)-stock/v1/trading/(?:order|daytime-order)"
+    r"|/trading/inquire-(?:present-)?balance|TTTC8434R|TTTS3012R|CTRP6504R"
+    r"|/stock/accno|/overseas-stock/accno|CSPAQ12200|COSAQ00102|COSOQ00201|COSOQ02701|[\"']t042[45][\"']"
+)
 
-# Manually reviewed ownership inventory. No directory or glob grants authority.
-GROUPS = {
-    "protected_runtime": ("Codx: gateway/core/central LS egress", "N18 actual transport and admission boundaries", [
-        "ls-coordinator/egress.go",
-
-        "api-gateway-go/handlers/operator_security.go",
-        "api-gateway-go/kiwoom/client.go", "api-gateway-go/kiwoom/n18_supervised.go",
-        "api-gateway-go/ls/n18_supervised.go", "api-gateway-go/toss/client.go",
-        "api-gateway-go/toss/n18_identity.go", "api-gateway-go/toss/n18_supervised.go",
-        "order-guard-go/wire.go", "order-guard-go/prepared.go", "order-guard-go/draft.go",
-        "order-guard-go/supervised.go", "order-guard-go/evidence.go",
+# Exact reviewed paths only. No directory or glob grants an exception.
+EXCEPTIONS = {
+    "absence_or_reject_test": ("Tests that name an order signal only to prove it is rejected or absent", [
+        BASE + "api-gateway-go/kis/client_test.go",
+        BASE + "api-gateway-go/kis/halt_status_test.go",
+        BASE + "ls-coordinator/candle_startup_test.go",
+        BASE + "ls-coordinator/coordinator_test.go",
+        BASE + "ls-coordinator/egress_test.go",
+        BASE + "ls-coordinator/halt1_test.go",
+        BASE + "ls-coordinator/key_pool_test.go",
+        "tests/architecture/candle_startup_contracts.py",
+        "tests/architecture/healthcheck_contracts.py",
+        "tests/architecture/kis_minimization_contracts.py",
     ]),
-    "generated_registration": ("Codx: codegen inputs/registry", "Generated registration delegates to guarded proxyPostTR; never edit generated output", [
+    "excluded_library": ("Backtester library code never wired to a runtime sender; attaching it needs new gate intake", [
+        BASE + "backtester/kis_backtest/client.py",
+        BASE + "backtester/kis_backtest/providers/base.py",
+        BASE + "backtester/kis_backtest/providers/kis/brokerage.py",
+        BASE + "backtester/kis_backtest/providers/kis/constants.py",
     ]),
-    "test_fixture": ("Codx: focused regression owners", "Loopback or synthetic command fixtures, not production bypasses", [
-        "order-guard-go/n18_test.go",
-        "order-guard-go/egress_test.go", "order-guard-go/interim_regression_test.go",
-
-        "api-gateway-go/ls/client_v2_test.go", "api-gateway-go/ls/n18_supervised_test.go",
-        "api-gateway-go/kiwoom/client_test.go", "api-gateway-go/kiwoom/n18_test.go",
-        "api-gateway-go/kiwoom/n18_supervised_test.go", "api-gateway-go/kis/client_test.go",
-        "api-gateway-go/kis/halt_status_test.go",
-
-        "api-gateway-go/toss/n18_test.go",
-        "api-gateway-go/toss/n18_supervised_test.go",
+    "excluded_sample": ("Vendored KIS examples and legacy samples (N18 §3-5 direct sample exclusion)", [
+        BASE + "legacy/rest/kis_api.py",
+        BASE + "legacy/Sample01/kis_domstk.py",
+        BASE + "examples_user/domestic_stock/domestic_stock_functions.py",
+        BASE + "examples_llm/domestic_stock/order_cash/order_cash.py",
+        BASE + "examples_llm/domestic_stock/order_credit/order_credit.py",
+        BASE + "examples_llm/domestic_stock/order_rvsecncl/order_rvsecncl.py",
+        BASE + "examples_llm/domestic_stock/order_resv/order_resv.py",
+        BASE + "examples_llm/domestic_stock/order_resv_rvsecncl/order_resv_rvsecncl.py",
+        BASE + "examples_llm/domestic_stock/order_resv_ccnl/order_resv_ccnl.py",
+        # P1-F1: vendored samples matched by the KIS order-path/account signals.
+        BASE + "examples_llm/domestic_bond/inquire_balance/inquire_balance.py",
+        BASE + "examples_llm/domestic_futureoption/inquire_balance/inquire_balance.py",
+        BASE + "examples_llm/domestic_futureoption/inquire_balance_settlement_pl/inquire_balance_settlement_pl.py",
+        BASE + "examples_llm/domestic_futureoption/inquire_balance_valuation_pl/inquire_balance_valuation_pl.py",
+        BASE + "examples_llm/domestic_stock/inquire_balance/inquire_balance.py",
+        BASE + "examples_llm/domestic_stock/inquire_balance_rlz_pl/inquire_balance_rlz_pl.py",
+        BASE + "examples_llm/overseas_stock/daytime_order/daytime_order.py",
+        BASE + "examples_llm/overseas_stock/daytime_order_rvsecncl/daytime_order_rvsecncl.py",
+        BASE + "examples_llm/overseas_stock/inquire_balance/inquire_balance.py",
+        BASE + "examples_llm/overseas_stock/inquire_present_balance/inquire_present_balance.py",
+        BASE + "examples_llm/overseas_stock/order/order.py",
+        BASE + "examples_llm/overseas_stock/order_resv/order_resv.py",
+        BASE + "examples_llm/overseas_stock/order_resv_ccnl/order_resv_ccnl.py",
+        BASE + "examples_llm/overseas_stock/order_resv_list/order_resv_list.py",
+        BASE + "examples_llm/overseas_stock/order_rvsecncl/order_rvsecncl.py",
+        BASE + "examples_user/domestic_bond/domestic_bond_functions.py",
+        BASE + "examples_user/domestic_futureoption/domestic_futureoption_functions.py",
+        BASE + "examples_user/overseas_stock/overseas_stock_functions.py",
+        BASE + "legacy/Sample01/kis_ovrseastk.py",
     ]),
-    "excluded_library": ("Codx: backtester", "N18 §3-5 explicitly excludes direct library execution; operational attachment requires new gate intake", [
-        "backtester/kis_backtest/client.py", "backtester/kis_backtest/providers/base.py",
-        "backtester/kis_backtest/providers/kis/brokerage.py", "backtester/kis_backtest/providers/kis/constants.py",
+    "codegen_mapping": ("OpenAPI generator category-to-prefix table; emits documentation only", [
+        BASE + "tools/codegen/gen_openapi.py",
     ]),
-    "excluded_sample": ("Codx: vendored KIS examples", "N18 §3-5 explicit direct sample/legacy execution exclusions", [
-        "legacy/rest/kis_api.py", "legacy/Sample01/kis_domstk.py",
-        "examples_user/domestic_stock/domestic_stock_functions.py",
-        "examples_llm/domestic_stock/order_cash/order_cash.py",
-        "examples_llm/domestic_stock/order_credit/order_credit.py",
-        "examples_llm/domestic_stock/order_rvsecncl/order_rvsecncl.py",
-        "examples_llm/domestic_stock/order_resv/order_resv.py",
-        "examples_llm/domestic_stock/order_resv_rvsecncl/order_resv_rvsecncl.py",
-        "examples_llm/domestic_stock/order_resv_ccnl/order_resv_ccnl.py",
+    "gate_itself": ("This gate's own pattern", [
+        "scripts/check-n18-order-boundaries.py",
     ]),
 }
-# Repository-relative exact paths; the signal appears only inside absence assertions.
-ABSENCE_ASSERTIONS = [
-    "tests/architecture/candle_startup_contracts.py",
-    "tests/architecture/healthcheck_contracts.py",
+# Deleted by P1; their reappearance is a failure.
+ABSENT_PATHS = [
+    BASE + "order-guard-go",
+    BASE + "contracts/temporary-order-policy.json",
+    BASE + "api-gateway-go/ls/n18_supervised.go",
+    BASE + "api-gateway-go/kiwoom",
+    BASE + "api-gateway-go/toss",
 ]
-# Candle compose: the gateway caller identity stays with its coordinator verifier and gateway caller.
-N18_AUTH_OWNERS = {"ls-coordinator", "api-gateway"}
+# The gateway's coordinator caller secret stays with its verifier and caller.
+COORDINATOR_AUTH_OWNERS = {"ls-coordinator", "api-gateway"}
+
 
 def main() -> int:
-    ownership = {}
-    for category, (owner, purpose, paths) in GROUPS.items():
+    allowed = {}
+    for category, (purpose, paths) in EXCEPTIONS.items():
         for path in paths:
-            full = BASE + path
-            assert full not in ownership and "*" not in full
-            ownership[full] = {"category": category, "owner": owner, "purpose": purpose}
-    ownership["scripts/check-n18-order-boundaries.py"] = {"category": "architecture_check", "owner": "Codx", "purpose": "This exact-path inventory and repository-wide search"}
-    for path in ABSENCE_ASSERTIONS:
-        assert path not in ownership
-        ownership[path] = {"category": "absence_assertion", "owner": "Codx", "purpose": "Candle architecture test naming deleted N18 modules only to assert their absence"}
+            assert path not in allowed and "*" not in path
+            allowed[path] = {"category": category, "purpose": purpose}
     tracked = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT).decode().split("\0")
     found, failures = [], []
     checked = 0
+    matched = set()
     for relative in sorted(set(tracked)):
         path = ROOT / relative
         if path.suffix not in EXTENSIONS or not path.is_file():
             continue
         checked += 1
         if SIGNAL.search(path.read_text(encoding="utf-8", errors="replace")):
-            if relative not in ownership:
-                failures.append(f"unreviewed mutation surface: {relative}")
+            matched.add(relative)
+            if relative not in allowed:
+                failures.append(f"order signal outside the reviewed exceptions: {relative}")
             else:
-                found.append({"path": relative, **ownership[relative]})
-    policy = ROOT / BASE / "contracts/temporary-order-policy.json"
-    revision = hashlib.sha256(policy.read_bytes()).hexdigest()
-    for service in ["api-gateway-go", "core-engine-rust", "ls-coordinator"]:
-        dockerfile = (ROOT / BASE / service / "Dockerfile").read_text()
-        if "COPY contracts/temporary-order-policy.json /app/contracts/temporary-order-policy.json" not in dockerfile:
-            failures.append(f"policy missing from {service} runtime image")
-    for service in ["api-gateway-go", "ls-coordinator"]:
-        if "replace github.com/fentanest/mytradingdesk/order-guard-go => ../order-guard-go" not in (ROOT / BASE / service / "go.mod").read_text():
-            failures.append(f"common guard module not bound: {service}")
+                found.append({"path": relative, **allowed[relative]})
+    for path in sorted(set(allowed) - matched):
+        failures.append(f"stale exception (file gone or no longer matches): {path}")
+    if checked == 0:
+        failures.append("no source files searched")
+    for path in ABSENT_PATHS:
+        if (ROOT / path).exists():
+            failures.append(f"deleted order artifact reappeared: {path}")
+    for dockerfile in sorted((ROOT / BASE).glob("*/Dockerfile")):
+        if "temporary-order-policy" in dockerfile.read_text() or "order-guard" in dockerfile.read_text():
+            failures.append(f"order artifact packaged by {dockerfile.relative_to(ROOT)}")
+    for module in ["api-gateway-go", "ls-coordinator"]:
+        if "order-guard-go" in (ROOT / BASE / module / "go.mod").read_text():
+            failures.append(f"order-guard module bound again: {module}")
     compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text())
     services = compose["services"]
     holders = {name for name, service in services.items() if "ls_coordinator_api_gateway" in (service.get("secrets") or [])}
-    for name in sorted(holders - N18_AUTH_OWNERS):
-        failures.append(f"N18 auth mount escaped its actual egress owner: {name}")
-    for name in sorted(N18_AUTH_OWNERS - holders):
-        failures.append(f"N18 auth mount missing from its owner: {name}")
-    build = services["ls-coordinator"]["build"]
-    if build["context"] != "./apps/open-trading-api" or build["dockerfile"] != "ls-coordinator/Dockerfile":
-        failures.append("LS coordinator build context cannot package common module/policy")
-    print(json.dumps({"source_files_searched": checked, "policy_revision": revision, "matches": found, "failures": failures}, ensure_ascii=False, indent=2))
+    for name in sorted(holders - COORDINATOR_AUTH_OWNERS):
+        failures.append(f"gateway coordinator secret escaped its owner: {name}")
+    for name in sorted(COORDINATOR_AUTH_OWNERS - holders):
+        failures.append(f"gateway coordinator secret missing from its owner: {name}")
+    print(json.dumps({"source_files_searched": checked, "matches": found, "failures": failures}, ensure_ascii=False, indent=2))
     return bool(failures)
+
 
 if __name__ == "__main__":
     raise SystemExit(main())

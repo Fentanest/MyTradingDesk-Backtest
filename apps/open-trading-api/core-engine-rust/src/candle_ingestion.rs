@@ -1608,6 +1608,14 @@ fn validate_registration_key(key: &IngestionKey) -> Result<()> {
     Ok(())
 }
 
+/// P1 (2026-10-22): bond-yield indicators were collected only through the Toss
+/// market-indicator chart. The candle project holds no Toss credential and Toss
+/// is outside its broker direct-call allow-list, so the provider is explicitly
+/// unavailable: registration and fetch fail with this reason; stored rows stay
+/// readable.
+pub(crate) const BOND_YIELD_PROVIDER_UNAVAILABLE: &str =
+    "bond_yield_indicator provider unavailable: no direct-call broker in the candle project";
+
 fn provider_for(key: &IngestionKey) -> Result<&'static str> {
     Ok(match key.asset.as_str() {
         "equity_kr" => "kis:FHKST03010100,FHKST03010230",
@@ -1617,7 +1625,7 @@ fn provider_for(key: &IngestionKey) -> Result<&'static str> {
         "derivative_kr" => "ls:t9943,t8465,t8466",
         "derivative_overseas" => "ls:o3103,o3108",
         "bond_security" => "kis:FHKBJ773701C0",
-        "bond_yield_indicator" => "toss:MARKET_INDICATOR_CHART",
+        "bond_yield_indicator" => return Err(anyhow!(BOND_YIELD_PROVIDER_UNAVAILABLE)),
         _ => return Err(anyhow!("unsupported candle asset")),
     })
 }
@@ -3348,12 +3356,17 @@ struct PromotionSchedule {
 /// Provider-local dispatch windows. Every transport still uses the coordinator's
 /// `ingestion` principal/lane/TR allowlist; the clock only decides when durable
 /// demand is promoted. Runs are singleton, FIFO, request-capped and wall-capped.
-const PROMOTION_SCHEDULES: [PromotionSchedule; 8] = [
+const PROMOTION_SCHEDULES: [PromotionSchedule; 7] = [
+    // KRX 일봉 거래량은 하루 전체(애프터 16:00~20:00 포함)라 국장 종목은
+    // candle_store::KR_DAILY_SETTLE_FLOOR(20:10) 뒤에 승격한다(2026-10-22 사용자 최종 결정).
+    // 지수는 정규장 값이라 16:20 유지 — 지수 확정은 자체 시계
+    // (candle_ingestion_fetch::KR_INDEX_SETTLE_HHMM 16:10)를 따른다.
+    // P1: bond_yield_indicator 항목은 원천(토스) 제거로 없다.
     PromotionSchedule {
         asset: "equity_kr",
         clock: PromotionClock::Seoul,
-        hour: 16,
-        minute: 10,
+        hour: crate::candle_store::KR_DAILY_SETTLE_FLOOR.0,
+        minute: crate::candle_store::KR_DAILY_SETTLE_FLOOR.1,
     },
     PromotionSchedule {
         asset: "index_kr",
@@ -3372,12 +3385,6 @@ const PROMOTION_SCHEDULES: [PromotionSchedule; 8] = [
         clock: PromotionClock::Seoul,
         hour: 17,
         minute: 0,
-    },
-    PromotionSchedule {
-        asset: "bond_yield_indicator",
-        clock: PromotionClock::Seoul,
-        hour: 17,
-        minute: 10,
     },
     PromotionSchedule {
         asset: "equity_us",
@@ -6591,7 +6598,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_registers_all_eight_assets_without_starting() {
+    fn manifest_registers_all_seed_assets_without_starting() {
         let (root, service) = service("manifest");
         assert!(service.register_seed_manifest().unwrap() > 0);
         assert_eq!(service.register_seed_manifest().unwrap(), 0);
@@ -6612,7 +6619,6 @@ mod tests {
                 "derivative_kr",
                 "derivative_overseas",
                 "bond_security",
-                "bond_yield_indicator",
             ])
         );
         let _ = std::fs::remove_dir_all(root);
@@ -6799,12 +6805,15 @@ mod tests {
             .copied()
             .find(|schedule| schedule.asset == "equity_kr")
             .unwrap();
-        let before = chrono::Utc.with_ymd_and_hms(2026, 9, 2, 7, 9, 0).unwrap();
-        let due = chrono::Utc.with_ymd_and_hms(2026, 9, 2, 7, 10, 0).unwrap();
-        assert_eq!(
-            promotion_local_stamp(seoul, before),
-            ("20260902".into(), false)
-        );
+        // 국장 종목: 20:09 KST(11:09 UTC) 전, 20:10 KST 부터 승격 — 16:10·16:11 은 아직 아니다.
+        for (h, m) in [(7, 9), (7, 10), (7, 11), (11, 9)] {
+            let early = chrono::Utc.with_ymd_and_hms(2026, 9, 2, h, m, 0).unwrap();
+            assert_eq!(
+                promotion_local_stamp(seoul, early),
+                ("20260902".into(), false)
+            );
+        }
+        let due = chrono::Utc.with_ymd_and_hms(2026, 9, 2, 11, 10, 0).unwrap();
         assert_eq!(promotion_local_stamp(seoul, due), ("20260902".into(), true));
 
         let new_york = PROMOTION_SCHEDULES
@@ -8041,7 +8050,6 @@ mod tests {
             ("derivative_kr", "krx", "101V6000", "1m"),
             ("derivative_overseas", "cme", "NQU26", "1m"),
             ("bond_security", "krx", "KR2033022D33", "D"),
-            ("bond_yield_indicator", "kr", "KR_BOND_10Y", "D"),
         ];
         for (asset, market, symbol, timeframe) in fixtures {
             let key = IngestionKey {
@@ -8056,6 +8064,20 @@ mod tests {
             assert!(second.1, "{asset}");
             assert_eq!(first.0, second.0, "{asset}");
         }
+        let unavailable = service
+            .register(
+                IngestionKey {
+                    asset: "bond_yield_indicator".into(),
+                    market: "kr".into(),
+                    symbol: "KR_BOND_10Y".into(),
+                    timeframe: "D".into(),
+                },
+                "user_registration",
+            )
+            .unwrap_err();
+        assert!(unavailable
+            .to_string()
+            .contains(BOND_YIELD_PROVIDER_UNAVAILABLE));
         let key = IngestionKey {
             asset: "equity_us".into(),
             market: "us".into(),
@@ -8086,9 +8108,9 @@ mod tests {
     fn e6_coverage_identity_deduplicates_request_provenance() {
         let (root, service) = service("coverage-dedup");
         let key = IngestionKey {
-            asset: "bond_yield_indicator".into(),
-            market: "kr".into(),
-            symbol: "KR_BOND_3Y".into(),
+            asset: "bond_security".into(),
+            market: "krx".into(),
+            symbol: "KR2033022D33".into(),
             timeframe: "D".into(),
         };
         service.register_seed_manifest().unwrap();
@@ -8096,7 +8118,7 @@ mod tests {
         let matching = service
             .snapshot()
             .into_iter()
-            .filter(|request| request.key.symbol == "KR_BOND_3Y")
+            .filter(|request| request.key.symbol == "KR2033022D33")
             .collect::<Vec<_>>();
         assert_eq!(matching.len(), 2);
         assert_eq!(

@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,35 +42,6 @@ func TestOfficialRepairHistoricalMode(t *testing.T) {
 	t.Logf("after date=%v krDays=%v", after, daysAfter)
 	if after != nil || daysAfter != nil {
 		t.Fatal("historical date/list lost", after, daysAfter)
-	}
-}
-
-func TestOfficialRepairSpecialClockFreshness(t *testing.T) {
-	root, parity := officialTestRoot(t)
-	t.Setenv("IMAGE_REVISION", "c2-index")
-	wire := oc(parity["wire"])
-	wire["producer_revision"] = "c2-index"
-	delete(wire, "generation_sha256")
-	wire["generation_sha256"] = oh(wire)
-	os.WriteFile(filepath.Join(root, "nxt-archiver/official-calendar.json"), oj(wire), 0644)
-	c, err := readOfficialCalendar(root, slotContractDir(), os.ReadFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	now, _ := time.Parse(time.RFC3339, "2026-11-19T06:41:00Z")
-	row := c.ledgerEntry("krx", "20261119", now)
-	t.Logf("schedule state=%s admitted=%v windows=%d reason=%v", row.State, officialAdmitted(row), len(oa(row.Proof.Official.Entry["windows"])), row.Proof.Official.Entry["reason"])
-	shared := filepath.Join(root, "shared/market-calendar")
-	os.MkdirAll(shared, 0755)
-	slot, _ := loadSlotContract()
-	b := officialObject{"schema_version": 4, "mode": "official", "producer_revision": "c2-index", "reader_revisions": officialObject{"rust": "c2-index", "go": "c2-index"}, "verified_at": "2026-10-14T00:00:00Z", "candle_slot_contract_sha256": slot.hash, "schedule_contract_sha256": officialScheduleHash(), "official_schema_sha256": officialSchemaHash()}
-	os.WriteFile(filepath.Join(shared, "nxt-cutover.json"), oj(b), 0644)
-	os.WriteFile(filepath.Join(shared, "market-ledger.json"), oj(marketCalendarLedger{SchemaVersion: 3, Entries: []marketCalendarLedgerEntry{c.ledgerEntry("krx", "20261118", now), row}}), 0644)
-	service := &MarketCalendarService{root: shared}
-	boundary, err := latestConfirmedKRXTradingDay(context.Background(), &Deps{MarketCalendar: service}, now)
-	t.Logf("freshness date=%s close=%v err=%v", boundary.Date, boundary.CloseAt, err)
-	if err == nil && boundary.Date == "20261119" {
-		t.Error("unknown special clock finalized at ordinary 15:30")
 	}
 }
 

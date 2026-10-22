@@ -3,9 +3,10 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
-	"github.com/gofiber/fiber/v2"
 	"net/http"
 	"strings"
+
+	"github.com/gofiber/fiber/v2"
 )
 
 // Track 12 standardizes HTTP non-2xx responses at the gateway boundary. The
@@ -134,30 +135,3 @@ func StandardizeHTTPErrors(c *fiber.Ctx) error {
 	c.Response().SetBodyRaw(body)
 	return nil
 }
-
-func (e brokerMutationError) Error() string { return e.err.Error() }
-
-func (e brokerMutationError) Unwrap() error { return e.err }
-
-func asMutationError(err error) error { return brokerMutationError{err: err} }
-
-func formatBrokerErr(c *fiber.Ctx, err error) error {
-	if response, ok := maybeLSResultIndeterminateJSON(c, err); ok {
-		return response
-	}
-	var me brokerMutationError
-	if errors.As(err, &me) {
-		return mutateErrJSON(c, me.err)
-	}
-	return errJSON(c, brokerErrorStatus(err), err.Error())
-}
-
-func brokerErrorStatus(err error) int {
-	var fe *fiber.Error
-	if errors.As(err, &fe) {
-		return fe.Code
-	}
-	return fiber.StatusBadGateway
-}
-
-type brokerMutationError struct{ err error }

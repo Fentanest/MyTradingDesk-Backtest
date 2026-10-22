@@ -15,7 +15,7 @@ import {
   type SharedApiRequestOptions,
 } from "@/generated/frontend-shared/api/client-core";
 
-// P2: Frontend 3001 → API Gateway 2997
+// P2: Frontend 3001 → API Gateway(3097 호스트 게시, 컨테이너 내부 2997)
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
 export const TRADE_MODE_STORAGE_KEY = "kis-auth-mode";
 export const USER_ID_STORAGE_KEY = "kis-auth-user-id";

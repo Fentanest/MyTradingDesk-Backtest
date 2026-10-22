@@ -1,6 +1,7 @@
 // Go API Gateway for the KIS Open Trading API stack.
-// - Collects candles/calendar evidence and serves backtest clients.
-// - WTS module code remains compiled, with no startup registration (P5-s).
+//   - Collects candles/calendar evidence and serves backtest clients.
+//   - P1 (2026-10-22) removed the unregistered WTS modules; only code reachable
+//     from the routes registered below remains (reachability list in BT-P1).
 //
 // Track D conclusion: `/app/data` is the gateway-private root and shared/candle/
 // diagnostics/backtester domains are exact sub-mounts. A monolithic legacy bind
@@ -14,7 +15,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -99,6 +99,7 @@ func main() {
 	handlers.RegisterBacktest(api.Group("/backtest"), deps)
 	handlers.RegisterWorkspaceState(api.Group("/workspace"), deps)
 	handlers.RegisterCandleIngestionPublic(api.Group("/candles/ingestion"), deps)
+	handlers.RegisterCollectionTargets(api.Group("/collection-targets"), deps)
 	handlers.RegisterSystem(api.Group("/system"), deps, cfg != nil)
 	// Authentication is installed on the entire operator group once. Handlers
 	// below it cannot accidentally expose a mutation or manual credential probe.
@@ -150,61 +151,6 @@ func gatewayCORS() fiber.Handler {
 		AllowHeaders:     "Origin,Content-Type,Accept,Authorization,X-User-Id,X-Trade-Mode,X-Execution-Broker,X-Execution-Profile",
 		AllowCredentials: false,
 	})
-}
-
-func registerObservedUnusedTRRoutes(app *fiber.App, deps *handlers.Deps) {
-	if deps.RetiredRoutes.Mode() != "observe" {
-		return
-	}
-	// LS routes need the same CORS/legacy gates because they run before the
-	// catch-all. Retired routes intentionally do not run those gates.
-	api := app.Group("/api")
-	handlers.RegisterLSFutureMarketData(
-		api.Group("/domestic-fo/quote", onlyLSPath("/api/domestic-fo/quote/ls-summary", gatewayCORS()), onlyLSPath("/api/domestic-fo/quote/ls-summary", handlers.RejectLegacyTradeMode)),
-		api.Group("/overseas-fo/quote", onlyLSPath("/api/overseas-fo/quote/ls-proxy/", gatewayCORS()), onlyLSPath("/api/overseas-fo/quote/ls-proxy/", handlers.RejectLegacyTradeMode)), deps,
-	)
-	for _, group := range []string{"domestic-bond", "domestic-fo", "overseas-fo", "elw", "etfetn"} {
-		app.All("/api/"+group+"/*", deps.RetiredRoutes.Handler(group))
-	}
-}
-
-func onlyLSPath(path string, next fiber.Handler) fiber.Handler {
-	return func(c *fiber.Ctx) error {
-		// Fiber matches using a case-folded path without trailing slashes
-		// unless these routing options are enabled. Ctx.Path() is unmodified.
-		config := c.App().Config()
-		actual := c.Path()
-		expected := path
-		if !config.CaseSensitive {
-			actual = strings.ToLower(actual)
-			expected = strings.ToLower(expected)
-		}
-		if !config.StrictRouting {
-			actual = strings.TrimRight(actual, "/")
-		}
-		if (!strings.HasSuffix(expected, "/") && actual == expected) || (strings.HasSuffix(expected, "/") && strings.HasPrefix(actual, expected) && len(actual) > len(expected) && !strings.Contains(actual[len(expected):], "/")) {
-			return next(c)
-		}
-		return c.Next()
-	}
-}
-
-// This call sequence is the pre-switch registration order in register mode.
-func registerUnusedTRRoutes(api fiber.Router, deps *handlers.Deps) {
-	if deps.RetiredRoutes.Mode() != "register" {
-		return
-	}
-	domesticBond := api.Group("/domestic-bond")
-	handlers.RegisterDomesticBondQuoteGenerated(domesticBond.Group("/quote"), deps)
-	domesticFO := api.Group("/domestic-fo")
-	overseasFO := api.Group("/overseas-fo")
-	handlers.RegisterLSFutureMarketData(domesticFO.Group("/quote"), overseasFO.Group("/quote"), deps)
-	handlers.RegisterDomesticFutureoptionQuoteGenerated(domesticFO.Group("/quote"), deps)
-	handlers.RegisterOverseasFutureoptionQuoteGenerated(overseasFO.Group("/quote"), deps)
-	elw := api.Group("/elw")
-	handlers.RegisterElwQuoteGenerated(elw.Group("/quote"), deps)
-	etfetn := api.Group("/etfetn")
-	handlers.RegisterEtfetnQuoteGenerated(etfetn.Group("/quote"), deps)
 }
 
 func envDefault(key, def string) string {

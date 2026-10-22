@@ -41,7 +41,7 @@ def _default_secret_path() -> Path:
 class Coordinator:
     def __init__(self, caller: str, base_url: str | None = None):
         self.caller = caller
-        self.base = (base_url or os.environ.get("LS_COORDINATOR_URL") or "http://127.0.0.1:2996").strip().rstrip("/")
+        self.base = (base_url or os.environ.get("LS_COORDINATOR_URL") or f"http://127.0.0.1:{os.environ.get('LS_COORDINATOR_PORT', '3096')}").strip().rstrip("/")
         if not self.base:
             raise RuntimeError("LS_COORDINATOR_URL이 비어 있어 LS REST를 전송할 수 없음")
         try:
@@ -90,7 +90,6 @@ class Coordinator:
         timeout: float = 45,
     ) -> bytes:
         request_id = f"{self.caller}-{uuid4().hex}"
-        order = tr.upper() in {"CSPAT00601", "CSPAT00701", "CSPAT00801", "COSAT00301", "COSAT00311"}
         response = self._post_json(
             "/v2/execute",
             {
@@ -106,7 +105,6 @@ class Coordinator:
                 "body": dict(body),
             },
             timeout,
-            retry=not order,
         )
         payload = response.get("payload")
         encoded = json.dumps(payload, separators=(",", ":")).encode() if not isinstance(payload, str) else payload.encode()

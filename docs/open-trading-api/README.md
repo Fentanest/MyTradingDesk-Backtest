@@ -6,8 +6,8 @@
 
 | 문서 | 언제 먼저 볼지 | 핵심 질문 |
 | --- | --- | --- |
-| [PROJECT_STRUCTURE_AND_SERVICES.md](/home/better0101/projects/mytradingdesk/PROJECT_STRUCTURE_AND_SERVICES.md) | 통합 루트와 서비스 경계를 먼저 파악할 때 | 어떤 서비스가 어디에 있고 Compose에서 어떻게 연결되는가 |
-| [docs/architecture-invariants.md](/home/better0101/projects/mytradingdesk/docs/architecture-invariants.md) | 큰 구조를 바꾸기 전 | 3001 Lean, Go+Rust KIS 경계, context-service 경계에서 지켜야 할 불변식은 무엇인가 |
+| [PROJECT_STRUCTURE_AND_SERVICES.md](../../PROJECT_STRUCTURE_AND_SERVICES.md) | 통합 루트와 서비스 경계를 먼저 파악할 때 | 어떤 서비스가 어디에 있고 Compose에서 어떻게 연결되는가 |
+| [docs/architecture-invariants.md](../architecture-invariants.md) | 큰 구조를 바꾸기 전 | 3001 Lean, Go+Rust KIS 경계, context-service 경계에서 지켜야 할 불변식은 무엇인가 |
 | `lean-backtester-architecture.md` | 3001 백테스터 구조를 확인할 때 | `.kis.yaml`이 공식 QuantConnect Lean과 어떻게 연결되는가 |
 | `runtime-architecture-and-storage.md` | Docker 볼륨, `.env`, 데이터 루트를 정리할 때 | 어떤 경로가 영속 데이터이고 어떤 서비스가 쓰는가 |
 | `auto-trading-watch-bot-behavior.md` | dry/live watch-bot 동작을 확인할 때 | dry-run/live-order 작업, kill switch, 추가매수/분할매도는 어떻게 돌고 있는가 |
@@ -16,9 +16,9 @@
 | `portfolio-read-model-and-snapshots.md` | 전 계좌 보유종목·TWR·스냅샷을 운영할 때 | fan-out, 컷오프, Toss midRate, HMAC 경로, 키움 수동 검증 경계는 무엇인가 |
 | `convention.md` | Go/Rust/Next.js 수정 규칙을 맞출 때 | 어떤 스타일과 구조를 지켜야 하는가 |
 | `domestic-stock-port-gap-audit-20260518.md` | 국내주식 포팅 범위를 점검할 때 | 원본 KIS 대비 아직 비어 있는 구간이 있는가 |
-| [apps/open-trading-api/backtester/README.md](/home/better0101/projects/mytradingdesk/apps/open-trading-api/backtester/README.md) | 백테스터 앱 자체를 볼 때 | 3001 UI, Lean backend, MCP, 템플릿은 어떻게 배치되는가 |
-| [apps/open-trading-api/strategy_builder/README.md](/home/better0101/projects/mytradingdesk/apps/open-trading-api/strategy_builder/README.md) | 통합 작업공간 프런트를 볼 때 | 스테이지 빌더·시장 데스크·dry/live 워치봇은 어떻게 구성되는가 |
-| [apps/open-trading-api/examples.md](/home/better0101/projects/mytradingdesk/apps/open-trading-api/examples.md) | `examples_llm` API 인벤토리를 훑을 때 | 어떤 예제가 어떤 KIS 엔드포인트를 다루는가 |
+| [apps/open-trading-api/backtester/README.md](../../apps/open-trading-api/backtester/README.md) | 백테스터 앱 자체를 볼 때 | 3001 UI, Lean backend, MCP, 템플릿은 어떻게 배치되는가 |
+| [apps/open-trading-api/strategy_builder/README.md](../../apps/open-trading-api/strategy_builder/README.md) | 통합 작업공간 프런트를 볼 때 | 스테이지 빌더·시장 데스크·dry/live 워치봇은 어떻게 구성되는가 |
+| [apps/open-trading-api/examples.md](../../apps/open-trading-api/examples.md) | `examples_llm` API 인벤토리를 훑을 때 | 어떤 예제가 어떤 KIS 엔드포인트를 다루는가 |
 
 ## 보존 정책
 

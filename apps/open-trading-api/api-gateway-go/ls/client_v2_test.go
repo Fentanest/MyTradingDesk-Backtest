@@ -3,12 +3,10 @@ package ls
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/config"
@@ -19,28 +17,10 @@ func v2TestClient(t *testing.T, handler http.HandlerFunc) *Client {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	client := &Client{
-		cfg: &config.Config{LSProdAccount: "account"}, coordinatorURL: server.URL,
+		cfg: &config.Config{}, coordinatorURL: server.URL,
 		coordinatorHTTP: server.Client(), coordinatorSecret: []byte(strings.Repeat("s", 32)),
 	}
 	return client
-}
-
-func TestOrderCoordinatorTransportLossIsNotRetried(t *testing.T) {
-	var calls atomic.Int32
-	client := v2TestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		hijacker := w.(http.Hijacker)
-		conn, _, _ := hijacker.Hijack()
-		_ = conn.Close()
-	})
-	_, _, err := client.Call(context.Background(), "prod", "/stock/order", "CSPAT00601", map[string]any{"CSPAT00601InBlock1": map[string]any{"OrdQty": 1}})
-	var unknown *ResultIndeterminateError
-	if !errors.As(err, &unknown) || unknown.Result != "coordinator_transport_error" {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("order coordinator calls=%d", calls.Load())
-	}
 }
 
 func TestV2ResultAndContinuationAreDecoded(t *testing.T) {
@@ -69,14 +49,6 @@ func TestV2ResultAndContinuationAreDecoded(t *testing.T) {
 	}
 }
 
-func TestDocumentedLSOrderCompletionCodesAreAccepted(t *testing.T) {
-	for _, code := range []string{"00040", "00156"} {
-		if !lsResponseCodeOK(code) {
-			t.Fatalf("documented LS order completion code %s was rejected", code)
-		}
-	}
-}
-
 func TestLSBusinessResponseRequiresProviderCodeAndTRSpecificOutBlock(t *testing.T) {
 	for name, payload := range map[string]map[string]any{
 		"missing code":     {"t1102OutBlock": map[string]any{}},
@@ -98,25 +70,5 @@ func TestLSBusinessResponseRequiresProviderCodeAndTRSpecificOutBlock(t *testing.
 		"rsp_cd": "IGW40011", "rsp_msg": "조회할 자료가 없습니다.",
 	}, "g3204"); err != nil {
 		t.Fatalf("typed provider no-data rejected: %v", err)
-	}
-}
-
-func TestAccountIdentityRedactsEverythingButFourCharacterSuffix(t *testing.T) {
-	client := &Client{cfg: &config.Config{LSProdAccount: "12345678901"}}
-	identity := client.AccountIdentity("prod")
-	encoded, err := json.Marshal(identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(encoded), "12345678901") {
-		t.Fatalf("raw account leaked: %s", encoded)
-	}
-	if !identity.Present || identity.Length != 11 || identity.Suffix4 != "8901" || identity.RedactedCharacters != 7 {
-		t.Fatalf("unexpected identity: %#v", identity)
-	}
-
-	short := (&Client{cfg: &config.Config{LSProdAccount: "1234"}}).AccountIdentity("prod")
-	if short.Suffix4 != "" || short.RedactedCharacters != 4 {
-		t.Fatalf("short account must be fully redacted: %#v", short)
 	}
 }

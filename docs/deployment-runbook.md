@@ -17,7 +17,7 @@ Sol에게 실제 배포 권한이 없으면 이미 승인된 배포 범위 안�
 
 ## 출고와 수집기·재결속 순서 (2026-10-20 추가)
 
-판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 05:00·국장 16:10/20:30 정기 갱신이 모두 멈춘다.
+판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 05:00·국장 20:10/20:30 정기 갱신이 모두 멈춘다(국장 KRX 는 2026-10-22 부터 20:10).
 
 ## 정본 실행 경로
 
@@ -53,8 +53,8 @@ Candle의 최종 source 검사와 runtime 인수를 구분한다. [0bc266e8 sour
 
 현재 실행 중인 reader의 새 응답을 파일로 수집한다. 아래 주소는 기존 호스트 기록이므로 현재 포트 매핑도 대조한다.
 
-- Rust: `GET http://127.0.0.1:2998/health/ready`
-- Go: `GET http://127.0.0.1:2997/api/health`
+- Rust: `GET http://127.0.0.1:${CORE_ENGINE_PORT:-3098}/health/ready`
+- Go: `GET http://127.0.0.1:${API_GATEWAY_PORT:-3097}/api/health`
 - 두 응답의 `calendar_reader` 아래 상태·reader_revision·계약 정보, `nxt_calendar.status`를 확인한다.
 
 현재 승인 watermark C는 기존 `data/shared/market-calendar/nxt-cutover.json`에서 확인한다. 필요 시 허용된 운영 도구로 같은 컨테이너 경로 `/app/data/shared/market-calendar/nxt-cutover.json`을 읽는다. 오늘 날짜나 과거 기록의 값을 C로 추측하지 않는다. 새 reader 배포 전에 현재 C와 파일의 필요한 식별값을 보존한다.
@@ -74,12 +74,6 @@ python3 scripts/nxt-calendar-cutover.py \
 reader revision이 불변이면 쓰기 없는 검증으로 확인한다. revision이 바뀌면 기존 cutover의 reader 결속 때문에 NXT가 unready일 수 있다. 그때는 양 reader 자체의 건강·동일 revision·계약/원문 증거를 먼저 확인하고, 승인된 재배포 범위에서 **기존 C를 유지한 재결속**으로 동일 명령 끝에 `--write`를 붙인다. 아직 재결속 전인데 최종 NXT ready를 먼저 요구하는 순환 조건을 만들지 않는다.
 **W-N18S(2026-09-21, 브랜치 w-n18s 32864e35+) 배포 시 추가 게이트** — 국내 세션 계약 정본에 시행일 selector(2026-09-14 KRX 애프터마켓 16:00~20:00)가 들어가며 `candle-slot-contract.json`의 참조 SHA가 바뀐다. 따라서 그 리비전을 배포할 때는 reader revision 변경과 같게 취급해 **운영 cutover artifact를 새 계약으로 재생성·재검증**(위 명령을 배포 리비전의 스크립트·계약으로 실행, 기존 C 유지 재결속)한 뒤 NXT ready를 확인한다. 기존 artifact와의 호환은 브랜치 검수(Astra, 읽기 전용)에서 확인하지 않았으므로 배포 담당의 실측이 필요하다. 모바일 세션 라벨은 W-N15 소유로 별도 배포 단위.
 쓰기 성공 뒤 양 readiness를 새로 수집해 NXT ready·reader revision·C를 확인하고 쓰기 없는 명령을 다시 실행한다. `written=true/false`, 종료 코드, 확인한 실제 C를 기록한다. C 전진은 별도 데이터 승격 판단이며 reader 재배포만으로 승인되지 않는다.
-
-## W-A1 ④ writer receipt 공유 디렉터리 준비 (2026-09-21, 브랜치 w-a1-4 967d15a4 배포 전 필수)
-
-- 계약(`w-a1-receipt-contract-draft-20260920.md` v0.6 §디렉터리): 호스트 `${SHARED_DATA_DIR:-./data/shared}/writer-authority/`를 **ls-market-feed에 rw, core-engine에 그 하위 디렉터리만 `:ro` overlay**로 마운트한다(compose 571행 core ro, 793행 feed rw). 공개 envelope/body 두 파일만 이 디렉터리에 발행되며 비공개 authority receipt·ledger는 feed 전용 경로에 남는다.
-- 배포 전 준비: (1) 디렉터리 생성 `install -d -o 65532 -g 65532 -m 0755 "${SHARED_DATA_DIR:-./data/shared}/writer-authority"` — 계약대로 디렉터리 0755·파일 0644·소유 65532:65532(`LS_FEED_AUTHORITY_UID/GID`, compose 779-780행과 동일)이어야 feed가 쓰고 core가 읽는다. 이미 있으면 소유권·모드만 맞춘다. (2) `docker compose config`로 두 마운트 줄이 정확히 그 하위 경로인지와 core 쪽이 `:ro`인지 확인. (3) 기동 뒤 feed 로그에서 첫 receipt 발행(envelope·body 파일 생성·heartbeat 30초)과 core 로그의 계약 digest 게이트 통과(`EXPECTED_N17_CONTRACT_SHA256` 일치)를 확인한다. 불일치면 core는 `authority_unverified`로 fail-closed되며 기존 지표 계산은 계속된다(N16:278).
-- 롤백: 마운트 두 줄을 제거해도 디렉터리는 남겨 두고(다음 배포에서 재사용), 파일 삭제는 feed 정지 뒤에만.
 
 ## LS 피드 UID 65532 전환 (2026-09-23 첫 배포 실측)
 

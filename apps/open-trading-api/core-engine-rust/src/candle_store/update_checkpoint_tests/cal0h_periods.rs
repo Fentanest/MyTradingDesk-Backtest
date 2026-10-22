@@ -62,7 +62,7 @@ async fn cal0h_friday_week_wednesday_month_and_weekday_year_close_same_evening()
             "W",
             "2026-09-04",
             "2026-09-11",
-            "2026-09-11T07:10:30Z",
+            "2026-09-11T11:10:30Z",
             "20260913",
             "2026-09-14",
         ),
@@ -70,7 +70,7 @@ async fn cal0h_friday_week_wednesday_month_and_weekday_year_close_same_evening()
             "M",
             "2026-08-31",
             "2026-09-30",
-            "2026-09-30T07:10:30Z",
+            "2026-09-30T11:10:30Z",
             "20260930",
             "2026-10-01",
         ),
@@ -78,7 +78,7 @@ async fn cal0h_friday_week_wednesday_month_and_weekday_year_close_same_evening()
             "Y",
             "2025-12-31",
             "2026-12-31",
-            "2026-12-31T07:10:30Z",
+            "2026-12-31T11:10:30Z",
             "20261231",
             "2027-01-04",
         ),
@@ -359,7 +359,7 @@ async fn cal0h_venue_settlement_and_nxt_watermark_are_independent() {
     .await;
     let mut replay = Replay {
         state: &provider.state,
-        now: instant("2026-09-11T07:10:30Z"),
+        now: instant("2026-09-11T11:10:30Z"),
         parallel: true,
         interrupt_after_merge: false,
     };

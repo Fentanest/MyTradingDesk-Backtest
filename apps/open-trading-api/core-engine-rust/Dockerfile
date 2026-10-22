@@ -21,6 +21,8 @@ COPY contracts/candle-ingestion-seed-manifest.json /usr/src/contracts/candle-ing
 COPY contracts/index-us-t3518-repairs.json /usr/src/contracts/index-us-t3518-repairs.json
 COPY contracts/domestic-session-contract.json /usr/src/contracts/domestic-session-contract.json
 COPY contracts/us-minute-supply-policy-v1.json /usr/src/contracts/us-minute-supply-policy-v1.json
+# 백테스트 비용 기본표(LEAN 과 같은 파일, costs.rs 가 include_str! 로 포함)
+COPY backtester/lean_backend/backtest_cost_defaults.json /usr/src/backtester/lean_backend/backtest_cost_defaults.json
 COPY core-engine-rust/src ./src
 RUN find src -name "*.rs" -exec touch {} + \
     && cargo build --release --locked --bin core-engine-rust
@@ -41,7 +43,6 @@ WORKDIR /app
 
 COPY --from=builder /usr/src/app/target/release/core-engine-rust .
 COPY contracts/candle-slot-contract.json contracts/domestic-session-contract.json contracts/us-session-contract.json /app/contracts/
-COPY contracts/temporary-order-policy.json /app/contracts/temporary-order-policy.json
 COPY contracts/candle-slot-fixtures.json /app/contracts/
 # C2 native official replay: reviewed semantics plus the bound wire schema.
 COPY contracts/official-calendar-v1.schema.json /app/contracts/

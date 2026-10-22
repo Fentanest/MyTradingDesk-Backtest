@@ -1,6 +1,6 @@
 # N1: version the collector together with its reviewed calendar proof inputs.
 # Pulling mutable host scripts alone cannot identify the deployed reader/writer.
-FROM python:3.12-alpine
+FROM python:3.14-slim
 ARG VCS_REF="unversioned"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
 ENV IMAGE_REVISION=${VCS_REF} PYTHONDONTWRITEBYTECODE=1 CANDLE_SLOT_CONTRACT_DIR=/app/contracts

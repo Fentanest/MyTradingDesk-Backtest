@@ -128,9 +128,6 @@ func (b OperatorBinding) normalized() (OperatorBinding, error) {
 	if err != nil {
 		return OperatorBinding{}, err
 	}
-	if operationClass == "n18_supervised_order" && scope.RequestID == "" {
-		return OperatorBinding{}, errors.New("supervised order requires prepared request_id")
-	}
 	if strings.HasPrefix(operationClass, "ingestion_collectors_") && scope.RequestID != "collectors" {
 		return OperatorBinding{}, errors.New("collector operation requires exact collectors scope")
 	}
@@ -155,10 +152,13 @@ func (b OperatorBinding) normalized() (OperatorBinding, error) {
 }
 
 func validOperatorOperationClass(value string) bool {
+	if collectionTargetOperationClass(value) {
+		return true
+	}
 	switch value {
 	case "ingestion_collectors_drain", "ingestion_collectors_resume", "symbols_collect_kr", "symbols_collect_us":
 		return true
-	case "ingestion_period_reset_inspect", "ingestion_period_reset_apply", "ingestion_period_reset_acknowledge", "ingestion_period_reset_confirm_release", "ingestion_period_reset_cleanup", "ingestion_reimport_acknowledge", "ingestion_reimport_inspect", "ingestion_reimport_apply", "n18_supervised_order", "credential_validation", "ingestion_start", "ingestion_pause", "ingestion_resume", "ingestion_restart", "ingestion_coordinate_retry", "portfolio_snapshot_capture", "pricing_settings_update":
+	case "ingestion_period_reset_inspect", "ingestion_period_reset_apply", "ingestion_period_reset_acknowledge", "ingestion_period_reset_confirm_release", "ingestion_period_reset_cleanup", "ingestion_reimport_acknowledge", "ingestion_reimport_inspect", "ingestion_reimport_apply", "credential_validation", "ingestion_start", "ingestion_pause", "ingestion_resume", "ingestion_restart", "ingestion_coordinate_retry":
 		return true
 	default:
 		return false
@@ -566,27 +566,6 @@ func (o *OperatorControl) RecordLedgerResult(
 	}
 	o.idempotency[key] = operatorIdempotencyRecord{RequestID: requestID, Phase: "result", ResultClass: resultClass}
 	return nil
-}
-
-func (o *OperatorControl) RecordLedger(
-	principal string,
-	binding OperatorBinding,
-	challengeID string,
-	requestID string,
-	phase string,
-	resultClass string,
-) error {
-	now, event, err := o.ledgerEvent(principal, binding, challengeID, requestID, phase, resultClass)
-	if err != nil {
-		return err
-	}
-	return o.appendLedger(now, event)
-}
-
-func (o *OperatorControl) appendLedger(now time.Time, event OperatorLedgerEvent) error {
-	o.ledgerMu.Lock()
-	defer o.ledgerMu.Unlock()
-	return o.appendLedgerUnlocked(now, event)
 }
 
 func (o *OperatorControl) appendLedgerUnlocked(now time.Time, event OperatorLedgerEvent) error {

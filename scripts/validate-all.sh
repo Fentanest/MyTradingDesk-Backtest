@@ -122,7 +122,6 @@ fi
   --input "${validation_tmp}/cargo-clippy.jsonl"
 
 go_modules=(
-  apps/open-trading-api/order-guard-go
   apps/open-trading-api/api-gateway-go
   apps/open-trading-api/ls-coordinator
 )

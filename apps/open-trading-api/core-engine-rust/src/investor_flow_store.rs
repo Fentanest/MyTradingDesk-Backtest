@@ -612,8 +612,8 @@ pub fn spawn_investor_update(
     )
 }
 
-/// "HH:MM"(KST) 파싱 — 기본 16:40 (KRX 15:30 마감 + 수급 확정 이후,
-/// candle 16:10 업데이트 뒤에 시작해 pace 경합을 줄인다).
+/// "HH:MM"(KST) 파싱 — 기본 16:40 (KRX 15:30 마감 + 수급 확정 이후).
+/// candle 국장 갱신은 2026-10-22 부터 20:10(KRX 애프터 종료 뒤)이라 그 전에 시작한다.
 fn parse_hhmm(s: &str) -> (u32, u32) {
     crate::backfill_util::parse_hhmm_or(s, (16, 40))
 }

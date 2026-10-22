@@ -1,8 +1,9 @@
 package handlers
 
 import (
-	"github.com/gofiber/fiber/v2"
 	"strings"
+
+	"github.com/gofiber/fiber/v2"
 )
 
 // mode extracts the trading mode from query or defaults to production.
@@ -26,13 +27,6 @@ func errJSON(c *fiber.Ctx, status int, message string) error {
 
 func requestedTradeMode(c *fiber.Ctx) (string, bool) {
 	return "prod", true
-}
-
-func normalizeTradeMode(value string) string {
-	if strings.EqualFold(strings.TrimSpace(value), "prod") {
-		return "prod"
-	}
-	return ""
 }
 
 func RejectLegacyTradeMode(c *fiber.Ctx) error {

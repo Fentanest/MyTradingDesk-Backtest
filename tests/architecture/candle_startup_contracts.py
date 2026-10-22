@@ -62,10 +62,16 @@ def test_core_candle_startup_has_zero_wts_entries():
     assert len(routes) == len(CORE_ROUTES)
     assert not (set(routes) & WTS_CORE_ROUTES)
     assert re.findall(r'\.merge\(([^\n]+)', main) == [
-        'us_session_authority::routes(state.data_root.clone()))'
+        'us_session_authority::routes(state.data_root.clone()))',
+        'collection_targets::routes(state.data_root.clone()))',
     ]
     assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/us_session_authority.rs")) == [
         "/api/overseas/session-authority"
+    ]
+    # PLAN-v0.3 §3.1 (BT-C1): candle-only collection-target store; no WTS consumer.
+    assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/collection_targets.rs")) == [
+        "/api/collection-targets/:market", "/api/collection-targets/:market/mode",
+        "/api/collection-targets/:market/symbols", "/api/collection-targets/:market/symbols/:code",
     ]
     for forbidden in ("state.watch_bot", "spawn_realtime_demand_export", "run_job_loop", "ws::ws_handler"):
         assert forbidden not in main
@@ -89,7 +95,8 @@ def test_gateway_registers_only_fixed_candle_backtest_surface():
     assert re.findall(r'handlers\.(Register\w+)\(', main) == [
         "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterAuth", "RegisterStrategies",
         "RegisterFiles", "RegisterSymbols", "RegisterSymbolMasterCollections", "RegisterBacktest", "RegisterWorkspaceState",
-        "RegisterCandleIngestionPublic", "RegisterSystem", "RegisterSystemOps", "RegisterCandleIngestion",
+        "RegisterCandleIngestionPublic", "RegisterCollectionTargets", "RegisterSystem", "RegisterSystemOps",
+        "RegisterCandleIngestion",
     ]
     for forbidden in (
         "ConfigureN18", "ConfigureFillStream", "ConfigurePortfolio", "NewMarketTrendRecorder",

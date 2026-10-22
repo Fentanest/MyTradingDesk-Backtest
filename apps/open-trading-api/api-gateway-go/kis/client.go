@@ -111,26 +111,6 @@ func (c *Client) CallWithHeaders(
 	return c.callWithHeadersLimit(ctx, user, mode, method, path, trID, query, body, extraHeaders, 4)
 }
 
-// CallWithHeadersLimit is reserved for exact internal ingestion contracts whose
-// durable state machine owns the retry budget. It cannot widen the existing origin
-// allowlist and clamps attempts to the client's established maximum.
-func (c *Client) CallWithHeadersLimit(
-	ctx context.Context,
-	user, mode, method, path, trID string,
-	query map[string]string,
-	body any,
-	extraHeaders map[string]string,
-	maxAttempts int,
-) ([]byte, http.Header, error) {
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
-	if maxAttempts > 4 {
-		maxAttempts = 4
-	}
-	return c.callWithHeadersLimit(ctx, user, mode, method, path, trID, query, body, extraHeaders, maxAttempts)
-}
-
 // CallWithHeadersLimitBeforeSend is the narrow ingestion entrypoint for a
 // caller-owned durable admission. The hook runs after token preparation and on
 // every retry immediately before the physical business Do; failing it sends no
@@ -219,12 +199,13 @@ func (c *Client) callWithHeadersLimitHook(ctx context.Context, user, mode, metho
 ) ([]byte, http.Header, error) {
 	origin := auth.KISOrigin(ctx)
 	haltStatus := ctx.Value(haltStatusContextKey{}) == true && haltStatusTuple(origin, method, path, trID)
-	if !haltStatus && origin != "execution" && origin != "manual" &&
+	// P1-F1: no order/account origin exists in the candle project; the WTS
+	// execution pass-through and portfolio_read balance tuples are removed.
+	if !haltStatus && origin != "manual" &&
 		(origin != "market_data" || !allowedAutomaticMarketData(method, path, trID)) &&
 		(origin != "ingestion" || !allowedIngestion(method, path, trID)) &&
-		(origin != "portfolio_read" || !allowedPortfolioRead(method, path, trID)) &&
 		(origin != "calendar" || !allowedCalendar(method, path, trID)) {
-		return nil, nil, fmt.Errorf("KIS outbound origin %q is denied; only explicit execution, manual, or an exact automatic market-data/ingestion/portfolio/calendar allowlist tuple is allowed", origin)
+		return nil, nil, fmt.Errorf("KIS outbound origin %q is denied; only explicit manual or an exact automatic market-data/ingestion/calendar allowlist tuple is allowed", origin)
 	}
 	if c.auth == nil {
 		return nil, nil, fmt.Errorf("authentication manager unavailable")
@@ -510,30 +491,6 @@ func allowedAutomaticMarketData(method, path, trID string) bool {
 	return false
 }
 
-// allowedPortfolioRead is the complete automatic KIS account surface approved
-// for page-entry balance refresh and the daily snapshot. Origin alone is not a
-// grant: method, path, and TR ID must match one of these three read-only tuples.
-func allowedPortfolioRead(method, path, trID string) bool {
-	if strings.ToUpper(strings.TrimSpace(method)) != http.MethodGet {
-		return false
-	}
-	type tuple struct {
-		path string
-		trID string
-	}
-	allowed := [...]tuple{
-		{"/uapi/domestic-stock/v1/trading/inquire-balance", "TTTC8434R"},
-		{"/uapi/overseas-stock/v1/trading/inquire-balance", "TTTS3012R"},
-		{"/uapi/overseas-stock/v1/trading/inquire-present-balance", "CTRP6504R"},
-	}
-	for _, candidate := range allowed {
-		if path == candidate.path && trID == candidate.trID {
-			return true
-		}
-	}
-	return false
-}
-
 // Call invokes a KIS Open API REST endpoint.
 //   - mode: "prod" or "vps"
 //   - method: GET or POST
@@ -549,24 +506,6 @@ func (c *Client) Call(
 ) ([]byte, error) {
 	raw, _, err := c.CallWithHeaders(ctx, user, mode, method, path, trID, query, body, nil)
 	return raw, err
-}
-
-// CallJSON does Call and decodes the JSON response into out.
-func (c *Client) CallJSON(
-	ctx context.Context,
-	user, mode, method, path, trID string,
-	query map[string]string,
-	body any,
-	out any,
-) error {
-	raw, err := c.Call(ctx, user, mode, method, path, trID, query, body)
-	if err != nil {
-		return err
-	}
-	if out == nil {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
 }
 
 func shouldRetryRateLimit(method string, attempt, statusCode int, body []byte) bool {

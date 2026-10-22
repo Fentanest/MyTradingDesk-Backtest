@@ -217,12 +217,6 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 				add(row, lsOverseasScore(row, q, upperQuery))
 			}
 		}
-		for _, row := range lsConfiguredOverseasSymbols() {
-			if !lsOverseasContains(row, q) {
-				continue
-			}
-			add(row, lsOverseasScore(row, q, upperQuery))
-		}
 		for _, row := range lsSearchAssistOverseasSymbols() {
 			if !lsOverseasContains(row, q) {
 				continue
@@ -559,8 +553,6 @@ func lsOverseasProbeExchanges(exgubun string) []string {
 	}
 }
 
-const defaultLSOverseasFeedSymbols = "NAS:AAPL,NAS:NVDA,NAS:MSFT,NAS:AMZN,NAS:META,NAS:GOOGL,NAS:AVGO,NAS:AMD,NAS:MU,NAS:SPCX,NAS:SNDK,NAS:TSLA,NAS:PLTR,NAS:QQQ,NAS:SOXX,NYS:KO,NYS:JPM,NYS:XOM,NYS:WMT,NYS:LLY,AMS:SPY,AMS:DIA,AMS:IWM"
-
 func lsAssistSymbol(symbol string, exchange string, englishName string, koreanName string, industry string, aliases ...string) lsOverseasSymbol {
 	symbol = strings.ToUpper(strings.TrimSpace(symbol))
 	exchange = strings.ToUpper(strings.TrimSpace(exchange))
@@ -662,7 +654,7 @@ func enrichLSOverseasSymbol(row lsOverseasSymbol) lsOverseasSymbol {
 		if row.EnglishName == "" || strings.EqualFold(row.EnglishName, row.Symbol) {
 			row.EnglishName = assist.EnglishName
 		}
-		if row.Industry == "" || row.Industry == "LS VERIFIED TICKER" || row.Industry == "LS FEED" {
+		if row.Industry == "" || row.Industry == "LS VERIFIED TICKER" {
 			row.Industry = assist.Industry
 		}
 		if len(row.Aliases) == 0 {
@@ -674,51 +666,6 @@ func enrichLSOverseasSymbol(row lsOverseasSymbol) lsOverseasSymbol {
 		return row
 	}
 	return row
-}
-
-func lsConfiguredOverseasSymbols() []lsOverseasSymbol {
-	raw := strings.TrimSpace(os.Getenv("LS_FEED_OVERSEAS_SYMBOLS"))
-	if raw == "" {
-		raw = defaultLSOverseasFeedSymbols
-	}
-	out := []lsOverseasSymbol{}
-	seen := map[string]bool{}
-	for _, item := range strings.Split(raw, ",") {
-		item = strings.ToUpper(strings.TrimSpace(item))
-		if item == "" {
-			continue
-		}
-		exchange := "NAS"
-		symbol := item
-		if parts := strings.SplitN(item, ":", 2); len(parts) == 2 {
-			exchange = strings.TrimSpace(parts[0])
-			symbol = strings.TrimSpace(parts[1])
-		} else if len(item) > 2 && (strings.HasPrefix(item, "81") || strings.HasPrefix(item, "82")) {
-			exchange = item[:2]
-			symbol = strings.TrimSpace(item[2:])
-		}
-		if symbol == "" {
-			continue
-		}
-		normalizedExchange := lsOverseasExchangeFromCodes(lsOverseasExchCDForInput(exchange), exchange, "")
-		exchcd := lsOverseasExchCDForInput(normalizedExchange)
-		key := exchcd + symbol
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, enrichLSOverseasSymbol(lsOverseasSymbol{
-			KeySymbol:    key,
-			Symbol:       symbol,
-			Exchange:     normalizedExchange,
-			ExchangeName: lsOverseasExchangeName(normalizedExchange),
-			ExchCD:       exchcd,
-			EnglishName:  symbol,
-			Currency:     "USD",
-			Industry:     "LS FEED",
-		}))
-	}
-	return out
 }
 
 func lsOverseasExchCDForInput(exchange string) string {

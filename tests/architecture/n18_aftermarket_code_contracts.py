@@ -18,8 +18,9 @@ class N18AftermarketCodeContracts(unittest.TestCase):
         allow_with_purpose = {
             "kis_07": {
             },
+            # P1: the Kiwoom client (the only wire reject) was deleted, so the
+            # abolished code must now appear nowhere.
             "kiwoom_62": {
-                "apps/open-trading-api/api-gateway-go/kiwoom/client.go": "wire reject",
             },
         }
         allow = {name: set(entries) for name, entries in allow_with_purpose.items()}

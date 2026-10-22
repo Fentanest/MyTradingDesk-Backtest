@@ -65,9 +65,9 @@ class BacktestJob:
     request_kind: Literal["preset", "custom"] = "custom"
     request_payload: Dict[str, Any] = field(default_factory=dict, repr=False)
     _initial_capital: float = 10_000_000
-    _commission_rate: float = 0.00015
-    _tax_rate: float = 0.002
-    _slippage: float = 0.0
+    _commission_rate: float | None = None
+    _tax_rate: float | None = None
+    _slippage: float | None = None
 
 
 _MCP_DATA_DIR = _mcp_data_root()
@@ -148,9 +148,9 @@ class JobStore:
                 request_kind=data.get("request_kind", "custom"),
                 request_payload=data.get("request_payload", {}),
                 _initial_capital=data.get("_initial_capital", 10_000_000),
-                _commission_rate=data.get("_commission_rate", 0.00015),
-                _tax_rate=data.get("_tax_rate", 0.002),
-                _slippage=data.get("_slippage", 0.0),
+                _commission_rate=data.get("_commission_rate"),
+                _tax_rate=data.get("_tax_rate"),
+                _slippage=data.get("_slippage"),
             )
             self._cache[job_id] = job
             return job
@@ -178,7 +178,7 @@ _BACKTEST_SEMAPHORE = asyncio.Semaphore(3)
 def _api_base_url() -> str:
     return os.environ.get(
         "TRADING_API_GATEWAY_URL",
-        os.environ.get("KIS_API_BASE_URL", "http://127.0.0.1:2997"),
+        os.environ.get("KIS_API_BASE_URL", f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"),
     ).rstrip("/")
 
 
@@ -321,6 +321,15 @@ def _wait_remote_backtest(job_id: str) -> Dict[str, Any]:
     raise RuntimeError(last_error or "원격 백테스트 결과 대기 시간 초과")
 
 
+def _explicit_costs(
+    broker: str | None, commission_rate: float | None, tax_rate: float | None, slippage: float | None
+) -> dict[str, Any]:
+    """입력한 비용만 보낸다. 생략하면 백테스트 서버가 공식 기본표를 쓴다 — 수수료 기본값은
+    broker(kiwoom·toss·ls·kis_bankis·kis_branch)가 있어야 정해진다."""
+    costs = {"broker": broker, "commission_rate": commission_rate, "tax_rate": tax_rate, "slippage": slippage}
+    return {name: value for name, value in costs.items() if value is not None}
+
+
 def _prepare_custom_request(
     yaml_content: str,
     symbols: List[str],
@@ -328,9 +337,10 @@ def _prepare_custom_request(
     end_date: str,
     interval: str,
     initial_capital: float,
-    commission_rate: float,
-    tax_rate: float,
-    slippage: float,
+    broker: str | None,
+    commission_rate: float | None,
+    tax_rate: float | None,
+    slippage: float | None,
 ) -> tuple[str, Dict[str, Any]]:
     strategy_name = parse_strategy_name(yaml_content)
     return strategy_name, {
@@ -340,9 +350,7 @@ def _prepare_custom_request(
         "end_date": end_date,
         "interval": interval,
         "initial_capital": initial_capital,
-        "commission_rate": commission_rate,
-        "tax_rate": tax_rate,
-        "slippage": slippage,
+        **_explicit_costs(broker, commission_rate, tax_rate, slippage),
         "mode": _trade_mode(),
     }
 
@@ -355,9 +363,10 @@ def _prepare_preset_request(
     interval: str,
     initial_capital: float,
     param_overrides: Optional[Dict[str, Any]],
-    commission_rate: float,
-    tax_rate: float,
-    slippage: float,
+    broker: str | None,
+    commission_rate: float | None,
+    tax_rate: float | None,
+    slippage: float | None,
 ) -> tuple[str, Dict[str, Any]]:
     overrides = param_overrides or {}
     # Validate strategy existence/override keys against the shared YAML template.
@@ -370,9 +379,7 @@ def _prepare_preset_request(
         "end_date": end_date,
         "interval": interval,
         "initial_capital": initial_capital,
-        "commission_rate": commission_rate,
-        "tax_rate": tax_rate,
-        "slippage": slippage,
+        **_explicit_costs(broker, commission_rate, tax_rate, slippage),
         "param_overrides": overrides,
         "mode": _trade_mode(),
     }
@@ -417,9 +424,9 @@ def _submit_job(
     start_date: str,
     end_date: str,
     initial_capital: float,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
-    slippage: float = 0.0,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
+    slippage: float | None = None,
 ) -> str:
     job_id = str(uuid4())
     job = BacktestJob(
@@ -448,9 +455,10 @@ def run_backtest(
     end_date: str,
     interval: str = "1d",
     initial_capital: float = 10_000_000,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
-    slippage: float = 0.0,
+    broker: str | None = None,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
+    slippage: float | None = None,
 ) -> dict:
     try:
         strategy_name, payload = _prepare_custom_request(
@@ -460,6 +468,7 @@ def run_backtest(
             end_date=end_date,
             interval=interval,
             initial_capital=initial_capital,
+            broker=broker,
             commission_rate=commission_rate,
             tax_rate=tax_rate,
             slippage=slippage,
@@ -495,9 +504,10 @@ def run_preset_backtest(
     interval: str = "1d",
     initial_capital: float = 10_000_000,
     param_overrides: Optional[Dict[str, Any]] = None,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
-    slippage: float = 0.0,
+    broker: str | None = None,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
+    slippage: float | None = None,
 ) -> dict:
     try:
         strategy_name, payload = _prepare_preset_request(
@@ -508,6 +518,7 @@ def run_preset_backtest(
             interval=interval,
             initial_capital=initial_capital,
             param_overrides=param_overrides,
+            broker=broker,
             commission_rate=commission_rate,
             tax_rate=tax_rate,
             slippage=slippage,
@@ -733,8 +744,9 @@ async def run_batch_backtest(
     end_date: str,
     interval: str = "1d",
     initial_capital: float = 10_000_000,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
+    broker: str | None = None,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
 ) -> dict:
     if not items:
         return error_response("items가 비어있습니다.")
@@ -761,9 +773,10 @@ async def run_batch_backtest(
                     interval=request_interval,
                     initial_capital=initial_capital,
                     param_overrides=item.get("param_overrides"),
+                    broker=broker,
                     commission_rate=commission_rate,
                     tax_rate=tax_rate,
-                    slippage=item.get("slippage", 0.0),
+                    slippage=item.get("slippage"),
                 )
                 jid = _submit_job(
                     request_kind="preset",
@@ -775,7 +788,7 @@ async def run_batch_backtest(
                     initial_capital=initial_capital,
                     commission_rate=commission_rate,
                     tax_rate=tax_rate,
-                    slippage=item.get("slippage", 0.0),
+                    slippage=item.get("slippage"),
                 )
             elif "yaml_content" in item:
                 request_interval = item.get("interval", interval)
@@ -786,9 +799,10 @@ async def run_batch_backtest(
                     end_date=end_date,
                     interval=request_interval,
                     initial_capital=initial_capital,
+                    broker=broker,
                     commission_rate=commission_rate,
                     tax_rate=tax_rate,
-                    slippage=item.get("slippage", 0.0),
+                    slippage=item.get("slippage"),
                 )
                 jid = _submit_job(
                     request_kind="custom",
@@ -800,7 +814,7 @@ async def run_batch_backtest(
                     initial_capital=initial_capital,
                     commission_rate=commission_rate,
                     tax_rate=tax_rate,
-                    slippage=item.get("slippage", 0.0),
+                    slippage=item.get("slippage"),
                 )
             else:
                 submission_errors.append(
@@ -862,9 +876,10 @@ async def _run_optimize_task(
     param_combinations: List[Dict[str, Any]],
     target: str,
     initial_capital: float,
-    commission_rate: float,
-    tax_rate: float,
-    slippage: float = 0.0,
+    broker: str | None,
+    commission_rate: float | None,
+    tax_rate: float | None,
+    slippage: float | None = None,
 ) -> None:
     parent_job = _job_store.get(parent_job_id)
     if parent_job is None:
@@ -886,6 +901,7 @@ async def _run_optimize_task(
                 interval=interval,
                 initial_capital=initial_capital,
                 param_overrides=params,
+                broker=broker,
                 commission_rate=commission_rate,
                 tax_rate=tax_rate,
                 slippage=slippage,
@@ -1022,10 +1038,11 @@ def run_optimize(
     max_samples: int = 20,
     target: str = "sharpe_ratio",
     initial_capital: float = 10_000_000,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
+    broker: str | None = None,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
     seed: Optional[int] = None,
-    slippage: float = 0.0,
+    slippage: float | None = None,
 ) -> dict:
     try:
         render_preset_yaml(strategy_id)
@@ -1073,6 +1090,7 @@ def run_optimize(
             param_combinations=param_combinations,
             target=target,
             initial_capital=initial_capital,
+            broker=broker,
             commission_rate=commission_rate,
             tax_rate=tax_rate,
             slippage=slippage,

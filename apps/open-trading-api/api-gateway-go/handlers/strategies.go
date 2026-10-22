@@ -231,18 +231,6 @@ type strategyParam struct {
 	Options []strategyParamOption `json:"options,omitempty"`
 }
 
-type strategyDoc struct {
-	Metadata struct {
-		Name        string `yaml:"name"`
-		Description string `yaml:"description"`
-	} `yaml:"metadata"`
-	Strategy struct {
-		ID       string                      `yaml:"id"`
-		Category string                      `yaml:"category"`
-		Params   map[string]strategyParamDef `yaml:"params"`
-	} `yaml:"strategy"`
-}
-
 type strategyParamDef struct {
 	Default     any                   `yaml:"default"`
 	Min         float64               `yaml:"min"`

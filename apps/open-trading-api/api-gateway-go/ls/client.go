@@ -23,37 +23,10 @@ type Client struct {
 	requestSequence   atomic.Uint64
 }
 
-type NonSecretAccountIdentity struct {
-	Present            bool   `json:"present"`
-	Length             int    `json:"length"`
-	Suffix4            string `json:"suffix4,omitempty"`
-	RedactedCharacters int    `json:"redacted_characters"`
-}
-
-// AccountIdentity exposes only a suffix for scheduled credential-binding
-// diagnostics. Short account identifiers are fully redacted rather than leaked.
-func (c *Client) AccountIdentity(profile string) NonSecretAccountIdentity {
-	identity := NonSecretAccountIdentity{}
-	if c == nil || c.cfg == nil {
-		return identity
-	}
-	account, _, err := c.cfg.LSAccountFor(profile)
-	if err != nil {
-		return identity
-	}
-	identity.Present = account != ""
-	identity.Length = len(account)
-	identity.RedactedCharacters = len(account)
-	if len(account) > 4 {
-		identity.Suffix4 = account[len(account)-4:]
-		identity.RedactedCharacters -= 4
-	}
-	return identity
-}
-
-// ResultIndeterminateError means an order/amend/cancel request crossed the
-// HTTP send boundary, but no authoritative broker result came back. Callers
-// must surface this state and must not turn it into an automatic retry.
+// ResultIndeterminateError means the coordinator reported outcome_unknown for a
+// request that crossed the HTTP send boundary. Callers must surface this state
+// and must not turn it into an automatic retry. (P1: the gateway sends no LS
+// order TRs; the order-only no-retry branches were removed.)
 type ResultIndeterminateError struct {
 	TR             string
 	Result         string
@@ -88,38 +61,11 @@ func normalizeProfile(profile string) string {
 	return ""
 }
 
-func (c *Client) Available(profile string) bool {
-	if c == nil || c.cfg == nil {
-		return false
-	}
-	if normalizeProfile(profile) != "prod" {
-		return false
-	}
-	if c.coordinatorURL == "" || len(c.coordinatorSecret) < 32 {
-		return false
-	}
-	_, _, err := c.cfg.LSAccountFor(profile)
-	return err == nil
-}
-
 // QueryAvailable checks the coordinator transport used for market-data reads.
 // Order/account callers must keep using Available, including its account guard.
 func (c *Client) QueryAvailable(profile string) bool {
 	return c != nil && normalizeProfile(profile) == "prod" &&
 		c.coordinatorURL != "" && len(c.coordinatorSecret) >= 32 && c.coordinatorHTTP != nil
-}
-
-// Reconnect forces a brand-new OAuth token for the profile, discarding any cached
-// one. Used by the daily pre-open broker reconnect.
-func (c *Client) Reconnect(ctx context.Context, profile string) error {
-	_ = ctx // OAuth lifetime is owned by the central egress, not this caller.
-	if c == nil || c.cfg == nil {
-		return fmt.Errorf("config not loaded")
-	}
-	if !c.Available(profile) {
-		return fmt.Errorf("LS central egress is unavailable")
-	}
-	return nil
 }
 
 func (c *Client) Call(
@@ -216,15 +162,6 @@ func hasLSOutBlock(parsed map[string]any, tr string) bool {
 	return false
 }
 
-func isLSOrderTR(tr string) bool {
-	switch strings.ToUpper(strings.TrimSpace(tr)) {
-	case "CSPAT00601", "CSPAT00701", "CSPAT00801", "COSAT00301", "COSAT00311":
-		return true
-	default:
-		return false
-	}
-}
-
 func lsRetryDelay(attempt int) time.Duration {
 	exponent := min(max(attempt-1, 0), 5)
 	base := min(250*time.Millisecond*time.Duration(1<<exponent), 5*time.Second)
@@ -244,11 +181,11 @@ func waitLSRetry(ctx context.Context, attempt int) error {
 }
 
 // lsResponseCodeOK는 LS가 성공/조회완료로 쓰는 rsp_cd를 판별한다.
-// 주문 원문 명세의 국내 접수 완료(00040)와 취소 완료(00156)를 조회 완료
-// 코드와 분리하지 않으면 브로커가 접수한 주문을 실패로 오인하게 된다.
+// P1: 주문 접수(00040)·취소 완료(00156) 코드는 주문 TR 제거와 함께 뺐다 —
+// 조회 TR만 보내므로 그 코드가 오면 성공으로 보지 않는다.
 func lsResponseCodeOK(code string) bool {
 	switch code {
-	case "00000", "00001", "00040", "00136", "00156":
+	case "00000", "00001", "00136":
 		return true
 	}
 	return false
