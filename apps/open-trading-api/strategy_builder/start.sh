@@ -1,13 +1,13 @@
 #!/bin/bash
 # Strategy Builder UI Start Script
-# Frontend: 3000, API Gateway: 2997
+# Frontend: 3000, API Gateway: 3097
 
 # Get absolute path of script directory
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 echo "=== Strategy Builder UI ==="
 echo "Frontend: http://localhost:3000"
-echo "API:      http://localhost:2997"
+echo "API:      http://localhost:${API_GATEWAY_PORT:-3097}"
 echo ""
 
 # Kill existing frontend process on this port

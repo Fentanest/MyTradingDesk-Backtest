@@ -83,7 +83,7 @@
 
 실제 write lifecycle을 확인해야 할 때는 아래 순서를 따른다.
 
-1. 이 문서의 절차와 [브로커별 로컬 명세](/home/better0101/projects/mytradingdesk/docs/broker-apis/README.md)를 먼저 맞춘다.
+1. 이 문서의 절차와 [브로커별 로컬 명세](../broker-apis/README.md)를 먼저 맞춘다.
 2. 선택한 브로커와 계좌 프로필을 확인한다. 키움 실계좌에는 자동 실주문 테스트를 하지 않는다.
 3. 테스트 전용 소액/저위험 종목만 사용한다.
 4. 각 주문 화면의 `dry-run only` 를 먼저 켜고 한 번씩 preflight를 실행해, 실주문 없이 현재 요청 구조와 인증 상태를 먼저 확인한다.
@@ -119,9 +119,9 @@
 
 ## 5. 관련 증거
 
-- [tests/e2e/specs/smoke.desktop.spec.ts](/home/better0101/projects/mytradingdesk/tests/e2e/specs/smoke.desktop.spec.ts)
-- [tests/e2e/specs/smoke.mobile.spec.ts](/home/better0101/projects/mytradingdesk/tests/e2e/specs/smoke.mobile.spec.ts)
-- [tests/e2e/specs/smoke.shared.ts](/home/better0101/projects/mytradingdesk/tests/e2e/specs/smoke.shared.ts)
-- [docs/architecture-invariants.md](/home/better0101/projects/mytradingdesk/docs/architecture-invariants.md)
-- [PROJECT_STRUCTURE_AND_SERVICES.md](/home/better0101/projects/mytradingdesk/PROJECT_STRUCTURE_AND_SERVICES.md)
-- [apps/open-trading-api/api-gateway-go/handlers/ops.go](/home/better0101/projects/mytradingdesk/apps/open-trading-api/api-gateway-go/handlers/ops.go)
+- `tests/e2e/specs/smoke.desktop.spec.ts` (WTS 저장소 파일, 이 저장소에 없음)
+- `tests/e2e/specs/smoke.mobile.spec.ts` (WTS 저장소 파일, 이 저장소에 없음)
+- `tests/e2e/specs/smoke.shared.ts` (WTS 저장소 파일, 이 저장소에 없음)
+- [docs/architecture-invariants.md](../architecture-invariants.md)
+- [PROJECT_STRUCTURE_AND_SERVICES.md](../../PROJECT_STRUCTURE_AND_SERVICES.md)
+- [apps/open-trading-api/api-gateway-go/handlers/ops.go](../../apps/open-trading-api/api-gateway-go/handlers/ops.go)

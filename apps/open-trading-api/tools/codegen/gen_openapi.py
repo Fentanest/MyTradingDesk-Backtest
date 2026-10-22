@@ -273,7 +273,7 @@ def build_spec(entries: dict[str, dict]) -> dict:
                 "exposed by the Go gateway."
             ),
         },
-        "servers": [{"url": "http://localhost:2997"}],
+        "servers": [{"url": "http://localhost:3097"}],
         "paths": paths,
         "components": {
             "schemas": {

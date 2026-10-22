@@ -53,8 +53,8 @@ Candle의 최종 source 검사와 runtime 인수를 구분한다. [0bc266e8 sour
 
 현재 실행 중인 reader의 새 응답을 파일로 수집한다. 아래 주소는 기존 호스트 기록이므로 현재 포트 매핑도 대조한다.
 
-- Rust: `GET http://127.0.0.1:2998/health/ready`
-- Go: `GET http://127.0.0.1:2997/api/health`
+- Rust: `GET http://127.0.0.1:${CORE_ENGINE_PORT:-3098}/health/ready`
+- Go: `GET http://127.0.0.1:${API_GATEWAY_PORT:-3097}/api/health`
 - 두 응답의 `calendar_reader` 아래 상태·reader_revision·계약 정보, `nxt_calendar.status`를 확인한다.
 
 현재 승인 watermark C는 기존 `data/shared/market-calendar/nxt-cutover.json`에서 확인한다. 필요 시 허용된 운영 도구로 같은 컨테이너 경로 `/app/data/shared/market-calendar/nxt-cutover.json`을 읽는다. 오늘 날짜나 과거 기록의 값을 C로 추측하지 않는다. 새 reader 배포 전에 현재 C와 파일의 필요한 식별값을 보존한다.

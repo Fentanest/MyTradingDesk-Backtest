@@ -23,7 +23,7 @@ import {
   normalizeExecutionBrokerProvider,
 } from "@/types/execution";
 
-// P1: Frontend 3000 → API Gateway 2997
+// P1: Frontend 3000 → API Gateway(3097 호스트 게시, 컨테이너 내부 2997)
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "";
 export const TRADE_MODE_STORAGE_KEY = "kis-auth-mode";
 export const USER_ID_STORAGE_KEY = "kis-auth-user-id";
@@ -273,10 +273,10 @@ export async function apiDelete<T>(
 /**
  * WebSocket base URL 반환.
  * - NEXT_PUBLIC_API_URL 설정 시: http→ws 변환 (dev/prod 자동 대응)
- * - 미설정 시: 현재 접속한 host의 2997 포트를 API Gateway 로 간주
+ * - 미설정 시: 현재 접속한 host의 3097 포트(호스트 게시 포트)를 API Gateway 로 간주
  *
  * ⚠️ 로컬 개발 시 .env.local에 설정 가능:
- *    NEXT_PUBLIC_API_URL=http://localhost:2997
+ *    NEXT_PUBLIC_API_URL=http://localhost:3097
  */
 export function getWsBase(): string {
   return inferWsBase(API_BASE);

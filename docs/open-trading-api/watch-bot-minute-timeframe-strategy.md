@@ -11,10 +11,10 @@
 
 관련 코드:
 
-- 워치 봇 런타임: [apps/open-trading-api/core-engine-rust/src/watch_bot.rs](/home/better0101/projects/mytradingdesk/apps/open-trading-api/core-engine-rust/src/watch_bot.rs)
-- 캔들 로딩/캐시: [apps/open-trading-api/core-engine-rust/src/main.rs](/home/better0101/projects/mytradingdesk/apps/open-trading-api/core-engine-rust/src/main.rs)
-- 작업 등록/편집 폼: [apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobForm.tsx](/home/better0101/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobForm.tsx)
-- 실행 설명 본문: [auto-trading-watch-bot-behavior.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/auto-trading-watch-bot-behavior.md)
+- 워치 봇 런타임: `apps/open-trading-api/core-engine-rust/src/watch_bot.rs` (WTS 저장소 파일, 이 저장소에 없음)
+- 캔들 로딩/캐시: [apps/open-trading-api/core-engine-rust/src/main.rs](../../apps/open-trading-api/core-engine-rust/src/main.rs)
+- 작업 등록/편집 폼: `apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobForm.tsx` (WTS 저장소 파일, 이 저장소에 없음)
+- 실행 설명 본문: [auto-trading-watch-bot-behavior.md](auto-trading-watch-bot-behavior.md)
 
 ## 한 줄 요약
 

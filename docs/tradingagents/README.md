@@ -6,7 +6,7 @@
 
 | 문서 | 언제 먼저 볼지 | 핵심 질문 |
 | --- | --- | --- |
-| [PROJECT_STRUCTURE_AND_SERVICES.md](/home/better0101/projects/mytradingdesk/PROJECT_STRUCTURE_AND_SERVICES.md) | 통합 루트와 서비스 경계를 먼저 파악할 때 | TradingAgents가 전체 스택 안에서 어떤 위치를 차지하는가 |
+| [PROJECT_STRUCTURE_AND_SERVICES.md](../../PROJECT_STRUCTURE_AND_SERVICES.md) | 통합 루트와 서비스 경계를 먼저 파악할 때 | TradingAgents가 전체 스택 안에서 어떤 위치를 차지하는가 |
 | `docker-storage-and-env.md` | Docker로 띄우거나 `open-trading-api`와 연결할 때 | 무엇을 볼륨으로 빼야 하고, 어떤 `.env`가 유지되는가 |
 | `project-structure.md` | 코드 구조를 파악하거나 모듈을 수정할 때 | 어느 폴더가 어떤 책임을 가지며, 어디를 고쳐야 하는가 |
 | `us-vs-kr-data-source-comparison.md` | TradingAgents가 미장/국장에서 어떤 외부 소스를 실제로 쓰는지 볼 때 | 어떤 데이터는 `context-service`가 대신 수집하고, 시장별 입력 컨텍스트는 어디서 달라지는가 |

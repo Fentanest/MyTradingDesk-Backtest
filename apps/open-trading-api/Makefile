@@ -32,10 +32,10 @@ clean: ## 이미지+볼륨 모두 제거
 	$(COMPOSE) down -v --rmi local
 
 test-gateway: ## API gateway health 체크
-	curl -fsS http://localhost:2997/api/health | jq .
+	curl -fsS http://localhost:$${API_GATEWAY_PORT:-3097}/api/health | jq .
 
 test-engine: ## Rust 엔진 health 체크
-	curl -fsS http://localhost:2998/api/health | jq .
+	curl -fsS http://localhost:$${CORE_ENGINE_PORT:-3098}/api/health | jq .
 
 check-generated-drift: ## Track 9 생성물 전체 재생성 후 명시 허용목록 diff 검사
 	$(ROOT_DIR)/scripts/check-generated-drift.py

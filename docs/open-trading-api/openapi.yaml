@@ -11,7 +11,7 @@ info:
   x-runtime-market-data-policy: store-cache-ls-official-source
   x-kis-registry-runtime-use: explicit-manual-compatibility-only
 servers:
-- url: http://localhost:2997
+- url: http://localhost:3097
 paths:
   /api/domestic-bond/quote/avg-unit:
     get:

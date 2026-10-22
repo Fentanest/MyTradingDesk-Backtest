@@ -20,7 +20,7 @@ cd backtester
 - UI: `http://localhost:8080/backtest` (직결 3001 publish는 폐기)
 - API Gateway: `http://localhost:8080/api/...` (호스트 진단 직결 `127.0.0.1:3097`)
 - Lean Backtester: internal `http://lean-backtester:8002`
-- Rust Core Engine: `http://localhost:2998` (`3001` 계산 엔진이 아니라 KIS 실시간/주문 런타임)
+- Rust Core Engine: `http://localhost:3098` (`3001` 계산 엔진이 아니라 KIS 실시간/주문 런타임)
 
 `start.sh` 는 프런트엔드만 실행합니다. 백테스트 API는 반드시 루트 스택이 먼저 떠 있어야 합니다.
 
@@ -152,7 +152,7 @@ bash scripts/start_mcp.sh
   전략 YAML을 내려줍니다. `python`, `zip` export는 현재 지원하지 않습니다.
 - `GET /metrics`
   Go gateway 가 수집한 KIS 호출량/실패율/지연 메트릭을 Prometheus 텍스트 포맷으로 노출합니다.
-- `GET http://localhost:2998/metrics`
+- `GET http://localhost:3098/metrics`
   Rust core-engine 이 수집한 KIS 호출량/실패율/지연 메트릭을 Prometheus 텍스트 포맷으로 노출합니다. 이 값은 `3001` Lean 결과 지표가 아닙니다.
 
 ## 디렉터리
