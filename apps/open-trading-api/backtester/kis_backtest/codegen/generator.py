@@ -109,7 +109,11 @@ class CodeGenConfig:
     krx_instruments: dict[str, dict] | None = None
     currency: str = "KRW"
     commission_rate: float = 0.00015  # 0.015%
-    tax_rate: float = 0.002  # 0.2% (KRX 매도세)
+    tax_rate: float = 0.002  # 0.2% (KRX 매도세) — sell_tax_schedule 에 없는 종목에만
+    # 종목별 수수료·매도세 체결일 기간표(국장). 서비스가 비용 기본표
+    # (lean_backend/costs.py)로 해석해 넣는다. Rust `ResolvedCosts` 와 같다.
+    commission_rates: dict[str, float] | None = None
+    sell_tax_schedule: dict[str, list[dict]] | None = None
     slippage: float = 0.0  # 슬리피지 (기본 0%)
     initial_capital: float = 100_000_000  # 1억원
     # 워밍업 프리롤 시작일(YYYY-MM-DD). 지정하면 `SetStartDate` 는 이 날짜가
@@ -1020,7 +1024,7 @@ class LeanCodeGenerator:
 ID: {self.schema.id}
 생성일: {datetime.now().isoformat()}
 수수료율: {self.config.commission_rate * 100:.4f}%
-거래세율: {self.config.tax_rate * 100:.2f}%{slippage_info}
+거래세율: {self._tax_header()}{slippage_info}
 '''
         return f'''{header!r}
 
@@ -1333,19 +1337,46 @@ class USEquity(PythonData):
         
         return data'''
     
+    def _tax_header(self) -> str:
+        if self.config.sell_tax_schedule:
+            return "종목별 체결일 기간표"
+        return f"{self.config.tax_rate * 100:.2f}%"
+
+    def _fee_tables(self) -> tuple[dict[str, float], dict[str, list[tuple]]]:
+        """생성 코드에 넣을 종목별 수수료와 (from, to, 증권거래세, 농특세) 기간표."""
+        commissions = dict(self.config.commission_rates or {})
+        schedule = {
+            symbol: [
+                (row["from"] or "0000-01-01", row["to"] or "9999-12-31", row["securities_tax"], row["rural_tax"])
+                for row in rows
+            ]
+            for symbol, rows in (self.config.sell_tax_schedule or {}).items()
+        }
+        return commissions, schedule
+
     def _generate_fee_model(self) -> str:
         if self.config.market == "us":
             return self._generate_fee_model_us_legacy()
         """수수료 모델 생성"""
         currency = self._internal_account_currency()
         return f'''
+from decimal import Decimal
+
+
 class CustomFeeModel(FeeModel):
-    """수수료 모델: 매수 {self.config.commission_rate * 100:.4f}%, 매도 {self.config.commission_rate * 100:.4f}% + 세금 {self.config.tax_rate * 100:.2f}%"""
+    """수수료 모델: 종목별 수수료(매수·매도), 매도는 체결일 기간표의 증권거래세+농특세(각각 원 미만 절사)"""
     
     SLIP_RATE = {self.config.slippage}
 
-    def __init__(self, market, product):
+    def __init__(self, market, product, commission, tax_periods):
         self.market, self.product = market, product
+        self.commission, self.tax_periods = commission, tax_periods
+
+    def _sell_taxes(self, trading_date):
+        for start, end, securities_tax, rural_tax in self.tax_periods:
+            if start <= trading_date <= end:
+                return securities_tax, rural_tax
+        raise ValueError("COST_HISTORY_UNAVAILABLE: " + trading_date)
 
     def _fill_price(self, price, is_buy, trading_date):
         tick = krx_tick_size(price, trading_date, self.market, self.product)
@@ -1363,13 +1394,19 @@ class CustomFeeModel(FeeModel):
         is_buy = parameters.Order.Direction == OrderDirection.Buy
         quantity = abs(parameters.Order.Quantity)
         price = float(parameters.Security.Price)
-        value = float(quantity) * self._fill_price(price, is_buy, parameters.Security.GetLastData().Time.strftime("%Y-%m-%d"))
-        # 수수료·거래세는 **각각 원 미만 절사** — KRX 실무이자 Rust 와 같은 규칙.
-        if is_buy:
-            fee = math.floor(value * {self.config.commission_rate})
-        else:
-            fee = math.floor(value * {self.config.commission_rate}) + math.floor(value * {self.config.tax_rate})
-        return OrderFee(CashAmount(fee, "{currency}"))'''
+        trading_date = parameters.Security.GetLastData().Time.strftime("%Y-%m-%d")
+        value = float(quantity) * self._fill_price(price, is_buy, trading_date)
+        # 수수료·증권거래세·농특세는 **각각 원 미만 절사** — Rust `ledger_charge` 와
+        # 같은 십진 곱(이진 부동소수 곱은 700,000×0.015% 를 104.999… 로 만들어 1원 갈린다).
+        fee = self._floor_charge(value, self.commission)
+        if not is_buy:
+            securities_tax, rural_tax = self._sell_taxes(trading_date)
+            fee += self._floor_charge(value, securities_tax) + self._floor_charge(value, rural_tax)
+        return OrderFee(CashAmount(fee, "{currency}"))
+
+    @staticmethod
+    def _floor_charge(value, rate):
+        return math.floor(Decimal(repr(float(value))) * Decimal(repr(float(max(rate, 0.0)))))'''
     
     def _generate_slippage_model(self) -> str:
         if self.config.market == "us":
@@ -1656,6 +1693,8 @@ class Algorithm(QCAlgorithm):
         # 맞추는 것은 불가능에 가깝다.
 
         self.krx_instruments = {self.config.krx_instruments or {}!r}
+        self.commission_rates = {self._fee_tables()[0]!r}
+        self.sell_tax_schedule = {self._fee_tables()[1]!r}
         for symbol in self.symbols:
             if {self.config.market == "us"}:
                 self.Securities[symbol].SetFeeModel(CustomFeeModel())
@@ -1663,10 +1702,14 @@ class Algorithm(QCAlgorithm):
                     self.Securities[symbol].SetSlippageModel(KRXSlippageModel())
             else:
                 meta = self.krx_instruments.get(symbol.Value, {{}})
-                self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", "")))
+                self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", ""), self._commission(symbol), self.sell_tax_schedule.get(symbol.Value, [("0000-01-01", "9999-12-31", {self.config.tax_rate}, 0.0)])))
                 self.Securities[symbol].SetSlippageModel(KRXSlippageModel(meta.get("market", ""), meta.get("product", "")))
 
 {sizing_helper}{order_event_handler}{history_helper}{benchmark_helper}{session_methods}{self._generate_priority_exit_helper()}
+    def _commission(self, symbol):
+        """종목별 수수료율(비용 기본표 해석값). Rust `RunRequest::commission_rate_for` 와 같다."""
+        return getattr(self, "commission_rates", {{}}).get(getattr(symbol, "Value", symbol), {self.config.commission_rate})
+
     def OnEndOfAlgorithm(self):
         """봉 단위 equity 를 결과 폴더에 남긴다. 실패해도 백테스트는 살린다."""
         try:
@@ -3518,7 +3561,7 @@ class Algorithm(QCAlgorithm):
     def _entry_quantity(self, symbol, price):
         """전략 기본 진입 크기를 수량으로 환산한다(0 이면 진입 안 함)."""
         fill = self._predict_fill(price{", symbol" if self.config.market != "us" else ""})
-        unit_cost = fill * (1 + {self.config.commission_rate})
+        unit_cost = fill * (1 + {"self._commission(symbol)" if self.config.market != "us" else self.config.commission_rate})
         if unit_cost <= 0:
             return 0
         cash = float(self.Portfolio.Cash)
@@ -3601,7 +3644,7 @@ class Algorithm(QCAlgorithm):
             if average > 0:
                 # 수수료까지 얹은 실매입단가. Rust `position_cost / qty` 와 같다.
                 if hasattr(self, "entry_prices"):
-                    self.entry_prices[symbol] = average * (1 + {self.config.commission_rate})
+                    self.entry_prices[symbol] = average * (1 + {"self._commission(symbol)" if self.config.market != "us" else self.config.commission_rate})
                 if hasattr(self, "high_prices"):
                     self.high_prices[symbol] = max(self.high_prices.get(symbol, 0), float(order_event.FillPrice))
         else:

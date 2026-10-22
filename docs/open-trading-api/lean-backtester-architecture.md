@@ -98,10 +98,14 @@ quantconnect/lean:latest
 
 ### 미국장
 
-- 시세 원천: 공유 `candle-store/equity/us`
-- 변환 결과: Lean CSV (`equity/usa/daily`)
-- 현재 공개 경로는 일봉 `1d`를 우선 지원
-- 결손은 `unavailable`로 끝내며 KIS 해외시세로 자동 폴백하지 않습니다.
+- LEAN 은 미장을 실행하지 않습니다. `market=us` 요청은 게이트웨이가 Rust 재생 엔진으로 보내고, LEAN 에 직접 들어온 미장 요청(`market` 생략 + 미장 종목 포함)은 `LEAN_MARKET_CONTEXT_UNSUPPORTED` 로 거부합니다. 미장 매도 비용(SEC·FINRA TAF, 거래세 없음)은 Rust 만 계산합니다.
+
+### 거래 비용
+
+- 정본 표: `apps/open-trading-api/backtester/lean_backend/backtest_cost_defaults.json` 하나(Python `lean_backend/costs.py` 가 읽고 Rust `backtester/costs.rs` 가 컴파일 때 포함). 두 엔진은 같은 사례표(`backtester/tests/fixtures/backtest_cost_cases.json`·`backtest_cost_fee_cases.json`)로 같은 결과를 확인합니다.
+- 수수료: 요청의 `broker`(키움·토스·LS·한투 뱅키스·한투 영업점) 공식 기본 요율(국장 KRX·NXT·통합, 상품별, 미장). 값을 넣으면 그 값. 증권사도 값도 없으면 거부합니다.
+- 매도세: 체결일 기준 법정 세율 기간표(증권거래세·농어촌특별세 각각 원 미만 절사, ETF·ETN 0). 표가 백테스트 구간을 덮지 못하면 거부합니다(코스피 2001-07-01~, 코스닥 2011-01-01~).
+- 슬리피지: 입력할 때만 적용(기본 0).
 
 ## 영속 저장
 

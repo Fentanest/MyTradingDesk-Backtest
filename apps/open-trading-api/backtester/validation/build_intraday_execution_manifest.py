@@ -70,11 +70,15 @@ def execution_costs_pct(doc: dict[str, Any]) -> dict[str, float]:
 
 
 def backtest_costs_from_pct(costs_pct: dict[str, float]) -> dict[str, float]:
-    return {
-        "commission_rate": float(costs_pct.get("commission_rate_pct", 0.0)) / 100.0,
-        "tax_rate": float(costs_pct.get("tax_rate_pct", 0.0)) / 100.0,
-        "slippage": float(costs_pct.get("slippage_rate_pct", 0.0)) / 100.0,
-    }
+    # 템플릿에 적힌 값만 사용자 입력으로 넘긴다. 없는 값을 0 으로 채우면
+    # 비용 기본표 대신 무비용으로 계산된다.
+    keys = {"commission_rate_pct": "commission_rate", "tax_rate_pct": "tax_rate", "slippage_rate_pct": "slippage"}
+    return {name: float(costs_pct[key]) / 100.0 for key, name in keys.items() if key in costs_pct}
+
+
+def _with_broker(costs: dict[str, Any], broker: str | None) -> dict[str, Any]:
+    """수수료 기본값 축(증권사 id). 없으면 템플릿 비용·CLI 값만 보낸다."""
+    return {**costs, "broker": broker} if broker else costs
 
 
 def signal_timeframe(case: dict[str, Any], watch_bot: dict[str, Any]) -> str:
@@ -90,7 +94,7 @@ def signal_timeframe(case: dict[str, Any], watch_bot: dict[str, Any]) -> str:
     return value.strip()
 
 
-def build_manifest(matrix: dict[str, Any], templates_dir: Path) -> dict[str, Any]:
+def build_manifest(matrix: dict[str, Any], templates_dir: Path, broker: str | None = None) -> dict[str, Any]:
     manifest: dict[str, Any] = {
         "version": matrix.get("version", "unknown"),
         "description": matrix.get("description", "").strip(),
@@ -123,7 +127,7 @@ def build_manifest(matrix: dict[str, Any], templates_dir: Path) -> dict[str, Any
                 "indicator_ids": indicator_ids(doc),
                 "enabled_risk_rules": enabled_risk_rules(doc),
                 "execution_costs_pct": costs_pct,
-                "backtest_costs": backtest_costs_from_pct(costs_pct),
+                "backtest_costs": _with_broker(backtest_costs_from_pct(costs_pct), broker),
                 "watch_bot": {
                     "signal_timeframe": watch_bot.get("signal_timeframe"),
                     "time_window": watch_bot.get("time_window") or {},
@@ -153,7 +157,7 @@ def build_manifest(matrix: dict[str, Any], templates_dir: Path) -> dict[str, Any
                 "indicator_ids": indicator_ids(doc),
                 "enabled_risk_rules": enabled_risk_rules(doc),
                 "execution_costs_pct": costs_pct,
-                "backtest_costs": backtest_costs_from_pct(costs_pct),
+                "backtest_costs": _with_broker(backtest_costs_from_pct(costs_pct), broker),
                 "watch_bot": {
                     "signal_timeframe": watch_bot.get("signal_timeframe"),
                     "time_window": watch_bot.get("time_window") or {},
@@ -173,10 +177,11 @@ def main() -> int:
     parser.add_argument("--templates", default=str(DEFAULT_TEMPLATES_DIR), help="Path to the preset templates directory")
     parser.add_argument("--output", default="-", help="Output path for the generated manifest JSON, or '-' for stdout")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output")
+    parser.add_argument("--broker", default=None, help="Broker id for commission defaults (kiwoom/toss/ls/kis_bankis/kis_branch)")
     args = parser.parse_args()
 
     matrix = load_matrix(Path(args.matrix))
-    manifest = build_manifest(matrix, Path(args.templates))
+    manifest = build_manifest(matrix, Path(args.templates), broker=args.broker)
     payload = json.dumps(manifest, ensure_ascii=False, indent=2 if args.pretty else None)
 
     if args.output == "-":

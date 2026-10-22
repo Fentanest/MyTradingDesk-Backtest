@@ -1,22 +1,13 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
-
-from lean_service_backtest_completion_support import patch_successful_backtest
-from lean_service_backtest_harness_support import build_backtest_service
+from lean_backend.service import LeanBacktestError, validate_lean_market_context
 from lean_service_us_request_support import build_us_daily_request
 
 
-@pytest.mark.asyncio
-async def test_service_perform_backtest_us_daily_preserves_trade_payload(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    service = build_backtest_service(tmp_path)
+def test_market_context_refuses_us_symbols_even_when_market_field_is_kr() -> None:
+    # AU-B-COST: market 기본값(kr)에 미장 종목을 실어도 LEAN 미장 경로로 새지 않는다.
     request = build_us_daily_request()
-    patch_successful_backtest(service, monkeypatch)
-
-    result = await service._perform_backtest("job-us", request)
-
-    assert result["trades"][0]["symbol"] == "005930"
+    assert request.market == "kr"
+    with pytest.raises(LeanBacktestError, match="LEAN_MARKET_CONTEXT_UNSUPPORTED"):
+        validate_lean_market_context(request)

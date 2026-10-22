@@ -45,8 +45,16 @@ pub struct BacktestAssumptions {
     pub session: String,
     pub venue: String,
     pub initial_capital: f64,
-    pub commission_rate: f64,
-    pub tax_rate: f64,
+    /// 비용 기본값 축인 증권사 id(없으면 null).
+    pub broker: Option<String>,
+    /// 사용자가 입력한 수수료·매도세(없으면 null = 비용 기본표). 적용값은 아래 표.
+    pub commission_rate: Option<f64>,
+    pub commission_rates: BTreeMap<String, f64>,
+    pub tax_rate: Option<f64>,
+    /// 종목별 체결일 매도세 기간표(국장). 미장은 비어 있음.
+    pub sell_tax_schedule: BTreeMap<String, Vec<super::costs::TaxPeriod>>,
+    /// 미장 매도 SEC·TAF 기간표. 국장은 null.
+    pub us_sell_fees: Option<super::costs::UsSellFeeSchedule>,
     pub slippage: f64,
     pub fee_schedule: Option<String>,
     pub max_volume_participation_pct: Option<f64>,
