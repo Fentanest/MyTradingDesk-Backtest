@@ -2082,6 +2082,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(9));
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         recover_all(&root).unwrap();
         if stage <= 3 {
             assert_eq!(fs::read_to_string(&path).unwrap(), old);

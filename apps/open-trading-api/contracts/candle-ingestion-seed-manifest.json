@@ -10,24 +10,6 @@
   },
   "seeds": [
     {
-      "asset": "equity_kr", "market": "krx", "symbol": "005930",
-      "label": "삼성전자 기준 seed", "source": "ls:t8451,t8452",
-      "timeframes": ["D", "1m"], "seed_depth_days": 365,
-      "cadence": "daily_after_settlement"
-    },
-    {
-      "asset": "equity_kr", "market": "nxt", "symbol": "005930",
-      "label": "삼성전자 NXT 기준 seed", "source": "ls:t8451,t8452",
-      "timeframes": ["D", "1m"], "seed_depth_days": 365,
-      "cadence": "daily_after_settlement"
-    },
-    {
-      "asset": "equity_us", "market": "us", "symbol": "AAPL",
-      "label": "Apple 기준 seed", "source": "ls:g3204,g3203",
-      "timeframes": ["D", "1m"], "seed_depth_days": 365,
-      "cadence": "daily_at_16_00_et"
-    },
-    {
       "asset": "index_kr", "market": "krx", "symbol": "001", "label": "KOSPI",
       "source": "kis:FHKUP03500100,FHKUP03500200",
       "timeframes": ["D", "W", "M", "1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m"],

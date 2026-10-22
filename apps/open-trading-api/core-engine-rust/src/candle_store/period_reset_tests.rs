@@ -381,6 +381,7 @@ fn u28d_old_queue_and_journal_invalidated_without_budget_or_d_changes() {
     .unwrap();
     let service = crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
     let key = crate::data_integrity_ledger::wal_ingestion_key(&root, C).unwrap();
+    crate::collection_targets::test_admit(&root, &["005930"], &[]);
     service.register(key, "consumer_store_miss").unwrap();
     let requests_path = Path::new(&root).join("candle-ingestion/requests.json");
     let mut queued: serde_json::Value =

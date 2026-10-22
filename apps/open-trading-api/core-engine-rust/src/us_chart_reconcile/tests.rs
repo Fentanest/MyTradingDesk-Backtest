@@ -979,6 +979,7 @@ async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
 async fn uc3_early_return_store_paths_reach_reconciliation() {
     let root = root("early");
     let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::collection_targets::test_admit(&root, &[], &["UCSTALE", "UCSHALLOW", "UCMINUTE"]);
     let calendar = TradingCalendar::load(&root);
     let settled = calendar
         .latest_settled(chrono::Utc::now().timestamp())

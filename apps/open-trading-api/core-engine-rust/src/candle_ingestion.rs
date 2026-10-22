@@ -589,13 +589,25 @@ impl CandleIngestionService {
                 | "user_registration"
                 | "contract_roll"
                 | "integrity_recollection"
+                | crate::collection_targets::TARGET_REQUEST_SOURCE
         ) {
             return Err(anyhow!("unsupported ingestion request source"));
         }
+        // PLAN-v0.3 §3.2 입구 1곳 판정: equity 새 적재 = 수집 대상 ∧ ¬휴지통. 모든 요청
+        // 출처(결손 승격·공개 등록·무결성 재수집·추가 즉시 적재·WAL Abort 재큐)가 여기를
+        // 지난다. 잠금은 요청이 원장에 들어갈 때까지 쥔다(빼기 은퇴와 엇갈리지 않게).
+        let _targets_guard = match crate::collection_targets::Market::from_equity_asset(&key.asset) {
+            Some(market) => Some(crate::collection_targets::admit_equity_locked(
+                &self.data_root,
+                market,
+                &key.symbol,
+            )?),
+            None => None,
+        };
         let mut ledger = self.ledger.lock().unwrap();
         let matches_key = |request: &IngestionRequest| {
             request.key == key
-                && request.error.as_ref().is_none_or(|e| e.error_class != "period_reset_retired")
+                && !is_retired(request)
                 && request.source == provider
                 && request.request_source == request_source
         };
@@ -731,7 +743,20 @@ impl CandleIngestionService {
     }
 
     pub(crate) fn requeue_wal_abort(&self, key: IngestionKey) -> Result<()> {
-        let (id, _) = self.register(key, "consumer_store_miss")?;
+        // 수집 대상 밖·휴지통 equity 좌표는 다시 큐에 넣지 않는다(입구 판정이 거부).
+        let (id, _) = match self.register(key.clone(), "consumer_store_miss") {
+            Ok(registered) => registered,
+            Err(error) => {
+                if let Some(reason) = crate::collection_targets::not_collected_reason(&error) {
+                    tracing::info!(
+                        asset = %key.asset, market = %key.market, symbol = %key.symbol,
+                        timeframe = %key.timeframe, "WAL abort requeue skipped: {reason}"
+                    );
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         let mut ledger = self.ledger.lock().unwrap();
         let request = ledger
             .requests
@@ -807,10 +832,12 @@ impl CandleIngestionService {
                     ids.push(request.request_id.clone());
                 }
                 RestartMode::FromScratch => {
+                    // 빼기 은퇴는 새 적재의 입구를 지나지 않고 되살리지 않는다(다시 추가 = 새 요청).
                     if !matches!(
                         request.state,
                         RequestState::Completed | RequestState::Failed
-                    ) {
+                    ) || is_target_removed(request)
+                    {
                         continue;
                     }
                     let now = Utc::now().to_rfc3339();
@@ -1334,6 +1361,10 @@ impl CandleIngestionService {
             .iter_mut()
             .find(|item| item.request_id == request_id)
             .ok_or_else(|| anyhow!("unknown ingestion request"))?;
+        // 실행 중에 빼기로 은퇴했다 — 늦은 결과는 은퇴를 되돌리지 않는다(기록된 행은 남는다).
+        if is_target_removed(request) {
+            return Ok(RequestState::Failed);
+        }
         if !matches!(request.state, RequestState::Running | RequestState::Pausing) {
             return Err(anyhow!("checkpoint is invalid from {:?}", request.state));
         }
@@ -1380,6 +1411,11 @@ impl CandleIngestionService {
             .iter_mut()
             .find(|item| item.request_id == request_id)
             .ok_or_else(|| anyhow!("unknown ingestion request"))?;
+        // 실행 중에 빼기로 은퇴한 요청의 늦은 실패가 은퇴 등급을 덮으면 중복 판정에
+        // 다시 걸려 재추가가 새 요청을 못 만든다 — 은퇴를 유지한다.
+        if is_target_removed(request) {
+            return Ok(());
+        }
         request.state = RequestState::Failed;
         request.updated_at = Utc::now().to_rfc3339();
         request.error = Some(error_dto(
@@ -1403,6 +1439,38 @@ impl CandleIngestionService {
         let mut ledger = self.ledger.lock().unwrap();
         retire_period_requests(&self.data_root, coordinate, &mut ledger)?;
         persist_locked(&self.path, &ledger)
+    }
+
+    /// 빼기(PLAN-v0.3 §3.2): `keep(symbol)` 이 거짓인 `asset` 요청을 상태와 무관하게
+    /// `target_removed` 로 은퇴시킨다(실패·재개 불가, 이력 보존, 중복 판정 제외 — 다시
+    /// 추가하면 새 요청). 이미 은퇴한 요청은 그대로 둔다. 실행 중 요청은 늦은 체크포인트·
+    /// 실패가 은퇴를 덮지 않는다(`checkpoint`·`fail`).
+    pub(crate) fn retire_target_removed(
+        &self,
+        asset: &str,
+        keep: impl Fn(&str) -> bool,
+    ) -> Result<usize> {
+        let mut ledger = self.ledger.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let mut count = 0;
+        for request in ledger.requests.iter_mut().filter(|request| {
+            request.key.asset == asset && !is_retired(request) && !keep(&request.key.symbol)
+        }) {
+            request.error = Some(error_dto(
+                request,
+                "collection_target",
+                TARGET_REMOVED,
+                "removed from collection targets: re-adding creates a new request",
+                false,
+            ));
+            request.state = RequestState::Failed;
+            request.updated_at = now.clone();
+            count += 1;
+        }
+        if count > 0 {
+            persist_locked(&self.path, &ledger)?;
+        }
+        Ok(count)
     }
 
     pub fn snapshot(&self) -> Vec<IngestionRequest> {
@@ -1456,6 +1524,23 @@ impl CandleIngestionService {
     fn data_root(&self) -> &str {
         &self.data_root
     }
+}
+
+/// 빼기 은퇴 등급(PLAN-v0.3 §3.2).
+pub(crate) const TARGET_REMOVED: &str = "target_removed";
+
+fn is_target_removed(request: &IngestionRequest) -> bool {
+    request
+        .error
+        .as_ref()
+        .is_some_and(|error| error.error_class == TARGET_REMOVED)
+}
+
+/// 은퇴한 요청(U30 기간 초기화·빼기) — 중복 판정에서 빠져 같은 키의 다음 등록이 새 요청이 된다.
+pub(crate) fn is_retired(request: &IngestionRequest) -> bool {
+    request.error.as_ref().is_some_and(|error| {
+        error.error_class == "period_reset_retired" || error.error_class == TARGET_REMOVED
+    })
 }
 
 fn error_dto(
@@ -2475,6 +2560,20 @@ impl RegistrationBody {
     }
 }
 
+/// 입구 판정 거부(수집 대상 아님·휴지통·확인 불가)는 409 와 사유로 돌려준다.
+fn registration_error(error: anyhow::Error) -> (StatusCode, Json<Value>) {
+    match crate::collection_targets::not_collected_reason(&error) {
+        Some(reason) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": error.to_string(), "not_collected": reason})),
+        ),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        ),
+    }
+}
+
 pub async fn registration_handler(
     State(state): State<Arc<EngineState>>,
     Json(body): Json<RegistrationBody>,
@@ -2485,6 +2584,21 @@ pub async fn registration_handler(
         symbol: body.symbol.trim().to_ascii_uppercase(),
         timeframe: normalize_timeframe(&body.timeframe),
     };
+    // PLAN-v0.3 §3.2: 공개 equity 등록은 닫는다 — 종목 추가는 수집 대상 메뉴(운영자)로.
+    // 기간 지정 국장 W/M/Y 등록(U30 기간 초기화 수신, `scripts/u10-prep.py receive`)만
+    // 남기며 그것도 아래 입구 판정을 지난다.
+    if crate::collection_targets::Market::from_equity_asset(&key.asset).is_some()
+        && body.required_start_ts.is_none()
+        && body.required_end_ts.is_none()
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "equity registration is closed; add the symbol in collection targets",
+                "collection_targets": "/api/collection-targets",
+            })),
+        ));
+    }
     body.validate_required_range(&key, &state.data_root, Utc::now())
         .and_then(|()| state
         .candle_ingestion
@@ -2514,12 +2628,7 @@ pub async fn registration_handler(
                 })),
             )
         })
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-        })
+        .map_err(registration_error)
 }
 
 #[derive(Deserialize)]
@@ -2608,12 +2717,7 @@ pub async fn integrity_recollection_handler(
             Some(start),
             Some(end),
         )
-        .map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error": error.to_string()})),
-            )
-        })?;
+        .map_err(registration_error)?;
     let receipt_path = Path::new(&state.data_root)
         .join("diagnostics/candle-store/n1-recollection-imports")
         .join(format!("{request_id}.json"));
@@ -2693,10 +2797,15 @@ pub async fn store_miss_handler(
         )
     })
     .map_err(|error| {
-        (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": error.to_string()})),
-        )
+        let message = error.to_string();
+        match crate::collection_targets::not_collected_in_message(&message) {
+            // 결손 응답의 사유: 수집 대상 아님·휴지통·확인 불가(요청은 만들지 않았다).
+            Some(reason) => (
+                StatusCode::CONFLICT,
+                Json(json!({"status": "not_collected", "reason": reason, "error": message})),
+            ),
+            None => (StatusCode::BAD_REQUEST, Json(json!({"error": message}))),
+        }
     })
 }
 
@@ -4512,6 +4621,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (root, service) = service("mk2-fix1-ingestion");
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let _owner = crate::series_ledger_store::test_owner(&root);
         let state = offline_engine(
             &root,
@@ -4673,6 +4783,7 @@ mod tests {
     #[test]
     fn datepin_registration_range_survives_reopen_and_rejects_conflicting_duplicate() {
         let (root, service) = service("datepin-persistence");
+        crate::collection_targets::test_admit(&root, &["005930", "000660"], &[]);
         let key = IngestionKey { asset: "equity_kr".into(), market: "krx".into(), symbol: "005930".into(), timeframe: "W".into() };
         let start = Some(integrity_date_timestamp("20250106").unwrap());
         let end = Some(integrity_date_timestamp("20261005").unwrap());
@@ -4710,6 +4821,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (root, service) = service("datepin-wire");
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
         state.gateway_internal_url = url;
         let receipt_dir = root.join("candle-ingestion/period-reset/coordinates");
@@ -4798,6 +4910,7 @@ mod tests {
     #[test]
     fn n15_e_queued_window_is_preserved_and_broadening_reassesses_same_revision() {
         let (root, service) = service("n15-e-supply");
+        crate::collection_targets::test_admit(&root, &[], &["NFLX"]);
         let key = IngestionKey {
             asset: "equity_us".into(),
             market: "nas".into(),
@@ -4846,6 +4959,7 @@ mod tests {
     #[tokio::test]
     async fn n15_e_external_canonical_row_releases_queued_veto_on_dispatch() {
         let (root, service) = service("n15-e-external-row");
+        crate::collection_targets::test_admit(&root, &[], &["NFLX"]);
         let key = IngestionKey {
             asset: "equity_us".into(),
             market: "nas".into(),
@@ -5010,6 +5124,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (root, service) = service("k2-f1-retry-cap");
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
         state.gateway_internal_url = url;
         let (id, _) = state.candle_ingestion.register_required(IngestionKey {
@@ -5084,6 +5199,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (root, service) = service("p5f4-label-hold");
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let _owner = crate::series_ledger_store::test_owner(&root);
         let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
         state.gateway_internal_url = url;
@@ -6442,6 +6558,7 @@ mod tests {
     #[test]
     fn integrity_recollection_dispatches_only_inside_the_five_hour_kst_window() {
         let (root, service) = service("integrity-window");
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let (request_id, duplicate) = service
             .register_required(
                 IngestionKey {
@@ -6521,6 +6638,7 @@ mod tests {
     #[test]
     fn asset_round_robin_dispatches_index_behind_128_equities() {
         let (root, service) = service("asset-fairness");
+        crate::collection_targets::test_admit(&root, &(0..128).map(|index| format!("{index:06}")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>(), &[]);
         for index in 0..128 {
             service
                 .register(
@@ -6597,6 +6715,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// PLAN-v0.3 §3.2: 기간 없는 공개 equity 등록은 닫혔고(수집 대상 메뉴로 대체),
+    /// 결손 요청 입구는 거부를 409 와 사유로 돌려준다(요청 없음).
+    #[tokio::test]
+    async fn public_equity_registration_is_closed_and_store_miss_refusal_is_typed() {
+        let (root, service) = service("public-closed");
+        let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
+        for (asset, market, symbol) in [("equity_kr", "krx", "005930"), ("equity_us", "us", "AAPL")] {
+            let body: RegistrationBody = serde_json::from_value(json!({
+                "asset": asset, "market": market, "symbol": symbol, "timeframe": "D",
+            })).unwrap();
+            let (status, _) = registration_handler(State(state.clone()), Json(body)).await.unwrap_err();
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        let miss: StoreMissBody = serde_json::from_value(json!({
+            "key": {"asset": "equity_us", "market": "us", "symbol": "AAPL", "timeframe": "D"},
+        })).unwrap();
+        let (status, Json(body)) = store_miss_handler(State(state.clone()), Json(miss)).await.unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["status"], "not_collected");
+        assert_eq!(body["reason"], "수집 대상 확인 불가", "대상 파일이 없으면 모름 — 허용이 아니다");
+        assert!(state.candle_ingestion.snapshot().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn manifest_registers_all_seed_assets_without_starting() {
         let (root, service) = service("manifest");
@@ -6612,8 +6754,6 @@ mod tests {
                 .map(|request| request.key.asset.as_str())
                 .collect::<BTreeSet<_>>(),
             BTreeSet::from([
-                "equity_kr",
-                "equity_us",
                 "index_kr",
                 "index_us",
                 "derivative_kr",
@@ -6641,6 +6781,7 @@ mod tests {
     #[test]
     fn consumer_store_miss_is_durable_but_never_dispatches_itself() {
         let (root, service) = service("consumer-miss");
+        crate::collection_targets::test_admit(&root, &[], &["BRK.B"]);
         let request = crate::historical_reader::submit_store_miss(
             crate::historical_reader::HistoricalKey {
                 asset: crate::historical_reader::AssetClass::EquityUs,
@@ -6683,6 +6824,7 @@ mod tests {
     #[test]
     fn control_scope_promotes_only_consumer_store_miss_provenance() {
         let (root, service) = service("consumer-scope");
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
         let key = IngestionKey {
             asset: "equity_us".into(),
             market: "us".into(),
@@ -6721,6 +6863,7 @@ mod tests {
     #[test]
     fn completed_request_with_expanded_uncovered_range_legally_requeues() {
         let (root, service) = service("expanded-complete");
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let key = IngestionKey {
             asset: "equity_kr".into(),
             market: "krx".into(),
@@ -8042,6 +8185,7 @@ mod tests {
     #[test]
     fn every_asset_registration_is_idempotent_and_request_sources_stay_distinct() {
         let (root, service) = service("registrations");
+        crate::collection_targets::test_admit(&root, &["005930"], &["AAPL", "MSFT"]);
         let fixtures = [
             ("equity_kr", "krx", "005930", "D"),
             ("equity_us", "us", "AAPL", "D"),

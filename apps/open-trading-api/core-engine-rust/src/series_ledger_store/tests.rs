@@ -1363,6 +1363,7 @@ fn m2_caller_three_coverage_consumers_use_current_admission() {
     )
     .unwrap();
     drop(permit);
+    crate::collection_targets::test_admit(root, &[], &["AAPL"]);
     let service = crate::candle_ingestion::CandleIngestionService::open(root).unwrap();
     service
         .register_required(

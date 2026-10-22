@@ -6,12 +6,17 @@ package handlers
 // main.go) 변경을 한 줄씩으로 줄인다.
 //
 // - GET    /api/collection-targets/{kr|us}                 조회(인증 없음, 읽기 전용)
+// - GET    /api/collection-targets/{kr|us}/progress        종목별 진행(C2, 인증 없음)
 // - PUT    /api/collection-targets/{kr|us}/mode            {mode:"all"|"list"}
 // - POST   /api/collection-targets/{kr|us}/symbols         {codes:[...]}
 // - DELETE /api/collection-targets/{kr|us}/symbols/{code}  빼기
 //
 // 변경 본문은 운영자 공통 형식(scope·idempotency_key·challenge_id)에 위 값을 더한다.
-// 범위: mode·추가 = {asset:"equity_<market>"}, 빼기 = {symbol:"<MARKET>:<CODE>"}.
+// 범위는 값까지 묶는다(C2 — 같은 챌린지로 다른 값을 보낼 수 없게):
+//   - mode = {request_id:"targets1:" + sha256hex("collection_targets_mode|<market>|<mode>")}
+//   - 추가 = {request_id:"targets1:" + sha256hex("collection_targets_add|<market>|<CODE1>,<CODE2>,...")}
+//     (각 코드는 앞뒤 공백 제거·대문자, 보낸 순서 그대로; 코드에는 쉼표가 올 수 없다)
+//   - 빼기 = {symbol:"<MARKET>:<CODE>"}
 
 import (
 	"bytes"
@@ -57,6 +62,13 @@ func RegisterCollectionTargets(g fiber.Router, d *Deps) {
 		}
 		return proxyToRust(c, d, fiber.MethodGet, "/api/collection-targets/"+market)
 	})
+	g.Get("/:market/progress", func(c *fiber.Ctx) error {
+		market, ok := collectionTargetsMarket(c)
+		if !ok {
+			return nil
+		}
+		return proxyToRust(c, d, fiber.MethodGet, "/api/collection-targets/"+market+"/progress")
+	})
 	g.Put("/:market/mode", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsModeClass))
 	g.Post("/:market/symbols", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsAddClass))
 	g.Delete("/:market/symbols/:code", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsRemoveClass))
@@ -71,6 +83,11 @@ func collectionTargetsMarket(c *fiber.Ctx) (string, bool) {
 	return market, true
 }
 
+// collectionTargetsValueScope binds a mode/add challenge to the exact values.
+func collectionTargetsValueScope(operationClass, market, value string) OperatorScope {
+	return OperatorScope{RequestID: "targets1:" + digestString(operationClass+"|"+market+"|"+value)}
+}
+
 func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		market, ok := collectionTargetsMarket(c)
@@ -81,7 +98,7 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 		if err := c.BodyParser(&body); err != nil {
 			return operatorError(c, fiber.StatusBadRequest, "invalid_targets_request", "validation", "collection targets request is invalid", false)
 		}
-		expected := OperatorScope{Asset: "equity_" + market}
+		var expected OperatorScope
 		path := "/api/collection-targets/" + market
 		var upstream any
 		switch operationClass {
@@ -90,14 +107,24 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 			if mode != "all" && mode != "list" {
 				return operatorError(c, fiber.StatusBadRequest, "invalid_targets_mode", "validation", "mode must be all or list", false)
 			}
+			expected = collectionTargetsValueScope(operationClass, market, mode)
 			path += "/mode"
 			upstream = fiber.Map{"mode": mode}
 		case collectionTargetsAddClass:
 			if len(body.Codes) == 0 {
 				return operatorError(c, fiber.StatusBadRequest, "invalid_targets_codes", "validation", "codes must not be empty", false)
 			}
+			codes := make([]string, 0, len(body.Codes))
+			for _, raw := range body.Codes {
+				code := strings.ToUpper(strings.TrimSpace(raw))
+				if code == "" || len(code) > 16 || !operatorSafePart.MatchString(code) {
+					return operatorError(c, fiber.StatusBadRequest, "invalid_targets_codes", "validation", "symbol code is invalid", false)
+				}
+				codes = append(codes, code)
+			}
+			expected = collectionTargetsValueScope(operationClass, market, strings.Join(codes, ","))
 			path += "/symbols"
-			upstream = fiber.Map{"codes": body.Codes}
+			upstream = fiber.Map{"codes": codes}
 		default:
 			code := strings.ToUpper(strings.TrimSpace(c.Params("code")))
 			if code == "" || len(code) > 16 || !operatorSafePart.MatchString(code) {

@@ -42,16 +42,23 @@ func TestCollectionTargetsMutationsRequireOperatorChallenge(t *testing.T) {
 		t.Fatalf("unauthenticated add status=%d calls=%d", unauthenticated.StatusCode, calls.Load())
 	}
 
-	add := OperatorBinding{OperationClass: collectionTargetsAddClass, Scope: OperatorScope{Asset: "equity_us"}, IdempotencyKey: "targets-add-001"}
+	add := OperatorBinding{OperationClass: collectionTargetsAddClass, Scope: collectionTargetsValueScope(collectionTargetsAddClass, "us", "AAPL"), IdempotencyKey: "targets-add-001"}
 	wrongScope, _ := operatorJSONRequest(t, app, http.MethodPost, "/api/collection-targets/us/symbols", collectionTargetsBody{
-		Scope: OperatorScope{Asset: "equity_kr"}, IdempotencyKey: add.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, add, ""), Codes: []string{"AAPL"},
+		Scope: OperatorScope{Asset: "equity_us"}, IdempotencyKey: add.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, add, ""), Codes: []string{"AAPL"},
 	}, "")
 	if wrongScope.StatusCode != http.StatusBadRequest || calls.Load() != 0 {
 		t.Fatalf("scope mismatch status=%d calls=%d", wrongScope.StatusCode, calls.Load())
 	}
+	// 챌린지가 값을 묶는다: AAPL 로 받은 범위로 다른 코드를 보낼 수 없다.
+	wrongValue, _ := operatorJSONRequest(t, app, http.MethodPost, "/api/collection-targets/us/symbols", collectionTargetsBody{
+		Scope: add.Scope, IdempotencyKey: add.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, add, ""), Codes: []string{"MSFT"},
+	}, "")
+	if wrongValue.StatusCode != http.StatusBadRequest || calls.Load() != 0 {
+		t.Fatalf("value mismatch status=%d calls=%d", wrongValue.StatusCode, calls.Load())
+	}
 
 	response, result := operatorJSONRequest(t, app, http.MethodPost, "/api/collection-targets/us/symbols", collectionTargetsBody{
-		Scope: add.Scope, IdempotencyKey: add.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, add, ""), Codes: []string{"AAPL"},
+		Scope: add.Scope, IdempotencyKey: add.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, add, ""), Codes: []string{" aapl"},
 	}, "")
 	if response.StatusCode != http.StatusOK || result["request_id"] == nil || calls.Load() != 1 {
 		t.Fatalf("add status=%d result=%#v calls=%d", response.StatusCode, result, calls.Load())
@@ -65,7 +72,7 @@ func TestCollectionTargetsMutationsRequireOperatorChallenge(t *testing.T) {
 		t.Fatalf("remove status=%d calls=%d", response.StatusCode, calls.Load())
 	}
 	var addBody map[string]any
-	if err := json.Unmarshal([]byte(strings.SplitN(seen[0], " ", 3)[2]), &addBody); err != nil || len(addBody) != 1 {
+	if err := json.Unmarshal([]byte(strings.SplitN(seen[0], " ", 3)[2]), &addBody); err != nil || len(addBody) != 1 || len(addBody["codes"].([]any)) != 1 || addBody["codes"].([]any)[0] != "AAPL" {
 		t.Fatalf("core must receive only the codes: %q", seen[0])
 	}
 	if !strings.HasPrefix(seen[0], "POST /api/collection-targets/us/symbols ") || seen[1] != "DELETE /api/collection-targets/us/symbols/AAPL " {

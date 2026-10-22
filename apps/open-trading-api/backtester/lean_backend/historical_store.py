@@ -50,13 +50,16 @@ class CandleStoreRangeError(CandleStoreError):
     start_date: date
     end_date: date
     request_id: str | None = None
+    # 코어 입구 판정이 결손 요청을 만들지 않은 사유(수집 대상 아님·휴지통·확인 불가).
+    not_collected: str | None = None
 
     def __str__(self) -> str:
         request = f"; backfill={self.request_id}" if self.request_id else ""
+        refused = f"; not_collected={self.not_collected}" if self.not_collected else ""
         return (
             f"candle-store range insufficient for "
             f"{self.asset}:{self.market}:{self.symbol}:{self.timeframe} "
-            f"({self.start_date}..{self.end_date}){request}"
+            f"({self.start_date}..{self.end_date}){request}{refused}"
         )
 
 
@@ -311,6 +314,7 @@ class HistoricalCandleStore:
         end_clock = time.min if timeframe in DAILY_TIMEFRAMES else time.max
         end = datetime.combine(end_date, end_clock, zone)
         request_id: str | None = None
+        not_collected: str | None = None
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -329,6 +333,10 @@ class HistoricalCandleStore:
                         "required_end_ts": int(end.timestamp()),
                     },
                 )
+            if response.status_code == 409:
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("status") == "not_collected":
+                    not_collected = str(payload.get("reason") or "") or None
             response.raise_for_status()
             payload = response.json()
             request = payload.get("request") if isinstance(payload, dict) else None
@@ -347,4 +355,5 @@ class HistoricalCandleStore:
             start_date=start_date,
             end_date=end_date,
             request_id=request_id,
+            not_collected=not_collected,
         )
