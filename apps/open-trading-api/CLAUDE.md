@@ -1,6 +1,6 @@
 # open-trading-api 작업 메모
 
-이 파일은 `apps/open-trading-api/` 하위에서 작업할 때 보는 짧은 안내입니다. 전역 규칙은 루트 [AGENTS.md](/home/better0101/projects/mytradingdesk/AGENTS.md)를 따르고, 서비스 구조는 [PROJECT_STRUCTURE_AND_SERVICES.md](/home/better0101/projects/mytradingdesk/PROJECT_STRUCTURE_AND_SERVICES.md)를 먼저 확인합니다.
+이 파일은 `apps/open-trading-api/` 하위에서 작업할 때 보는 짧은 안내입니다. 전역 규칙은 루트 [AGENTS.md](../../AGENTS.md)를 따르고, 서비스 구조는 [PROJECT_STRUCTURE_AND_SERVICES.md](../../PROJECT_STRUCTURE_AND_SERVICES.md)를 먼저 확인합니다.
 
 ## 현재 런타임 경계
 
@@ -13,10 +13,10 @@
 
 ## 자주 확인할 문서
 
-- 운영 문서 인덱스: [docs/open-trading-api/README.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/README.md)
-- 3001 백테스터 구조: [docs/open-trading-api/lean-backtester-architecture.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/lean-backtester-architecture.md)
-- 런타임 저장소와 Docker 볼륨: [docs/open-trading-api/runtime-architecture-and-storage.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/runtime-architecture-and-storage.md)
-- watch-bot 동작: [docs/open-trading-api/auto-trading-watch-bot-behavior.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/auto-trading-watch-bot-behavior.md)
+- 운영 문서 인덱스: [docs/open-trading-api/README.md](../../docs/open-trading-api/README.md)
+- 3001 백테스터 구조: [docs/open-trading-api/lean-backtester-architecture.md](../../docs/open-trading-api/lean-backtester-architecture.md)
+- 런타임 저장소와 Docker 볼륨: [docs/open-trading-api/runtime-architecture-and-storage.md](../../docs/open-trading-api/runtime-architecture-and-storage.md)
+- watch-bot 동작: [docs/open-trading-api/auto-trading-watch-bot-behavior.md](../../docs/open-trading-api/auto-trading-watch-bot-behavior.md)
 
 ## 주의
 

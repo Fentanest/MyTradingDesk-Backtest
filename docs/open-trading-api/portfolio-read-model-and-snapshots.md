@@ -40,7 +40,7 @@ broker 원문 오류는 필드 자체가 없다. `public-performance`의 기존 
 
 web-gateway의 LAN 주소로 접속한 브라우저에도 같은 무토큰 읽기 계약이 적용된다.
 Gateway CORS는 credential 없이 `Allow-Origin: *`이며 bearer를 요구하지 않는다.
-따라서 이 DTO는 LAN 공개 정보로 취급해야 한다. API Gateway의 `2997`은
+따라서 이 DTO는 LAN 공개 정보로 취급해야 한다. API Gateway의 `2997`(호스트 게시 `3097`)은
 `127.0.0.1`에만 bind하고 외부/LAN 진입점은 web-gateway 하나로 유지한다.
 
 ## 계좌 식별과 저장 경계

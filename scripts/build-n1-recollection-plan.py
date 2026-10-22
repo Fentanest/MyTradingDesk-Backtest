@@ -30,7 +30,9 @@ MISSING_STATES = frozenset({*RECOLLECTABLE_STATES, "terminal"})
 PROVIDERS = {
     "equity_kr": "kis:FHKST03010100,FHKST03010230",
     "equity_us": "ls:g3204,g3203",
-    "index_kr": "ls:t8429,t8409",
+    # 현행 원천표(2026-10-22): 국장=한투, 미장=LS. 아래 값은 코어 candle_ingestion.rs provider_for 와 같다.
+    # bond_yield_indicator(토스)는 코어 표에 남아 있으나 발송 대상이 아니다(_owner 가 blocked 로 분류).
+    "index_kr": "kis:FHKUP03500100,FHKUP03500200",
     "index_us": "ls:t3518",
     "derivative_kr": "ls:t9943,t8465,t8466",
     "derivative_overseas": "ls:o3103,o3108",
@@ -98,7 +100,9 @@ def _owner(asset: str, timeframe: str, provider: str, has_terminal: bool) -> str
         return "terminal_evidence_only"
     if asset == "equity_us" and timeframe == "D":
         return "f_us_daily_prefilter"
-    if not provider.startswith("ls:") and not (asset == "equity_kr" and provider == PROVIDERS["equity_kr"]):
+    if not provider.startswith("ls:") and not (
+        asset in {"equity_kr", "index_kr"} and provider == PROVIDERS[asset]
+    ):
         return "blocked_non_ls_provider"
     return "b_ls_recollection"
 

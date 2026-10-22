@@ -8,7 +8,7 @@ import (
 )
 
 // TestLiveBusSmoke is an env-gated smoke test against the real Redis bus.
-// Run: MD_SMOKE_REDIS=redis://localhost:6379 go test ./marketdata -run TestLiveBusSmoke -v
+// Run: MD_SMOKE_REDIS=redis://localhost:6380 go test ./marketdata -run TestLiveBusSmoke -v
 func TestLiveBusSmoke(t *testing.T) {
 	url := os.Getenv("MD_SMOKE_REDIS")
 	if url == "" {

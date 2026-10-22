@@ -1,7 +1,7 @@
 """미장 백필 상태 렌더러. us-backfill-status.sh 가 stdin 으로 status JSON 을 준다."""
 import sys, json, os
 
-engine = os.environ.get("ENGINE", "http://127.0.0.1:2998")
+engine = os.environ.get("ENGINE", f"http://127.0.0.1:{os.environ.get('CORE_ENGINE_PORT', '3098')}")
 try:
     d = json.load(sys.stdin)
 except Exception:

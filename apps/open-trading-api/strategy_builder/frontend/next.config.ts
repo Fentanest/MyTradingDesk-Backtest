@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const apiProxyTarget =
-  process.env.API_GATEWAY_PROXY_TARGET || "http://127.0.0.1:2997";
+  process.env.API_GATEWAY_PROXY_TARGET || "http://127.0.0.1:3097";
 
 /**
  * 단일 포트(web-gateway) 아래 `/builder`, `/trading` 처럼 경로로 갈라 서빙한다.

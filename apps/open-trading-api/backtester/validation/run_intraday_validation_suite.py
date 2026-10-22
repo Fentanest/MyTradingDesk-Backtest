@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +37,7 @@ import validation.run_intraday_smoke_manifest as backtest_runner  # type: ignore
 import validation.summarize_intraday_smoke_results as summary_runner  # type: ignore
 
 
-DEFAULT_BASE_URL = "http://127.0.0.1:2997"
+DEFAULT_BASE_URL = f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"
 DEFAULT_REPORTS_DIR = BACKTESTER_ROOT / "validation" / "reports"
 
 

@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const DEFAULT_BASE_URL = "http://127.0.0.1:2997";
+const DEFAULT_BASE_URL = `http://127.0.0.1:${process.env.API_GATEWAY_PORT || "3097"}`;
 const EXPECTED_CATEGORY_COUNTS = {
   domestic_stock: 25,
   domestic_futureoption: 20,

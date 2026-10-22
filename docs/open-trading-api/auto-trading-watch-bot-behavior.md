@@ -22,15 +22,15 @@
 
 관련 핵심 코드:
 
-- Go 게이트웨이 자동매매 라우트: [apps/open-trading-api/api-gateway-go/handlers/auto_trading.go](/home/better0101/projects/mytradingdesk/apps/open-trading-api/api-gateway-go/handlers/auto_trading.go)
-- Rust 워치 봇 런타임: [apps/open-trading-api/core-engine-rust/src/watch_bot.rs](/home/better0101/projects/mytradingdesk/apps/open-trading-api/core-engine-rust/src/watch_bot.rs)
-- 라이브 체결 소스: [apps/open-trading-api/core-engine-rust/src/watch_bot/fill_runtime.rs](/home/better0101/projects/mytradingdesk/apps/open-trading-api/core-engine-rust/src/watch_bot/fill_runtime.rs)
-- Rust 라우트 등록: [apps/open-trading-api/core-engine-rust/src/main.rs](/home/better0101/projects/mytradingdesk/apps/open-trading-api/core-engine-rust/src/main.rs)
-- 공통 작업공간: [apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotWorkspacePage.tsx](/home/better0101/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotWorkspacePage.tsx)
-- 작업 상세: [apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobPage.tsx](/home/better0101/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobPage.tsx)
-- 종목 상세: [apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotStockPage.tsx](/home/better0101/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotStockPage.tsx)
-- 공통 작업 편집 폼: [apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobForm.tsx](/home/better0101/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobForm.tsx)
-- 성과 분석 패널: [apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotAnalyticsPanel.tsx](/home/better0101/projects/mytradingdesk/apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotAnalyticsPanel.tsx)
+- Go 게이트웨이 자동매매 라우트: `apps/open-trading-api/api-gateway-go/handlers/auto_trading.go` (WTS 저장소 파일, 이 저장소에 없음)
+- Rust 워치 봇 런타임: `apps/open-trading-api/core-engine-rust/src/watch_bot.rs` (WTS 저장소 파일, 이 저장소에 없음)
+- 라이브 체결 소스: `apps/open-trading-api/core-engine-rust/src/watch_bot/fill_runtime.rs` (WTS 저장소 파일, 이 저장소에 없음)
+- Rust 라우트 등록: [apps/open-trading-api/core-engine-rust/src/main.rs](../../apps/open-trading-api/core-engine-rust/src/main.rs)
+- 공통 작업공간: `apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotWorkspacePage.tsx` (WTS 저장소 파일, 이 저장소에 없음)
+- 작업 상세: `apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobPage.tsx` (WTS 저장소 파일, 이 저장소에 없음)
+- 종목 상세: `apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotStockPage.tsx` (WTS 저장소 파일, 이 저장소에 없음)
+- 공통 작업 편집 폼: `apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotJobForm.tsx` (WTS 저장소 파일, 이 저장소에 없음)
+- 성과 분석 패널: `apps/open-trading-api/strategy_builder/frontend/src/components/board/watch-bot/WatchBotAnalyticsPanel.tsx` (WTS 저장소 파일, 이 저장소에 없음)
 
 ## 한 줄 결론
 
@@ -513,7 +513,7 @@ BUY 신호가 나왔을 때 봇은:
 
 `signal_timeframe=minute`일 때 기존 전략이 어떤 의미로 적용되는지는 별도 문서에 정리했습니다.
 
-- [watch-bot-minute-timeframe-strategy.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/watch-bot-minute-timeframe-strategy.md)
+- [watch-bot-minute-timeframe-strategy.md](watch-bot-minute-timeframe-strategy.md)
 
 ## 대시보드에서 볼 수 있는 것
 

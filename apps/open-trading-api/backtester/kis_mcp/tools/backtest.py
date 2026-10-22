@@ -178,7 +178,7 @@ _BACKTEST_SEMAPHORE = asyncio.Semaphore(3)
 def _api_base_url() -> str:
     return os.environ.get(
         "TRADING_API_GATEWAY_URL",
-        os.environ.get("KIS_API_BASE_URL", "http://127.0.0.1:2997"),
+        os.environ.get("KIS_API_BASE_URL", f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"),
     ).rstrip("/")
 
 
