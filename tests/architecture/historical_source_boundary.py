@@ -375,11 +375,6 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "M1-B memory measurement owner (Codx)",
         "archive-only synthetic proof/WAL workload in a network-isolated child; no broker transport",
     ),
-    "apps/open-trading-api/backtester/kis_backtest/providers/kis/constants.py": (
-        "broker_explorer",
-        "disabled KIS data-provider owner",
-        "compatibility constants; KISDataProvider fails closed before transport",
-    ),
 }
 
 # N2 immutable probe evidence. Exact files only: new fixtures must be reviewed,

@@ -55,8 +55,6 @@ EXCEPTIONS = {
     "excluded_library": ("Backtester library code never wired to a runtime sender; attaching it needs new gate intake", [
         BASE + "backtester/kis_backtest/client.py",
         BASE + "backtester/kis_backtest/providers/base.py",
-        BASE + "backtester/kis_backtest/providers/kis/brokerage.py",
-        BASE + "backtester/kis_backtest/providers/kis/constants.py",
     ]),
     "excluded_sample": ("Vendored KIS examples and legacy samples (N18 §3-5 direct sample exclusion)", [
         BASE + "examples_llm/domestic_stock/order_cash/order_cash.py",

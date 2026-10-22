@@ -94,7 +94,7 @@ def test_core_candle_startup_has_zero_wts_entries():
 def test_gateway_registers_only_fixed_candle_backtest_surface():
     main = source("api-gateway-go/main.go").split("func main() {", 1)[1].split("\nfunc gatewayCORS", 1)[0]
     assert re.findall(r'handlers\.(Register\w+)\(', main) == [
-        "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterAuth", "RegisterStrategies",
+        "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterStrategies",
         "RegisterFiles", "RegisterSymbols", "RegisterSymbolMasterCollections", "RegisterBacktest", "RegisterWorkspaceState",
         "RegisterCandleIngestionPublic", "RegisterCollectionTargets", "RegisterSystem", "RegisterSystemOps",
         "RegisterCandleIngestion",

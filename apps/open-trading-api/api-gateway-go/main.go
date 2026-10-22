@@ -91,7 +91,6 @@ func main() {
 
 	api := app.Group("/api")
 	handlers.RegisterMarketCalendarQuery(api, deps)
-	handlers.RegisterAuth(api.Group("/auth"), deps)
 	handlers.RegisterStrategies(api.Group("/strategies"), deps)
 	handlers.RegisterFiles(api.Group("/files"), deps)
 	handlers.RegisterSymbols(api.Group("/symbols"), deps)
