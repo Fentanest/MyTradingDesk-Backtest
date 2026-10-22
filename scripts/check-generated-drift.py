@@ -30,7 +30,6 @@ DEFAULT_OPENAPI_OUTPUT = OPEN_API_ROOT / "docs/openapi.yaml"
 EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/contracts/generated/intraday-evidence-policy-v1.json",
     "apps/open-trading-api/core-engine-rust/src/generated_intraday_bundle.rs",
-    "apps/open-trading-api/api-gateway-go/intraday/generated_bundle.go",
 
     "apps/open-trading-api/tr_registry.json",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/api/client-core.ts",
@@ -230,14 +229,13 @@ def collect_actual_outputs() -> set[str]:
         OPEN_API_ROOT / "tr_registry.json",
         OPEN_API_ROOT / "contracts/generated/intraday-evidence-policy-v1.json",
         OPEN_API_ROOT / "core-engine-rust/src/generated_intraday_bundle.rs",
-        OPEN_API_ROOT / "api-gateway-go/intraday/generated_bundle.go",
 
     )
     for path in single_outputs:
         if path.is_file():
             actual.add(path.relative_to(REPO_ROOT).as_posix())
 
-    for directory, pattern in (("contracts/generated","intraday-evidence-*"),("core-engine-rust/src","generated_intraday*"),("api-gateway-go/intraday","generated_*")):
+    for directory, pattern in (("contracts/generated","intraday-evidence-*"),("core-engine-rust/src","generated_intraday*")):
         for path in (OPEN_API_ROOT/directory).glob(pattern):
             if path.is_file(): actual.add(path.relative_to(REPO_ROOT).as_posix())
 

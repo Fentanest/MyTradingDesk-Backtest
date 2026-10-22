@@ -24,6 +24,18 @@
       "expected": {"code": "invalid_request", "message": "invalid payload", "details": {"status": "error", "message": "invalid payload"}}
     },
     {
+      "service": "api-gateway",
+      "status": 409,
+      "legacy": {"error": {"code": "operation_outcome_unknown", "category": "idempotency", "message": "a prior durable intent has no recorded result", "resumable": true}, "request_id": "req-1"},
+      "expected": {"code": "conflict", "message": "Conflict", "details": {"error": {"code": "operation_outcome_unknown", "category": "idempotency", "message": "a prior durable intent has no recorded result", "resumable": true}, "request_id": "req-1"}}
+    },
+    {
+      "service": "core-engine",
+      "status": 500,
+      "legacy": {"error": "receipt serialization failed"},
+      "expected": {"code": "internal_error", "message": "receipt serialization failed", "details": {"error": "receipt serialization failed"}}
+    },
+    {
       "service": "core-engine",
       "status": 404,
       "legacy": {"success": false, "message": "completed job not found"},

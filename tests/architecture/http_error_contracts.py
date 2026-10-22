@@ -36,7 +36,7 @@ def test_error_code_mapping_and_service_fixtures_are_complete() -> None:
         "lean-backtester",
         "ls-coordinator",
     }
-    assert {400, 404, 422} <= {item["status"] for item in fixtures}
+    assert {400, 404, 409, 422, 500} <= {item["status"] for item in fixtures}
     for fixture in fixtures:
         assert set(fixture["expected"]) == {"code", "message", "details"}
         assert fixture["expected"]["message"].strip()

@@ -18,13 +18,12 @@ LOG = Path(sys.argv[1]) if len(sys.argv)>1 else Path('/tmp/todo-execution-202609
 PREFIX = LOG/('n160a-preparation'+('-'+sys.argv[2] if len(sys.argv)>2 else ''))
 TARGET = Path(os.environ.get('N160A_CARGO_TARGET',str(LOG/'n160a-preparation-cargo-target')))
 RUST = 'apps/open-trading-api/tools/n160a-preparation/rust/Cargo.toml'
-GO = ['go','-C','apps/open-trading-api/api-gateway-go','test','./intraday','-count=1','-v']
-ENV = {**os.environ,'N160A_CONTRACTS':str(CONTRACTS),'GOPROXY':'off','GOSUMDB':'off','CARGO_NET_OFFLINE':'true','CARGO_TARGET_DIR':str(TARGET),'CARGO_BUILD_JOBS':'2'}
+ENV = {**os.environ,'N160A_CONTRACTS':str(CONTRACTS),'CARGO_NET_OFFLINE':'true','CARGO_TARGET_DIR':str(TARGET),'CARGO_BUILD_JOBS':'2'}
 records=[]
 def run(name,args,extra=None):
     env={**ENV,**(extra or {})};log=Path(str(PREFIX)+'-'+name+'.log')
     with log.open('w') as out:
-        out.write(json.dumps(dict(cwd=str(ROOT),argv=args,environment={k:env[k]for k in ['TZ','N160A_CONTRACTS','N160A_OUTPUT','N160A_INCOMING','GOPROXY','GOSUMDB','CARGO_NET_OFFLINE','CARGO_TARGET_DIR','CARGO_BUILD_JOBS']if k in env}))+'\n');out.flush()
+        out.write(json.dumps(dict(cwd=str(ROOT),argv=args,environment={k:env[k]for k in ['TZ','N160A_CONTRACTS','N160A_OUTPUT','N160A_INCOMING','CARGO_NET_OFFLINE','CARGO_TARGET_DIR','CARGO_BUILD_JOBS']if k in env}))+'\n');out.flush()
         result=subprocess.run(args,cwd=ROOT,env=env,stdout=out,stderr=subprocess.STDOUT)
     Path(str(PREFIX)+'-'+name+'.exit').write_text(str(result.returncode)+'\n')
     records.append(dict(name=name,exit=result.returncode,log=str(log)))
@@ -46,33 +45,31 @@ assert selected>0
 Path(str(PREFIX)+'-schema.json').write_text(json.dumps(dict(selected=selected,passed=selected,failed=0,skipped=0,schema_sha256=hashlib.sha256((CONTRACTS/'intraday-evidence-v1.schema.json').read_bytes()).hexdigest()),indent=2)+'\n')
 run('rust-test',['cargo','test','--offline','--locked','--manifest-path',RUST,'--','--nocapture'],{'TZ':'UTC'})
 run('rust-build',['cargo','build','--offline','--locked','--manifest-path',RUST])
-run('go-race',GO+['-race'],{'TZ':'UTC'})
 baseline=None
 count=len(manifest['cases'])
 for tag,tz in [('utc','UTC'),('kst','Asia/Seoul'),('et','America/New_York'),('utc14','Pacific/Kiritimati')]:
     outputs={}
-    for lang in ['rust','go']:
+    for lang in ['rust']:
         out=str(PREFIX)+f'-{lang}-{tag}.json';outputs[lang]=out
-        args=[str(TARGET/'debug/n160a-preparation'),str(CONTRACTS),out]if lang=='rust' else GO
+        args=[str(TARGET/'debug/n160a-preparation'),str(CONTRACTS),out]
         run(lang+'-'+tag,args,{'TZ':tz,'N160A_OUTPUT':out})
     values={lang:json.loads(Path(p).read_text())for lang,p in outputs.items()}
     # Projection is not used to persist unknown numeric values. Raw wire is the
     # roundtrip authority (including future integer literals beyond JS precision).
     cleaned={lang:{k:{f:v for f,v in row.items()if f!='evidence'}for k,row in value.items()}for lang,value in values.items()}
     assert len(cleaned['rust'])==count
-    assert cleaned['rust']==cleaned['go'],f'language parity {tag}'
     if baseline is None:baseline=cleaned['rust']
     else:assert baseline==cleaned['rust'],f'TZ changed values: {tz}'
     if tag=='utc':
         previous=outputs['rust']
-        for lang in ['go','rust']:
+        for lang in ['rust']:
             out=str(PREFIX)+f'-roundtrip-{lang}.json'
-            args=[str(TARGET/'debug/n160a-preparation'),str(CONTRACTS),out,previous]if lang=='rust' else GO
+            args=[str(TARGET/'debug/n160a-preparation'),str(CONTRACTS),out,previous]
             run('roundtrip-'+lang,args,{'TZ':tz,'N160A_OUTPUT':out,'N160A_INCOMING':previous})
             replay=json.loads(Path(out).read_text())
             for name,row in baseline.items():
                 if row.get('wire_json') is not None:
                     assert {k:v for k,v in replay[name].items()if k!='evidence'}==row,(lang,name)
             previous=out
-Path(str(PREFIX)+'-results.json').write_text(json.dumps(dict(golden_cases=count,schema_cases=selected,language_case_runs_per_timezone=count,languages=2,timezones=4,tz_parity=True,cross_language_edges=['Rust→Go','Go→Rust'],raw_roundtrip=True,records=records,production_connected=False),indent=2)+'\n')
-print('PASS',count,'goldens x 2 languages x 4 TZ; 2 actual cross-language roundtrip edges',flush=True)
+Path(str(PREFIX)+'-results.json').write_text(json.dumps(dict(golden_cases=count,schema_cases=selected,language_case_runs_per_timezone=count,languages=1,timezones=4,tz_parity=True,raw_roundtrip=True,records=records,production_connected=False),indent=2)+'\n')
+print('PASS',count,'goldens x Rust x 4 TZ; raw roundtrip',flush=True)

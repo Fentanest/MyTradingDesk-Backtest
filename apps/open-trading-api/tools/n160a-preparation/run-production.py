@@ -13,9 +13,9 @@ p=argparse.ArgumentParser();p.add_argument('--list',action='store_true');p.add_a
 man=json.loads((FIX/'production-manifest.json').read_bytes());assert [c['id']for c in man['cases']]==IDS,'fixture selection differs'
 for c in man['cases']:
  raw=(FIX/c['path']).read_bytes();assert hashlib.sha256(raw).hexdigest()==c['sha256'],c['id'];assert json.loads(raw)['id']==c['id']
-if a.list:print(json.dumps({'selected':len(IDS),'ids':IDS,'rust_filter':'n160a_production_','go_filter':'TestN160aProduction|TestN160aBinding'}));raise SystemExit(0)
+if a.list:print(json.dumps({'selected':len(IDS),'ids':IDS,'rust_filter':'n160a_production_'}));raise SystemExit(0)
 out=a.out or Path(tempfile.mkdtemp(prefix='n160a-production-run-'));out.mkdir(parents=True,exist_ok=True)
-env={**os.environ,'GOPROXY':'off','GOSUMDB':'off','CARGO_NET_OFFLINE':'true','CARGO_BUILD_JOBS':'2'}
+env={**os.environ,'CARGO_NET_OFFLINE':'true','CARGO_BUILD_JOBS':'2'}
 env.setdefault('CARGO_TARGET_DIR','/tmp/todo-execution-20260909/n160a-production-cargo-target')
 records=[]
 def run(name,args,cwd,kind):
@@ -26,12 +26,9 @@ def run(name,args,cwd,kind):
  text=log.read_text();assert result.returncode==0,f'{name} failed exit={result.returncode}: {log}'
  if kind=='rust':
   m=re.search(r'test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored',text);assert m and int(m[1])>0 and (m.group(2),m.group(3))==('0','0'),text;count=int(m[1])
- elif kind=='go':
-  count=len(re.findall(r'^--- PASS:',text,re.M));assert count>0 and '[no tests to run]'not in text and '--- FAIL:'not in text and '--- SKIP:'not in text,text
  else:count=4;assert 'selected=4 passed=4 failed=0 skipped=0'in text,text
  records.append({'name':name,'exit':0,'selected_tests':count,'log':str(log),'sha256':hashlib.sha256(log.read_bytes()).hexdigest()});print(name,'PASS selected',count,flush=True)
 run('rust',['cargo','test','--offline','--locked','n160a_production_','--','--nocapture'],BASE/'core-engine-rust','rust')
-run('go',['go','test','-race','./intraday','./handlers','-run','TestN160aProduction|TestN160aBinding','-count=1','-v'],BASE/'api-gateway-go','go')
 run('bundle',['python3',str(BASE/'tools/n160a-preparation/test_production_bundle.py')],ROOT,'bundle')
 (out/'result.json').write_text(json.dumps({'fixture_selected':38,'fixture_ids':IDS,'TZ':env.get('TZ'),'records':records,'passed':True,'skipped':0},indent=2)+'\n')
 print('selected_fixtures=38 failed=0 skipped=0 logs='+str(out))

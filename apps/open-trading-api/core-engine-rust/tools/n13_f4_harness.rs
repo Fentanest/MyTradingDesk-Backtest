@@ -19,7 +19,23 @@ mod calendar_contract {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts")
     }
 }
+// Test-profile compilation of the shared sources also needs these two helpers.
+#[allow(dead_code)]
+mod util {
+    pub fn kst_offset() -> chrono::FixedOffset {
+        chrono::FixedOffset::east_opt(9 * 3600).expect("KST fixed offset must be valid")
+    }
+}
 mod candle_wal {
+    #[allow(dead_code)]
+    pub fn tx_id() -> String {
+        format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos())
+        )
+    }
+
     pub(crate) fn commit_generation(_directory: &std::path::Path) -> u64 {
         0
     }

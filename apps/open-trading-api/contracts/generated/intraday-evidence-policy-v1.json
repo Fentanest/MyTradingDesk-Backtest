@@ -1,6 +1,6 @@
 {
   "domain": "intraday-policy.v1",
-  "policy": "babb0ec368fe6a90c0c9e0977e9ff59171966633847725745f7740443e92de1f",
+  "policy": "ba9b1bfb7eb0ffa565184d162dcb309217996c9c8a9c11400def83ff8446980e",
   "inputs": [
     [
       "contracts/intraday-evidence-v1.schema.json",
@@ -19,36 +19,20 @@
       "393aa74ecf3b1ff4e16ec517267a5734b1ce275547506b8bf1b60b5f8b4e7712"
     ],
     [
-      "api-gateway-go/intraday/evidence.go",
-      "f2bb66f3a0c76608bc7d0cd6879454a61ff635929d82bad506dd5f0d221f9c89"
-    ],
-    [
-      "api-gateway-go/intraday/wire.go",
-      "435517cdf69351bc0cc69f3cec56914e1b4d27488afd965bf6086988b40c529b"
-    ],
-    [
       "core-engine-rust/src/intraday_generation.rs",
       "8298c02253599a341c268e8e55051b58deefb6fbeb0f227abe9bf657328ea3ee"
-    ],
-    [
-      "api-gateway-go/intraday/generation.go",
-      "636152b9d71eb9b79c2c1ceb111a30782673978193af881dbc77398dbf4ae99f"
     ],
     [
       "core-engine-rust/src/intraday_adapter.rs",
       "ca4667e20ee4b59cf964f911093ec97071f98397c57a5a37ce45fd076b0f74b4"
     ],
     [
-      "api-gateway-go/intraday/transport.go",
-      "92401f53433880fb70e4451bd2e1ed647139f6ab13425fc5fd2b0fb1669d2aaa"
-    ],
-    [
       "contracts/intraday-evidence-bundle.inputs.json",
-      "3deaef06a5210867693cfd03a22d81104759fe634dfdb786a836a50d57f2125c"
+      "749718b8d9d202ef3191dddaf158246df5308af95126ffeda7497d20e979f366"
     ],
     [
       "tools/codegen/gen_intraday_evidence_bundle.py",
-      "b524dee598d0f038d77edcf91cc72a4010f89e035a15af85ae35d90da4ea12d2"
+      "77b72c49a8eacde2caaeb2b757c90b31b8147a940342e3d6829d0b3b676deb3a"
     ]
   ],
   "schema_sha256": "9faf30409467f54b85fa0ed3b5e26f4bd3df0caa7f6196520ce3376b9eb9842b",
