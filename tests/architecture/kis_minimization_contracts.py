@@ -14,16 +14,13 @@ def _read(relative: str) -> str:
     return (ROOT / relative).read_text(encoding="utf-8")
 
 def test_execution_provider_missing_is_fail_closed_at_gateway_and_watch_bot() -> None:
-    gateway_context = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/execution_context.go"
-    )
+    # P1 (2026-10-22): the WTS execution-provider selection (execution_context.go)
+    # was unreachable and is deleted; it must not come back at gateway startup.
     gateway_main = _read("apps/open-trading-api/api-gateway-go/main.go")
 
-    assert 'case "kis":' in gateway_context
-    assert 'return ""' in gateway_context
-    assert "DefaultExecutionBroker()" not in gateway_context
+    assert not (ROOT / "apps/open-trading-api/api-gateway-go/handlers/execution_context.go").exists()
     startup = gateway_main.split("func main() {", 1)[1].split("\nfunc gatewayCORS", 1)[0]
-    assert "handlers.RequireExecutionProvider(deps)" not in startup
+    assert "RequireExecutionProvider" not in startup
 
 def test_kis_outbound_metrics_include_origin_and_auth_tokenp() -> None:
     gateway_metrics = _read("apps/open-trading-api/api-gateway-go/kis/metrics.go")
@@ -58,24 +55,6 @@ def test_kis_outbound_metrics_include_origin_and_auth_tokenp() -> None:
         assert all(value in portfolio_allowlist for value in method_path_tr)
     assert 'origin=\\"{}\\"' in core_metrics
 
-def test_automatic_market_data_consumers_do_not_fall_back_to_kis() -> None:
-    market = _read("apps/open-trading-api/api-gateway-go/handlers/market.go")
-    batch = _read("apps/open-trading-api/api-gateway-go/handlers/market_batch.go")
-    daily = _read("apps/open-trading-api/api-gateway-go/handlers/market_daily.go")
-    trends = _read("apps/open-trading-api/api-gateway-go/handlers/market_trends.go")
-    investor = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/market_investor_aggregates.go"
-    )
-
-    assert "kisFallback" not in market
-    assert "d.KIS.Call(" not in market
-    assert "fetchKISBatchPriceRows" not in batch
-    assert "d.KIS.Call(" not in daily
-    assert "HHDFS00000300" not in trends
-    assert "r.deps.KIS.Call(" not in trends
-    assert "former file also contained disabled KIS" in investor
-    assert "d.KIS.Call(" not in investor
-
 def test_broad_default_deny_gate_covers_new_automatic_market_data_files() -> None:
     """새 Go/Rust/Python 런타임 파일도 자동 KIS transport를 되살릴 수 없어야 한다."""
 
@@ -101,18 +80,14 @@ def test_broad_default_deny_gate_covers_new_automatic_market_data_files() -> Non
         # N1 달력 정본의 immutable provider cache: 국내 CTCA0903R은 KST 일자별
         # 1회, 미국은 exact-date KIS DJI + LS SPY 증거만 수집한다.
         "apps/open-trading-api/api-gateway-go/handlers/market_calendar.go",
-        "apps/open-trading-api/api-gateway-go/handlers/kis_normalize.go",
-        # 사용자 2026-09-01 결정: 아래 한 파일만 0403/0433/0416 투자자
-        # market_data 예외 transport를 소유한다. client exact tuple gate와 중첩.
-        "apps/open-trading-api/api-gateway-go/handlers/kis_investor_surface.go",
         # Phase-3 수동 자격증명 검증: operator challenge/원장 뒤 고정
         # 삼성전자 현재가 조회 1건만 허용하며 자동 스케줄·키움 호출은 없다.
         "apps/open-trading-api/api-gateway-go/handlers/system_ops.go",
-        # U2 전 계좌 read는 portfolio_read exact 3-tuple이고, HTTP GET은
-        # 무토큰 exact DTO다. snapshot mutation만 operator 원장을 재사용한다.
-        "apps/open-trading-api/api-gateway-go/handlers/portfolio_source.go",
-        "apps/open-trading-api/api-gateway-go/handlers/tr_proxy.go",
     }
+    # P1: the investor-surface, portfolio, normalize and manual TR-proxy KIS
+    # transports were unreachable WTS handlers and are deleted; an exact
+    # allowlist entry must still name an existing file.
+    assert all((ROOT / relative).is_file() for relative in allowed_gateway_kis)
     unexpected_gateway_kis = []
     go_runtime_root = ROOT / "apps/open-trading-api"
     go_runtime_files = sorted(go_runtime_root.rglob("*.go"))
@@ -126,26 +101,8 @@ def test_broad_default_deny_gate_covers_new_automatic_market_data_files() -> Non
     assert unexpected_gateway_kis == []
 
     gateway_main = _read("apps/open-trading-api/api-gateway-go/main.go")
-    portfolio_http = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/portfolio_http.go"
-    )
-    assert 'RegisterPortfolioPublic(api.Group("/portfolio"), deps)' not in gateway_main
-    assert 'RegisterPortfolio(api.Group("/portfolio", deps.Operator.RequireOperator), deps)' not in gateway_main
-    assert 'OperationClass: "portfolio_snapshot_capture"' in portfolio_http
-    assert "authorizeOperatorOperation(c, deps, binding, body.ChallengeID)" in portfolio_http
-    assert "RecordLedgerResult(" in portfolio_http
-    portfolio_public = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/portfolio_public.go"
-    )
-    for route in ("snapshots", "overview", "performance", "public-performance"):
-        assert f'group.Get("/{route}"' in portfolio_public
-    portfolio_source = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/portfolio_source.go"
-    )
-    assert portfolio_source.count("portfolioReadKISContext(ctx)") == 3
-    assert "manualKISContext" not in portfolio_source
-    assert "request.Mode == portfoliomodel.RefreshDailyFull" in portfolio_source
-    assert "if includeLedger {" in portfolio_source
+    assert "RegisterPortfolio" not in gateway_main
+    assert not (ROOT / "apps/open-trading-api/api-gateway-go/portfolio").exists()
 
     system_ops = _read(
         "apps/open-trading-api/api-gateway-go/handlers/system_ops.go"
@@ -247,21 +204,6 @@ def test_broad_default_deny_gate_covers_new_automatic_market_data_files() -> Non
                 reintroduced.append(f"{relative}:{token}")
     assert reintroduced == []
 
-def test_custom_live_root_and_store_chart_route_precedes_generated_kis_route() -> None:
-    market = _read("apps/open-trading-api/api-gateway-go/handlers/market.go")
-    index_handler = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/market_index_time.go"
-    )
-
-    custom = 'g.Get("/inquire-index-timeprice", marketIndexTimeprice(d))'
-    generated = "RegisterDomesticStockQuoteGenerated(g, d)"
-    assert 0 <= market.index(custom) < market.index(generated)
-    assert '"/api/ls/index-quote/"' in index_handler
-    assert '"/api/candles/history/index_kr/krx/"' in index_handler
-    assert re.search(r'"source":\s*"ls-t1511"', index_handler)
-    assert re.search(r'"chart_source":\s*"candle-store"', index_handler)
-    assert '"/api/ls/index-minute/"' not in index_handler
-
 def test_backtest_and_strategy_preview_execute_do_not_issue_kis_tokenp() -> None:
     backtest = _read("apps/open-trading-api/api-gateway-go/handlers/backtest.go")
     strategies = _read("apps/open-trading-api/api-gateway-go/handlers/strategies.go")
@@ -276,16 +218,10 @@ def test_backtest_and_strategy_preview_execute_do_not_issue_kis_tokenp() -> None
 
 def test_k2_ls_meaning_preservation_and_cftc_admission_are_wired() -> None:
     ls_rest = _read("apps/open-trading-api/core-engine-rust/src/ls_rest.rs")
-    gateway_market = _read("apps/open-trading-api/api-gateway-go/handlers/market.go")
-    gateway_us = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/overseas_index_time.go"
-    )
 
     for tr in ("t1102", "t3320", "t1926", "g3101"):
         assert tr in ls_rest
     assert "fetch_domestic_future_multi_quotes" not in ls_rest
-    assert '"/api/ls/domestic-fundamentals/"' in gateway_market
-    assert '"/api/ls/overseas-quote/"' in gateway_us
 
 def test_coordinator_is_fail_closed_durable_and_uses_progress_not_daily_quota() -> None:
     coordinator = _read("apps/open-trading-api/ls-coordinator/coordinator.go")
@@ -300,12 +236,6 @@ def test_coordinator_is_fail_closed_durable_and_uses_progress_not_daily_quota() 
     python_coordinator = _read("scripts/ls_request_coordinator.py")
     frontend_execution = _read(
         "apps/open-trading-api/strategy_builder/frontend/src/types/execution.ts"
-    )
-    trend_recorder = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/market_trends.go"
-    )
-    trend_storage = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/market_trends_storage.go"
     )
 
     assert "reportIsRunaway" in coordinator
@@ -350,8 +280,6 @@ def test_coordinator_is_fail_closed_durable_and_uses_progress_not_daily_quota() 
     assert '"interactive-market-data"' in ls_rest
     assert "InvalidExecutionBrokerProviderError" in frontend_execution
     assert "throw new InvalidExecutionBrokerProviderError(value)" in frontend_execution
-    assert "batchCache := map[string]trendBatchResult{}" in trend_recorder
-    assert "len(cfg.Domestic) == 0 && len(cfg.Overseas) == 0" in trend_storage
 
 def test_execution_client_and_overseas_use_shared_scoped_singleflight() -> None:
     client = _read(
@@ -373,21 +301,11 @@ def test_execution_client_and_overseas_use_shared_scoped_singleflight() -> None:
     assert overseas.count("apiGetSharedExecution") >= 3
 
 def test_ui_nps_context_and_watch_bot_use_ls_without_generated_kis_consumers() -> None:
-    investor_desk = _read(
-        "apps/open-trading-api/api-gateway-go/handlers/market_investor_aggregate_desk.go"
-    )
-
     # 생성 KIS consumer를 되살린 것이 아니라 Gateway 영속 recorder 계약을 쓴다.
     observer = _read("scripts/observe-ls-live-gates.py")
     assert '"o3101"' in observer
     assert '"o3105"' in observer
     assert '"o3106"' in observer
-    # W1 사용자 결정: 투자자 집계만 공식 0440 단일 tuple을 exact 예외로 쓴다.
-    assert 'kisInvestorAggregatePath        = "/uapi/domestic-stock/v1/quotations/foreign-institution-total"' in investor_desk
-    assert 'kisInvestorAggregateTRID        = "FHPTJ04400000"' in investor_desk
-    assert "validKISInvestorQuery(kisInvestorAggregatePath, kisInvestorAggregateTRID, query)" in investor_desk
-    assert "fetchCachedInvestorAggregateKIS" in investor_desk
-    assert 'aggregateSource == "ls-store"' not in investor_desk
 
 def test_u3_observer_is_not_an_investor_series_producer() -> None:
     """U3 timer 비활성과 장중 이력 결손을 다시 인과로 묶지 못하게 한다."""

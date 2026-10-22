@@ -125,7 +125,7 @@ func newUSCalendarFixture(t *testing.T, kisReply, lsReply func(date string, call
 	t.Setenv("LS_COORDINATOR_URL", lsServer.URL)
 	t.Setenv("LS_COORDINATOR_AUTH_SECRET_FILE", secret)
 	t.Setenv("API_GATEWAY_CREDENTIALS_DIR", filepath.Join(root, "no-credentials"))
-	cfg := &config.Config{MyApp: "app", MySec: "secret", ProdUrl: kisServer.URL, LSProdAccount: "12345678", LSProdAccountPassword: "test-only"}
+	cfg := &config.Config{MyApp: "app", MySec: "secret", ProdUrl: kisServer.URL}
 	manager := auth.NewManager(cfg)
 	f.service = NewMarketCalendarService(&Deps{Auth: manager, KIS: kis.NewClient(manager), LS: lsbroker.NewClient(cfg), DataRoot: filepath.Join(root, "data")})
 	return f

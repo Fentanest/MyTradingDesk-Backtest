@@ -4,7 +4,6 @@ package handlers
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -51,10 +50,6 @@ func parseKRCalendarPage(raw []byte) ([]calendarDayEvidence, error) {
 		days = append(days, calendarDayEvidence{Date: row.Date, OpenYN: row.Open})
 	}
 	return days, nil
-}
-
-func krProviderEntries(root, ref string, r calendarProviderRecord) ([]marketCalendarLedgerEntry, error) {
-	return krProviderEntriesWithRead(root, ref, r, os.ReadFile)
 }
 
 func (s *MarketCalendarService) krProviderEntries(root, ref string, r calendarProviderRecord) ([]marketCalendarLedgerEntry, error) {

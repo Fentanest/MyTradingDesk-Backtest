@@ -2,13 +2,13 @@ package handlers
 
 import (
 	"encoding/json"
-	orderguard "github.com/fentanest/mytradingdesk/order-guard-go"
-	"github.com/gofiber/fiber/v2"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/gofiber/fiber/v2"
 )
 
 func TestRegisterHealthReportsStructuredUpstreamStatus(t *testing.T) {
@@ -108,9 +108,6 @@ func TestProbeUpstreamHandlesMissingConfiguration(t *testing.T) {
 // Core coordinate isolation is informational, while global ledger failures and
 // candle dependencies retain readiness semantics; removed WTS policy is ignored.
 func TestHealthPropagatesCoordinateReadiness(t *testing.T) {
-	if !orderguard.DefaultPolicy().Supported {
-		t.Fatal("canonical order policy required")
-	}
 	for _, mode := range []string{"ready", "pending", "global", "unresolved", "other_dependency", "policy"} {
 		t.Run(mode, func(t *testing.T) {
 			pending := 0
@@ -122,7 +119,7 @@ func TestHealthPropagatesCoordinateReadiness(t *testing.T) {
 				status, code = "not_ready", http.StatusServiceUnavailable
 			}
 			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				policy := orderguard.DefaultPolicy().Readiness()
+				policy := map[string]any{"supported": true, "policy_revision": "p1-fixture"}
 				if mode == "policy" {
 					policy = map[string]any{"supported": false}
 				}
@@ -137,7 +134,7 @@ func TestHealthPropagatesCoordinateReadiness(t *testing.T) {
 				if mode == "other_dependency" {
 					w.WriteHeader(http.StatusServiceUnavailable)
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ready", "temporary_order_policy": orderguard.DefaultPolicy().Readiness()})
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "ready", "temporary_order_policy": map[string]any{"supported": true, "policy_revision": "p1-fixture"}})
 			}))
 			defer other.Close()
 			app := fiber.New()
@@ -182,8 +179,10 @@ func TestHealthPropagatesCoordinateReadiness(t *testing.T) {
 	}
 }
 
+// P1: order-guard is deleted; a stale temporary_order_policy field from an
+// older upstream must still be ignored by candle readiness.
 func TestCandleReadinessDoesNotRequireDormantN18Revision(t *testing.T) {
-	for _, revision := range []string{orderguard.DefaultPolicy().Revision, "old-revision", ""} {
+	for _, revision := range []string{"p1-fixture", "old-revision", ""} {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]any{"status": "ready", "temporary_order_policy": map[string]any{"supported": true, "policy_revision": revision}})
 		}))

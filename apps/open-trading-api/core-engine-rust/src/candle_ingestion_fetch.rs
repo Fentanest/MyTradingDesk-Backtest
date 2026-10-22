@@ -53,7 +53,12 @@ pub(super) async fn fetch(
         "derivative_kr" => fetch_domestic_derivative(state, request).await,
         "derivative_overseas" => fetch_overseas_derivative(state, request).await,
         "bond_security" => fetch_bond_security(state, request).await,
-        "bond_yield_indicator" => fetch_bond_yield(state, request).await,
+        // P1 (2026-10-22): the only bond-yield source was the Toss market
+        // indicator chart, which the candle project cannot call (no Toss key,
+        // not in the broker direct-call allow-list). Fail explicitly.
+        "bond_yield_indicator" => {
+            Err(anyhow!(crate::candle_ingestion::BOND_YIELD_PROVIDER_UNAVAILABLE).into())
+        }
         other => Err(anyhow!("unsupported ingestion asset {other}").into()),
     }
 }
@@ -1531,103 +1536,6 @@ async fn fetch_bond_security(
     })
 }
 
-async fn fetch_bond_yield(
-    state: &EngineState,
-    request: &IngestionRequest,
-) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
-    let before = strip_continuation_key(&request.checkpoint.cursor);
-    let mut url = format!(
-        "{}/internal/candle-ingestion/bond-yield/{}?count=200",
-        state.gateway_internal_url.trim_end_matches('/'),
-        request.key.symbol
-    );
-    if !before.is_empty() {
-        url.push_str("&before=");
-        url.push_str(before);
-    }
-    let response = state
-        .http
-        .get(&url)
-        .send()
-        .await
-        .map_err(anyhow::Error::from)?;
-    let status = response.status().as_u16();
-    let raw = response.text().await.map_err(anyhow::Error::from)?;
-    let payload: Value = serde_json::from_str(&raw)?;
-    let parsed = parse_bond_yield(&payload);
-    let next =
-        find_text_recursive(&payload, &["nextBefore", "next_before", "before"]).unwrap_or_default();
-    let mut proof = gateway_proof(
-        request,
-        "toss",
-        "MARKET_INDICATOR_CHART",
-        &url,
-        status,
-        &raw,
-        &payload,
-        vec!["payload.candles".to_string()],
-        if find_candle_array(&payload).is_some() {
-            vec!["payload.candles".to_string()]
-        } else {
-            Vec::new()
-        },
-        "success",
-        "",
-        &next,
-    );
-    if !(200..300).contains(&status) || proof.observed_out_blocks.is_empty() {
-        return Err(FetchError {
-            cause: format!(
-                "Toss bond-yield invalid response: status={status} expected candle array"
-            ),
-            proof: Some(proof),
-        });
-    }
-    let data = FetchedSeed {
-        rows: parsed.rows,
-        skipped_rows: parsed.skipped_rows,
-        repaired_rows: Vec::new(),
-        raw_rows: Vec::new(),
-        resolved_symbol: request.key.symbol.clone(),
-    };
-    if parsed.provider_row_count == 0 {
-        return Ok(FetchOutcome::NoData {
-            proof,
-            end_proof: EndProof::ProviderNoData {
-                provider_code: "success".to_string(),
-            },
-        });
-    }
-    if !next.is_empty() && next != before {
-        proof.partial_resume_cursor = next.clone();
-        return Ok(FetchOutcome::Partial {
-            rows: data,
-            resume_cursor: next,
-            cause: "provider_continuation".to_string(),
-            proof,
-        });
-    }
-    if parsed.provider_row_count < 200 {
-        return Ok(FetchOutcome::Complete {
-            rows: data,
-            proof,
-            end_proof: EndProof::ShortPage {
-                rows: parsed.provider_row_count,
-                requested: 200,
-            },
-        });
-    }
-    proof.partial_resume_cursor = before.to_string();
-    Err(FetchError {
-        cause: if next.is_empty() {
-            "Toss bond-yield cursor missing after a full page".to_string()
-        } else {
-            "Toss bond-yield cursor stalled after a full page".to_string()
-        },
-        proof: Some(proof),
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn gateway_proof(
     request: &IngestionRequest,
@@ -1841,119 +1749,6 @@ fn parse_bond_security(payload: &Value) -> ParsedBondSecurity {
     ParsedBondSecurity {
         rows: candles,
         skipped_rows,
-    }
-}
-
-#[derive(Debug)]
-struct ParsedBondYield {
-    rows: Vec<Candle>,
-    skipped_rows: Vec<ProviderRowSkip>,
-    provider_row_count: usize,
-}
-
-fn is_non_market_zero_padding(row: &Value) -> bool {
-    [
-        &["openPrice", "open"][..],
-        &["highPrice", "high"][..],
-        &["lowPrice", "low"][..],
-        &["closePrice", "close"][..],
-    ]
-    .into_iter()
-    .all(|keys| strict_num(row, keys).is_some_and(|value| value.is_finite() && value <= 0.0))
-}
-
-fn parse_bond_yield(payload: &Value) -> ParsedBondYield {
-    let arrays = find_candle_array(payload).unwrap_or_default();
-    let provider_row_count = arrays.len();
-    let mut skipped_rows = Vec::new();
-    let mut rows = arrays
-        .iter()
-        .enumerate()
-        .filter_map(|(index, row)| {
-            if is_non_market_zero_padding(row) {
-                skipped_rows.push(ProviderRowSkip {
-                    index,
-                    kind: ProviderSkipKind::NonMarketZeroPadding,
-                    raw: row.clone(),
-                });
-                return None;
-            }
-            let raw_ts = row.get("timestamp").or_else(|| row.get("time"));
-            let ts = match raw_ts {
-                Some(Value::Number(number)) => number.as_i64().map(|value| {
-                    if value > 10_000_000_000 {
-                        value / 1000
-                    } else {
-                        value
-                    }
-                }),
-                Some(Value::String(value)) => value
-                    .parse::<i64>()
-                    .ok()
-                    .map(|value| {
-                        if value > 10_000_000_000 {
-                            value / 1000
-                        } else {
-                            value
-                        }
-                    })
-                    .or_else(|| {
-                        chrono::DateTime::parse_from_rfc3339(value)
-                            .ok()
-                            .map(|value| value.timestamp())
-                    }),
-                _ => None,
-            }?;
-            Some(Candle::new(
-                crate::candle_store::normalize_daily_ts(ts),
-                num(row, &["openPrice", "open"]),
-                num(row, &["highPrice", "high"]),
-                num(row, &["lowPrice", "low"]),
-                num(row, &["closePrice", "close"]),
-                num(row, &["volume"]),
-            ))
-        })
-        .collect::<Vec<_>>();
-    rows.sort_by_key(|row| row.ts);
-    rows.dedup_by_key(|row| row.ts);
-    ParsedBondYield {
-        rows,
-        skipped_rows,
-        provider_row_count,
-    }
-}
-
-fn find_candle_array(value: &Value) -> Option<Vec<Value>> {
-    match value {
-        Value::Object(map) => {
-            for key in ["candles", "items", "data"] {
-                if let Some(rows) = map.get(key).and_then(Value::as_array) {
-                    return Some(rows.clone());
-                }
-            }
-            map.values().find_map(find_candle_array)
-        }
-        _ => None,
-    }
-}
-
-fn find_text_recursive(value: &Value, keys: &[&str]) -> Option<String> {
-    match value {
-        Value::Object(map) => {
-            for key in keys {
-                if let Some(value) = map.get(*key) {
-                    if let Some(text) = value.as_str().filter(|value| !value.trim().is_empty()) {
-                        return Some(text.trim().to_string());
-                    }
-                    if let Some(number) = value.as_i64() {
-                        return Some(number.to_string());
-                    }
-                }
-            }
-            map.values()
-                .find_map(|value| find_text_recursive(value, keys))
-        }
-        _ => None,
     }
 }
 
@@ -2314,11 +2109,6 @@ mod tests {
             "bond_lwpr":"99", "bond_prpr":"100.5", "acml_vol":"7"
         }]});
         assert_eq!(parse_bond_security(&kis).rows[0].close, 100.5);
-        let toss = json!({"payload":{"result":{"candles":[{
-            "timestamp":"2026-09-01T00:00:00Z", "openPrice":3.0,
-            "highPrice":3.2, "lowPrice":2.9, "closePrice":3.1, "volume":0
-        }]}}});
-        assert_eq!(parse_bond_yield(&toss).rows[0].close, 3.1);
     }
 
     #[test]
@@ -2343,40 +2133,6 @@ mod tests {
         );
         assert_eq!(parsed.skipped_rows[0].raw["stck_bsop_date"], "20260902");
         assert_eq!(parsed.rows.len(), 1);
-        assert!(crate::candle_integrity::violations(&parsed.rows)
-            .iter()
-            .any(|violation| violation.kind
-                == crate::candle_integrity::ViolationKind::NonpositivePrice));
-    }
-
-    #[test]
-    fn toss_zero_padding_is_typed_skip_without_hiding_invalid_market_rows() {
-        let toss = json!({"payload":{"result":{"candles":[
-            {
-                "timestamp":"2023-04-10T00:00:00Z", "openPrice":0,
-                "highPrice":0, "lowPrice":0, "closePrice":0, "volume":0
-            },
-            {
-                "timestamp":"2023-04-11T00:00:00Z", "openPrice":3.0,
-                "highPrice":3.2, "lowPrice":2.9, "closePrice":3.1, "volume":0
-            },
-            {
-                "timestamp":"2023-04-12T00:00:00Z", "openPrice":3.0,
-                "highPrice":0, "lowPrice":0, "closePrice":0, "volume":0
-            }
-        ]}}});
-        let parsed = parse_bond_yield(&toss);
-        assert_eq!(parsed.provider_row_count, 3);
-        assert_eq!(parsed.skipped_rows.len(), 1);
-        assert_eq!(
-            parsed.skipped_rows[0].kind,
-            ProviderSkipKind::NonMarketZeroPadding
-        );
-        assert_eq!(
-            parsed.skipped_rows[0].raw["timestamp"],
-            "2023-04-10T00:00:00Z"
-        );
-        assert_eq!(parsed.rows.len(), 2);
         assert!(crate::candle_integrity::violations(&parsed.rows)
             .iter()
             .any(|violation| violation.kind

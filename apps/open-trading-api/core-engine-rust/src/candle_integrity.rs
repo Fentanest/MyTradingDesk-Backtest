@@ -64,7 +64,8 @@ pub struct CandleViolation {
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderSkipKind {
-    NonMarketZeroPadding,
+    // P1: NonMarketZeroPadding was produced only by the removed Toss bond-yield
+    // parser; quarantine records already on disk are JSON and stay readable.
     KisBondNoTradeSnapshot,
 }
 
@@ -480,20 +481,21 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         let raw = serde_json::json!({
-            "timestamp": "2023-04-10T00:00:00Z",
-            "openPrice": 0,
-            "highPrice": 0,
-            "lowPrice": 0,
-            "closePrice": 0
+            "stck_bsop_date": "20260902",
+            "bond_oprc": "0.00",
+            "bond_hgpr": "0.00",
+            "bond_lwpr": "0.00",
+            "bond_prpr": "10076.00",
+            "acml_vol": "0"
         });
         let path = quarantine_provider_skips(
             &root.to_string_lossy(),
-            "bond_yield_indicator/kr/D/KR_BOND_3Y",
-            "toss:MARKET_INDICATOR_CHART",
+            "bond_security/krx/D/KR2033022D33",
+            "kis:bond-fixture",
             "request-1",
             &[ProviderRowSkip {
                 index: 2,
-                kind: ProviderSkipKind::NonMarketZeroPadding,
+                kind: ProviderSkipKind::KisBondNoTradeSnapshot,
                 raw: raw.clone(),
             }],
         )
@@ -503,7 +505,7 @@ mod tests {
         assert_eq!(record["reason"], "provider_non_market_rows_skipped");
         assert_eq!(record["classification"], "expected_empty");
         assert_eq!(record["request_id"], "request-1");
-        assert_eq!(record["skipped_rows"][0]["kind"], "non_market_zero_padding");
+        assert_eq!(record["skipped_rows"][0]["kind"], "kis_bond_no_trade_snapshot");
         assert_eq!(record["skipped_rows"][0]["raw"], raw);
         let _ = std::fs::remove_dir_all(root);
     }

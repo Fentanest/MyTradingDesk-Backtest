@@ -137,7 +137,10 @@ type diskTokenCache struct {
 	Token             TokenResponse `json:"token"`
 }
 
-// NewManager creates a new auth manager. cfg may be nil; calls then return a typed error.
+// NewManager builds a purely in-memory manager. Production uses
+// NewManagerWithTokenCache; this constructor is kept for the gateway, KIS and
+// calendar tests that exercise live code without a token cache (P1 keeps it
+// although it is not reachable from main).
 func NewManager(cfg *config.Config) *Manager {
 	return newManager(cfg, "")
 }
@@ -330,32 +333,6 @@ func (m *Manager) issueToken(ctx context.Context, mode string) (TokenResponse, e
 		return empty, fmt.Errorf("token decode: %w", err)
 	}
 	return token, nil
-}
-
-// Invalidate drops cached tokens for the given user (mode="" wipes both).
-func (m *Manager) Invalidate(user, mode string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if mode == "" {
-		for k := range m.cache {
-			if k.user == user {
-				delete(m.cache, k)
-			}
-		}
-		delete(m.sessionOn, user)
-		if user == "" {
-			m.removeDiskToken("prod")
-		}
-		return
-	}
-	normalized, ok := normalizeMode(mode)
-	if !ok {
-		return
-	}
-	delete(m.cache, cacheKey{user: user, mode: normalized})
-	if user == "" {
-		m.removeDiskToken(normalized)
-	}
 }
 
 func appKeyFingerprint(appKey string) string {

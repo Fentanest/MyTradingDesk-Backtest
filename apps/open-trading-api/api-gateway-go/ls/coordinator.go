@@ -67,11 +67,7 @@ func (c *Client) executeV2(ctx context.Context, profile, tr, lane, cursor, conti
 	if err != nil {
 		return nil, err
 	}
-	order := isLSOrderTR(tr)
 	maxAttempts := 3
-	if order {
-		maxAttempts = 1
-	}
 	var lastErr error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.coordinatorURL+"/v2/execute", bytes.NewReader(encoded))
@@ -83,9 +79,6 @@ func (c *Client) executeV2(ctx context.Context, profile, tr, lane, cursor, conti
 		resp, err := c.coordinatorHTTP.Do(req)
 		if err != nil {
 			lastErr = err
-			if order {
-				return nil, &ResultIndeterminateError{TR: tr, Result: "coordinator_transport_error", Cause: err}
-			}
 			if attempt < maxAttempts {
 				if waitErr := waitLSRetry(ctx, attempt); waitErr != nil {
 					return nil, waitErr
@@ -98,9 +91,6 @@ func (c *Client) executeV2(ctx context.Context, profile, tr, lane, cursor, conti
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = fmt.Errorf("LS coordinator v2 response read: %w", readErr)
-			if order {
-				return nil, &ResultIndeterminateError{TR: tr, Result: "coordinator_response_read_error", UpstreamStatus: fmt.Sprintf("%d", resp.StatusCode), Cause: readErr}
-			}
 			if attempt < maxAttempts {
 				if waitErr := waitLSRetry(ctx, attempt); waitErr != nil {
 					return nil, waitErr
@@ -109,7 +99,7 @@ func (c *Client) executeV2(ctx context.Context, profile, tr, lane, cursor, conti
 			}
 			return nil, lastErr
 		}
-		if resp.StatusCode >= 500 && attempt < maxAttempts && !order {
+		if resp.StatusCode >= 500 && attempt < maxAttempts {
 			lastErr = fmt.Errorf("LS coordinator HTTP %d", resp.StatusCode)
 			if waitErr := waitLSRetry(ctx, attempt); waitErr != nil {
 				return nil, waitErr
@@ -137,10 +127,8 @@ func (c *Client) executeV2(ctx context.Context, profile, tr, lane, cursor, conti
 	return nil, fmt.Errorf("LS coordinator v2 retries exhausted: %w", lastErr)
 }
 
-func laneForTR(tr string) string {
-	upper := strings.ToUpper(strings.TrimSpace(tr))
-	if strings.HasPrefix(upper, "CSPAT") || strings.HasPrefix(upper, "COSAT") || strings.HasPrefix(upper, "CSPAQ") || strings.HasPrefix(upper, "COSAQ") || strings.HasPrefix(upper, "COSOQ") || upper == "T0424" || upper == "T0425" {
-		return "execution/account-critical"
-	}
+// laneForTR: the gateway sends market-data TRs only; the coordinator rejects
+// the execution/account lane for every remaining TR (P1, 2026-10-22).
+func laneForTR(string) string {
 	return "interactive-market-data"
 }

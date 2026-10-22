@@ -20,7 +20,7 @@ func TestMK1Fix1CancelledTokenLeaderPoisonsProd(t *testing.T) {
 			return
 		}
 		business.Add(1)
-		_, _ = w.Write([]byte(`{"rsp_cd":"00000","CSPAT00601OutBlock2":{"OrdNo":"12345"}}`))
+		_, _ = w.Write([]byte(`{"rsp_cd":"00000","t8451OutBlock":{}}`))
 	})
 	// Hold the first OAuth transport until cancellation. A successful token can
 	// never win a sleep/deadline race and populate the cache in this fixture.
@@ -82,7 +82,7 @@ func TestMK1Fix1TransientOAuth5xxQuarantinesProd(t *testing.T) {
 			return
 		}
 		business.Add(1)
-		_, _ = w.Write([]byte(`{"rsp_cd":"00000","CSPAT00601OutBlock2":{"OrdNo":"12345"}}`))
+		_, _ = w.Write([]byte(`{"rsp_cd":"00000","t8451OutBlock":{}}`))
 	})
 	first, err1 := e.Execute(context.Background(), chartRequest("first"))
 	second, err2 := e.Execute(context.Background(), chartRequest("second"))
@@ -105,7 +105,7 @@ func TestMK1Fix1HeldPermitSerializesSameTR(t *testing.T) {
 		starts = append(starts, time.Now())
 		mu.Unlock()
 		time.Sleep(300 * time.Millisecond)
-		_, _ = w.Write([]byte(`{"rsp_cd":"00000","CSPAT00601OutBlock2":{"OrdNo":"12345"}}`))
+		_, _ = w.Write([]byte(`{"rsp_cd":"00000","t8451OutBlock":{}}`))
 	})
 	if _, err := e.token(context.Background(), "prod"); err != nil {
 		t.Fatal(err)

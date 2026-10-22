@@ -27,9 +27,12 @@ import (
 	"time"
 )
 
+// P1 (2026-10-22): the candle project sends market-data TRs only. LS order
+// (CSPAT*/COSAT*) and account (CSPAQ12200, t0424, t0425, COSAQ00102,
+// COSOQ00201, COSOQ02701) TRs were removed from this table, so no caller can
+// reach an order or account endpoint through the coordinator.
 type trContract struct {
 	Path   string
-	Order  bool
 	Policy keyPolicy
 }
 
@@ -40,19 +43,17 @@ func officialTRContracts() map[string]trContract {
 		"t1665": "/stock/chart", "t8412": "/stock/chart", "t8451": "/stock/chart", "t8452": "/stock/chart", "g3101": "/overseas-stock/market-data", "g3104": "/overseas-stock/market-data", "g3106": "/overseas-stock/market-data", "g3190": "/overseas-stock/market-data",
 		"t9945": "/stock/etc", "t1926": "/stock/etc", "t1927": "/stock/etc", "t1941": "/stock/etc", "t8430": "/stock/etc", "t8436": "/stock/etc",
 		"t1901": "/stock/market-data", "t1904": "/stock/market-data", "t1950": "/stock/market-data", "t1971": "/stock/market-data",
-		"CSPAQ12200": "/stock/accno", "t0424": "/stock/accno", "t0425": "/stock/accno", "CSPAT00601": "/stock/order", "CSPAT00701": "/stock/order", "CSPAT00801": "/stock/order",
 		"t1702": "/stock/frgr-itt", "t1602": "/stock/investor", "t1514": "/indtp/market-data", "t8424": "/indtp/market-data", "t1511": "/indtp/market-data",
-		"t2541":      "/futureoption/investor",
-		"COSAT00301": "/overseas-stock/order", "COSAT00311": "/overseas-stock/order", "t8409": "/indtp/chart", "t8429": "/indtp/chart",
+		"t2541": "/futureoption/investor",
+		"t8409": "/indtp/chart", "t8429": "/indtp/chart",
 		"o3101": "/overseas-futureoption/market-data", "o3105": "/overseas-futureoption/market-data", "o3106": "/overseas-futureoption/market-data",
-		"COSAQ00102": "/overseas-stock/accno", "COSOQ00201": "/overseas-stock/accno", "COSOQ02701": "/overseas-stock/accno", "g3203": "/overseas-stock/chart", "g3204": "/overseas-stock/chart",
+		"g3203": "/overseas-stock/chart", "g3204": "/overseas-stock/chart",
 		"t2216": "/futureoption/chart", "t8461": "/futureoption/chart", "t8464": "/futureoption/chart", "t8465": "/futureoption/chart", "t8466": "/futureoption/chart",
 		"o3103": "/overseas-futureoption/chart", "o3108": "/overseas-futureoption/chart", "o3117": "/overseas-futureoption/chart", "o3139": "/overseas-futureoption/chart",
 	}
-	orders := map[string]bool{"CSPAT00601": true, "CSPAT00701": true, "CSPAT00801": true, "COSAT00301": true, "COSAT00311": true}
 	out := make(map[string]trContract, len(paths))
 	for tr, path := range paths {
-		out[tr] = trContract{Path: path, Order: orders[tr], Policy: policyForTR(tr)}
+		out[tr] = trContract{Path: path, Policy: policyForTR(tr)}
 	}
 	return out
 }
@@ -341,11 +342,7 @@ func validateExecuteRequest(req ExecuteRequest, contract trContract) error {
 	if err != nil {
 		return err
 	}
-	if contract.Order && lane != LaneExecution {
-		return errors.New("order TR requires execution/account-critical lane")
-	}
-	upperTR := strings.ToUpper(req.TR)
-	if !contract.Order && lane == LaneExecution && !strings.Contains(upperTR, "AQ") && !strings.Contains(upperTR, "OQ") && req.TR != "t0424" && req.TR != "t0425" {
+	if lane == LaneExecution {
 		return errors.New("market-data TR cannot claim execution lane")
 	}
 	if requiresWeekendWindow(req, lane) && req.ExecutionWindow == nil {
@@ -356,7 +353,7 @@ func validateExecuteRequest(req ExecuteRequest, contract trContract) error {
 			return err
 		}
 	}
-	return authorizeCaller(req.Caller, req.TR, lane, contract.Order)
+	return authorizeCaller(req.Caller, req.TR, lane)
 }
 
 func requiresWeekendWindow(req ExecuteRequest, lane Lane) bool {
@@ -459,25 +456,19 @@ var ingestionTRAllowlist = map[string]struct{}{
 	"o3103": {}, "o3108": {}, "o3117": {}, "o3139": {},
 }
 
-func authorizeCaller(caller, tr string, lane Lane, order bool) error {
+func authorizeCaller(caller, tr string, lane Lane) error {
 	caller = strings.TrimSpace(caller)
-	if tr == "t8412" && (caller != "repair-w2" || lane != LaneBackground || order) {
+	if tr == "t8412" && (caller != "repair-w2" || lane != LaneBackground) {
 		return errors.New("t8412 is authorized only for repair-w2 in the background lane")
 	}
 	switch caller {
 	case "api-gateway":
 		return nil
 	case "core-engine":
-		if order {
-			return errors.New("core-engine is not authorized for direct LS order TRs")
-		}
 		return nil
 	case "ingestion":
 		if lane != LaneBackground {
 			return errors.New("ingestion caller requires background lane")
-		}
-		if order {
-			return errors.New("ingestion caller cannot submit orders")
 		}
 		if _, allowed := ingestionTRAllowlist[tr]; !allowed {
 			return fmt.Errorf("ingestion caller is not authorized for TR %s", tr)
@@ -487,9 +478,6 @@ func authorizeCaller(caller, tr string, lane Lane, order bool) error {
 	case "repair-f4", "repair-w2":
 		if lane != LaneBackground {
 			return errors.New("repair caller requires background lane")
-		}
-		if order {
-			return errors.New("repair caller cannot submit orders")
 		}
 		if _, allowed := repairTRAllowlist[caller][tr]; !allowed {
 			return fmt.Errorf("repair caller %s is not authorized for TR %s", caller, tr)
@@ -535,11 +523,12 @@ func lsInvalidToken(payload []byte) bool {
 	return json.Unmarshal(payload, &envelope) == nil && strings.TrimSpace(envelope.Code) == "IGW00121"
 }
 
-// LS uses endpoint-specific completion codes. In particular, domestic order
-// acceptance and cancellation are not represented by the read-only 00136 code.
+// LS uses endpoint-specific completion codes. P1 removed the order acceptance
+// (00040) and cancellation (00156) codes together with the order TRs: only
+// market-data TRs are sent, so those codes are no longer success.
 func lsSuccessResponseCode(code string) bool {
 	switch strings.TrimSpace(code) {
-	case "00000", "00001", "00040", "00136", "00156":
+	case "00000", "00001", "00136":
 		return true
 	default:
 		return false
@@ -913,7 +902,7 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 			stale := invalid && current.generation > entry.generation
 			if stale {
 				// A delayed old-generation rejection cannot evict or quarantine its successor.
-			} else if invalid && status != 401 && status != 403 && !refreshedKeys[entry.keyID] && !contract.Order {
+			} else if invalid && status != 401 && status != 403 && !refreshedKeys[entry.keyID] {
 				e.invalidateGeneration(entry)
 				refreshedKeys[entry.keyID] = true
 			} else {
@@ -935,7 +924,7 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 			encodedPayload = quoted
 		}
 		out = ExecuteResponse{KeyID: permit.KeyID, RequestID: req.RequestID, TR: req.TR, Status: status, Headers: headers, Payload: encodedPayload, SentAt: sentAt.Format(time.RFC3339Nano), Result: result, Retryable: (result == "transport_error" || result == "throttle" || result == "http_5xx"), OutcomeUnknown: false, QueueWaitMS: permit.WaitMS, BrokerWaitMS: brokerWait.Milliseconds(), Attempts: attempt}
-		if credentialFailure && !contract.Order {
+		if credentialFailure {
 			unavailable := e.credentialUnavailable(req, attempt)
 			unavailable.KeyID = permit.KeyID
 			unavailable.SentAt = out.SentAt

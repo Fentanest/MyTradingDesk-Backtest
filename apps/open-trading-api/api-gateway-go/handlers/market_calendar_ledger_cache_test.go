@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -287,31 +286,18 @@ func TestMarketLedgerCacheConcurrent(t *testing.T) {
 	}
 }
 
-func BenchmarkOrderSessionLedger9MB(b *testing.B) {
-	s := NewMarketCalendarService(&Deps{DataRoot: b.TempDir()})
-	entries := make([]marketCalendarLedgerEntry, 0, 35000)
-	for i := 0; i < 35000; i++ {
-		entries = append(entries, marketCalendarLedgerEntry{Market: "kr", Venue: "krx", Date: fmt.Sprintf("%08d", i), State: calendarUnverified, Source: strings.Repeat("synthetic", 8), Proof: marketCalendarProof{ProofID: "synthetic", SourceRefs: []string{strings.Repeat("fixture", 8)}}})
+// Same-size replacements preserve mtime deliberately: inode identity must also
+// invalidate a warm cache. All writes are confined to the fixture's temp root.
+func cal0ReplaceRuleFile(t *testing.T, path string, raw []byte, stamp time.Time) {
+	t.Helper()
+	next := path + ".next"
+	if err := os.WriteFile(next, raw, 0600); err != nil {
+		t.Fatal(err)
 	}
-	for _, venue := range []string{"krx", "nxt"} {
-		entries = append(entries, marketCalendarLedgerEntry{Market: "kr", Venue: venue, Date: "20260928", State: calendarConfirmedClosed, Basis: "confirmed", Proof: marketCalendarProof{ProofID: "synthetic"}})
+	if err := os.Chtimes(next, stamp, stamp); err != nil {
+		t.Fatal(err)
 	}
-	raw, err := json.Marshal(marketCalendarLedger{SchemaVersion: 1, Entries: entries})
-	if err != nil {
-		b.Fatal(err)
-	}
-	if len(raw) < 9_000_000 {
-		b.Fatalf("synthetic ledger too small: %d", len(raw))
-	}
-	if err := writeCalendarBytesAtomic(filepath.Join(s.root, "market-ledger.json"), raw); err != nil {
-		b.Fatal(err)
-	}
-	a := &OrderAuthority{Calendar: s, Now: func() time.Time { return time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC) }}
-	if session := a.Session("kr", a.now()); session.CalendarState != "KnownClosed" {
-		b.Fatalf("synthetic order session unresolved: %+v", session)
-	}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = a.Session("kr", a.now())
+	if err := os.Rename(next, path); err != nil {
+		t.Fatal(err)
 	}
 }

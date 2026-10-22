@@ -1,13 +1,10 @@
 *
 !api-gateway-go/
 !api-gateway-go/**
-# N18 shared-context builds need both Go modules; include only build source.
+# Shared-context build for the LS coordinator; include only build source.
 !ls-coordinator/
 !ls-coordinator/go.mod
 !ls-coordinator/*.go
-!order-guard-go/
-!order-guard-go/go.mod
-!order-guard-go/*.go
 !core-engine-rust/
 !core-engine-rust/**
 !contracts/

@@ -75,12 +75,6 @@ reader revision이 불변이면 쓰기 없는 검증으로 확인한다. revisio
 **W-N18S(2026-09-21, 브랜치 w-n18s 32864e35+) 배포 시 추가 게이트** — 국내 세션 계약 정본에 시행일 selector(2026-09-14 KRX 애프터마켓 16:00~20:00)가 들어가며 `candle-slot-contract.json`의 참조 SHA가 바뀐다. 따라서 그 리비전을 배포할 때는 reader revision 변경과 같게 취급해 **운영 cutover artifact를 새 계약으로 재생성·재검증**(위 명령을 배포 리비전의 스크립트·계약으로 실행, 기존 C 유지 재결속)한 뒤 NXT ready를 확인한다. 기존 artifact와의 호환은 브랜치 검수(Astra, 읽기 전용)에서 확인하지 않았으므로 배포 담당의 실측이 필요하다. 모바일 세션 라벨은 W-N15 소유로 별도 배포 단위.
 쓰기 성공 뒤 양 readiness를 새로 수집해 NXT ready·reader revision·C를 확인하고 쓰기 없는 명령을 다시 실행한다. `written=true/false`, 종료 코드, 확인한 실제 C를 기록한다. C 전진은 별도 데이터 승격 판단이며 reader 재배포만으로 승인되지 않는다.
 
-## W-A1 ④ writer receipt 공유 디렉터리 준비 (2026-09-21, 브랜치 w-a1-4 967d15a4 배포 전 필수)
-
-- 계약(`w-a1-receipt-contract-draft-20260920.md` v0.6 §디렉터리): 호스트 `${SHARED_DATA_DIR:-./data/shared}/writer-authority/`를 **ls-market-feed에 rw, core-engine에 그 하위 디렉터리만 `:ro` overlay**로 마운트한다(compose 571행 core ro, 793행 feed rw). 공개 envelope/body 두 파일만 이 디렉터리에 발행되며 비공개 authority receipt·ledger는 feed 전용 경로에 남는다.
-- 배포 전 준비: (1) 디렉터리 생성 `install -d -o 65532 -g 65532 -m 0755 "${SHARED_DATA_DIR:-./data/shared}/writer-authority"` — 계약대로 디렉터리 0755·파일 0644·소유 65532:65532(`LS_FEED_AUTHORITY_UID/GID`, compose 779-780행과 동일)이어야 feed가 쓰고 core가 읽는다. 이미 있으면 소유권·모드만 맞춘다. (2) `docker compose config`로 두 마운트 줄이 정확히 그 하위 경로인지와 core 쪽이 `:ro`인지 확인. (3) 기동 뒤 feed 로그에서 첫 receipt 발행(envelope·body 파일 생성·heartbeat 30초)과 core 로그의 계약 digest 게이트 통과(`EXPECTED_N17_CONTRACT_SHA256` 일치)를 확인한다. 불일치면 core는 `authority_unverified`로 fail-closed되며 기존 지표 계산은 계속된다(N16:278).
-- 롤백: 마운트 두 줄을 제거해도 디렉터리는 남겨 두고(다음 배포에서 재사용), 파일 삭제는 feed 정지 뒤에만.
-
 ## LS 피드 UID 65532 전환 (2026-09-23 첫 배포 실측)
 
 `ls-market-feed` 이미지는 `USER 65532:65532` 로 돈다(이전 운영본은 root). 전환 배포 전에 아래를 모두 준비한다. 하나라도 빠지면 피드가 기동 실패하거나 LS 연결 0 으로 남는다.

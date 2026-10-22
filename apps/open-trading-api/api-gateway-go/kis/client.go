@@ -111,26 +111,6 @@ func (c *Client) CallWithHeaders(
 	return c.callWithHeadersLimit(ctx, user, mode, method, path, trID, query, body, extraHeaders, 4)
 }
 
-// CallWithHeadersLimit is reserved for exact internal ingestion contracts whose
-// durable state machine owns the retry budget. It cannot widen the existing origin
-// allowlist and clamps attempts to the client's established maximum.
-func (c *Client) CallWithHeadersLimit(
-	ctx context.Context,
-	user, mode, method, path, trID string,
-	query map[string]string,
-	body any,
-	extraHeaders map[string]string,
-	maxAttempts int,
-) ([]byte, http.Header, error) {
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
-	if maxAttempts > 4 {
-		maxAttempts = 4
-	}
-	return c.callWithHeadersLimit(ctx, user, mode, method, path, trID, query, body, extraHeaders, maxAttempts)
-}
-
 // CallWithHeadersLimitBeforeSend is the narrow ingestion entrypoint for a
 // caller-owned durable admission. The hook runs after token preparation and on
 // every retry immediately before the physical business Do; failing it sends no
@@ -549,24 +529,6 @@ func (c *Client) Call(
 ) ([]byte, error) {
 	raw, _, err := c.CallWithHeaders(ctx, user, mode, method, path, trID, query, body, nil)
 	return raw, err
-}
-
-// CallJSON does Call and decodes the JSON response into out.
-func (c *Client) CallJSON(
-	ctx context.Context,
-	user, mode, method, path, trID string,
-	query map[string]string,
-	body any,
-	out any,
-) error {
-	raw, err := c.Call(ctx, user, mode, method, path, trID, query, body)
-	if err != nil {
-		return err
-	}
-	if out == nil {
-		return nil
-	}
-	return json.Unmarshal(raw, out)
 }
 
 func shouldRetryRateLimit(method string, attempt, statusCode int, body []byte) bool {

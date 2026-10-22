@@ -160,7 +160,7 @@ func TestBrokerBusinessErrorIsNotReportedAsTransportSuccess(t *testing.T) {
 	if got := classifyLS(http.StatusOK, []byte(`{"rsp_cd":"12345","rsp_msg":"rejected"}`), nil); got != "broker_rejected" {
 		t.Fatalf("business rejection classification=%s", got)
 	}
-	for _, code := range []string{"00000", "00001", "00040", "00136", "00156"} {
+	for _, code := range []string{"00000", "00001", "00136"} {
 		if got := classifyLS(http.StatusOK, []byte(fmt.Sprintf(`{"rsp_cd":%q}`, code)), nil); got != "success" {
 			t.Fatalf("documented LS success code %s classification=%s", code, got)
 		}
@@ -169,19 +169,17 @@ func TestBrokerBusinessErrorIsNotReportedAsTransportSuccess(t *testing.T) {
 
 func TestT8412UsesChartContractAndRepairW2Only(t *testing.T) {
 	contract, ok := officialTRContracts()["t8412"]
-	if !ok || contract.Path != "/stock/chart" || contract.Order {
+	if !ok || contract.Path != "/stock/chart" {
 		t.Fatalf("unexpected t8412 contract: %+v present=%v", contract, ok)
 	}
-	if err := authorizeCaller("repair-w2", "t8412", LaneBackground, false); err != nil {
+	if err := authorizeCaller("repair-w2", "t8412", LaneBackground); err != nil {
 		t.Fatalf("repair-w2 background t8412 was rejected: %v", err)
 	}
 	for _, fixture := range []struct {
 		caller string
 		lane   Lane
-		order  bool
 	}{
 		{caller: "repair-w2", lane: LaneInteractive},
-		{caller: "repair-w2", lane: LaneBackground, order: true},
 		{caller: "repair-f1", lane: LaneBackground},
 		{caller: "repair-f4", lane: LaneBackground},
 		{caller: "repair-f6", lane: LaneBackground},
@@ -193,11 +191,11 @@ func TestT8412UsesChartContractAndRepairW2Only(t *testing.T) {
 		{caller: "ls-investor-trkey-verify", lane: LaneBackground},
 		{caller: "unknown", lane: LaneBackground},
 	} {
-		if err := authorizeCaller(fixture.caller, "t8412", fixture.lane, fixture.order); err == nil {
+		if err := authorizeCaller(fixture.caller, "t8412", fixture.lane); err == nil {
 			t.Fatalf("unauthorized t8412 caller was accepted: %+v", fixture)
 		}
 	}
-	if err := authorizeCaller("repair-f4", "t8452", LaneBackground, false); err != nil {
+	if err := authorizeCaller("repair-f4", "t8452", LaneBackground); err != nil {
 		t.Fatalf("legacy repair-f4/t8452 changed: %v", err)
 	}
 }
@@ -212,7 +210,7 @@ func TestRepairCallersUseExactTRMatrix(t *testing.T) {
 		{"repair-w2", "t8452"},
 	}
 	for _, fixture := range allowed {
-		if err := authorizeCaller(fixture.caller, fixture.tr, LaneBackground, false); err != nil {
+		if err := authorizeCaller(fixture.caller, fixture.tr, LaneBackground); err != nil {
 			t.Fatalf("allowed repair matrix entry was rejected: %+v err=%v", fixture, err)
 		}
 	}
@@ -222,13 +220,13 @@ func TestRepairCallersUseExactTRMatrix(t *testing.T) {
 			for _, fixture := range allowed {
 				isAllowed = isAllowed || (fixture.caller == caller && fixture.tr == tr)
 			}
-			if !isAllowed && authorizeCaller(caller, tr, LaneBackground, false) == nil {
+			if !isAllowed && authorizeCaller(caller, tr, LaneBackground) == nil {
 				t.Fatalf("cross-caller TR use was accepted: caller=%s tr=%s", caller, tr)
 			}
 		}
 	}
 	for _, caller := range []string{"ls-socket-probe", "ls-investor-trkey-verify", "us-backfill"} {
-		if authorizeCaller(caller, "t8451", LaneBackground, false) == nil {
+		if authorizeCaller(caller, "t8451", LaneBackground) == nil {
 			t.Fatalf("non-execute compatibility caller was accepted: %s", caller)
 		}
 	}
@@ -240,43 +238,42 @@ func TestIngestionPrincipalUsesExactBackgroundChartMatrix(t *testing.T) {
 		"t2216", "t8461", "t8464", "t8465", "t8466", "o3103", "o3108", "o3117", "o3139",
 	}
 	for _, tr := range allowed {
-		if err := authorizeCaller("ingestion", tr, LaneBackground, false); err != nil {
+		if err := authorizeCaller("ingestion", tr, LaneBackground); err != nil {
 			t.Fatalf("ingestion/%s rejected: %v", tr, err)
 		}
 	}
 	for _, fixture := range []struct {
-		tr    string
-		lane  Lane
-		order bool
+		tr   string
+		lane Lane
 	}{
 		{tr: "t8465", lane: LaneInteractive},
 		{tr: "t8465", lane: LaneLiveRefresh},
 		{tr: "t1101", lane: LaneBackground},
-		{tr: "CSPAT00601", lane: LaneBackground, order: true},
+		{tr: "CSPAT00601", lane: LaneBackground},
 	} {
-		if err := authorizeCaller("ingestion", fixture.tr, fixture.lane, fixture.order); err == nil {
+		if err := authorizeCaller("ingestion", fixture.tr, fixture.lane); err == nil {
 			t.Fatalf("out-of-contract ingestion call accepted: %+v", fixture)
 		}
 	}
 	for _, tr := range []string{"t2216", "t8461", "t8464", "t8465", "t8466"} {
 		contract := officialTRContracts()[tr]
-		if contract.Path != "/futureoption/chart" || contract.Order {
+		if contract.Path != "/futureoption/chart" {
 			t.Fatalf("domestic derivative contract drifted: %s=%+v", tr, contract)
 		}
 	}
 	for _, tr := range []string{"o3103", "o3108", "o3117", "o3139"} {
 		contract := officialTRContracts()[tr]
-		if contract.Path != "/overseas-futureoption/chart" || contract.Order {
+		if contract.Path != "/overseas-futureoption/chart" {
 			t.Fatalf("overseas derivative contract drifted: %s=%+v", tr, contract)
 		}
 	}
 	for _, tr := range []string{"t1901", "t1904", "t1950", "t1971"} {
 		contract := officialTRContracts()[tr]
-		if contract.Path != "/stock/market-data" || contract.Order {
+		if contract.Path != "/stock/market-data" {
 			t.Fatalf("ETF/ELW contract drifted: %s=%+v", tr, contract)
 		}
 	}
-	if contract := officialTRContracts()["t2541"]; contract.Path != "/futureoption/investor" || contract.Order {
+	if contract := officialTRContracts()["t2541"]; contract.Path != "/futureoption/investor" {
 		t.Fatalf("t2541 contract drifted: %#v", contract)
 	}
 }
@@ -402,7 +399,7 @@ func TestHMACSecretIsCreatedWithNarrowModeAndRequired(t *testing.T) {
 func TestN6MasterMembershipContractHasNoOrderTransport(t *testing.T) {
 	realSends := 0
 	contract, ok := officialTRContracts()["t9945"]
-	if !ok || contract.Path != "/stock/etc" || contract.Order {
+	if !ok || contract.Path != "/stock/etc" {
 		t.Fatalf("t9945 contract=%+v", contract)
 	}
 	if officialRateTable()["t9945"] != 550*time.Millisecond {

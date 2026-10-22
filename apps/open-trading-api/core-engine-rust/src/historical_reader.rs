@@ -965,10 +965,14 @@ mod tests {
             AssetClass::DerivativeKr,
             AssetClass::DerivativeOverseas,
             AssetClass::BondSecurity,
-            AssetClass::BondYieldIndicator,
         ] {
             assert!(manifest.seeds.iter().any(|seed| seed.asset == asset));
         }
+        // P1: bond-yield seeds were Toss-only and the provider is unavailable.
+        assert!(!manifest
+            .seeds
+            .iter()
+            .any(|seed| seed.asset == AssetClass::BondYieldIndicator));
         for seed in &manifest.seeds {
             assert!(!seed.source.trim().is_empty());
             assert!(!seed.timeframes.is_empty());

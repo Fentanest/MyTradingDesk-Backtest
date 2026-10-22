@@ -3,12 +3,12 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
-	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/fiber/v2/middleware/recover"
-	lspkg "github.com/koreainvestment/open-trading-api/api-gateway-go/ls"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/recover"
 )
 
 func TestStandardizeHTTPErrorsRepresentativeFixtures(t *testing.T) {
@@ -128,56 +128,4 @@ func TestWriteErrorEnvelopeNeverDropsMessage(t *testing.T) {
 	if payload.Message == "" {
 		t.Fatal("message must be present")
 	}
-}
-
-func TestNormalizeMutationPayloadBytesAddsStructuredFields(t *testing.T) {
-	t.Parallel()
-
-	body := normalizeMutationPayloadBytes(
-		[]byte(`{"status":"error","message":"generic order failed: status=429 body={}"}`),
-		http.StatusOK,
-		"mut-test",
-	)
-
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		t.Fatalf("unmarshal normalized payload failed: %v", err)
-	}
-	if got := asString(payload["error_code"]); got != "upstream_rate_limited" {
-		t.Fatalf("expected upstream_rate_limited, got %q", got)
-	}
-	if got := asString(payload["trace_id"]); got != "mut-test" {
-		t.Fatalf("expected trace_id mut-test, got %q", got)
-	}
-	if retryable, ok := payload["retryable"].(bool); !ok || !retryable {
-		t.Fatalf("expected retryable=true, got %#v", payload["retryable"])
-	}
-	if got := asString(payload["upstream_status"]); got != "429" {
-		t.Fatalf("expected upstream_status=429, got %q", got)
-	}
-}
-
-func TestLSResultIndeterminateIsStructuredAndForbidsRetry(t *testing.T) {
-	t.Parallel()
-	app := fiber.New()
-	app.Post("/order", func(c *fiber.Ctx) error {
-		return formatBrokerErr(c, &lspkg.ResultIndeterminateError{
-			TR: "CSPAT00601", Result: "transport_error",
-		})
-	})
-
-	resp, err := app.Test(httptest.NewRequest(http.MethodPost, "/order", nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	body := mustReadBody(t, resp.Body)
-	if resp.StatusCode != http.StatusBadGateway {
-		t.Fatalf("status=%d body=%s", resp.StatusCode, body)
-	}
-	assertBodyContains(t, body, `"error_code":"result_indeterminate"`)
-	assertBodyContains(t, body, `"result_status":"indeterminate"`)
-	assertBodyContains(t, body, `"retryable":false`)
-	assertBodyContains(t, body, `"upstream_result":"transport_error"`)
-	assertBodyContains(t, body, "같은 주문을 다시 보내지 말고")
 }

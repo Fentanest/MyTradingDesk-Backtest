@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -176,91 +175,6 @@ func TestOperatorRateBucketsArePerFixedPrincipalAndOperationClass(t *testing.T) 
 	now = now.Add(time.Minute)
 	if _, err := control.AllowOperation(operatorPrincipal, "ingestion_start"); err != nil {
 		t.Fatalf("rate bucket did not reset: %v", err)
-	}
-}
-
-func TestOperatorLedgerHasExactTenFieldsAndPrivateModes(t *testing.T) {
-	control, _ := newTestOperatorControl(t)
-	control.now = func() time.Time { return time.Date(2026, 9, 2, 1, 2, 3, 0, time.UTC) }
-	binding := validOperatorBinding()
-	if err := control.RecordLedger(operatorPrincipal, binding, "challenge-secret", "request-0001", "intent", "accepted"); err != nil {
-		t.Fatal(err)
-	}
-
-	path := filepath.Join(control.dataRoot, "audit", "operator-ledger-202609.jsonl")
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o640 {
-		t.Fatalf("ledger mode=%#o, want 0640", info.Mode().Perm())
-	}
-	directoryInfo, err := os.Stat(filepath.Dir(path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if directoryInfo.Mode().Perm() != 0o750 {
-		t.Fatalf("ledger directory mode=%#o, want 0750", directoryInfo.Mode().Perm())
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	if !scanner.Scan() {
-		t.Fatal("missing ledger line")
-	}
-	var event map[string]any
-	if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
-		t.Fatal(err)
-	}
-	expected := []string{
-		"timestamp", "authenticated_principal", "operation_class", "scope_kind",
-		"sanitized_scope_ref", "idempotency_key_digest", "challenge_id_digest",
-		"request_id", "phase", "result_class",
-	}
-	if len(event) != len(expected) {
-		t.Fatalf("operator ledger has %d fields: %#v", len(event), event)
-	}
-	for _, field := range expected {
-		if _, ok := event[field]; !ok {
-			t.Fatalf("missing exact ledger field %q: %#v", field, event)
-		}
-	}
-	encoded := string(scanner.Bytes())
-	for _, forbidden := range []string{"challenge-secret", binding.IdempotencyKey, "url", "body", "raw", "X-User-Id"} {
-		if strings.Contains(encoded, forbidden) {
-			t.Fatalf("ledger leaked forbidden value %q: %s", forbidden, encoded)
-		}
-	}
-}
-
-func TestOperatorLedgerUnwritableAndSymlinkFailClosed(t *testing.T) {
-	control, _ := newTestOperatorControl(t)
-	binding := validOperatorBinding()
-
-	// A file where the private root directory must be makes durable intent fail.
-	unwritableRoot := filepath.Join(t.TempDir(), "not-a-directory")
-	if err := os.WriteFile(unwritableRoot, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	control.dataRoot = unwritableRoot
-	if err := control.RecordLedger(operatorPrincipal, binding, "challenge-id", "request-0001", "intent", "accepted"); err == nil {
-		t.Fatal("expected an unwritable ledger root to reject intent")
-	}
-
-	root := t.TempDir()
-	realDirectory := filepath.Join(root, "real-audit")
-	if err := os.Mkdir(realDirectory, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(realDirectory, filepath.Join(root, "audit")); err != nil {
-		t.Skipf("symlink unsupported: %v", err)
-	}
-	control.dataRoot = root
-	if err := control.RecordLedger(operatorPrincipal, binding, "challenge-id", "request-0002", "intent", "accepted"); err == nil {
-		t.Fatal("expected a symlinked ledger directory to be rejected")
 	}
 }
 
