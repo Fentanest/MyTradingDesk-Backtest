@@ -1,5 +1,6 @@
 # 결론: 자동 KIS transport는 exact investor surface, private candle ingestion,
-# N1 달력 증거 수집, U2 portfolio_read 잔고 3-tuple만 허용한다.
+# N1 달력 증거 수집만 허용한다. P1-F1: 주문(execution)·계좌(portfolio_read)
+# 출처는 송신·토큰 관문 모두에서 없어야 한다.
 # 기각: origin 이름이나 market 파일 패턴만으로 허용 범위를 넓히지 않는다.
 # V1c 결론: 국내지수 호환 경로의 candle-store 근거는 의미 문자열로 검사한다.
 # gofmt 열 맞춤 공백은 동작을 설명하지 못하므로 계약 증거로 삼는 안을 기각했다.
@@ -43,16 +44,11 @@ def test_kis_outbound_metrics_include_origin_and_auth_tokenp() -> None:
     assert "HHDFC55010000" not in automatic_allowlist
     for tr_id in ("FHPTJ04030000", "FHKST644400C0", "HHPTJ04160200"):
         assert gateway_client.count(tr_id) == 1
-    assert 'origin != "portfolio_read" || !allowedPortfolioRead(method, path, trID)' in gateway_client
-    portfolio_allowlist = gateway_client.split("func allowedPortfolioRead", 1)[1].split(
-        "// Call invokes", 1
-    )[0]
-    for method_path_tr in (
-        ("/uapi/domestic-stock/v1/trading/inquire-balance", "TTTC8434R"),
-        ("/uapi/overseas-stock/v1/trading/inquire-balance", "TTTS3012R"),
-        ("/uapi/overseas-stock/v1/trading/inquire-present-balance", "CTRP6504R"),
-    ):
-        assert all(value in portfolio_allowlist for value in method_path_tr)
+    # P1-F1: no order/account origin and no account-balance tuple remain.
+    for removed in ('"execution"', '"portfolio_read"', "allowedPortfolioRead", "inquire-balance", "TTTC8434R"):
+        assert removed not in gateway_client, removed
+    for removed in ('"execution"', '"portfolio_read"'):
+        assert removed not in gateway_auth, removed
     assert 'origin=\\"{}\\"' in core_metrics
 
 def test_broad_default_deny_gate_covers_new_automatic_market_data_files() -> None:

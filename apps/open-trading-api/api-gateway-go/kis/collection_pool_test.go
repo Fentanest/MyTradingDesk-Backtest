@@ -136,10 +136,8 @@ func TestMK4PhysicalCredentialsExactTuplesAndOneAttempt(t *testing.T) {
 	}
 	for _, tc := range []struct{ origin, path, tr string }{
 		{"manual", mk4KR, "FHKST03010100"},
-		{"execution", u18Flow, "FHPTJ04160001"},
 		{"ingestion", "/uapi/domestic-bond/v1/quotations/inquire-daily-itemchartprice", "FHKBJ773701C0"},
 		{"ingestion", "/uapi/overseas-price/v1/quotations/inquire-daily-chartprice", "FHKST03030100"},
-		{"portfolio_read", "/uapi/domestic-stock/v1/trading/inquire-balance", "TTTC8434R"},
 	} {
 		if err := call(tc.origin, tc.path, tc.tr, kr, nil, nil); err != nil {
 			t.Fatal(err)

@@ -27,10 +27,9 @@ import (
 	"time"
 )
 
-// P1 (2026-10-22): the candle project sends market-data TRs only. LS order
-// (CSPAT*/COSAT*) and account (CSPAQ12200, t0424, t0425, COSAQ00102,
-// COSOQ00201, COSOQ02701) TRs were removed from this table, so no caller can
-// reach an order or account endpoint through the coordinator.
+// P1 (2026-10-22): the candle project sends market-data TRs only. Every LS
+// order and account TR was removed from this table, so no caller can reach an
+// order or account endpoint through the coordinator (check-n18 keeps it so).
 type trContract struct {
 	Path   string
 	Policy keyPolicy

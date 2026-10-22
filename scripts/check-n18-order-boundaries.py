@@ -32,6 +32,10 @@ SIGNAL = re.compile(
     r"submit_order\(|submit_cancel\(|submit_raw_post\(|PrepareSupervised|SubmitSupervised|n18_supervised"
     r"|/stock/order|/overseas-stock/order|/api/dostk/ordr|/api/v1/orders|/uapi/domestic-stock/v1/trading/order-"
     r"|CSPAT00[678]01|COSAT003[01]1|orderguard|order-guard-go"
+    # P1-F1: KIS domestic/overseas order paths and broker account TRs/paths.
+    r"|/uapi/(?:domestic|overseas)-stock/v1/trading/(?:order|daytime-order)"
+    r"|/trading/inquire-(?:present-)?balance|TTTC8434R|TTTS3012R|CTRP6504R"
+    r"|/stock/accno|/overseas-stock/accno|CSPAQ12200|COSAQ00102|COSOQ00201|COSOQ02701|[\"']t042[45][\"']"
 )
 
 # Exact reviewed paths only. No directory or glob grants an exception.
@@ -46,6 +50,7 @@ EXCEPTIONS = {
         BASE + "ls-coordinator/key_pool_test.go",
         "tests/architecture/candle_startup_contracts.py",
         "tests/architecture/healthcheck_contracts.py",
+        "tests/architecture/kis_minimization_contracts.py",
     ]),
     "excluded_library": ("Backtester/strategy-builder library code never wired to a runtime sender; attaching it needs new gate intake", [
         BASE + "backtester/kis_backtest/client.py",
@@ -68,6 +73,26 @@ EXCEPTIONS = {
         BASE + "examples_llm/domestic_stock/order_resv/order_resv.py",
         BASE + "examples_llm/domestic_stock/order_resv_rvsecncl/order_resv_rvsecncl.py",
         BASE + "examples_llm/domestic_stock/order_resv_ccnl/order_resv_ccnl.py",
+        # P1-F1: vendored samples matched by the KIS order-path/account signals.
+        BASE + "examples_llm/domestic_bond/inquire_balance/inquire_balance.py",
+        BASE + "examples_llm/domestic_futureoption/inquire_balance/inquire_balance.py",
+        BASE + "examples_llm/domestic_futureoption/inquire_balance_settlement_pl/inquire_balance_settlement_pl.py",
+        BASE + "examples_llm/domestic_futureoption/inquire_balance_valuation_pl/inquire_balance_valuation_pl.py",
+        BASE + "examples_llm/domestic_stock/inquire_balance/inquire_balance.py",
+        BASE + "examples_llm/domestic_stock/inquire_balance_rlz_pl/inquire_balance_rlz_pl.py",
+        BASE + "examples_llm/overseas_stock/daytime_order/daytime_order.py",
+        BASE + "examples_llm/overseas_stock/daytime_order_rvsecncl/daytime_order_rvsecncl.py",
+        BASE + "examples_llm/overseas_stock/inquire_balance/inquire_balance.py",
+        BASE + "examples_llm/overseas_stock/inquire_present_balance/inquire_present_balance.py",
+        BASE + "examples_llm/overseas_stock/order/order.py",
+        BASE + "examples_llm/overseas_stock/order_resv/order_resv.py",
+        BASE + "examples_llm/overseas_stock/order_resv_ccnl/order_resv_ccnl.py",
+        BASE + "examples_llm/overseas_stock/order_resv_list/order_resv_list.py",
+        BASE + "examples_llm/overseas_stock/order_rvsecncl/order_rvsecncl.py",
+        BASE + "examples_user/domestic_bond/domestic_bond_functions.py",
+        BASE + "examples_user/domestic_futureoption/domestic_futureoption_functions.py",
+        BASE + "examples_user/overseas_stock/overseas_stock_functions.py",
+        BASE + "legacy/Sample01/kis_ovrseastk.py",
     ]),
     "codegen_mapping": ("OpenAPI generator category-to-prefix table; emits documentation only", [
         BASE + "tools/codegen/gen_openapi.py",

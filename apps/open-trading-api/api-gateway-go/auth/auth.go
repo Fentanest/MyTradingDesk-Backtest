@@ -76,17 +76,15 @@ func KISOrigin(ctx context.Context) string {
 }
 
 func normalizeOrigin(origin string) string {
+	// P1-F1: the WTS execution (unchecked order/account) and portfolio_read
+	// (account balance) origins are removed; they normalize to unclassified.
 	switch strings.ToLower(strings.TrimSpace(origin)) {
-	case "execution":
-		return "execution"
 	case "manual":
 		return "manual"
 	case "market_data":
 		return "market_data"
 	case "ingestion":
 		return "ingestion"
-	case "portfolio_read":
-		return "portfolio_read"
 	case "calendar":
 		return "calendar"
 	default:
@@ -172,8 +170,8 @@ func newManager(cfg *config.Config, cacheDir string) *Manager {
 // Token returns a valid access token for (user, mode). Uses cached value when valid.
 func (m *Manager) Token(ctx context.Context, user, mode string) (string, error) {
 	origin := KISOrigin(ctx)
-	if origin != "execution" && origin != "manual" && origin != "market_data" && origin != "ingestion" && origin != "portfolio_read" && origin != "calendar" {
-		return "", fmt.Errorf("KIS token origin %q is denied; only explicit execution, manual, or client-allowlisted market-data/ingestion/portfolio/calendar requests are allowed", origin)
+	if origin != "manual" && origin != "market_data" && origin != "ingestion" && origin != "calendar" {
+		return "", fmt.Errorf("KIS token origin %q is denied; only explicit manual or client-allowlisted market-data/ingestion/calendar requests are allowed", origin)
 	}
 	if m.cfg == nil {
 		return "", fmt.Errorf("config not loaded: missing KIS environment variables")

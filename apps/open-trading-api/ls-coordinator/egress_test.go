@@ -409,3 +409,22 @@ func TestN6MasterMembershipContractHasNoOrderTransport(t *testing.T) {
 		t.Fatal("실주문=0 키움=0 LS/KIS 실전송=0")
 	}
 }
+
+// P1-F1: with order/account TRs gone, no TR may claim the execution lane, and
+// the removed order completion codes are not success.
+func TestP1ExecutionLaneRejectedForEveryContract(t *testing.T) {
+	for tr, contract := range officialTRContracts() {
+		request := executeFixture(tr, "execution/account-critical", map[string]any{tr + "InBlock": map[string]any{}})
+		if err := validateExecuteRequest(request, contract); err == nil || !strings.Contains(err.Error(), "cannot claim execution lane") {
+			t.Fatalf("%s accepted the execution lane: %v", tr, err)
+		}
+	}
+}
+
+func TestP1OrderCompletionCodesAreNotSuccess(t *testing.T) {
+	for _, code := range []string{"00040", "00156"} {
+		if got := classifyLS(http.StatusOK, []byte(fmt.Sprintf(`{"rsp_cd":%q}`, code)), nil); got != "broker_rejected" {
+			t.Fatalf("order completion code %s classification=%s", code, got)
+		}
+	}
+}
