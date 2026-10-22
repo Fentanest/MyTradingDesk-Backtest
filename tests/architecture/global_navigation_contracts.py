@@ -22,7 +22,6 @@ EXPECTED_PAGES = {
     "market-candle-store": "/trading/markets/candle-store",
     "system-status": "/trading/system/status",
     "settings": "/trading/settings",
-    "builder": "/trading/builder",
     "backtest": "/backtest/backtest",
 }
 

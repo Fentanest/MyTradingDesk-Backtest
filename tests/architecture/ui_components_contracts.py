@@ -231,11 +231,10 @@ def test_browser_only_audit_items_now_use_workspace_volume_endpoints():
         / "StockInput.tsx"
     ).read_text(encoding="utf-8")
     assert "RegisterWorkspaceState(api.Group(\"/workspace\"), deps)" in gateway_main
-    assert "/strategy-builder/custom-strategies" in workspace_handler
-    assert "/strategy-builder/execute-stocks" in workspace_handler
+    # P2: the strategy-builder routes and their state directory are removed
+    # with the deleted UI; only the backtester stock list remains.
+    assert "strategy-builder" not in workspace_handler
     assert "/backtester/stocks" in workspace_handler
-    assert "strategy-builder/custom-strategies" in workspace_handler
-    assert "strategy-builder/execute-stocks" in workspace_handler
     assert "backtester/stocks" in workspace_handler
     assert "listBacktesterWorkspaceStocks" in backtester_stock_input
     assert "syncBacktesterWorkspaceStocks" in backtester_stock_input

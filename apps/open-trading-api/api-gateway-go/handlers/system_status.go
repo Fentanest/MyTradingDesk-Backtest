@@ -13,7 +13,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -62,10 +61,6 @@ type systemStatusCache struct {
 	expires time.Time
 }
 
-type gatewaySystemStatus struct {
-	RetiredRoutes *RetiredRoutesStatus `json:"retired_routes,omitempty"`
-}
-
 func RegisterSystem(g fiber.Router, d *Deps, configLoaded bool) {
 	cache := &systemStatusCache{}
 	g.Get("/status", func(c *fiber.Ctx) error {
@@ -105,7 +100,6 @@ func collectSystemStatus(d *Deps, configLoaded bool, now time.Time) map[string]a
 		{Name: "core-engine", BaseURL: d.RustEngine, Path: "/health/ready", Timeout: systemProbeTimeout},
 		{Name: "lean-backtester", BaseURL: d.LeanBacktest, Path: "/health/ready", Timeout: systemProbeTimeout},
 		{Name: "ls-coordinator", BaseURL: d.LSCoordinator, Path: "/health/ready", Timeout: systemProbeTimeout},
-		{Name: "ls-market-feed", BaseURL: d.LSMarketFeed, Path: "/health/ready", Timeout: systemProbeTimeout},
 		{Name: "candle-inventory", BaseURL: d.RustEngine, Path: "/api/candles/ingestion/status", Timeout: systemInventoryTimeout},
 		{Name: "ingestion-observability", BaseURL: d.RustEngine, Path: "/api/candles/ingestion/summary", Timeout: systemInventoryTimeout},
 		{Name: "ls-credentials", BaseURL: d.LSCoordinator, Path: "/diagnostics/credential-status", Timeout: systemProbeTimeout},
@@ -136,16 +130,10 @@ func collectSystemStatus(d *Deps, configLoaded bool, now time.Time) map[string]a
 			readiness = "degraded"
 		}
 	}
-	serviceNames := []string{"core-engine", "lean-backtester", "ls-coordinator", "ls-market-feed"}
-	services := make([]sanitizedProbe, 0, len(serviceNames))
+	// The candle project's own components are exactly the hard dependencies, so
+	// the overall verdict equals readiness; no WTS-only service is required.
+	services := readinessDependencies
 	overall := readiness
-	for _, name := range serviceNames {
-		probe := results[name].probe
-		services = append(services, probe)
-		if probe.Status != "healthy" {
-			overall = "degraded"
-		}
-	}
 
 	credentials := gatewayCredentialStatus(d)
 	credentials = append(credentials, credentialPayloadItems(results["ls-credentials"].payload)...)
@@ -160,122 +148,12 @@ func collectSystemStatus(d *Deps, configLoaded bool, now time.Time) map[string]a
 			"status": readiness, "dependencies": readinessDependencies,
 		},
 		"services":                services,
-		"market_feed":             marketFeedSystemStatus(d, now),
-		"data_sources":            systemDataSourceCatalog(results["tradingagents-meta"]),
 		"nxt_archiver":            readNXTStatus(d.DataRoot, now),
 		"candle_store":            candleInventorySummary(results["candle-inventory"]),
 		"ingestion_observability": ingestionObservationSummary(results["ingestion-observability"]),
-		"api_usage":               apiUsageStatus(results["alpha-vantage-quota"]),
 		"credentials":             credentials,
-		"watch_bot_cycles":        watchBotCycleSummary(results["core-engine"].payload),
-	}
-	if d.RetiredRoutes != nil {
-		retired := d.RetiredRoutes.Status()
-		status["gateway"] = gatewaySystemStatus{RetiredRoutes: &retired}
 	}
 	return status
-}
-
-func watchBotCycleSummary(payload map[string]any) map[string]any {
-	raw, _ := payload["watch_bot_cycles"].(map[string]any)
-	out := map[string]any{"active_jobs": raw["active_jobs"]}
-	for _, axis := range []string{"logical_cycle_total", "evaluation_attempt_total"} {
-		value, _ := raw[axis].(map[string]any)
-		row := map[string]any{}
-		for _, key := range []string{"count", "total_us", "p50_us", "p95_us"} {
-			// Only nonnegative numeric aggregates cross the public status boundary.
-			if number, ok := value[key].(float64); ok && number >= 0 {
-				row[key] = number
-			} else {
-				row[key] = nil
-			}
-		}
-		out[axis] = row
-	}
-	if number, ok := raw["active_jobs"].(float64); ok && number >= 0 {
-		out["active_jobs"] = number
-	} else {
-		out["active_jobs"] = nil
-	}
-	return out
-}
-
-func systemDataSourceCatalog(result probeResult) []map[string]string {
-	raw, ok := result.payload["source_catalog"].([]any)
-	if !ok {
-		return []map[string]string{}
-	}
-	out := make([]map[string]string, 0, len(raw))
-	for _, item := range raw {
-		row, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		key := strings.TrimSpace(asString(row["key"]))
-		label := strings.TrimSpace(asString(row["label"]))
-		impact := strings.TrimSpace(asString(row["impact"]))
-		if key == "" || label == "" {
-			continue
-		}
-		out = append(out, map[string]string{"key": key, "label": label, "impact": impact})
-	}
-	return out
-}
-
-func marketFeedSystemStatus(d *Deps, checkedAt time.Time) map[string]any {
-	result := map[string]any{
-		"status": "unavailable", "checked_at": checkedAt.Format(time.RFC3339Nano),
-		"sockets": []map[string]any{},
-	}
-	if d.MarketData == nil {
-		result["status"] = "not_configured"
-		return result
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), systemProbeTimeout)
-	defer cancel()
-	status, err := d.MarketData.FeedStatus(ctx)
-	if err != nil {
-		result["status"] = "unreachable"
-		return result
-	}
-	copyInt := func(target, source string) {
-		value := strings.TrimSpace(status[source])
-		if value == "" {
-			return
-		}
-		var parsed int64
-		if _, err := fmt.Sscan(value, &parsed); err == nil {
-			result[target] = parsed
-		}
-	}
-	copyInt("total_sockets", "shards")
-	copyInt("connected_sockets", "connected_shards")
-	copyInt("subscribed", "subscribed")
-	copyInt("recent_errors", "recent_errors")
-	result["feed_mode"] = status["feed_mode"]
-	result["session"] = status["session"]
-	result["status"] = "degraded"
-	if realtimeFeedReachable(status) {
-		result["status"] = "healthy"
-	}
-	var rawSockets []map[string]any
-	if json.Unmarshal([]byte(status["sockets"]), &rawSockets) == nil {
-		sockets := make([]map[string]any, 0, len(rawSockets))
-		for _, raw := range rawSockets {
-			socket := map[string]any{}
-			for _, key := range []string{
-				"id", "market", "status", "connected", "subscribed", "total",
-				"last_tick_at", "last_tick_at_unix_ms", "reconnects", "publish_errors",
-			} {
-				if value, ok := raw[key]; ok {
-					socket[key] = value
-				}
-			}
-			sockets = append(sockets, socket)
-		}
-		result["sockets"] = sockets
-	}
-	return result
 }
 
 func fetchSystemProbe(spec systemProbeSpec, checkedAt time.Time) probeResult {
@@ -455,38 +333,6 @@ func candleInventorySummary(result probeResult) map[string]any {
 	}
 	summary["failures"] = failures
 	return summary
-}
-
-func alphaVantageUsage(result probeResult) map[string]any {
-	usage := map[string]any{
-		"id": "alpha-vantage", "status": result.probe.Status, "classification": "estimated",
-		"description":  "본 앱 관측 기반 보수적 추정이며 공급자 권위 quota가 아님",
-		"et_day_calls": 0, "rolling_24h_calls": 0, "rate_limit_detected_at": nil,
-		"estimated_remaining": 0, "authoritative": false,
-	}
-	if result.probe.Status != "healthy" {
-		return usage
-	}
-	for _, key := range []string{"et_day_calls", "rolling_24h_calls", "estimated_remaining"} {
-		usage[key] = safeNonNegativeInt(result.payload[key])
-	}
-	if value := sanitizedTimestamp(result.payload["rate_limit_detected_at"]); value != "" {
-		usage["rate_limit_detected_at"] = value
-	}
-	usage["authoritative"] = false
-	return usage
-}
-
-func apiUsageStatus(alpha probeResult) []map[string]any {
-	items := []map[string]any{alphaVantageUsage(alpha)}
-	for _, id := range []string{"kis", "kiwoom", "ls", "toss", "finnhub", "opendart", "sec"} {
-		items = append(items, map[string]any{
-			"id": id, "status": "unsupported", "classification": "unsupported",
-			"description":   "공급자 권위 잔여량 API가 없어 임의 추정하지 않음",
-			"authoritative": false,
-		})
-	}
-	return items
 }
 
 func gatewayCredentialStatus(d *Deps) []map[string]any {

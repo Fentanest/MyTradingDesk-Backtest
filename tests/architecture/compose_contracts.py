@@ -432,7 +432,6 @@ def test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts():
             "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared",
             "${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}:/app/data/diagnostics",
             "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester",
-            "${STRATEGY_BUILDER_DATA_DIR:-./data/strategy-builder}:/app/data/strategy-builder",
             "./data/secrets/api-gateway:/run/secrets/api-gateway:ro",
         },
         "core-engine": {

@@ -20,7 +20,6 @@
  */
 
 export type ServiceId =
-  | "builder"
   | "trading"
   | "backtest";
 
@@ -40,7 +39,6 @@ export type GlobalNavigationId =
   | "market-candle-store"
   | "system-status"
   | "settings"
-  | "builder"
   | "backtest";
 
 export type GlobalNavigationIcon =
@@ -74,12 +72,6 @@ export type GlobalNavigationEntry = {
 };
 
 export const SERVICES: ServiceEntry[] = [
-  {
-    id: "builder",
-    path: "/trading/builder",
-    label: "전략 빌더",
-    description: "스테이지 기반 전략 작성과 지표 조합",
-  },
   {
     id: "trading",
     path: "/trading",
@@ -146,16 +138,6 @@ export const GLOBAL_NAVIGATION: GlobalNavigationEntry[] = [
     icon: "settings",
   },
   {
-    id: "builder",
-    path: "/trading/builder",
-    appPath: "/builder",
-    service: "builder",
-    label: "전략 빌더",
-    shortLabel: "빌더",
-    description: "전략 작성과 지표 조합",
-    icon: "sparkles",
-  },
-  {
     id: "backtest",
     path: "/backtest/backtest",
     appPath: "/backtest",
@@ -199,12 +181,7 @@ export const HOME_HREF = "/";
 export function currentServiceId(pathname = ""): ServiceId | null {
   const base = currentBasePath();
   if (!base) return null;
-  if (base === "/trading") {
-    if (pathname === "/builder" || pathname.startsWith("/builder/")) {
-      return "builder";
-    }
-    return "trading";
-  }
+  if (base === "/trading") return "trading";
   return SERVICES.find((s) => s.path === base)?.id ?? null;
 }
 
