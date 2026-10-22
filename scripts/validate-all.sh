@@ -173,6 +173,8 @@ if [[ ! -x "${playwright_bin}" ]]; then
   exit 2
 fi
 run_in_dir "TypeScript: tests/e2e test discovery" tests/e2e npm run test -- --list
+run_in_dir "backtester frontend tests" \
+  apps/open-trading-api/backtester/frontend npm run test
 
 echo
 echo "✅ validate-all ${validation_mode}: 모든 검증 통과"

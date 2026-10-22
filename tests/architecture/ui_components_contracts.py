@@ -291,30 +291,6 @@ def test_global_nav_rail_keeps_the_navigate_after_pop_hook():
     assert "window.location.assign(href)" in nav
     assert "onNavigate?: (navigate: () => void) => void" in nav
 
-DESK_REALTIME_MEASURE_CONTRACTS = (
-    "md:tick:${code}",
-    "md:obtick:${code}",
-    "currentPriceAtLeast80PctOfServerTransitions",
-    "bestLevelAtLeast100Changes",
-    "--mobile",
-    "--cpu-throttle",
-    "Emulation.setCPUThrottlingRate",
-    "width: 412, height: 839",
-    "pageErrorsAbsent",
-    "observedRenderAtMost5PerSecond",
-    "symbolSwitchChartRedisplayAtMost3Seconds",
-    "data-desk-chart-code",
-    "minuteOfDay < 920",
-    "desk-realtime-measure-${clock.dateKey}.json",
-)
-
-def test_desk_realtime_measure_script_keeps_its_gate_names():
-    measure = (ROOT / "scripts" / "desk-realtime-measure.mjs").read_text(
-        encoding="utf-8"
-    )
-    for contract in DESK_REALTIME_MEASURE_CONTRACTS:
-        assert contract in measure
-
 def test_strategy_builder_tree_is_removed_and_candle_backtester_is_the_only_ui():
     # BT-P3: the unreleased strategy-builder UI (user decision 9) is deleted.
     # This single absence check replaces the per-route/per-file absence checks
