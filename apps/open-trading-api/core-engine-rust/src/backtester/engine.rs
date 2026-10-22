@@ -263,7 +263,13 @@ pub fn run_with_series(
             },
             initial_capital: req.initial_capital,
             commission_rate: req.commission_rate,
-            tax_rate: req.tax_rate,
+            tax_rate: req.costs.as_ref().map_or(Some(req.tax_rate), |c| c.tax_rate_input),
+            sell_tax_rates: req
+                .symbols
+                .iter()
+                .map(|symbol| (symbol.clone(), req.sell_tax_rate(symbol)))
+                .collect(),
+            us_sec_fee_rate: req.us_sec_fee_rate(),
             slippage: req.slippage,
             fee_schedule: req.fee_schedule.clone(),
             max_volume_participation_pct: req.max_volume_participation_pct,

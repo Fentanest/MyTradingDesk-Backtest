@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-10-21",
+  "source": "수수료·제세금 정본(확인 기준일 2026-10-21): 공식 기본 요율·세금만. 우대·이벤트·협의 요율은 넣지 않는다(사용자 입력으로만).",
+  "policy": "현행 기본 요율을 백테스트 전 구간에 적용한다. 사용자가 입력한 값이 있으면 그 값을 쓴다. 표에 없는 조합은 실행을 거부한다.",
+  "commission": [
+    { "market": "kr", "venue": "krx", "rate": 0.00015, "basis": "키움·토스·LS 개인 온라인 KRX 기본 0.015% (K1·T1·L1)" },
+    { "market": "us", "venue": "us", "rate": 0.0025, "basis": "키움·LS·한투 미국주식 온라인 기본 0.25% (K3·L3·H3)" }
+  ],
+  "kr_sell_tax": [
+    { "board": "KOSPI", "product": "STOCK", "rate": 0.002, "basis": "증권거래세 0.05% + 농어촌특별세 0.15% (C1·C2)" },
+    { "board": "KOSDAQ", "product": "STOCK", "rate": 0.002, "basis": "증권거래세 0.20% (C1)" },
+    { "board": "*", "product": "ETF", "rate": 0, "basis": "국내 상장 ETF 증권거래세 면제 (T5)" },
+    { "board": "*", "product": "ETN", "rate": 0, "basis": "국내 상장 ETN 증권거래세 면제 (T5)" }
+  ],
+  "us_sell_fees": {
+    "valid_through": "2026-12-31",
+    "sec_section31": { "rate": 0.0000206, "rounding": "up", "increment": 0.01, "minimum": 0.01, "basis": "SEC Section 31 100만 달러당 20.60달러, 2026-04-04 시행 (C4·C5)" },
+    "finra_taf": { "status": "suspended", "from": "2026-10-01", "through": "2026-12-31", "basis": "FINRA TAF 부과 일시 중단 (C6). 2027-01-01 재개 — 이 표를 갱신해야 미장 실행이 다시 열린다" }
+  }
+}

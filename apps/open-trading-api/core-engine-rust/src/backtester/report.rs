@@ -46,7 +46,11 @@ pub struct BacktestAssumptions {
     pub venue: String,
     pub initial_capital: f64,
     pub commission_rate: f64,
-    pub tax_rate: f64,
+    /// 사용자가 입력한 매도세(없으면 null = 비용 기본표). 적용값은 `sell_tax_rates`.
+    pub tax_rate: Option<f64>,
+    pub sell_tax_rates: BTreeMap<String, f64>,
+    /// 미장 매도 SEC 요율(센트 올림·최소 0.01달러). 국장은 null.
+    pub us_sec_fee_rate: Option<f64>,
     pub slippage: f64,
     pub fee_schedule: Option<String>,
     pub max_volume_participation_pct: Option<f64>,

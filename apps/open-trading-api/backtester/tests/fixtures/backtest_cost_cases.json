@@ -1,0 +1,67 @@
+[
+  {
+    "name": "국장 기본표: 코스피·코스닥 주식 0.20%, ETF·ETN 0",
+    "venue": "krx",
+    "symbols": {
+      "005930": { "market": "KOSPI", "product": "STOCK" },
+      "035720": { "market": "KOSDAQ", "product": "STOCK" },
+      "069500": { "market": "KOSPI", "product": "ETF" },
+      "530001": { "market": "KOSPI", "product": "ETN" }
+    },
+    "input": {},
+    "expect": {
+      "commission_rate": 0.00015,
+      "slippage": 0,
+      "tax_rate": null,
+      "fee_schedule": "official_basic_2026-10-21",
+      "sell_tax_rates": { "005930": 0.002, "035720": 0.002, "069500": 0, "530001": 0 }
+    }
+  },
+  {
+    "name": "사용자 0 명시는 기본표로 바꾸지 않는다",
+    "venue": "krx",
+    "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
+    "input": { "commission_rate": 0, "tax_rate": 0, "slippage": 0 },
+    "expect": {
+      "commission_rate": 0,
+      "slippage": 0,
+      "tax_rate": 0,
+      "fee_schedule": "user_explicit_rates",
+      "sell_tax_rates": { "005930": 0 }
+    }
+  },
+  {
+    "name": "사용자 입력 수수료·슬리피지, 매도세는 기본표",
+    "venue": "krx",
+    "symbols": { "069500": { "market": "KOSPI", "product": "ETF" } },
+    "input": { "commission_rate": 0.0001, "slippage": 0.001 },
+    "expect": {
+      "commission_rate": 0.0001,
+      "slippage": 0.001,
+      "tax_rate": null,
+      "fee_schedule": "official_basic_2026-10-21",
+      "sell_tax_rates": { "069500": 0 }
+    }
+  },
+  {
+    "name": "표에 없는 상품(ELW)은 0 으로 두지 않고 거부",
+    "venue": "krx",
+    "symbols": { "580001": { "market": "KOSPI", "product": "ELW" } },
+    "input": {},
+    "error": "COST_DEFAULT_UNAVAILABLE"
+  },
+  {
+    "name": "NXT 수수료는 증권사마다 달라 기본값 없음 — 거부",
+    "venue": "nxt",
+    "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
+    "input": {},
+    "error": "COST_DEFAULT_UNAVAILABLE"
+  },
+  {
+    "name": "음수 입력 거부",
+    "venue": "krx",
+    "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
+    "input": { "slippage": -0.001 },
+    "error": "COST_INPUT_INVALID"
+  }
+]

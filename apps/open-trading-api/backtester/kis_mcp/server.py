@@ -115,9 +115,9 @@ def run_backtest_tool(
     end_date: Optional[str] = None,
     interval: str = "1d",
     initial_capital: float = 10_000_000,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
-    slippage: float = 0.0,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
+    slippage: float | None = None,
 ) -> dict:
     """YAML 전략을 백테스트합니다 (비동기 — 즉시 job_id 반환).
 
@@ -128,8 +128,8 @@ def run_backtest_tool(
         end_date: 종료일 YYYY-MM-DD (기본: 오늘)
         interval: 캔들 간격 ("1d", "1m", "5m", "15m", "30m", "60m")
         initial_capital: 초기 자본금 (원, 기본 1,000만)
-        commission_rate: 수수료율 (기본 0.015%)
-        tax_rate: 거래세율 (기본 0.2%)
+        commission_rate: 수수료율 (생략 시 공식 기본 요율)
+        tax_rate: 매도세율 (생략 시 종목별 공식 기본 요율, ETF·ETN 0)
         slippage: 슬리피지 (기본 0%, 0.001=0.1%로 설정 시 KRXSlippageModel 적용)
 
     Returns:
@@ -158,9 +158,9 @@ def run_preset_backtest_tool(
     interval: str = "1d",
     initial_capital: float = 10_000_000,
     param_overrides: Optional[Dict[str, Any]] = None,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
-    slippage: float = 0.0,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
+    slippage: float | None = None,
 ) -> dict:
     """프리셋 전략을 백테스트합니다 (비동기 — 즉시 job_id 반환).
 
@@ -259,8 +259,8 @@ async def run_batch_backtest_tool(
     end_date: Optional[str] = None,
     interval: str = "1d",
     initial_capital: float = 10_000_000,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
 ) -> dict:
     """여러 전략을 동시에 백테스트하고 비교 결과를 반환합니다.
 
@@ -306,10 +306,10 @@ def optimize_strategy_tool(
     max_samples: int = 20,
     target: str = "sharpe_ratio",
     initial_capital: float = 10_000_000,
-    commission_rate: float = 0.00015,
-    tax_rate: float = 0.002,
+    commission_rate: float | None = None,
+    tax_rate: float | None = None,
     seed: Optional[int] = None,
-    slippage: float = 0.0,
+    slippage: float | None = None,
 ) -> dict:
     """전략 파라미터 최적화를 시작합니다 (비동기 — 즉시 job_id 반환).
 

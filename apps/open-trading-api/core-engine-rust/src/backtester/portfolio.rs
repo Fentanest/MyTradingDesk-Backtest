@@ -706,9 +706,13 @@ pub(crate) fn run_single_symbol(
                     let fill = ledger_price(fill, scale) as f64 / scale as f64;
                     let gross_units = ledger_price(fill, scale) * qty;
                     let gross = gross_units as f64 / scale as f64;
-                    // 수수료·거래세 **각각** 원 미만 절사(KRX 실무).
+                    // 수수료·거래세 **각각** 원 미만 절사(KRX 실무). 매도세는 종목의
+                    // 시장·상품별(ETF·ETN 0), 미장은 거래세 대신 SEC(센트 올림).
                     let fee_units = ledger_charge(gross_units, req.commission_rate);
-                    let tax_units = ledger_charge(gross_units, req.tax_rate);
+                    let tax_units = ledger_charge(gross_units, req.sell_tax_rate(symbol))
+                        + req.us_sec_fee_rate().map_or(0, |rate| {
+                            super::costs::us_sec_fee_units(gross_units, rate, scale)
+                        });
                     let fee = fee_units as f64 / scale as f64;
                     let tax = tax_units as f64 / scale as f64;
                     let net_units = gross_units - fee_units - tax_units;

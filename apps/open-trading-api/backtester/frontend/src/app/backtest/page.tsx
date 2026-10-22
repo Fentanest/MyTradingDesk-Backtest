@@ -498,6 +498,44 @@ function MetricComparison({ label, value }: { label: string; value: string }) {
   );
 }
 
+/** 비용 입력(%) → 요청 값. 빈칸은 생략(서버 기본표), 숫자는 소수로. */
+function costRateInput(label: string, text: string): number | undefined {
+  if (text.trim() === "") return undefined;
+  const value = Number(text);
+  if (!Number.isFinite(value) || value < 0 || value >= 100) {
+    throw new Error(`${label}는 0 이상 100 미만 숫자(%)로 입력하세요`);
+  }
+  return value / 100;
+}
+
+function formatRatePct(rate: number): string {
+  return `${Number((rate * 100).toFixed(5))}%`;
+}
+
+/** 결과에 적용된 비용: 수수료 · 매도세(종목별 값이 다르면 나열) · SEC · 슬리피지. */
+function formatAppliedCosts(assumptions: NonNullable<BacktestResult["assumptions"]>): string {
+  const parts = [`수수료 ${formatRatePct(assumptions.commission_rate)}`];
+  if (assumptions.us_sec_fee_rate != null) {
+    parts.push(`매도 SEC ${formatRatePct(assumptions.us_sec_fee_rate)}`);
+  } else {
+    const rates = Object.values(assumptions.sell_tax_rates ?? {});
+    const distinct = [...new Set(rates)];
+    if (distinct.length === 1) {
+      parts.push(`매도세 ${formatRatePct(distinct[0])}`);
+    } else if (distinct.length > 1) {
+      parts.push(
+        `매도세 ${Object.entries(assumptions.sell_tax_rates ?? {})
+          .map(([symbol, rate]) => `${symbol} ${formatRatePct(rate)}`)
+          .join(", ")}`,
+      );
+    } else if (assumptions.tax_rate != null) {
+      parts.push(`매도세 ${formatRatePct(assumptions.tax_rate)}`);
+    }
+  }
+  parts.push(`슬리피지 ${formatRatePct(assumptions.slippage)}`);
+  return parts.join(" · ");
+}
+
 export default function BacktestPage() {
   // 데이터 (templates + strategies 합쳐서 중복 제거)
   const [allStrategies, setAllStrategies] = useState<Strategy[]>([]);
@@ -525,10 +563,11 @@ export default function BacktestPage() {
   const [venue, setVenue] = useState("krx");
   const [initialCapital, setInitialCapital] = useState(100_000_000);
 
-  // 거래 비용 설정
-  const [commissionRate, setCommissionRate] = useState(0.015); // 0.015%
-  const [taxRate, setTaxRate] = useState(0.2); // 0.2%
-  const [slippage, setSlippage] = useState(0.1); // 0.1%
+  // 거래 비용(%). 빈칸 = 공식 기본 요율(서버가 시장·상품별로 적용), 숫자(0 포함) = 직접 입력.
+  // 슬리피지는 입력할 때만 적용한다.
+  const [commissionRate, setCommissionRate] = useState("");
+  const [taxRate, setTaxRate] = useState("");
+  const [slippage, setSlippage] = useState("");
   const [oosFractionPct, setOosFractionPct] = useState(30);
   const [bootstrapSamples, setBootstrapSamples] = useState(1000);
   const [validationSeed, setValidationSeed] = useState(42);
@@ -703,6 +742,10 @@ export default function BacktestPage() {
     setComparisonError(null);
 
     try {
+      const commission = costRateInput("수수료", commissionRate);
+      // 미장 매도에는 거래세가 없다(서버가 SEC 를 적용).
+      const tax = market === "kr" ? costRateInput("거래세", taxRate) : undefined;
+      const slip = costRateInput("슬리피지", slippage);
       let response;
       let parameterGrid: Record<string, Array<number | string | boolean>> | undefined;
       if (parameterGridText.trim()) {
@@ -729,9 +772,9 @@ export default function BacktestPage() {
           endDate,
           interval,
           initialCapital,
-          commissionRate / 100, // % → 소수점
-          taxRate / 100,
-          slippage / 100,
+          commission,
+          tax,
+          slip,
           market === "kr" ? venue : undefined,
           market,
           market === "us"
@@ -747,7 +790,6 @@ export default function BacktestPage() {
             validation_seed: validationSeed,
             ruin_fraction: 0.5,
             max_volume_participation_pct: volumeParticipationPct,
-            fee_schedule: "user_explicit_rates",
             membership_mode: membershipMode,
             portfolio_allocation: portfolioAllocation,
             rebalance_every_bars:
@@ -774,15 +816,14 @@ export default function BacktestPage() {
                   : "J",
           venue: market === "kr" ? venue : undefined,
           initial_capital: initialCapital,
-          commission_rate: commissionRate / 100,
-          tax_rate: taxRate / 100,
-          slippage: slippage / 100,
+          commission_rate: commission,
+          tax_rate: tax,
+          slippage: slip,
           oos_fraction: oosFractionPct / 100,
           bootstrap_samples: bootstrapSamples,
           validation_seed: validationSeed,
           ruin_fraction: 0.5,
           max_volume_participation_pct: volumeParticipationPct,
-          fee_schedule: "user_explicit_rates",
           membership_mode: membershipMode,
           parameter_grid: parameterGrid,
           max_grid_candidates: 32,
@@ -1314,35 +1355,45 @@ export default function BacktestPage() {
                   <label className="ds-label">수수료 (%)</label>
                   <input
                     type="number"
+                    min="0"
                     step="0.001"
                     value={commissionRate}
-                    onChange={(e) => setCommissionRate(Number(e.target.value))}
+                    placeholder="기본 요율"
+                    onChange={(e) => setCommissionRate(e.target.value)}
                     className="ds-input ds-num"
                   />
                 </div>
-                <div className="ds-field">
-                  <label className="ds-label">거래세 (%)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={taxRate}
-                    onChange={(e) => setTaxRate(Number(e.target.value))}
-                    className="ds-input ds-num"
-                  />
-                </div>
+                {market === "kr" ? (
+                  <div className="ds-field">
+                    <label className="ds-label">거래세 (%)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={taxRate}
+                      placeholder="기본 요율"
+                      onChange={(e) => setTaxRate(e.target.value)}
+                      className="ds-input ds-num"
+                    />
+                  </div>
+                ) : null}
               </div>
               <div className="ds-field">
                 <label className="ds-label">슬리피지 (%)</label>
                 <input
                   type="number"
+                  min="0"
                   step="0.01"
                   value={slippage}
-                  onChange={(e) => setSlippage(Number(e.target.value))}
+                  placeholder="0"
+                  onChange={(e) => setSlippage(e.target.value)}
                   className="ds-input ds-num"
                 />
               </div>
               <p className="ds-hint">
-                수수료는 매수·매도, 거래세는 매도 체결에 반영됩니다.
+                {market === "kr"
+                  ? "빈칸은 공식 기본 요율입니다. 수수료는 매수·매도, 거래세는 매도(ETF·ETN 없음)에 반영됩니다."
+                  : "빈칸은 공식 기본 요율입니다. 수수료는 매수·매도, 매도에는 SEC 수수료가 붙습니다."}
               </p>
             </div>
           </div>
@@ -1524,6 +1575,11 @@ export default function BacktestPage() {
                       ? `${result.assumptions.market === "us" ? "미장" : "국장"} · ${result.assumptions.session}`
                       : "시장·세션 가정 미기록(과거 결과)"}
                   </span>
+                  {result.assumptions ? (
+                    <span className="ds-badge ds-badge--muted">
+                      {formatAppliedCosts(result.assumptions)}
+                    </span>
+                  ) : null}
                   {/* 어느 엔진으로 돌았는지 항상 보여준다. 전략에 다단계·멀티시리즈가
                       들어가면 게이트웨이가 조용히 Rust 로 라우팅하는데, 표시가 없으면
                       두 엔진 결과를 나란히 놓고 볼 때 출처를 몰라 오독한다.

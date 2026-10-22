@@ -14,6 +14,7 @@ export interface BacktestRequest {
   /** 거래소: krx(기본) | nxt | unified — 과거 봉을 어느 시장 기준으로 받을지. */
   venue?: string;
   initial_capital: number;
+  /** 비용: 생략 = 공식 기본 요율(시장·상품별), 값(0 포함) = 사용자 입력. 슬리피지 생략 = 0. */
   commission_rate?: number;
   tax_rate?: number;
   slippage?: number;
@@ -22,7 +23,6 @@ export interface BacktestRequest {
   validation_seed?: number;
   ruin_fraction?: number;
   max_volume_participation_pct?: number;
-  fee_schedule?: string;
   membership_mode?: "off" | "warn" | "strict";
   param_overrides?: Record<string, number>;
   parameter_grid?: Record<string, Array<number | string | boolean>>;
@@ -51,6 +51,7 @@ export interface CustomBacktestRequest {
   /** 거래소: krx(기본) | nxt | unified. */
   venue?: string;
   initial_capital: number;
+  /** 비용: 생략 = 공식 기본 요율(시장·상품별), 값(0 포함) = 사용자 입력. 슬리피지 생략 = 0. */
   commission_rate?: number;
   tax_rate?: number;
   slippage?: number;
@@ -59,7 +60,6 @@ export interface CustomBacktestRequest {
   validation_seed?: number;
   ruin_fraction?: number;
   max_volume_participation_pct?: number;
-  fee_schedule?: string;
   membership_mode?: "off" | "warn" | "strict";
   fill_model?: "candle_close" | "order_book";
   portfolio_allocation?: "equal_static" | "equal_rebalance";
@@ -145,7 +145,10 @@ export interface BacktestResult {
     venue: string;
     initial_capital: number;
     commission_rate: number;
-    tax_rate: number;
+    /** 사용자가 입력한 매도세(null = 기본표). 적용값은 sell_tax_rates. */
+    tax_rate: number | null;
+    sell_tax_rates?: Record<string, number>;
+    us_sec_fee_rate?: number | null;
     slippage: number;
     fee_schedule?: string;
     max_volume_participation_pct?: number;

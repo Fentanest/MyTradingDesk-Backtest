@@ -109,7 +109,10 @@ class CodeGenConfig:
     krx_instruments: dict[str, dict] | None = None
     currency: str = "KRW"
     commission_rate: float = 0.00015  # 0.015%
-    tax_rate: float = 0.002  # 0.2% (KRX 매도세)
+    tax_rate: float = 0.002  # 0.2% (KRX 매도세) — sell_tax_rates 에 없는 종목에만
+    # 종목별 매도세(국장). 서비스가 비용 기본표(lean_backend/costs.py)로
+    # 시장·상품별로 해석해 넣는다(ETF·ETN 0). Rust `ResolvedCosts.sell_tax_rates` 와 같다.
+    sell_tax_rates: dict[str, float] | None = None
     slippage: float = 0.0  # 슬리피지 (기본 0%)
     initial_capital: float = 100_000_000  # 1억원
     # 워밍업 프리롤 시작일(YYYY-MM-DD). 지정하면 `SetStartDate` 는 이 날짜가
@@ -1020,7 +1023,7 @@ class LeanCodeGenerator:
 ID: {self.schema.id}
 생성일: {datetime.now().isoformat()}
 수수료율: {self.config.commission_rate * 100:.4f}%
-거래세율: {self.config.tax_rate * 100:.2f}%{slippage_info}
+거래세율: {self._tax_header()}{slippage_info}
 '''
         return f'''{header!r}
 
@@ -1333,6 +1336,13 @@ class USEquity(PythonData):
         
         return data'''
     
+    def _tax_header(self) -> str:
+        if self.config.sell_tax_rates:
+            return ", ".join(
+                f"{symbol} {rate * 100:.2f}%" for symbol, rate in sorted(self.config.sell_tax_rates.items())
+            )
+        return f"{self.config.tax_rate * 100:.2f}%"
+
     def _generate_fee_model(self) -> str:
         if self.config.market == "us":
             return self._generate_fee_model_us_legacy()
@@ -1340,12 +1350,12 @@ class USEquity(PythonData):
         currency = self._internal_account_currency()
         return f'''
 class CustomFeeModel(FeeModel):
-    """수수료 모델: 매수 {self.config.commission_rate * 100:.4f}%, 매도 {self.config.commission_rate * 100:.4f}% + 세금 {self.config.tax_rate * 100:.2f}%"""
+    """수수료 모델: 매수·매도 {self.config.commission_rate * 100:.4f}%, 매도세는 종목별(tax_rate)"""
     
     SLIP_RATE = {self.config.slippage}
 
-    def __init__(self, market, product):
-        self.market, self.product = market, product
+    def __init__(self, market, product, tax_rate):
+        self.market, self.product, self.tax_rate = market, product, tax_rate
 
     def _fill_price(self, price, is_buy, trading_date):
         tick = krx_tick_size(price, trading_date, self.market, self.product)
@@ -1368,7 +1378,7 @@ class CustomFeeModel(FeeModel):
         if is_buy:
             fee = math.floor(value * {self.config.commission_rate})
         else:
-            fee = math.floor(value * {self.config.commission_rate}) + math.floor(value * {self.config.tax_rate})
+            fee = math.floor(value * {self.config.commission_rate}) + math.floor(value * self.tax_rate)
         return OrderFee(CashAmount(fee, "{currency}"))'''
     
     def _generate_slippage_model(self) -> str:
@@ -1656,6 +1666,7 @@ class Algorithm(QCAlgorithm):
         # 맞추는 것은 불가능에 가깝다.
 
         self.krx_instruments = {self.config.krx_instruments or {}!r}
+        self.sell_tax_rates = {self.config.sell_tax_rates or {}!r}
         for symbol in self.symbols:
             if {self.config.market == "us"}:
                 self.Securities[symbol].SetFeeModel(CustomFeeModel())
@@ -1663,7 +1674,7 @@ class Algorithm(QCAlgorithm):
                     self.Securities[symbol].SetSlippageModel(KRXSlippageModel())
             else:
                 meta = self.krx_instruments.get(symbol.Value, {{}})
-                self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", "")))
+                self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", ""), self.sell_tax_rates.get(symbol.Value, {self.config.tax_rate})))
                 self.Securities[symbol].SetSlippageModel(KRXSlippageModel(meta.get("market", ""), meta.get("product", "")))
 
 {sizing_helper}{order_event_handler}{history_helper}{benchmark_helper}{session_methods}{self._generate_priority_exit_helper()}

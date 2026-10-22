@@ -47,6 +47,7 @@ from kis_backtest.lean.result_formatter import parse_lean_value
 from kis_backtest.models.market_data import Bar, IndexBar
 
 from . import shared_metrics
+from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_kr_costs
 from .gateway_client import GatewayClient
 from .historical_store import CandleStoreError, HistoricalCandleStore
 from .historical_support import validate_historical_sources, validate_session_source
@@ -71,9 +72,12 @@ class LeanBacktestError(RuntimeError):
 def validate_lean_market_context(request: BacktestRunRequest) -> None:
     # Match the gateway's existing market/venue/session Rust-only routing set.
     # Explicit LEAN and direct service requests must not relabel KRX/regular bars.
+    # 미장 종목(기호 형식)도 같다: LEAN 미장 경로에는 미장 비용(SEC·거래세 없음)이
+    # 없어 국장 비용으로 계산하게 된다. 미장은 Rust(market=us)만 실행한다.
     if (request.market.strip().lower() == "us"
             or request.venue.strip().lower() in {"nxt", "unified"}
-            or request.session.strip().upper() in {"NX", "UN"}):
+            or request.session.strip().upper() in {"NX", "UN"}
+            or detect_market(request.symbols) == "us"):
         raise LeanBacktestError(
             "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
             f"request.market={request.market}, venue={request.venue}, session={request.session}; "
@@ -87,6 +91,24 @@ class JobWorkspace:
     data_dir: Path
     project_dir: Path
     output_dir: Path
+
+
+def resolve_lean_costs(
+    request: BacktestRunRequest, instruments: dict[str, dict[str, str]]
+) -> ResolvedCosts:
+    """LEAN 경로(국장 KRX 전용) 비용 해석. 거부 사유는 LeanBacktestError 로."""
+    try:
+        return resolve_kr_costs(
+            load_cost_table(),
+            venue=request.venue,
+            instruments=instruments,
+            symbols=request.symbols,
+            commission_rate=request.commission_rate,
+            tax_rate=request.tax_rate,
+            slippage=request.slippage,
+        )
+    except CostResolutionError as exc:
+        raise LeanBacktestError(str(exc)) from exc
 
 
 def detect_market(symbols: list[str]) -> str:
@@ -108,7 +130,7 @@ def detect_market(symbols: list[str]) -> str:
 
 
 def build_backtest_assumptions(
-    request: BacktestRunRequest, market: str
+    request: BacktestRunRequest, market: str, costs: ResolvedCosts
 ) -> dict[str, Any]:
     """Cross-engine result contract for the market data actually executed."""
     return {
@@ -122,10 +144,14 @@ def build_backtest_assumptions(
         "session": "regular" if market == "us" else "J",
         "venue": "us" if market == "us" else "krx",
         "initial_capital": request.initial_capital,
-        "commission_rate": request.commission_rate,
-        "tax_rate": request.tax_rate,
-        "slippage": request.slippage,
-        "fee_schedule": "user_explicit_rates",
+        # 적용된 값. tax_rate 는 사용자 입력(없으면 None), 종목별 적용 매도세는
+        # sell_tax_rates. Rust `BacktestAssumptions` 와 같은 필드.
+        "commission_rate": costs.commission_rate,
+        "tax_rate": costs.tax_rate_input,
+        "sell_tax_rates": costs.sell_tax_rates,
+        "us_sec_fee_rate": None,
+        "slippage": costs.slippage,
+        "fee_schedule": costs.fee_schedule,
         "max_volume_participation_pct": None,
         "fill_model": "quantconnect_lean",
         "portfolio_allocation": "single_series",
@@ -663,9 +689,11 @@ class LeanBacktestService:
             raise LeanBacktestError(str(exc)) from exc
         if detect_market(request.symbols) == "krx":
             try:
-                load_krx_instruments(self.data_root, request.symbols, request.start_date, request.end_date)
+                instruments = load_krx_instruments(self.data_root, request.symbols, request.start_date, request.end_date)
             except ValueError as exc:
                 raise LeanBacktestError("LEAN_MARKET_CONTEXT_UNSUPPORTED: " + str(exc)) from exc
+            # 비용 기본값을 정할 수 없으면 작업을 만들기 전에 거부한다.
+            resolve_lean_costs(request, instruments)
         # Pin the checked saved document; the background job must execute these bytes.
         request = request.model_copy(update={"yaml_content": strategy_yaml})
         strategy_name = request.strategy_id.strip() or "custom_yaml"
@@ -877,6 +905,11 @@ class LeanBacktestService:
         timings["data_prep"] = time.perf_counter() - _stage
         _stage = time.perf_counter()
 
+        # validate_lean_market_context 가 미장을 막으므로 여기는 국장 KRX 뿐이다.
+        krx_instruments = load_krx_instruments(
+            self.data_root, request.symbols, request.start_date, request.end_date
+        )
+        costs = resolve_lean_costs(request, krx_instruments)
         config = CodeGenConfig(
             market=market,
             session=request.session if has_session else ("regular" if market == "us" else "J"),
@@ -887,11 +920,11 @@ class LeanBacktestService:
                 if market == "krx"
                 else None
             ),
-            krx_instruments=load_krx_instruments(self.data_root, request.symbols, request.start_date, request.end_date) if market == "krx" else None,
+            krx_instruments=krx_instruments,
             currency="KRW" if market == "krx" else "USD",
-            commission_rate=request.commission_rate,
-            tax_rate=request.tax_rate,
-            slippage=request.slippage,
+            commission_rate=costs.commission_rate,
+            sell_tax_rates=costs.sell_tax_rates,
+            slippage=costs.slippage,
             initial_capital=request.initial_capital,
             # 데이터는 프리롤 시작일부터 읽고, 매매는 요청 시작일부터.
             data_start_date=data_start_date.isoformat(),
@@ -929,6 +962,7 @@ class LeanBacktestService:
             config.currency,
             strategy_yaml,
             code,
+            costs,
         )
         await self.jobs.update(
             job_id, progress=70, append_log="lean project materialized"
@@ -953,6 +987,7 @@ class LeanBacktestService:
             request,
             market,
             workspace,
+            costs,
         )
         timings["format"] = time.perf_counter() - _stage
         timings["total"] = time.perf_counter() - _t0
@@ -1523,6 +1558,7 @@ class LeanBacktestService:
         currency: str,
         strategy_yaml: str,
         code: str,
+        costs: ResolvedCosts,
     ) -> LeanProject:
         (workspace.project_dir / "strategy.kis.yaml").write_text(
             strategy_yaml, encoding="utf-8"
@@ -1543,9 +1579,9 @@ class LeanBacktestService:
                         "start_date": request.start_date,
                         "end_date": request.end_date,
                         "initial_capital": str(int(request.initial_capital)),
-                        "commission_rate": str(request.commission_rate),
-                        "tax_rate": str(request.tax_rate),
-                        "slippage": str(request.slippage),
+                        "commission_rate": str(costs.commission_rate),
+                        "sell_tax_rates": json.dumps(costs.sell_tax_rates),
+                        "slippage": str(costs.slippage),
                         "interval": request.interval,
                     },
                 },
@@ -1568,8 +1604,7 @@ class LeanBacktestService:
             start_date=request.start_date,
             end_date=request.end_date,
             initial_capital=request.initial_capital,
-            commission_rate=request.commission_rate,
-            tax_rate=request.tax_rate,
+            commission_rate=costs.commission_rate,
             market_type=market,
             currency=currency,
         )
@@ -1581,6 +1616,7 @@ class LeanBacktestService:
         request: BacktestRunRequest,
         market: str,
         workspace: JobWorkspace,
+        costs: ResolvedCosts,
     ) -> dict[str, Any]:
         if not lean_run.success:
             raise LeanBacktestError(lean_run.error or "Lean run failed")
@@ -1657,7 +1693,7 @@ class LeanBacktestService:
             "start_date": request.start_date,
             "end_date": request.end_date,
             "interval": request.interval,
-            "assumptions": build_backtest_assumptions(request, market),
+            "assumptions": build_backtest_assumptions(request, market, costs),
             "initial_capital": request.initial_capital,
             "final_capital": end_equity,
             "net_profit": net_profit,

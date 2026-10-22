@@ -61,9 +61,9 @@ def build_backtest_payload(
     end_date: str,
     mode: str,
     initial_capital: float,
-    commission_rate: float,
-    tax_rate: float,
-    slippage: float,
+    commission_rate: float | None,
+    tax_rate: float | None,
+    slippage: float | None,
 ) -> dict[str, Any]:
     request = BacktestRunRequest(
         strategy_id=run["strategy_id"],
@@ -97,9 +97,9 @@ def build_smoke_plan(
     start_date: str,
     end_date: str,
     initial_capital: float,
-    commission_rate: float,
-    tax_rate: float,
-    slippage: float,
+    commission_rate: float | None,
+    tax_rate: float | None,
+    slippage: float | None,
     strategy_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     runs: list[dict[str, Any]] = []
@@ -108,9 +108,10 @@ def build_smoke_plan(
         if strategy_ids and strategy_id not in strategy_ids:
             continue
         run_costs = run.get("backtest_costs") or {}
-        effective_commission_rate = float(run_costs.get("commission_rate", commission_rate))
-        effective_tax_rate = float(run_costs.get("tax_rate", tax_rate))
-        effective_slippage = float(run_costs.get("slippage", slippage))
+        # 생략(None)은 서버 비용 기본표 — 0 으로 바꾸지 않는다.
+        effective_commission_rate = run_costs.get("commission_rate", commission_rate)
+        effective_tax_rate = run_costs.get("tax_rate", tax_rate)
+        effective_slippage = run_costs.get("slippage", slippage)
         payload = build_backtest_payload(
             run,
             start_date=start_date,
@@ -228,9 +229,9 @@ def main() -> int:
     parser.add_argument("--end-date", required=True, help="Smoke run end date (YYYY-MM-DD)")
     parser.add_argument("--strategy-id", action="append", default=[], help="Limit to specific strategy_id (repeatable)")
     parser.add_argument("--initial-capital", type=float, default=100_000_000, help="Initial capital for smoke runs")
-    parser.add_argument("--commission-rate", type=float, default=0.00015, help="Commission rate")
-    parser.add_argument("--tax-rate", type=float, default=0.002, help="Tax rate")
-    parser.add_argument("--slippage", type=float, default=0.001, help="Slippage rate")
+    parser.add_argument("--commission-rate", type=float, default=None, help="Commission rate (omit = official basic rate table)")
+    parser.add_argument("--tax-rate", type=float, default=None, help="Sell tax rate (omit = per-instrument basic rate)")
+    parser.add_argument("--slippage", type=float, default=None, help="Slippage rate (omit = 0)")
     parser.add_argument("--timeout-seconds", type=float, default=30.0, help="HTTP timeout for each request")
     parser.add_argument("--poll-interval-seconds", type=float, default=2.0, help="Polling interval when --execute is used")
     parser.add_argument("--execute", action="store_true", help="Actually submit/poll/result the smoke backtests")

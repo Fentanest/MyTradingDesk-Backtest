@@ -70,11 +70,10 @@ def execution_costs_pct(doc: dict[str, Any]) -> dict[str, float]:
 
 
 def backtest_costs_from_pct(costs_pct: dict[str, float]) -> dict[str, float]:
-    return {
-        "commission_rate": float(costs_pct.get("commission_rate_pct", 0.0)) / 100.0,
-        "tax_rate": float(costs_pct.get("tax_rate_pct", 0.0)) / 100.0,
-        "slippage": float(costs_pct.get("slippage_rate_pct", 0.0)) / 100.0,
-    }
+    # 템플릿에 적힌 값만 사용자 입력으로 넘긴다. 없는 값을 0 으로 채우면
+    # 비용 기본표 대신 무비용으로 계산된다.
+    keys = {"commission_rate_pct": "commission_rate", "tax_rate_pct": "tax_rate", "slippage_rate_pct": "slippage"}
+    return {name: float(costs_pct[key]) / 100.0 for key, name in keys.items() if key in costs_pct}
 
 
 def signal_timeframe(case: dict[str, Any], watch_bot: dict[str, Any]) -> str:
