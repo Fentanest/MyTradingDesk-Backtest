@@ -169,7 +169,7 @@ pub(crate) mod update_metrics;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{anyhow, Context, Result};
@@ -1364,56 +1364,16 @@ pub(crate) fn us_leg_removed(data_root: &str, symbol: &str) -> Option<String> {
     )
 }
 
-/// 데이터 루트별로 지금 돌고 있는 미장 정기 갱신 작업 수(일일·기간 완성·D 재시도·수동
-/// 재시도). `UPDATE_RUNNING` 과 같은 구간을 표시하되 루트별이라 다른 루트(시험 고정물)의
-/// 갱신에 양보하지 않는다.
-static REGULAR_UPDATE_ROOTS: LazyLock<Mutex<BTreeMap<String, usize>>> =
-    LazyLock::new(Default::default);
-
-struct RegularUpdateMark(String);
-
-impl RegularUpdateMark {
-    fn new(root: &str) -> Self {
-        if let Ok(mut roots) = REGULAR_UPDATE_ROOTS.lock() {
-            *roots.entry(root.to_string()).or_default() += 1;
-        }
-        Self(root.to_string())
-    }
-}
-
-impl Drop for RegularUpdateMark {
-    fn drop(&mut self) {
-        if let Ok(mut roots) = REGULAR_UPDATE_ROOTS.lock() {
-            if let Some(count) = roots.get_mut(&self.0) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    roots.remove(&self.0);
-                }
-            }
-        }
-    }
-}
-
-fn regular_update_active(root: &str) -> bool {
-    REGULAR_UPDATE_ROOTS
-        .lock()
-        .map(|roots| roots.contains_key(root))
-        .unwrap_or(false)
-}
-
 /// NB1(PLAN-v0.3 §3.3): LS 직렬 게이트 안의 우선순위 — 대화형 차트는 coordinator 의
 /// interactive lane 이 이미 앞선다. 같은 background lane·같은 TR(g3204·g3203)을 나누는
 /// 미장 정기 갱신(일일·재시도·기간 완성·수동 재시도)이 돌면 시드·딥닝 백필은 **다음 레그
 /// 경계에서 양보**하고 갱신이 끝나면 같은 체크포인트로 이어 간다.
 async fn yield_to_regular_update(root: &str, what: &str) {
-    if !regular_update_active(root) {
-        return;
-    }
-    tracing::info!("us candle {what}: 미장 정기 갱신이 돌고 있어 레그 경계에서 양보한다");
-    while regular_update_active(root) {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-    }
-    tracing::info!("us candle {what}: 정기 갱신이 끝나 이어 간다");
+    crate::backfill_util::yield_to_regular_update("us", root, what).await;
+}
+
+fn regular_update_mark(root: &str) -> crate::backfill_util::RegularUpdateMark {
+    crate::backfill_util::RegularUpdateMark::new("us", root)
 }
 
 /// 수집 대상 전체 캠페인 계획 — 모든 대상 종목이 매일 D(와 기간 완성의 W/M/Y)를 돈다.
@@ -2073,6 +2033,10 @@ enum CompletionJournalEvent {
     RemovePeriods {
         periods: Vec<String>,
     },
+    /// BT-C3-F1: 목록→전체 전환으로 다시 받을 종목의 완료 키.
+    RemoveKeys {
+        keys: Vec<String>,
+    },
 }
 
 impl UsProgress {
@@ -2154,6 +2118,12 @@ fn apply_completion_event(snapshot: &mut CompletionSnapshot, event: CompletionJo
             };
             snapshot.completed.retain(|key| !touched(key));
             snapshot.completions.retain(|key, _| !touched(key));
+        }
+        CompletionJournalEvent::RemoveKeys { keys } => {
+            for key in keys {
+                snapshot.completed.remove(&key);
+                snapshot.completions.remove(&key);
+            }
         }
     }
 }
@@ -2918,6 +2888,42 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
             symbols.len()
         );
     }
+    // BT-C3-F1: 목록→전체 전환으로 새로 든 종목은 완료 키·재개 커서를 지워 처음부터 다시
+    // 받는다(전환 직전 대상이던 종목의 키는 건드리지 않는다). 완료 원장에 영속한 뒤에만
+    // 대기를 비운다 — 실패하면 다음 런이 다시 지운다.
+    match crate::collection_targets::reseed_pending(&state.data_root, crate::collection_targets::Market::Us) {
+        Ok(reseed) if !reseed.is_empty() => {
+            let touched = |key: &String| {
+                key.splitn(3, ':').nth(1).is_some_and(|symbol| reseed.contains(symbol))
+            };
+            let keys: Vec<String> = progress.completed.iter().filter(|key| touched(key)).cloned().collect();
+            let event = CompletionJournalEvent::RemoveKeys { keys };
+            match append_completion_event(&state.data_root, &event) {
+                Ok(()) => {
+                    progress.completed.retain(|key| !touched(key));
+                    progress.completions.retain(|key, _| !touched(key));
+                    progress.truncated.retain(|key, _| !touched(key));
+                    progress.runaway_hits.retain(|key, _| !touched(key));
+                    progress.resume_edate.retain(|key, _| !touched(key));
+                    progress.transient_streak.retain(|key, _| !touched(key));
+                    save_progress(&state.data_root, &progress);
+                    if let Err(error) = crate::collection_targets::finish_reseed(
+                        &state.data_root,
+                        crate::collection_targets::Market::Us,
+                        &reseed,
+                    ) {
+                        tracing::warn!("us candle backfill: reseed finish pending: {error:#}");
+                    }
+                    tracing::info!("us candle backfill: reseeding {} newly targeted symbols", reseed.len());
+                }
+                Err(error) => {
+                    tracing::warn!("us candle backfill: reseed journal failed (next run retries): {error:#}");
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!("us candle backfill: reseed pending unreadable: {error:#}"),
+    }
     progress.running = true;
     progress.mode = "backfill".to_string();
     progress.errors = 0;
@@ -2965,7 +2971,22 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
         );
         maybe_compact_completion_ledger(&state.data_root, &progress);
     }
-    progress.done = progress.completed.len();
+    // 결함6: `done` 은 이번 런의 분모(`total`)와 같은 범위의 완료 키만 센다 — 완료 원장은
+    // 수집 대상이 바뀌어도 누적이라 `completed.len()` 은 `total` 을 넘을 수 있다.
+    progress.done = periods
+        .iter()
+        .map(|period| {
+            let scope = if crate::candle_store::minute_ncnt(period).is_some() {
+                &minute_scope
+            } else {
+                &daily_scope
+            };
+            scope
+                .iter()
+                .filter(|symbol| progress.completed.contains(&format!("us:{symbol}:{period}")))
+                .count()
+        })
+        .sum();
     save_progress(&state.data_root, &progress);
 
     let mut removed_legs = 0usize;
@@ -3101,7 +3122,7 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
                             );
                         }
                         progress.transient_streak.remove(&key);
-                        progress.truncated.insert(key, leg.stop.clone());
+                        progress.truncated.insert(key.clone(), leg.stop.clone());
                     }
                 }
                 Err(err) => {
@@ -3167,10 +3188,13 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
                         }
                     };
                     tracing::debug!("us candle backfill {key} 실패: {err}");
-                    progress.truncated.insert(key, stop);
+                    progress.truncated.insert(key.clone(), stop);
                 }
             }
-            progress.done = progress.completed.len();
+            // 이 레그는 시작 때 미완이었다 — 이번에 완료됐으면 범위 안 완료가 하나 는다.
+            if progress.completed.contains(&key) {
+                progress.done += 1;
+            }
             progress.budget_left = budget.remaining;
             save_progress(&state.data_root, &progress);
         }
@@ -3180,18 +3204,12 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
     if progress.stopped_because.is_empty() {
         progress.stopped_because = "finished".to_string();
     }
-    // 동결 코호트로 진행하던 옛 캠페인은 그 분봉 레그가 모두 완료(또는 수집 대상에서
-    // 빠짐)되면 끝난다 — 참조를 놓아 다음 캠페인부터 수집 대상이 분봉 구성원이 된다.
+    // 동결 코호트로 진행하던 옛 캠페인은 분봉을 포함한 한 바퀴를 끝까지 돌면(`finished`)
+    // 끝난다 — 영구 실패·보류 레그 하나 때문에 참조가 영영 남지 않게(결함3) 완료 여부는
+    // 보지 않는다. 남은 레그는 다음 캠페인(수집 대상 구성원)이 같은 완료 원장으로 이어 받는다.
     if progress.minute_cohort_manifest_ref.is_some()
         && has_minute
         && progress.stopped_because == "finished"
-        && minute_scope.iter().all(|symbol| {
-            us_leg_removed(&state.data_root, symbol).is_some()
-                || periods
-                    .iter()
-                    .filter(|period| crate::candle_store::minute_ncnt(period).is_some())
-                    .all(|period| progress.completed.contains(&format!("us:{symbol}:{period}")))
-        })
     {
         tracing::info!("us candle backfill: 동결 분봉 코호트 캠페인 종료 — 다음 캠페인부터 수집 대상");
         progress.minute_cohort_manifest_ref = None;
@@ -3226,7 +3244,10 @@ pub fn spawn_backfill(state: Arc<EngineState>, opts: BackfillOptions) -> bool {
 pub fn start_target_campaign(state: Arc<EngineState>, trigger: &str) -> bool {
     match crate::collection_targets::load(&state.data_root, crate::collection_targets::Market::Us) {
         Ok(doc) if doc.mode == crate::collection_targets::Mode::All => {}
-        Ok(_) => return false,
+        Ok(_) => {
+            TARGET_CAMPAIGN_PENDING.store(false, Ordering::SeqCst);
+            return false;
+        }
         Err(error) => {
             tracing::warn!("us candle target campaign ({trigger}): collection targets unknown: {error:#}");
             return false;
@@ -3236,11 +3257,50 @@ pub fn start_target_campaign(state: Arc<EngineState>, trigger: &str) -> bool {
         minute_days: 1,
         ..BackfillOptions::default()
     };
-    let started = spawn_backfill(state, opts);
+    #[cfg(test)]
+    crate::backfill_util::test_record_worker_start(&state.data_root, "us_backfill");
+    let started = crate::backfill_util::spawn_exclusive(&RUNNING, async move {
+        TARGET_CAMPAIGN_ACTIVE.store(true, Ordering::SeqCst);
+        let _active = ManualUpdateGuard(&TARGET_CAMPAIGN_ACTIVE);
+        run_backfill(state, opts).await;
+    });
+    // 결함1: 딥닝·수동 백필이 RUNNING 을 쥐고 있어 막혔으면 잃지 않고 대기로 남긴다
+    // (같은 캠페인이 이미 돌고 있으면 기다릴 것이 없다).
+    TARGET_CAMPAIGN_PENDING.store(
+        !started && !TARGET_CAMPAIGN_ACTIVE.load(Ordering::SeqCst),
+        Ordering::SeqCst,
+    );
     if started {
         tracing::info!("us candle target campaign started ({trigger}): D/W/M/Y + minute, all targets");
+    } else if TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst) {
+        tracing::info!("us candle target campaign ({trigger}): 백필 잠금이 차 있어 대기 — 비면 30초 틱이 시작한다");
     }
     started
+}
+
+/// 결함1(BT-C3 검수): 「전체」 백필 캠페인과 딥닝은 같은 [`RUNNING`] 을 나눈다. 한쪽 발화가
+/// 다른 쪽 때문에 막히면 잃지 않고 대기로 남겨, 30초 틱이 잠금이 빌 때 다시 시작한다
+/// (캠페인이 딥닝보다 먼저). keepalive cron 이 하던 이어 달리기를 코어가 맡는다.
+static TARGET_CAMPAIGN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TARGET_CAMPAIGN_PENDING: AtomicBool = AtomicBool::new(false);
+static DEEPEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DEEPEN_PENDING: AtomicBool = AtomicBool::new(false);
+static DEEPEN_PENDING_CALLS: AtomicU32 = AtomicU32::new(NO_CALL_GUARD);
+
+fn pending_collection_tick(state: &Arc<EngineState>) {
+    if TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst) {
+        start_target_campaign(state.clone(), "pending");
+    }
+    if DEEPEN_PENDING.load(Ordering::SeqCst)
+        && spawn_deepen(
+            state.clone(),
+            DEEPEN_PENDING_CALLS.load(Ordering::SeqCst),
+            false,
+            None,
+        )
+    {
+        DEEPEN_PENDING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 증분 적재 한 종목·한 주기. **`target_trading_date` 보다 뒤(= 아직 진행 중)인 봉은
@@ -3802,9 +3862,8 @@ fn next_update_cursor(legs: &[UpdateLeg], attempted: usize, prev: &str) -> Strin
 /// 그 파일은 백필의 **재개 체크포인트**다(`completed`/`resume_edate`/`budget_max`,
 /// `main.rs` 부팅 재개가 읽는다). 갱신기가 같은 파일에 `total`/`done`/`periods` 를
 /// 덮어쓰면 두 가지가 실제로 깨졌다:
-/// 1. 백필 keepalive cron(`scripts/us-backfill-keepalive.sh`)이 `done == total` 로
-///    완료를 판정하는데, 갱신 런이 그 분모를 갈아 끼우면 **완주한 백필을 20분마다
-///    다시 POST** 한다.
+/// 1. 백필 진행률(`done`/`total`)을 읽는 쪽(당시 keepalive cron — C3 에서 폐기, 지금은
+///    상태 API)이 갱신 런이 갈아 끼운 분모를 백필의 것으로 오독한다.
 /// 2. 컨테이너가 백필 도중 죽고 그 사이 갱신이 돌면, 부팅 재개가 복원하는
 ///    `periods`/`budget_max` 가 갱신 런의 값이 된다.
 ///
@@ -4034,7 +4093,9 @@ pub(crate) fn recover_manual_retry(
     }
     if item.state.last_manual_retry_id.as_deref() == Some(retry_id) {
         return crate::coordinate_retry::NativeRetryRecovery::Terminal {
-            complete: item.state.coverage_state.is_complete(),
+            complete: item.state.coverage_state.is_complete()
+                && item.state.coverage_state
+                    != crate::candle_store::UpdateCoverageState::TargetRemoved,
             attempts_ls,
             attempts_kis,
             not_before: item.state.next_retry_at.clone(),
@@ -4689,7 +4750,7 @@ fn retry_due_at(raw: &str, now: i64) -> bool {
 }
 
 async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
-    let _regular = RegularUpdateMark::new(&state.data_root);
+    let _regular = regular_update_mark(&state.data_root);
     let _observation = update_metrics::DailyRetryObservation::start();
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
@@ -4922,7 +4983,7 @@ pub(crate) async fn manual_retry_one_at(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
     let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
-    let _regular = RegularUpdateMark::new(&state.data_root);
+    let _regular = regular_update_mark(&state.data_root);
     let fresh = crate::ingestion_coordinates::resolve_current_retry(
         &state.data_root,
         &descriptor.owner,
@@ -5068,9 +5129,14 @@ pub(crate) async fn manual_retry_one_at(
                 .filter(|item| incremental::key(&item.leg) == native)
         })
         .ok_or_else(|| anyhow!("coordinate_changed"))?;
-    let complete = item.state.coverage_state.is_complete();
+    // 레그 직전 판정으로 빠진 좌표는 받은 것이 아니다 — 정산으로 보고하지 않는다.
+    let removed =
+        item.state.coverage_state == crate::candle_store::UpdateCoverageState::TargetRemoved;
+    let complete = item.state.coverage_state.is_complete() && !removed;
     let reason = if complete {
         None
+    } else if removed {
+        Some("not_collection_target".into())
     } else if matches!(
         item.state.coverage_state,
         crate::candle_store::UpdateCoverageState::FallbackUnsupported
@@ -5141,7 +5207,7 @@ fn spawn_update_with_trigger_at(
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_update");
     let queued = tokio::time::Instant::now();
     let started = crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
-        let _regular = RegularUpdateMark::new(&state.data_root);
+        let _regular = regular_update_mark(&state.data_root);
         if automatic {
             let now = now + chrono::Duration::from_std(queued.elapsed()).unwrap_or_default();
             run_update_at(state, max_calls, now).await;
@@ -5380,6 +5446,8 @@ async fn run_deepen(
     reset_probe: bool,
     probe_symbols: Option<usize>,
 ) {
+    DEEPEN_ACTIVE.store(true, Ordering::SeqCst);
+    let _active = ManualUpdateGuard(&DEEPEN_ACTIVE);
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
             Ok(permit) => permit,
@@ -5625,6 +5693,13 @@ pub fn spawn_deepen(
 /// 두 스위치는 독립이다. 하나를 끈다고 다른 스케줄러까지 사라지면 운영 설정의 의미가
 /// 달라지므로 각각 자기 task만 만든다. 값은 프로세스 시작 시 1회만 읽는다.
 pub fn spawn_daily_updater(state: Arc<EngineState>) {
+    let pending_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            pending_collection_tick(&pending_state);
+        }
+    });
     let update_enabled = env_bool("US_CANDLE_UPDATE_ENABLED", false);
     let checkpoint = current_update_state(&state.data_root);
     let resume_daily = checkpoint.running || checkpoint.resume_pending;
@@ -5678,8 +5753,13 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
             loop {
                 tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(dh, dm)).await;
                 // 정기 갱신이 돌고 있어도 시작한다 — 딥닝은 레그 경계마다 갱신에 양보한다
-                // (NB1, [`yield_to_regular_update`]).
-                let _ = spawn_deepen(state.clone(), deepen_calls, false, None);
+                // (NB1, [`yield_to_regular_update`]). 백필 잠금에 막히면 대기로 남긴다(결함1).
+                if !spawn_deepen(state.clone(), deepen_calls, false, None)
+                    && !DEEPEN_ACTIVE.load(Ordering::SeqCst)
+                {
+                    DEEPEN_PENDING_CALLS.store(deepen_calls, Ordering::SeqCst);
+                    DEEPEN_PENDING.store(true, Ordering::SeqCst);
+                }
             }
         });
         tracing::info!(
@@ -6471,11 +6551,51 @@ mod tests {
         d
     }
 
+    /// 결함1: 「전체」 캠페인 발화가 백필 잠금(딥닝 등)에 막히면 잃지 않고 대기로 남고,
+    /// 잠금이 비면 30초 틱이 시작한다.
+    #[tokio::test]
+    async fn blocked_target_campaign_is_pending_then_started_by_tick() {
+        let root = tmp_root("c3f1-pending");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+            ),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let starts = crate::backfill_util::test_watch_worker_starts(&root);
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        assert!(crate::backfill_util::spawn_exclusive(&RUNNING, async move {
+            let _ = held.await;
+        }));
+        assert!(!start_target_campaign(state.clone(), "scheduled_et"));
+        assert!(TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst), "막힌 발화는 대기로 남는다");
+        release.send(()).unwrap();
+        while RUNNING.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        pending_collection_tick(&state);
+        assert!(!TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst), "잠금이 비면 틱이 시작한다");
+        assert_eq!(starts.snapshot().get("us_backfill"), Some(&2));
+        while RUNNING.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// NB1: 시드·딥닝 백필은 같은 루트의 미장 정기 갱신이 끝날 때까지 레그 경계에서
     /// 양보하고, 다른 루트의 갱신에는 양보하지 않는다.
     #[tokio::test(start_paused = true)]
     async fn nb1_backfill_yields_to_regular_update_on_the_same_root() {
-        let mark = RegularUpdateMark::new("/nb1-root");
+        let mark = regular_update_mark("/nb1-root");
         yield_to_regular_update("/nb1-other-root", "backfill").await;
         let waiting = tokio::spawn(async { yield_to_regular_update("/nb1-root", "backfill").await });
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;

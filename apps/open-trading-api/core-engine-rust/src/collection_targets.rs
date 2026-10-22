@@ -280,15 +280,7 @@ pub(crate) fn effective_set(data_root: &str, market: Market) -> Result<Effective
 /// [`TARGETS_LOCK`] 을 이미 쥔 쪽(from-scratch 재시작)이 부른다.
 pub(crate) fn effective_set_locked(data_root: &str, market: Market) -> Result<EffectiveSet> {
     let doc = load(data_root, market)?;
-    let known = known_symbols(data_root, market).map_err(|error| match error {
-        TargetError::Unavailable(detail) => anyhow!(detail),
-        other => anyhow!("{other:?}"),
-    })?;
-    let codes: BTreeSet<String> = known
-        .keys()
-        .filter(|code| judge(data_root, market, &doc, &known, code) == Admission::Admitted)
-        .cloned()
-        .collect();
+    let codes = effective_codes(data_root, market, &doc)?;
     let mut digest = Sha256::new();
     digest.update(format!("collection-targets-v1|{}", market.as_str()));
     for code in &codes {
@@ -299,6 +291,126 @@ pub(crate) fn effective_set_locked(data_root: &str, market: Market) -> Result<Ef
         codes,
         proof_id: hex::encode(digest.finalize()),
     })
+}
+
+/// 주어진 대상 문서의 실효 집합 구성원.
+fn effective_codes(
+    data_root: &str,
+    market: Market,
+    doc: &CollectionTargets,
+) -> Result<BTreeSet<String>> {
+    let known = known_symbols(data_root, market).map_err(|error| match error {
+        TargetError::Unavailable(detail) => anyhow!(detail),
+        other => anyhow!("{other:?}"),
+    })?;
+    Ok(known
+        .keys()
+        .filter(|code| judge(data_root, market, doc, &known, code) == Admission::Admitted)
+        .cloned()
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// 목록→전체 전환의 즉시 적재(BT-C3-F1, 결정 7 — 총괄 판정): 전환 직전 실효 집합에 없던
+// 종목의 백필 완료 키를 지우고 그 시장의 백필 캠페인을 즉시 시작한다. 적재 요청 원장
+// (register_added)으로 수만 건을 넣지 않는다. 지울 종목은 이 파일에 먼저 영속하고(대상 파일
+// 쓰기 전, 같은 잠금 아래), 캠페인이 시작할 때 키를 지운 뒤 비운다 — 재기동·왕복 전환에도
+// 멱등이다(합집합으로 쌓이고, 적용이 끝나야 지운다).
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Serialize, Deserialize)]
+struct Reseed {
+    symbols: BTreeSet<String>,
+}
+
+fn reseed_path(data_root: &str, market: Market) -> PathBuf {
+    Path::new(data_root)
+        .join("shared/collection-targets")
+        .join(format!("reseed-{}.json", market.as_str()))
+}
+
+/// 백필 캠페인이 다시 받아야 할(완료 키를 지울) 종목. 파일이 없으면 빈 집합.
+pub(crate) fn reseed_pending(data_root: &str, market: Market) -> Result<BTreeSet<String>> {
+    match std::fs::read(reseed_path(data_root, market)) {
+        Ok(bytes) => Ok(serde_json::from_slice::<Reseed>(&bytes)
+            .context("reseed file malformed")?
+            .symbols),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(error).context("reseed file unreadable"),
+    }
+}
+
+fn write_reseed(data_root: &str, market: Market, symbols: BTreeSet<String>) -> Result<()> {
+    let path = reseed_path(data_root, market);
+    if symbols.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    }
+    crate::backfill_util::write_atomic(&path, &serde_json::to_string(&Reseed { symbols })?)
+}
+
+/// 캠페인이 `applied` 의 완료 키를 영속적으로 지운 뒤 부른다(그 사이 더해진 종목은 남긴다).
+pub(crate) fn finish_reseed(data_root: &str, market: Market, applied: &BTreeSet<String>) -> Result<()> {
+    let _guard = lock()?;
+    let rest = reseed_pending(data_root, market)?
+        .into_iter()
+        .filter(|code| !applied.contains(code))
+        .collect();
+    write_reseed(data_root, market, rest)
+}
+
+/// 모드가 전체가 되는 변경(쓰기 전, 잠금 아래): 디스크의 옛 문서 기준 실효 집합에 없던
+/// 새 실효 집합 종목을 재적재 대상으로 쌓는다. 직전에도 대상이던 종목은 건드리지 않는다.
+fn record_reseed_locked(data_root: &str, market: Market, next: &CollectionTargets) -> Result<usize> {
+    if next.mode != Mode::All {
+        return Ok(0);
+    }
+    let before = effective_codes(data_root, market, &load(data_root, market)?)?;
+    let after = effective_codes(data_root, market, next)?;
+    let newly: BTreeSet<String> = after.difference(&before).cloned().collect();
+    if newly.is_empty() {
+        return Ok(0);
+    }
+    let count = newly.len();
+    let mut symbols = reseed_pending(data_root, market)?;
+    symbols.extend(newly);
+    write_reseed(data_root, market, symbols)?;
+    Ok(count)
+}
+
+/// 재적재 대상이 남았고 모드가 전체면 그 시장의 백필 캠페인을 시작한다. 이미 돌고
+/// 있으면 false — 30초 틱([`spawn_reseed_tick`])이 잠금이 빌 때 다시 부른다.
+pub(crate) fn start_reseed(state: &Arc<crate::state::EngineState>, market: Market) -> bool {
+    let pending = match reseed_pending(&state.data_root, market) {
+        Ok(pending) => pending,
+        Err(error) => {
+            tracing::warn!(market = market.as_str(), "reseed pending unreadable: {error:#}");
+            return false;
+        }
+    };
+    if pending.is_empty()
+        || !load(&state.data_root, market).is_ok_and(|doc| doc.mode == Mode::All)
+    {
+        return false;
+    }
+    match market {
+        Market::Us => crate::us_candle_store::start_target_campaign(state.clone(), "reseed"),
+        Market::Kr => crate::candle_store::start_reseed_backfill(state.clone()),
+    }
+}
+
+/// 재기동·잠금 경합에도 재적재가 유실되지 않게 30초마다 남은 대상을 확인한다.
+pub(crate) fn spawn_reseed_tick(state: Arc<crate::state::EngineState>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            for market in [Market::Kr, Market::Us] {
+                start_reseed(&state, market);
+            }
+        }
+    });
 }
 
 /// 레그 실행 직전 판정(C3, §3.3): 동결 계획의 레그가 지금 빠졌는가(목록 밖·휴지통).
@@ -920,11 +1032,25 @@ async fn mode_handler(
     };
     let root = state.data_root.clone();
     let retire = retire_hook(&state, market);
-    match blocking(move || set_mode(&root, market, body.mode, retire)).await {
+    let reseed_root = state.data_root.clone();
+    let hook = move |doc: &CollectionTargets| {
+        retire(doc)?;
+        record_reseed_locked(&reseed_root, market, doc)
+            .map(|count| {
+                if count > 0 {
+                    tracing::info!(market = market.as_str(), count, "list→all: reseed recorded");
+                }
+            })
+            .map_err(unavailable)
+    };
+    match blocking(move || set_mode(&root, market, body.mode, hook)).await {
         Ok((doc, changed)) => {
             // NB2: 미장이 전체가 되면 코어가 D/W/M/Y·분봉 백필 캠페인을 스스로 시작한다.
-            let campaign = (market == Market::Us && doc.mode == Mode::All)
-                .then(|| crate::us_candle_store::start_target_campaign(state.clone(), "mode_all"));
+            // F1: 목록→전체로 새로 든 종목은 그 시장 백필 캠페인이 즉시 다시 받는다.
+            let campaign = (doc.mode == Mode::All).then(|| match market {
+                Market::Us => crate::us_candle_store::start_target_campaign(state.clone(), "mode_all"),
+                Market::Kr => start_reseed(&state, Market::Kr),
+            });
             ok_body(market, &doc, json!({"changed": changed, "campaign_started": campaign}))
         }
         Err(error) => error.into_response(),
@@ -1145,6 +1271,34 @@ mod tests {
         doc.symbols.push(TargetSymbol { code: "ZZZZ".into(), exchange: None, added_at: String::new() });
         write(&root, Market::Us, &doc).unwrap();
         assert!(effective_set(&root, Market::Us).unwrap().codes.is_empty(), "매니페스트 밖 목록 종목은 대상 아님");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// F1(결정 7 — 총괄 판정): 목록→전체 전환은 전환 직전 실효 집합에 없던 종목만 재적재
+    /// 대상으로 영속한다(직전에도 대상이던 종목은 제외). 왕복 전환은 합집합으로 멱등이고,
+    /// 캠페인이 적용을 끝낸 종목만 비운다.
+    #[test]
+    fn list_to_all_records_only_newly_targeted_symbols_for_reseed() {
+        let root = root("f1-reseed");
+        write_masters(&root);
+        test_admit(&root, &[], &["MSFT"]);
+        let to = |mode| {
+            set_mode(&root, Market::Us, mode, |doc: &CollectionTargets| {
+                record_reseed_locked(&root, Market::Us, doc).map(|_| ()).map_err(unavailable)
+            })
+            .unwrap()
+        };
+        to(Mode::List);
+        add_symbols(&root, Market::Us, &["AAPL".into()]).unwrap();
+        to(Mode::All);
+        let only_msft: BTreeSet<String> = ["MSFT".to_string()].into();
+        assert_eq!(reseed_pending(&root, Market::Us).unwrap(), only_msft, "AAPL 은 직전에도 대상");
+        to(Mode::List);
+        to(Mode::All);
+        assert_eq!(reseed_pending(&root, Market::Us).unwrap(), only_msft, "왕복은 멱등");
+        finish_reseed(&root, Market::Us, &only_msft).unwrap();
+        assert!(reseed_pending(&root, Market::Us).unwrap().is_empty());
+        assert!(!reseed_path(&root, Market::Us).exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -64,6 +64,59 @@ pub async fn timed_fetch<T>(
 /// await happens inside the critical section — so no lock-ordering cycle and no
 /// deadlock is possible. The map is process-global and keyed by full path, so
 /// candle and investor-flow store files never collide.
+/// 데이터 루트·시장(`lane`)별로 지금 돌고 있는 정기 갱신 작업 수(PLAN-v0.3 NB1). 시드·딥닝
+/// 백필은 같은 루트·시장의 정기 갱신이 돌면 레그 경계에서 양보한다. 루트별이라 다른
+/// 루트(시험 고정물)의 갱신에는 양보하지 않는다.
+static REGULAR_UPDATES: OnceLock<Mutex<std::collections::BTreeMap<String, usize>>> = OnceLock::new();
+
+fn regular_updates() -> &'static Mutex<std::collections::BTreeMap<String, usize>> {
+    REGULAR_UPDATES.get_or_init(Default::default)
+}
+
+pub(crate) struct RegularUpdateMark(String);
+
+impl RegularUpdateMark {
+    pub(crate) fn new(lane: &str, root: &str) -> Self {
+        let key = format!("{lane}|{root}");
+        if let Ok(mut marks) = regular_updates().lock() {
+            *marks.entry(key.clone()).or_default() += 1;
+        }
+        Self(key)
+    }
+}
+
+impl Drop for RegularUpdateMark {
+    fn drop(&mut self) {
+        if let Ok(mut marks) = regular_updates().lock() {
+            if let Some(count) = marks.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    marks.remove(&self.0);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn regular_update_active(lane: &str, root: &str) -> bool {
+    regular_updates()
+        .lock()
+        .map(|marks| marks.contains_key(&format!("{lane}|{root}")))
+        .unwrap_or(false)
+}
+
+/// 정기 갱신이 끝날 때까지 레그 경계에서 기다린다(체크포인트는 그대로 이어 간다).
+pub(crate) async fn yield_to_regular_update(lane: &str, root: &str, what: &str) {
+    if !regular_update_active(lane, root) {
+        return;
+    }
+    tracing::info!("{lane} candle {what}: 정기 갱신이 돌고 있어 레그 경계에서 양보한다");
+    while regular_update_active(lane, root) {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+    tracing::info!("{lane} candle {what}: 정기 갱신이 끝나 이어 간다");
+}
+
 static FILE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
 
 /// Return (creating on first use) the async lock guarding one store file path.

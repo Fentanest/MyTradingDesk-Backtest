@@ -344,6 +344,10 @@ async fn engine_main() -> i32 {
     if ledger_writable && us_candle_store::start_target_campaign(state.clone(), "boot") {
         info!("us candle backfill: collection-target campaign started at boot (mode=all)");
     }
+    // BT-C3-F1: 목록→전체 전환의 재적재 대기는 재기동·잠금 경합 뒤에도 30초 틱이 이어 간다.
+    if ledger_writable {
+        collection_targets::spawn_reseed_tick(state.clone());
+    }
     let us_checkpoint = us_candle_store::current_progress(&state.data_root);
     if ledger_writable && us_checkpoint.running {
         let mut opts = us_candle_store::BackfillOptions::default();

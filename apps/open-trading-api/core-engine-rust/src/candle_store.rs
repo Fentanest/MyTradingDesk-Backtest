@@ -229,6 +229,7 @@ pub(crate) async fn manual_retry_one(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
     let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
+    let _regular = crate::backfill_util::RegularUpdateMark::new("kr", &state.data_root);
     let fresh = crate::ingestion_coordinates::resolve_current_retry(
         &state.data_root,
         &descriptor.owner,
@@ -330,9 +331,13 @@ pub(crate) async fn manual_retry_one(
         .coordinates
         .get(&native)
         .ok_or_else(|| anyhow!("coordinate_changed"))?;
-    let complete = coordinate.coverage_state.is_complete();
+    // 레그 직전 판정으로 빠진 좌표는 받은 것이 아니다 — 정산으로 보고하지 않는다.
+    let removed = coordinate.coverage_state == UpdateCoverageState::TargetRemoved;
+    let complete = coordinate.coverage_state.is_complete() && !removed;
     let reason = if complete {
         None
+    } else if removed {
+        Some("not_collection_target".into())
     } else if coordinate.last_error_class == "requires_rebase" {
         Some("requires_rebase".into())
     } else if matches!(disposition, TaskDisposition::WindowDeferred) {
@@ -1618,7 +1623,8 @@ pub(crate) fn recover_manual_retry(
     }
     if state.last_manual_retry_id.as_deref() == Some(retry_id) {
         return crate::coordinate_retry::NativeRetryRecovery::Terminal {
-            complete: state.coverage_state.is_complete(),
+            complete: state.coverage_state.is_complete()
+                && state.coverage_state != UpdateCoverageState::TargetRemoved,
             attempts_ls,
             attempts_kis,
             not_before: state.next_retry_at.clone(),
@@ -1962,6 +1968,28 @@ async fn run_backfill(
         }
     };
     let mut progress = load_progress(&state.data_root);
+    // BT-C3-F1: 목록→전체 전환으로 새로 든 종목은 완료 키를 지워 처음부터 다시 받는다
+    // (전환 직전 대상이던 종목의 키는 건드리지 않는다). 지운 상태를 영속한 뒤에만 대기를 비운다.
+    match crate::collection_targets::reseed_pending(&state.data_root, crate::collection_targets::Market::Kr) {
+        Ok(reseed) if !reseed.is_empty() => {
+            let touched = |key: &String| {
+                key.splitn(3, ':').nth(1).is_some_and(|code| reseed.contains(code))
+            };
+            progress.completed.retain(|key| !touched(key));
+            progress.minute_settled.retain(|key| !touched(key));
+            save_progress(&state.data_root, &progress);
+            if let Err(error) = crate::collection_targets::finish_reseed(
+                &state.data_root,
+                crate::collection_targets::Market::Kr,
+                &reseed,
+            ) {
+                tracing::warn!("candle backfill: reseed finish pending: {error:#}");
+            }
+            tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!("candle backfill: reseed pending unreadable: {error:#}"),
+    }
     // Errors are per-run — start the count from zero so "errors: 0" means THIS run.
     progress.errors = 0;
     // "venue:code:period" 키가 **이번 런의 venues×periods 범위** 안인가. force 재큐와
@@ -2058,6 +2086,8 @@ async fn run_backfill(
                     save_progress(&state.data_root, &progress);
                     continue;
                 }
+                // 국장 정기 갱신이 돌면 레그 경계에서 양보한다(미장 NB1 과 같은 규칙).
+                crate::backfill_util::yield_to_regular_update("kr", &state.data_root, "backfill").await;
                 // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지
                 // 않는다 — 다시 추가하면 같은 키가 이어 받는다.
                 if kr_leg_removed(&state.data_root, &symbol.code).is_some() {
@@ -2112,6 +2142,13 @@ pub fn spawn_backfill(
         &RUNNING,
         run_backfill(state, venues, periods, throttle_ms, force),
     )
+}
+
+/// BT-C3-F1: 목록→전체 전환으로 새로 든 종목을 기존 KIS 백필 캠페인으로 즉시 다시 받는다
+/// (전 거래소·전 주기, 기동 재개와 같은 기본값). 이미 돌고 있으면 false — 재적재 30초 틱이
+/// 잠금이 빌 때 다시 부른다.
+pub(crate) fn start_reseed_backfill(state: Arc<EngineState>) -> bool {
+    spawn_backfill(state, parse_venues("krx,nxt"), parse_periods_arg(None), 400, false)
 }
 
 /// True while a BACKFILL run is in flight. The daily updater no longer holds
@@ -3863,10 +3900,12 @@ fn settle_task(
         state.source = source.to_string();
         state.last_seen_at = now.to_string();
         state.next_retry_at = None;
-        state.resolved_at = coverage.is_complete().then(|| now.to_string());
+        // 빠짐(`TargetRemoved`)은 해결이 아니다 — 해결 시각·이전 실패 해결을 찍지 않는다.
+        let resolved = coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved;
+        state.resolved_at = resolved.then(|| now.to_string());
         merge_proof_ids(&mut state.proof_ids, proof_ids);
     }
-    if coverage.is_complete() {
+    if coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved {
         if let Some(failure) = progress.failures.get_mut(&task.key) {
             failure.resolved_at = Some(now.to_string());
         }
@@ -5573,6 +5612,8 @@ async fn run_update_tracked(
     requested_throttle_ms: u64,
     admitted: &mut bool,
 ) -> Option<UpdateProgress> {
+    // 시드 백필은 이 표시가 있는 동안 레그 경계에서 양보한다(PLAN-v0.3 NB1 규칙의 국장 판).
+    let _regular = crate::backfill_util::RegularUpdateMark::new("kr", &state.data_root);
     let venues_for_timing = requested_venues.clone();
     let timing = UpdateTiming::production(&venues_for_timing, requested_throttle_ms);
     let mut executor = ProductionUpdateExecutor {

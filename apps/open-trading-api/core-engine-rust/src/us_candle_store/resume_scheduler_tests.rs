@@ -253,4 +253,12 @@ async fn pending_daily_precedes_due_retry_and_off_stops_after_resume() {
     assert!(!starts.snapshot().contains_key("us_daily_retry"));
     f.assert_preserved();
     assert!(!daily_retry_tick(f.state.clone(), 17, false, at(9)));
+    // 스케줄 ON 이면 대기 요청이 없을 때 같은 틱이 D 재시도를 시작한다. 정비 잠금이
+    // 공급자 호출 없이 쓰기 입장에서 멈춘다.
+    let maintenance =
+        crate::candle_store::collection_gate::maintenance(&f.state.data_root).unwrap();
+    assert!(daily_retry_tick(f.state.clone(), 17, true, at(9)));
+    finished().await;
+    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
+    drop(maintenance);
 }

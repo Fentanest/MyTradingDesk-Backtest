@@ -642,7 +642,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         item.state.next_retry_at = None;
         item.state.proof_ids = vec![proof];
         item.state.last_seen_at = Utc::now().to_rfc3339();
-        item.state.resolved_at = Some(item.state.last_seen_at.clone());
+        // 빠짐은 해결이 아니다 — 해결 시각을 찍지 않는다.
+        item.state.resolved_at = None;
         st.isolated.insert(id, item);
         persist(root, st, budget)?;
         return Ok(Disposition::Settled(true));
@@ -1266,7 +1267,8 @@ pub(super) async fn run<E: Executor>(
     tracing::info!(event = "us_update_run_end", schema = 1,
         state_file_bytes, state_file_size_known = state_file_bytes.is_some(),
         started_at = %start.to_rfc3339(),
-        deadline = %(start + Duration::milliseconds(available_ms as i64)).to_rfc3339(),
+        // 기한 없는 정책(NB1)이면 deadline 은 "none" 이다(시작 시각으로 쓰지 않는다).
+        deadline = %policy_ms.map_or_else(|| "none".to_string(), |_| (start + Duration::milliseconds(available_ms as i64)).to_rfc3339()),
         available_ms, policy_ms, preparation_ms, stop_code, metrics = %serde_json::to_string(&metrics).expect("numeric metrics"),
         cursor_delta = st.next_leg.saturating_sub(before.0),
         completed_delta = st.done.saturating_sub(before.1),
