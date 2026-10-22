@@ -3,7 +3,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DOC_PATH = REPO_ROOT / "docs/implementation-plan-20260605-intraday-strategy-watchbot-signal-pack.md"
-CONSTANTS_PATH = REPO_ROOT / "apps/open-trading-api/strategy_builder/frontend/src/lib/builder/constants.ts"
 INDICATOR_REGISTRY_PATH = REPO_ROOT / "apps/open-trading-api/backtester/kis_backtest/core/indicator.py"
 VALIDATOR_PATH = REPO_ROOT / "apps/open-trading-api/backtester/kis_backtest/codegen/validator.py"
 GENERATOR_PATH = REPO_ROOT / "apps/open-trading-api/backtester/kis_backtest/codegen/generator.py"
@@ -23,7 +22,6 @@ def _read(path: Path) -> str:
 
 def test_document_secondary_divergence_execution_surface() -> None:
     doc_text = _read(DOC_PATH)
-    constants_text = _read(CONSTANTS_PATH)
     indicator_registry_text = _read(INDICATOR_REGISTRY_PATH)
     validator_text = _read(VALIDATOR_PATH)
     generator_text = _read(GENERATOR_PATH)
@@ -48,8 +46,6 @@ def test_document_secondary_divergence_execution_surface() -> None:
     assert "`backtester/templates/higher_tf_stoch_bull_divergence_atr_trail_3m.kis.yaml`" in doc_text
     assert "`test_intraday_document_secondary_divergence_execution_surface.py`" in doc_text
 
-    assert 'id: "rsi_divergence"' in constants_text
-    assert 'id: "stochastic_divergence"' in constants_text
     assert '"rsi_divergence": IndicatorInfo(' in indicator_registry_text
     assert '"stochastic_divergence": IndicatorInfo(' in indicator_registry_text
     assert '"rsi_divergence": {' in validator_text

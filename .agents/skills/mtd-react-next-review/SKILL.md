@@ -13,7 +13,7 @@ metadata:
 ## 실제 경계 확인
 
 - 변경 앱의 package.json·next.config·호출 컴포넌트를 읽어 실제 React/Next 버전과 server/client 경계를 확인한다. 다른 프로젝트의 서버 기능 제외 규칙을 복사하지 않는다.
-- strategy_builder/frontend, backtester/frontend와 [공용 원본](../../../apps/open-trading-api/frontend-shared/src)의 사용 관계를 확인한다. generated/frontend-shared 사본을 직접 수정하지 않는다.
+- backtester/frontend와 [공용 원본](../../../apps/open-trading-api/frontend-shared/src)의 사용 관계를 확인한다. generated/frontend-shared 사본을 직접 수정하지 않는다.
 - 구독·이벤트·캐시 키에 시장/종목/세션/주기 문맥이 어떻게 전달되는지 추적한다. 세션 전환 뒤 늦게 온 응답·재접속·초기 snapshot이 새 선택을 덮는지 관련 경로에서 확인한다.
 
 ## 변경에 맞는 검토

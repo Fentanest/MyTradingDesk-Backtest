@@ -58,7 +58,7 @@ func TestSystemStatusConcurrentSanitizedCachedAggregation(t *testing.T) {
 	}
 
 	deps := &Deps{
-		RustEngine: upstream.URL, LeanBacktest: upstream.URL, LSCoordinator: upstream.URL, LSMarketFeed: upstream.URL,
+		RustEngine: upstream.URL, LeanBacktest: upstream.URL, LSCoordinator: upstream.URL,
 		DataRoot: dataRoot,
 	}
 	app := fiber.New()
@@ -90,12 +90,19 @@ func TestSystemStatusConcurrentSanitizedCachedAggregation(t *testing.T) {
 	if asString(payload["status"]) != "healthy" || asString(asMap(payload["readiness"])["status"]) != "healthy" {
 		t.Fatalf("unexpected health aggregation: %#v", payload)
 	}
-	cycles := asMap(payload["watch_bot_cycles"])
-	if asInt(cycles["active_jobs"]) != 2 || asInt(asMap(cycles["logical_cycle_total"])["p95_us"]) != 400 || asInt(asMap(cycles["evaluation_attempt_total"])["p50_us"]) != 180 {
-		t.Fatalf("cycle aggregate projection mismatch: %#v", cycles)
+	// P2: only the candle project's own three components are probed; WTS-only
+	// service and fields (ls-market-feed, feed, source catalog, quota, retired
+	// routes, watch-bot cycles) must not come back.
+	if got := len(asArray(payload["services"])); got != 3 {
+		t.Fatalf("services=%d want 3: %#v", got, payload["services"])
 	}
-	if systemStatusCacheTTL != 5*time.Second {
-		t.Fatal("cycle metrics changed status cache TTL")
+	for _, removed := range []string{"market_feed", "data_sources", "api_usage", "gateway", "watch_bot_cycles"} {
+		if _, exists := payload[removed]; exists {
+			t.Fatalf("removed WTS field %q is back: %#v", removed, payload)
+		}
+	}
+	if strings.Contains(text, "ls-market-feed") {
+		t.Fatalf("ls-market-feed is probed again: %s", text)
 	}
 	candle := asMap(payload["candle_store"])
 	if asInt(candle["series_with_rows"]) != 1 || asInt(candle["target_complete_series"]) != 1 {
@@ -104,15 +111,6 @@ func TestSystemStatusConcurrentSanitizedCachedAggregation(t *testing.T) {
 	failures := asArray(candle["failures"])
 	if len(failures) != 1 || asString(asMap(failures[0])["error_class"]) != "timeout" {
 		t.Fatalf("sanitized failure drilldown mismatch: %#v", failures)
-	}
-	// The deleted TradingAgents probe no longer supplies usage; retain the
-	// public projection contract against a synthetic owner payload.
-	usage := alphaVantageUsage(probeResult{
-		probe:   sanitizedProbe{Status: "healthy"},
-		payload: map[string]any{"et_day_calls": 3, "rolling_24h_calls": 4, "estimated_remaining": 21, "authoritative": false},
-	})
-	if asInt(usage["et_day_calls"]) != 3 || asInt(usage["rolling_24h_calls"]) != 4 || asInt(usage["estimated_remaining"]) != 21 || usage["authoritative"] != false {
-		t.Fatalf("C6 five-field projection mismatch: %#v", usage)
 	}
 	if asString(asMap(payload["nxt_archiver"])["freshness"]) != "fresh" {
 		t.Fatalf("NXT expected-day freshness mismatch: %#v", payload["nxt_archiver"])
@@ -130,6 +128,28 @@ func TestSystemStatusConcurrentSanitizedCachedAggregation(t *testing.T) {
 	}
 	if asMap(cached["cache"])["hit"] != true || calls.Load() != firstCalls {
 		t.Fatalf("short cache was not reused: before=%d after=%d payload=%#v", firstCalls, calls.Load(), cached)
+	}
+	if systemStatusCacheTTL != 5*time.Second {
+		t.Fatalf("status cache TTL=%s want 5s", systemStatusCacheTTL)
+	}
+}
+
+func TestSystemStatusDegradedWhenOneRequiredComponentUnhealthy(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ready"}`))
+	}))
+	defer healthy.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer broken.Close()
+
+	payload := collectSystemStatus(&Deps{
+		RustEngine: healthy.URL, LeanBacktest: broken.URL, LSCoordinator: healthy.URL, DataRoot: t.TempDir(),
+	}, true, time.Now())
+	if asString(payload["status"]) != "degraded" || asString(asMap(payload["readiness"])["status"]) != "degraded" {
+		t.Fatalf("one unhealthy required component must degrade the verdict: %#v", payload)
 	}
 }
 
@@ -154,20 +174,5 @@ func TestNXTStatusFreshnessUsesArchiverExpectedTradingDay(t *testing.T) {
 	status = readNXTStatus(root, time.Now().UTC())
 	if status["freshness"] != "fresh" {
 		t.Fatalf("expected fresh holiday-aware status, got %#v", status)
-	}
-}
-
-func TestSystemDataSourceCatalogExposesOnlyReviewedFields(t *testing.T) {
-	got := systemDataSourceCatalog(probeResult{payload: map[string]any{
-		"source_catalog": []any{
-			map[string]any{"key": "news", "label": "기업·시장 뉴스", "impact": "뉴스 분석", "secret": "must-not-leak"},
-			map[string]any{"key": "", "label": "invalid"},
-		},
-	}})
-	if len(got) != 1 || got[0]["key"] != "news" || got[0]["label"] != "기업·시장 뉴스" {
-		t.Fatalf("catalog=%+v", got)
-	}
-	if _, leaked := got[0]["secret"]; leaked {
-		t.Fatalf("unreviewed source metadata leaked: %+v", got[0])
 	}
 }

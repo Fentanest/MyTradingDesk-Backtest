@@ -44,7 +44,6 @@ mytradingdesk/
 │   │   │   ├── handlers/product_market_*.go # Track G 292셀 capability·market-data.v1·store-only chart 경계
 │   │   │   ├── handlers/market_minute_today.go # KR 당일 typed 창·coverage·날짜 검증 및 공개 전달
 │   │   │   ├── handlers/market_overseas_chart_absolute_test.go # 해외 차트 실제 HTTP의 절대 만료·잠금·지연·원문 보존 검사
-│   │   │   ├── handlers/testdata/n17-expired-overseas.json # 실제 지연 응답과 FE decoder가 함께 검증하는 합성 만료 응답
 │   │   │   ├── handlers/market_index_time.go # LS t1511 대표지수 현재값 + store 분봉 차트 분리
 │   │   │   ├── handlers/ingestion_observability.go # Rust 관측 summary/detail 전달·공개 타입 검증
 │   │   │   ├── handlers/candle_ingestion.go # 내부 KIS writer: 국장 FHKST03010100·미장 HHDFS76240000(D/W/M, MODP=1)
@@ -193,7 +192,6 @@ mytradingdesk/
 │   ├── postgres/                       # live PostgreSQL cluster
 │   ├── secrets/                        # Compose secret source(앱 데이터 root와 분리)
 │   ├── shared/                         # catalog·market-trends·strategies
-│   ├── strategy-builder/               # 제품 workspace state
 │   └── tradingagents/                  # report·cache·memory·state·Toss export
 ├── docker-compose.yml                  # 전체 서비스 실행 정의
 ├── README.md                           # 빠른 시작과 통합 개요
@@ -351,7 +349,6 @@ bind와 구경로 fallback은 없다.
 | `${SHARED_DATA_DIR:-./data/shared}` | API/core/feed/Lean | `/app/data/shared` | 종목 catalog·market trends·공유 전략 |
 | `${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}` | API/context 및 observer | exact child mount | 서비스별 진단·운영 관측 산출물 |
 | `${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}` | `nxt-archiver` | `/app/data` rw | NXT 원본 archive·리컨사일 작업 상태 |
-| `${STRATEGY_BUILDER_DATA_DIR:-./data/strategy-builder}` | `api-gateway` | `/app/data/strategy-builder` rw | builder/workspace state |
 | `${POSTGRES_DATA_DIR:-./data/postgres}` | `postgres` | `/app/data` rw (`PGDATA=/app/data`) | live DB cluster |
 | `${TRADINGAGENTS_TOSS_EXPORTS_DIR:-./data/tradingagents/toss-exports}` | TradingAgents web/CLI, context-service | `/app/data/toss-exports` ro | Toss export 입력 |
 | 이미지 내 `/app/scripts`·`/app/contracts` | `nxt-archiver` | `IMAGE_REVISION` 빌드로 고정 | 달력 코드·검토된 규정/공지 원문·N2 창 계약 |

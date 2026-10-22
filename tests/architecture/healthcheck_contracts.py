@@ -27,7 +27,7 @@ def _health_command(service: dict) -> str:
 def test_compose_healthcheck_inventory_and_policy_are_explicit() -> None:
     services = _services()
     probed = {name: service for name, service in services.items() if "healthcheck" in service}
-    assert len(probed) == 7
+    assert len(probed) == 6
 
     readiness_paths = {
         "lean-backtester": "/health/ready",
@@ -49,7 +49,6 @@ def test_compose_healthcheck_inventory_and_policy_are_explicit() -> None:
     preserved_probes = {
         "backtester-ui": "/backtest",
         "web-gateway": "http://127.0.0.1:8080/",
-        "redis": "redis-cli ping",
     }
     for name, marker in preserved_probes.items():
         assert marker in _health_command(probed[name]), name

@@ -180,10 +180,7 @@ services:
       RUST_ENGINE_URL: http://core-engine:2998
       LEAN_BACKTESTER_URL: http://lean-backtester:8002
       LS_COORDINATOR_URL: http://ls-coordinator:2996
-      REDIS_URL: redis://redis:6379/0
       DATA_ROOT: /app/data
-      # GATEWAY_UNUSED_TR_ROUTES defaults to register. Set observe only with
-      # deployment approval; journal: /app/data/retired-routes/observations.jsonl.
       # N14-R1b read-only request-shape diagnosis; opt-in for the next trading day.
       MARKET_CANDLE_CAPTURE_ENABLED: ${MARKET_CANDLE_CAPTURE_ENABLED:-false}
       MARKET_CANDLE_CAPTURE_DIR: /app/data/diagnostics/candle-request-capture
@@ -212,7 +209,6 @@ services:
       - ${SHARED_DATA_DIR:-./data/shared}:/app/data/shared
       - ${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}:/app/data/diagnostics
       - ${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data/backtester
-      - ${STRATEGY_BUILDER_DATA_DIR:-./data/strategy-builder}:/app/data/strategy-builder
       - ./data/secrets/api-gateway:/run/secrets/api-gateway:ro
     depends_on:
       ls-coordinator:
@@ -361,31 +357,6 @@ services:
       - ${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}/nxt/Y:/app/data/candle-store/nxt/Y:ro
       - ${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}/nxt-archiver:/app/data/diagnostics/nxt-archiver
     command: ["python3", "/app/scripts/nxt-archive-daily.py", "--archive-root", "/app/data/archive", "--candle-root", "/app/data/candle-store", "--diagnostics-root", "/app/data/diagnostics/nxt-archiver"]
-    restart: unless-stopped
-
-  redis:
-    image: redis:7-alpine
-    # Track D 예외: persistence/RDB/AOF가 0인 cache라 image의 anonymous `/data` mount를
-    # 그대로 둔다. 표기 통일만 위한 tmpfs 전환은 이관 데이터 없이 검증 표면만 늘려 기각했다.
-    # maxmemory 산정 근거(2026-08-18): Redis 에 쌓이는 것은 **틱이 아니라 1분봉**이다.
-    # md:last/md:orderbook 은 종목당 고정(440B/2KB, 매 틱 덮어쓰기)이고 md:candle 만
-    # 자란다. 즉 메모리는 틱 유량이 아니라 **구독 종목 수 × 보관 봉 수**로 정해진다.
-    #
-    # 실측 per-key(코드 주석 candles.go): 25h 창에서 국장 ~780봉 65,944B, 미장 ~1,440봉
-    # 115,336B(미장이 세션이 길어 봉이 2배). 전종목 구독 시:
-    #   국장 2,584 × 65,944B ≈ 170MB + 미장 12,228 × 115,336B ≈ 1,410MB = 약 1.6GB
-    #   하드캡 최악(전 키 1,560봉) ≈ 1.8GB, 호가 14,812 × 2KB ≈ 30MB
-    # 512MB 로는 한도의 294% 라 allkeys-lru 가 **조용히 키를 지운다**(캔들 이력 유실).
-    # 전종목 부하 시험을 위해 3GB 로 올린다. 정책은 lru 유지 — OOM 으로 죽는 대신
-    # 축출되게 두고, `evicted_keys > 0` 을 오염 신호로 감시한다.
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "3gb", "--maxmemory-policy", "allkeys-lru"]
-    # 호스트 진단(redis-cli, opt-in 스모크) 전용 — 127.0.0.1 바인딩만.
-    ports:
-      - "127.0.0.1:${REDIS_PORT:-6380}:6379"
-    healthcheck:
-      <<: *healthcheck-fast
-      test: ["CMD", "redis-cli", "ping"]
-      start_period: 5s
     restart: unless-stopped
 
   web-gateway:

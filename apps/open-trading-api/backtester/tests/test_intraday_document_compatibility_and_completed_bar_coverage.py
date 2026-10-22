@@ -19,7 +19,7 @@ SECTION_52_DOCUMENT_ANCHORS = {
     "test_intraday_document_builder_yaml_coverage.py",
     "extended_risk_round_trip",
     "preset_yaml_validation",
-}
+}  # document-text anchors only; the proof source was retired with strategy_builder (BT-P3)
 SECTION_53_DOCUMENT_ANCHORS = {
     "test_intraday_document_watchbot_execution_coverage.py",
     "completed bar only evaluation",
@@ -29,9 +29,6 @@ SECTION_53_DOCUMENT_ANCHORS = {
 
 def test_document_sections_52_and_53_remain_mapped_to_proof_anchors() -> None:
     document_text = DOCUMENT_PATH.read_text(encoding="utf-8")
-    builder_yaml_test = (
-        TESTS_DIR / "test_intraday_document_builder_yaml_coverage.py"
-    ).read_text(encoding="utf-8")
     watchbot_execution_test = (
         TESTS_DIR / "test_intraday_document_watchbot_execution_coverage.py"
     ).read_text(encoding="utf-8")
@@ -44,8 +41,6 @@ def test_document_sections_52_and_53_remain_mapped_to_proof_anchors() -> None:
     for anchor in sorted(SECTION_52_DOCUMENT_ANCHORS):
         if anchor not in document_text:
             failures.append(f"document section 5.2 missing proof anchor: {anchor}")
-        if anchor not in builder_yaml_test and anchor != "test_intraday_document_builder_yaml_coverage.py":
-            failures.append(f"builder/yaml proof source missing anchor token: {anchor}")
 
     for anchor in sorted(SECTION_53_DOCUMENT_ANCHORS):
         if anchor not in document_text:

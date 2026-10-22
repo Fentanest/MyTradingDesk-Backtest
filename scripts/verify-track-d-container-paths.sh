@@ -58,7 +58,6 @@ install -d -m 0775 \
   "${P3_ISOLATION_ROOT}/operations" \
   "${P3_ISOLATION_ROOT}/postgres" \
   "${P3_ISOLATION_ROOT}/shared" \
-  "${P3_ISOLATION_ROOT}/strategy-builder" \
   "${P3_ISOLATION_ROOT}/toss-exports"
 
 "${compose[@]}" config --quiet

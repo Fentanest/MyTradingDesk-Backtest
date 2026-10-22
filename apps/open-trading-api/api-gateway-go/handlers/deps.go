@@ -7,15 +7,14 @@ import (
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/credentialstatus"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/kis"
 	lsbroker "github.com/koreainvestment/open-trading-api/api-gateway-go/ls"
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/marketdata"
 )
 
 // Deps groups shared dependencies passed to every handler factory.
 //
 // P1 (2026-10-22) removed the WTS-only fields (Kiwoom/Toss clients, portfolio,
-// pricing, order authority, product market data, realtime desk readers). The
-// three fields below the system-status comment are still read only by
-// /api/system/status and are never set by main; P2 removes them with that probe.
+// pricing, order authority, product market data, realtime desk readers); P2
+// removed the last three (ls-market-feed URL, retired-route journal, market-data
+// bus client), which only /api/system/status read and main never set.
 type Deps struct {
 	Auth          *auth.Manager
 	KIS           *kis.Client
@@ -33,9 +32,4 @@ type Deps struct {
 	// MarketCalendar owns durable provider evidence and is the only calendar
 	// boundary read by product freshness checks.
 	MarketCalendar *MarketCalendarService
-
-	// System-status only (P2 scope).
-	LSMarketFeed  string // explicit health API only; no Docker socket discovery
-	RetiredRoutes *RetiredRoutes
-	MarketData    *marketdata.Client
 }

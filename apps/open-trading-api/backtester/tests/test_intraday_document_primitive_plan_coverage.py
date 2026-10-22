@@ -8,7 +8,6 @@ OPEN_TRADING_API_ROOT = REPO_ROOT / "apps" / "open-trading-api"
 
 CATALOG_PATHS = [
     OPEN_TRADING_API_ROOT / "backtester" / "kis_backtest" / "core" / "indicator.py",
-    OPEN_TRADING_API_ROOT / "strategy_builder" / "frontend" / "src" / "lib" / "builder" / "constants.ts",
     OPEN_TRADING_API_ROOT / "backtester" / "kis_backtest" / "codegen" / "validator.py",
 ]
 RUNTIME_AND_CODEGEN_PATHS = [

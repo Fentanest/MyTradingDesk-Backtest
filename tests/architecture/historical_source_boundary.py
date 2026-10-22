@@ -23,7 +23,6 @@ offline inputs too; admitting their directories or hiding TR literals is rejecte
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from dataclasses import dataclass
@@ -292,10 +291,6 @@ REGISTRY_ALLOWLIST = {
         "Core route registry owner",
         "registers the approved store-first/current-day US chart route",
     ),
-    "apps/open-trading-api/api-gateway-go/handlers/product_market_capabilities.go": Allowance(
-        "Track G capability registry owner",
-        "static broker capability and canonical ingestion provenance; execution is in the broker-free historical reader",
-    ),
 }
 
 EXACT_NON_RUNTIME_EXCLUSIONS = {
@@ -368,11 +363,6 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "M2 reader-first regression owner (Codx)",
         "cfg(test)-only synthetic WAL/proof/reader cases; history TR names describe local evidence",
     ),
-    "apps/open-trading-api/api-gateway-go/handlers/testdata/n17-expired-overseas.json": (
-        "test_fixture",
-        "N17 absolute-cache regression owner (Codx)",
-        "synthetic expired HTTP response shared by actual Go handler and frontend decoder tests; no executable transport",
-    ),
     "apps/open-trading-api/core-engine-rust/src/us_chart_reconcile/tests.rs": (
         "test_fixture",
         "UC-3 reconciliation regression owner (Claude)",
@@ -392,11 +382,6 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "test_fixture",
         "M1-B memory measurement owner (Codx)",
         "archive-only synthetic proof/WAL workload in a network-isolated child; no broker transport",
-    ),
-    "apps/open-trading-api/strategy_builder/core/data_fetcher.py": (
-        "broker_explorer",
-        "legacy strategy-builder compatibility owner",
-        "explicit Track E exclusion; not wired into canonical desk/backtest consumers",
     ),
     "apps/open-trading-api/backtester/kis_backtest/providers/kis/constants.py": (
         "broker_explorer",
@@ -596,26 +581,15 @@ def test_c0_fixture_exception_keeps_literal_visible_and_test_only() -> None:
     assert "impl Executor for Mock" in source
     assert _file_classification(relative.with_name("other_c0_tests.rs")) is None
 
-def test_m2_n17_fixture_exceptions_remain_exact_and_test_owned() -> None:
+def test_m2_fixture_exception_remains_exact_and_test_owned() -> None:
     module = Path("apps/open-trading-api/core-engine-rust/src/series_ledger_store/tests.rs")
     owner = (ROOT / module.parent.with_suffix(".rs")).read_text(encoding="utf-8")
     assert '#[cfg(test)]\n#[path = "series_ledger_store/tests.rs"]\nmod tests;' in owner
-    fixture = Path("apps/open-trading-api/api-gateway-go/handlers/testdata/n17-expired-overseas.json")
-    raw = (ROOT / fixture).read_text(encoding="utf-8")
-    payload = json.loads(raw, parse_float=str)
-    assert payload["current_bar_state"] == "missing_retryable"
-    assert payload["current_bar_ts"] is None
-    for relative in (module, fixture):
-        assert "ls_history_identifier" in _markers((ROOT / relative).read_text(encoding="utf-8"))
-        assert _file_classification(relative) == "test_fixture"
-        assert _file_classification(relative.with_name("other" + relative.suffix)) is None
-    # P1: the Go consumer (market_overseas_chart_absolute_test.go) was deleted
-    # with the unregistered WTS chart handler; the strategy-builder TS test is
-    # the remaining consumer until P3 deletes strategy_builder/.
-    for consumer in (
-        "apps/open-trading-api/strategy_builder/frontend/src/lib/api/overseas-market-cache-authority.test.ts",
-    ):
-        assert fixture.name in (ROOT / consumer).read_text(encoding="utf-8")
+    # BT-P2: the N17 expired-overseas fixture was deleted (its Go and TS
+    # consumers were removed in P1/P3), with its allowlist entry and checks.
+    assert "ls_history_identifier" in _markers((ROOT / module).read_text(encoding="utf-8"))
+    assert _file_classification(module) == "test_fixture"
+    assert _file_classification(module.with_name("other" + module.suffix)) is None
 
 def test_repo_scanner_rejects_empty_and_unallowlisted_synthetic_sources(tmp_path, monkeypatch) -> None:
     # Run the actual repository walk and exact-set assertion on an isolated
@@ -641,7 +615,6 @@ def test_repo_scanner_rejects_empty_and_unallowlisted_synthetic_sources(tmp_path
         "runtime/nested/tests.rs",
         "apps/open-trading-api/api-gateway-go/handlers/testdata/other.json",
         "apps/open-trading-api/api-gateway-go/cmd/us-calendar-recovery/other.go",
-        "runtime/nested/n17-expired-overseas.json",
         "bin/extensionless-history",
     ):
         rogue = tmp_path / relative

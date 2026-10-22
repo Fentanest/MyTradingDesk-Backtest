@@ -35,7 +35,6 @@ services:
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/shared:/app/data/shared
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/diagnostics:/app/data/diagnostics
       - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/backtester:/app/data/backtester
-      - ${P3_ISOLATION_ROOT:?P3_ISOLATION_ROOT is required}/strategy-builder:/app/data/strategy-builder
     healthcheck:
       test: ["CMD-SHELL", "test -f /tmp/entrypoint-ready"]
       interval: 2s
