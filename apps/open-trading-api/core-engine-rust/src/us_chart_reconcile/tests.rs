@@ -97,7 +97,16 @@ fn root(tag: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// C3: 차트 대조 재수집도 수집 대상만 받는다 — 시험 종목을 매니페스트·대상(전체)에 둔다.
+const UC3_SYMBOLS: &[&str] = &[
+    "UCCAP", "UCCAPD", "UCCOOL", "UCDAY", "UCFAIL", "UCFP", "UCLATE", "UCMIN", "UCMINUTE",
+    "UCMISS", "UCREAD", "UCREG", "UCRETRY", "UCSHALLOW", "UCSPAWN", "UCSTALE", "UCW7A", "UCW7B",
+    "UCW7BAD", "UCW7C", "UCW7D", "UCW7E", "UCW7F", "UCW7G", "UCW7H", "UCW7I", "UCW7J", "UCW7K",
+    "UCW7L", "UCW8A",
+];
+
 fn engine(root: &str, ls: Option<&str>) -> Arc<EngineState> {
+    crate::collection_targets::test_admit(root, &[], UC3_SYMBOLS);
     let candle_ingestion =
         Arc::new(crate::candle_ingestion::CandleIngestionService::open(root).unwrap());
     Arc::new(EngineState {

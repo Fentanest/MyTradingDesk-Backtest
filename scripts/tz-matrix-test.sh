@@ -74,7 +74,6 @@ run_suite() {
 	n160a-production) (cd "$ROOT" && python3 apps/open-trading-api/tools/n160a-preparation/run-production.py) ;;
 	gateway)   (cd "$ROOT/apps/open-trading-api/api-gateway-go"  && GOCACHE="$TZ_MATRIX_GO_CACHE" go test -count=1 ./... ) ;;
 	engine)    (cd "$ROOT/apps/open-trading-api/core-engine-rust" && cargo test -q ) ;;
-	keepalive) (cd "$ROOT" && bash scripts/tests/us-backfill-keepalive.test.sh ) ;;
 	# LEAN chart epoch labels must be rendered in the market zone, never the
 	# host/container zone.  These tests cover KRX equity and per-symbol curves.
 	backtester) (cd "$ROOT" && .venv-tests/bin/python -m pytest -q \
@@ -85,7 +84,7 @@ run_suite() {
 	esac
 }
 
-FAST=(gateway backtester keepalive nxt-calendar)
+FAST=(gateway backtester nxt-calendar)
 SLOW=(engine)
 
 STRICT=0

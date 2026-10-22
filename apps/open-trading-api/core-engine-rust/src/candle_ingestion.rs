@@ -811,6 +811,15 @@ impl CandleIngestionService {
     }
 
     pub fn restart(&self, scope: &ControlScope, mode: RestartMode) -> Result<Vec<String>> {
+        // from-scratch 복제는 equity 새 적재다 — 입구 판정을 지난다(BT-C2 검수 비차단 2:
+        // U30 정산이 `target_removed` 를 `period_reset_retired` 로 덮은 요청도 여기서 막힌다).
+        // 잠금 순서는 등록과 같다: 수집 대상 잠금 → 원장 잠금. 실효 집합은 시장마다 한 번.
+        let _targets = match mode {
+            RestartMode::FromScratch => Some(crate::collection_targets::lock()?),
+            RestartMode::Checkpoint => None,
+        };
+        let mut effective: BTreeMap<&'static str, Option<crate::collection_targets::EffectiveSet>> =
+            BTreeMap::new();
         let mut ledger = self.ledger.lock().unwrap();
         let mut ids = Vec::new();
         let mut replacements = Vec::new();
@@ -839,6 +848,20 @@ impl CandleIngestionService {
                     ) || is_target_removed(request)
                     {
                         continue;
+                    }
+                    if let Some(market) =
+                        crate::collection_targets::Market::from_equity_asset(&request.key.asset)
+                    {
+                        let set = effective.entry(market.as_str()).or_insert_with(|| {
+                            crate::collection_targets::effective_set_locked(&self.data_root, market)
+                                .map_err(|error| {
+                                    tracing::warn!("from-scratch restart: collection targets unknown: {error:#}")
+                                })
+                                .ok()
+                        });
+                        if !set.as_ref().is_some_and(|set| set.contains(&request.key.symbol)) {
+                            continue;
+                        }
                     }
                     let now = Utc::now().to_rfc3339();
                     let mut replacement = request.clone();

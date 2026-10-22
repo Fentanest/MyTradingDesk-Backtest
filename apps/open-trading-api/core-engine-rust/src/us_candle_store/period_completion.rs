@@ -464,8 +464,9 @@ pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Re
         );
         legs
     } else {
-        let universe = read_universe_manifest(&state.data_root)?;
-        let universe_plan = plan_update_universe(&universe, "", 1, max_symbols(), &[]);
+        // C3: 기간 완성 구성원 = 수집 대상 실효 집합(상한·회전 없음).
+        let universe = target_universe(&state.data_root)?;
+        let universe_plan = target_plan(universe.clone());
         st.campaign_id = format!("us-period-{}", now.timestamp_millis());
         st.target_date = now
             .with_timezone(&chrono_tz::America::New_York)

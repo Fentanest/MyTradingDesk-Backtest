@@ -64,6 +64,7 @@ const COVERAGES: &[&str] = &[
     "recovery_conflict",
     "missing_terminal",
     "supply_unavailable",
+    "target_removed",
 ];
 const ERRORS: &[&str] = &[
     "none",
@@ -81,6 +82,7 @@ const ERRORS: &[&str] = &[
     "retry_exhausted",
     "supply_unavailable",
     "label_unverified",
+    "target_removed",
 ];
 #[cfg(test)]
 static READS: std::sync::LazyLock<Mutex<BTreeMap<std::path::PathBuf, usize>>> =
@@ -770,6 +772,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             "complete_kis",
             "no_trade_proved",
             "not_expected",
+            "target_removed",
         ]
         .iter()
         .try_fold(0u64, |sum, k| {
@@ -873,6 +876,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
                 "complete_kis",
                 "no_trade_proved",
                 "not_expected",
+                "target_removed",
             ]
             .contains(&string(s, "coverage_state")?)
             {
@@ -1847,6 +1851,65 @@ mod n7s9 {
         assert_eq!(row["proof_ids"], json!(["p1", "p2"]));
         assert!(row["tx_id"].is_null());
         assert!(!row.to_string().contains("SECRET"));
+    }
+    /// C3(PLAN-v0.3 §3.3): 레그 직전 판정의 `target_removed` 정산은 관측에서도 결손이
+    /// 아니라 분모 안의 정산으로 읽힌다(국장 완료 합계·미장 미해결 계수와 일치).
+    #[test]
+    fn c3_target_removed_coordinates_are_settled_not_gaps() {
+        let proof = json!([format!("collection_targets:{}", "d".repeat(64))]);
+        let root = Root::new();
+        let mut checkpoint = fixture(&root, true);
+        let mut removed = row("a", true);
+        removed["campaign_id"] = json!("campaign-current");
+        removed["coverage_state"] = json!("target_removed");
+        removed["source"] = json!("");
+        removed["last_error_class"] = json!("target_removed");
+        removed["last_error"] = json!("");
+        removed["proof_ids"] = proof.clone();
+        removed["was_isolated"] = json!(false);
+        let mut complete = row("b", true);
+        complete["campaign_id"] = json!("campaign-current");
+        complete["coverage_state"] = json!("complete_ls");
+        complete["source"] = json!("ls");
+        complete["last_error_class"] = json!("");
+        complete["last_error"] = json!("");
+        complete["was_isolated"] = json!(false);
+        checkpoint["coordinates"] = json!({
+            "campaign-current:equity:kr:krx:a:D:D:2026-09-04": removed,
+            "campaign-current:equity:kr:krx:b:D:D:2026-09-04": complete,
+        });
+        checkpoint["done"] = json!(2);
+        checkpoint["settled_count"] = json!(2);
+        checkpoint["execution_settled"] = json!(true);
+        checkpoint["coverage_complete"] = json!(true);
+        checkpoint["unresolved_count"] = json!(0);
+        checkpoint["coverage_counts"] = json!({"complete_ls": 1, "target_removed": 1});
+        save(&root, true, &checkpoint);
+        let block = campaign(root.str(), OWNERS[1], &mut VecDeque::new()).unwrap();
+        assert_eq!(block.summary(None)["coverage_complete"], true);
+        assert_eq!(block.rows.len(), 2);
+
+        let root = Root::new();
+        let mut checkpoint = fixture(&root, false);
+        checkpoint["next_leg"] = json!(2);
+        checkpoint["done"] = json!(2);
+        checkpoint["execution_settled"] = json!(true);
+        checkpoint["unresolved_count"] = json!(0);
+        let key = "us:regular:AAPL:D:D:2026-09-04";
+        let mut state = row("AAPL", false);
+        state["coverage_state"] = json!("target_removed");
+        state["source"] = json!("");
+        state["last_error_class"] = json!("target_removed");
+        state["proof_ids"] = proof;
+        let state = serde_json::to_value(
+            serde_json::from_value::<crate::candle_store::UpdateCoordinateState>(state).unwrap(),
+        )
+        .unwrap();
+        checkpoint["isolated"] = json!({key:{"state":state,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}}});
+        save(&root, false, &checkpoint);
+        let block = campaign(root.str(), OWNERS[2], &mut VecDeque::new()).unwrap();
+        assert_eq!(block.summary(None)["retained_unresolved_count"], 0);
+        assert!(PageQuery::parse(Some("owner=us_incremental&coverage_state=target_removed&error_class=target_removed"), true).is_ok());
     }
     #[test]
     fn n15_e_supply_unavailable_retained_us_coordinate_projects_and_filters() {

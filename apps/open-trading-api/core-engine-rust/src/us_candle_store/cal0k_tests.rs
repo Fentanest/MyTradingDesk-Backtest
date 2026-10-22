@@ -257,13 +257,7 @@ fn hold_parser(root: &str) -> ParserBlock {
     }
 }
 fn campaign(root: &str, legs: &[UpdateLeg]) -> UsUpdateState {
-    let plan = plan_update_universe(
-        &legs.iter().map(|l| l.symbol.clone()).collect::<Vec<_>>(),
-        "",
-        1,
-        64,
-        &[],
-    );
+    let plan = target_plan(legs.iter().map(|l| l.symbol.clone()).collect::<Vec<_>>());
     UsUpdateState {
         campaign_id: "profile".into(),
         target_date: "2026-09-04".into(),
@@ -275,41 +269,6 @@ fn campaign(root: &str, legs: &[UpdateLeg]) -> UsUpdateState {
         }),
         ..Default::default()
     }
-}
-#[test]
-fn usbusy_restart_outside_window_waits_without_replanning() {
-    let f = Store::new();
-    let leg = super::tests::leg(0);
-    let mut st = campaign(&f.root, &[leg]);
-    st.running = true;
-    st.resume_pending = true;
-    st.budget_left = 7;
-    let frozen = st.frozen_work_ref.clone();
-    let denominator = st.denominator.clone();
-    let outside = chrono::DateTime::parse_from_rfc3339("2026-10-03T02:04:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    assert!(wait_outside_domestic_idle_window(&f.root, &mut st, outside));
-    let saved = parallel_update::load(&f.root, false).unwrap();
-    assert_eq!(saved.stopped_because, "outside_domestic_idle_window");
-    assert!(saved.running && saved.resume_pending);
-    assert_eq!(saved.frozen_work_ref, frozen);
-    assert_eq!(
-        serde_json::to_value(&saved.denominator).unwrap(),
-        serde_json::to_value(&denominator).unwrap()
-    );
-    assert_eq!(saved.budget_left, 7);
-    let inside = chrono::DateTime::parse_from_rfc3339("2026-10-02T20:00:00Z")
-        .unwrap()
-        .with_timezone(&Utc);
-    assert!(!wait_outside_domestic_idle_window(&f.root, &mut st, inside));
-    assert_eq!(remaining_update_window_seconds(inside), 4 * 3600);
-    st.execution_settled = true;
-    st.running = false;
-    st.resume_pending = false;
-    st.stopped_because = "finished".into();
-    assert!(wait_outside_domestic_idle_window(&f.root, &mut st, outside));
-    assert_eq!(st.stopped_because, "finished");
 }
 fn summary(st: &UsUpdateState) -> serde_json::Value {
     let mut failures = st.failed_legs.clone();
@@ -1267,22 +1226,6 @@ async fn review_usbusy_period_entry_retries_one_busy() {
             .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy)),
         "one transient Busy must be retried before failing period campaign admission"
     );
-}
-
-#[test]
-fn review_usbusy_window_boundaries() {
-    for (instant, expected) in [
-        ("2026-10-02T18:59:59Z", false),
-        ("2026-10-02T19:00:00Z", true),
-        ("2026-10-02T23:59:59Z", true),
-        ("2026-10-03T00:00:00Z", false),
-        ("2026-10-03T19:00:00Z", true),
-    ] {
-        let at = chrono::DateTime::parse_from_rfc3339(instant)
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(domestic_idle_window_open(at), expected, "{instant}");
-    }
 }
 
 fn review_usbusy_engine(f: &Store) -> Arc<EngineState> {

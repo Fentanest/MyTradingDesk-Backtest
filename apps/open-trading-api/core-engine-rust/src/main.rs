@@ -254,10 +254,9 @@ async fn engine_main() -> i32 {
         });
         candle_store::spawn_daily_updater(state.clone());
     }
-    // 미장 캔들 스토어 적재기 — ET 16:00 증분(EDT/EST 모두 KST 04~08 유휴창) +
-    // KST 05:30 야간 딥닝.
-    // **기본 OFF**(US_CANDLE_UPDATE_ENABLED). 단계적 배포에서 이 스위치가 마지막
-    // 단계라, 라이터를 배포해도 LS 전역 예산에 아무 영향이 없다.
+    // 미장 캔들 스토어 적재기 — ET 16:00 증분(끝날 때까지, 창 제한 없음 — NB1) +
+    // KST 05:30 야간 딥닝. 코드 기본값은 OFF(US_CANDLE_UPDATE_ENABLED)이고 compose 가
+    // 켠다(PLAN-v0.3 NB2).
     if ledger_writable {
         us_candle_store::spawn_daily_updater(state.clone());
     }
@@ -339,6 +338,16 @@ async fn engine_main() -> i32 {
     // `minute_days` 는 진행 파일에 없다. 대신 저장된 `periods` 에 분봉 주기가 있으면
     // "분봉 opt-in 이었다"로 읽는다 — 그 필드는 깊이가 아니라 게이트라서 값 자체는
     // 복원할 필요가 없고, 깊이는 `resume_edate` 가 이어받는다.
+    // NB2(PLAN-v0.3 §3.3): 미장 수집 대상이 「전체」면(이행 포함) 코어가 D/W/M/Y·분봉
+    // 백필 캠페인을 스스로 시작·재개한다. 같은 완료 원장을 이어 받으므로 아래 옛 재개
+    // 블록을 대신한다(시작했으면 RUNNING 이 잡혀 아래는 건너뛴다).
+    if ledger_writable && us_candle_store::start_target_campaign(state.clone(), "boot") {
+        info!("us candle backfill: collection-target campaign started at boot (mode=all)");
+    }
+    // BT-C3-F1: 목록→전체 전환의 재적재 대기는 재기동·잠금 경합 뒤에도 30초 틱이 이어 간다.
+    if ledger_writable {
+        collection_targets::spawn_reseed_tick(state.clone());
+    }
     let us_checkpoint = us_candle_store::current_progress(&state.data_root);
     if ledger_writable && us_checkpoint.running {
         let mut opts = us_candle_store::BackfillOptions::default();

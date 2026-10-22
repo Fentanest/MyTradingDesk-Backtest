@@ -29,7 +29,7 @@ impl Fixture {
             source: vec!["fixture".into()],
             extra: BTreeMap::new(),
         };
-        let plan = plan_update_universe(&[symbol], "", 1, 1, &[]);
+        let plan = target_plan(vec![symbol]);
         let mut boundary = crate::candle_due::BoundaryPlan::load(
             &root,
             "regular",
@@ -181,7 +181,7 @@ async fn await_retry(f: &Fixture, original: &[u8]) {
 }
 
 #[tokio::test]
-async fn scheduled_fire_waits_for_maintenance_then_resumes_in_window() {
+async fn scheduled_fire_waits_for_maintenance_then_resumes() {
     let _serial = TEST_LOCK.lock().unwrap();
     let f = Fixture::new(false);
     let original = f.bytes();
@@ -211,33 +211,29 @@ async fn scheduled_fire_waits_for_maintenance_then_resumes_in_window() {
     assert!(!spawn_pending_daily_update(f.state.clone(), 17, at(6)));
 }
 
+/// NB1(PLAN-v0.3 §3.3): 미장 자동 수집에 KST 창 제한이 없다 — 기동 재개 요청은 몇 시든
+/// 바로 돌고 한 번만 소비된다.
 #[tokio::test]
-async fn pending_daily_does_not_retry_outside_four_to_nine_kst() {
+async fn pending_daily_resumes_at_any_kst_hour() {
     let _serial = TEST_LOCK.lock().unwrap();
     let f = Fixture::new(true);
-    let original = f.bytes();
-    assert!(!spawn_update_with_trigger_at(
+    assert!(spawn_update_with_trigger_at(
         f.state.clone(),
         17,
         "restart_daily",
         at(9)
     ));
-    assert!(!spawn_pending_daily_update(f.state.clone(), 17, at(9)));
-    assert!(!spawn_pending_daily_update(
-        f.state.clone(),
-        17,
-        at(4) - chrono::Duration::seconds(1)
-    ));
-    assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
-    assert!(!update_is_running());
-    assert_eq!(f.bytes(), original);
-    assert!(spawn_pending_daily_update(f.state.clone(), 17, at(4)));
     finished().await;
     f.assert_preserved();
+    assert!(
+        !spawn_pending_daily_update(f.state.clone(), 17, at(13)),
+        "request consumed once"
+    );
 }
 
+/// 재개 요청이 같은 틱의 D 재시도보다 먼저다. 요청을 소비하면 스케줄 OFF 루프는 끝난다.
 #[tokio::test]
-async fn outside_window_pending_allows_due_retry_and_off_waits_for_boot_resume() {
+async fn pending_daily_precedes_due_retry_and_off_stops_after_resume() {
     let _serial = TEST_LOCK.lock().unwrap();
     let mut f = Fixture::new(true);
     f.before.daily_retries.push(UsDailyRetry {
@@ -251,27 +247,18 @@ async fn outside_window_pending_allows_due_retry_and_off_waits_for_boot_resume()
     save_update_state(&f.state.data_root, &f.before);
     DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst);
     let starts = crate::backfill_util::test_watch_worker_starts(&f.state.data_root);
-    // The real retry worker must start; maintenance stops it at writer
-    // admission so this scheduling regression needs no provider transport.
+    assert!(daily_retry_tick(f.state.clone(), 17, false, at(9)));
+    finished().await;
+    assert_eq!(starts.snapshot().get("us_update"), Some(&1));
+    assert!(!starts.snapshot().contains_key("us_daily_retry"));
+    f.assert_preserved();
+    assert!(!daily_retry_tick(f.state.clone(), 17, false, at(9)));
+    // 스케줄 ON 이면 대기 요청이 없을 때 같은 틱이 D 재시도를 시작한다. 정비 잠금이
+    // 공급자 호출 없이 쓰기 입장에서 멈춘다.
     let maintenance =
         crate::candle_store::collection_gate::maintenance(&f.state.data_root).unwrap();
-
     assert!(daily_retry_tick(f.state.clone(), 17, true, at(9)));
-    assert!(update_is_running(), "due retry acquired the shared gate");
     finished().await;
     assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
-    assert!(!starts.snapshot().contains_key("us_update"));
-    assert_eq!(current_update_state(&f.state.data_root).daily_retries, f.before.daily_retries);
-    assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
     drop(maintenance);
-
-    let original = f.bytes();
-    assert!(daily_retry_tick(f.state.clone(), 17, false, at(9)));
-    assert!(!update_is_running(), "schedule OFF waits without a retry worker");
-    assert_eq!(f.bytes(), original);
-    assert_eq!(starts.snapshot().get("us_daily_retry"), Some(&1));
-    assert!(daily_retry_tick(f.state.clone(), 17, false, at(4)));
-    finished().await;
-    f.assert_preserved();
-    assert!(!daily_retry_tick(f.state.clone(), 17, false, at(4)));
 }

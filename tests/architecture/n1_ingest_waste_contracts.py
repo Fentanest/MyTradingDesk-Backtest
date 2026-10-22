@@ -81,19 +81,19 @@ def test_five_hour_night_window_is_exactly_0400_inclusive_to_0900_exclusive():
     nightly = (ROOT / "scripts/run-nightly-candle-repairs.sh").read_text(
         encoding="utf-8"
     )
-    keepalive = (ROOT / "scripts/us-backfill-keepalive.sh").read_text(
-        encoding="utf-8"
-    )
     workers = [
         (ROOT / "scripts/repair-f4-nxt-minute-gaps.py").read_text(encoding="utf-8"),
         (ROOT / "scripts/repair-w2-minute-gaps.py").read_text(encoding="utf-8"),
     ]
 
-    assert "DOMESTIC_IDLE_KST_MIN: (i32, i32) = (4 * 60, 9 * 60)" in rust
+    # PLAN-v0.3 NB1: US automatic collection has no KST idle window any more
+    # (domestic candles moved to KIS); the keepalive cron runner was retired.
+    assert "DOMESTIC_IDLE_KST_MIN" not in rust
+    assert "outside_domestic_idle_window" not in rust
+    assert not (ROOT / "scripts/us-backfill-keepalive.sh").exists()
     assert '"$run_hour" -lt 4' in nightly
     assert '"$run_hour" -ge 9' in nightly
-    assert "04|05|06|07|08" in keepalive
-    assert "04:00~09:00" in nightly and "04:00~09:00" in keepalive
+    assert "04:00~09:00" in nightly
     for worker in workers:
         assert "SAFE_HOURS = range(4, 9)" in worker
         assert "04:00~09:00" in worker

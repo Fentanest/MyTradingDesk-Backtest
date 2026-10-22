@@ -92,29 +92,17 @@
 //! 는 매 회차마다 다음 발화 시각을 ET 로 다시 계산한다(고정 24h sleep 을 쓰면 봄
 //! 전환일 23h / 가을 전환일 25h 를 놓친다).
 //!
-//! # 증분 시각은 ET 16:00 이다 — "마감 직후"가 아니라 "국장 유휴창"
-//! 종전 기본값 **ET 20:05**(= 거래일 마감 5분 뒤)는 KST 로 09:05(EDT) / 10:05(EST),
-//! 즉 **국장 정규장 개장 직후**다. LS REST 는 계정 전역 1.1초 직렬 게이트라 그 시각의
-//! 미장 증분은 사용자가 보고 있는 국장 차트·호가 조회를 그대로 밀어낸다.
+//! # 증분 시각은 ET 16:00 이다 — 창 제한은 없다(PLAN-v0.3 NB1)
+//! 종전에는 국장 LS 크롤과 LS 직렬 게이트를 나누느라 미장 자동 수집을 KST 04:00~09:00
+//! 유휴창에 묶었다. 국장 캔들 원천이 한투로 바뀌어 그 경합이 없으므로 창 제한을 없앴다 —
+//! 일일 갱신은 ET 16:00(KST 05:00 EDT / 06:00 EST)에 시작해 **끝날 때까지** 돈다
+//! (「전체」 매일 약 9시간, 사용자 감수). 대상은 [`full_session_settled_date`] 기준
+//! 직전 전체 거래일이다.
 //!
-//! 실측 점유(스토어 파일 mtime, 2026-08-15~16):
-//! - KRX 일일 갱신 런 16:10 KST 시작 → 다음날 약 03:10 종료 (4,368종, 약 325종/시)
-//!   (2026-10-22 부터 KRX 런은 애프터 종료 뒤 20:10 시작 — 종료 시각은 미측정)
-//! - NXT 런 20:30 KST 시작 → 약 04:00 종료
-//! - 국장 장중 사용자 조회 08:00~20:00 KST, 브로커 토큰 재발급 07:55 KST
-//!
-//! 종전 실측 유휴창은 04:00~08:00이지만, N1 E 운영 결정은 F cohort를 수용할
-//! background lane을 **KST 04:00~09:00**으로 확장한다([`DOMESTIC_IDLE_KST_MIN`]).
-//! 08:00~09:00의 경합 가능성은 F의 90% 승격 게이트와 실제 p95/p99로 제한한다.
-//!
-//! 그런데 [`full_session_settled_date`] 가 "오늘"을 고르는 구간(ET 20:00~24:00)은 KST 로
-//! 09:00~14:00 이라 **유휴창과 교집합이 공집합**이다. 그러므로 유휴창에서 도는 한
-//! 대상은 반드시 **직전 거래일**이 된다 — 타협이 아니라 시계 산술의 결론이다.
-//! 기본값 [`US_UPDATE_AT_ET_DEFAULT`] = `16:00` 은 EDT 면 KST 05:00, EST 면 06:00 으로
-//! DST 양쪽 모두 유휴창 안이고, 전환일에는 그 둘 사이를 오갈 뿐이다
-//! ([`fires_in_domestic_idle_window`] 가 이 성질을 코드로 판정하고,
-//! `update_fire_time_stays_in_the_idle_window_every_day` 테스트가 1년 전 날짜에
-//! 대해 고정한다).
+//! LS 직렬 게이트 안의 우선순위: 대화형 차트(coordinator interactive lane) > 미장 정기
+//! 갱신 > 시드·딥닝 백필. 백필·딥닝은 정기 갱신이 돌면 다음 레그 경계에서 양보하고
+//! 갱신 뒤 같은 체크포인트로 이어 간다([`yield_to_regular_update`]). 미장 지수(t3518)는
+//! 다른 TR 이라 같은 TR 슬롯을 나누지 않는다.
 //!
 //! # N0 정산 분리 — 정규장 D는 16:00, 전체 거래일은 20:00
 //! 공식 정규장 일봉의 기대 날짜는 [`regular_daily_date`]가 ET 16:00에 넘기고,
@@ -159,8 +147,7 @@
 //!    operator가 명시한 call guard만 비정상 런 취소용으로 켜며, 걸리면 checkpoint에서
 //!    이어받는다.
 //!
-//! 야간 딥닝은 KST 05:30에 돈다. KRX/NXT 갱신이 각각 약 03:10/04:00까지 이어지는
-//! 실측을 반영해 국장 크롤 뒤, 미장 ET 16:00 증분 뒤의 04:00~09:00 background lane에 둔다.
+//! 야간 딥닝은 KST 05:30에 시작하고 정기 갱신에 레그 경계마다 양보한다.
 
 #[path = "session_display_candle.rs"]
 pub mod session_display_candle;
@@ -182,7 +169,7 @@ pub(crate) mod update_metrics;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{anyhow, Context, Result};
@@ -399,11 +386,6 @@ pub fn minute_periods() -> Vec<String> {
     } else {
         out
     }
-}
-
-/// 유니버스 상한. 잘못 커진 워치리스트가 예상 work set을 비정상 팽창시키지 못하게 한다.
-fn max_symbols() -> usize {
-    env_u32("US_CANDLE_MAX_SYMBOLS", 64) as usize
 }
 
 // ---------------------------------------------------------------------------
@@ -1161,24 +1143,11 @@ pub fn wait_until_next_et_hhmm(hh: u32, mm: u32) -> std::time::Duration {
     std::time::Duration::from_secs((next - now).max(1) as u64)
 }
 
-/// 증분 갱신기 기본 발화 시각(ET). **"거래일 마감 직후"가 아니라 "국장 유휴창"에서
-/// 고른 값이다** — 근거는 모듈 문서 "증분 시각은 ET 16:00 이다" 절.
+/// 증분 갱신기 기본 발화 시각(ET) — 모듈 문서 "증분 시각은 ET 16:00 이다" 절.
 pub const US_UPDATE_AT_ET_DEFAULT: &str = "16:00";
 /// 위 문자열의 파싱 실패 시 폴백. 두 값이 어긋나면
 /// `update_default_fire_time_parses_to_the_same_pair` 테스트가 잡는다.
 const US_UPDATE_AT_ET_DEFAULT_HM: (u32, u32) = (16, 0);
-
-/// 국장이 LS 게이트를 비우는 **KST 유휴창** `[04:00, 08:00)`(분 단위).
-///
-/// 실측 근거(스토어 파일 mtime, 2026-08-15~16):
-/// - KRX 일일 갱신 16:10 KST → 다음날 약 03:10 (4,368종, 약 325종/시)
-///   (2026-10-22 부터 20:10 시작 — 이동 뒤 종료 시각과 이 창과의 겹침은 미측정)
-/// - NXT 일일 갱신 20:30 KST → 약 04:00
-/// - 국장 장중 사용자 조회 08:00~20:00, 브로커 토큰 재발급 07:55
-///
-/// 창의 앞끝(04:00)은 NXT 런 종료, 뒷끝(09:00)은 N1 E에서 확장한 background
-/// lane 상한이다. 08:00 이후 경합은 F cohort의 90% 게이트로 제한한다.
-pub const DOMESTIC_IDLE_KST_MIN: (i32, i32) = (4 * 60, 9 * 60);
 
 /// KST 는 DST 가 없다 — 이 오프셋은 "고정 오프셋 하드코딩"(CLAUDE.md 12)이 아니라
 /// 한국 표준시의 정의다. 금지된 것은 **ET↔KST 차이**(+13/+14)를 상수로 박는 것이고,
@@ -1199,8 +1168,7 @@ pub fn kst_minute_of_day_for_et(date: NaiveDate, hh: u32, mm: u32) -> i32 {
 }
 
 /// ET `hh:mm` 의 KST 투영 `(EDT 체제, EST 체제)`(분). DST 전환은 이 **두 값 사이를
-/// 오갈 뿐**이므로, 둘 다 유휴창 안이면 1년 내내 안전하다 — 그것이
-/// [`fires_in_domestic_idle_window`] 가 하루도 빠짐없이 성립하는 이유다.
+/// 오갈 뿐**이다(부팅 로그용).
 ///
 /// 표본 날짜(7월 1일 / 1월 15일)는 **체제 표본**일 뿐 연도에 의존하지 않는다.
 /// DST 규칙 자체가 연도 무관이기 때문이다(`us_session::is_daylight_time`).
@@ -1211,17 +1179,6 @@ pub fn et_fire_kst_projection(hh: u32, mm: u32) -> (i32, i32) {
         kst_minute_of_day_for_et(edt, hh, mm),
         kst_minute_of_day_for_et(est, hh, mm),
     )
-}
-
-/// ET `hh:mm` 발화가 **EDT/EST 양쪽 모두** 국장 유휴창에 떨어지는가.
-///
-/// 스케줄러가 부팅 로그에서 이 값을 찍는다 — 누가 `US_CANDLE_UPDATE_AT_ET` 를
-/// 국장 장중에 해당하는 값으로 바꾸면 그 사실이 경고로 남는다(막지는 않는다:
-/// 운영자가 의도적으로 창을 옮길 수 있어야 한다).
-pub fn fires_in_domestic_idle_window(hh: u32, mm: u32) -> bool {
-    let (edt, est) = et_fire_kst_projection(hh, mm);
-    let inside = |m: i32| m >= DOMESTIC_IDLE_KST_MIN.0 && m < DOMESTIC_IDLE_KST_MIN.1;
-    inside(edt) && inside(est)
 }
 
 /// 분(minute-of-day) → `HH:MM` 표기(로그용).
@@ -1379,95 +1336,63 @@ pub fn read_universe_manifest(data_root: &str) -> Result<Vec<UsSymbol>> {
     }
 }
 
-/// 이번 런이 실제로 돌 종목 — 활성분만, `US_CANDLE_MAX_SYMBOLS` 상한 적용.
-/// **마스터 전종목을 백필 대상으로 삼을 것인가**(`US_CANDLE_BACKFILL_ALL=1`).
-///
-/// 기본은 꺼져 있다. 켜지 않으면 대상은 `active`(워치리스트·피드에서 실제로 발견된
-/// 종목)뿐이고, 마스터 승격이 넣어 둔 나머지는 명단에만 있고 백필되지 않는다 —
-/// 그게 `us_master` 의 append-only 규약이고 테스트
-/// (`promotion_is_append_only_and_never_activates_master_only_symbols`)가 지키는 선이다.
-///
-/// 켤 때 무엇을 감수하는지 명시한다: 매니페스트 12,228종 × 일봉 계열 4주기 =
-/// 48,912 레그다. LS 전역 게이트가 1.1초/콜이라 레그당 실측 평균 18콜이면
-/// **약 270시간(11일)** 이 걸린다. 중앙 background lane 아래 durable cursor로
-/// 이어 가며, 명시적 operator `max_calls`가 있을 때만 그 실행을 일찍 취소한다.
-fn backfill_all_symbols() -> bool {
-    matches!(
-        std::env::var("US_CANDLE_BACKFILL_ALL")
-            .unwrap_or_default()
-            .trim(),
-        "1" | "true" | "TRUE" | "yes"
-    )
-}
-
-fn active_universe(data_root: &str) -> Result<Vec<UsSymbol>> {
-    let all = backfill_all_symbols();
+/// 이번 캠페인이 돌 종목(C3, PLAN-v0.3 §3.3) — **수집 대상 실효 집합**의 매니페스트 행,
+/// 종목순. 전체 = 매니페스트 전 종목, 목록 = 목록 ∩ 매니페스트(휴지통 제외).
+/// D/W/M/Y·분봉 구성원의 유일한 입력이다 — 종전 `active`·`US_CANDLE_MAX_SYMBOLS`(64)·
+/// `US_CANDLE_BACKFILL_ALL`·냉각 회전·분봉 코호트 단계는 대상 결정에 쓰지 않는다.
+/// 대상 파일·매니페스트를 못 읽으면 오류(모름 — 빈 집합이 아니다).
+fn target_universe(data_root: &str) -> Result<Vec<UsSymbol>> {
+    let effective = crate::collection_targets::effective_set(
+        data_root,
+        crate::collection_targets::Market::Us,
+    )?;
     let mut out: Vec<UsSymbol> = read_universe_manifest(data_root)?
         .into_iter()
-        .filter(|s| all || s.active)
+        .filter(|symbol| effective.contains(&symbol.symbol))
         .collect();
-    // 전종목 모드에서는 심볼 상한을 적용하지 않는다 — 상한(기본 64)은 "실수로 큰
-    // 유니버스가 도는 것"을 막는 장치이고, 전종목은 그 실수가 아니라 **명시적 선택**이다.
-    // 폭주 방지는 동일 cursor·무진전 circuit이 맡고, 명시적 max_calls는 취소 조건이다.
-    let cap = if all { usize::MAX } else { max_symbols() };
-    if out.len() > cap {
-        tracing::warn!(
-            "us candle store: 활성 유니버스 {}종이 상한 {cap}종을 넘어 앞에서 자른다 (LS 예산 보호)",
-            out.len()
-        );
-        out.truncate(cap);
-    }
+    out.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    out.dedup_by(|a, b| a.symbol == b.symbol);
     Ok(out)
 }
 
-/// 분봉 레그가 돌 종목만 남긴다. **`US_CANDLE_BACKFILL_ALL` 을 따르지 않는다.**
-///
-/// # 왜 분봉만 따로 좁히는가 (실측 산술, 2026-08-16)
-/// 매니페스트는 `total 12,228 / active 25` 이고 `.env` 에 `US_CANDLE_BACKFILL_ALL=1`
-/// 이 켜져 있다. 그 스위치를 분봉까지 그대로 따르면:
-///
-/// | | 종목 | 종목당 페이지 | 소계 |
-/// |---|---|---|---|
-/// | 대형 | 500 | 239 | 119,500 |
-/// | 중형 | 2,000 | 60 | 120,000 |
-/// | 소형 | 9,728 | 15 | 145,920 |
-/// | **시드 합계** | | | **≈ 385,000콜 = 약 118시간(4.9일) 게이트 독점** |
-///
-/// (종목당 페이지는 실측 1m 봉수 AAPL 1,268 / 중앙값 136 / 최소권 40 봉/거래일에
-/// LS 보관 깊이 94 거래일([`MINUTE_FLOOR_DATE`] 문서)과 페이지당 500행을 곱한 값이다.)
-///
-/// **그런데 진짜 문제는 시드가 아니라 유지비다.** [`periods_for_boundary`] 가
-/// 매 거래일 `D` 와 `1m` 을 항상 포함하므로 전종목 정상상태 일일 증분은
-/// `D 12,228 + 1m 약 16,700 ≈ 29,000콜/일 = 8.9시간/일` 이다. 국장 크롤이 비우는
-/// 유휴창(01:35~16:10 ≈ 14.6시간, 모듈 문서의 mtime 실측)의 **61%를 매일 영구
-/// 점유**한다 — 한 번의 시드가 아니라 되돌릴 수 없는 상시 부담이다(CLAUDE.md 7).
-///
-/// 반면 `active` 25종으로 한정하면 시드 `25 × 239 ≈ 5,975콜 = 1.8시간`(1회),
-/// 유지 `175콜 = 3.2분/일`(모듈 문서 표의 "정상 상태 일일 증분"과 같은 값),
-/// 디스크 약 100MB 다(국장 실측 `krx/1m` 3.13MB/종·13개월 → 미장 4.4개월 환산).
-///
-/// # 왜 상위 N 을 따로 고르지 않는가
-/// `active` 는 `LS_FEED_OVERSEAS_SYMBOLS`(피드 구독) ∪ 워치리스트에서 발견된
-/// 집합이라(종전 발견 병합) **사용자가 실제로 화면에서 보는 종목
-/// 전부**와 사실상 같다. 별도 선정 기준을 새로 만들면 그 기준이 곧 또 하나의
-/// 추측이 된다.
-///
-/// # 되돌리는 법
-/// `US_CANDLE_MINUTE_BACKFILL_ALL=1`. 명시적으로 켜면 그대로 전종목이 돈다 —
-/// 이 축소는 금지가 아니라 **기본값의 선택**이고, 위 숫자가 그 근거다.
-#[cfg(test)]
-pub(crate) fn scope_minute_symbols(symbols: &[UsSymbol], minute_all: bool) -> Vec<UsSymbol> {
-    symbols
-        .iter()
-        .filter(|s| minute_all || s.active)
-        .cloned()
-        .collect()
+/// 레그 실행 직전 판정의 미장 판(빠졌거나 휴지통이면 근거 해시).
+pub(crate) fn us_leg_removed(data_root: &str, symbol: &str) -> Option<String> {
+    crate::collection_targets::leg_removed(
+        data_root,
+        crate::collection_targets::Market::Us,
+        symbol,
+    )
 }
 
-/// 이번 런이 실제로 돌 레그 수 — 분봉은 [`scope_minute_symbols`] 로 좁혀진
-/// 유니버스에서만 돈다. `symbols.len() * periods.len()` 로 세면 진행률 분모가
-/// 실제로 돌지 않는 분봉 레그(전종목 모드에서 12,203개)를 포함해 영원히 100% 에
-/// 닿지 않는다.
+/// NB1(PLAN-v0.3 §3.3): LS 직렬 게이트 안의 우선순위 — 대화형 차트는 coordinator 의
+/// interactive lane 이 이미 앞선다. 같은 background lane·같은 TR(g3204·g3203)을 나누는
+/// 미장 정기 갱신(일일·재시도·기간 완성·수동 재시도)이 돌면 시드·딥닝 백필은 **다음 레그
+/// 경계에서 양보**하고 갱신이 끝나면 같은 체크포인트로 이어 간다.
+async fn yield_to_regular_update(root: &str, what: &str) {
+    crate::backfill_util::yield_to_regular_update("us", root, what).await;
+}
+
+fn regular_update_mark(root: &str) -> crate::backfill_util::RegularUpdateMark {
+    crate::backfill_util::RegularUpdateMark::new("us", root)
+}
+
+/// 수집 대상 전체 캠페인 계획 — 모든 대상 종목이 매일 D(와 기간 완성의 W/M/Y)를 돈다.
+/// 냉각 회전은 없다(`cold`·`retry` 비움, `rotation_days = 0`). 동결 계획의 형식은
+/// 진행 중이던 옛 캠페인 재개와 같아야 하므로 구조체는 그대로 둔다.
+fn target_plan(symbols: Vec<UsSymbol>) -> UpdatePlan {
+    UpdatePlan {
+        hot: symbols,
+        retry: Vec::new(),
+        cold: Vec::new(),
+        boundary_cold: Vec::new(),
+        cold_total: 0,
+        rotation_days: 0,
+    }
+}
+
+/// 이번 런이 실제로 돌 레그 수 — 분봉은 분봉 구성원(수집 대상, 또는 진행 중이던 옛
+/// 캠페인의 동결 코호트)에서만 돈다. 두 구성원이 다를 수 있어 `symbols.len() *
+/// periods.len()` 로 세지 않는다.
 pub(crate) fn planned_leg_total(
     symbols: usize,
     minute_symbols: usize,
@@ -2108,6 +2033,10 @@ enum CompletionJournalEvent {
     RemovePeriods {
         periods: Vec<String>,
     },
+    /// BT-C3-F1: 목록→전체 전환으로 다시 받을 종목의 완료 키.
+    RemoveKeys {
+        keys: Vec<String>,
+    },
 }
 
 impl UsProgress {
@@ -2189,6 +2118,12 @@ fn apply_completion_event(snapshot: &mut CompletionSnapshot, event: CompletionJo
             };
             snapshot.completed.retain(|key| !touched(key));
             snapshot.completions.retain(|key, _| !touched(key));
+        }
+        CompletionJournalEvent::RemoveKeys { keys } => {
+            for key in keys {
+                snapshot.completed.remove(&key);
+                snapshot.completions.remove(&key);
+            }
         }
     }
 }
@@ -2894,11 +2829,11 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
     }
     let mut budget = RunBudget::new(opts.max_calls);
     let mut progress = load_progress(&state.data_root);
-    let daily_symbols = match active_universe(&state.data_root) {
+    let daily_symbols = match target_universe(&state.data_root) {
         Ok(symbols) => symbols,
         Err(error) => {
             // Keep the durable checkpoint eligible for startup resume.
-            tracing::warn!("us candle backfill: catalog unavailable; skipping this run: {error:#}");
+            tracing::warn!("us candle backfill: collection targets unavailable; skipping this run: {error:#}");
             return;
         }
     };
@@ -2909,41 +2844,24 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
     let has_minute = periods
         .iter()
         .any(|period| crate::candle_store::minute_ncnt(period).is_some());
+    // 분봉 구성원 = 수집 대상. 진행 중이던 옛 캠페인이 동결 코호트 참조를 쥐고 있으면
+    // 그 캠페인은 동결 참조로 끝까지 가고(아래 종료 처리에서 참조를 놓는다), 다음
+    // 캠페인부터 수집 대상이다(PLAN-v0.3 §3.3).
     let minute_symbols = if has_minute {
-        let update = current_update_state(&state.data_root);
-        let reference = match minute_cohort::campaign_reference(
-            progress.minute_cohort_manifest_ref.as_deref(),
-            update.minute_cohort_manifest_ref.as_deref(),
-        ) {
-            Ok(reference) => reference.map(str::to_string),
-            Err(error) => {
-                progress.running = false;
-                progress.stopped_because = format!("campaign_manifest_unavailable:{error}");
-                progress.finished_at = Some(Utc::now().to_rfc3339());
-                save_progress(&state.data_root, &progress);
-                return;
-            }
-        };
-        let catalog = load_universe(&state.data_root);
-        match minute_cohort::resolve(&state.data_root, reference.as_deref(), &catalog) {
-            Ok(symbols) => {
-                progress.minute_cohort_manifest_ref = reference;
-                if progress.minute_cohort_manifest_ref.is_none() {
-                    // Legacy state keeps the historical active-only + safety-cap
-                    // behavior even when the daily backfill-all switch is set.
-                    let mut legacy = symbols;
-                    legacy.truncate(max_symbols());
-                    legacy
-                } else {
-                    symbols
+        match progress.minute_cohort_manifest_ref.as_deref() {
+            None => daily_symbols.clone(),
+            Some(reference) => {
+                let catalog = load_universe(&state.data_root);
+                match minute_cohort::resolve(&state.data_root, reference, &catalog) {
+                    Ok(symbols) => symbols,
+                    Err(error) => {
+                        progress.running = false;
+                        progress.stopped_because = format!("campaign_manifest_unavailable:{error}");
+                        progress.finished_at = Some(Utc::now().to_rfc3339());
+                        save_progress(&state.data_root, &progress);
+                        return;
+                    }
                 }
-            }
-            Err(error) => {
-                progress.running = false;
-                progress.stopped_because = format!("campaign_manifest_unavailable:{error}");
-                progress.finished_at = Some(Utc::now().to_rfc3339());
-                save_progress(&state.data_root, &progress);
-                return;
             }
         }
     } else {
@@ -2969,6 +2887,42 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
             minute_scope.len(),
             symbols.len()
         );
+    }
+    // BT-C3-F1: 목록→전체 전환으로 새로 든 종목은 완료 키·재개 커서를 지워 처음부터 다시
+    // 받는다(전환 직전 대상이던 종목의 키는 건드리지 않는다). 완료 원장에 영속한 뒤에만
+    // 대기를 비운다 — 실패하면 다음 런이 다시 지운다.
+    match crate::collection_targets::reseed_pending(&state.data_root, crate::collection_targets::Market::Us) {
+        Ok(reseed) if !reseed.is_empty() => {
+            let touched = |key: &String| {
+                key.splitn(3, ':').nth(1).is_some_and(|symbol| reseed.contains(symbol))
+            };
+            let keys: Vec<String> = progress.completed.iter().filter(|key| touched(key)).cloned().collect();
+            let event = CompletionJournalEvent::RemoveKeys { keys };
+            match append_completion_event(&state.data_root, &event) {
+                Ok(()) => {
+                    progress.completed.retain(|key| !touched(key));
+                    progress.completions.retain(|key, _| !touched(key));
+                    progress.truncated.retain(|key, _| !touched(key));
+                    progress.runaway_hits.retain(|key, _| !touched(key));
+                    progress.resume_edate.retain(|key, _| !touched(key));
+                    progress.transient_streak.retain(|key, _| !touched(key));
+                    save_progress(&state.data_root, &progress);
+                    if let Err(error) = crate::collection_targets::finish_reseed(
+                        &state.data_root,
+                        crate::collection_targets::Market::Us,
+                        &reseed,
+                    ) {
+                        tracing::warn!("us candle backfill: reseed finish pending: {error:#}");
+                    }
+                    tracing::info!("us candle backfill: reseeding {} newly targeted symbols", reseed.len());
+                }
+                Err(error) => {
+                    tracing::warn!("us candle backfill: reseed journal failed (next run retries): {error:#}");
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!("us candle backfill: reseed pending unreadable: {error:#}"),
     }
     progress.running = true;
     progress.mode = "backfill".to_string();
@@ -3017,9 +2971,25 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
         );
         maybe_compact_completion_ledger(&state.data_root, &progress);
     }
-    progress.done = progress.completed.len();
+    // 결함6: `done` 은 이번 런의 분모(`total`)와 같은 범위의 완료 키만 센다 — 완료 원장은
+    // 수집 대상이 바뀌어도 누적이라 `completed.len()` 은 `total` 을 넘을 수 있다.
+    progress.done = periods
+        .iter()
+        .map(|period| {
+            let scope = if crate::candle_store::minute_ncnt(period).is_some() {
+                &minute_scope
+            } else {
+                &daily_scope
+            };
+            scope
+                .iter()
+                .filter(|symbol| progress.completed.contains(&format!("us:{symbol}:{period}")))
+                .count()
+        })
+        .sum();
     save_progress(&state.data_root, &progress);
 
+    let mut removed_legs = 0usize;
     'outer: for sym in &symbols {
         for period in &periods {
             // 분봉 레그는 좁힌 유니버스에서만 돈다. **`completed` 에 찍지 않고
@@ -3047,6 +3017,13 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
             }
             let key = format!("us:{}:{}", sym.symbol, period);
             if progress.completed.contains(&key) {
+                continue;
+            }
+            yield_to_regular_update(&state.data_root, "backfill").await;
+            // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지 않는다 —
+            // 다시 추가하면 같은 키·재개 커서로 이어 받는다.
+            if us_leg_removed(&state.data_root, &sym.symbol).is_some() {
+                removed_legs += 1;
                 continue;
             }
             // 남은 예산이 이 키의 **실측 기대치**보다 적으면 시작하지 않는다. 시작해도
@@ -3145,7 +3122,7 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
                             );
                         }
                         progress.transient_streak.remove(&key);
-                        progress.truncated.insert(key, leg.stop.clone());
+                        progress.truncated.insert(key.clone(), leg.stop.clone());
                     }
                 }
                 Err(err) => {
@@ -3211,10 +3188,13 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
                         }
                     };
                     tracing::debug!("us candle backfill {key} 실패: {err}");
-                    progress.truncated.insert(key, stop);
+                    progress.truncated.insert(key.clone(), stop);
                 }
             }
-            progress.done = progress.completed.len();
+            // 이 레그는 시작 때 미완이었다 — 이번에 완료됐으면 범위 안 완료가 하나 는다.
+            if progress.completed.contains(&key) {
+                progress.done += 1;
+            }
             progress.budget_left = budget.remaining;
             save_progress(&state.data_root, &progress);
         }
@@ -3224,18 +3204,29 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
     if progress.stopped_because.is_empty() {
         progress.stopped_because = "finished".to_string();
     }
+    // 동결 코호트로 진행하던 옛 캠페인은 분봉을 포함한 한 바퀴를 끝까지 돌면(`finished`)
+    // 끝난다 — 영구 실패·보류 레그 하나 때문에 참조가 영영 남지 않게(결함3) 완료 여부는
+    // 보지 않는다. 남은 레그는 다음 캠페인(수집 대상 구성원)이 같은 완료 원장으로 이어 받는다.
+    if progress.minute_cohort_manifest_ref.is_some()
+        && has_minute
+        && progress.stopped_because == "finished"
+    {
+        tracing::info!("us candle backfill: 동결 분봉 코호트 캠페인 종료 — 다음 캠페인부터 수집 대상");
+        progress.minute_cohort_manifest_ref = None;
+    }
     progress.finished_at = Some(Utc::now().to_rfc3339());
     save_progress(&state.data_root, &progress);
     tracing::info!(
         "us candle backfill 종료: {}레그(일봉 계열 {}종 / 분봉 {}종 × {}주기), \
-         콜 {}개 사용(명목 LS 전송 {:.0}초; 사용자 지연 아님), 오류 {}",
+         콜 {}개 사용(명목 LS 전송 {:.0}초; 사용자 지연 아님), 오류 {}, 수집 대상에서 빠져 건너뜀 {}",
         progress.total,
         symbols.len(),
         minute_scope.len(),
         periods.len(),
         budget.used,
         budget.nominal_send_seconds(),
-        progress.errors
+        progress.errors,
+        removed_legs
     );
 }
 
@@ -3244,6 +3235,72 @@ pub fn spawn_backfill(state: Arc<EngineState>, opts: BackfillOptions) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_backfill");
     crate::backfill_util::spawn_exclusive(&RUNNING, run_backfill(state, opts))
+}
+
+/// NB2(PLAN-v0.3 §3.3): 미장 수집 대상이 「전체」면 코어가 D/W/M/Y·분봉 백필 캠페인을
+/// 스스로 시작·재개한다(수동 POST·`minute_days` 불요). 완료 키는 건너뛰고 미완 키는
+/// 재개 커서로 이어 받으므로 같은 캠페인을 몇 번 불러도 멱등이다. 기동(이행 포함)·
+/// 모드 전환·매일 정기 갱신 발화에서 부른다. 이미 도는 중이거나 전체가 아니면 false.
+pub fn start_target_campaign(state: Arc<EngineState>, trigger: &str) -> bool {
+    match crate::collection_targets::load(&state.data_root, crate::collection_targets::Market::Us) {
+        Ok(doc) if doc.mode == crate::collection_targets::Mode::All => {}
+        Ok(_) => {
+            TARGET_CAMPAIGN_PENDING.store(false, Ordering::SeqCst);
+            return false;
+        }
+        Err(error) => {
+            tracing::warn!("us candle target campaign ({trigger}): collection targets unknown: {error:#}");
+            return false;
+        }
+    }
+    let opts = BackfillOptions {
+        minute_days: 1,
+        ..BackfillOptions::default()
+    };
+    #[cfg(test)]
+    crate::backfill_util::test_record_worker_start(&state.data_root, "us_backfill");
+    let started = crate::backfill_util::spawn_exclusive(&RUNNING, async move {
+        TARGET_CAMPAIGN_ACTIVE.store(true, Ordering::SeqCst);
+        let _active = ManualUpdateGuard(&TARGET_CAMPAIGN_ACTIVE);
+        run_backfill(state, opts).await;
+    });
+    // 결함1: 딥닝·수동 백필이 RUNNING 을 쥐고 있어 막혔으면 잃지 않고 대기로 남긴다
+    // (같은 캠페인이 이미 돌고 있으면 기다릴 것이 없다).
+    TARGET_CAMPAIGN_PENDING.store(
+        !started && !TARGET_CAMPAIGN_ACTIVE.load(Ordering::SeqCst),
+        Ordering::SeqCst,
+    );
+    if started {
+        tracing::info!("us candle target campaign started ({trigger}): D/W/M/Y + minute, all targets");
+    } else if TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst) {
+        tracing::info!("us candle target campaign ({trigger}): 백필 잠금이 차 있어 대기 — 비면 30초 틱이 시작한다");
+    }
+    started
+}
+
+/// 결함1(BT-C3 검수): 「전체」 백필 캠페인과 딥닝은 같은 [`RUNNING`] 을 나눈다. 한쪽 발화가
+/// 다른 쪽 때문에 막히면 잃지 않고 대기로 남겨, 30초 틱이 잠금이 빌 때 다시 시작한다
+/// (캠페인이 딥닝보다 먼저). keepalive cron 이 하던 이어 달리기를 코어가 맡는다.
+static TARGET_CAMPAIGN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TARGET_CAMPAIGN_PENDING: AtomicBool = AtomicBool::new(false);
+static DEEPEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DEEPEN_PENDING: AtomicBool = AtomicBool::new(false);
+static DEEPEN_PENDING_CALLS: AtomicU32 = AtomicU32::new(NO_CALL_GUARD);
+
+fn pending_collection_tick(state: &Arc<EngineState>) {
+    if TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst) {
+        start_target_campaign(state.clone(), "pending");
+    }
+    if DEEPEN_PENDING.load(Ordering::SeqCst)
+        && spawn_deepen(
+            state.clone(),
+            DEEPEN_PENDING_CALLS.load(Ordering::SeqCst),
+            false,
+            None,
+        )
+    {
+        DEEPEN_PENDING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 증분 적재 한 종목·한 주기. **`target_trading_date` 보다 뒤(= 아직 진행 중)인 봉은
@@ -3517,66 +3574,8 @@ pub(crate) fn committed_target_proofs(
 // 증분 갱신 — 티어(핫/콜드)와 회전 커서
 // ---------------------------------------------------------------------------
 
-/// N7-B capacity model: N7 §6 measured LS cost = 1.099s/call. The background
-/// window is KST04:00–09:00, but ET16 starts at KST05 EDT / KST06 EST, leaving
-/// 4h / 3h. Reserve hot leg estimates plus64 retry calls; cold capacity is
-/// floor(remaining_ms/1099)-hot_cost-64, rotation=ceil(cold_count/capacity).
-/// At hot25×9 calls/cold12203: 3h=>9538 cold/day=>2 runs; 4h=>12813=>1 run.
-/// These are capacity estimates, not completion promises: the actual call meter
-/// and window guard retain unfinished work. An explicit positive operator value
-/// overrides auto;0 disables cold. The former90-run default was unsupported by
-/// this measured capacity and has been removed.
-const UPDATE_CALL_COST_MS: u64 = 1099;
-#[cfg(test)]
-const UPDATE_COLD_ROTATION_DAYS_DEFAULT: u32 = 2;
-
-fn remaining_update_window_seconds(now: chrono::DateTime<Utc>) -> u64 {
-    let local = now.with_timezone(&chrono_tz::Asia::Seoul);
-    let seconds = i32::try_from(local.num_seconds_from_midnight()).unwrap_or(i32::MAX);
-    let (start, end) = DOMESTIC_IDLE_KST_MIN;
-    if seconds < start * 60 || seconds >= end * 60 {
-        0
-    } else {
-        (end * 60 - seconds) as u64
-    }
-}
-
-fn domestic_idle_window_open(now: chrono::DateTime<Utc>) -> bool {
-    remaining_update_window_seconds(now) > 0
-}
-
-fn wait_outside_domestic_idle_window(
-    root: &str,
-    st: &mut UsUpdateState,
-    now: chrono::DateTime<Utc>,
-) -> bool {
-    if domestic_idle_window_open(now) {
-        return false;
-    }
-    // A settled target must keep its finished marker for next-window dedup.
-    // Pending work retains every frozen coordinate, budget and resume flag.
-    if !st.execution_settled || st.running || st.resume_pending {
-        st.stopped_because = "outside_domestic_idle_window".into();
-        save_update_state(root, st);
-    }
-    tracing::info!(
-        reason_code = "outside_domestic_idle_window",
-        "us candle update waiting for domestic idle window"
-    );
-    true
-}
-
-fn calculated_rotation_runs(cold: usize, hot_calls: usize, seconds: u64) -> Result<usize> {
-    if cold == 0 {
-        return Ok(1);
-    }
-    let capacity = (seconds.saturating_mul(1000) / UPDATE_CALL_COST_MS) as usize;
-    let capacity = capacity
-        .saturating_sub(hot_calls)
-        .saturating_sub(UPDATE_COLD_RETRY_MAX);
-    anyhow::ensure!(capacity > 0, "window_has_no_cold_capacity");
-    Ok(cold.div_ceil(capacity))
-}
+// C3(PLAN-v0.3 §3.3): 냉각 회전·KST 유휴창 용량 모델(N7-B)은 폐기했다 — 수집 대상
+// 전 종목이 매일 돌고(사용자 감수: 「전체」 매일 약 9시간), 창 제한 없이 끝날 때까지 돈다.
 
 /// 핫 티어 D 레그의 조회 창(캘린더일). 매일 도니 30일이면 연휴·주말 스킵을 다 덮는다.
 const UPDATE_HOT_DAILY_BACK_DAYS: i64 = 30;
@@ -3600,9 +3599,12 @@ const UPDATE_RUNS_PER_WEEK: usize = 5;
 
 /// 회전 주기(**런 수**)를 **캘린더일**로 환산한다.
 ///
+/// C3 뒤로 새 캠페인은 회전하지 않는다(`rotation_days = 0`). 진행 중이던 옛 동결
+/// 계획의 콜드 레그 재개와 상태 표시에만 남는다.
+///
 /// # 이 함수가 존재하는 이유 — 두 값의 단위가 다르다
-/// `US_CANDLE_UPDATE_COLD_ROTATION_DAYS` 는 이름과 달리 캘린더일이 아니라 **런 수**의
-/// 분모다([`plan_update_universe`] 의 `per_run = cold_total.div_ceil(rotation_days)`).
+/// 회전 주기는 캘린더일이 아니라 **런 수**의 분모였다
+/// (`per_run = cold_total.div_ceil(rotation_days)`).
 /// 그런데 조회 창([`cold_daily_back_days`])은 캘린더일이다. 두 값을 같은 단위로 보고
 /// `창 = 회전 + 여유` 를 적으면 [`UPDATE_RUNS_PER_WEEK`] 만큼의 스킵이 통째로
 /// 누락된다 — 90런은 18주 = **126 캘린더일**인데 창은 120일이었고, 그 6일 차이가
@@ -3690,14 +3692,14 @@ fn catch_up_back_days(floor_back_days: i64, store_to: Option<&str>, edate: &str)
     )
 }
 
+/// Bound historical isolation retries per run. Failed/unattempted entries
+/// remain in the coordinate map; exceeding this work set never drops evidence.
+const UPDATE_COLD_RETRY_MAX: usize = 64;
+
 /// Daily families supported by cold ingestion; N2 decides which are due.
 fn cold_tier_periods() -> Vec<String> {
     ["D", "W", "M", "Y"].into_iter().map(String::from).collect()
 }
-
-/// Bound retry work independently of the rotation. Failed/unattempted entries
-/// remain in the coordinate map; exceeding this work set never drops evidence.
-const UPDATE_COLD_RETRY_MAX: usize = 64;
 
 /// 레그가 속한 티어. 예산이 모자랄 때 **핫이 먼저 끝나 있어야** 분봉 5일 신선도가
 /// 지켜지므로, 실행 순서(핫 → 재시도 → 콜드)는 이 타입이 아니라
@@ -3715,15 +3717,6 @@ enum UpdateTier {
 }
 
 impl UpdateTier {
-    #[cfg(test)]
-    fn label(self) -> &'static str {
-        match self {
-            Self::Hot => "hot",
-            Self::Cold => "cold",
-            Self::ColdRetry => "cold_retry",
-            Self::BoundaryCold => "boundary_cold",
-        }
-    }
     /// 콜드 스토어(회전 대상)를 건드리는 티어인가 — 실패 로그 등급과 재시도 큐
     /// 편입 여부가 이 술어를 따른다.
     fn is_cold(self) -> bool {
@@ -3772,82 +3765,6 @@ pub(crate) fn test_update_manifest(
         serde_json::to_string(&(plan, legs)).unwrap(),
         crate::calendar_contract::hash(&coordinates),
     )
-}
-
-/// 유니버스를 핫/콜드로 가르고 콜드에서 이번 런 몫을 잘라 온다.
-///
-/// - **핫** = `active`(워치리스트 ∪ 피드에서 실제로 발견된 종목). 사용자가 화면에서
-///   여는 종목 전부와 사실상 같은 집합이라 별도 선정 기준을 새로 만들지 않는다
-///   (같은 술어를 백필 분봉 범위 [`scope_minute_symbols`] 도 쓴다).
-/// - **콜드** = 나머지 전부를 **알파벳 순 회전**. `cursor` 는 직전 런이 마지막으로
-///   완주한 심볼이고, 이번 런은 그 **다음** 심볼부터 `ceil(전체/회전일)` 개를 가져간다.
-///   끝에 닿으면 처음으로 감는다. 커서가 매니페스트에서 사라진 심볼이어도
-///   "그보다 큰 첫 심볼"로 자연히 이어진다.
-///
-/// - **재시도** = 직전 런에서 콜드 레그가 실패한 심볼(`retry_symbols`). 회전 순번과
-///   무관하게 이번 런에 한 번 더 넣는다. 커서를 전진시키는 쪽은 아니므로 회전은
-///   그대로 흐르고, 이번 런의 회전 몫에 이미 들어 있는 심볼은 중복해 넣지 않는다.
-///
-/// `US_CANDLE_BACKFILL_ALL` 을 **보지 않는다** — 그 스위치는 백필 범위 선택이고,
-/// 갱신기 범위까지 그것에 묶여 있었던 것이 "알파벳 앞 44종만 매일 갱신"의 원인이었다.
-fn plan_update_universe(
-    all: &[UsSymbol],
-    cursor: &str,
-    rotation_days: usize,
-    hot_cap: usize,
-    retry_symbols: &[String],
-) -> UpdatePlan {
-    let mut hot: Vec<UsSymbol> = all.iter().filter(|s| s.active).cloned().collect();
-    hot.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-    if hot.len() > hot_cap {
-        tracing::warn!(
-            "us candle update: 핫 티어 {}종이 상한 {hot_cap}종을 넘어 앞에서 자른다 (LS 예산 보호)",
-            hot.len()
-        );
-        hot.truncate(hot_cap);
-    }
-    let hot_set: HashSet<&str> = hot.iter().map(|s| s.symbol.as_str()).collect();
-    let mut cold_all: Vec<UsSymbol> = all
-        .iter()
-        .filter(|s| !hot_set.contains(s.symbol.as_str()))
-        .cloned()
-        .collect();
-    cold_all.sort_by(|a, b| a.symbol.cmp(&b.symbol));
-    let cold_total = cold_all.len();
-    if rotation_days == 0 || cold_total == 0 {
-        return UpdatePlan {
-            hot,
-            retry: Vec::new(),
-            cold: Vec::new(),
-            boundary_cold: Vec::new(),
-            cold_total,
-            rotation_days,
-        };
-    }
-    let per_run = cold_total.div_ceil(rotation_days).min(cold_total);
-    let start = cold_all
-        .iter()
-        .position(|s| s.symbol.as_str() > cursor)
-        .unwrap_or(0);
-    let cold: Vec<UsSymbol> = (0..per_run)
-        .map(|i| cold_all[(start + i) % cold_total].clone())
-        .collect();
-    let planned: HashSet<&str> = cold.iter().map(|s| s.symbol.as_str()).collect();
-    let mut seen: HashSet<&str> = HashSet::new();
-    let retry: Vec<UsSymbol> = retry_symbols
-        .iter()
-        .filter(|s| seen.insert(s.as_str()) && !planned.contains(s.as_str()))
-        .filter_map(|s| cold_all.iter().find(|c| &c.symbol == s).cloned())
-        .take(UPDATE_COLD_RETRY_MAX)
-        .collect();
-    UpdatePlan {
-        hot,
-        retry,
-        cold,
-        boundary_cold: cold_all,
-        cold_total,
-        rotation_days,
-    }
 }
 
 /// 계획 → 실행 레그 목록. **핫 레그가 전부 앞에 온다** — 예산이 모자라 중간에
@@ -3945,9 +3862,8 @@ fn next_update_cursor(legs: &[UpdateLeg], attempted: usize, prev: &str) -> Strin
 /// 그 파일은 백필의 **재개 체크포인트**다(`completed`/`resume_edate`/`budget_max`,
 /// `main.rs` 부팅 재개가 읽는다). 갱신기가 같은 파일에 `total`/`done`/`periods` 를
 /// 덮어쓰면 두 가지가 실제로 깨졌다:
-/// 1. 백필 keepalive cron(`scripts/us-backfill-keepalive.sh`)이 `done == total` 로
-///    완료를 판정하는데, 갱신 런이 그 분모를 갈아 끼우면 **완주한 백필을 20분마다
-///    다시 POST** 한다.
+/// 1. 백필 진행률(`done`/`total`)을 읽는 쪽(당시 keepalive cron — C3 에서 폐기, 지금은
+///    상태 API)이 갱신 런이 갈아 끼운 분모를 백필의 것으로 오독한다.
 /// 2. 컨테이너가 백필 도중 죽고 그 사이 갱신이 돌면, 부팅 재개가 복원하는
 ///    `periods`/`budget_max` 가 갱신 런의 값이 된다.
 ///
@@ -4177,7 +4093,9 @@ pub(crate) fn recover_manual_retry(
     }
     if item.state.last_manual_retry_id.as_deref() == Some(retry_id) {
         return crate::coordinate_retry::NativeRetryRecovery::Terminal {
-            complete: item.state.coverage_state.is_complete(),
+            complete: item.state.coverage_state.is_complete()
+                && item.state.coverage_state
+                    != crate::candle_store::UpdateCoverageState::TargetRemoved,
             attempts_ls,
             attempts_kis,
             not_before: item.state.next_retry_at.clone(),
@@ -4329,20 +4247,12 @@ async fn run_update_with_trigger(state: Arc<EngineState>, max_calls: u32, trigge
 }
 
 async fn run_update(state: Arc<EngineState>, max_calls: u32) {
-    run_update_at(state, max_calls, Utc::now(), false).await;
+    run_update_at(state, max_calls, Utc::now()).await;
 }
 
-async fn run_update_at(
-    state: Arc<EngineState>,
-    max_calls: u32,
-    now: chrono::DateTime<Utc>,
-    automatic: bool,
-) {
+async fn run_update_at(state: Arc<EngineState>, max_calls: u32, now: chrono::DateTime<Utc>) {
     // Admission failures must not consume a scheduled/startup request or rewrite
     // its frozen checkpoint. Keep the existing 30s loop responsible for retry.
-    if automatic && !domestic_idle_window_open(now) {
-        return;
-    }
     let admission_started = tokio::time::Instant::now();
     let permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
@@ -4357,12 +4267,7 @@ async fn run_update_at(
             }
         };
     let started = now + chrono::Duration::from_std(admission_started.elapsed()).unwrap_or_default();
-    if automatic && !domestic_idle_window_open(started) {
-        return;
-    }
-    if domestic_idle_window_open(started) {
-        DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
-    }
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
     run_daily_update(state.clone(), max_calls, started).await;
     drop(permit);
     run_period_after_daily(&state, max_calls).await;
@@ -4512,26 +4417,9 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     let Ok(mut st) = checked_update_state(&state.data_root, false) else {
         return;
     };
-    let progress = load_progress(&state.data_root);
-    let minute_reference = match minute_cohort::campaign_reference(
-        progress.minute_cohort_manifest_ref.as_deref(),
-        st.minute_cohort_manifest_ref.as_deref(),
-    ) {
-        Ok(reference) => reference.map(str::to_string),
-        Err(error) => {
-            st.running = false;
-            st.coverage_complete = false;
-            st.execution_settled = false;
-            st.stopped_because = format!("campaign_manifest_unavailable:{error}");
-            save_update_state(&state.data_root, &st);
-            update_metrics::early_exit("campaign_reference_unavailable");
-            return;
-        }
-    };
-    // Observe activation from the two durable refs as read. Reconciliation of
-    // a one-sided ref below must not masquerade as operator activation.
-    let update_ref_before = st.minute_cohort_manifest_ref.clone();
-    st.minute_cohort_manifest_ref = minute_reference.clone();
+    // 진행 중이던 옛 캠페인의 동결 분봉 코호트 참조(이 갱신기 자신의 것만). 재개는 그
+    // 참조로 끝까지 가고, 새 캠페인은 참조 없이 수집 대상을 구성원으로 쓴다(C3).
+    let minute_reference = st.minute_cohort_manifest_ref.clone();
     let legacy_regular_zero = !st.regular_zero_scope_checked && !st.daily_no_trade_skips.is_empty();
     let resume_requested = st.running || st.resume_pending || !st.regular_zero_rechecks.is_empty();
     if (legacy_regular_zero || !st.regular_zero_rechecks.is_empty())
@@ -4699,9 +4587,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     // `full_session_settled_date`가 같은 금요일을 가리키는 주말·연휴 재실행은 위의
     // durable 성공 상태로 차단한다. 첫 시도가 실패했거나 calendar가 unknown이면
     // 이 지점까지 와서 같은 target을 재시도하므로 catch-up 기회를 잃지 않는다.
-    if wait_outside_domestic_idle_window(&state.data_root, &mut st, started) {
-        return;
-    }
+    // NB1: 국장 캔들은 한투라 LS 를 쓰지 않으므로 KST 유휴창 제한은 없다 — 끝날 때까지 돈다.
     // LS 자격증명 **선점검**. 없으면 모든 레그가 `fetch_*` 안에서 bail! 하는데,
     // 그때는 이미 `attempted` 가 올라가 있어 커서가 콜드 한 바퀴 몫을 통째로
     // "방문했다"로 찍고 지나간다 — 한 번도 받지 못한 채로. 계획을 세우기 전에 끊는다.
@@ -4720,89 +4606,37 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     }
     write_bar_labeling_marker(&state.data_root);
 
-    st.rotation_window_seconds = remaining_update_window_seconds(started);
+    st.rotation_window_seconds = 0;
     let plan = if resuming {
         st.frozen_plan.clone().expect("resuming snapshot")
     } else {
-        let universe = match read_universe_manifest(&state.data_root) {
+        // 새 캠페인: 구성원 = 수집 대상 실효 집합, D·분봉 매일 전 종목(C3). 옛 동결
+        // 코호트 참조는 여기서 놓는다(그 캠페인은 끝났다).
+        st.minute_cohort_manifest_ref = None;
+        let universe = match target_universe(&state.data_root) {
             Ok(symbols) => symbols,
             Err(error) => {
                 tracing::warn!(
-                    "us candle update: catalog unavailable; skipping this run: {error:#}"
+                    "us candle update: collection targets unavailable; skipping this run: {error:#}"
                 );
-                update_metrics::early_exit("catalog_unavailable");
-                return;
-            }
-        };
-        let mut minute_members = match minute_cohort::resolve(
-            &state.data_root,
-            minute_reference.as_deref(),
-            &universe,
-        ) {
-            Ok(symbols) => symbols,
-            Err(error) => {
-                st.stopped_because = format!("campaign_manifest_unavailable:{error}");
+                st.stopped_because = "collection_targets_unavailable".into();
                 st.finished_at = Some(started.to_rfc3339());
                 save_update_state(&state.data_root, &st);
-                update_metrics::early_exit("minute_members_unavailable");
+                update_metrics::early_exit("collection_targets_unavailable");
                 return;
             }
         };
-        if minute_reference.is_none() {
-            minute_members.sort_by(|left, right| left.symbol.cmp(&right.symbol));
-            minute_members.truncate(max_symbols());
-        }
-        let hot_count = universe
-            .iter()
-            .filter(|s| s.active)
-            .count()
-            .min(max_symbols());
-        let periods = periods_for_boundary(&st.boundary_plan);
-        let hot_calls = hot_count
-            * periods
-                .iter()
-                .filter(|period| period.as_str() == "D")
-                .map(|period| leg_call_estimate(period) as usize)
-                .sum::<usize>()
-            + minute_members.len()
-                * periods
-                    .iter()
-                    .filter(|period| crate::candle_store::minute_ncnt(period).is_some())
-                    .map(|period| leg_call_estimate(period) as usize)
-                    .sum::<usize>();
-        let rotation_days = match std::env::var("US_CANDLE_UPDATE_COLD_ROTATION_DAYS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-        {
-            Some(runs) => runs,
-            None => match calculated_rotation_runs(
-                universe.len().saturating_sub(hot_count),
-                hot_calls,
-                st.rotation_window_seconds,
-            ) {
-                Ok(runs) => runs,
-                Err(error) => {
-                    st.stopped_because = error.to_string();
-                    save_update_state(&state.data_root, &st);
-                    update_metrics::early_exit("rotation_plan_failed");
-                    return;
-                }
-            },
-        };
-        let plan = plan_update_universe(
-            &universe,
-            &st.cursor,
-            rotation_days,
-            max_symbols(),
-            &st.failed_cold,
-        );
+        let minute_members = universe.clone();
+        let plan = target_plan(universe.clone());
         st.frozen_legs = build_update_legs_due(&plan, &st.boundary_plan, &minute_members);
         st.frozen_legs
             .retain(|l| !matches!(l.period.as_str(), "W" | "M" | "Y"));
         st.frozen_legs.sort_by_key(|l| l.period != "D");
         st.minute_symbols = minute_members.len();
         if st.frozen_legs.is_empty() {
-            st.stopped_because = if st.boundary_plan.wait_calendar() {
+            st.stopped_because = if universe.is_empty() {
+                "no_collection_targets"
+            } else if st.boundary_plan.wait_calendar() {
                 "boundary_wait_calendar"
             } else {
                 "boundary_not_due"
@@ -4858,15 +4692,6 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         .map(|leg| leg.symbol.symbol.as_str())
         .collect::<HashSet<_>>()
         .len();
-    let product_activated = minute_reference.as_deref().is_some_and(|reference| {
-        minute_cohort::product_activated_for_campaign(
-            reference,
-            progress.minute_cohort_manifest_ref.as_deref(),
-            update_ref_before.as_deref(),
-            resuming,
-            st.minute_symbols > 0,
-        )
-    });
     let rotation_days = plan.rotation_days;
     let hot_periods = periods_for_boundary(&st.boundary_plan);
 
@@ -4882,33 +4707,19 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
     st.legs_total = legs.len();
     st.stopped_because = String::new();
     save_update_state(&state.data_root, &st);
-    if product_activated {
-        tracing::info!(
-            manifest_ref = ?minute_reference,
-            "minute cohort product activated for new campaign"
-        );
-    }
 
     // 요구 4 — **시작 로그**. 종전에는 완료 로그만 있어서 "언제 시작했나 / 시작은
     // 했나"를 알 수 없었고, 국장 배치와 겹쳤는지도 사후에 재구성할 수 없었다.
     tracing::info!(
-        "us candle update 시작(거래일 {target}, ET {}): 핫 {}종 × {:?} + 재시도 {}종 + 콜드 {}종\
-         (전체 {}종 / {}런 회전 ≈ {} 캘린더일, 창 하한 {}일, 커서 '{}' 다음) = {}레그, \
+        "us candle update 시작(거래일 {target}, ET {}): 수집 대상 {}종 × {:?}(분봉 {}종) = {}레그, \
          operator call guard {}",
         st.started_at_et,
         plan.hot.len(),
         hot_periods,
-        plan.retry.len(),
-        plan.cold.len(),
-        plan.cold_total,
-        rotation_days,
-        st.cold_rotation_calendar_days,
-        st.cold_daily_back_days,
-        st.cursor,
+        st.minute_symbols,
         legs.len(),
         call_guard_summary(max_calls),
     );
-    warn_if_rotation_does_not_fit(&legs, &plan, rotation_days, max_calls);
 
     let mut budget = RunBudget::new(max_calls);
     let mut executor = incremental::Production {
@@ -4916,7 +4727,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         regular_target,
         weekend_now: None,
     };
-    let policy = incremental::Policy::production(st.rotation_window_seconds);
+    // NB1: 창 제한 없음 — 일일 갱신은 끝날 때까지 돈다(재시도 대기도 기한 없이 허용).
+    let policy = incremental::Policy::unbounded();
     if let Err(error) = incremental::run(
         &state.data_root,
         &mut st,
@@ -4938,6 +4750,7 @@ fn retry_due_at(raw: &str, now: i64) -> bool {
 }
 
 async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
+    let _regular = regular_update_mark(&state.data_root);
     let _observation = update_metrics::DailyRetryObservation::start();
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
@@ -4966,6 +4779,14 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     for retry in due {
         if budget.exhausted() {
             break;
+        }
+        // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
+        if us_leg_removed(&state.data_root, &retry.symbol).is_some() {
+            st.daily_retries.retain(|entry| {
+                entry.symbol != retry.symbol || entry.trading_date != retry.trading_date
+            });
+            save_update_state(&state.data_root, &st);
+            continue;
         }
         let sym = UsSymbol {
             symbol: retry.symbol.clone(),
@@ -5041,70 +4862,6 @@ fn spawn_due_daily_retries(state: Arc<EngineState>, max_calls: u32) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_daily_retry");
     crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, run_due_daily_retries(state, max_calls))
-}
-
-/// 한 레그가 소모하는 LS 콜의 **보수적 추정치**. 예산 대비 계획 크기를 런 시작에
-/// 재는 데만 쓴다(실제 차감은 언제나 게이트 계량기다 — [`RunBudget::spend_calls`]).
-fn leg_call_estimate(period: &str) -> u32 {
-    if crate::candle_store::minute_ncnt(period).is_some() {
-        minute_seed_pages(2)
-    } else {
-        // 일봉 계열은 정상 상태에서 1페이지다(창 156일 ≈ 112행 ≪ 500행/페이지).
-        1
-    }
-}
-
-/// 계획한 콜드 몫이 **남은 예산 안에 실제로 들어가는지** 런 시작에 검사한다.
-///
-/// # 왜 필요한가 — 설정값과 실효 회전이 갈라지는 순간을 보이게 한다
-/// `rotation_days` 는 "몇 런에 한 바퀴"의 설정값이지만, 핫 티어가 커져 예산을 먹으면
-/// 콜드가 매 런 잘려 **실효 회전이 설정값보다 길어진다**(핫이 상한 64종까지 커지면
-/// 런당 576콜을 먹어 콜드가 24종으로 줄고, 12,203종 ÷ 24 = 508런 = 711 캘린더일).
-/// 그 순간을 알리지 않으면 "왜 이 심볼이 반년째 안 갱신되나"를 로그로 답할 수 없다.
-///
-/// 데이터 안전 자체는 이 경고가 아니라 [`catch_up_back_days`] 가 보장한다 — 실효
-/// 회전이 아무리 길어져도 다음 방문의 창이 `store_to` 를 보고 결손 전체를 덮는다.
-fn warn_if_rotation_does_not_fit(
-    legs: &[UpdateLeg],
-    plan: &UpdatePlan,
-    rotation_days: usize,
-    max_calls: u32,
-) {
-    if !call_guard_enabled(max_calls) || plan.cold.is_empty() || plan.cold_total == 0 {
-        return;
-    }
-    let hot_cost: u32 = legs
-        .iter()
-        .filter(|l| l.tier == UpdateTier::Hot)
-        .map(|l| leg_call_estimate(&l.period))
-        .sum();
-    let cold_cost: u32 = legs
-        .iter()
-        .filter(|l| l.tier.is_cold())
-        .map(|l| leg_call_estimate(&l.period))
-        .sum();
-    if hot_cost.saturating_add(cold_cost) <= max_calls {
-        return;
-    }
-    let cold_capacity = max_calls.saturating_sub(hot_cost) as usize;
-    let effective_runs = if cold_capacity == 0 {
-        usize::MAX
-    } else {
-        plan.cold_total.div_ceil(cold_capacity)
-    };
-    tracing::warn!(
-        "us candle update: 계획 {hot_cost}(핫) + {cold_cost}(콜드) 콜이 runaway guard {max_calls}콜을 \
-         넘는다 — 콜드가 매 런 잘려 실효 회전이 설정 {rotation_days}런(≈{} 캘린더일)에서 \
-         약 {}런(≈{} 캘린더일)으로 늘어난다. 결손은 store_to 기반 창이 덮지만, 콜드 신선도는 \
-         그만큼 떨어진다(US_CANDLE_UPDATE_RUNAWAY_MAX_CALLS 또는 핫 상한을 조정하라)",
-        cold_rotation_calendar_days(rotation_days),
-        effective_runs,
-        if effective_runs == usize::MAX {
-            -1
-        } else {
-            cold_rotation_calendar_days(effective_runs)
-        },
-    );
 }
 
 /// 갱신 런 상호배제. **백필 락([`RUNNING`])과는 별개**다 — 락을 공유하면 백필이
@@ -5226,6 +4983,7 @@ pub(crate) async fn manual_retry_one_at(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
     let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
+    let _regular = regular_update_mark(&state.data_root);
     let fresh = crate::ingestion_coordinates::resolve_current_retry(
         &state.data_root,
         &descriptor.owner,
@@ -5371,9 +5129,14 @@ pub(crate) async fn manual_retry_one_at(
                 .filter(|item| incremental::key(&item.leg) == native)
         })
         .ok_or_else(|| anyhow!("coordinate_changed"))?;
-    let complete = item.state.coverage_state.is_complete();
+    // 레그 직전 판정으로 빠진 좌표는 받은 것이 아니다 — 정산으로 보고하지 않는다.
+    let removed =
+        item.state.coverage_state == crate::candle_store::UpdateCoverageState::TargetRemoved;
+    let complete = item.state.coverage_state.is_complete() && !removed;
     let reason = if complete {
         None
+    } else if removed {
+        Some("not_collection_target".into())
     } else if matches!(
         item.state.coverage_state,
         crate::candle_store::UpdateCoverageState::FallbackUnsupported
@@ -5440,16 +5203,14 @@ fn spawn_update_with_trigger_at(
         trigger,
         "restart_daily" | "scheduled_et" | "daily_resume_pending"
     );
-    if automatic && !domestic_idle_window_open(now) {
-        return false;
-    }
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_update");
     let queued = tokio::time::Instant::now();
     let started = crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
+        let _regular = regular_update_mark(&state.data_root);
         if automatic {
             let now = now + chrono::Duration::from_std(queued.elapsed()).unwrap_or_default();
-            run_update_at(state, max_calls, now, true).await;
+            run_update_at(state, max_calls, now).await;
         } else {
             run_update_with_trigger(state, max_calls, trigger).await;
         }
@@ -5469,7 +5230,7 @@ fn spawn_pending_daily_update(
     max_calls: u32,
     now: chrono::DateTime<Utc>,
 ) -> bool {
-    if !DAILY_UPDATE_PENDING.load(Ordering::SeqCst) || !domestic_idle_window_open(now) {
+    if !DAILY_UPDATE_PENDING.load(Ordering::SeqCst) {
         return false;
     }
     let checkpoint = current_update_state(&state.data_root);
@@ -5685,6 +5446,8 @@ async fn run_deepen(
     reset_probe: bool,
     probe_symbols: Option<usize>,
 ) {
+    DEEPEN_ACTIVE.store(true, Ordering::SeqCst);
+    let _active = ManualUpdateGuard(&DEEPEN_ACTIVE);
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
             Ok(permit) => permit,
@@ -5723,49 +5486,37 @@ async fn run_deepen(
     // 넘어서기 시작한다는 뜻이다(그것이 딥닝의 목적이다).
     let target_days = env_u32("US_CANDLE_DEEPEN_TARGET_DAYS", 252) as i64;
     let step_days = env_u32("US_CANDLE_DEEPEN_STEP_DAYS", 10) as i64;
-    // 딥닝은 seed/update와 같은 immutable membership을 쓴다. 명시 ref를
-    // 잃었으면 active/latest catalog로 대체하지 않고 호출 전에 멈춘다.
-    let update = current_update_state(&state.data_root);
-    let reference = match minute_cohort::campaign_reference(
-        progress_before.minute_cohort_manifest_ref.as_deref(),
-        update.minute_cohort_manifest_ref.as_deref(),
-    ) {
-        Ok(reference) => reference.map(str::to_string),
-        Err(error) => {
-            progress_before.running = false;
-            progress_before.stopped_because = format!("campaign_manifest_unavailable:{error}");
-            progress_before.finished_at = Some(Utc::now().to_rfc3339());
-            save_progress(&state.data_root, &progress_before);
-            return;
-        }
-    };
-    let catalog = if reference.is_none() {
-        active_universe(&state.data_root)
-    } else {
-        read_universe_manifest(&state.data_root)
-    };
-    let catalog = match catalog {
-        Ok(symbols) => symbols,
-        Err(error) => {
-            tracing::warn!("us candle deepen: catalog unavailable; skipping this run: {error:#}");
-            return;
-        }
-    };
-    let cohort = if reference.is_none() {
-        catalog
-    } else {
-        match minute_cohort::resolve(&state.data_root, reference.as_deref(), &catalog) {
+    // 딥닝 구성원 = 수집 대상(C3). 진행 중이던 옛 백필 캠페인이 동결 코호트 참조를
+    // 쥐고 있으면 그 참조가 끝날 때까지 같은 구성원을 쓴다. 참조를 잃었으면 다른
+    // 집합으로 대체하지 않고 호출 전에 멈춘다.
+    let cohort = match progress_before.minute_cohort_manifest_ref.clone() {
+        None => match target_universe(&state.data_root) {
             Ok(symbols) => symbols,
             Err(error) => {
-                progress_before.running = false;
-                progress_before.stopped_because = format!("campaign_manifest_unavailable:{error}");
-                progress_before.finished_at = Some(Utc::now().to_rfc3339());
-                save_progress(&state.data_root, &progress_before);
+                tracing::warn!("us candle deepen: collection targets unavailable; skipping this run: {error:#}");
                 return;
+            }
+        },
+        Some(reference) => {
+            let catalog = match read_universe_manifest(&state.data_root) {
+                Ok(symbols) => symbols,
+                Err(error) => {
+                    tracing::warn!("us candle deepen: catalog unavailable; skipping this run: {error:#}");
+                    return;
+                }
+            };
+            match minute_cohort::resolve(&state.data_root, &reference, &catalog) {
+                Ok(symbols) => symbols,
+                Err(error) => {
+                    progress_before.running = false;
+                    progress_before.stopped_because = format!("campaign_manifest_unavailable:{error}");
+                    progress_before.finished_at = Some(Utc::now().to_rfc3339());
+                    save_progress(&state.data_root, &progress_before);
+                    return;
+                }
             }
         }
     };
-    progress_before.minute_cohort_manifest_ref = reference;
     let symbols = limit_deepen_probe_symbols(cohort, probe_symbols);
     if let Some(limit) = probe_symbols {
         tracing::warn!(
@@ -5805,6 +5556,10 @@ async fn run_deepen(
                 }
             } else {
                 continue; // 시드 없음
+            }
+            yield_to_regular_update(&state.data_root, "deepen").await;
+            if us_leg_removed(&state.data_root, &sym.symbol).is_some() {
+                continue; // 레그 직전 판정(§3.3): 런 도중 빠진 종목
             }
             let resume_partial_day = progress.deepen_partial_day.contains(&sym_key);
             progress.current = format!("us:{sym_key}");
@@ -5928,18 +5683,23 @@ pub fn spawn_deepen(
 /// 미장 적재 스케줄러 두 벌.
 ///
 /// 1. **증분** — ET `US_CANDLE_UPDATE_AT_ET`(기본 [`US_UPDATE_AT_ET_DEFAULT`] = 16:00
-///    = KST 05:00(EDT) / 06:00(EST)). 국장 배치·장중을 피한 유휴창
-///    [`DOMESTIC_IDLE_KST_MIN`] 안이고, DST 전환은 그 두 값 사이를 오갈 뿐이라
-///    창 밖으로 나가지 않는다. 종전 기본값 20:05 는 KST 09:05 = **국장 개장 직후**였다.
-/// 2. **야간 딥닝** — KST `US_CANDLE_DEEPEN_AT_KST`(기본 05:30). 종전 기본값 02:00 은
-///    국장 크롤(16:10~약 04:00) 한복판이었다. 현재는 중앙 background lane에서
-///    증분·실시간·주문 수요에 자동 양보하며 call-count 기본 종료조건은 없다.
+///    = KST 05:00(EDT) / 06:00(EST)), 끝날 때까지 돈다(창 제한 없음 — NB1). 「전체」면
+///    같은 발화에서 백필 캠페인도 이어 간다([`start_target_campaign`]).
+/// 2. **야간 딥닝** — KST `US_CANDLE_DEEPEN_AT_KST`(기본 05:30). 정기 갱신에 레그
+///    경계마다 양보하며 call-count 기본 종료조건은 없다.
 ///
-/// **기본 OFF**(`US_CANDLE_UPDATE_ENABLED`, `US_CANDLE_DEEPEN_ENABLED`). 다른 환경이
-/// 실수로 켜지지 않도록 코드 기본값은 계속 꺼진 채 두고, 켜는 것은 `.env` 가 한다.
+/// 코드 기본값은 OFF(`US_CANDLE_UPDATE_ENABLED`, `US_CANDLE_DEEPEN_ENABLED`)이고 compose
+/// 기본값이 켠다(PLAN-v0.3 NB2 — 미장 수집 대상 기본이 「전체」).
 /// 두 스위치는 독립이다. 하나를 끈다고 다른 스케줄러까지 사라지면 운영 설정의 의미가
 /// 달라지므로 각각 자기 task만 만든다. 값은 프로세스 시작 시 1회만 읽는다.
 pub fn spawn_daily_updater(state: Arc<EngineState>) {
+    let pending_state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            pending_collection_tick(&pending_state);
+        }
+    });
     let update_enabled = env_bool("US_CANDLE_UPDATE_ENABLED", false);
     let checkpoint = current_update_state(&state.data_root);
     let resume_daily = checkpoint.running || checkpoint.resume_pending;
@@ -5960,25 +5720,20 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 // 매 회차 다시 계산한다 — DST 전환일 간격은 23h/25h 다.
                 tokio::time::sleep(wait_until_next_et_hhmm(uh, um)).await;
                 spawn_update_with_trigger(update_state.clone(), update_calls, "scheduled_et");
+                // NB2: 「전체」면 백필 캠페인도 매일 이어 간다(완료 키는 건너뛴다 — 멱등).
+                start_target_campaign(update_state.clone(), "scheduled_et");
             }
         });
-        // 요구 4 — 이 한 줄이 "스케줄이 먹었다"의 유일한 부팅 증거이자, 발화가
-        // 국장 유휴창 안인지의 판정이다. 창 밖이면 경고로 남기되 막지는 않는다.
+        // 요구 4 — 이 한 줄이 "스케줄이 먹었다"의 유일한 부팅 증거다. NB1: 창 제한은
+        // 없다 — 국장 캔들은 한투라 LS 를 쓰지 않는다.
         let (kst_edt, kst_est) = et_fire_kst_projection(uh, um);
-        let line = format!(
+        tracing::info!(
             "us candle updater: 매일 ET {uh:02}:{um:02} 증분 = KST {}(EDT) / {}(EST), \
-             국장 유휴창 KST {}~{}, operator call guard {}",
+             끝날 때까지(창 제한 없음), operator call guard {}",
             fmt_minute_of_day(kst_edt),
             fmt_minute_of_day(kst_est),
-            fmt_minute_of_day(DOMESTIC_IDLE_KST_MIN.0),
-            fmt_minute_of_day(DOMESTIC_IDLE_KST_MIN.1),
             call_guard_summary(update_calls),
         );
-        if fires_in_domestic_idle_window(uh, um) {
-            tracing::info!("{line}");
-        } else {
-            tracing::warn!("{line} — **유휴창 밖이다**(국장 배치/장중과 LS 게이트 경합)");
-        }
     }
     if update_enabled || resume_daily {
         let retry_state = state.clone();
@@ -5997,15 +5752,14 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(dh, dm)).await;
-                // 정상 증분이 예상보다 길어진 날은 같은 LS 게이트에 딥닝을 겹치지
-                // 않는다. 한밤을 건너뛰어 같은 checkpoint를 중복 갱신하지 않는다.
-                if update_is_running() {
-                    tracing::warn!(
-                        "us candle deepen: 증분 갱신이 아직 도는 중 — 오늘 스케줄은 건너뛴다"
-                    );
-                    continue;
+                // 정기 갱신이 돌고 있어도 시작한다 — 딥닝은 레그 경계마다 갱신에 양보한다
+                // (NB1, [`yield_to_regular_update`]). 백필 잠금에 막히면 대기로 남긴다(결함1).
+                if !spawn_deepen(state.clone(), deepen_calls, false, None)
+                    && !DEEPEN_ACTIVE.load(Ordering::SeqCst)
+                {
+                    DEEPEN_PENDING_CALLS.store(deepen_calls, Ordering::SeqCst);
+                    DEEPEN_PENDING.store(true, Ordering::SeqCst);
                 }
-                let _ = spawn_deepen(state.clone(), deepen_calls, false, None);
             }
         });
         tracing::info!(
@@ -6627,7 +6381,7 @@ mod tests {
         assert_eq!(next_et_fire_after(fall_now, 20, 5) - fall_now, 25 * 3600);
     }
 
-    // ---- 요구 1/5: 기본 발화 시각(ET 16:00) = 국장 유휴창 ---------------------
+    // ---- 요구 1/5: 기본 발화 시각(ET 16:00) ------------------------------------
 
     /// 기본 문자열과 파싱 폴백이 같은 값을 가리킨다(둘이 어긋나면 파싱 실패 시
     /// 조용히 다른 시각에 돈다).
@@ -6640,30 +6394,20 @@ mod tests {
         );
     }
 
-    /// 기본 발화 ET 16:00 의 KST 투영은 EDT 05:00 / EST 06:00 이고 **양쪽 다** 국장
-    /// 유휴창(04:00~09:00) 안이다. 종전 기본값 20:05 는 KST 09:05 / 10:05 =
-    /// **국장 정규장 개장 직후**라 창 밖이다 — 그 회귀를 여기서 막는다.
+    /// 기본 발화 ET 16:00 의 KST 투영은 EDT 05:00 / EST 06:00 이다(부팅 로그 값).
+    /// NB1 뒤로 창 판정은 없다 — 투영은 표시용이다.
     #[test]
-    fn default_update_fire_lands_in_the_domestic_idle_window() {
+    fn default_update_fire_kst_projection() {
         let (uh, um) = US_UPDATE_AT_ET_DEFAULT_HM;
         assert_eq!(et_fire_kst_projection(uh, um), (5 * 60, 6 * 60));
-        assert!(fires_in_domestic_idle_window(uh, um));
-        // 종전 기본값(국장 개장 직후) — 창 밖이어야 한다.
-        assert_eq!(et_fire_kst_projection(20, 5), (9 * 60 + 5, 10 * 60 + 5));
-        assert!(!fires_in_domestic_idle_window(20, 5));
-        // 창 경계 자체도 못박는다: KST 03:59 은 아직 국장 NXT 크롤, 09:00 은 종료다.
-        assert_eq!(DOMESTIC_IDLE_KST_MIN, (4 * 60, 9 * 60));
-        assert!(!fires_in_domestic_idle_window(14, 59)); // EDT 03:59 / EST 04:59
-        assert!(fires_in_domestic_idle_window(18, 59)); // EDT 07:59 / EST 08:59
-        assert!(!fires_in_domestic_idle_window(19, 0)); // EDT 08:00 / EST 09:00
         assert_eq!(fmt_minute_of_day(5 * 60), "05:00");
     }
 
-    /// **1년 어느 날에 발화해도** ET 벽시계는 정확히 16:00 이고 KST 투영은 유휴창
-    /// 안이다. 루프가 DST 전환일 두 날(2026-03-08 봄 / 2026-11-01 가을)을 포함하며,
+    /// **1년 어느 날에 발화해도** ET 벽시계는 정확히 16:00 이고 KST 투영은 05:00/06:00
+    /// 둘 중 하나다. 루프가 DST 전환일 두 날(2026-03-08 봄 / 2026-11-01 가을)을 포함하며,
     /// 현재 시각을 전혀 읽지 않는다(고정 날짜 주입만 쓴다 — 요구 5).
     #[test]
-    fn update_fire_time_stays_in_the_idle_window_every_day() {
+    fn update_fire_time_is_et_1600_every_day() {
         let (uh, um) = US_UPDATE_AT_ET_DEFAULT_HM;
         let mut day = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
         let end = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
@@ -6679,11 +6423,6 @@ mod tests {
                 "{day} 발화 ET 벽시계"
             );
             let kst = (((fire + KST_OFFSET_SECONDS).rem_euclid(86_400)) / 60) as i32;
-            assert!(
-                kst >= DOMESTIC_IDLE_KST_MIN.0 && kst < DOMESTIC_IDLE_KST_MIN.1,
-                "{day} 발화가 KST {} — 국장 유휴창 밖",
-                fmt_minute_of_day(kst)
-            );
             match kst {
                 300 => edt_days += 1,
                 360 => est_days += 1,
@@ -6805,15 +6544,6 @@ mod tests {
         }
     }
 
-    /// 핫/콜드 8종 유니버스(핫 2 + 콜드 8) — 회전 규칙 테스트의 공용 픽스처.
-    fn tiered_universe() -> Vec<UsSymbol> {
-        let mut out = vec![usym("AAPL", true), usym("TSLA", true)];
-        for i in 1..=8 {
-            out.push(usym(&format!("C{i:02}"), false));
-        }
-        out
-    }
-
     /// 목요일 = D + 1m 만 (W/M/Y 경계가 아니다).
     fn thursday() -> NaiveDate {
         let d = NaiveDate::from_ymd_opt(2026, 8, 13).unwrap();
@@ -6821,115 +6551,81 @@ mod tests {
         d
     }
 
-    /// 범위 선택 규칙: 핫 = `active`, 콜드 = 나머지를 알파벳 순으로 `ceil(전체/회전일)`씩.
-    #[test]
-    fn update_universe_splits_hot_active_and_cold_rotation() {
-        let all = tiered_universe();
-        let plan = plan_update_universe(&all, "", 4, 64, &[]);
-        let hot: Vec<&str> = plan.hot.iter().map(|s| s.symbol.as_str()).collect();
-        assert_eq!(hot, ["AAPL", "TSLA"], "핫은 active 뿐");
-        assert_eq!(plan.cold_total, 8);
-        // 8종 ÷ 4일 회전 = 런당 2종, 커서가 비었으면 맨 앞부터.
-        let cold: Vec<&str> = plan.cold.iter().map(|s| s.symbol.as_str()).collect();
-        assert_eq!(cold, ["C01", "C02"]);
-        // 나누어떨어지지 않으면 올림한다(회전 주기가 늘어지지 않게).
-        let plan = plan_update_universe(&all, "", 3, 64, &[]);
-        assert_eq!(plan.cold.len(), 3, "ceil(8/3)=3");
-    }
-
-    /// 회전 커서는 완주한 콜드 심볼에서 이어지고, 끝에 닿으면 감긴다. 매니페스트에서
-    /// 사라진 커서여도 "그보다 큰 첫 심볼"로 자연히 이어진다.
-    #[test]
-    fn cold_rotation_visits_every_symbol_and_wraps() {
-        let all = tiered_universe();
-        let mut cursor = String::new();
-        let mut seen: Vec<String> = Vec::new();
-        for _ in 0..4 {
-            let plan = plan_update_universe(&all, &cursor, 4, 64, &[]);
-            let legs = build_update_legs(&plan, thursday());
-            seen.extend(plan.cold.iter().map(|s| s.symbol.clone()));
-            cursor = next_update_cursor(&legs, legs.len(), &cursor);
+    /// 결함1: 「전체」 캠페인 발화가 백필 잠금(딥닝 등)에 막히면 잃지 않고 대기로 남고,
+    /// 잠금이 비면 30초 틱이 시작한다.
+    #[tokio::test]
+    async fn blocked_target_campaign_is_pending_then_started_by_tick() {
+        let root = tmp_root("c3f1-pending");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(&root).unwrap(),
+            ),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let starts = crate::backfill_util::test_watch_worker_starts(&root);
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        assert!(crate::backfill_util::spawn_exclusive(&RUNNING, async move {
+            let _ = held.await;
+        }));
+        assert!(!start_target_campaign(state.clone(), "scheduled_et"));
+        assert!(TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst), "막힌 발화는 대기로 남는다");
+        release.send(()).unwrap();
+        while RUNNING.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
         }
-        assert_eq!(
-            seen,
-            (1..=8).map(|i| format!("C{i:02}")).collect::<Vec<_>>(),
-            "4런 × 2종 = 8종 한 바퀴, 중복·누락 없이"
-        );
-        assert_eq!(cursor, "C08");
-        // 한 바퀴를 다 돌면 처음으로 감긴다.
-        let plan = plan_update_universe(&all, &cursor, 4, 64, &[]);
-        assert_eq!(plan.cold[0].symbol, "C01");
-        // 커서 심볼이 사라져도 그 다음 심볼로 이어진다(상장폐지·매니페스트 정리).
-        let plan = plan_update_universe(&all, "C04X", 4, 64, &[]);
-        assert_eq!(plan.cold[0].symbol, "C05");
+        pending_collection_tick(&state);
+        assert!(!TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst), "잠금이 비면 틱이 시작한다");
+        assert_eq!(starts.snapshot().get("us_backfill"), Some(&2));
+        while RUNNING.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `US_CANDLE_UPDATE_COLD_ROTATION_DAYS=0` = 콜드 티어 끔(핫만 남는다).
+    /// NB1: 시드·딥닝 백필은 같은 루트의 미장 정기 갱신이 끝날 때까지 레그 경계에서
+    /// 양보하고, 다른 루트의 갱신에는 양보하지 않는다.
+    #[tokio::test(start_paused = true)]
+    async fn nb1_backfill_yields_to_regular_update_on_the_same_root() {
+        let mark = regular_update_mark("/nb1-root");
+        yield_to_regular_update("/nb1-other-root", "backfill").await;
+        let waiting = tokio::spawn(async { yield_to_regular_update("/nb1-root", "backfill").await });
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        assert!(!waiting.is_finished(), "정기 갱신 중에는 기다린다");
+        drop(mark);
+        tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+            .await
+            .expect("갱신이 끝나면 이어 간다")
+            .unwrap();
+    }
+
+    /// C3(PLAN-v0.3 §3.3): 수집 대상 계획은 `active`·상한·회전을 보지 않는다 — 대상
+    /// 전 종목이 매일 D·분봉을 받고, 경계일엔 W/M/Y 도 받는다. 콜드 회전 레그는 없다.
     #[test]
-    fn cold_tier_is_disabled_when_rotation_days_is_zero() {
-        let all = tiered_universe();
-        let plan = plan_update_universe(&all, "", 0, 64, &[]);
-        assert!(plan.cold.is_empty());
-        assert_eq!(plan.cold_total, 8, "분모는 그대로 보고한다(관측용)");
+    fn target_plan_runs_every_target_daily_without_rotation() {
+        let targets: Vec<UsSymbol> = (1..=70).map(|i| usym(&format!("T{i:03}"), false)).collect();
+        let plan = target_plan(targets.clone());
         let legs = build_update_legs(&plan, thursday());
-        assert!(legs.iter().all(|l| l.tier == UpdateTier::Hot));
-    }
-
-    /// 핫 상한을 넘은 활성 종목은 **버려지지 않고 콜드 회전으로 내려간다.**
-    #[test]
-    fn hot_cap_overflow_falls_back_to_the_cold_rotation() {
-        let all: Vec<UsSymbol> = (1..=5).map(|i| usym(&format!("A{i:02}"), true)).collect();
-        let plan = plan_update_universe(&all, "", 90, 2, &[]);
-        let hot: Vec<&str> = plan.hot.iter().map(|s| s.symbol.as_str()).collect();
-        assert_eq!(hot, ["A01", "A02"]);
-        assert_eq!(plan.cold_total, 3, "상한에 잘린 활성 3종이 콜드로 간다");
-        let cold: Vec<&str> = plan.cold.iter().map(|s| s.symbol.as_str()).collect();
-        assert_eq!(cold, ["A03"], "90일 회전이면 런당 ceil(3/90)=1종");
-        // 다음 두 런이 나머지를 덮는다(버려지지 않는다).
-        assert_eq!(
-            plan_update_universe(&all, "A03", 90, 2, &[]).cold[0].symbol,
-            "A04"
-        );
-        assert_eq!(
-            plan_update_universe(&all, "A04", 90, 2, &[]).cold[0].symbol,
-            "A05"
-        );
-    }
-
-    #[test]
-    fn cold_boundary_covers_every_member_independently_of_the_daily_slice() {
-        let all = tiered_universe();
-        let plan = plan_update_universe(&all, "", 4, 64, &[]);
+        assert!(legs.iter().all(|l| l.tier == UpdateTier::Hot), "회전 콜드 레그 없음");
+        for period in ["D", "1m"] {
+            assert_eq!(
+                legs.iter().filter(|l| l.period == period).count(),
+                70,
+                "{period}: active=false·상한(종전 64) 무관하게 대상 전 종목"
+            );
+        }
         let friday = NaiveDate::from_ymd_opt(2026, 8, 14).unwrap();
         let legs = build_update_legs(&plan, friday);
-        assert_eq!(
-            legs.iter().filter(|l| l.tier == UpdateTier::Cold).count(),
-            2
-        );
-        assert_eq!(
-            legs.iter()
-                .filter(|l| l.tier == UpdateTier::BoundaryCold && l.period == "W")
-                .count(),
-            8
-        );
-        assert!(legs
-            .iter()
-            .filter(|l| l.tier == UpdateTier::Cold)
-            .all(|l| l.period == "D"));
-        assert_eq!(next_update_cursor(&legs, legs.len(), ""), "C02");
-        let ordinary = build_update_legs(&plan, thursday());
-        assert!(!ordinary.iter().any(|l| l.tier == UpdateTier::BoundaryCold));
-        let year = build_update_legs(&plan, NaiveDate::from_ymd_opt(2026, 12, 31).unwrap());
-        for tf in ["W", "M", "Y"] {
-            if tf != "W" {
-                assert_eq!(
-                    year.iter()
-                        .filter(|l| l.tier == UpdateTier::BoundaryCold && l.period == tf)
-                        .count(),
-                    8
-                );
-            }
-        }
+        assert_eq!(legs.iter().filter(|l| l.period == "W").count(), 70);
+        assert_eq!(next_update_cursor(&legs, legs.len(), ""), "", "회전 커서는 움직이지 않는다");
     }
 
     /// **회전은 '런 수', 창은 '캘린더일'이다.** 두 단위를 직접 비교하면(종전 테스트가
@@ -7031,209 +6727,22 @@ mod tests {
         );
     }
 
-    /// 예산이 모자라 중간에 멈추면 (a) 잘리는 쪽은 **언제나 콜드**이고 (b) 커서는
-    /// **레그를 전부 시도한 콜드 심볼까지만** 전진한다. 반쯤 돈 심볼을 완주로 찍으면
-    /// 그 나머지가 한 바퀴(90일) 뒤에나 온다.
+    /// 옛 동결 계획(회전 콜드 레그)의 재개: 한 콜드 심볼의 레그를 **부분 완주하면
+    /// 커서를 전진시키지 않는다.**
     #[test]
-    fn budget_exhaustion_truncates_cold_and_freezes_the_cursor() {
-        let all = tiered_universe();
-        let plan = plan_update_universe(&all, "C00", 4, 64, &[]);
-        let legs = build_update_legs(&plan, thursday());
-        // 핫 2종 × (D,1m) = 4레그, 이어서 콜드 C01,C02 각 1레그.
-        assert_eq!(legs.len(), 6);
-        // 핫만 돌고 예산이 끊겼다 → 커서 그대로(콜드가 하나도 안 돌았다).
-        assert_eq!(next_update_cursor(&legs, 4, "C00"), "C00");
-        assert_eq!(next_update_cursor(&legs, 0, "C00"), "C00");
-        // 콜드 1종 완주 → 그 심볼까지 전진.
-        assert_eq!(next_update_cursor(&legs, 5, "C00"), "C01");
-        assert_eq!(next_update_cursor(&legs, 6, "C00"), "C02");
-
-        // 한 콜드 심볼이 여러 레그를 가질 때(주기 구성이 바뀌는 경우), **부분 완주는
-        // 커서를 전진시키지 않는다.**
-        let multi = vec![
-            UpdateLeg {
-                completion: None,
-                symbol: usym("C01", false),
-                period: "D".to_string(),
-                tier: UpdateTier::Cold,
-                daily_back_days: 120,
-                target_date: "2026-08-13".into(),
-                bucket_id: "2026-08-13".into(),
-            },
-            UpdateLeg {
-                completion: None,
-                symbol: usym("C01", false),
-                period: "W".to_string(),
-                tier: UpdateTier::Cold,
-                daily_back_days: 120,
-                target_date: "2026-08-13".into(),
-                bucket_id: "2026-08-13".into(),
-            },
-        ];
-        assert_eq!(
-            next_update_cursor(&multi, 1, "C00"),
-            "C00",
-            "부분 완주는 전진 금지"
-        );
+    fn legacy_cold_cursor_never_advances_on_partial_symbol() {
+        let leg = |period: &str| UpdateLeg {
+            completion: None,
+            symbol: usym("C01", false),
+            period: period.to_string(),
+            tier: UpdateTier::Cold,
+            daily_back_days: 120,
+            target_date: "2026-08-13".into(),
+            bucket_id: "2026-08-13".into(),
+        };
+        let multi = vec![leg("D"), leg("W")];
+        assert_eq!(next_update_cursor(&multi, 1, "C00"), "C00", "부분 완주는 전진 금지");
         assert_eq!(next_update_cursor(&multi, 2, "C00"), "C01");
-    }
-
-    /// 실패 재시도 큐: 회전 순번 **밖**에서 한 번 더 돌되 (a) 핫 뒤·회전 콜드 앞에
-    /// 오고 (b) **회전 커서를 절대 되감지 않는다.**
-    #[test]
-    fn cold_retry_legs_run_before_the_rotation_and_never_rewind_the_cursor() {
-        let all = tiered_universe();
-        // 커서 C05 → 이번 회전 몫은 C06,C07. 재시도 대상은 알파벳 앞쪽 C01,C02 다.
-        let retry = ["C01".to_string(), "C02".to_string()];
-        let plan = plan_update_universe(&all, "C05", 4, 64, &retry);
-        let cold: Vec<&str> = plan.cold.iter().map(|s| s.symbol.as_str()).collect();
-        assert_eq!(cold, ["C06", "C07"]);
-        let retried: Vec<&str> = plan.retry.iter().map(|s| s.symbol.as_str()).collect();
-        assert_eq!(retried, ["C01", "C02"]);
-
-        let legs = build_update_legs(&plan, thursday());
-        let tiers: Vec<&str> = legs.iter().map(|l| l.tier.label()).collect();
-        assert_eq!(
-            tiers,
-            [
-                "hot",
-                "hot",
-                "hot",
-                "hot",
-                "cold_retry",
-                "cold_retry",
-                "cold",
-                "cold"
-            ],
-            "핫 → 재시도 → 회전"
-        );
-        // 재시도 레그까지만 돌고 끊겨도 커서는 그대로다(되감기면 회전이 무너진다).
-        assert_eq!(next_update_cursor(&legs, 6, "C05"), "C05");
-        // 회전 레그를 돌면 회전 순번대로만 전진한다.
-        assert_eq!(next_update_cursor(&legs, 7, "C05"), "C06");
-        assert_eq!(next_update_cursor(&legs, 8, "C05"), "C07");
-        // 재시도 창은 회전 콜드와 같다(같은 결손을 덮어야 한다).
-        let cold_back = cold_daily_back_days(plan.rotation_days);
-        assert!(legs
-            .iter()
-            .filter(|l| l.tier.is_cold())
-            .all(|l| l.daily_back_days == cold_back));
-    }
-
-    /// 재시도 큐는 (a) 이번 회전 몫에 이미 든 심볼을 중복해 넣지 않고 (b) 매니페스트에
-    /// 없는 심볼을 조용히 무시하며 (c) [`UPDATE_COLD_RETRY_MAX`] 에서 잘린다 —
-    /// 전역 장애로 136종이 한꺼번에 실패해도 다음 런의 예산을 통째로 먹지 못한다.
-    #[test]
-    fn cold_retry_queue_is_deduped_and_capped() {
-        let all = tiered_universe();
-        // C01,C02 는 이번 회전 몫과 겹치고, ZZZZ 는 매니페스트에 없고, AAPL 은 핫이다.
-        let retry = [
-            "C01".to_string(),
-            "C01".to_string(),
-            "ZZZZ".to_string(),
-            "AAPL".to_string(),
-            "C08".to_string(),
-        ];
-        let plan = plan_update_universe(&all, "", 4, 64, &retry);
-        assert_eq!(
-            plan.cold
-                .iter()
-                .map(|s| s.symbol.as_str())
-                .collect::<Vec<_>>(),
-            ["C01", "C02"]
-        );
-        assert_eq!(
-            plan.retry
-                .iter()
-                .map(|s| s.symbol.as_str())
-                .collect::<Vec<_>>(),
-            ["C08"],
-            "회전 중복·미상 심볼·핫 심볼은 재시도에서 빠진다"
-        );
-
-        // 상한 절단: 콜드 전부가 실패했다고 밀어 넣어도 큐는 상한에서 끊긴다.
-        let many: Vec<UsSymbol> = (1..=300)
-            .map(|i| usym(&format!("D{i:03}"), false))
-            .collect();
-        let queue: Vec<String> = many.iter().map(|s| s.symbol.clone()).collect();
-        let plan = plan_update_universe(&many, "D299", 300, 64, &queue);
-        assert_eq!(plan.retry.len(), UPDATE_COLD_RETRY_MAX);
-    }
-
-    #[test]
-    fn budget_stops_before_starting_a_new_leg() {
-        let all = tiered_universe();
-        let plan = plan_update_universe(&all, "", 2, 64, &[]); // 콜드 4종/런
-        let legs = build_update_legs(&plan, thursday());
-        assert_eq!(legs.len(), 8, "핫 2종×2주기 + 콜드 4종×D");
-
-        let mut budget = RunBudget::new(5);
-        let mut attempted = 0usize;
-        for leg in &legs {
-            if budget.exhausted() {
-                break;
-            }
-            attempted += 1;
-            // 실제 비용 모형: 분봉 8p, 일봉 1p([`minute_seed_pages`]/페이지 상한).
-            let cost = if crate::candle_store::minute_ncnt(&leg.period).is_some() {
-                minute_seed_pages(2)
-            } else {
-                1
-            };
-            budget.spend_calls(cost);
-        }
-        // N14-C §4가 분봉 cohort를 D hot scope와 분리했으므로 순서는
-        // D,D,1m,... 이다. 두 D 뒤 세 번째 1m 레그가 예산을 소진한다.
-        assert_eq!(attempted, 3);
-        assert!(budget.exhausted());
-        assert_eq!(
-            next_update_cursor(&legs, attempted, ""),
-            "",
-            "핫에서 끊겼으니 콜드 커서는 움직이지 않는다"
-        );
-    }
-
-    #[test]
-    fn auto_rotation_is_derived_from_measured_cost_and_actual_window() {
-        assert_eq!(calculated_rotation_runs(12_203, 225, 10_800).unwrap(), 2);
-        assert_eq!(calculated_rotation_runs(12_203, 225, 14_400).unwrap(), 1);
-        assert!(calculated_rotation_runs(12_203, 225, 0).is_err());
-        for (at, seconds) in [
-            ("2026-01-14T16:00:00-05:00", 10_800),
-            ("2026-08-13T16:00:00-04:00", 14_400),
-        ] {
-            let now = chrono::DateTime::parse_from_rfc3339(at)
-                .unwrap()
-                .with_timezone(&Utc);
-            assert_eq!(remaining_update_window_seconds(now), seconds);
-        }
-        let all: Vec<_> = (0..12_228)
-            .map(|i| usym(&format!("S{i:05}"), i < 25))
-            .collect();
-        let plan = plan_update_universe(
-            &all,
-            "",
-            UPDATE_COLD_ROTATION_DAYS_DEFAULT as usize,
-            max_symbols_default_for_test(),
-            &[],
-        );
-        assert_eq!(plan.cold.len(), 6102);
-        let cost: u32 = build_update_legs(&plan, thursday())
-            .iter()
-            .map(|l| leg_call_estimate(&l.period))
-            .sum();
-        assert_eq!(cost, 6327);
-        assert!(u64::from(cost) * UPDATE_CALL_COST_MS < 10_800_000);
-    }
-
-    /// `US_CANDLE_MAX_SYMBOLS` 기본값(64) — 테스트가 프로세스 환경변수를 건드리지
-    /// 않도록 상수로 되풀이하고, 여기서 실제 기본값과 일치하는지 확인한다.
-    fn max_symbols_default_for_test() -> usize {
-        let cap = 64usize;
-        if std::env::var("US_CANDLE_MAX_SYMBOLS").is_err() {
-            assert_eq!(max_symbols(), cap);
-        }
-        cap
     }
 
     /// DST 전환 구간의 분봉 ts 가 왕복 무손실이다 — 스토어는 절대 epoch 만 담으므로
@@ -7326,6 +6835,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = br#"[{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":true,"source":["feed"]}]"#.to_vec();
         std::fs::write(&path, &original).unwrap();
+        crate::collection_targets::ensure_migrated(&root).unwrap();
         let mut progress = UsProgress {
             running: true,
             periods: vec!["D".into()],
@@ -8890,25 +8400,6 @@ mod floor_by_period_tests {
 mod backfill_all_tests {
     use super::*;
 
-    /// 전종목 스위치는 **기본 꺼짐**이어야 한다. 켜져 있으면 마스터를 수집하는
-    /// 순간 12,228종 백필이 의도 없이 시작된다(약 11일, LS 게이트 독점).
-    #[test]
-    fn all_symbols_mode_is_off_unless_explicitly_enabled() {
-        // 환경변수를 건드리지 않고 파서만 검증한다(프로세스 전역 오염 방지).
-        for raw in ["", " ", "0", "false", "no", "off"] {
-            assert!(
-                !matches!(raw.trim(), "1" | "true" | "TRUE" | "yes"),
-                "{raw:?} 는 전종목 모드가 아니어야 한다"
-            );
-        }
-        for raw in ["1", "true", "TRUE", "yes"] {
-            assert!(
-                matches!(raw.trim(), "1" | "true" | "TRUE" | "yes"),
-                "{raw:?} 는 전종목 모드여야 한다"
-            );
-        }
-    }
-
     fn sym(symbol: &str, active: bool) -> UsSymbol {
         UsSymbol {
             symbol: symbol.to_string(),
@@ -8918,43 +8409,6 @@ mod backfill_all_tests {
             source: vec!["master".to_string()],
             extra: Default::default(),
         }
-    }
-
-    /// **분봉은 일봉 계열의 전종목 스위치를 따르지 않는다.**
-    ///
-    /// 매니페스트 실측이 `total 12,228 / active 25` 이고 `.env` 에
-    /// `US_CANDLE_BACKFILL_ALL=1` 이 켜져 있다. 분봉까지 그 집합을 돌면 시드
-    /// 약 385,000콜(118시간)에 정상상태 유지가 8.9시간/일이라 국장 유휴창
-    /// (14.6시간)의 61%를 매일 영구 점유한다 — 시드 한 번의 문제가 아니다.
-    /// 근거 전문은 [`scope_minute_symbols`] 문서에 있다.
-    #[test]
-    fn minute_legs_never_fan_out_to_the_master_universe() {
-        let universe = vec![
-            sym("AAPL", true),
-            sym("MSFT", true),
-            sym("ZZZZ", false), // 마스터 승격분 — 워치리스트/피드에 없다
-            sym("YYYY", false),
-        ];
-        let scoped: Vec<String> = scope_minute_symbols(&universe, false)
-            .into_iter()
-            .map(|s| s.symbol)
-            .collect();
-        assert_eq!(
-            scoped,
-            vec!["AAPL".to_string(), "MSFT".to_string()],
-            "분봉은 활성분(= 사용자가 실제로 보는 종목)만 돈다"
-        );
-        // 되돌리는 경로가 있어야 한다 — 축소는 금지가 아니라 기본값의 선택이다.
-        assert_eq!(
-            scope_minute_symbols(&universe, true).len(),
-            universe.len(),
-            "US_CANDLE_MINUTE_BACKFILL_ALL=1 이면 그대로 전종목이 돈다"
-        );
-        // 전종목 스위치가 켜져도 분봉 스위치는 **따로** 꺼져 있어야 한다.
-        assert!(
-            !env_bool("US_CANDLE_MINUTE_BACKFILL_ALL", false),
-            "분봉 전종목은 기본 꺼짐이어야 한다"
-        );
     }
 
     /// 수동 P5 probe는 종목 수를 직접 제한해야 한다. 호출 예산만 40으로 줄이면
@@ -8980,9 +8434,9 @@ mod backfill_all_tests {
         );
     }
 
-    /// 진행률 분모가 **실제로 도는 레그 수**여야 한다. `종목 × 주기` 로 세면
-    /// 전종목 모드에서 돌지 않는 분봉 레그 12,203개가 분모에 남아 진행률이
-    /// 영원히 100% 에 닿지 않는다(운영자가 "멈췄다"로 읽는다).
+    /// 진행률 분모가 **실제로 도는 레그 수**여야 한다. 진행 중이던 옛 캠페인의 동결
+    /// 분봉 코호트가 수집 대상보다 작으면 `종목 × 주기` 로 세면 돌지 않는 분봉
+    /// 레그가 분모에 남아 진행률이 영원히 100% 에 닿지 않는다.
     #[test]
     fn planned_leg_total_counts_minute_legs_on_the_reduced_universe() {
         let periods: Vec<String> = ["D", "W", "M", "Y", "1m"]
@@ -8994,14 +8448,10 @@ mod backfill_all_tests {
         // 분봉이 없으면 종전 산식과 같다.
         let daily_only: Vec<String> = DAILY_PERIODS.iter().map(|p| p.to_string()).collect();
         assert_eq!(planned_leg_total(12_228, 25, &daily_only), 12_228 * 4);
-        // 축소가 없으면(활성만 도는 기본 모드) 두 유니버스가 같아 종전과 동일하다.
+        // 분봉 구성원이 수집 대상과 같으면(동결 코호트 없음) 종목 × 주기와 같다.
         assert_eq!(planned_leg_total(25, 25, &periods), 25 * 5);
     }
 }
-
-#[cfg(test)]
-#[path = "us_candle_store/n14_c0_cohort_test.rs"]
-mod n14_c0_cohort_test;
 
 #[cfg(test)]
 #[path = "us_candle_store/cal0j_tests.rs"]

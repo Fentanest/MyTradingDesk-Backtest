@@ -229,6 +229,7 @@ pub(crate) async fn manual_retry_one(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
     let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
+    let _regular = crate::backfill_util::RegularUpdateMark::new("kr", &state.data_root);
     let fresh = crate::ingestion_coordinates::resolve_current_retry(
         &state.data_root,
         &descriptor.owner,
@@ -330,9 +331,13 @@ pub(crate) async fn manual_retry_one(
         .coordinates
         .get(&native)
         .ok_or_else(|| anyhow!("coordinate_changed"))?;
-    let complete = coordinate.coverage_state.is_complete();
+    // 레그 직전 판정으로 빠진 좌표는 받은 것이 아니다 — 정산으로 보고하지 않는다.
+    let removed = coordinate.coverage_state == UpdateCoverageState::TargetRemoved;
+    let complete = coordinate.coverage_state.is_complete() && !removed;
     let reason = if complete {
         None
+    } else if removed {
+        Some("not_collection_target".into())
     } else if coordinate.last_error_class == "requires_rebase" {
         Some("requires_rebase".into())
     } else if matches!(disposition, TaskDisposition::WindowDeferred) {
@@ -728,6 +733,10 @@ pub enum UpdateCoverageState {
     Quarantined,
     RecoveryConflict,
     MissingTerminal,
+    /// 레그 실행 직전 판정(PLAN-v0.3 §3.3): 수집 대상에서 빠졌거나 휴지통이다.
+    /// 공급자를 부르지 않고 정산한다 — 분모에 남고(동결 계획·해시 불변) 결손으로
+    /// 세지 않는다. 근거(`proof_ids`)는 판정 순간의 수집 대상 파일 해시다.
+    TargetRemoved,
 }
 
 impl UpdateCoverageState {
@@ -743,13 +752,20 @@ impl UpdateCoverageState {
             Self::Quarantined => "quarantined",
             Self::RecoveryConflict => "recovery_conflict",
             Self::MissingTerminal => "missing_terminal",
+            Self::TargetRemoved => "target_removed",
         }
     }
 
+    /// 더 받을 것이 없는 정산(재시도 없음). `TargetRemoved` 는 데이터가 있다는 뜻이
+    /// 아니라 「수집 대상이 아니라 받지 않는다」는 뜻이다 — 상태 이름으로 구분해 센다.
     pub(crate) fn is_complete(self) -> bool {
         matches!(
             self,
-            Self::CompleteLs | Self::CompleteKis | Self::NoTradeProved | Self::NotExpected
+            Self::CompleteLs
+                | Self::CompleteKis
+                | Self::NoTradeProved
+                | Self::NotExpected
+                | Self::TargetRemoved
         )
     }
 }
@@ -1400,6 +1416,30 @@ fn load_symbols_checked(data_root: &str) -> Result<LoadedSymbols> {
     })
 }
 
+/// 정기 갱신·백필의 작업 집합(C3, PLAN-v0.3 §3.3) = 수집 대상 실효 집합(전체 = 마스터,
+/// 목록 = 목록 ∩ 마스터, 수집 제외·휴지통 제외). `proof_id` 는 실효 집합 해시라 목록을
+/// 바꾸면 따라잡기 생략 판정(`catch_up_pending`)이 같은 증명으로 보지 않는다.
+/// 대상 파일·마스터를 못 읽으면 오류(모름 — 빈 작업 집합이 아니다).
+fn load_target_symbols(data_root: &str) -> Result<LoadedSymbols> {
+    let effective = crate::collection_targets::effective_set(
+        data_root,
+        crate::collection_targets::Market::Kr,
+    )?;
+    let mut loaded = load_symbols_checked(data_root)?;
+    loaded.symbols.retain(|symbol| effective.contains(&symbol.code));
+    loaded.proof_id = effective.proof_id;
+    Ok(loaded)
+}
+
+/// 레그 실행 직전 판정의 국장 판(수집 대상에서 빠졌거나 휴지통이면 근거 해시).
+fn kr_leg_removed(data_root: &str, code: &str) -> Option<String> {
+    crate::collection_targets::leg_removed(
+        data_root,
+        crate::collection_targets::Market::Kr,
+        code,
+    )
+}
+
 /// Compatibility projection for read/backfill consumers. The incremental updater
 /// uses [`load_symbols_checked`] and therefore never turns this fallback into a
 /// successful zero-task campaign.
@@ -1583,7 +1623,8 @@ pub(crate) fn recover_manual_retry(
     }
     if state.last_manual_retry_id.as_deref() == Some(retry_id) {
         return crate::coordinate_retry::NativeRetryRecovery::Terminal {
-            complete: state.coverage_state.is_complete(),
+            complete: state.coverage_state.is_complete()
+                && state.coverage_state != UpdateCoverageState::TargetRemoved,
             attempts_ls,
             attempts_kis,
             not_before: state.next_retry_at.clone(),
@@ -1919,11 +1960,36 @@ async fn run_backfill(
             return;
         }
     };
-    let symbols: Vec<Symbol> = load_symbols(&state.data_root)
-        .into_iter()
-        .filter(|symbol| !is_ingestion_excluded(&symbol.code))
-        .collect();
+    let symbols: Vec<Symbol> = match load_target_symbols(&state.data_root) {
+        Ok(loaded) => loaded.symbols,
+        Err(error) => {
+            tracing::warn!("candle backfill: collection targets unavailable; skipping this run: {error:#}");
+            return;
+        }
+    };
     let mut progress = load_progress(&state.data_root);
+    // BT-C3-F1: 목록→전체 전환으로 새로 든 종목은 완료 키를 지워 처음부터 다시 받는다
+    // (전환 직전 대상이던 종목의 키는 건드리지 않는다). 지운 상태를 영속한 뒤에만 대기를 비운다.
+    match crate::collection_targets::reseed_pending(&state.data_root, crate::collection_targets::Market::Kr) {
+        Ok(reseed) if !reseed.is_empty() => {
+            let touched = |key: &String| {
+                key.splitn(3, ':').nth(1).is_some_and(|code| reseed.contains(code))
+            };
+            progress.completed.retain(|key| !touched(key));
+            progress.minute_settled.retain(|key| !touched(key));
+            save_progress(&state.data_root, &progress);
+            if let Err(error) = crate::collection_targets::finish_reseed(
+                &state.data_root,
+                crate::collection_targets::Market::Kr,
+                &reseed,
+            ) {
+                tracing::warn!("candle backfill: reseed finish pending: {error:#}");
+            }
+            tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!("candle backfill: reseed pending unreadable: {error:#}"),
+    }
     // Errors are per-run — start the count from zero so "errors: 0" means THIS run.
     progress.errors = 0;
     // "venue:code:period" 키가 **이번 런의 venues×periods 범위** 안인가. force 재큐와
@@ -2020,6 +2086,13 @@ async fn run_backfill(
                     save_progress(&state.data_root, &progress);
                     continue;
                 }
+                // 국장 정기 갱신이 돌면 레그 경계에서 양보한다(미장 NB1 과 같은 규칙).
+                crate::backfill_util::yield_to_regular_update("kr", &state.data_root, "backfill").await;
+                // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지
+                // 않는다 — 다시 추가하면 같은 키가 이어 받는다.
+                if kr_leg_removed(&state.data_root, &symbol.code).is_some() {
+                    continue;
+                }
                 progress.current = key.clone();
                 progress.updated_at = Utc::now().to_rfc3339();
                 save_progress(&state.data_root, &progress);
@@ -2069,6 +2142,13 @@ pub fn spawn_backfill(
         &RUNNING,
         run_backfill(state, venues, periods, throttle_ms, force),
     )
+}
+
+/// BT-C3-F1: 목록→전체 전환으로 새로 든 종목을 기존 KIS 백필 캠페인으로 즉시 다시 받는다
+/// (전 거래소·전 주기, 기동 재개와 같은 기본값). 이미 돌고 있으면 false — 재적재 30초 틱이
+/// 잠금이 빌 때 다시 부른다.
+pub(crate) fn start_reseed_backfill(state: Arc<EngineState>) -> bool {
+    spawn_backfill(state, parse_venues("krx,nxt"), parse_periods_arg(None), 400, false)
 }
 
 /// True while a BACKFILL run is in flight. The daily updater no longer holds
@@ -3736,6 +3816,41 @@ fn require_stored_target<E: UpdateExecutor>(
     })
 }
 
+fn settle_target_removed(progress: &mut UpdateProgress, task: &UpdateTask, proof: String) {
+    let id = coordinate_id(progress, task);
+    if !progress.coordinates.contains_key(&id) {
+        *progress
+            .coverage_counts
+            .entry(UpdateCoverageState::default().as_str().into())
+            .or_default() += 1;
+        let bucket_id = task_bucket_id(progress, task);
+        progress.coordinates.insert(
+            id.clone(),
+            UpdateCoordinateState {
+                campaign_id: progress.campaign_id.clone(),
+                asset: "equity".into(),
+                market: "kr".into(),
+                venue: task.venue.clone(),
+                symbol: task.code.clone(),
+                timeframe: task.period.clone(),
+                bucket_id,
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(state) = progress.coordinates.get_mut(&id) {
+        state.last_error_class = "target_removed".into();
+    }
+    settle_task(
+        progress,
+        task,
+        UpdateCoverageState::TargetRemoved,
+        "",
+        &[proof],
+        &Utc::now().to_rfc3339(),
+    );
+}
+
 fn settle_task(
     progress: &mut UpdateProgress,
     task: &UpdateTask,
@@ -3785,10 +3900,12 @@ fn settle_task(
         state.source = source.to_string();
         state.last_seen_at = now.to_string();
         state.next_retry_at = None;
-        state.resolved_at = coverage.is_complete().then(|| now.to_string());
+        // 빠짐(`TargetRemoved`)은 해결이 아니다 — 해결 시각·이전 실패 해결을 찍지 않는다.
+        let resolved = coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved;
+        state.resolved_at = resolved.then(|| now.to_string());
         merge_proof_ids(&mut state.proof_ids, proof_ids);
     }
-    if coverage.is_complete() {
+    if coverage.is_complete() && coverage != UpdateCoverageState::TargetRemoved {
         if let Some(failure) = progress.failures.get_mut(&task.key) {
             failure.resolved_at = Some(now.to_string());
         }
@@ -3848,7 +3965,7 @@ fn recompute_update_totals(progress: &mut UpdateProgress) {
         .filter(|(state, _)| {
             matches!(
                 state.as_str(),
-                "complete_ls" | "complete_kis" | "no_trade_proved" | "not_expected"
+                "complete_ls" | "complete_kis" | "no_trade_proved" | "not_expected" | "target_removed"
             )
         })
         .map(|(_, count)| *count)
@@ -4107,6 +4224,12 @@ async fn run_one_update_task<E: UpdateExecutor>(
         Some(lock.lock().await)
     };
     if parallel_update::recover_committed(data_root, progress, task)? {
+        return Ok(TaskDisposition::Settled);
+    }
+    // PLAN-v0.3 §3.3 레그 직전 판정: 수집 대상에서 빠졌거나 휴지통이면 공급자를 부르지
+    // 않고 `target_removed` 로 정산한다(분모에 남고 동결 계획·해시는 그대로).
+    if let Some(proof) = kr_leg_removed(data_root, &task.code) {
+        settle_target_removed(progress, task, proof);
         return Ok(TaskDisposition::Settled);
     }
     let _slot = if let Some(state) = executor
@@ -4933,7 +5056,7 @@ async fn run_update_admitted<E: UpdateExecutor>(
     // New campaigns freeze the actual due task set before the first provider call.
     // Legacy interrupted checkpoints acquire their first snapshot here.
     if !resuming || progress.denominator.is_none() {
-        let loaded = match load_symbols_checked(data_root) {
+        let loaded = match load_target_symbols(data_root) {
             Ok(loaded) => loaded,
             Err(error) => {
                 let message: String = format!("{error:#}").chars().take(512).collect();
@@ -4967,6 +5090,19 @@ async fn run_update_admitted<E: UpdateExecutor>(
             }
         };
         progress.universe_proof_id = loaded.proof_id;
+        if loaded.symbols.is_empty() {
+            // 목록 모드에 종목이 하나도 없다 — 확인된 0 이다(모름이 아니다). 할 일이 없어
+            // 재시도 대기로 남기지 않는다.
+            progress.running = false;
+            progress.retry_pending = false;
+            progress.stopped_because = "no_collection_targets".to_string();
+            progress.total = 0;
+            progress.done = 0;
+            progress.updated_at = now.to_rfc3339();
+            progress.finished_at = Some(progress.updated_at.clone());
+            save_update_progress(data_root, &progress)?;
+            return Ok(progress);
+        }
         let mut plan = update_tasks_at(
             data_root,
             &loaded.symbols,
@@ -5476,6 +5612,8 @@ async fn run_update_tracked(
     requested_throttle_ms: u64,
     admitted: &mut bool,
 ) -> Option<UpdateProgress> {
+    // 시드 백필은 이 표시가 있는 동안 레그 경계에서 양보한다(PLAN-v0.3 NB1 규칙의 국장 판).
+    let _regular = crate::backfill_util::RegularUpdateMark::new("kr", &state.data_root);
     let venues_for_timing = requested_venues.clone();
     let timing = UpdateTiming::production(&venues_for_timing, requested_throttle_ms);
     let mut executor = ProductionUpdateExecutor {
@@ -6463,6 +6601,8 @@ mod update_checkpoint_tests {
 
     fn write_master(root: &str, codes: &[&str]) {
         crate::candle_due::fixtures::write_ledgers(root, codes);
+        // C3: 작업 집합 = 수집 대상 실효 집합 — 이행 기록(전체)이 있어야 마스터를 돈다.
+        crate::collection_targets::ensure_migrated(root).expect("collection targets");
         let path = Path::new(root).join("shared/catalog/kr/symbols.json");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir master");
         let symbols = codes
@@ -6627,7 +6767,7 @@ mod update_checkpoint_tests {
     /// assert the pre-existing same-day behaviour are not mixed with a catch-up.
     fn seed_daily_settled(root: &str, venue: &str, date: &str) {
         let mut progress = current_update_progress(root);
-        let universe = load_symbols_checked(root).unwrap().proof_id;
+        let universe = load_target_symbols(root).unwrap().proof_id;
         for period in ["D".to_string()].into_iter().chain(minute_periods()) {
             progress.daily_coverage.insert(
                 format!("{venue}:{period}"),
@@ -7538,6 +7678,71 @@ mod update_checkpoint_tests {
         assert_eq!(checkpoint.done, 0);
         assert_eq!(checkpoint.next_key, "krx:000001:W");
         assert!(checkpoint.running);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// C3(PLAN-v0.3 §3.3): 작업 집합 = 수집 대상 실효 집합(`universe_proof_id` = 그 해시).
+    /// 진행 중 캠페인에서 뺀 종목은 동결 계획·분모를 바꾸지 않고 레그 직전에
+    /// `target_removed` 로 정산된다(공급자 호출 없음).
+    #[tokio::test]
+    async fn c3_removed_target_settles_at_leg_without_changing_the_frozen_plan() {
+        let root = temp_data_root("c3-leg-removed");
+        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
+        write_master(&root, &["000001", "000002", "000003"]);
+        let kr = crate::collection_targets::Market::Kr;
+        crate::collection_targets::add_symbols(&root, kr, &["000001".into(), "000002".into()]).unwrap();
+        crate::collection_targets::set_mode(&root, kr, crate::collection_targets::Mode::List, |_| Ok(()))
+            .unwrap();
+        let mut first = FixtureExecutor::default();
+        first.storage_failure_coordinates.insert("krx:000002:W".into());
+        run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["W".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut first,
+        )
+        .await
+        .expect_err("interrupted at 000002");
+        let frozen = current_update_progress(&root);
+        assert_eq!(frozen.total, 2, "목록 ∩ 마스터 = 000001·000002 (000003 은 대상 아님)");
+        assert_eq!(
+            frozen.universe_proof_id,
+            crate::collection_targets::effective_set(&root, kr).unwrap().proof_id
+        );
+        assert_eq!(frozen.next_key, "krx:000002:W");
+
+        crate::collection_targets::remove_symbol(&root, kr, "000002", |_| Ok(())).unwrap();
+        let mut second = FixtureExecutor::default();
+        let done = run_update_with_executor(
+            &root,
+            vec!["krx".into()],
+            vec!["W".into()],
+            0,
+            fixture_now(),
+            fixture_timing(),
+            &mut second,
+        )
+        .await
+        .unwrap();
+        assert!(second.calls.iter().all(|call| !call.contains("000002")), "{:?}", second.calls);
+        assert_eq!(done.frozen_work_ref, frozen.frozen_work_ref, "동결 계획 불변");
+        assert_eq!(
+            serde_json::to_value(&done.denominator).unwrap(),
+            serde_json::to_value(&frozen.denominator).unwrap(),
+            "분모·해시 불변"
+        );
+        assert_eq!((done.done, done.total), (2, 2), "분모에 남는다");
+        let removed = done
+            .coordinates
+            .values()
+            .find(|state| state.symbol == "000002")
+            .expect("removed coordinate settled");
+        assert_eq!(removed.coverage_state, UpdateCoverageState::TargetRemoved);
+        assert!(removed.proof_ids[0].starts_with("collection_targets:"));
+        assert_eq!(done.coverage_counts.get("target_removed"), Some(&1));
         let _ = std::fs::remove_dir_all(root);
     }
 

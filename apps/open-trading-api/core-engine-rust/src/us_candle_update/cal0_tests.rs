@@ -49,20 +49,8 @@ fn cal0_candidate_time_models_are_not_an_operational_cause_verdict() {
     // Cursor size/remaining work does not participate in the actual window predicate.
     assert!(production.permits(StdDuration::from_secs(300)));
     assert!(!Policy::production(0).permits(StdDuration::ZERO));
-    for (utc, seconds) in [
-        ("2026-09-25T20:00:00Z", 14_400), // 9/26 KST 05:00
-        ("2026-09-25T20:30:00Z", 12_600), // 9/26 KST 05:30
-        ("2026-09-26T00:00:00Z", 0),      // 9/26 KST 09:00
-    ] {
-        assert_eq!(
-            remaining_update_window_seconds(
-                chrono::DateTime::parse_from_rfc3339(utc)
-                    .unwrap()
-                    .with_timezone(&Utc)
-            ),
-            seconds
-        );
-    }
+    // NB1: 일일 갱신은 창 제한이 없다(기한 없는 정책).
+    assert!(Policy::unbounded().permits(StdDuration::from_secs(86_400)));
 }
 
 #[tokio::test]

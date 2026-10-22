@@ -1261,6 +1261,17 @@ fn is_period_bucket(period: &str) -> bool {
     matches!(period, "W" | "M" | "Y")
 }
 
+/// 수집 대상 입구 판정이 거부하면 `not_collected: <사유>`.
+fn not_collected(state: &EngineState, symbol: &str) -> Option<String> {
+    crate::collection_targets::equity_admission(
+        &state.data_root,
+        crate::collection_targets::Market::Us,
+        symbol,
+    )
+    .refusal()
+    .map(|reason| format!("not_collected: {reason}"))
+}
+
 pub(crate) async fn recollect(
     state: &Arc<EngineState>,
     spec: &RecollectSpec,
@@ -1280,6 +1291,11 @@ pub(crate) async fn recollect(
         report.error = Some("ls_unavailable".into());
         return report;
     };
+    // PLAN-v0.3 §2-7: 수집 대상 밖·휴지통 종목은 차트 대조로도 저장소에 재수집하지 않는다.
+    if let Some(reason) = not_collected(state, &spec.symbol) {
+        report.error = Some(reason);
+        return report;
+    }
     let period = spec.period.as_str();
     if is_period_bucket(period) && spec.execution_window.is_none() {
         // coordinator 가 background W/M/Y 에 서명된 주말 창을 요구한다 — 우회하지 않는다.
@@ -2081,6 +2097,11 @@ pub(crate) async fn weekend_tick(
         isolate_weekend(state, key, now, "uc3_reconcile_gave_up: ls_unavailable");
         return WeekendTick::Done;
     };
+    // 큐에 들어간 뒤 수집 대상에서 빠졌으면 재시도 소진이 아니라 그 사유로 닫는다.
+    if let Some(reason) = not_collected(state, &key.symbol) {
+        isolate_weekend(state, key, now, &format!("uc3_reconcile_{reason}"));
+        return WeekendTick::Done;
+    }
     let capability = ls.weekend_transport_capability().await;
     let admission = match crate::weekend_period_queue::admit_existing_at(
         &state.data_root,
@@ -2338,6 +2359,11 @@ pub(crate) fn dispatch(state: &Arc<EngineState>, obs: Observation) {
 pub(crate) async fn observe_now(state: Arc<EngineState>, obs: Observation) -> Report {
     let mut report = Report::default();
     let root = state.data_root.clone();
+    // PLAN-v0.3 §2-7: 수집 대상 밖·휴지통 종목은 대조·재수집하지 않는다(사유를 남기고 건너뜀).
+    if let Some(reason) = not_collected(&state, &obs.symbol) {
+        report.skipped = Some(reason);
+        return report;
+    }
     let Some(period) = crate::us_candle_store::backing_period(&root, &obs.symbol, &obs.timeframe)
     else {
         report.skipped = Some("no_backing_period".into());
