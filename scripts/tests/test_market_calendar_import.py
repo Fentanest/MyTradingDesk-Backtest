@@ -223,12 +223,13 @@ class ImportTest(unittest.TestCase):
         month = {(p["timeframe"], p["period"]): p for p in report["period_diffs"]}[("M", "202601")]
         # Future January dates do not hide the missing session end of the last open date so far.
         self.assertEqual((month["prod_now"], month["ext_now"]), ("unavailable:settlement_unverified", "forming:20260102"))
-        # A date-only "closed" is not returned before session end + settlement lag (15:30 + 40m).
+        # A date-only "closed" is not returned before session end + settlement lag (15:30 + 4h40m = 20:10).
         days = [("20260101", "closed"), ("20260102", "open")]
         close_of = {"20260102": 15 * 3600 + 30 * 60}.get
         lag = m.SETTLE["krx"] - self.contracts.kr_close["krx"]
-        self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, 16, 0, tzinfo=m.KST), close_of, lag), "forming:20260102")
-        self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, 16, 10, tzinfo=m.KST), close_of, lag), "closed:20260102")
+        for hh, mm in ((16, 0), (16, 10), (20, 9)):
+            self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, hh, mm, tzinfo=m.KST), close_of, lag), "forming:20260102")
+        self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, 20, 10, tzinfo=m.KST), close_of, lag), "closed:20260102")
 
 class ReaderVectorTest(unittest.TestCase):
     def test_shared_reader_vectors_match_python_converter(self):

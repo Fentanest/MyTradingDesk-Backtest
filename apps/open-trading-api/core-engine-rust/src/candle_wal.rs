@@ -1969,12 +1969,25 @@ mod tests {
             MergeMode::KisAfterLegacy,
         )
         .unwrap();
+        // 17:00 KST is inside the KRX after-market (16:00~20:00): still forming
+        // since the 2026-10-22 decision (KRX D includes the after-market).
+        let after_market = proof_rows_at(
+            &root,
+            &path,
+            "kis",
+            &[candle(DAY, 105.)],
+            "2026-09-01T08:00:00Z",
+        );
+        assert_eq!(
+            kis_row_finality(&root, "krx", "D", &after_market[0]).unwrap(),
+            Some(false)
+        );
         let confirmed = proof_rows_at(
             &root,
             &path,
             "kis",
             &[candle(DAY, 110.)],
-            "2026-09-01T08:00:00Z", // 17:00 KST, after settlement.
+            "2026-09-01T11:10:00Z", // 20:10 KST, after settlement.
         );
         assert_eq!(
             kis_row_finality(&root, "krx", "D", &confirmed[0]).unwrap(),

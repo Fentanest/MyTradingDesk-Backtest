@@ -14,7 +14,7 @@ P8-U10-PREP / 기준 `6ea4a230` / 2026-10-14 / Codx.
 
 ## 실행 전 고정할 입력
 
-1. 별도 승인된 코드 배포·공식 명세/달력 준비를 확인한다. 16:10·20:30·05:00 KST 자동 갱신에 앞서 drain한다. 일정 사이에 작업이 끝날 것이라는 가정만으로 실행하지 않는다. drain latch가 다음 자동 기동도 차단한다.
+1. 별도 승인된 코드 배포·공식 명세/달력 준비를 확인한다. 20:10·20:30·05:00 KST 자동 갱신에 앞서 drain한다(국장 KRX 갱신은 2026-10-22 부터 16:10→20:10). 일정 사이에 작업이 끝날 것이라는 가정만으로 실행하지 않는다. drain latch가 다음 자동 기동도 차단한다.
 2. 원본 파일 목록·SHA256·원천별 행 수·첫 날짜·마지막 확정 날짜·카탈로그 밖/제외 목록을 새로 만든다. 기존 조사 수치는 움직이는 writer 아래의 과거 스냅샷이다. 각 U30 좌표의 재확보 가능성/미지원 처분은 운영 담당이 확인한다. 특히 옛 코드와 NXT 편출 코드가 현재 카탈로그 재수집에서 자동 복원된다고 가정하지 않는다.
 3. 아래 drain 완료 후 **복구용 전체 일관 스냅샷**을 먼저 확보한다. 형식·지수 지원 시험은 1~2좌표를 명시한 별도 입력으로 진행한다. trial 성공을 전체 완료로 확대하지 않는다.
 4. 최과거 날짜와 target은 승인된 UTC 날짜 라벨(YYYYMMDD)로 고정한다. 지수/주식 모두 현재 형성 D를 넣지 않는다. U30은 좌표별 start/target을 입력에 함께 고정하며 W는 월요일, M은 1일, Y는 1월 1일 라벨을 쓴다. target은 해당 기간의 마지막 개장일 정산까지 끝난 닫힌 기간이어야 한다. 예를 들어 2026-10-14 기준 W=20261005, M=20260901, Y=20250101은 조사 가정이며 운영 달력 확인 없이 확정값으로 쓰지 않는다. 서버는 기존 BoundaryPlan으로 target의 닫힘과 기간 첫날 라벨을 확인하고 형성 중·달력 미확인은 등록을 거부한다. U30 달력/기간 계획 보류가 있으면 reset부터 실행하지 않는다.
@@ -94,7 +94,7 @@ phase 순서:
 3. U30 전체 reset 묶음이 settled인 뒤 `receive`: admission을 resume하고 **입력의 정확한 좌표마다** E-CTL registration을 전송한다. 따라서 카탈로그 밖 좌표도 등록 경로는 생기지만 실제 공급·완료는 별도다. 별도 전체 backfill을 중복 발주하지 않는다. 등록 응답(duplicate 포함)은 요청 ID 기록이며 coverage 완료가 아니다. 이 phase는 등록 발주까지만 담당한다.
 4. `resume`: 수집기 latch를 여는 독립 동작이다. 정상 완료 뒤에는 applied/settled 수를 GET으로 별도 확인한다. 취소/실패로 run이 없거나 미완료여도 아래 중단 탈출 절차로 resume할 수 있으며, 이것을 U10/U30 성공으로 표시하지 않는다. E-CTL pending wake가 재개된다. 원래 paused 상태였던 개별 E-CTL 요청을 임의로 resume하지 않는다. 인증된 collector 재개는 gateway `POST /api/system/ops/candle-ingestion/collectors/resume`이며 위 실행기의 운영자 Bearer·challenge 경로로 호출한다. 이것이 updater/backfill을 시작하지는 않는다.
 
-   **기본은 수집기 resume 뒤 자동 일정으로 따라잡기를 기다리는 절차다.** 원문 기본 시각은 KST **KRX 16:10·NXT 20:30**, 미장은 **ET 16:00(KST 05:00 EDT / 06:00 EST)**다. 실제 활성 venue·일정 설정과 달력/수집 안전창을 확인한다(`candle_store.rs::venue_update_time`, `spawn_daily_updater`, `us_candle_store.rs`, `docker-compose.yml`). 자동 시각 대기는 실행 중이 아니며, 이미 지나간 자동 발화나 latch 해제만으로 따라잡기 완료를 보장하지 않는다. 실제 상태 GET·최신 진행 시각·기간별 증가량으로 시작과 완료를 확인한다.
+   **기본은 수집기 resume 뒤 자동 일정으로 따라잡기를 기다리는 절차다.** 원문 기본 시각은 KST **KRX 20:10·NXT 20:30**(KRX 는 2026-10-22 부터 애프터 종료 뒤 20:10, 코어가 이보다 이른 설정을 20:10 으로 올림), 미장은 **ET 16:00(KST 05:00 EDT / 06:00 EST)**다. 실제 활성 venue·일정 설정과 달력/수집 안전창을 확인한다(`candle_store.rs::venue_update_time`, `spawn_daily_updater`, `us_candle_store.rs`, `docker-compose.yml`). 자동 시각 대기는 실행 중이 아니며, 이미 지나간 자동 발화나 latch 해제만으로 따라잡기 완료를 보장하지 않는다. 실제 상태 GET·최신 진행 시각·기간별 증가량으로 시작과 완료를 확인한다.
 
    **즉시 따라잡기가 필요하면 운영 담당이 기존 사설 경계(core 컨테이너 네트워크) 안에서만, 인증 진입점 마련 전까지 총괄 승인 하에** `POST http://core-engine:2998/api/candles/update` 또는 `POST http://core-engine:2998/api/candles/backfill/start`를 사용한다. 사전 기록한 venue/period/throttle 인자와 backfill `force=false`를 유지하고 완료 키/페이지 예산을 초기화하지 않는다. U30 receive와 전체 backfill을 중복 발주하지 않는다. 확인 URL은 같은 경계의 `GET http://core-engine:2998/api/candles/update/status`, `GET http://core-engine:2998/api/candles/backfill/status`다. 이 core URL은 인증된 운영 진입점이 아니다. 총괄 확인상 별도 인증 재개 진입점은 없으며 이번 작업에서 새로 만들지 않는다. 인증 없는 `/api/engine/*` 경로를 운영 재개에 사용하지 않는다.
 5. 수신 후 run별 GET `unreceived_count=0`, KIS 출처/기간 첫날 라벨/닫힌 버킷/깊이/달력·원장 증거, D 새 basis_mismatch 재발 여부를 확인한다. 실패/무자료/미지원은 따로 판정한다. U30 receiving=0은 이 추가 출고 검사를 대신하지 않는다.

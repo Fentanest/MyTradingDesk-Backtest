@@ -2131,6 +2131,60 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // 2026-10-22 decision 3: US index weeks (t3518 jgbn=1) follow the 9/28 equity rule
+    // and reach the signed transport on a weekday without a weekend window. Before the
+    // fix the core refused the request before sending ("requires signed execution window").
+    #[tokio::test]
+    async fn index_us_weekly_reaches_transport_on_a_weekday_without_window() {
+        let root = std::env::temp_dir().join(format!("idxus-weekly-{}", std::process::id()));
+        let root = root.to_str().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let requests = seen.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                requests.lock().unwrap().push(request.clone());
+                axum::Json(json!({"request_id":request["request_id"],"tr":"t3518","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","t3518OutBlock":{"cts_date":"","cts_time":""},"t3518OutBlock1":[]},"sent_at":"2026-10-21T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
+                "http://{address}"
+            ))),
+            candle_ingestion: std::sync::Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        };
+        let mut request = incremental_index_request();
+        request.key.timeframe = "W".into();
+        let _ = fetch(&state, &request).await;
+        let wire = seen.lock().unwrap().clone();
+        assert_eq!(wire.len(), 1, "t3518 W must reach the coordinator: {wire:?}");
+        assert_eq!(wire[0]["tr"], "t3518");
+        assert_eq!(wire[0]["body"]["t3518InBlock"]["jgbn"], "1");
+        assert!(wire[0]["execution_window"].is_null());
+        assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(root)
+            .unwrap()
+            .snapshot()
+            .is_empty());
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn fetched_seed(timestamps: &[i64]) -> FetchedSeed {
         FetchedSeed {
             rows: timestamps

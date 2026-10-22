@@ -33,8 +33,9 @@ CODE_MAP = {("nxt", "after"): "after_execution"}
 US_ZONE, KR_ZONE = "America/New_York", "Asia/Seoul"
 KST = dt.timezone(dt.timedelta(hours=9))
 # Daily settlement times (candle_store::venue_settle_hhmm); compose defaults
-# CANDLE_UPDATE_AT_KRX 16:10 / CANDLE_UPDATE_AT_NXT 20:30.
-SETTLE = {"krx": 16 * 3600 + 10 * 60, "nxt": 20 * 3600 + 30 * 60}
+# CANDLE_UPDATE_AT_KRX 20:10 (after the KRX 16:00~20:00 after-market, KR_DAILY_SETTLE_FLOOR)
+# / CANDLE_UPDATE_AT_NXT 20:30.
+SETTLE = {"krx": 20 * 3600 + 10 * 60, "nxt": 20 * 3600 + 30 * 60}
 # Plan v0.3 §3 approved supplement for a 13:00 ET early close (after 13:00~17:00 ET).
 EARLY_CLOSE, EARLY_CLOSE_AFTER = 13 * 3600, (13 * 3600, 17 * 3600)
 

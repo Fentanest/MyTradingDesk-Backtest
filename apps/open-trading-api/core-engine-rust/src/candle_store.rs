@@ -2453,7 +2453,7 @@ pub fn until_next_venue_open(venue: &str, now_kst: chrono::NaiveDateTime) -> std
 ///
 /// 판정 순서:
 /// 1. 스토어의 마지막 봉이 **오늘 버킷**에 있고 그 봉이 이미 확정이면 → 필요 없음.
-///    (예: 17:00 KST 의 krx 일봉 — 16:10 갱신기가 오늘 확정봉을 이미 넣었다.
+///    (예: 21:00 KST 의 krx 일봉 — 20:10 갱신기가 오늘 확정봉을 이미 넣었다.
 ///    주말에 보는 금요일 주봉도 여기서 걸린다.)
 /// 2. `D` 버킷은 **오늘 하루** 자체다. 오늘이 주말이거나 아직 그 축의 첫 체결 시각
 ///    전이면 오늘 봉이 존재할 수 없다 → 필요 없음.
@@ -2495,7 +2495,7 @@ pub fn daily_live_leg_needed(
 /// 같은 취지이고, 분봉은 버킷이 항상 "오늘"이라 판정이 더 단순하다.
 ///
 /// 1. 스토어 마지막 봉의 KST 날짜가 **오늘**이고 그 축의 정산 시각이 지났으면 →
-///    스토어가 이미 오늘을 덮었다(krx 16:10 / nxt·unified 20:30 갱신기). 필요 없음.
+///    스토어가 이미 오늘을 덮었다(krx 20:10 / nxt·unified 20:30 갱신기). 필요 없음.
 /// 2. 오늘이 주말이거나 그 축의 첫 체결 시각 전이면 오늘 봉이 존재할 수 없다 → 필요 없음.
 /// 3. 그 밖 → 필요함.
 pub fn minute_live_leg_needed(
@@ -5630,7 +5630,10 @@ pub fn bucket_final_trading_day(date: NaiveDate, period: &str) -> NaiveDate {
 ///
 /// `unified`는 KRX/NXT 중 **늦은 쪽**이다 — 통합봉은 NXT 애프터마켓(~20:00)까지 끝나야
 /// 그날 값이 더 이상 변하지 않는다. `venue_update_time("unified")`는 `_` 분기로 떨어져
-/// KRX 16:10을 주므로 그대로 쓰면 16:10~20:30 사이 통합봉을 확정으로 오판한다.
+/// KRX 시각(20:10)을 주므로 그대로 쓰면 20:10~20:30 사이 통합봉을 확정으로 오판한다.
+///
+/// KRX 일봉은 애프터마켓(16:00~20:00)을 포함한다(U-KH5, 2026-10-22 사용자 재확인).
+/// 그래서 KRX 도 [`KR_DAILY_SETTLE_FLOOR`](20:10) 전에는 그날 봉이 형성 중이다.
 pub fn venue_settle_hhmm(venue: &str) -> (u32, u32) {
     let v = normalize_venue(venue);
     if v == "unified" {
@@ -5693,16 +5696,33 @@ fn scheduled_periods() -> Vec<String> {
     periods
 }
 
-/// Parse "HH:MM" (KST) → (hour, minute), defaulting to 16:10 on any malformed input.
+/// 국장 일봉 확정·저장 하한(KST). 2026-09-14 KRX 애프터마켓(16:00~20:00) 시행 뒤 KRX
+/// 일봉은 애프터를 포함하고(U-KH5, 2026-10-22 사용자 재확인 — 「16:10 확정은 결함」),
+/// NXT 애프터도 20:00 에 끝난다. 어느 국장 venue 도 이 시각 전에는 그날 봉을 확정·저장하지
+/// 않는다. 옛 설정(`.env.example` 에 있던 `CANDLE_UPDATE_AT_KRX=16:10` 등)이 남아 있어도
+/// [`venue_update_time`] 이 이 시각으로 올려 쓴다.
+pub const KR_DAILY_SETTLE_FLOOR: (u32, u32) = (20, 10);
+
+/// Parse "HH:MM" (KST) → (hour, minute), defaulting to 20:10 on any malformed input.
 fn parse_hhmm(s: &str) -> (u32, u32) {
-    crate::backfill_util::parse_hhmm_or(s, (16, 10))
+    crate::backfill_util::parse_hhmm_or(s, KR_DAILY_SETTLE_FLOOR)
 }
 
-/// Per-venue daily update time (KST "HH:MM"). `CANDLE_UPDATE_AT_{VENUE}` wins;
-/// otherwise krx falls back to `CANDLE_UPDATE_AT` (default 16:10, after the KRX
-/// 15:30 close) and nxt defaults to 20:30 (after the NXT 애프터마켓 ~20:00 close —
-/// NXT bars settle later than KRX, so each venue is filled at its own time).
+/// Per-venue daily update time (KST "HH:MM"), never earlier than
+/// [`KR_DAILY_SETTLE_FLOOR`]. `CANDLE_UPDATE_AT_{VENUE}` wins; otherwise krx falls
+/// back to `CANDLE_UPDATE_AT` (default 20:10, after the KRX 애프터마켓 20:00 close)
+/// and nxt defaults to 20:30 (after the NXT 애프터마켓 ~20:00 close).
 pub fn venue_update_time(venue: &str) -> String {
+    let configured = configured_venue_update_time(venue);
+    if parse_hhmm(&configured) < KR_DAILY_SETTLE_FLOOR {
+        let (h, m) = KR_DAILY_SETTLE_FLOOR;
+        return format!("{h:02}:{m:02}");
+    }
+    configured
+}
+
+/// The raw configured value (env or default) before the [`KR_DAILY_SETTLE_FLOOR`] clamp.
+fn configured_venue_update_time(venue: &str) -> String {
     let v = normalize_venue(venue);
     let key = format!("CANDLE_UPDATE_AT_{}", v.to_uppercase());
     if let Ok(t) = std::env::var(&key) {
@@ -5717,13 +5737,13 @@ pub fn venue_update_time(venue: &str) -> String {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "16:10".to_string()),
+            .unwrap_or_else(|| "20:10".to_string()),
     }
 }
 
 /// Daily scheduler: each venue runs its own incremental update once a day at its own
-/// time (KRX after the 15:30 close, NXT after its ~20:00 애프터마켓 close), so KRX and
-/// NXT bars are filled independently. Spawns one loop per venue in
+/// time (KRX 20:10 after its 16:00~20:00 애프터마켓, NXT after its ~20:00 애프터마켓
+/// close), so KRX and NXT bars are filled independently. Spawns one loop per venue in
 /// `CANDLE_UPDATE_VENUES`. Disabled when `CANDLE_UPDATE_ENABLED=false`.
 pub fn spawn_daily_updater(state: Arc<EngineState>) {
     let enabled = std::env::var("CANDLE_UPDATE_ENABLED")
@@ -5744,7 +5764,15 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
     let retry_venues =
         std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_VENUES").unwrap_or_else(|_| "krx".into());
     for venue in default_update_venues() {
-        let (hh, mm) = parse_hhmm(&venue_update_time(&venue));
+        let configured = configured_venue_update_time(&venue);
+        let effective = venue_update_time(&venue);
+        if configured != effective {
+            tracing::warn!(
+                "candle update time for {venue} is configured as {configured}, before the \
+                 Korean after-market settlement; using {effective} instead"
+            );
+        }
+        let (hh, mm) = parse_hhmm(&effective);
         if retry_venues.split(',').any(|item| item.trim() == venue) {
             let retry_state = state.clone();
             let retry_venue = venue.clone();
@@ -5948,7 +5976,8 @@ mod update_checkpoint_tests {
         // Operational C1 state: D through 2026-09-04 was collected, so the H4 ②
         // catch-up does not mix into this same-day KR-2 chain (CAL-0c).
         seed_daily_settled(&root, "krx", "2026-09-04");
-        let now = fixture::now();
+        // The KRX D update runs after the 20:10 KST settlement (KRX after-market).
+        let now = fixture::now() + chrono::Duration::hours(4);
         let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
         let mut blocked = FixtureExecutor::default();
         let first = run_update_with_executor(
@@ -5975,7 +6004,7 @@ mod update_checkpoint_tests {
             now.with_timezone(&crate::util::kst_offset()).naive_local(),
             CalendarRetryWindow {
                 venue: "krx",
-                start: (16, 10),
+                start: KR_DAILY_SETTLE_FLOOR,
                 until: (23, 30),
                 max_attempts: 12,
                 gate_free: true
@@ -6658,7 +6687,7 @@ mod update_checkpoint_tests {
                 .naive_local(),
             CalendarRetryWindow {
                 venue: "krx",
-                start: (16, 10),
+                start: KR_DAILY_SETTLE_FLOOR,
                 until: (23, 30),
                 max_attempts: 12,
                 gate_free: true
@@ -6696,7 +6725,7 @@ mod update_checkpoint_tests {
         let mut marker = load_calendar_retry(&root).unwrap();
         let window = CalendarRetryWindow {
             venue: "krx",
-            start: (16, 10),
+            start: KR_DAILY_SETTLE_FLOOR,
             until: (23, 30),
             max_attempts: 12,
             gate_free: true,
@@ -6819,11 +6848,11 @@ mod update_checkpoint_tests {
         std::fs::write(
             Path::new(&root).join("shared/market-calendar/market-ledger.json"),
             serde_json::to_vec(&serde_json::json!({
-                "schema_version":2, "generated_at":"2026-09-15T07:21:00Z", "entries":entries
+                "schema_version":2, "generated_at":"2026-09-15T11:21:00Z", "entries":entries
             })).unwrap(),
         ).unwrap();
         let provider = provider(&root, rows).await;
-        let now = DateTime::parse_from_rfc3339("2026-09-15T16:21:00+09:00")
+        let now = DateTime::parse_from_rfc3339("2026-09-15T20:21:00+09:00")
             .unwrap().with_timezone(&Utc);
         collect_kis_fixture_at(&provider.state, "krx", "000001", "D",
             "2026-09-15", false, None, now, None).await.unwrap();
@@ -6872,7 +6901,7 @@ mod update_checkpoint_tests {
         .unwrap();
         set_calendar_state(&root, &prior_compact, "unverified");
         let plan_now = crate::util::kst_offset()
-            .from_local_datetime(&target.and_hms_opt(16, 21, 0).unwrap())
+            .from_local_datetime(&target.and_hms_opt(20, 21, 0).unwrap())
             .single()
             .unwrap()
             .with_timezone(&Utc);
@@ -8245,16 +8274,29 @@ mod live_leg_tests {
     }
 
     /// 스토어가 오늘 확정봉을 이미 갖고 있으면 LS 를 부르지 않는다.
-    /// krx 정산 16:10 / unified 정산 20:30(= NXT 애프터 종료 후) 기준이 갈린다.
+    /// krx 정산 20:10(KRX 애프터 종료 후) / unified 정산 20:30(= NXT 애프터 종료 후).
     #[test]
     fn daily_live_leg_is_skipped_once_the_store_holds_today_settled() {
         let today = Some(day_ts(2026, 8, 17));
-        // krx 17:00 — 16:10 갱신기가 이미 오늘 확정봉을 넣었다.
-        assert!(!daily_live_leg_needed(
+        // krx 17:00 — KRX 애프터마켓(16:00~20:00) 중이라 오늘 봉은 형성 중 → 부른다.
+        assert!(daily_live_leg_needed(
             today,
             "D",
             "krx",
             kst(2026, 8, 17, 17, 0)
+        ));
+        // 경계: 20:09 는 아직 형성 중, 20:10 부터 확정(갱신기가 오늘 확정봉을 넣는 시각).
+        assert!(daily_live_leg_needed(
+            today,
+            "D",
+            "krx",
+            kst(2026, 8, 17, 20, 9)
+        ));
+        assert!(!daily_live_leg_needed(
+            today,
+            "D",
+            "krx",
+            kst(2026, 8, 17, 20, 10)
         ));
         // 같은 시각 unified 는 NXT 애프터(~20:00)가 남아 아직 미확정 → 부른다.
         assert!(daily_live_leg_needed(
@@ -8321,14 +8363,20 @@ mod live_leg_tests {
         )); // 장중
     }
 
-    /// 마감 후 스토어가 오늘을 덮으면(krx 16:10 / nxt·unified 20:30 갱신기) LS 를 끊는다.
+    /// 마감 후 스토어가 오늘을 덮으면(krx 20:10 / nxt·unified 20:30 갱신기) LS 를 끊는다.
     #[test]
     fn minute_live_leg_is_skipped_once_the_store_covers_today() {
         let today_close = Some(minute_ts(2026, 8, 17, 15, 30));
-        assert!(!minute_live_leg_needed(
+        // krx 17:00 은 KRX 애프터 중 — 아직 부른다.
+        assert!(minute_live_leg_needed(
             today_close,
             "krx",
             kst(2026, 8, 17, 17, 0)
+        ));
+        assert!(!minute_live_leg_needed(
+            today_close,
+            "krx",
+            kst(2026, 8, 17, 20, 10)
         ));
         // unified 는 20:30 정산 전이라 아직 부른다(NXT 애프터가 돌고 있다).
         assert!(minute_live_leg_needed(
@@ -8340,7 +8388,7 @@ mod live_leg_tests {
         assert!(minute_live_leg_needed(
             Some(minute_ts(2026, 8, 14, 15, 30)),
             "krx",
-            kst(2026, 8, 17, 17, 0)
+            kst(2026, 8, 17, 21, 0)
         ));
     }
 
@@ -8353,7 +8401,10 @@ mod live_leg_tests {
         // 장중에는 세션이 열려 있다고 답해야 짧은 TTL 이 걸린다.
         assert!(venue_live_window_open("unified", kst(2026, 8, 17, 10, 0)));
         assert!(!venue_live_window_open("unified", kst(2026, 8, 15, 10, 0)));
-        assert!(!venue_live_window_open("krx", kst(2026, 8, 17, 17, 0)));
+        // KRX 애프터(16:00~20:00) 뒤 정산 20:10 까지 오늘 봉이 변할 수 있다.
+        assert!(venue_live_window_open("krx", kst(2026, 8, 17, 17, 0)));
+        assert!(venue_live_window_open("krx", kst(2026, 8, 17, 20, 9)));
+        assert!(!venue_live_window_open("krx", kst(2026, 8, 17, 20, 10)));
     }
 }
 
@@ -9136,8 +9187,50 @@ mod tests {
     fn parse_hhmm_defaults_on_garbage() {
         assert_eq!(parse_hhmm("20:30"), (20, 30));
         assert_eq!(parse_hhmm("09:05"), (9, 5));
-        assert_eq!(parse_hhmm("bad"), (16, 10));
-        assert_eq!(parse_hhmm("99:99"), (16, 10));
+        assert_eq!(parse_hhmm("bad"), (20, 10));
+        assert_eq!(parse_hhmm("99:99"), (20, 10));
+    }
+
+    /// 반례: `.env.example` 에 있던 옛 `CANDLE_UPDATE_AT(_KRX)=16:10` 이 남은 설치.
+    /// KRX 일봉은 애프터 포함이라 16:10 갱신·확정은 결함 — 코어가 20:10 으로 올린다.
+    /// 환경변수는 자식 프로세스에서만 바꾼다(병렬 시험과 격리).
+    #[test]
+    fn stale_early_kr_update_time_is_raised_to_after_market_settlement() {
+        if std::env::var("KR_SETTLE_FLOOR_FIXTURE").is_err() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "candle_store::tests::stale_early_kr_update_time_is_raised_to_after_market_settlement",
+                    "--nocapture",
+                ])
+                .env("KR_SETTLE_FLOOR_FIXTURE", "1")
+                .env("CANDLE_UPDATE_AT", "16:10")
+                .env("CANDLE_UPDATE_AT_KRX", "16:10")
+                .env("CANDLE_UPDATE_AT_NXT", "20:30")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert_eq!(configured_venue_update_time("krx"), "16:10");
+        assert_eq!(venue_update_time("krx"), "20:10");
+        assert_eq!(venue_settle_hhmm("krx"), (20, 10));
+        assert_eq!(venue_settle_hhmm("nxt"), (20, 30));
+        assert_eq!(venue_settle_hhmm("unified"), (20, 30));
+        let day = NaiveDate::from_ymd_opt(2026, 9, 14).unwrap();
+        let ts = day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        for (h, m, unsettled) in [(16, 9, true), (16, 11, true), (20, 9, true), (20, 11, false)] {
+            assert_eq!(
+                is_unsettled_daily_bar(ts, "D", "krx", day.and_hms_opt(h, m, 0).unwrap()),
+                unsettled,
+                "{h:02}:{m:02}"
+            );
+        }
     }
 
     #[test]
