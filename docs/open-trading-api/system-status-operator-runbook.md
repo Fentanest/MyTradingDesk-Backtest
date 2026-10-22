@@ -71,7 +71,7 @@ NXT archiver는 `/app/data/diagnostics/nxt-archiver/status.json`을 원자 교�
 
 ## 국장 일봉 달력 확정 대기·재시도·경보 (2026-09-24 KR 복구 계획, KR-1~KR-6)
 
-국장 일봉 갱신기(16:10 KST)는 오늘 `krx` 달력 항목이 `ConfirmedOpen/Closed` 일 때만 D 를 due 로 본다. 확정 근거는 LS 지수 001·101·301 D 의 3중 교집합이며, 9/5~9/23 은 지수 요청이 없어 확정이 멈췄다(원인은 `docs/jobs/todo/kr-daily-recovery-plan-20260924.md` §0). 복구 뒤 동작:
+국장 일봉 갱신기(20:10 KST — 2026-10-22 부터 KRX 애프터 종료 뒤, 이전 16:10)는 오늘 `krx` 달력 항목이 `ConfirmedOpen/Closed` 일 때만 D 를 due 로 본다. 확정 근거는 LS 지수 001·101·301 D 의 3중 교집합이며, 9/5~9/23 은 지수 요청이 없어 확정이 멈췄다(원인은 `docs/jobs/todo/kr-daily-recovery-plan-20260924.md` §0). 복구 뒤 동작:
 
 - **16:12 KST 달력 증거 등록**(KR-1): 코어가 지수 3종 D 를 소비자 없이 매일 등록하고 16:20 승격에서 t1511 로 확정한다. 로그 `calendar evidence index series registered: 3` → `candle ingestion index D finalized: symbol=001/101/301`. 마커 `index_kr_calendar_evidence_v1`(하루 1회). 시각은 `CANDLE_INDEX_CALENDAR_EVIDENCE_AT`(기본 16:12, 16:20 이상이면 16:12 로 되돌림).
 - **확정 가드**(KR-1b/1c/1d): 커밋된 CSV 에 요청 날짜 행이 있을 때만 t1511 을 호출한다(휴장일 스킵 로그 `represented row absent, finalization skipped`). 실행일 ≠ 요청 날짜면 `finalization_stale` 로 보류(상태 API 에 노출)하고 전일 행을 덮지 않는다. 16:20 이후 늦게 완료된 요청은 그 시점에 확정 재큐된다.

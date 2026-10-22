@@ -89,7 +89,7 @@
     "terminal_unattainable": "failed:error_class=coverage_unattainable,resumable=false",
     "transport": "ls-coordinator ingestion principal/lane/TR allowlist",
     "schedules": {
-      "equity_kr": "16:10 Asia/Seoul",
+      "equity_kr": "20:10 Asia/Seoul",
       "index_kr": "16:20 Asia/Seoul",
       "derivative_kr": "16:30 Asia/Seoul",
       "bond_security": "17:00 Asia/Seoul",

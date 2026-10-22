@@ -17,7 +17,7 @@ Sol에게 실제 배포 권한이 없으면 이미 승인된 배포 범위 안�
 
 ## 출고와 수집기·재결속 순서 (2026-10-20 추가)
 
-판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 05:00·국장 16:10/20:30 정기 갱신이 모두 멈춘다.
+판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 05:00·국장 20:10/20:30 정기 갱신이 모두 멈춘다(국장 KRX 는 2026-10-22 부터 20:10).
 
 ## 정본 실행 경로
 
