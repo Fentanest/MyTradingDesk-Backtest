@@ -179,21 +179,6 @@ def test_frontend_hex_colors_live_in_shared_design_tokens():
 
     assert offenders == []
 
-def test_global_nav_rail_keeps_the_navigate_after_pop_hook():
-    nav = (
-        ROOT
-        / "apps"
-        / "open-trading-api"
-        / "frontend-shared"
-        / "src"
-        / "nav"
-        / "GlobalNavRail.tsx"
-    ).read_text(encoding="utf-8")
-
-    assert "if (onNavigate) onNavigate(navigate)" in nav
-    assert "window.location.assign(href)" in nav
-    assert "onNavigate?: (navigate: () => void) => void" in nav
-
 def test_strategy_builder_tree_is_removed_and_candle_backtester_is_the_only_ui():
     # BT-P3: the unreleased strategy-builder UI (user decision 9) is deleted.
     # This single absence check replaces the per-route/per-file absence checks

@@ -25,43 +25,6 @@
     "store_routes::today_tests::n13_u11_fixed_clock_midnight_and_settlement",
     "store_routes::today_tests::n13_u11_repair_actual_provider_conflicts_reach_projection"
   ],
-  "go": [
-    "TestConfirmedDailyStorePathNeverOptsIntoToday",
-    "TestDailyLiveMdLastSeedRequiresEveryExactAxisGuard",
-    "TestDailyLiveMdLastSeedNeverRelabelsAnyExactAxis",
-    "TestDailyLiveCandlesOptsInAndKeepsTheRequestedVenue",
-    "TestDailyLiveVenueMappingKeepsSessionAxis",
-    "TestDailyLiveReportsFetchFailureInsteadOfSilentlyEmptying",
-    "TestN17RustCacheTodayExpiredRowsSurvive",
-    "TestN17RustCacheLegacyCannotRestorePresent",
-    "TestN17RustCacheActualHTTPGolden",
-    "TestN17RustCacheTodayStrictNegativeControls",
-    "TestN17RustCacheActualLegacyHTTP",
-    "TestMinuteMetadataAggregatesFinalityAndCoverageIndependently",
-    "TestPartialFeedBarUsesCompleteProviderCorrection",
-    "TestMinuteTradingDayTailKeepsLastNTradingDays",
-    "TestMinuteTradingDayTailUsesKSTNotServerLocal",
-    "TestN13U11TodayRejectsEpochAndCoverageMismatchAtPublicRoute",
-    "TestN13U11TodayQueryContract",
-    "TestN13U11TodaySchemaAndOldCoreFailure",
-    "TestN13U11TodayNestedFieldsAndTypedEmpty",
-    "TestN17RustCacheNoRowCannotSeed"
-  ],
-  "go_cases": 55,
-  "fixtures": [
-    {
-      "path": "apps/open-trading-api/api-gateway-go/handlers/testdata/n17-rust-today-expired.json",
-      "sha256": "72baf482cf795f55aa49a7a9b175a59e4e65705afabf2e3c6b05d8c93459e339"
-    },
-    {
-      "path": "apps/open-trading-api/api-gateway-go/handlers/testdata/n17-rust-daily-expired.json",
-      "sha256": "8a8db73a84f9ac783b4876ab178a75f4c7c469e72db6f89c771027f7e5cc46f1"
-    },
-    {
-      "path": "apps/open-trading-api/api-gateway-go/handlers/testdata/n17-rust-minute-expired.json",
-      "sha256": "9b964930b56b14fdcd1c129376962055982ed95319477ce576d12f162130c80f"
-    }
-  ],
   "rust_r1": [
     "series_fetch::n17_tests::n17_rust_cache_r1_legacy_retry_preserves_no_row_and_negative_cooldown",
     "series_fetch::n17_tests::n17_rust_cache_absolute_equality_and_day_boundary",

@@ -1,11 +1,8 @@
-"""Track F global navigation registry, rail, and shell integration contracts.
+"""Candle backtester shell layout and operator-panel token boundary contracts.
 
-The source registry is the page-listing authority and the two generated mirrors
-must remain byte-identical. A fixed overlay and data-hook subscription were
-rejected because they would overlap mobile order controls and join the desk's
-high-frequency render path. N13 stage3 keeps portfolio page reads tokenless
-and automatic; manual capture authentication remains an API-only boundary.
-Requiring its removed confirmation/token controls on the page is rejected.
+The WTS shared navigation rail/registry was removed (no runtime consumer in the
+candle project); only the shell's own layout frame and the operator panel's
+token-storage boundary remain checked here.
 """
 
 from pathlib import Path
@@ -17,93 +14,18 @@ SHARED = OPEN_API / "frontend-shared" / "src"
 BACKTESTER = OPEN_API / "backtester" / "frontend" / "src"
 
 
-EXPECTED_PAGES = {
-    "market-indices": "/trading/markets/indices",
-    "market-candle-store": "/trading/markets/candle-store",
-    "system-status": "/trading/system/status",
-    "settings": "/trading/settings",
-    "backtest": "/backtest/backtest",
-}
-
-
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def test_global_navigation_registry_lists_every_top_level_page_once():
-    source = _read(SHARED / "nav" / "services.ts")
-    navigation = source[
-        source.index("export const GLOBAL_NAVIGATION: GlobalNavigationEntry[]") :
-        source.index("export const GLOBAL_NAVIGATION_BY_ID")
-    ]
-
-    assert "export const GLOBAL_NAVIGATION" in source
-    assert "currentGlobalNavigationId" in source
-    for page_id, public_path in EXPECTED_PAGES.items():
-        assert navigation.count(f'id: "{page_id}"') == 1
-        assert navigation.count(f'path: "{public_path}"') == 1
-
-
-def test_global_rail_is_static_and_has_no_market_or_session_data_dependency():
-    source = _read(SHARED / "nav" / "GlobalNavRail.tsx")
-
-    assert "memo(function GlobalNavRail" in source
-    assert "GLOBAL_NAVIGATION.map" in source
-    assert 'data-testid="global-nav-rail"' in source
-    assert 'data-testid="global-nav-content"' in source
-    assert 'node.scrollIntoView({ block: "nearest", inline: "center" })' in source
-    assert "if (onNavigate) onNavigate(navigate)" in source
-    for forbidden in (
-        "useState",
-        "useEffect",
-        "useDesk",
-        "/api/",
-        "session-cache",
-        "EventSource",
-        "WebSocket",
-    ):
-        assert forbidden not in source
-
-
-def test_global_rail_source_is_synced_to_the_backtester_frontend():
-    source = _read(SHARED / "nav" / "GlobalNavRail.tsx")
-    generated = _read(
-        BACKTESTER / "generated" / "frontend-shared" / "nav" / "GlobalNavRail.tsx"
-    )
-    assert generated == source
-
-
-def test_candle_backtester_does_not_mount_the_shared_navigation_frame():
-    # SPLIT-P5G §10: 존재하는 캔들 프로젝트 셸은 WTS 공용 탐색 틀을 붙이지 않는다.
-    backtester = _read(BACKTESTER / "components" / "layout" / "BacktesterShell.tsx")
-    assert "GlobalNavFrame" not in backtester
-    assert "@/generated/frontend-shared/nav/GlobalNavRail" not in backtester
-
-
-def test_candle_store_and_system_status_stay_in_the_shared_navigation_registry():
-    registry = _read(SHARED / "nav" / "services.ts")
-
-    assert 'appPath: "/markets/candle-store"' in registry
-    assert 'appPath: "/system/status"' in registry
-
-
-def test_generated_manifest_tracks_the_new_shared_mirrors_exactly():
-    drift = _read(ROOT / "scripts" / "check-generated-drift.py")
-    expected = (
-        "apps/open-trading-api/"
-        "backtester/frontend/src/generated/frontend-shared/nav/GlobalNavRail.tsx"
-    )
-    assert expected in drift
-
-
-def test_global_rail_uses_flow_layout_at_both_responsive_modes():
+def test_shell_frame_uses_flow_layout():
     css = _read(SHARED / "design" / "primitives.css")
+    shell = _read(BACKTESTER / "components" / "layout" / "BacktesterShell.tsx")
 
-    assert ".ds-global-frame" in css
-    assert "display: flex" in css
-    assert ".ds-global-content" in css
-    assert "flex-direction: column" in css
-    assert "position: fixed" not in css[css.index("/* ── P5 전역 아이콘 레일"):css.index("/* ── 유틸")]
+    # The shell still renders these two classes, so their CSS must stay.
+    assert "ds-global-frame" in shell and "ds-global-content" in shell
+    assert ".ds-global-frame" in css and ".ds-global-content" in css
+    assert "position: fixed" not in css[css.index(".ds-global-frame"):css.index("/* ── 유틸")]
 
 
 def test_backtester_keeps_its_separate_sidebar_and_two_item_mobile_nav():

@@ -260,8 +260,7 @@
 
 .ds-content { flex: 1; padding: var(--ds-space-lg); overflow: auto; }
 
-/* ── P5 전역 아이콘 레일 ─────────────────────────────────────────────── */
-/* fixed overlay는 데스크 본문·모바일 주문 CTA와 겹치므로 프레임의 독립 sibling이다. */
+/* ── 전역 프레임 (BacktesterShell 외곽) ─────────────────────────────── */
 .ds-global-frame {
   width: 100%;
   height: 100vh;
@@ -279,122 +278,10 @@
   overflow: hidden;
 }
 
-.ds-global-rail {
-  width: var(--ds-sidebar-w-collapsed);
-  height: 100%;
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  overflow: hidden;
-  border-right: 1px solid var(--ds-hairline-strong);
-  background: var(--ds-surface);
-  color: var(--ds-ink-muted);
-}
-
-.ds-global-rail-home {
-  height: var(--ds-topbar-h);
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 1px;
-  color: var(--ds-primary);
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: .08em;
-  text-decoration: none;
-  border-bottom: 1px solid var(--ds-hairline);
-}
-
-.ds-global-rail-items {
-  min-height: 0;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: var(--ds-space-xxs);
-  overflow-y: auto;
-  scrollbar-width: none;
-}
-.ds-global-rail-items::-webkit-scrollbar { display: none; }
-
-.ds-global-rail-link {
-  position: relative;
-  width: 54px;
-  min-height: 48px;
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  border-radius: var(--ds-radius-md);
-  color: var(--ds-ink-muted);
-  font-size: 9px;
-  font-weight: 650;
-  line-height: 1;
-  text-decoration: none;
-}
-.ds-global-rail-link:hover { color: var(--ds-ink); background: var(--ds-surface-sunken); }
-.ds-global-rail-link.is-active { color: var(--ds-primary); background: var(--ds-primary-soft); }
-.ds-global-rail-link.is-active::before {
-  content: "";
-  position: absolute;
-  top: 9px;
-  bottom: 9px;
-  left: -4px;
-  width: 3px;
-  border-radius: var(--ds-radius-full);
-  background: var(--ds-primary);
-}
-.ds-global-rail-link.is-danger { color: var(--ds-danger); }
-.ds-global-rail-link:focus-visible {
-  outline: 2px solid var(--ds-primary);
-  outline-offset: -2px;
-}
-
 @media (max-width: 900px) {
   .ds-global-frame {
     height: 100dvh;
     flex-direction: column;
-  }
-  .ds-global-rail {
-    width: 100%;
-    height: var(--ds-topbar-h);
-    flex-direction: row;
-    border-right: 0;
-    border-bottom: 1px solid var(--ds-hairline-strong);
-  }
-  .ds-global-rail-home {
-    width: var(--ds-topbar-h);
-    height: 100%;
-    border-right: 1px solid var(--ds-hairline);
-    border-bottom: 0;
-  }
-  .ds-global-rail-items {
-    min-width: 0;
-    min-height: auto;
-    flex-direction: row;
-    align-items: stretch;
-    padding: 3px var(--ds-space-xxs);
-    overflow-x: auto;
-    overflow-y: hidden;
-    overscroll-behavior-x: contain;
-  }
-  .ds-global-rail-link {
-    width: 56px;
-    min-height: 48px;
-  }
-  .ds-global-rail-link.is-active::before {
-    top: auto;
-    right: 10px;
-    bottom: -3px;
-    left: 10px;
-    width: auto;
-    height: 3px;
   }
 }
 

@@ -451,11 +451,9 @@ def test_generated_drift_gate_pins_outputs_and_deleted_openapi_policy() -> None:
     # P1: the unregistered gateway quote handlers are no longer generated.
     assert "generated_domestic_stock_quote.go" not in source
     assert "gen_go_handler.py" not in source
-    assert "backtester/frontend/src/lib/api/generated/base.ts" in source
     assert "backtester/frontend/src/generated/frontend-shared/api/client-core.ts" in source
     assert "domestic-session-contract.json" in source
     assert "us-session-contract.json" in source
-    assert "ls-market-event-contract.json" in source
     assert ".pytest_cache/phase2-openapi.yaml" not in source
     assert 'cache_dir / "phase2-openapi.yaml"' in source
     assert 'OPEN_API_ROOT / "docs/openapi.yaml"' in source

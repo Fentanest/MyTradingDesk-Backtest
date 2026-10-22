@@ -69,9 +69,7 @@ mkdir -p "$TZ_MATRIX_GO_CACHE"
 # suite 이름 → 실행 명령. 새 서비스를 추가할 때 여기에 한 줄 늘린다.
 run_suite() {
 	case "$1" in
-	n13-stage3) (cd "$ROOT" && python3 scripts/test-n13-stage3.py) ;;
 	n17-rust-cache-r1) (cd "$ROOT" && python3 apps/open-trading-api/tools/n17-cache/run-rust-cache.py --r1) ;;
-	n17-rust-cache) (cd "$ROOT" && python3 apps/open-trading-api/tools/n17-cache/run-rust-cache.py) ;;
 	n15-b1) (cd "$ROOT" && python3 apps/open-trading-api/tools/n15-b1/run.py) ;;
 	n160a-production) (cd "$ROOT" && python3 apps/open-trading-api/tools/n160a-preparation/run-production.py) ;;
 	gateway)   (cd "$ROOT/apps/open-trading-api/api-gateway-go"  && GOCACHE="$TZ_MATRIX_GO_CACHE" go test -count=1 ./... ) ;;

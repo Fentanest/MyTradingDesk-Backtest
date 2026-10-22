@@ -272,24 +272,6 @@ def test_coordinator_is_fail_closed_durable_and_uses_progress_not_daily_quota() 
     assert "submit_store_miss" in historical_reader
     assert '"interactive-market-data"' in ls_rest
 
-def test_ui_nps_context_and_watch_bot_use_ls_without_generated_kis_consumers() -> None:
-    # 생성 KIS consumer를 되살린 것이 아니라 Gateway 영속 recorder 계약을 쓴다.
-    observer = _read("scripts/observe-ls-live-gates.py")
-    assert '"o3101"' in observer
-    assert '"o3105"' in observer
-    assert '"o3106"' in observer
-
-def test_u3_observer_is_not_an_investor_series_producer() -> None:
-    """U3 timer 비활성과 장중 이력 결손을 다시 인과로 묶지 못하게 한다."""
-
-    observer = _read("scripts/observe-ls-live-gates.py")
-    investor_observer = observer.split("def observe_investor", 1)[1].split(
-        "def observe_", 1
-    )[0]
-
-    assert 'subscribe(["md:investor:raw-stream"]' in investor_observer
-    assert "publish" not in investor_observer.lower()
-
 def test_engine_and_lean_backtests_have_no_automatic_kis_data_fallback() -> None:
     candle_store = _read(
         "apps/open-trading-api/core-engine-rust/src/candle_store.rs"

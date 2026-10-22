@@ -6,8 +6,6 @@ package handlers
 // short sanitized cache. Legacy E6 still scans request coverage; the separate
 // N7-§9-O summary does not. Docker socket discovery,
 // internal URLs, raw response bodies, and raw upstream errors were rejected.
-// N9-13 reuses the core readiness probe and this five-second cache for bounded
-// cycle aggregates. A separate probe or per-job/symbol labels were rejected.
 
 import (
 	"context"

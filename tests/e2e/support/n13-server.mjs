@@ -42,8 +42,6 @@ const BACKTESTER_ROOT = "apps/open-trading-api/backtester/frontend";
 const MATERIALIZED_ROOTS = [SHARED_ROOT, SCRIPTS_ROOT, BACKTESTER_ROOT];
 const RUNTIME_SOURCES = [
   "tests/e2e/playwright.n13.config.ts",
-  "tests/fixtures/n13-stage3/page-v3.json",
-  "tests/fixtures/n13-stage3/projection-v2.json",
   "apps/open-trading-api/contracts/fixtures/intraday-evidence-v1/unknown-valid.json",
   "apps/open-trading-api/api-gateway-go/handlers/testdata/n13-u11-today-J.json",
   "apps/open-trading-api/api-gateway-go/handlers/testdata/n13-u11-today-NX.json",

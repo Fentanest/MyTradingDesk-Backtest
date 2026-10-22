@@ -353,7 +353,7 @@ def test_compose_keeps_quantconnect_lean_and_go_rust_boundaries():
     assert "CONTEXT_SERVICE_URL" not in gateway_env
     assert "TRADINGAGENTS_WEB_URL" not in gateway_env
     assert gateway_env["LS_COORDINATOR_URL"] == "http://ls-coordinator:2996"
-    assert gateway_env["REDIS_URL"] == "redis://redis:6379/0"
+    assert "REDIS_URL" not in gateway_env
     assert "PORTFOLIO_ACCOUNT_HMAC_KEY_FILE" not in gateway_env
     assert "env_file" not in services["api-gateway"]
     assert "env_file" not in services["lean-backtester"]
@@ -394,7 +394,7 @@ def test_compose_keeps_quantconnect_lean_and_go_rust_boundaries():
         assert "ports" not in services[retired], retired
     assert services["api-gateway"]["ports"] == ["127.0.0.1:${API_GATEWAY_PORT:-3097}:2997"]
     assert services["core-engine"]["ports"] == ["127.0.0.1:${CORE_ENGINE_PORT:-3098}:2998"]
-    assert services["redis"]["ports"] == ["127.0.0.1:${REDIS_PORT:-6380}:6379"]
+    assert "redis" not in services
     assert services["web-gateway"]["ports"] == ["${WEB_GATEWAY_PORT:-8081}:8080"]
     web_deps = services["web-gateway"]["depends_on"]
     assert "workspace-ui" not in web_deps
@@ -465,13 +465,10 @@ def test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts():
     for service, mounts in expected.items():
         assert set(services[service].get("volumes", [])) == mounts, service
 
-    compose_text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     for service in services.values():
         assert all(
             "data/open-trading-api" not in mount for mount in service.get("volumes", [])
         )
-    assert "volumes" not in services["redis"]
-    assert "anonymous `/data` mount" in compose_text
 
 
     lean_env = services["lean-backtester"]["environment"]
@@ -534,8 +531,6 @@ def test_track_d_entrypoints_and_defaults_stay_inside_exact_mounts():
 
 
 def test_candle_routes_have_no_removed_wts_upstream():
-    registry = (ROOT / "apps/open-trading-api/frontend-shared/src/nav/services.ts").read_text()
-    assert 'path: "/backtest"' in registry
     nginx = (ROOT / "apps/web-gateway/nginx.conf").read_text()
     entry = (ROOT / "apps/web-gateway/html/index.html").read_text()
     assert "location /backtest" in nginx

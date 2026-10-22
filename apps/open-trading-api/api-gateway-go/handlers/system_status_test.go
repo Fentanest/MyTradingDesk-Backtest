@@ -129,6 +129,28 @@ func TestSystemStatusConcurrentSanitizedCachedAggregation(t *testing.T) {
 	if asMap(cached["cache"])["hit"] != true || calls.Load() != firstCalls {
 		t.Fatalf("short cache was not reused: before=%d after=%d payload=%#v", firstCalls, calls.Load(), cached)
 	}
+	if systemStatusCacheTTL != 5*time.Second {
+		t.Fatalf("status cache TTL=%s want 5s", systemStatusCacheTTL)
+	}
+}
+
+func TestSystemStatusDegradedWhenOneRequiredComponentUnhealthy(t *testing.T) {
+	healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ready"}`))
+	}))
+	defer healthy.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer broken.Close()
+
+	payload := collectSystemStatus(&Deps{
+		RustEngine: healthy.URL, LeanBacktest: broken.URL, LSCoordinator: healthy.URL, DataRoot: t.TempDir(),
+	}, true, time.Now())
+	if asString(payload["status"]) != "degraded" || asString(asMap(payload["readiness"])["status"]) != "degraded" {
+		t.Fatalf("one unhealthy required component must degrade the verdict: %#v", payload)
+	}
 }
 
 func TestNXTStatusFreshnessUsesArchiverExpectedTradingDay(t *testing.T) {
