@@ -90,7 +90,6 @@ class Coordinator:
         timeout: float = 45,
     ) -> bytes:
         request_id = f"{self.caller}-{uuid4().hex}"
-        order = tr.upper() in {"CSPAT00601", "CSPAT00701", "CSPAT00801", "COSAT00301", "COSAT00311"}
         response = self._post_json(
             "/v2/execute",
             {
@@ -106,7 +105,6 @@ class Coordinator:
                 "body": dict(body),
             },
             timeout,
-            retry=not order,
         )
         payload = response.get("payload")
         encoded = json.dumps(payload, separators=(",", ":")).encode() if not isinstance(payload, str) else payload.encode()

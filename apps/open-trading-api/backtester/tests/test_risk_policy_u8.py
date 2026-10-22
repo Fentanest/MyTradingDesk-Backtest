@@ -47,7 +47,7 @@ def test_u8_f12_generated_replay_and_refusals():
         gen = LeanCodeGenerator(schema, CodeGenConfig(market='krx', interval='1m', commission_rate=0, slippage=0))
         source = gen.generate(['fixture'], '2026-07-01', '2026-07-01')
         algorithm = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == 'Algorithm')
-        methods = [n for n in algorithm.body if isinstance(n, ast.FunctionDef) and n.name in ('_entry_quantity', '_predict_fill', '_krx_tick', '_priority_exit_reason')]
+        methods = [n for n in algorithm.body if isinstance(n, ast.FunctionDef) and n.name in ('_entry_quantity', '_predict_fill', '_krx_tick', '_priority_exit_reason', '_commission')]
         scope = {'math': math, 'ZoneInfo': ZoneInfo, 'krx_tick_size': krx_tick_size}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.ClassDef(name='Sizing', bases=[], keywords=[], body=methods, decorator_list=[])], type_ignores=[])), '<generated sizing>', 'exec'), scope)
         class Portfolio:

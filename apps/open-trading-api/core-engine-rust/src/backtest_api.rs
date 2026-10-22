@@ -39,12 +39,16 @@ pub(crate) struct BacktestRunRequest {
     pub(crate) start_date: String,
     pub(crate) end_date: String,
     pub(crate) initial_capital: f64,
+    /// 비용: 생략 = 비용 기본표(`backtester::costs`), 값(0 포함) = 사용자 입력.
+    /// 수수료 기본값은 `broker`(증권사 id)가 있어야 정해진다. 슬리피지 생략 = 0.
     #[serde(default)]
-    pub(crate) commission_rate: f64,
+    pub(crate) broker: Option<String>,
     #[serde(default)]
-    pub(crate) tax_rate: f64,
+    pub(crate) commission_rate: Option<f64>,
     #[serde(default)]
-    pub(crate) slippage: f64,
+    pub(crate) tax_rate: Option<f64>,
+    #[serde(default)]
+    pub(crate) slippage: Option<f64>,
     #[serde(default)]
     pub(crate) oos_fraction: Option<f64>,
     #[serde(default)]
@@ -55,8 +59,9 @@ pub(crate) struct BacktestRunRequest {
     pub(crate) ruin_fraction: f64,
     #[serde(default)]
     pub(crate) max_volume_participation_pct: Option<f64>,
-    #[serde(default)]
-    pub(crate) fee_schedule: Option<String>,
+    /// 하위 호환으로 받되 무시한다 — 결과의 fee_schedule 은 실제 적용한 비용에서 정한다.
+    #[serde(default, rename = "fee_schedule")]
+    pub(crate) _fee_schedule: Option<String>,
     #[serde(default = "default_fill_model")]
     pub(crate) fill_model: String,
     #[serde(default)]
@@ -309,6 +314,10 @@ pub(crate) async fn backtest_run(
             json!({"success": false, "message": "equal_rebalance requires rebalance_every_bars > 0"}),
         );
     }
+    let costs = match resolve_request_costs(&state, &req, market) {
+        Ok(costs) => costs,
+        Err(message) => return Json(json!({"success": false, "message": message})),
+    };
     let yaml_content = req.yaml_content.trim();
     if yaml_content.is_empty() && req.strategy_id.trim().is_empty() {
         return Json(json!({
@@ -366,15 +375,16 @@ pub(crate) async fn backtest_run(
             session: req.session.clone(),
             venue: req.venue.clone(),
             initial_capital: req.initial_capital,
-            commission_rate: req.commission_rate,
-            tax_rate: req.tax_rate,
-            slippage: req.slippage,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: costs.slippage,
+            costs: Some(costs.clone()),
             oos_fraction: req.oos_fraction,
             bootstrap_samples: req.bootstrap_samples,
             validation_seed: req.validation_seed,
             ruin_fraction: req.ruin_fraction,
             max_volume_participation_pct: req.max_volume_participation_pct,
-            fee_schedule: req.fee_schedule.clone(),
+            fee_schedule: Some(costs.fee_schedule.clone()),
             fill_model: req.fill_model.clone(),
             book_snapshots: req.book_snapshots.clone(),
             portfolio_allocation: req.portfolio_allocation.clone(),
@@ -426,15 +436,16 @@ pub(crate) async fn backtest_run(
             session: req.session.clone(),
             venue: req.venue.clone(),
             initial_capital: req.initial_capital,
-            commission_rate: req.commission_rate,
-            tax_rate: req.tax_rate,
-            slippage: req.slippage,
+            commission_rate: 0.0,
+            tax_rate: 0.0,
+            slippage: costs.slippage,
+            costs: Some(costs.clone()),
             oos_fraction: req.oos_fraction,
             bootstrap_samples: req.bootstrap_samples,
             validation_seed: req.validation_seed,
             ruin_fraction: req.ruin_fraction,
             max_volume_participation_pct: req.max_volume_participation_pct,
-            fee_schedule: req.fee_schedule.clone(),
+            fee_schedule: Some(costs.fee_schedule.clone()),
             membership_mode: req.membership_mode.clone(),
             fill_model: req.fill_model.clone(),
             book_snapshots: req.book_snapshots.clone(),
@@ -468,15 +479,16 @@ pub(crate) async fn backtest_run(
         session: req.session.clone(),
         venue: req.venue.clone(),
         initial_capital: req.initial_capital,
-        commission_rate: req.commission_rate,
-        tax_rate: req.tax_rate,
-        slippage: req.slippage,
+        commission_rate: 0.0,
+        tax_rate: 0.0,
+        slippage: costs.slippage,
+        costs: Some(costs.clone()),
         oos_fraction: req.oos_fraction,
         bootstrap_samples: req.bootstrap_samples,
         validation_seed: req.validation_seed,
         ruin_fraction: req.ruin_fraction,
         max_volume_participation_pct: req.max_volume_participation_pct,
-        fee_schedule: req.fee_schedule.clone(),
+        fee_schedule: Some(costs.fee_schedule.clone()),
         fill_model: req.fill_model.clone(),
         book_snapshots: req.book_snapshots.clone(),
         portfolio_allocation: req.portfolio_allocation.clone(),
@@ -486,6 +498,40 @@ pub(crate) async fn backtest_run(
         feature_observations: req.feature_observations.clone(),
     };
     enqueue_backtest_job(state, request, buy, sell, graph_plan)
+}
+
+/// 요청 비용을 비용 기본표로 해석한다. 정할 수 없으면 작업을 만들기 전에 거부한다.
+fn resolve_request_costs(
+    state: &EngineState,
+    req: &BacktestRunRequest,
+    market: &str,
+) -> Result<backtester::costs::ResolvedCosts, String> {
+    let is_us = market.eq_ignore_ascii_case("us");
+    let instruments = if is_us {
+        BTreeMap::new()
+    } else {
+        backtester::krx_tick::load_instruments(&state.data_root, &req.symbols, &req.start_date, &req.end_date)
+            .map_err(|e| e.to_string())?
+    };
+    let venue = crate::candle_store::normalize_venue(req.venue.as_deref().unwrap_or("krx"));
+    // 미장 상품(ETF·ETN 분리)은 SEC·TAF 적용 상태를 정한다. 카탈로그가 없으면
+    // 모든 종목이 미확인 → 비용은 붙이고 「예상 비용」으로 표시(면제·거부 아님).
+    let us_catalog = if is_us { backtester::costs::load_us_catalog(&state.data_root) } else { BTreeMap::new() };
+    backtester::costs::resolve(
+        is_us,
+        venue,
+        &req.symbols,
+        &instruments,
+        &us_catalog,
+        &req.start_date,
+        &req.end_date,
+        &backtester::costs::CostInputs {
+            broker: req.broker.clone(),
+            commission_rate: req.commission_rate,
+            tax_rate: req.tax_rate,
+            slippage: req.slippage,
+        },
+    )
 }
 
 // Shared preflight for raw YAML, saved documents and each grid candidate.

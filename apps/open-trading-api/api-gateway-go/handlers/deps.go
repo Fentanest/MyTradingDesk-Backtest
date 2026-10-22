@@ -6,61 +6,36 @@ import (
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/auth"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/credentialstatus"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/kis"
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/kiwoom"
 	lsbroker "github.com/koreainvestment/open-trading-api/api-gateway-go/ls"
 	"github.com/koreainvestment/open-trading-api/api-gateway-go/marketdata"
-	portfoliomodel "github.com/koreainvestment/open-trading-api/api-gateway-go/portfolio"
-	pricingmodel "github.com/koreainvestment/open-trading-api/api-gateway-go/pricing"
-	"github.com/koreainvestment/open-trading-api/api-gateway-go/toss"
 )
 
 // Deps groups shared dependencies passed to every handler factory.
+//
+// P1 (2026-10-22) removed the WTS-only fields (Kiwoom/Toss clients, portfolio,
+// pricing, order authority, product market data, realtime desk readers). The
+// three fields below the system-status comment are still read only by
+// /api/system/status and are never set by main; P2 removes them with that probe.
 type Deps struct {
 	Auth          *auth.Manager
 	KIS           *kis.Client
-	Kiwoom        *kiwoom.Client
 	LS            *lsbroker.Client
-	Toss          *toss.Client
 	RustEngine    string // base URL e.g. http://core-engine:2998
 	LeanBacktest  string // base URL e.g. http://lean-backtester:8002
 	LSCoordinator string // base URL e.g. http://ls-coordinator:2996
-	LSMarketFeed  string // explicit health API only; no Docker socket discovery
 	DataRoot      string // gateway app root with exact shared/candle/diagnostics mounts
-	RetiredRoutes *RetiredRoutes
-	Trends        *MarketTrendRecorder
-	InvestorKIS   *KISInvestorRecorder // exact user-approved KIS investor surface recorder
-	// ProductMarketData is deliberately separate from AccountBroker: normalized
-	// public market-data reads must not inherit order/account selection semantics.
-	ProductMarketData ProductMarketDataAdapter
-	// HistoricalProductMarket is the store-only chart boundary. It deliberately
-	// has no broker client and is not a fallback behind ProductMarketData.
-	HistoricalProductMarket HistoricalProductMarketReader
-	// MarketData is the LS realtime bus (Redis). Nil when REDIS_URL is unset;
-	// market-data routes then fail closed while explicit broker execution remains.
-	MarketData *marketdata.Client
-	// The POST candle batch remains unavailable until an E0-reviewed policy is
-	// explicitly loaded; the legacy GET contract does not depend on this seam.
-	CandleBatchReader CandleBatchReader
-	CandleBatchPolicy *CandleBatchPolicy
-	// LastKnownQuotes reads only the feed-owned narrow durable mount.
-	LastKnownQuotes *marketdata.LastKnownReader
 	// Operator is the optional, startup-loaded control-plane principal. Its
 	// absence must not affect gateway readiness; protected mutations fail closed.
-	Operator                    *OperatorControl
-	CredentialRecorder          *credentialstatus.Recorder
+	Operator           *OperatorControl
+	CredentialRecorder *credentialstatus.Recorder
+	// OperatorCredentialValidator replaces the live credential probe in tests.
 	OperatorCredentialValidator OperatorCredentialValidator
-	// Portfolio is the Fiber-free all-account read model. PortfolioSnapshots
-	// writes only under the gateway-private DATA_ROOT.
-	Portfolio           *portfoliomodel.Service
-	PortfolioSnapshots  *portfoliomodel.Store
-	PortfolioOverview   *portfoliomodel.OverviewStore
-	PortfolioRefresh    *portfoliomodel.RefreshCoordinator
-	PortfolioAutomation *PortfolioAutomation
-	PortfolioGeneration *PortfolioGeneration
-	PricingContract     *pricingmodel.Contract
-	PricingSettings     *pricingmodel.Store
 	// MarketCalendar owns durable provider evidence and is the only calendar
 	// boundary read by product freshness checks.
 	MarketCalendar *MarketCalendarService
-	OrderAuthority *OrderAuthority
+
+	// System-status only (P2 scope).
+	LSMarketFeed  string // explicit health API only; no Docker socket discovery
+	RetiredRoutes *RetiredRoutes
+	MarketData    *marketdata.Client
 }

@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"testing"
-	"time"
 )
 
 func TestRealtimeFeedReachableRequiresEveryCoreShard(t *testing.T) {
@@ -23,11 +22,5 @@ func TestRealtimeFeedReachableRequiresEveryCoreShard(t *testing.T) {
 				t.Fatalf("realtimeFeedReachable=%v want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestSSEHeartbeatInterval(t *testing.T) {
-	if sseHeartbeatInterval != 5*time.Second {
-		t.Fatalf("production heartbeat=%v", sseHeartbeatInterval)
 	}
 }

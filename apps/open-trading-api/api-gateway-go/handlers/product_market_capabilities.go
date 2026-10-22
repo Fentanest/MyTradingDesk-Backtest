@@ -9,8 +9,6 @@
 // market-indicator family name were rejected.
 package handlers
 
-import "fmt"
-
 type capabilityMeasurement struct {
 	adapter  string
 	selector string
@@ -133,31 +131,6 @@ var g4CapabilityMeasurements = map[string]capabilityMeasurement{
 	"toss|bond_yield_indicator|chart_1d":          {"candle_store", "MARKET_INDICATOR_CHART", "docs/broker-apis/toss_openapi.json", "KR_BOND_* 일봉 전용 capability; 6종 canonical seed 11,245행 완료", "fixtures/product-market-data/candle-store/bond-yield-indicator.json"},
 }
 
-var seedGatedProductMarketCapabilities = map[string]bool{
-	"kis|overseas_future|chart_1d":       true,
-	"kis|overseas_future|chart_intraday": true,
-	"kis|overseas_option|chart_1d":       true,
-	"kis|overseas_option|chart_intraday": true,
-	"ls|overseas_future|chart_1d":        true,
-	"ls|overseas_future|chart_intraday":  true,
-}
-
-var pendingProductMarketMeasurement = map[string]bool{}
-
-// Static provenance only. Execution remains in the broker-free historical
-// reader; these selectors describe the writer that populated canonical files.
-var historicalProductIngestionSources = map[string][2]string{
-	"domestic_index_future":     {"ls", "t9943,t8465,t8466"},
-	"domestic_index_option":     {"ls", "t8465,t8466"},
-	"domestic_stock_future":     {"ls", "t8465,t8466"},
-	"domestic_stock_option":     {"ls", "t8465,t8466"},
-	"domestic_commodity_future": {"ls", "t8465,t8466"},
-	"overseas_future":           {"ls", "o3103,o3108"},
-	"overseas_option":           {"ls", "o3103,o3108"},
-	"bond_security":             {"kis", "FHKBJ773701C0"},
-	"bond_yield_indicator":      {"toss", "MARKET_INDICATOR_CHART"},
-}
-
 func init() {
 	for _, measurements := range []map[string]capabilityMeasurement{g2CapabilityMeasurements, g3CapabilityMeasurements, g4CapabilityMeasurements} {
 		for key, measurement := range measurements {
@@ -166,32 +139,5 @@ func init() {
 			}
 			productMarketCapabilityMeasurements[key] = measurement
 		}
-	}
-}
-
-func measuredProductMarketCapability(broker, product, operation string) ProductMarketCapability {
-	key := broker + "|" + product + "|" + operation
-	if measured, ok := productMarketCapabilityMeasurements[key]; ok {
-		available := !seedGatedProductMarketCapabilities[key]
-		unavailableReason := ""
-		if !available {
-			unavailableReason = "seed_gate"
-		}
-		return ProductMarketCapability{
-			Broker: broker, Product: product, Operation: operation, Status: "supported", Supported: true, Available: available,
-			UnavailableReason: unavailableReason,
-			Adapter:           measured.adapter, Fixture: "apps/open-trading-api/tests/" + measured.fixture,
-			Evidence: MarketDataEvidence{Source: measured.source, Selector: measured.selector, Basis: measured.basis},
-		}
-	}
-	status := "unsupported"
-	basis := "공식 체크인 명세/fixture에서 해당 product×operation 수용 근거 없음"
-	if pendingProductMarketMeasurement[product] {
-		status = "pending_measurement"
-		basis = "G1 종료 후 §0-4 DTO 재측정 대상; G2~G4 착수 전 비활성"
-	}
-	return ProductMarketCapability{
-		Broker: broker, Product: product, Operation: operation, Status: status,
-		Evidence: MarketDataEvidence{Source: "docs/open-trading-api/p6-2-track-g-market-matrix-20260902.md", Selector: fmt.Sprintf("%s/%s/%s", broker, product, operation), Basis: basis},
 	}
 }

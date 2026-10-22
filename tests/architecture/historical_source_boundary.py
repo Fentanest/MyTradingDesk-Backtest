@@ -141,13 +141,9 @@ TRANSPORT_ALLOWLIST = {
         "Gateway KIS transport owner",
         "exact ingestion origin admits the daily bond chart tuple only",
     ),
-    "apps/open-trading-api/api-gateway-go/toss/client.go": Allowance(
-        "Gateway Toss transport owner",
-        "locked and paced KR_BOND yield-candle transport",
-    ),
     "apps/open-trading-api/api-gateway-go/handlers/candle_ingestion.go": Allowance(
         "Track E ingestion adapter owner",
-        "private KIS/Toss candle writer adapter; no browser route",
+        "private KIS candle writer adapter; no browser route",
     ),
     "apps/open-trading-api/api-gateway-go/handlers/market_calendar.go": Allowance(
         "N1 calendar evidence owner",
@@ -158,21 +154,13 @@ TRANSPORT_ALLOWLIST = {
         "reviewed seven-date CLI: Root-approved packet permits one additional logical 07 per date; "
         "default no-send, native calendar producer through signed LS coordinator only; automatic six-attempt policy unchanged",
     ),
-    "apps/open-trading-api/api-gateway-go/handlers/system_ops.go": Allowance(
-        "Phase-3 operator validation owner",
-        "authenticated two-step manual probe with fixed KIS quote and Toss bond-yield target; no arbitrary URL or automatic schedule",
-    ),
-    "apps/open-trading-api/api-gateway-go/handlers/market_overseas_chart.go": Allowance(
-        "Desk live-chart owner",
-        "store-first US chart proxy whose LS leg is restricted to the current trading day",
-    ),
     "apps/open-trading-api/core-engine-rust/src/candle_ingestion.rs": Allowance(
         "Track E durable writer owner",
         "single queue writer for equity seed/backfill and audited DQ requery",
     ),
     "apps/open-trading-api/core-engine-rust/src/candle_ingestion_fetch.rs": Allowance(
         "Track E multi-asset writer owner",
-        "paged index, derivative, KIS bond, and Toss yield ingestion adapters",
+        "paged index, derivative, and KIS bond ingestion adapters",
     ),
     "apps/open-trading-api/core-engine-rust/src/us_candle_update.rs": Allowance(
         "N7-B US incremental writer owner",
@@ -621,8 +609,10 @@ def test_m2_n17_fixture_exceptions_remain_exact_and_test_owned() -> None:
         assert "ls_history_identifier" in _markers((ROOT / relative).read_text(encoding="utf-8"))
         assert _file_classification(relative) == "test_fixture"
         assert _file_classification(relative.with_name("other" + relative.suffix)) is None
+    # P1: the Go consumer (market_overseas_chart_absolute_test.go) was deleted
+    # with the unregistered WTS chart handler; the strategy-builder TS test is
+    # the remaining consumer until P3 deletes strategy_builder/.
     for consumer in (
-        "apps/open-trading-api/api-gateway-go/handlers/market_overseas_chart_absolute_test.go",
         "apps/open-trading-api/strategy_builder/frontend/src/lib/api/overseas-market-cache-authority.test.ts",
     ):
         assert fixture.name in (ROOT / consumer).read_text(encoding="utf-8")

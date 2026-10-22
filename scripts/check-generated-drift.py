@@ -25,16 +25,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 OPEN_API_ROOT = REPO_ROOT / "apps/open-trading-api"
 DEFAULT_OPENAPI_OUTPUT = OPEN_API_ROOT / "docs/openapi.yaml"
 
-GO_GENERATION_SPECS = (
-    ("domestic_stock", "quote"),
-    ("overseas_stock", "quote"),
-    ("domestic_bond", "quote"),
-    ("domestic_futureoption", "quote"),
-    ("overseas_futureoption", "quote"),
-    ("elw", "quote"),
-    ("etfetn", "quote"),
-)
-
 # Repository-relative, file-level allowlist. Do not replace with directory
 # paths, wildcard pathspecs, or values discovered from the working tree.
 EXPECTED_GENERATED_PATHS = (
@@ -47,13 +37,6 @@ EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/strategy_builder/frontend/src/generated/intraday-evidence/policy-v1.json",
 
     "apps/open-trading-api/tr_registry.json",
-    "apps/open-trading-api/api-gateway-go/handlers/generated_domestic_bond_quote.go",
-    "apps/open-trading-api/api-gateway-go/handlers/generated_domestic_futureoption_quote.go",
-    "apps/open-trading-api/api-gateway-go/handlers/generated_domestic_stock_quote.go",
-    "apps/open-trading-api/api-gateway-go/handlers/generated_elw_quote.go",
-    "apps/open-trading-api/api-gateway-go/handlers/generated_etfetn_quote.go",
-    "apps/open-trading-api/api-gateway-go/handlers/generated_overseas_futureoption_quote.go",
-    "apps/open-trading-api/api-gateway-go/handlers/generated_overseas_stock_quote.go",
     "apps/open-trading-api/backtester/frontend/src/lib/api/generated/base.ts",
     "apps/open-trading-api/backtester/frontend/src/lib/api/generated/domesticBondQuote.ts",
     "apps/open-trading-api/backtester/frontend/src/lib/api/generated/domesticFutureoptionQuote.ts",
@@ -364,6 +347,8 @@ def collect_actual_outputs() -> set[str]:
         for path in (OPEN_API_ROOT/directory).glob(pattern):
             if path.is_file(): actual.add(path.relative_to(REPO_ROOT).as_posix())
 
+    # P1: gateway quote handlers are no longer generated; a reappearing file is
+    # still collected so it fails the explicit manifest as unexpected.
     handlers = OPEN_API_ROOT / "api-gateway-go/handlers"
     for path in handlers.glob("generated_*.go"):
         if path.is_file():
@@ -408,16 +393,6 @@ def regenerate() -> None:
         "tools/build_tr_registry.py",
         "--pretty",
     )
-    for category, surface in GO_GENERATION_SPECS:
-        run(
-            f"Go handler: {category}/{surface}",
-            sys.executable,
-            "tools/codegen/gen_go_handler.py",
-            "--category",
-            category,
-            "--surface",
-            surface,
-        )
     run("TypeScript SDK", sys.executable, "tools/codegen/gen_ts_sdk.py")
 
     require(not DEFAULT_OPENAPI_OUTPUT.exists(), f"삭제 유지 OpenAPI가 존재합니다: {DEFAULT_OPENAPI_OUTPUT}")

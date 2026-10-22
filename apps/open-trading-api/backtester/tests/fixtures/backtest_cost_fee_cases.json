@@ -1,0 +1,67 @@
+[
+ {
+  "name": "코스피 매도 2025-12-26(거래세 0, 농특 0.15%)",
+  "symbol": "005930",
+  "market": "KOSPI",
+  "product": "STOCK",
+  "broker": "kiwoom",
+  "venue": "krx",
+  "date": "2025-12-26",
+  "side": "sell",
+  "price": 11000,
+  "quantity": 99,
+  "fee": 1796
+ },
+ {
+  "name": "코스피 매도 2025-12-29(0.05% + 0.15% 각각 절사)",
+  "symbol": "005930",
+  "market": "KOSPI",
+  "product": "STOCK",
+  "broker": "kiwoom",
+  "venue": "krx",
+  "date": "2025-12-29",
+  "side": "sell",
+  "price": 11000,
+  "quantity": 99,
+  "fee": 2340
+ },
+ {
+  "name": "ETF 매도(세금 0)",
+  "symbol": "069500",
+  "market": "KOSPI",
+  "product": "ETF",
+  "broker": "kis_bankis",
+  "venue": "krx",
+  "date": "2026-03-04",
+  "side": "sell",
+  "price": 11000,
+  "quantity": 99,
+  "fee": 159
+ },
+ {
+  "name": "코스닥 매수(수수료만)",
+  "symbol": "035720",
+  "market": "KOSDAQ",
+  "product": "STOCK",
+  "broker": "toss",
+  "venue": "krx",
+  "date": "2026-03-04",
+  "side": "buy",
+  "price": 50000,
+  "quantity": 7,
+  "fee": 52
+ },
+ {
+  "name": "이진 부동소수 경계: 700,000원 매수 × 0.015% = 105원(104 아님)",
+  "symbol": "005930",
+  "market": "KOSPI",
+  "product": "STOCK",
+  "broker": "kiwoom",
+  "venue": "krx",
+  "date": "2026-03-04",
+  "side": "buy",
+  "price": 10000,
+  "quantity": 70,
+  "fee": 105
+ }
+]

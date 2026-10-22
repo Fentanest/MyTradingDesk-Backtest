@@ -1189,7 +1189,7 @@ async fn candles_read_legacy(
     //
     // **미확정 판정은 날짜가 아니라 정산 시각 기준이다**(`is_unsettled_daily_bar`).
     // 이전 구현은 `봉 날짜 < 오늘`이라는 순수 날짜 비교라, 마감 후 업데이터가 적재한
-    // **그날의 확정봉**까지 매 거래일 16:10~자정 동안 통째로 버렸다(실측 근거는
+    // **그날의 확정봉**까지 매 거래일 정산~자정 동안 통째로 버렸다(실측 근거는
     // candle_store::is_unsettled_daily_bar 주석). 반대로 장중에 백필을 수동 실행하면
     // 스토어에도 오늘 부분봉이 들어올 수 있어(candle_store.rs:562, edate=today)
     // "스토어 = 항상 확정"이라는 가정도 성립하지 않는다. 두 경우를 모두 맞히는 기준은
@@ -1215,9 +1215,9 @@ async fn candles_read_legacy(
     // t8452(exchgubun=K/N/U)로 오늘 1분봉을 받아 얹는다.
     //
     // 왜 필요했나: 분봉 스토어는 일봉과 같은 스케줄로 **마감 후 1회**만 적재된다
-    // (CANDLE_UPDATE_AT_KRX=16:10 / _NXT=20:30). 실시간 피드 `md:candle:{code}:1m`
+    // (CANDLE_UPDATE_AT_KRX=20:10 / _NXT=20:30). 실시간 피드 `md:candle:{code}:1m`
     // 은 `LS_FEED_MARKET_MODE=unified` 라 코드당 통합 1계열뿐이라 게이트웨이가
-    // 축 불일치 시 오버레이를 끈다(축 오염 방지). 그 결과 09:00~16:10 정규장 탭과
+    // 축 불일치 시 오버레이를 끈다(축 오염 방지). 그 결과 09:00~20:10 정규장 탭과
     // 20:30 까지의 NXT 탭은 **오늘 봉 공급원이 하나도 없었다** — 빈 차트가 아니라
     // "하루 밀린 정상처럼 보이는 차트"였다. 일봉이 이미 하는 일
     // (fetch_ls_unsettled_daily_candle)의 분봉 판이며 축 규약도 같다.
@@ -2378,7 +2378,7 @@ mod tests {
     /// 남긴 부분봉 둘 다.
     #[test]
     fn intraday_todays_bar_is_dropped_before_settlement() {
-        // 2026-08-03(월) 13:00 KST — KRX 정산(16:10) 전.
+        // 2026-08-03(월) 13:00 KST — KRX 정산(20:10) 전.
         let now = kst(2026, 8, 3, 13, 0);
         assert!(candle_store::is_unsettled_daily_bar(
             day_ts(2026, 8, 3),
@@ -2396,16 +2396,26 @@ mod tests {
 
     /// **마감 후** 오늘 확정봉은 `include_today=0`에서도 살아남아야 한다.
     ///
-    /// 이게 이전 날짜 기반 필터가 매 거래일 16:10~자정(8시간) 동안 버리던 데이터다.
+    /// 이게 이전 날짜 기반 필터가 매 거래일 정산~자정 동안 버리던 데이터다.
     /// 실측: `candle-store.bak-20260730/krx/D/000660.csv` mtime `7월 30 16:26`,
     /// 마지막 행 ts=1785369600 = 2026-07-30 당일 봉.
     #[test]
     fn settled_todays_bar_survives_after_the_venue_close() {
-        // 16:30 KST — KRX 정산(16:10) 후.
+        // 16:30 KST — KRX 애프터마켓(16:00~20:00) 중이라 오늘 봉은 아직 미확정.
         let now = kst(2026, 8, 3, 16, 30);
         assert!(
-            !candle_store::is_unsettled_daily_bar(day_ts(2026, 8, 3), "D", "krx", now),
-            "16:10 이후 KRX 오늘 봉은 확정 — 응답에서 사라지면 안 된다"
+            candle_store::is_unsettled_daily_bar(day_ts(2026, 8, 3), "D", "krx", now),
+            "KRX 일봉 거래량은 하루 전체 — 20:10 전에는 형성 중"
+        );
+        // 20:10 KST — KRX 정산 후.
+        assert!(
+            !candle_store::is_unsettled_daily_bar(
+                day_ts(2026, 8, 3),
+                "D",
+                "krx",
+                kst(2026, 8, 3, 20, 10)
+            ),
+            "20:10 이후 KRX 오늘 봉은 확정 — 응답에서 사라지면 안 된다"
         );
         // NXT는 20:30 정산이라 16:30에는 아직 미확정이다.
         assert!(
@@ -2466,12 +2476,12 @@ mod tests {
         ));
     }
 
-    /// 금요일 16:10에 적재된 **막 끝난 그 주 주봉**은 확정이다 — 이전 구현이 W/M/Y에
+    /// 금요일 20:10에 적재된 **막 끝난 그 주 주봉**은 확정이다 — 이전 구현이 W/M/Y에
     /// 날짜 필터를 못 걸었던 이유(완성된 주봉이 월요일까지 사라짐)가 정산 기준에서는
     /// 애초에 발생하지 않는다.
     #[test]
     fn friday_evening_weekly_bar_is_settled() {
-        let friday_evening = kst(2026, 7, 31, 16, 30);
+        let friday_evening = kst(2026, 7, 31, 20, 30);
         assert!(!candle_store::is_unsettled_daily_bar(
             day_ts(2026, 7, 31),
             "W",
@@ -3136,8 +3146,8 @@ mod u28b_tests {
     #[test]
     fn store_routes_u28b_holiday_label_special_close_and_unknown_are_not_weekday_guesses() {
         for (period, start, end, label, before, after) in [
-            ("W", "20260907", "20260913", "20260907", "2026-09-10T07:09:59Z", "2026-09-10T07:11:00Z"),
-            ("Y", "20250101", "20251231", "20250101", "2025-12-30T07:09:59Z", "2025-12-30T07:11:00Z"),
+            ("W", "20260907", "20260913", "20260907", "2026-09-10T11:09:59Z", "2026-09-10T11:11:00Z"),
+            ("Y", "20250101", "20251231", "20250101", "2025-12-30T11:09:59Z", "2025-12-30T11:11:00Z"),
         ] {
             let mut calendar = period_calendar(start, end);
             // Monday/New Year label is closed; a special closure moves the last

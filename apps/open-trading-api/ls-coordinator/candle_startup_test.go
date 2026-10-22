@@ -35,8 +35,18 @@ func TestCandleStartupHasNoOrderRuntimeOrContracts(t *testing.T) {
 			t.Fatalf("%s was admitted: %v", tr, err)
 		}
 	}
+	for _, tr := range blocked {
+		if _, ok := officialTRContracts()[tr]; ok {
+			t.Fatalf("order/account TR %s remains in the official contract table", tr)
+		}
+	}
+	for tr, contract := range officialTRContracts() {
+		if strings.Contains(contract.Path, "/order") || strings.Contains(contract.Path, "/accno") {
+			t.Fatalf("official order/account path remains: %s %+v", tr, contract)
+		}
+	}
 	for tr, contract := range egress.contracts {
-		if contract.Order || strings.Contains(contract.Path, "/order") || strings.Contains(contract.Path, "/accno") {
+		if strings.Contains(contract.Path, "/order") || strings.Contains(contract.Path, "/accno") {
 			t.Fatalf("WTS contract installed: %s %+v", tr, contract)
 		}
 	}

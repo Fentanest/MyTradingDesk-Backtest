@@ -71,42 +71,6 @@
       "label": "국고채권 기준 seed", "source": "kis:FHKBJ773701C0",
       "timeframes": ["D"], "unsupported_timeframes": ["1m"],
       "seed_depth_days": 3650, "cadence": "daily_after_settlement"
-    },
-    {
-      "asset": "bond_yield_indicator", "market": "kr", "symbol": "KR_BOND_2Y",
-      "label": "한국 국채 2년 금리", "source": "toss:MARKET_INDICATOR_CHART",
-      "timeframes": ["D"], "unsupported_timeframes": ["1m"],
-      "seed_depth_days": 3650, "cadence": "daily_after_settlement"
-    },
-    {
-      "asset": "bond_yield_indicator", "market": "kr", "symbol": "KR_BOND_3Y",
-      "label": "한국 국채 3년 금리", "source": "toss:MARKET_INDICATOR_CHART",
-      "timeframes": ["D"], "unsupported_timeframes": ["1m"],
-      "seed_depth_days": 3650, "cadence": "daily_after_settlement"
-    },
-    {
-      "asset": "bond_yield_indicator", "market": "kr", "symbol": "KR_BOND_5Y",
-      "label": "한국 국채 5년 금리", "source": "toss:MARKET_INDICATOR_CHART",
-      "timeframes": ["D"], "unsupported_timeframes": ["1m"],
-      "seed_depth_days": 3650, "cadence": "daily_after_settlement"
-    },
-    {
-      "asset": "bond_yield_indicator", "market": "kr", "symbol": "KR_BOND_10Y",
-      "label": "한국 국채 10년 금리", "source": "toss:MARKET_INDICATOR_CHART",
-      "timeframes": ["D"], "unsupported_timeframes": ["1m"],
-      "seed_depth_days": 3650, "cadence": "daily_after_settlement"
-    },
-    {
-      "asset": "bond_yield_indicator", "market": "kr", "symbol": "KR_BOND_20Y",
-      "label": "한국 국채 20년 금리", "source": "toss:MARKET_INDICATOR_CHART",
-      "timeframes": ["D"], "unsupported_timeframes": ["1m"],
-      "seed_depth_days": 3650, "cadence": "daily_after_settlement"
-    },
-    {
-      "asset": "bond_yield_indicator", "market": "kr", "symbol": "KR_BOND_30Y",
-      "label": "한국 국채 30년 금리", "source": "toss:MARKET_INDICATOR_CHART",
-      "timeframes": ["D"], "unsupported_timeframes": ["1m"],
-      "seed_depth_days": 3650, "cadence": "daily_after_settlement"
     }
   ]
 }

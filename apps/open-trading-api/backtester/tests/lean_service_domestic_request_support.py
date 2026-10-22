@@ -11,5 +11,6 @@ def build_domestic_daily_request() -> BacktestRunRequest:
         end_date="2024-05-03",
         interval="1d",
         initial_capital=100_000_000,
+        broker="kiwoom",
         mode="vps",
     )

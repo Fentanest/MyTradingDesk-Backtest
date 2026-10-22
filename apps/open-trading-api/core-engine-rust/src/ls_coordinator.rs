@@ -449,7 +449,8 @@ fn requires_weekend_window(tr: &str, lane: &str, body: &Value) -> bool {
         return false;
     }
     // CAL-0h: match the coordinator's exact domestic equity exception.
-    // g3204, t3518, unified and unknown t8451 venues retain N14-D.
+    // Non-equity g3204, unified and unknown t8451 venues retain N14-D. US index
+    // t3518 W left the weekend window on 2026-10-22 (same as equities, 9/28 decision).
     if tr == "t8451"
         && matches!(
             body.pointer("/t8451InBlock/exchgubun")
@@ -462,15 +463,11 @@ fn requires_weekend_window(tr: &str, lane: &str, body: &Value) -> bool {
     let field = match tr {
         "t8451" => body.pointer("/t8451InBlock/gubun"),
         "g3204" => body.pointer("/g3204InBlock/gubun"),
-        "t3518" => body.pointer("/t3518InBlock/jgbn"),
         _ => None,
     }
     .and_then(Value::as_str)
     .unwrap_or_default();
-    match tr {
-        "t3518" => field == "1",
-        _ => matches!(field, "3" | "4" | "5"),
-    }
+    matches!(field, "3" | "4" | "5")
 }
 
 /// Bounded exponential retry with per-process/time jitter. This only retries
@@ -593,11 +590,14 @@ mod tests {
             "background-repair/backfill",
             &json!({"g3204InBlock":{"gubun":"3"}}),
         ));
-        assert!(requires_weekend_window(
-            "t3518",
-            "background-repair/backfill",
-            &json!({"t3518InBlock":{"jgbn":"1"}}),
-        ));
+        // 2026-10-22: US index weeks (t3518 jgbn=1) are collected on weekdays too.
+        for jgbn in ["0", "1", "2"] {
+            assert!(!requires_weekend_window(
+                "t3518",
+                "background-repair/backfill",
+                &json!({"t3518InBlock":{"jgbn":jgbn}}),
+            ));
+        }
         assert!(!requires_weekend_window(
             "g3204",
             "background-repair/backfill",

@@ -31,13 +31,15 @@ PROVIDERS = {
     "equity_kr": "kis:FHKST03010100,FHKST03010230",
     "equity_us": "ls:g3204,g3203",
     # 현행 원천표(2026-10-22): 국장=한투, 미장=LS. 아래 값은 코어 candle_ingestion.rs provider_for 와 같다.
-    # bond_yield_indicator(토스)는 코어 표에 남아 있으나 발송 대상이 아니다(_owner 가 blocked 로 분류).
+    # bond_yield_indicator: P1(2026-10-22) 뒤 코어 provider_for 는 이 자산을
+    # BOND_YIELD_PROVIDER_UNAVAILABLE 로 거부한다(토스 원천 제거). 여기서도 원천을
+    # 명시적 "unavailable" 로 두고 _owner 가 blocked(발송 불가)로 분류한다.
     "index_kr": "kis:FHKUP03500100,FHKUP03500200",
     "index_us": "ls:t3518",
     "derivative_kr": "ls:t9943,t8465,t8466",
     "derivative_overseas": "ls:o3103,o3108",
     "bond_security": "kis:FHKBJ773701C0",
-    "bond_yield_indicator": "toss:MARKET_INDICATOR_CHART",
+    "bond_yield_indicator": "unavailable:bond_yield_indicator",
 }
 
 

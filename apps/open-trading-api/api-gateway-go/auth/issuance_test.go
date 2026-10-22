@@ -26,7 +26,7 @@ func TestMK4FingerprintAndReservationFailureRestart(t *testing.T) {
 	defer server.Close()
 	dir := filepath.Join(t.TempDir(), "tokens")
 	cfg := &config.Config{MyApp: "abc", MySec: "synthetic", ProdUrl: server.URL}
-	ctx := WithKISOrigin(context.Background(), "execution")
+	ctx := WithKISOrigin(context.Background(), "manual")
 	for i := 0; i < 3; i++ {
 		m := NewManagerWithTokenCache(cfg, dir)
 		if _, err := m.Token(ctx, "", "prod"); err == nil {
@@ -154,12 +154,12 @@ func TestMK4GatewayReservationRestart(t *testing.T) {
 			root := t.TempDir()
 			cfg := &config.Config{MyApp: "mk4-shared", MySec: "synthetic", ProdUrl: server.URL}
 			m := NewManagerWithTokenCache(cfg, filepath.Join(root, "gateway-tokens"))
-			_, _ = m.Token(WithKISOrigin(context.Background(), "execution"), "", "prod")
+			_, _ = m.Token(WithKISOrigin(context.Background(), "manual"), "", "prod")
 			if calls.Load() != 1 {
 				t.Fatalf("gateway physical tokenP=%d want 1", calls.Load())
 			}
 			// A fresh gateway cannot bypass a failed reservation.
-			_, _ = NewManagerWithTokenCache(cfg, filepath.Join(root, "gateway-restarted")).Token(WithKISOrigin(context.Background(), "execution"), "", "prod")
+			_, _ = NewManagerWithTokenCache(cfg, filepath.Join(root, "gateway-restarted")).Token(WithKISOrigin(context.Background(), "manual"), "", "prod")
 			if calls.Load() != 1 {
 				t.Fatal("restart bypassed shared reservation")
 			}

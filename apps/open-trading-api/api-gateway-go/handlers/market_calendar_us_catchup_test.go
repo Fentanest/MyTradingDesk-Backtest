@@ -37,8 +37,8 @@ func TestP8USCalendarCatchupWithoutOrderAccount(t *testing.T) {
 	s := f.service
 	// Only synthetic coordinator configuration; no LS order account or keys.
 	s.deps.LS = lsbroker.NewClient(&config.Config{})
-	if s.deps.LS.Available("prod") || !s.usProviderAvailable("ls-us") {
-		t.Fatal("calendar must use query transport while order availability remains false")
+	if !s.usProviderAvailable("ls-us") {
+		t.Fatal("calendar must use the query transport without an LS order account")
 	}
 	first := cal0eET(t, 2026, 10, 13, 20, 13)
 	for _, date := range []string{"20260930", "20261001", "20261002"} {

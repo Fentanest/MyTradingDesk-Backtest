@@ -59,9 +59,13 @@ class BacktestRunRequest(BaseModel):
     session: str = "J"
     venue: str = "krx"
     initial_capital: float = 100_000_000
-    commission_rate: float = 0.00015
-    tax_rate: float = 0.002
-    slippage: float = 0.001
+    # 비용: 생략(None) = 공식 기본표(lean_backend/backtest_cost_defaults.json),
+    # 값이 있으면(0 포함) 사용자 입력. 슬리피지는 입력할 때만 적용(생략 = 0).
+    # 증권사 id(backtest_cost_defaults.json brokers[].id). 수수료 기본값을 고르는 축.
+    broker: str | None = None
+    commission_rate: float | None = None
+    tax_rate: float | None = None
+    slippage: float | None = None
     param_overrides: dict[str, Any] = Field(default_factory=dict)
     # 이 프로젝트는 KIS 모의투자를 쓰지 않는다. 종전 기본값이 "vps" 라
     # 백테스터가 **모의 도메인 시세로 백테스트를 돌리고 있었다** — 모의는

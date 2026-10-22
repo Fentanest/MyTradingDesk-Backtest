@@ -44,19 +44,3 @@ func TestRejectLegacyTradeModeReturns400(t *testing.T) {
 		})
 	}
 }
-
-func TestRequireExecutionProviderRejectsPaperProfile(t *testing.T) {
-	app := fiber.New()
-	app.Use(RequireExecutionProvider(&Deps{}))
-	app.Get("/account", func(c *fiber.Ctx) error { return c.SendStatus(fiber.StatusNoContent) })
-
-	req := httptest.NewRequest(http.MethodGet, "/account?execution_provider=kis&execution_profile=paper", nil)
-	resp, err := app.Test(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("paper profile status=%d want=400", resp.StatusCode)
-	}
-}

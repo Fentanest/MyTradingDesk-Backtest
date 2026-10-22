@@ -242,26 +242,10 @@ func TestCalendarAllowlistContainsOnlyTheTwoCanonicalGETTuples(t *testing.T) {
 	}
 }
 
-func TestPortfolioReadAllowlistIsExactThreeGETTuples(t *testing.T) {
-	t.Parallel()
-	for _, fixture := range []struct {
-		method, path, trID string
-		allowed            bool
-	}{
-		{http.MethodGet, "/uapi/domestic-stock/v1/trading/inquire-balance", "TTTC8434R", true},
-		{http.MethodGet, "/uapi/overseas-stock/v1/trading/inquire-balance", "TTTS3012R", true},
-		{http.MethodGet, "/uapi/overseas-stock/v1/trading/inquire-present-balance", "CTRP6504R", true},
-		{http.MethodPost, "/uapi/domestic-stock/v1/trading/inquire-balance", "TTTC8434R", false},
-		{http.MethodGet, "/uapi/domestic-stock/v1/trading/inquire-balance", "TTTS3012R", false},
-		{http.MethodGet, "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100", false},
-	} {
-		if got := allowedPortfolioRead(fixture.method, fixture.path, fixture.trID); got != fixture.allowed {
-			t.Fatalf("allowedPortfolioRead(%s,%s,%s)=%v want=%v", fixture.method, fixture.path, fixture.trID, got, fixture.allowed)
-		}
-	}
-}
-
-func TestPortfolioReadOriginCannotUseManualOrOrderTuple(t *testing.T) {
+// P1-F1: the WTS "execution" (unchecked) and "portfolio_read" (account balance)
+// origins were removed. Neither may reach the network with an order or an
+// account tuple, and the token manager must refuse them too.
+func TestRemovedOrderAndAccountOriginsSendNothing(t *testing.T) {
 	requests := 0
 	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		requests++
@@ -269,16 +253,22 @@ func TestPortfolioReadOriginCannotUseManualOrOrderTuple(t *testing.T) {
 	defer server.Close()
 	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
 	client := NewClient(manager)
-	_, _, err := client.CallWithHeaders(
-		auth.WithKISOrigin(context.Background(), "portfolio_read"),
-		"portfolio-page", "prod", http.MethodPost,
-		"/uapi/domestic-stock/v1/trading/order-cash", "TTTC0802U", nil, nil, nil,
-	)
-	if err == nil {
-		t.Fatal("portfolio_read order tuple must fail closed")
+	for _, origin := range []string{"execution", "portfolio_read"} {
+		for _, tuple := range []struct{ method, path, trID string }{
+			{http.MethodPost, "/uapi/domestic-stock/v1/trading/order-cash", "TTTC0802U"},
+			{http.MethodGet, "/uapi/domestic-stock/v1/trading/inquire-balance", "TTTC8434R"},
+		} {
+			ctx := auth.WithKISOrigin(context.Background(), origin)
+			if _, _, err := client.CallWithHeaders(ctx, "default", "prod", tuple.method, tuple.path, tuple.trID, nil, nil, nil); err == nil {
+				t.Fatalf("%s %s %s was admitted", origin, tuple.method, tuple.trID)
+			}
+			if _, err := manager.Token(ctx, "default", "prod"); err == nil {
+				t.Fatalf("%s token was issued", origin)
+			}
+		}
 	}
 	if requests != 0 {
-		t.Fatalf("rejected portfolio tuple reached network: %d", requests)
+		t.Fatalf("removed origin reached network: %d", requests)
 	}
 }
 

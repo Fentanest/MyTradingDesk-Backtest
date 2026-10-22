@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod costs;
 mod data_loader;
 mod engine;
 mod historical;
@@ -51,6 +52,11 @@ pub struct RunRequest {
     pub commission_rate: f64,
     pub tax_rate: f64,
     pub slippage: f64,
+    /// HTTP 요청에서 비용 기본표로 해석한 비용. `Some` 이면 수수료는 종목별
+    /// `commission_rates`, 매도세는 체결일 기간표, 미장은 SEC·TAF 를 더한다(위
+    /// `commission_rate`·`tax_rate` 무시, `slippage` 는 같은 값). `None` 은 직접 만든
+    /// 시험 요청(위 세 값을 그대로).
+    pub costs: Option<costs::ResolvedCosts>,
     /// OOS tail fraction (0.05..=0.90). Absent keeps the legacy single-window report.
     pub oos_fraction: Option<f64>,
     /// Deterministic realised-trade bootstrap count. Zero disables it.
@@ -217,6 +223,30 @@ impl RunRequest {
 
     pub fn is_us(&self) -> bool {
         self.market_label() == "us"
+    }
+
+    /// 이 종목의 수수료율(매수·매도).
+    pub fn commission_rate_for(&self, symbol: &str) -> f64 {
+        match &self.costs {
+            Some(costs) => *costs
+                .commission_rates
+                .get(symbol)
+                .expect("resolved costs cover every requested symbol"),
+            None => self.commission_rate,
+        }
+    }
+
+    /// 이 종목·체결일 매도의 세금·규제 비용(원장 단위): 국장은 증권거래세·농특세
+    /// 각각 절사, 미장은 SEC + TAF(센트 올림).
+    pub fn sell_charge_units(&self, symbol: &str, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> i64 {
+        match &self.costs {
+            Some(costs) if costs.us_sell_fees.is_some() => costs.us_sell_fee_units(symbol, trading_date, gross_units, quantity, scale),
+            Some(costs) => {
+                let (securities, rural) = costs.sell_taxes(symbol, trading_date);
+                portfolio::ledger_charge(gross_units, securities) + portfolio::ledger_charge(gross_units, rural)
+            }
+            None => portfolio::ledger_charge(gross_units, self.tax_rate),
+        }
     }
 
     pub fn session_label(&self) -> String {
@@ -386,6 +416,64 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 비용 기본표 반례: 국장 ETF 매도에는 거래세가 없고, 미장 매도에는 국장
+    /// 매도세 대신 SEC·TAF(센트 올림)만 붙는다. 슬리피지는 입력이 없으면 0.
+    #[test]
+    fn resolved_costs_skip_etf_tax_and_charge_us_sec_only() {
+        let rule = |op: RelOp, value: f64| Condition {
+            logic: Logic::And,
+            exprs: vec![Expr {
+                compare_scalar: None, compare_operation: None, candle_offset_bars: 0,
+                left: Operand::Var("close".to_string()),
+                op,
+                right: Operand::Number(value),
+            }],
+        };
+        let run_case = |symbol: &str, market: &str, prices: [f64; 2], capital: f64, instruments| {
+            let symbols = vec![symbol.to_string()];
+            let inputs = costs::CostInputs { broker: Some("kiwoom".into()), ..costs::CostInputs::default() };
+            let catalog = BTreeMap::from([("AAPL".to_string(), costs::UsCatalogRow { security_type: "2".into(), classification: String::new() })]);
+            let costs = costs::resolve(market == "us", "krx", &symbols, &instruments, &catalog, "2026-09-01", "2026-09-02", &inputs).unwrap();
+            let candles = vec![
+                Candle::new(day_ts(2026, 9, 1), prices[0], prices[0], prices[0], prices[0], 1e6),
+                Candle::new(day_ts(2026, 9, 2), prices[1], prices[1], prices[1], prices[1], 1e6),
+            ];
+            let req = RunRequest {
+                krx_instruments: instruments,
+                strategy_id: "cost".into(),
+                strategy_name: "cost".into(),
+                symbols,
+                start_date: "2026-09-01".into(),
+                end_date: "2026-09-02".into(),
+                interval: "1d".into(),
+                market: market.into(),
+                initial_capital: capital,
+                slippage: costs.slippage,
+                costs: Some(costs),
+                ..RunRequest::default()
+            };
+            let map = HashMap::from([(symbol.to_string(), candles)]);
+            run(&req, &map, Some(&rule(RelOp::Lt, prices[1])), Some(&rule(RelOp::Gt, prices[0])), None, None).unwrap()
+        };
+        let etf = BTreeMap::from([("069500".to_string(), krx_tick::KrxInstrument { market: "KOSPI".into(), product: "ETF".into() })]);
+        let result = run_case("069500", "kr", [10_000.0, 11_000.0], 1_000_000.0, etf);
+        // 99주: 매수 990,000 + 수수료 148, 매도 1,089,000 − 수수료 163 − 거래세 0.
+        assert_eq!(result.trades.len(), 2);
+        assert_eq!(result.final_capital, 1_000_000.0 - 990_148.0 + 1_088_837.0);
+        assert_eq!(result.assumptions.commission_rates["069500"], 0.00015);
+        assert_eq!(result.assumptions.sell_tax_schedule["069500"][0].securities_tax, 0.0);
+        assert_eq!(result.assumptions.slippage, 0.0);
+
+        let result = run_case("AAPL", "us", [100.0, 110.0], 10_000.0, BTreeMap::new());
+        // 99주: 매수 9,900 + 24.75, 매도 10,890 − 27.225 − SEC 0.23(0.224334 올림)
+        // − TAF 0.02(99×0.000195=0.019305 올림).
+        assert_eq!(result.trades.len(), 2);
+        let expected = 10_000.0 - 9_924.75 + (10_890.0 - 27.225 - 0.23 - 0.02);
+        assert!((result.final_capital - expected).abs() < 0.006, "{}", result.final_capital);
+        assert_eq!(result.assumptions.us_sell_fees.as_ref().unwrap().sec[0].rate, 0.0000206);
+        assert_eq!(result.assumptions.tax_rate, None);
     }
 
     /// 기간 종료 시 잔여 포지션은 청산하지 않는다 — LEAN 과 같은 정의다.

@@ -497,11 +497,9 @@ func gatewayCredentialStatus(d *Deps) []map[string]any {
 		}
 	}
 	configured := map[string]bool{
-		"kis:prod":    d.Auth != nil && d.Auth.Config() != nil,
-		"kiwoom:prod": d.Kiwoom != nil && d.Kiwoom.Available("prod"),
-		"toss:prod":   d.Toss != nil && d.Toss.Available("prod"),
+		"kis:prod": d.Auth != nil && d.Auth.Config() != nil,
 	}
-	ids := []string{"kis:prod", "kiwoom:prod", "toss:prod"}
+	ids := []string{"kis:prod"}
 	if d.Auth != nil && d.Auth.Config() != nil {
 		cfg := d.Auth.Config()
 		if cfg.KISApp2 != "" && cfg.KISSec2 != "" && cfg.KISApp2 != cfg.MyApp {
