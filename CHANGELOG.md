@@ -1,3 +1,4 @@
+- 2026-10-22 Claude: AU-B-OPS — backtester·nxt-archiver 이미지를 Python 3.14(slim/alpine)로 올리고, 호스트 도구의 기본 연결 주소를 WTS 포트(2996/2997/2998/6379)에서 캔들 게시 포트(3096/3097/3098/6380, 환경 변수로 변경)로 바꿨다. w-readme-candle 의 keepalive·status 수리본을 반영(브랜치 병합 아님). N1 계획 생성기의 소유자 분류는 원천표 갱신 결정이 필요해 보류.
 - 2026-10-19 Codx: TEST-HYGIENE-CANDLE — N13 U11 원본 응답 6개와 intraday 문서 실행 summary를 추적 fixture로 이관하고, 병렬 spawn의 일시적 flock FD 상속에 노출된 WF1 재시작 시험 2개를 exact-test 자식으로 격리했다. 기존 기대값·제품 동작을 유지하며 출고 전 전체 검사는 별도다.
 - 2026-10-19 Codx: DEPLOY-KEYS-F2 — 키 파일의 짧은 쓰기를 완료하거나 교체 전에 실패하도록 수리했다. `.env` 인라인 주석·빈 값 보존과 보간 거부를 적용하고, 실제 배포 분기의 지문 전달·실패 후 재실행을 합성 fixture로 확인했다. 첫 지문 라벨 도입과 직접 Compose 기동의 기본값도 문서화했다.
 - 2026-10-19 Codx: CALIMP-P2-CANDLE reader 구현 — 외부 묶음/원본 행 해시와 Python 동형 변환 재계산, 날짜별 격리, 48시간 경고·7일 만료, 과거 공식 판정 동결 이관 도구를 추가했다. 기존 C1 경로와 생산 입력은 유지하며 운영 전환·출고·정식 검수는 별도다.

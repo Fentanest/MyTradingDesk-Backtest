@@ -42,7 +42,8 @@
 //!    마스터를 **세 번째 discovery source(`"master"`)** 로 append-only 승격한다.
 //!
 //! ## 승격 규약 — 왜 `active` 를 건드리지 않는가
-//! `UsSymbol::active` 의 뜻은 *"지금도 워치리스트/피드 유니버스에 있는가"* 이고,
+//! `UsSymbol::active` 의 뜻은 *"워치리스트/피드 유니버스에서 발견됐었나"*(발견 코드는
+//! PLAN-v0.3 §3.1 로 제거돼 지금은 아무도 쓰지 않는 동결값)이고,
 //! `us_candle_store::active_universe()` 가 그것으로 **이번 런이 실제로 돌 종목**을
 //! 고른 뒤 `US_CANDLE_MAX_SYMBOLS`(기본 64)로 **알파벳 앞에서 자른다**.
 //! 마스터 12,228종을 `active=true` 로 올리면 `AAPL` 은 남고 `TSLA`·`XOM` 이 잘려나가
@@ -62,7 +63,8 @@
 //!
 //! 그래서 `UsSymbol` 에 `#[serde(flatten)] extra` 를 두어 **모르는 필드를 전부
 //! 보존**하고, `merge_universe` 가 `exchcd_source == "master"` 인 행의 조회 축을
-//! 덮지 않게 했다(`us_candle_store::exchcd_owned_by_master`). 그래도 정본은
+//! 덮지 않게 했다. 그 발견 병합은 PLAN-v0.3 §3.1 로 제거돼 이제 매니페스트를
+//! `Vec<UsSymbol>` 로 되쓰는 코드가 없다. 그래도 정본은
 //! `catalog/kis-us/us-master-latest.json` 이고, 이 수집은 확장 필드를 **멱등하게 다시
 //! 입힌다** — 보존은 계약이 아니라 안전장치다.
 //!
@@ -589,7 +591,7 @@ pub fn promote_to_universe(data_root: &str, catalog: &UsMasterCatalog) -> Result
         row.insert("exchcd_source".into(), json!("master"));
         row.insert("exchange".into(), json!(entry.record.exchange));
 
-        // 확장 필드 — `merge_universe` 가 지우면 다음 수집이 다시 입힌다(멱등).
+        // 확장 필드 — 지워져도 다음 수집이 다시 입힌다(멱등).
         row.insert("name_en".into(), json!(entry.record.name_en));
         row.insert("name_ko".into(), json!(entry.record.name_ko));
         row.insert("security_type".into(), json!(entry.record.security_type));
@@ -787,7 +789,7 @@ fn archive_zip(data_root: &str, spec: &MasterSourceSpec, zip: &[u8]) -> Option<S
 /// 쓰지 않는다. 2개만 반영하면 나머지 거래소가 통째로 명단에서 빠진다.
 ///
 /// 전부 `304 Not Modified` 면 다운로드·파싱을 건너뛰고 **캐시된 카탈로그로 승격만**
-/// 다시 돌린다(로컬 연산이고 멱등이라, `merge_universe` 가 지운 확장 필드를 되살린다).
+/// 다시 돌린다(로컬 연산이고 멱등이라, 지워진 확장 필드를 되살린다).
 pub async fn collect_and_promote(data_root: &str, force: bool) -> Result<Value> {
     let prev = load_catalog(data_root);
     let since = |exchange: &str| -> Option<String> {

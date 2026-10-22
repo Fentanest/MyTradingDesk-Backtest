@@ -19,8 +19,8 @@
 | `backtester-ui` | QuantConnect Lean 기반 검증 UI | `3001` |
 | `watch-bot-live-ui` | 실주문 전용으로 격리한 자동매매 워치봇 UI | internal `3000` |
 | `lean-backtester` | YAML 전략을 Lean 프로젝트로 변환하고 공식 Lean Docker를 실행하는 내부 백테스트 서비스 | internal `8002` |
-| `api-gateway` | Go/Fiber API Gateway, KIS REST 프록시, TradingAgents 브리지 | `2997` |
-| `core-engine` | Rust/Axum KIS 실시간·주문·전략 런타임 | `2998` |
+| `api-gateway` | Go/Fiber API Gateway, KIS REST 프록시, TradingAgents 브리지 | internal `2997` (호스트 `3097`) |
+| `core-engine` | Rust/Axum KIS 실시간·주문·전략 런타임 | internal `2998` (호스트 `3098`) |
 
 ## 핵심 기능
 
@@ -189,7 +189,7 @@ bash scripts/deploy-compose.sh
 ```
 
 - 옮겨지는 곳: 한투 `data/secrets/api-gateway/kis-prod-{app,sec}-N`, LS `data/secrets/ls-coordinator/credentials/ls-prod-{app,sec}-N`.
-- 배포가 키를 서비스별 비밀 파일로 옮기고(값 출력 없음, 권한 0600), 파일 메타데이터 지문을 Compose에 전달해 키 파일이 바뀐 서비스를 의존 서비스 준비 순서에 맞춰 다시 만듭니다. 중간 실패 뒤 같은 명령을 재시도해도 반영됩니다. 수집 갱신 시각(국장 16:10·20:30, 미장 05:00~09:00)은 피합니다.
+- 배포가 키를 서비스별 비밀 파일로 옮기고(값 출력 없음, 권한 0600), 파일 메타데이터 지문을 Compose에 전달해 키 파일이 바뀐 서비스를 의존 서비스 준비 순서에 맞춰 다시 만듭니다. 중간 실패 뒤 같은 명령을 재시도해도 반영됩니다. 수집 갱신 시각(국장 20:10·20:30, 미장 05:00~09:00)은 피합니다.
 - `.env` 에 키가 없거나 값이 비어 있으면 기존 비밀 파일을 보존합니다. 같은 값이면 파일을 다시 쓰지 않고, 새 값이면 교체합니다. 옮긴 뒤 `.env` 의 키 값은 지워도 됩니다(파일이 정본).
 - 따옴표 없는 값의 공백 뒤 `#`는 주석으로 처리합니다. 값에 `$`가 있으면 보간하지 않고 오류로 중단하므로 키는 보간 없는 실제 값으로 넣습니다.
 - 첫 배포에서는 지문 라벨 도입으로 대상 서비스(api-gateway·ls-coordinator)가 한 번 다시 만들어집니다.
@@ -252,7 +252,7 @@ Compose 기준 로컬 빌드만 확인하려면:
 - Trading UI: `http://localhost:8080/trading`
 - Watch Bot Dry-Run: `http://localhost:8080/trading/watch-bot`
 - Watch Bot Live Order: `http://localhost:8080/watch-live/watch-bot`
-- API Gateway: `http://localhost:8080/api/...` (호스트 도구·진단용 직결은 `http://127.0.0.1:2997`)
+- API Gateway: `http://localhost:8080/api/...` (호스트 도구·진단용 직결은 `http://127.0.0.1:3097`)
 
 CLI 실행:
 
@@ -329,21 +329,21 @@ uv run python examples_llm/domestic_stock/inquire_price/chk_inquire_price.py
 
 ## 문서
 
-- [PROJECT_STRUCTURE_AND_SERVICES.md](/home/better0101/projects/mytradingdesk/PROJECT_STRUCTURE_AND_SERVICES.md)
-- [docs/architecture-invariants.md](/home/better0101/projects/mytradingdesk/docs/architecture-invariants.md)
-- [docs/open-trading-api/README.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/README.md)
-- [docs/open-trading-api/lean-backtester-architecture.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/lean-backtester-architecture.md)
-- [docs/open-trading-api/runtime-architecture-and-storage.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/runtime-architecture-and-storage.md)
-- [docs/open-trading-api/auto-trading-watch-bot-behavior.md](/home/better0101/projects/mytradingdesk/docs/open-trading-api/auto-trading-watch-bot-behavior.md)
-- [docs/tradingagents/README.md](/home/better0101/projects/mytradingdesk/docs/tradingagents/README.md)
+- [PROJECT_STRUCTURE_AND_SERVICES.md](PROJECT_STRUCTURE_AND_SERVICES.md)
+- [docs/architecture-invariants.md](docs/architecture-invariants.md)
+- [docs/open-trading-api/README.md](docs/open-trading-api/README.md)
+- [docs/open-trading-api/lean-backtester-architecture.md](docs/open-trading-api/lean-backtester-architecture.md)
+- [docs/open-trading-api/runtime-architecture-and-storage.md](docs/open-trading-api/runtime-architecture-and-storage.md)
+- [docs/open-trading-api/auto-trading-watch-bot-behavior.md](docs/open-trading-api/auto-trading-watch-bot-behavior.md)
+- [docs/tradingagents/README.md](docs/tradingagents/README.md)
 
 ## 라이선스
 
 `TradingAgents`에서 파생된 코드와 그 통합 작업물은 Apache License 2.0 기준을 따르도록 정리했습니다.
 
-- Apache-2.0 원문: [LICENSES/Apache-2.0.txt](/home/better0101/projects/mytradingdesk/LICENSES/Apache-2.0.txt)
-- TradingAgents 패키지 라이선스: [apps/tradingagents/LICENSE](/home/better0101/projects/mytradingdesk/apps/tradingagents/LICENSE)
-- 변경/출처 고지: [NOTICE](/home/better0101/projects/mytradingdesk/NOTICE), [apps/tradingagents/NOTICE](/home/better0101/projects/mytradingdesk/apps/tradingagents/NOTICE)
+- Apache-2.0 원문: [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)
+- TradingAgents 패키지 라이선스: `apps/tradingagents/LICENSE` (WTS 저장소 파일, 이 저장소에 없음)
+- 변경/출처 고지: [NOTICE](NOTICE), `apps/tradingagents/NOTICE` (WTS 저장소 파일, 이 저장소에 없음)
 
 루트 저장소 전체는 출처가 다른 자산을 함께 포함하므로, 재배포 시에는 `apps/tradingagents/` 계열의 Apache-2.0 조건과 다른 컴포넌트의 개별 조건을 함께 확인하는 전제를 권장합니다.
 

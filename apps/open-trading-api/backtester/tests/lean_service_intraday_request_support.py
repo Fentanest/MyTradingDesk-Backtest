@@ -16,5 +16,6 @@ def build_intraday_yaml_request() -> BacktestRunRequest:
         end_date="2024-05-01",
         interval="5m",
         initial_capital=100_000_000,
+        broker="kiwoom",
         mode="vps",
     )

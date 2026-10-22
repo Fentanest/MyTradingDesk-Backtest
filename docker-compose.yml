@@ -264,14 +264,15 @@ services:
       N1_RECONCILE_MAX_ENTRIES: ${N1_RECONCILE_MAX_ENTRIES:-1000000}
       N1_RECONCILE_MAX_WALL_SECONDS: ${N1_RECONCILE_MAX_WALL_SECONDS:-600}
       # 캔들 DB 일일 증분 업데이트(장 마감 후 신규 봉 append). KST HH:MM.
-      # venue별로 각각 하루 1회: KRX는 15:30 마감 후, NXT는 ~20:00 애프터마켓 후.
+      # venue별로 각각 하루 1회: KRX는 애프터마켓(16:00~20:00) 뒤 20:10, NXT는 ~20:00 애프터마켓 후.
+      # KRX 일봉 가격=정규장·거래량=하루 전체(2026-10-22 사용자 결정) — 코어가 20:10 보다 이른 값은 20:10 으로 올려 쓴다.
       # 일봉(D)은 매일, 주/월/년봉은 그 기간 마지막 거래일에만 채움(경계 자동 판정).
       CANDLE_UPDATE_ENABLED: ${CANDLE_UPDATE_ENABLED:-true}
-      # CANDLE_UPDATE_AT_{VENUE}가 우선. 없으면 krx는 CANDLE_UPDATE_AT(16:10), nxt는 20:30.
-      CANDLE_UPDATE_AT: ${CANDLE_UPDATE_AT:-16:10}
+      # CANDLE_UPDATE_AT_{VENUE}가 우선. 없으면 krx는 CANDLE_UPDATE_AT(20:10), nxt는 20:30.
+      CANDLE_UPDATE_AT: ${CANDLE_UPDATE_AT:-20:10}
       # KRX 지수 D 달력 증거 등록(KST, 기본 16:12; 16:20 확정 승격 전).
       CANDLE_INDEX_CALENDAR_EVIDENCE_AT: ${CANDLE_INDEX_CALENDAR_EVIDENCE_AT:-16:12}
-      CANDLE_UPDATE_AT_KRX: ${CANDLE_UPDATE_AT_KRX:-16:10}
+      CANDLE_UPDATE_AT_KRX: ${CANDLE_UPDATE_AT_KRX:-20:10}
       CANDLE_UPDATE_AT_NXT: ${CANDLE_UPDATE_AT_NXT:-20:30}
       CANDLE_UPDATE_THROTTLE_MS: ${CANDLE_UPDATE_THROTTLE_MS:-250}
       # KIS 첫 줄은 보험이며 운영 기본 OFF. 활성화 시 저장된 과거 기록도 재조정된다.
@@ -293,7 +294,7 @@ services:
       CANDLE_MINUTE_PERIODS: ${CANDLE_MINUTE_PERIODS:-1m}
       # 명시적 비밀 아닌 설정으로만 주입한다.
       # 국장과 시각이 겹치지 않는지 여기서 대조할 수 있다:
-      #   국장 KRX 16:10~다음날 03:10 KST / NXT 20:30~04:00 KST (위 CANDLE_UPDATE_AT_*)
+      #   국장 KRX 20:10~ / NXT 20:30~ KST (위 CANDLE_UPDATE_AT_*; 종료 시각은 2026-10-22 이동 뒤 미측정)
       #   미장 ET 16:00 = KST 05:00(EDT) / 06:00(EST) — 유휴창 04:00~08:00 안.
       KIS_PRODUCT_CODE: ${KIS_PRODUCT_CODE:-01}
       LS_PROD_URL: ""

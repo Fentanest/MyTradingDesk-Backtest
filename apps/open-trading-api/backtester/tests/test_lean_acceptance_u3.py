@@ -64,7 +64,7 @@ async def test_u3_pre_job_acceptance(case, tmp_path):
     service._run_job = AsyncMock()
     # Exercise saved ID resolution too; the worker receives the checked bytes.
     service.gateway.fetch_strategy_yaml = AsyncMock(return_value=source)
-    request = BacktestRunRequest(strategy_id='f08', symbols=['005930'], start_date='2024-05-01', end_date='2024-05-03')
+    request = BacktestRunRequest(strategy_id='f08', symbols=['005930'], start_date='2024-05-01', end_date='2024-05-03', broker='kiwoom')
     if reasons:
         with pytest.raises(LeanBacktestError) as error:
             await service.submit(request)

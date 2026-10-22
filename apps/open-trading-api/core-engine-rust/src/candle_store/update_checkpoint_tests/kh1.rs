@@ -413,7 +413,7 @@ impl UpdateExecutor for Kh1HaltRealKis<'_> {
                 self.state,
                 task,
                 target,
-                DateTime::parse_from_rfc3339("2026-09-04T07:11:00Z")
+                DateTime::parse_from_rfc3339("2026-09-04T11:11:00Z")
                     .unwrap()
                     .with_timezone(&Utc),
                 progress,

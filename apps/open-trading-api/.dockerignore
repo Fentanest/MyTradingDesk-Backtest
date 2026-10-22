@@ -17,5 +17,7 @@
 !backtester/
 !backtester/templates/
 !backtester/templates/**
+!backtester/lean_backend/
+!backtester/lean_backend/backtest_cost_defaults.json
 !docker/
 !docker/runtime-entrypoint.sh

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -31,7 +32,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument(
         "--endpoint",
-        default="http://127.0.0.1:2998/internal/candles/ingestion/integrity-recollection",
+        default=(
+            f"http://127.0.0.1:{os.environ.get('CORE_ENGINE_PORT', '3098')}"
+            "/internal/candles/ingestion/integrity-recollection"
+        ),
     )
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=100)
@@ -65,8 +69,11 @@ def _load_batch(args: argparse.Namespace) -> tuple[list[dict[str, Any]], str]:
             if record.get("owner") != "b_ls_recollection":
                 continue
             provider = str(record.get("provider", ""))
-            kis_equity = record.get("asset") == "equity_kr" and provider == "kis:FHKST03010100,FHKST03010230"
-            if record.get("dispatchable") is not True or not (provider.startswith("ls:") or kis_equity):
+            kis_kr = (record.get("asset"), provider) in {
+                ("equity_kr", "kis:FHKST03010100,FHKST03010230"),
+                ("index_kr", "kis:FHKUP03500100,FHKUP03500200"),
+            }
+            if record.get("dispatchable") is not True or not (provider.startswith("ls:") or kis_kr):
                 raise ValueError("B-owned plan record violates assigned-provider dispatch contract")
             if record.get("missing_map_sha256") != map_hash:
                 raise ValueError("plan record missing-map hash mismatch")

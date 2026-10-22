@@ -17,7 +17,7 @@ Sol에게 실제 배포 권한이 없으면 이미 승인된 배포 범위 안�
 
 ## 출고와 수집기·재결속 순서 (2026-10-20 추가)
 
-판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 05:00·국장 16:10/20:30 정기 갱신이 모두 멈춘다.
+판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 05:00·국장 20:10/20:30 정기 갱신이 모두 멈춘다(국장 KRX 는 2026-10-22 부터 20:10).
 
 ## 정본 실행 경로
 
@@ -53,8 +53,8 @@ Candle의 최종 source 검사와 runtime 인수를 구분한다. [0bc266e8 sour
 
 현재 실행 중인 reader의 새 응답을 파일로 수집한다. 아래 주소는 기존 호스트 기록이므로 현재 포트 매핑도 대조한다.
 
-- Rust: `GET http://127.0.0.1:2998/health/ready`
-- Go: `GET http://127.0.0.1:2997/api/health`
+- Rust: `GET http://127.0.0.1:${CORE_ENGINE_PORT:-3098}/health/ready`
+- Go: `GET http://127.0.0.1:${API_GATEWAY_PORT:-3097}/api/health`
 - 두 응답의 `calendar_reader` 아래 상태·reader_revision·계약 정보, `nxt_calendar.status`를 확인한다.
 
 현재 승인 watermark C는 기존 `data/shared/market-calendar/nxt-cutover.json`에서 확인한다. 필요 시 허용된 운영 도구로 같은 컨테이너 경로 `/app/data/shared/market-calendar/nxt-cutover.json`을 읽는다. 오늘 날짜나 과거 기록의 값을 C로 추측하지 않는다. 새 reader 배포 전에 현재 C와 파일의 필요한 식별값을 보존한다.

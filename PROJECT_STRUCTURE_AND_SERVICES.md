@@ -239,8 +239,8 @@ context-service의 Postgres DSN도 Compose 내부 상수입니다.
 | `/agents` | 위 실행 보드로 308 호환 이동 | `2999` Jinja 폐기 |
 | `/trading/watch-bot` | `workspace-ui`의 dry-run 워치봇 | `3003` |
 | `/watch-live` | `watch-bot-live-ui` | `3004` |
-| `/api`, `/health` | `api-gateway` (WebSocket `/api/realtime` 포함) | `2997` |
-| `/core` | `core-engine` | `2998` |
+| `/api`, `/health` | `api-gateway` (WebSocket `/api/realtime` 포함) | internal `2997` |
+| `/core` | `core-engine` | internal `2998` |
 | `/context` | `context-service` | internal `8003` |
 
 TradingAgents 실행 보드는 `GET /api/trading-agents/runs`의 상태·메타·진행도·큐
@@ -270,7 +270,7 @@ TradingAgents 실행 보드는 `GET /api/trading-agents/runs`의 상태·메타�
   sibling이라 본문·주문 CTA와 겹치지 않습니다. 다른 basePath도 있으므로 일반 `<a>`로
   전체 로드하고, 실전 워치봇은 모의 화면과 분리된 danger 항목입니다.
 - 직결 host 포트(`2999`, `3000`~`3004`, `8010`, `8011`)는 **폐기**됐습니다.
-  웹 접근은 `8080` 하위 경로가 유일하며, `2997`/`2998`/`5432`/`6379`만 호스트
+  웹 접근은 `8080` 하위 경로가 유일하며, 호스트 게시 `3097`(내부 2997)/`3098`(내부 2998)/`3096`(내부 2996)/`6380`(내부 6379)만 호스트
   상주 도구·긴급 진단용으로 `127.0.0.1` 바인딩으로 남습니다(LAN 비노출).
   이 계약은 `tests/architecture/compose_contracts.py`가 단언합니다.
 
@@ -282,17 +282,17 @@ TradingAgents 실행 보드는 `GET /api/trading-agents/runs`의 상태·메타�
 | `tradingagents-web` | TradingAgents 실행·보고서 API 런타임(Jinja UI 없음) | Gateway 내부 프록시 전용(`2999`) |
 | `tradingagents-cli` | `tradingagents` 명령 실행용 profile 서비스(web와 이미지·데이터 공유) | `--profile cli`에서만 생성 |
 | `context-service` | KR/US context bundle, stock info panel, source snapshot API, 공용 DB 캐시 API | `:8080/context/` (internal `8003`) |
-| `api-gateway` | Go API gateway, 4사 셀 단위 상품시세·주문·계좌 bridge, TradingAgents/context/Lean 프록시 | `:8080/api/` (진단용 `127.0.0.1:2997`) |
-| `core-engine` | Rust 실시간 WebSocket, 전략 실행, 주문, watch-bot runtime, graph/미장 세션 연구 백테스트. Compose의 glibc 아레나 상한 2; `scripts/m1-memory-probe.py`는 격리 원장/증명 메모리 재현 | `:8080/core/` (진단용 `127.0.0.1:2998`) |
+| `api-gateway` | Go API gateway, 4사 셀 단위 상품시세·주문·계좌 bridge, TradingAgents/context/Lean 프록시 | `:8080/api/` (진단용 `127.0.0.1:3097`, 내부 2997) |
+| `core-engine` | Rust 실시간 WebSocket, 전략 실행, 주문, watch-bot runtime, graph/미장 세션 연구 백테스트. Compose의 glibc 아레나 상한 2; `scripts/m1-memory-probe.py`는 격리 원장/증명 메모리 재현 | `:8080/core/` (진단용 `127.0.0.1:3098`, 내부 2998) |
 | `lean-backtester` | `.kis.yaml`을 Lean Python/CSV로 변환하고 `quantconnect/lean` 실행 | internal `8002` |
 | `workspace-ui` | 시세 보드·전략 빌더·dry-run 워치봇 통합 flavor | `:8080/trading` (internal `3000`) |
 | `backtester-ui` | 백테스트 UI | `:8080/backtest` (internal `3000`) |
 | `watch-bot-live-ui` | live-order watch-bot UI | `:8080/watch-live` (internal `3000`) |
-| `ls-coordinator` | LS REST 자격증명·OAuth·실제 HTTP를 단독 소유하는 TR allowlist/유량/lane/원장 egress | 진단용 `127.0.0.1:2996` (internal `2996`) |
+| `ls-coordinator` | LS REST 자격증명·OAuth·실제 HTTP를 단독 소유하는 TR allowlist/유량/lane/원장 egress | 진단용 `127.0.0.1:3096` (internal `2996`) |
 | `ls-market-feed` | LS 국내 전종목(2,697) + **미장 전종목(12,228)** 실시간 체결/호가 Redis publish, 기존 system shard의 `IJ_` 대표지수 3종 측정 기록 | internal `8010` (헬스) |
 | `market-screener` | Redis tick 구독 기반 급등 후보 랭킹 | internal `8011` (헬스) |
 | `nxt-archiver` | NXT 일별 원천·독립 달력 raw/page walk·달력 후보 생성, 로스터·최근 2거래일 리컨사일(CSV는 RO) | 내부 상주 작업(매일 20:35 KST) |
-| `redis` | 실시간 tick/session/screener 버스 | 진단용 `127.0.0.1:6379` |
+| `redis` | 실시간 tick/session/screener 버스 | 진단용 `127.0.0.1:6380`(내부 6379) |
 | `postgres` | context-service 정형 저장소 | 진단용 `127.0.0.1:5432` |
 
 ### 3.2 헬스체크 계약
@@ -304,12 +304,12 @@ TradingAgents 실행 보드는 `GET /api/trading-agents/runs`의 상태·메타�
 
 | 분류 | Compose 서비스 | probe |
 | --- | --- | --- |
-| readiness | `api-gateway` | `:2997/health/ready` |
-| readiness | `core-engine` | `:2998/health/ready` |
+| readiness | `api-gateway` | `:2997/health/ready` (컨테이너 내부; 호스트 3097) |
+| readiness | `core-engine` | `:2998/health/ready` (내부; 호스트 3098) |
 | readiness | `lean-backtester` | `:8002/health/ready` |
 | readiness | `tradingagents-web` | `:2999/agents/health/ready` |
 | readiness | `context-service` | `:8003/health/ready` |
-| readiness | `ls-coordinator` | `:2996/health/ready` |
+| readiness | `ls-coordinator` | `:2996/health/ready` (내부; 호스트 3096) |
 | readiness | `ls-market-feed` | `:8010/health/ready` |
 | readiness | `market-screener` | `:8011/health/ready` |
 | UI 존치 | `workspace-ui` | `:3000/trading` |

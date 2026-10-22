@@ -840,6 +840,12 @@ pub(crate) fn kis_index_code(symbol: &str) -> Result<&'static str> {
     }
 }
 
+/// KRX index D/W/M/Y are regular-session values (indices stop at 15:30), so they
+/// settle on the index clock — 16:10 KST, i.e. regular close + 40 min, ahead of the
+/// 16:20 index promotion — not on the KRX equity clock (20:10, full-day volume incl.
+/// the after-market; 2026-10-22 decision).
+pub(crate) const KR_INDEX_SETTLE_HHMM: (u32, u32) = (16, 10);
+
 // Historical closed buckets need no inference about today's trading calendar.
 // The current bucket uses the existing settlement/calendar authority; unknown
 // or forming buckets are never written. Dates remain UTC-midnight labels.
@@ -849,6 +855,7 @@ fn index_period_closed(
     date: NaiveDate,
     now: chrono::DateTime<Utc>,
 ) -> bool {
+    use crate::candle_expectations::{DateRange, FormingReason, PeriodOutcome, PeriodState};
     let today = now.with_timezone(&Seoul).date_naive();
     let bucket = |d: NaiveDate| match period {
         "W" => format!("{}-{:02}", d.iso_week().year(), d.iso_week().week()),
@@ -859,11 +866,34 @@ fn index_period_closed(
     if bucket(date) < bucket(today) {
         return true;
     }
-    date <= today
-        && crate::candle_due::BoundaryPlan::load(root, "J", "krx", date, now)
-            .decisions
-            .get(period)
-            .is_some_and(|d| d.is_due())
+    if date > today {
+        return false;
+    }
+    let Ok(engine) = crate::candle_expectations::ExpectationEngine::load(std::path::Path::new(root), 0)
+    else {
+        return false;
+    };
+    let range = DateRange { start: date, end: date, as_of: now };
+    let Ok(PeriodOutcome::Available { periods, .. }) =
+        engine.expected_periods("J", "krx", period, range)
+    else {
+        return false;
+    };
+    let Some(p) = periods.first() else {
+        return false;
+    };
+    match (&p.state, &p.forming_reason) {
+        (PeriodState::Closed, _) => true,
+        // Same calendar authority and close; only the settlement lag differs, by the
+        // gap between the equity clock and the index clock (4h with 20:10 / 16:10).
+        (PeriodState::Forming, Some(FormingReason::SettlementPending)) => {
+            let secs = |(h, m): (u32, u32)| i64::from(h) * 3600 + i64::from(m) * 60;
+            let lead = secs(crate::candle_store::venue_settle_hhmm("krx"))
+                - secs(KR_INDEX_SETTLE_HHMM);
+            now.timestamp() >= p.settlement_at - lead.max(0)
+        }
+        _ => false,
+    }
 }
 
 // Whole calendar buckets prevent a range-aggregating provider from returning
@@ -1845,6 +1875,36 @@ mod tests {
         assert!(kis_index_code("201").is_err());
     }
 
+    /// Index D settles on the index clock (16:10, before the 16:20 promotion), not on
+    /// the KRX equity clock (20:10) — today's index D must still be stored that day.
+    #[test]
+    fn index_today_settles_on_index_clock_not_equity_clock() {
+        let root = std::env::temp_dir().join(format!("idx-settle-{}", std::process::id()));
+        let shared = root.join("shared/market-calendar");
+        std::fs::create_dir_all(&shared).unwrap();
+        let entries: Vec<_> = crate::candle_expectations::tests::period_calendar("20260101", "20261231")
+            .0
+            .into_values()
+            .collect();
+        std::fs::write(
+            shared.join("market-ledger.json"),
+            serde_json::to_vec(&json!({"schema_version":2,"generated_at":"2026-09-23T00:00:00Z","entries":entries}))
+                .unwrap(),
+        )
+        .unwrap();
+        let root_str = root.to_str().unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 9, 23).unwrap();
+        let at = |h, m| Seoul.with_ymd_and_hms(2026, 9, 23, h, m, 0).unwrap().with_timezone(&Utc);
+        assert!(!index_period_closed(root_str, "D", day, at(16, 9)));
+        assert!(index_period_closed(root_str, "D", day, at(16, 10)));
+        // The equity plan for the same date is still forming until 20:10.
+        let equity = |h, m| crate::candle_due::BoundaryPlan::load(root_str, "J", "krx", day, at(h, m)).due("D");
+        assert!(!equity(16, 10));
+        assert!(!equity(20, 9));
+        assert!(equity(20, 10));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     // Opus I2 through the actual N1 fetcher and signed coordinator transport.
     #[tokio::test]
     async fn cal0i_fix1_n1_us_equity_period_reaches_transport_without_window() {
@@ -1918,6 +1978,60 @@ mod tests {
             }
         }
         assert_eq!(seen.lock().unwrap().len(), 10);
+        assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(root)
+            .unwrap()
+            .snapshot()
+            .is_empty());
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // 2026-10-22 decision 3: US index weeks (t3518 jgbn=1) follow the 9/28 equity rule
+    // and reach the signed transport on a weekday without a weekend window. Before the
+    // fix the core refused the request before sending ("requires signed execution window").
+    #[tokio::test]
+    async fn index_us_weekly_reaches_transport_on_a_weekday_without_window() {
+        let root = std::env::temp_dir().join(format!("idxus-weekly-{}", std::process::id()));
+        let root = root.to_str().unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        let _owner = crate::series_ledger_store::test_owner(root);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let requests = seen.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                requests.lock().unwrap().push(request.clone());
+                axum::Json(json!({"request_id":request["request_id"],"tr":"t3518","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","t3518OutBlock":{"cts_date":"","cts_time":""},"t3518OutBlock1":[]},"sent_at":"2026-10-21T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
+                "http://{address}"
+            ))),
+            candle_ingestion: std::sync::Arc::new(
+                crate::candle_ingestion::CandleIngestionService::open(root).unwrap(),
+            ),
+            data_root: root.into(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        };
+        let mut request = incremental_index_request();
+        request.key.timeframe = "W".into();
+        let _ = fetch(&state, &request).await;
+        let wire = seen.lock().unwrap().clone();
+        assert_eq!(wire.len(), 1, "t3518 W must reach the coordinator: {wire:?}");
+        assert_eq!(wire[0]["tr"], "t3518");
+        assert_eq!(wire[0]["body"]["t3518InBlock"]["jgbn"], "1");
+        assert!(wire[0]["execution_window"].is_null());
         assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(root)
             .unwrap()
             .snapshot()

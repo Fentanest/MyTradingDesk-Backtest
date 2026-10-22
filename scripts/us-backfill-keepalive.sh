@@ -9,8 +9,9 @@
 # 자동 이어달리기는 LS 복구 계약과 같은 04:00~09:00 KST 안에서만 허용한다.
 # 호스트/cron TZ는 판정에 쓰지 않고 Asia/Seoul을 명시한다.
 set -uo pipefail
-ENGINE="${ENGINE:-http://127.0.0.1:2998}"
-LOG="${LOG:-/home/better0101/projects/mytradingdesk/data/diagnostics/candle-store/logs/us-backfill-keepalive.log}"
+ENGINE="${ENGINE:-http://127.0.0.1:${CORE_ENGINE_PORT:-3098}}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LOG="${LOG:-$ROOT/data/diagnostics/candle-store/logs/us-backfill-keepalive.log}"
 CURL_BIN="${CURL_BIN:-curl}"
 MINUTE_DAYS="${MINUTE_DAYS:-94}"
 

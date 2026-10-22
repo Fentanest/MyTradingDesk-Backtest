@@ -30,7 +30,7 @@
 | 미국 실시간 체결·호가 | LS WS `GSC/GSH` → Redis `md:*` |
 | 국내 현재가·펀더멘털 | Redis → LS `t1102/t3320/t1926`; 누락 시 unavailable |
 | 국내·미국 캔들/백테스트 | 파일 candle store only; writer만 LS `t8451/t8452/g3203/g3204` 사용 |
-| 국내 지수 | live catalog/quote는 LS `t8424/t1511`, 가격 시계열은 `index/krx` store; writer만 `t8409/t8429`, 연봉은 로컬 fold |
+| 국내 지수 | live catalog/quote는 LS `t8424/t1511`, 가격 시계열은 `index/krx` store; writer만 한투 `FHKUP03500100/FHKUP03500200`(현행 원천표: 국장=한투, 코어 `provider_for`), 연봉은 로컬 fold |
 | 미국 지수·beta/alpha | `index/us` store only; writer만 LS `t3518` 사용 |
 | 시장 투자자 | 장중 LS `t1602`/BMT·NBT·UBT, 기간 LS `t1665` |
 | 종목 투자자·회원사 | LS `t1702/t1752`; 장중 종목별 추정곡선은 미지원 |

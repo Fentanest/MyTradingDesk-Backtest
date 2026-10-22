@@ -152,6 +152,9 @@ func (b OperatorBinding) normalized() (OperatorBinding, error) {
 }
 
 func validOperatorOperationClass(value string) bool {
+	if collectionTargetOperationClass(value) {
+		return true
+	}
 	switch value {
 	case "ingestion_collectors_drain", "ingestion_collectors_resume", "symbols_collect_kr", "symbols_collect_us":
 		return true
