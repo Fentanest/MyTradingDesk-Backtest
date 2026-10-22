@@ -1,79 +1,218 @@
 //! 백테스트 거래 비용 기본표 해석. LEAN 경로 `backtester/lean_backend/costs.py` 와 같은 규칙.
 //!
 //! 정본은 `backtester/lean_backend/backtest_cost_defaults.json` 하나다(컴파일 시 포함).
-//! 사용자가 입력한 값이 있으면(0 포함) 그 값을, 없으면 표의 공식 기본 요율을 쓴다.
-//! 표를 해석하지 못하거나 표에 없는 조합이면 0 으로 계산하지 않고 실행을 거부한다.
+//! - 수수료: 사용자 입력(0 포함) 또는 선택한 증권사의 공식 기본 요율(시장·거래소·상품별).
+//!   증권사도 입력도 없으면 거부 — 모든 증권사에 공통인 수수료는 없다.
+//! - 국장 매도세: 사용자 입력 또는 체결일 기간표(증권거래세 + 농어촌특별세, 각각 절사).
+//! - 미장 매도: 거래세 없음, SEC(결제일 기준을 체결일로 환산한 기간표) + FINRA TAF(체결일).
+//! 백테스트 구간을 표가 덮지 못하거나 표를 해석하지 못하면 0 으로 계산하지 않고 거부한다.
 use std::collections::BTreeMap;
 
 use rust_decimal::{prelude::ToPrimitive, Decimal};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::krx_tick::KrxInstrument;
 
 const TABLE_JSON: &str = include_str!("../../../backtester/lean_backend/backtest_cost_defaults.json");
+const OPEN_END: &str = "9999-12-31";
 
 #[derive(Deserialize)]
 struct Table {
     schema_version: u32,
     as_of: String,
-    commission: Vec<CommissionRow>,
+    brokers: Vec<BrokerRow>,
     kr_sell_tax: Vec<TaxRow>,
     us_sell_fees: UsSellFees,
 }
 
 #[derive(Deserialize)]
-struct CommissionRow {
-    market: String,
-    venue: String,
-    rate: f64,
+struct BrokerRow {
+    id: String,
+    kr_stock: Option<BTreeMap<String, f64>>,
+    kr_etf_etn: Option<BTreeMap<String, f64>>,
+    us: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct TaxRow {
     board: String,
     product: String,
-    rate: f64,
+    from: String,
+    to: Option<String>,
+    securities_tax: f64,
+    rural_tax: f64,
 }
 
 #[derive(Deserialize)]
 struct UsSellFees {
-    valid_through: String,
-    sec_section31: SecRow,
-    finra_taf: TafRow,
+    sec_section31: Vec<SecRow>,
+    sec_rounding: Rounding,
+    finra_taf: Vec<TafRow>,
+    taf_rounding: Rounding,
 }
 
 #[derive(Deserialize)]
-struct SecRow {
-    rate: f64,
-    rounding: String,
+struct Rounding {
+    mode: String,
     increment: f64,
-    minimum: f64,
+    #[serde(default)]
+    minimum: Option<f64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
+struct SecRow {
+    from: String,
+    to: Option<String>,
+    rate: f64,
+}
+
+#[derive(Deserialize, Clone)]
 struct TafRow {
-    status: String,
+    from: String,
+    to: Option<String>,
+    per_share: f64,
+    cap: f64,
 }
 
 /// 요청에 실린 비용 입력. `None` = 입력 없음(기본표), `Some(0.0)` = 사용자가 0 을 입력.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CostInputs {
+    pub broker: Option<String>,
     pub commission_rate: Option<f64>,
     pub tax_rate: Option<f64>,
     pub slippage: Option<f64>,
 }
 
+/// 체결일 기간(포함). `from`/`to` 가 None 이면 열린 끝.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaxPeriod {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub securities_tax: f64,
+    pub rural_tax: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SecPeriod {
+    pub from: String,
+    pub to: Option<String>,
+    pub rate: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TafPeriod {
+    pub from: String,
+    pub to: Option<String>,
+    pub per_share: f64,
+    pub cap: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UsSellFeeSchedule {
+    pub sec: Vec<SecPeriod>,
+    pub taf: Vec<TafPeriod>,
+}
+
 /// 실행에 적용할 비용. 결과 가정(`BacktestAssumptions`)에 그대로 남는다.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedCosts {
-    pub commission_rate: f64,
+    pub broker: Option<String>,
+    pub commission_input: Option<f64>,
+    pub commission_rates: BTreeMap<String, f64>,
     pub slippage: f64,
-    /// 사용자가 입력한 매도세(없으면 None). 적용값은 `sell_tax_rates`.
+    /// 사용자가 입력한 매도세(없으면 None). 적용값은 `sell_tax_schedule`.
     pub tax_rate_input: Option<f64>,
-    pub sell_tax_rates: BTreeMap<String, f64>,
-    /// 미장 매도 SEC Section 31 요율(센트 올림, 최소 0.01달러). 국장은 None.
-    pub us_sec_fee_rate: Option<f64>,
+    pub sell_tax_schedule: BTreeMap<String, Vec<TaxPeriod>>,
+    pub us_sell_fees: Option<UsSellFeeSchedule>,
     pub fee_schedule: String,
+}
+
+impl ResolvedCosts {
+    /// 이 종목·체결일의 (증권거래세, 농특세). 사전 검사로 구간이 덮였으므로 없으면 불변식 위반.
+    pub fn sell_taxes(&self, symbol: &str, trading_date: &str) -> (f64, f64) {
+        self.sell_tax_schedule
+            .get(symbol)
+            .and_then(|rows| {
+                rows.iter().find(|row| {
+                    row.from.as_deref().unwrap_or("0000-01-01") <= trading_date
+                        && trading_date <= row.to.as_deref().unwrap_or(OPEN_END)
+                })
+            })
+            .map(|row| (row.securities_tax, row.rural_tax))
+            .unwrap_or_else(|| panic!("COST_HISTORY_UNAVAILABLE: {symbol} {trading_date} outside preflighted schedule"))
+    }
+
+    /// 미장 매도 규제 비용(SEC + TAF), 원장 단위. 국장은 0.
+    pub fn us_sell_fee_units(&self, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> i64 {
+        let Some(fees) = &self.us_sell_fees else { return 0 };
+        let in_period = |from: &str, to: &Option<String>| from <= trading_date && trading_date <= to.as_deref().unwrap_or(OPEN_END);
+        let sec = fees.sec.iter().find(|row| in_period(&row.from, &row.to))
+            .unwrap_or_else(|| panic!("COST_HISTORY_UNAVAILABLE: SEC {trading_date} outside preflighted schedule"));
+        let taf = fees.taf.iter().find(|row| in_period(&row.from, &row.to))
+            .unwrap_or_else(|| panic!("COST_HISTORY_UNAVAILABLE: TAF {trading_date} outside preflighted schedule"));
+        sec_fee_units(gross_units, sec.rate, scale) + taf_fee_units(quantity, taf.per_share, taf.cap, scale)
+    }
+}
+
+fn dec(value: f64) -> Decimal {
+    value.to_string().parse().unwrap_or_default()
+}
+
+fn next_day(day: &str) -> Option<String> {
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+        .and_then(|d| d.succ_opt())
+        .map(|d| d.format("%Y-%m-%d").to_string())
+}
+
+/// 체결일 기간 (from, to). to 가 None 이면 열린 끝.
+type Span<'a> = (&'a str, Option<&'a str>);
+
+/// 기간 행들이 끊김 없이 이어지는지(표 무결성).
+fn check_contiguous(key: &str, mut spans: Vec<Span<'_>>) -> Result<(), String> {
+    spans.sort();
+    for pair in spans.windows(2) {
+        let (_, prev_to) = pair[0];
+        let (next_from, _) = pair[1];
+        if prev_to.and_then(next_day).as_deref() != Some(next_from) {
+            return Err(format!("COST_TABLE_INVALID: {key} 기간이 이어지지 않음 {prev_to:?}→{next_from}"));
+        }
+    }
+    Ok(())
+}
+
+/// [start, end] 를 덮는 행(겹치는 것만, from 순). 못 덮으면 None. 연속성은 적재 때 검사했다.
+fn covering<T: Clone>(mut rows: Vec<T>, span: impl Fn(&T) -> (String, Option<String>), start: &str, end: &str) -> Option<Vec<T>> {
+    rows.sort_by_key(|row| span(row).0);
+    let hit: Vec<T> = rows.into_iter().filter(|row| {
+        let (from, to) = span(row);
+        from.as_str() <= end && to.as_deref().unwrap_or(OPEN_END) >= start
+    }).collect();
+    let first = hit.first().map(&span)?;
+    let last = hit.last().map(&span)?;
+    (first.0.as_str() <= start && last.1.as_deref().unwrap_or(OPEN_END) >= end).then_some(hit)
+}
+
+fn load(table_json: &str) -> Result<Table, String> {
+    let table: Table = serde_json::from_str(table_json).map_err(|e| format!("COST_TABLE_UNAVAILABLE: {e}"))?;
+    if table.schema_version != 2 {
+        return Err("COST_TABLE_UNAVAILABLE: schema_version".to_string());
+    }
+    let mut groups: BTreeMap<(String, String), Vec<Span<'_>>> = BTreeMap::new();
+    for row in &table.kr_sell_tax {
+        groups.entry((row.board.clone(), row.product.clone())).or_default().push((&row.from, row.to.as_deref()));
+    }
+    for ((board, product), spans) in groups {
+        check_contiguous(&format!("kr_sell_tax {board}/{product}"), spans)?;
+    }
+    let fees = &table.us_sell_fees;
+    check_contiguous("sec_section31", fees.sec_section31.iter().map(|r| (r.from.as_str(), r.to.as_deref())).collect())?;
+    check_contiguous("finra_taf", fees.finra_taf.iter().map(|r| (r.from.as_str(), r.to.as_deref())).collect())?;
+    // 코드가 구현한 반올림만 받는다(표가 바뀌면 조용히 다른 규칙으로 계산하지 않는다).
+    let cent_up = |r: &Rounding| r.mode == "up" && r.increment == 0.01;
+    if !cent_up(&fees.sec_rounding) || fees.sec_rounding.minimum != Some(0.01) || !cent_up(&fees.taf_rounding) {
+        return Err("COST_TABLE_UNSUPPORTED: us rounding".to_string());
+    }
+    Ok(table)
 }
 
 fn explicit(name: &str, value: Option<f64>) -> Result<Option<f64>, String> {
@@ -85,129 +224,143 @@ fn explicit(name: &str, value: Option<f64>) -> Result<Option<f64>, String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn resolve(
     is_us: bool,
     venue: &str,
     symbols: &[String],
     instruments: &BTreeMap<String, KrxInstrument>,
+    start_date: &str,
+    end_date: &str,
     inputs: &CostInputs,
-    today: &str,
 ) -> Result<ResolvedCosts, String> {
-    resolve_with(TABLE_JSON, is_us, venue, symbols, instruments, inputs, today)
+    resolve_with(TABLE_JSON, is_us, venue, symbols, instruments, start_date, end_date, inputs)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_with(
     table_json: &str,
     is_us: bool,
     venue: &str,
     symbols: &[String],
     instruments: &BTreeMap<String, KrxInstrument>,
+    start_date: &str,
+    end_date: &str,
     inputs: &CostInputs,
-    today: &str,
 ) -> Result<ResolvedCosts, String> {
-    let table: Table = serde_json::from_str(table_json)
-        .map_err(|e| format!("COST_TABLE_UNAVAILABLE: {e}"))?;
-    if table.schema_version != 1 {
-        return Err("COST_TABLE_UNAVAILABLE: schema_version".to_string());
-    }
+    let table = load(table_json)?;
     let commission_input = explicit("commission_rate", inputs.commission_rate)?;
     let tax_input = explicit("tax_rate", inputs.tax_rate)?;
     let slippage = explicit("slippage", inputs.slippage)?.unwrap_or(0.0);
-    let (market, venue) = if is_us {
-        ("us", "us".to_string())
-    } else {
-        ("kr", venue.trim().to_ascii_lowercase())
+    let broker = match inputs.broker.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        Some(id) => Some(table.brokers.iter().find(|b| b.id == id)
+            .ok_or_else(|| format!("COST_INPUT_INVALID: broker={id}"))?),
+        None => None,
     };
-    let venue = if venue.is_empty() { "krx".to_string() } else { venue };
+    let venue = if venue.trim().is_empty() { "krx".to_string() } else { venue.trim().to_ascii_lowercase() };
     let mut used_table = false;
-    let commission_rate = match commission_input {
-        Some(rate) => rate,
-        None => {
-            used_table = true;
-            table
-                .commission
-                .iter()
-                .find(|row| row.market == market && row.venue == venue)
-                .map(|row| row.rate)
-                .ok_or_else(|| {
-                    format!("COST_DEFAULT_UNAVAILABLE: commission {market}/{venue} — 수수료를 직접 입력하세요")
-                })?
-        }
-    };
+    let mut commission_rates = BTreeMap::new();
+    let mut sell_tax_schedule = BTreeMap::new();
+    let mut us_sell_fees = None;
 
-    let mut sell_tax_rates = BTreeMap::new();
-    let mut us_sec_fee_rate = None;
     if is_us {
         if tax_input.is_some_and(|rate| rate != 0.0) {
             return Err("COST_INPUT_INVALID: 미장 매도에는 거래세가 없습니다(tax_rate)".to_string());
         }
         let fees = &table.us_sell_fees;
-        if today > fees.valid_through.as_str() {
+        let sec = covering(fees.sec_section31.clone(), |r| (r.from.clone(), r.to.clone()), start_date, end_date);
+        let taf = covering(fees.finra_taf.clone(), |r| (r.from.clone(), r.to.clone()), start_date, end_date);
+        let (Some(sec), Some(taf)) = (sec, taf) else {
             return Err(format!(
-                "COST_TABLE_EXPIRED: 미장 매도 비용표 유효 기간({}) 지남 — 비용표 갱신 필요",
-                fees.valid_through
+                "COST_HISTORY_UNAVAILABLE: 미장 매도 SEC·TAF {start_date}~{end_date} — 근거 있는 요율 기간 밖입니다. 기간을 줄이세요"
             ));
-        }
-        let sec = &fees.sec_section31;
-        if fees.finra_taf.status != "suspended"
-            || sec.rounding != "up"
-            || sec.increment != 0.01
-            || sec.minimum != 0.01
-        {
-            return Err("COST_TABLE_UNSUPPORTED: us_sell_fees".to_string());
-        }
+        };
         used_table = true;
-        us_sec_fee_rate = Some(sec.rate);
-        for symbol in symbols {
-            sell_tax_rates.insert(symbol.clone(), 0.0);
-        }
-    } else {
-        for symbol in symbols {
-            let rate = match tax_input {
-                Some(rate) => rate,
-                None => {
-                    used_table = true;
-                    let (board, product) = instruments
-                        .get(symbol)
-                        .map(|i| (i.market.as_str(), i.product.as_str()))
-                        .unwrap_or(("", ""));
-                    table
-                        .kr_sell_tax
-                        .iter()
-                        .find(|row| row.product == product && (row.board == "*" || row.board == board))
-                        .map(|row| row.rate)
-                        .ok_or_else(|| {
-                            format!("COST_DEFAULT_UNAVAILABLE: sell tax {symbol} {board}/{product} — 거래세를 직접 입력하세요")
-                        })?
-                }
-            };
-            sell_tax_rates.insert(symbol.clone(), rate);
-        }
+        us_sell_fees = Some(UsSellFeeSchedule {
+            sec: sec.into_iter().map(|r| SecPeriod { from: r.from, to: r.to, rate: r.rate }).collect(),
+            taf: taf.into_iter().map(|r| TafPeriod { from: r.from, to: r.to, per_share: r.per_share, cap: r.cap }).collect(),
+        });
     }
+
+    for symbol in symbols {
+        let instrument = instruments.get(symbol);
+        let (board, product) = instrument.map(|i| (i.market.as_str(), i.product.as_str())).unwrap_or(("", ""));
+        let commission = match commission_input {
+            Some(rate) => rate,
+            None => {
+                let Some(broker) = broker else {
+                    return Err("COST_DEFAULT_UNAVAILABLE: commission — 증권사를 고르거나 수수료를 입력하세요".to_string());
+                };
+                used_table = true;
+                let (axis, rate) = if is_us {
+                    ("us", broker.us)
+                } else if matches!(product, "ETF" | "ETN") {
+                    ("kr_etf_etn", broker.kr_etf_etn.as_ref().and_then(|m| m.get(&venue).copied()))
+                } else {
+                    ("kr_stock", broker.kr_stock.as_ref().and_then(|m| m.get(&venue).copied()))
+                };
+                rate.ok_or_else(|| format!(
+                    "COST_DEFAULT_UNAVAILABLE: commission {} {axis}/{venue} — 수수료를 입력하세요", broker.id
+                ))?
+            }
+        };
+        commission_rates.insert(symbol.clone(), commission);
+        if is_us {
+            continue;
+        }
+        let periods = match tax_input {
+            Some(rate) => vec![TaxPeriod { from: None, to: None, securities_tax: rate, rural_tax: 0.0 }],
+            None => {
+                used_table = true;
+                let rows = table.kr_sell_tax.iter()
+                    .filter(|row| row.product == product && (row.board == "*" || row.board == board))
+                    .cloned().collect();
+                covering(rows, |r: &TaxRow| (r.from.clone(), r.to.clone()), start_date, end_date)
+                    .ok_or_else(|| format!(
+                        "COST_HISTORY_UNAVAILABLE: sell tax {symbol} {board}/{product} {start_date}~{end_date} — 근거 있는 세율 기간 밖입니다. 거래세를 입력하거나 기간을 줄이세요"
+                    ))?
+                    .into_iter()
+                    .map(|r| TaxPeriod { from: Some(r.from), to: r.to, securities_tax: r.securities_tax, rural_tax: r.rural_tax })
+                    .collect()
+            }
+        };
+        sell_tax_schedule.insert(symbol.clone(), periods);
+    }
+
     Ok(ResolvedCosts {
-        commission_rate,
+        broker: broker.map(|b| b.id.clone()),
+        commission_input,
+        commission_rates,
         slippage,
         tax_rate_input: tax_input,
-        sell_tax_rates,
-        us_sec_fee_rate,
-        fee_schedule: if used_table {
-            format!("official_basic_{}", table.as_of)
-        } else {
-            "user_explicit_rates".to_string()
-        },
+        sell_tax_schedule,
+        us_sell_fees,
+        fee_schedule: if used_table { format!("official_basic_{}", table.as_of) } else { "user_explicit_rates".to_string() },
     })
 }
 
-/// SEC Section 31: 매도 금액 × 요율을 센트 단위로 올림, 0 보다 크면 최소 1센트.
-/// `gross_units` 는 `scale` 단위(미장 원장은 1달러 = 10,000).
-pub fn us_sec_fee_units(gross_units: i64, rate: f64, scale: i64) -> i64 {
+/// 금액을 센트 단위로 올림한 원장 단위(`scale` = 1달러).
+fn ceil_cents(amount: Decimal, scale: i64) -> i64 {
+    let cent = scale / 100;
+    (amount * Decimal::from(scale) / Decimal::from(cent)).ceil().to_i64().expect("fee fits ledger") * cent
+}
+
+/// SEC Section 31: 매도 금액 × 요율, 센트 올림, 0 보다 크면 최소 1센트.
+pub fn sec_fee_units(gross_units: i64, rate: f64, scale: i64) -> i64 {
     if gross_units <= 0 || rate <= 0.0 {
         return 0;
     }
-    let cent = scale / 100;
-    let rate: Decimal = rate.to_string().parse().unwrap_or_default();
-    let cents = (Decimal::from(gross_units) * rate / Decimal::from(cent)).ceil();
-    cents.to_i64().expect("sec fee fits ledger").max(1) * cent
+    let dollars = Decimal::from(gross_units) / Decimal::from(scale) * dec(rate);
+    ceil_cents(dollars, scale).max(scale / 100)
+}
+
+/// FINRA TAF: 수량 × 주당 요율, 건당 상한, 센트 올림.
+pub fn taf_fee_units(quantity: i64, per_share: f64, cap: f64, scale: i64) -> i64 {
+    if quantity <= 0 || per_share <= 0.0 {
+        return 0;
+    }
+    let dollars = (Decimal::from(quantity) * dec(per_share)).min(dec(cap));
+    ceil_cents(dollars, scale)
 }
 
 #[cfg(test)]
@@ -229,65 +382,105 @@ mod tests {
         for case in cases {
             let name = case["name"].as_str().unwrap();
             let symbols: Vec<String> = case["symbols"].as_object().unwrap().keys().cloned().collect();
-            let instruments = case["symbols"]
-                .as_object()
-                .unwrap()
-                .iter()
+            let instruments = case["symbols"].as_object().unwrap().iter()
                 .map(|(s, m)| (s.clone(), kr(m["market"].as_str().unwrap(), m["product"].as_str().unwrap())))
                 .collect();
+            let input = &case["input"];
             let inputs = CostInputs {
-                commission_rate: case["input"]["commission_rate"].as_f64(),
-                tax_rate: case["input"]["tax_rate"].as_f64(),
-                slippage: case["input"]["slippage"].as_f64(),
+                broker: input["broker"].as_str().map(str::to_string),
+                commission_rate: input["commission_rate"].as_f64(),
+                tax_rate: input["tax_rate"].as_f64(),
+                slippage: input["slippage"].as_f64(),
             };
-            let got = resolve(false, case["venue"].as_str().unwrap(), &symbols, &instruments, &inputs, "2026-10-22");
+            let got = resolve(false, case["venue"].as_str().unwrap(), &symbols, &instruments,
+                case["start_date"].as_str().unwrap(), case["end_date"].as_str().unwrap(), &inputs);
             match case.get("error").and_then(|e| e.as_str()) {
-                Some(code) => assert!(got.unwrap_err().starts_with(code), "{name}"),
+                Some(code) => assert!(got.as_ref().unwrap_err().starts_with(code), "{name}: {got:?}"),
                 None => {
-                    let got = got.unwrap();
+                    let got = got.unwrap_or_else(|e| panic!("{name}: {e}"));
                     let want = &case["expect"];
-                    assert_eq!(got.commission_rate, want["commission_rate"].as_f64().unwrap(), "{name}");
+                    let rates: BTreeMap<String, f64> = serde_json::from_value(want["commission_rates"].clone()).unwrap();
+                    assert_eq!(got.commission_rates, rates, "{name}");
                     assert_eq!(got.slippage, want["slippage"].as_f64().unwrap(), "{name}");
                     assert_eq!(got.tax_rate_input, want["tax_rate"].as_f64(), "{name}");
                     assert_eq!(got.fee_schedule, want["fee_schedule"].as_str().unwrap(), "{name}");
-                    let taxes: BTreeMap<String, f64> = serde_json::from_value(want["sell_tax_rates"].clone()).unwrap();
-                    assert_eq!(got.sell_tax_rates, taxes, "{name}");
+                    for (symbol, checks) in want["sell_taxes_on"].as_object().unwrap() {
+                        for (day, pair) in checks.as_object().unwrap() {
+                            let pair = pair.as_array().unwrap();
+                            assert_eq!(got.sell_taxes(symbol, day), (pair[0].as_f64().unwrap(), pair[1].as_f64().unwrap()), "{name} {symbol} {day}");
+                        }
+                    }
                 }
             }
         }
     }
 
+    /// LEAN 생성 수수료 모델(`test_lean_fee_model_matches_shared_fee_cases`)과 같은 사례:
+    /// 같은 체결에 같은 원 단위 비용(수수료·증권거래세·농특세 각각 십진 절사).
     #[test]
-    fn us_sell_has_no_transaction_tax_and_charges_sec() {
+    fn fee_cases_match_lean_fee_model() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../backtester/tests/fixtures/backtest_cost_fee_cases.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let symbol = case["symbol"].as_str().unwrap().to_string();
+            let date = case["date"].as_str().unwrap();
+            let instruments = BTreeMap::from([(symbol.clone(), kr(case["market"].as_str().unwrap(), case["product"].as_str().unwrap()))]);
+            let inputs = CostInputs { broker: case["broker"].as_str().map(str::to_string), ..CostInputs::default() };
+            let costs = resolve(false, case["venue"].as_str().unwrap(), &[symbol.clone()], &instruments, date, date, &inputs).unwrap();
+            let request = super::super::RunRequest { costs: Some(costs), ..Default::default() };
+            let gross = case["price"].as_i64().unwrap() * case["quantity"].as_i64().unwrap();
+            let mut fee = super::super::portfolio::ledger_charge(gross, request.commission_rate_for(&symbol));
+            if case["side"] == "sell" {
+                fee += request.sell_charge_units(&symbol, date, gross, case["quantity"].as_i64().unwrap(), 1);
+            }
+            assert_eq!(fee, case["fee"].as_i64().unwrap(), "{}", case["name"]);
+        }
+    }
+
+    #[test]
+    fn us_sell_uses_dated_sec_and_taf_without_transaction_tax() {
         let symbols = vec!["AAPL".to_string()];
         let none = BTreeMap::new();
-        let got = resolve(true, "", &symbols, &none, &CostInputs::default(), "2026-10-22").unwrap();
-        assert_eq!(got.commission_rate, 0.0025);
-        assert_eq!(got.sell_tax_rates["AAPL"], 0.0);
-        assert_eq!(got.us_sec_fee_rate, Some(0.0000206));
-        assert_eq!(got.slippage, 0.0);
-        // 국장 매도세를 미장에 넣으면 조용히 버리지 않고 거부한다. 0 명시는 허용.
-        let taxed = CostInputs { tax_rate: Some(0.002), ..CostInputs::default() };
-        assert!(resolve(true, "", &symbols, &none, &taxed, "2026-10-22").unwrap_err().starts_with("COST_INPUT_INVALID"));
-        let zero = CostInputs { tax_rate: Some(0.0), commission_rate: Some(0.0), ..CostInputs::default() };
-        assert_eq!(resolve(true, "", &symbols, &none, &zero, "2026-10-22").unwrap().commission_rate, 0.0);
-        // FINRA TAF 중단 기간이 끝나면 표 갱신 전까지 거부.
-        assert!(resolve(true, "", &symbols, &none, &CostInputs::default(), "2027-01-01").unwrap_err().starts_with("COST_TABLE_EXPIRED"));
+        let toss = CostInputs { broker: Some("toss".into()), ..CostInputs::default() };
+        let got = resolve(true, "", &symbols, &none, "2025-01-02", "2026-10-21", &toss).unwrap();
+        assert_eq!(got.commission_rates["AAPL"], 0.001);
+        assert!(got.sell_tax_schedule.is_empty());
+        // 체결일 기준: 2026-04-01 은 SEC 0(결제 4/2), 04-02 는 $20.60(결제 4/6, 4/3 Good Friday).
+        let fees = |day| got.us_sell_fee_units(day, 10_000 * 10_000, 100, 10_000);
+        assert_eq!(fees("2026-04-01"), 200); // SEC 0 + TAF 100×0.000195=0.0195 → 0.02
+        assert_eq!(fees("2026-04-02"), 2_100 + 200); // SEC 0.206 → 0.21
+        assert_eq!(fees("2026-10-01"), 2_100); // TAF 중단
+        assert_eq!(fees("2025-05-12"), 2_800 + 200); // SEC $27.80/백만 → 0.278 → 0.28, TAF 0.0166 → 0.02
+        // 국장 매도세를 미장에 넣으면 거부. 0 명시는 허용.
+        let taxed = CostInputs { tax_rate: Some(0.002), ..toss.clone() };
+        assert!(resolve(true, "", &symbols, &none, "2026-01-02", "2026-03-31", &taxed).unwrap_err().starts_with("COST_INPUT_INVALID"));
+        // 근거 있는 SEC 기간(체결 2023-02-23~) 밖이면 거부.
+        assert!(resolve(true, "", &symbols, &none, "2022-12-01", "2023-03-31", &toss).unwrap_err().starts_with("COST_HISTORY_UNAVAILABLE"));
+        // 증권사 없이 수수료 입력도 없으면 거부, 한투 영업점 미장은 원문 없음 → 거부.
+        assert!(resolve(true, "", &symbols, &none, "2026-01-02", "2026-03-31", &CostInputs::default()).unwrap_err().starts_with("COST_DEFAULT_UNAVAILABLE"));
+        let branch = CostInputs { broker: Some("kis_branch".into()), ..CostInputs::default() };
+        assert!(resolve(true, "", &symbols, &none, "2026-01-02", "2026-03-31", &branch).unwrap_err().starts_with("COST_DEFAULT_UNAVAILABLE"));
     }
 
     #[test]
-    fn unreadable_table_refuses_instead_of_zero() {
+    fn unreadable_or_broken_table_refuses_instead_of_zero() {
         let symbols = vec!["005930".to_string()];
         let inst = BTreeMap::from([("005930".to_string(), kr("KOSPI", "STOCK"))]);
-        let err = resolve_with("{", false, "krx", &symbols, &inst, &CostInputs::default(), "2026-10-22").unwrap_err();
+        let inputs = CostInputs { broker: Some("kiwoom".into()), ..CostInputs::default() };
+        let err = resolve_with("{", false, "krx", &symbols, &inst, "2026-01-02", "2026-03-31", &inputs).unwrap_err();
         assert!(err.starts_with("COST_TABLE_UNAVAILABLE"), "{err}");
+        // 기간 사이에 빈 날이 생기면 표 자체를 거부한다.
+        let gap = TABLE_JSON.replace("\"to\": \"2019-05-29\"", "\"to\": \"2019-05-28\"");
+        let err = resolve_with(&gap, false, "krx", &symbols, &inst, "2026-01-02", "2026-03-31", &inputs).unwrap_err();
+        assert!(err.starts_with("COST_TABLE_INVALID"), "{err}");
     }
 
     #[test]
-    fn sec_fee_rounds_up_to_cent_with_one_cent_minimum() {
-        // 10,000달러 × 0.00206% = 0.206 → 0.21달러. 100달러 → 0.00206 → 최소 0.01달러.
-        assert_eq!(us_sec_fee_units(10_000 * 10_000, 0.0000206, 10_000), 2_100);
-        assert_eq!(us_sec_fee_units(100 * 10_000, 0.0000206, 10_000), 100);
-        assert_eq!(us_sec_fee_units(0, 0.0000206, 10_000), 0);
+    fn sec_and_taf_round_up_to_cent() {
+        assert_eq!(sec_fee_units(100 * 10_000, 0.0000206, 10_000), 100); // 0.00206 → 최소 0.01
+        assert_eq!(sec_fee_units(10_000 * 10_000, 0.0, 10_000), 0);
+        assert_eq!(taf_fee_units(1_000_000, 0.000195, 9.79, 10_000), 97_900); // 상한 9.79
     }
 }

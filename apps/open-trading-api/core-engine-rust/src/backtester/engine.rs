@@ -262,14 +262,16 @@ pub fn run_with_series(
                 req.venue_label()
             },
             initial_capital: req.initial_capital,
-            commission_rate: req.commission_rate,
-            tax_rate: req.costs.as_ref().map_or(Some(req.tax_rate), |c| c.tax_rate_input),
-            sell_tax_rates: req
+            broker: req.costs.as_ref().and_then(|c| c.broker.clone()),
+            commission_rate: req.costs.as_ref().map_or(Some(req.commission_rate), |c| c.commission_input),
+            commission_rates: req
                 .symbols
                 .iter()
-                .map(|symbol| (symbol.clone(), req.sell_tax_rate(symbol)))
+                .map(|symbol| (symbol.clone(), req.commission_rate_for(symbol)))
                 .collect(),
-            us_sec_fee_rate: req.us_sec_fee_rate(),
+            tax_rate: req.costs.as_ref().map_or(Some(req.tax_rate), |c| c.tax_rate_input),
+            sell_tax_schedule: req.costs.as_ref().map(|c| c.sell_tax_schedule.clone()).unwrap_or_default(),
+            us_sell_fees: req.costs.as_ref().and_then(|c| c.us_sell_fees.clone()),
             slippage: req.slippage,
             fee_schedule: req.fee_schedule.clone(),
             max_volume_participation_pct: req.max_volume_participation_pct,

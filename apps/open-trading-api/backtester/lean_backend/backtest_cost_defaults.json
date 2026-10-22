@@ -1,21 +1,120 @@
 {
-  "schema_version": 1,
-  "as_of": "2026-10-21",
-  "source": "수수료·제세금 정본(확인 기준일 2026-10-21): 공식 기본 요율·세금만. 우대·이벤트·협의 요율은 넣지 않는다(사용자 입력으로만).",
-  "policy": "현행 기본 요율을 백테스트 전 구간에 적용한다. 사용자가 입력한 값이 있으면 그 값을 쓴다. 표에 없는 조합은 실행을 거부한다.",
-  "commission": [
-    { "market": "kr", "venue": "krx", "rate": 0.00015, "basis": "키움·토스·LS 개인 온라인 KRX 기본 0.015% (K1·T1·L1)" },
-    { "market": "us", "venue": "us", "rate": 0.0025, "basis": "키움·LS·한투 미국주식 온라인 기본 0.25% (K3·L3·H3)" }
+  "schema_version": 2,
+  "as_of": "2026-10-22",
+  "policy": "공식 기본 요율·법정 세율만. 우대·이벤트·협의 요율은 사용자 입력으로만. 수수료는 선택한 증권사의 현행 기본 요율을 전 구간에 적용(과거 수수료 원문 없음). 매도세·SEC·TAF 는 체결일 기준 기간표. 표에 없는 값·기간은 실행 거부.",
+  "date_basis": "기간의 from/to 는 체결일(포함). 국장 매도세는 결제일(양도 시기, 증권거래세법 제5조·시행령 제2조: 결제되는 때)에 걸리므로 시행일을 KRX 보통거래 T+2(유가증권시장 업무규정 제7조) + KRX 공식 휴장일로 체결일로 환산했다. 미장 SEC 는 charge date = 결제일(Rule 31(a)(3)), 결제 주기 T+2 → 2024-05-28 부터 T+1(SEC 2023-29) + NYSE 공식 휴장일로 환산. FINRA TAF 는 체결일 기준(FINRA TAF FAQ A100.8).",
+  "brokers": [
+    {
+      "id": "kiwoom",
+      "label": "키움증권",
+      "kr_stock": {"krx": 0.00015, "nxt": 0.000145, "unified": 0.00015},
+      "kr_etf_etn": {"krx": 0.00015, "unified": 0.00015},
+      "us": 0.0025,
+      "sources": [
+        {"id": "K1", "checked": "2026-10-21", "note": "국내 KRX 0.015%·NXT 0.0145% (WTS 계약 kiwoom.kr.* verified 2026-10-19, ETF·ETN 0.015% 포함)"},
+        {"id": "K3", "checked": "2026-10-21", "note": "미국 일반 온라인 0.25%"}
+      ]
+    },
+    {
+      "id": "toss",
+      "label": "토스증권",
+      "kr_stock": {"krx": 0.00015, "nxt": 0.00014, "unified": 0.00015},
+      "kr_etf_etn": null,
+      "us": 0.001,
+      "sources": [
+        {"id": "T1", "checked": "2026-10-21", "note": "국내 KRX 0.015%·NXT 0.014%, 미국 0.10% (WTS 계약 verified 2026-10-19). ETF·ETN 수수료는 WTS 계약 미확인 → 기본값 없음"},
+        {"id": "T2", "checked": "2026-10-21", "note": "미국 표준 0.10% 2025-12-01 시행. 10달러 이하 무료는 조건부라 기본값에 넣지 않음"}
+      ]
+    },
+    {
+      "id": "ls",
+      "label": "LS증권",
+      "kr_stock": {"krx": 0.00015, "nxt": 0.00014, "unified": 0.00015},
+      "kr_etf_etn": null,
+      "us": 0.0025,
+      "sources": [
+        {"id": "L1", "checked": "2026-10-21", "note": "국내 KRX 0.015%·NXT 0.014% (WTS 계약 verified 2026-10-19). ETF·ETN 수수료는 WTS 계약 미확인 → 기본값 없음"},
+        {"id": "L3", "checked": "2026-10-21", "note": "미국 온라인 기본 0.25%"}
+      ]
+    },
+    {
+      "id": "kis_bankis",
+      "label": "한국투자증권 뱅키스",
+      "kr_stock": {"krx": 0.000140527, "nxt": 0.000130527, "unified": 0.000140527},
+      "kr_etf_etn": {"krx": 0.000146527, "unified": 0.000146527},
+      "us": 0.0025,
+      "sources": [
+        {"id": "H1", "checked": "2026-10-21", "note": "온라인 뱅키스 KRX 0.0140527%·NXT 0.0130527% (WTS 계약 kis.kr.* verified 2026-10-19, ETF·ETN KRX 0.0146527%)"},
+        {"id": "H3", "checked": "2026-10-21", "note": "미국 일반 온라인 0.25%"}
+      ]
+    },
+    {
+      "id": "kis_branch",
+      "label": "한국투자증권 영업점 관리 계좌",
+      "kr_stock": {"krx": 0.00147, "nxt": 0.00146, "unified": 0.00147},
+      "kr_etf_etn": null,
+      "us": null,
+      "sources": [
+        {"id": "H1", "checked": "2026-10-21", "note": "영업점 관리 계좌 KRX 0.147%·NXT 0.146%. ETF·ETN·미국 요율은 이 계좌 유형 원문 미확인 → 기본값 없음"}
+      ]
+    }
   ],
+  "kr_unified_rule": "통합 = 같은 증권사의 KRX·NXT 중 큰 값(ETF·ETN 은 NXT 미상장이라 KRX). WTS 게이트웨이 pricing/resolver.go resolveCommission(UN) 규칙과 같다.",
   "kr_sell_tax": [
-    { "board": "KOSPI", "product": "STOCK", "rate": 0.002, "basis": "증권거래세 0.05% + 농어촌특별세 0.15% (C1·C2)" },
-    { "board": "KOSDAQ", "product": "STOCK", "rate": 0.002, "basis": "증권거래세 0.20% (C1)" },
-    { "board": "*", "product": "ETF", "rate": 0, "basis": "국내 상장 ETF 증권거래세 면제 (T5)" },
-    { "board": "*", "product": "ETN", "rate": 0, "basis": "국내 상장 ETN 증권거래세 면제 (T5)" }
+    {"board": "KOSPI", "product": "STOCK", "from": "2001-07-01", "to": "2019-05-29", "securities_tax": 0.0015, "rural_tax": 0.0015, "basis": "시행령 제5조 1천분의 1.5(2001.1.1·2008.2.22·2013.8.29·2017.4.1 시행본) + 농특세법 제5조①5호 1만분의 15"},
+    {"board": "KOSPI", "product": "STOCK", "from": "2019-05-30", "to": "2020-12-28", "securities_tax": 0.001, "rural_tax": 0.0015, "basis": "시행령 제5조 1천분의 1(2019.6.3 시행, 부칙: 시행 이후 양도분)"},
+    {"board": "KOSPI", "product": "STOCK", "from": "2020-12-29", "to": "2022-12-27", "securities_tax": 0.0008, "rural_tax": 0.0015, "basis": "시행령 제5조 1만분의 8(2021.1.1~2022.12.31)"},
+    {"board": "KOSPI", "product": "STOCK", "from": "2022-12-28", "to": "2023-12-26", "securities_tax": 0.0005, "rural_tax": 0.0015, "basis": "시행령 제5조 1만분의 5(2023.1.1~12.31)"},
+    {"board": "KOSPI", "product": "STOCK", "from": "2023-12-27", "to": "2024-12-26", "securities_tax": 0.0003, "rural_tax": 0.0015, "basis": "시행령 제5조 1만분의 3(2024.1.1~12.31)"},
+    {"board": "KOSPI", "product": "STOCK", "from": "2024-12-27", "to": "2025-12-28", "securities_tax": 0, "rural_tax": 0.0015, "basis": "시행령 제5조 영(零)(2025.1.1~, 단서 기간 종료)"},
+    {"board": "KOSPI", "product": "STOCK", "from": "2025-12-29", "to": null, "securities_tax": 0.0005, "rural_tax": 0.0015, "basis": "시행령 제5조 1만분의 5(2026.1.1 시행, 부칙: 시행 이후 양도분)"},
+    {"board": "KOSDAQ", "product": "STOCK", "from": "2011-01-01", "to": "2019-05-29", "securities_tax": 0.003, "rural_tax": 0, "basis": "시행령 제5조 코스닥 1천분의 3. 농특세는 유가증권시장만(농특세법 2011.1.1 시행본 제5조①5호). 2011년 이전은 「증권거래소」 문언과 2005 거래소 통합 간주 규정 사이 해석 원문이 없어 제외"},
+    {"board": "KOSDAQ", "product": "STOCK", "from": "2019-05-30", "to": "2020-12-28", "securities_tax": 0.0025, "rural_tax": 0, "basis": "시행령 제5조 1천분의 2.5(2019.6.3 시행)"},
+    {"board": "KOSDAQ", "product": "STOCK", "from": "2020-12-29", "to": "2022-12-27", "securities_tax": 0.0023, "rural_tax": 0, "basis": "시행령 제5조 1만분의 23(2021.1.1~2022.12.31)"},
+    {"board": "KOSDAQ", "product": "STOCK", "from": "2022-12-28", "to": "2023-12-26", "securities_tax": 0.002, "rural_tax": 0, "basis": "시행령 제5조 1만분의 20(2023)"},
+    {"board": "KOSDAQ", "product": "STOCK", "from": "2023-12-27", "to": "2024-12-26", "securities_tax": 0.0018, "rural_tax": 0, "basis": "시행령 제5조 1만분의 18(2024)"},
+    {"board": "KOSDAQ", "product": "STOCK", "from": "2024-12-27", "to": "2025-12-28", "securities_tax": 0.0015, "rural_tax": 0, "basis": "시행령 제5조 1만분의 15(2025~, 단서 기간 종료)"},
+    {"board": "KOSDAQ", "product": "STOCK", "from": "2025-12-29", "to": null, "securities_tax": 0.002, "rural_tax": 0, "basis": "시행령 제5조 1만분의 20(2026.1.1 시행)"},
+    {"board": "*", "product": "ETF", "from": "2001-07-01", "to": null, "securities_tax": 0, "rural_tax": 0, "basis": "증권거래세법 제2조 과세대상은 주권·지분(2001~2026 시행본) — 수익증권(ETF) 아님, 농특세는 증권거래세가 본세"},
+    {"board": "*", "product": "ETN", "from": "2001-07-01", "to": null, "securities_tax": 0, "rural_tax": 0, "basis": "증권거래세법 제2조 과세대상은 주권·지분 — 파생결합증권(ETN) 아님"}
+  ],
+  "kr_sources": [
+    {"id": "SITR", "checked": "2026-10-22", "note": "증권거래세법 시행령 제5조(탄력세율)·제2조(양도의 시기)·부칙 — 시행본 MST 53099(2001.1.1)·83149(2008.2.22)·143327(2013.8.29)·191570(2017.4.1)·208731(2019.6.3)·225167(2021.1.1)·247529(2023.1.1)·269487(2025.2.28)·282431(2026.1.1)"},
+    {"id": "SITL", "checked": "2026-10-22", "note": "증권거래세법 제2조(과세대상)·제5조(양도의 시기: 매매거래가 확정되는 때)·제8조(세율). 제2조 시행본 16744(2001)·90465(2009)·109443(2011)·178141(2015)"},
+    {"id": "NTT", "checked": "2026-10-22", "note": "농어촌특별세법 제5조①표 5호 1만분의 15 — 시행본 9974(2001)·66479(2005, 표 이미지 열람)·82365(2008, 표 이미지 열람)·104037(2011 「유가증권시장」)·247461(2023)·285905(2026)"},
+    {"id": "NTTSR", "checked": "2026-10-22", "note": "농어촌특별세법 시행령 제5조①: 「대통령령으로 정하는 증권시장」= 유가증권시장"},
+    {"id": "KRX-RULE7", "checked": "2026-10-22", "note": "유가증권시장 업무규정 제7조①3호 보통거래 = 체결일부터 3일째 결제, ② 휴장일 제외(제1항 개정 2011.12.28 이후 개정 없음)"},
+    {"id": "KRX-HOLIDAY", "checked": "2026-10-22", "note": "KRX 휴장일 2019~2026(연말휴장일 2019-12-31·2020-12-31·2022-12-30·2023-12-29·2024-12-31·2025-12-31)"}
   ],
   "us_sell_fees": {
-    "valid_through": "2026-12-31",
-    "sec_section31": { "rate": 0.0000206, "rounding": "up", "increment": 0.01, "minimum": 0.01, "basis": "SEC Section 31 100만 달러당 20.60달러, 2026-04-04 시행 (C4·C5)" },
-    "finra_taf": { "status": "suspended", "from": "2026-10-01", "through": "2026-12-31", "basis": "FINRA TAF 부과 일시 중단 (C6). 2027-01-01 재개 — 이 표를 갱신해야 미장 실행이 다시 열린다" }
-  }
+    "sec_section31": [
+      {"from": "2023-02-23", "to": "2024-05-19", "rate": 8e-06, "basis": "$8.00/백만, charge date 2023-02-27~2024-05-21 (SEC 2023-15, 2023-41, Fee Rate Advisory 2024-2)"},
+      {"from": "2024-05-20", "to": "2025-05-12", "rate": 2.78e-05, "basis": "$27.80/백만, charge date 2024-05-22~2025-05-13 (Advisory 2024-2, Release 34-99973)"},
+      {"from": "2025-05-13", "to": "2026-04-01", "rate": 0, "basis": "$0.00/백만, charge date 2025-05-14~2026-04-03 (Advisory 2025-2, 2026-2)"},
+      {"from": "2026-04-02", "to": null, "rate": 2.06e-05, "basis": "$20.60/백만, charge date 2026-04-04~ (Advisory 2026-2, Release 34-104909). 4/3 은 Good Friday 휴장"}
+    ],
+    "sec_rounding": {"mode": "up", "increment": 0.01, "minimum": 0.01, "basis": "최소 0.01달러는 K3·L3·T1. 센트 처리 방향(올림/반올림/절사)은 공식 원문 없음 — 올림 유지, 매도 1건당 최대 0.01달러 차이"},
+    "finra_taf": [
+      {"from": "2023-01-01", "to": "2023-12-31", "per_share": 0.000145, "cap": 7.27},
+      {"from": "2024-01-01", "to": "2025-12-31", "per_share": 0.000166, "cap": 8.3},
+      {"from": "2026-01-01", "to": "2026-09-30", "per_share": 0.000195, "cap": 9.79},
+      {"from": "2026-10-01", "to": "2026-12-31", "per_share": 0, "cap": 0},
+      {"from": "2027-01-01", "to": "2028-12-31", "per_share": 0.000195, "cap": 9.79}
+    ],
+    "taf_rounding": {"mode": "up", "increment": 0.01, "basis": "주당 요율×수량, 건당 상한. 고객 청구 센트 처리 공식 원문 없음 — WTS 계약(us.finra.taf rounding up 0.01)과 같게 올림"},
+    "sources": [
+      {"id": "SEC-ADV", "checked": "2026-10-22", "note": "2026-2·2025-2·2024-2 advisory"},
+      {"id": "SEC-2023-15", "checked": "2026-10-22", "note": "$22.90 → $8.00, charge date 2023-02-27"},
+      {"id": "SEC-2023-41", "checked": "2026-10-22", "note": "FY2023 $8.00 유지"},
+      {"id": "SEC-34-99973", "checked": "2026-10-22", "note": "FY2024 $27.80"},
+      {"id": "SEC-34-104909", "checked": "2026-10-22", "note": "FY2026 $20.60"},
+      {"id": "SEC-RULE31", "checked": "2026-10-22", "note": "Rule 31(a)(3)(i) charge date = settlement date"},
+      {"id": "SEC-T1", "checked": "2026-10-22", "note": "T+2 → T+1, compliance date 2024-05-28"},
+      {"id": "NYSE-HOL", "checked": "2026-10-22", "note": "2023~2025 휴장일(경계 2023-02-23~27·2024-05-20~22·2025-05-13~14 휴장 없음)"},
+      {"id": "NYSE-2026", "checked": "2026-10-22", "note": "2026-04-03 Good Friday 휴장"},
+      {"id": "FINRA-S1", "checked": "2026-10-22", "note": "Schedule A Section 1 판본: 2023(1803996·1803986) $0.000145/$7.27, 2024~2025(1880951) $0.000166/$8.30, 2026.1~9(2009531) $0.000195/$9.79, 2026.10~12(2009541) $0.00, 2027~2028(2009881) $0.000195/$9.79"},
+      {"id": "FINRA-FAQ", "checked": "2026-10-22", "note": "A100.8 TAF 는 trade date 기준"}
+    ]
+  },
+  "source_ledger": "docs/open-trading-api/backtest-cost-sources.md (출처 id → 원문 URL·확인일). 런타임 파일에는 외부 주소를 두지 않는다(아키텍처 계약 historical_source_boundary)."
 }

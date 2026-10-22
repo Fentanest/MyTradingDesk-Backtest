@@ -1,67 +1,122 @@
 [
   {
-    "name": "국장 기본표: 코스피·코스닥 주식 0.20%, ETF·ETN 0",
-    "venue": "krx",
+    "name": "키움 KRX: 코스피·코스닥 주식은 체결일 세율, ETF·ETN 0, 2026 경계(12-26/12-29)",
+    "venue": "krx", "start_date": "2025-12-01", "end_date": "2026-01-31",
     "symbols": {
       "005930": { "market": "KOSPI", "product": "STOCK" },
       "035720": { "market": "KOSDAQ", "product": "STOCK" },
       "069500": { "market": "KOSPI", "product": "ETF" },
       "530001": { "market": "KOSPI", "product": "ETN" }
     },
-    "input": {},
+    "input": { "broker": "kiwoom" },
     "expect": {
-      "commission_rate": 0.00015,
-      "slippage": 0,
-      "tax_rate": null,
-      "fee_schedule": "official_basic_2026-10-21",
-      "sell_tax_rates": { "005930": 0.002, "035720": 0.002, "069500": 0, "530001": 0 }
+      "commission_rates": { "005930": 0.00015, "035720": 0.00015, "069500": 0.00015, "530001": 0.00015 },
+      "slippage": 0, "tax_rate": null, "fee_schedule": "official_basic_2026-10-22",
+      "sell_taxes_on": {
+        "005930": { "2025-12-26": [0, 0.0015], "2025-12-29": [0.0005, 0.0015] },
+        "035720": { "2025-12-26": [0.0015, 0], "2025-12-29": [0.002, 0] },
+        "069500": { "2026-01-05": [0, 0] },
+        "530001": { "2025-12-26": [0, 0] }
+      }
     }
   },
   {
-    "name": "사용자 0 명시는 기본표로 바꾸지 않는다",
-    "venue": "krx",
+    "name": "과거 경계: 결제일 기준 시행일을 체결일로 환산(2019·2021·2023·2024·2025)",
+    "venue": "krx", "start_date": "2019-01-02", "end_date": "2025-06-30",
+    "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" }, "035720": { "market": "KOSDAQ", "product": "STOCK" } },
+    "input": { "broker": "ls" },
+    "expect": {
+      "commission_rates": { "005930": 0.00015, "035720": 0.00015 },
+      "slippage": 0, "tax_rate": null, "fee_schedule": "official_basic_2026-10-22",
+      "sell_taxes_on": {
+        "005930": {
+          "2019-05-29": [0.0015, 0.0015], "2019-05-30": [0.001, 0.0015],
+          "2020-12-28": [0.001, 0.0015], "2020-12-29": [0.0008, 0.0015],
+          "2022-12-27": [0.0008, 0.0015], "2022-12-28": [0.0005, 0.0015],
+          "2023-12-26": [0.0005, 0.0015], "2023-12-27": [0.0003, 0.0015],
+          "2024-12-26": [0.0003, 0.0015], "2024-12-27": [0, 0.0015]
+        },
+        "035720": {
+          "2019-05-29": [0.003, 0], "2019-05-30": [0.0025, 0],
+          "2020-12-29": [0.0023, 0], "2022-12-28": [0.002, 0],
+          "2023-12-27": [0.0018, 0], "2024-12-27": [0.0015, 0]
+        }
+      }
+    }
+  },
+  {
+    "name": "한투 뱅키스: 주식 NXT 0.0130527%",
+    "venue": "nxt", "start_date": "2026-03-04", "end_date": "2026-06-30",
+    "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
+    "input": { "broker": "kis_bankis" },
+    "expect": {
+      "commission_rates": { "005930": 0.000130527 },
+      "slippage": 0, "tax_rate": null, "fee_schedule": "official_basic_2026-10-22",
+      "sell_taxes_on": { "005930": { "2026-03-04": [0.0005, 0.0015] } }
+    }
+  },
+  {
+    "name": "한투 뱅키스 통합: 주식 KRX·NXT 중 큰 값, ETF 0.0146527%",
+    "venue": "unified", "start_date": "2026-03-04", "end_date": "2026-06-30",
+    "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" }, "069500": { "market": "KOSPI", "product": "ETF" } },
+    "input": { "broker": "kis_bankis" },
+    "expect": {
+      "commission_rates": { "005930": 0.000140527, "069500": 0.000146527 },
+      "slippage": 0, "tax_rate": null, "fee_schedule": "official_basic_2026-10-22",
+      "sell_taxes_on": { "069500": { "2026-03-04": [0, 0] } }
+    }
+  },
+  {
+    "name": "사용자 0 명시는 기본표로 바꾸지 않는다(증권사 없음)",
+    "venue": "krx", "start_date": "1999-01-04", "end_date": "2026-06-30",
     "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
     "input": { "commission_rate": 0, "tax_rate": 0, "slippage": 0 },
     "expect": {
-      "commission_rate": 0,
-      "slippage": 0,
-      "tax_rate": 0,
-      "fee_schedule": "user_explicit_rates",
-      "sell_tax_rates": { "005930": 0 }
+      "commission_rates": { "005930": 0 },
+      "slippage": 0, "tax_rate": 0, "fee_schedule": "user_explicit_rates",
+      "sell_taxes_on": { "005930": { "1999-01-04": [0, 0], "2026-03-04": [0, 0] } }
     }
   },
   {
-    "name": "사용자 입력 수수료·슬리피지, 매도세는 기본표",
-    "venue": "krx",
-    "symbols": { "069500": { "market": "KOSPI", "product": "ETF" } },
-    "input": { "commission_rate": 0.0001, "slippage": 0.001 },
-    "expect": {
-      "commission_rate": 0.0001,
-      "slippage": 0.001,
-      "tax_rate": null,
-      "fee_schedule": "official_basic_2026-10-21",
-      "sell_tax_rates": { "069500": 0 }
-    }
-  },
-  {
-    "name": "표에 없는 상품(ELW)은 0 으로 두지 않고 거부",
-    "venue": "krx",
-    "symbols": { "580001": { "market": "KOSPI", "product": "ELW" } },
-    "input": {},
-    "error": "COST_DEFAULT_UNAVAILABLE"
-  },
-  {
-    "name": "NXT 수수료는 증권사마다 달라 기본값 없음 — 거부",
-    "venue": "nxt",
+    "name": "증권사 없이 수수료 입력도 없으면 거부(증권사 공통 수수료 없음)",
+    "venue": "krx", "start_date": "2026-03-04", "end_date": "2026-06-30",
     "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
-    "input": {},
-    "error": "COST_DEFAULT_UNAVAILABLE"
+    "input": {}, "error": "COST_DEFAULT_UNAVAILABLE"
+  },
+  {
+    "name": "LS ETF 수수료는 원문 미확인 — 거부",
+    "venue": "krx", "start_date": "2026-03-04", "end_date": "2026-06-30",
+    "symbols": { "069500": { "market": "KOSPI", "product": "ETF" } },
+    "input": { "broker": "ls" }, "error": "COST_DEFAULT_UNAVAILABLE"
+  },
+  {
+    "name": "모르는 증권사 id 거부",
+    "venue": "krx", "start_date": "2026-03-04", "end_date": "2026-06-30",
+    "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
+    "input": { "broker": "hana" }, "error": "COST_INPUT_INVALID"
+  },
+  {
+    "name": "코스피 2001-07-01 이전 체결이 걸리면 거부",
+    "venue": "krx", "start_date": "2001-06-29", "end_date": "2001-12-28",
+    "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
+    "input": { "broker": "kiwoom" }, "error": "COST_HISTORY_UNAVAILABLE"
+  },
+  {
+    "name": "코스닥 2011 이전 체결이 걸리면 거부",
+    "venue": "krx", "start_date": "2010-12-01", "end_date": "2011-03-31",
+    "symbols": { "035720": { "market": "KOSDAQ", "product": "STOCK" } },
+    "input": { "broker": "kiwoom" }, "error": "COST_HISTORY_UNAVAILABLE"
+  },
+  {
+    "name": "표에 없는 상품(ELW) 매도세 거부",
+    "venue": "krx", "start_date": "2026-03-04", "end_date": "2026-06-30",
+    "symbols": { "580001": { "market": "KOSPI", "product": "ELW" } },
+    "input": { "commission_rate": 0.00015 }, "error": "COST_HISTORY_UNAVAILABLE"
   },
   {
     "name": "음수 입력 거부",
-    "venue": "krx",
+    "venue": "krx", "start_date": "2026-03-04", "end_date": "2026-06-30",
     "symbols": { "005930": { "market": "KOSPI", "product": "STOCK" } },
-    "input": { "slippage": -0.001 },
-    "error": "COST_INPUT_INVALID"
+    "input": { "broker": "kiwoom", "slippage": -0.001 }, "error": "COST_INPUT_INVALID"
   }
 ]

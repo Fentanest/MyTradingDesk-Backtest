@@ -23,6 +23,8 @@ export interface BacktestRequest {
   validation_seed?: number;
   ruin_fraction?: number;
   max_volume_participation_pct?: number;
+  /** 비용 기본값을 고르는 증권사 id(kiwoom·toss·ls·kis_bankis·kis_branch). */
+  broker?: string;
   membership_mode?: "off" | "warn" | "strict";
   param_overrides?: Record<string, number>;
   parameter_grid?: Record<string, Array<number | string | boolean>>;
@@ -60,6 +62,8 @@ export interface CustomBacktestRequest {
   validation_seed?: number;
   ruin_fraction?: number;
   max_volume_participation_pct?: number;
+  /** 비용 기본값을 고르는 증권사 id(kiwoom·toss·ls·kis_bankis·kis_branch). */
+  broker?: string;
   membership_mode?: "off" | "warn" | "strict";
   fill_model?: "candle_close" | "order_book";
   portfolio_allocation?: "equal_static" | "equal_rebalance";
@@ -144,11 +148,16 @@ export interface BacktestResult {
     session: "J" | "NX" | "UN" | "daytime" | "premarket" | "regular" | "after";
     venue: string;
     initial_capital: number;
-    commission_rate: number;
-    /** 사용자가 입력한 매도세(null = 기본표). 적용값은 sell_tax_rates. */
+    broker?: string | null;
+    /** 사용자 입력(null = 기본표). 적용값은 commission_rates·sell_tax_schedule·us_sell_fees. */
+    commission_rate: number | null;
+    commission_rates?: Record<string, number>;
     tax_rate: number | null;
-    sell_tax_rates?: Record<string, number>;
-    us_sec_fee_rate?: number | null;
+    sell_tax_schedule?: Record<string, Array<{ from: string | null; to: string | null; securities_tax: number; rural_tax: number }>>;
+    us_sell_fees?: {
+      sec: Array<{ from: string; to: string | null; rate: number }>;
+      taf: Array<{ from: string; to: string | null; per_share: number; cap: number }>;
+    } | null;
     slippage: number;
     fee_schedule?: string;
     max_volume_participation_pct?: number;

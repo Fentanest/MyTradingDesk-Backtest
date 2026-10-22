@@ -53,7 +53,7 @@ fn ledger_scale(is_us: bool) -> i64 { if is_us { 10_000 } else { 1 } }
 fn ledger_price(price: f64, scale: i64) -> i64 {
     if !price.is_finite() || price <= 0.0 { 0 } else { ((price * scale as f64).round() as i64).max(1) }
 }
-fn ledger_charge(gross: i64, rate: f64) -> i64 {
+pub(super) fn ledger_charge(gross: i64, rate: f64) -> i64 {
     use rust_decimal::{Decimal, prelude::ToPrimitive};
     // Decimal from the user-facing rate avoids flooring an integer boundary one
     // unit too low due to binary multiplication (S0-F1 fee note).
@@ -516,7 +516,7 @@ pub(crate) fn run_single_symbol(
                     market_fill_price(close, req.slippage, true, req.is_us(), fill_tick(close))
                 };
                 let fill = ledger_price(reference_price, scale) as f64 / scale as f64;
-                let unit_cost = fill * (1.0 + req.commission_rate);
+                let unit_cost = fill * (1.0 + req.commission_rate_for(symbol));
                 let affordable = if unit_cost > 0.0 {
                     (cash / unit_cost).floor() as i64
                 } else {
@@ -564,7 +564,7 @@ pub(crate) fn run_single_symbol(
                                 let fill = ledger_price(book_vwap, scale) as f64 / scale as f64;
                                 let gross_units = ledger_price(fill, scale) * qty;
                     let gross = gross_units as f64 / scale as f64;
-                                let fee_units = ledger_charge(gross_units, req.commission_rate);
+                                let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol));
                                 let fee = fee_units as f64 / scale as f64;
                                 let total = (gross_units + fee_units) as f64 / scale as f64;
                                 if total <= cash {
@@ -620,7 +620,7 @@ pub(crate) fn run_single_symbol(
                     // 거래마다 쌓여, 수백 거래 뒤 `floor(현금 ÷ 주당비용)`
                     // 경계에서 1주가 갈렸다(619거래 중 4건 실측). 절사하면
                     // 현금이 정수로 유지되어 잔차가 원천적으로 없다.
-                    let fee_units = ledger_charge(gross_units, req.commission_rate);
+                    let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol));
                     let fee = fee_units as f64 / scale as f64;
                     let total = (gross_units + fee_units) as f64 / scale as f64;
                     cash -= total;
@@ -707,12 +707,10 @@ pub(crate) fn run_single_symbol(
                     let gross_units = ledger_price(fill, scale) * qty;
                     let gross = gross_units as f64 / scale as f64;
                     // 수수료·거래세 **각각** 원 미만 절사(KRX 실무). 매도세는 종목의
-                    // 시장·상품별(ETF·ETN 0), 미장은 거래세 대신 SEC(센트 올림).
-                    let fee_units = ledger_charge(gross_units, req.commission_rate);
-                    let tax_units = ledger_charge(gross_units, req.sell_tax_rate(symbol))
-                        + req.us_sec_fee_rate().map_or(0, |rate| {
-                            super::costs::us_sec_fee_units(gross_units, rate, scale)
-                        });
+                    // 체결일 기간표(ETF·ETN 0), 미장은 거래세 대신 SEC·TAF(센트 올림).
+                    let fee_units = ledger_charge(gross_units, req.commission_rate_for(symbol));
+                    let trading_date = format!("{}-{}-{}", &candle_day[..4], &candle_day[4..6], &candle_day[6..]);
+                    let tax_units = req.sell_charge_units(symbol, &trading_date, gross_units, qty, scale);
                     let fee = fee_units as f64 / scale as f64;
                     let tax = tax_units as f64 / scale as f64;
                     let net_units = gross_units - fee_units - tax_units;

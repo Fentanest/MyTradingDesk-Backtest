@@ -35,7 +35,7 @@ async def test_spl_lean_route_before_job(case_id, document, lean, tmp_path):
     service._run_job = AsyncMock()
     service._prepare_workspace = Mock(side_effect=AssertionError('must not prepare workspace'))
     request = BacktestRunRequest(yaml_content=yaml.safe_dump(document), symbols=['005930'],
-                                 start_date='2026-07-01', end_date='2026-07-02')
+                                 start_date='2026-07-01', end_date='2026-07-02', broker='kiwoom')
     if lean.get('result') == 'accepted_existing_semantics':
         await service.submit(request)
         service.jobs.create.assert_awaited_once()
@@ -93,7 +93,7 @@ async def test_s7b_f04_lean_preflight(tmp_path):
         service._run_job = AsyncMock()
         service._prepare_workspace = Mock(side_effect=AssertionError('must not prepare workspace'))
         request = BacktestRunRequest(yaml_content=yaml.safe_dump(document, allow_unicode=True), symbols=['005930'],
-                                     start_date='2026-07-01', end_date='2026-07-02')
+                                     start_date='2026-07-01', end_date='2026-07-02', broker='kiwoom')
         if accepted:
             await service.submit(request)
             service.jobs.create.assert_awaited_once()

@@ -40,7 +40,9 @@ pub(crate) struct BacktestRunRequest {
     pub(crate) end_date: String,
     pub(crate) initial_capital: f64,
     /// 비용: 생략 = 비용 기본표(`backtester::costs`), 값(0 포함) = 사용자 입력.
-    /// 슬리피지는 입력할 때만 적용(생략 = 0).
+    /// 수수료 기본값은 `broker`(증권사 id)가 있어야 정해진다. 슬리피지 생략 = 0.
+    #[serde(default)]
+    pub(crate) broker: Option<String>,
     #[serde(default)]
     pub(crate) commission_rate: Option<f64>,
     #[serde(default)]
@@ -373,7 +375,7 @@ pub(crate) async fn backtest_run(
             session: req.session.clone(),
             venue: req.venue.clone(),
             initial_capital: req.initial_capital,
-            commission_rate: costs.commission_rate,
+            commission_rate: 0.0,
             tax_rate: 0.0,
             slippage: costs.slippage,
             costs: Some(costs.clone()),
@@ -434,7 +436,7 @@ pub(crate) async fn backtest_run(
             session: req.session.clone(),
             venue: req.venue.clone(),
             initial_capital: req.initial_capital,
-            commission_rate: costs.commission_rate,
+            commission_rate: 0.0,
             tax_rate: 0.0,
             slippage: costs.slippage,
             costs: Some(costs.clone()),
@@ -477,7 +479,7 @@ pub(crate) async fn backtest_run(
         session: req.session.clone(),
         venue: req.venue.clone(),
         initial_capital: req.initial_capital,
-        commission_rate: costs.commission_rate,
+        commission_rate: 0.0,
         tax_rate: 0.0,
         slippage: costs.slippage,
         costs: Some(costs.clone()),
@@ -512,21 +514,19 @@ fn resolve_request_costs(
             .map_err(|e| e.to_string())?
     };
     let venue = crate::candle_store::normalize_venue(req.venue.as_deref().unwrap_or("krx"));
-    let today = chrono::Utc::now()
-        .with_timezone(&chrono_tz::America::New_York)
-        .format("%Y-%m-%d")
-        .to_string();
     backtester::costs::resolve(
         is_us,
         venue,
         &req.symbols,
         &instruments,
+        &req.start_date,
+        &req.end_date,
         &backtester::costs::CostInputs {
+            broker: req.broker.clone(),
             commission_rate: req.commission_rate,
             tax_rate: req.tax_rate,
             slippage: req.slippage,
         },
-        &today,
     )
 }
 

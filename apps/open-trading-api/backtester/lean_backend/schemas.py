@@ -61,6 +61,8 @@ class BacktestRunRequest(BaseModel):
     initial_capital: float = 100_000_000
     # 비용: 생략(None) = 공식 기본표(lean_backend/backtest_cost_defaults.json),
     # 값이 있으면(0 포함) 사용자 입력. 슬리피지는 입력할 때만 적용(생략 = 0).
+    # 증권사 id(backtest_cost_defaults.json brokers[].id). 수수료 기본값을 고르는 축.
+    broker: str | None = None
     commission_rate: float | None = None
     tax_rate: float | None = None
     slippage: float | None = None

@@ -22,11 +22,15 @@ def test_lean_krx_result_records_the_cross_engine_assumption_contract() -> None:
     costs = resolve_lean_costs(request, {"005930": {"market": "KOSPI", "product": "STOCK"}})
     assumptions = build_backtest_assumptions(request, "krx", costs)
 
-    # Rust BacktestAssumptions 와 같은 비용 필드: 적용 수수료·사용자 입력 매도세·종목별 적용 매도세.
+    # Rust BacktestAssumptions 와 같은 비용 필드: 사용자 입력·종목별 적용값.
+    assert assumptions["broker"] is None
     assert assumptions["commission_rate"] == 0.00015
+    assert assumptions["commission_rates"] == {"005930": 0.00015}
     assert assumptions["tax_rate"] == 0.002
-    assert assumptions["sell_tax_rates"] == {"005930": 0.002}
-    assert assumptions["us_sec_fee_rate"] is None
+    assert assumptions["sell_tax_schedule"] == {
+        "005930": [{"from": None, "to": None, "securities_tax": 0.002, "rural_tax": 0.0}]
+    }
+    assert assumptions["us_sell_fees"] is None
     assert assumptions["slippage"] == 0.001
     assert assumptions["fee_schedule"] == "user_explicit_rates"
     assert assumptions["market"] == "kr"
@@ -45,7 +49,7 @@ def test_lean_us_assumptions_describe_the_regular_session_actually_run() -> None
         interval="1d",
     )
 
-    costs = ResolvedCosts(0.0, 0.0, None, {}, "user_explicit_rates")
+    costs = ResolvedCosts(None, 0.0, {}, 0.0, None, {}, "user_explicit_rates")
     assumptions = build_backtest_assumptions(request, "us", costs)
 
     assert assumptions["market"] == "us"

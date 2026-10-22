@@ -512,27 +512,36 @@ function formatRatePct(rate: number): string {
   return `${Number((rate * 100).toFixed(5))}%`;
 }
 
-/** 결과에 적용된 비용: 수수료 · 매도세(종목별 값이 다르면 나열) · SEC · 슬리피지. */
+/** 비용 기본표(backtest_cost_defaults.json brokers[].id)의 증권사. */
+const BROKER_OPTIONS = [
+  { id: "kiwoom", label: "키움증권" },
+  { id: "toss", label: "토스증권" },
+  { id: "ls", label: "LS증권" },
+  { id: "kis_bankis", label: "한국투자증권 뱅키스" },
+  { id: "kis_branch", label: "한국투자증권 영업점 관리 계좌" },
+] as const;
+
+/** 결과에 적용된 비용: 증권사 · 수수료 · 매도세(또는 SEC·TAF) · 슬리피지 · 요율 기준일. */
 function formatAppliedCosts(assumptions: NonNullable<BacktestResult["assumptions"]>): string {
-  const parts = [`수수료 ${formatRatePct(assumptions.commission_rate)}`];
-  if (assumptions.us_sec_fee_rate != null) {
-    parts.push(`매도 SEC ${formatRatePct(assumptions.us_sec_fee_rate)}`);
-  } else {
-    const rates = Object.values(assumptions.sell_tax_rates ?? {});
-    const distinct = [...new Set(rates)];
-    if (distinct.length === 1) {
-      parts.push(`매도세 ${formatRatePct(distinct[0])}`);
-    } else if (distinct.length > 1) {
-      parts.push(
-        `매도세 ${Object.entries(assumptions.sell_tax_rates ?? {})
-          .map(([symbol, rate]) => `${symbol} ${formatRatePct(rate)}`)
-          .join(", ")}`,
-      );
-    } else if (assumptions.tax_rate != null) {
-      parts.push(`매도세 ${formatRatePct(assumptions.tax_rate)}`);
-    }
+  const parts: string[] = [];
+  const broker = BROKER_OPTIONS.find((option) => option.id === assumptions.broker);
+  if (broker) parts.push(broker.label);
+  const commissions = [...new Set(Object.values(assumptions.commission_rates ?? {}))];
+  if (commissions.length > 0) {
+    parts.push(`수수료 ${commissions.map(formatRatePct).join("/")}`);
+  } else if (assumptions.commission_rate != null) {
+    parts.push(`수수료 ${formatRatePct(assumptions.commission_rate)}`);
+  }
+  if (assumptions.us_sell_fees) {
+    parts.push("매도 SEC·TAF 체결일 요율");
+  } else if (assumptions.tax_rate != null) {
+    parts.push(`매도세 ${formatRatePct(assumptions.tax_rate)}`);
+  } else if (assumptions.sell_tax_schedule) {
+    parts.push("매도세 체결일 법정 세율");
   }
   parts.push(`슬리피지 ${formatRatePct(assumptions.slippage)}`);
+  const basis = assumptions.fee_schedule?.match(/^official_basic_(\d{4}-\d{2}-\d{2})$/);
+  if (basis) parts.push(`요율 기준 ${basis[1]}`);
   return parts.join(" · ");
 }
 
@@ -563,8 +572,9 @@ export default function BacktestPage() {
   const [venue, setVenue] = useState("krx");
   const [initialCapital, setInitialCapital] = useState(100_000_000);
 
-  // 거래 비용(%). 빈칸 = 공식 기본 요율(서버가 시장·상품별로 적용), 숫자(0 포함) = 직접 입력.
-  // 슬리피지는 입력할 때만 적용한다.
+  // 거래 비용. 증권사는 필수 — 빈 수수료 칸은 그 증권사의 공식 기본 요율, 매도세는
+  // 체결일 법정 세율(서버 비용 기본표). 숫자(0 포함)는 직접 입력. 슬리피지는 입력할 때만.
+  const [broker, setBroker] = useState("");
   const [commissionRate, setCommissionRate] = useState("");
   const [taxRate, setTaxRate] = useState("");
   const [slippage, setSlippage] = useState("");
@@ -742,6 +752,7 @@ export default function BacktestPage() {
     setComparisonError(null);
 
     try {
+      if (!broker) throw new Error("증권사를 선택하세요");
       const commission = costRateInput("수수료", commissionRate);
       // 미장 매도에는 거래세가 없다(서버가 SEC 를 적용).
       const tax = market === "kr" ? costRateInput("거래세", taxRate) : undefined;
@@ -790,6 +801,7 @@ export default function BacktestPage() {
             validation_seed: validationSeed,
             ruin_fraction: 0.5,
             max_volume_participation_pct: volumeParticipationPct,
+            broker,
             membership_mode: membershipMode,
             portfolio_allocation: portfolioAllocation,
             rebalance_every_bars:
@@ -824,6 +836,7 @@ export default function BacktestPage() {
           validation_seed: validationSeed,
           ruin_fraction: 0.5,
           max_volume_participation_pct: volumeParticipationPct,
+          broker,
           membership_mode: membershipMode,
           parameter_grid: parameterGrid,
           max_grid_candidates: 32,
@@ -869,6 +882,7 @@ export default function BacktestPage() {
     usSession,
     venue,
     initialCapital,
+    broker,
     commissionRate,
     taxRate,
     slippage,
@@ -936,7 +950,7 @@ export default function BacktestPage() {
     }));
   }, [chartData, result]);
 
-  const canRun = (selectedId || importedYaml) && selectedStocks.length > 0;
+  const canRun = (selectedId || importedYaml) && selectedStocks.length > 0 && Boolean(broker);
   const canUseRustArtifacts = Boolean(result?.run_id?.startsWith("bt-"));
   const handleCompare = useCallback(async () => {
     if (!result || !compareJobId.trim()) return;
@@ -1350,6 +1364,22 @@ export default function BacktestPage() {
               거래 비용
             </h3>
             <div className="ds-stack">
+              <div className="ds-field">
+                <label className="ds-label">증권사</label>
+                <select
+                  value={broker}
+                  onChange={(e) => setBroker(e.target.value)}
+                  className="ds-select"
+                  required
+                >
+                  <option value="">선택</option>
+                  {BROKER_OPTIONS.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
               <div className="ds-grid-2">
                 <div className="ds-field">
                   <label className="ds-label">수수료 (%)</label>
@@ -1392,8 +1422,8 @@ export default function BacktestPage() {
               </div>
               <p className="ds-hint">
                 {market === "kr"
-                  ? "빈칸은 공식 기본 요율입니다. 수수료는 매수·매도, 거래세는 매도(ETF·ETN 없음)에 반영됩니다."
-                  : "빈칸은 공식 기본 요율입니다. 수수료는 매수·매도, 매도에는 SEC 수수료가 붙습니다."}
+                  ? "수수료 빈칸은 선택한 증권사의 공식 기본 요율, 거래세 빈칸은 체결일의 법정 세율(ETF·ETN 없음)입니다. 우대 요율은 직접 입력하세요."
+                  : "수수료 빈칸은 선택한 증권사의 공식 기본 요율입니다. 매도에는 체결일의 SEC·TAF 요율이 붙습니다. 우대 요율은 직접 입력하세요."}
               </p>
             </div>
           </div>

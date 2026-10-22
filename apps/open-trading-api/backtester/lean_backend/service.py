@@ -100,9 +100,12 @@ def resolve_lean_costs(
     try:
         return resolve_kr_costs(
             load_cost_table(),
+            broker=request.broker,
             venue=request.venue,
             instruments=instruments,
             symbols=request.symbols,
+            start_date=request.start_date,
+            end_date=request.end_date,
             commission_rate=request.commission_rate,
             tax_rate=request.tax_rate,
             slippage=request.slippage,
@@ -144,12 +147,14 @@ def build_backtest_assumptions(
         "session": "regular" if market == "us" else "J",
         "venue": "us" if market == "us" else "krx",
         "initial_capital": request.initial_capital,
-        # 적용된 값. tax_rate 는 사용자 입력(없으면 None), 종목별 적용 매도세는
-        # sell_tax_rates. Rust `BacktestAssumptions` 와 같은 필드.
-        "commission_rate": costs.commission_rate,
+        # Rust `BacktestAssumptions` 와 같은 비용 필드. commission_rate·tax_rate 는
+        # 사용자 입력(없으면 None), 적용값은 commission_rates·sell_tax_schedule.
+        "broker": costs.broker,
+        "commission_rate": costs.commission_input,
+        "commission_rates": costs.commission_rates,
         "tax_rate": costs.tax_rate_input,
-        "sell_tax_rates": costs.sell_tax_rates,
-        "us_sec_fee_rate": None,
+        "sell_tax_schedule": costs.sell_tax_schedule,
+        "us_sell_fees": None,
         "slippage": costs.slippage,
         "fee_schedule": costs.fee_schedule,
         "max_volume_participation_pct": None,
@@ -922,8 +927,8 @@ class LeanBacktestService:
             ),
             krx_instruments=krx_instruments,
             currency="KRW" if market == "krx" else "USD",
-            commission_rate=costs.commission_rate,
-            sell_tax_rates=costs.sell_tax_rates,
+            commission_rates=costs.commission_rates,
+            sell_tax_schedule=costs.sell_tax_schedule,
             slippage=costs.slippage,
             initial_capital=request.initial_capital,
             # 데이터는 프리롤 시작일부터 읽고, 매매는 요청 시작일부터.
@@ -1579,8 +1584,8 @@ class LeanBacktestService:
                         "start_date": request.start_date,
                         "end_date": request.end_date,
                         "initial_capital": str(int(request.initial_capital)),
-                        "commission_rate": str(costs.commission_rate),
-                        "sell_tax_rates": json.dumps(costs.sell_tax_rates),
+                        "commission_rates": json.dumps(costs.commission_rates),
+                        "sell_tax_schedule": json.dumps(costs.sell_tax_schedule),
                         "slippage": str(costs.slippage),
                         "interval": request.interval,
                     },
@@ -1604,7 +1609,6 @@ class LeanBacktestService:
             start_date=request.start_date,
             end_date=request.end_date,
             initial_capital=request.initial_capital,
-            commission_rate=costs.commission_rate,
             market_type=market,
             currency=currency,
         )

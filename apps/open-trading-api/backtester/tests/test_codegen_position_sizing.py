@@ -112,7 +112,7 @@ def test_zero_quantity_skips_only_the_order() -> None:
 
 def test_unit_cost_includes_commission() -> None:
     """원종가로 나누면 수수료만큼 자금이 모자라 그 수량을 못 산다."""
-    assert "unit_cost = fill * (1 + 0.00015)" in _generate("equity_pct")
+    assert "unit_cost = fill * (1 + self._commission(symbol))" in _generate("equity_pct")
 
 
 def test_fill_prediction_matches_the_slippage_model() -> None:
