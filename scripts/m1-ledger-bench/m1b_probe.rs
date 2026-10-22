@@ -134,6 +134,7 @@ fn retained_memory() {
         format!("{root}/candle-ingestion/series-date-ledger.json"),
     )
     .unwrap();
+    let _owner = crate::series_ledger_store::test_owner(&root);
     sample("start");
     let mut senders = Vec::new();
     let mut joins = Vec::new();
@@ -158,6 +159,7 @@ fn retained_memory() {
                         "candle-store/krx/D/M1S00000000.csv",
                         &[],
                         None,
+                        &crate::series_ledger_store::legacy_write(&root).unwrap(),
                     )
                     .unwrap();
                 }
