@@ -1,6 +1,6 @@
 FROM docker:cli AS docker-cli
 
-FROM python:3.12-slim
+FROM python:3.14-slim
 
 ARG VCS_REF="unversioned"
 LABEL org.opencontainers.image.revision="${VCS_REF}"

@@ -18,7 +18,7 @@ cd backtester
 ```
 
 - UI: `http://localhost:8080/backtest` (직결 3001 publish는 폐기)
-- API Gateway: `http://localhost:8080/api/...` (호스트 진단 직결 `127.0.0.1:2997`)
+- API Gateway: `http://localhost:8080/api/...` (호스트 진단 직결 `127.0.0.1:3097`)
 - Lean Backtester: internal `http://lean-backtester:8002`
 - Rust Core Engine: `http://localhost:2998` (`3001` 계산 엔진이 아니라 KIS 실시간/주문 런타임)
 
@@ -114,7 +114,7 @@ bash scripts/start_mcp.sh
 
 환경 변수:
 
-- `TRADING_API_GATEWAY_URL` 기본값 `http://127.0.0.1:2997` (`KIS_API_BASE_URL`은 호환 읽기만 유지)
+- `TRADING_API_GATEWAY_URL` 기본값 `http://127.0.0.1:3097` (호스트 게시 포트, `API_GATEWAY_PORT`) (`KIS_API_BASE_URL`은 호환 읽기만 유지)
 - `KIS_TRADE_MODE` 기본값 `vps`
 - `KIS_API_TIMEOUT` 기본값 `600`
 - `KIS_MCP_DATA_DIR` 기본값 `../../../data/backtester/mcp` 또는 `DATA_ROOT/mcp`

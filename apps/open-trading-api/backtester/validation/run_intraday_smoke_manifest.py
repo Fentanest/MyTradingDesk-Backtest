@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -31,7 +32,7 @@ from validation.build_intraday_execution_manifest import (  # type: ignore
 )
 
 
-DEFAULT_BASE_URL = "http://127.0.0.1:2997"
+DEFAULT_BASE_URL = f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"
 
 
 def load_manifest(path: Path) -> dict[str, Any]:

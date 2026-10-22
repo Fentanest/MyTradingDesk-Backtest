@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,7 +24,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--base-url",
-        default="http://127.0.0.1:2997",
+        default=f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}",
         help="API gateway base URL (default: %(default)s)",
     )
     parser.add_argument(

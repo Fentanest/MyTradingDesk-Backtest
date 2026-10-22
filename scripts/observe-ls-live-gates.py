@@ -31,6 +31,11 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+# 캔들 저장소 호스트 게시 포트(.env.example 기본값). 환경 변수로 바꾼다.
+REDIS_PORT = int(os.environ.get("REDIS_PORT", "6380"))
+LS_COORDINATOR_PORT = int(os.environ.get("LS_COORDINATOR_PORT", "3096"))
+API_GATEWAY_PORT = int(os.environ.get("API_GATEWAY_PORT", "3097"))
+
 ROOT = Path(__file__).resolve().parents[1]
 DIAGNOSTICS = ROOT / "data/diagnostics/operations"
 MARKET_EVENT_CONTRACT = (
@@ -109,7 +114,7 @@ def redis_mget_json(keys: list[str]) -> tuple[dict[str, dict[str, Any]], str | N
     if not keys:
         return {}, None
     try:
-        with socket.create_connection(("127.0.0.1", 6379), timeout=5) as conn:
+        with socket.create_connection(("127.0.0.1", REDIS_PORT), timeout=5) as conn:
             conn.sendall(resp_command(["MGET", *keys]))
             conn.settimeout(5)
             buffer = b""
@@ -140,7 +145,7 @@ def redis_mget_json(keys: list[str]) -> tuple[dict[str, dict[str, Any]], str | N
 
 
 def subscribe(channels: list[str], duration_seconds: int):
-    with socket.create_connection(("127.0.0.1", 6379), timeout=5) as conn:
+    with socket.create_connection(("127.0.0.1", REDIS_PORT), timeout=5) as conn:
         conn.sendall(resp_command(["SUBSCRIBE", *channels]))
         conn.setblocking(False)
         deadline = time.monotonic() + duration_seconds
@@ -279,7 +284,7 @@ def account_identity_from_response(payload: Any) -> dict[str, Any] | None:
 
 
 def coordinator_credential_identity() -> tuple[dict[str, Any], str | None]:
-    url = "http://127.0.0.1:2996/diagnostics/credential-identity"
+    url = f"http://127.0.0.1:{LS_COORDINATOR_PORT}/diagnostics/credential-identity"
     try:
         status, payload = fetch_json(url, timeout=5)
     except (OSError, TimeoutError, json.JSONDecodeError) as error:
@@ -310,7 +315,7 @@ def observe_nqes(args: argparse.Namespace) -> int:
     account_identity: dict[str, Any] | None = None
     products: dict[str, Any] = {}
     for product in ("NQ", "ES"):
-        url = f"http://127.0.0.1:2997/api/overseas-fo/quote/ls-proxy/{product}"
+        url = f"http://127.0.0.1:{API_GATEWAY_PORT}/api/overseas-fo/quote/ls-proxy/{product}"
         try:
             status, payload = fetch_json(url)
         except (OSError, TimeoutError, json.JSONDecodeError) as error:

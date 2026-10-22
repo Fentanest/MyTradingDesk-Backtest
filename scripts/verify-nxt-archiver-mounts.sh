@@ -14,7 +14,7 @@ cleanup() {
     /tmp/mtd-nxt-archiver-mounts.*)
       docker run --rm --network none \
         --volume "${smoke_root}:/cleanup" \
-        python:3.12-alpine \
+        python:3.14-alpine \
         find /cleanup -mindepth 1 -depth -delete || status=1
       rmdir "${smoke_root}" || status=1
       ;;

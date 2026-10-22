@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -31,7 +32,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument(
         "--endpoint",
-        default="http://127.0.0.1:2998/internal/candles/ingestion/integrity-recollection",
+        default=(
+            f"http://127.0.0.1:{os.environ.get('CORE_ENGINE_PORT', '3098')}"
+            "/internal/candles/ingestion/integrity-recollection"
+        ),
     )
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=100)
