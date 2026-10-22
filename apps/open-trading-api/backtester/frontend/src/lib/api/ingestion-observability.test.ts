@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
+import fs from "node:fs";
+import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
 import { coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
@@ -60,6 +62,56 @@ test("N7S9 detail decoder rejects missing durable accounting and unknown states"
   assert.equal(decodeObservationPage(page, "ectl").rows.length, 1);
   for (const changed of [{ ...row, state: "guessed" }, { ...row, durable_rows_written: undefined }]) assert.throws(() => decodeObservationPage({ ...page, rows: [changed] }, "ectl"), /protocol_error/);
   assert.throws(() => decodeObservationPage({ ...page, returned_count: 2 }, "ectl"), /protocol_error/);
+});
+
+test("N7S9 actual panel refresh failure and recovery preserve facts and revoke badges", async t => {
+  let now = 1_000;
+  t.mock.method(performance, "now", () => now);
+  for (const [name, file, getter, errorSetter] of [
+    ["candle", "markets/CandleIngestionPanel.tsx", "getIngestionSummary", "setError"],
+  ]) {
+    const source = fs.readFileSync(new URL(`../../components/${file}`, import.meta.url), "utf8");
+    const anchor = "const refresh = useCallback(";
+    const start = source.indexOf(anchor) + anchor.length;
+    const end = source.indexOf("}, []);", start) + 1;
+    assert.ok(start >= anchor.length && end > start, "actual refresh selected");
+    const js = ts.transpile(`const extracted = ${source.slice(start, end)};`, { target: ts.ScriptTarget.ES2022 }).replace(/^const extracted = /, "return ");
+    let status: unknown;
+    let freshness = { receivedAtMs: null as number | null, readFailed: false };
+    let failure = false;
+    let error = "";
+    const refresh = new Function(getter, "setStatus", errorSetter, "messageOf", "setObservationFreshness", js)(
+      async () => { if (failure) throw Error("transport outage"); return name === "candle" ? decodeIngestionObservability(envelope()) : { ingestion_observability: envelope().ingestion_observability }; },
+      (value: unknown) => { status = value; },
+      (value: string) => { error = value; },
+      (cause: Error) => cause.message,
+      (value: typeof freshness | ((previous: typeof freshness) => typeof freshness)) => { freshness = typeof value === "function" ? value(freshness) : value; },
+    );
+    const view = () => name === "candle" ? status as ReturnType<typeof decodeIngestionObservability> : decodeIngestionObservability((status as { ingestion_observability: unknown }).ingestion_observability, true);
+    const green = () => (renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: view(), freshness })).match(/data-coverage-complete="true"/g) ?? []).length;
+    now = 1_000;
+    await refresh();
+    assert.equal(green(), 1, `${name} initial`);
+    const retained = JSON.stringify(status);
+    failure = true;
+    await refresh();
+    assert.equal(green(), 0, `${name} immediate transport failure`);
+    assert.equal(JSON.stringify(status), retained, "counts and original timestamps unchanged");
+    assert.equal(freshness.receivedAtMs, 1_000);
+    assert.equal(error, "transport outage");
+    failure = false;
+    now = 2_000;
+    await refresh();
+    assert.equal(green(), 1, `${name} successful refresh recovers`);
+    assert.equal(error, "");
+    assert.equal(freshness.receivedAtMs, 2_000);
+    const wall = t.mock.method(Date, "now", () => -99_999_999);
+    now = 17_000;
+    assert.equal(green(), 0, `${name} server age plus monotonic elapsed expires despite wall-clock rollback`);
+    wall.mock.restore();
+    assert.equal(JSON.stringify(status), retained);
+    t.diagnostic(`${name}: failure green=0; recovery green=1; monotonic age 15001ms green=0; facts unchanged`);
+  }
 });
 
 test("N7S9 page producer fields are required with owner-specific nullable errors", () => {

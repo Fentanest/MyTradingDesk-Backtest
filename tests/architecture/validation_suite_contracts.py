@@ -425,6 +425,10 @@ def test_validate_all_keeps_explicit_language_boundaries() -> None:
     ):
         assert package in source
     assert "TypeScript: tests/e2e test discovery" in source
+    assert (
+        'run_in_dir "backtester frontend tests" \\\n'
+        "  apps/open-trading-api/backtester/frontend npm run test"
+    ) in source
 
     broker_index_source = (ROOT / "scripts/verify-api-spec-index.py").read_text(
         encoding="utf-8"
