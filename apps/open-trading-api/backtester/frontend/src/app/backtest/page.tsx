@@ -533,7 +533,14 @@ function formatAppliedCosts(assumptions: NonNullable<BacktestResult["assumptions
     parts.push(`수수료 ${formatRatePct(assumptions.commission_rate)}`);
   }
   if (assumptions.us_sell_fees) {
-    parts.push("매도 SEC·TAF 체결일 요율");
+    const unknown = Object.entries(assumptions.us_sell_fees.status ?? {})
+      .filter(([, status]) => status === "unknown")
+      .map(([symbol]) => symbol);
+    parts.push(
+      unknown.length > 0
+        ? `매도 SEC·TAF 체결일 요율(예상 비용: ${unknown.join(", ")})`
+        : "매도 SEC·TAF 체결일 요율",
+    );
   } else if (assumptions.tax_rate != null) {
     parts.push(`매도세 ${formatRatePct(assumptions.tax_rate)}`);
   } else if (assumptions.sell_tax_schedule) {

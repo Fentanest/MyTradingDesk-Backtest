@@ -44,7 +44,39 @@ struct TaxRow {
 }
 
 #[derive(Deserialize)]
+struct UsProducts {
+    master_classification: BTreeMap<String, String>,
+    stock_security_type: String,
+    regulatory_fee_status: BTreeMap<String, String>,
+}
+
+/// 미장 종목 카탈로그(`shared/catalog/us/symbols.json`, KIS 마스터 승격본)의 상품 축.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct UsCatalogRow {
+    #[serde(default)]
+    pub security_type: String,
+    #[serde(default)]
+    pub classification: String,
+}
+
+/// 카탈로그를 읽는다. 없거나 깨졌으면 빈 표 — 모든 종목이 상품 미확인(예상 비용)이 된다.
+pub fn load_us_catalog(data_root: &str) -> BTreeMap<String, UsCatalogRow> {
+    #[derive(Deserialize)]
+    struct Row {
+        symbol: String,
+        #[serde(flatten)]
+        product: UsCatalogRow,
+    }
+    std::fs::read(std::path::Path::new(data_root).join("shared/catalog/us/symbols.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<Row>>(&bytes).ok())
+        .map(|rows| rows.into_iter().map(|row| (row.symbol, row.product)).collect())
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
 struct UsSellFees {
+    products: UsProducts,
     sec_section31: Vec<SecRow>,
     sec_rounding: Rounding,
     finra_taf: Vec<TafRow>,
@@ -111,6 +143,10 @@ pub struct TafPeriod {
 pub struct UsSellFeeSchedule {
     pub sec: Vec<SecPeriod>,
     pub taf: Vec<TafPeriod>,
+    /// 종목별 상품(STOCK·ETF·ETN·OTHER)과 SEC·TAF 적용 상태(applied·exempt·unknown).
+    /// unknown 은 면제로 바꾸지 않고 비용을 붙인 뒤 「예상 비용」으로 표시한다.
+    pub products: BTreeMap<String, String>,
+    pub status: BTreeMap<String, String>,
 }
 
 /// 실행에 적용할 비용. 결과 가정(`BacktestAssumptions`)에 그대로 남는다.
@@ -142,9 +178,12 @@ impl ResolvedCosts {
             .unwrap_or_else(|| panic!("COST_HISTORY_UNAVAILABLE: {symbol} {trading_date} outside preflighted schedule"))
     }
 
-    /// 미장 매도 규제 비용(SEC + TAF), 원장 단위. 국장은 0.
-    pub fn us_sell_fee_units(&self, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> i64 {
+    /// 미장 매도 규제 비용(SEC + TAF), 원장 단위. 국장·면제 확인 종목은 0.
+    pub fn us_sell_fee_units(&self, symbol: &str, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> i64 {
         let Some(fees) = &self.us_sell_fees else { return 0 };
+        if fees.status.get(symbol).map(String::as_str) == Some("exempt") {
+            return 0;
+        }
         let in_period = |from: &str, to: &Option<String>| from <= trading_date && trading_date <= to.as_deref().unwrap_or(OPEN_END);
         let sec = fees.sec.iter().find(|row| in_period(&row.from, &row.to))
             .unwrap_or_else(|| panic!("COST_HISTORY_UNAVAILABLE: SEC {trading_date} outside preflighted schedule"));
@@ -207,6 +246,9 @@ fn load(table_json: &str) -> Result<Table, String> {
     let fees = &table.us_sell_fees;
     check_contiguous("sec_section31", fees.sec_section31.iter().map(|r| (r.from.as_str(), r.to.as_deref())).collect())?;
     check_contiguous("finra_taf", fees.finra_taf.iter().map(|r| (r.from.as_str(), r.to.as_deref())).collect())?;
+    if !fees.products.regulatory_fee_status.values().all(|v| matches!(v.as_str(), "applied" | "exempt" | "unknown")) {
+        return Err("COST_TABLE_UNSUPPORTED: regulatory_fee_status".to_string());
+    }
     // 코드가 구현한 반올림만 받는다(표가 바뀌면 조용히 다른 규칙으로 계산하지 않는다).
     let cent_up = |r: &Rounding| r.mode == "up" && r.increment == 0.01;
     if !cent_up(&fees.sec_rounding) || fees.sec_rounding.minimum != Some(0.01) || !cent_up(&fees.taf_rounding) {
@@ -230,11 +272,12 @@ pub fn resolve(
     venue: &str,
     symbols: &[String],
     instruments: &BTreeMap<String, KrxInstrument>,
+    us_catalog: &BTreeMap<String, UsCatalogRow>,
     start_date: &str,
     end_date: &str,
     inputs: &CostInputs,
 ) -> Result<ResolvedCosts, String> {
-    resolve_with(TABLE_JSON, is_us, venue, symbols, instruments, start_date, end_date, inputs)
+    resolve_with(TABLE_JSON, is_us, venue, symbols, instruments, us_catalog, start_date, end_date, inputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -244,6 +287,7 @@ fn resolve_with(
     venue: &str,
     symbols: &[String],
     instruments: &BTreeMap<String, KrxInstrument>,
+    us_catalog: &BTreeMap<String, UsCatalogRow>,
     start_date: &str,
     end_date: &str,
     inputs: &CostInputs,
@@ -276,9 +320,26 @@ fn resolve_with(
             ));
         };
         used_table = true;
+        let rules = &fees.products;
+        let products: BTreeMap<String, String> = symbols.iter().map(|symbol| {
+            let product = match us_catalog.get(symbol) {
+                Some(row) => match rules.master_classification.get(row.classification.trim()) {
+                    Some(product) => product.clone(),
+                    None if row.classification.trim().is_empty() && row.security_type == rules.stock_security_type => "STOCK".to_string(),
+                    None => "OTHER".to_string(),
+                },
+                None => "OTHER".to_string(),
+            };
+            (symbol.clone(), product)
+        }).collect();
+        let status = products.iter().map(|(symbol, product)| {
+            (symbol.clone(), rules.regulatory_fee_status.get(product).cloned().unwrap_or_else(|| "unknown".to_string()))
+        }).collect();
         us_sell_fees = Some(UsSellFeeSchedule {
             sec: sec.into_iter().map(|r| SecPeriod { from: r.from, to: r.to, rate: r.rate }).collect(),
             taf: taf.into_iter().map(|r| TafPeriod { from: r.from, to: r.to, per_share: r.per_share, cap: r.cap }).collect(),
+            products,
+            status,
         });
     }
 
@@ -392,7 +453,7 @@ mod tests {
                 tax_rate: input["tax_rate"].as_f64(),
                 slippage: input["slippage"].as_f64(),
             };
-            let got = resolve(false, case["venue"].as_str().unwrap(), &symbols, &instruments,
+            let got = resolve(false, case["venue"].as_str().unwrap(), &symbols, &instruments, &BTreeMap::new(),
                 case["start_date"].as_str().unwrap(), case["end_date"].as_str().unwrap(), &inputs);
             match case.get("error").and_then(|e| e.as_str()) {
                 Some(code) => assert!(got.as_ref().unwrap_err().starts_with(code), "{name}: {got:?}"),
@@ -428,7 +489,7 @@ mod tests {
             let date = case["date"].as_str().unwrap();
             let instruments = BTreeMap::from([(symbol.clone(), kr(case["market"].as_str().unwrap(), case["product"].as_str().unwrap()))]);
             let inputs = CostInputs { broker: case["broker"].as_str().map(str::to_string), ..CostInputs::default() };
-            let costs = resolve(false, case["venue"].as_str().unwrap(), &[symbol.clone()], &instruments, date, date, &inputs).unwrap();
+            let costs = resolve(false, case["venue"].as_str().unwrap(), &[symbol.clone()], &instruments, &BTreeMap::new(), date, date, &inputs).unwrap();
             let request = super::super::RunRequest { costs: Some(costs), ..Default::default() };
             let gross = case["price"].as_i64().unwrap() * case["quantity"].as_i64().unwrap();
             let mut fee = super::super::portfolio::ledger_charge(gross, request.commission_rate_for(&symbol));
@@ -441,27 +502,45 @@ mod tests {
 
     #[test]
     fn us_sell_uses_dated_sec_and_taf_without_transaction_tax() {
-        let symbols = vec!["AAPL".to_string()];
+        let symbols = vec!["AAPL".to_string(), "SPY".to_string(), "VXX".to_string(), "ZZZZ".to_string()];
         let none = BTreeMap::new();
+        let row = |security_type: &str, classification: &str| UsCatalogRow { security_type: security_type.into(), classification: classification.into() };
+        let catalog = BTreeMap::from([
+            ("AAPL".to_string(), row("2", "")),
+            ("SPY".to_string(), row("3", "001")),
+            ("VXX".to_string(), row("3", "006")),
+        ]);
         let toss = CostInputs { broker: Some("toss".into()), ..CostInputs::default() };
-        let got = resolve(true, "", &symbols, &none, "2025-01-02", "2026-10-21", &toss).unwrap();
+        let got = resolve(true, "", &symbols, &none, &catalog, "2011-01-03", "2026-10-21", &toss).unwrap();
         assert_eq!(got.commission_rates["AAPL"], 0.001);
         assert!(got.sell_tax_schedule.is_empty());
-        // 체결일 기준: 2026-04-01 은 SEC 0(결제 4/2), 04-02 는 $20.60(결제 4/6, 4/3 Good Friday).
-        let fees = |day| got.us_sell_fee_units(day, 10_000 * 10_000, 100, 10_000);
-        assert_eq!(fees("2026-04-01"), 200); // SEC 0 + TAF 100×0.000195=0.0195 → 0.02
-        assert_eq!(fees("2026-04-02"), 2_100 + 200); // SEC 0.206 → 0.21
-        assert_eq!(fees("2026-10-01"), 2_100); // TAF 중단
-        assert_eq!(fees("2025-05-12"), 2_800 + 200); // SEC $27.80/백만 → 0.278 → 0.28, TAF 0.0166 → 0.02
+        // 결정 12: 주식·ETF 는 적용, ETN·카탈로그에 없는 종목은 미확인(예상 비용으로 붙인다, 면제·거부 아님).
+        let fees_schedule = got.us_sell_fees.as_ref().unwrap();
+        assert_eq!(fees_schedule.products["SPY"], "ETF");
+        assert_eq!(fees_schedule.products["VXX"], "ETN");
+        assert_eq!(fees_schedule.status["AAPL"], "applied");
+        assert_eq!(fees_schedule.status["VXX"], "unknown");
+        assert_eq!(fees_schedule.status["ZZZZ"], "unknown");
+        // 체결일 기준(결제일 환산). 매도 10,000달러·100주.
+        let fees = |symbol, day| got.us_sell_fee_units(symbol, day, 10_000 * 10_000, 100, 10_000);
+        assert_eq!(fees("AAPL", "2026-04-01"), 200); // SEC 0 + TAF 100×0.000195=0.0195 → 0.02
+        assert_eq!(fees("AAPL", "2026-04-02"), 2_100 + 200); // 결제 4/6(4/3 Good Friday) → $20.60
+        assert_eq!(fees("VXX", "2026-04-02"), 2_100 + 200); // ETN 도 같은 비용(예상 비용 표시)
+        assert_eq!(fees("AAPL", "2026-10-01"), 2_100); // TAF 중단
+        assert_eq!(fees("AAPL", "2025-05-12"), 2_800 + 200); // $27.80 → 0.278 → 0.28
+        // T+3 시기: 2015-02-10 체결은 결제 2/13 → $22.10, 2/11 체결은 결제 2/17(2/16 휴장) → $18.40.
+        assert_eq!(fees("AAPL", "2015-02-10"), 2_300 + 200); // 0.221 → 0.23, TAF 100×0.000119 → 0.02
+        assert_eq!(fees("AAPL", "2015-02-11"), 1_900 + 200); // 0.184 → 0.19
+        assert_eq!(fees("AAPL", "2011-01-03"), 1_700 + 100); // $16.90 → 0.169 → 0.17, TAF 0.0075 → 0.01
         // 국장 매도세를 미장에 넣으면 거부. 0 명시는 허용.
         let taxed = CostInputs { tax_rate: Some(0.002), ..toss.clone() };
-        assert!(resolve(true, "", &symbols, &none, "2026-01-02", "2026-03-31", &taxed).unwrap_err().starts_with("COST_INPUT_INVALID"));
-        // 근거 있는 SEC 기간(체결 2023-02-23~) 밖이면 거부.
-        assert!(resolve(true, "", &symbols, &none, "2022-12-01", "2023-03-31", &toss).unwrap_err().starts_with("COST_HISTORY_UNAVAILABLE"));
-        // 증권사 없이 수수료 입력도 없으면 거부, 한투 영업점 미장은 원문 없음 → 거부.
-        assert!(resolve(true, "", &symbols, &none, "2026-01-02", "2026-03-31", &CostInputs::default()).unwrap_err().starts_with("COST_DEFAULT_UNAVAILABLE"));
+        assert!(resolve(true, "", &symbols, &none, &catalog, "2026-01-02", "2026-03-31", &taxed).unwrap_err().starts_with("COST_INPUT_INVALID"));
+        // 근거 있는 기간(TAF 판본 2010-11-01~) 밖이면 거부.
+        assert!(resolve(true, "", &symbols, &none, &catalog, "2010-06-01", "2011-03-31", &toss).unwrap_err().starts_with("COST_HISTORY_UNAVAILABLE"));
+        // 증권사 없이 수수료 입력도 없으면 거부. 한투 영업점 미장 = H3 0.25%.
+        assert!(resolve(true, "", &symbols, &none, &catalog, "2026-01-02", "2026-03-31", &CostInputs::default()).unwrap_err().starts_with("COST_DEFAULT_UNAVAILABLE"));
         let branch = CostInputs { broker: Some("kis_branch".into()), ..CostInputs::default() };
-        assert!(resolve(true, "", &symbols, &none, "2026-01-02", "2026-03-31", &branch).unwrap_err().starts_with("COST_DEFAULT_UNAVAILABLE"));
+        assert_eq!(resolve(true, "", &symbols, &none, &catalog, "2026-01-02", "2026-03-31", &branch).unwrap().commission_rates["AAPL"], 0.0025);
     }
 
     #[test]
@@ -469,11 +548,11 @@ mod tests {
         let symbols = vec!["005930".to_string()];
         let inst = BTreeMap::from([("005930".to_string(), kr("KOSPI", "STOCK"))]);
         let inputs = CostInputs { broker: Some("kiwoom".into()), ..CostInputs::default() };
-        let err = resolve_with("{", false, "krx", &symbols, &inst, "2026-01-02", "2026-03-31", &inputs).unwrap_err();
+        let err = resolve_with("{", false, "krx", &symbols, &inst, &BTreeMap::new(), "2026-01-02", "2026-03-31", &inputs).unwrap_err();
         assert!(err.starts_with("COST_TABLE_UNAVAILABLE"), "{err}");
         // 기간 사이에 빈 날이 생기면 표 자체를 거부한다.
         let gap = TABLE_JSON.replace("\"to\": \"2019-05-29\"", "\"to\": \"2019-05-28\"");
-        let err = resolve_with(&gap, false, "krx", &symbols, &inst, "2026-01-02", "2026-03-31", &inputs).unwrap_err();
+        let err = resolve_with(&gap, false, "krx", &symbols, &inst, &BTreeMap::new(), "2026-01-02", "2026-03-31", &inputs).unwrap_err();
         assert!(err.starts_with("COST_TABLE_INVALID"), "{err}");
     }
 

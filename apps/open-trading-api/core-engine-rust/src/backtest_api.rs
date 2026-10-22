@@ -514,11 +514,15 @@ fn resolve_request_costs(
             .map_err(|e| e.to_string())?
     };
     let venue = crate::candle_store::normalize_venue(req.venue.as_deref().unwrap_or("krx"));
+    // 미장 상품(ETF·ETN 분리)은 SEC·TAF 적용 상태를 정한다. 카탈로그가 없으면
+    // 모든 종목이 미확인 → 비용은 붙이고 「예상 비용」으로 표시(면제·거부 아님).
+    let us_catalog = if is_us { backtester::costs::load_us_catalog(&state.data_root) } else { BTreeMap::new() };
     backtester::costs::resolve(
         is_us,
         venue,
         &req.symbols,
         &instruments,
+        &us_catalog,
         &req.start_date,
         &req.end_date,
         &backtester::costs::CostInputs {

@@ -67,6 +67,7 @@ def run_suite(
     commission_rate: float | None,
     tax_rate: float | None,
     slippage: float | None,
+    broker: str | None = None,
     timeout_seconds: float,
     poll_interval_seconds: float,
     execute: bool,
@@ -91,6 +92,7 @@ def run_suite(
         commission_rate=commission_rate,
         tax_rate=tax_rate,
         slippage=slippage,
+        broker=broker,
         strategy_ids=strategy_ids,
     )
     backtest_payload = (
@@ -132,6 +134,7 @@ def main() -> int:
     parser.add_argument("--commission-rate", type=float, default=None, help="Backtest smoke commission rate (omit = official basic rate table)")
     parser.add_argument("--tax-rate", type=float, default=None, help="Backtest smoke sell tax rate (omit = per-instrument basic rate)")
     parser.add_argument("--slippage", type=float, default=None, help="Backtest smoke slippage (omit = 0)")
+    parser.add_argument("--broker", default=None, help="Broker id for commission defaults (kiwoom/toss/ls/kis_bankis/kis_branch)")
     parser.add_argument("--timeout-seconds", type=float, default=30.0, help="HTTP timeout")
     parser.add_argument("--poll-interval-seconds", type=float, default=2.0, help="Backtest status polling interval")
     parser.add_argument("--strategy-id", action="append", default=[], help="Limit to specific strategy_id (repeatable)")
@@ -153,6 +156,7 @@ def main() -> int:
         commission_rate=args.commission_rate,
         tax_rate=args.tax_rate,
         slippage=args.slippage,
+        broker=args.broker,
         timeout_seconds=args.timeout_seconds,
         poll_interval_seconds=args.poll_interval_seconds,
         execute=args.execute,

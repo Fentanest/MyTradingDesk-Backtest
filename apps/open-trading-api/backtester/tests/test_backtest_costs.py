@@ -112,3 +112,22 @@ def test_generated_algorithm_embeds_per_symbol_costs() -> None:
     assert "self.commission_rates = {'005930': 0.00015}" in code
     assert "self.sell_tax_schedule = {'005930': [('2025-12-29', '9999-12-31', 0.0005, 0.0015)]}" in code
     assert "unit_cost = fill * (1 + self._commission(symbol))" in code
+
+
+def test_mcp_and_smoke_runner_forward_broker() -> None:
+    """MCP·검증 러너도 화면처럼 증권사를 실어 보낸다(없으면 서버가 수수료를 정할 수 없다)."""
+    from kis_mcp.tools.backtest import _prepare_custom_request
+    from validation.run_intraday_smoke_manifest import build_smoke_plan
+
+    _, payload = _prepare_custom_request(
+        yaml_content=TEMPLATE.read_text(encoding="utf-8"), symbols=["005930"], start_date="2026-01-02",
+        end_date="2026-03-31", interval="1d", initial_capital=10_000_000, broker="toss",
+        commission_rate=None, tax_rate=None, slippage=None,
+    )
+    assert payload["broker"] == "toss" and "commission_rate" not in payload
+    manifest = {"backtest_smoke_runs": [{"strategy_id": "sma_crossover", "signal_timeframe": "1d", "symbols": ["005930"]}]}
+    plan = build_smoke_plan(
+        manifest, base_url="http://127.0.0.1:9", mode="prod", start_date="2026-01-02", end_date="2026-03-31",
+        initial_capital=10_000_000, commission_rate=None, tax_rate=None, slippage=None, broker="ls",
+    )
+    assert plan["backtest_smoke_runs"][0]["payload"]["broker"] == "ls"

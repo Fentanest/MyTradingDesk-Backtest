@@ -240,7 +240,7 @@ impl RunRequest {
     /// 각각 절사, 미장은 SEC + TAF(센트 올림).
     pub fn sell_charge_units(&self, symbol: &str, trading_date: &str, gross_units: i64, quantity: i64, scale: i64) -> i64 {
         match &self.costs {
-            Some(costs) if costs.us_sell_fees.is_some() => costs.us_sell_fee_units(trading_date, gross_units, quantity, scale),
+            Some(costs) if costs.us_sell_fees.is_some() => costs.us_sell_fee_units(symbol, trading_date, gross_units, quantity, scale),
             Some(costs) => {
                 let (securities, rural) = costs.sell_taxes(symbol, trading_date);
                 portfolio::ledger_charge(gross_units, securities) + portfolio::ledger_charge(gross_units, rural)
@@ -434,7 +434,8 @@ mod tests {
         let run_case = |symbol: &str, market: &str, prices: [f64; 2], capital: f64, instruments| {
             let symbols = vec![symbol.to_string()];
             let inputs = costs::CostInputs { broker: Some("kiwoom".into()), ..costs::CostInputs::default() };
-            let costs = costs::resolve(market == "us", "krx", &symbols, &instruments, "2026-09-01", "2026-09-02", &inputs).unwrap();
+            let catalog = BTreeMap::from([("AAPL".to_string(), costs::UsCatalogRow { security_type: "2".into(), classification: String::new() })]);
+            let costs = costs::resolve(market == "us", "krx", &symbols, &instruments, &catalog, "2026-09-01", "2026-09-02", &inputs).unwrap();
             let candles = vec![
                 Candle::new(day_ts(2026, 9, 1), prices[0], prices[0], prices[0], prices[0], 1e6),
                 Candle::new(day_ts(2026, 9, 2), prices[1], prices[1], prices[1], prices[1], 1e6),

@@ -322,10 +322,11 @@ def _wait_remote_backtest(job_id: str) -> Dict[str, Any]:
 
 
 def _explicit_costs(
-    commission_rate: float | None, tax_rate: float | None, slippage: float | None
-) -> dict[str, float]:
-    """입력한 비용만 보낸다. 생략하면 백테스트 서버가 공식 기본표(시장·상품별)를 쓴다."""
-    costs = {"commission_rate": commission_rate, "tax_rate": tax_rate, "slippage": slippage}
+    broker: str | None, commission_rate: float | None, tax_rate: float | None, slippage: float | None
+) -> dict[str, Any]:
+    """입력한 비용만 보낸다. 생략하면 백테스트 서버가 공식 기본표를 쓴다 — 수수료 기본값은
+    broker(kiwoom·toss·ls·kis_bankis·kis_branch)가 있어야 정해진다."""
+    costs = {"broker": broker, "commission_rate": commission_rate, "tax_rate": tax_rate, "slippage": slippage}
     return {name: value for name, value in costs.items() if value is not None}
 
 
@@ -336,6 +337,7 @@ def _prepare_custom_request(
     end_date: str,
     interval: str,
     initial_capital: float,
+    broker: str | None,
     commission_rate: float | None,
     tax_rate: float | None,
     slippage: float | None,
@@ -348,7 +350,7 @@ def _prepare_custom_request(
         "end_date": end_date,
         "interval": interval,
         "initial_capital": initial_capital,
-        **_explicit_costs(commission_rate, tax_rate, slippage),
+        **_explicit_costs(broker, commission_rate, tax_rate, slippage),
         "mode": _trade_mode(),
     }
 
@@ -361,6 +363,7 @@ def _prepare_preset_request(
     interval: str,
     initial_capital: float,
     param_overrides: Optional[Dict[str, Any]],
+    broker: str | None,
     commission_rate: float | None,
     tax_rate: float | None,
     slippage: float | None,
@@ -376,7 +379,7 @@ def _prepare_preset_request(
         "end_date": end_date,
         "interval": interval,
         "initial_capital": initial_capital,
-        **_explicit_costs(commission_rate, tax_rate, slippage),
+        **_explicit_costs(broker, commission_rate, tax_rate, slippage),
         "param_overrides": overrides,
         "mode": _trade_mode(),
     }
@@ -452,6 +455,7 @@ def run_backtest(
     end_date: str,
     interval: str = "1d",
     initial_capital: float = 10_000_000,
+    broker: str | None = None,
     commission_rate: float | None = None,
     tax_rate: float | None = None,
     slippage: float | None = None,
@@ -464,6 +468,7 @@ def run_backtest(
             end_date=end_date,
             interval=interval,
             initial_capital=initial_capital,
+            broker=broker,
             commission_rate=commission_rate,
             tax_rate=tax_rate,
             slippage=slippage,
@@ -499,6 +504,7 @@ def run_preset_backtest(
     interval: str = "1d",
     initial_capital: float = 10_000_000,
     param_overrides: Optional[Dict[str, Any]] = None,
+    broker: str | None = None,
     commission_rate: float | None = None,
     tax_rate: float | None = None,
     slippage: float | None = None,
@@ -512,6 +518,7 @@ def run_preset_backtest(
             interval=interval,
             initial_capital=initial_capital,
             param_overrides=param_overrides,
+            broker=broker,
             commission_rate=commission_rate,
             tax_rate=tax_rate,
             slippage=slippage,
@@ -737,6 +744,7 @@ async def run_batch_backtest(
     end_date: str,
     interval: str = "1d",
     initial_capital: float = 10_000_000,
+    broker: str | None = None,
     commission_rate: float | None = None,
     tax_rate: float | None = None,
 ) -> dict:
@@ -765,6 +773,7 @@ async def run_batch_backtest(
                     interval=request_interval,
                     initial_capital=initial_capital,
                     param_overrides=item.get("param_overrides"),
+                    broker=broker,
                     commission_rate=commission_rate,
                     tax_rate=tax_rate,
                     slippage=item.get("slippage"),
@@ -790,6 +799,7 @@ async def run_batch_backtest(
                     end_date=end_date,
                     interval=request_interval,
                     initial_capital=initial_capital,
+                    broker=broker,
                     commission_rate=commission_rate,
                     tax_rate=tax_rate,
                     slippage=item.get("slippage"),
@@ -866,6 +876,7 @@ async def _run_optimize_task(
     param_combinations: List[Dict[str, Any]],
     target: str,
     initial_capital: float,
+    broker: str | None,
     commission_rate: float | None,
     tax_rate: float | None,
     slippage: float | None = None,
@@ -890,6 +901,7 @@ async def _run_optimize_task(
                 interval=interval,
                 initial_capital=initial_capital,
                 param_overrides=params,
+                broker=broker,
                 commission_rate=commission_rate,
                 tax_rate=tax_rate,
                 slippage=slippage,
@@ -1026,6 +1038,7 @@ def run_optimize(
     max_samples: int = 20,
     target: str = "sharpe_ratio",
     initial_capital: float = 10_000_000,
+    broker: str | None = None,
     commission_rate: float | None = None,
     tax_rate: float | None = None,
     seed: Optional[int] = None,
@@ -1077,6 +1090,7 @@ def run_optimize(
             param_combinations=param_combinations,
             target=target,
             initial_capital=initial_capital,
+            broker=broker,
             commission_rate=commission_rate,
             tax_rate=tax_rate,
             slippage=slippage,

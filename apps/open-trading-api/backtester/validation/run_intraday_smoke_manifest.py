@@ -64,6 +64,7 @@ def build_backtest_payload(
     commission_rate: float | None,
     tax_rate: float | None,
     slippage: float | None,
+    broker: str | None = None,
 ) -> dict[str, Any]:
     request = BacktestRunRequest(
         strategy_id=run["strategy_id"],
@@ -75,6 +76,7 @@ def build_backtest_payload(
         commission_rate=commission_rate,
         tax_rate=tax_rate,
         slippage=slippage,
+        broker=broker,
         mode=mode,
     )
     return request.model_dump(exclude_none=True)
@@ -101,6 +103,7 @@ def build_smoke_plan(
     tax_rate: float | None,
     slippage: float | None,
     strategy_ids: set[str] | None = None,
+    broker: str | None = None,
 ) -> dict[str, Any]:
     runs: list[dict[str, Any]] = []
     for run in manifest.get("backtest_smoke_runs", []):
@@ -112,6 +115,7 @@ def build_smoke_plan(
         effective_commission_rate = run_costs.get("commission_rate", commission_rate)
         effective_tax_rate = run_costs.get("tax_rate", tax_rate)
         effective_slippage = run_costs.get("slippage", slippage)
+        effective_broker = run_costs.get("broker", broker)
         payload = build_backtest_payload(
             run,
             start_date=start_date,
@@ -121,6 +125,7 @@ def build_smoke_plan(
             commission_rate=effective_commission_rate,
             tax_rate=effective_tax_rate,
             slippage=effective_slippage,
+            broker=effective_broker,
         )
         url = run_url(base_url, mode)
         runs.append(
@@ -135,6 +140,7 @@ def build_smoke_plan(
                     "commission_rate": effective_commission_rate,
                     "tax_rate": effective_tax_rate,
                     "slippage": effective_slippage,
+                    "broker": effective_broker,
                 },
                 "payload": payload,
                 "run_url": url,
@@ -232,6 +238,7 @@ def main() -> int:
     parser.add_argument("--commission-rate", type=float, default=None, help="Commission rate (omit = official basic rate table)")
     parser.add_argument("--tax-rate", type=float, default=None, help="Sell tax rate (omit = per-instrument basic rate)")
     parser.add_argument("--slippage", type=float, default=None, help="Slippage rate (omit = 0)")
+    parser.add_argument("--broker", default=None, help="Broker id for commission defaults (kiwoom/toss/ls/kis_bankis/kis_branch)")
     parser.add_argument("--timeout-seconds", type=float, default=30.0, help="HTTP timeout for each request")
     parser.add_argument("--poll-interval-seconds", type=float, default=2.0, help="Polling interval when --execute is used")
     parser.add_argument("--execute", action="store_true", help="Actually submit/poll/result the smoke backtests")
@@ -256,6 +263,7 @@ def main() -> int:
         tax_rate=args.tax_rate,
         slippage=args.slippage,
         strategy_ids=strategy_ids,
+        broker=args.broker,
     )
 
     payload = execute_plan(

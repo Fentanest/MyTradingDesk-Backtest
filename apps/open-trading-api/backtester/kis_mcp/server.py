@@ -115,6 +115,7 @@ def run_backtest_tool(
     end_date: Optional[str] = None,
     interval: str = "1d",
     initial_capital: float = 10_000_000,
+    broker: str | None = None,
     commission_rate: float | None = None,
     tax_rate: float | None = None,
     slippage: float | None = None,
@@ -128,6 +129,7 @@ def run_backtest_tool(
         end_date: 종료일 YYYY-MM-DD (기본: 오늘)
         interval: 캔들 간격 ("1d", "1m", "5m", "15m", "30m", "60m")
         initial_capital: 초기 자본금 (원, 기본 1,000만)
+        broker: 증권사 id(kiwoom·toss·ls·kis_bankis·kis_branch). 수수료를 비우면 이 증권사의 공식 기본 요율. 둘 다 없으면 서버가 거부
         commission_rate: 수수료율 (생략 시 공식 기본 요율)
         tax_rate: 매도세율 (생략 시 종목별 공식 기본 요율, ETF·ETN 0)
         slippage: 슬리피지 (기본 0%, 0.001=0.1%로 설정 시 KRXSlippageModel 적용)
@@ -143,6 +145,7 @@ def run_backtest_tool(
         end_date=end_date or today.strftime("%Y-%m-%d"),
         interval=interval,
         initial_capital=initial_capital,
+        broker=broker,
         commission_rate=commission_rate,
         tax_rate=tax_rate,
         slippage=slippage,
@@ -158,6 +161,7 @@ def run_preset_backtest_tool(
     interval: str = "1d",
     initial_capital: float = 10_000_000,
     param_overrides: Optional[Dict[str, Any]] = None,
+    broker: str | None = None,
     commission_rate: float | None = None,
     tax_rate: float | None = None,
     slippage: float | None = None,
@@ -172,6 +176,7 @@ def run_preset_backtest_tool(
         interval: 캔들 간격 ("1d", "1m", "5m", "15m", "30m", "60m")
         initial_capital: 초기 자본금 (원, 기본 1,000만)
         param_overrides: 파라미터 오버라이드 (예: {"period": 21})
+        broker: 증권사 id(kiwoom·toss·ls·kis_bankis·kis_branch). 수수료를 비우면 이 증권사의 공식 기본 요율. 둘 다 없으면 서버가 거부
         commission_rate: 수수료율
         tax_rate: 거래세율
         slippage: 슬리피지 (기본 0%, 0.001=0.1%로 설정 시 KRXSlippageModel 적용)
@@ -185,6 +190,7 @@ def run_preset_backtest_tool(
         interval=interval,
         initial_capital=initial_capital,
         param_overrides=param_overrides,
+        broker=broker,
         commission_rate=commission_rate,
         tax_rate=tax_rate,
         slippage=slippage,
@@ -259,6 +265,7 @@ async def run_batch_backtest_tool(
     end_date: Optional[str] = None,
     interval: str = "1d",
     initial_capital: float = 10_000_000,
+    broker: str | None = None,
     commission_rate: float | None = None,
     tax_rate: float | None = None,
 ) -> dict:
@@ -276,6 +283,7 @@ async def run_batch_backtest_tool(
         end_date: 공통 종료일 YYYY-MM-DD (기본: 오늘)
         interval: 공통 캔들 간격 ("1d", "1m", "5m", "15m", "30m", "60m")
         initial_capital: 공통 초기 자본금 (원, 기본 1,000만)
+        broker: 증권사 id(kiwoom·toss·ls·kis_bankis·kis_branch). 수수료를 비우면 이 증권사의 공식 기본 요율. 둘 다 없으면 서버가 거부
         commission_rate: 공통 수수료율
         tax_rate: 공통 세율
 
@@ -289,6 +297,7 @@ async def run_batch_backtest_tool(
         end_date=end_date or today.strftime("%Y-%m-%d"),
         interval=interval,
         initial_capital=initial_capital,
+        broker=broker,
         commission_rate=commission_rate,
         tax_rate=tax_rate,
     )
@@ -306,6 +315,7 @@ def optimize_strategy_tool(
     max_samples: int = 20,
     target: str = "sharpe_ratio",
     initial_capital: float = 10_000_000,
+    broker: str | None = None,
     commission_rate: float | None = None,
     tax_rate: float | None = None,
     seed: Optional[int] = None,
@@ -329,6 +339,7 @@ def optimize_strategy_tool(
         max_samples: random search 최대 샘플 수 (기본 20)
         target: 최적화 목표 ("sharpe_ratio" | "total_return" | "max_drawdown" | "win_rate")
         initial_capital: 초기 자본금 (원, 기본 1,000만)
+        broker: 증권사 id(kiwoom·toss·ls·kis_bankis·kis_branch). 수수료를 비우면 이 증권사의 공식 기본 요율. 둘 다 없으면 서버가 거부
         commission_rate: 수수료율
         tax_rate: 세율
         seed: random search 재현성 시드
@@ -351,6 +362,7 @@ def optimize_strategy_tool(
         max_samples=max_samples,
         target=target,
         initial_capital=initial_capital,
+        broker=broker,
         commission_rate=commission_rate,
         tax_rate=tax_rate,
         seed=seed,

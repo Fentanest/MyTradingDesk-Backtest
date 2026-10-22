@@ -157,6 +157,9 @@ export interface BacktestResult {
     us_sell_fees?: {
       sec: Array<{ from: string; to: string | null; rate: number }>;
       taf: Array<{ from: string; to: string | null; per_share: number; cap: number }>;
+      /** 종목별 상품(STOCK·ETF·ETN·OTHER)과 적용 상태. unknown = 근거 확인 전 예상 비용. */
+      products?: Record<string, string>;
+      status?: Record<string, "applied" | "exempt" | "unknown">;
     } | null;
     slippage: number;
     fee_schedule?: string;
