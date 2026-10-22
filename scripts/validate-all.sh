@@ -156,7 +156,6 @@ done
 typescript_packages=(
   apps/open-trading-api/backtester/frontend
   apps/open-trading-api/frontend-shared
-  apps/open-trading-api/strategy_builder/frontend
 )
 for typescript_package in "${typescript_packages[@]}"; do
   typescript_bin="${ROOT}/${typescript_package}/node_modules/.bin/tsc"
@@ -174,8 +173,6 @@ if [[ ! -x "${playwright_bin}" ]]; then
   exit 2
 fi
 run_in_dir "TypeScript: tests/e2e test discovery" tests/e2e npm run test -- --list
-run_in_dir "strategy_builder frontend tests" \
-  apps/open-trading-api/strategy_builder/frontend npm run test
 
 echo
 echo "✅ validate-all ${validation_mode}: 모든 검증 통과"

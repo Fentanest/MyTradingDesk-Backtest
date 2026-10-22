@@ -8,14 +8,6 @@ const sourceDir = path.join(openTradingApiRoot, "frontend-shared", "src");
 const targets = [
   path.join(
     openTradingApiRoot,
-    "strategy_builder",
-    "frontend",
-    "src",
-    "generated",
-    "frontend-shared",
-  ),
-  path.join(
-    openTradingApiRoot,
     "backtester",
     "frontend",
     "src",

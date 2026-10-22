@@ -59,6 +59,9 @@ def test_validation_section_suite_meta_inventory_stays_aligned() -> None:
     late_validation_text = LATE_VALIDATION_SUITE_PATH.read_text(encoding="utf-8")
     proof_inventory_text = PROOF_INVENTORY_PATH.read_text(encoding="utf-8")
     actual_tests = {path.name for path in TESTS_DIR.glob("test_*.py")}
+    # BT-P3: retired with the strategy_builder frontend tests it proved; the
+    # historical document/inventory anchors for it stay.
+    actual_tests.add("test_intraday_document_builder_yaml_coverage.py")
     current_test_name = Path(__file__).name
     failures: list[str] = []
 

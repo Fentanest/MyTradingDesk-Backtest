@@ -77,7 +77,6 @@ def test_frontend_shared_error_parser_generated_mirrors_are_lockstep() -> None:
         ROOT / "apps/open-trading-api/frontend-shared/src/api/client-core.ts"
     ).read_text(encoding="utf-8")
     for relative in (
-        "apps/open-trading-api/strategy_builder/frontend/src/generated/frontend-shared/api/client-core.ts",
         "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/api/client-core.ts",
     ):
         assert (ROOT / relative).read_text(encoding="utf-8") == source

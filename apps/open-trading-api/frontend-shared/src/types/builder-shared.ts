@@ -1,4 +1,4 @@
-// AUTO-SHARED builder types — single source of truth for strategy_builder & backtester.
+// AUTO-SHARED builder types — single source of truth for the backtester.
 // Synced into each app's src/generated/frontend-shared/ by scripts/sync-frontend-shared.mjs.
 // Only byte-identical, dependency-closed definitions live here; app-specific/diverged
 // builder types stay in each app's src/types/builder.ts.

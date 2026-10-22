@@ -3,7 +3,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DOC_PATH = REPO_ROOT / "docs/implementation-plan-20260605-intraday-strategy-watchbot-signal-pack.md"
-CONSTANTS_PATH = REPO_ROOT / "apps/open-trading-api/strategy_builder/frontend/src/lib/builder/constants.ts"
 INDICATOR_REGISTRY_PATH = REPO_ROOT / "apps/open-trading-api/backtester/kis_backtest/core/indicator.py"
 VALIDATOR_PATH = REPO_ROOT / "apps/open-trading-api/backtester/kis_backtest/codegen/validator.py"
 GENERATOR_PATH = REPO_ROOT / "apps/open-trading-api/backtester/kis_backtest/codegen/generator.py"
@@ -21,7 +20,6 @@ def _read(path: Path) -> str:
 
 def test_document_opening_range_execution_surface() -> None:
     doc_text = _read(DOC_PATH)
-    constants_text = _read(CONSTANTS_PATH)
     indicator_registry_text = _read(INDICATOR_REGISTRY_PATH)
     validator_text = _read(VALIDATOR_PATH)
     generator_text = _read(GENERATOR_PATH)
@@ -47,8 +45,6 @@ def test_document_opening_range_execution_surface() -> None:
     assert "`backtester/validation/intraday_preset_matrix.json`" in doc_text
     assert "`test_intraday_document_opening_range_execution_surface.py`" in doc_text
 
-    assert 'id: "opening_range"' in constants_text
-    assert 'nameKo: "시초 범위"' in constants_text
     assert '"opening_range": IndicatorInfo(' in indicator_registry_text
     assert '"opening_range": {' in validator_text
     assert '"opening_range",' in generator_text

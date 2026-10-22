@@ -25,8 +25,6 @@ EXCLUDED_TREES = {
     "apps/open-trading-api/backtester/frontend/.next": "Next build output / Next.js",
     "apps/open-trading-api/backtester/frontend/node_modules": "installed dependencies / package manager",
     "apps/open-trading-api/core-engine-rust/target": "Rust build output / Cargo",
-    "apps/open-trading-api/strategy_builder/frontend/.next": "Next build output / Next.js",
-    "apps/open-trading-api/strategy_builder/frontend/node_modules": "installed dependencies / package manager",
     "tests/e2e/node_modules": "installed dependencies / package manager",
 }
 SELF = "tests/architecture/mock_account_boundary.py"

@@ -78,28 +78,6 @@ DOCUMENT_SECTION_8_TO_10_ANCHORS = {
             },
         },
     },
-    "## 9.2 Risk UI 확장": {
-        "document_anchors": {
-            "test_intraday_document_core_coverage.py",
-            "timeStop",
-            "entryWindow",
-            "adaptiveExit",
-            "regimeGuard",
-            "test_intraday_document_builder_yaml_coverage.py",
-            "extended_risk_round_trip",
-        },
-        "source_checks": {
-            "test_intraday_document_core_coverage.py": {
-                "timeStop",
-                "entryWindow",
-                "adaptiveExit",
-                "regimeGuard",
-            },
-            "test_intraday_document_builder_yaml_coverage.py": {
-                "extended_risk_round_trip",
-            },
-        },
-    },
     "## 9.3 Preset 전략 추가": {
         "document_anchors": {
             "test_intraday_document_template_design_mapping.py",

@@ -22,9 +22,6 @@ ARCH_SCAN_EXCLUDED_PATHS = {
     "apps/open-trading-api/backtester/frontend/.next": "Next build output / Next.js",
     "apps/open-trading-api/backtester/frontend/node_modules": "installed JS dependencies / package manager",
     "apps/open-trading-api/core-engine-rust/target": "Rust build output / Cargo",
-    "apps/open-trading-api/strategy_builder/data": "runtime strategy state / deployment operator",
-    "apps/open-trading-api/strategy_builder/frontend/.next": "Next build output / Next.js",
-    "apps/open-trading-api/strategy_builder/frontend/node_modules": "installed JS dependencies / package manager",
     "tests/e2e/node_modules": "installed e2e dependencies / package manager",
 }
 ARCH_SCAN_EXTENSIONS = {".rs", ".go", ".py", ".ts", ".tsx", ".js", ".jsx"}
@@ -913,17 +910,6 @@ def test_watch_bot_runtime_is_unregistered_but_module_and_doc_contracts_remain()
         / "src"
         / "main.rs"
     ).read_text(encoding="utf-8")
-    board_shell = (
-        ROOT
-        / "apps"
-        / "open-trading-api"
-        / "strategy_builder"
-        / "frontend"
-        / "src"
-        / "components"
-        / "board"
-        / "BoardShell.tsx"
-    ).read_text(encoding="utf-8")
 
     assert 'route("/api/auto-trading/dashboard"' not in rust_main
     assert '"/api/auto-trading/jobs"' not in rust_main
@@ -933,8 +919,6 @@ def test_watch_bot_runtime_is_unregistered_but_module_and_doc_contracts_remain()
     # workspace_kind 처리는 watch-bot 모듈 묶음에서 확인한다.
     # 주문내역 조회는 AccountBroker 통일 때 broker_kis.go로 이동 — History가
     # 체결구분 전체("00")로 KIS daily-ccld를 호출하는 계약을 확인한다.
-    assert "MobileWorkspaceNav" not in board_shell
-    assert "BOARD_MENU_GROUPS" not in board_shell
 
     # 구 워치봇의 새 서킷 트립 브라우저 알림과 항상 보이는 작업별 headroom을
     # 신 ds 표현 경로로 옮긴다. 대시보드 외 추가 API 호출은 만들지 않는다.

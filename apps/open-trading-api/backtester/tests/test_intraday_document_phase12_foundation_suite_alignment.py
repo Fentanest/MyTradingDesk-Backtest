@@ -43,12 +43,6 @@ PHASE2_GUARD_PATHS = [
     / "open-trading-api"
     / "backtester"
     / "tests"
-    / "test_intraday_document_builder_yaml_coverage.py",
-    REPO_ROOT
-    / "apps"
-    / "open-trading-api"
-    / "backtester"
-    / "tests"
     / "test_intraday_document_risk_and_watchbot_settings_coverage.py",
 ]
 
@@ -75,8 +69,6 @@ FOUNDATION_TOKENS = {
     "stop_loss",
     "take_profit",
     "trailing_stop",
-    "forceExitAtHhmm",
-    "allowEntryAfterHhmm",
 }
 
 

@@ -153,19 +153,6 @@
       ]
     }
   },
-  "frontend": {
-    "files": [
-      "src/lib/api/n13-stage3.test.ts",
-      "src/lib/api/pricing.test.ts"
-    ],
-    "tests": [
-      "N13 U8 actual Go page and HTTP projection preserve exact decimal/cash/weighted basis",
-      "N13 U8 old page2 and versionless projection keep new metrics unavailable",
-      "N13 U8 new mandatory fields, malformed metric and unexpected private fields fail closed",
-      "pricing reads are tokenless and mutations carry bearer plus exact sparse patch",
-      "N4 ETF BLOCK response preserves reason, null, empty components and policy revision"
-    ]
-  },
   "excluded": {
     "TestResolverSingleCallP95Budget": "Existing wall-clock performance budget is deferred to root full; no new performance claim."
   }

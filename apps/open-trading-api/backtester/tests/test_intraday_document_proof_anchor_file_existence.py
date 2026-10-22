@@ -10,6 +10,9 @@ DOCUMENT_PATH = (
     / "docs/implementation-plan-20260605-intraday-strategy-watchbot-signal-pack.md"
 )
 TESTS_DIR = REPO_ROOT / "apps/open-trading-api/backtester/tests"
+# BT-P3: its only subject was the deleted strategy_builder frontend tests
+# (yamlImporter/yamlSerializer); the plan document still names it historically.
+RETIRED_PROOF_TEST_FILES = {"test_intraday_document_builder_yaml_coverage.py"}
 
 
 def test_document_referenced_intraday_proof_test_files_exist() -> None:
@@ -21,7 +24,7 @@ def test_document_referenced_intraday_proof_test_files_exist() -> None:
     missing = [
         file_name
         for file_name in referenced_test_files
-        if not (TESTS_DIR / file_name).exists()
+        if file_name not in RETIRED_PROOF_TEST_FILES and not (TESTS_DIR / file_name).exists()
     ]
 
     assert not missing, f"document references missing intraday proof test files: {missing}"

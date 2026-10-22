@@ -405,11 +405,6 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "M1-B memory measurement owner (Codx)",
         "archive-only synthetic proof/WAL workload in a network-isolated child; no broker transport",
     ),
-    "apps/open-trading-api/strategy_builder/core/data_fetcher.py": (
-        "broker_explorer",
-        "legacy strategy-builder compatibility owner",
-        "explicit Track E exclusion; not wired into canonical desk/backtest consumers",
-    ),
     "apps/open-trading-api/backtester/kis_backtest/providers/kis/constants.py": (
         "broker_explorer",
         "disabled KIS data-provider owner",
@@ -623,7 +618,6 @@ def test_m2_n17_fixture_exceptions_remain_exact_and_test_owned() -> None:
         assert _file_classification(relative.with_name("other" + relative.suffix)) is None
     for consumer in (
         "apps/open-trading-api/api-gateway-go/handlers/market_overseas_chart_absolute_test.go",
-        "apps/open-trading-api/strategy_builder/frontend/src/lib/api/overseas-market-cache-authority.test.ts",
     ):
         assert fixture.name in (ROOT / consumer).read_text(encoding="utf-8")
 

@@ -108,7 +108,6 @@ def test_legacy_application_branding_is_absent_repo_wide():
 
 
 def test_canonical_product_branding_covers_titles_headers_and_manifest():
-    flavor = (ROOT / "apps/open-trading-api/strategy_builder/frontend/src/lib/app-flavor.ts").read_text()
     backtest_layout = (
         ROOT / "apps/open-trading-api/backtester/frontend/src/app/layout.tsx"
     ).read_text()
@@ -116,18 +115,6 @@ def test_canonical_product_branding_covers_titles_headers_and_manifest():
         ROOT
         / "apps/open-trading-api/backtester/frontend/src/components/layout/BacktesterShell.tsx"
     ).read_text()
-    manifest = (
-        ROOT / "apps/open-trading-api/strategy_builder/frontend/public/manifest.webmanifest"
-    ).read_text()
 
-    for title in (
-        "MyTradingDesk Workspace",
-        "MyTradingDesk Trading Desk",
-        "MyTradingDesk Strategy Builder",
-    ):
-        assert title in flavor
-    assert "한국투자증권 API 기반" not in flavor
     assert '"MyTradingDesk Backtest"' in backtest_layout
     assert backtest_shell.count("MTD Backtest") == 2
-    assert '"name": "MyTradingDesk Workspace"' in manifest
-    assert '"short_name": "MTD"' in manifest

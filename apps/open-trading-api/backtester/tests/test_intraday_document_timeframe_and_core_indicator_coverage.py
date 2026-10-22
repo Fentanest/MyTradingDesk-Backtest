@@ -13,7 +13,6 @@ OPEN_TRADING_API_ROOT = REPO_ROOT / "apps" / "open-trading-api"
 TIMEFRAME_PATHS = [
     OPEN_TRADING_API_ROOT / "core-engine-rust" / "src" / "main.rs",
     OPEN_TRADING_API_ROOT / "core-engine-rust" / "src" / "backtester" / "mod.rs",
-    OPEN_TRADING_API_ROOT / "strategy_builder" / "frontend" / "src" / "lib" / "markets" / "strategy-timeframes.ts",
     OPEN_TRADING_API_ROOT / "backtester" / "lean_backend" / "schemas.py",
     OPEN_TRADING_API_ROOT / "backtester" / "lean_backend" / "service.py",
 ]

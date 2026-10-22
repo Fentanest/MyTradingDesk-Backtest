@@ -14,7 +14,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 OPEN_API = ROOT / "apps" / "open-trading-api"
 SHARED = OPEN_API / "frontend-shared" / "src"
-WORKSPACE = OPEN_API / "strategy_builder" / "frontend" / "src"
 BACKTESTER = OPEN_API / "backtester" / "frontend" / "src"
 
 
@@ -67,82 +66,35 @@ def test_global_rail_is_static_and_has_no_market_or_session_data_dependency():
         assert forbidden not in source
 
 
-def test_global_rail_source_is_synced_to_both_frontends():
+def test_global_rail_source_is_synced_to_the_backtester_frontend():
     source = _read(SHARED / "nav" / "GlobalNavRail.tsx")
-    for frontend in (WORKSPACE, BACKTESTER):
-        generated = _read(
-            frontend / "generated" / "frontend-shared" / "nav" / "GlobalNavRail.tsx"
-        )
-        assert generated == source
-
-
-def test_wts_formal_shells_mount_shared_navigation_but_candle_backtester_does_not():
-    shell_paths = (
-        WORKSPACE / "components" / "board" / "BoardShell.tsx",
+    generated = _read(
+        BACKTESTER / "generated" / "frontend-shared" / "nav" / "GlobalNavRail.tsx"
     )
-    for path in shell_paths:
-        source = _read(path)
-        assert "GlobalNavFrame" in source, path
-        assert "@/generated/frontend-shared/nav/GlobalNavRail" in source, path
+    assert generated == source
 
+
+def test_candle_backtester_does_not_mount_the_shared_navigation_frame():
     # SPLIT-P5G §10: 존재하는 캔들 프로젝트 셸은 WTS 공용 탐색 틀을 붙이지 않는다.
     backtester = _read(BACKTESTER / "components" / "layout" / "BacktesterShell.tsx")
     assert "GlobalNavFrame" not in backtester
     assert "@/generated/frontend-shared/nav/GlobalNavRail" not in backtester
 
 
-def test_candle_store_is_admitted_and_uses_the_formal_board_shell():
-    flavor = _read(WORKSPACE / "lib" / "app-flavor.ts")
+def test_candle_store_and_system_status_stay_in_the_shared_navigation_registry():
     registry = _read(SHARED / "nav" / "services.ts")
-    board_shell = _read(WORKSPACE / "components" / "board" / "BoardShell.tsx")
-    candle = _read(WORKSPACE / "components" / "markets" / "CandleIngestionPanel.tsx")
 
-    assert '"/markets/candle-store"' in flavor
     assert 'appPath: "/markets/candle-store"' in registry
-    assert "BOARD_MENU_GROUPS" not in board_shell
-    assert 'backHref = "/builder"' in board_shell
-    assert 'currentGlobalNavigationId(active) ?? "builder"' in board_shell
-    assert "MobileWorkspaceNav" not in board_shell
-    assert not (WORKSPACE / "components" / "board" / "MobileWorkspaceNav.tsx").exists()
-    assert '<BoardShell' in candle
-    assert 'active="/markets/candle-store"' in candle
-
-
-def test_system_status_is_admitted_and_operator_token_is_memory_only():
-    flavor = _read(WORKSPACE / "lib" / "app-flavor.ts")
-    registry = _read(SHARED / "nav" / "services.ts")
-    panel = _read(WORKSPACE / "components" / "system" / "SystemStatusPanel.tsx")
-    client = _read(WORKSPACE / "lib" / "api" / "system-status.ts")
-
-    assert '"/system/status"' in flavor
     assert 'appPath: "/system/status"' in registry
-    assert '<BoardShell' in panel
-    assert 'active="/system/status"' in panel
-    assert "15_000" in panel
-    assert 'document.visibilityState === "visible"' in panel
-    assert 'type="password"' in panel
-    assert "실계좌 안전 경계 — 수동 검증 제외" in panel
-    assert "키움 실계좌에는 자동·수동 live ping을 실행하지 않습니다." in panel
-    assert "캔들 백필 제어" in panel
-    assert "1. 실행 확인 요청" in panel
-    assert "2. 백필 {ACTION_LABELS[action]} 실행" in panel
-    for source in (panel, client):
-        assert "localStorage.setItem" not in source
-        assert "sessionStorage.setItem" not in source
-        assert "localStorage.getItem" not in source
-        assert "sessionStorage.getItem" not in source
-
-
 
 
 def test_generated_manifest_tracks_the_new_shared_mirrors_exactly():
     drift = _read(ROOT / "scripts" / "check-generated-drift.py")
-    for frontend in ("backtester", "strategy_builder"):
-        expected = (
-            "apps/open-trading-api/"
-            f"{frontend}/frontend/src/generated/frontend-shared/nav/GlobalNavRail.tsx"
-        )
-        assert expected in drift
+    expected = (
+        "apps/open-trading-api/"
+        "backtester/frontend/src/generated/frontend-shared/nav/GlobalNavRail.tsx"
+    )
+    assert expected in drift
 
 
 def test_global_rail_uses_flow_layout_at_both_responsive_modes():
@@ -174,13 +126,11 @@ def test_backtester_keeps_its_separate_sidebar_and_two_item_mobile_nav():
 
 def test_remaining_operator_panels_and_clients_keep_tokens_out_of_storage():
     for panel, client in (
-        ("components/system/SystemStatusPanel.tsx", "lib/api/system-status.ts"),
         ("components/markets/CandleIngestionPanel.tsx", "lib/api/n7s9-lrh.ts"),
-        ("components/settings/PricingSettingsPanel.tsx", "lib/api/pricing.ts"),
     ):
-        panel_source = _read(WORKSPACE / panel)
+        panel_source = _read(BACKTESTER / panel)
         assert 'type="password"' in panel_source
         assert 'autoComplete="off"' in panel_source
-        for source in (panel_source, _read(WORKSPACE / client)):
+        for source in (panel_source, _read(BACKTESTER / client)):
             for forbidden in ("localStorage.setItem", "sessionStorage.setItem", "localStorage.getItem", "sessionStorage.getItem"):
                 assert forbidden not in source

@@ -45,8 +45,7 @@ GROUPS = {
         "api-gateway-go/toss/n18_test.go",
         "api-gateway-go/toss/n18_supervised_test.go",
     ]),
-    "excluded_library": ("Codx: strategy-builder/backtester", "N18 §3-5 explicitly excludes direct library execution; operational attachment requires new gate intake", [
-        "strategy_builder/core/order_executor.py", "strategy_builder/core/data_fetcher.py",
+    "excluded_library": ("Codx: backtester", "N18 §3-5 explicitly excludes direct library execution; operational attachment requires new gate intake", [
         "backtester/kis_backtest/client.py", "backtester/kis_backtest/providers/base.py",
         "backtester/kis_backtest/providers/kis/brokerage.py", "backtester/kis_backtest/providers/kis/constants.py",
     ]),

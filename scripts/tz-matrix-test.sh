@@ -70,11 +70,9 @@ mkdir -p "$TZ_MATRIX_GO_CACHE"
 run_suite() {
 	case "$1" in
 	n13-stage3) (cd "$ROOT" && python3 scripts/test-n13-stage3.py) ;;
-	n13-u7) (cd "$ROOT" && python3 scripts/test-n13-u7.py) ;;
 	n17-rust-cache-r1) (cd "$ROOT" && python3 apps/open-trading-api/tools/n17-cache/run-rust-cache.py --r1) ;;
 	n17-rust-cache) (cd "$ROOT" && python3 apps/open-trading-api/tools/n17-cache/run-rust-cache.py) ;;
 	n15-b1) (cd "$ROOT" && python3 apps/open-trading-api/tools/n15-b1/run.py) ;;
-	n13-u9) (cd "$ROOT/apps/open-trading-api/strategy_builder/frontend" && node --import tsx --test src/components/board/indices/*.test.ts src/components/markets/shared/desk/live/relative-strength*.test.ts) ;;
 	n160a-production) (cd "$ROOT" && python3 apps/open-trading-api/tools/n160a-preparation/run-production.py) ;;
 	gateway)   (cd "$ROOT/apps/open-trading-api/api-gateway-go"  && GOCACHE="$TZ_MATRIX_GO_CACHE" go test -count=1 ./... ) ;;
 	engine)    (cd "$ROOT/apps/open-trading-api/core-engine-rust" && cargo test -q ) ;;
