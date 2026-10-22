@@ -35,14 +35,6 @@ NON_EXECUTABLE_EXTENSION_EXCLUSIONS = {
 # workbook must name its purpose and owner instead of widening an extension
 # wildcard.
 NON_EXECUTABLE_FILE_EXCLUSIONS = {
-    "apps/open-trading-api/legacy/rest/vba_sample.xlsm": {
-        "purpose": "KIS REST API VBA example workbook",
-        "owner": "legacy KIS REST sample",
-    },
-    "apps/open-trading-api/legacy/rest/한국투자증권 오픈API엑셀_샘플(국내주식시세주문).xlsm": {
-        "purpose": "KIS domestic stock quote/order Excel VBA example workbook",
-        "owner": "legacy KIS REST sample",
-    },
 }
 
 # The top-level data tree is populated by runtime service volumes, not source

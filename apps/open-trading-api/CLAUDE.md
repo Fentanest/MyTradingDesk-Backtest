@@ -9,7 +9,6 @@
 - `backtester/`: `3001` Backtester UI와 Lean backend입니다. 현재 백테스트 계산 엔진은 Rust native가 아니라 `lean-backtester -> quantconnect/lean`입니다.
 - `strategy_builder/`: `3000/3002/3003/3004` 공용 Next.js frontend source입니다. 현재 전략 작성 UX는 알고리즘 드로잉이 아니라 스테이지 기반 빌더입니다.
 - `ls-market-feed/`, `market-screener/`: LS 실시간 feed와 screener producer/consumer 경로입니다.
-- `examples_llm/`, `examples_user/`, `legacy/`: 운영 경로가 아니라 KIS 원본 포팅 비교와 API 참조를 위한 보존 영역입니다.
 
 ## 자주 확인할 문서
 

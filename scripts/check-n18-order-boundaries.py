@@ -59,9 +59,6 @@ EXCEPTIONS = {
         BASE + "backtester/kis_backtest/providers/kis/constants.py",
     ]),
     "excluded_sample": ("Vendored KIS examples and legacy samples (N18 §3-5 direct sample exclusion)", [
-        BASE + "legacy/rest/kis_api.py",
-        BASE + "legacy/Sample01/kis_domstk.py",
-        BASE + "examples_user/domestic_stock/domestic_stock_functions.py",
         BASE + "examples_llm/domestic_stock/order_cash/order_cash.py",
         BASE + "examples_llm/domestic_stock/order_credit/order_credit.py",
         BASE + "examples_llm/domestic_stock/order_rvsecncl/order_rvsecncl.py",
@@ -84,10 +81,6 @@ EXCEPTIONS = {
         BASE + "examples_llm/overseas_stock/order_resv_ccnl/order_resv_ccnl.py",
         BASE + "examples_llm/overseas_stock/order_resv_list/order_resv_list.py",
         BASE + "examples_llm/overseas_stock/order_rvsecncl/order_rvsecncl.py",
-        BASE + "examples_user/domestic_bond/domestic_bond_functions.py",
-        BASE + "examples_user/domestic_futureoption/domestic_futureoption_functions.py",
-        BASE + "examples_user/overseas_stock/overseas_stock_functions.py",
-        BASE + "legacy/Sample01/kis_ovrseastk.py",
     ]),
     "codegen_mapping": ("OpenAPI generator category-to-prefix table; emits documentation only", [
         BASE + "tools/codegen/gen_openapi.py",

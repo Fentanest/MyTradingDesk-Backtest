@@ -48,10 +48,6 @@ PATTERNS = {
 # legacy comparison samples, or the explicit fail-closed comment in Config.
 ALLOWLIST = {
     (
-        "vps_broker_selector",
-        "apps/open-trading-api/MCP/KIS Code Assistant MCP/src/prompts/prompt.py",
-    ): "official example prompt explorer / KIS code-assistant owner",
-    (
         "mock_credential_key",
         "apps/open-trading-api/examples_llm/auth/auth_token/chk_auth_token.py",
     ): "official authentication explorer / upstream-sync owner",
@@ -107,66 +103,6 @@ ALLOWLIST = {
         "mock_broker_host",
         "apps/open-trading-api/examples_llm/kis_auth.py",
     ): "official LLM example helper / upstream-sync owner",
-    (
-        "mock_credential_key",
-        "apps/open-trading-api/examples_user/kis_auth.py",
-    ): "official user example helper / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/examples_user/kis_auth.py",
-    ): "official user example helper / upstream-sync owner",
-    (
-        "mock_credential_key",
-        "apps/open-trading-api/legacy/Sample01/kis_auth.py",
-    ): "legacy comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/Sample01/kis_auth.py",
-    ): "legacy comparison sample / upstream-sync owner",
-    (
-        "mock_credential_key",
-        "apps/open-trading-api/legacy/rest/kis_auth.py",
-    ): "legacy REST comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/rest/kis_auth.py",
-    ): "legacy REST comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/multi_processing_sample_ws.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/ops_ws_sample.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/ws_commodity_future.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/ws_domestic+overseas_stock.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/ws_domestic_future.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/ws_domestic_overseas_all.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/ws_domestic_stock.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/ws_overseas_future.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
-    (
-        "mock_broker_host",
-        "apps/open-trading-api/legacy/websocket/python/ws_overseas_stock.py",
-    ): "legacy WebSocket comparison sample / upstream-sync owner",
 }
 
 def _excluded(relative: str) -> bool:

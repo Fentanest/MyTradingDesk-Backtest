@@ -267,14 +267,6 @@ REGISTRY_ALLOWLIST = {
         "N1 B recollection-plan owner",
         "static provider ownership projection; non-LS rows are marked nondispatchable and this file has no transport",
     ),
-    "apps/open-trading-api/MCP/Kis Trading MCP/configs/domestic_stock.json": Allowance(
-        "Upstream KIS MCP catalog owner",
-        "static tool metadata registry; transport is not implemented in this file",
-    ),
-    "apps/open-trading-api/MCP/Kis Trading MCP/configs/overseas_stock.json": Allowance(
-        "Upstream KIS MCP catalog owner",
-        "static tool metadata registry; transport is not implemented in this file",
-    ),
     "apps/open-trading-api/tr_registry.json": Allowance(
         "Open Trading API registry owner",
         "generated API inventory; execution admission remains in handwritten transports",

@@ -9,7 +9,7 @@
 
 import { expect, test } from "@playwright/test";
 
-const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:8080";
+const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:18080";
 
 test.describe("F-4 MyTradingDesk 배포 브랜딩", () => {
   test.beforeEach(async ({ isMobile }) => {

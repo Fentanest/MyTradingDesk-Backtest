@@ -5,7 +5,7 @@ import { expect, test } from "../support/n13-offline";
 // focus/highlight, but a user's upward wheel gesture must immediately return to
 // the settings/page head instead of being trapped at the focused destination.
 
-const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:8080";
+const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:18080";
 
 const resultFixture = {
   run_id: "lean-v3-anchor-fixture",
@@ -94,10 +94,9 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
     await expect(page.getByTestId("backtest-empty-result")).toBeVisible();
 
-    const analyticsLink = page.getByRole("link", { name: "성과 분석", exact: true });
-    await analyticsLink.click();
+    // 셸에서 성과·체결 링크가 사라졌으므로 hash 이동으로 앵커 계약을 검증한다.
+    await page.evaluate(() => { window.location.hash = "backtest-results"; });
     await expect(page).toHaveURL(/#backtest-results$/);
-    await expect(analyticsLink).toHaveAttribute("aria-current", "location");
     const results = page.locator("#backtest-results");
     await expect(results).toBeFocused();
     await expect(results).toHaveClass(/ds-backtest-anchor-highlight/);
@@ -128,10 +127,9 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     const header = page.getByTestId("backtest-result-header");
     await expect(header).toBeVisible();
 
-    const analyticsLink = page.getByRole("link", { name: "성과 분석", exact: true });
-    await analyticsLink.click();
+    // 셸에서 성과·체결 링크가 사라졌으므로 hash 이동으로 앵커 계약을 검증한다.
+    await page.evaluate(() => { window.location.hash = "backtest-results"; });
     await expect(page).toHaveURL(/#backtest-results$/);
-    await expect(analyticsLink).toHaveAttribute("aria-current", "location");
     await expect(header).toBeFocused();
     await expect(header).toHaveClass(/ds-backtest-anchor-highlight/);
   });
@@ -143,10 +141,8 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     await expect(trades).toContainText("거래 내역 (0)");
     await expect(trades).toContainText("체결된 거래가 없습니다.");
 
-    const tradesLink = page.getByRole("link", { name: "체결 내역", exact: true });
-    await tradesLink.click();
+    await page.evaluate(() => { window.location.hash = "backtest-trades"; });
     await expect(page).toHaveURL(/#backtest-trades$/);
-    await expect(tradesLink).toHaveAttribute("aria-current", "location");
     await expect(trades).toBeFocused();
     await expect(trades).toHaveClass(/ds-backtest-anchor-highlight/);
   });
