@@ -230,6 +230,10 @@ class ImportTest(unittest.TestCase):
         for hh, mm in ((16, 0), (16, 10), (20, 9)):
             self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, hh, mm, tzinfo=m.KST), close_of, lag), "forming:20260102")
         self.assertEqual(m.period_outcome(days, dt.datetime(2026, 1, 2, 20, 10, tzinfo=m.KST), close_of, lag), "closed:20260102")
+        # Official after-market day (close 20:00): same 20:10 settlement, not 20:00 + 4h40.
+        base = m.settle_base({"close": 72000, "after_close": 72000}, self.contracts)
+        self.assertEqual(base + lag, 20 * 3600 + 10 * 60)
+        self.assertEqual(m.settle_base({"close": 55800, "after_close": None}, self.contracts) + lag, 20 * 3600 + 10 * 60)
 
 class ReaderVectorTest(unittest.TestCase):
     def test_shared_reader_vectors_match_python_converter(self):

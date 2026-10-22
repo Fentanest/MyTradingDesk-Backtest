@@ -229,6 +229,8 @@ class Contracts:
         self.kr_close = {axis: max(bounds[w["boundary"]] if w["emission"] == "SinglePrintAtBoundary"
                                    else bounds[w["end_boundary"]] for w in slot[axis] if w["emission"] != "None")
                          for axis in ("krx", "nxt")}
+        # periods.rs: an official day with a KRX after-market window counts its lag from this end.
+        self.krx_after_close = next(bounds[w["end_boundary"]] for w in slot["krx"] if w["code"] == "krx_aftermarket")
         selector = self.kr["effective_selector"]
         self.effective_from = selector["rules"][0]["effective_from"].replace("-", "")
         self.legacy_boundaries = selector["legacy_overrides"]["boundaries"]
@@ -459,6 +461,8 @@ def prod_view(response, market, venue, date, contracts):
     ends = [secs(w["end"]) for w in windows
             if venue != "krx" or w["window_code"] in ("regular", "krx_aftermarket")]
     view["close"] = max(ends) if ends else None
+    after = [secs(w["end"]) for w in windows if venue == "krx" and w["window_code"] == "krx_aftermarket"]
+    view["after_close"] = after[0] if after else None
     if not windows or health.get("schedule_admissible") is not True:
         view["session"] = "unverified:" + str(entry.get("reason") or health.get("reason"))
     elif venue == "krx":
@@ -555,6 +559,15 @@ def ext_close(entry, contracts):
     return max(secs(w["end"]) for w in overrides["windows"])  # SinglePrint point is its end too
 
 
+def settle_base(view, contracts):
+    """Close to which the regular-close lag applies (periods.rs settlement): an official
+    KRX day with an after-market window settles `SETTLE - krx_after_close` after it."""
+    close, after = view.get("close"), view.get("after_close")
+    if close is None or after is None:
+        return close
+    return after - (contracts.krx_after_close - contracts.kr_close["krx"])
+
+
 def period_outcome(days, as_of, close_of, lag):
     """W/M/Y outcome in periods.rs order at instant `as_of`:
     1) a date on/before today that is unverified → unavailable (anywhere in the period);
@@ -589,7 +602,7 @@ def compare_periods(entries, prod, contracts, now):
                 continue
             view = prod_view(prod.get(f"kr/{venue}/{e['date']}", {"error": "x"}), "kr", venue, e["date"], contracts)
             ext[e["date"]], live[e["date"]] = effective_of(e), view["effective"]
-            ext_closes[e["date"]], live_closes[e["date"]] = ext_close(e, contracts), view.get("close")
+            ext_closes[e["date"]], live_closes[e["date"]] = ext_close(e, contracts), settle_base(view, contracts)
             for frame, label in period_keys(e["date"]).items():
                 periods.setdefault((frame, label), []).append(e["date"])
         for (frame, label), dates in sorted(periods.items()):

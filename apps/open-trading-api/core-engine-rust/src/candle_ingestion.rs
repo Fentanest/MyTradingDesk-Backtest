@@ -3351,7 +3351,8 @@ struct PromotionSchedule {
 const PROMOTION_SCHEDULES: [PromotionSchedule; 8] = [
     // KRX 일봉 거래량은 하루 전체(애프터 16:00~20:00 포함)라 국장 종목은
     // candle_store::KR_DAILY_SETTLE_FLOOR(20:10) 뒤에 승격한다(2026-10-22 사용자 최종 결정).
-    // 지수는 정규장 값이라 16:20 유지.
+    // 지수는 정규장 값이라 16:20 유지 — 지수 확정은 자체 시계
+    // (candle_ingestion_fetch::KR_INDEX_SETTLE_HHMM 16:10)를 따른다.
     PromotionSchedule {
         asset: "equity_kr",
         clock: PromotionClock::Seoul,

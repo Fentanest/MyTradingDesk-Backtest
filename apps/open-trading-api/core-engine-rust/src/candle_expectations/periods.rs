@@ -293,7 +293,8 @@ impl<C: Calendar> ExpectationEngine<C> {
                         .context("no active settlement window")
                 };
                 let ordinary_close = close(&self.contract.axes[axis])?;
-                let effective_close = if crate::official_calendar::tagged(e) {
+                let official = crate::official_calendar::tagged(e);
+                let effective_close = if official {
                     if crate::official_calendar::import::tagged(e) {
                         crate::official_calendar::import::close(e, e.market == "us" && timeframe != Timeframe::D)?
                     } else { crate::official_calendar::close(e)? }
@@ -304,9 +305,24 @@ impl<C: Calendar> ExpectationEngine<C> {
                 // with the date override; never take a closed UN component's time.
                 // US official OHLCV is regular-only, but existing finality waits for
                 // full-session closure (the after boundary in the one contract).
+                // KRX: the official/import close already ends at the after-market
+                // window (2026-09-14~), so its lag counts from the contract's
+                // after-market end — every path settles at 20:10 on an ordinary
+                // day and at "after-market end + 10 min" on special days.
                 let lag = if e.market == "kr" {
                     let (h, m) = crate::candle_store::venue_settle_hhmm(&e.venue);
-                    (i64::from(h) * 3600 + i64::from(m) * 60 - ordinary_close).max(0)
+                    let base = if official
+                        && crate::official_calendar::krx_after_close(e)?.is_some()
+                    {
+                        self.contract.axes[axis]
+                            .iter()
+                            .find(|w| w.code == "krx_aftermarket")
+                            .map(|w| w.end)
+                            .context("KRX after-market declaration")?
+                    } else {
+                        ordinary_close
+                    };
+                    (i64::from(h) * 3600 + i64::from(m) * 60 - base).max(0)
                 } else {
                     0
                 };

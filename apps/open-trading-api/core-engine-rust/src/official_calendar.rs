@@ -1297,6 +1297,32 @@ pub fn close(e: &MarketCalendarEntry) -> Result<i64> {
         .max()
         .context("official_schedule_unverified")
 }
+/// End (KST seconds of day) of this official/import row's KRX after-market window
+/// (16:00~20:00 from 2026-09-14), or `None` when the day's schedule has none.
+/// [`close`] already includes it; settlement counts its lag from this end.
+pub fn krx_after_close(e: &MarketCalendarEntry) -> Result<Option<i64>> {
+    if e.venue != "krx" {
+        return Ok(None);
+    }
+    if import::tagged(e) {
+        if e.proof.kind == import::FROZEN {
+            return Ok(None); // frozen rows are dates before 2026-01-01 — no after-market
+        }
+        return Ok(import::windows(e, &Contract::load()?)?
+            .iter()
+            .find(|w| w.code == "krx_aftermarket")
+            .map(|w| w.end));
+    }
+    if !admitted(e) {
+        bail!("official date unverified")
+    };
+    let p = e.proof.official.as_ref().unwrap();
+    arr(&p.entry["windows"])
+        .iter()
+        .find(|w| w["window_code"] == "krx_aftermarket")
+        .map(|w| calendar_contract::clock_seconds(text(&w["end"])))
+        .transpose()
+}
 pub fn readiness(root: &Path) -> Value {
     if let Ok(l) = ledger::load_market_calendar(root.to_str().unwrap_or("")) {
         let rows: Vec<_> = l.entries.iter().filter(|e| import::tagged(e)).collect();
@@ -2215,5 +2241,82 @@ mod historical_clock_tests {
             !matches!(engine.expected_periods("NX","nxt","W",DateRange{start:d,end:d,as_of:now}).unwrap(),PeriodOutcome::Available{periods,..} if periods.iter().any(|p|p.state==PeriodState::Closed))
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod krx_settle_tests {
+    use super::*;
+    use crate::candle_expectations::{DateRange, ExpectationEngine, LedgerCalendar, PeriodOutcome, PeriodState};
+
+    /// Opus B1 (2026-10-22): the official close already ends at the KRX after-market
+    /// (20:00), so the official path must settle at 20:10 — not 20:00 + 4h40 = 00:40.
+    #[test]
+    fn official_krx_after_market_day_settles_at_2010() {
+        let test = "official_calendar::krx_settle_tests::official_krx_after_market_day_settles_at_2010";
+        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env("C2_OFFICIAL_FIXTURE", test)
+                .env("IMAGE_REVISION", "c2-test")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (root, p) = super::tests::fixture();
+        let mut wire = p["wire"].clone();
+        wire["producer_revision"] = json!("c2-test");
+        wire.as_object_mut().unwrap().remove("generation_sha256");
+        wire["generation_sha256"] = json!(digest(&wire));
+        std::fs::write(root.join("nxt-archiver/official-calendar.json"), canonical(&wire)).unwrap();
+        let dir = calendar_contract::contract_dir();
+        let mut binding = json!({"schema_version":4,"mode":"official","producer_revision":"c2-test","reader_revisions":{"rust":"c2-test","go":"c2-test"},"verified_at":"2026-10-14T06:00:00Z"});
+        for (k, f) in [
+            ("candle_slot_contract_sha256", "candle-slot-contract.json"),
+            ("schedule_contract_sha256", "domestic-session-contract.json"),
+            ("official_schema_sha256", "official-calendar-v1.schema.json"),
+        ] {
+            binding[k] = json!(hash(&std::fs::read(dir.join(f)).unwrap()))
+        }
+        let shared = root.join("shared/market-calendar");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("nxt-cutover.json"), canonical(&binding)).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z").unwrap().with_timezone(&Utc);
+        ledger::reconcile_market_calendar(root.to_str().unwrap(), now).unwrap();
+        let row = ledger::market_date_entry(root.to_str().unwrap(), "kr", "krx", "20261008").unwrap();
+        assert!(tagged(&row));
+        assert_eq!(close(&row).unwrap(), 20 * 3600);
+        assert_eq!(krx_after_close(&row).unwrap(), Some(20 * 3600));
+        let engine = ExpectationEngine::with_calendar(
+            LedgerCalendar::load(&root, Contract::load().unwrap()).unwrap(),
+            &dir,
+            0,
+        )
+        .unwrap();
+        let kst = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let settle = kst("2026-10-08T20:10:00+09:00");
+        for (tf, label) in [("D", "20261008"), ("W", "20261005")] {
+            let d = date(label).unwrap();
+            for (as_of, state) in [
+                (settle - chrono::Duration::seconds(1), PeriodState::Forming),
+                (settle, PeriodState::Closed),
+            ] {
+                let outcome = engine
+                    .expected_periods("J", "krx", tf, DateRange { start: d, end: d, as_of })
+                    .unwrap();
+                let PeriodOutcome::Available { periods, .. } = outcome else {
+                    panic!("{tf}: {outcome:?}")
+                };
+                assert_eq!(periods[0].settlement_at, settle.timestamp(), "{tf}");
+                assert_eq!(periods[0].state, state, "{tf} {as_of}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }
