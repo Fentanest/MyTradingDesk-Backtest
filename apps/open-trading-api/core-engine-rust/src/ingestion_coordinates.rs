@@ -613,6 +613,8 @@ fn retry_fields(member: &Member, descriptor: Option<&RetryDescriptor>) -> Value 
             || descriptor.execution_state == "kis_queued");
     let reason = if !daily {
         Some("manual_dispatch_not_supported")
+    } else if descriptor.coverage_state == "target_removed" {
+        Some("not_collection_target")
     } else if eligible {
         None
     } else if matches!(

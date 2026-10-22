@@ -27,6 +27,14 @@ impl Fixture {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, "{\"untouched\":true}").unwrap();
         }
+        // C3: U10 재적재는 수집 대상 equity 좌표만 받는다 — 시험 좌표를 대상으로 둔다.
+        let codes: Vec<String> = ["005930", "000660", "0000D0"]
+            .into_iter()
+            .map(String::from)
+            .chain((0..12).map(|i| format!("{i:06}")))
+            .collect();
+        let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+        crate::collection_targets::test_admit(&canonical, &codes, &[]);
         Self {
             root,
             canonical,

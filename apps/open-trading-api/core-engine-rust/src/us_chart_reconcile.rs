@@ -1280,6 +1280,17 @@ pub(crate) async fn recollect(
         report.error = Some("ls_unavailable".into());
         return report;
     };
+    // PLAN-v0.3 §2-7: 수집 대상 밖·휴지통 종목은 차트 대조로도 저장소에 재수집하지 않는다.
+    if let Some(reason) = crate::collection_targets::equity_admission(
+        &state.data_root,
+        crate::collection_targets::Market::Us,
+        &spec.symbol,
+    )
+    .refusal()
+    {
+        report.error = Some(format!("not_collected: {reason}"));
+        return report;
+    }
     let period = spec.period.as_str();
     if is_period_bucket(period) && spec.execution_window.is_none() {
         // coordinator 가 background W/M/Y 에 서명된 주말 창을 요구한다 — 우회하지 않는다.

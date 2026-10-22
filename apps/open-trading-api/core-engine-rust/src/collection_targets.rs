@@ -29,6 +29,7 @@ use axum::{
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Market {
@@ -200,8 +201,32 @@ fn is_trashed(_data_root: &str, _market: Market, _code: &str) -> bool {
     false
 }
 
-/// 잠금을 쥔 쪽이 부르는 판정. 실효 집합 = 전체 모드면 마스터(미장 매니페스트) 전부,
-/// 목록 모드면 목록 ∩ 마스터. 국장 수집 제외 종목은 언제나 대상 밖.
+/// 한 종목 판정(정규화된 코드). 입구 판정과 실효 집합(C3)이 **같은 함수**를 쓴다 —
+/// 실효 집합 = 전체 모드면 마스터(미장 매니페스트) 전부, 목록 모드면 목록 ∩ 마스터,
+/// 국장 수집 제외 종목은 언제나 대상 밖, 휴지통은 뺀다.
+fn judge(
+    data_root: &str,
+    market: Market,
+    doc: &CollectionTargets,
+    known: &KnownSymbols,
+    code: &str,
+) -> Admission {
+    if market == Market::Kr && crate::candle_store::is_ingestion_excluded(code) {
+        return Admission::NotTarget;
+    }
+    if doc.mode == Mode::List && !doc.symbols.iter().any(|row| row.code == code) {
+        return Admission::NotTarget;
+    }
+    if !known.contains_key(code) {
+        return Admission::NotTarget;
+    }
+    if is_trashed(data_root, market, code) {
+        return Admission::Trashed;
+    }
+    Admission::Admitted
+}
+
+/// 잠금을 쥔 쪽이 부르는 판정.
 fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
     let Some(code) = normalize_code(market, raw) else {
         return Admission::NotTarget;
@@ -213,19 +238,98 @@ fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
         Ok(doc) => doc,
         Err(error) => return Admission::Unknown(format!("{error:#}")),
     };
-    if doc.mode == Mode::List && !doc.symbols.iter().any(|row| row.code == code) {
-        return Admission::NotTarget;
-    }
-    match known_symbols(data_root, market) {
-        Ok(known) if known.contains_key(&code) => {}
-        Ok(_) => return Admission::NotTarget,
+    let known = match known_symbols(data_root, market) {
+        Ok(known) => known,
         Err(TargetError::Unavailable(detail)) => return Admission::Unknown(detail),
         Err(other) => return Admission::Unknown(format!("{other:?}")),
+    };
+    judge(data_root, market, &doc, &known, &code)
+}
+
+/// 잠금을 잡고 판정만 돌려준다(요청을 만들지 않는 입구 — U10 재적재·U30 기간 초기화·
+/// 좌표 재시도). 잠금 실패는 모름이다.
+pub(crate) fn equity_admission(data_root: &str, market: Market, code: &str) -> Admission {
+    match lock() {
+        Ok(_guard) => admission_locked(data_root, market, code),
+        Err(error) => Admission::Unknown(format!("{error:#}")),
     }
-    if is_trashed(data_root, market, &code) {
-        return Admission::Trashed;
+}
+
+/// 수집 대상 실효 집합(C3, PLAN-v0.3 §3.3) — 정기 갱신·백필·딥닝·기간 완성·분봉
+/// 구성원의 유일한 입력. 캠페인이 시작할 때 **한 번** 계산해 동결한다.
+#[derive(Clone, Debug)]
+pub(crate) struct EffectiveSet {
+    pub codes: BTreeSet<String>,
+    /// 실효 집합의 해시(국장 `universe_proof_id`). 목록·마스터·휴지통이 바뀌어
+    /// 구성원이 달라지면 값이 달라진다.
+    pub proof_id: String,
+}
+
+impl EffectiveSet {
+    pub(crate) fn contains(&self, code: &str) -> bool {
+        self.codes.contains(code.trim().to_ascii_uppercase().as_str())
     }
-    Admission::Admitted
+}
+
+/// 실효 집합을 계산한다. 대상 파일·마스터를 읽을 수 없으면 오류(모름 — 빈 집합이 아니다).
+pub(crate) fn effective_set(data_root: &str, market: Market) -> Result<EffectiveSet> {
+    let _guard = lock()?;
+    effective_set_locked(data_root, market)
+}
+
+/// [`TARGETS_LOCK`] 을 이미 쥔 쪽(from-scratch 재시작)이 부른다.
+pub(crate) fn effective_set_locked(data_root: &str, market: Market) -> Result<EffectiveSet> {
+    let doc = load(data_root, market)?;
+    let known = known_symbols(data_root, market).map_err(|error| match error {
+        TargetError::Unavailable(detail) => anyhow!(detail),
+        other => anyhow!("{other:?}"),
+    })?;
+    let codes: BTreeSet<String> = known
+        .keys()
+        .filter(|code| judge(data_root, market, &doc, &known, code) == Admission::Admitted)
+        .cloned()
+        .collect();
+    let mut digest = Sha256::new();
+    digest.update(format!("collection-targets-v1|{}", market.as_str()));
+    for code in &codes {
+        digest.update(b"\n");
+        digest.update(code.as_bytes());
+    }
+    Ok(EffectiveSet {
+        codes,
+        proof_id: hex::encode(digest.finalize()),
+    })
+}
+
+/// 레그 실행 직전 판정(C3, §3.3): 동결 계획의 레그가 지금 빠졌는가(목록 밖·휴지통).
+/// 마스터·수집 제외는 동결할 때 이미 걸렀으므로 보지 않는다. 빠졌으면 정산 근거
+/// (대상 파일 해시)를 돌려준다. 대상 파일을 읽을 수 없으면 빼기의 증거가 없으므로
+/// 동결 판정을 그대로 둔다(`None`) — 같은 상황의 새 캠페인은 시작하지 않는다.
+pub(crate) fn leg_removed(data_root: &str, market: Market, code: &str) -> Option<String> {
+    let path = path(data_root, market);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!(market = market.as_str(), code, "collection targets unreadable at leg: {error}");
+            return None;
+        }
+    };
+    let doc: CollectionTargets = match serde_json::from_slice(&bytes) {
+        Ok(doc) => doc,
+        Err(error) => {
+            tracing::warn!(market = market.as_str(), code, "collection targets malformed at leg: {error}");
+            return None;
+        }
+    };
+    let code = normalize_code(market, code)?;
+    let removed = (doc.mode == Mode::List && !doc.symbols.iter().any(|row| row.code == code))
+        || is_trashed(data_root, market, &code);
+    removed.then(|| {
+        format!(
+            "collection_targets:{}",
+            hex::encode(Sha256::digest(&bytes))
+        )
+    })
 }
 
 /// equity 새 적재 입구 판정 — 원장 등록(모든 요청 출처·WAL Abort 재큐)이 부른다.
@@ -401,9 +505,51 @@ fn normalize_code(market: Market, raw: &str) -> Option<String> {
     }
 }
 
+/// 마스터 코드(국장) / 매니페스트 종목 → 거래소(미장).
+type KnownSymbols = Arc<std::collections::BTreeMap<String, Option<String>>>;
+
+/// 파일 정체성(장치·inode·크기·수정 시각). 원자적 교체는 새 inode 를 만든다.
+type FileStamp = (u64, u64, u64, Option<std::time::SystemTime>);
+
+/// 마스터·매니페스트 파싱 메모(BT-C2 검수 비차단 3) — 결손 등록·캠페인 계획마다
+/// 같은 파일을 다시 파싱하지 않는다. 파일이 바뀌면(정체성이 다르면) 다시 읽는다.
+static KNOWN_MEMO: Mutex<Option<std::collections::BTreeMap<PathBuf, (FileStamp, KnownSymbols)>>> =
+    Mutex::new(None);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino(), meta.len(), meta.modified().ok()))
+}
+
 /// 추가 검증 기준 — 국장 = KR 마스터 코드, 미장 = 매니페스트 종목 → 거래소.
 /// 읽을 수 없거나 비어 있으면 모름(503)이다.
-fn known_symbols(
+fn known_symbols(data_root: &str, market: Market) -> Result<KnownSymbols, TargetError> {
+    let path = match market {
+        Market::Kr => Path::new(data_root).join("shared/catalog/kr/symbols.json"),
+        Market::Us => crate::us_candle_store::manifest_path(data_root),
+    };
+    let stamp = file_stamp(&path);
+    if let Some(stamp) = &stamp {
+        let memo = KNOWN_MEMO.lock().ok();
+        if let Some((_, known)) = memo
+            .as_ref()
+            .and_then(|memo| memo.as_ref())
+            .and_then(|memo| memo.get(&path))
+            .filter(|(seen, _)| seen == stamp)
+        {
+            return Ok(known.clone());
+        }
+    }
+    let known: KnownSymbols = Arc::new(read_known_symbols(data_root, market)?);
+    if let (Some(stamp), Ok(mut memo)) = (stamp, KNOWN_MEMO.lock()) {
+        memo.get_or_insert_with(Default::default)
+            .insert(path, (stamp, known.clone()));
+    }
+    Ok(known)
+}
+
+fn read_known_symbols(
     data_root: &str,
     market: Market,
 ) -> Result<std::collections::BTreeMap<String, Option<String>>, TargetError> {
@@ -775,7 +921,12 @@ async fn mode_handler(
     let root = state.data_root.clone();
     let retire = retire_hook(&state, market);
     match blocking(move || set_mode(&root, market, body.mode, retire)).await {
-        Ok((doc, changed)) => ok_body(market, &doc, json!({"changed": changed})),
+        Ok((doc, changed)) => {
+            // NB2: 미장이 전체가 되면 코어가 D/W/M/Y·분봉 백필 캠페인을 스스로 시작한다.
+            let campaign = (market == Market::Us && doc.mode == Mode::All)
+                .then(|| crate::us_candle_store::start_target_campaign(state.clone(), "mode_all"));
+            ok_body(market, &doc, json!({"changed": changed, "campaign_started": campaign}))
+        }
         Err(error) => error.into_response(),
     }
 }
@@ -796,7 +947,10 @@ async fn add_handler(
     };
     match blocking(move || {
         let (doc, added, already) = add_symbols(&state.data_root, market, &body.codes)?;
-        let registrations = register_added(&state, market, &added);
+        // 이미 목록에 있던 종목도 등록한다(BT-C2 검수 비차단 5): 추가 직후 등록이
+        // 거부·중단됐으면 다시 추가가 복구한다. 진행 중·완료 요청은 중복 판정으로 멱등이다.
+        let wanted: Vec<String> = added.iter().chain(&already).cloned().collect();
+        let registrations = register_added(&state, market, &wanted);
         Ok((doc, added, already, registrations))
     })
     .await
@@ -959,6 +1113,38 @@ mod tests {
             remove_symbol(&root, Market::Us, "AAPL", |_| Ok(())),
             Err(TargetError::NotListed(_))
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// C3: 실효 집합 = 전체면 마스터(수집 제외 빼고), 목록이면 목록 ∩ 마스터. 증명은
+    /// 구성원이 바뀌면 바뀐다. 레그 직전 판정은 목록에서 빠진 종목만 집는다.
+    #[test]
+    fn effective_set_and_leg_removal_follow_the_targets() {
+        let root = root("c3");
+        write_masters(&root);
+        assert!(effective_set(&root, Market::Kr).is_err(), "이행 전은 모름");
+        ensure_migrated(&root).unwrap();
+        let all = effective_set(&root, Market::Kr).unwrap();
+        assert_eq!(all.codes.iter().map(String::as_str).collect::<Vec<_>>(), ["005930"], "수집 제외 008500 은 빠진다");
+        assert!(leg_removed(&root, Market::Kr, "005930").is_none());
+
+        set_mode(&root, Market::Kr, Mode::List, |_| Ok(())).unwrap();
+        let empty = effective_set(&root, Market::Kr).unwrap();
+        assert!(empty.codes.is_empty(), "빈 목록은 확인된 0");
+        assert_ne!(empty.proof_id, all.proof_id);
+        let proof = leg_removed(&root, Market::Kr, "005930").expect("목록 밖 = 빠짐");
+        assert!(proof.starts_with("collection_targets:"));
+
+        add_symbols(&root, Market::Kr, &["005930".into()]).unwrap();
+        let listed = effective_set(&root, Market::Kr).unwrap();
+        assert_eq!(listed.proof_id, all.proof_id, "같은 구성원 = 같은 증명");
+        assert!(leg_removed(&root, Market::Kr, "005930").is_none());
+
+        let mut doc = load(&root, Market::Us).unwrap();
+        doc.mode = Mode::List;
+        doc.symbols.push(TargetSymbol { code: "ZZZZ".into(), exchange: None, added_at: String::new() });
+        write(&root, Market::Us, &doc).unwrap();
+        assert!(effective_set(&root, Market::Us).unwrap().codes.is_empty(), "매니페스트 밖 목록 종목은 대상 아님");
         let _ = std::fs::remove_dir_all(&root);
     }
 

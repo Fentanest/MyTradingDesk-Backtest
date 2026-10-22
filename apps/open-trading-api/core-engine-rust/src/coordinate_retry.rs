@@ -736,6 +736,7 @@ fn mapped_error(message: &str) -> (StatusCode, Json<Value>) {
         | "fallback_unsupported"
         | "already_running"
         | "historical_retry_target_unsupported"
+        | "not_collection_target"
         | "safety_window_unavailable" => error(StatusCode::CONFLICT, message),
         "retry_capacity_exceeded" | "storage_unavailable" | "provider_unavailable" => {
             error(StatusCode::SERVICE_UNAVAILABLE, message)
@@ -748,6 +749,10 @@ fn eligibility(descriptor: &RetryDescriptor) -> Result<()> {
     anyhow::ensure!(
         matches!(descriptor.timeframe.as_str(), "D" | "W" | "M" | "Y"),
         "manual_dispatch_not_supported"
+    );
+    anyhow::ensure!(
+        descriptor.coverage_state != "target_removed",
+        "not_collection_target"
     );
     anyhow::ensure!(
         !matches!(
@@ -809,6 +814,17 @@ pub async fn post_handler(
         )
         .map_err(|failure| failure.response())?;
     eligibility(&descriptor).map_err(|error| mapped_error(&error.to_string()))?;
+    // PLAN-v0.3 §3.3: 좌표 재시도도 수집 대상 밖·휴지통 equity 좌표는 받지 않는다.
+    let market = if request.owner == "kr_incremental" {
+        crate::collection_targets::Market::Kr
+    } else {
+        crate::collection_targets::Market::Us
+    };
+    let admission =
+        crate::collection_targets::equity_admission(&engine.data_root, market, &descriptor.symbol);
+    if admission.refusal().is_some() {
+        return Err(mapped_error("not_collection_target"));
+    }
     let current = crate::ingestion_coordinates::resolve_current_retry(
         &engine.data_root,
         &request.owner,
@@ -1456,6 +1472,8 @@ mod tests {
         std::fs::create_dir_all(root.join("candle-store/update-campaigns")).unwrap();
         let data_root = root.to_str().unwrap();
         let _ledger_owner = crate::series_ledger_store::test_owner(data_root);
+        // C3: 좌표 재시도는 수집 대상 종목만 받는다.
+        crate::collection_targets::test_admit(data_root, &[], &["N14DY"]);
         let now = DateTime::parse_from_rfc3339("2026-09-05T00:09:00Z")
             .unwrap()
             .with_timezone(&Utc);

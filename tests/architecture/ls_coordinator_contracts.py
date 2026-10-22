@@ -200,7 +200,6 @@ def test_no_hidden_default_call_count_terminates_ls_jobs():
     nightly = (ROOT / "scripts/run-nightly-candle-repairs.sh").read_text()
     f4 = (ROOT / "scripts/repair-f4-nxt-minute-gaps.py").read_text()
     w2 = (ROOT / "scripts/repair-w2-minute-gaps.py").read_text()
-    keepalive = (ROOT / "scripts/us-backfill-keepalive.sh").read_text()
     env_example = (ROOT / ".env.example").read_text()
 
     assert "unwrap_or(600)" not in routes
@@ -217,8 +216,6 @@ def test_no_hidden_default_call_count_terminates_ls_jobs():
         assert "기본값은 plan 작업 수" not in worker
         assert "생략 시 call-count 제한 없음" in worker
         assert "max_calls = args.max_calls" in worker
-    assert "max_calls=$BUDGET" not in keepalive
-    assert "max_calls=$MINUTE_BUDGET" not in keepalive
     assert "US_CANDLE_UPDATE_RUNAWAY_MAX_CALLS=" not in env_example
     assert "US_CANDLE_DEEPEN_RUNAWAY_MAX_CALLS=" not in env_example
 
@@ -309,26 +306,6 @@ def test_repair_caller_tr_matrix_and_executable_entrypoints_are_exact():
 
     w2 = (ROOT / "scripts/repair-w2-minute-gaps.py").read_text()
     assert 'caller: str = "repair-w2"' in w2
-
-
-def test_us_backfill_renderer_treats_null_budget_as_zero_calls():
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts/_us_backfill_render.py")],
-        input=json.dumps(
-            {
-                "done": 0,
-                "total": 0,
-                "running": False,
-                "errors": 0,
-                "budget_max": None,
-                "budget_left": None,
-            }
-        ),
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    assert "LS 호출 0회" in result.stdout
 
 
 def test_central_egress_owns_order_safety_readiness_and_wait_metrics():

@@ -41,7 +41,7 @@ fn old_campaign(root: &str) -> UsUpdateState {
         source: vec!["fixture".into()],
         extra: BTreeMap::new(),
     };
-    let plan = plan_update_universe(&[sym], "", 1, 1, &[]);
+    let plan = target_plan(vec![sym]);
     let mut boundary = crate::candle_due::fixtures::boundary(
         NaiveDate::from_ymd_opt(2026, 9, 4).unwrap(),
         "regular",

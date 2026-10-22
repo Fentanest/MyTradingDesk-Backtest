@@ -87,7 +87,7 @@ fn fixture(symbols: usize) -> (Fixture, UpdatePlan) {
         serde_json::to_vec(&serde_json::json!({"schema_version":1,"reconciled_at":"2026-09-01T00:00:00Z","window_start":"20250901","window_end":"20260930","scan_complete":false,"stats":{"files_discovered":0,"series_scanned":0,"bytes_read":0,"entries_written":0,"limits":{"max_series":20000,"max_bytes":100000000,"max_entries":100000,"max_wall_seconds":60}},"series":entries})).unwrap(),
     )
     .unwrap();
-    let plan = plan_update_universe(&all, "", 1, 64, &[]);
+    let plan = target_plan(all.clone());
     (
         Fixture {
             root,

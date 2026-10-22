@@ -191,6 +191,13 @@ pub(super) fn retry_now() -> chrono::DateTime<Utc> {
     Utc::now()
 }
 impl Policy {
+    /// 일일 갱신(NB1): 기한 없이 끝날 때까지 돈다.
+    pub fn unbounded() -> Self {
+        Self {
+            deadline: None,
+            delays: [StdDuration::from_secs(60), StdDuration::from_secs(300)],
+        }
+    }
     pub fn production(seconds: u64) -> Self {
         Self {
             deadline: Some(Instant::now() + StdDuration::from_secs(seconds)),
@@ -623,6 +630,21 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         }
     }
     if item.state.coverage_state.is_complete() {
+        return Ok(Disposition::Settled(true));
+    }
+    // PLAN-v0.3 §3.3 레그 직전 판정: 수집 대상에서 빠졌거나 휴지통이면 공급자를 부르지
+    // 않고 `target_removed` 로 정산한다(분모에 남고 동결 계획·해시는 그대로).
+    if let Some(proof) = super::us_leg_removed(root, &leg.symbol.symbol) {
+        item.state.execution_state = Execution::Settled;
+        item.state.coverage_state = Coverage::TargetRemoved;
+        item.state.source = String::new();
+        item.state.last_error_class = "target_removed".into();
+        item.state.next_retry_at = None;
+        item.state.proof_ids = vec![proof];
+        item.state.last_seen_at = Utc::now().to_rfc3339();
+        item.state.resolved_at = Some(item.state.last_seen_at.clone());
+        st.isolated.insert(id, item);
+        persist(root, st, budget)?;
         return Ok(Disposition::Settled(true));
     }
     // Policy correction or a newly committed canonical observation is a
@@ -1202,13 +1224,14 @@ pub(super) async fn run<E: Executor>(
 ) -> Result<()> {
     let start = Utc::now();
     let before = (st.next_leg, st.done, st.errors, budget.used);
-    let available_ms = remaining_update_window_seconds(start).saturating_mul(1000);
     let preparation_ms = chrono::DateTime::parse_from_rfc3339(&st.started_at)
         .ok()
         .map(|at| (start - at.with_timezone(&Utc)).num_milliseconds().max(0));
     let policy_ms = policy
         .deadline
         .map(|end| end.saturating_duration_since(Instant::now()).as_millis() as u64);
+    // NB1: 창 제한이 없으면 남은 시간도 없다(0 = 기한 없음).
+    let available_ms = policy_ms.unwrap_or(0);
     let state_file_bytes = update_metrics::state_file_bytes(root);
     tracing::info!(event = "us_update_run_start", schema = 1,
         state_file_bytes, state_file_size_known = state_file_bytes.is_some(),
@@ -2219,6 +2242,39 @@ mod tests {
             target_date: "2026-09-04".into(),
             ..Default::default()
         }
+    }
+
+    /// C3(PLAN-v0.3 §3.3) 레그 직전 판정: 수집 대상에서 빠진 종목의 동결 레그는 공급자를
+    /// 부르지 않고 `target_removed` 로 정산된다(재개 검증이 요구하는 근거 포함). 다시
+    /// 추가하면 같은 레그가 공급자를 부른다.
+    #[tokio::test]
+    async fn c3_removed_target_leg_settles_without_provider_call() {
+        let root = root("c3-leg-removed");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let us = crate::collection_targets::Market::Us;
+        crate::collection_targets::test_admit(&root, &[], &["C00"]);
+        crate::collection_targets::set_mode(&root, us, crate::collection_targets::Mode::List, |_| Ok(()))
+            .unwrap();
+        let leg = leg(0);
+        let mut st = state();
+        let mut executor = Fixture::default();
+        let disposition = one(&root, &mut st, &leg, &mut executor, &mut RunBudget::new(20), &policy())
+            .await
+            .unwrap();
+        assert_eq!(disposition, Disposition::Settled(true));
+        assert!(executor.calls.is_empty(), "빠진 종목은 부르지 않는다");
+        let item = st.isolated.get(&key(&leg)).unwrap();
+        assert_eq!(item.state.coverage_state, Coverage::TargetRemoved);
+        assert!(has_completion_proof(item), "재개 검증이 정산 근거를 요구한다");
+
+        crate::collection_targets::add_symbols(&root, us, &["C00".into()]).unwrap();
+        let mut st = state();
+        let mut executor = Fixture::default();
+        one(&root, &mut st, &leg, &mut executor, &mut RunBudget::new(20), &policy())
+            .await
+            .unwrap();
+        assert!(!executor.calls.is_empty(), "다시 추가하면 받는다");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

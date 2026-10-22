@@ -10,6 +10,8 @@ pub(super) fn fixture() -> (String, Arc<crate::series_ledger_store::StoreHandle>
     let root = std::env::temp_dir().join(format!("u28d-{}", crate::candle_wal::tx_id()));
     let owner = crate::series_ledger_store::test_owner(&root);
     let root = root.to_str().unwrap().to_string();
+    // C3: U30 기간 초기화는 수집 대상 equity 좌표만 받는다.
+    crate::collection_targets::test_admit(&root, &["005930", "000660", "000001"], &[]);
     let rows = kis_rows(&root);
     crate::candle_wal::merge(
         &owner.try_legacy_write().unwrap(),
@@ -522,5 +524,24 @@ fn u28d_f1_unsettled_reset_only_skips_its_coordinate() {
     assert_eq!(after.start, healthy.start);
     assert_eq!(after.allowed, healthy.allowed);
     assert!(check_ready(&root, C).is_err());
+    cleanup(&root);
+}
+
+/// C3(PLAN-v0.3 §3.3): 수집 대상 밖 equity 좌표는 U30 기간 초기화가 받지 않는다 — 지운
+/// 뒤 정기 갱신이 다시 받지 않으므로 데이터만 사라진다(운영자 inspect·apply 공통 판정).
+#[test]
+fn c3_reset_refuses_non_target_coordinate() {
+    let (root, _owner) = fixture();
+    operator::ensure_recollection_supported(&root, C).unwrap();
+    crate::collection_targets::set_mode(
+        &root,
+        crate::collection_targets::Market::Kr,
+        crate::collection_targets::Mode::List,
+        |_| Ok(()),
+    )
+    .unwrap();
+    let refused = operator::ensure_recollection_supported(&root, C).unwrap_err();
+    assert!(refused.to_string().contains("수집 대상 아님"), "{refused:#}");
+    assert!(Path::new(&root).join(C).exists(), "원본 보존");
     cleanup(&root);
 }

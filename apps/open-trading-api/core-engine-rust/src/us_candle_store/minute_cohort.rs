@@ -1,14 +1,14 @@
 //! N14-C immutable US minute-candle cohort manifests.
 //!
 //! A manifest freezes only membership and its selection evidence. Candle
-//! coverage remains in the existing WAL/progress ledgers. An absent reference
-//! is the sole legacy signal and resolves to the active symbols; an explicit
+//! coverage remains in the existing WAL/progress ledgers. An explicit
 //! reference is fail-closed on absence, corruption, or hash mismatch.
 //!
 //! P1 (2026-10-22): the operator-only stage promotion/reduction gate (`create`,
-//! measurement and approval inputs) had no runtime caller and was removed. The
-//! runtime keeps reading and resolving existing manifests; collection targets
-//! replace cohort membership in C3.
+//! measurement and approval inputs) had no runtime caller and was removed.
+//! C3 (PLAN-v0.3 §3.3): collection targets are the only membership input. A
+//! campaign that already holds a reference finishes on it (frozen); new
+//! campaigns never set one. No reference no longer means "active symbols".
 
 use super::UsSymbol;
 use anyhow::{bail, Context, Result};
@@ -116,51 +116,13 @@ pub(crate) fn load(data_root: &str, reference: &str) -> Result<MinuteCohortManif
     Ok(manifest)
 }
 
-/// Resolve one campaign's reference. Different explicit references are never
-/// silently reconciled; stage changes take effect only after both durable
-/// campaign states point at the new immutable manifest.
-pub(crate) fn campaign_reference<'a>(
-    progress: Option<&'a str>,
-    update: Option<&'a str>,
-) -> Result<Option<&'a str>> {
-    match (progress, update) {
-        (None, None) => Ok(None),
-        (Some(reference), None) | (None, Some(reference)) => Ok(Some(reference)),
-        (Some(left), Some(right)) if left == right => Ok(Some(left)),
-        (Some(_), Some(_)) => bail!("minute cohort campaign references disagree"),
-    }
-}
-
-/// Creation alone never activates a cohort. The approved immutable ref must
-/// already be pinned in both durable states before a *new minute* campaign begins.
-/// A resumed or one-sided legacy state cannot claim product activation.
-pub(crate) fn product_activated_for_campaign(
-    approved_ref: &str,
-    progress_ref: Option<&str>,
-    update_ref: Option<&str>,
-    resuming: bool,
-    minute_legs_started: bool,
-) -> bool {
-    !resuming
-        && minute_legs_started
-        && progress_ref == Some(approved_ref)
-        && update_ref == Some(approved_ref)
-}
-
 /// Returns manifest members in frozen order. The current catalog contributes
 /// transport attributes only; it cannot add, remove, or replace membership.
 pub(crate) fn resolve(
     data_root: &str,
-    reference: Option<&str>,
+    reference: &str,
     catalog: &[UsSymbol],
 ) -> Result<Vec<UsSymbol>> {
-    let Some(reference) = reference else {
-        return Ok(catalog
-            .iter()
-            .filter(|symbol| symbol.active)
-            .cloned()
-            .collect());
-    };
     let manifest = load(data_root, reference)?;
     let by_symbol: BTreeMap<&str, &UsSymbol> = catalog
         .iter()
@@ -240,14 +202,9 @@ mod tests {
     }
 
     #[test]
-    fn n14_c_product_manifest_is_immutable_and_legacy_is_active_only() {
+    fn n14_c_product_manifest_is_immutable() {
         let root = fixture_root("immutable");
         let catalog = vec![symbol("AAA", true), symbol("BBB", false)];
-        let legacy = resolve(root.to_str().unwrap(), None, &catalog).unwrap();
-        assert_eq!(
-            legacy.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(),
-            ["AAA"]
-        );
 
         let catalog_hash = digest(b"catalog-fixture");
         let reference = write_manifest(
@@ -257,7 +214,7 @@ mod tests {
             "n14-c-r1",
             &["BBB".into(), "AAA".into()],
         );
-        let members = resolve(root.to_str().unwrap(), Some(&reference), &catalog).unwrap();
+        let members = resolve(root.to_str().unwrap(), &reference, &catalog).unwrap();
         assert_eq!(
             members
                 .iter()
@@ -269,17 +226,16 @@ mod tests {
     }
 
     #[test]
-    fn n14_c_product_manifest_missing_tampered_or_disagreed_ref_blocks() {
+    fn n14_c_product_manifest_missing_or_tampered_ref_blocks() {
         let root_path = fixture_root("blocked");
         let root = root_path.to_str().unwrap();
         let catalog = vec![symbol("AAA", true)];
-        assert!(resolve(root, Some(&format!("sha256:{}", "0".repeat(64))), &catalog).is_err());
-        assert!(campaign_reference(Some("sha256:a"), Some("sha256:b")).is_err());
+        assert!(resolve(root, &format!("sha256:{}", "0".repeat(64)), &catalog).is_err());
 
         let reference = write_manifest(root, "500", &digest(b"catalog"), "n14-c-r1", &["AAA".into()]);
         let hash = reference.strip_prefix(REF_PREFIX).unwrap();
         std::fs::write(manifest_root(root).join(format!("{hash}.json")), b"{}").unwrap();
-        assert!(resolve(root, Some(&reference), &catalog).is_err());
+        assert!(resolve(root, &reference, &catalog).is_err());
         std::fs::remove_dir_all(root_path).unwrap();
     }
 }
