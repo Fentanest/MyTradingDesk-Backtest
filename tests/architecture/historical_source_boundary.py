@@ -267,10 +267,6 @@ REGISTRY_ALLOWLIST = {
         "N1 B recollection-plan owner",
         "static provider ownership projection; non-LS rows are marked nondispatchable and this file has no transport",
     ),
-    "apps/open-trading-api/tr_registry.json": Allowance(
-        "Open Trading API registry owner",
-        "generated API inventory; execution admission remains in handwritten transports",
-    ),
     "apps/open-trading-api/contracts/candle-ingestion-seed-manifest.json": Allowance(
         "Track E seed-contract owner",
         "static bond ingestion registry; the KIS transport is not implemented here",
@@ -439,7 +435,7 @@ def _file_classification(relative: Path) -> str | None:
         return "documentation"
     if "vendor" in parts:
         return "vendor"
-    if "legacy" in parts or "examples_llm" in parts or "examples_user" in parts:
+    if "legacy" in parts or "examples_user" in parts:
         return "broker_example"
     if (
         "generated" in parts

@@ -118,7 +118,6 @@ def test_deployment_tree_has_one_ls_rest_domain_and_credential_owner():
         "node_modules",
         "target",
         "vendor",
-        "examples_llm",
         "examples_user",
         "examples_ws",
     }
@@ -234,7 +233,6 @@ def test_t8412_is_repo_wide_allowlisted_to_w2_closeout_only():
         "node_modules",
         "target",
         "vendor",
-        "examples_llm",
         "examples_user",
         "examples_ws",
     }
@@ -287,7 +285,6 @@ def test_repair_caller_tr_matrix_and_executable_entrypoints_are_exact():
         "node_modules",
         "target",
         "vendor",
-        "examples_llm",
         "examples_user",
         "examples_ws",
         "tests",

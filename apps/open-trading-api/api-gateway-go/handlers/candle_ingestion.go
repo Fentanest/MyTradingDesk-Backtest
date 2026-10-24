@@ -407,9 +407,9 @@ func privateDomesticEquityCandles(d *Deps) fiber.Handler {
 	}
 }
 
-// Official source: examples_llm/overseas_stock/dailyprice/chk_dailyprice.py.
-// Each request buys one page containing the pinned target; Rust verifies the
-// target row, raw hash, provenance and WAL before counting completion.
+// KIS dailyprice reference: https://apiportal.koreainvestment.com/apiservice-summary
+// and docs/broker-apis/kis-open-trading-api-original-structure-and-functional-spec-ko.md
+// section 11. This retired compatibility route performs no request.
 // U5: retained route returns an explicit retirement response without broker I/O.
 func privateUSEquityCandles(_ *Deps) fiber.Handler {
 	return func(c *fiber.Ctx) error {

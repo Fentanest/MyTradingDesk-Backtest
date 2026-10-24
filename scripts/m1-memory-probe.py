@@ -55,7 +55,7 @@ def main() -> None:
         subprocess.run([
             "git", "archive", revision, str(CRATE), "apps/open-trading-api/contracts",
             "apps/open-trading-api/tests/fixtures", "apps/open-trading-api/backtester/templates",
-            "apps/open-trading-api/tr_registry.json", "contracts", "docker-compose.yml",
+            "contracts", "docker-compose.yml",
             "apps/open-trading-api/backtester/lean_backend/backtest_cost_defaults.json",
             "apps/open-trading-api/backtester/tests/fixtures",
             "apps/open-trading-api/api-gateway-go/handlers/testdata",

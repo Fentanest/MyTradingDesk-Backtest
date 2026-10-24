@@ -1,3 +1,9 @@
+## 2026-10-23 Codx — BT-P2-F4 (Astra 교차 검수 대기)
+
+- `examples_llm` 제품 런타임 소비자 0을 확인해 표본·registry·OpenAPI 생성 사슬 674파일을 은퇴했다. 폐기한 단언/예외의 대상 부재 증거와 1,557건 기준선 제거(2,722→1,165)는 작업 증거에 저장했다. N18·모의계좌·직접 호출·writer 권한 경계는 보존하고 OpenAPI 문서 정책 단언의 근거를 broker README로 옮겼다.
+- `client.py`, `providers/base.py`, `korean_market.py`는 공개 export 및 optimizer 소비 때문에 보존했다. 모바일 `설정 열기` dialog는 현 화면에 없고 `설정 보기`는 인라인 설정으로 스크롤한다. N13 의존성은 격리 복사본을 사용한다.
+- repository contracts architecture 200/backtester 430, Gateway Go 383, drift 9파일·차이 0, 환경 예시 77, tsc 2곳·Compose 통과. 상세 명령·로그·대상 부재 증거는 작업 공간 `docs/jobs/todo/BT-P2-F4/`에 보존. N13·정식 검수 결과는 후속 인계 기록으로 연결하며 push·통합·배포는 하지 않았다.
+
 ## 2026-10-19 Codx — TEST-HYGIENE-CANDLE 국소 수리(정식 검수 미실행)
 
 - N13 U11 읽기 6파일(514,570 bytes)은 지정 원본과 바이트 SHA 동일하며, intraday_document 9파일의 ignored report 읽기는 추적 baseline `/summary` 전체 객체를 fixture 하나로 복구했다. skip·기대값 약화 없이 Python AST의 경로 대입 외 동일성과 Rust 사례 본문 동일성을 확인했다.

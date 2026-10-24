@@ -3,16 +3,16 @@
 /**
  * N13 stage-1 후보 빌드/같은-origin 프록시.
  *
- * 실행 시 고정한 commit/index tree를 /tmp 격리 사본으로 풀어
+ * 실행 시 고정한 commit/index tree를 지정 artifact 격리 사본으로 풀어
  * backtester flavor를 빌드한다. 실행 support와 후보
  * 파일을 같은 tree에 대조하며 운영 `.next`·`.env*`·data·secret은 복사하지 않고
  * 8080/2997 fallback도 없다. 알 수 없는 프로세스를 종료하거나 점유 포트를
- * 바꾸는 방식은 기각했다. Turbopack은 후보 root 밖의 설치 의존성 symlink를
- * 거부하므로, 의존성을 복제하지 않고 재사용할 수 있는 webpack build를 쓴다.
+ * 바꾸는 방식은 기각했다. 의존성도 후보별로 복사하며
+ * 저장소의 기존 webpack build를 쓴다.
  */
 
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -190,14 +190,14 @@ function prepareFlavor(name, appRelative) {
   const targetApp = path.join(flavorRoot, appRelative);
   mkdirSync(path.dirname(targetApp), { recursive: true });
   copyTree(sourceApp, targetApp);
-  symlinkSync(path.join(root, appRelative, "node_modules"), path.join(targetApp, "node_modules"), "dir");
+  cpSync(path.join(root, appRelative, "node_modules"), path.join(targetApp, "node_modules"), { recursive: true, dereference: true });
   return targetApp;
 }
 
 function runBuild(label, cwd, env) {
   return new Promise((resolve, reject) => {
     const logPath = path.join(artifacts, `${label}-build.log`);
-    const child = spawn(path.join(cwd, "node_modules/.bin/next"), ["build", "--webpack"], {
+    const child = spawn(process.execPath, [path.join(cwd, "node_modules/next/dist/bin/next"), "build", "--webpack"], {
       cwd,
       env: { ...process.env, ...env },
       stdio: ["ignore", "pipe", "pipe"],
@@ -216,7 +216,7 @@ function runBuild(label, cwd, env) {
 
 function startApp(label, cwd, port, env) {
   const output = path.join(artifacts, `${label}-server.log`);
-  const child = spawn(path.join(cwd, "node_modules/.bin/next"), ["start", "--hostname", "127.0.0.1", "-p", String(port)], {
+  const child = spawn(process.execPath, [path.join(cwd, "node_modules/next/dist/bin/next"), "start", "--hostname", "127.0.0.1", "-p", String(port)], {
     cwd,
     env: { ...process.env, ...env },
     stdio: ["ignore", "pipe", "pipe"],

@@ -398,3 +398,20 @@ KIS WebSocket 통보는 암호화될 수 있으므로:
 * `H0STCNT0`, `H0UNCNT0`, `H0NXCNT0`: Output에 `MARKET_CLS_CODE` (장 구분 코드) 추가 (1:프리, 2:정규, 3:애프터, 5:종가)
 * `H0UNASP0`: Output에 `ANTC_EXCH_CLS_CODE` (예상체결 거래소구분) 추가 (1: KRX, 2: NXT)
 * `H0STASP0`: Output에 `MARKET_CLS_CODE` (장 구분 코드) 추가 (1:프리, 2:정규, 3:애프터, 5:종가)
+
+
+## 11. 백테스트 보존 경로의 근거 (BT-P2-F4, 2026-10-23)
+
+공식 포털: https://apiportal.koreainvestment.com/apiservice-summary . 아래는
+백테스트에 남은 주석·오프라인 분류 보고용 근거이며 외부 참조 폴더를 실행 입력으로 쓰지 않는다.
+
+- OAuth 접근토큰발급(P)의 `access_token_token_expired`는 존 없는 만료 일시 필드다.
+  포털의 일시 표기와 저장소의 KST 해석 계약을 구분한다. 게이트웨이는
+  `time.ParseInLocation(..., KST)`로 해석하며 파싱 실패·10분 이내 만료는 재사용하지 않는다.
+  공식 필드 표: https://apiportal.koreainvestment.com/provider-doc2 .
+- 해외주식 종목·지수·환율 기간별시세 `v1_해외주식-012`는
+  `/uapi/overseas-price/v1/quotations/inquire-daily-chartprice`, `FHKST03030100`,
+  지수 입력 예시 `.DJI`를 제공한다. 2026-10-23 공식 GitHub 원문도 대조했다:
+  https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/inquire_daily_chartprice/inquire_daily_chartprice.py .
+- `dailyprice`의 공식 경로 분류는 이 문서 §5.6 해외 시세 표를 따른다.
+  백테스트 gateway의 기존 US equity 수집 호환 경로는 410을 반환하며 외부 요청하지 않는다.

@@ -302,7 +302,7 @@ def test_k4_master_legacy_and_runtime_documentation_gates_are_fail_closed() -> N
     )
     compose = _read("docker-compose.yml")
     lean_app = _read("apps/open-trading-api/backtester/lean_backend/app.py")
-    openapi = _read("docs/open-trading-api/openapi.yaml")
+    broker_policy = _read("docs/broker-apis/README.md")
     structure = _read("PROJECT_STRUCTURE_AND_SERVICES.md")
 
     assert "pub fn parse_t8436" in rust_master
@@ -320,6 +320,6 @@ def test_k4_master_legacy_and_runtime_documentation_gates_are_fail_closed() -> N
     assert "TRADING_API_GATEWAY_URL:" in compose
     assert "KIS_API_BASE_URL:" not in compose
     assert '"TRADING_API_GATEWAY_URL"' in lean_app
-    assert "x-runtime-market-data-policy:" in openapi
-    assert "explicit-manual-compatibility-only" in openapi
+    assert "x-runtime-market-data-policy:" in broker_policy
+    assert "explicit-manual-compatibility-only" in broker_policy
     assert "결손을 KIS 시세로 자동 보충하지 않으며" in structure

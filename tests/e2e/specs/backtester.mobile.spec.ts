@@ -23,7 +23,7 @@ test.describe("정식 백테스터 모바일 재설계", () => {
     test.skip(!isMobile, "모바일 백테스터 계약은 모바일 프로젝트에서만 검증한다.");
   });
 
-  test("실행 바를 하단 서비스 탐색 위에 고정하고 설정 화면을 보존한다", async ({ page }) => {
+  test("실행 바를 하단 서비스 탐색 위에 고정한다", async ({ page }) => {
     await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
     const mobileNav = page.getByRole("navigation", { name: "모바일 주요 탐색" });
     await expect(mobileNav).toBeVisible();
@@ -38,9 +38,8 @@ test.describe("정식 백테스터 모바일 재설계", () => {
     const navBox = await mobileNav.boundingBox();
     expect(runBox && navBox && runBox.y + runBox.height <= navBox.y).toBeTruthy();
 
-    await page.getByRole("button", { name: "설정 열기" }).click();
-    await expect(page.getByRole("dialog")).toBeVisible();
-    await page.keyboard.press("Escape");
+    // BT-P2-F4: page.tsx의 모바일 실행 바는 인라인 설정으로 스크롤한다.
+    // 폐기된 설정 열기/dialog 단계를 제거하고 현재 탐색·배치·overflow 계약을 보존한다.
     await expectNoPageOverflow(page);
   });
 

@@ -345,7 +345,7 @@ def classify(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
             "master_zip_sha256": "562ed944f29261cf133ae2e732d418eb1cffb2d7198c9fad746f2c31a3594bd5",
             "SPX": "official frgn_code.mst line 65: S&P 500 INDEX",
             "COMP": "official frgn_code.mst line 47: NASDAQ Composite",
-            ".DJI": "official examples_llm inquire_daily_chartprice example",
+            ".DJI": "KIS v1_해외주식-012; docs/broker-apis/kis-open-trading-api-original-structure-and-functional-spec-ko.md §11",
             "SOXX": "no verified official KIS symbol; non-sending provider_no_data",
         },
         "comparison_precision_decimal_places": 2,
