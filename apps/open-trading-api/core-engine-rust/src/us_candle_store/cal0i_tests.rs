@@ -504,7 +504,7 @@ async fn cal0i_actual_ls_pipeline_rebases_and_discards_forming_response() {
     let state = Arc::new(EngineState {
         candles: crate::candle::CandleStore::new(),
         historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
         http: reqwest::Client::new(),
 
         ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(

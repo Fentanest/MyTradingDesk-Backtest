@@ -1232,7 +1232,7 @@ fn review_usbusy_engine(f: &Store) -> Arc<EngineState> {
     Arc::new(EngineState {
         candles: crate::candle::CandleStore::new(),
         historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
         http: reqwest::Client::new(),
 
         ls_auth: None,

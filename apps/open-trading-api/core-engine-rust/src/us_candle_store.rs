@@ -2923,7 +2923,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
     match crate::collection_targets::reseed_pending(&state.data_root, crate::collection_targets::Market::Us) {
         Ok(reseed) if !reseed.is_empty() => {
             let touched = |key: &String| {
-                key.splitn(3, ':').nth(1).is_some_and(|symbol| reseed.contains(symbol))
+                key.split(':').nth(1).is_some_and(|symbol| reseed.contains(symbol))
             };
             let keys: Vec<String> = progress.completed.iter().filter(|key| touched(key)).cloned().collect();
             let event = CompletionJournalEvent::RemoveKeys { keys };
@@ -6657,7 +6657,7 @@ mod tests {
         let mut state = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
             ls_auth: None,
             candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
@@ -6729,7 +6729,7 @@ mod tests {
         let state = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
             ls_auth: None,
             candle_ingestion: Arc::new(
@@ -7049,7 +7049,7 @@ mod tests {
         let state = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
             ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
                 "http://{address}"

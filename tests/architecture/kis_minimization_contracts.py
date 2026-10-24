@@ -211,8 +211,10 @@ def test_backtest_and_strategy_preview_execute_do_not_issue_kis_tokenp() -> None
 def test_k2_ls_meaning_preservation_and_cftc_admission_are_wired() -> None:
     ls_rest = _read("apps/open-trading-api/core-engine-rust/src/ls_rest.rs")
 
-    for tr in ("t1102", "t3320", "t1926", "g3101"):
-        assert tr in ls_rest
+    assert "g3101" in ls_rest
+    for retired in ("fetch_domestic_quote_detail", "fetch_domestic_financial_summary",
+                    "fetch_domestic_credit_summary"):
+        assert retired not in ls_rest
     assert "fetch_domestic_future_multi_quotes" not in ls_rest
 
 def test_coordinator_is_fail_closed_durable_and_uses_progress_not_daily_quota() -> None:

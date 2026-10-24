@@ -99,10 +99,6 @@ TRANSPORT_ALLOWLIST = {
         "SPLIT-P5F1/F2 inspection and apply owner (Codx)",
         "bounded inspection transport writes staging only; maintenance apply uses fixed proofs and WAL without transport",
     ),
-    "apps/open-trading-api/core-engine-rust/src/us_chart_periodic.rs": Allowance(
-        "UC-4 periodic chart check owner (Codx)",
-        "pure g3203 tail comparison and journal formatting; transport stays in the bounded chart route",
-    ),
     "apps/open-trading-api/core-engine-rust/src/us_chart_lane.rs": Allowance(
         "UC-2 validation budget owner (Codx)",
         "process-wide g3203/g3204 token accounting; no direct broker transport",

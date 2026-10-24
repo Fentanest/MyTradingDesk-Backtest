@@ -82,7 +82,7 @@ impl Fixture {
         let state = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
             ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(
                 "http://127.0.0.1:1",

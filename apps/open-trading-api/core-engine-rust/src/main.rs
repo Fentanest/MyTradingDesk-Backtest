@@ -71,10 +71,8 @@ mod candle_provenance;
 mod candle_store;
 mod candle_wal;
 mod coordinate_retry;
-mod cross_sectional;
 mod data_integrity_ledger;
 mod dsl;
-mod fundamentals;
 mod graph_runtime;
 mod ingestion_coordinates;
 mod ingestion_observability;
@@ -119,7 +117,6 @@ mod us_session_authority;
 mod us_chart_lane;
 mod us_ticker_identity;
 mod us_chart_observation;
-mod us_chart_periodic;
 mod us_chart_reconcile;
 mod util;
 // N14-D runtime admission remains fail-closed until the LS/KIS transport
@@ -1042,7 +1039,7 @@ mod tests {
         Arc::new(EngineState {
             candles: candle::CandleStore::new(),
             historical_candles: historical_reader::HistoricalCandleCache::new(),
-            fundamentals: fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
 
             ls_auth: None,

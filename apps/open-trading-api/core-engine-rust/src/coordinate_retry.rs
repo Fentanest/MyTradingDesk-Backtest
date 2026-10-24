@@ -1644,7 +1644,7 @@ mod tests {
         let engine = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
 
             ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
@@ -1893,7 +1893,7 @@ mod tests {
         let restarted_engine = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
 
             ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
