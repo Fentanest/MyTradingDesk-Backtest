@@ -1,7 +1,14 @@
 import json
 from datetime import date
+
 import pytest
-from lean_backend.historical_store import HistoricalCandleStore, CandleStoreRangeError, CandleStoreDataError, is_trashed
+from lean_backend.historical_store import (
+    CandleStoreDataError,
+    CandleStoreRangeError,
+    HistoricalCandleStore,
+    is_trashed,
+)
+
 
 @pytest.mark.asyncio
 async def test_trash_predicate_and_reader_restore_without_miss(tmp_path):

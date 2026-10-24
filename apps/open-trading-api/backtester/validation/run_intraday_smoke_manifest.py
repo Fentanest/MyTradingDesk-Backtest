@@ -18,7 +18,6 @@ from urllib.parse import quote
 
 import httpx
 
-
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKTESTER_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKTESTER_ROOT))
@@ -30,7 +29,6 @@ from validation.build_intraday_execution_manifest import (  # type: ignore
     build_manifest,
     load_matrix,
 )
-
 
 DEFAULT_BASE_URL = f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"
 
