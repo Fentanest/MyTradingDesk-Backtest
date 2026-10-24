@@ -4124,7 +4124,7 @@ async fn honor_persisted_retry_wait(
     }
     if timing
         .window
-        .is_some_and(|window| started.elapsed() + remaining >= window)
+        .is_some_and(|window| tokio::time::Instant::from_std(started).elapsed() + remaining >= window)
     {
         let now = Utc::now().to_rfc3339();
         let proof_ids = state.proof_ids.clone();
@@ -4261,7 +4261,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
     } else {
         None
     };
-    if timing.window.is_some_and(|w| started.elapsed() >= w) {
+    if timing.window.is_some_and(|w| tokio::time::Instant::from_std(started).elapsed() >= w) {
         progress.stopped_because = "window_exceeded".into();
         return Ok(TaskDisposition::WindowDeferred);
     }
@@ -4612,7 +4612,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 if let Some(delay) = delay {
                     if timing
                         .window
-                        .is_some_and(|window| started.elapsed() + delay >= window)
+                        .is_some_and(|window| tokio::time::Instant::from_std(started).elapsed() + delay >= window)
                     {
                         record_alert(
                             progress,
@@ -5442,7 +5442,9 @@ async fn run_update_admitted<E: UpdateExecutor>(
             progress.next_key
         );
     }
-    let started = std::time::Instant::now();
+    // Window checks and async waits share the runtime's monotonic clock. The
+    // std representation preserves the existing admission/deadline interfaces.
+    let started = tokio::time::Instant::now().into_std();
     // A transient outage can present as coordinate-local errors. Three consecutive
     // LS-exhausted coordinates prove a provider-wide incident strongly enough to
     // stop mass KIS fallback while preserving every remaining coordinate unspent.

@@ -138,9 +138,8 @@ fn setup(root: &str, count: usize) -> (UpdateProgress, Vec<UpdateTask>) {
     save_update_progress(root, &p).unwrap();
     (p, tasks)
 }
-// Cancellation fixtures use a runtime-local clock: synchronous checkpoint IO
-// shares a process-wide mutex, so another test must not consume this deadline.
-// These tests have no production wall window; real-window tests stay unpaused.
+// Fixture delays and collection windows use the runtime-local clock; host
+// scheduling and synchronous checkpoint IO must not consume virtual deadlines.
 #[tokio::test(start_paused = true)]
 async fn mk2_out_of_order_crash_keeps_a_and_does_not_repeat_b() {
     let root = temp_data_root("mk2-prefix");
@@ -232,7 +231,7 @@ async fn mk2_wal_commit_before_checkpoint_recovers_exact_intent_without_second_s
     // The same canonical bytes from a different attempt cannot settle a task.
     assert!(!crate::candle_wal::collection_committed(&root, &path, "other-intent").unwrap());
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn mk2_shared_health_cap_one_is_serial_zero_sends_none() {
     for keys in [0, 1, 2] {
         let root = temp_data_root(&format!("mk2-cap-{keys}"));
@@ -243,7 +242,7 @@ async fn mk2_shared_health_cap_one_is_serial_zero_sends_none() {
             window: Some(StdDuration::from_millis(if keys == 0 { 30 } else { 2000 })),
             ..fixture_timing()
         };
-        parallel_update::run(&root, &mut p, &tasks, &exec, &timing, Instant::now())
+        parallel_update::run(&root, &mut p, &tasks, &exec, &timing, tokio::time::Instant::now().into_std())
             .await
             .unwrap();
         assert_eq!(exec.peak.load(Ordering::SeqCst), keys);
@@ -267,7 +266,7 @@ async fn mk2_shared_health_cap_one_is_serial_zero_sends_none() {
     assert!(collection_gate::try_enter(&root, "1m", 1, 4).is_none());
     drop(one);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn mk2_window_closes_with_two_inflight_drains_and_stops_dispatch() {
     let root = temp_data_root("mk2-drain");
     let _owner = crate::series_ledger_store::test_owner(&root);
@@ -278,9 +277,18 @@ async fn mk2_window_closes_with_two_inflight_drains_and_stops_dispatch() {
         window: Some(StdDuration::from_millis(200)),
         ..fixture_timing()
     };
-    parallel_update::run(&root, &mut p, &tasks, &exec, &timing, Instant::now())
-        .await
-        .unwrap();
+    let mut run = Box::pin(parallel_update::run(
+        &root, &mut p, &tasks, &exec, &timing, tokio::time::Instant::now().into_std(),
+    ));
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(exec.calls.lock().unwrap().len(), 2, "both legs entered before expiry");
+    assert_eq!(exec.active.load(Ordering::SeqCst), 2);
+    tokio::time::advance(StdDuration::from_millis(200)).await;
+    assert!(futures::poll!(&mut run).is_pending(), "expiry must drain active legs");
+    assert_eq!(exec.calls.lock().unwrap().len(), 2, "no dispatch after expiry");
+    assert_eq!(exec.active.load(Ordering::SeqCst), 2);
+    tokio::time::advance(StdDuration::from_millis(200)).await;
+    run.await.unwrap();
     assert_eq!(exec.calls.lock().unwrap().len(), 2);
     assert_eq!(exec.active.load(Ordering::SeqCst), 0);
     assert_eq!(p.done, 2);
@@ -361,7 +369,13 @@ async fn provider(
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
     tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<usize>,
+    Arc<tokio::sync::Semaphore>,
 ) {
+    // Each HTTP handler reports entry, then waits for an explicit test release.
+    let (entered, requests) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
     let sends = Arc::new(AtomicUsize::new(0));
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -371,9 +385,13 @@ async fn provider(
         axum::Json(serde_json::json!({"key_pool":"v1","trs":{"t8451":{"unique_keys":keys,"healthy_keys":keys}}}))
     })).route("/v2/execute", axum::routing::post(|| async { panic!("LS KR ingestion must send zero"); #[allow(unreachable_code)] "" }))
     .route("/internal/candle-ingestion/domestic-equity/:code",axum::routing::get(move |axum::extract::Query(q):axum::extract::Query<BTreeMap<String,String>>| {
-        let seen=seen.clone();let active=active.clone();let high=high.clone();async move {
-            seen.fetch_add(1,Ordering::SeqCst);let n=active.fetch_add(1,Ordering::SeqCst)+1; high.fetch_max(n,Ordering::SeqCst);
-            let _guard=Active(active);tokio::time::sleep(StdDuration::from_millis(2)).await;
+        let seen=seen.clone();let active=active.clone();let high=high.clone();
+        let entered=entered.clone();let gate=gate.clone();async move {
+            let request=seen.fetch_add(1,Ordering::SeqCst)+1;
+            let n=active.fetch_add(1,Ordering::SeqCst)+1; high.fetch_max(n,Ordering::SeqCst);
+            let _guard=Active(active);
+            let _ = entered.send(request);
+            gate.acquire().await.unwrap().forget();
             let rows:Vec<Value> = if q["from"].as_str() <= "20260904" && q["to"].as_str() >= "20260904" { vec![serde_json::json!({"stck_bsop_date":"20260904","stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_clpr":"100","acml_vol":"10"})] } else { vec![] };
             let raw=serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
             axum::Json(serde_json::json!({"request":q,"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes())}))
@@ -393,61 +411,96 @@ async fn provider(
         sends,
         peak,
         server,
+        requests,
+        release,
     )
 }
 #[tokio::test]
 async fn mk2_production_updater_and_backfill_same_coordinate_share_writer() {
-    let root = temp_data_root("mk2-writer");
-    let _owner = crate::series_ledger_store::test_owner(&root);
-    let (state, sends, peak, server) = provider(&root, 1).await;
-    let (mut p, tasks) = setup(&root, 1);
-    let executor = ProductionUpdateExecutor {
-        state: &state,
-        allow_rebase: true,
-        max_physical_attempts: None,
-    };
-    let lock = collection_gate::coordinate_lock(&root, "krx", "D", "000001");
-    let held = lock.lock().await;
-    let timing = fixture_timing();
-    let mut work = Box::pin(async {
-        tokio::join!(
-            parallel_update::run(&root, &mut p, &tasks, &executor, &timing, Instant::now()),
-            backfill_symbol_period(&state, "krx", "000001", "D")
-        )
-    });
-    assert!(
-        tokio::time::timeout(StdDuration::from_millis(40), &mut work)
-            .await
-            .is_err()
-    );
-    assert_eq!(sends.load(Ordering::SeqCst), 0);
-    drop(held);
-    let (update, backfill) = tokio::time::timeout(StdDuration::from_secs(30), work)
-        .await
-        .unwrap();
-    update.unwrap();
-    backfill.unwrap();
-    assert_eq!(peak.load(Ordering::SeqCst), 1);
-    let rows = crate::candle_csv::read(&csv_path(&root, "krx", "D", "000001")).unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].source, "kis");
-    server.abort();
+    // Exercise both ownership orders; neither path may reserve capacity while
+    // waiting for the other's coordinate, nor acquire the coordinate twice.
+    for updater_first in [false, true] {
+        let root = temp_data_root("mk2-writer");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let (state, sends, peak, server, mut entered, release) = provider(&root, 1).await;
+        let (mut p, tasks) = setup(&root, 1);
+        let executor = ProductionUpdateExecutor {
+            state: &state,
+            allow_rebase: true,
+            max_physical_attempts: None,
+        };
+        let lock = collection_gate::coordinate_lock(&root, "krx", "D", "000001");
+        let held = lock.lock().await;
+        let timing = fixture_timing();
+        let mut update = Box::pin(parallel_update::run(
+            &root, &mut p, &tasks, &executor, &timing, Instant::now(),
+        ));
+        let mut backfill = Box::pin(backfill_symbol_period(&state, "krx", "000001", "D"));
+        assert!(futures::poll!(&mut update).is_pending());
+        assert!(futures::poll!(&mut backfill).is_pending());
+        assert_eq!(sends.load(Ordering::SeqCst), 0, "held coordinate forbids sends");
+        if updater_first {
+            // Cancel the queued coordinate waiter before selecting this order.
+            drop(backfill);
+            backfill = Box::pin(backfill_symbol_period(&state, "krx", "000001", "D"));
+        }
+        drop(held);
+        if updater_first {
+            // The updater was waiting on the gate notification/refresh timer,
+            // not the coordinate mutex. Wake it before polling the competitor.
+            collection_gate::changed(&root).notify_waiters();
+            assert!(futures::poll!(&mut update).is_pending());
+        } else {
+            assert!(futures::poll!(&mut backfill).is_pending());
+        }
+        assert!(lock.try_lock().is_err(), "selected consumer must own the coordinate before its peer is polled");
+        let mut work = Box::pin(async { tokio::join!(update, backfill) });
+        tokio::select! {
+            result = &mut work => panic!("completed before first HTTP release: {result:?}"),
+            request = entered.recv() => assert_eq!(request, Some(1)),
+        }
+        assert!(lock.try_lock().is_err(), "first writer retains coordinate over HTTP");
+        assert!(futures::poll!(&mut work).is_pending());
+        assert_eq!(collection_gate::control(&root, "status").unwrap()["inflight"], 1);
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        release.add_permits(1);
+        let (update, backfill) = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                request = entered.recv() => {
+                    request.expect("provider remains alive");
+                    assert_eq!(peak.load(Ordering::SeqCst), 1);
+                    release.add_permits(1);
+                }
+            }
+        };
+        drop(work);
+        update.unwrap();
+        assert_eq!(backfill.unwrap(), 1);
+        assert_eq!(p.done, 1);
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert!(lock.try_lock().is_ok());
+        assert_eq!(collection_gate::control(&root, "status").unwrap()["inflight"], 0);
+        let rows = crate::candle_csv::read(&csv_path(&root, "krx", "D", "000001")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, "kis");
+        println!("writer updater_first={updater_first}: pages={} done={} peak=1", sends.load(Ordering::SeqCst), p.done);
+        server.abort();
+    }
 }
 #[tokio::test]
 async fn mk2_zero_health_production_capabilities_only_no_execute() {
     let root = temp_data_root("mk2-zero-http");
     let _owner = crate::series_ledger_store::test_owner(&root);
-    let (state, sends, _, server) = provider(&root, 0).await;
+    let (state, sends, _, server, _, release) = provider(&root, 0).await;
+    release.add_permits(1);
     let (mut p, tasks) = setup(&root, 1);
     let executor = ProductionUpdateExecutor {
         state: &state,
         allow_rebase: true,
         max_physical_attempts: None,
     };
-    let timing = UpdateTiming {
-        window: Some(StdDuration::from_millis(30)),
-        ..fixture_timing()
-    };
+    let timing = fixture_timing();
     parallel_update::run(&root, &mut p, &tasks, &executor, &timing, Instant::now())
         .await
         .unwrap();
@@ -511,20 +564,21 @@ async fn mk2_production_parallel_health_and_provenance_are_per_coordinate() {
     for keys in [1, 2] {
         let root = temp_data_root(&format!("mk2-real-{keys}"));
         let _owner = crate::series_ledger_store::test_owner(&root);
-        let (state, sends, peak, server) = provider(&root, keys).await;
+        let (state, sends, peak, server, mut entered, release) = provider(&root, keys).await;
         let (mut p, tasks) = setup(&root, 3);
         let executor = ProductionUpdateExecutor {
             state: &state,
             allow_rebase: true,
             max_physical_attempts: None,
         };
-        let timing = UpdateTiming {
-            window: Some(StdDuration::from_secs(5)),
-            ..fixture_timing()
-        };
-        parallel_update::run(&root, &mut p, &tasks, &executor, &timing, Instant::now())
-            .await
-            .unwrap();
+        let timing = fixture_timing();
+        let run = parallel_update::run(&root, &mut p, &tasks, &executor, &timing, Instant::now());
+        let (result, ()) = tokio::join!(run, async {
+            for _ in 0..3 { entered.recv().await.expect("three coordinate entries"); }
+            assert_eq!(peak.load(Ordering::SeqCst), 3);
+            release.add_permits(3);
+        });
+        result.unwrap();
         assert_eq!(p.done, 3);
         assert_eq!(p.settled_count, 3);
         assert_eq!(sends.load(Ordering::SeqCst), 3);
@@ -549,7 +603,7 @@ async fn mk2_production_parallel_health_and_provenance_are_per_coordinate() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn mk2_breaker_drains_peer_without_dispatching_tail() {
     let root = temp_data_root("mk2-breaker");
     let _owner = crate::series_ledger_store::test_owner(&root);
@@ -610,7 +664,7 @@ async fn mk2_busy_coordinate_does_not_block_other_coordinates() {
     assert_eq!(p.done, 2);
     assert_eq!(exec.calls.lock().unwrap().len(), 2);
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn mk2_drain_finishing_entire_campaign_is_completion_not_retry() {
     let root = temp_data_root("mk2-full-drain");
     let _owner = crate::series_ledger_store::test_owner(&root);
@@ -621,9 +675,18 @@ async fn mk2_drain_finishing_entire_campaign_is_completion_not_retry() {
         window: Some(StdDuration::from_millis(200)),
         ..fixture_timing()
     };
-    parallel_update::run(&root, &mut p, &tasks, &exec, &timing, Instant::now())
-        .await
-        .unwrap();
+    let mut run = Box::pin(parallel_update::run(
+        &root, &mut p, &tasks, &exec, &timing, tokio::time::Instant::now().into_std(),
+    ));
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(exec.calls.lock().unwrap().len(), 2, "both legs entered before expiry");
+    assert_eq!(exec.active.load(Ordering::SeqCst), 2);
+    tokio::time::advance(StdDuration::from_millis(200)).await;
+    assert!(futures::poll!(&mut run).is_pending(), "expiry must drain active legs");
+    assert_eq!(exec.calls.lock().unwrap().len(), 2, "no dispatch after expiry");
+    assert_eq!(exec.active.load(Ordering::SeqCst), 2);
+    tokio::time::advance(StdDuration::from_millis(200)).await;
+    run.await.unwrap();
     assert_eq!(p.done, 2);
     assert_eq!(p.settled_count, 2);
     assert!(p.stopped_because.is_empty());
