@@ -1395,6 +1395,7 @@ fn issue_cursor(block: &Block, query: &PageQuery, last: &str) -> Result<String> 
     Ok(token)
 }
 impl ProjectionCache {
+    #[cfg(test)]
     fn page(&self, query: PageQuery) -> Result<Value> { self.page_visible(query, None) }
     fn page_visible(&self, query: PageQuery, root: Option<&str>) -> Result<Value> {
         let mut last = None;
@@ -1660,7 +1661,7 @@ mod n7s9 {
         Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
 
             ls_auth: None,

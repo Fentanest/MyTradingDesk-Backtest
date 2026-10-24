@@ -1729,7 +1729,7 @@ async fn build_chart(
                 // 스토어 miss도 **같은 요청 창·같은 페이지 상한·같은 예산**의 g3203
                 // leg를 탄다. 과거 전량 walk를 되살리는 경로는 없다.
                 // UC-4: a periodic check already joined the prior observation with
-                // its connected tail (`us_chart_periodic::splice`). That combined
+                // its connected tail. That combined
                 // observation takes the place of the provider walk; every step
                 // below (assessment, merge, UC-3 comparison) is unchanged.
                 let live = match (live_override, ls) {
@@ -3329,7 +3329,7 @@ mod tests {
         let engine = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
 
             ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!(
@@ -3430,7 +3430,7 @@ mod tests {
         let engine = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
 
             ls_auth: None,
@@ -3517,7 +3517,7 @@ mod tests {
         let engine = Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::new(),
 
             ls_auth: None,
@@ -4550,173 +4550,9 @@ mod tests {
         CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    // --- UC-4 periodic tail through the actual route -------------------------
-
-    fn uc4_minute(start: i64, close: f64) -> OverseasCandle {
-        let (local_date, local_time) = us_session::local_yyyymmdd_hhmmss_from_epoch(start);
-        let state = us_session::at(start);
-        OverseasCandle {
-            ts: start,
-            local_date,
-            local_time,
-            trading_date: state.trading_date,
-            session: Some(state.code),
-            open: close,
-            high: close + 1.0,
-            low: close - 1.0,
-            close,
-            volume: 4.0,
-            amount: 0.0,
-        }
-    }
 
     /// Inject the prior 1m desk observation for `symbol` under the route's key.
 
-    /// Route-level UC-4: connected tail → applied (boundary advanced, value
-    /// corrected, journaled); identical tail → unchanged (no journal);
-    /// budget refusal → skipped with the prior boundary; continuation left
-    /// beyond the page cap → not connected, prior boundary kept.
-    #[tokio::test]
-    // The std guard only serializes tests sharing CHART_CACHE.
-    #[allow(clippy::await_holding_lock)]
-    async fn periodic_tail_reconcile() {
-        let _serial = lock_chart_cache();
-        let root = std::env::temp_dir().join(format!(
-            "uc4-periodic-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let root_s = root.to_string_lossy().into_owned();
-        let _owner = crate::series_ledger_store::test_owner(&root_s);
-        let now = chrono::Utc::now().timestamp();
-        let current = now.div_euclid(60) * 60;
-        let boundary = current - 120;
-        let mode = Arc::new(std::sync::Mutex::new("corrected"));
-        let calls = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let (m, c) = (mode.clone(), calls.clone());
-        let app = axum::Router::new().route(
-            "/v2/execute",
-            axum::routing::post(move |axum::Json(v): axum::Json<Value>| {
-                let (m, c) = (m.clone(), c.clone());
-                async move {
-                    let n = {
-                        let mut seen = c.lock().unwrap();
-                        seen.push(v.clone());
-                        seen.len()
-                    };
-                    let mode = *m.lock().unwrap();
-                    // Rows are interval starts; LS labels the END of the minute.
-                    let starts: Vec<i64> = if mode == "ahead" {
-                        (1..=3).map(|k| current + k * 60).collect()
-                    } else {
-                        (-5..=1).map(|k| boundary + k * 60).collect()
-                    };
-                    let rows: Vec<Value> = starts
-                        .iter()
-                        .map(|start| {
-                            let close = if mode == "corrected" && *start == boundary - 180 {
-                                555.0
-                            } else {
-                                100.0
-                            };
-                            let (d, t) = us_session::local_yyyymmdd_hhmmss_from_epoch(start + 60);
-                            json!({"date": d, "loctime": t, "open": close.to_string(),
-                                "high": (close + 1.0).to_string(), "low": (close - 1.0).to_string(),
-                                "close": if mode == "malformed" && *start == boundary - 180 { "bad".to_string() } else { close.to_string() }, "exevol": "4"})
-                        })
-                        .collect();
-                    axum::Json(json!({
-                        "status": 200, "headers": {"tr_cont": "Y"},
-                        "payload": {"rsp_cd": "00000",
-                            "g3203OutBlock": {"cts_date": format!("C{n}"), "cts_time": "000000"},
-                            "g3203OutBlock1": rows},
-                        "sent_at": "2026-09-27T00:00:00Z", "attempts": 1, "result": "success",
-                        "outcome_unknown": false, "error": null
-                    }))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let candle_ingestion =
-            Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root_s).unwrap());
-        let engine = Arc::new(EngineState {
-            candles: crate::candle::CandleStore::new(),
-            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
-            http: reqwest::Client::new(),
-
-            ls_auth: Some(crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{address}"))),
-            candle_ingestion,
-            data_root: root_s.clone(),
-            gateway_internal_url: "http://127.0.0.1:1".into(),
-
-            backtest_jobs: crate::backtester::JobStore::new(),
-
-        });
-
-        use crate::us_chart_periodic::{splice, Tail, TAIL_MAX_PAGES};
-        assert_eq!(TAIL_MAX_PAGES, 4);
-        let prior = OverseasChartFetch {
-            tr: "g3203".into(), request_generation: 7,
-            first_page_requested_at: Some(boundary + 5), completed_at: Some(boundary + 7),
-            requested_start_date: us_session::shift_yyyymmdd(&us_session::today_local_yyyymmdd(), -7),
-            end_signal: Some(crate::ls_rest::EndSignal::TrContN),
-            candles: (-10..=0).map(|m| uc4_minute(boundary + m * 60, 100.0)).collect(),
-            ..Default::default()
-        };
-        for mode_name in ["corrected", "same", "malformed"] {
-            *mode.lock().unwrap() = mode_name;
-            let tail = crate::us_chart_lane::TEST_LANE.scope(
-                crate::us_chart_lane::default_test_lane(),
-                crate::us_chart_lane::VALIDATION.scope(true,
-                    engine.ls_auth.as_ref().unwrap().fetch_overseas_minute_tail("82", "UCFOUR", &prior.requested_start_date, &us_session::today_local_yyyymmdd(), boundary, TAIL_MAX_PAGES)
-                )
-            ).await.unwrap();
-            match splice(&prior, tail.clone()) {
-                Tail::Connected { fetch, check, findings } => {
-                    assert_eq!(check.contract, "uc4_periodic_check_v1");
-                    assert_eq!(check.corrected.price_mismatch, usize::from(mode_name == "corrected"));
-                    assert_eq!(check.reason, if mode_name == "corrected" { "corrected" } else { "unchanged" });
-                    // Same joined observation enters the real reconcile/store path.
-                    build_chart(&engine, engine.ls_auth.as_ref(), "UCFOUR", "82", "1m", Some(1), &us_session::today_local_yyyymmdd(), Some(1), true, MINUTE_BUDGET, Some(*fetch)).await.unwrap();
-                    if check.corrected.changed() {
-                        let entry = crate::us_chart_periodic::journal_entry("UCFOUR", "82", &tail, &check, &findings, "periodic-fixture", now);
-                        crate::us_chart_reconcile::append_journal(&root_s, &entry).unwrap();
-                    }
-                }
-                Tail::NotApplied(check) => {
-                    assert_eq!(check.reason, "tail_parse_failed");
-                    assert_eq!(check.api_authority_before, Some(boundary));
-                    assert!(!check.boundary_advanced);
-                    let entry = crate::us_chart_periodic::failure_journal_entry("UCFOUR", "82", &tail, &check, "failure-fixture", now);
-                    crate::us_chart_reconcile::append_journal(&root_s, &entry).unwrap();
-                }
-            }
-            let journal: Vec<Value> = std::fs::read_to_string(crate::us_chart_reconcile::journal_path(&root_s)).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-            let corrections: Vec<_> = journal.iter().filter(|e| e["event"] == "periodic_correction").collect();
-            assert_eq!(corrections.len(), 1, "unchanged/parse failure writes no correction");
-            assert_eq!(corrections[0]["contract"], "uc3_reconcile_journal_v1");
-            assert_eq!(corrections[0]["findings"][0]["kind"], "price_mismatch");
-            assert_eq!(corrections[0]["findings"][0]["key"], boundary - 180);
-            assert_eq!(corrections[0]["findings"][0]["api"]["close"], 555.0);
-            if mode_name == "malformed" {
-                let failures: Vec<_> = journal.iter().filter(|e| e["event"] == "periodic_check_failure").collect();
-                assert_eq!(failures.len(), 1);
-                assert_eq!(failures[0]["reason"], "tail_parse_failed");
-                assert_eq!(failures[0]["outcome"], "failed");
-                assert!(failures[0]["api"]["parse_errors"].as_u64().unwrap() > 0);
-                assert_eq!(failures[0]["boundary"]["before"], failures[0]["boundary"]["after"]);
-            }
-        }
-        server.abort();
-        reset_cache_for_test();
-        drop(engine);
-        let _ = std::fs::remove_dir_all(root);
-    }
 
     /// UC-3: 재수집 뒤 그 종목의 캐시만 두 거래소 축 모두 비운다(다른 종목·접두 겹침 유지).
     #[test]

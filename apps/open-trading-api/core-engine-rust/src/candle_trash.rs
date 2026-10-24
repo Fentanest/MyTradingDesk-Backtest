@@ -249,7 +249,7 @@ fn trash(root: &str, market: Market, codes: &[String]) -> Result<Vec<Record>> {
     let selected: Vec<_> = selected.into_iter().collect();
     for (index, code) in selected.iter().enumerate() {
         let item = (|| -> Result<Record> {
-        let previous = load(root, market, &code)?;
+        let previous = load(root, market, code)?;
         if let Some(r) = previous.as_ref().filter(|r| r.state != "restored") {
             return Ok(r.clone());
         }

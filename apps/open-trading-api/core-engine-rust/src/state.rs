@@ -21,9 +21,6 @@ pub struct EngineState {
     pub candles: CandleStore,
     /// Confirmed store legs keyed by physical/view axes and filesystem authority proof.
     pub(crate) historical_candles: crate::historical_reader::HistoricalCandleCache,
-    /// Per-symbol fundamentals cache (테마 E §1.5 Layer1), refreshed at most once
-    /// per KST day from context-service for `fund.*` value/quality screens.
-    pub fundamentals: crate::fundamentals::FundamentalsStore,
     /// HTTP client reused for outbound KIS REST calls.
     pub http: reqwest::Client,
     /// LS OpenAPI market-data client. `None` means ordinary market data is
@@ -90,7 +87,7 @@ impl EngineState {
                 historical_candles: crate::historical_reader::HistoricalCandleCache::with_budget(
                     candle_cache_budget,
                 ),
-                fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
                 http,
                 ls_auth,
                 candle_ingestion,

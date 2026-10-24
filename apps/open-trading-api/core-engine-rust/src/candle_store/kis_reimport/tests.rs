@@ -204,7 +204,7 @@ async fn inspect_blocked_on_manifest_does_not_block_collector_status() {
     let state = Arc::new(crate::state::EngineState {
         candles: crate::candle::CandleStore::new(),
         historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-        fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
         http: reqwest::Client::builder().no_proxy().build().unwrap(),
         ls_auth: None,
         candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(f.canonical.to_str().unwrap()).unwrap()),

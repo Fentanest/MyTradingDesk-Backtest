@@ -129,7 +129,7 @@ impl Root {
         Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
 
             ls_auth: None,

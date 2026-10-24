@@ -3997,70 +3997,6 @@ pub(crate) async fn fetch_series_candles_for_ref(
     }
 }
 
-pub(crate) async fn build_runtime_series_context_for_symbol(
-    state: &EngineState,
-    plan: &graph_runtime::model::RuntimeGraphPlan,
-    symbol: &str,
-    base_timeframe: &str,
-    base_candles: &[candle::Candle],
-    market_session: Option<&str>,
-    series_cache: &mut RuntimeSeriesCache,
-) -> Result<RuntimeSeriesContext, String> {
-    build_runtime_series_context_for_symbol_with_feed_batch(
-        state,
-        RuntimeSeriesContextRequest {
-            plan,
-            symbol,
-            base_timeframe,
-            base_candles,
-            market_session,
-            series_cache,
-            feed_batch: None,
-            now: chrono::Utc::now(),
-        },
-    )
-    .await
-}
-
-pub(crate) struct RuntimeSeriesContextRequest<'a> {
-    pub(crate) plan: &'a graph_runtime::model::RuntimeGraphPlan,
-    pub(crate) symbol: &'a str,
-    pub(crate) base_timeframe: &'a str,
-    pub(crate) base_candles: &'a [candle::Candle],
-    pub(crate) market_session: Option<&'a str>,
-    pub(crate) series_cache: &'a mut RuntimeSeriesCache,
-    pub(crate) feed_batch: Option<&'a HashMap<String, Result<CheckedCandleBatchSeries, String>>>,
-    pub(crate) now: chrono::DateTime<chrono::Utc>,
-}
-
-pub(crate) async fn build_runtime_series_context_for_symbol_with_feed_batch(
-    state: &EngineState,
-    request: RuntimeSeriesContextRequest<'_>,
-) -> Result<RuntimeSeriesContext, String> {
-    let RuntimeSeriesContextRequest {
-        plan,
-        symbol,
-        base_timeframe,
-        base_candles,
-        market_session,
-        series_cache,
-        feed_batch,
-        now,
-    } = request;
-    build_runtime_series_context_for_symbol_at(
-        state,
-        plan,
-        symbol,
-        base_timeframe,
-        base_candles,
-        market_session,
-        series_cache,
-        feed_batch,
-        now,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn build_runtime_series_context_for_symbol_at(
     state: &EngineState,
@@ -4937,7 +4873,7 @@ pub(super) mod tests {
         EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
-            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
 
             ls_auth: None,
