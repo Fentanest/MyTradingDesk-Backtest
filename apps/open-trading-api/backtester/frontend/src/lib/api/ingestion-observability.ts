@@ -95,7 +95,7 @@ export async function getIngestionSummary(signal?: AbortSignal): Promise<Observa
   return decodeIngestionObservability(await apiGet<unknown>("/api/candles/ingestion/summary", { signal }));
 }
 export type ObservationPage = { schema_version: 1; population: string; owner: ObservationOwner; snapshot_id: string; observed_at: string; total: number; returned_count: number; next_cursor: string | null; rows: Record<string, unknown>[] };
-export const coordinateStateLabel = (value: unknown) => value === "supply_unavailable" ? "공급 부재" : value === "label_unverified" ? "라벨 미확인 보류" : String(value ?? "—");
+export const coordinateStateLabel = (value: unknown) => value === "target_removed" ? "수집 중단" : value === "not_collection_target" ? "수집 대상 아님" : value === "not_collected" ? "저장 데이터 없음" : value === "supply_unavailable" ? "공급 부재" : value === "label_unverified" ? "라벨 미확인 보류" : String(value ?? "—");
 export function decodeObservationPage(raw: unknown, owner: ObservationOwner): ObservationPage {
   const nonempty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
   const validRow = (row: unknown) => {
@@ -109,12 +109,12 @@ export function decodeObservationPage(raw: unknown, owner: ObservationOwner): Ob
       && ["created_at", "updated_at"].every(k => nonempty(row[k]) && timestamp(row[k]));
     return row.owner === owner && ["snapshot_campaign_id", "origin_campaign_id", "asset", "market", "venue", "symbol", "timeframe", "bucket_id"].every(k => nonempty(row[k]))
       && typeof row.execution_state === "string" && ["queued", "ls_inflight", "ls_retry_wait", "kis_queued", "kis_inflight", "kis_retry_wait", "settled"].includes(row.execution_state)
-      && typeof row.coverage_state === "string" && ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable"].includes(row.coverage_state)
+      && typeof row.coverage_state === "string" && ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed"].includes(row.coverage_state)
       && typeof row.was_isolated === "boolean" && "next_retry_at" in row && timestamp(row.next_retry_at) && "resolved_at" in row && timestamp(row.resolved_at)
       && object(row.attempts) && ["ls", "kis"].every(k => typeof (row.attempts as Record<string, unknown>)[k] === "number" && nullableCount((row.attempts as Record<string, unknown>)[k]))
       && row.attempts_scope === "current_persisted_retry_cycle" && [null, "ls", "kis"].includes(row.source as null | string)
       && "source_reason" in row && (row.source === null ? row.source_reason === "not_recorded" : row.source_reason === null)
-      && "last_error_class" in row && (row.last_error_class === null || typeof row.last_error_class === "string" && ["none", "recovery_conflict", "basis_mismatch", "provider_global", "provider_response_invalid", "provider_transient", "credential_unavailable", "generation_busy", "nonpositive_price", "provider_empty", "integrity_rejected", "fallback_unsupported", "retry_exhausted", "supply_unavailable", "label_unverified"].includes(row.last_error_class))
+      && "last_error_class" in row && (row.last_error_class === null || typeof row.last_error_class === "string" && ["none", "recovery_conflict", "basis_mismatch", "provider_global", "provider_response_invalid", "provider_transient", "credential_unavailable", "generation_busy", "nonpositive_price", "provider_empty", "integrity_rejected", "fallback_unsupported", "retry_exhausted", "supply_unavailable", "label_unverified", "target_removed"].includes(row.last_error_class))
       && Array.isArray(row.proof_ids) && row.proof_ids.every(nonempty) && row.proof_validation === "not_performed"
       && row.tx_id === null && row.tx_id_reason === "not_recorded_in_checkpoint";
   };

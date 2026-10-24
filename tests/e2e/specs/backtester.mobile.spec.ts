@@ -28,7 +28,7 @@ test.describe("정식 백테스터 모바일 재설계", () => {
     const mobileNav = page.getByRole("navigation", { name: "모바일 주요 탐색" });
     await expect(mobileNav).toBeVisible();
     await expect(mobileNav).toHaveClass(/ds-m-nav/);
-    await expect(mobileNav.locator(".ds-m-nav-item")).toHaveCount(2);
+    await expect(mobileNav.locator(".ds-m-nav-item")).toHaveCount(3);
     await expect(mobileNav.getByRole("link", { name: "백테스트", exact: true })).toHaveAttribute("aria-current", "page");
     await expect(page.locator(".ds-backtester-sidebar")).toBeHidden();
 

@@ -1,22 +1,16 @@
 "use client";
 
 /**
- * 전 자산군 캔들 적재 현황·등재 보드.
+ * 전 자산군 캔들 적재 현황 보드.
  * N7-§9-O: summary 폴링과 불변 상세 페이지를 분리한다. 요청 종결을
  * coverage로 부르는 것과 status 전체 CSV 진단의 15초 반복은 기각했다.
  *
  * SPLIT-P5G: 표시 셸·테마는 backtester 루트 레이아웃이 소유한다.
- * 관측·등재·operator challenge와 단일 좌표 재시도 계약은 원본을 유지한다.
+ * 관측·operator challenge와 단일 좌표 재시도 계약은 원본을 유지한다.
  */
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-
-import {
-  CANDLE_ASSETS,
-  registerCandleSeries,
-  type CandleAsset,
-} from "@/lib/api/candle-ingestion";
 
 import { ApiError } from "@/lib/api/client";
 import { coordinateStateLabel, getIngestionSummary, getIngestionPage, type ObservationView, type ObservationPage, type ObservationOwner } from "@/lib/api/ingestion-observability";
@@ -36,17 +30,6 @@ import { formatOperatorError, issueOperatorChallenge } from "@/lib/api/system-st
 import { collectSymbolMaster } from "@/lib/api/symbols";
 import { IngestionObservationCards } from "./IngestionObservationCards";
 
-const LABELS: Record<CandleAsset, string> = {
-  equity_kr: "국장 주식",
-  equity_us: "미장 주식",
-  index_kr: "국내 지수",
-  index_us: "해외 지수",
-  derivative_kr: "국내 파생",
-  derivative_overseas: "해외 파생",
-  bond_security: "장내채권",
-  bond_yield_indicator: "채권 금리",
-};
-
 export function CandleIngestionPanel() {
   const [status, setStatus] = useState<ObservationView | null>(null);
   const [observationFreshness, setObservationFreshness] = useState<{ receivedAtMs: number | null; readFailed: boolean }>({ receivedAtMs: null, readFailed: false });
@@ -58,12 +41,6 @@ export function CandleIngestionPanel() {
   const [detailError, setDetailError] = useState("");
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [asset, setAsset] = useState<CandleAsset>("equity_kr");
-  const [market, setMarket] = useState("krx");
-  const [symbol, setSymbol] = useState("");
-  const [timeframe, setTimeframe] = useState("D");
   const [expectedOwner, setExpectedOwner] = useState<ExpectedCoordinatePage["owner"]>("kr_incremental");
   const [expectedSymbol, setExpectedSymbol] = useState("");
   const [expectedTimeframe, setExpectedTimeframe] = useState("");
@@ -248,22 +225,6 @@ export function CandleIngestionPanel() {
     }
   }
 
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    setSaving(true);
-    setNotice("");
-    try {
-      const result = await registerCandleSeries({ asset, market, symbol, timeframe });
-      setNotice(result.duplicate ? `이미 등재됨 · ${result.request_id}` : `등재 완료 · ${result.request_id}`);
-      setSymbol("");
-      await refresh();
-    } catch (cause) {
-      setNotice(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setSaving(false);
-    }
-  }
-
   return (
       <div style={{ width: "100%", maxWidth: 1500, margin: "0 auto", padding: 24 }}>
         <header style={{ marginBottom: 18 }}>
@@ -293,21 +254,6 @@ export function CandleIngestionPanel() {
           </div>
         </section>
 
-        <section className="ds-card" style={{ padding: 16, marginTop: 14 }}>
-          <h2 style={{ marginTop: 0 }}>시계열 등재</h2>
-          <p className="ds-muted">등재는 멱등이며 승인된 전용 큐에서 적재를 시작합니다. 일시정지·재시작 제어는 운영자 보호 계약이 열리는 다음 단계까지 비공개입니다.</p>
-          <form onSubmit={submit} style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(160px, 1fr))", gap: 8 }}>
-            <select className="ds-select" aria-label="자산군" value={asset} onChange={(event) => setAsset(event.target.value as CandleAsset)}>
-              {CANDLE_ASSETS.map((item) => <option key={item} value={item}>{LABELS[item]}</option>)}
-            </select>
-            <input className="ds-input" aria-label="시장" required value={market} onChange={(event) => setMarket(event.target.value)} placeholder="krx / us / cme" />
-            <input className="ds-input" aria-label="심볼" required value={symbol} onChange={(event) => setSymbol(event.target.value)} placeholder="005930 / AAPL / NQU26" />
-            <input className="ds-input" aria-label="주기" required value={timeframe} onChange={(event) => setTimeframe(event.target.value)} placeholder="D / 1m" />
-            <button className="ds-btn ds-btn--primary" disabled={saving}>{saving ? "등재 중" : "등재"}</button>
-          </form>
-          {notice ? <p role="status" style={{ marginBottom: 0 }}>{notice}</p> : null}
-        </section>
-
         <section className="ds-card" style={{ padding: 16, marginTop: 14, overflowX: "auto" }}>
           <h2>전체 기대 좌표</h2>
           <p className="ds-muted">동결 캠페인의 전체 분모와 좌표별 원장·증거를 함께 봅니다. 아래 예외 목록과 별도이며, 재시도는 이 표의 단일 좌표와 현재 revision에만 결속됩니다.</p>
@@ -331,11 +277,11 @@ export function CandleIngestionPanel() {
               const terminalStale = retry && ["superseded", "expired"].includes(retry.state);
               return <tr key={row.row_id}>
                 <td>{row.identity.symbol} / {row.identity.venue} / {row.identity.timeframe} / {row.identity.bucket_id}</td>
-                <td>{String(row.reported.execution_state ?? "보고 없음")} · {String(row.reported.coverage_state ?? "보고 없음")}</td>
+                <td>{String(row.reported.execution_state ?? "보고 없음")} · {coordinateStateLabel(row.reported.coverage_state ?? "보고 없음")}</td>
                 <td>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "인증 완료" : row.evidence.coverage_state} · {expectedUntrusted ? "snapshot stale 또는 조회 실패" : row.evidence.reason ?? row.evidence.validation}</td>
                 <td>
-                  {retry ? <span>{retry.state}{retry.reason ? ` · ${retry.reason}` : ""} · LS {retry.attempts.ls}/KIS {retry.attempts.kis}</span> : null}
-                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn" disabled={expectedUntrusted || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "보호 확인 중" : "이 좌표 재시도"}</button> : <span>{row.retry.reason ?? "재시도 불가"}</span>}
+                  {retry ? <span>{retry.state}{retry.reason ? ` · ${coordinateStateLabel(retry.reason)}` : ""} · LS {retry.attempts.ls}/KIS {retry.attempts.kis}</span> : null}
+                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn" disabled={expectedUntrusted || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "보호 확인 중" : "이 좌표 재시도"}</button> : <span>{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</span>}
                   {retry?.not_before ? <small> · 다음 가능 {retry.not_before}</small> : null}
                 </td>
               </tr>;
@@ -352,7 +298,7 @@ export function CandleIngestionPanel() {
           <input className="ds-input" aria-label="목록 심볼 필터" maxLength={128} value={filterSymbol} onChange={event => setFilterSymbol(event.target.value)} placeholder="심볼 일치" />
           <select className="ds-select" aria-label="목록 상태 필터" value={filterState} onChange={event => setFilterState(event.target.value)}>
             <option value="">모든 상태</option>
-            {(detailOwner === "ectl" ? ["new", "queued", "running", "pausing", "paused", "completed", "failed"] : ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable"]).map(value => <option key={value} value={value}>{coordinateStateLabel(value)}</option>)}
+            {(detailOwner === "ectl" ? ["new", "queued", "running", "pausing", "paused", "completed", "failed"] : ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed"]).map(value => <option key={value} value={value}>{coordinateStateLabel(value)}</option>)}
           </select>
           {detailOwner !== "ectl" ? <p className="ds-muted">예외만 표시합니다. 전체 기대 분모와 좌표 증거는 위 표가 정본입니다. 시도 수는 현재 영속 재시도 주기의 카운터입니다.</p> : <p className="ds-muted">행 수는 영속 체크포인트 회계이며 현재 CSV 행 수가 아닙니다.</p>}
           {detailError ? <p role="alert">{detailError}</p> : null}
