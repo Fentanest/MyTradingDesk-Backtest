@@ -1,5 +1,7 @@
 # dry-run·live-order 자동매매 워치봇 동작 설명
 
+> BT-P4 범위 정정 (2026-10-25 Codx): WTS 워치봇 동작의 보존 문서다. 캔들 저장소는 주문·워치봇·strategy_builder·실시간 feed를 제거했으며 아래 경로·실행 설명을 제공하지 않는다. 현재 캔들 구조는 루트 `PROJECT_STRUCTURE_AND_SERVICES.md`가 정본이다.
+
 기준일: `2026-08-31`
 
 이 문서는 통합 `workspace-ui`의 dry-run 워치봇과 별도 `watch-bot-live-ui`의 live-order 워치봇이 현재 코드 기준으로 실제 무엇을 하는지 설명합니다.

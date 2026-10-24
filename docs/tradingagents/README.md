@@ -1,5 +1,7 @@
 # Documentation Guide
 
+> BT-P4 범위 정정 (2026-10-25 Codx): WTS TradingAgents 문서의 보존 인덱스다. 캔들 저장소에는 apps/tradingagents·context-service·분석 UI가 없으며 이 인덱스 아래 문서의 소스·env·포트는 해당 WTS 기준이다. 현재 캔들 구조는 루트 `PROJECT_STRUCTURE_AND_SERVICES.md`가 정본이다.
+
 이 폴더의 문서는 성격이 다르다. 먼저 어떤 관점에서 보고 싶은지 정하면 훨씬 빠르게 필요한 정보를 찾을 수 있다.
 
 ## 먼저 볼 문서

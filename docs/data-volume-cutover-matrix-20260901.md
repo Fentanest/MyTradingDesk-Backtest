@@ -1,5 +1,7 @@
 # P3 Track D0 데이터 볼륨 cutover 전수 매트릭스 (2026-09-01)
 
+> BT-P4 범위 정정 (2026-10-25 Codx): 2026-09-01 통합 WTS 볼륨 전환의 고정 이력이다. service/mount/env 개수·Redis·strategy-builder·cron 명령은 당시 값이며 현재 캔들 운영에 적용하지 않는다. 현재 mount는 runtime-architecture-and-storage.md, 출고는 deployment-runbook.md를 따른다. 현재 캔들 구조는 루트 `PROJECT_STRUCTURE_AND_SERVICES.md`가 정본이다.
+
 > **결론**: 현행 `data/open-trading-api` 32항목과 기타 영속 루트 11항목을
 > 앱 전용·공유 상태·교차 진단·보안·오프라인 아카이브로 분리한다. live candle store
 > 18,831,918,990B와 backup store 15,562,358,842B는 서로 다른 대상에 둔다.

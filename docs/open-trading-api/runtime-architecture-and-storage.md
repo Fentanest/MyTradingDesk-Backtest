@@ -1,6 +1,6 @@
 # Runtime Architecture And Storage
 
-통합 저장소의 Track D cutover 이후 영속 저장 계약을 정리한다.
+캔들 저장소의 현재 영속 저장 계약이다(BT-P4, 2026-10-25). 현재 실행 구성은 루트 Compose의 7서비스이며 WTS의 분석·실시간·주문 저장 경로는 적용하지 않는다.
 
 ## 기준 원칙
 
@@ -23,21 +23,15 @@
 | `data/api-gateway` | API Gateway | `/app/data` | rw |
 | `data/core-engine` | Core Engine | `/app/data` | rw |
 | `data/backtester` | Lean backtester | `/app/data` | rw |
-| `data/candle-store/equity` | Core writer, API/Lean/TA/context/NXT reader | `/app/data/candle-store` | writer rw, reader ro |
-| `data/candle-store/index` | Core writer, Lean/TA/context reader | `/app/data/candle-store/index` | writer rw, reader ro |
+| `data/candle-store/equity` | Core writer, API/Lean/NXT reader | `/app/data/candle-store` | writer rw, reader ro |
+| `data/candle-store/index` | Core writer, Lean reader | `/app/data/candle-store/index` | writer rw, reader ro |
 | `data/candle-store/investor-flow` | Core writer, API reader | `/app/data/investor-flow-store` | writer rw, reader ro |
-| `data/shared` | API/Core/LS feed/Lean | `/app/data/shared` | 역할별 rw/ro |
+| `data/shared` | API/Core/Lean | `/app/data/shared` | 역할별 rw/ro |
 | `data/operations` | LS coordinator | `/app/data` 또는 `/app/data/operations` | coordinator rw, core ro |
-| `data/diagnostics` | API/context/host observer | exact child | 역할별 rw |
-| `data/strategy-builder` | API Gateway | `/app/data/strategy-builder` | rw |
+| `data/diagnostics` | API/host diagnostics | exact child | 역할별 rw |
 | `data/nxt-archiver` | NXT archiver | `/app/data` | rw |
-| `data/context-service` | context-service | `/app/data` | rw |
-| `data/tradingagents` | TradingAgents web/CLI | `/app/data` | rw |
-| `data/tradingagents/toss-exports` | TradingAgents/context Toss adapters | `/app/data/toss-exports` | ro |
-| `data/postgres` | PostgreSQL | `/app/data` (`PGDATA=/app/data`) | rw |
 
-Lean의 `/var/run/docker.sock`과 `/run/secrets/*`는 데이터 루트가 아니다. Redis는 RDB/AOF가
-꺼진 비영속 cache라 image의 anonymous `/data` mount를 예외로 존치한다.
+LEAN의 `/var/run/docker.sock`과 `/run/secrets/*`는 데이터 루트가 아니다. Redis 서비스·클라이언트·데이터 mount는 없다.
 
 루트 `.env`의 host 선택 키는 `*_DATA_DIR` 이름을 쓴다. 대표 기본값은 다음과 같다.
 
@@ -47,20 +41,22 @@ CORE_ENGINE_DATA_DIR=./data/core-engine
 BACKTESTER_DATA_DIR=./data/backtester
 CANDLE_STORE_DATA_DIR=./data/candle-store/equity
 CANDLE_INDEX_DATA_DIR=./data/candle-store/index
+CANDLE_DERIVATIVES_DATA_DIR=./data/candle-store/derivatives
+CANDLE_BONDS_DATA_DIR=./data/candle-store/bonds
 INVESTOR_FLOW_DATA_DIR=./data/candle-store/investor-flow
 SHARED_DATA_DIR=./data/shared
 OPERATIONS_DATA_DIR=./data/operations
 DIAGNOSTICS_DATA_DIR=./data/diagnostics
-KIS_TOKEN_DIR=./data/backtester/kis-tokens
-KIS_MCP_DATA_DIR=./data/backtester/mcp
 ```
+
+backtester 자체 MCP의 `KIS_MCP_DATA_DIR`는 단독 실행용 예시 키다. `KIS_TOKEN_DIR`는 독립 kis_auth helper 전용이며 루트 Compose 키 목록에 넣지 않는다. 이 helper를 운영 수집 경계로 쓰지 않는다.
 
 ## 역할별 저장 구조
 
 ```text
 data/
 ├── api-gateway/                   # Gateway 전용 상태·write audit
-├── core-engine/                   # watch-bot/workspace, catalog와 runtime token
+├── core-engine/                   # 수집 요청·원장·WAL·catalog
 ├── backtester/
 │   ├── templates/
 │   ├── workspace/lean/
@@ -77,30 +73,28 @@ data/
 ├── shared/
 │   ├── catalog/{kr,us}/
 │   ├── market-calendar/{provider-cache,provider-raw,provider-status,market-ledger.json}
-│   ├── market-trends/
-│   └── strategies/
+│   ├── collection-targets/{kr,us,reseed-kr,reseed-us}.json
+│   ├── candle-trash/{market}-{symbol}.json
+│   └── data-integrity/
 ├── operations/repair-ledger/
-├── diagnostics/{api-gateway,context-service,operations}/
-├── strategy-builder/
+├── diagnostics/{api-gateway,nxt-archiver,operations}/
+├── kis-reimport/period-reset/
 ├── nxt-archiver/archive/
-├── context-service/
-├── tradingagents/{reports,cache,memory,state,toss-exports}/
 ├── secrets/
-├── archive/
-└── postgres/
+└── archive/
 ```
 
 주요 파일 계약은 다음과 같다.
 
 | 경로 | 소유자·용도 |
 | --- | --- |
-| `shared/catalog/kr/symbols.json` | Core의 LS `t8436` 국내 마스터 |
-| `shared/catalog/us/symbols.json` | Core/LS feed의 미장 구독 매니페스트 |
+| `shared/catalog/kr/symbols.json` | Core가 한투 공개 KOSPI/KOSDAQ ZIP 마스터로 갱신하는 국내 마스터 |
+| `shared/catalog/us/symbols.json` | Core의 미장 수집 매니페스트 |
 | `core-engine/catalog/nasdaq/` | Nasdaq 공식 후보와 parity 보고서 |
 | `candle-store/equity/{venue}/{period}/{code}.csv` | Core의 닫힌 캔들 정본 |
 | `candle-store/equity/_us_progress-completions.*` | 미장 백필 snapshot/backup/journal |
-| `candle-store/equity/_us_update.json` | 미장 hot/cold 증분 durable cursor |
-| `candle-store/index/{krx,us}/{timeframe}/{target}.csv` | Core가 쓰고 Lean/TA/context가 읽는 benchmark 정본 |
+| `candle-store/equity/_us_update.json` | 미장 수집 대상 기반 증분 durable cursor |
+| `candle-store/index/{krx,us}/{timeframe}/{target}.csv` | Core가 쓰고 Lean이 읽는 benchmark 정본 |
 | `shared/market-calendar/provider-cache/` | Gateway가 날짜별 claim으로 남기는 KIS/LS와 Finnhub 명시 휴장 proof cache. Finnhub 실패 snapshot은 공개하지 않음 미장 `<provider>/<date>.json` 은 현재 증거 포인터이고, CAL-0e 재조회는 최근 14개 달력 날짜 중 최초 시도가 있고 원장이 아직 확정되지 않았으며 공급자 기록이 전송·5xx 실패이거나 짝 없는 유효 0행인 날짜만(요일 필터 없음) 두 공급자를 같은 `requery_round` 로 다시 보내며 이력을 `<provider>/attempts/<date>/NN.claim.json`·`NN.json`(01 = 최초 ET 20:10)에 append-only 로 보존한다. 휴장 확정은 같은 회차의 유효 0행 두 건일 때만 |
 | `shared/market-calendar/provider-raw/` | content-addressed 달력 원문. Finnhub token은 request identity와 raw에 기록하지 않음 |
 | `shared/market-calendar/provider-status/` | 공급자별 최신 refresh 성공/실패 상태. 검증된 last-good과 분리 |
@@ -108,64 +102,46 @@ data/
 | `core-engine/candle-ingestion/series-date-ledger.json` | 최근 31일 `(asset,market,venue,symbol,timeframe,trading_date)` 수집 상태 원장 |
 | `shared/data-integrity/reconcile-failures/` | reconcile 상한·schema 실패와 마지막 정상본 보존 여부 |
 | `operations/repair-ledger/ls-request-ledger.jsonl` | LS coordinator append-only 전송 원장 |
-| `operations/repair-ledger/ls-order-dedupe-journal.jsonl` | LS 주문 비소멸 dedupe 원장 |
-| `operations/repair-ledger/ls-egress-firewall.state.json` | 현 boot·180초 신선도·kernel exact set 검증을 묶는 coordinator fail-closed 상태 |
+| `operations/repair-ledger/mtd-backtest-ls-egress-firewall.state.json` | 현 boot·180초 신선도·kernel exact set 검증을 묶는 coordinator fail-closed 상태 |
 | `api-gateway/kis-runtime-tokens/api-gateway-prod.json` | Gateway KIS 재기동 cache |
-| `core-engine/kis-runtime-tokens/core-engine-prod.json` | Core KIS 재기동 cache |
 | `backtester/workspace/lean/` | Lean job 상태·프로젝트·결과 |
 
-KIS runtime token 파일은 앱별 0700 디렉터리 안의 0600 원자 파일이다. 앱 키 지문과 만료
-여유가 맞는 토큰만 복구하고 비밀 원문은 기록하지 않는다. Python helper의
-`KIS_TOKEN_DIR=data/backtester/kis-tokens` 형식과도 공유하지 않는다.
+Gateway KIS runtime token은 0700 디렉터리 안의 0600 원자 파일이다. 앱 키 지문·만료 여유가 맞는 토큰만 복구하고 비밀 원문은 기록하지 않는다. core에 주문 키를 주입하지 않는다. backtester의 독립 helper token 경로와도 공유하지 않는다.
 
-## 서비스 책임
+## 서비스 책임과 시간 계약
 
-- API Gateway는 브라우저 REST 진입점, 명시적 broker 실행 경계, 공유 catalog/strategy와
-  Gateway 전용 상태를 조합한다.
-- Core Engine은 candle/investor-flow 단일 writer이며 auto-trading 상태를 자기 root에 둔다.
-- Core Engine은 benchmark index도 `candle-store/index` exact RW overlay에만 쓴다.
-- API Gateway는 달력 공급자 캐시만 쓰고 Core Engine은 시장 달력 원장과 시리즈 날짜
-  원장을 쓴다. 최근 31일 기동 reconcile은 read-only store scan이며 파일·바이트·항목·
-  시간 상한을 넘으면 부분본 대신 마지막 정상 원장을 보존한다.
-- N1 증분 수집은 확정되는 주기만 예약한다. 국장은 D와 실제 W/M/Y 마감 경계만,
-  NXT는 최신 로스터와 현행 KR master의 교집합만 대상으로 삼아 과거 NXT 로스터에는
-  있으나 현행 master에도 남은 편출 394종의 분봉 394+D 394 호출을 제거한다. 미장은 같은
-  확정 거래일의 성공 런을 주말에 반복하지 않고 hot 25종 g3203을 넓은 요청 하한은
-  유지한 채 대상 거래일 경계에서 멈춘다(실측 190→66콜, 주간 1,000콜). 지수 증분은
-  국장 120→4, 미장 42→2 호출을 목표로 항상 최신 페이지에서 시작해 canonical
-  `store_to`와 정확히 만났을 때만 끝낸다. g3204의 완결된 단일 D행이 거래량 0을
-  증명한 경우만 뒤 g3203을 `no_trade_proved_by_daily`로 생략한다.
-- E 절감치는 거래일 E-1 21,366콜과 E-2 분봉 394+D 394, 주말 하루 E-3
-  27,166콜로 분리한다. 평일 약 22,154와 주말 약 27,166은 동시에 발생하지 않으므로
-  “하루 5만 콜” 합산은 기각한다. LS coordinator의 TR별 rate bucket 때문에 t8452
-  절감량을 g3203 처리 예산으로 전용하지 않는다. E 완료 뒤 background lane은
-  KST 04:00 포함~09:00 제외의 5시간이며 F cohort 90% 게이트가 그 예산을 별도 검증한다.
-- Lean backtester는 공유 candle/catalog/index를 RO로 읽고 생성물은 전부 backtester root에 쓴다.
-- TradingAgents는 가격·기술지표·outcome resolver에서 equity/index store를 RO로 읽는다.
-  fundamentals/news의 yfinance는 OHLCV가 아닌 E3 명시 예외다.
-- context-service는 KR 기술지표·KOSPI/KOSDAQ linkage·SOX를 같은 RO store에서 읽는다.
-  P4a ingestion 대상이 아닌 ZQ curve만 exact yfinance 예외로 유지한다.
-- LS coordinator는 `data/operations/repair-ledger`의 유일한 live writer다.
-- LS egress refresh는 컨테이너 재생성 identity를 6회×2초 재시도한다. 실패해도 fresh ready
-  state와 kernel exact set이 함께 검증된 경우에만 원 상태를 그대로 보존하며 신선도 스탬프를
-  갱신하지 않는다. systemd는 5초 간격으로 최대 6회 재시도하고 180초 안에 성공 refresh가
-  없으면 coordinator가 계속 fail-closed한다.
-- LS market feed는 공유 catalog/watchlist를 읽고 Redis에 실시간 데이터를 발행한다.
-- NXT archiver는 자기 archive를 쓰고 equity store는 읽기 전용으로 본다.
+- API Gateway는 브라우저 HTTP 경계·운영자 인증과 한투 조회·달력 공급자 캐시를 담당한다. 공유 전략·파일 API는 백테스트 입력용이다.
+- Core는 candle/investor-flow·시장 달력·시리즈 날짜 원장의 단일 writer다. 최근 31일 기동 reconcile의 상한 초과는 마지막 정상 원장을 보존하며 부분본을 게시하지 않는다.
+- 국장 equity는 한투 원천이며 KRX 일봉 가격은 정규장 15:30, 거래량은 시간외·애프터 포함 하루 전체다. 확정·정기 갱신은 20:10 이후, NXT는 20:30 기본값을 따른다. W/M/Y는 닫힌 기간만 저장한다. KRX 지수는 별도 정산 시계다.
+- 미장 확정 D/W/M/Y는 정규 기준 공급자 봉, 분봉은 저장된 실제 관측 범위를 따른다. 미장 정기 갱신은 기본 ET 16:00(KST 05:00 EDT / 06:00 EST)에 시작한다. KST 04:00~09:00 제한은 없다. 백필·딥닝은 정기 갱신이 시작되면 레그 경계에서 양보하고 그 뒤 재개한다.
+- 대화형 차트·미장 지수, 정기 갱신, 시드·딥닝 순으로 LS 직렬 게이트를 나눈다. 국장 캔들은 한투이므로 LS 예산을 쓰지 않는다. 코어가 미장 전체 캠페인을 자가 시작·재개하며 호스트 keepalive/status 스크립트는 폐기됐다.
+- LEAN은 공유 캔들·catalog·index·휴지통을 RO로 읽고 생성물은 backtester root에 쓴다. Rust 백테스터도 같은 정본과 휴지통 가시성 판정을 따른다. 실행 중 브로커 동기 조회로 결손을 보충하지 않는다.
+- LS coordinator는 operations/repair-ledger의 live writer이며 조회 허용 TR만 실행한다. 주문 dedupe 원장·Redis bus·LS 실시간 feed는 현행 경로가 아니다.
+- LS egress refresh는 현 boot·exact policy와 180초 신선도를 검증한다. 실패 원 상태의 타임스탬프를 갱신해 정상으로 위장하지 않는다. 현재 상태 파일명은 Compose와 위 표를 따른다.
+- NXT archiver는 공개 원본·달력 증거와 로스터만 쓴다. equity 전체 RO 위의 nxt 루트 RW overlay는 `_roster.json` 교체용이며 1m/D/W/M/Y CSV 버킷은 RO다.
+
+## 수집 대상·재적재
+
+`shared/collection-targets/{kr,us}.json`은 코어 단일 기록자·원자 교체 계약이다. version·mode(all/list)·symbols·updated_at·이행 사유를 보존한다. 첫 이행은 두 시장 전체이고 미장은 D/W/M/Y·1m을 모두 포함한다. 수집 대상이 구성원의 유일 입력이다. 전체는 현재 마스터/매니페스트, 목록은 그 교집합이며 NXT는 로스터와 추가 교집합을 취한다. 제외 종목은 허용하지 않는다. WTS 파일·환경 종목·manifest active·종목 상한·분봉 코호트는 대상 결정에 쓰지 않는다.
+
+추가는 `register_added`의 새 요청, 빼기는 `target_removed` 은퇴다. 빼도 정본 데이터는 유지한다. 재추가는 새 요청으로 재개한다. 목록→전체 전환은 새로 포함된 종목을 `reseed-{kr,us}.json`에 기록하고 해당 백필 완료 키만 해제한 뒤 캠페인을 시작한다. 기존에도 대상이던 종목은 이 전환 때문에 초기화하지 않는다. 국장 부분 범위 백필은 그 런 범위의 키만 소비하고 나머지는 대기한다.
+
+정기·백필·딥닝·기간 완성·분봉이 이 대상 판정을 공유한다. 진행 중 캠페인 계획과 proof/분모는 동결하고 레그 직전 제외는 `target_removed`로 정산한다. 비대상·휴지통 종목은 공개 등록·결손 자동 승격·WAL Abort 재큐로도 재수집할 수 없다. 국장 투자자 수급은 전 종목 별도 수집이며 이 메뉴와 휴지통 범위 밖이다.
+
+## 휴지통·영구 삭제와 원장 예외
+
+`shared/candle-trash/{market}-{symbol}.json`은 시장·종목·대상 좌표·삭제/만료 시각·상태를 기록한다. 수집 대상 잠금 아래 삭제 가능 여부를 판정한다. 수집 대상·판정 미확인 종목은 삭제하지 못한다. 삭제 즉시 차트·Rust/LEAN·캐시·적재 상태·저장 데이터·기업 이벤트 재구성에서 숨긴다. 비대상/휴지통은 수집 결손으로 세지 않는다.
+
+7일 안 수동 복원 가능하며(복원만으로 수집 대상에 추가되지는 않는다), 대상 재추가·목록→전체 전환도 해당 휴지통을 자동 복원하고 사유를 남긴다. 수동 복원은 만료 뒤 거부하고 첫 정비 가능 시점에 영구 삭제한다. 자동 복원은 만료/삭제 완료 표식을 해제해 새 적재를 허용할 수 있으나 영구 삭제 원본을 복구하는 기능은 아니다. 진행 중 삭제는 복원 거부한다. 정지 파일이 있으면 삭제 정비를 보류하고, 정비 잠금·writer/inflight 및 해당 종목을 포함하는 미장 동결 캠페인을 확인한다. 정비 불가 시 `permanent_delete_pending`이다. 동결 계획 때문에 긴 시드가 끝날 때까지 기다릴 수 있다.
+
+영구 삭제는 U30 period_reset의 retirement 모드를 쓴다. 디스크 정본 경로 ∪ 원장 좌표를 대상으로 **Intent → Copied → Deleted → Settled** 순으로 정산한다. 원본 CSV/WAL·manifest 백업 번들은 정본 밖 `data/kis-reimport/period-reset/`에 보존하며 정본 삭제·publish_commit 뒤 원장 dates·영수증·WAL·완료 키·관련 checkpoint/작업을 정리한다. 재수집은 하지 않는다. **원장 정체성 항목과 불변 증거를 통째로 지우는 기능이 아니다.** append-only 관측 이력을 보존하되 승인된 영구 삭제는 날짜 집합을 비우고 세대를 게시하는 예외다. 백업 번들 자동 폐기는 이 UI의 범위가 아니다.
+
+기동 복구는 **기존 period_reset 영수증 → 휴지통 deleting 정산 → WAL 재생**이다. 정지 파일은 은퇴 정산을 보류하지만 일반 reset 복구는 수행한다. 실패 원문·미정산 영수증을 보존하고 startup write admission 성공을 확인하기 전 정상 수집으로 판정하지 않는다. 구체적인 drain·기동 소요·출고 확인은 [배포 런북](../deployment-runbook.md)을 따른다.
 
 ```text
-승인된 ingestion/backfill ──> Core Engine(writer) ──> candle-store
-                                                   ├─> core/desk + watch-bot
-                                                   ├─> API + LEAN
-                                                   ├─> TradingAgents/outcome
-                                                   └─> context-service
-consumer range miss ──> E1 typed store-miss ──> durable new (자동 broker dispatch 없음)
+대상 설정 → 승인된 수집 → Core writer → candle-store → Rust / LEAN / 조회 API
+비대상·휴지통 → 적재 거부 + 사유
+7일 만료 → 정비 가능 대기 → retirement 정산 → 삭제 세대 게시
 ```
 
-이 분해의 결론은 writer 소유권을 host 디렉터리와 container view 모두에서 보이게 하는 것이다.
-앱마다 별도 root를 두면서 필요 sub-mount만 겹치므로 임의의 전면 `DataRoot` 추상화는 하지 않았다.
-
-시작 스크립트도 mount mode를 넘지 않는다. TradingAgents는 RO `toss-exports`를 제외한
-`reports/cache/memory/state` 네 child만 재귀 ownership 조정하고, API/core 공용 entrypoint는
-각 서비스의 RW `backtester/shared` exact mount만 초기화한다. `/app/data` 전체 재귀 chown과
-legacy 내부 경로 fallback은 허용하지 않는다.
+— Codx (BT-P4)
