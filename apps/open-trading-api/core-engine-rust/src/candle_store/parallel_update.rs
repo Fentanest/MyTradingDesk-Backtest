@@ -473,7 +473,7 @@ pub(super) async fn run<E: UpdateExecutor>(
             stop = true;
             progress.stopped_because = "collectors_paused".into();
         }
-        if timing.window.is_some_and(|w| started.elapsed() >= w) {
+        if timing.window.is_some_and(|w| tokio::time::Instant::from_std(started).elapsed() >= w) {
             stop = true;
             progress.stopped_because = "window_exceeded".into();
         }
@@ -535,7 +535,7 @@ pub(super) async fn run<E: UpdateExecutor>(
                 pending.push_front(task);
                 break;
             }
-            if timing.window.is_some_and(|w| started.elapsed() >= w) {
+            if timing.window.is_some_and(|w| tokio::time::Instant::from_std(started).elapsed() >= w) {
                 pending.push_front(task);
                 break;
             }
@@ -637,7 +637,7 @@ fn wait_duration(timing: &UpdateTiming, started: std::time::Instant) -> std::tim
     let refresh = std::time::Duration::from_secs(1);
     timing
         .window
-        .map(|w| w.saturating_sub(started.elapsed()).min(refresh))
+        .map(|w| w.saturating_sub(tokio::time::Instant::from_std(started).elapsed()).min(refresh))
         .unwrap_or(refresh)
 }
 pub(super) fn in_worker() -> bool {

@@ -59,58 +59,36 @@ async fn mk2_fix1_coordinate_publications_do_not_rewrite_full_snapshot() {
 async fn mk2_fix1_fifo_waiters_prevent_campaign_reacquisition_and_cancel_cleanly() {
     let root = temp_data_root("mk2-fix1-fifo");
     let _cleanup = Cleanup(root.clone());
-    let (state, _, _, server) = provider(&root, 1).await;
+    let (state, _, _, server, _, _) = provider(&root, 1).await;
     let mut campaign: Vec<_> = (0..4)
         .map(|_| collection_gate::try_enter(&root, "D", 4, 4).unwrap())
         .collect();
-    let mut first = Box::pin(collection_gate::enter(
-        &state,
-        "D",
-        Some(Instant::now() + StdDuration::from_secs(2)),
-    ));
-    let mut second = Box::pin(collection_gate::enter(
-        &state,
-        "1m",
-        Some(Instant::now() + StdDuration::from_secs(2)),
-    ));
-    assert!(
-        tokio::time::timeout(StdDuration::from_millis(20), &mut first)
-            .await
-            .is_err()
-    );
-    assert!(
-        tokio::time::timeout(StdDuration::from_millis(20), &mut second)
-            .await
-            .is_err()
-    );
+    let mut first = Box::pin(collection_gate::enter(&state, "D", None));
+    let mut second = Box::pin(collection_gate::enter(&state, "1m", None));
+    // A poll reaches the actual capacity wait and registers its FIFO ticket.
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
     campaign.pop();
     assert!(
         collection_gate::try_enter(&root, "D", 1, 4).is_none(),
         "campaign must yield to the queued ingestion consumer"
     );
-    let one = tokio::time::timeout(StdDuration::from_millis(100), first)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        tokio::time::timeout(StdDuration::from_millis(10), &mut second)
-            .await
-            .is_err()
-    );
+    let one = first.await.unwrap();
+    assert!(futures::poll!(&mut second).is_pending());
     drop(one);
-    let two = tokio::time::timeout(StdDuration::from_millis(100), second)
-        .await
-        .unwrap()
-        .unwrap();
+    let two = second.await.unwrap();
     drop(two);
     drop(campaign);
     let held: Vec<_> = (0..4)
         .map(|_| collection_gate::try_enter(&root, "D", 4, 4).unwrap())
         .collect();
+    let mut cancelled = Box::pin(collection_gate::enter(&state, "D", None));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    drop(cancelled); // cancellation removes an already queued ticket
     assert!(collection_gate::enter(
         &state,
         "D",
-        Some(Instant::now() + StdDuration::from_millis(10))
+        Some(Instant::now() - StdDuration::from_millis(1))
     )
     .await
     .is_none());
@@ -190,7 +168,7 @@ impl UpdateExecutor for Exhausted {
         })
     }
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn mk2_fix1_transient_breaker_and_window_keep_existing_alert_contract() {
     for breaker in [true, false] {
         let root = temp_data_root("mk2-fix1-alerts");
