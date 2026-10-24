@@ -76,7 +76,7 @@ run_suite() {
 	engine)    (cd "$ROOT/apps/open-trading-api/core-engine-rust" && cargo test -q ) ;;
 	# LEAN chart epoch labels must be rendered in the market zone, never the
 	# host/container zone.  These tests cover KRX equity and per-symbol curves.
-	backtester) (cd "$ROOT" && .venv-tests/bin/python -m pytest -q \
+	backtester) (cd "$ROOT" && "${MTD_TEST_PYTHON:-$ROOT/.venv-tests/bin/python}" -m pytest -q \
 	    apps/open-trading-api/backtester/tests/test_lean_service_intraday_equity_curve.py \
 	    apps/open-trading-api/backtester/tests/test_lean_service_intraday_symbol_curve.py ) ;;
 	nxt-calendar) python3 -m unittest discover -s "$ROOT/scripts/tests" -p "test_nxt_calendar.py" ;;
