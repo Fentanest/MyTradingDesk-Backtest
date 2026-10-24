@@ -541,6 +541,7 @@ fn parse_row(line: &str) -> Option<Candle> {
 /// 스탬프를 흘려도 읽기에서 걷힌다).
 #[cfg(test)]
 pub fn read_candles(data_root: &str, period: &str, symbol: &str) -> Vec<Candle> {
+    if crate::candle_trash::is_trashed(data_root, crate::collection_targets::Market::Us, symbol).unwrap_or(true) { return vec![]; }
     read_range(data_root, period, symbol, None, None)
 }
 
@@ -562,6 +563,7 @@ pub fn read_range(
     from_ts: Option<i64>,
     to_ts: Option<i64>,
 ) -> Vec<Candle> {
+    if crate::candle_trash::is_trashed(data_root, crate::collection_targets::Market::Us, symbol).unwrap_or(true) { return vec![]; }
     use std::io::{BufRead, BufReader};
     let Some(symbol) = normalize_symbol(symbol) else {
         return vec![];
@@ -2199,6 +2201,8 @@ fn repair_completion_journal_tail(path: &Path) -> Result<()> {
 }
 
 fn write_completion_snapshot_unlocked(data_root: &str, progress: &UsProgress) -> Result<()> {
+    let mut progress = progress.clone();
+    scrub_retired_progress(data_root, &mut progress)?;
     let snapshot = CompletionSnapshot {
         schema_version: 1,
         completed: progress.completed.clone(),
@@ -2219,6 +2223,7 @@ fn write_completion_snapshot_unlocked(data_root: &str, progress: &UsProgress) ->
 }
 
 fn append_completion_event(data_root: &str, event: &CompletionJournalEvent) -> Result<()> {
+    crate::candle_trash::checkpoint_scope(|| {
     use std::io::Write;
     let _guard = COMPLETION_LEDGER_IO.lock().unwrap();
     let path = completion_journal_path(data_root);
@@ -2239,9 +2244,11 @@ fn append_completion_event(data_root: &str, event: &CompletionJournalEvent) -> R
     file.sync_data()
         .with_context(|| format!("sync completion journal {}", path.display()))?;
     Ok(())
+    })
 }
 
 fn maybe_compact_completion_ledger(data_root: &str, progress: &UsProgress) {
+    crate::candle_trash::checkpoint_scope(|| {
     let path = completion_journal_path(data_root);
     if std::fs::metadata(&path)
         .map(|meta| meta.len() < COMPLETION_JOURNAL_COMPACT_BYTES)
@@ -2254,9 +2261,11 @@ fn maybe_compact_completion_ledger(data_root: &str, progress: &UsProgress) {
         // 저널은 그대로 남아 있으므로 다음 로드에서도 완료 근거는 보존된다.
         tracing::error!("us completion journal compaction failed: {err}");
     }
+    })
 }
 
 fn load_progress(data_root: &str) -> UsProgress {
+    crate::candle_trash::checkpoint_scope(|| {
     // Admission precedes the completion mutex and stays alive through migration.
     // A status read still returns legacy facts when the store is read-only.
     let migration_permit = crate::series_ledger_store::runtime_write(data_root).ok();
@@ -2326,13 +2335,19 @@ fn load_progress(data_root: &str) -> UsProgress {
         }
     }
     progress
+    })
 }
 
 fn save_progress(data_root: &str, p: &UsProgress) {
+    crate::candle_trash::checkpoint_scope(|| {
+    let mut clean = p.clone();
+    if let Err(e) = scrub_retired_progress(data_root, &mut clean) { tracing::warn!("US checkpoint unavailable: {e}"); return; }
+    let p = &clean;
     // `completed`/`completions`는 serde skip으로 별도 원장에만 있고, 여기에는 수 KB
     // 실행 상태만 원자 교체된다.
     crate::backfill_util::save_progress_json(&progress_path(data_root), p);
     *PROGRESS.lock().unwrap() = Some(p.clone());
+    })
 }
 
 /// 현재 진행 상황(메모리 우선, 없으면 디스크 체크포인트).
@@ -2789,15 +2804,24 @@ async fn backfill_symbol_period(
     .await
 }
 
+#[cfg(test)]
 async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
+    let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return; };
+    run_backfill_admitted(state, opts, campaign).await;
+}
+async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, campaign: crate::candle_store::collection_gate::UsCampaign) {
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
             Ok(permit) => permit,
             Err(error) => {
+                if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy && TARGET_CAMPAIGN_ACTIVE.load(Ordering::SeqCst) {
+                    TARGET_CAMPAIGN_PENDING.store(true, Ordering::SeqCst);
+                }
                 tracing::warn!("candle writer admission pending: {error}");
                 return;
             }
         };
+    drop(_ledger_permit);
     write_bar_labeling_marker(&state.data_root);
     let (periods, dropped) = plan_backfill_periods(&opts.periods, opts.minute_days);
     if !dropped.is_empty() {
@@ -2881,6 +2905,7 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
         by_symbol.entry(symbol.symbol.clone()).or_insert(symbol);
     }
     let symbols: Vec<UsSymbol> = by_symbol.into_values().collect();
+    campaign.freeze(symbols.iter().map(|s| s.symbol.clone()));
     if has_minute && minute_scope.len() < symbols.len() {
         tracing::info!(
             "us candle backfill: immutable minute cohort {}종 / loop union {}종",
@@ -3020,6 +3045,7 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
                 continue;
             }
             yield_to_regular_update(&state.data_root, "backfill").await;
+            if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break 'outer; }
             // 레그 직전 판정(§3.3): 런 도중 빠진 종목은 부르지 않는다. 완료로 찍지 않는다 —
             // 다시 추가하면 같은 키·재개 커서로 이어 받는다.
             if us_leg_removed(&state.data_root, &sym.symbol).is_some() {
@@ -3232,9 +3258,10 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
 
 /// 백필 시작(백그라운드). 이미 도는 중이면 false.
 pub fn spawn_backfill(state: Arc<EngineState>, opts: BackfillOptions) -> bool {
+    let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return false; };
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_backfill");
-    crate::backfill_util::spawn_exclusive(&RUNNING, run_backfill(state, opts))
+    crate::backfill_util::spawn_exclusive(&RUNNING, run_backfill_admitted(state, opts, campaign))
 }
 
 /// NB2(PLAN-v0.3 §3.3): 미장 수집 대상이 「전체」면 코어가 D/W/M/Y·분봉 백필 캠페인을
@@ -3253,26 +3280,33 @@ pub fn start_target_campaign(state: Arc<EngineState>, trigger: &str) -> bool {
             return false;
         }
     }
+    let campaign = match crate::candle_store::collection_gate::us_campaign(&state.data_root, None) {
+        Ok(campaign) => campaign,
+        Err(_) => {
+            if !TARGET_CAMPAIGN_ACTIVE.load(Ordering::SeqCst) { TARGET_CAMPAIGN_PENDING.store(true, Ordering::SeqCst); }
+            return false;
+        }
+    };
     let opts = BackfillOptions {
         minute_days: 1,
         ..BackfillOptions::default()
     };
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_backfill");
+    let was_pending = TARGET_CAMPAIGN_PENDING.swap(false, Ordering::SeqCst);
     let started = crate::backfill_util::spawn_exclusive(&RUNNING, async move {
         TARGET_CAMPAIGN_ACTIVE.store(true, Ordering::SeqCst);
         let _active = ManualUpdateGuard(&TARGET_CAMPAIGN_ACTIVE);
-        run_backfill(state, opts).await;
+        run_backfill_admitted(state, opts, campaign).await;
     });
     // 결함1: 딥닝·수동 백필이 RUNNING 을 쥐고 있어 막혔으면 잃지 않고 대기로 남긴다
     // (같은 캠페인이 이미 돌고 있으면 기다릴 것이 없다).
-    TARGET_CAMPAIGN_PENDING.store(
-        !started && !TARGET_CAMPAIGN_ACTIVE.load(Ordering::SeqCst),
-        Ordering::SeqCst,
-    );
+    if !started && !TARGET_CAMPAIGN_ACTIVE.load(Ordering::SeqCst) {
+        TARGET_CAMPAIGN_PENDING.store(true, Ordering::SeqCst);
+    }
     if started {
         tracing::info!("us candle target campaign started ({trigger}): D/W/M/Y + minute, all targets");
-    } else if TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst) {
+    } else if !was_pending && TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst) {
         tracing::info!("us candle target campaign ({trigger}): 백필 잠금이 차 있어 대기 — 비면 30초 틱이 시작한다");
     }
     started
@@ -3291,15 +3325,13 @@ fn pending_collection_tick(state: &Arc<EngineState>) {
     if TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst) {
         start_target_campaign(state.clone(), "pending");
     }
-    if DEEPEN_PENDING.load(Ordering::SeqCst)
-        && spawn_deepen(
+    if DEEPEN_PENDING.load(Ordering::SeqCst) {
+        spawn_deepen(
             state.clone(),
             DEEPEN_PENDING_CALLS.load(Ordering::SeqCst),
             false,
             None,
-        )
-    {
-        DEEPEN_PENDING.store(false, Ordering::SeqCst);
+        );
     }
 }
 
@@ -4105,10 +4137,15 @@ pub(crate) fn recover_manual_retry(
 }
 
 fn save_update_state(data_root: &str, st: &UsUpdateState) {
+    crate::candle_trash::checkpoint_scope(|| {
+    let mut clean = st.clone();
+    if let Err(e) = scrub_retired_update(data_root, &mut clean) { tracing::warn!("US checkpoint unavailable: {e}"); return; }
+    let st = &clean;
     if st.load_error.is_some() {
         return;
     }
     crate::backfill_util::save_progress_json(&native_update_path(data_root, st.period_only), st);
+    })
 }
 
 const DAILY_RETRY_ET_SLOTS: [(u32, u32); 7] = [
@@ -4268,8 +4305,8 @@ async fn run_update_at(state: Arc<EngineState>, max_calls: u32, now: chrono::Dat
         };
     let started = now + chrono::Duration::from_std(admission_started.elapsed()).unwrap_or_default();
     DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
-    run_daily_update(state.clone(), max_calls, started).await;
     drop(permit);
+    run_daily_update(state.clone(), max_calls, started).await;
     run_period_after_daily(&state, max_calls).await;
 }
 
@@ -4752,6 +4789,7 @@ fn retry_due_at(raw: &str, now: i64) -> bool {
 async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     let _regular = regular_update_mark(&state.data_root);
     let _observation = update_metrics::DailyRetryObservation::start();
+    let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return; };
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
             Ok(permit) => permit,
@@ -4760,6 +4798,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 return;
             }
         };
+    drop(_ledger_permit);
     let Ok(mut st) = checked_update_state(&state.data_root, false) else {
         return;
     };
@@ -4770,6 +4809,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
         .filter(|entry| retry_due_at(&entry.retry_at, now))
         .cloned()
         .collect();
+    campaign.freeze(due.iter().map(|s| s.symbol.clone()));
     if due.is_empty() {
         return;
     }
@@ -4983,6 +5023,9 @@ pub(crate) async fn manual_retry_one_at(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
     let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
+    // Manual retry is bounded (27 calls + signed window). Keep its initial and
+    // final native checkpoint writes inside physical admission as well.
+    let _retirement_guard = crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?;
     let _regular = regular_update_mark(&state.data_root);
     let fresh = crate::ingestion_coordinates::resolve_current_retry(
         &state.data_root,
@@ -5445,6 +5488,8 @@ async fn run_deepen(
     max_calls: u32,
     reset_probe: bool,
     probe_symbols: Option<usize>,
+    campaign: crate::candle_store::collection_gate::UsCampaign,
+    automatic: bool,
 ) {
     DEEPEN_ACTIVE.store(true, Ordering::SeqCst);
     let _active = ManualUpdateGuard(&DEEPEN_ACTIVE);
@@ -5452,10 +5497,14 @@ async fn run_deepen(
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
             Ok(permit) => permit,
             Err(error) => {
+                if automatic && error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy {
+                    DEEPEN_PENDING.store(true, Ordering::SeqCst);
+                }
                 tracing::warn!("candle writer admission pending: {error}");
                 return;
             }
         };
+    drop(_ledger_permit);
     let mut progress_before = load_progress(&state.data_root);
     if reset_probe {
         // **되돌릴 수 있는 판정.** 한 번의 오판이 손으로 JSON 을 고쳐야만 풀리는
@@ -5518,6 +5567,7 @@ async fn run_deepen(
         }
     };
     let symbols = limit_deepen_probe_symbols(cohort, probe_symbols);
+    campaign.freeze(symbols.iter().map(|s| s.symbol.clone()));
     if let Some(limit) = probe_symbols {
         tracing::warn!(
             "us candle deepen: 수동 P5 probe 범위 {}종(요청 상한 {limit}) — 상시 스케줄러 범위에는 영향 없음",
@@ -5558,6 +5608,7 @@ async fn run_deepen(
                 continue; // 시드 없음
             }
             yield_to_regular_update(&state.data_root, "deepen").await;
+            if crate::candle_store::collection_gate::paused(&state.data_root) { progress.stopped_because="collectors_paused".into(); break; }
             if us_leg_removed(&state.data_root, &sym.symbol).is_some() {
                 continue; // 레그 직전 판정(§3.3): 런 도중 빠진 종목
             }
@@ -5662,18 +5713,32 @@ pub fn spawn_deepen(
     reset_probe: bool,
     probe_symbols: Option<usize>,
 ) -> bool {
+    let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return false; };
+    let automatic = DEEPEN_PENDING.swap(false, Ordering::SeqCst);
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "us_deepen");
     let started = crate::backfill_util::spawn_exclusive(
         &RUNNING,
-        run_deepen(state, max_calls, reset_probe, probe_symbols),
+        run_deepen(state, max_calls, reset_probe, probe_symbols, campaign, automatic),
     );
-    if !started {
+    if !started && automatic { DEEPEN_PENDING.store(true, Ordering::SeqCst); }
+    static DEEPEN_WAITING: AtomicBool = AtomicBool::new(false);
+    let was_waiting = DEEPEN_WAITING.swap(!started, Ordering::SeqCst);
+    if !started && !was_waiting {
         tracing::warn!(
             "us candle deepen: 백필 또는 직전 딥닝이 아직 도는 중 — 이번 트리거는 건너뛴다"
         );
     }
     started
+}
+
+// The first scheduled trigger owns pending state before spawning, just like
+// the retry tick. A concurrent maintenance rejection cannot consume its event.
+fn schedule_deepen(state: Arc<EngineState>, max_calls: u32) -> bool {
+    if DEEPEN_ACTIVE.load(Ordering::SeqCst) { return false; }
+    DEEPEN_PENDING_CALLS.store(max_calls, Ordering::SeqCst);
+    DEEPEN_PENDING.store(true, Ordering::SeqCst);
+    spawn_deepen(state, max_calls, false, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -5754,12 +5819,7 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(dh, dm)).await;
                 // 정기 갱신이 돌고 있어도 시작한다 — 딥닝은 레그 경계마다 갱신에 양보한다
                 // (NB1, [`yield_to_regular_update`]). 백필 잠금에 막히면 대기로 남긴다(결함1).
-                if !spawn_deepen(state.clone(), deepen_calls, false, None)
-                    && !DEEPEN_ACTIVE.load(Ordering::SeqCst)
-                {
-                    DEEPEN_PENDING_CALLS.store(deepen_calls, Ordering::SeqCst);
-                    DEEPEN_PENDING.store(true, Ordering::SeqCst);
-                }
+                schedule_deepen(state.clone(), deepen_calls);
             }
         });
         tracing::info!(
@@ -6588,6 +6648,24 @@ mod tests {
         while RUNNING.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
+        // C4 maintenance admission must fail before a successful spawn can
+        // consume the trigger; the existing pending tick retries after release.
+        let maintenance=crate::candle_store::collection_gate::maintenance(&root).unwrap();
+        assert!(!start_target_campaign(state.clone(), "maintenance_busy"));
+        assert!(TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst));
+        assert!(!spawn_deepen(state.clone(), 1, false, None));
+        drop(maintenance);
+        pending_collection_tick(&state);
+        assert!(!TARGET_CAMPAIGN_PENDING.load(Ordering::SeqCst));
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        let maintenance=crate::candle_store::collection_gate::maintenance(&root).unwrap();
+        DEEPEN_PENDING.store(false, Ordering::SeqCst);
+        assert!(!schedule_deepen(state.clone(), 1)); // first scheduled trigger
+        assert!(DEEPEN_PENDING.load(Ordering::SeqCst));
+        drop(maintenance);
+        pending_collection_tick(&state);
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        assert!(!DEEPEN_PENDING.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -8456,3 +8534,69 @@ mod backfill_all_tests {
 #[cfg(test)]
 #[path = "us_candle_store/cal0j_tests.rs"]
 mod cal0j_tests;
+
+// All snapshot writers remove retired symbols, including stale in-memory copies
+// owned by a disjoint active run. No canonical data is read or reconstructed here.
+fn scrub_retired_progress(root: &str, p: &mut UsProgress) -> Result<()> {
+    let retired = crate::candle_trash::retired_symbols(root, &p.started_at)?;
+    let keep = |key: &str| !key.split(':').any(|part| retired.contains(part));
+    p.completed.retain(|k| keep(k)); p.completions.retain(|k,_| keep(k));
+    p.truncated.retain(|k,_| keep(k)); p.resume_edate.retain(|k,_| keep(k));
+    p.runaway_hits.retain(|k,_| keep(k)); p.transient_streak.retain(|k,_| keep(k));
+    p.minute_oldest.retain(|k,_| keep(k)); p.deepen_bottomed.retain(|k,_| keep(k));
+    p.deepen_partial_day.retain(|k| keep(k)); p.deepen_edate_ignored.retain(|k,_| keep(k));
+    if !keep(&p.current) { p.current.clear(); }
+    Ok(())
+}
+fn scrub_retired_update(root: &str, st: &mut UsUpdateState) -> Result<()> {
+    let retired = crate::candle_trash::retired_symbols(root, &st.started_at)?;
+    let keep = |key: &str| !key.split(':').any(|part| retired.contains(part));
+    st.isolated.retain(|_,i| !retired.contains(&i.leg.symbol.symbol));
+    if st.inflight.as_ref().is_some_and(|i| retired.contains(&i.leg.symbol.symbol)) { st.inflight = None; }
+    st.period_exhausted.retain(|k,_| keep(k));
+    st.journal.settled.retain(|k,_| keep(k)); st.daily_retries.retain(|r| !retired.contains(&r.symbol));
+    st.failed_cold.retain(|k| keep(k)); st.failed_legs.retain(|k| keep(k)); st.daily_no_trade_skips.retain(|k| keep(k));
+    st.regular_zero_rechecks.retain(|k| keep(k)); if !keep(&st.current) { st.current.clear(); }
+    if !retired.is_empty() && !st.frozen_work_ref.is_empty() {
+        let (mut plan, mut legs):(UpdatePlan,Vec<UpdateLeg>)=crate::candle_due::thaw_work(root,&st.frozen_work_ref)?;
+        let before=legs.len(); legs.retain(|l| !retired.contains(&l.symbol.symbol));
+        if before != legs.len() {
+            plan.hot.retain(|s|!retired.contains(&s.symbol)); plan.retry.retain(|s|!retired.contains(&s.symbol));
+            plan.cold.retain(|s|!retired.contains(&s.symbol)); plan.boundary_cold.retain(|s|!retired.contains(&s.symbol));
+            st.frozen_work_ref=crate::candle_due::freeze_work(root,&(&plan,&legs))?;
+            if let Some(d)=&mut st.denominator { d.coordinates_count=legs.len(); d.coordinates_hash=crate::calendar_contract::hash(&serde_json::to_vec(&legs)?); }
+            st.next_leg=0; parallel_update::project(st,&legs); st.legs_total=legs.len();
+            st.frozen_plan=Some(plan); st.frozen_legs=legs;
+        }
+    }
+    Ok(())
+}
+pub(crate) fn retire_coordinate(root: &str, coordinate: &str) -> Result<()> {
+    crate::candle_trash::validate_coordinate(coordinate)?;
+    let symbol = coordinate.split('/').nth(3).unwrap().trim_end_matches(".csv");
+    if progress_path(root).try_exists()? { let _:UsProgress=serde_json::from_slice(&std::fs::read(progress_path(root))?)?; }
+    if completion_snapshot_path(root).try_exists()? { read_completion_snapshot(&completion_snapshot_path(root))?; }
+    if completion_journal_path(root).try_exists()? { replay_completion_journal(&completion_journal_path(root),&mut CompletionSnapshot::default())?; }
+    let mut progress = load_progress(root); scrub_retired_progress(root, &mut progress)?;
+    {
+        let _io = COMPLETION_LEDGER_IO.lock().unwrap();
+        write_completion_snapshot_unlocked(root,&progress)?;
+        // The fallback snapshot must not resurrect the removed keys either.
+        std::fs::copy(completion_snapshot_path(root), completion_snapshot_backup_path(root))?;
+        std::fs::File::open(completion_snapshot_backup_path(root))?.sync_all()?;
+    }
+    // A retired symbol cannot stay in a future frozen minute seed reference.
+    if let Some(reference) = progress.minute_cohort_manifest_ref.as_deref() {
+        let catalog = read_universe_manifest(root)?;
+        if minute_cohort::resolve(root,reference,&catalog)?.iter().any(|s| s.symbol==symbol) { progress.minute_cohort_manifest_ref=None; }
+    }
+    save_progress(root,&progress);
+    for periods in [false,true] {
+        if !native_update_path(root,periods).try_exists()? { continue; }
+        let mut st = checked_update_state(root,periods)?;
+        scrub_retired_update(root,&mut st)?;
+        parallel_update::retire_journals(root,&st,symbol)?;
+        crate::backfill_util::write_atomic(&native_update_path(root,periods),&serde_json::to_string(&st)?)?;
+    }
+    Ok(())
+}

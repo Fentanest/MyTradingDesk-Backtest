@@ -53,7 +53,7 @@ fn u30_followup_intent_snapshot_reads_only_its_metadata_page() {
     let wal = crate::candle_wal::wal_path(&root, C);
     let r = Reset { execution_id: "snapshot-scope".into(), coordinate: C.into(),
         old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
-        stage: Stage::Intent, receiving: true };
+        stage: Stage::Intent, retirement: false, receiving: true };
     save(&root, &r).unwrap();
     let error = reset_steps(&root, &r.execution_id, &[C.into()], |stage| {
         if stage == "intent" { READ_TRACE.with(|reads| reads.borrow_mut().clear()); }
@@ -85,7 +85,7 @@ fn u30_followup_real_v2_snapshot_retries_only_transient_busy() {
     let wal = crate::candle_wal::wal_path(&root, C);
     let mut r = Reset { execution_id: "bounded-busy".into(), coordinate: C.into(),
         old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
-        stage: Stage::Intent, receiving: true };
+        stage: Stage::Intent, retirement: false, receiving: true };
     save(&root, &r).unwrap();
     let maintenance = collection_gate::maintenance(&root).unwrap();
     maintenance.sync_scope(|| {
@@ -180,7 +180,7 @@ fn u30_runtime_v2_intent_snapshot_and_retry() {
     let r = Reset {
         execution_id: "v2-intent".into(), coordinate: C.into(),
         old_sha: hash(&canonical).unwrap(), wal_sha: hash(&wal).unwrap(),
-        stage: Stage::Intent, receiving: true,
+        stage: Stage::Intent, retirement: false, receiving: true,
     };
     save(&root, &r).unwrap();
     assert!(matches!(crate::series_ledger_store::runtime_write(&root).unwrap(), RuntimeWritePermit::New(_)));
@@ -221,7 +221,7 @@ fn u30_runtime_v2_foreign_parser_blocks_intent_without_deletion() {
     let before = (fs::read(&path).unwrap(), fs::read(&wal).unwrap());
     let mut r = Reset { execution_id: "foreign-parser".into(), coordinate: C.into(),
         old_sha: hash(&path).unwrap(), wal_sha: hash(&wal).unwrap(),
-        stage: Stage::Intent, receiving: true };
+        stage: Stage::Intent, retirement: false, receiving: true };
     save(&root, &r).unwrap();
     let maintenance = collection_gate::maintenance(&root).unwrap();
     maintenance.sync_scope(|| {
@@ -543,5 +543,25 @@ fn c3_reset_refuses_non_target_coordinate() {
     let refused = operator::ensure_recollection_supported(&root, C).unwrap_err();
     assert!(refused.to_string().contains("수집 대상 아님"), "{refused:#}");
     assert!(Path::new(&root).join(C).exists(), "원본 보존");
+    cleanup(&root);
+}
+
+#[test]
+fn c4_retirement_interrupted_delete_settles_before_wal_replay_keeps_identity() {
+    let (root,owner)=fixture();
+    let before=owner.try_read_view().unwrap().legacy_full().unwrap();
+    let identity=before.series.iter().find(|s|s.store_ref==C).unwrap().symbol.clone();
+    let maintenance=collection_gate::maintenance(&root).unwrap();
+    let result=maintenance.sync_scope(|| retire_steps(&root,"trash-interrupt",&[C.into()],None,|step| {
+        anyhow::ensure!(step!="after_delete","injected retirement interruption"); Ok(())
+    }));
+    assert!(result.is_err()); assert!(!Path::new(&root).join(C).exists()); drop(maintenance);
+    crate::candle_wal::recover_all(&root).unwrap();
+    assert!(!Path::new(&root).join(C).exists()); assert!(!crate::candle_wal::wal_path(&root,C).exists());
+    let after=owner.try_read_view().unwrap().legacy_full().unwrap();
+    let retained=after.series.iter().find(|s|s.store_ref==C).unwrap();
+    assert_eq!(retained.symbol,identity); assert!(retained.dates.is_empty());
+    assert!(read_reset(&root,C).unwrap().unwrap().retirement);
+    assert!(!receiving(&root,C).unwrap());
     cleanup(&root);
 }

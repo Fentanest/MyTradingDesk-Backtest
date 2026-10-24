@@ -79,3 +79,40 @@ func TestCollectionTargetsMutationsRequireOperatorChallenge(t *testing.T) {
 		t.Fatalf("wrong core requests: %q", seen)
 	}
 }
+
+func TestCandleTrashMutationUsesBoundOperatorChallenge(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var calls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/api/candle-trash/us" || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected forwarding: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"items":[]}`)
+	}))
+	defer core.Close()
+	app := fiber.New()
+	deps := &Deps{Operator: control, RustEngine: core.URL, DataRoot: t.TempDir()}
+	RegisterCollectionTargets(app.Group("/api/collection-targets"), deps)
+	RegisterSystemOps(app.Group("/api/system/ops", control.RequireOperator), deps)
+	for _, path := range []string{"/api/collection-targets/us/trash", "/api/collection-targets/us/trash/restore"} {
+		r, err := app.Test(httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"codes":["AAPL"]}`)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusUnauthorized || calls.Load() != 0 {
+			t.Fatalf("unauthenticated trash: %d", r.StatusCode)
+		}
+	}
+	binding := OperatorBinding{OperationClass: candleTrashDeleteClass, Scope: collectionTargetsValueScope(candleTrashDeleteClass, "us", "AAPL"), IdempotencyKey: "trash-delete-001"}
+	wrong, _ := operatorJSONRequest(t, app, http.MethodPost, "/api/collection-targets/us/trash", collectionTargetsBody{Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, binding, ""), Codes: []string{"MSFT"}}, "")
+	if wrong.StatusCode != http.StatusBadRequest || calls.Load() != 0 {
+		t.Fatal("trash challenge did not bind symbols")
+	}
+	r, _ := operatorJSONRequest(t, app, http.MethodPost, "/api/collection-targets/us/trash", collectionTargetsBody{Scope: binding.Scope, IdempotencyKey: binding.IdempotencyKey, ChallengeID: issueHTTPChallenge(t, app, binding, ""), Codes: []string{"AAPL"}}, "")
+	if r.StatusCode != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("trash mutation status=%d calls=%d", r.StatusCode, calls.Load())
+	}
+}

@@ -3204,7 +3204,7 @@ pub(crate) fn reset_period_coordinate(
     coordinate: &str,
     permit: &crate::series_ledger_store::LegacyWritePermit,
 ) -> Result<()> {
-    crate::candle_store::period_reset::validate_coordinate(coordinate)?;
+    crate::candle_store::period_reset::validate_settlement_coordinate(coordinate)?;
     permit.check_coordinate(Path::new(root), coordinate)?;
     let _writer = SERIES_WRITE_LOCK.lock().map_err(|_| anyhow!("series ledger lock poisoned"))?;
     let path = series_ledger_path(Path::new(root));

@@ -629,7 +629,7 @@ mod tests {
             let c = format!("candle-store/krx/W/{i:06}.csv");
             a.coordinates.insert(c.clone(), Some("a".repeat(64)));
             let r = Reset { execution_id: a.run_id.clone(), coordinate: c, old_sha: Some("a".repeat(64)), wal_sha: Some("b".repeat(64)),
-                stage: if i < 101 { Stage::Deleted } else { Stage::Settled }, receiving: false };
+                stage: if i < 101 { Stage::Deleted } else { Stage::Settled }, retirement: false, receiving: false };
             fs::write(receipt_path(&root, &r.coordinate), serde_json::to_vec(&r).unwrap()).unwrap();
         }
         write(&run(&root, &a.run_id).join("artifact.json"), &a).unwrap();

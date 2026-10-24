@@ -441,6 +441,7 @@ pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Re
     let daily = checked_update_state(&state.data_root, false)?;
     let _permit =
         crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?;
+    drop(_permit);
     anyhow::ensure!(state.ls_auth.is_some(), "LS credentials absent");
     // Retire legacy collection entries once D has yielded. Corrupt legacy carry
     // data cannot block this independently frozen direct-provider campaign.

@@ -948,6 +948,9 @@ pub(crate) async fn candles_read(
     RawQuery(raw): RawQuery,
     Query(query): Query<CandlesReadQuery>,
 ) -> Response {
+    if let Err(reason) = crate::candle_trash::require_visible(&state.data_root, "equity_kr", &code) {
+        return (StatusCode::CONFLICT, Json(json!({"status":"not_collected", "reason":reason}))).into_response();
+    }
     match today::query(raw.as_deref()) {
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response(),
         Ok(Some(venue)) => {

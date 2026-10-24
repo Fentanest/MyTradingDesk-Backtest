@@ -64,6 +64,7 @@ def test_core_candle_startup_has_zero_wts_entries():
     assert re.findall(r'\.merge\(([^\n]+)', main) == [
         'us_session_authority::routes(state.data_root.clone()))',
         'collection_targets::routes(state.clone()))',
+        'candle_trash::routes(state.clone()))',
     ]
     assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/us_session_authority.rs")) == [
         "/api/overseas/session-authority"
@@ -73,6 +74,10 @@ def test_core_candle_startup_has_zero_wts_entries():
         "/api/collection-targets/:market", "/api/collection-targets/:market/progress",
         "/api/collection-targets/:market/mode",
         "/api/collection-targets/:market/symbols", "/api/collection-targets/:market/symbols/:code",
+    ]
+    # BT-C4: approved candle-only data/trash API; original WTS exclusions stay.
+    assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/candle_trash.rs")) == [
+        "/api/candle-data/:market", "/api/candle-trash/:market", "/api/candle-trash/:market/restore",
     ]
     for forbidden in ("state.watch_bot", "spawn_realtime_demand_export", "run_job_loop", "ws::ws_handler"):
         assert forbidden not in main

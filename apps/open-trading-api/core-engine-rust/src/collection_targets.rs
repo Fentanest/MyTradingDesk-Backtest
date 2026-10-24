@@ -195,12 +195,6 @@ pub(crate) fn not_collected_in_message(message: &str) -> Option<&str> {
         .map(|start| &message[start + "not_collected: ".len()..])
 }
 
-/// 휴지통 판정 — C4 가 휴지통 기록(`data/shared/candle-trash`)을 만들기 전까지는
-/// 휴지통이 없으므로 항상 `false` 다(자리만 두는 것이 아니라 「휴지통 없음」 동작).
-fn is_trashed(_data_root: &str, _market: Market, _code: &str) -> bool {
-    false
-}
-
 /// 한 종목 판정(정규화된 코드). 입구 판정과 실효 집합(C3)이 **같은 함수**를 쓴다 —
 /// 실효 집합 = 전체 모드면 마스터(미장 매니페스트) 전부, 목록 모드면 목록 ∩ 마스터,
 /// 국장 수집 제외 종목은 언제나 대상 밖, 휴지통은 뺀다.
@@ -211,6 +205,11 @@ fn judge(
     known: &KnownSymbols,
     code: &str,
 ) -> Admission {
+    match crate::candle_trash::is_trashed(data_root, market, code) {
+        Ok(true) => return Admission::Trashed,
+        Err(error) => return Admission::Unknown(error.to_string()),
+        Ok(false) => {}
+    }
     if market == Market::Kr && crate::candle_store::is_ingestion_excluded(code) {
         return Admission::NotTarget;
     }
@@ -220,14 +219,11 @@ fn judge(
     if !known.contains_key(code) {
         return Admission::NotTarget;
     }
-    if is_trashed(data_root, market, code) {
-        return Admission::Trashed;
-    }
     Admission::Admitted
 }
 
 /// 잠금을 쥔 쪽이 부르는 판정.
-fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
+pub(crate) fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
     let Some(code) = normalize_code(market, raw) else {
         return Admission::NotTarget;
     };
@@ -244,6 +240,14 @@ fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
         Err(other) => return Admission::Unknown(format!("{other:?}")),
     };
     judge(data_root, market, &doc, &known, &code)
+}
+
+/// Deletion eligibility ignores trash, and checks collection membership itself.
+pub(crate) fn target_locked(root: &str, market: Market, code: &str) -> Result<bool> {
+    let doc=load(root,market)?;
+    let known=known_symbols(root,market).map_err(|e| anyhow!("{e:?}"))?;
+    Ok(listed_or_all(&doc,code) && known.contains_key(code)
+        && !(market==Market::Kr && crate::candle_store::is_ingestion_excluded(code)))
 }
 
 /// 잠금을 잡고 판정만 돌려준다(요청을 만들지 않는 입구 — U10 재적재·U30 기간 초기화·
@@ -368,6 +372,7 @@ fn record_reseed_locked(data_root: &str, market: Market, next: &CollectionTarget
         return Ok(0);
     }
     let before = effective_codes(data_root, market, &load(data_root, market)?)?;
+    crate::candle_trash::restore_targets_locked(data_root, market, next, "mode_all")?;
     let after = effective_codes(data_root, market, next)?;
     let newly: BTreeSet<String> = after.difference(&before).cloned().collect();
     if newly.is_empty() {
@@ -435,11 +440,11 @@ pub(crate) fn leg_removed(data_root: &str, market: Market, code: &str) -> Option
     };
     let code = normalize_code(market, code)?;
     let removed = (doc.mode == Mode::List && !doc.symbols.iter().any(|row| row.code == code))
-        || is_trashed(data_root, market, &code);
+        || crate::candle_trash::is_trashed(data_root, market, &code).unwrap_or(true);
     removed.then(|| {
         format!(
             "collection_targets:{}",
-            hex::encode(Sha256::digest(&bytes))
+            hex::encode(Sha256::digest([bytes, crate::candle_trash::proof_bytes(data_root, market, &code)].concat()))
         )
     })
 }
@@ -610,7 +615,7 @@ fn normalize_kr_code(raw: &str) -> Option<String> {
     .then_some(code)
 }
 
-fn normalize_code(market: Market, raw: &str) -> Option<String> {
+pub(crate) fn normalize_code(market: Market, raw: &str) -> Option<String> {
     match market {
         Market::Kr => normalize_kr_code(raw),
         Market::Us => crate::us_candle_store::normalize_symbol(raw),
@@ -636,7 +641,7 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 
 /// 추가 검증 기준 — 국장 = KR 마스터 코드, 미장 = 매니페스트 종목 → 거래소.
 /// 읽을 수 없거나 비어 있으면 모름(503)이다.
-fn known_symbols(data_root: &str, market: Market) -> Result<KnownSymbols, TargetError> {
+pub(crate) fn known_symbols(data_root: &str, market: Market) -> Result<KnownSymbols, TargetError> {
     let path = match market {
         Market::Kr => Path::new(data_root).join("shared/catalog/kr/symbols.json"),
         Market::Us => crate::us_candle_store::manifest_path(data_root),
@@ -744,6 +749,7 @@ pub(crate) fn add_symbols(
         |doc| {
             let now = now_rfc3339();
             for (code, exchange) in wanted {
+                crate::candle_trash::restore_locked(data_root, market, &code, "target_added", true).map_err(unavailable)?;
                 if doc.symbols.iter().any(|row| row.code == code) {
                     already.push(code);
                     continue;

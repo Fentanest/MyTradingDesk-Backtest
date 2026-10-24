@@ -1175,6 +1175,7 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
 /// Run synchronously before constructing any task that can open candle readers
 /// or writers. One corrupt coordinate never stops unrelated recoveries.
 pub fn recover_all(root: &str) -> Result<()> {
+    crate::candle_trash::recover_started(root)?;
     crate::candle_store::period_reset::recover_all(root)?;
     recover_wals(root, None)
 }

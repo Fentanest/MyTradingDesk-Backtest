@@ -32,6 +32,8 @@ import (
 )
 
 const (
+	candleTrashDeleteClass       = "candle_trash_delete"
+	candleTrashRestoreClass      = "candle_trash_restore"
 	collectionTargetsModeClass   = "collection_targets_mode"
 	collectionTargetsAddClass    = "collection_targets_add"
 	collectionTargetsRemoveClass = "collection_targets_remove"
@@ -39,7 +41,7 @@ const (
 
 // collectionTargetOperationClass is consulted by validOperatorOperationClass.
 func collectionTargetOperationClass(value string) bool {
-	return oneOf(value, collectionTargetsModeClass, collectionTargetsAddClass, collectionTargetsRemoveClass)
+	return oneOf(value, collectionTargetsModeClass, collectionTargetsAddClass, collectionTargetsRemoveClass, candleTrashDeleteClass, candleTrashRestoreClass)
 }
 
 type collectionTargetsBody struct {
@@ -69,6 +71,22 @@ func RegisterCollectionTargets(g fiber.Router, d *Deps) {
 		}
 		return proxyToRust(c, d, fiber.MethodGet, "/api/collection-targets/"+market+"/progress")
 	})
+	g.Get("/:market/data", func(c *fiber.Ctx) error {
+		market, ok := collectionTargetsMarket(c)
+		if !ok {
+			return nil
+		}
+		return proxyToRust(c, d, fiber.MethodGet, "/api/candle-data/"+market)
+	})
+	g.Get("/:market/trash", func(c *fiber.Ctx) error {
+		market, ok := collectionTargetsMarket(c)
+		if !ok {
+			return nil
+		}
+		return proxyToRust(c, d, fiber.MethodGet, "/api/candle-trash/"+market)
+	})
+	g.Post("/:market/trash", control.RequireOperator, mutateCollectionTargets(d, candleTrashDeleteClass))
+	g.Post("/:market/trash/restore", control.RequireOperator, mutateCollectionTargets(d, candleTrashRestoreClass))
 	g.Put("/:market/mode", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsModeClass))
 	g.Post("/:market/symbols", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsAddClass))
 	g.Delete("/:market/symbols/:code", control.RequireOperator, mutateCollectionTargets(d, collectionTargetsRemoveClass))
@@ -110,7 +128,7 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 			expected = collectionTargetsValueScope(operationClass, market, mode)
 			path += "/mode"
 			upstream = fiber.Map{"mode": mode}
-		case collectionTargetsAddClass:
+		case collectionTargetsAddClass, candleTrashDeleteClass, candleTrashRestoreClass:
 			if len(body.Codes) == 0 {
 				return operatorError(c, fiber.StatusBadRequest, "invalid_targets_codes", "validation", "codes must not be empty", false)
 			}
@@ -124,6 +142,12 @@ func mutateCollectionTargets(d *Deps, operationClass string) fiber.Handler {
 			}
 			expected = collectionTargetsValueScope(operationClass, market, strings.Join(codes, ","))
 			path += "/symbols"
+			if operationClass == candleTrashDeleteClass || operationClass == candleTrashRestoreClass {
+				path = "/api/candle-trash/" + market
+				if operationClass == candleTrashRestoreClass {
+					path += "/restore"
+				}
+			}
 			upstream = fiber.Map{"codes": codes}
 		default:
 			code := strings.ToUpper(strings.TrimSpace(c.Params("code")))
@@ -164,7 +188,7 @@ func collectionTargetsMethod(operationClass string) string {
 	switch operationClass {
 	case collectionTargetsModeClass:
 		return http.MethodPut
-	case collectionTargetsAddClass:
+	case collectionTargetsAddClass, candleTrashDeleteClass, candleTrashRestoreClass:
 		return http.MethodPost
 	default:
 		return http.MethodDelete

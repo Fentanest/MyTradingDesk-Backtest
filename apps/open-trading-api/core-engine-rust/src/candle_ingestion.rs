@@ -1613,7 +1613,7 @@ fn new_request_id() -> String {
 /// U30 invalidates exactly one physical coordinate's queue/staging. Attempts
 /// remain audit history; old requests become non-resumable, never new work.
 pub(crate) fn reset_period_requests(root: &str, coordinate: &str) -> Result<()> {
-    crate::candle_store::period_reset::validate_coordinate(coordinate)?;
+    crate::candle_store::period_reset::validate_settlement_coordinate(coordinate)?;
     let path = Path::new(root).join("candle-ingestion/requests.json");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -1625,7 +1625,7 @@ pub(crate) fn reset_period_requests(root: &str, coordinate: &str) -> Result<()> 
     persist_locked(&path, &ledger)
 }
 fn retire_period_requests(root: &str, coordinate: &str, ledger: &mut Ledger) -> Result<()> {
-    crate::candle_store::period_reset::validate_coordinate(coordinate)?;
+    crate::candle_store::period_reset::validate_settlement_coordinate(coordinate)?;
     let key = crate::data_integrity_ledger::wal_ingestion_key(root, coordinate)?;
     for request in &mut ledger.requests {
         if request.key.asset != key.asset || request.key.market != key.market || request.key.timeframe != key.timeframe
@@ -1952,6 +1952,13 @@ pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value
         Ok(requests) => requests,
         Err(error) => return Json(json!({"error":error.to_string()})),
     };
+    let mut visible = Vec::new();
+    for request in requests {
+        match crate::candle_trash::observation_visible(&state.data_root, &json!({"key":request.key})) {
+            Ok(true)=>visible.push(request), Ok(false)=>{}, Err(_)=>return Json(json!({"status":"unavailable","reason":"collection visibility unavailable","total":null}))
+        }
+    }
+    let mut requests=visible;
     let mut coverage_by_request = BTreeMap::new();
     let mut coverage_rows_by_request = BTreeMap::new();
     for request in &mut requests {

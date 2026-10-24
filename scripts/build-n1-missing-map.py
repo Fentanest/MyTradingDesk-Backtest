@@ -22,11 +22,78 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "apps/open-trading-api/backtester"))
+from lean_backend.candle_trash import is_trashed
+
+
+def _collection_filter(root: Path):
+    """Current collection visibility, distinct from retained market evidence.
+
+    Unknown authority raises before output publication. Target/catalog documents
+    are read once per market, and one trash record is read once per symbol.
+    """
+    markets = {}
+    decisions = {}
+
+    def visible(row):
+        asset = str(row["asset"])
+        market = {"equity_kr": "kr", "equity_us": "us"}.get(asset)
+        if asset == "equity":
+            market = str(row["market"])
+        if market is None:
+            return True
+        if market not in {"kr", "us"}:
+            raise ValueError("collection visibility unavailable: equity market")
+        if not isinstance(row["symbol"], str) or not row["symbol"].strip():
+            raise ValueError("collection visibility unavailable: symbol")
+        symbol = row["symbol"].strip().upper()
+        key = (market, symbol)
+        if key in decisions:
+            return decisions[key]
+        if market not in markets:
+            targets = _load_json(root / "shared/collection-targets" / f"{market}.json")
+            catalog = _load_json(root / "shared/catalog" / market / "symbols.json")
+            if (not isinstance(targets, dict)
+                    or type(targets.get("version")) is not int
+                    or not 0 <= targets["version"] < 2**64
+                    or not isinstance(targets.get("updated_at"), str)
+                    or targets.get("migrated_from") is not None and not isinstance(targets["migrated_from"], str)
+                    or targets.get("mode") not in {"all", "list"}
+                    or not isinstance(targets.get("symbols"), list)
+                    or not isinstance(catalog, list) or not catalog):
+                raise ValueError("collection visibility unavailable: targets/catalog")
+            if any(not isinstance(row, dict)
+                   or not isinstance(row.get("added_at"), str)
+                   or row.get("exchange") is not None and not isinstance(row["exchange"], str)
+                   for row in targets["symbols"]):
+                raise ValueError("collection visibility unavailable: target symbol metadata")
+            catalog_key = "code" if market == "kr" else "symbol"
+            for rows, field in ((catalog, catalog_key), (targets["symbols"], "code")):
+                if any(not isinstance(row, dict) or not isinstance(row.get(field), str) or not row[field].strip() for row in rows):
+                    raise ValueError("collection visibility unavailable: symbol metadata")
+            required = ("code", "name", "market") if market == "kr" else ("symbol", "exchcd", "exchange")
+            if any(any(not isinstance(row.get(field), str) for field in required)
+                   or market == "us" and (type(row.get("active")) is not bool
+                       or not isinstance(row.get("source"), list)
+                       or any(not isinstance(value, str) for value in row["source"]))
+                   for row in catalog):
+                raise ValueError("collection visibility unavailable: catalog metadata")
+            known = {row[catalog_key].strip().upper() for row in catalog}
+            listed = {str(row["code"]).strip().upper() for row in targets["symbols"]}
+            markets[market] = targets["mode"], known, listed
+        mode, known, listed = markets[market]
+        trashed = is_trashed(root, market, symbol)
+        decisions[key] = not trashed and symbol in known and (mode == "all" or symbol in listed) and not (market == "kr" and symbol == "008500")
+        return decisions[key]
+
+    return visible
 
 MISSING_STATES = frozenset({"partial", "retry", "terminal"})
 RECOLLECTABLE_STATES = frozenset({"partial", "retry"})
@@ -36,6 +103,7 @@ ALL_STATES = frozenset({"complete", "no_trade", *MISSING_STATES})
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--series-ledger", type=Path)
+    parser.add_argument("--data-root", type=Path, help="collection targets/trash root; defaults to the series data root")
     parser.add_argument("--series-root", type=Path)
     parser.add_argument("--series-reader", type=Path)
     parser.add_argument("--scope", type=Path)
@@ -252,6 +320,8 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
     if args.output.resolve() == args.manifest.resolve():
         raise ValueError("output and manifest paths must differ")
 
+    collection_root = args.data_root or (args.series_ledger.parent.parent if args.series_ledger.parent.name == "candle-ingestion" else args.series_ledger.parent)
+    visible = _collection_filter(collection_root)
     market, market_meta = _market_index(args.market_ledger, args.max_market_bytes)
     nxt = _nxt_empty_stasis(args.nxt_roster, args.kr_master, args.nxt_d_dir)
     state_coordinates: Counter[str] = Counter()
@@ -286,6 +356,8 @@ def _build(args: argparse.Namespace) -> dict[str, Any]:
                     meta = record
                     continue
 
+                if not visible(record):
+                    continue
                 state = str(record["state"])
                 if state not in ALL_STATES:
                     raise ValueError(f"unknown series-date state: {state}")
@@ -464,6 +536,7 @@ def _build_scoped(args: argparse.Namespace) -> dict[str, Any]:
     if not 0 < args.max_coordinate_bytes <= 8 * 1024 * 1024:
         raise ValueError("coordinate byte cap must be within 8 MiB")
     root = args.series_root.resolve(strict=True)
+    visible = _collection_filter(args.data_root or root)
     reader = args.series_reader.resolve(strict=True)
     if not reader.is_file() or not os.access(reader, os.X_OK):
         raise ValueError("series reader must be an executable regular file")
@@ -613,6 +686,8 @@ def _build_scoped(args: argparse.Namespace) -> dict[str, Any]:
     header = snapshot["header"]
     for identity in ordered_keys:
         original = selected[identity]
+        if not visible(original):
+            continue
         date = current.get(identity)
         calendar = market.get((identity[1], identity[2], identity[5]))
         outside = not (str(header["window_start"]) <= identity[5] <= str(header["window_end"]))
@@ -681,8 +756,9 @@ def _build_scoped(args: argparse.Namespace) -> dict[str, Any]:
 
     _write_atomic(args.output, (_canonical_line(row) for row in output_rows))
     summary = {
-        "coordinates": len(coordinates),
-        "series": len(by_store),
+        "coordinates": len(output_rows),
+        "series": len({row["store_ref"] for row in output_rows}),
+        "excluded_coordinates": len(coordinates) - len(output_rows),
         "present": present,
         "absent": absent,
         "outside_window": outside_window,

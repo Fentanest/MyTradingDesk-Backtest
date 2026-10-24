@@ -435,6 +435,8 @@ impl HistoricalCandleCache {
         ),
         HistoricalCacheLoadError,
     > {
+        crate::candle_trash::require_visible(data_root, physical.asset.as_str(), &physical.symbol)
+            .map_err(HistoricalCacheLoadError::Source)?;
         let cache_key = HistoricalCacheKey {
             physical: physical.clone(),
             view: view.to_string(),
@@ -740,6 +742,8 @@ fn read_required_inner(
     verify_v2_codec: bool,
 ) -> Result<Vec<Candle>, HistoricalReadError> {
     let path = key.store_path(data_root)?;
+    crate::candle_trash::require_visible(data_root, key.asset.as_str(), &key.symbol)
+        .map_err(|reason| HistoricalReadError::InvalidStore { path:path.clone(), line:0, reason })?;
     if !crate::candle_wal::readable(&path) {
         return Err(HistoricalReadError::InvalidStore {
             path,

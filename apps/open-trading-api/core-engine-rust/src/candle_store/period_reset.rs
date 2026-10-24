@@ -22,6 +22,8 @@ struct Reset {
     wal_sha: Option<String>,
     stage: Stage,
     receiving: bool,
+    #[serde(default)]
+    retirement: bool,
 }
 fn directory(root: &str) -> PathBuf {
     Path::new(root).join("candle-ingestion/period-reset")
@@ -47,7 +49,7 @@ fn read_reset(root: &str, c: &str) -> Result<Option<Reset>> {
         Ok(bytes) => {
             let r: Reset = serde_json::from_slice(&bytes)?;
             anyhow::ensure!(r.coordinate == c, "reset coordinate mismatch");
-            validate_coordinate(c)?;
+            validate_receipt_coordinate(&r)?;
             validate_execution(&r.execution_id)?;
             Ok(Some(r))
         }
@@ -119,7 +121,7 @@ fn receipts(root: &str) -> Result<Vec<Reset>> {
         let path = entry?.path();
         if path.extension().is_some_and(|e| e == "json") {
             let r: Reset = serde_json::from_slice(&fs::read(&path)?)?;
-            validate_coordinate(&r.coordinate)?;
+            validate_receipt_coordinate(&r)?;
             validate_execution(&r.execution_id)?;
             anyhow::ensure!(
                 path == receipt_path(root, &r.coordinate),
@@ -269,6 +271,7 @@ pub(crate) fn reset_bound_steps_live(
                     wal_sha: hash(&crate::candle_wal::wal_path(root, &c))?,
                     stage: Stage::Intent,
                     receiving: true,
+                    retirement: false,
                 };
                 save(root, &r)?;
                 r
@@ -423,7 +426,11 @@ fn settle(
                 crate::series_ledger_store::writer::reset_period_coordinate(root, &r.coordinate, p)?
             }
         }
-        reset_checkpoints(root, &r.coordinate)?;
+        if r.retirement && r.coordinate.starts_with("candle-store/us/") {
+            crate::us_candle_store::retire_coordinate(root, &r.coordinate)?;
+        } else {
+            reset_checkpoints(root, &r.coordinate, r.retirement)?;
+        }
         if let Some(service) = service {
             service.retire_period_requests(&r.coordinate)?;
         } else {
@@ -469,7 +476,41 @@ pub(crate) fn recover_all(root: &str) -> Result<()> {
         Ok(())
     })
 }
-fn reset_checkpoints(root: &str, c: &str) -> Result<()> {
+fn validate_receipt_coordinate(r: &Reset) -> Result<()> {
+    if r.retirement { crate::candle_trash::validate_coordinate(&r.coordinate) } else { validate_coordinate(&r.coordinate) }
+}
+/// Internal settlement primitive. Public U30 input remains strictly domestic W/M/Y.
+pub(crate) fn validate_settlement_coordinate(c: &str) -> Result<()> {
+    validate_coordinate(c).or_else(|_| crate::candle_trash::validate_coordinate(c))
+}
+/// The caller owns retirement maintenance and TARGETS_LOCK. Unlike U30, retirement
+/// does not replay a pending WAL or request recollection before making its copy.
+pub(crate) fn retire(root: &str, execution_id: &str, coordinates: &[String], service: Option<&crate::candle_ingestion::CandleIngestionService>) -> Result<()> {
+    retire_steps(root, execution_id, coordinates, service, |_| Ok(()))
+}
+fn retire_steps(root: &str, execution_id: &str, coordinates: &[String], service: Option<&crate::candle_ingestion::CandleIngestionService>, mut step: impl FnMut(&str)->Result<()>) -> Result<()> {
+    validate_execution(execution_id)?;
+    for c in coordinates {
+        crate::candle_trash::validate_coordinate(c)?;
+        let permit = crate::series_ledger_store::runtime_write(root)?;
+        permit.check_coordinate(Path::new(root), c)?;
+        let path = Path::new(root).join(c);
+        let lock = crate::backfill_util::file_lock(&path);
+        let _guard = lock.try_lock().map_err(|_| anyhow!("retirement coordinate busy"))?;
+        let mut r = match read_reset(root,c)? {
+            Some(r) if r.execution_id == execution_id => { anyhow::ensure!(r.retirement,"retirement mode mismatch"); r },
+            prior => {
+                anyhow::ensure!(prior.is_none_or(|r| r.stage == Stage::Settled), "prior reset unsettled");
+                let r = Reset { execution_id:execution_id.into(), coordinate:c.clone(), old_sha:hash(&path)?,
+                    wal_sha:hash(&crate::candle_wal::wal_path(root,c))?, stage:Stage::Intent, receiving:false, retirement:true };
+                save(root,&r)?; r
+            }
+        };
+        settle(root,&mut r,&permit,service,&mut step)?;
+    }
+    Ok(())
+}
+fn reset_checkpoints(root: &str, c: &str, retirement: bool) -> Result<()> {
     let parts: Vec<_> = c.split('/').collect();
     if parts.len() != 4 {
         return Ok(());
@@ -501,6 +542,7 @@ fn reset_checkpoints(root: &str, c: &str) -> Result<()> {
             state.last_error_class = "period_reset_receiving".into();
             state.resolved_at = None;
         }
+        if retirement { progress.coordinates.retain(|_, s| !(s.venue == venue && s.symbol == symbol && s.timeframe == period)); }
         progress.period_exhausted.remove(&key);
         progress.failures.remove(&key);
         progress
@@ -526,6 +568,7 @@ fn reset_checkpoints(root: &str, c: &str) -> Result<()> {
         if progress.completed.remove(&key) {
             progress.done = progress.done.saturating_sub(1);
         }
+        progress.minute_settled.remove(&key);
         if progress.current == key {
             progress.current.clear();
         }

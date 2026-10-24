@@ -123,6 +123,21 @@ def test_missing_map_is_deterministic_and_keeps_terminal_out_of_recollection(
     for code in ("000001", "000002", "000003", "999999"):
         (daily / f"{code}.csv").touch()
 
+    # Current collection policy omits known non-target and trash coordinates,
+    # while the historical ledger itself remains unchanged.
+    targets = tmp_path / "shared/collection-targets/kr.json"
+    target_document = {"version": 1, "mode": "list", "updated_at": "2026-10-23T00:00:00Z", "symbols": [{"code": code, "added_at": "2026-10-23T00:00:00Z"} for code in ("000001", "000002", "000003", "000004", "000006")]}
+    _write(targets, target_document)
+    catalog_path = tmp_path / "shared/catalog/kr/symbols.json"
+    catalog_document = [{"code": f"00000{i}", "name": f"fixture {i}", "market": "KOSPI"} for i in range(1, 7)]
+    _write(catalog_path, catalog_document)
+    _write(tmp_path / "shared/candle-trash/kr-000006.json", {"market": "kr", "symbol": "000006", "state": "trashed"})
+    document = json.loads(series.read_text())
+    for code in ("000005", "000006"):
+        document["series"].append({**document["series"][2], "symbol": code, "store_ref": f"fixture/{code}.csv"})
+    _write(series, document)
+    ledger_before = series.read_bytes()
+
     command = [
         sys.executable,
         str(SCRIPT),
@@ -172,6 +187,26 @@ def test_missing_map_is_deterministic_and_keeps_terminal_out_of_recollection(
         "never_roster_and_current_master": 1,
         "not_in_current_master": 1,
     }
+
+    assert series.read_bytes() == ledger_before
+    assert not {"000005", "000006"} & {row["symbol"] for row in rows}
+    targets.write_text("{")
+    unknown = subprocess.run(command, check=False, capture_output=True, text=True)
+    assert unknown.returncode != 0
+    assert output.read_bytes() == first_output
+    assert manifest.read_bytes() == first_manifest
+    _write(targets, {"mode": "list", "symbols": []})
+    incomplete = subprocess.run(command, check=False, capture_output=True, text=True)
+    assert incomplete.returncode != 0
+    assert output.read_bytes() == first_output
+    assert manifest.read_bytes() == first_manifest
+    _write(targets, target_document)
+    _write(catalog_path, [{"code": "000001"}])
+    incomplete_catalog = subprocess.run(command, check=False, capture_output=True, text=True)
+    assert incomplete_catalog.returncode != 0
+    assert output.read_bytes() == first_output
+    assert manifest.read_bytes() == first_manifest
+    _write(catalog_path, catalog_document)
 
     # Matching empty IDs must never count as a bound calendar proof.
     market_document = json.loads(market.read_text(encoding="utf-8"))

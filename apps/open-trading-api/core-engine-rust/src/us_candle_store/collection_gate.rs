@@ -44,6 +44,7 @@ impl Ticket {
     pub(super) fn enter(&self, healthy: usize) -> Option<Slot> {
         let mut all = ACTIVE.lock().unwrap();
         let a = all.get_mut(&self.root).unwrap();
+        if crate::candle_store::collection_gate::paused(&self.root.to_string_lossy()) { return None; }
         if a.queue.front() != Some(&self.id)
             || a.total >= cap()
             || a.trs.get(self.tr).copied().unwrap_or(0) >= healthy.min(cap())

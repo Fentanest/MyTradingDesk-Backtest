@@ -436,6 +436,7 @@ pub(super) fn fresh(st: &UsUpdateState, leg: &UpdateLeg) -> Isolation {
     }
 }
 pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) -> Result<()> {
+    crate::candle_trash::checkpoint_scope(|| {
     let _timer = update_metrics::timer(update_metrics::Phase::Checkpoint);
     if let Some(result) = parallel_update::save(root, st, budget) {
         return result;
@@ -457,10 +458,12 @@ pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) ->
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
+    scrub_retired_update(root, st)?;
     let body = serde_json::to_string(st)?;
     crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
     update_metrics::checkpoint_write(body.len());
     Ok(())
+    })
 }
 #[derive(Debug, PartialEq)]
 pub(super) enum Disposition {
@@ -555,6 +558,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             }
             Err(error) => return Err(error.into()),
         };
+    drop(_ledger_permit); // Actual WAL/merge helpers own the physical write permit.
+
     let mut item = st
         .inflight
         .take()
@@ -1309,6 +1314,7 @@ async fn run_inner<E: Executor>(
     budget: &mut RunBudget,
     policy: &Policy,
 ) -> Result<()> {
+    let _campaign = crate::candle_store::collection_gate::us_campaign(root, Some(legs.iter().map(|l| l.symbol.symbol.clone()).collect()))?;
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(root).await {
             Ok(permit) => permit,
@@ -1318,6 +1324,7 @@ async fn run_inner<E: Executor>(
             }
             Err(error) => return Err(error.into()),
         };
+    drop(_ledger_permit);
     admit_regular_zero_scope(st, legs)?;
     // Upgrade the legacy single intent before fair carry retries can take it.
     // Parallel checkpoints keep every active coordinate in the keyed map.

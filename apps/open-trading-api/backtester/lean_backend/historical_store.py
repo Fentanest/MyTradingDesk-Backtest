@@ -81,6 +81,14 @@ def _safe_component(raw: str) -> str:
     return value
 
 
+def is_trashed(data_root: Path, market: str, symbol: str) -> bool:
+    from .candle_trash import is_trashed as predicate
+    try:
+        return predicate(data_root, market, symbol)
+    except ValueError as exc:
+        raise CandleStoreDataError(str(exc)) from exc
+
+
 def normalize_timeframe(raw: str) -> str:
     value = raw.strip()
     lowered = value.lower()
@@ -222,6 +230,8 @@ class HistoricalCandleStore:
         market = _safe_component(market)
         timeframe = _safe_component(timeframe)
         symbol = _safe_component(symbol)
+        if not index and is_trashed(self.root.parent, "us" if market == "us" else "kr", symbol):
+            raise CandleStoreRangeError(asset, market, symbol, timeframe, start_date, end_date, not_collected="휴지통")
         path = self.root
         if index:
             path = path / "index"
