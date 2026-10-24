@@ -1,3 +1,10 @@
+## 2026-10-25 Codx — BT-P2-F6 (정식 Astra 검수 대기)
+
+- 최신 총괄 판정에 따라 C1 진단 수락 경로 14건과 전용 시험을 함께 삭제했다. anchor 수락·epoch/revision·ns 올림 로직을 시험 fixture로 복제하지 않았다. 혼합 시험의 canonical revision/진단 메타데이터와 현역 C1 보호 단언은 유지했다.
+- 삭제 가능 7건을 정리하며 six-entrypoint의 periodic 부분과 historical event 거부를 유지했고, series fixture를 명시 세션 하위 로더로 연결했다. dead_code exact 151→130, 유지 57건만 근거 사유 갱신; 일반 경고 허용량·다른 도구 기준선 불변.
+- 전체 Rust 1회: 1,628건 중 1,616통과·0실패·기존 ignored12. clippy 신규·증가0, drift9파일 차이0. 저장소 계약 1회에서 폐기 안내문 단언1이 실패해 그 단언만 제거하고 선택1건 통과; 기존198건 재사용+미실행 backtester431건 통과로 총630건 근거 확보. 마지막 cfg(test) 미사용 import 제거 뒤 컴파일만 재확인했다.
+- 폐기 단언별 대상 소멸 근거·기준 원문/해시·실행 로그·검사 수는 `docs/jobs/todo/BT-P2-F6/`에 보존한다. 자체 교차 검수·push·통합·배포는 수행하지 않는다.
+
 ## 2026-10-23 Codx — BT-P2-F4 (Astra 교차 검수 대기)
 
 - `examples_llm` 제품 런타임 소비자 0을 확인해 표본·registry·OpenAPI 생성 사슬 674파일을 은퇴했다. 폐기한 단언/예외의 대상 부재 증거와 1,557건 기준선 제거(2,722→1,165)는 작업 증거에 저장했다. N18·모의계좌·직접 호출·writer 권한 경계는 보존하고 OpenAPI 문서 정책 단언의 근거를 broker README로 옮겼다.

@@ -24,9 +24,6 @@ pub const WATCH_BOT_GRAPH_TRIGGERS: [&str; 6] = [
     "position_closed",
 ];
 
-pub const LIVE_ONLY_SIMULATION_BLOCK_REASON: &str =
-    "모의실행에서는 '실전 전용' 평가 시점이 포함된 잡을 시작할 수 없습니다";
-
 pub fn live_only_entry_triggers(plan: &RuntimeGraphPlan) -> Vec<String> {
     let mut triggers = plan
         .entrypoints

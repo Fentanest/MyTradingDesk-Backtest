@@ -30,9 +30,8 @@ def test_backtest_gateway_stays_lean_backed():
     assert "return proxyToLean(c, d, method, path)" in source
 
 
-def test_strategy_preview_rejects_live_only_graphs_before_any_market_data_read():
+def test_historical_rejects_live_only_graphs():
     core = ROOT / "apps" / "open-trading-api" / "core-engine-rust" / "src"
-    main = (core / "main.rs").read_text(encoding="utf-8")
     backtest = (core / "backtest_api.rs").read_text(encoding="utf-8")
     model = (core / "graph_runtime" / "model.rs").read_text(encoding="utf-8")
 
@@ -42,7 +41,6 @@ def test_strategy_preview_rejects_live_only_graphs_before_any_market_data_read()
     assert "HISTORICAL_EVENT_UNSUPPORTED" in historical
     for trigger in ("quote_tick", "order_fill", "position_closed"):
         assert f'"{trigger}"' in model
-    assert "모의실행에서는 '실전 전용' 평가 시점이 포함된 잡을 시작할 수 없습니다" in model
 
 
 

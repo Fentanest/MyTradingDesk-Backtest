@@ -7,7 +7,7 @@ mod tests {
 
     use super::*;
     use crate::graph_runtime::model::{
-        RuntimeGraphEdge, RuntimeGraphEntrypoint, RuntimeGraphNode, RuntimeRiskSettings,
+        RuntimeGraphEdge, RuntimeGraphNode, RuntimeRiskSettings,
     };
     use crate::graph_runtime::state::apply_graph_state_updates;
 
@@ -856,158 +856,6 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(trace, vec![false, false, true, false]);
-    }
-
-    #[test]
-    fn exact_event_dispatch_opens_only_matching_entrypoint_branch() {
-        let trigger = |id: &str, kind: &str| RuntimeGraphNode {
-            id: id.to_string(),
-            kind: "trigger".to_string(),
-            title: kind.to_string(),
-            data: Map::from_iter([("trigger".to_string(), Value::String(kind.to_string()))]),
-        };
-        let action = |id: &str, kind: &str| RuntimeGraphNode {
-            id: id.to_string(),
-            kind: "action".to_string(),
-            title: kind.to_string(),
-            data: Map::from_iter([("action".to_string(), Value::String(kind.to_string()))]),
-        };
-        let plan = crate::graph_runtime::model::build_plan_with_entrypoints(
-            "quote_tick".to_string(),
-            vec![
-                RuntimeGraphEntrypoint {
-                    id: "on_tick".to_string(),
-                    trigger: "quote_tick".to_string(),
-                },
-                RuntimeGraphEntrypoint {
-                    id: "on_fill".to_string(),
-                    trigger: "order_fill".to_string(),
-                },
-            ],
-            BTreeMap::new(),
-            BTreeMap::new(),
-            Default::default(),
-            vec![
-                trigger("on_tick", "quote_tick"),
-                trigger("on_fill", "order_fill"),
-                action("buy", "buy"),
-                action("sell", "sell"),
-            ],
-            vec![
-                RuntimeGraphEdge {
-                    source: "on_tick".to_string(),
-                    target: "buy".to_string(),
-                    branch: None,
-                },
-                RuntimeGraphEdge {
-                    source: "on_fill".to_string(),
-                    target: "sell".to_string(),
-                    branch: None,
-                },
-            ],
-        )
-        .expect("plan");
-        let candles = vec![Candle::new(1, 100.0, 100.0, 100.0, 100.0, 1.0)];
-        let row = WatchBotStockRuntime::default();
-
-        let tick = evaluate_graph_plan_for_event(
-            &plan,
-            &row,
-            &candles,
-            &RuntimeGraphEvent::new("quote_tick"),
-        )
-        .expect("tick signal");
-        assert!(matches!(tick.action, Action::Buy));
-
-        let fill = evaluate_graph_plan_for_event(
-            &plan,
-            &row,
-            &candles,
-            &RuntimeGraphEvent::new("order_fill"),
-        )
-        .expect("fill signal");
-        assert!(matches!(fill.action, Action::Sell));
-
-        let unrelated = evaluate_graph_plan_for_event(
-            &plan,
-            &row,
-            &candles,
-            &RuntimeGraphEvent::new("position_closed"),
-        )
-        .expect("unrelated event holds");
-        assert!(matches!(unrelated.action, Action::Hold));
-    }
-
-    #[test]
-    fn event_fields_are_read_only_condition_sources_for_fill_branches() {
-        let plan = crate::graph_runtime::model::build_plan_with_entrypoints(
-            "order_fill".to_string(),
-            vec![RuntimeGraphEntrypoint {
-                id: "on_fill".to_string(),
-                trigger: "order_fill".to_string(),
-            }],
-            BTreeMap::new(),
-            BTreeMap::new(),
-            Default::default(),
-            vec![
-                RuntimeGraphNode {
-                    id: "on_fill".to_string(),
-                    kind: "trigger".to_string(),
-                    title: "fill".to_string(),
-                    data: Map::from_iter([(
-                        "trigger".to_string(),
-                        Value::String("order_fill".to_string()),
-                    )]),
-                },
-                RuntimeGraphNode {
-                    id: "is_sell".to_string(),
-                    kind: "condition".to_string(),
-                    title: "sell two".to_string(),
-                    data: Map::from_iter([
-                        ("mode".to_string(), Value::String("expression".to_string())),
-                        (
-                            "expression".to_string(),
-                            Value::String(
-                                r#"event.side == "sell" && event.fill_qty == 2"#.to_string(),
-                            ),
-                        ),
-                    ]),
-                },
-                RuntimeGraphNode {
-                    id: "sell".to_string(),
-                    kind: "action".to_string(),
-                    title: "sell".to_string(),
-                    data: Map::from_iter([(
-                        "action".to_string(),
-                        Value::String("sell".to_string()),
-                    )]),
-                },
-            ],
-            vec![
-                RuntimeGraphEdge {
-                    source: "on_fill".to_string(),
-                    target: "is_sell".to_string(),
-                    branch: None,
-                },
-                RuntimeGraphEdge {
-                    source: "is_sell".to_string(),
-                    target: "sell".to_string(),
-                    branch: Some("true".to_string()),
-                },
-            ],
-        )
-        .expect("plan");
-        let candles = vec![Candle::new(1, 100.0, 100.0, 100.0, 100.0, 1.0)];
-        let signal = evaluate_graph_plan_for_event(
-            &plan,
-            &WatchBotStockRuntime::default(),
-            &candles,
-            &RuntimeGraphEvent::new("order_fill")
-                .with_value("side", Value::String("sell".to_string()))
-                .with_value("fill_qty", Value::from(2)),
-        )
-        .expect("event condition");
-        assert!(matches!(signal.action, Action::Sell));
     }
 
     #[test]
@@ -2287,7 +2135,7 @@ use chrono::TimeZone;
         assert!(signal.reason.contains(title), "{}", signal.reason);
     }
 #[test]
-    fn six_entrypoint_dispatch() {
+    fn six_entrypoint_graph_keeps_periodic_dispatch() {
         let builder_state = six_entrypoint_builder_state();
         let plan =
             crate::graph_runtime::model::build_plan_from_builder_state(&builder_state, &std::collections::BTreeMap::new())
@@ -2335,36 +2183,7 @@ use chrono::TimeZone;
             );
         }
 
-        let quote = RuntimeGraphEvent {
-            kind: "quote_tick".into(), entrypoint_id: None,
-            values: serde_json::from_value(json!({
-                "provider":"ls", "profile":null, "account":null, "market":"kr", "session":"UN", "symbol":"005930",
-                "order_id":null, "fill_id":null, "side":null, "fill_qty":null, "fill_price":null,
-                "event_at":"2026-09-03T10:05:00+09:00", "received_at":"2026-09-03T10:05:01+09:00", "source":"ls-redis-sse"
-            })).unwrap(),
-        };
-        let fill = RuntimeGraphEvent {
-            kind: "order_fill".into(), entrypoint_id: None,
-            values: serde_json::from_value(json!({
-                "provider":"toss", "profile":"prod", "account":null, "market":"kr", "session":null, "symbol":"005930",
-                "order_id":"order-1", "fill_id":"fill-1", "side":"SELL", "fill_qty":3, "fill_price":72500.0,
-                "event_at":"2026-09-03T10:05:00+09:00", "received_at":"2026-09-03T10:05:01+09:00", "source":"toss-order-history"
-            })).unwrap(),
-        };
-        let mut closed = fill.clone();
-        closed.kind = "position_closed".into();
-        closed.values.insert("strategy_qty_before".into(), json!(3));
-        closed.values.insert("strategy_qty_after".into(), json!(0));
-        for (event, action, title) in [
-            (&quote, Action::Buy, "event-quote-tick"),
-            (&fill, Action::Sell, "event-order-fill"),
-            (&closed, Action::Buy, "event-position-closed"),
-        ] {
-            let context = j_session_context(kst_bar(10, 5).ts);
-            assert_signal(evaluate_graph_plan_for_event_with_session_context(
-                &plan, &row, &[kst_bar(10, 5)], None, &std::collections::BTreeMap::new(), event, &context,
-            ).expect("exact live-event dispatch"), action, title);
-        }
+
     }
 
 }

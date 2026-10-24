@@ -3449,29 +3449,6 @@ pub(crate) fn merge_store_and_live_daily(
     map.into_values().collect()
 }
 
-pub(crate) async fn fetch_candles_for(
-    state: &EngineState,
-    code: &str,
-    signal_timeframe: &str,
-) -> FetchOutcome {
-    let venue = candle_store::watch_bot_venue();
-    let session = match venue.as_str() {
-        "nxt" => "NX",
-        "unified" => "UN",
-        _ => "J",
-    };
-    fetch_candles_for_session(state, code, signal_timeframe, session).await
-}
-
-pub(crate) async fn fetch_candles_for_session(
-    state: &EngineState,
-    code: &str,
-    signal_timeframe: &str,
-    session: &str,
-) -> FetchOutcome {
-    fetch_candles_for_session_at(state, code, signal_timeframe, session, chrono::Utc::now()).await
-}
-
 async fn fetch_candles_for_session_at(
     state: &EngineState,
     code: &str,
@@ -3965,12 +3942,13 @@ async fn fetch_overseas_index_candles_for(
 }
 
 /// Series-ref reader for the auxiliary context. Index rows carry the physical
-/// generation of their proof-bearing load (N13-R3d); `self` through the venue
-/// default keeps the untagged legacy outcome and is never a proven cache hit.
+/// generation of their proof-bearing load (N13-R3d); `self` uses the explicit
+/// session and keeps the untagged outcome, so it is never a proven cache hit.
 pub(crate) async fn fetch_series_candles_for_ref(
     state: &EngineState,
     symbol: &str,
     series_ref: &RuntimeSeriesRef,
+    session: &str,
 ) -> Result<
     (
         Vec<candle::Candle>,
@@ -3979,7 +3957,15 @@ pub(crate) async fn fetch_series_candles_for_ref(
     String,
 > {
     match series_ref.target.as_str() {
-        "self" => match fetch_candles_for(state, symbol, &series_ref.timeframe).await {
+        "self" => match fetch_candles_for_session_at(
+            state,
+            symbol,
+            &series_ref.timeframe,
+            session,
+            chrono::Utc::now(),
+        )
+        .await
+        {
             FetchOutcome::Loaded(candles) => Ok((candles, None)),
             FetchOutcome::SourceError(error) => Err(error),
         },
@@ -4143,7 +4129,13 @@ async fn build_runtime_series_context_for_symbol_at(
                 )
                 .map(|(candles, generation)| (candles, Some(generation)))
             } else {
-                fetch_series_candles_for_ref(state, symbol, &series_ref).await
+                fetch_series_candles_for_ref(
+                    state,
+                    symbol,
+                    &series_ref,
+                    market_session.unwrap_or("J"),
+                )
+                .await
             };
             let (mut candles, generation) = match fetched {
                 Ok((candles, generation)) if !candles.is_empty() => (candles, generation),
@@ -4520,7 +4512,7 @@ pub(super) mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let end = yyyymmdd_start_ts("20260902").unwrap();
             let series_ref = RuntimeSeriesRef::new(target, "1d");
-            let read = || fetch_series_candles_for_ref(&state, "005930", &series_ref);
+            let read = || fetch_series_candles_for_ref(&state, "005930", &series_ref, "J");
             let mut rows = Vec::new();
             for (step, content) in [
                 ("cold", Some(n13_r3d_rows(end, "10"))),
@@ -4559,9 +4551,14 @@ pub(super) mod tests {
         }
         let (root, state) = n13_f3_fixture();
         assert_eq!(
-            fetch_series_candles_for_ref(&state, "005930", &RuntimeSeriesRef::new("vix", "1d"))
-                .await
-                .unwrap_err(),
+            fetch_series_candles_for_ref(
+                &state,
+                "005930",
+                &RuntimeSeriesRef::new("vix", "1d"),
+                "J",
+            )
+            .await
+            .unwrap_err(),
             "unsupported series target: vix"
         );
         std::fs::remove_dir_all(root).unwrap();

@@ -32,177 +32,65 @@
           "file": "src/main.rs",
           "symbol": "strategy_preview_raw_cache_key",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: preview route는 이미 없음. n13 전용 시험이지만 raw/proven 키 격리와 recovery-conflict 경계를 직접 단언한다. 현역 CandleStore 경계 단언과 폐기 preview 부분의 분리 판정이 필요하다. 근거: src/main.rs:n13_f1_preview_raw_stays_displayable_but_is_typed_unavailable_to_watchbot; n13_f3_r3e_preview_shared_cache_revalidates_generation",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: raw/proven 캐시 분리·세대 재검증을 실제 CandleStore/physical proof로 검사하는 fixture 경계. 운영 preview route 복구 근거 아님. 근거: src/main.rs:874,886,904; tests n13_f1/n13_f3_r3e",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/main.rs",
           "symbol": "preview_shared_candles",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: preview route는 이미 없음. n13 전용 시험이지만 raw/proven 키 격리와 recovery-conflict 경계를 직접 단언한다. 현역 CandleStore 경계 단언과 폐기 preview 부분의 분리 판정이 필요하다. 근거: src/main.rs:n13_f1_preview_raw_stays_displayable_but_is_typed_unavailable_to_watchbot; n13_f3_r3e_preview_shared_cache_revalidates_generation",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: raw/proven 캐시 분리·세대 재검증을 실제 CandleStore/physical proof로 검사하는 fixture 경계. 운영 preview route 복구 근거 아님. 근거: src/main.rs:874,886,904; tests n13_f1/n13_f3_r3e",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/main.rs",
           "symbol": "cache_strategy_preview_raw",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: preview route는 이미 없음. n13 전용 시험이지만 raw/proven 키 격리와 recovery-conflict 경계를 직접 단언한다. 현역 CandleStore 경계 단언과 폐기 preview 부분의 분리 판정이 필요하다. 근거: src/main.rs:n13_f1_preview_raw_stays_displayable_but_is_typed_unavailable_to_watchbot; n13_f3_r3e_preview_shared_cache_revalidates_generation",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/feed.rs",
-          "symbol": "Request",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/feed.rs",
-          "symbol": "FirstTrade",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/feed.rs",
-          "symbol": "received_ns",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/feed.rs",
-          "symbol": "generation",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/feed.rs",
-          "symbol": "first_trade",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/lifecycle.rs",
-          "symbol": "Context",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/lifecycle.rs",
-          "symbol": "Candidate",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/lifecycle.rs",
-          "symbol": "Event",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/lifecycle.rs",
-          "symbol": "transition",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/lifecycle.rs",
-          "symbol": "accept_anchor",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: raw/proven 캐시 분리·세대 재검증을 실제 CandleStore/physical proof로 검사하는 fixture 경계. 운영 preview route 복구 근거 아님. 근거: src/main.rs:874,886,904; tests n13_f1/n13_f3_r3e",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/c1_preparation/observation.rs",
           "symbol": "SourceIdentity",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: SourceIdentity·Anchor 및 AST revision canonical/digest/key는 현역 N2 slot·checked AST fixture 입력을 구성한다. 근거: src/c1_preparation/tests.rs:713,958",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/c1_preparation/observation.rs",
           "symbol": "canonical",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: SourceIdentity·Anchor 및 AST revision canonical/digest/key는 현역 N2 slot·checked AST fixture 입력을 구성한다. 근거: src/c1_preparation/tests.rs:713,958",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/c1_preparation/observation.rs",
           "symbol": "digest",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: SourceIdentity·Anchor 및 AST revision canonical/digest/key는 현역 N2 slot·checked AST fixture 입력을 구성한다. 근거: src/c1_preparation/tests.rs:713,958",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/c1_preparation/observation.rs",
           "symbol": "source_key",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/observation.rs",
-          "symbol": "ceil_ns_to_ms",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: SourceIdentity·Anchor 및 AST revision canonical/digest/key는 현역 N2 slot·checked AST fixture 입력을 구성한다. 근거: src/c1_preparation/tests.rs:713,958",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/c1_preparation/observation.rs",
           "symbol": "Anchor",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/observation.rs",
-          "symbol": "Anchors",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/observation.rs",
-          "symbol": "is_empty",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/c1_preparation/observation.rs",
-          "symbol": "accept",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 관측 feed/lifecycle/anchor의 운영 호출 없음. 동일 C1 시험이 현역 graph requirements·checked AST·N2 slot과 관측 epoch를 함께 단언한다. 현역 단언과 WTS 관측 생명주기의 분리 판정 전 보존; 두 프로젝트 사본 유지가 근거는 아니다. 근거: src/c1_preparation/tests.rs:c1_actual_n2_all_registry_r_boundaries_and_bucket_authority; c1_actual_ast_revision_binding_is_non_circular_and_ordered",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: SourceIdentity·Anchor 및 AST revision canonical/digest/key는 현역 N2 slot·checked AST fixture 입력을 구성한다. 근거: src/c1_preparation/tests.rs:713,958",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/candle.rs",
@@ -219,14 +107,6 @@
           "owner": "BT-P2-F5 (Codx)",
           "purpose": "유지·배선 확인: 현역 HistoricalCandleCache와 공유하는 CandleStore의 raw/proven 값·용량·pin 시험 입력. 운영 put/get 배선은 없음; 시험 보존이며 운영 배선 완료를 뜻하지 않는다. 근거: src/candle.rs:n13_f4_r3d_entry_charge_matches_layout_for_untagged_and_tagged; n13_f4_r3d_many_small_entries_share_combined_budget",
           "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
-        },
-        {
-          "file": "src/candle_store.rs",
-          "symbol": "watch_bot_venue",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: watch_bot_venue는 미배선 WTS fetch_candles_for 체인의 기본 축 입력. series_fetch의 혼합 역사/격리 시험 분리와 함께 삭제해야 한다. 근거: src/series_fetch.rs:fetch_candles_for",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
         },
         {
           "file": "src/graph_runtime/expression.rs",
@@ -342,14 +222,6 @@
         },
         {
           "file": "src/graph_runtime/interpreter.rs",
-          "symbol": "RuntimeGraphEvent",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 현역 graph 안 event/관측·simulation 거부 보조 잔재. live-only/entry 격리 단언과 historical replay fixture의 경계가 맞물려 있어 WTS 부분만 삭제할 근거가 충분하지 않다. 운영 배선 없음. 근거: src/backtest_api/u36_preflight_tests.rs; src/graph_runtime/interpreter_tests.rs; src/graph_runtime/candlestick_tests.rs; src/c1_preparation/tests.rs",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/graph_runtime/interpreter.rs",
           "symbol": "dsl_indicator_prefix_stable",
           "code": "dead_code",
           "owner": "BT-P2-F5 (Codx)",
@@ -438,22 +310,6 @@
         },
         {
           "file": "src/graph_runtime/interpreter.rs",
-          "symbol": "exact_event_entrypoints",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 현역 graph 안 event/관측·simulation 거부 보조 잔재. live-only/entry 격리 단언과 historical replay fixture의 경계가 맞물려 있어 WTS 부분만 삭제할 근거가 충분하지 않다. 운영 배선 없음. 근거: src/backtest_api/u36_preflight_tests.rs; src/graph_runtime/interpreter_tests.rs; src/graph_runtime/candlestick_tests.rs; src/c1_preparation/tests.rs",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/graph_runtime/interpreter.rs",
-          "symbol": "evaluate_graph_plan_for_event_with_session_context",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 현역 graph 안 event/관측·simulation 거부 보조 잔재. live-only/entry 격리 단언과 historical replay fixture의 경계가 맞물려 있어 WTS 부분만 삭제할 근거가 충분하지 않다. 운영 배선 없음. 근거: src/backtest_api/u36_preflight_tests.rs; src/graph_runtime/interpreter_tests.rs; src/graph_runtime/candlestick_tests.rs; src/c1_preparation/tests.rs",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/graph_runtime/interpreter.rs",
           "symbol": "evaluate_graph_plan_with_prepared_cache",
           "code": "dead_code",
           "owner": "BT-P2-F5 (Codx)",
@@ -464,25 +320,17 @@
           "file": "src/graph_runtime/interpreter/c1_observation.rs",
           "symbol": "block_downstream",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 현역 graph 안 event/관측·simulation 거부 보조 잔재. live-only/entry 격리 단언과 historical replay fixture의 경계가 맞물려 있어 WTS 부분만 삭제할 근거가 충분하지 않다. 운영 배선 없음. 근거: src/backtest_api/u36_preflight_tests.rs; src/graph_runtime/interpreter_tests.rs; src/graph_runtime/candlestick_tests.rs; src/c1_preparation/tests.rs",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: 실제 volume 지표의 준비 전/후 평가 단언이 guard를 호출한다. block_downstream도 같은 경로의 불가분 helper. 근거: src/graph_runtime/volume_tests.rs:79,81",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/graph_runtime/interpreter/c1_observation.rs",
           "symbol": "guard_observation_dependencies",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 현역 graph 안 event/관측·simulation 거부 보조 잔재. live-only/entry 격리 단언과 historical replay fixture의 경계가 맞물려 있어 WTS 부분만 삭제할 근거가 충분하지 않다. 운영 배선 없음. 근거: src/backtest_api/u36_preflight_tests.rs; src/graph_runtime/interpreter_tests.rs; src/graph_runtime/candlestick_tests.rs; src/c1_preparation/tests.rs",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/graph_runtime/model.rs",
-          "symbol": "LIVE_ONLY_SIMULATION_BLOCK_REASON",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 현역 graph 안 event/관측·simulation 거부 보조 잔재. live-only/entry 격리 단언과 historical replay fixture의 경계가 맞물려 있어 WTS 부분만 삭제할 근거가 충분하지 않다. 운영 배선 없음. 근거: src/backtest_api/u36_preflight_tests.rs; src/graph_runtime/interpreter_tests.rs; src/graph_runtime/candlestick_tests.rs; src/c1_preparation/tests.rs",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: 실제 volume 지표의 준비 전/후 평가 단언이 guard를 호출한다. block_downstream도 같은 경로의 불가분 helper. 근거: src/graph_runtime/volume_tests.rs:79,81",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/graph_runtime/model.rs",
@@ -504,9 +352,9 @@
           "file": "src/graph_runtime/model.rs",
           "symbol": "retain_completed_bars",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 현역 graph 안 event/관측·simulation 거부 보조 잔재. live-only/entry 격리 단언과 historical replay fixture의 경계가 맞물려 있어 WTS 부분만 삭제할 근거가 충분하지 않다. 운영 배선 없음. 근거: src/backtest_api/u36_preflight_tests.rs; src/graph_runtime/interpreter_tests.rs; src/graph_runtime/candlestick_tests.rs; src/c1_preparation/tests.rs",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: 형성 봉 제외·세션 가시성 시험 및 보존된 series context의 경계 fixture에서 호출. 운영 시간 정책 정본으로 승격하지 않는다. 근거: src/graph_runtime/model.rs:2236; src/series_fetch.rs:4263,4311,4345",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/graph_runtime/model.rs",
@@ -592,25 +440,25 @@
           "file": "src/observability.rs",
           "symbol": "record_call",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 /metrics가 render를 노출하지만 record_call은 시험에서만 호출된다. execution/market_data origin 분리 단언의 존폐와 빈 metrics surface 정책을 임의 결정하지 않는다. infer_category/rt_cd_from_text는 호출자 없는 독립 WTS KIS 헬퍼라 삭제했다. 근거: src/main.rs:metrics; src/observability.rs:rendered_kis_metrics_keep_execution_and_market_data_origins_separate",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: /metrics가 실제 render를 노출한다. writer/helper는 현재 출력의 origin 격리 시험 입력으로 유지하고 운영 수집 배선 완료로 표시하지 않는다. 근거: src/main.rs:metrics; src/observability.rs:51,94,rendered_kis_metrics_keep_execution_and_market_data_origins_separate",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/observability.rs",
           "symbol": "observe_duration",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 /metrics가 render를 노출하지만 record_call은 시험에서만 호출된다. execution/market_data origin 분리 단언의 존폐와 빈 metrics surface 정책을 임의 결정하지 않는다. infer_category/rt_cd_from_text는 호출자 없는 독립 WTS KIS 헬퍼라 삭제했다. 근거: src/main.rs:metrics; src/observability.rs:rendered_kis_metrics_keep_execution_and_market_data_origins_separate",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: /metrics가 실제 render를 노출한다. writer/helper는 현재 출력의 origin 격리 시험 입력으로 유지하고 운영 수집 배선 완료로 표시하지 않는다. 근거: src/main.rs:metrics; src/observability.rs:51,94,rendered_kis_metrics_keep_execution_and_market_data_origins_separate",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/observability.rs",
           "symbol": "normalize_label",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 /metrics가 render를 노출하지만 record_call은 시험에서만 호출된다. execution/market_data origin 분리 단언의 존폐와 빈 metrics surface 정책을 임의 결정하지 않는다. infer_category/rt_cd_from_text는 호출자 없는 독립 WTS KIS 헬퍼라 삭제했다. 근거: src/main.rs:metrics; src/observability.rs:rendered_kis_metrics_keep_execution_and_market_data_origins_separate",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: /metrics가 실제 render를 노출한다. writer/helper는 현재 출력의 origin 격리 시험 입력으로 유지하고 운영 수집 배선 완료로 표시하지 않는다. 근거: src/main.rs:metrics; src/observability.rs:51,94,rendered_kis_metrics_keep_execution_and_market_data_origins_separate",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/provider_minute_cache.rs",
@@ -648,337 +496,321 @@
           "file": "src/series_fetch.rs",
           "symbol": "AUXILIARY_INDEX_VIEW",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_outcome",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "RuntimeSeriesCache",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "CachedRuntimeSeries",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "cycle_cache_hit",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_us_historical_candles_for_session_at",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_us_historical_candles_for_session_proven",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "candle_cache_key",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "session_candle_cache_key",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "signal_timeframe_history_days",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "FetchOutcome",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "CandleBatchPolicy",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "CandleBatchRequest",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "CandleBatchEnvelope",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "CandleBatchResult",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "CandleBatchBar",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "CheckedCandleBatchSeries",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "into_checked_bars",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "candle_batch_policy",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "validate_candle_batch_policy",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "batch_axis",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "read_capped_response",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_feed_minute_candles_batch_checked",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_feed_minute_candles_batch_with_policy",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_feed_minute_candles_for_session_checked",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "auxiliary_minute_error",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "AuxiliaryMinuteGrid",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "prepare_auxiliary_minute_grid",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "validate_auxiliary_feed_minutes",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "validate_auxiliary_feed_minutes_with_grid",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "retain_settled_auxiliary_minutes",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_candles_for",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
-        },
-        {
-          "file": "src/series_fetch.rs",
-          "symbol": "fetch_candles_for_session",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_candles_for_session_at",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_candles_for_session_at_tagged",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_candles_for_session_proven",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_candles_for_session_tagged",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "runtime_series_cache_key",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_domestic_index_candles_for",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_overseas_index_candles_for",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "fetch_series_candles_for_ref",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch.rs",
           "symbol": "build_runtime_series_context_for_symbol_at",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: 운영 호출 없는 WTS runtime series/실시간 batch 후보. n13/N7F 시험이 현역 historical cache physical proof·WAL recovery-conflict와 공유 loader도 검증하고, batch 시험에는 no-fallback·응답 크기/축/receipt 경계가 있다. 혼합 단언의 정확한 분리/보안 경계 여부 판정 전 보존; 운영 배선 없음. 근거: src/series_fetch.rs:n13_f3_runtime_benchmark_and_index_range_proof; n13_f3_r3d_index_fetch_proof_warm_and_in_place_revalidation; n14_e_batch_404_413_503_have_no_get_fallback; src/series_fetch/n17_tests.rs:p5f4_store_routes_minute_acquisition_uses_completed_bucket_end",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: historical physical proof/WAL recovery-conflict·N2 slot 또는 batch no-fallback/응답 상한/축/receipt 단언을 실행하는 fixture 체인. 운영 WTS 소비자 없음은 별도 사실. 순수 wrapper 2개만 삭제로 분리. 근거: src/series_fetch.rs:1012,1109,1238,4400,4513,4571,4692,4753,5189,5416,5528,6399",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/series_fetch/freshness.rs",
@@ -1216,25 +1048,25 @@
           "file": "src/us_chart_observation.rs",
           "symbol": "Completion",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: Completion/metadata는 폐기 desk 응답에 속하지만 현역 US ticker identity 정책 시험도 metadata provenance를 검사한다. next_generation은 현역 LS reader가 사용하므로 모듈 전체 폐기 불가. identity 시험과 관측 완주 정책 경계 분리 판정 필요. 근거: src/us_ticker_identity/tests.rs:minute_metadata; src/ls_rest.rs:next_generation",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: 현역 ticker identity annotation fixture와 공급 완료/parse failure 경계 단언 보존. generation 생산 helper와 이 3개를 혼동하지 않는다. 근거: src/us_ticker_identity/tests.rs:80; src/us_chart_observation.rs:170,238",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/us_chart_observation.rs",
           "symbol": "completion",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: Completion/metadata는 폐기 desk 응답에 속하지만 현역 US ticker identity 정책 시험도 metadata provenance를 검사한다. next_generation은 현역 LS reader가 사용하므로 모듈 전체 폐기 불가. identity 시험과 관측 완주 정책 경계 분리 판정 필요. 근거: src/us_ticker_identity/tests.rs:minute_metadata; src/ls_rest.rs:next_generation",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: 현역 ticker identity annotation fixture와 공급 완료/parse failure 경계 단언 보존. generation 생산 helper와 이 3개를 혼동하지 않는다. 근거: src/us_ticker_identity/tests.rs:80; src/us_chart_observation.rs:170,238",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         },
         {
           "file": "src/us_chart_observation.rs",
           "symbol": "minute_metadata",
           "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "보류: Completion/metadata는 폐기 desk 응답에 속하지만 현역 US ticker identity 정책 시험도 metadata provenance를 검사한다. next_generation은 현역 LS reader가 사용하므로 모듈 전체 폐기 불가. identity 시험과 관측 완주 정책 경계 분리 판정 필요. 근거: src/us_ticker_identity/tests.rs:minute_metadata; src/ls_rest.rs:next_generation",
-          "release_condition": "판정표의 혼합 시험/경계 쟁점을 해결한 뒤 WTS 전용 함수와 전용 단언만 함께 삭제하거나 현역 시험 보존 근거를 확정한다. 운영 배선 완료로 간주하지 않는다."
+          "owner": "BT-P2-F6 (Codx)",
+          "purpose": "유지: 현역 ticker identity annotation fixture와 공급 완료/parse failure 경계 단언 보존. generation 생산 helper와 이 3개를 혼동하지 않는다. 근거: src/us_ticker_identity/tests.rs:80; src/us_chart_observation.rs:170,238",
+          "release_condition": "연결된 현역 기능·경계 시험의 검사 대상이 소멸하거나 동등한 현역 검사로 대체되었을 때 재판정한다. 시험 fixture 보존이며 운영 배선 완료가 아니다."
         }
       ]
     },
