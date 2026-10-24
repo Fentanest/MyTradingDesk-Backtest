@@ -1,5 +1,7 @@
 # Korea Official Market Data Capabilities
 
+> BT-P4 범위 정정 (2026-10-25 Codx): WTS TradingAgents의 당시 자료다. 캔들 저장소에는 해당 분석·feed·Redis 런타임이 없다. 현재 국장 캔들=한투·미장=LS와 수집 대상 계약은 루트 서비스 구조·저장 계약을 따른다.
+
 이 문서는 현재 통합 저장소 기준으로, 국장 분석에서 쓸 수 있는 “공식 소스” 중 대차, 공매도, 선물, 옵션 관련 거래정보가 어디까지 이미 확보되어 있는지 정리한 운영 문서다.
 
 > **2026-08-26 런타임 경계:** 아래 KIS 절은 generated API·예제의 보유 capability

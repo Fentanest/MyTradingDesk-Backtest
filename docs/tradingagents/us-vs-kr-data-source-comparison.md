@@ -1,5 +1,7 @@
 # TradingAgents US vs KR Data Source Comparison
 
+> BT-P4 범위 정정 (2026-10-25 Codx): WTS TradingAgents의 당시 자료다. 캔들 저장소에는 해당 분석·feed·Redis 런타임이 없다. 현재 국장 캔들=한투·미장=LS와 수집 대상 계약은 루트 서비스 구조·저장 계약을 따른다.
+
 이 문서는 2026-08-26 현재 `apps/tradingagents/tradingagents`와 실제 입력을 만드는 `apps/context-service` 기준으로, TradingAgents가 미장(`us`)과 국장(`kr`) 분석에서 실제로 어떤 데이터를 받고 어디서 쓰는지 비교한 운영 문서다. bundle-only 그래프에서는 context-service 경로가 런타임 권위이고, `tradingagents/dataflows`의 live tool은 직접 바인딩되지 않는다.
 
 범위는 다음 네 층을 함께 본다.

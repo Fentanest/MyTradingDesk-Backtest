@@ -1,5 +1,7 @@
 # 수동 주문 확인과 LS 거래소 계약
 
+> BT-P4 범위 정정 (2026-10-25 Codx): WTS 수동 주문의 보존 계약이다. 캔들 저장소는 주문 라우트·전송 코드를 제거했으며 아래 UX·API·Redis projection을 제공하지 않는다. 현재 캔들 구조는 루트 `PROJECT_STRUCTURE_AND_SERVICES.md`가 정본이다.
+
 > 과거 봉은 C와 confirmed 증거를 요구한다. 실시간 주문은 N1의 규정 투영을 N2의 basis와 함께 소비한다. 규정 투영은 봉 확정·N7 due의 증거가 아니다.
 
 Go `BrokerCapabilities.RoutingMode`가 `sor_supported | explicit_exchange | account_level`의 정본이다. 국장 LS 선택기는 조회 탭과 독립이며, 주문 capability가 허용한 거래소만 선택한다.

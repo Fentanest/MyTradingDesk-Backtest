@@ -1,5 +1,7 @@
 # Live Write Validation Boundary
 
+> BT-P4 범위 정정 (2026-10-25 Codx): WTS 실계좌 검증의 보존 경계다. 캔들 저장소에서는 실주문·운영 데이터 변경을 수행하지 않으며 아래 WTS 도구를 현행 실행 경로로 쓰지 않는다. 현재 캔들 구조는 루트 `PROJECT_STRUCTURE_AND_SERVICES.md`가 정본이다.
+
 작성일: 2026-05-24
 
 이 문서는 통합 `workspace-ui`, 격리 `watch-bot-live-ui`, 백테스터의 브라우저 E2E와 실브리지 검증에서

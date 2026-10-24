@@ -1,5 +1,7 @@
 # 포트폴리오 read model·자동 일별 TWR 운영 계약
 
+> BT-P4 범위 정정 (2026-10-25 Codx): WTS 계좌·포트폴리오의 보존 문서다. 캔들 저장소에는 계좌·주문 서비스가 없다. 현재 캔들 구조는 루트 `PROJECT_STRUCTURE_AND_SERVICES.md`가 정본이다.
+
 ## HTTP 경계와 호출표
 
 `/trading/portfolio`는 설정된 KIS·키움·LS·토스 production 계좌를 한 화면에

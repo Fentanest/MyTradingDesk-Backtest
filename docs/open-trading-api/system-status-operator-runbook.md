@@ -1,26 +1,6 @@
-# 시스템 현황 운영자 runbook
+# 캔들 수집·저장 데이터 운영자 런북
 
-이 문서는 `/trading/system/status`와 `/api/system/ops/*`의 현재 운영 계약만 설명한다. 시스템 현황 읽기는 공개 상태 조회이고, 자격증명 수동 검증과 화면의 `캔들 백필 제어`(내부 E-CTL)는 선택적인 운영자 bearer가 있어야 한다.
-
-## 2026-09-28 봉 batch 요청 캡처 (총괄 검토 대상)
-
-N14-R1b 캡처는 기본 OFF다. 승인된 거래일 관측 창에서만 `.env`의
-`MARKET_CANDLE_CAPTURE_ENABLED=true`를 적용해 Gateway를 재시작한다. 별도의
-`MARKET_CANDLE_BATCH_POLICY_JSON` 활성화나 실주문은 이 절차에 포함되지 않는다.
-운영 변경 실행은 총괄의 배포 절차와 승인 범위에 따른다.
-
-**선행 확인:** 현재 Rust `series_fetch.rs`는 batch 정책이 미설정이면 HTTP 요청 전에
-종료한다. 따라서 캡처 스위치만으로 워치봇 batch 기록이 생긴다고 가정할 수 없다.
-총괄은 관측 창에서 실제 batch 요청이 발생하는 승인된 경로를 먼저 확인한다.
-그 경로가 없거나 유효한 batch 기록이 20건 미만이면 아래 게이트는
-`unavailable`로 남기고 활성화 합격으로 판정하지 않는다. GET 기록을 batch
-운영 재생본으로 바꿔 합격 처리하지 않는다.
-
-- 대상은 `GET /api/markets/realtime/candles`와 `POST /api/markets/realtime/candles/batch`다. 요청 시각, 코드, 세션·venue·범위, 프로세스별 임의 salt로 해시한 `X-User-Id`(없으면 peer IP·User-Agent 조합), 상태, 응답 바이트, 지연만 남긴다. header·토큰·계좌·원문 body는 남기지 않는다. 해시는 Gateway 재시작을 건너 연결할 수 없다.
-- 파일은 별도 진단 마운트 `DIAGNOSTICS_DATA_DIR/candle-request-capture/requests.jsonl`이다. Gateway 내부 경로는 `/app/data/diagnostics/candle-request-capture`이고 모드는 디렉터리 `0700`, 파일 `0600`이다. 파일당 5 MiB, 회전본 3개를 포함해 약 20 MiB로 제한한다. 기록 실패는 응답을 바꾸지 않는다.
-- 9/28 캡처 창 종료 뒤 `MARKET_CANDLE_CAPTURE_ENABLED=false`로 되돌리고 Gateway를 승인된 절차로 재시작한다. 파일의 행 수·batch 20건 이상·시작/끝 시각·파일 SHA-256을 비식별 보고에 남긴다. 원본 JSONL은 별도 진단 디렉터리에서 제한된 담당자만 취급하며 저장소에 넣지 않는다. 회전됐다면 아래 명령의 입력은 파일 대신 해당 디렉터리로 주며 `.3 → .2 → .1 → 현재 파일` 순서로 읽는다.
-- 격리 게이트에서만 `REDIS_TEST_URL=redis://127.0.0.1:6416/14`를 사용한다. `scripts/n14-r13-batch-measure.py --workload-replay <requests.jsonl> ...`로 계측 JSON을 만든 뒤 `scripts/n14-r13-batch-gate.py --workload-replay <requests.jsonl> --measurements <계측.json> --redis-url redis://127.0.0.1:6416/14 --output <판정.json>`을 실행한다. 두 명령은 같은 원본 파일 SHA-256을 확인한다. 운영 Redis 6379는 사용하지 않는다.
-- 게이트는 50/100/200 × cold/warm × 1/2잡 12셀, 각 20표본과 기존 하한을 유지한다. 코드 수는 실제 요청의 순서와 범위를 바탕으로 각 셀 크기에 맞춰 확장하거나 자르므로 `scaled_symbols`를 결과에서 확인한다. 격리 Redis 응답 봉은 fixture다. 요청 모양의 재생이며 운영 응답 데이터·실제 피드 reserve·Rust 평가기 비용까지 관측했다고 판정하지 않는다. 0건·20건 미만·형식 오류·계측 해시 불일치는 `unavailable`이다. Astra가 최종 판정한다.
+브라우저 진입점은 기본 `http://localhost:8081/backtest/collection-targets`와 `/backtest/markets/candle-store`다. 옛 `/trading/system/status` 화면·Redis batch 계측·실시간 키 현황은 이 저장소에서 제공하지 않는다. `/api/system/status`는 Gateway의 진단 API로 남지만 현재 nginx 브라우저 API 허용목록에는 없다. 승인된 호스트 도구는 loopback `3097`에서 조회한다. 운영 변경은 별도 승인된 배포·정비 범위에서만 실행한다.
 
 ## 운영자 토큰
 
@@ -30,57 +10,88 @@ N14-R1b 캡처는 기본 OFF다. 승인된 거래일 관측 창에서만 `.env`�
 - 권한: 부모 디렉터리 `0750`, 파일 `0640`
 - 최초 생성: `scripts/provision-runtime-secrets.sh`를 실행한다. 스크립트와 애플리케이션은 값을 출력하지 않는다.
 
-토큰 파일은 선택 사항이다. 파일이 없어도 API Gateway와 `/health/ready`는 기동하며, `/api/system/ops/*` 전체만 `503`으로 fail-closed된다.
+토큰 파일은 선택 사항이다. 파일이 없어도 API Gateway와 `/health/ready`는 기동하며, `/api/system/ops/*`와 수집 대상·삭제·복원 등 보호 변경은 `503`으로 fail-closed된다.
 
 Gateway는 토큰을 시작할 때 한 번만 읽는다. 회전할 때는 새 값을 임시 파일에 `0640`으로 만들고 원자 교체한 뒤 `api-gateway`를 recreate/restart해야 한다. 파일만 바꾸면 실행 중 프로세스의 인증 값은 바뀌지 않는다.
 
-브라우저에서는 시스템 현황 화면의 비밀번호 입력란에 운영자가 직접 넣는다. 값은 현재 React mount의 메모리에만 있고 local storage, session storage, URL, 서버 로그, 감사 원장에 저장하지 않는다. 화면을 새로 고치거나 떠나면 다시 입력한다.
+브라우저에서는 수집 대상 화면의 운영자 토큰 입력란에 운영자가 직접 넣는다. 값은 현재 React mount의 메모리에만 있고 local storage, session storage, URL, 서버 로그, 감사 원장에 저장하지 않는다. 화면을 새로 고치거나 떠나면 다시 입력한다.
 
 ## 보호 실행 순서
 
-화면에서는 `1. 실행 확인 요청` 뒤 `2. 백필 {시작/일시정지/재개/재시작} 실행`으로
-표시한다. 이는 아래 E-CTL challenge·mutation 계약의 목적을 풀어 쓴 카피이며 기능과
-operation class는 바꾸지 않는다.
+수집 대상 화면은 사용자의 변경 조작에 대해 아래 challenge와 mutation을 차례로 보낸다. 옛 시스템 현황 백필 제어 화면은 제공하지 않는다.
 
 1. 작업 종류, 정확히 하나의 scope(`all`, `asset`, `symbol`, `request_id`), 멱등키를 정한다.
 2. `POST /api/system/ops/challenges`로 challenge를 발급한다. challenge는 고정 principal `operator`와 operation class, scope, 멱등키에 결합되며 TTL은 60초이고 한 번만 쓸 수 있다.
 3. 같은 결합값과 challenge ID로 mutation을 호출한다.
 4. Gateway는 principal×operation class rate bucket을 검사하고, 실행 전에 intent를 `fsync`한다. intent 저장 실패 시 upstream을 호출하지 않고 `503`을 반환한다.
-5. Gateway는 E-CTL 내부 어댑터만 호출하고 결과도 `fsync`한다. 멱등 replay는 upstream을 다시 호출하지 않는다.
+5. Gateway는 작업 종류에 맞는 코어/소유자 내부 API만 호출하고 결과도 `fsync`한다. 멱등 replay는 upstream을 다시 호출하지 않는다.
 
 mutation 한도는 operation class별 분당 6회, 자격증명 수동 검증은 분당 10회다. 초과 응답은 HTTP `429`, `Retry-After` 헤더와 `retry_after` 본문 필드를 함께 준다.
 
 감사 원장은 `data/api-gateway/audit/operator-ledger-YYYYMM.jsonl`이다. 파일은 `0640`, 디렉터리는 `0750`이며 symlink를 거부한다. 원장에는 정해진 10개 sanitized 필드만 있고 원문 scope 중 요청 ID는 digest 처리된다. URL, query, request body, raw error, bearer, `X-User-Id`는 기록하지 않는다.
 
-## 자격증명 수동 검증
+## 수집 대상 변경
 
-수동 검증은 각 transport 소유자가 정한 고정 읽기 전용 요청만 쓴다. 임의 URL·파라미터를 받을 수 없고 자동 주기 ping도 없다.
+국장·미장 탭에서 전체/목록과 검색·추가·빼기를 사용한다. 첫 이행은 두 시장 모두 전체다. 국장 전체는 현재 마스터, 미장 전체는 매니페스트 전 종목의 D/W/M/Y·분봉이다. NXT는 국장 대상과 로스터의 교집합이다. 수집 대상 파일이 equity 구성원의 유일 입력이며 WTS 관심종목이나 env로 종목을 정하지 않는다.
 
-- 지원: KIS, LS, Toss, Finnhub, context OpenDART, TradingAgents OpenDART, Alpha Vantage, SEC client identity
-- 제외: Kiwoom. `실계좌 안전 경계 — 수동 검증 제외`로 표시하며 툴팁도 같은 사유를
-  설명한다. 버튼과 서버가 모두 거부한다.
-- SEC는 API key가 아니라 `SEC_API_USER_AGENT` client identity 설정/관측으로 표시한다.
+추가하면 새 적재 요청을 만들고 대기·진행·완료·실패·미확인 상태를 다시 조회한다. 빼기는 새 수집만 멈추고 데이터는 유지한다. 재추가는 새 요청으로 재개한다. 목록→전체는 새로 포함된 종목의 완료 키만 해제하고 기존 백필 캠페인을 즉시 시작한다. 직전에도 대상이던 종목은 그대로다. 진행 계획은 동결하고 실행 직전 제외된 레그를 `target_removed`로 정산하므로 분모가 줄지 않는다.
 
-관측 원장은 소유자별로 `timestamp`, `owner`, `logical_credential`, `operation_class`, `success_failure_class` 다섯 필드만 저장한다. 상태 API는 여기서 마지막 성공/실패 시각을 파생하며 값 자체는 `••••` 이외에 반환하지 않는다.
+미장 전체는 코어가 자가 시작·재개한다. 별도 수동 POST·minute_days·keepalive는 필요 없다. 정기 갱신·딥닝은 Compose 기본 켬이며 KST 04:00~09:00 창 제한은 폐기됐다. 기본 정기 갱신 ET 16:00(KST 05:00 EDT / 06:00 EST)이 시작되면 시드·딥닝 백필은 다음 레그에서 양보한다. 초기 시드 약 15일·일일 전체 갱신 약 9시간은 예상 규모이며 완료 보장이 아니다.
 
-## 읽기 상태
+국장 투자자 수급은 전 종목 별도 수집으로 유지한다. 지수·채권·파생·투자자 수급은 수집 대상·휴지통 메뉴가 제어하지 않는다. 공개 equity 등재 폼은 제거됐고 결손 승격·좌표 재시도도 비대상·휴지통 판정을 우회하지 못한다.
 
-`GET /api/system/status`는 명시적 service API를 동시에 probe하고 5초 캐시한다. Docker socket은 사용하지 않으며 내부 URL과 원문 오류를 반환하지 않는다. `/health/ready`의 기존 하드 의존 5개 계약은 바뀌지 않는다.
+## 저장 데이터·7일 휴지통
 
-NXT archiver는 `/app/data/diagnostics/nxt-archiver/status.json`을 원자 교체한다. freshness는 경과 시간이 아니라 거래소가 준 휴장 반영 기대 최신 거래일과 실제 최신 archive 거래일을 비교한다. 캔들 통계는 파일을 재탐색하지 않고 E6 materialized inventory를 재사용하며, 등록 종목·1행 이상 시계열·목표 범위 완료를 구분한다. Alpha Vantage 잔여량은 공급자 권위 quota가 아니라 본 앱 관측 기반 보수적 추정이고, 나머지 공급자는 `unsupported`로 표시해 임의 잔여량을 만들지 않는다.
+저장 표에서 시장·종목·봉·기간·크기·수집 여부를 확인하고 체크박스로 선택 삭제한다. 수집 대상과 대상 판정 미확인 종목은 서버·화면 모두 삭제를 막는다. 국장 전체 모드의 상장 종목은 모두 대상이므로 삭제 비활성이다(상폐 종목은 별도 판정).
 
-## 국장 일봉 달력 확정 대기·재시도·경보 (2026-09-24 KR 복구 계획, KR-1~KR-6)
+삭제 즉시 모든 읽기 경로에서 숨겨지며 7일 안 수동 복원할 수 있다. 수동 복원 자체는 수집 대상 추가가 아니다. 휴지통에서 남은 일수와 상태를 확인한다. 대상 재추가·목록→전체 전환도 해당 항목을 사유와 함께 자동 복원한다. 화면의 수동 복원은 7일 만료 뒤 또는 삭제 정산 진행 중에는 거부한다. 대상 재추가의 자동 복원은 만료/삭제 완료 표식을 해제해 새 적재를 허용할 수 있지만 영구 삭제된 원본을 복구하지는 않으며, 진행 중 deleting은 중단하지 않는다. 영구 삭제는 만료 직후 예약 시각이 아니라 **그 뒤 첫 정비 가능 시점**에 수행한다.
 
-국장 일봉 갱신기(20:10 KST — 2026-10-22 부터 KRX 애프터 종료 뒤, 이전 16:10)는 오늘 `krx` 달력 항목이 `ConfirmedOpen/Closed` 일 때만 D 를 due 로 본다. 확정 근거는 LS 지수 001·101·301 D 의 3중 교집합이며, 9/5~9/23 은 지수 요청이 없어 확정이 멈췄다(원인은 `docs/jobs/todo/kr-daily-recovery-plan-20260924.md` §0). 복구 뒤 동작:
+정지 파일·writer/inflight·정비 잠금과 해당 종목을 포함하는 미장 동결 계획이 영구 삭제를 막을 수 있다. 「영구 삭제 대기」는 데이터가 다시 공개된다는 뜻이 아니다. 긴 시드가 끝날 때까지 대기할 수 있다. U30 retirement의 정본 삭제·게시·원장 dates/완료 키/checkpoint/WAL 정산과 정본 밖 백업 보존은 [저장 계약](runtime-architecture-and-storage.md)을 따른다. 백업 번들 폐기는 이 메뉴의 범위 밖이다.
 
-- **16:12 KST 달력 증거 등록**(KR-1): 코어가 지수 3종 D 를 소비자 없이 매일 등록하고 16:20 승격에서 t1511 로 확정한다. 로그 `calendar evidence index series registered: 3` → `candle ingestion index D finalized: symbol=001/101/301`. 마커 `index_kr_calendar_evidence_v1`(하루 1회). 시각은 `CANDLE_INDEX_CALENDAR_EVIDENCE_AT`(기본 16:12, 16:20 이상이면 16:12 로 되돌림).
-- **확정 가드**(KR-1b/1c/1d): 커밋된 CSV 에 요청 날짜 행이 있을 때만 t1511 을 호출한다(휴장일 스킵 로그 `represented row absent, finalization skipped`). 실행일 ≠ 요청 날짜면 `finalization_stale` 로 보류(상태 API 에 노출)하고 전일 행을 덮지 않는다. 16:20 이후 늦게 완료된 요청은 그 시점에 확정 재큐된다.
-- **같은 날 재시도**(KR-2): 갱신기가 `boundary_wait_calendar` 로 멈추면 `candle-store/_calendar-retry.json` 에 venue 별 `{date, waiting_since, attempts, last_stopped_because}` 를 남기고, `CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS`(300초)마다 달력을 다시 읽어 D 가 due 가 되면 자동 재실행한다(`CANDLE_UPDATE_CALENDAR_RETRY_UNTIL` 23:30 KST 까지, 일 `CANDLE_UPDATE_CALENDAR_RETRY_MAX` 12회, 대상 `CANDLE_UPDATE_CALENDAR_RETRY_VENUES`=krx). 수동 `POST /api/candles/update?venue=krx&periods=D` 가 D 를 실행해도 같은 경로에서 대기가 해제된다. 재시도 횟수는 재기동에도 보존된다.
-- **경보**(KR-4): `_update.json`·`GET /api/candles/update/status`·`/api/candles/ingestion/status` 요약·시스템 현황에 `calendar_wait: {krx: {since_target_date, open_days}}` 가 나온다. `open_days` 는 휴장(규칙 투영·확정)·주말을 세지 않는다. severity: 0일 warning → 1일 이상 error → `CANDLE_UPDATE_CALENDAR_WAIT_CRITICAL_DAYS`(기본 2)일 이상 critical(`calendar_wait_stalled`). UI 라벨 「달력 확정 대기 N일」. D 가 실제 실행되면 초기화.
-- **지수 CSV 변경 → N1 재조정**(KR-3): 001/101/301 D CSV mtime 이 바뀌면 30초 폴링에서 감지해 재조정한다(원장 기록 완료는 재조정 실행 시간 별도).
-- **비상 스위치 폐기**(KR-5 → CAL-0f, 2026-09-27): `N1_KR_CALENDAR_KIS_FIRST_ROW_EMERGENCY` 는 코드에서 제거돼 켜도 아무 효과가 없다(no-op). KIS CTCA0903R 첫 페이지의 요청 날짜 행은 이제 항상 원본·요청 해시 검증 뒤 확정 근거로 쓰이고(연속 페이지 표시와 무관), open/closed 충돌은 Unverified 로 남는다.
-- **D 창**(KR-6): `CANDLE_UPDATE_WINDOW_DAYS_D`(기본 30, 1..400). 10/5 이후로 복구가 밀리면 60 으로 1회 `POST /api/candles/update?venue=krx&periods=D&throttle_ms=250` 실행 뒤 env 제거.
+저장 데이터 조회는 서버 집계 캐시를 사용한다. 캐시가 빈 복제본에서 22.8초 실측이 있었고 Gateway 제한은 30초다. 화면은 진행 Promise를 공유하며 로딩 동안 갱신·페이지 조작을 잠근다. 자동 데이터 폴링은 하지 않는다. 지연을 빈 데이터로 판정하지 않는다.
 
-**복구 절차·인수 기준**(계획 §5): 배포는 9/28 16:10 이전 권장. 첫 거래일 16:12~16:26 로그·`market-ledger.json` 의 `20260928 confirmed_open`·`_update.json` `stopped_because` 빈 값을 확인한다. 인수 기준은 **9/4~9/23 확정 거래일별 기대 행과 실제 행의 차집합 = 0**(표본 종목 + 지수 3종). `axis_stale_days=0` 은 결손 증거가 아니다. D 창 산술: 9/28 실행은 8/29부터, 10/5 는 9/5부터. 롤백은 코어 이전 revision 재배포(새 필드는 `serde(default)`, 추가된 지수 요청·마커는 무해).
+## 공개 API와 부분 처리
 
-**설계 한계**: 국장 휴장이 `ConfirmedClosed` 가 되는 경로는 없다(F22) — 휴장을 포함한 W/M/Y 버킷은 대기가 남는다(backlog). 9/4~9/23 지수 행은 첫 실행의 t8429 provisional 로 남는다.
+아래 경로는 Gateway 기준이고 시장은 `kr|us`다. 변경 5경로는 운영자 Bearer·범위 결합 challenge·멱등 키를 요구한다. GET은 변경 인증 없이 읽기 전용이다. 토큰 입력은 수집 대상 화면에서도 React 메모리에만 보관한다.
+
+| 요청 | 의미 |
+| --- | --- |
+| `GET /api/collection-targets/{market}` | 모드·목록·판 |
+| `GET …/progress` | 종목별 적재 진행 |
+| `PUT …/mode` | 전체/목록 전환 |
+| `POST …/symbols` | 종목 추가 |
+| `DELETE …/symbols/{code}` | 수집에서 빼기 |
+| `GET …/data` | 저장 표: coordinates/timeframe/bytes/range·collection_target·delete_allowed/delete_reason |
+| `GET …/trash` | 휴지통: Record·status·remaining_seconds |
+| `POST …/trash` | 선택 종목 삭제 |
+| `POST …/trash/restore` | 선택 종목 복원 |
+
+일반 4xx·5xx는 공통 error envelope이고 내부 사유는 details로 보존한다. 부분 처리 `207`은 성공 응답으로 본문을 감싸지 않는다. 성공한 `items`/`restored`·`failed`·`pending`을 나누어 표시하며 **pending만 새 범위·새 멱등 키**로 다시 요청한다. 207은 운영자 원장에 성공 기록되므로 같은 키를 재전송해 나머지가 실행된다고 가정하지 않는다. 이미 처리된 종목과 결과 미확인 종목을 임의로 다시 보내지 않는다.
+
+상태 사유는 `target_removed`=수집에서 제외, `not_collection_target`=수집 대상 아님, `not_collected`=수집하지 않는 데이터로 표시한다. 데이터가 없는 이유와 통신 실패를 구분한다.
+
+## 상태 진단과 자격증명
+
+호스트 진단용 운영자 자격증명 수동 검증은 `kis`·`ls` 두 ID의 고정 읽기 요청만 허용한다. 삭제된 Toss·Finnhub·context/TradingAgents 검증 표면은 제공하지 않는다. 브라우저 nginx는 이 수동 검증 경로를 공개하지 않는다.
+
+`GET /api/system/status`는 core-engine·lean-backtester·ls-coordinator의 명시 health를 병렬 probe하고 5초 캐시한다. `/health/ready`·`/api/health`의 하드 의존도 같은 3개다. 수집 inventory와 관측 summary, Gateway KIS·coordinator LS 자격증명 상태를 조합하고 내부 URL·원문 오류·비밀값을 반환하지 않는다. Docker socket discovery와 WTS 서비스 필수 판정은 없다.
+
+NXT freshness는 기대 최신 거래일과 archive 최신 거래일을 비교한다. 등록 종목 수·1행 이상 시계열·목표 완료를 구별한다. 누적 완료 수만으로 현재 진행 중이라고 보고하지 않고 최신 수집 시각·레그 진행·실제 프로세스를 확인한다.
+
+LS 자격증명 파일이 없으면 미장 갱신·재시도·백필·딥닝은 공급자 호출과 진행 소모 없이 대기/종료 사유 `no_ls_credentials`를 남긴다. 코어 liveness는 유지된다. 정기 pending과 재적재 대기를 보존하며 키 부재를 수집 완료로 판정하지 않는다. 복제본 ②(목록 전환 뒤 실제 미장 캠페인 재개)는 LS 부재로 미확인이다. 반복 경고와 공통 즉시 실패의 잔여 비용은 backlog로 관리한다.
+
+## 정비·출고 인수
+
+U10 정지→작업→재개는 `paused=true`뿐 아니라 **drained=true, writers=0, inflight=0, us_campaigns=0, maintenance=false**를 확인한 뒤 정비를 시작한다. 현재 레그의 네트워크·정산 종료까지 기다릴 수 있다. resume 응답 뒤 실제 다음 레그 진행을 확인한다.
+
+기동 시 **기존 period_reset 영수증 복구 → 휴지통 deleting 정산 → WAL 재생**과 startup write admission 성공을 확인한다. 정지 파일이 있으면 은퇴 영수증은 보류되지만 일반 reset 복구는 수행돼야 한다. 실패 원문·미정산 영수증을 보존하고 정지 해제 후 복구·쓰기 차단 해제를 확인하기 전 정상 수집 재개로 판정하지 않는다.
+
+복제본 C4-F1은 WAL 29,769개·약 108GB 읽기에서 기준선 47.7분, deleting 복구 포함 45.3분이었다. 이는 운영 기동 시간 보장이 아니며 현재 300초 healthcheck 유예보다 길다. unhealthy만 보고 복구 중 프로세스를 재시작하지 말고 최신 로그·진행·readiness를 대조한다.
+
+출고 전 LS 비밀 파일의 존재/권한(값 제외)·미장 갱신 스위치와 실제 진행 캠페인을 확인한다. 정기 갱신 장시간·15일 시드 때문에 「09시 이후면 안전」 같은 고정 창은 없다. drain→출고·기동 복구→달력 재결속/readiness→resume과 다음 레그 확인은 [배포 런북](../deployment-runbook.md)을 따른다.
+
+## 백테스트 증권사 선택
+
+화면은 증권사 선택을 필수로 한다. 선택 증권사의 시장·거래소·상품별 공식 기본 수수료를 적용하고 우대 수수료·슬리피지는 사용자가 입력한다(슬리피지 기본 0). API broker 생략은 기존 공통 기본값 호환을 유지하되 증권사마다 다른 항목은 명시값 없으면 거부한다. 체결일별 과거 세율·미장 SEC/FINRA는 [비용 계약](lean-backtester-architecture.md#거래-비용)을 따른다. 증권사 선택은 수집 원천을 바꾸지 않는다.
+
+— Codx (BT-P4, 2026-10-25)

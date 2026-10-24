@@ -1,4 +1,4 @@
-# 거래 스택 배포·운영 확인 런북
+# 캔들 스택 배포·운영 확인 런북
 
 이 문서는 배포가 승인된 제품 작업에서만 사용한다. 공통 권한·완료 기준은 [PROJECT_RULES.md](../PROJECT_RULES.md), 구현 담당 모델은 [AGENTS.md](../AGENTS.md)가 정본이다. 문서·스킬만 변경한 커밋을 배포하거나 운영을 재기동할 이유로 사용하지 않는다.
 
@@ -11,13 +11,13 @@ Sol에게 실제 배포 권한이 없으면 이미 승인된 배포 범위 안�
 ## 배포 대상과 소스
 
 1. 지시서의 배포 대상 소스를 확정한다. 작업트리에 다른 작업의 staged·unstaged·untracked 제품 입력이 있으면 그 루트에서 빌드하지 않는다. 승인된 제품 후보만 포함하는 고정 사본과 명시한 Compose 프로젝트·데이터 경로로 실행 환경을 준비한다. 사본의 상대 volume 경로가 다른 데이터 디렉터리를 가리키지 않는지 확인한다.
-2. `git show --name-only --format='' <대상 SHA>`의 변경 경로를 `docker-compose.yml` 및 `scripts/source-build-images.tsv`와 대조한다. `strategy_builder/frontend` 변경은 workspace-ui와 watch-bot-live-ui의 공유 소스이며 backtester-ui는 별도 소스다. 공용 frontend-shared 변경도 동기화 소비자를 확인한다.
+2. `git show --name-only --format='' <대상 SHA>`의 변경 경로를 `docker-compose.yml` 및 `scripts/source-build-images.tsv`와 대조한다. `backtester/frontend`는 backtester-ui 소스다. 삭제된 strategy_builder·workspace/live UI를 빌드 대상으로 넣지 않는다. 공용 frontend-shared 변경은 남은 백테스터 미러 소비자를 확인한다.
 3. 현재 운영 revision에서 목표 revision까지 추가 제품 변경이 포함되는지 확인한다. 문서 전용 HEAD 상승은 운영이 뒤처졌다는 판정 근거가 아니다. 배포 기록의 **제품 소스 revision**을 기준으로 한다.
 4. 스크립트 헤더·옵션·Compose의 현재 이미지 해석을 읽는다. 과거 `:latest`나 경로를 추정하지 않는다. 이 런북에 적힌 명령을 지시서에서는 실제 실행 경로·입력으로 확정한다.
 
 ## 출고와 수집기·재결속 순서 (2026-10-20 추가)
 
-판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 05:00·국장 20:10/20:30 정기 갱신이 모두 멈춘다(국장 KRX 는 2026-10-22 부터 20:10).
+판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 ET 16:00·국장 20:10/20:30 정기 갱신이 모두 멈춘다(국장 KRX 는 2026-10-22 부터 20:10).
 
 ## 정본 실행 경로
 
@@ -75,68 +75,22 @@ reader revision이 불변이면 쓰기 없는 검증으로 확인한다. revisio
 **W-N18S(2026-09-21, 브랜치 w-n18s 32864e35+) 배포 시 추가 게이트** — 국내 세션 계약 정본에 시행일 selector(2026-09-14 KRX 애프터마켓 16:00~20:00)가 들어가며 `candle-slot-contract.json`의 참조 SHA가 바뀐다. 따라서 그 리비전을 배포할 때는 reader revision 변경과 같게 취급해 **운영 cutover artifact를 새 계약으로 재생성·재검증**(위 명령을 배포 리비전의 스크립트·계약으로 실행, 기존 C 유지 재결속)한 뒤 NXT ready를 확인한다. 기존 artifact와의 호환은 브랜치 검수(Astra, 읽기 전용)에서 확인하지 않았으므로 배포 담당의 실측이 필요하다. 모바일 세션 라벨은 W-N15 소유로 별도 배포 단위.
 쓰기 성공 뒤 양 readiness를 새로 수집해 NXT ready·reader revision·C를 확인하고 쓰기 없는 명령을 다시 실행한다. `written=true/false`, 종료 코드, 확인한 실제 C를 기록한다. C 전진은 별도 데이터 승격 판단이며 reader 재배포만으로 승인되지 않는다.
 
-## LS 피드 UID 65532 전환 (2026-09-23 첫 배포 실측)
+## BT 출고 창·기동 복구·정비 확인 (2026-10-25 Codx)
 
-`ls-market-feed` 이미지는 `USER 65532:65532` 로 돈다(이전 운영본은 root). 전환 배포 전에 아래를 모두 준비한다. 하나라도 빠지면 피드가 기동 실패하거나 LS 연결 0 으로 남는다.
-- `install -d -o 65532 -g 65532` 로 `data/ls-feed-authority`(0700)·`data/shared/writer-authority`(0755)·`data/shared/index-observations`(0700) 생성, `data/shared/last-known-quotes` 는 `chown -R 65532:65532`.
-- 새 피드 이미지로 `docker compose run --rm --no-deps ls-market-feed authority-init` 1회(일반 기동은 authority 가 없으면 fail-closed).
-- coordinator 키 `data/secrets/ls-coordinator/ls-coordinator-market-feed.key` 를 피드가 읽게 **그룹만** 65532 로(`1000:65532 0640`). 증상: 피드 health `last_error_class=configuration`, `connected_shards=0`. 값은 출력하지 않는다.
-- core 는 기동 복구에 약 3분 반이 걸린다(9/23 배포 실측). 예전 healthcheck 유예(`start_period` 10초)에서는 unhealthy 로 판정돼 의존 서비스가 `created` 로 남았다 — 그때는 core readiness 200 을 확인한 뒤 정본 배포를 다시 실행해 나머지를 올린다(설정이 같은 core 는 재생성되지 않는다).
-- 코어 healthcheck `start_period` 는 300s(`x-healthcheck-core`, 2026-09-24) — 기동 복구 약 3분 30초 실측에 여유를 더한 값이다. api-gateway 는 코어 healthy 뒤에 뜨므로 `x-healthcheck-engine`(10s)을 그대로 쓴다.
-- `validate-all --full` 은 이미지를 빌드하지 않는다. 배포 전 `--build-only` 로 빌드 실패를 먼저 드러낸다.
+현재 Compose는 7서비스/7이미지다. LS feed·Redis·체결통보 전환 명령은 삭제된 WTS 구성으로 현재 출고에 적용하지 않는다. 국장 캔들=한투·미장=LS이며 미장 자동 수집의 KST 04:00~09:00 제한은 폐기됐다. 정기 갱신 기본 ET 16:00은 KST 05:00(EDT)/06:00(EST)이고 이후 약 9시간 LS 점유 예상이며 초기 전체 시드는 약 15일이다. 고정 시각으로 출고 창을 추정하지 말고 실제 정기 갱신·시드·딥닝·기간 완성 상태와 최근 진행을 확인한다. 백필은 레그 경계에서 정기 갱신에 양보한다.
 
-## LS 실시간 세션 예산 (2026-10-01 LS 유량제어, F1 A0-min)
-
-- LS 는 10/1 부터 **앱키당 실시간 세션 3·세션당 구독 200(TR×종목)**. F2 ①~③의 `FEED_FILL_BUDGET_MODE=legacy`에서는 주문 키 피드 2세션·코어 체결 소켓 1세션, ④의 `f2`에서는 피드 3세션이다. 시스템 세션은 두 모드 모두 SC1/AS1을 먼저 등록한다. 추가 LS 키(#2~)의 피드 3세션 예산은 그대로다.
-- 배포 뒤 확인: 피드 health 의 주문 키 세션 ≤ 3(`investor_shards` 는 0), `session_registrations` ≤ `session_subscription_budget`(195), `demand_overflow_symbols`(초과로 미구독된 종목 수), `demand_unknown_codes`, `demand_pending_removals`(다음 07:55 재접속 때 해제될 종목 수). #1의 `fill_notice` 등록 TR·상태·마지막 수신 시각과 코어 대사 로그도 함께 본다.
-- 피드를 띄울 때 `LS_FEED_MARKETS`·`LS_FEED_OVERSEAS_UNIVERSE` 를 셸 env 로 덮지 않는다 — 새 피드에서 둘은 조회표 범위일 뿐이고, `LS_FEED_MARKETS=none` 이면 국장 관심종목을 찾지 못한다(9/23 응급처치 때 쓴 설정).
-- `scripts/ls-socket-probe.py`·`ls-investor-trkey-verify.py` 는 같은 운영 키로 세션을 연다. 10/1 뒤 피드가 떠 있을 때 실행하면 세션 한도를 넘긴다 — 피드를 멈춘 창에서만 쓴다.
-
-### F2 체결통보 단일 전환·되돌리기
-
-전환 전 격리 fixture로 피드 → Redis → 게이트웨이 SSE → 코어 왕복 3회와 재접속·07:55 재구성·하트비트 중단 시 `Closed` 뒤 REST 대사 복구를 확인한다. 실주문으로 검증하지 않는다. **순서 고정:**
-
-1. **피드**를 `FEED_FILL_BUDGET_MODE=legacy`로 배포한다. 피드 health의 `fill_budget_mode=legacy`, LS 주문 키 한도 2, 한투 총 구독 예산 40과 `kis_order_key_wanted` 양보를 확인한다. F2-2/3의 LS SC1/AS1·한투 H0STCNI0/H0GSCNI0 등록 코드는 이 모드에도 있다. 코어 소켓이 한투 키를 점유하면 피드 한투 #1은 양보하므로 등록 공백은 REST 대사로 확인한다.
-2. **게이트웨이**를 배포한다. `/internal/fills/stream`의 HMAC 인증, LS·한투 각각의 status 및 5초 hb, Redis `md:fill:status:*` 전달을 내부에서 확인한다.
-3. **코어**를 `FILL_NOTICE_SOURCE=gateway`로 배포한다. 두 공급자의 SSE 등록·hb, 소켓 미개방과 `Closed` 시 supervisor 재접속·15초 REST 대사를 확인한다. 코어 한투 소켓 해제 뒤 피드는 다음 재접속에서 `kis:0`을 되찾아 통보를 등록한다.
-4. **피드 설정**을 `FEED_FILL_BUDGET_MODE=f2`로 바꾸고 재기동한다. health의 모드, LS 주문 키 3세션, 한투 #1 종목 예산 38·통보 2·호가 예약 1, 양보 해제, 두 공급자의 등록·마지막 수신 시각을 확인한다. 추가 한투 키(#2~)는 총 40칸이다. 첫 실전 잡 날 키 현황과 코어 REST 대사 로그를 관찰한다.
-
-**되돌리기는 ④→③ 역순:** 먼저 피드를 `legacy`로 재기동해 LS 피드 세션 ≤2, 한투 양보 복원, 코어 gateway SSE의 상태·REST 대사를 확인한다. 그 다음 코어를 `FILL_NOTICE_SOURCE=socket`으로 재기동해 소켓 등록과 대사를 확인한다. 게이트웨이·피드의 선행 배포분을 되돌릴 필요가 있으면 코어 소켓 확인 뒤 ②→① 순으로 진행한다. 피드가 `f2`인 동안 코어 소켓 모드를 켜지 않는다.
-
-## F1 A1 배포 (2026-09-24~)
-
-- **스크리너 컨테이너 정리**: A1 부터 compose 에 `market-screener` 가 없다. `deploy-compose.sh` 는 `--remove-orphans` 를 쓰지 않으므로 배포 뒤 옛 컨테이너가 남는다. 배포·확인 뒤 `docker stop mytradingdesk-market-screener-1 && docker rm mytradingdesk-market-screener-1` 로 지운다(이미지는 남겨도 된다). Redis 의 `md:screener:*` 키는 소비자가 없어 TTL 없이 남아도 무해하지만 정리하려면 `DEL md:screener:candidates md:screener:metadata`.
-- **체결통보는 주문 키 전용(9/24 사용자 결정)**: 체결통보는 주문을 낸 키로만 온다 — 한투는 HTS ID 짝 앱키에서만 등록된다(다른 키로 등록하면 `OPSP0017` 후 연결 종료, 9/24 실측), LS 는 계좌에 묶인 앱키라 구독 키의 SC1/AS1 은 다른 계좌 체결이다. F2 전환 뒤 피드의 LS #1 시스템 세션에 SC1/AS1, 한투 #1 세션에 H0STCNI0/H0GSCNI0를 등록한다. 코어는 게이트웨이 내부 SSE를 소비한다. 추가 구독 키(#2~)에는 체결통보를 등록하지 않는다.
-- LS 는 SC1 만으로 국내 통보 정상, AS1 은 해외 권한 필요. AS1 등록이 거절되면 키 현황의 AS1 `unavailable`·`rsp_cd`를 확인하고 미장 잡은 `Closed`와 15초 REST 대사를 유지한다.
-- **LS 구독 키 입력**: 운영 `.env` 에 `LS_WS_APP_n`·`LS_WS_SEC_n`(선택 `LS_WS_NAME_n`, n=1..3)을 추가하고 `ls-coordinator` 와 `ls-market-feed` 를 다시 띄운다. 키 값은 코디네이터만 받는다. 화면 번호는 주문 키가 `LS #1`(주문/구독 겸용), 추가 키가 `LS #2`부터다(`LS_WS_NAME_n` 은 번호 뒤에 붙는다). 주문 키와 같은 값을 넣으면 #1 로 합쳐져 따로 보이지 않고 세션도 늘지 않는다(9/24 사용자 결정).
-- 확인: 시스템 현황 '실시간 키 현황'에서 키별 세션 ≤ 한도(주문 키·구독 키 각각 3), 세션별 등록 ≤ 195(+ 데스크 호가 예약 5), 주문 키의 SC1/AS1 등록·마지막 수신 시각.
-
-## F1 B 한투 실시간 키 (2026-09-24~)
-
-- **입력**: 운영 `.env` 에 `KIS_WS_APP_n`·`KIS_WS_SEC_n`(선택 `KIS_WS_NAME_n`, n=1..3, 계좌번호 불필요)을 추가하고 `ls-market-feed` 만 다시 띄운다. 키 값은 피드만 받는다(compose). 한투 주문 키(`KIS_PROD_APP`/`KIS_PROD_SEC`)는 따로 넣지 않아도 `한투 #1`(주문/구독 겸용, ID `kis:0`)로 구독하고, 추가 키는 `한투 #2`부터다(9/24 사용자 결정). 피드는 `KIS_ORDER_APP`/`KIS_ORDER_SEC`를 approval_key 발급에, `KIS_HTS_ID`를 #1 체결통보 등록에 쓴다. 계좌번호·HTS ID는 상태 화면·로그에 노출하지 않는다. 주문 키와 같은 값을 `KIS_WS_APP_n` 에 넣으면 #1 로 합쳐진다. 앱키당 실시간 세션은 1개이며 피드가 #1에서 시세와 통보를 함께 받는다.
-- **한도(2026-09-24 실측, 두 키·같은 IP)**: 세션당 **41건**(42번째부터 `OPSP0008 MAX SUBSCRIBE OVER`), 앱키당 세션 **1개**, 두 키로 동시에 80건을 0.002초에 등록해도 IP 단위 거절 없음. #1은 통보 2건·데스크 호가 1칸을 빼고 종목 구독 38건, 추가 키(#2~)는 데스크 호가 1칸을 빼고 40건을 쓴다.
-- **데스크 호가**: 게이트웨이가 `data/shared/market-feed/desk-orderbook-demand.json`(90초 만료)에 데스크가 연 호가 종목을 적고, 세션마다 예약칸(LS 5·한투 1)을 가장 최근에 연 종목의 호가에 쓴다(화면 '데스크 호가(예약칸)'). 데스크가 닫히면 그 호가만 해제한다.
-
-## LS 호가 방식 B·등록 단위 해제·IP 등록 속도 (2026-09-24 사용자 결정)
-
-- **호가**: LS 도 한투처럼 실전 봇 종목만 호가를 늘 받고, 나머지는 체결 1칸이다. 데스크에서 연 종목은 세션 예약칸(5)으로 호가를 붙인다. 세션당 계획 예산 195.
-- **등록 단위 해제**: 수요에서 빠지거나 다른 키로 옮긴 종목, 끝난 데스크 호가, 실전 봇이 멈춘 종목의 호가는 재접속 없이 한 건씩 해제한다(LS `tr_type 4`, 한투 `tr_type 2`). 체결 해제는 그 영수증을 은퇴시키고, 해제 뒤 늦게 온 프레임은 버린다(`releasedFrames`). 옮길 키의 세션이 아직 없으면 다음 재접속 때 옮긴다.
-- **IP 등록 속도**: LS 공지(2025-03-17) — 실시간 등록은 **공인 IP 단위 초당 100회**, 넘으면 1초 거부. 피드의 모든 LS 세션이 등록·해제를 초당 80회로 나눠 쓴다(`registrationPacer`).
-- **배정**: LS 키가 먼저 찬다. 한투 키는 LS 가 다 찬 뒤의 종목과 사용자가 옮긴 종목만 받는다. 한투 미장은 주간거래(ET 20:00–04:00)면 R+BAQ/BAY/BAA, 그 밖에는 D+NAS/NYS/AMS 로 구독하고, 경계에서 그 한투 세션만 재접속해 바꾼다(피드 로그 `US session phase changed`). 미국은 모든 구간 무료(9/24 공식 문서). 미장 호가는 공식 문서상 무료 10호가(나스닥 마켓센터 호가, 2026-09-24 API 전체문서 엑셀 확인).
-- **방화벽**: `ops.koreainvestment.com:21000`(실시간)과 `openapi.koreainvestment.com:9443`(approval_key 발급)은 막혀 있지 않다(2026-09-24 피드 컨테이너 네트워크에서 TCP 연결 실측). `mtd_ls_egress` 는 8080·9443 의 LS 대상만 제한한다.
-- 확인: '실시간 키 현황'에서 한투 #1이 `활성`·세션 ≤ 1·통보 H0STCNI0/H0GSCNI0 등록·종목 예산 38(+통보 2·데스크 1), 다른 키는 예산 40(+데스크 1)인지 확인한다. 한투로 받는 종목의 `md:last:*` 에 `source=kis`, 분봉에 `source=kis_realtime_capture`. approval 실패는 피드 로그 `kis approval unavailable: http <code>`(본문·키 없음).
+- 출고 전 LS 비밀 파일 존재·권한과 미장 `US_CANDLE_UPDATE_ENABLED`·`US_CANDLE_DEEPEN_ENABLED`의 실제 적용을 값 노출 없이 확인한다. 키 부재 시 미장 작업은 `no_ls_credentials`로 대기하고 checkpoint/시도를 소모하지 않는다. 이를 완료·재개 검증으로 대신하지 않는다.
+- 폐기된 `US_CANDLE_BACKFILL_ALL`·`US_CANDLE_UPDATE_COLD_ROTATION_DAYS`·종목 상한/관심종목 env와 호스트 `us-backfill-keepalive` cron 잔류를 출고 담당이 정리한다. 이 문서 작업은 운영 설정을 바꾸지 않는다. 키 정본은 현행 환경 계약 검사기로 확인한다.
+- U10 정비 시작 전 **paused=true, drained=true, writers=0, inflight=0, us_campaigns=0, maintenance=false**를 모두 확인한다. 현재 레그의 네트워크/정산 종료까지 기다릴 수 있다. 정지 파일은 재기동 뒤에도 유지되며 영구 삭제도 보류한다.
+- 기동 로그에서 **기존 period_reset 영수증 복구 → 휴지통 deleting 정산 → WAL 재생**과 startup write admission 성공을 확인한다. 정지 파일 아래에서도 일반 reset 복구는 수행돼야 한다. 실패 원문·미정산 영수증을 보존하고 정지 해제 뒤 복구·쓰기 차단 해제를 확인하기 전 정상 수집으로 판정하지 않는다.
+- C4-F1 복제본 기동은 기준선 **47.7분**, deleting 정산 포함 **45.3분**이었다(WAL 29,769개·약 108GB 읽기). 현재 healthcheck 유예 300초를 넘을 수 있다. unhealthy만으로 재시작을 반복하지 말고 실제 프로세스·최신 복구 시각·진행·readiness를 확인한다. 운영 시간 보장이나 이번 실행 실측이 아니다.
+- 출고·달력 재결속과 readiness 확인 뒤 resume 응답 및 **실제 다음 레그 진행**을 확인한다. 복제본 ② 목록 전환 뒤 실제 미장 재개는 LS 부재로 미확인이다. 복제본 ① 이행·③ 휴지통/복원/삭제·④ WAL 되살아남 방지·⑤ 결손 거부의 기존 증거와 구분한다.
+- C3-F1 이전 바이너리는 완료 journal의 `RemoveKeys`를 읽지 못하므로 모드 전환 재적재 뒤 임의 구버전 rollback을 하지 않는다. 데이터·원장 호환과 복구 후보를 먼저 확정한다.
 
 ## 장애·완료
 
 컨테이너의 `.State.ExitCode`만으로 종료 원인을 확정하지 않는다. 현재 상태·restart count·OOMKilled·관련 로그를 대조한다. 광범위한 재시작/롤백 전에 승인된 복구 범위와 이미지·데이터 호환성을 확인한다. 운영 상태 변경이나 원장 수리를 검수 실험에 끼워 넣지 않는다.
 완료 보고에는 대상 제품 revision·서비스, 이미지/컨테이너 일치, 설정 확인, readiness, NXT 실제 명령 결과, 초기 실패와 재개 결과, 미완료 운영 관측을 구분한다. “아무도 실행하지 않는 경로는 아무도 검증하지 않는다.”
-
-## 국장 일봉 복구 배포 (2026-09-24 KR-A/B, 10/5 이전 필수)
-
-- 대상: 코어 이미지(KR-1~6) + 게이트웨이(`calendar_wait` 통과) + 프런트(라벨). env 추가 없이 기본값으로 동작한다(`CANDLE_UPDATE_ENABLED=true` 유지, 새 env 7개는 `.env.example` 주석). `N1_KR_CALENDAR_KIS_FIRST_ROW_EMERGENCY` 는 CAL-0f(2026-09-27)로 코드에서 제거돼 no-op 이다(compose·`.env.example` 잔존 줄은 backlog 정리 대상).
-- 배포 전: `data/candle-store/index/krx/D/101.csv` 마지막 행(현재 9/3)·`market-ledger.json` 의 `kr/krx/20260904..` 가 `unverified` 인지 기록.
-- 첫 거래일(9/28 추정 — 9/25 휴장 여부는 운영 투영 파일·KRX 표로 확인) 관찰 항목과 인수 기준은 `docs/open-trading-api/system-status-operator-runbook.md` 「국장 일봉 달력 확정 대기·재시도·경보」.
-- 10/5 이후로 밀리면 `CANDLE_UPDATE_WINDOW_DAYS_D=60` 1회 수동 실행(런북 참조). 되돌리기는 코어 이전 revision.
 
 ## WF-2 원장 pending 인수
 

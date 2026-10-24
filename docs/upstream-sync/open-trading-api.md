@@ -1,5 +1,7 @@
 # open-trading-api — Upstream Sync 원장
 
+> BT-P4 범위 정정 (2026-10-25 Codx): 과거 upstream 선별 반영 이력이다. 2026-10-22 사용자 결정으로 공개 예제·legacy·MCP·stocks_info·scaffold와 보존 영역 규칙을 제거했다. 아래 옛 보존 정책·경로를 현재 복원/동기화 지시로 쓰지 않는다. 현재 캔들 구조는 루트 `PROJECT_STRUCTURE_AND_SERVICES.md`가 정본이다.
+
 - **Upstream**: https://github.com/koreainvestment/open-trading-api.git
 - **로컬 원본 클론**: `/home/better0101/projects/mytradingdesk-refer/open-trading-api`
 - **우리 포크 위치**: `apps/open-trading-api`

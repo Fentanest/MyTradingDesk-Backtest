@@ -1,3 +1,28 @@
+# 캔들 저장소 후속 원장
+
+## BT 묶음의 살아 있는 후속 — 2026-10-25 Codx
+
+기준 `bt-int` 5640cd8d(C1~C5·P1~P3·P2-F1~F6·AU-B 병합). 근거는 `plan-bt-collect-20261022/review-BT-C4*-opus.md`·review-BT-C3-F1·review-BT-C5와 아래 기존 원장이다. P4는 문서 정리이며 이 항목을 구현·운영 적용하지 않는다. 출고 담당은 최종 후보·실제 운영 입력에서 다시 확인한다.
+
+| 후속 | 현재 근거·담당 범위·종료 조건 |
+| --- | --- |
+| C4 비차단 1 — LS 자격증명 반복 경고 | 자격증명 없음+재적재 대기에서 30초마다 `no_ls_credentials` 경고. C3/수집 담당이 상태 변화 경고·요약으로 제한. 키 부재 선점검·진행 불소모는 F2 수리 완료와 구별 |
+| C4 비차단 2 — 공통 즉시 실패 런 비용 | 자격증명은 있으나 coordinator 공통 장애면 1초×전 레그 순회가 남음. 수집 담당이 공통 원인 시 중단/재개 의미를 정한 뒤 최소 수리·판별. 현재 backoff를 장애 해소로 쓰지 않음 |
+| C4 비차단 3 — NXT 건너뛰기 저장 | 국장 백필 로스터 밖 키마다 대기 없이 약 460KB `_progress.json` 재기록(기존 C3 영역). 수집 담당이 건너뛰기 정산 내구성 유지하며 쓰기 묶음 필요성 판단 |
+| `trash()` 잠금 아래 전체 훑기 | 저장 목록은 잠금 밖 집계+30초 캐시로 수리했지만 삭제의 inventory 전체 훑기는 TARGETS_LOCK 아래 남음. 대량 종목 삭제 지연을 확인한 범위에서 개선 |
+| 저장 목록 캐시 만료·동시 조회 | 미장 12,503종 첫 22.8초·캐시 0.15초, 서버 동시 miss 묶음 없음·Gateway 30초 제한. C5는 브라우저 Promise 공유·조작 잠금으로 대응. 서버 동시 사용자/콜드 조회 여유는 후속 관측 |
+| 복제본 ② 실제 미장 재개 미확인 | 정지 중 목록 전환의 재적재 기록·campaign_started:false만 확인. LS 부재로 목록 전환 후 실제 캠페인 재개는 미확인. 승인된 격리 입력/대역 또는 별도 승인 운영 인수에서 닫음. ①③④⑤ 통과로 대체 금지 |
+| 장시간 기동·출고 인수 | 복제본 45.3~47.7분은 300초 유예 초과. 출고 담당이 실제 복구 진행·startup admission·drained/writers/inflight/us_campaigns·달력 재결속·resume 뒤 다음 레그를 확인. healthcheck 조정은 별도 제품 작업 |
+| 출고 설정 잔류 | LS 비밀 파일 존재/권한·미장 갱신/딥닝 스위치, 폐기 env와 keepalive cron 잔류 확인. 초기 시드 약 15일·일일 약 9시간 예상이므로 시각만으로 출고 창 판정 금지. 문서 정리는 운영 정리를 수행한 증거가 아님 |
+| 기존 관측 시험 전역 상태 | C3-F1 검수의 `n7s9_2f_deferred` 간헐 실패는 기존 UPDATE_RUNNING 전역 플래그 격리 문제. 시험 담당이 독립 상태로 분리할 후속이며 P4 문서 검사에서 제품/시험을 바꾸지 않음 |
+| 최종 통합·검수 | P4 Astra 정식 검수, 최종 통합 후보 validate-all --full·이미지/운영 게이트·Claude 감사는 지정 통합 담당이 회수. 브랜치별 검수를 통합 통과로 승격하지 않음 |
+
+종결/이력: C4 종목 토큰 광역 삭제·stop/drain 누락·history 500·일일 pending 소실·LS 비밀 부재 밀집 루프는 F1/F2 수리·Opus 통과다. 국장 재적재 부분 런 소모는 C3-F2에서 수리했다. 복원 종목 재적재 제외 제안은 철회됐다. P2-F3 모바일 조건은 F4에서 해소됐고 F4~F6은 Astra 통과했다. 삭제된 WTS feed/Redis/주문·빌더·공개 KIS 사본 복원은 후속이 아니다.
+
+## 이전 원장 — 당시 상태·서명 보존
+
+아래 기록의 WTS 전용 feed·Redis·주문·계좌·TradingAgents·strategy_builder 항목은 현재 캔들 실행 범위에서 제외됐다. 해당 경로를 현재 미완료 기능이나 실행 지침으로 해석하지 않는다. 공통 원장·달력·백테스트·운영 데이터 후속은 기존 범위를 보존하며 위 BT 수리로 해소된 항목만 위 판정을 우선한다. 과거 실측·기각·서명은 지우지 않는다.
+
 - **[차단: U30·전체 캠페인] 제공된 주봉 이력 제외·완료 오판정(2026-10-16, Codx):** 요청은 completed·42 attempts·Settled 1·unreceived 0이지만, 84개 proof 문서/42개 distinct response hash에 있는 요청 범위 날짜 2180개(19850104~20261006) 중 560개만 저장됐다. 미저장 1620개는 2016년 이전 1619개와 unknown 20251229 1개다. `fetch_queue`의 `BoundaryPlan::completed_periods` 필터 뒤 cursor finished가 `RequestedRangeCovered`/완료로 이어지는 결함이며 공급 이력 부재가 아니다. 원 2176행 백업의 주 버킷은 raw에 모두 있으나 2002-12-30·2003-12-29·2008-12-29의 연도 교차 주는 provider 날짜 라벨이 복수여서 가격·전체 버킷 유효성은 아직 입증되지 않았다. 별도 달력 적격성·완료 판정과 보호된 raw 복구 검수가 필요하다. 원 백업·현재 CSV·raw/proof를 유지한다. 이 차단이 해소되기 전에는 confirm-release/cleanup/bulk를 실행하지 않는다. 임의 달력 추정·주봉 합성·receipt 조작으로 통과시키지 않는다. 근거: [깊이 원인](/home/better0101/projects/mytradingdesk/.git/agent-ops/resume-20261016/execute/u30/history-depth-root-cause.json), [주 버킷 대조](/home/better0101/projects/mytradingdesk/.git/agent-ops/resume-20261016/execute/u30/raw-week-bucket-comparison.json).
 - **integ-21 후속(2026-10-04, Claude):** ① FLAKY-BLOCKPARSER 비차단(Astra) — `us_candle_store/cal0k_tests.rs` 58행 dispatch 프로파일(`parser_busy_on_dispatch_ms`) 650ms 수면 잠금 시간 의존 잔존, 부하 시 간헐 위험 ② integ-21(31260c6e) 은 validate-all --full exit 0·운영 복제본(ready·pending 0·CSV 불변) 통과 뒤 1차 출고 중 사용자 10/4 「운영 스택 내리고 분리 시작」 결정으로 출고 중단·스택 종료(데이터 보존) ③ 분리 기준 태그 `split-base-20261004` — 캔들·백테스트 분리 계획(`docs/jobs/todo/split-*`)이 정본.
 - **integ-14 후속(2026-09-28, Claude):** ① MK-2 배포 뒤 국장 1 캠페인 처리량 전후 비교(배포 전 MK-1 만으로 분당 약 32좌표)·오류율·GenerationBusy 증가 상한 ② MK-2 비차단 N1~N14(중단 사유 구분, 관측 행 범위, 상한 설정 compose·문서 미노출, 재기동 저널 전체 재생 cold 3.3s, 관측 화면 snapshot 지연 최대 약 64좌표, 좌표 완료마다 상태 복사 비용, 외부 소비자 즉시 재대기 시 캠페인 밀림, 캠페인 시작 정리 async 동기 삭제 약 0.2s, 정리 실패 관측 지표 없음 등 — opus-review-MK-2.md) ③ 건강 키 0 복구는 다른 소비자 요청에 의존(결정 (b)).

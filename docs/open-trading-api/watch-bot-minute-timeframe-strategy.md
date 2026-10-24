@@ -1,5 +1,7 @@
 # dry/live 워치봇 분봉 전략 적용 방식
 
+> BT-P4 범위 정정 (2026-10-25 Codx): WTS 워치봇 분봉 전략의 보존 문서다. 캔들 저장소에는 워치봇 실행 서비스가 없다. 백테스트의 분봉·세션 계약은 lean-backtester-architecture.md를 따른다. 현재 캔들 구조는 루트 `PROJECT_STRUCTURE_AND_SERVICES.md`가 정본이다.
+
 기준일: `2026-08-12`
 
 이 문서는 dry-run/live-order 워치봇에서 `전략 캔들 기준 = 분봉`을 선택했을 때 기존 전략이 실제로 어떤 의미로 동작하는지 설명합니다.
