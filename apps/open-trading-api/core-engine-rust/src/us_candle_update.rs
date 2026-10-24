@@ -1335,11 +1335,22 @@ async fn run_inner<E: Executor>(
     budget: &mut RunBudget,
     policy: &Policy,
 ) -> Result<()> {
-    let _campaign = crate::candle_store::collection_gate::us_campaign(root, Some(legs.iter().map(|l| l.symbol.symbol.clone()).collect()))?;
+    let _campaign = match crate::candle_store::collection_gate::us_campaign(
+        root, Some(legs.iter().map(|l| l.symbol.symbol.clone()).collect()),
+    ) {
+        Ok(campaign) => campaign,
+        Err(error) => {
+            // The outer daily admission already consumed the scheduled flag.
+            // Requeue before returning without a durable running checkpoint.
+            if !st.period_only { DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst); }
+            return Err(error);
+        }
+    };
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(root).await {
             Ok(permit) => permit,
             Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
+                if !st.period_only { DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst); }
                 tracing::warn!("us campaign admission deferred: {error}");
                 return Ok(());
             }
@@ -2337,6 +2348,33 @@ mod tests {
             .unwrap();
         assert!(!executor.calls.is_empty(), "다시 추가하면 받는다");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn c4_f2_inner_campaign_rejection_restores_daily_pending() {
+        let root = root("c4-f2-inner-admission");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let mut st = state();
+        let before = serde_json::to_value(&st).unwrap();
+        let mut executor = Fixture::default();
+        let mut budget = RunBudget::new(20);
+        // The outer admission has succeeded; drain can arrive before run_inner.
+        let outer = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+        crate::candle_store::collection_gate::control(&root, "drain").unwrap();
+        assert!(run(&root, &mut st, &[leg(0)], &mut executor, &mut budget, &policy()).await.is_err());
+        assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+        assert_eq!(before, serde_json::to_value(&st).unwrap());
+        assert!(executor.calls.is_empty());
+        assert_eq!(budget.used, 0);
+        assert!(!update_state_path(&root).exists());
+        drop(outer);
+        crate::candle_store::collection_gate::control(&root, "resume").unwrap();
+        // The pending scheduler can admit the unchanged work on its next tick.
+        let retry = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        drop(retry);
+        DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

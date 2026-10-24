@@ -131,28 +131,17 @@ pub(crate) fn restore_targets_locked(
     market: Market,
     doc: &CollectionTargets,
     reason: &str,
-) -> Result<BTreeSet<String>> {
-    // Include prior restores when a failed target-document write is retried.
-    let mut retained = BTreeSet::new();
+) -> Result<()> {
     let known = targets::known_symbols(root, market).map_err(|e| anyhow!("{e:?}"))?;
     for r in records(root)?
         .into_iter()
         .filter(|r| r.market == market.as_str())
     {
         if known.contains_key(&r.symbol) && targets::listed_or_all(doc, &r.symbol) {
-            let mut has_data = false;
-            for c in &r.coordinates {
-                match std::fs::metadata(Path::new(root).join(c)) {
-                    Ok(meta) => has_data |= meta.len() > 0,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-                    Err(e) => return Err(e.into()),
-                }
-            }
             restore_locked(root, market, &r.symbol, reason, true)?;
-            if has_data { retained.insert(r.symbol); }
         }
     }
-    Ok(retained)
+    Ok(())
 }
 /// Disk canonical paths UNION ledger identities; empty dates retain identity and
 /// remain discoverable for WAL/receipt retirement, never counted as saved rows.

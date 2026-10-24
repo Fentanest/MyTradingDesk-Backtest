@@ -2810,6 +2810,10 @@ async fn run_backfill(state: Arc<EngineState>, opts: BackfillOptions) {
     run_backfill_admitted(state, opts, campaign).await;
 }
 async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, campaign: crate::candle_store::collection_gate::UsCampaign) {
+    if state.ls_auth.is_none() {
+        tracing::warn!("us candle backfill: no_ls_credentials; leaving checkpoint unchanged");
+        return;
+    }
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await {
             Ok(permit) => permit,
@@ -3014,6 +3018,7 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
         .sum();
     save_progress(&state.data_root, &progress);
 
+    let mut last_checkpoint = tokio::time::Instant::now() - std::time::Duration::from_secs(5);
     let mut removed_legs = 0usize;
     'outer: for sym in &symbols {
         for period in &periods {
@@ -3084,7 +3089,10 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
             progress.current = key.clone();
             progress.updated_at = Utc::now().to_rfc3339();
             progress.budget_left = budget.remaining;
-            save_progress(&state.data_root, &progress);
+            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+                save_progress(&state.data_root, &progress);
+                last_checkpoint = tokio::time::Instant::now();
+            }
             match backfill_symbol_period(&state, sym, period, &opts, &progress, &mut budget).await {
                 Ok(leg) => {
                     tracing::debug!(
@@ -3215,6 +3223,8 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
                     };
                     tracing::debug!("us candle backfill {key} 실패: {err}");
                     progress.truncated.insert(key.clone(), stop);
+                    // Credential/token/local errors may return before any awaited I/O.
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             }
             // 이 레그는 시작 때 미완이었다 — 이번에 완료됐으면 범위 안 완료가 하나 는다.
@@ -3222,7 +3232,10 @@ async fn run_backfill_admitted(state: Arc<EngineState>, opts: BackfillOptions, c
                 progress.done += 1;
             }
             progress.budget_left = budget.remaining;
-            save_progress(&state.data_root, &progress);
+            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+                save_progress(&state.data_root, &progress);
+                last_checkpoint = tokio::time::Instant::now();
+            }
         }
     }
     progress.running = false;
@@ -4791,6 +4804,10 @@ fn retry_due_at(raw: &str, now: i64) -> bool {
 }
 
 async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
+    if state.ls_auth.is_none() {
+        tracing::warn!("us candle D retry: no_ls_credentials; leaving retries unchanged");
+        return;
+    }
     let _regular = regular_update_mark(&state.data_root);
     let _observation = update_metrics::DailyRetryObservation::start();
     let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else { return; };
@@ -4894,7 +4911,8 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                     false,
                     Some(&retry_error),
                     attempt_now,
-                )
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         }
         save_update_state(&state.data_root, &st);
@@ -5496,6 +5514,10 @@ async fn run_deepen(
     campaign: crate::candle_store::collection_gate::UsCampaign,
     automatic: bool,
 ) {
+    if state.ls_auth.is_none() {
+        tracing::warn!("us candle deepen: no_ls_credentials; leaving checkpoint unchanged");
+        return;
+    }
     DEEPEN_ACTIVE.store(true, Ordering::SeqCst);
     let _active = ManualUpdateGuard(&DEEPEN_ACTIVE);
     let _ledger_permit =
@@ -5587,6 +5609,7 @@ async fn run_deepen(
 
     let today = us_session::today_local_yyyymmdd();
     let floor = us_session::shift_yyyymmdd(&today, -(target_days * 7 / 5 + 30));
+    let mut last_checkpoint = tokio::time::Instant::now() - std::time::Duration::from_secs(5);
     let mut deepened = 0usize;
     'outer: for period in periods {
         let Some(ncnt) = crate::candle_store::minute_ncnt(&period) else {
@@ -5621,7 +5644,10 @@ async fn run_deepen(
             progress.current = format!("us:{sym_key}");
             progress.updated_at = Utc::now().to_rfc3339();
             progress.budget_left = budget.remaining;
-            save_progress(&state.data_root, &progress);
+            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+                save_progress(&state.data_root, &progress);
+                last_checkpoint = tokio::time::Instant::now();
+            }
             match deepen_symbol(
                 &state,
                 sym,
@@ -5688,7 +5714,12 @@ async fn run_deepen(
                 Err(err) => {
                     tracing::debug!("us candle deepen {}/{period} 실패: {err}", sym.symbol);
                     progress.errors += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
+            }
+            if last_checkpoint.elapsed() >= std::time::Duration::from_secs(5) {
+                save_progress(&state.data_root, &progress);
+                last_checkpoint = tokio::time::Instant::now();
             }
         }
     }
@@ -6614,6 +6645,78 @@ mod tests {
         let d = NaiveDate::from_ymd_opt(2026, 8, 13).unwrap();
         assert_eq!(d.weekday(), Weekday::Thu);
         d
+    }
+
+    /// One worker thread: immediate local failures must yield to /health/live,
+    /// preserve unfinished cursors and avoid per-leg checkpoint rewrites.
+    #[tokio::test]
+    async fn c4_f2_collection_failures_yield_and_preserve_checkpoint() {
+        let root = tmp_root("c4-f2-liveness");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL", "MSFT", "NVDA"]);
+        let mut state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            fundamentals: crate::fundamentals::FundamentalsStore::new(),
+            http: reqwest::Client::new(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(&root).unwrap()),
+            data_root: root.clone(),
+            gateway_internal_url: "http://127.0.0.1:1".into(),
+            backtest_jobs: crate::backtester::JobStore::new(),
+        });
+        let mut progress = UsProgress::default();
+        for symbol in ["AAPL", "MSFT", "NVDA"] {
+            // sdate == edate fails locally before transport; no broker call.
+            progress.resume_edate.insert(format!("us:{symbol}:1m"), MINUTE_FLOOR_DATE.into());
+        }
+        save_progress(&root, &progress);
+        let before = std::fs::read(progress_path(&root)).unwrap();
+        let opts = BackfillOptions { periods: vec!["1m".into()], minute_days: 1, ..Default::default() };
+        run_backfill(state.clone(), opts.clone()).await;
+        let campaign = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        run_deepen(state.clone(), 0, true, None, campaign, false).await;
+        assert!(start_target_campaign(state.clone(), "c4_f2_fixture"));
+        while RUNNING.load(Ordering::SeqCst) { tokio::task::yield_now().await; }
+        assert_eq!(std::fs::read(progress_path(&root)).unwrap(), before, "no credentials: no checkpoint churn, even reset_probe");
+        let daily = UsUpdateState {
+            daily_retries: vec![UsDailyRetry {
+                symbol: "AAPL".into(), exchcd: "82".into(), exchange: "NAS".into(),
+                trading_date: "2026-10-16".into(), retry_at: "2000-01-01T00:00:00Z".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        save_update_state(&root, &daily);
+        let daily_before = std::fs::read(update_state_path(&root)).unwrap();
+        run_due_daily_retries(state.clone(), 0).await;
+        assert_eq!(std::fs::read(update_state_path(&root)).unwrap(), daily_before);
+
+        Arc::get_mut(&mut state).unwrap().ls_auth = Some(crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new().route("/health/live", axum::routing::get(crate::health_live))).await.unwrap();
+        });
+        let worker = tokio::spawn(run_backfill(state, opts));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!worker.is_finished(), "instant errors must back off between legs");
+        let checkpoint = std::fs::read(progress_path(&root)).unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_millis(500),
+            reqwest::Client::new().get(format!("http://{address}/health/live")).send()).await.unwrap().unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        assert_eq!(std::fs::read(progress_path(&root)).unwrap(), checkpoint, "multiple failed legs share one checkpoint interval");
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker).await.unwrap().unwrap();
+        let after = load_progress(&root);
+        assert_eq!(after.errors, 3);
+        assert_eq!(after.budget_left, RunBudget::new(BackfillOptions::default().max_calls).remaining);
+        assert_eq!(after.resume_edate, progress.resume_edate);
+        assert!(after.completed.is_empty());
+        assert!(!after.running);
+        server.abort();
+        let _ = server.await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 결함1: 「전체」 캠페인 발화가 백필 잠금(딥닝 등)에 막히면 잃지 않고 대기로 남고,

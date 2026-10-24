@@ -4164,6 +4164,11 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
                 tracing::error!("candle ingestion pending wake persistence failed: {error:#}");
             }
         }
+        // A dispatch/checkpoint error can leave queued work and the durable
+        // wake intact. Bound repeated invocations even when no provider awaits.
+        if state.candle_ingestion.wake_pending() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         WORKER_RUNNING.store(false, Ordering::Release);
         if state.candle_ingestion.wake_pending() {
             spawn_worker_with_clock(state, clock);

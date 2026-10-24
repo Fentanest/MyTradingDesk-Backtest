@@ -408,9 +408,9 @@ fn record_reseed_locked(data_root: &str, market: Market, next: &CollectionTarget
         return Ok(0);
     }
     let before = effective_codes(data_root, market, &load(data_root, market)?)?;
-    let retained = crate::candle_trash::restore_targets_locked(data_root, market, next, "mode_all")?;
+    crate::candle_trash::restore_targets_locked(data_root, market, next, "mode_all")?;
     let after = effective_codes(data_root, market, next)?;
-    let newly: BTreeSet<String> = after.difference(&before).filter(|code| !retained.contains(*code)).cloned().collect();
+    let newly: BTreeSet<String> = after.difference(&before).cloned().collect();
     if newly.is_empty() {
         return Ok(0);
     }
@@ -1345,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn c4_f1_restored_data_is_not_reseeded_but_retired_data_is() {
+    fn c4_f2_restored_and_retired_data_are_reseeded() {
         let root = root("c4-retained");
         test_admit(&root, &[], &["AAPL", "MSFT"]);
         set_mode(&root, Market::Us, Mode::List, |_| Ok(())).unwrap();
@@ -1367,7 +1367,7 @@ mod tests {
         }).is_err());
         assert_eq!(load(&root, Market::Us).unwrap().mode, Mode::List);
         set_mode(&root, Market::Us, Mode::All, |doc| record_reseed_locked(&root, Market::Us, doc).map(|_| ()).map_err(unavailable)).unwrap();
-        assert_eq!(reseed_pending(&root, Market::Us).unwrap(), BTreeSet::from(["MSFT".into()]));
+        assert_eq!(reseed_pending(&root, Market::Us).unwrap(), BTreeSet::from(["AAPL".into(), "MSFT".into()]));
         assert_eq!(std::fs::read_to_string(csv).unwrap(), "1788739200,1,2,1,2,3\n");
         std::fs::remove_dir_all(root).unwrap();
     }
