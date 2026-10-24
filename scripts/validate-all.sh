@@ -4,12 +4,13 @@
 #
 # --baseline은 Phase 1용이라 FAST TZ 행렬과 호스트 계약 테스트만 실행한다. 컨테이너
 # 전체 Python 스위트를 호스트 의존성으로 흉내 내는 방식은 환경 계약을 바꾸므로 기각했고,
-# --full에서 기존 tz-matrix의 context-full/agents-full 컨테이너 경로를 호출한다.
+# --full에서 현재 tz-matrix의 전체 스위트를 strict 판정으로 호출한다.
 # Go/TypeScript 경로는 동적 탐색하지 않고 정본 모듈 허용목록으로 고정해 새 패키지가
 # 검증 없이 조용히 편입되는 일을 막는다. Track 9 생성물은 baseline 대상이 아니며,
 # 전체 재생성 뒤 파일 단위 명시 허용목록의 diff가 언제나 0이어야 한다. Track D는
 # 완료 repair 집중 회귀 9종을 offline archive로 옮긴 뒤, Phase-3 NXT 상태
-# 원자-write 계약을 더해 현역 shell 계약은 4종이다.
+# 원자-write 계약을 더했다. BT-C3·BT-P2-F3의 대상 스크립트와 회귀를 함께
+# 제거한 현재 현역 shell 계약은 2종이다.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +20,7 @@ BASELINE_MANIFEST="${ROOT}/scripts/validation-warning-baseline.json"
 usage() {
   echo "사용법: scripts/validate-all.sh --baseline|--full"
   echo "  --baseline  FAST TZ + 호스트 계약 + 코드별 경고 기준선 (Phase 1)"
-  echo "  --full      all --strict TZ + 컨테이너 전체 Python 경로"
+  echo "  --full      all --strict TZ + 호스트 계약 + 코드별 경고 기준선"
 }
 
 if [[ $# -ne 1 ]]; then
@@ -94,13 +95,13 @@ if [[ "${validation_mode}" == "baseline" ]]; then
   run_step "시간대 행렬 (FAST, 기존 기본 판정)" \
     bash "${ROOT}/scripts/tz-matrix-test.sh"
 else
-  run_step "시간대 행렬 (전체 strict; 컨테이너 Python 포함)" \
+  run_step "시간대 행렬 (전체 strict)" \
     bash "${ROOT}/scripts/tz-matrix-test.sh" all --strict
 fi
 
 shell_tests=("${ROOT}"/scripts/tests/*.test.sh)
-if [[ ${#shell_tests[@]} -ne 4 ]]; then
-  echo "shell test 정본은 4종이어야 합니다: actual=${#shell_tests[@]}" >&2
+if [[ ${#shell_tests[@]} -ne 2 ]]; then
+  echo "shell test 정본은 2종이어야 합니다: actual=${#shell_tests[@]}" >&2
   exit 2
 fi
 for shell_test in "${shell_tests[@]}"; do

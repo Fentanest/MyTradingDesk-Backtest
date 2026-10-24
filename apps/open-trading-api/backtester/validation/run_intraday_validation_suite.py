@@ -22,20 +22,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-
 BACKTESTER_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKTESTER_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKTESTER_ROOT))
 
+import validation.run_intraday_smoke_manifest as backtest_runner  # type: ignore
+import validation.summarize_intraday_smoke_results as summary_runner  # type: ignore
 from validation.build_intraday_execution_manifest import (  # type: ignore
     DEFAULT_MATRIX_PATH,
     DEFAULT_TEMPLATES_DIR,
     build_manifest,
     load_matrix,
 )
-import validation.run_intraday_smoke_manifest as backtest_runner  # type: ignore
-import validation.summarize_intraday_smoke_results as summary_runner  # type: ignore
-
 
 DEFAULT_BASE_URL = f"http://127.0.0.1:{os.environ.get('API_GATEWAY_PORT', '3097')}"
 DEFAULT_REPORTS_DIR = BACKTESTER_ROOT / "validation" / "reports"

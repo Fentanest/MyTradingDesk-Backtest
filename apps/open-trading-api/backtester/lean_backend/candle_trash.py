@@ -1,5 +1,6 @@
 """Read-only trash visibility shared by LEAN and ledger projections."""
 from __future__ import annotations
+
 import json
 from pathlib import Path
 
