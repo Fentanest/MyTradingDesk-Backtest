@@ -441,47 +441,19 @@ def test_validate_all_keeps_explicit_language_boundaries() -> None:
     for outcome in ("fail", "flaky", "uniform", "skip"):
         assert f"[ ${outcome} -ne 0 ]" in matrix_source
 
-def test_generated_drift_gate_pins_outputs_and_deleted_openapi_policy() -> None:
+def test_generated_drift_gate_pins_active_outputs() -> None:
     source = (ROOT / "scripts/check-generated-drift.py").read_text(encoding="utf-8")
     makefile = (ROOT / "apps/open-trading-api/Makefile").read_text(encoding="utf-8")
 
     assert "EXPECTED_GENERATED_PATHS = (" in source
     assert "git\",\n            \"diff\",\n            \"--exit-code\",\n            \"--\"," in source
-    assert "apps/open-trading-api/tr_registry.json" in source
     # P1: the unregistered gateway quote handlers are no longer generated.
     assert "generated_domestic_stock_quote.go" not in source
     assert "gen_go_handler.py" not in source
     assert "backtester/frontend/src/generated/frontend-shared/api/client-core.ts" in source
     assert "domestic-session-contract.json" in source
     assert "us-session-contract.json" in source
-    assert ".pytest_cache/phase2-openapi.yaml" not in source
-    assert 'cache_dir / "phase2-openapi.yaml"' in source
-    assert 'OPEN_API_ROOT / "docs/openapi.yaml"' in source
     assert "check-generated-drift:" in makefile
-
-def test_registry_overrides_own_preexisting_generated_handler_corrections() -> None:
-    registry = json.loads(
-        (ROOT / "apps/open-trading-api/tr_registry.json").read_text(encoding="utf-8")
-    )["entries"]
-
-    domestic_params = {
-        item["name"]: item
-        for item in registry["domestic_stock.investor_trade_by_stock_daily"]["params"]
-    }
-    assert domestic_params["FID_ORG_ADJ_PRC"]["required"] is False
-    assert domestic_params["FID_ETC_CLS_CODE"]["required"] is False
-
-    overseas_nccs = registry["overseas_stock.inquire_nccs"]
-    assert overseas_nccs["tr_id"]["paper"] == "VTTS3018R"
-    nccs_params = {item["name"]: item for item in overseas_nccs["params"]}
-    assert nccs_params["CTX_AREA_FK200"]["required"] is False
-    assert nccs_params["CTX_AREA_NK200"]["required"] is False
-
-    builder_source = (
-        ROOT / "apps/open-trading-api/tools/build_tr_registry.py"
-    ).read_text(encoding="utf-8")
-    assert 'override_fields.pop("param_overrides", {})' in builder_source
-    assert "param_overrides references unknown params" in builder_source
 
 def test_tz_matrix_strict_rejects_uniform_failure_without_changing_default(
     tmp_path: Path,

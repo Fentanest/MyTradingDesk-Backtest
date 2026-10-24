@@ -7,7 +7,7 @@ account TRs, temporary order policy). This gate keeps the result:
 
 * every tracked/new source file with an executable extension is searched for
   order signals; a match is allowed only at an exact reviewed path below whose
-  occurrence is non-sending (a rejection/absence test, a vendored KIS sample,
+  occurrence is non-sending (a rejection/absence test
   or a library that the runtime never wires);
 * an exception whose file is gone or no longer matches is stale and fails, so
   the list can only shrink with the code ("검사 대상이 아직 존재하는가");
@@ -55,42 +55,6 @@ EXCEPTIONS = {
     "excluded_library": ("Backtester library code never wired to a runtime sender; attaching it needs new gate intake", [
         BASE + "backtester/kis_backtest/client.py",
         BASE + "backtester/kis_backtest/providers/base.py",
-        BASE + "backtester/kis_backtest/providers/kis/brokerage.py",
-        BASE + "backtester/kis_backtest/providers/kis/constants.py",
-    ]),
-    "excluded_sample": ("Vendored KIS examples and legacy samples (N18 §3-5 direct sample exclusion)", [
-        BASE + "legacy/rest/kis_api.py",
-        BASE + "legacy/Sample01/kis_domstk.py",
-        BASE + "examples_user/domestic_stock/domestic_stock_functions.py",
-        BASE + "examples_llm/domestic_stock/order_cash/order_cash.py",
-        BASE + "examples_llm/domestic_stock/order_credit/order_credit.py",
-        BASE + "examples_llm/domestic_stock/order_rvsecncl/order_rvsecncl.py",
-        BASE + "examples_llm/domestic_stock/order_resv/order_resv.py",
-        BASE + "examples_llm/domestic_stock/order_resv_rvsecncl/order_resv_rvsecncl.py",
-        BASE + "examples_llm/domestic_stock/order_resv_ccnl/order_resv_ccnl.py",
-        # P1-F1: vendored samples matched by the KIS order-path/account signals.
-        BASE + "examples_llm/domestic_bond/inquire_balance/inquire_balance.py",
-        BASE + "examples_llm/domestic_futureoption/inquire_balance/inquire_balance.py",
-        BASE + "examples_llm/domestic_futureoption/inquire_balance_settlement_pl/inquire_balance_settlement_pl.py",
-        BASE + "examples_llm/domestic_futureoption/inquire_balance_valuation_pl/inquire_balance_valuation_pl.py",
-        BASE + "examples_llm/domestic_stock/inquire_balance/inquire_balance.py",
-        BASE + "examples_llm/domestic_stock/inquire_balance_rlz_pl/inquire_balance_rlz_pl.py",
-        BASE + "examples_llm/overseas_stock/daytime_order/daytime_order.py",
-        BASE + "examples_llm/overseas_stock/daytime_order_rvsecncl/daytime_order_rvsecncl.py",
-        BASE + "examples_llm/overseas_stock/inquire_balance/inquire_balance.py",
-        BASE + "examples_llm/overseas_stock/inquire_present_balance/inquire_present_balance.py",
-        BASE + "examples_llm/overseas_stock/order/order.py",
-        BASE + "examples_llm/overseas_stock/order_resv/order_resv.py",
-        BASE + "examples_llm/overseas_stock/order_resv_ccnl/order_resv_ccnl.py",
-        BASE + "examples_llm/overseas_stock/order_resv_list/order_resv_list.py",
-        BASE + "examples_llm/overseas_stock/order_rvsecncl/order_rvsecncl.py",
-        BASE + "examples_user/domestic_bond/domestic_bond_functions.py",
-        BASE + "examples_user/domestic_futureoption/domestic_futureoption_functions.py",
-        BASE + "examples_user/overseas_stock/overseas_stock_functions.py",
-        BASE + "legacy/Sample01/kis_ovrseastk.py",
-    ]),
-    "codegen_mapping": ("OpenAPI generator category-to-prefix table; emits documentation only", [
-        BASE + "tools/codegen/gen_openapi.py",
     ]),
     "gate_itself": ("This gate's own pattern", [
         "scripts/check-n18-order-boundaries.py",

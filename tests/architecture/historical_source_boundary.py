@@ -267,18 +267,6 @@ REGISTRY_ALLOWLIST = {
         "N1 B recollection-plan owner",
         "static provider ownership projection; non-LS rows are marked nondispatchable and this file has no transport",
     ),
-    "apps/open-trading-api/MCP/Kis Trading MCP/configs/domestic_stock.json": Allowance(
-        "Upstream KIS MCP catalog owner",
-        "static tool metadata registry; transport is not implemented in this file",
-    ),
-    "apps/open-trading-api/MCP/Kis Trading MCP/configs/overseas_stock.json": Allowance(
-        "Upstream KIS MCP catalog owner",
-        "static tool metadata registry; transport is not implemented in this file",
-    ),
-    "apps/open-trading-api/tr_registry.json": Allowance(
-        "Open Trading API registry owner",
-        "generated API inventory; execution admission remains in handwritten transports",
-    ),
     "apps/open-trading-api/contracts/candle-ingestion-seed-manifest.json": Allowance(
         "Track E seed-contract owner",
         "static bond ingestion registry; the KIS transport is not implemented here",
@@ -383,11 +371,6 @@ EXACT_NON_RUNTIME_EXCLUSIONS = {
         "M1-B memory measurement owner (Codx)",
         "archive-only synthetic proof/WAL workload in a network-isolated child; no broker transport",
     ),
-    "apps/open-trading-api/backtester/kis_backtest/providers/kis/constants.py": (
-        "broker_explorer",
-        "disabled KIS data-provider owner",
-        "compatibility constants; KISDataProvider fails closed before transport",
-    ),
 }
 
 # N2 immutable probe evidence. Exact files only: new fixtures must be reviewed,
@@ -452,7 +435,7 @@ def _file_classification(relative: Path) -> str | None:
         return "documentation"
     if "vendor" in parts:
         return "vendor"
-    if "legacy" in parts or "examples_llm" in parts or "examples_user" in parts:
+    if "legacy" in parts or "examples_user" in parts:
         return "broker_example"
     if (
         "generated" in parts

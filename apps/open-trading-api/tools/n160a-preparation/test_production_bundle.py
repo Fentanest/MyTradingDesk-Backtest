@@ -9,8 +9,8 @@ def call(root,*args):
  return p
 p=call(ROOT,'--check');assert p.returncode==0,p.stdout+p.stderr
 outputs={name:hashlib.sha256((ROOT/name).read_bytes()).hexdigest()for name in reg['outputs']}
-assert len(outputs)==3
-print('G01 PASS exact outputs=3')
+assert len(outputs)==2
+print('G01 PASS exact outputs=2')
 with tempfile.TemporaryDirectory(prefix='n160a-bundle-fixture-')as d:
  root=Path(d)
  for name in reg['inputs']:

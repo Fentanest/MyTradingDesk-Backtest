@@ -55,16 +55,18 @@ def main() -> None:
         subprocess.run([
             "git", "archive", revision, str(CRATE), "apps/open-trading-api/contracts",
             "apps/open-trading-api/tests/fixtures", "apps/open-trading-api/backtester/templates",
-            "apps/open-trading-api/tr_registry.json",
+            "contracts", "docker-compose.yml",
+            "apps/open-trading-api/backtester/lean_backend/backtest_cost_defaults.json",
+            "apps/open-trading-api/backtester/tests/fixtures",
+            "apps/open-trading-api/api-gateway-go/handlers/testdata",
         ], cwd=REPO, stdout=archive, check=True)
     subprocess.run(["tar", "-xf", str(output / "source.tar"), "-C", str(source)], check=True)
     (output / "source.tar").unlink()
     main_rs = source / CRATE / "src/main.rs"
     main_rs.write_text(main_rs.read_text() + "\n#[cfg(test)]\nmod m1b_probe;\n")
-    counting = source / CRATE / "src/watch_bot/cycle/metrics_fixture.rs"
-    original = counting.read_text()
-    assert original.count("#[global_allocator]") == 1, "archive allocator anchor changed"
-    counting.write_text(original.replace("#[global_allocator]", "// Archive probe owns allocator."))
+    # m1b_probe.rs owns the counting allocator; the core must not declare one.
+    owners = [p for p in (source / CRATE / "src").rglob("*.rs") if "#[global_allocator]" in p.read_text()]
+    assert not owners, f"archive already declares a global allocator: {owners}"
     shutil.copyfile(SUPPORT / "m1b_probe.rs", source / CRATE / "src/m1b_probe.rs")
 
     sys.path.insert(0, str(SUPPORT))

@@ -6,9 +6,6 @@ allowlist from the current glob result was rejected because a newly generated
 or stale file would then approve itself. Globs are used only to collect the
 actual output set for comparison with that fixed manifest.
 
-The deleted nested OpenAPI artifact has no tracked baseline. It is generated
-twice under ``apps/open-trading-api/.pytest_cache`` and compared byte-for-byte;
-creating ``apps/open-trading-api/docs/openapi.yaml`` remains a failure.
 """
 
 from __future__ import annotations
@@ -17,22 +14,18 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 OPEN_API_ROOT = REPO_ROOT / "apps/open-trading-api"
-DEFAULT_OPENAPI_OUTPUT = OPEN_API_ROOT / "docs/openapi.yaml"
 
 # Repository-relative, file-level allowlist. Do not replace with directory
 # paths, wildcard pathspecs, or values discovered from the working tree.
 EXPECTED_GENERATED_PATHS = (
     "apps/open-trading-api/contracts/generated/intraday-evidence-policy-v1.json",
     "apps/open-trading-api/core-engine-rust/src/generated_intraday_bundle.rs",
-    "apps/open-trading-api/api-gateway-go/intraday/generated_bundle.go",
 
-    "apps/open-trading-api/tr_registry.json",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/api/client-core.ts",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/design/primitives.css",
     "apps/open-trading-api/backtester/frontend/src/generated/frontend-shared/design/tokens.css",
@@ -227,17 +220,15 @@ def run(label: str, *command: str, cwd: Path = OPEN_API_ROOT, quiet: bool = Fals
 def collect_actual_outputs() -> set[str]:
     actual: set[str] = set()
     single_outputs = (
-        OPEN_API_ROOT / "tr_registry.json",
         OPEN_API_ROOT / "contracts/generated/intraday-evidence-policy-v1.json",
         OPEN_API_ROOT / "core-engine-rust/src/generated_intraday_bundle.rs",
-        OPEN_API_ROOT / "api-gateway-go/intraday/generated_bundle.go",
 
     )
     for path in single_outputs:
         if path.is_file():
             actual.add(path.relative_to(REPO_ROOT).as_posix())
 
-    for directory, pattern in (("contracts/generated","intraday-evidence-*"),("core-engine-rust/src","generated_intraday*"),("api-gateway-go/intraday","generated_*")):
+    for directory, pattern in (("contracts/generated","intraday-evidence-*"),("core-engine-rust/src","generated_intraday*")):
         for path in (OPEN_API_ROOT/directory).glob(pattern):
             if path.is_file(): actual.add(path.relative_to(REPO_ROOT).as_posix())
 
@@ -276,40 +267,6 @@ def require_tools() -> None:
 
 def regenerate() -> None:
     run("N16 schema and content binding bundle", sys.executable, "tools/codegen/gen_intraday_evidence_bundle.py")
-    run(
-        "TR registry",
-        sys.executable,
-        "tools/build_tr_registry.py",
-        "--pretty",
-    )
-
-    require(not DEFAULT_OPENAPI_OUTPUT.exists(), f"삭제 유지 OpenAPI가 존재합니다: {DEFAULT_OPENAPI_OUTPUT}")
-    cache_dir = OPEN_API_ROOT / ".pytest_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    phase2_output = cache_dir / "phase2-openapi.yaml"
-    with tempfile.TemporaryDirectory(prefix="track9-openapi.", dir=cache_dir) as temporary:
-        comparison_output = Path(temporary) / "openapi.yaml"
-        run(
-            "OpenAPI temporary output",
-            sys.executable,
-            "tools/codegen/gen_openapi.py",
-            "--output",
-            str(phase2_output),
-        )
-        run(
-            "OpenAPI deterministic comparison",
-            sys.executable,
-            "tools/codegen/gen_openapi.py",
-            "--output",
-            str(comparison_output),
-        )
-        require(
-            phase2_output.read_bytes() == comparison_output.read_bytes(),
-            "OpenAPI 임시 출력 두 건의 바이트가 다릅니다",
-        )
-    require(not DEFAULT_OPENAPI_OUTPUT.exists(), f"삭제 유지 OpenAPI가 재생성됐습니다: {DEFAULT_OPENAPI_OUTPUT}")
-    print("Compared deterministic OpenAPI temp outputs; default output remains absent")
-
     run("Frontend shared mirrors", "node", "scripts/sync-frontend-shared.mjs")
 
 def main() -> int:

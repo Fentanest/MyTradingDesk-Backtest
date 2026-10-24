@@ -20,17 +20,12 @@
 
 - 전체 재생성·드리프트 판정: `scripts/check-generated-drift.py`
   (`make -C apps/open-trading-api check-generated-drift`도 같은 스크립트 호출)
-- TR registry: `apps/open-trading-api/tools/build_tr_registry.py --pretty`
-- TypeScript SDK (두 프런트 각각 base·index와 Quote 7개만 생성, 주문·계좌 출력 없음): `apps/open-trading-api/tools/codegen/gen_ts_sdk.py`
-- Go generated handlers (Quote 7개만 생성, 주문·계좌 직접 생성 거부): `apps/open-trading-api/tools/codegen/`
 - 캔들 저장소는 Rust WS metadata를 생성하지 않는다. WS 계약·registry 원본은 보존한다.
 - Frontend shared mirror: `apps/open-trading-api/scripts/sync-frontend-shared.mjs`
 
-전체 판정은 59개 파일을 경로별로 명시한 허용목록에 한해서만
+전체 판정은 현역 생성 9개 파일을 경로별로 명시한 허용목록에 한해서만
 `git diff --exit-code -- <paths>`를 실행한다. 현재 파일 glob으로 기대 목록을 만들거나
-디렉터리 전체를 diff 범위로 승인하지 않는다. 삭제 유지 중인
-`apps/open-trading-api/docs/openapi.yaml`은 되살리지 않고
-`.pytest_cache/phase2-openapi.yaml`과 별도 임시 출력의 바이트를 비교한다.
+디렉터리 전체를 diff 범위로 승인하지 않는다. BT-P2-F4에서 examples 카탈로그·TR registry·OpenAPI 생성 및 임시 결정성 비교를 은퇴했다.
 
 체크인 계약 JSON은 이 게이트에서 파일 존재와 구조를 확인한다. 언어별 시간표 및
 시장 이벤트 값의 바인딩은 각 계약 소비자의 기존 테스트(Track 4·P1 Track B 포함)가 소유한다.

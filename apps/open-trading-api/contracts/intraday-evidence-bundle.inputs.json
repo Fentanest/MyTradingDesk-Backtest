@@ -5,18 +5,13 @@
     "contracts/us-session-contract.json",
     "core-engine-rust/src/intraday_evidence.rs",
     "core-engine-rust/src/intraday_json.rs",
-    "api-gateway-go/intraday/evidence.go",
-    "api-gateway-go/intraday/wire.go",
     "core-engine-rust/src/intraday_generation.rs",
-    "api-gateway-go/intraday/generation.go",
     "core-engine-rust/src/intraday_adapter.rs",
-    "api-gateway-go/intraday/transport.go",
     "contracts/intraday-evidence-bundle.inputs.json",
     "tools/codegen/gen_intraday_evidence_bundle.py"
   ],
   "outputs": [
     "contracts/generated/intraday-evidence-policy-v1.json",
-    "core-engine-rust/src/generated_intraday_bundle.rs",
-    "api-gateway-go/intraday/generated_bundle.go"
+    "core-engine-rust/src/generated_intraday_bundle.rs"
   ]
 }

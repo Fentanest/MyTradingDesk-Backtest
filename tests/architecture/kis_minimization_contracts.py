@@ -135,13 +135,9 @@ def test_broad_default_deny_gate_covers_new_automatic_market_data_files() -> Non
         matches = token_pattern.findall(source)
         assert len(matches) == direct_count, path.relative_to(ROOT).as_posix()
         token_calls.extend((path.relative_to(ROOT).as_posix(), origin) for origin in matches)
-    assert sorted(token_calls) == sorted(
-        [
-            ("apps/open-trading-api/api-gateway-go/handlers/auth.go", "manualKISContext"),
-            ("apps/open-trading-api/api-gateway-go/handlers/auth.go", "manualKISContext"),
-            ("apps/open-trading-api/api-gateway-go/handlers/auth.go", "manualKISContext"),
-        ]
-    )
+    # The manual /api/auth/* routes (raw KIS token) were removed; no handler issues a
+    # KIS token directly any more, so any new d.Auth.Token( call fails this gate.
+    assert token_calls == []
     gateway_auth = _read("apps/open-trading-api/api-gateway-go/auth/auth.go")
     assert 'KIS token origin %q is denied' in gateway_auth
 
@@ -304,15 +300,9 @@ def test_k4_master_legacy_and_runtime_documentation_gates_are_fail_closed() -> N
     nasdaq_master = _read(
         "apps/open-trading-api/core-engine-rust/src/nasdaq_master.rs"
     )
-    legacy_data = _read(
-        "apps/open-trading-api/backtester/kis_backtest/providers/kis/data.py"
-    )
-    legacy_ws = _read(
-        "apps/open-trading-api/backtester/kis_backtest/providers/kis/websocket.py"
-    )
     compose = _read("docker-compose.yml")
     lean_app = _read("apps/open-trading-api/backtester/lean_backend/app.py")
-    openapi = _read("docs/open-trading-api/openapi.yaml")
+    broker_policy = _read("docs/broker-apis/README.md")
     structure = _read("PROJECT_STRUCTURE_AND_SERVICES.md")
 
     assert "pub fn parse_t8436" in rust_master
@@ -324,13 +314,12 @@ def test_k4_master_legacy_and_runtime_documentation_gates_are_fail_closed() -> N
     assert "&& ls_subscription_probe_passed" in nasdaq_master
     assert "does not promote `us-symbols.json`" in nasdaq_master
 
-    assert "class KISDataProvider" in legacy_data
-    assert "raise KISError(" in legacy_data
-    assert "requests" not in legacy_data
-    assert "KIS market-data WebSocket is disabled" in legacy_ws
+    # The KIS data/brokerage/WebSocket provider package was removed (it carried an
+    # order-cash submitter); it must not come back into the backtester library.
+    assert not list((ROOT / "apps/open-trading-api/backtester/kis_backtest/providers/kis").glob("*.py"))
     assert "TRADING_API_GATEWAY_URL:" in compose
     assert "KIS_API_BASE_URL:" not in compose
     assert '"TRADING_API_GATEWAY_URL"' in lean_app
-    assert "x-runtime-market-data-policy:" in openapi
-    assert "explicit-manual-compatibility-only" in openapi
+    assert "x-runtime-market-data-policy:" in broker_policy
+    assert "explicit-manual-compatibility-only" in broker_policy
     assert "결손을 KIS 시세로 자동 보충하지 않으며" in structure

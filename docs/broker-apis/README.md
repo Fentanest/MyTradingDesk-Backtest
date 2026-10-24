@@ -93,10 +93,13 @@ context-service 라우트 목록에서 찾으며, `docs/open-trading-api/`와 �
 | --- | --- | --- |
 | Core-Engine | [`core-engine-rust/src/main.rs`](../../apps/open-trading-api/core-engine-rust/src/main.rs) | Axum 전체 라우트 등록 정본 |
 | Context-Service | [`context-service/service/app.py`](../../apps/context-service/service/app.py) · 아래 현행 목록 | FastAPI 전체 라우트 31개 |
-| Gateway | [`api-gateway-go/main.go`](../../apps/open-trading-api/api-gateway-go/main.go) · [생성 OpenAPI](../open-trading-api/openapi.yaml) | Fiber 전체 등록 정본 + registry-backed KIS 표면 생성 명세 |
+| Gateway | [`api-gateway-go/main.go`](../../apps/open-trading-api/api-gateway-go/main.go) | Fiber 전체 등록 정본 |
 
-Gateway OpenAPI는 전체 수기 명세가 아니라 `tr_registry.json` 기반 생성 표면입니다. 생성물은 이동하거나
-직접 수정하지 않습니다.
+BT-P2-F4에서 런타임 소비 없는 KIS registry/OpenAPI 생성 사슬을 은퇴했습니다.
+Gateway 등록 정본은 위 `main.go`이며, 과거의 생성 카탈로그는 현역 경로가 아닙니다.
+보존 정책: `x-runtime-market-data-policy: store-cache-ls-official-source`,
+`x-kis-registry-runtime-use: explicit-manual-compatibility-only`. 일반 UI·worker·TradingAgents·
+백테스트는 store/cache·LS를 사용하며 KIS 시세를 자동 보충하지 않습니다.
 
 ### Context-Service 현행 라우트 (31개)
 

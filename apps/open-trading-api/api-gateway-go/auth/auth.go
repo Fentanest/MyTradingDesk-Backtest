@@ -559,9 +559,11 @@ var kstZone = time.FixedZone("KST", 9*3600)
 // # `access_token_token_expired` 는 KST 벽시계다 — UTC 로 읽으면 안 된다
 //
 // 종전에는 `time.Parse(layout, s)` 였다. Go 의 `time.Parse` 는 존이 없는 문자열을
-// **UTC 로 해석**하는데, 이 필드는 KST 벽시계다(근거: KIS 공식 예제
-// `examples_llm/kis_auth.py::read_token` 이 이 값을 `datetime.today()`, 즉 **로컬
-// 벽시계**와 직접 문자열 비교한다 — 한국 브로커의 한국 머신 전제).
+// **UTC 로 해석**하는데, 이 필드는 KST 벽시계로 처리한다. 근거와 적용 구분:
+// docs/broker-apis/kis-open-trading-api-original-structure-and-functional-spec-ko.md
+// 「백테스트 보존 경로의 근거」 및 https://apiportal.koreainvestment.com/apiservice-summary
+// OAuth 접근토큰발급(P)의 access_token_token_expired. 포털의 존 없는 일시를
+// KST로 읽는 것은 이 저장소의 명시적 시간대 계약이다.
 //
 // 그래서 만료 시각이 실제보다 **9시간 뒤**로 계산됐고, 이 함수는 이미 죽은 토큰을
 // 최대 9시간 동안 "아직 싱싱하다" 고 답했다. 그 답은 `Token()` 경로(:67·:71·:82·:85)가
