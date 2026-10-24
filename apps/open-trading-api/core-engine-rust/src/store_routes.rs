@@ -156,6 +156,8 @@ pub(crate) async fn historical_candles_read(
     let mut candles = tokio::task::spawn_blocking(move || {
         key.store_path(&state.data_root)
             .map_err(historical_read_error_response)?;
+        crate::candle_trash::require_visible(&state.data_root, key.asset.as_str(), &key.symbol)
+            .map_err(historical_not_collected)?;
         let authority = crate::historical_reader::HistoricalAuthorityProof::capture(
             &state.data_root,
         )
@@ -192,6 +194,12 @@ pub(crate) async fn historical_candles_read(
         match loaded {
             Ok(candles) => Ok(candles.to_vec()),
             Err(error) => {
+                // The cache rechecks visibility; deletion can race the entry check.
+                if let crate::historical_reader::HistoricalCacheLoadError::Source(reason) = &error {
+                    if matches!(reason.as_str(), "휴지통" | "휴지통 확인 불가") {
+                        return Err(historical_not_collected(reason));
+                    }
+                }
                 if let Some(reader_error) = reader_error {
                     return Err(historical_read_error_response(reader_error));
                 }
@@ -233,6 +241,10 @@ pub(crate) async fn historical_candles_read(
     })))
 }
 
+fn historical_not_collected(reason: impl AsRef<str>) -> (StatusCode, Json<Value>) {
+    (StatusCode::CONFLICT, Json(json!({"status": "not_collected", "reason": reason.as_ref()})))
+}
+
 fn historical_read_error_response(
     error: crate::historical_reader::HistoricalReadError,
 ) -> (StatusCode, Json<Value>) {
@@ -249,14 +261,14 @@ fn historical_read_error_response(
         crate::historical_reader::HistoricalReadError::RequestRejected(message)
             if crate::collection_targets::not_collected_in_message(&message).is_some() =>
         {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({
-                    "code": "candle_store_miss",
-                    "message": "canonical candle-store coverage is unavailable",
-                    "not_collected": crate::collection_targets::not_collected_in_message(&message),
-                })),
+            historical_not_collected(
+                crate::collection_targets::not_collected_in_message(&message).unwrap(),
             )
+        }
+        crate::historical_reader::HistoricalReadError::InvalidStore { reason, .. }
+            if matches!(reason.as_str(), "휴지통" | "휴지통 확인 불가") =>
+        {
+            historical_not_collected(reason)
         }
         crate::historical_reader::HistoricalReadError::UnsafeComponent(value) => (
             StatusCode::BAD_REQUEST,
@@ -948,6 +960,9 @@ pub(crate) async fn candles_read(
     RawQuery(raw): RawQuery,
     Query(query): Query<CandlesReadQuery>,
 ) -> Response {
+    if let Err(reason) = crate::candle_trash::require_visible(&state.data_root, "equity_kr", &code) {
+        return (StatusCode::CONFLICT, Json(json!({"status":"not_collected", "reason":reason}))).into_response();
+    }
     match today::query(raw.as_deref()) {
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response(),
         Ok(Some(venue)) => {
@@ -1987,7 +2002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn n13_f3_store_routes_proof_preserves_bounds_empty_and_error_classes() {
+    async fn c4_f2_history_preserves_bounds_and_not_collected_error_classes() {
         let root =
             std::env::temp_dir().join(format!("n13-f3-route-{}", crate::candle_wal::tx_id()));
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
@@ -2020,6 +2035,16 @@ mod tests {
         assert_eq!(first["data_as_of"], 100);
         assert_eq!(first["required_data_as_of"], 200);
         assert_eq!(read("krx").await.unwrap().0, first);
+        // A warm cache must not expose a trashed symbol, nor turn it into 500.
+        let trash = root.join("shared/candle-trash/kr-005930.json");
+        std::fs::create_dir_all(trash.parent().unwrap()).unwrap();
+        std::fs::write(&trash, r#"{"market":"kr","symbol":"005930","state":"trashed"}"#).unwrap();
+        let refused = read("krx").await.unwrap_err();
+        assert_eq!(refused.0, StatusCode::CONFLICT);
+        assert_eq!(refused.1 .0, json!({"status":"not_collected", "reason":"휴지통"}));
+        std::fs::write(&trash, r#"{"market":"kr","symbol":"005930","state":"restored"}"#).unwrap();
+        assert_eq!(read("krx").await.unwrap().0, first);
+
         let empty = historical_candles_read(
             State(state.clone()),
             Path(("equity_kr".into(), "krx".into(), "005930".into())),
@@ -2057,9 +2082,9 @@ mod tests {
         )
         .unwrap();
         let refused = read("krx").await.unwrap_err();
-        assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(refused.1 .0["code"], "candle_store_miss");
-        assert_eq!(refused.1 .0["not_collected"], "수집 대상 아님");
+        assert_eq!(refused.0, StatusCode::CONFLICT);
+        assert_eq!(refused.1 .0["status"], "not_collected");
+        assert_eq!(refused.1 .0["reason"], "수집 대상 아님");
         assert_eq!(state.candle_ingestion.snapshot().len(), requests_before);
         std::fs::remove_dir_all(root).unwrap();
     }

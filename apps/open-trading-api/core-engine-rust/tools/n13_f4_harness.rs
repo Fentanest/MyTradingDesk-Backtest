@@ -56,6 +56,8 @@ mod data_integrity_ledger {
 #[path = "../src/historical_reader.rs"]
 #[allow(dead_code)]
 mod historical_reader;
+#[path = "../src/candle_trash/predicate.rs"]
+mod candle_trash;
 
 use std::collections::BTreeMap;
 use std::fs;

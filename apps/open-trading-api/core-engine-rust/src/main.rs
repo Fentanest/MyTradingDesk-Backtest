@@ -59,6 +59,7 @@ mod calperf_benchmark;
 mod candle;
 mod candlestick;
 mod collection_targets;
+mod candle_trash;
 mod candle_cache_budget;
 mod candle_csv;
 mod candle_due;
@@ -347,6 +348,7 @@ async fn engine_main() -> i32 {
     // BT-C3-F1: 목록→전체 전환의 재적재 대기는 재기동·잠금 경합 뒤에도 30초 틱이 이어 간다.
     if ledger_writable {
         collection_targets::spawn_reseed_tick(state.clone());
+        candle_trash::spawn_maintenance(state.clone());
     }
     let us_checkpoint = us_candle_store::current_progress(&state.data_root);
     if ledger_writable && us_checkpoint.running {
@@ -437,6 +439,7 @@ async fn engine_main() -> i32 {
     let app = Router::new()
         .merge(us_session_authority::routes(state.data_root.clone()))
         .merge(collection_targets::routes(state.clone()))
+        .merge(candle_trash::routes(state.clone()))
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))
         .route("/api/health", get(health))

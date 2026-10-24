@@ -849,7 +849,7 @@ pub(crate) fn reset_period_coordinate(
     coordinate: &str,
     permit: &NewWritePermit,
 ) -> anyhow::Result<()> {
-    crate::candle_store::period_reset::validate_coordinate(coordinate)?;
+    crate::candle_store::period_reset::validate_settlement_coordinate(coordinate)?;
     let _hot = permit.begin_hot_projection()?;
     let identity = permit.check_coordinate(Path::new(root), coordinate)?;
     let handle = permit.handle();

@@ -1187,6 +1187,8 @@ pub(crate) async fn ls_overseas_candles(
     symbol: Path<String>,
     query: Query<OverseasChartQuery>,
 ) -> Result<Json<Value>, ChartError> {
+    crate::candle_trash::require_visible(&state.data_root, "equity_us", &symbol.0)
+        .map_err(|reason| (StatusCode::CONFLICT, Json(json!({"status":"not_collected", "reason":reason}))))?;
     let validation = query
         .validation
         .as_deref()

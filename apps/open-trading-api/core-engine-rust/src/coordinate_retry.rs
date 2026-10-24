@@ -1684,7 +1684,7 @@ mod tests {
                 "-v",
             ])
             .current_dir(gateway)
-            .env("GOCACHE", "/tmp/mtd-w-n7s9-2-go-cache")
+            .env("GOCACHE", std::env::temp_dir().join("mtd-w-n7s9-2-go-cache"))
             .env("GOTOOLCHAIN", "local")
             .env("MTD_N14D_RUST_FIXTURE_URL", format!("http://{address}"))
             .env("MTD_N14D_OWNER", "us_period_incremental")
@@ -1819,7 +1819,7 @@ mod tests {
                 "-v",
             ])
             .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../api-gateway-go"))
-            .env("GOCACHE", "/tmp/mtd-w-n7s9-2-go-cache")
+            .env("GOCACHE", std::env::temp_dir().join("mtd-w-n7s9-2-go-cache"))
             .env("GOTOOLCHAIN", "local")
             .env("MTD_N14D_RUST_FIXTURE_URL", format!("http://{address}"))
             .env("MTD_N14D_OWNER", "us_period_incremental")

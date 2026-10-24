@@ -436,6 +436,7 @@ pub(super) fn fresh(st: &UsUpdateState, leg: &UpdateLeg) -> Isolation {
     }
 }
 pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) -> Result<()> {
+    crate::candle_trash::checkpoint_scope(|| {
     let _timer = update_metrics::timer(update_metrics::Phase::Checkpoint);
     if let Some(result) = parallel_update::save(root, st, budget) {
         return result;
@@ -457,10 +458,12 @@ pub(super) fn persist(root: &str, st: &mut UsUpdateState, budget: &RunBudget) ->
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
+    scrub_retired_update(root, st)?;
     let body = serde_json::to_string(st)?;
     crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
     update_metrics::checkpoint_write(body.len());
     Ok(())
+    })
 }
 #[derive(Debug, PartialEq)]
 pub(super) enum Disposition {
@@ -525,6 +528,11 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     policy: &Policy,
     allow_cycle_reset: bool,
 ) -> Result<Disposition> {
+    if crate::candle_store::collection_gate::paused(root) {
+        st.stopped_because = "collectors_paused".into();
+        persist(root, st, budget)?;
+        return Ok(Disposition::Deferred);
+    }
     let id = key(leg);
     // Validate before taking inflight so rejected evidence remains available
     // for diagnosis; neither its key nor its complete flag proves its identity.
@@ -555,6 +563,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             }
             Err(error) => return Err(error.into()),
         };
+    drop(_ledger_permit); // Actual WAL/merge helpers own the physical write permit.
+
     let mut item = st
         .inflight
         .take()
@@ -711,6 +721,12 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         Provider::Ls
     };
     loop {
+        if crate::candle_store::collection_gate::paused(root) {
+            st.inflight = Some(item);
+            st.stopped_because = "collectors_paused".into();
+            persist(root, st, budget)?;
+            return Ok(Disposition::Deferred);
+        }
         let wait = item
             .state
             .next_retry_at
@@ -754,7 +770,8 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         }
         if !wait.is_zero() {
             let _timer = update_metrics::timer(update_metrics::Phase::Backoff);
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(wait.min(StdDuration::from_secs(1))).await;
+            continue; // Recheck the durable stop latch without consuming an attempt.
         }
         if let Some(reason) = parallel_update::stop_reason() {
             st.stopped_because = reason;
@@ -804,6 +821,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         // checkpoint before recording/sending this provider intent. A crash may
         // strand unused reservation, but can never refill or exceed 24 LS / 3
         // KIS / 27 total sends for one durable command.
+        let before_send = item.clone();
         let mut physical_cap = None;
         if item.state.manual_retry_id.is_some() {
             let total = item.state.manual_retry_total_remaining.unwrap_or(0);
@@ -871,6 +889,14 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             Ok(outcome)
         });
         drop(execution_timer);
+        if result.as_ref().err().is_some_and(|e| e.is::<collection_gate::CollectorsPaused>()) {
+            // The gate rejected before transport: keep the prior retry budget
+            // and commit intent, including manual retry reservations.
+            st.inflight = Some(before_send);
+            st.stopped_because = "collectors_paused".into();
+            persist(root, st, budget)?;
+            return Ok(Disposition::Deferred);
+        }
         st.inflight = None;
         if let Some(target) = executor
             .observation_target()
@@ -1309,15 +1335,28 @@ async fn run_inner<E: Executor>(
     budget: &mut RunBudget,
     policy: &Policy,
 ) -> Result<()> {
+    let _campaign = match crate::candle_store::collection_gate::us_campaign(
+        root, Some(legs.iter().map(|l| l.symbol.symbol.clone()).collect()),
+    ) {
+        Ok(campaign) => campaign,
+        Err(error) => {
+            // The outer daily admission already consumed the scheduled flag.
+            // Requeue before returning without a durable running checkpoint.
+            if !st.period_only { DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst); }
+            return Err(error);
+        }
+    };
     let _ledger_permit =
         match crate::series_ledger_store::runtime_write_after_contention(root).await {
             Ok(permit) => permit,
             Err(error) if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy => {
+                if !st.period_only { DAILY_UPDATE_PENDING.store(true, Ordering::SeqCst); }
                 tracing::warn!("us campaign admission deferred: {error}");
                 return Ok(());
             }
             Err(error) => return Err(error.into()),
         };
+    drop(_ledger_permit);
     admit_regular_zero_scope(st, legs)?;
     // Upgrade the legacy single intent before fair carry retries can take it.
     // Parallel checkpoints keep every active coordinate in the keyed map.
@@ -2135,6 +2174,7 @@ mod tests {
     }
     #[derive(Default)]
     struct Fixture {
+        pause_after_send: Option<String>,
         calls: Vec<(String, Provider)>,
         called_buckets: Vec<String>,
         bad_odd: bool,
@@ -2162,6 +2202,9 @@ mod tests {
             self.called_buckets.push(leg.bucket_id.clone());
             self.physical_caps.push((provider, max_physical_attempts));
             budget.spend_calls(1);
+            if let Some(root) = self.pause_after_send.take() {
+                crate::candle_store::collection_gate::control(&root, "drain").unwrap();
+            }
             if let Some(root) = self.expect_resumed_queue.as_deref() {
                 let queue = crate::weekend_period_queue::WeekendPeriodQueue::open(root).unwrap();
                 let item = queue
@@ -2250,6 +2293,34 @@ mod tests {
     /// 부르지 않고 `target_removed` 로 정산된다(재개 검증이 요구하는 근거 포함). 다시
     /// 추가하면 같은 레그가 공급자를 부른다.
     #[tokio::test]
+    async fn c4_f1_drain_at_leg_boundary_allows_maintenance_and_resume() {
+        use crate::candle_store::collection_gate as gate;
+        let root = root("c4-f1-drain");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["C00", "C01"]);
+        let legs = vec![leg(0), leg(1)];
+        let mut st = state();
+        let mut executor = Fixture { pause_after_send: Some(root.clone()), ..Default::default() };
+        let mut budget = RunBudget::new(20);
+        run(&root, &mut st, &legs, &mut executor, &mut budget, &policy()).await.unwrap();
+        assert_eq!(executor.calls.len(), 1, "no second leg/attempt after stop");
+        assert_eq!(st.next_leg, 1);
+        assert!(st.resume_pending);
+        assert_eq!(budget.used, 1);
+        assert_eq!(gate::control(&root,"status").unwrap()["drained"], true);
+        let maintenance = gate::maintenance(&root).unwrap();
+        maintenance.sync_scope(|| assert!(gate::writer(&root).is_ok()));
+        assert!(gate::control(&root,"resume").is_err());
+        drop(maintenance);
+        assert_eq!(gate::control(&root,"resume").unwrap()["paused"], false);
+        let mut executor = Fixture::default();
+        run(&root, &mut st, &legs, &mut executor, &mut RunBudget::new(20), &policy()).await.unwrap();
+        assert_eq!(executor.calls.len(), 1, "resume only the remaining leg");
+        assert_eq!(st.next_leg, 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn c3_removed_target_leg_settles_without_provider_call() {
         let root = root("c3-leg-removed");
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -2277,6 +2348,33 @@ mod tests {
             .unwrap();
         assert!(!executor.calls.is_empty(), "다시 추가하면 받는다");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn c4_f2_inner_campaign_rejection_restores_daily_pending() {
+        let root = root("c4-f2-inner-admission");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let mut st = state();
+        let before = serde_json::to_value(&st).unwrap();
+        let mut executor = Fixture::default();
+        let mut budget = RunBudget::new(20);
+        // The outer admission has succeeded; drain can arrive before run_inner.
+        let outer = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+        crate::candle_store::collection_gate::control(&root, "drain").unwrap();
+        assert!(run(&root, &mut st, &[leg(0)], &mut executor, &mut budget, &policy()).await.is_err());
+        assert!(DAILY_UPDATE_PENDING.load(Ordering::SeqCst));
+        assert_eq!(before, serde_json::to_value(&st).unwrap());
+        assert!(executor.calls.is_empty());
+        assert_eq!(budget.used, 0);
+        assert!(!update_state_path(&root).exists());
+        drop(outer);
+        crate::candle_store::collection_gate::control(&root, "resume").unwrap();
+        // The pending scheduler can admit the unchanged work on its next tick.
+        let retry = crate::candle_store::collection_gate::us_campaign(&root, None).unwrap();
+        drop(retry);
+        DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

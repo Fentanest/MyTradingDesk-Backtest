@@ -195,12 +195,6 @@ pub(crate) fn not_collected_in_message(message: &str) -> Option<&str> {
         .map(|start| &message[start + "not_collected: ".len()..])
 }
 
-/// 휴지통 판정 — C4 가 휴지통 기록(`data/shared/candle-trash`)을 만들기 전까지는
-/// 휴지통이 없으므로 항상 `false` 다(자리만 두는 것이 아니라 「휴지통 없음」 동작).
-fn is_trashed(_data_root: &str, _market: Market, _code: &str) -> bool {
-    false
-}
-
 /// 한 종목 판정(정규화된 코드). 입구 판정과 실효 집합(C3)이 **같은 함수**를 쓴다 —
 /// 실효 집합 = 전체 모드면 마스터(미장 매니페스트) 전부, 목록 모드면 목록 ∩ 마스터,
 /// 국장 수집 제외 종목은 언제나 대상 밖, 휴지통은 뺀다.
@@ -211,6 +205,15 @@ fn judge(
     known: &KnownSymbols,
     code: &str,
 ) -> Admission {
+    match crate::candle_trash::is_trashed(data_root, market, code) {
+        Ok(true) => return Admission::Trashed,
+        Err(error) => return Admission::Unknown(error.to_string()),
+        Ok(false) => {}
+    }
+    judge_membership(market, doc, known, code)
+}
+
+fn judge_membership(market: Market, doc: &CollectionTargets, known: &KnownSymbols, code: &str) -> Admission {
     if market == Market::Kr && crate::candle_store::is_ingestion_excluded(code) {
         return Admission::NotTarget;
     }
@@ -220,14 +223,21 @@ fn judge(
     if !known.contains_key(code) {
         return Admission::NotTarget;
     }
-    if is_trashed(data_root, market, code) {
-        return Admission::Trashed;
-    }
     Admission::Admitted
 }
 
+/// Read-only projection snapshot: atomic documents, one master read, no per-row
+/// target lock or file IO. Mutations still revalidate under TARGETS_LOCK.
+pub(crate) fn projection_targets(root: &str, market: Market) -> Result<BTreeSet<String>> {
+    let doc = load(root, market)?;
+    let known = known_symbols(root, market).map_err(|e| anyhow!("{e:?}"))?;
+    let candidates: BTreeSet<_> = if doc.mode == Mode::All { known.keys().cloned().collect() }
+        else { doc.symbols.iter().filter(|s| known.contains_key(&s.code)).map(|s| s.code.clone()).collect() };
+    Ok(candidates.into_iter().filter(|code| market != Market::Kr || !crate::candle_store::is_ingestion_excluded(code)).collect())
+}
+
 /// 잠금을 쥔 쪽이 부르는 판정.
-fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
+pub(crate) fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
     let Some(code) = normalize_code(market, raw) else {
         return Admission::NotTarget;
     };
@@ -244,6 +254,14 @@ fn admission_locked(data_root: &str, market: Market, raw: &str) -> Admission {
         Err(other) => return Admission::Unknown(format!("{other:?}")),
     };
     judge(data_root, market, &doc, &known, &code)
+}
+
+/// Deletion eligibility ignores trash, and checks collection membership itself.
+pub(crate) fn target_locked(root: &str, market: Market, code: &str) -> Result<bool> {
+    let doc=load(root,market)?;
+    let known=known_symbols(root,market).map_err(|e| anyhow!("{e:?}"))?;
+    Ok(listed_or_all(&doc,code) && known.contains_key(code)
+        && !(market==Market::Kr && crate::candle_store::is_ingestion_excluded(code)))
 }
 
 /// 잠금을 잡고 판정만 돌려준다(요청을 만들지 않는 입구 — U10 재적재·U30 기간 초기화·
@@ -321,6 +339,8 @@ fn effective_codes(
 #[derive(Default, Serialize, Deserialize)]
 struct Reseed {
     symbols: BTreeSet<String>,
+    #[serde(default)]
+    applied_keys: BTreeSet<String>,
 }
 
 fn reseed_path(data_root: &str, market: Market) -> PathBuf {
@@ -348,7 +368,27 @@ fn write_reseed(data_root: &str, market: Market, symbols: BTreeSet<String>) -> R
             _ => Ok(()),
         };
     }
-    crate::backfill_util::write_atomic(&path, &serde_json::to_string(&Reseed { symbols })?)
+    let mut doc = load_reseed(data_root, market)?;
+    doc.applied_keys.retain(|key| key.split(':').nth(1).is_some_and(|code| symbols.contains(code)));
+    doc.symbols = symbols;
+    crate::backfill_util::write_atomic(&path, &serde_json::to_string(&doc)?)
+}
+
+fn load_reseed(root: &str, market: Market) -> Result<Reseed> {
+    match std::fs::read(reseed_path(root, market)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Reseed::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+pub(crate) fn reseed_applied_keys(root: &str) -> Result<BTreeSet<String>> {
+    Ok(load_reseed(root, Market::Kr)?.applied_keys)
+}
+pub(crate) fn mark_reseed_keys(root: &str, keys: BTreeSet<String>) -> Result<()> {
+    let _guard = lock()?;
+    let mut doc = load_reseed(root, Market::Kr)?;
+    doc.applied_keys.extend(keys.into_iter().filter(|key| key.split(':').nth(1).is_some_and(|code| doc.symbols.contains(code))));
+    crate::backfill_util::write_atomic(&reseed_path(root, Market::Kr), &serde_json::to_string(&doc)?)
 }
 
 /// 캠페인이 `applied` 의 완료 키를 영속적으로 지운 뒤 부른다(그 사이 더해진 종목은 남긴다).
@@ -368,6 +408,7 @@ fn record_reseed_locked(data_root: &str, market: Market, next: &CollectionTarget
         return Ok(0);
     }
     let before = effective_codes(data_root, market, &load(data_root, market)?)?;
+    crate::candle_trash::restore_targets_locked(data_root, market, next, "mode_all")?;
     let after = effective_codes(data_root, market, next)?;
     let newly: BTreeSet<String> = after.difference(&before).cloned().collect();
     if newly.is_empty() {
@@ -435,11 +476,11 @@ pub(crate) fn leg_removed(data_root: &str, market: Market, code: &str) -> Option
     };
     let code = normalize_code(market, code)?;
     let removed = (doc.mode == Mode::List && !doc.symbols.iter().any(|row| row.code == code))
-        || is_trashed(data_root, market, &code);
+        || crate::candle_trash::is_trashed(data_root, market, &code).unwrap_or(true);
     removed.then(|| {
         format!(
             "collection_targets:{}",
-            hex::encode(Sha256::digest(&bytes))
+            hex::encode(Sha256::digest([bytes, crate::candle_trash::proof_bytes(data_root, market, &code)].concat()))
         )
     })
 }
@@ -610,7 +651,7 @@ fn normalize_kr_code(raw: &str) -> Option<String> {
     .then_some(code)
 }
 
-fn normalize_code(market: Market, raw: &str) -> Option<String> {
+pub(crate) fn normalize_code(market: Market, raw: &str) -> Option<String> {
     match market {
         Market::Kr => normalize_kr_code(raw),
         Market::Us => crate::us_candle_store::normalize_symbol(raw),
@@ -636,7 +677,7 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 
 /// 추가 검증 기준 — 국장 = KR 마스터 코드, 미장 = 매니페스트 종목 → 거래소.
 /// 읽을 수 없거나 비어 있으면 모름(503)이다.
-fn known_symbols(data_root: &str, market: Market) -> Result<KnownSymbols, TargetError> {
+pub(crate) fn known_symbols(data_root: &str, market: Market) -> Result<KnownSymbols, TargetError> {
     let path = match market {
         Market::Kr => Path::new(data_root).join("shared/catalog/kr/symbols.json"),
         Market::Us => crate::us_candle_store::manifest_path(data_root),
@@ -744,6 +785,7 @@ pub(crate) fn add_symbols(
         |doc| {
             let now = now_rfc3339();
             for (code, exchange) in wanted {
+                crate::candle_trash::restore_locked(data_root, market, &code, "target_added", true).map_err(unavailable)?;
                 if doc.symbols.iter().any(|row| row.code == code) {
                     already.push(code);
                     continue;
@@ -1300,6 +1342,34 @@ mod tests {
         assert!(reseed_pending(&root, Market::Us).unwrap().is_empty());
         assert!(!reseed_path(&root, Market::Us).exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn c4_f2_restored_and_retired_data_are_reseeded() {
+        let root = root("c4-retained");
+        test_admit(&root, &[], &["AAPL", "MSFT"]);
+        set_mode(&root, Market::Us, Mode::List, |_| Ok(())).unwrap();
+        let csv = Path::new(&root).join("candle-store/us/D/AAPL.csv");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(&csv, "1788739200,1,2,1,2,3\n").unwrap();
+        let trash = Path::new(&root).join("shared/candle-trash");
+        std::fs::create_dir_all(&trash).unwrap();
+        for (symbol, state) in [("AAPL","trashed"),("MSFT","deleted")] {
+            std::fs::write(trash.join(format!("us-{symbol}.json")), json!({
+                "id":format!("trash-{symbol}"),"market":"us","symbol":symbol,
+                "coordinates":[format!("candle-store/us/D/{symbol}.csv")],
+                "deleted_at":"2026-10-01T00:00:00Z","expires_at":"2026-10-08T00:00:00Z","state":state
+            }).to_string()).unwrap();
+        }
+        assert!(set_mode(&root, Market::Us, Mode::All, |doc| {
+            record_reseed_locked(&root, Market::Us, doc).map_err(unavailable)?;
+            Err(TargetError::Unavailable("injected target write failure after restore".into()))
+        }).is_err());
+        assert_eq!(load(&root, Market::Us).unwrap().mode, Mode::List);
+        set_mode(&root, Market::Us, Mode::All, |doc| record_reseed_locked(&root, Market::Us, doc).map(|_| ()).map_err(unavailable)).unwrap();
+        assert_eq!(reseed_pending(&root, Market::Us).unwrap(), BTreeSet::from(["AAPL".into(), "MSFT".into()]));
+        assert_eq!(std::fs::read_to_string(csv).unwrap(), "1788739200,1,2,1,2,3\n");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// C2: 입구 판정(모든 출처·WAL Abort), 빼기 = `target_removed` 은퇴(실행 중 포함,

@@ -245,6 +245,7 @@ pub(super) fn load_measured(root: &str, periods: bool, io: &mut LoadIo) -> Resul
     Ok(st)
 }
 pub(super) fn save(root: &str, local: &UsUpdateState, budget: &RunBudget) -> Option<Result<()>> {
+    crate::candle_trash::checkpoint_scope(|| {
     WORKER
         .try_with(|worker| {
             let mut st = worker.shared.lock().unwrap();
@@ -294,12 +295,18 @@ pub(super) fn save(root: &str, local: &UsUpdateState, budget: &RunBudget) -> Opt
             Ok(())
         })
         .ok()
+    })
 }
 fn snapshot(root: &str, st: &UsUpdateState) -> Result<()> {
+    crate::candle_trash::checkpoint_scope(|| {
+    let mut clean = st.clone();
+    scrub_retired_update(root, &mut clean)?;
+    let st = &clean;
     let body = serde_json::to_string(st)?;
     crate::backfill_util::write_atomic(&native_update_path(root, st.period_only), &body)?;
     update_metrics::checkpoint_write(body.len());
     Ok(())
+    })
 }
 
 pub(super) async fn run<E: Executor>(
@@ -400,6 +407,9 @@ pub(super) async fn run<E: Executor>(
     let limited = budget.limited;
     let mut available = budget.remaining.max(0);
     loop {
+        if crate::candle_store::collection_gate::paused(root) {
+            shared.lock().unwrap().stopped_because = "collectors_paused".into();
+        }
         let stopped = !shared.lock().unwrap().stopped_because.is_empty()
             || !policy.permits(std::time::Duration::ZERO);
         while !stopped
@@ -557,4 +567,15 @@ pub(super) async fn run<E: Executor>(
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+pub(super) fn retire_journals(root: &str, st: &UsUpdateState, symbol: &str) -> Result<()> {
+    let directory = dir(root,&st.campaign_id,st.period_only);
+    let entries = match std::fs::read_dir(&directory) { Ok(e)=>e,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into()) };
+    for entry in entries {
+        let p=entry?.path(); if p.extension().is_none_or(|e| e!="json") {continue;}
+        let record:Record=serde_json::from_slice(&std::fs::read(&p)?)?;
+        if record.item.leg.symbol.symbol==symbol { std::fs::remove_file(&p)?; crate::backfill_util::sync_parent(&p)?; }
+    }
+    Ok(())
 }

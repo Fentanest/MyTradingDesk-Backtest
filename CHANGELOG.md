@@ -1,3 +1,4 @@
+- 2026-10-24 Claude(구현 Codx): BT-C4·BT-C3-F2·C4-F1·C4-F2 — 저장 캔들 7일 휴지통·복원·읽기 필터(Rust·LEAN 동일 판정), U30 은퇴 모드 영구 삭제 정산(기동 시 reset→휴지통→WAL 순), 미장 동결 계획별 쓰기 허가로 정비 관문 기아 해소, 국장 재적재 런 범위 한정, 정지 파일·자격증명 부재 시 수집 루프 대기. Opus 정식 검수 통과(복제본 §6 ③④⑤ 확인).
 - 2026-10-23 Codx: BT-P2-F4 — 런타임 소비 없는 KIS examples/TR registry/OpenAPI 생성 사슬과 사라진 표본 예외를 은퇴했다. 보안 경계 단언과 라이브러리 공개 표면은 보존하고, 모바일의 낡은 설정 dialog 시험을 정리했다.
 - 2026-10-22 Claude: AU-B-OPS — backtester·nxt-archiver 이미지를 Python 3.14(slim/alpine)로 올리고, 호스트 도구의 기본 연결 주소를 WTS 포트(2996/2997/2998/6379)에서 캔들 게시 포트(3096/3097/3098/6380, 환경 변수로 변경)로 바꿨다. w-readme-candle 의 keepalive·status 수리본을 반영(브랜치 병합 아님). N1 계획 생성기의 소유자 분류는 원천표 갱신 결정이 필요해 보류.
 - 2026-10-19 Codx: TEST-HYGIENE-CANDLE — N13 U11 원본 응답 6개와 intraday 문서 실행 summary를 추적 fixture로 이관하고, 병렬 spawn의 일시적 flock FD 상속에 노출된 WF1 재시작 시험 2개를 exact-test 자식으로 격리했다. 기존 기대값·제품 동작을 유지하며 출고 전 전체 검사는 별도다.

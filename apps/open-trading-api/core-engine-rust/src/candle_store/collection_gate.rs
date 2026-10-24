@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 struct Active {
     total: usize,
     writers: usize,
+    collectors: usize,
+    retirement_pending: bool,
+    us_campaigns: HashMap<u64, Option<std::collections::BTreeSet<String>>>,
     maintenance: bool,
     next_ticket: u64,
     waiters: VecDeque<u64>,
@@ -183,23 +186,25 @@ pub(crate) fn deadline_or(fallback: Instant) -> Instant {
 // wait on a campaign holding stale checkpoints. A successful guard proves drain.
 pub(crate) struct Writer {
     root: String,
+    collector: bool,
 }
 pub(crate) fn writer(root: &str) -> Result<Writer> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
     anyhow::ensure!(
-        !active.maintenance || MAINTENANCE_ROOT.try_with(|r| r == &root).unwrap_or(false),
+        (!active.maintenance && !active.retirement_pending) || MAINTENANCE_ROOT.try_with(|r| r == &root).unwrap_or(false),
         "reimport_maintenance_busy"
     );
     active.writers += 1;
-    Ok(Writer { root })
+    Ok(Writer { root, collector: false })
 }
 impl Drop for Writer {
     fn drop(&mut self) {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).unwrap();
         active.writers -= 1;
+        if self.collector { active.collectors -= 1; }
         active.changed.notify_waiters();
     }
 }
@@ -211,10 +216,11 @@ pub(crate) fn maintenance(root: &str) -> Result<Maintenance> {
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
     anyhow::ensure!(
-        !active.maintenance && active.writers == 0 && active.total == 0,
+        !active.maintenance && active.writers == 0 && active.total == 0 && active.us_campaigns.is_empty(),
         "reimport_writer_busy"
     );
     active.maintenance = true;
+    active.retirement_pending = false;
     Ok(Maintenance { root })
 }
 impl Drop for Maintenance {
@@ -249,11 +255,12 @@ pub(crate) fn collector(root: &str) -> Result<Writer> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
-    anyhow::ensure!(!paused(&root) && !active.maintenance, "collectors_paused_or_maintenance");
+    anyhow::ensure!(!paused(&root) && !active.maintenance && !active.retirement_pending, "collectors_paused_or_maintenance");
     active.writers += 1;
-    Ok(Writer { root })
+    active.collectors += 1;
+    Ok(Writer { root, collector: true })
 }
-fn control(root: &str, action: &str) -> Result<Value> {
+pub(crate) fn control(root: &str, action: &str) -> Result<Value> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
@@ -265,7 +272,7 @@ fn control(root: &str, action: &str) -> Result<Value> {
             active.changed.notify_waiters();
         }
         "resume" => {
-            anyhow::ensure!(!active.maintenance && active.writers == 0 && active.total == 0, "collectors_not_drained");
+            anyhow::ensure!(!active.maintenance && active.writers == 0 && active.total == 0 && active.us_campaigns.is_empty(), "collectors_not_drained");
             let path = pause_path(&root);
             if path.try_exists()? { std::fs::remove_file(&path)?; crate::backfill_util::sync_parent(&path)?; }
             active.changed.notify_waiters();
@@ -273,8 +280,8 @@ fn control(root: &str, action: &str) -> Result<Value> {
         "status" => {},
         _ => anyhow::bail!("unknown collector action"),
     }
-    Ok(serde_json::json!({"paused":paused(&root), "drained":paused(&root) && active.writers == 0 && active.total == 0 && !active.maintenance,
-        "writers":active.writers,"inflight":active.total,"maintenance":active.maintenance,"observed_at":Utc::now().to_rfc3339()}))
+    Ok(serde_json::json!({"paused":paused(&root), "drained":paused(&root) && active.writers == 0 && active.total == 0 && active.us_campaigns.is_empty() && !active.maintenance,
+        "writers":active.writers,"us_campaigns":active.us_campaigns.len(),"inflight":active.total,"maintenance":active.maintenance,"observed_at":Utc::now().to_rfc3339()}))
 }
 pub(crate) async fn get_handler(axum::extract::State(state): axum::extract::State<Arc<EngineState>>) -> axum::Json<Value> {
     let root = state.data_root.clone();
@@ -326,4 +333,33 @@ mod u10_tests {
         assert!(super::collector(root).is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// Long US campaigns register frozen membership separately from physical writers.
+/// Unknown membership blocks US retirement until planning finishes. The same gate
+/// serializes registration and maintenance, so a new run cannot slip past it.
+pub(crate) struct UsCampaign { root: String, id: u64 }
+pub(crate) fn us_campaign(root: &str, symbols: Option<std::collections::BTreeSet<String>>) -> Result<UsCampaign> {
+    let root = root_key(root); let mut all = ACTIVE.lock().unwrap(); let a = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!a.maintenance && !a.retirement_pending && !paused(&root), "collectors_paused_or_maintenance");
+    a.next_ticket += 1; let id = a.next_ticket; a.us_campaigns.insert(id, symbols); Ok(UsCampaign {root,id})
+}
+impl UsCampaign {
+    pub(crate) fn freeze(&self, symbols: impl Iterator<Item=String>) {
+        ACTIVE.lock().unwrap().get_mut(&self.root).unwrap().us_campaigns.insert(self.id, Some(symbols.collect()));
+    }
+}
+impl Drop for UsCampaign { fn drop(&mut self) { ACTIVE.lock().unwrap().get_mut(&self.root).unwrap().us_campaigns.remove(&self.id); } }
+pub(crate) fn retirement_maintenance(root: &str, market: crate::collection_targets::Market, symbol: &str) -> Result<Maintenance> {
+    let root = root_key(root); let mut all = ACTIVE.lock().unwrap(); let a = all.entry(root.clone()).or_default();
+    anyhow::ensure!(!paused(&root) && !a.maintenance && a.collectors == 0, "retirement_writer_busy");
+    anyhow::ensure!(market == crate::collection_targets::Market::Kr || a.us_campaigns.values().all(|s| s.as_ref().is_some_and(|s| !s.contains(symbol))), "retirement_frozen_plan_contains_symbol");
+    // Reserve the next gap: physical transactions drain before the next tick.
+    a.retirement_pending = true;
+    anyhow::ensure!(a.writers == 0 && a.total == 0, "retirement_transactions_draining");
+    a.retirement_pending = false; a.maintenance = true; Ok(Maintenance {root})
+}
+
+pub(crate) fn cancel_retirement_request(root: &str) {
+    ACTIVE.lock().unwrap().entry(root_key(root)).or_default().retirement_pending=false;
 }

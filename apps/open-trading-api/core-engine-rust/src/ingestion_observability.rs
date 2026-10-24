@@ -1184,8 +1184,25 @@ pub async fn summary_handler(
     State(engine): State<Arc<EngineState>>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let cache = engine.candle_ingestion.observations.clone();
-    cache.ensure(engine).await.map_err(Failure::response)?;
-    cache.summary().map(Json).map_err(Failure::response)
+    cache.ensure(engine.clone()).await.map_err(Failure::response)?;
+    let mut summary=cache.summary().map_err(Failure::response)?;
+    let blocks: Vec<_> = cache.state.lock().unwrap().current.iter()
+        .filter_map(|(owner, current)| current.block.clone().map(|block| (*owner, block))).collect();
+    let mut visibility = crate::candle_trash::ObservationFilter::new(&engine.data_root);
+    for (owner, block) in blocks {
+        let mut excluded=0;
+        for row in block.rows.iter() {
+            let row:Value=serde_json::from_str(&row.json).expect("encoded row");
+            if !visibility.visible(&row).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? { excluded+=1; }
+        }
+        if excluded>0 {
+            let item=&mut summary["ingestion_observability"][owner];
+            for field in ["total","processed_count","blocker_count","processing_rate_percent","coverage_rate_percent","coverage_counts","state_counts"] { item[field]=Value::Null; }
+            item["coverage_complete"]=json!(false); item["coverage_state"]=json!("unavailable");
+            item["reason"]=json!("collection_targets_filtered"); item["excluded_count"]=json!(excluded);
+        }
+    }
+    Ok(Json(summary))
 }
 
 pub async fn summary_http_handler(
@@ -1378,7 +1395,8 @@ fn issue_cursor(block: &Block, query: &PageQuery, last: &str) -> Result<String> 
     Ok(token)
 }
 impl ProjectionCache {
-    fn page(&self, query: PageQuery) -> Result<Value> {
+    fn page(&self, query: PageQuery) -> Result<Value> { self.page_visible(query, None) }
+    fn page_visible(&self, query: PageQuery, root: Option<&str>) -> Result<Value> {
         let mut last = None;
         let mut id = query.snapshot.clone();
         let mut encoded = None;
@@ -1461,8 +1479,16 @@ impl ProjectionCache {
         }) {
             return Err(Failure("invalid", "invalid_query"));
         }
-        let total = block
-            .rows
+        let mut visibility = root.map(crate::candle_trash::ObservationFilter::new);
+        let mut visible_rows = Vec::new();
+        for row in block.rows.iter() {
+            if let Some(visibility)=&mut visibility {
+                let value:Value=serde_json::from_str(&row.json).expect("encoded row");
+                if !visibility.visible(&value).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { continue; }
+            }
+            visible_rows.push(row);
+        }
+        let total = visible_rows
             .iter()
             .filter(|r| r.matches(&query.filters))
             .count();
@@ -1470,7 +1496,7 @@ impl ProjectionCache {
         let mut page_bytes = 0;
         let mut last_key = None;
         let mut has_more = false;
-        for row in block.rows.iter().filter(|r| {
+        for row in visible_rows.iter().filter(|r| {
             r.matches(&query.filters)
                 && last
                     .as_ref()
@@ -1514,9 +1540,9 @@ async fn detail(
     let query = PageQuery::parse(raw.as_deref(), coordinates).map_err(Failure::response)?;
     let cache = engine.candle_ingestion.observations.clone();
     if query.snapshot.is_none() && query.cursor.is_none() {
-        cache.ensure(engine).await.map_err(Failure::response)?;
+        cache.ensure(engine.clone()).await.map_err(Failure::response)?;
     }
-    cache.page(query).map(Json).map_err(Failure::response)
+    cache.page_visible(query, Some(&engine.data_root)).map(Json).map_err(Failure::response)
 }
 pub async fn requests_handler(
     State(engine): State<Arc<EngineState>>,
@@ -1629,6 +1655,8 @@ mod n7s9 {
         json!({"campaign_id":"campaign-old","asset":"equity","market":if kr{"kr"}else{"us"},"venue":if kr{"krx"}else{"regular"},"symbol":symbol,"timeframe":"D","bucket_id":"D:2026-09-04","execution_state":"settled","coverage_state":"missing_retryable","ls_attempts":3,"kis_attempts":1,"source":"","first_seen_at":"2026-09-04T01:00:00Z","last_seen_at":"2026-09-04T01:00:00Z","next_retry_at":null,"last_error_class":"provider_transient","last_error":"https://private/?appsecret=SECRET","proof_ids":["p1","p2"],"resolved_at":null,"was_isolated":true})
     }
     fn engine(root: &Root) -> Arc<EngineState> {
+        // C4 requires known collection targets before a projection can claim visibility.
+        crate::collection_targets::test_admit(root.str(), &["a", "b", "005930"], &["AAPL", "MSFT"]);
         Arc::new(EngineState {
             candles: crate::candle::CandleStore::new(),
             historical_candles: crate::historical_reader::HistoricalCandleCache::new(),

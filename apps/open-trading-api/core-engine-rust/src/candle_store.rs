@@ -996,6 +996,7 @@ pub fn normalize_daily_ts(ts: i64) -> i64 {
 /// 시계열을 본다. 같은 날짜가 두 ts 로 공존하면 정상(UTC 자정) 행의 원 ts 가
 /// 더 커서 나중에 삽입되므로 정상 행이 이긴다.
 pub fn read_candles(data_root: &str, venue: &str, period: &str, code: &str) -> Vec<Candle> {
+    if crate::candle_trash::is_trashed(data_root, crate::collection_targets::Market::Kr, code).unwrap_or(true) { return vec![]; }
     let path = csv_path(data_root, venue, period, code);
     if !crate::candle_wal::readable(&path) {
         return vec![];
@@ -1083,6 +1084,7 @@ pub fn read_candles_tail(
     code: &str,
     max_rows: usize,
 ) -> Option<Vec<Candle>> {
+    if crate::candle_trash::is_trashed(data_root, crate::collection_targets::Market::Kr, code).unwrap_or(true) { return Some(vec![]); }
     use std::io::{Read, Seek, SeekFrom};
 
     if max_rows == 0 {
@@ -1943,6 +1945,21 @@ fn scoped_done_count(completed: &HashSet<String>, venues: &[String], periods: &[
         .count()
 }
 
+// A partial manual run cannot consume the pending full-market reload. Keys
+// outside the runtime cross product stay untouched and the symbol stays queued.
+fn apply_reseed_scope(progress: &mut BackfillProgress, reseed: &BTreeSet<String>, venues: &[String], periods: &[String], applied: &BTreeSet<String>) -> BTreeSet<String> {
+    let keys: BTreeSet<String> = venues.iter().flat_map(|venue| reseed.iter().flat_map(move |code|
+        periods.iter().map(move |period| format!("{venue}:{code}:{period}"))))
+        .filter(|key| !applied.contains(key)).collect();
+    progress.completed.retain(|key| !keys.contains(key));
+    progress.minute_settled.retain(|key| !keys.contains(key));
+    keys
+}
+fn reseed_finished_for_scope(reseed: &BTreeSet<String>, venues: &[String], periods: &[String]) -> BTreeSet<String> {
+    if ["krx", "nxt"].iter().all(|v| venues.iter().any(|x| x==v))
+        && parse_periods_arg(None).iter().all(|p| periods.contains(p)) { reseed.clone() } else { BTreeSet::new() }
+}
+
 async fn run_backfill(
     state: Arc<EngineState>,
     venues: Vec<String>,
@@ -1972,18 +1989,20 @@ async fn run_backfill(
     // (전환 직전 대상이던 종목의 키는 건드리지 않는다). 지운 상태를 영속한 뒤에만 대기를 비운다.
     match crate::collection_targets::reseed_pending(&state.data_root, crate::collection_targets::Market::Kr) {
         Ok(reseed) if !reseed.is_empty() => {
-            let touched = |key: &String| {
-                key.splitn(3, ':').nth(1).is_some_and(|code| reseed.contains(code))
-            };
-            progress.completed.retain(|key| !touched(key));
-            progress.minute_settled.retain(|key| !touched(key));
-            save_progress(&state.data_root, &progress);
-            if let Err(error) = crate::collection_targets::finish_reseed(
-                &state.data_root,
-                crate::collection_targets::Market::Kr,
-                &reseed,
-            ) {
+            let outcome = (|| -> Result<()> {
+                let applied = crate::collection_targets::reseed_applied_keys(&state.data_root)?;
+                let keys = apply_reseed_scope(&mut progress, &reseed, &venues, &periods, &applied);
+                // Record keys only AFTER the cleared checkpoint is durable and
+                // BEFORE fetching. A later full run preserves partial-run work.
+                crate::backfill_util::write_atomic(&progress_path(&state.data_root), &serde_json::to_string(&progress)?)?;
+                *PROGRESS.lock().unwrap() = Some(progress.clone());
+                crate::collection_targets::mark_reseed_keys(&state.data_root, keys)?;
+                crate::collection_targets::finish_reseed(&state.data_root, crate::collection_targets::Market::Kr,
+                    &reseed_finished_for_scope(&reseed, &venues, &periods))
+            })();
+            if let Err(error) = outcome {
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
+                return;
             }
             tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
         }
@@ -9616,5 +9635,24 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].close, 1.5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod c3_f2_tests {
+    use super::*;
+    #[test]
+    fn partial_backfill_keeps_other_keys_and_reload_pending() {
+        let reseed=BTreeSet::from(["005930".into()]);
+        let venues=vec!["krx".into()]; let periods=vec!["D".into()];
+        let mut progress=BackfillProgress { completed:HashSet::<String>::from(["krx:005930:D".into(),"krx:005930:1m".into(),"nxt:005930:W".into()]), ..Default::default() };
+        let applied = apply_reseed_scope(&mut progress,&reseed,&venues,&periods,&BTreeSet::new());
+        let completed=&progress.completed;
+        assert_eq!(completed.len(),2); assert!(completed.contains("krx:005930:1m")); assert!(completed.contains("nxt:005930:W"));
+        assert!(reseed_finished_for_scope(&reseed,&venues,&periods).is_empty());
+        assert_eq!(reseed_finished_for_scope(&reseed,&parse_venues("krx,nxt"),&parse_periods_arg(None)),reseed);
+        progress.completed.insert("krx:005930:D".into()); // The partial run finished D.
+        apply_reseed_scope(&mut progress,&reseed,&parse_venues("krx,nxt"),&parse_periods_arg(Some("D,W,M,Y,1m,15m")),&applied);
+        assert_eq!(progress.completed, HashSet::from(["krx:005930:D".into()]));
     }
 }

@@ -1642,7 +1642,7 @@ impl ExpectedCoordinateCache {
             .insert(snapshot.into(), descriptor);
     }
 
-    fn page(&self, query: &Query, block: Arc<Block>) -> Result<Value> {
+    fn page(&self, query: &Query, block: Arc<Block>, root: &str) -> Result<Value> {
         let mut last = None;
         if let Some(cursor) = &query.cursor {
             let (body, signature) = cursor
@@ -1679,12 +1679,17 @@ impl ExpectedCoordinateCache {
         {
             return Err(Failure("invalid", "invalid_query"));
         }
+        let mut visibility = crate::candle_trash::ObservationFilter::new(root);
+        let mut visible_rows=Vec::new();
+        for row in block.rows.iter() {
+            let value:Value=serde_json::from_str(&row.json).expect("materialized row");
+            if visibility.visible(&value).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { visible_rows.push(row); }
+        }
         let mut page = Vec::new();
         let mut bytes = 8192usize;
         let mut last_key = None;
         let mut more = false;
-        for row in block
-            .rows
+        for row in visible_rows
             .iter()
             .filter(|row| last.as_ref().is_none_or(|last| row.key > *last))
         {
@@ -1719,7 +1724,7 @@ impl ExpectedCoordinateCache {
             ("unavailable", 0),
             ("conflict", 0),
         ]);
-        for row in block.rows.iter() {
+        for row in visible_rows.iter() {
             let value: Value = serde_json::from_str(&row.json).expect("materialized row");
             let state = value["evidence"]["coverage_state"]
                 .as_str()
@@ -1743,7 +1748,7 @@ impl ExpectedCoordinateCache {
             "snapshot_started_at":block.started_at,"observed_at":block.observed_at,
             "target":{"target_date":block.target,"market_timezone":if block.owner=="kr_incremental"{"Asia/Seoul"}else{"America/New_York"}},
             "authority":"frozen_manifest_with_coordinate_evidence","evidence_level":"mixed_coordinate_evidence",
-            "projection_age_ms":age,"projection_stale":age>15_000,"total":block.rows.len(),
+            "projection_age_ms":age,"projection_stale":age>15_000,"total":visible_rows.len(),
             "returned_count":page.len(),"next_cursor":next_cursor,"counts":counts,"rows":page
         });
         if value.to_string().len() > PAGE_CAP {
@@ -1806,7 +1811,7 @@ pub async fn handler(
             .map_err(Failure::response)?
     };
     cache
-        .page(&query, block)
+        .page(&query, block, &engine.data_root)
         .map(Json)
         .map_err(Failure::response)
 }
