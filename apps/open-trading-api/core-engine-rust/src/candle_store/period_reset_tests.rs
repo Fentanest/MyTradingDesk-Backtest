@@ -565,3 +565,27 @@ fn c4_retirement_interrupted_delete_settles_before_wal_replay_keeps_identity() {
     assert!(!receiving(&root,C).unwrap());
     cleanup(&root);
 }
+
+#[test]
+fn c4_f1_startup_recovers_prior_reset_before_trash_settlement() {
+    let (root, _owner) = fixture();
+    save(&root, &Reset { execution_id:"prior-u30".into(), coordinate:C.into(),
+        old_sha:hash(&Path::new(&root).join(C)).unwrap(),
+        wal_sha:hash(&crate::candle_wal::wal_path(&root,C)).unwrap(),
+        stage:Stage::Intent, receiving:true, retirement:false }).unwrap();
+    let trash = Path::new(&root).join("shared/candle-trash/kr-005930.json");
+    fs::create_dir_all(trash.parent().unwrap()).unwrap();
+    fs::write(&trash, serde_json::json!({"id":"trash-startup","market":"kr","symbol":"005930",
+        "coordinates":[C],"deleted_at":"2026-10-01T00:00:00Z","expires_at":"2026-10-08T00:00:00Z",
+        "state":"deleting","retired_at":"2026-10-09T00:00:00Z"}).to_string()).unwrap();
+    // Stop-file prevents trash settlement, but cannot starve prior U30 recovery.
+    collection_gate::control(&root,"drain").unwrap();
+    assert!(crate::candle_wal::recover_all(&root).is_err());
+    assert_eq!(read_reset(&root,C).unwrap().unwrap().stage, Stage::Settled);
+    collection_gate::control(&root,"resume").unwrap();
+    crate::candle_wal::recover_all(&root).unwrap();
+    assert_eq!(read_reset(&root,C).unwrap().unwrap().execution_id,"trash-startup");
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(trash).unwrap()).unwrap()["state"],"deleted");
+    assert!(!Path::new(&root).join(C).exists());
+    cleanup(&root);
+}

@@ -1,7 +1,7 @@
 //! BT-C4: one equity visibility predicate and durable seven-day retirement.
 //! A deterministic market/symbol filename avoids scanning the trash for each leg.
 use crate::{
-    collection_targets::{self as targets, Admission, CollectionTargets, Market},
+    collection_targets::{self as targets, CollectionTargets, Market},
     state::EngineState,
 };
 use anyhow::{anyhow, Context, Result};
@@ -40,7 +40,7 @@ fn directory(root: &str) -> PathBuf {
     Path::new(root).join("shared/candle-trash")
 }
 fn path(root: &str, market: Market, code: &str) -> Result<PathBuf> {
-    let code = targets::normalize_code(market, code).context("invalid trash symbol")?;
+    let code = targets::normalize_code(market, code).ok_or_else(|| invalid("invalid_symbol"))?;
     Ok(directory(root).join(format!("{}-{code}.json", market.as_str())))
 }
 fn load(root: &str, market: Market, code: &str) -> Result<Option<Record>> {
@@ -111,11 +111,10 @@ pub(crate) fn restore_locked(
     if r.state == "restored" {
         return Ok(false);
     }
-    anyhow::ensure!(r.state != "deleting", "영구 삭제 정산 중");
-    anyhow::ensure!(
-        automatic || r.state == "trashed" && Utc::now() < r.expires_at,
-        "복원 기간 만료"
-    );
+    if r.state == "deleting" { return Err(conflict("permanent_delete_in_progress")); }
+    if !(automatic || r.state == "trashed" && Utc::now() < r.expires_at) {
+        return Err(conflict("restore_expired"));
+    }
     r.state = "restored".into();
     r.reason = Some(reason.into());
     r.restored_at = Some(Utc::now());
@@ -132,17 +131,28 @@ pub(crate) fn restore_targets_locked(
     market: Market,
     doc: &CollectionTargets,
     reason: &str,
-) -> Result<()> {
+) -> Result<BTreeSet<String>> {
+    // Include prior restores when a failed target-document write is retried.
+    let mut retained = BTreeSet::new();
     let known = targets::known_symbols(root, market).map_err(|e| anyhow!("{e:?}"))?;
     for r in records(root)?
         .into_iter()
-        .filter(|r| r.market == market.as_str() && r.state != "restored")
+        .filter(|r| r.market == market.as_str())
     {
         if known.contains_key(&r.symbol) && targets::listed_or_all(doc, &r.symbol) {
+            let mut has_data = false;
+            for c in &r.coordinates {
+                match std::fs::metadata(Path::new(root).join(c)) {
+                    Ok(meta) => has_data |= meta.len() > 0,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(e) => return Err(e.into()),
+                }
+            }
             restore_locked(root, market, &r.symbol, reason, true)?;
+            if has_data { retained.insert(r.symbol); }
         }
     }
-    Ok(())
+    Ok(retained)
 }
 /// Disk canonical paths UNION ledger identities; empty dates retain identity and
 /// remain discoverable for WAL/receipt retirement, never counted as saved rows.
@@ -219,32 +229,46 @@ pub(crate) fn validate_coordinate(c: &str) -> Result<()> {
     );
     Ok(())
 }
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+struct Refusal { status: StatusCode, reason: &'static str }
+fn invalid(reason: &'static str) -> anyhow::Error { Refusal { status: StatusCode::BAD_REQUEST, reason }.into() }
+fn conflict(reason: &'static str) -> anyhow::Error { Refusal { status: StatusCode::CONFLICT, reason }.into() }
+#[derive(Debug, thiserror::Error)]
+#[error("{cause}")]
+struct BatchFailure {
+    items: Vec<Value>,
+    restored: Vec<String>,
+    failed_symbol: String,
+    pending: Vec<String>,
+    cause: anyhow::Error,
+}
 fn trash(root: &str, market: Market, codes: &[String]) -> Result<Vec<Record>> {
     let _targets = targets::lock()?;
-    anyhow::ensure!(!codes.is_empty(), "empty symbols");
+    if codes.is_empty() { return Err(invalid("empty_symbols")); }
     let inventory = inventory(root, market)?;
     let mut selected = BTreeSet::new();
     for raw in codes {
-        let code = targets::normalize_code(market, raw).context("invalid symbol")?;
-        anyhow::ensure!(
-            !targets::target_locked(root, market, &code)?,
-            "수집 대상 종목 삭제 불가: {code}"
-        );
-        anyhow::ensure!(inventory.contains_key(&code), "저장 좌표 없음: {code}");
+        let code = targets::normalize_code(market, raw).ok_or_else(|| invalid("invalid_symbol"))?;
+        if targets::target_locked(root, market, &code)? {
+            return Err(conflict("수집 대상 종목 삭제 불가"));
+        }
+        if !inventory.contains_key(&code) { return Err(conflict("saved_coordinate_missing")); }
         selected.insert(code);
     }
     let mut result = vec![];
-    for code in selected {
+    let selected: Vec<_> = selected.into_iter().collect();
+    for (index, code) in selected.iter().enumerate() {
+        let item = (|| -> Result<Record> {
         let previous = load(root, market, &code)?;
         if let Some(r) = previous.as_ref().filter(|r| r.state != "restored") {
-            result.push(r.clone());
-            continue;
+            return Ok(r.clone());
         }
         let now = Utc::now();
         let r = Record {
             id: format!("trash-{}", crate::candle_wal::tx_id()),
             market: market.as_str().into(),
-            symbol: code,
+            symbol: code.clone(),
             coordinates: vec![],
             deleted_at: now,
             expires_at: now + Duration::days(7),
@@ -260,7 +284,15 @@ fn trash(root: &str, market: Market, codes: &[String]) -> Result<Vec<Record>> {
             crate::candle_wal::publish_commit(&Path::new(root).join(c));
         }
         crate::ls_overseas_chart::invalidate_symbol_cache(&r.symbol);
-        result.push(r);
+        Ok(r)
+        })();
+        match item {
+            Ok(r) => result.push(r),
+            Err(cause) => return Err(BatchFailure {
+                items: result.iter().map(projected).collect(), restored: vec![],
+                failed_symbol: code.clone(), pending: selected[index+1..].to_vec(), cause,
+            }.into()),
+        }
     }
     Ok(result)
 }
@@ -352,11 +384,23 @@ struct Page {
 }
 type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::CONFLICT,
-        Json(json!({"status":"unavailable", "reason":e.to_string()})),
-    )
+    let batch = e.downcast_ref::<BatchFailure>();
+    let cause = batch.map_or(&e, |b| &b.cause);
+    let refusal = cause.downcast_ref::<Refusal>();
+    let status = refusal.map_or(StatusCode::SERVICE_UNAVAILABLE, |r| r.status);
+    let reason = refusal.map_or("storage_unavailable", |r| r.reason);
+    let mut body = json!({"status":if refusal.is_some() {"rejected"} else {"unavailable"},"reason":reason,"partial":false});
+    if let Some(b) = batch {
+        let partial = !b.items.is_empty() || !b.restored.is_empty();
+        body["items"] = json!(b.items); body["restored"] = json!(b.restored);
+        body["failed"] = json!({"symbol":b.failed_symbol,"reason":reason,"http_status":status.as_u16(),
+            "outcome":if refusal.is_some() {"not_applied"} else {"unknown"}});
+        body["pending"] = json!(b.pending); body["partial"] = json!(partial);
+        if partial { body["status"] = json!("partial"); return (StatusCode::MULTI_STATUS, Json(body)); }
+    }
+    (status, Json(body))
 }
+
 pub(crate) fn routes<S: Clone + Send + Sync + 'static>(state: Arc<EngineState>) -> Router<S> {
     Router::new()
         .route("/api/candle-data/:market", get(saved_handler))
@@ -372,7 +416,7 @@ async fn list_handler(
     UrlPath(m): UrlPath<String>,
     Query(page): Query<Page>,
 ) -> ApiResult {
-    let m = Market::parse(&m).context("unknown market").map_err(error)?;
+    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(error)?;
     let all: Vec<_> = records(&s.data_root)
         .map_err(error)?
         .into_iter()
@@ -387,13 +431,13 @@ async fn delete_handler(
     UrlPath(m): UrlPath<String>,
     Json(body): Json<Codes>,
 ) -> ApiResult {
-    let m = Market::parse(&m).context("unknown market").map_err(error)?;
+    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(error)?;
     let r = tokio::task::spawn_blocking(move || trash(&s.data_root, m, &body.codes))
         .await
         .map_err(|e| error(e.into()))?
         .map_err(error)?;
     Ok(Json(
-        json!({"items":r.iter().map(projected).collect::<Vec<_>>()}),
+        json!({"status":"ok","partial":false,"items":r.iter().map(projected).collect::<Vec<_>>()}),
     ))
 }
 async fn restore_handler(
@@ -401,41 +445,87 @@ async fn restore_handler(
     UrlPath(m): UrlPath<String>,
     Json(body): Json<Codes>,
 ) -> ApiResult {
-    let m = Market::parse(&m).context("unknown market").map_err(error)?;
-    let _guard = targets::lock().map_err(error)?;
-    let mut restored = vec![];
-    for code in body.codes {
-        if restore_locked(&s.data_root, m, &code, "user_restore", false).map_err(error)? {
-            restored.push(code);
+    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(error)?;
+    let restored = tokio::task::spawn_blocking(move || restore_batch(&s.data_root, m, &body.codes))
+        .await.map_err(|e| error(e.into()))?.map_err(error)?;
+    Ok(Json(json!({"status":"ok","partial":false,"restored":restored})))
+}
+fn restore_batch(root: &str, m: Market, codes: &[String]) -> Result<Vec<String>> {
+        let _guard = targets::lock()?;
+        if codes.is_empty() { return Err(invalid("empty_symbols")); }
+        let codes: Vec<_> = codes.iter().map(|code| targets::normalize_code(m, code)
+            .ok_or_else(|| invalid("invalid_symbol"))).collect::<Result<BTreeSet<_>>>()?.into_iter().collect();
+        let mut restored = vec![];
+        for (index, code) in codes.iter().enumerate() {
+            match restore_locked(root, m, code, "user_restore", false) {
+                Ok(true) => restored.push(code.clone()),
+                Ok(false) => {},
+                Err(cause) => return Err(BatchFailure { items: vec![], restored,
+                    failed_symbol: code.clone(), pending: codes[index+1..].to_vec(), cause }.into()),
+            }
         }
-    }
-    Ok(Json(json!({"restored":restored})))
+        Ok(restored)
+
 }
 async fn saved_handler(
     State(s): State<Arc<EngineState>>,
     UrlPath(m): UrlPath<String>,
     Query(page): Query<Page>,
 ) -> ApiResult {
-    let m = Market::parse(&m).context("unknown market").map_err(error)?;
-    let rows = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
-        let _guard = targets::lock()?;
-        let mut rows = vec![];
-        for (symbol, coordinates) in inventory(&s.data_root,m)? {
-            if is_trashed(&s.data_root,m,&symbol)? { continue; }
-            let mut files = vec![];
-            for c in coordinates { match std::fs::metadata(Path::new(&s.data_root).join(&c)) {
-                Ok(meta) if meta.len()>0 => files.push(json!({"coordinate":c,"timeframe":c.split('/').nth(2),"bytes":meta.len(),"range":file_range(&Path::new(&s.data_root).join(&c))?})),
-                Ok(_) => {}, Err(e) if e.kind()==std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.into())
-            }}
-            if files.is_empty() { continue; } // dates=[] identity is not saved data.
-            let admission=targets::admission_locked(&s.data_root,m,&symbol);
-            rows.push(json!({"symbol":symbol,"market":m.as_str(),"coordinates":files,"collection_target":match admission { Admission::Admitted=>Some(true), Admission::NotTarget=>Some(false), _=>None },
-                "delete_allowed":admission==Admission::NotTarget,"delete_reason":match admission {Admission::Admitted=>Some("수집 대상 종목"),Admission::Unknown(_)=>Some("수집 대상 확인 불가"),_=>None}}));
-        } Ok(rows)
+    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(error)?;
+    let result = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let (rows, observed_at) = saved_rows(&s.data_root, m)?;
+        let hidden = hidden_symbols(&s.data_root, m)?;
+        let targets = targets::projection_targets(&s.data_root, m);
+        let visible: Vec<_> = rows.iter().filter(|(symbol, _)| !hidden.contains(symbol)).collect();
+        let items: Vec<_> = visible.iter().skip(page.offset).take(page.limit.unwrap_or(100).min(500))
+            .map(|(symbol, files)| {
+                let collected = targets.as_ref().ok().map(|codes| codes.contains(symbol));
+                json!({"symbol":symbol,"market":m.as_str(),"coordinates":files,
+                    "collection_target":collected,"delete_allowed":collected==Some(false),
+                    "delete_reason":match collected { Some(true)=>Some("수집 대상 종목"),None=>Some("수집 대상 확인 불가"),_=>None }})
+            }).collect();
+        Ok(json!({"total":visible.len(),"items":items,"data_observed_at":observed_at}))
     }).await.map_err(|e| error(e.into()))?.map_err(error)?;
-    Ok(Json(
-        json!({"total":rows.len(),"items":rows.into_iter().skip(page.offset).take(page.limit.unwrap_or(100).min(500)).collect::<Vec<_>>()}),
-    ))
+    Ok(Json(result))
+}
+
+type SavedRows = Arc<Vec<(String, Vec<Value>)>>;
+type SavedCache = BTreeMap<(String, &'static str), (std::time::Instant, SavedRows, String)>;
+static SAVED_CACHE: std::sync::LazyLock<std::sync::Mutex<SavedCache>> = std::sync::LazyLock::new(Default::default);
+fn saved_rows(root: &str, market: Market) -> Result<(SavedRows, String)> {
+    let key = (root.to_string(), market.as_str());
+    if let Some((_, rows, observed_at)) = SAVED_CACHE.lock().unwrap().get(&key)
+        .filter(|(at, _, _)| at.elapsed() < std::time::Duration::from_secs(30)) {
+        return Ok((rows.clone(), observed_at.clone()));
+    }
+    // Expensive CSV/ledger traversal holds neither TARGETS_LOCK nor cache lock.
+    let mut rows = vec![];
+    for (symbol, coordinates) in inventory(root, market)? {
+        let mut files = vec![];
+        for c in coordinates {
+            let path = Path::new(root).join(&c);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() > 0 => match file_range(&path) {
+                    Ok(range) => files.push(json!({"coordinate":c,"timeframe":c.split('/').nth(2),"bytes":meta.len(),"range":range})),
+                    Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind()==std::io::ErrorKind::NotFound) => {},
+                    Err(e) => return Err(e),
+                },
+                Ok(_) => {},
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !files.is_empty() { rows.push((symbol, files)); }
+    }
+    let rows = Arc::new(rows);
+    let observed_at = Utc::now().to_rfc3339();
+    SAVED_CACHE.lock().unwrap().insert(key, (std::time::Instant::now(), rows.clone(), observed_at.clone()));
+    Ok((rows, observed_at))
+}
+fn hidden_symbols(root: &str, market: Market) -> Result<BTreeSet<String>> {
+    Ok(records(root)?.into_iter().filter(|r| r.market == market.as_str() && r.state != "restored")
+        .map(|r| r.symbol).collect())
 }
 
 /// Include restored tombstones only for snapshots originating before retirement.
@@ -450,7 +540,7 @@ pub(crate) fn retired_symbols(root: &str, started_at: &str) -> Result<BTreeSet<S
                     || r.retired_at.is_some_and(|at| {
                         DateTime::parse_from_rfc3339(started_at)
                             .map(|start| start < at)
-                            .unwrap_or(true)
+                            .unwrap_or(false)
                     }))
         })
         .map(|r| r.symbol)
@@ -479,7 +569,13 @@ pub(crate) fn checkpoint_scope<T>(f: impl FnOnce() -> T) -> T {
 
 /// Projection entrance: excluded equity is omitted, unknown propagates as
 /// unavailable. Other assets (especially investor flows) are outside this policy.
-pub(crate) fn observation_visible(root: &str, row: &Value) -> Result<bool> {
+pub(crate) struct ObservationFilter<'a> {
+    root: &'a str,
+    markets: BTreeMap<&'static str, BTreeSet<String>>,
+}
+impl<'a> ObservationFilter<'a> {
+    pub(crate) fn new(root: &'a str) -> Self { Self { root, markets: BTreeMap::new() } }
+    pub(crate) fn visible(&mut self, row: &Value) -> Result<bool> {
     let identity = row
         .get("identity")
         .or_else(|| row.get("key"))
@@ -496,11 +592,18 @@ pub(crate) fn observation_visible(root: &str, row: &Value) -> Result<bool> {
     let code = identity["symbol"]
         .as_str()
         .context("equity projection symbol missing")?;
-    match targets::equity_admission(root, market, code) {
-        Admission::Admitted => Ok(true),
-        Admission::Trashed | Admission::NotTarget => Ok(false),
-        Admission::Unknown(_) => anyhow::bail!("collection visibility unavailable"),
+        if !self.markets.contains_key(market.as_str()) {
+            let mut allowed = targets::projection_targets(self.root, market)?;
+            let hidden = hidden_symbols(self.root, market)?;
+            allowed.retain(|symbol| !hidden.contains(symbol));
+            self.markets.insert(market.as_str(), allowed);
+        }
+        Ok(targets::normalize_code(market, code).is_some_and(|code| self.markets[market.as_str()].contains(&code)))
     }
+}
+#[cfg(test)]
+pub(crate) fn observation_visible(root: &str, row: &Value) -> Result<bool> {
+    ObservationFilter::new(root).visible(row)
 }
 
 pub(crate) fn recover_started(root: &str) -> Result<()> {
@@ -522,6 +625,7 @@ pub(crate) fn recover_started(root: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use targets::Admission;
     #[test]
     fn trash_filter_restore_and_target_refusal() {
         let root = std::env::temp_dir().join(format!("trash-{}", crate::candle_wal::tx_id()));
@@ -531,11 +635,19 @@ mod tests {
         let c = Path::new(root).join("candle-store/krx/D/005930.csv");
         std::fs::create_dir_all(c.parent().unwrap()).unwrap();
         std::fs::write(&c, "1788739200,1,2,1,2,3\n").unwrap();
+        let (rows, _) = saved_rows(root, Market::Kr).unwrap();
+        let (cached, _) = saved_rows(root, Market::Kr).unwrap();
+        assert!(Arc::ptr_eq(&rows, &cached), "repeated request reuses physical inventory");
+        let mut filter = ObservationFilter::new(root);
+        let row = json!({"asset":"equity_kr","symbol":"005930"});
+        assert!(filter.visible(&row).unwrap());
         assert!(trash(root, Market::Kr, &["005930".into()])
             .unwrap_err()
             .to_string()
             .contains("수집 대상"));
         targets::set_mode(root, Market::Kr, targets::Mode::List, |_| Ok(())).unwrap();
+        assert!(filter.visible(&row).unwrap(), "same response reuses its snapshot");
+        assert!(!ObservationFilter::new(root).visible(&row).unwrap(), "next response sees target changes");
         let r = trash(root, Market::Kr, &["005930".into()]).unwrap();
         assert_eq!((r[0].expires_at - r[0].deleted_at).num_days(), 7);
         assert!(is_trashed(root, Market::Kr, "005930").unwrap());
@@ -595,6 +707,40 @@ mod tests {
         assert!(require_visible(root, "equity_kr", "005930").is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn c4_f1_batch_reports_applied_failed_and_pending() {
+        let root = std::env::temp_dir().join(format!("c4-batch-{}", crate::candle_wal::tx_id()));
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root = root.to_str().unwrap();
+        targets::test_admit(root, &[], &["AAPL", "MSFT", "NVDA"]);
+        targets::set_mode(root, Market::Us, targets::Mode::List, |_| Ok(())).unwrap();
+        for code in ["AAPL", "MSFT", "NVDA"] {
+            let csv = Path::new(root).join(format!("candle-store/us/D/{code}.csv"));
+            std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+            std::fs::write(csv, "1788739200,1,2,1,2,3\n").unwrap();
+        }
+        std::fs::create_dir_all(directory(root)).unwrap();
+        std::fs::write(path(root, Market::Us, "MSFT").unwrap(), "{").unwrap();
+        let codes = vec!["AAPL".into(), "MSFT".into(), "NVDA".into()];
+        let (status, Json(body)) = error(trash(root, Market::Us, &codes).unwrap_err());
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert_eq!(body["items"][0]["symbol"], "AAPL");
+        assert_eq!(body["failed"]["reason"], "storage_unavailable");
+        assert_eq!(body["failed"]["outcome"], "unknown");
+        assert_eq!(body["pending"], json!(["NVDA"]));
+        let mut expired = load(root, Market::Us, "AAPL").unwrap().unwrap();
+        expired.symbol = "MSFT".into(); expired.expires_at = Utc::now() - Duration::days(1);
+        save(root, &expired).unwrap();
+        let (status, Json(body)) = error(restore_batch(root, Market::Us, &codes).unwrap_err());
+        assert_eq!(status, StatusCode::MULTI_STATUS);
+        assert_eq!(body["restored"], json!(["AAPL"]));
+        assert_eq!(body["failed"]["reason"], "restore_expired");
+        assert_eq!(body["failed"]["http_status"], 409);
+        assert_eq!(body["pending"], json!(["NVDA"]));
+        assert_eq!(error(restore_batch(root, Market::Us, &["../bad".into()]).unwrap_err()).0, StatusCode::BAD_REQUEST);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn maintenance_allows_disjoint_us_plan_but_respects_writer_and_stop() {
         use crate::candle_store::collection_gate as gate;

@@ -4304,7 +4304,6 @@ async fn run_update_at(state: Arc<EngineState>, max_calls: u32, now: chrono::Dat
             }
         };
     let started = now + chrono::Duration::from_std(admission_started.elapsed()).unwrap_or_default();
-    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
     drop(permit);
     run_daily_update(state.clone(), max_calls, started).await;
     run_period_after_daily(&state, max_calls).await;
@@ -4450,6 +4449,10 @@ fn replacement_is_pending(st: &UsUpdateState) -> bool {
 }
 
 async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chrono::DateTime<Utc>) {
+    let Ok(campaign) = crate::candle_store::collection_gate::us_campaign(&state.data_root, None) else {
+        return; // Scheduled request remains pending until campaign admission.
+    };
+    DAILY_UPDATE_PENDING.store(false, Ordering::SeqCst);
     let now = started.timestamp();
     let Ok(mut st) = checked_update_state(&state.data_root, false) else {
         return;
@@ -4723,6 +4726,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         plan
     };
     let legs = st.frozen_legs.clone();
+    campaign.freeze(legs.iter().map(|leg| leg.symbol.symbol.clone()));
     st.minute_symbols = legs
         .iter()
         .filter(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
@@ -4817,7 +4821,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
     save_update_state(&state.data_root, &st);
     let mut budget = RunBudget::new(max_calls);
     for retry in due {
-        if budget.exhausted() {
+        if budget.exhausted() || crate::candle_store::collection_gate::paused(&state.data_root) {
             break;
         }
         // 레그 직전 판정(§3.3): 수집 대상에서 빠진 종목의 D 재시도는 부르지 않고 지운다.
@@ -4880,6 +4884,7 @@ async fn run_due_daily_retries(state: Arc<EngineState>, max_calls: u32) {
                 None,
                 attempt_now,
             ),
+            Err(error) if error.is::<collection_gate::CollectorsPaused>() => break,
             Err(error) => {
                 let retry_error = error.to_string();
                 upsert_daily_retry(
@@ -8537,9 +8542,16 @@ mod cal0j_tests;
 
 // All snapshot writers remove retired symbols, including stale in-memory copies
 // owned by a disjoint active run. No canonical data is read or reconstructed here.
+fn checkpoint_symbol(key: &str) -> Option<&str> {
+    let parts: Vec<_> = key.split(':').collect();
+    match parts.as_slice() {
+        ["us", "regular", symbol, _, _] | ["us", symbol, _] | [symbol, _] => Some(symbol),
+        _ => None, // An unknown shape is not proof of a retired symbol.
+    }
+}
 fn scrub_retired_progress(root: &str, p: &mut UsProgress) -> Result<()> {
     let retired = crate::candle_trash::retired_symbols(root, &p.started_at)?;
-    let keep = |key: &str| !key.split(':').any(|part| retired.contains(part));
+    let keep = |key: &str| !checkpoint_symbol(key).is_some_and(|symbol| retired.contains(symbol));
     p.completed.retain(|k| keep(k)); p.completions.retain(|k,_| keep(k));
     p.truncated.retain(|k,_| keep(k)); p.resume_edate.retain(|k,_| keep(k));
     p.runaway_hits.retain(|k,_| keep(k)); p.transient_streak.retain(|k,_| keep(k));
@@ -8550,12 +8562,12 @@ fn scrub_retired_progress(root: &str, p: &mut UsProgress) -> Result<()> {
 }
 fn scrub_retired_update(root: &str, st: &mut UsUpdateState) -> Result<()> {
     let retired = crate::candle_trash::retired_symbols(root, &st.started_at)?;
-    let keep = |key: &str| !key.split(':').any(|part| retired.contains(part));
+    let keep = |key: &str| !checkpoint_symbol(key).is_some_and(|symbol| retired.contains(symbol));
     st.isolated.retain(|_,i| !retired.contains(&i.leg.symbol.symbol));
     if st.inflight.as_ref().is_some_and(|i| retired.contains(&i.leg.symbol.symbol)) { st.inflight = None; }
     st.period_exhausted.retain(|k,_| keep(k));
     st.journal.settled.retain(|k,_| keep(k)); st.daily_retries.retain(|r| !retired.contains(&r.symbol));
-    st.failed_cold.retain(|k| keep(k)); st.failed_legs.retain(|k| keep(k)); st.daily_no_trade_skips.retain(|k| keep(k));
+    st.failed_cold.retain(|symbol| !retired.contains(symbol)); st.failed_legs.retain(|k| keep(k)); st.daily_no_trade_skips.retain(|k| keep(k));
     st.regular_zero_rechecks.retain(|k| keep(k)); if !keep(&st.current) { st.current.clear(); }
     if !retired.is_empty() && !st.frozen_work_ref.is_empty() {
         let (mut plan, mut legs):(UpdatePlan,Vec<UpdateLeg>)=crate::candle_due::thaw_work(root,&st.frozen_work_ref)?;
@@ -8599,4 +8611,38 @@ pub(crate) fn retire_coordinate(root: &str, coordinate: &str) -> Result<()> {
         crate::backfill_util::write_atomic(&native_update_path(root,periods),&serde_json::to_string(&st)?)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod c4_f1_tests {
+    use super::*;
+    #[test]
+    fn c4_f1_ticker_period_retirement_preserves_other_symbols() {
+        let root = std::env::temp_dir().join(format!("c4-f1-{}", crate::candle_wal::tx_id()));
+        let root = root.to_str().unwrap();
+        let directory = Path::new(root).join("shared/candle-trash");
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut record = serde_json::json!({"id":"trash-test","market":"us","symbol":"D","coordinates":[],
+            "deleted_at":"2026-10-01T00:00:00Z","expires_at":"2026-10-08T00:00:00Z",
+            "retired_at":"2026-10-09T00:00:00Z","state":"deleted"});
+        let path = directory.join("us-D.json");
+        std::fs::write(&path, record.to_string()).unwrap();
+        let mut progress = UsProgress { completed: HashSet::from(["us:D:D".into(),"us:AAPL:D".into(),"us:AAPL:W".into()]), ..Default::default() };
+        scrub_retired_progress(root, &mut progress).unwrap();
+        assert_eq!(progress.completed, HashSet::from(["us:AAPL:D".into(),"us:AAPL:W".into()]));
+        let mut update = UsUpdateState::default();
+        update.journal.settled = BTreeMap::from([("us:regular:D:D:2026-10-01".into(),true),("us:regular:AAPL:D:2026-10-01".into(),true)]);
+        update.failed_cold = vec!["D".into(),"AAPL".into()];
+        update.failed_legs = vec!["us:regular:D:D:2026-10-01".into(),"us:regular:AAPL:D:2026-10-01".into()];
+        scrub_retired_update(root, &mut update).unwrap();
+        assert_eq!(update.journal.settled.keys().cloned().collect::<Vec<_>>(), vec!["us:regular:AAPL:D:2026-10-01"]);
+        assert_eq!(update.failed_cold, vec!["AAPL"]);
+        assert_eq!(update.failed_legs, vec!["us:regular:AAPL:D:2026-10-01"]);
+        assert_eq!(checkpoint_symbol("AAPL:D"), Some("AAPL"));
+        record["state"] = serde_json::json!("restored");
+        std::fs::write(&path, record.to_string()).unwrap();
+        assert!(crate::candle_trash::retired_symbols(root,"invalid-start").unwrap().is_empty());
+        assert!(crate::candle_trash::retired_symbols(root,"2026-10-01T00:00:00Z").unwrap().contains("D"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

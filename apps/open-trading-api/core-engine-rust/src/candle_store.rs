@@ -1947,9 +1947,13 @@ fn scoped_done_count(completed: &HashSet<String>, venues: &[String], periods: &[
 
 // A partial manual run cannot consume the pending full-market reload. Keys
 // outside the runtime cross product stay untouched and the symbol stays queued.
-fn apply_reseed_scope(progress: &mut BackfillProgress, reseed: &BTreeSet<String>, venues: &[String], periods: &[String]) {
-    let touched = |key: &String| backfill_key_in_scope(key,venues,periods) && key.splitn(3,':').nth(1).is_some_and(|c|reseed.contains(c));
-    progress.completed.retain(|k|!touched(k)); progress.minute_settled.retain(|k|!touched(k));
+fn apply_reseed_scope(progress: &mut BackfillProgress, reseed: &BTreeSet<String>, venues: &[String], periods: &[String], applied: &BTreeSet<String>) -> BTreeSet<String> {
+    let keys: BTreeSet<String> = venues.iter().flat_map(|venue| reseed.iter().flat_map(move |code|
+        periods.iter().map(move |period| format!("{venue}:{code}:{period}"))))
+        .filter(|key| !applied.contains(key)).collect();
+    progress.completed.retain(|key| !keys.contains(key));
+    progress.minute_settled.retain(|key| !keys.contains(key));
+    keys
 }
 fn reseed_finished_for_scope(reseed: &BTreeSet<String>, venues: &[String], periods: &[String]) -> BTreeSet<String> {
     if ["krx", "nxt"].iter().all(|v| venues.iter().any(|x| x==v))
@@ -1985,14 +1989,20 @@ async fn run_backfill(
     // (전환 직전 대상이던 종목의 키는 건드리지 않는다). 지운 상태를 영속한 뒤에만 대기를 비운다.
     match crate::collection_targets::reseed_pending(&state.data_root, crate::collection_targets::Market::Kr) {
         Ok(reseed) if !reseed.is_empty() => {
-            apply_reseed_scope(&mut progress, &reseed, &venues, &periods);
-            save_progress(&state.data_root, &progress);
-            if let Err(error) = crate::collection_targets::finish_reseed(
-                &state.data_root,
-                crate::collection_targets::Market::Kr,
-                &reseed_finished_for_scope(&reseed, &venues, &periods),
-            ) {
+            let outcome = (|| -> Result<()> {
+                let applied = crate::collection_targets::reseed_applied_keys(&state.data_root)?;
+                let keys = apply_reseed_scope(&mut progress, &reseed, &venues, &periods, &applied);
+                // Record keys only AFTER the cleared checkpoint is durable and
+                // BEFORE fetching. A later full run preserves partial-run work.
+                crate::backfill_util::write_atomic(&progress_path(&state.data_root), &serde_json::to_string(&progress)?)?;
+                *PROGRESS.lock().unwrap() = Some(progress.clone());
+                crate::collection_targets::mark_reseed_keys(&state.data_root, keys)?;
+                crate::collection_targets::finish_reseed(&state.data_root, crate::collection_targets::Market::Kr,
+                    &reseed_finished_for_scope(&reseed, &venues, &periods))
+            })();
+            if let Err(error) = outcome {
                 tracing::warn!("candle backfill: reseed finish pending: {error:#}");
+                return;
             }
             tracing::info!("candle backfill: reseeding {} newly targeted symbols", reseed.len());
         }
@@ -9636,10 +9646,13 @@ mod c3_f2_tests {
         let reseed=BTreeSet::from(["005930".into()]);
         let venues=vec!["krx".into()]; let periods=vec!["D".into()];
         let mut progress=BackfillProgress { completed:HashSet::<String>::from(["krx:005930:D".into(),"krx:005930:1m".into(),"nxt:005930:W".into()]), ..Default::default() };
-        apply_reseed_scope(&mut progress,&reseed,&venues,&periods);
+        let applied = apply_reseed_scope(&mut progress,&reseed,&venues,&periods,&BTreeSet::new());
         let completed=&progress.completed;
         assert_eq!(completed.len(),2); assert!(completed.contains("krx:005930:1m")); assert!(completed.contains("nxt:005930:W"));
         assert!(reseed_finished_for_scope(&reseed,&venues,&periods).is_empty());
         assert_eq!(reseed_finished_for_scope(&reseed,&parse_venues("krx,nxt"),&parse_periods_arg(None)),reseed);
+        progress.completed.insert("krx:005930:D".into()); // The partial run finished D.
+        apply_reseed_scope(&mut progress,&reseed,&parse_venues("krx,nxt"),&parse_periods_arg(Some("D,W,M,Y,1m,15m")),&applied);
+        assert_eq!(progress.completed, HashSet::from(["krx:005930:D".into()]));
     }
 }

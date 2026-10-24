@@ -4,6 +4,10 @@ use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
+#[derive(Debug, thiserror::Error)]
+#[error("collectors_paused")]
+pub(super) struct CollectorsPaused;
+
 #[derive(Default)]
 struct Active {
     total: usize,
@@ -100,6 +104,9 @@ pub(super) async fn enter(state: &EngineState, period: &str) -> Result<Option<Sl
         .flatten()
         .unwrap_or_else(|| std::time::Instant::now() + backfill_leg_budget(period).0);
     loop {
+        if crate::candle_store::collection_gate::paused(&state.data_root) {
+            return Err(CollectorsPaused.into());
+        }
         anyhow::ensure!(
             std::time::Instant::now() < deadline,
             "collection_window_exceeded"

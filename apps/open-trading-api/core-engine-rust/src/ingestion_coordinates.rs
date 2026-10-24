@@ -1679,10 +1679,11 @@ impl ExpectedCoordinateCache {
         {
             return Err(Failure("invalid", "invalid_query"));
         }
+        let mut visibility = crate::candle_trash::ObservationFilter::new(root);
         let mut visible_rows=Vec::new();
         for row in block.rows.iter() {
             let value:Value=serde_json::from_str(&row.json).expect("materialized row");
-            if crate::candle_trash::observation_visible(root,&value).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { visible_rows.push(row); }
+            if visibility.visible(&value).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { visible_rows.push(row); }
         }
         let mut page = Vec::new();
         let mut bytes = 8192usize;

@@ -1175,8 +1175,10 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
 /// Run synchronously before constructing any task that can open candle readers
 /// or writers. One corrupt coordinate never stops unrelated recoveries.
 pub fn recover_all(root: &str) -> Result<()> {
-    crate::candle_trash::recover_started(root)?;
+    // A prior U30 receipt may own a coordinate needed by trash settlement.
+    // Settle receipts first; both operations still precede all WAL replay.
     crate::candle_store::period_reset::recover_all(root)?;
+    crate::candle_trash::recover_started(root)?;
     recover_wals(root, None)
 }
 

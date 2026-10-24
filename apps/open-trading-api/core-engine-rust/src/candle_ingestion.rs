@@ -1948,13 +1948,14 @@ fn read_csv(path: &Path) -> Result<Vec<Candle>> {
 pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value> {
     let observability = crate::ingestion_observability::summary_handler(State(state.clone())).await;
     let service = state.candle_ingestion.clone();
-    let mut requests = match tokio::task::spawn_blocking(move || service.snapshot()).await {
+    let requests = match tokio::task::spawn_blocking(move || service.snapshot()).await {
         Ok(requests) => requests,
         Err(error) => return Json(json!({"error":error.to_string()})),
     };
+    let mut visibility = crate::candle_trash::ObservationFilter::new(&state.data_root);
     let mut visible = Vec::new();
     for request in requests {
-        match crate::candle_trash::observation_visible(&state.data_root, &json!({"key":request.key})) {
+        match visibility.visible(&json!({"key":request.key})) {
             Ok(true)=>visible.push(request), Ok(false)=>{}, Err(_)=>return Json(json!({"status":"unavailable","reason":"collection visibility unavailable","total":null}))
         }
     }

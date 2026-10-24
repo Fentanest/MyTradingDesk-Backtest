@@ -1186,13 +1186,14 @@ pub async fn summary_handler(
     let cache = engine.candle_ingestion.observations.clone();
     cache.ensure(engine.clone()).await.map_err(Failure::response)?;
     let mut summary=cache.summary().map_err(Failure::response)?;
-    let state=cache.state.lock().unwrap();
-    for (owner,current) in &state.current {
-        let Some(block)=&current.block else {continue};
+    let blocks: Vec<_> = cache.state.lock().unwrap().current.iter()
+        .filter_map(|(owner, current)| current.block.clone().map(|block| (*owner, block))).collect();
+    let mut visibility = crate::candle_trash::ObservationFilter::new(&engine.data_root);
+    for (owner, block) in blocks {
         let mut excluded=0;
         for row in block.rows.iter() {
             let row:Value=serde_json::from_str(&row.json).expect("encoded row");
-            if !crate::candle_trash::observation_visible(&engine.data_root,&row).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? { excluded+=1; }
+            if !visibility.visible(&row).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? { excluded+=1; }
         }
         if excluded>0 {
             let item=&mut summary["ingestion_observability"][owner];
@@ -1478,11 +1479,12 @@ impl ProjectionCache {
         }) {
             return Err(Failure("invalid", "invalid_query"));
         }
+        let mut visibility = root.map(crate::candle_trash::ObservationFilter::new);
         let mut visible_rows = Vec::new();
         for row in block.rows.iter() {
-            if let Some(root)=root {
+            if let Some(visibility)=&mut visibility {
                 let value:Value=serde_json::from_str(&row.json).expect("encoded row");
-                if !crate::candle_trash::observation_visible(root,&value).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { continue; }
+                if !visibility.visible(&value).map_err(|_| Failure("unavailable","collection_visibility_unavailable"))? { continue; }
             }
             visible_rows.push(row);
         }

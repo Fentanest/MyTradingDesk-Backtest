@@ -407,6 +407,9 @@ pub(super) async fn run<E: Executor>(
     let limited = budget.limited;
     let mut available = budget.remaining.max(0);
     loop {
+        if crate::candle_store::collection_gate::paused(root) {
+            shared.lock().unwrap().stopped_because = "collectors_paused".into();
+        }
         let stopped = !shared.lock().unwrap().stopped_because.is_empty()
             || !policy.permits(std::time::Duration::ZERO);
         while !stopped

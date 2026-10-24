@@ -260,7 +260,7 @@ pub(crate) fn collector(root: &str) -> Result<Writer> {
     active.collectors += 1;
     Ok(Writer { root, collector: true })
 }
-fn control(root: &str, action: &str) -> Result<Value> {
+pub(crate) fn control(root: &str, action: &str) -> Result<Value> {
     let root = root_key(root);
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
