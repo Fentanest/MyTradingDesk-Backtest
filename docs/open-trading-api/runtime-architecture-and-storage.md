@@ -103,10 +103,11 @@ data/
 | `shared/data-integrity/reconcile-failures/` | reconcile 상한·schema 실패와 마지막 정상본 보존 여부 |
 | `operations/repair-ledger/ls-request-ledger.jsonl` | LS coordinator append-only 전송 원장 |
 | `operations/repair-ledger/mtd-backtest-ls-egress-firewall.state.json` | 현 boot·180초 신선도·kernel exact set 검증을 묶는 coordinator fail-closed 상태 |
-| `api-gateway/kis-runtime-tokens/api-gateway-prod.json` | Gateway KIS 재기동 cache |
+| `api-gateway/kis-runtime-tokens/api-gateway-<앱키 지문>.json` | Gateway KIS 현행 재기동 cache. 앱키별 지문으로 파일 분리 |
+| `api-gateway/kis-runtime-tokens/api-gateway-prod.json` | 구버전 이행용 파일. 현행 파일이 없을 때 호환 읽기하며 새 파일 저장 성공 뒤 삭제 |
 | `backtester/workspace/lean/` | Lean job 상태·프로젝트·결과 |
 
-Gateway KIS runtime token은 0700 디렉터리 안의 0600 원자 파일이다. 앱 키 지문·만료 여유가 맞는 토큰만 복구하고 비밀 원문은 기록하지 않는다. core에 주문 키를 주입하지 않는다. backtester의 독립 helper token 경로와도 공유하지 않는다.
+Gateway KIS runtime token은 0700 디렉터리 안의 0600 원자 파일이다. 현행 파일명의 앱키 지문은 SHA-256 앞 16바이트의 32자리 16진수다. 앱 키 지문·만료 여유가 맞는 토큰만 복구하며, 구버전 파일에도 이 검증을 적용한 뒤 현행 파일로 이행한다. 비밀 원문은 기록하지 않는다. core에 주문 키를 주입하지 않는다. backtester의 독립 helper token 경로와도 공유하지 않는다.
 
 ## 서비스 책임과 시간 계약
 

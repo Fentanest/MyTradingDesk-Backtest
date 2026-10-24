@@ -1,6 +1,6 @@
 # Lean Backtester Architecture
 
-현재 백테스터는 국장 단순 단일 시계열의 공식 QuantConnect LEAN과 미장·다단계/그래프·비교의 Rust 재생 엔진을 사용합니다. 브라우저는 기본 `http://localhost:8081/backtest`, Compose UI는 internal 3000입니다.
+현재 백테스터는 국장 KRX/J 단순 단일 시계열의 공식 QuantConnect LEAN과 NXT/NX·통합/UN·미장·다단계/그래프·비교의 Rust 재생 엔진을 사용합니다. NXT·통합·미장을 `engine=lean`으로 명시하거나 LEAN 서비스에 직접 요청하면 `LEAN_MARKET_CONTEXT_UNSUPPORTED`로 거부합니다. 브라우저는 기본 `http://localhost:8081/backtest`, Compose UI는 internal 3000입니다.
 
 ## 한 줄 요약
 
@@ -19,8 +19,9 @@ Backtester UI (/backtest, internal 3000)
 api-gateway (2997)
   - /api/backtest/*
   - /api/strategies/*
+        |-- NXT/NX·통합/UN·미장·다단계/그래프 --> core-engine Rust 재생 엔진
         |
-        v
+        v 국장 KRX/J 단순 단일 시계열
 lean-backtester (8002, internal)
   - YAML 로드
   - Lean Python 코드 생성
@@ -47,7 +48,7 @@ quantconnect/lean:latest
 
 - 브라우저의 백테스트 요청 수신
 - `/api/strategies/:id/yaml` 제공
-- `lean-backtester` 프록시
+- 요청의 엔진·시장·거래소·전략 의미에 따라 `lean-backtester` 또는 Rust로 분기
 - 한투 조회·코어 저장 데이터와 백테스트 API를 중계
 
 ### `lean-backtester`
@@ -66,8 +67,18 @@ quantconnect/lean:latest
 ### `core-engine-rust`
 
 - 캔들·달력·무결성 원장 단일 writer와 수집 대상·휴지통·재적재를 담당합니다.
-- 미장 요청, 국장 다단계/그래프, compare는 Rust 재생 경로를 사용합니다. job ID `bt-`는 Rust, `lean-`는 LEAN 소유입니다.
+- NXT/NX·통합/UN·미장 요청, 국장 다단계/그래프, compare는 Rust 재생 경로를 사용합니다. job ID `bt-`는 Rust, `lean-`는 LEAN 소유입니다.
 - 국장·미장 소비 범위 결손은 typed store-miss로 보고하며 실행 중 브로커 호출로 보충하지 않습니다.
+
+## 엔진 선택·재현·비교 경계
+
+Gateway의 `POST /api/backtest/run`은 명시 `engine=lean|rust`를 우선합니다. 자동 선택에서는 `market=us`, `venue=nxt|unified`, `session=NX|UN`을 Rust로 보냅니다. YAML의 `strategy.trading`·상태·그래프·`action` 등 LEAN 미지원 의미와 stage-builder 표식, `series_target`·`series_timeframe`·`candle_reference` 등 시계열 범위 표식도 Rust 자동 선택 기준입니다. `strategy_id`만 보내면 저장된 YAML에도 같은 기준을 적용합니다. 자동 선택 기준과 명시 LEAN의 지원 판정은 구별되며, 명시 LEAN의 미지원 요청은 Rust로 조용히 재시도하지 않고 LEAN의 거부 사유를 반환합니다.
+
+과거 봉으로 실제 사건 순서를 재현할 수 없는 `quote_tick`·`order_fill`·`position_closed`와 `event.*` 입력은 `HISTORICAL_EVENT_UNSUPPORTED`로 거부합니다. Rust는 데이터 로드 전에 문서·그래프를 검사하고 LEAN도 같은 사건 입력을 거부하며, OHLC 신호로 바꾸어 실행하지 않습니다.
+
+Rust의 국장 로더는 요청 `venue`의 store 축을 읽습니다. 미장 기본·self 보조 분봉은 요청 날짜를 ET 범위로 해석하고 선택 세션(`daytime/premarket/regular/after`)만 남기며, 분봉 실행에 쓰는 미장 일봉 보조계열은 해당 날짜 ET 16:00부터 보입니다. 시장·세션은 결과 assumption에도 남깁니다.
+
+`/api/backtest/compare`와 `/:job/factsheet.pdf`는 Rust 전용입니다. A/B 비교는 종목·기간·주기·시장/세션·거래소·비용·체결 모델·PIT 등 assumption 전체가 같은 결과만 허용합니다. assumption이 없는 과거 결과도 비교 입력으로 허용하지 않습니다. factsheet는 같은 결과에서 같은 바이트를 만드는 결정적 PDF입니다.
 
 ## YAML 전략이 Lean과 상호작용하는 방식
 
@@ -85,7 +96,7 @@ quantconnect/lean:latest
 
 ### 국내장
 
-- 시세 원천: 공유 candle-store의 선택 거래소 축 리더. 요청 범위가 없으면 명시적인 데이터 부족으로 종료
+- LEAN 시세 원천: 공유 candle-store의 KRX/J 축만 읽습니다. NXT/NX·통합/UN은 Rust 전용이며, 명시 `engine=lean` 또는 LEAN 직접 요청은 `LEAN_MARKET_CONTEXT_UNSUPPORTED`로 거부합니다. 요청 범위가 없으면 명시적인 데이터 부족으로 종료
 - 변환 결과: Lean CSV (`equity/krx/daily` 또는 `equity/krx/minute`)
 - 벤치마크: 중앙 LS-only index store의 KOSPI를 작업공간 `index/krx/daily/kospi.csv`로 투영
 - 보조 데이터: Lean `market-hours` + `symbol-properties`, 한투 공개 국내 마스터 보강

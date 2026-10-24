@@ -53,7 +53,7 @@ nxt-archiver → NXT 공개 자료 → archive / roster / 달력 증거
 
 ## 4. 백테스트와 비용
 
-국장은 공식 LEAN 또는 Rust 재생 엔진, 미장은 Rust 엔진을 사용한다. Go gateway가 `/api/backtest/*`를 중계하며 LEAN 직접 미장 실행은 거부한다. LEAN은 공유 캔들·달력을 RO로 읽고 job별 CSV·생성 코드·결과는 `data/backtester`에 쓴다. Docker socket은 LEAN 자식 컨테이너 실행에만 사용한다.
+국장 KRX/J 단순 단일 시계열은 공식 LEAN, NXT/NX·통합/UN·미장·다단계/그래프는 Rust 재생 엔진을 사용한다. Go gateway가 `/api/backtest/*`를 분기하며, NXT·통합·미장을 명시 `engine=lean` 또는 LEAN 서비스에 직접 요청하면 `LEAN_MARKET_CONTEXT_UNSUPPORTED`로 거부한다. LEAN은 공유 캔들·달력의 KRX/J 입력을 RO로 읽고 job별 CSV·생성 코드·결과는 `data/backtester`에 쓴다. Docker socket은 LEAN 자식 컨테이너 실행에만 사용한다.
 
 비용 정본은 `backtester/lean_backend/backtest_cost_defaults.json`이다. 화면에서 증권사를 필수 선택해 공식 기본 수수료를 쓰며 우대는 입력한다. 슬리피지 기본 0, 과거 매도세는 체결 날짜별 법정 표를 적용한다. API의 broker 생략은 기존 공통 기본값 계약을 유지하며 증권사마다 다른 비용은 명시값 없으면 거부한다. 자세한 엔진·비용·사이징은 [백테스터 구조](docs/open-trading-api/lean-backtester-architecture.md)를 본다.
 
