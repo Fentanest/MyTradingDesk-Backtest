@@ -409,12 +409,6 @@ pub fn parse_venues(raw: &str) -> Vec<String> {
     out
 }
 
-/// Venue the watch-bot reads stored candles from (env WATCH_BOT_CANDLE_VENUE,
-/// default krx — preserves prior behavior).
-pub fn watch_bot_venue() -> String {
-    normalize_venue(&std::env::var("WATCH_BOT_CANDLE_VENUE").unwrap_or_default()).to_string()
-}
-
 /// Venues the daily incremental updater keeps fresh (env CANDLE_UPDATE_VENUES,
 /// default "krx,nxt").
 pub fn default_update_venues() -> Vec<String> {

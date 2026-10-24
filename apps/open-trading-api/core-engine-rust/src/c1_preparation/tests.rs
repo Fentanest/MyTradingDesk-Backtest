@@ -1,6 +1,6 @@
 //! Offline requirement/observation fixtures. Actual dispatch and AST run here;
 //! successful preparation is not activation of watch-bot or rollback binaries.
-use super::{lifecycle::*, observation::*, requirements::*};
+use super::{observation::*, requirements::*};
 use crate::{
     candle::Candle,
     dsl::{self, Operand},
@@ -409,7 +409,7 @@ fn c1_bars_since_cap_and_nested_requirement() {
     );
 }
 #[test]
-fn c1_revision_and_anchor_capacity() {
+fn c1_revision_canonical_and_lookup_key() {
     let s = identity(1);
     let (b, r) = requirements_revision(
         &[s.clone()],
@@ -442,105 +442,6 @@ fn c1_revision_and_anchor_capacity() {
         .unwrap()
         .contains("requirements_revision"));
     assert!(lookup_key(&s, &r).ends_with(&r));
-    assert_eq!(ceil_ns_to_ms(-1).unwrap(), 0);
-    assert_eq!(ceil_ns_to_ms(-1000001).unwrap(), -1);
-    assert_eq!(ceil_ns_to_ms(1000001).unwrap(), 2);
-    assert!(ceil_ns_to_ms(i128::MAX).is_err());
-    let mut book = Anchors::default();
-    for n in 0..2048 {
-        assert!(book
-            .accept(&identity(n), 10, 1_000_001, "a".repeat(64))
-            .unwrap())
-    }
-    let before = book.clone();
-    assert_eq!(
-        book.accept(&identity(2048), 10, 2_000_000, "b".repeat(64)),
-        Err(Unavailable::ObservationCapacity)
-    );
-    assert_eq!(book, before);
-    assert!(!book
-        .accept(&identity(0), 100, 100_000_000, "c".repeat(64))
-        .unwrap());
-    assert_eq!(book, before);
-    let mut tiny = Anchors::default();
-    tiny.accept(&s, 0, 0, String::new()).unwrap();
-    let base = serde_json::to_vec(&tiny).unwrap().len();
-    let mut below = Anchors::default();
-    below
-        .accept(&s, 0, 0, "x".repeat(512 * 1024 - base - 1))
-        .unwrap();
-    assert_eq!(serde_json::to_vec(&below).unwrap().len(), 512 * 1024 - 1);
-    let mut exact = Anchors::default();
-    exact
-        .accept(&s, 0, 0, "x".repeat(512 * 1024 - base))
-        .unwrap();
-    assert_eq!(serde_json::to_vec(&exact).unwrap().len(), 512 * 1024);
-    assert_eq!(
-        Anchors::default().accept(&s, 0, 0, "x".repeat(512 * 1024 - base + 1)),
-        Err(Unavailable::ObservationCapacity)
-    );
-    println!(
-        "C1 STORE anchors2048 bytes={} exact_payload=524288",
-        serde_json::to_vec(&book).unwrap().len()
-    );
-}
-#[test]
-fn c1_candidate_life_and_requirements_preserve_epoch_anchor() {
-    let mut c = Candidate::default();
-    assert!(!c
-        .transition(Event::Bootstrap { enabled: false }, "e", 10, "p", "r")
-        .unwrap());
-    assert!(c
-        .transition(Event::Bootstrap { enabled: true }, "e", 10, "p", "r")
-        .unwrap());
-    let first = c.clone();
-    for event in [
-        Event::Bootstrap { enabled: true },
-        Event::ExplicitStart {
-            was_enabled: true,
-            accepted: true,
-        },
-        Event::RunNow,
-        Event::KillSwitch,
-        Event::RetryRelease,
-    ] {
-        assert!(!c.transition(event, "other", 20, "p", "r").unwrap());
-        assert_eq!(c, first)
-    }
-    c.anchors.accept(&identity(0), 10, 0, "g".into()).unwrap();
-    let old = c.clone();
-    assert!(c
-        .transition(Event::RequirementsChanged, "other", 30, "p", "r2")
-        .unwrap());
-    assert_eq!(c.observation_context.as_ref().unwrap().epoch_id, "e");
-    assert_eq!(c.anchors, old.anchors);
-    let old = c.clone();
-    assert!(c
-        .transition(
-            Event::ExplicitStart {
-                was_enabled: false,
-                accepted: false
-            },
-            "bad",
-            0,
-            "p",
-            "r"
-        )
-        .is_err());
-    assert_eq!(old, c);
-    assert!(c
-        .transition(
-            Event::ExplicitStart {
-                was_enabled: false,
-                accepted: true
-            },
-            "new",
-            40,
-            "p",
-            "r2"
-        )
-        .unwrap());
-    assert!(c.anchors.0.is_empty());
 }
 #[test]
 fn c1_actual_n2_partial_singleprint_observation_pairs() {
@@ -683,7 +584,7 @@ fn c1_a0_first_trade_and_0a_absence_do_not_invent_anchor() {
         capture_fact(&absent_boot, &id),
         Err(Unavailable::ObservationStartPending)
     );
-    assert_eq!(ceil_ns_to_ms(ns).unwrap() % 1000, 1);
+    assert_eq!(ns.rem_euclid(1_000_000_000), 1);
     let mut missing = raw.clone();
     missing["first_valid_received_at"] = Value::Null;
     assert_eq!(

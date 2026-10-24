@@ -83,33 +83,6 @@ pub struct RuntimeGraphSignal {
     pub post_fill_state_updates: BTreeMap<String, Value>,
 }
 
-/// One immutable cause for a graph evaluation. Polling is deliberately not an
-/// event kind: callers that have no broker/feed event must use the legacy
-/// completed-bar evaluator, which can only open bar/session entrypoints.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RuntimeGraphEvent {
-    pub kind: String,
-    pub entrypoint_id: Option<String>,
-    pub values: BTreeMap<String, Value>,
-}
-
-impl RuntimeGraphEvent {
-    #[cfg(test)]
-    pub fn new(kind: impl Into<String>) -> Self {
-        Self {
-            kind: kind.into().trim().to_ascii_lowercase(),
-            entrypoint_id: None,
-            values: BTreeMap::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn with_value(mut self, key: impl Into<String>, value: Value) -> Self {
-        self.values.insert(key.into(), value);
-        self
-    }
-}
-
 /// Read the order-size directive from an action node's data.
 /// `size_mode = "fraction"` reads `size_value` as a ratio (0.3 = 30% of the
 /// episode base); `size_mode = "quantity"` reads it as an absolute share count.
@@ -1302,47 +1275,6 @@ fn legacy_bar_cycle_entrypoints(plan: &RuntimeGraphPlan) -> HashSet<String> {
         .collect()
 }
 
-fn exact_event_entrypoints(
-    plan: &RuntimeGraphPlan,
-    event: &RuntimeGraphEvent,
-) -> Result<HashSet<String>, String> {
-    if !matches!(
-        event.kind.as_str(),
-        "bar_close"
-            | "quote_tick"
-            | "session_open"
-            | "session_close"
-            | "order_fill"
-            | "position_closed"
-    ) {
-        return Err(format!(
-            "unsupported graph evaluation event `{}`",
-            event.kind
-        ));
-    }
-    let matching = plan
-        .entrypoints
-        .iter()
-        .filter(|entrypoint| entrypoint.trigger == event.kind)
-        .filter(|entrypoint| {
-            event
-                .entrypoint_id
-                .as_deref()
-                .map_or(true, |id| entrypoint.id == id)
-        })
-        .map(|entrypoint| entrypoint.id.clone())
-        .collect::<HashSet<_>>();
-    if let Some(entrypoint_id) = event.entrypoint_id.as_deref() {
-        if matching.is_empty() {
-            return Err(format!(
-                "graph event `{}` does not match entrypoint `{entrypoint_id}`",
-                event.kind
-            ));
-        }
-    }
-    Ok(matching)
-}
-
 fn action_trigger_ancestors(plan: &RuntimeGraphPlan, action_id: &str) -> HashSet<String> {
     let mut triggers = HashSet::new();
     let mut seen = HashSet::new();
@@ -1995,56 +1927,6 @@ pub fn evaluate_graph_plan_with_session_context(
     )
 }
 
-#[cfg(test)]
-fn evaluate_graph_plan_for_event_with_context(
-    plan: &RuntimeGraphPlan,
-    row: &WatchBotStockRuntime,
-    candles: &[Candle],
-    series_context: Option<&RuntimeSeriesContext>,
-    fundamentals: &BTreeMap<String, f64>,
-    event: &RuntimeGraphEvent,
-) -> Result<RuntimeGraphSignal, String> {
-    let indicator_cache = build_indicator_cache(plan, candles, series_context);
-    let active_entrypoints = exact_event_entrypoints(plan, event)?;
-    evaluate_graph_plan_with_prepared_cache_internal(
-        plan,
-        row,
-        candles,
-        series_context,
-        fundamentals,
-        &indicator_cache,
-        &active_entrypoints,
-        &event.values,
-        false,
-        None,
-    )
-}
-
-pub fn evaluate_graph_plan_for_event_with_session_context(
-    plan: &RuntimeGraphPlan,
-    row: &WatchBotStockRuntime,
-    candles: &[Candle],
-    series_context: Option<&RuntimeSeriesContext>,
-    fundamentals: &BTreeMap<String, f64>,
-    event: &RuntimeGraphEvent,
-    session_context: &crate::session_evaluation::SessionEvaluationContext,
-) -> Result<RuntimeGraphSignal, String> {
-    let indicator_cache = build_indicator_cache(plan, candles, series_context);
-    let active_entrypoints = exact_event_entrypoints(plan, event)?;
-    evaluate_graph_plan_with_prepared_cache_internal(
-        plan,
-        row,
-        candles,
-        series_context,
-        fundamentals,
-        &indicator_cache,
-        &active_entrypoints,
-        &event.values,
-        false,
-        Some(session_context),
-    )
-}
-
 /// Evaluate a graph plan against a prepared indicator cache. The cache must map
 /// each alias to a series whose entries at indices `<= candles.len() - 1` are
 /// identical to `build_indicator_cache(plan, candles, series_context)` — series
@@ -2340,16 +2222,6 @@ pub fn evaluate_graph_plan(
     candles: &[Candle],
 ) -> Result<RuntimeGraphSignal, String> {
     evaluate_graph_plan_with_context(plan, row, candles, None, &BTreeMap::new())
-}
-
-#[cfg(test)]
-pub fn evaluate_graph_plan_for_event(
-    plan: &RuntimeGraphPlan,
-    row: &WatchBotStockRuntime,
-    candles: &[Candle],
-    event: &RuntimeGraphEvent,
-) -> Result<RuntimeGraphSignal, String> {
-    evaluate_graph_plan_for_event_with_context(plan, row, candles, None, &BTreeMap::new(), event)
 }
 
 #[cfg(test)]
