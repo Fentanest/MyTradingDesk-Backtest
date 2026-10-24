@@ -83,6 +83,15 @@ export async function apiPost<T>(
   return handleResponse<T>(res);
 }
 
+/** Operator endpoints also accept JSON on PUT and DELETE. */
+export async function apiMutate<T>(path: string, method: "POST" | "PUT" | "DELETE", body: unknown, options?: ApiRequestOptions): Promise<T> {
+  const res = await fetch(`${inferApiBase(API_BASE)}${path}`, {
+    method, headers: mergeHeaders(true, options), signal: options?.signal,
+    body: JSON.stringify(body),
+  });
+  return handleResponse<T>(res);
+}
+
 export async function apiDelete<T>(
   path: string,
   options?: ApiRequestOptions,

@@ -1,6 +1,6 @@
 "use client";
 
-/** SPLIT-P5G: 캔들 프로젝트의 두 화면만 탐색한다.
+/** SPLIT-P5G: 캔들 프로젝트의 거래 화면을 탐색한다.
  * 기존 ds 셸·공용 테마·단일 main 스크롤 소유권을 보존한다.
  * WTS 전역 레일과 브로커 인증 설정은 이 프로젝트 화면에서 제외한다.
  */
@@ -13,6 +13,7 @@ import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 
 const NAV_ITEMS = [
   { href: "/backtest", label: "백테스트", icon: Play },
+  { href: "/collection-targets", label: "수집 대상", icon: Database },
   { href: "/markets/candle-store", label: "캔들 관리", icon: Database },
 ] as const;
 
@@ -20,7 +21,8 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const [theme, toggleTheme] = useDsTheme();
   const pathname = usePathname();
   const candlePage = pathname.endsWith("/markets/candle-store");
-  const activeHref = candlePage ? "/markets/candle-store" : "/backtest";
+  const targetsPage = pathname.endsWith("/collection-targets");
+  const activeHref = targetsPage ? "/collection-targets" : candlePage ? "/markets/candle-store" : "/backtest";
 
   return (
     <div className="ds-root ds-global-frame" data-theme={theme} data-market="kr">
@@ -64,8 +66,8 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
             <strong>MTD Backtest</strong>
           </div>
-          <span className="ds-topbar-title">{candlePage ? "캔들 관리" : "백테스트 워크벤치"}</span>
-          <span className="ds-badge ds-badge--muted">{candlePage ? "CANDLE STORE" : "LEAN"}</span>
+          <span className="ds-topbar-title">{targetsPage ? "수집 대상" : candlePage ? "캔들 관리" : "백테스트 워크벤치"}</span>
+          <span className="ds-badge ds-badge--muted">{targetsPage || candlePage ? "CANDLE STORE" : "LEAN"}</span>
           <div className="ds-topbar-spacer" />
           <button
             className="ds-icon-btn"
@@ -87,7 +89,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
         </footer>
       </div>
 
-      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색" style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}>
         {NAV_ITEMS.map(item => {
           const active = item.href === activeHref;
           return <Link key={item.href} href={item.href}

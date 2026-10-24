@@ -247,3 +247,12 @@ test("CAL0i period owner preserves independent US coverage", () => {
   assert.equal(observationPresentation(decoded.us_period_incremental).complete, false);
   assert.equal(decoded.us_incremental.status, "ok");
 });
+
+test("C5 target removal is a readable retained coordinate with short retry reasons", () => {
+  const row = { row_id: "removed-us", owner: "us_incremental", snapshot_campaign_id: "current", origin_campaign_id: "origin", asset: "equity", market: "us", venue: "regular", symbol: "AAPL", timeframe: "1m", bucket_id: "1m:2026-10-24", execution_state: "settled", coverage_state: "target_removed", was_isolated: false, resolved_at: null, next_retry_at: null, attempts: { ls: 0, kis: 0 }, attempts_scope: "current_persisted_retry_cycle", source: null, source_reason: "not_recorded", proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "target_removed", last_error_summary: "target removed" };
+  const page = { schema_version: 1, population: "retained_coordinate_states", owner: "us_incremental", snapshot_id: "us-removed", observed_at: "2026-10-24T00:00:00Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
+  assert.equal(decodeObservationPage(page, "us_incremental").rows[0].coverage_state, "target_removed");
+  assert.equal(coordinateStateLabel("target_removed"), "수집 중단");
+  assert.equal(coordinateStateLabel("not_collection_target"), "수집 대상 아님");
+  assert.equal(coordinateStateLabel("not_collected"), "저장 데이터 없음");
+});

@@ -1,0 +1,44 @@
+import { strict as assert } from "node:assert";
+import { createHash } from "node:crypto";
+import test from "node:test";
+import { changeTargets, getStoredData, targetBinding } from "./collection-targets";
+import { ApiError } from "./client";
+
+test("operator scope binds values; 207 stays a partial result and DELETE carries auth/body", async () => {
+  const binding = await targetBinding("us", { kind: "trash", codes: ["AAPL", "MSFT"] }, "key-1");
+  assert.deepEqual(binding.scope, { request_id: `targets1:${createHash("sha256").update("candle_trash_delete|us|AAPL,MSFT").digest("hex")}` });
+  const original = globalThis.fetch;
+  const calls: { path: string; init?: RequestInit }[] = [];
+  const partial = { status: "partial", partial: true, items: [{ symbol: "AAPL" }], failed: { symbol: "MSFT", reason: "busy", http_status: 503, outcome: "unknown" }, pending: ["AMD"] };
+  globalThis.fetch = async (path, init) => {
+    calls.push({ path: String(path), init });
+    return Response.json(String(path).endsWith("challenges") ? { challenge_id: "challenge" } : partial, { status: String(path).endsWith("challenges") ? 200 : 207 });
+  };
+  try {
+    assert.deepEqual(await changeTargets("us", "synthetic-token", { kind: "trash", codes: ["aapl", " MSFT "] }, "key-1"), partial);
+    assert.equal(calls.length, 2);
+    assert.equal((calls[1].init?.headers as Record<string, string>).Authorization, "Bearer synthetic-token");
+    assert.equal(JSON.parse(String(calls[1].init?.body)).scope.request_id, binding.scope.request_id);
+    await changeTargets("us", "synthetic-token", { kind: "remove", codes: ["aapl"] }, "key-2");
+    assert.equal(calls[3].init?.method, "DELETE");
+    assert.equal(JSON.parse(String(calls[3].init?.body)).scope.symbol, "US:AAPL");
+  } finally { globalThis.fetch = original; }
+});
+
+test("cold data scan shares pending read; failed scans release lock and preserve error envelope", async () => {
+  const original = globalThis.fetch;
+  let release!: (value: Response) => void;
+  let count = 0;
+  globalThis.fetch = async () => { count++; return new Promise(resolve => { release = resolve; }); };
+  try {
+    const first = getStoredData("kr", 0);
+    assert.equal(getStoredData("kr", 0), first);
+    assert.equal(count, 1);
+    release(Response.json({ code: "unavailable", message: "scan failed", details: { status: "unavailable", reason: "io", partial: false } }, { status: 503 }));
+    await assert.rejects(first, (error: ApiError) => error.statusCode === 503 && (error.payload?.details as { reason?: string })?.reason === "io");
+    const second = getStoredData("kr", 0);
+    assert.equal(count, 2);
+    release(Response.json({ total: 0, items: [], data_observed_at: "2026-10-24T00:00:00Z" }));
+    assert.equal((await second).total, 0);
+  } finally { globalThis.fetch = original; }
+});

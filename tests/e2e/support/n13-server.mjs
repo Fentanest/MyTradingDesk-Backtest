@@ -6,8 +6,8 @@
  * 실행 시 고정한 commit/index tree를 지정 artifact 격리 사본으로 풀어
  * backtester flavor를 빌드한다. 실행 support와 후보
  * 파일을 같은 tree에 대조하며 운영 `.next`·`.env*`·data·secret은 복사하지 않고
- * 8080/2997 fallback도 없다. 알 수 없는 프로세스를 종료하거나 점유 포트를
- * 바꾸는 방식은 기각했다. 의존성도 후보별로 복사하며
+ * 8080/2997 fallback도 없다. 알 수 없는 프로세스는 종료하지 않는다.
+ * 병렬 worktree는 발주자가 지정한 로컬 포트만 사용한다(자동 탐색 없음). 의존성도 후보별로 복사하며
  * 저장소의 기존 webpack build를 쓴다.
  */
 
@@ -24,7 +24,10 @@ import {
   verifyRuntimeSources,
 } from "./n13-source-proof.mjs";
 
-const PORTS = { gateway: 18080, backtester: 13001 };
+const PORTS = {
+  gateway: Number(new URL(process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:18080").port || 18080),
+  backtester: Number(process.env.N13_BACKTESTER_PORT ?? 13001),
+};
 const args = process.argv.slice(2);
 const valueAfter = (flag) => {
   const index = args.indexOf(flag);
@@ -54,7 +57,7 @@ const RUNTIME_SOURCES = [
 
 if (process.env.N13_OFFLINE_E2E !== "1") throw new Error("N13_OFFLINE_E2E=1 이 필요합니다");
 if (!root || !existsSync(path.join(root, ".git"))) throw new Error("유효한 --root가 필요합니다");
-if (!artifacts.startsWith("/tmp/n13-step1-artifacts") && !artifacts.startsWith(path.join(root, ".sol-logs/UC-2/"))) throw new Error("artifact 경로는 /tmp/n13-step1-artifacts 아래여야 합니다");
+if (!artifacts.startsWith(path.join(root, "docs/jobs/todo/BT-C5/")) && !artifacts.startsWith("/tmp/n13-step1-artifacts") && !artifacts.startsWith(path.join(root, ".sol-logs/UC-2/"))) throw new Error("artifact 경로는 /tmp/n13-step1-artifacts 아래여야 합니다");
 
 const sourceSelection = assertSourceSelection(root, sourcePhase, expectedHead, expectedTree);
 const runtimeSources = verifyRuntimeSources(root, expectedTree, RUNTIME_SOURCES);

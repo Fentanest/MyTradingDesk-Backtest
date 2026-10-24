@@ -121,7 +121,7 @@ def test_gateway_registers_only_fixed_candle_backtest_surface():
 def test_symbol_master_nginx_allows_only_exact_collection_posts():
     nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
     collect = "location ~ ^/api/(symbols|us-symbols)/collect$"
-    read = "location ~ ^/api/(strategies|symbols/(search|status|[^/]+))$"
+    read = "location ~ ^/api/(strategies|symbols/(search|overseas/search|status|[^/]+))$"
     assert nginx.index(collect) < nginx.index(read)
     collect_block = nginx.split(collect, 1)[1].split("\n        }", 1)[0]
     read_block = nginx.split(read, 1)[1].split("\n        }", 1)[0]
