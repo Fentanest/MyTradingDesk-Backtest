@@ -18,6 +18,8 @@ pub struct JobStatus {
     pub result_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<String>,
 }
@@ -52,6 +54,7 @@ impl JobStore {
             updated_at: now,
             result_available: false,
             error: None,
+            error_code: None,
             logs: vec!["백테스트 실행을 기다리고 있습니다.".to_string()],
         };
 
@@ -84,6 +87,7 @@ impl JobStore {
             job.status.updated_at = now;
             job.status.result_available = true;
             job.status.error = None;
+            job.status.error_code = None;
             job.status.logs.push("백테스트가 완료되었습니다.".to_string());
             job.result = Some(result.clone());
             return;
@@ -104,6 +108,7 @@ impl JobStore {
                     updated_at: now,
                     result_available: true,
                     error: None,
+                    error_code: None,
                     logs: vec!["백테스트가 완료되었습니다.".to_string()],
                 },
                 result: Some(result.clone()),
@@ -111,13 +116,14 @@ impl JobStore {
         );
     }
 
-    pub fn fail(&self, job_id: &str, message: &str) {
+    pub fn fail(&self, job_id: &str, error_code: Option<&str>, message: &str) {
         if let Some(job) = self.inner.write().unwrap().get_mut(job_id) {
             job.status.state = "failed".to_string();
             job.status.progress = 100;
             job.status.updated_at = chrono::Utc::now().to_rfc3339();
             job.status.result_available = false;
             job.status.error = Some(message.to_string());
+            job.status.error_code = error_code.map(str::to_string);
             job.status.logs.push(message.to_string());
         }
     }

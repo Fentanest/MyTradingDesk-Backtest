@@ -189,60 +189,90 @@ pub(crate) fn historical_replay_unsupported_reason(
     None
 }
 
-// Keep machine-readable refusal reasons separate from investor-facing guidance.
-fn preflight_rejection(reason: &str) -> Json<Value> {
-    warn!(reason, "backtest preflight rejected");
-    let (code, detail) = reason.split_once(':')
-        .filter(|(code, _)| !code.is_empty() && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
-        .map(|(code, detail)| (Some(code), detail.trim_start()))
-        .unwrap_or((None, reason));
-    let message = match code.unwrap_or_default() {
-        "INDICATOR_UNSUPPORTED" => "현재 지원하지 않는 지표입니다. 전략의 지표를 확인해 주세요.",
-        "OUTPUT_UNSUPPORTED" => "지원하지 않는 지표 출력입니다. 전략의 출력 항목을 확인해 주세요.",
-        "LEAN_MARKET_CONTEXT_UNSUPPORTED" => "선택한 시장, 거래소 또는 거래 시간대는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
-        "DAILY_MA_PERIOD_EXCEEDED" => "일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
-        "COST_INPUT_INVALID" => "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요.",
-        "RISK_POLICY_UNRESOLVED" => "위험 관리 설정을 적용할 수 없습니다. 위험 관리 항목과 거래 시간대를 확인해 주세요.",
-        "SERIES_TARGET_UNSUPPORTED" => "지원하지 않는 비교 대상입니다. 전략의 종목과 비교 지수를 확인해 주세요.",
-        "INDICATOR_PARAMETER_INVALID" => "지표 설정값이 올바르지 않습니다. 지표의 기간과 입력값을 확인해 주세요.",
-        "RISK_LEGACY_KEY_REMOVED" => "더 이상 지원하지 않는 위험 관리 항목이 있습니다. 전략의 위험 관리 설정을 갱신해 주세요.",
-        "UNKNOWN_EXECUTION_KEY" => "지원하지 않는 전략 항목이 있습니다. 전략 파일의 설정 항목을 확인해 주세요.",
-        "SCHEMA_VERSION_UNSUPPORTED" => "지원하지 않는 전략 파일 버전입니다. 현재 버전으로 전략을 다시 저장해 주세요.",
-        "EXECUTION_TYPE_MISMATCH" => "전략 설정값의 형식이 올바르지 않습니다. 전략 파일을 확인해 주세요.",
-        "PARAM_UNDEFINED" => "전략에 정의되지 않은 설정값이 있습니다. 전략 파일을 확인해 주세요.",
-        "PARAM_TYPE_MISMATCH" => "전략 설정값의 형식이 맞지 않습니다. 입력값을 확인해 주세요.",
-        "PARAM_REFERENCE_INVALID" => "전략 설정값의 참조가 올바르지 않습니다. 전략 파일을 확인해 주세요.",
-        "REFERENCE_UNKNOWN" => "전략에서 참조하는 지표나 값을 찾을 수 없습니다. 전략 파일을 확인해 주세요.",
-        "REFERENCE_AMBIGUOUS" => "전략의 참조 이름이 중복됩니다. 지표와 변수 이름을 확인해 주세요.",
-        "RISK_FIELD_INVALID" => "위험 관리 입력값이 올바르지 않습니다. 범위와 필수 항목을 확인해 주세요.",
-        "SERIES_INPUT_UNAVAILABLE" => "비교에 필요한 캔들이 부족합니다. 캔들 관리에서 종목과 기간을 확인해 주세요.",
-        "OUTPUT_ALIAS_CONFLICT" => "지표 출력 설정이 서로 다릅니다. 전략의 출력 항목을 확인해 주세요.",
-        "STATE_SEMANTICS_UNRESOLVED" => "지원하지 않는 상태 설정입니다. 전략의 상태 범위와 저장 방식을 확인해 주세요.",
-        "HISTORICAL_FORMING_UNSUPPORTED" => "진행 중인 캔들은 백테스트에 사용할 수 없습니다. 완성된 캔들로 설정해 주세요.",
-        "HISTORICAL_EVENT_UNSUPPORTED" => "과거 캔들로 재현할 수 없는 실시간 조건입니다. 전략의 실행 조건을 확인해 주세요.",
-        "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE" => "당시 시점의 재무 자료가 없어 실행할 수 없습니다. 전략의 재무 조건을 확인해 주세요.",
-        "COST_HISTORY_UNAVAILABLE" => "실행 기간의 비용 자료가 없습니다. 기간과 비용 설정을 확인해 주세요.",
-        "KRX_TICK_METADATA_UNAVAILABLE" => "국내 종목 정보를 확인할 수 없습니다. 수집 대상에서 종목을 확인하고, 계속 실패하면 운영자 런북에 따라 종목 마스터 읽기 상태를 점검해 주세요.",
-        "KRX_TICK_DATE_UNSUPPORTED" => "지원하지 않는 과거 호가 단위 기간입니다. 시작일을 확인해 주세요.",
-        _ if detail.starts_with(|c: char| ('가'..='힣').contains(&c)) => detail,
-        _ => "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+// 사용자 안내 규칙과 문구의 정본은 LEAN 과 같은 파일 하나다(규칙 설명은 그 파일의 policy).
+const USER_ERRORS_JSON: &str = include_str!("../../backtester/lean_backend/backtest_user_errors.json");
+
+#[derive(Deserialize)]
+struct UserErrors {
+    job_prefix: String,
+    generic: BTreeMap<String, String>,
+    codes: BTreeMap<String, String>,
+}
+
+fn user_errors() -> &'static UserErrors {
+    static TABLE: std::sync::OnceLock<UserErrors> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| serde_json::from_str(USER_ERRORS_JSON).expect("backtest_user_errors.json"))
+}
+
+/// Where an uncoded reason surfaces; picks the generic guidance.
+#[derive(Clone, Copy)]
+pub(crate) enum ErrorPath {
+    Preflight,
+    StrategyRead,
+    Job,
+}
+
+/// Split `CODE: detail`. A symbol prefix such as `005930:` or `AAPL:` is not a code.
+fn reason_code(reason: &str) -> (Option<&str>, &str) {
+    let (prefix, detail) = reason.split_once(':').unwrap_or((reason, ""));
+    let upper_code = prefix.split('_').count() > 1
+        && prefix.starts_with(|c: char| c.is_ascii_uppercase())
+        && prefix.split('_').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+    if upper_code || user_errors().codes.contains_key(prefix) {
+        (Some(prefix), detail.trim())
+    } else {
+        (None, reason.trim())
+    }
+}
+
+fn is_user_sentence(text: &str) -> bool {
+    let body = match text.split_once(": ") {
+        Some((symbol, rest))
+            if (1..=12).contains(&symbol.len())
+                && symbol.starts_with(|c: char| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && symbol.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-') => rest,
+        _ => text,
     };
+    body.starts_with(|c: char| ('가'..='힣').contains(&c)) && !body.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// (error_code, message) shown to the user; same rule and table as LEAN `user_error`.
+pub(crate) fn user_error(reason: &str, path: ErrorPath) -> (Option<String>, String) {
+    let table = user_errors();
+    let (code, detail) = reason_code(reason);
+    let message = match code.and_then(|code| table.codes.get(code)) {
+        Some(message) if matches!(path, ErrorPath::Job) => format!("{}{message}", table.job_prefix),
+        Some(message) => message.clone(),
+        None if is_user_sentence(detail) => detail.to_string(),
+        None => table.generic[match path {
+            ErrorPath::Preflight => "preflight",
+            ErrorPath::StrategyRead => "strategy_read",
+            ErrorPath::Job => "job",
+        }].clone(),
+    };
+    (code.map(str::to_string), message)
+}
+
+fn rejection(reason: &str, path: ErrorPath) -> Json<Value> {
+    warn!(reason, "backtest preflight rejected");
+    let (code, message) = user_error(reason, path);
     let mut payload = json!({"success": false, "message": message});
     if let Some(code) = code { payload["error_code"] = json!(code); }
     Json(payload)
 }
 
-fn strategy_read_rejection(reason: &str) -> Json<Value> {
-    let mut response = preflight_rejection(reason);
-    if response.0.get("error_code").is_none() {
-        response.0["message"] = json!("전략 파일을 읽을 수 없습니다. 전략 목록을 새로고침하거나 파일 내용을 확인한 뒤 다시 선택해 주세요.");
-    }
-    response
+fn preflight_rejection(reason: &str) -> Json<Value> {
+    rejection(reason, ErrorPath::Preflight)
 }
 
-fn job_failure(reason: &str) -> &'static str {
+fn strategy_read_rejection(reason: &str) -> Json<Value> {
+    rejection(reason, ErrorPath::StrategyRead)
+}
+
+fn fail_job(state: &EngineState, job_id: &str, reason: &str) {
     warn!(reason, "backtest job failed");
-    "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요."
+    let (code, message) = user_error(reason, ErrorPath::Job);
+    state.backtest_jobs.fail(job_id, code.as_deref(), &message);
 }
 
 pub(crate) async fn backtest_run(
@@ -724,7 +754,7 @@ fn enqueue_backtest_job(
                     .backtest_jobs
                     .save_result(&job_id_for_task, &result);
             }
-            Err(err) => state_for_task.backtest_jobs.fail(&job_id_for_task, job_failure(&err)),
+            Err(err) => fail_job(&state_for_task, &job_id_for_task, &err),
         }
     });
 
@@ -793,14 +823,12 @@ fn enqueue_backtest_grid_job(
                 Ok((index, params, Ok(result))) => completed.push((index, params, result)),
                 Ok((_index, _params, Err(error))) => {
                     running.abort_all();
-                    state_for_task.backtest_jobs.fail(&job_id_for_task, job_failure(&error));
+                    fail_job(&state_for_task, &job_id_for_task, &error);
                     return;
                 }
                 Err(error) => {
                     running.abort_all();
-                    state_for_task
-                        .backtest_jobs
-                        .fail(&job_id_for_task, job_failure(&format!("grid worker failed: {error}")));
+                    fail_job(&state_for_task, &job_id_for_task, &format!("grid worker failed: {error}"));
                     return;
                 }
             }
@@ -831,9 +859,7 @@ fn enqueue_backtest_grid_job(
             })
             .map(|(position, _)| position)
         else {
-            state_for_task
-                .backtest_jobs
-                .fail(&job_id_for_task, job_failure("grid produced no result"));
+            fail_job(&state_for_task, &job_id_for_task, "grid produced no result");
             return;
         };
         let selected_candidate = completed[selected_position].0;
@@ -893,8 +919,7 @@ const INDEX_SERIES_LOOKBACK_DAYS: i64 = 420;
 /// 하고, 부족하면 E1 `consumer_store_miss`를 남기고 명시 실패한다.
 #[allow(clippy::too_many_arguments)]
 fn series_input_error(error: String) -> String {
-    if error.starts_with("YEAR_") || error.starts_with("SERIES_") { error }
-    else { format!("SERIES_INPUT_UNAVAILABLE: {error}") }
+    if reason_code(&error).0.is_some() { error } else { format!("SERIES_INPUT_UNAVAILABLE: {error}") }
 }
 
 async fn load_backtest_index_series(
@@ -986,7 +1011,7 @@ async fn execute_backtest(
             .find(|(_, vis)| **vis == graph_runtime::model::SeriesVisibility::Forming)
         {
             return Err(format!(
-                "보조 계열 {} {} 이(가) `forming`(형성 중 봉)을 참조합니다 — 저장된 봉은 마감본뿐이라                  백테스트로 검증할 수 없습니다. `last_closed` 로 바꾸거나 실행 경로에서만 사용하세요.",
+                "HISTORICAL_FORMING_UNSUPPORTED: series {}@{} uses forming bars; stored bars are closed only",
                 series_ref.target, series_ref.timeframe
             ));
         }
@@ -1009,8 +1034,7 @@ async fn execute_backtest(
                     &series_ref.timeframe,
                     request,
                 )
-                .await
-                .map_err(|err| format!("지수 시계열 로드 실패 {}: {err}", series_ref.target))?;
+                .await?;
                 index_map.insert(series_ref.clone(), candles);
             }
             if matches!(series_ref.target.as_str(), "spx" | "comp" | "dji") {
@@ -1418,25 +1442,53 @@ mod response_tests {
     }
 
     #[test]
-    fn preflight_response_hides_mixed_language_diagnostics() {
-        for reason in [
-            "strategy not found: 골든크로스",
-            "invalid type: string \"골든크로스\", expected a sequence at line 4 column 2",
-            "LEAN 시작 전 거부: UNKNOWN_EXECUTION_KEY: strategy.알수없음; OUTPUT_UNSUPPORTED: foo",
-        ] {
-            assert_eq!(preflight_rejection(reason).0, json!({"success": false,
-                "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."}));
+    fn user_error_inventory_rows() {
+        // Same rows as LEAN tests/test_lean_http_error_contract.py::test_user_error_inventory_row.
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../backtester/tests/fixtures/backtest_user_error_inventory.json"
+        ))
+        .unwrap();
+        let rows = fixture["rows"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            let path = match row["path"].as_str().unwrap() {
+                "preflight" => ErrorPath::Preflight,
+                "strategy_read" => ErrorPath::StrategyRead,
+                "job" => ErrorPath::Job,
+                other => panic!("unknown path {other}"),
+            };
+            let (code, message) = user_error(row["reason"].as_str().unwrap(), path);
+            assert_eq!(
+                (json!(code), json!(message)),
+                (row["error_code"].clone(), row["message"].clone()),
+                "{}",
+                row["id"]
+            );
         }
-        for (code, message) in [
-            ("INDICATOR_UNSUPPORTED", "현재 지원하지 않는 지표입니다. 전략의 지표를 확인해 주세요."),
-            ("OUTPUT_UNSUPPORTED", "지원하지 않는 지표 출력입니다. 전략의 출력 항목을 확인해 주세요."),
-            ("LEAN_MARKET_CONTEXT_UNSUPPORTED", "선택한 시장, 거래소 또는 거래 시간대는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요."),
-            ("DAILY_MA_PERIOD_EXCEEDED", "일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요."),
-        ] {
-            assert_eq!(preflight_rejection(&format!("{code}: 노드 골든크로스: raw diagnostic")).0,
-                json!({"success": false, "error_code": code, "message": message}));
-        }
-        assert_eq!(preflight_rejection("전략을 다시 선택해 주세요.").0["message"], "전략을 다시 선택해 주세요.");
+    }
+
+    #[test]
+    fn failed_job_status_keeps_code_and_job_guidance() {
+        let root = std::env::temp_dir().join(format!("qa-b-fix-t-f3-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap()),
+            data_root: root.to_str().unwrap().into(),
+            gateway_internal_url: "http://127.0.0.1:9".into(),
+            backtest_jobs: backtester::JobStore::new(),
+        };
+        let request = backtester::RunRequest { symbols: vec!["005930".into()], ..Default::default() };
+        state.backtest_jobs.submit(&request, "job-1");
+        fail_job(&state, "job-1", "SERIES_INPUT_UNAVAILABLE: kospi@1d: coverage through 20260331");
+        let status = serde_json::to_value(state.backtest_jobs.status("job-1").unwrap()).unwrap();
+        assert_eq!(status["error_code"], "SERIES_INPUT_UNAVAILABLE");
+        assert_eq!(status["error"], "백테스트 실행 중 실패했습니다. 비교에 필요한 캔들이 부족합니다. 캔들 관리에서 종목과 기간을 확인해 주세요.");
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

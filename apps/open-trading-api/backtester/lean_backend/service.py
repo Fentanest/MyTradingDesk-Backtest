@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pandas as pd
 import yaml
+from pydantic import ValidationError
 from kis_backtest.codegen.generator import (
     CodeGenConfig,
     LeanCodeGenerator,
@@ -52,7 +53,7 @@ from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_
 from .gateway_client import GatewayClient
 from .historical_store import CandleStoreError, CandleStoreRangeError, HistoricalCandleStore
 from .historical_support import validate_historical_sources, validate_session_source
-from .http_errors import job_error
+from .http_errors import reason_code, user_error, with_code
 from .jobs import JobStore
 from .schemas import BacktestRunRequest
 from .strategy_support import (
@@ -70,7 +71,31 @@ KIS_MASTER_URLS = {
 
 
 class LeanBacktestError(RuntimeError):
-    """Raised when the Lean backtest flow fails in a user-facing way."""
+    """Raised when the Lean backtest flow fails in a user-facing way.
+
+    ``path`` picks the generic guidance for an uncoded reason (http_errors.user_error).
+    """
+
+    def __init__(self, reason: str, path: str = "preflight") -> None:
+        super().__init__(reason)
+        self.path = path
+
+
+def strategy_error(exc: Exception) -> LeanBacktestError:
+    """Wrap a strategy-document failure without hiding its refusal code.
+
+    pydantic puts the validator's ``CODE: path`` after a header line, so the
+    first error message is used as the reason. YAML syntax and structural
+    errors are an unreadable strategy file, as in Rust's YAML parser.
+    """
+    if isinstance(exc, ValidationError):
+        first = str(exc.errors()[0].get("msg", "")).removeprefix("Value error, ")
+        if reason_code(first)[0]:
+            return LeanBacktestError(first)
+        return LeanBacktestError(str(exc), path="strategy_read")
+    if isinstance(exc, yaml.YAMLError):
+        return LeanBacktestError(str(exc), path="strategy_read")
+    return LeanBacktestError(str(exc))
 
 
 def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
@@ -146,7 +171,7 @@ def detect_market(symbols: list[str]) -> str:
     ):
         return "us"
     raise LeanBacktestError(
-        "혼합 시장(symbol 형식)이 감지되었습니다. 같은 시장 종목만 함께 백테스트하세요."
+        "국내 종목과 미국 종목이 섞인 혼합 시장은 함께 백테스트할 수 없습니다. 같은 시장 종목만 선택해 주세요."
     )
 
 
@@ -358,13 +383,12 @@ def validate_lean_strategy(strategy_yaml: str, param_overrides=None) -> None:
     try:
         unsupported = collect_lean_unsupported_strategy_features(strategy_yaml, param_overrides)
     except (yaml.YAMLError, ValueError) as exc:
-        raise LeanBacktestError(str(exc)) from exc
+        raise strategy_error(exc) from exc
     if unsupported:
-        raise LeanBacktestError(
-            "LEAN 시작 전 거부: " + "; ".join(unsupported)
-            + ". 실행 방식에서 캔들 재생을 선택해 주세요."
-            + " 역사 재현 불가 사건·형성 봉은 완성봉 조건으로 변경해야 합니다."
-        )
+        # 첫 사유의 코드가 error_code·안내 문구를 정한다. 두 엔진 모두 거부하는 HISTORICAL_* 를
+        # 앞에 둔다(LEAN_* 문구의 「캔들 재생 선택」은 그때 해결책이 아니다).
+        unsupported.sort(key=lambda reason: not reason.startswith("HISTORICAL_"))
+        raise LeanBacktestError("; ".join(unsupported))
 
 
 def interval_to_minutes(interval: str) -> int:
@@ -693,13 +717,13 @@ class LeanBacktestService:
             # 계약 1.2: 문서 오류 → LEAN_PROTECT_LEDGER_UNSUPPORTED 가 다른 LEAN 수용 검사보다 먼저.
             validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
         except (yaml.YAMLError, ValueError) as exc:
-            raise LeanBacktestError(str(exc)) from exc
+            raise strategy_error(exc) from exc
         validate_lean_market_context(request)
         try:
             has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
             validate_session_source(request, has_session, detect_market(request.symbols))
         except (yaml.YAMLError, ValueError) as exc:
-            raise LeanBacktestError(str(exc)) from exc
+            raise strategy_error(exc) from exc
         validate_lean_strategy(strategy_yaml, request.param_overrides)
         from kis_backtest.core.risk_policy import resolve_policy, validate_policy
         from kis_backtest.file.loader import StrategyYamlLoader
@@ -714,7 +738,7 @@ class LeanBacktestService:
             try:
                 instruments = load_krx_instruments(self.data_root, request.symbols, request.start_date, request.end_date)
             except ValueError as exc:
-                raise LeanBacktestError("LEAN_MARKET_CONTEXT_UNSUPPORTED: " + str(exc)) from exc
+                raise LeanBacktestError(with_code("KRX_TICK_METADATA_UNAVAILABLE", str(exc))) from exc
             # 비용 기본값을 정할 수 없으면 작업을 만들기 전에 거부한다.
             resolve_lean_costs(request, instruments)
         # Pin the checked saved document; the background job must execute these bytes.
@@ -736,7 +760,7 @@ class LeanBacktestService:
         rows = await self.jobs.list()
         for row in rows:
             if row.get("error"):
-                row["error_code"], row["error"] = job_error(row["error"])
+                row["error_code"], row["error"] = user_error(row["error"], "job")
         return rows
 
     async def get_status(self, job_id: str) -> dict[str, Any] | None:
@@ -745,7 +769,7 @@ class LeanBacktestService:
             return None
         snapshot = job.snapshot()
         if snapshot.get("error"):
-            snapshot["error_code"], snapshot["error"] = job_error(snapshot["error"])
+            snapshot["error_code"], snapshot["error"] = user_error(snapshot["error"], "job")
         return snapshot
 
     async def get_result(self, job_id: str) -> dict[str, Any] | None:
@@ -802,12 +826,12 @@ class LeanBacktestService:
         try:
             validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
         except (yaml.YAMLError, ValueError) as exc:
-            raise LeanBacktestError(str(exc)) from exc
+            raise strategy_error(exc) from exc
         try:
             has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
             validate_session_source(request, has_session, detect_market(request.symbols))
         except (yaml.YAMLError, ValueError) as exc:
-            raise LeanBacktestError(str(exc)) from exc
+            raise strategy_error(exc) from exc
         validate_lean_strategy(strategy_yaml, request.param_overrides)
         from kis_backtest.core.risk_policy import (
             apply_request,
@@ -1282,7 +1306,7 @@ class LeanBacktestService:
             await prepare(self.candle_store, workspace, symbols, series_refs or [],
                           normalize_interval(interval), start_date - timedelta(days=AUX_DAILY_WARMUP_DAYS), end_date)
         except (CandleStoreError, ValueError) as exc:
-            raise LeanBacktestError(str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: auxiliary: {exc}") from exc
+            raise LeanBacktestError(with_code("SERIES_INPUT_UNAVAILABLE: auxiliary", str(exc))) from exc
 
         return data_warnings
 
@@ -1346,7 +1370,8 @@ class LeanBacktestService:
                 )
             except CandleStoreError as exc:
                 raise LeanBacktestError(
-                    str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 캔들이 없어 시장 대비 민감도와 초과 수익률을 계산할 수 없습니다. 캔들 관리을 확인해 주세요."
+                    str(exc) if reason_code(str(exc))[0]
+                    else f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 캔들이 없어 시장 대비 민감도와 초과 수익률을 계산할 수 없습니다. 캔들 관리에서 지수 캔들을 확인해 주세요."
                 ) from exc
 
             projected = (await visible_rows(self.candle_store, stored, target, timeframe,
@@ -1370,7 +1395,7 @@ class LeanBacktestService:
             if len(converted) < required:
                 raise LeanBacktestError(
                     f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 유효 캔들이 {len(converted)}개로 부족합니다. "
-                    f"{required}개 이상 필요합니다. 캔들 관리을 확인해 주세요."
+                    f"{required}개 이상 필요합니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
                 )
 
             destination = (
@@ -1402,7 +1427,7 @@ class LeanBacktestService:
                 asset_lines = source.read_text(encoding="utf-8").splitlines()
             except OSError as exc:
                 raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 캔들이 없어 비교 지수와 같은 시각의 종가를 확인할 수 없습니다. 캔들 관리을 확인해 주세요."
+                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 캔들이 없어 비교 지수와 같은 시각의 종가를 확인할 수 없습니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
                 ) from exc
             asset_stamps: set[str] = set()
             for line in asset_lines:
@@ -1422,7 +1447,7 @@ class LeanBacktestService:
             if intersections < required:
                 raise LeanBacktestError(
                     f"SERIES_INPUT_UNAVAILABLE: {symbol}과 비교 지수 {target}의 같은 시각 유효 종가가 {intersections}개로 부족합니다. "
-                    f"{required}개 이상 필요합니다. 캔들 관리을 확인해 주세요."
+                    f"{required}개 이상 필요합니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
                 )
         return resolved
 

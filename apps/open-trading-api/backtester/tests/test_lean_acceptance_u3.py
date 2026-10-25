@@ -13,6 +13,7 @@ import pytest
 import yaml
 from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
 from kis_backtest.file.loader import StrategyFileLoader
+from lean_backend.http_errors import user_error
 from lean_backend.schemas import BacktestRunRequest
 from lean_backend.service import (
     LeanBacktestError,
@@ -70,7 +71,10 @@ async def test_u3_pre_job_acceptance(case, tmp_path):
             await service.submit(request)
         for code in case['lean_codes']:
             assert code in str(error.value)
-        assert '실행 방식에서 캔들 재생을 선택' in str(error.value)
+        # 사용자 안내는 표 문구: 캔들 재생이 받아 주는 전략에만 「캔들 재생 선택」을 권한다.
+        code, message = user_error(str(error.value), error.value.path)
+        assert code in case['lean_codes']
+        assert ('실행 방식에서 캔들 재생을 선택' in message) == case.get('rust_accepts', False)
         service.jobs.create.assert_not_called()
         service._run_job.assert_not_called()
     else:

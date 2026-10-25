@@ -36,7 +36,7 @@ class ValidationResult:
                 f"{e.indicator_id}.{e.param_name}: {e.message}"
                 for e in self.errors
             ]
-            raise ValueError(f"지표 파라미터 검증 실패:\n" + "\n".join(error_msgs))
+            raise ValueError("INDICATOR_PARAMETER_INVALID: 지표 파라미터 검증 실패:\n" + "\n".join(error_msgs))
 
 
 class IndicatorValidator:

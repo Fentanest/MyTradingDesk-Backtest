@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 
 from .gateway_client import GatewayClient
-from .http_errors import error_response, install_error_handlers, preflight_error
+from .http_errors import error_response, install_error_handlers, user_error
 from .jobs import JobStore
 from .schemas import (
     BacktestResponse,
@@ -70,7 +70,7 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
 
     @app.exception_handler(LeanBacktestError)
     async def lean_backtest_error_handler(_, exc: LeanBacktestError) -> JSONResponse:
-        code, message = preflight_error(str(exc))
+        code, message = user_error(str(exc), exc.path)
         logger.warning("LEAN backtest request rejected: %s", exc, exc_info=True)
         return error_response(400, {"success": False, "error_code": code, "reason": str(exc)}, message=message)
 

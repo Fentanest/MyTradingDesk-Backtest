@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
@@ -24,57 +27,43 @@ HTTP_ERROR_CODES = {
     504: "upstream_timeout",
 }
 
+# 사용자 안내 규칙과 문구는 같은 폴더의 backtest_user_errors.json 하나가 정본이다
+# (Rust core-engine 도 컴파일 시 같은 파일을 포함한다). 규칙 설명은 그 파일의 policy.
+USER_ERRORS = json.loads(Path(__file__).with_name("backtest_user_errors.json").read_text(encoding="utf-8"))
+REASON_MESSAGES: dict[str, str] = USER_ERRORS["codes"]
+_CODE = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+_SYMBOL = re.compile(r"[A-Z0-9][A-Z0-9.\-]{0,11}")
 
 
-PREFLIGHT_MESSAGES = {
-    "INDICATOR_UNSUPPORTED": "현재 지원하지 않는 지표입니다. 전략의 지표를 확인해 주세요.",
-    "OUTPUT_UNSUPPORTED": "지원하지 않는 지표 출력입니다. 전략의 출력 항목을 확인해 주세요.",
-    "LEAN_MARKET_CONTEXT_UNSUPPORTED": "선택한 시장, 거래소 또는 거래 시간대는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
-
-    "DAILY_MA_PERIOD_EXCEEDED": "일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
-    "COST_INPUT_INVALID": "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요.",
-    "RISK_POLICY_UNRESOLVED": "위험 관리 설정을 적용할 수 없습니다. 위험 관리 항목과 거래 시간대를 확인해 주세요.",
-    "SERIES_TARGET_UNSUPPORTED": "지원하지 않는 비교 대상입니다. 전략의 종목과 비교 지수를 확인해 주세요.",
-    "INDICATOR_PARAMETER_INVALID": "지표 설정값이 올바르지 않습니다. 지표의 기간과 입력값을 확인해 주세요.",
-    "RISK_LEGACY_KEY_REMOVED": "더 이상 지원하지 않는 위험 관리 항목이 있습니다. 전략의 위험 관리 설정을 갱신해 주세요.",
-    "UNKNOWN_EXECUTION_KEY": "지원하지 않는 전략 항목이 있습니다. 전략 파일의 설정 항목을 확인해 주세요.",
-    "SCHEMA_VERSION_UNSUPPORTED": "지원하지 않는 전략 파일 버전입니다. 현재 버전으로 전략을 다시 저장해 주세요.",
-    "EXECUTION_TYPE_MISMATCH": "전략 설정값의 형식이 올바르지 않습니다. 전략 파일을 확인해 주세요.",
-    "PARAM_UNDEFINED": "전략에 정의되지 않은 설정값이 있습니다. 전략 파일을 확인해 주세요.",
-    "PARAM_TYPE_MISMATCH": "전략 설정값의 형식이 맞지 않습니다. 입력값을 확인해 주세요.",
-    "PARAM_REFERENCE_INVALID": "전략 설정값의 참조가 올바르지 않습니다. 전략 파일을 확인해 주세요.",
-    "REFERENCE_UNKNOWN": "전략에서 참조하는 지표나 값을 찾을 수 없습니다. 전략 파일을 확인해 주세요.",
-    "REFERENCE_AMBIGUOUS": "전략의 참조 이름이 중복됩니다. 지표와 변수 이름을 확인해 주세요.",
-    "RISK_FIELD_INVALID": "위험 관리 입력값이 올바르지 않습니다. 범위와 필수 항목을 확인해 주세요.",
-    "SERIES_INPUT_UNAVAILABLE": "비교에 필요한 캔들이 부족합니다. 캔들 관리에서 종목과 기간을 확인해 주세요.",
-    "OUTPUT_ALIAS_CONFLICT": "지표 출력 설정이 서로 다릅니다. 전략의 출력 항목을 확인해 주세요.",
-    "STATE_SEMANTICS_UNRESOLVED": "지원하지 않는 상태 설정입니다. 전략의 상태 범위와 저장 방식을 확인해 주세요.",
-    "HISTORICAL_FORMING_UNSUPPORTED": "진행 중인 캔들은 백테스트에 사용할 수 없습니다. 완성된 캔들로 설정해 주세요.",
-    "HISTORICAL_EVENT_UNSUPPORTED": "과거 캔들로 재현할 수 없는 실시간 조건입니다. 전략의 실행 조건을 확인해 주세요.",
-    "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE": "당시 시점의 재무 자료가 없어 실행할 수 없습니다. 전략의 재무 조건을 확인해 주세요.",
-    "COST_HISTORY_UNAVAILABLE": "실행 기간의 비용 자료가 없습니다. 기간과 비용 설정을 확인해 주세요.",
-    "KRX_TICK_METADATA_UNAVAILABLE": "국내 종목 정보를 확인할 수 없습니다. 수집 대상에서 종목을 확인하고, 계속 실패하면 운영자 런북에 따라 종목 마스터 읽기 상태를 점검해 주세요.",
-    "KRX_TICK_DATE_UNSUPPORTED": "지원하지 않는 과거 호가 단위 기간입니다. 시작일을 확인해 주세요."
-}
+def reason_code(reason: str) -> tuple[str | None, str]:
+    """Split ``CODE: detail``. A symbol prefix such as ``005930:`` or ``AAPL:`` is not a code."""
+    prefix, _, detail = reason.partition(":")
+    if prefix in REASON_MESSAGES or _CODE.fullmatch(prefix):
+        return prefix, detail.strip()
+    return None, reason.strip()
 
 
-def preflight_error(reason: str) -> tuple[str | None, str]:
-    """Match Rust preflight guidance while retaining the diagnostic code."""
-    prefix, separator, detail = reason.partition(":")
-    code = prefix if separator and prefix and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for c in prefix) else None
-    detail = detail.lstrip() if code else reason
-    if code in PREFLIGHT_MESSAGES:
-        return code, PREFLIGHT_MESSAGES[code]
-    if detail and "가" <= detail[0] <= "힣":
+def _is_user_sentence(text: str) -> bool:
+    prefix, separator, rest = text.partition(": ")
+    if separator and _SYMBOL.fullmatch(prefix):
+        text = rest
+    return bool(text) and "가" <= text[0] <= "힣" and not any(c.isascii() and c.isalpha() for c in text)
+
+
+def user_error(reason: str, path: str) -> tuple[str | None, str]:
+    """Return (error_code, message) for ``path`` = preflight | strategy_read | job."""
+    code, detail = reason_code(reason)
+    if code in REASON_MESSAGES:
+        message = REASON_MESSAGES[code]
+        return code, USER_ERRORS["job_prefix"] + message if path == "job" else message
+    if _is_user_sentence(detail):
         return code, detail
-    return code, "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."
+    return code, USER_ERRORS["generic"][path]
 
 
-def job_error(reason: str) -> tuple[str | None, str]:
-    code, message = preflight_error(reason)
-    if code in PREFLIGHT_MESSAGES:
-        return code, "백테스트 실행 중 실패했습니다. " + message
-    return code, "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요."
+def with_code(code: str, reason: str) -> str:
+    """Keep a reason's own code; add ``code`` only to an uncoded reason."""
+    return reason if reason_code(reason)[0] else f"{code}: {reason}"
 
 
 def error_code(status: int) -> str:

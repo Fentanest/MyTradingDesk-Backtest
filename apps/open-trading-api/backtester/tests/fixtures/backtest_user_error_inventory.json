@@ -1,0 +1,3145 @@
+{
+ "about": "QA-B-FIX-T-F3 오류 원천 전수표의 시험 데이터. 행마다 실제 변환 함수(LEAN http_errors.user_error, Rust backtest_api::user_error)에 reason·path 를 넣어 error_code·message 를 단언한다. 원천 목록은 .sol-logs/QA-B-FIX-T-F3/inventory.py(호출 그래프 과대 근사) 산출, manual 행은 문자열로 펼칠 수 없는 원천.",
+ "rows": [
+  {
+   "id": "R001",
+   "form": "code",
+   "path": "preflight",
+   "reason": "CANDLESTICK_ALIAS_CONFLICT: x",
+   "error_code": "CANDLESTICK_ALIAS_CONFLICT",
+   "message": "캔들 패턴 이름이 중복됩니다. 캔들 패턴과 지표 이름을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/candlestick.rs:lower"
+   ]
+  },
+  {
+   "id": "R002",
+   "form": "code",
+   "path": "preflight",
+   "reason": "CANDLESTICK_CONDITION_CONFLICT",
+   "error_code": "CANDLESTICK_CONDITION_CONFLICT",
+   "message": "캔들 패턴 조건에는 비교 대상이나 값 계산을 함께 쓸 수 없습니다. 전략의 캔들 패턴 조건을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/candlestick.rs:lower"
+   ]
+  },
+  {
+   "id": "R003",
+   "form": "code",
+   "path": "job",
+   "reason": "CANDLESTICK_UNKNOWN: x",
+   "error_code": "CANDLESTICK_UNKNOWN",
+   "message": "백테스트 실행 중 실패했습니다. 알 수 없는 캔들 패턴입니다. 전략의 캔들 패턴을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:LeanCodeGenerator._generate_candlestick_condition"
+   ]
+  },
+  {
+   "id": "R004",
+   "form": "code",
+   "path": "preflight",
+   "reason": "CANDLESTICK_UNKNOWN: x",
+   "error_code": "CANDLESTICK_UNKNOWN",
+   "message": "알 수 없는 캔들 패턴입니다. 전략의 캔들 패턴을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/candlestick.rs:lower"
+   ]
+  },
+  {
+   "id": "R005",
+   "form": "code",
+   "path": "preflight",
+   "reason": "CANDLESTICK_UNSUPPORTED: x (LEAN 17744 U10A)",
+   "error_code": "CANDLESTICK_UNSUPPORTED",
+   "message": "지원하지 않는 캔들 패턴입니다. 전략의 캔들 패턴을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/candlestick.rs:lower"
+   ]
+  },
+  {
+   "id": "R006",
+   "form": "code",
+   "path": "job",
+   "reason": "COMPARE_DIV_ZERO: x",
+   "error_code": "COMPARE_DIV_ZERO",
+   "message": "백테스트 실행 중 실패했습니다. 조건 값을 0으로 나눌 수 없습니다. 나누는 값을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_comparison",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_scalar"
+   ]
+  },
+  {
+   "id": "R007",
+   "form": "code",
+   "path": "preflight",
+   "reason": "COMPARE_DIV_ZERO: x",
+   "error_code": "COMPARE_DIV_ZERO",
+   "message": "조건 값을 0으로 나눌 수 없습니다. 나누는 값을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_comparison",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_scalar"
+   ]
+  },
+  {
+   "id": "R008",
+   "form": "code",
+   "path": "job",
+   "reason": "COMPARE_OPERATION_INVALID: x",
+   "error_code": "COMPARE_OPERATION_INVALID",
+   "message": "백테스트 실행 중 실패했습니다. 지원하지 않는 값 계산 방식입니다. 조건의 계산 방식을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_comparison",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_scalar"
+   ]
+  },
+  {
+   "id": "R009",
+   "form": "code",
+   "path": "preflight",
+   "reason": "COMPARE_OPERATION_INVALID: x",
+   "error_code": "COMPARE_OPERATION_INVALID",
+   "message": "지원하지 않는 값 계산 방식입니다. 조건의 계산 방식을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_comparison",
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_scalar"
+   ]
+  },
+  {
+   "id": "R010",
+   "form": "code",
+   "path": "job",
+   "reason": "COST_DEFAULT_UNAVAILABLE: commission — 증권사를 고르거나 수수료를 입력하세요",
+   "error_code": "COST_DEFAULT_UNAVAILABLE",
+   "message": "백테스트 실행 중 실패했습니다. 선택한 증권사와 거래소의 기본 수수료가 없습니다. 증권사를 선택하거나 수수료를 직접 입력해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:resolve_kr_costs"
+   ]
+  },
+  {
+   "id": "R011",
+   "form": "code",
+   "path": "preflight",
+   "reason": "COST_DEFAULT_UNAVAILABLE: commission — 증권사를 고르거나 수수료를 입력하세요",
+   "error_code": "COST_DEFAULT_UNAVAILABLE",
+   "message": "선택한 증권사와 거래소의 기본 수수료가 없습니다. 증권사를 선택하거나 수수료를 직접 입력해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:resolve_kr_costs",
+    "rust:core-engine-rust/src/backtester/costs.rs:resolve_with"
+   ]
+  },
+  {
+   "id": "R012",
+   "form": "code",
+   "path": "job",
+   "reason": "COST_HISTORY_UNAVAILABLE: sell tax x x/x x~x — 근거 있는 세율 기간 밖입니다. 거래세를 입력하거나 기간을 줄이세요",
+   "error_code": "COST_HISTORY_UNAVAILABLE",
+   "message": "백테스트 실행 중 실패했습니다. 실행 기간의 비용 자료가 없습니다. 기간과 비용 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:resolve_kr_costs"
+   ]
+  },
+  {
+   "id": "R013",
+   "form": "code",
+   "path": "preflight",
+   "reason": "COST_HISTORY_UNAVAILABLE: sell tax x x/x x~x — 근거 있는 세율 기간 밖입니다. 거래세를 입력하거나 기간을 줄이세요",
+   "error_code": "COST_HISTORY_UNAVAILABLE",
+   "message": "실행 기간의 비용 자료가 없습니다. 기간과 비용 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:resolve_kr_costs",
+    "rust:core-engine-rust/src/backtester/costs.rs:resolve_with"
+   ]
+  },
+  {
+   "id": "R014",
+   "form": "code",
+   "path": "job",
+   "reason": "COST_INPUT_INVALID: x=x (0 이상 1 미만 소수)",
+   "error_code": "COST_INPUT_INVALID",
+   "message": "백테스트 실행 중 실패했습니다. 비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:_broker",
+    "lean:backtester/lean_backend/costs.py:_explicit_rate"
+   ]
+  },
+  {
+   "id": "R015",
+   "form": "code",
+   "path": "preflight",
+   "reason": "COST_INPUT_INVALID: x=x (0 이상 1 미만 소수)",
+   "error_code": "COST_INPUT_INVALID",
+   "message": "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:_broker",
+    "lean:backtester/lean_backend/costs.py:_explicit_rate",
+    "rust:core-engine-rust/src/backtester/costs.rs:explicit",
+    "rust:core-engine-rust/src/backtester/costs.rs:resolve_with"
+   ]
+  },
+  {
+   "id": "R016",
+   "form": "code",
+   "path": "job",
+   "reason": "COST_TABLE_INVALID: x 기간이 이어지지 않음 x→x",
+   "error_code": "COST_TABLE_INVALID",
+   "message": "백테스트 실행 중 실패했습니다. 비용 기준표의 기간이 올바르지 않습니다. 설치된 비용 기준표 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:_check_periods",
+    "rust:core-engine-rust/src/backtester/costs.rs:check_contiguous"
+   ]
+  },
+  {
+   "id": "R017",
+   "form": "code",
+   "path": "preflight",
+   "reason": "COST_TABLE_INVALID: x 기간이 이어지지 않음 x→x",
+   "error_code": "COST_TABLE_INVALID",
+   "message": "비용 기준표의 기간이 올바르지 않습니다. 설치된 비용 기준표 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:_check_periods",
+    "rust:core-engine-rust/src/backtester/costs.rs:check_contiguous"
+   ]
+  },
+  {
+   "id": "R018",
+   "form": "code",
+   "path": "job",
+   "reason": "COST_TABLE_UNAVAILABLE: x",
+   "error_code": "COST_TABLE_UNAVAILABLE",
+   "message": "백테스트 실행 중 실패했습니다. 비용 기준표를 읽을 수 없습니다. 설치된 비용 기준표 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:load_cost_table",
+    "rust:core-engine-rust/src/backtester/costs.rs:load"
+   ]
+  },
+  {
+   "id": "R019",
+   "form": "code",
+   "path": "preflight",
+   "reason": "COST_TABLE_UNAVAILABLE: x",
+   "error_code": "COST_TABLE_UNAVAILABLE",
+   "message": "비용 기준표를 읽을 수 없습니다. 설치된 비용 기준표 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/costs.py:load_cost_table",
+    "rust:core-engine-rust/src/backtester/costs.rs:load"
+   ]
+  },
+  {
+   "id": "R020",
+   "form": "code",
+   "path": "job",
+   "reason": "COST_TABLE_UNSUPPORTED: regulatory_fee_status",
+   "error_code": "COST_TABLE_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 비용 기준표 형식을 지원하지 않습니다. 설치된 비용 기준표 파일을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/costs.rs:load"
+   ]
+  },
+  {
+   "id": "R021",
+   "form": "code",
+   "path": "preflight",
+   "reason": "COST_TABLE_UNSUPPORTED: regulatory_fee_status",
+   "error_code": "COST_TABLE_UNSUPPORTED",
+   "message": "비용 기준표 형식을 지원하지 않습니다. 설치된 비용 기준표 파일을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/costs.rs:load"
+   ]
+  },
+  {
+   "id": "R022",
+   "form": "code",
+   "path": "job",
+   "reason": "DAILY_MA_PERIOD_EXCEEDED: strategy.indicators[x].params.period: x > 240",
+   "error_code": "DAILY_MA_PERIOD_EXCEEDED",
+   "message": "백테스트 실행 중 실패했습니다. 일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:validate_daily_moving_average_periods",
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_daily_moving_average_periods"
+   ]
+  },
+  {
+   "id": "R023",
+   "form": "code",
+   "path": "preflight",
+   "reason": "DAILY_MA_PERIOD_EXCEEDED: x: period x > x. 일봉은 최근 400일만 받아 이동평균 기간을 최대 x봉으로 제한합니다. 이 기간은 계산할 수 없습니다.",
+   "error_code": "DAILY_MA_PERIOD_EXCEEDED",
+   "message": "일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_daily_moving_average_periods"
+   ]
+  },
+  {
+   "id": "R024",
+   "form": "code",
+   "path": "job",
+   "reason": "EXECUTION_TYPE_MISMATCH: x.x: expected boolean",
+   "error_code": "EXECUTION_TYPE_MISMATCH",
+   "message": "백테스트 실행 중 실패했습니다. 전략 설정값의 형식이 올바르지 않습니다. 전략 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:boolean_fields",
+    "lean:backtester/kis_backtest/file/schema.py:RiskConfig.validate_declarations",
+    "rust:core-engine-rust/src/parser_normalization.rs:boolean_fields",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document"
+   ]
+  },
+  {
+   "id": "R025",
+   "form": "code",
+   "path": "preflight",
+   "reason": "EXECUTION_TYPE_MISMATCH: x.x: expected boolean",
+   "error_code": "EXECUTION_TYPE_MISMATCH",
+   "message": "전략 설정값의 형식이 올바르지 않습니다. 전략 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:boolean_fields",
+    "lean:backtester/kis_backtest/file/schema.py:RiskConfig.validate_declarations",
+    "rust:core-engine-rust/src/parser_normalization.rs:boolean_fields",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document"
+   ]
+  },
+  {
+   "id": "R026",
+   "form": "code",
+   "path": "job",
+   "reason": "HISTORICAL_FORMING_UNSUPPORTED: 보조 계열 x x 이(가) forming(형성 중 봉)을 참조합니다 — 백테스트로 검증할 수 없습니다. last_closed 로 바꾸거나 실행 경로에서만 사용하세요.",
+   "error_code": "HISTORICAL_FORMING_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 진행 중인 캔들은 백테스트에 사용할 수 없습니다. 완성된 캔들로 설정해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:LeanCodeGenerator._collect_offset_history.walk",
+    "lean:backtester/kis_backtest/codegen/generator.py:LeanCodeGenerator._condition_series_key",
+    "rust:core-engine-rust/src/backtest_api.rs:execute_backtest"
+   ]
+  },
+  {
+   "id": "R027",
+   "form": "code",
+   "path": "job",
+   "reason": "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE: x.x",
+   "error_code": "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE",
+   "message": "백테스트 실행 중 실패했습니다. 당시 시점의 재무 자료가 없어 실행할 수 없습니다. 전략의 재무 조건을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_support.py:validate_historical_sources"
+   ]
+  },
+  {
+   "id": "R028",
+   "form": "code",
+   "path": "preflight",
+   "reason": "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE: x.x",
+   "error_code": "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE",
+   "message": "당시 시점의 재무 자료가 없어 실행할 수 없습니다. 전략의 재무 조건을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_support.py:validate_historical_sources"
+   ]
+  },
+  {
+   "id": "R029",
+   "form": "code",
+   "path": "job",
+   "reason": "INDICATOR_PARAMETER_INVALID: 지표 파라미터 검증 실패:\n<expr '\\n'.join(error_msgs)>",
+   "error_code": "INDICATOR_PARAMETER_INVALID",
+   "message": "백테스트 실행 중 실패했습니다. 지표 설정값이 올바르지 않습니다. 지표의 기간과 입력값을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/validator.py:ValidationResult.raise_if_invalid"
+   ]
+  },
+  {
+   "id": "R030",
+   "form": "code",
+   "path": "preflight",
+   "reason": "INDICATOR_UNSUPPORTED: 지표 `x`(`x`)는 현재 실행 엔진이 계산할 수 없습니다. x",
+   "error_code": "INDICATOR_UNSUPPORTED",
+   "message": "현재 지원하지 않는 지표입니다. 전략의 지표를 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:build_plan_from_legacy_strategy",
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R031",
+   "form": "code",
+   "path": "job",
+   "reason": "KRX_TICK_DATE_UNSUPPORTED: <expr trading_date>",
+   "error_code": "KRX_TICK_DATE_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 지원하지 않는 과거 호가 단위 기간입니다. 시작일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/krx_ticks.py:krx_tick_size",
+    "lean:backtester/kis_backtest/codegen/krx_ticks.py:load_krx_instruments",
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series",
+    "rust:core-engine-rust/src/backtester/krx_tick.rs:load_instruments",
+    "rust:core-engine-rust/src/backtester/krx_tick.rs:tick_size"
+   ]
+  },
+  {
+   "id": "R032",
+   "form": "code",
+   "path": "preflight",
+   "reason": "KRX_TICK_DATE_UNSUPPORTED: <expr trading_date>",
+   "error_code": "KRX_TICK_DATE_UNSUPPORTED",
+   "message": "지원하지 않는 과거 호가 단위 기간입니다. 시작일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/krx_ticks.py:krx_tick_size",
+    "lean:backtester/kis_backtest/codegen/krx_ticks.py:load_krx_instruments",
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series",
+    "rust:core-engine-rust/src/backtester/krx_tick.rs:load_instruments",
+    "rust:core-engine-rust/src/backtester/krx_tick.rs:tick_size"
+   ]
+  },
+  {
+   "id": "R033",
+   "form": "code",
+   "path": "job",
+   "reason": "KRX_TICK_METADATA_UNAVAILABLE: market/product",
+   "error_code": "KRX_TICK_METADATA_UNAVAILABLE",
+   "message": "백테스트 실행 중 실패했습니다. 국내 종목 정보를 확인할 수 없습니다. 수집 대상에서 종목을 확인하고, 계속 실패하면 운영자 런북에 따라 종목 마스터 읽기 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/krx_ticks.py:krx_tick_size",
+    "lean:backtester/kis_backtest/codegen/krx_ticks.py:load_krx_instruments",
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series",
+    "rust:core-engine-rust/src/backtester/krx_tick.rs:load_instruments",
+    "rust:core-engine-rust/src/backtester/krx_tick.rs:tick_size"
+   ]
+  },
+  {
+   "id": "R034",
+   "form": "code",
+   "path": "preflight",
+   "reason": "KRX_TICK_METADATA_UNAVAILABLE: market/product",
+   "error_code": "KRX_TICK_METADATA_UNAVAILABLE",
+   "message": "국내 종목 정보를 확인할 수 없습니다. 수집 대상에서 종목을 확인하고, 계속 실패하면 운영자 런북에 따라 종목 마스터 읽기 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/krx_ticks.py:krx_tick_size",
+    "lean:backtester/kis_backtest/codegen/krx_ticks.py:load_krx_instruments",
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series",
+    "rust:core-engine-rust/src/backtester/krx_tick.rs:load_instruments",
+    "rust:core-engine-rust/src/backtester/krx_tick.rs:tick_size"
+   ]
+  },
+  {
+   "id": "R035",
+   "form": "code",
+   "path": "job",
+   "reason": "LEAN_MARKET_CONTEXT_UNSUPPORTED: request.market=x, venue=x, session=x; 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "error_code": "LEAN_MARKET_CONTEXT_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 선택한 시장, 거래소 또는 거래 시간대는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:validate_lean_market_context"
+   ]
+  },
+  {
+   "id": "R036",
+   "form": "code",
+   "path": "preflight",
+   "reason": "LEAN_MARKET_CONTEXT_UNSUPPORTED: request.market=x, venue=x, session=x; 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "error_code": "LEAN_MARKET_CONTEXT_UNSUPPORTED",
+   "message": "선택한 시장, 거래소 또는 거래 시간대는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:validate_lean_market_context"
+   ]
+  },
+  {
+   "id": "R037",
+   "form": "code",
+   "path": "job",
+   "reason": "LEAN_RISK_POLICY_UNSUPPORTED: <expr '; '.join(reasons)>; Rust 재생을 사용하세요. RISK_POLICY_UNRESOLVED 항목은 WTS 정책 확정 후 실행할 수 있습니다.",
+   "error_code": "LEAN_RISK_POLICY_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 이 위험 관리 설정은 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/risk_policy.py:validate_policy"
+   ]
+  },
+  {
+   "id": "R038",
+   "form": "code",
+   "path": "preflight",
+   "reason": "LEAN_RISK_POLICY_UNSUPPORTED: <expr '; '.join(reasons)>; Rust 재생을 사용하세요. RISK_POLICY_UNRESOLVED 항목은 WTS 정책 확정 후 실행할 수 있습니다.",
+   "error_code": "LEAN_RISK_POLICY_UNSUPPORTED",
+   "message": "이 위험 관리 설정은 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/risk_policy.py:validate_policy"
+   ]
+  },
+  {
+   "id": "R039",
+   "form": "code",
+   "path": "job",
+   "reason": "OPERATOR_BETWEEN_UNRESOLVED: x",
+   "error_code": "OPERATOR_BETWEEN_UNRESOLVED",
+   "message": "백테스트 실행 중 실패했습니다. 범위 비교는 지원하지 않습니다. 이상·이하 조건 두 개로 나눠 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:operator_normalization",
+    "rust:core-engine-rust/src/parser_normalization.rs:operator_normalization"
+   ]
+  },
+  {
+   "id": "R040",
+   "form": "code",
+   "path": "preflight",
+   "reason": "OPERATOR_BETWEEN_UNRESOLVED: x",
+   "error_code": "OPERATOR_BETWEEN_UNRESOLVED",
+   "message": "범위 비교는 지원하지 않습니다. 이상·이하 조건 두 개로 나눠 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:operator_normalization",
+    "rust:core-engine-rust/src/parser_normalization.rs:operator_normalization"
+   ]
+  },
+  {
+   "id": "R041",
+   "form": "code",
+   "path": "job",
+   "reason": "OPERATOR_UNSUPPORTED: x=x",
+   "error_code": "OPERATOR_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 지원하지 않는 비교 방식입니다. 조건의 비교 방식을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:operator_normalization",
+    "rust:core-engine-rust/src/graph_runtime/interpreter.rs:evaluate_condition_node",
+    "rust:core-engine-rust/src/parser_normalization.rs:operator_normalization"
+   ]
+  },
+  {
+   "id": "R042",
+   "form": "code",
+   "path": "preflight",
+   "reason": "OPERATOR_UNSUPPORTED: x=x",
+   "error_code": "OPERATOR_UNSUPPORTED",
+   "message": "지원하지 않는 비교 방식입니다. 조건의 비교 방식을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:operator_normalization",
+    "rust:core-engine-rust/src/graph_runtime/interpreter.rs:evaluate_condition_node",
+    "rust:core-engine-rust/src/parser_normalization.rs:operator_normalization"
+   ]
+  },
+  {
+   "id": "R043",
+   "form": "code",
+   "path": "job",
+   "reason": "OUTPUT_ALIAS_CONFLICT: x: output=x, indicator_output=x",
+   "error_code": "OUTPUT_ALIAS_CONFLICT",
+   "message": "백테스트 실행 중 실패했습니다. 지표 출력 설정이 서로 다릅니다. 전략의 출력 항목을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:indicator_output_normalization",
+    "rust:core-engine-rust/src/parser_normalization.rs:indicator_output_normalization"
+   ]
+  },
+  {
+   "id": "R044",
+   "form": "code",
+   "path": "preflight",
+   "reason": "OUTPUT_ALIAS_CONFLICT: x: output=x, indicator_output=x",
+   "error_code": "OUTPUT_ALIAS_CONFLICT",
+   "message": "지표 출력 설정이 서로 다릅니다. 전략의 출력 항목을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:indicator_output_normalization",
+    "rust:core-engine-rust/src/parser_normalization.rs:indicator_output_normalization"
+   ]
+  },
+  {
+   "id": "R045",
+   "form": "code",
+   "path": "preflight",
+   "reason": "OUTPUT_UNSUPPORTED: indicators.x.output=x",
+   "error_code": "OUTPUT_UNSUPPORTED",
+   "message": "지원하지 않는 지표 출력입니다. 전략의 출력 항목을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:build_plan_from_legacy_strategy",
+    "rust:core-engine-rust/src/graph_runtime/model.rs:prepare_condition_outputs",
+    "rust:core-engine-rust/src/strategy.rs:validate_operand_output"
+   ]
+  },
+  {
+   "id": "R046",
+   "form": "code",
+   "path": "job",
+   "reason": "PARAM_REFERENCE_INVALID: x",
+   "error_code": "PARAM_REFERENCE_INVALID",
+   "message": "백테스트 실행 중 실패했습니다. 전략 설정값의 참조가 올바르지 않습니다. 전략 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/param_resolver.py:ParamResolver.resolve",
+    "lean:backtester/kis_backtest/core/param_resolver.py:_walk",
+    "rust:core-engine-rust/src/param_resolution.rs:walk"
+   ]
+  },
+  {
+   "id": "R047",
+   "form": "code",
+   "path": "preflight",
+   "reason": "PARAM_REFERENCE_INVALID: x",
+   "error_code": "PARAM_REFERENCE_INVALID",
+   "message": "전략 설정값의 참조가 올바르지 않습니다. 전략 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/param_resolver.py:ParamResolver.resolve",
+    "lean:backtester/kis_backtest/core/param_resolver.py:_walk",
+    "rust:core-engine-rust/src/param_resolution.rs:walk"
+   ]
+  },
+  {
+   "id": "R048",
+   "form": "code",
+   "path": "job",
+   "reason": "PARAM_TYPE_MISMATCH: strategy.params.x: expected x",
+   "error_code": "PARAM_TYPE_MISMATCH",
+   "message": "백테스트 실행 중 실패했습니다. 전략 설정값의 형식이 맞지 않습니다. 입력값을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/param_resolver.py:_validate_bound",
+    "lean:backtester/kis_backtest/core/param_resolver.py:_walk",
+    "lean:backtester/kis_backtest/core/param_resolver.py:effective_params",
+    "lean:backtester/kis_backtest/core/param_resolver.py:resolve_document",
+    "rust:core-engine-rust/src/param_resolution.rs:validate_bound",
+    "rust:core-engine-rust/src/param_resolution.rs:walk"
+   ]
+  },
+  {
+   "id": "R049",
+   "form": "code",
+   "path": "preflight",
+   "reason": "PARAM_TYPE_MISMATCH: strategy.params.x: expected x",
+   "error_code": "PARAM_TYPE_MISMATCH",
+   "message": "전략 설정값의 형식이 맞지 않습니다. 입력값을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/param_resolver.py:_validate_bound",
+    "lean:backtester/kis_backtest/core/param_resolver.py:_walk",
+    "lean:backtester/kis_backtest/core/param_resolver.py:effective_params",
+    "lean:backtester/kis_backtest/core/param_resolver.py:resolve_document",
+    "rust:core-engine-rust/src/param_resolution.rs:effective_params",
+    "rust:core-engine-rust/src/param_resolution.rs:resolve",
+    "rust:core-engine-rust/src/param_resolution.rs:validate_bound",
+    "rust:core-engine-rust/src/param_resolution.rs:walk"
+   ]
+  },
+  {
+   "id": "R050",
+   "form": "code",
+   "path": "job",
+   "reason": "PARAM_UNDEFINED: Unknown param reference: $x",
+   "error_code": "PARAM_UNDEFINED",
+   "message": "백테스트 실행 중 실패했습니다. 전략에 정의되지 않은 설정값이 있습니다. 전략 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/param_resolver.py:ParamResolver.resolve",
+    "lean:backtester/kis_backtest/core/param_resolver.py:_walk",
+    "lean:backtester/kis_backtest/file/schema.py:StrategyConfig.validate_param_references.check",
+    "rust:core-engine-rust/src/param_resolution.rs:walk"
+   ]
+  },
+  {
+   "id": "R051",
+   "form": "code",
+   "path": "preflight",
+   "reason": "PARAM_UNDEFINED: Unknown param reference: $x",
+   "error_code": "PARAM_UNDEFINED",
+   "message": "전략에 정의되지 않은 설정값이 있습니다. 전략 파일을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/param_resolver.py:ParamResolver.resolve",
+    "lean:backtester/kis_backtest/core/param_resolver.py:_walk",
+    "lean:backtester/kis_backtest/file/schema.py:StrategyConfig.validate_param_references.check",
+    "rust:core-engine-rust/src/param_resolution.rs:walk"
+   ]
+  },
+  {
+   "id": "R052",
+   "form": "code",
+   "path": "job",
+   "reason": "REFERENCE_AMBIGUOUS: strategy.x.x=x",
+   "error_code": "REFERENCE_AMBIGUOUS",
+   "message": "백테스트 실행 중 실패했습니다. 전략의 참조 이름이 중복됩니다. 지표와 변수 이름을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/schema.py:StrategyConfig.auto_fill_aliases",
+    "lean:backtester/kis_backtest/file/schema.py:StrategyConfig.validate_unique_aliases",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document"
+   ]
+  },
+  {
+   "id": "R053",
+   "form": "code",
+   "path": "preflight",
+   "reason": "REFERENCE_AMBIGUOUS: strategy.x.x=x",
+   "error_code": "REFERENCE_AMBIGUOUS",
+   "message": "전략의 참조 이름이 중복됩니다. 지표와 변수 이름을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/schema.py:StrategyConfig.auto_fill_aliases",
+    "lean:backtester/kis_backtest/file/schema.py:StrategyConfig.validate_unique_aliases",
+    "rust:core-engine-rust/src/graph_runtime/model.rs:prepare_condition_outputs",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document"
+   ]
+  },
+  {
+   "id": "R054",
+   "form": "code",
+   "path": "preflight",
+   "reason": "REFERENCE_UNKNOWN: x.x=x",
+   "error_code": "REFERENCE_UNKNOWN",
+   "message": "전략에서 참조하는 지표나 값을 찾을 수 없습니다. 전략 파일을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:prepare_condition_outputs"
+   ]
+  },
+  {
+   "id": "R055",
+   "form": "code",
+   "path": "job",
+   "reason": "RHS_AMBIGUOUS: x",
+   "error_code": "RHS_AMBIGUOUS",
+   "message": "백테스트 실행 중 실패했습니다. 조건의 비교 대상이 두 개 지정되어 있습니다. 비교 대상을 하나만 남겨 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_comparison",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document"
+   ]
+  },
+  {
+   "id": "R056",
+   "form": "code",
+   "path": "preflight",
+   "reason": "RHS_AMBIGUOUS: x",
+   "error_code": "RHS_AMBIGUOUS",
+   "message": "조건의 비교 대상이 두 개 지정되어 있습니다. 비교 대상을 하나만 남겨 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_comparison",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document",
+    "rust:core-engine-rust/src/strategy.rs:validate_condition"
+   ]
+  },
+  {
+   "id": "R057",
+   "form": "code",
+   "path": "job",
+   "reason": "RHS_MISSING: x",
+   "error_code": "RHS_MISSING",
+   "message": "백테스트 실행 중 실패했습니다. 조건의 비교 대상이 없습니다. 비교할 지표나 값을 지정해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_comparison",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document"
+   ]
+  },
+  {
+   "id": "R058",
+   "form": "code",
+   "path": "preflight",
+   "reason": "RHS_MISSING: x",
+   "error_code": "RHS_MISSING",
+   "message": "조건의 비교 대상이 없습니다. 비교할 지표나 값을 지정해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_comparison",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document",
+    "rust:core-engine-rust/src/strategy.rs:validate_condition"
+   ]
+  },
+  {
+   "id": "R059",
+   "form": "code",
+   "path": "job",
+   "reason": "RISK_FIELD_INVALID: risk.x",
+   "error_code": "RISK_FIELD_INVALID",
+   "message": "백테스트 실행 중 실패했습니다. 위험 관리 입력값이 올바르지 않습니다. 범위와 필수 항목을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_risk_fields.fail",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_spl_fields"
+   ]
+  },
+  {
+   "id": "R060",
+   "form": "code",
+   "path": "preflight",
+   "reason": "RISK_FIELD_INVALID: risk.x",
+   "error_code": "RISK_FIELD_INVALID",
+   "message": "위험 관리 입력값이 올바르지 않습니다. 범위와 필수 항목을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_risk_fields.fail",
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_spl_fields"
+   ]
+  },
+  {
+   "id": "R061",
+   "form": "code",
+   "path": "job",
+   "reason": "RISK_LEGACY_KEY_REMOVED: risk.<expr '.'.join(path)>",
+   "error_code": "RISK_LEGACY_KEY_REMOVED",
+   "message": "백테스트 실행 중 실패했습니다. 더 이상 지원하지 않는 위험 관리 항목이 있습니다. 전략의 위험 관리 설정을 갱신해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:legacy_risk_key_rejection",
+    "rust:core-engine-rust/src/parser_normalization.rs:legacy_risk_key_rejection"
+   ]
+  },
+  {
+   "id": "R062",
+   "form": "code",
+   "path": "preflight",
+   "reason": "RISK_LEGACY_KEY_REMOVED: risk.<expr '.'.join(path)>",
+   "error_code": "RISK_LEGACY_KEY_REMOVED",
+   "message": "더 이상 지원하지 않는 위험 관리 항목이 있습니다. 전략의 위험 관리 설정을 갱신해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:legacy_risk_key_rejection",
+    "rust:core-engine-rust/src/parser_normalization.rs:legacy_risk_key_rejection"
+   ]
+  },
+  {
+   "id": "R063",
+   "form": "code",
+   "path": "job",
+   "reason": "RISK_POLICY_UNRESOLVED: settlement requires session",
+   "error_code": "RISK_POLICY_UNRESOLVED",
+   "message": "백테스트 실행 중 실패했습니다. 위험 관리 설정을 적용할 수 없습니다. 위험 관리 항목과 거래 시간대를 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:calendar_bar_settlements",
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series",
+    "rust:core-engine-rust/src/graph_runtime/risk_policy.rs:validate"
+   ]
+  },
+  {
+   "id": "R064",
+   "form": "code",
+   "path": "preflight",
+   "reason": "RISK_POLICY_UNRESOLVED: bar_settlements[x]: submission trading date requires calendar completion",
+   "error_code": "RISK_POLICY_UNRESOLVED",
+   "message": "위험 관리 설정을 적용할 수 없습니다. 위험 관리 항목과 거래 시간대를 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series",
+    "rust:core-engine-rust/src/graph_runtime/risk_policy.rs:validate"
+   ]
+  },
+  {
+   "id": "R065",
+   "form": "code",
+   "path": "job",
+   "reason": "SCHEMA_VERSION_UNSUPPORTED: version=x",
+   "error_code": "SCHEMA_VERSION_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 지원하지 않는 전략 파일 버전입니다. 현재 버전으로 전략을 다시 저장해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:legacy_normalization",
+    "rust:core-engine-rust/src/parser_normalization.rs:legacy_normalization"
+   ]
+  },
+  {
+   "id": "R066",
+   "form": "code",
+   "path": "preflight",
+   "reason": "SCHEMA_VERSION_UNSUPPORTED: version=x",
+   "error_code": "SCHEMA_VERSION_UNSUPPORTED",
+   "message": "지원하지 않는 전략 파일 버전입니다. 현재 버전으로 전략을 다시 저장해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:legacy_normalization",
+    "rust:core-engine-rust/src/parser_normalization.rs:legacy_normalization"
+   ]
+  },
+  {
+   "id": "R067",
+   "form": "code",
+   "path": "job",
+   "reason": "SERIES_INPUT_UNAVAILABLE: x의 KOSPI/KOSDAQ 시장을 symbols.json에서 확인할 수 없어 benchmark_target=auto를 해석할 수 없습니다",
+   "error_code": "SERIES_INPUT_UNAVAILABLE",
+   "message": "백테스트 실행 중 실패했습니다. 비교에 필요한 캔들이 부족합니다. 캔들 관리에서 종목과 기간을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:resolve_runtime_benchmark_targets",
+    "lean:backtester/lean_backend/auxiliary.py:availability",
+    "lean:backtester/lean_backend/auxiliary.py:prepare",
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore.domestic_period_timestamps",
+    "lean:backtester/lean_backend/historical_support.py:validate_session_source",
+    "lean:backtester/lean_backend/index_year.py:require_coverage",
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._prepare_runtime_benchmark_data",
+    "rust:core-engine-rust/src/backtest_api.rs:execute_backtest",
+    "rust:core-engine-rust/src/backtest_api.rs:load_backtest_index_series",
+    "rust:core-engine-rust/src/backtester/series_loader.rs:build_graph_series",
+    "rust:core-engine-rust/src/backtester/series_loader.rs:index_operand",
+    "rust:core-engine-rust/src/backtester/series_loader.rs:load_benchmark_operand",
+    "rust:core-engine-rust/src/index_year.rs:require_coverage"
+   ]
+  },
+  {
+   "id": "R068",
+   "form": "code",
+   "path": "preflight",
+   "reason": "SERIES_INPUT_UNAVAILABLE: LEAN session source must match <expr expected>",
+   "error_code": "SERIES_INPUT_UNAVAILABLE",
+   "message": "비교에 필요한 캔들이 부족합니다. 캔들 관리에서 종목과 기간을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_support.py:validate_session_source"
+   ]
+  },
+  {
+   "id": "R069",
+   "form": "code",
+   "path": "job",
+   "reason": "SERIES_TARGET_UNSUPPORTED: indicators.benchmark_target: x 종목에 benchmark_target=x를 사용할 수 없습니다",
+   "error_code": "SERIES_TARGET_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 지원하지 않는 비교 대상입니다. 전략의 종목과 비교 지수를 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:resolve_runtime_benchmark_targets",
+    "lean:backtester/lean_backend/auxiliary.py:prepare",
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore.fetch_index",
+    "rust:core-engine-rust/src/backtest_api.rs:execute_backtest",
+    "rust:core-engine-rust/src/backtest_api.rs:historical_replay_unsupported_reason",
+    "rust:core-engine-rust/src/graph_runtime/model.rs:resolve_runtime_benchmark_target",
+    "rust:core-engine-rust/src/index_year.rs:read"
+   ]
+  },
+  {
+   "id": "R070",
+   "form": "code",
+   "path": "preflight",
+   "reason": "SERIES_TARGET_UNSUPPORTED: series_target=x",
+   "error_code": "SERIES_TARGET_UNSUPPORTED",
+   "message": "지원하지 않는 비교 대상입니다. 전략의 종목과 비교 지수를 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:historical_replay_unsupported_reason",
+    "rust:core-engine-rust/src/index_year.rs:read"
+   ]
+  },
+  {
+   "id": "R071",
+   "form": "code",
+   "path": "job",
+   "reason": "STATE_SEMANTICS_UNRESOLVED: strategy.state.scope",
+   "error_code": "STATE_SEMANTICS_UNRESOLVED",
+   "message": "백테스트 실행 중 실패했습니다. 지원하지 않는 상태 설정입니다. 전략의 상태 범위와 저장 방식을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_state_semantics",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_scope",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_spl_fields"
+   ]
+  },
+  {
+   "id": "R072",
+   "form": "code",
+   "path": "preflight",
+   "reason": "STATE_SEMANTICS_UNRESOLVED: strategy.state.scope",
+   "error_code": "STATE_SEMANTICS_UNRESOLVED",
+   "message": "지원하지 않는 상태 설정입니다. 전략의 상태 범위와 저장 방식을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:validate_state_semantics",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_scope",
+    "rust:core-engine-rust/src/parser_normalization.rs:validate_spl_fields"
+   ]
+  },
+  {
+   "id": "R073",
+   "form": "code",
+   "path": "job",
+   "reason": "TIMEFRAME_UNSUPPORTED: x=x",
+   "error_code": "TIMEFRAME_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 지원하지 않는 캔들 주기가 전략에 있습니다. 전략의 주기 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:timeframe_normalization",
+    "rust:core-engine-rust/src/parser_normalization.rs:timeframe_normalization"
+   ]
+  },
+  {
+   "id": "R074",
+   "form": "code",
+   "path": "preflight",
+   "reason": "TIMEFRAME_UNSUPPORTED: x=x",
+   "error_code": "TIMEFRAME_UNSUPPORTED",
+   "message": "지원하지 않는 캔들 주기가 전략에 있습니다. 전략의 주기 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:timeframe_normalization",
+    "rust:core-engine-rust/src/parser_normalization.rs:timeframe_normalization"
+   ]
+  },
+  {
+   "id": "R075",
+   "form": "code",
+   "path": "job",
+   "reason": "UNKNOWN_EXECUTION_KEY: x.x",
+   "error_code": "UNKNOWN_EXECUTION_KEY",
+   "message": "백테스트 실행 중 실패했습니다. 지원하지 않는 전략 항목이 있습니다. 전략 파일의 설정 항목을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:known_keys",
+    "lean:backtester/kis_backtest/file/normalization.py:normalize_document",
+    "rust:core-engine-rust/src/parser_normalization.rs:known_keys",
+    "rust:core-engine-rust/src/parser_normalization.rs:node_data_keys"
+   ]
+  },
+  {
+   "id": "R076",
+   "form": "code",
+   "path": "preflight",
+   "reason": "UNKNOWN_EXECUTION_KEY: x.x",
+   "error_code": "UNKNOWN_EXECUTION_KEY",
+   "message": "지원하지 않는 전략 항목이 있습니다. 전략 파일의 설정 항목을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/normalization.py:known_keys",
+    "lean:backtester/kis_backtest/file/normalization.py:normalize_document",
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_node_data_keys",
+    "rust:core-engine-rust/src/parser_normalization.rs:known_keys",
+    "rust:core-engine-rust/src/parser_normalization.rs:node_data_keys"
+   ]
+  },
+  {
+   "id": "R077",
+   "form": "code",
+   "path": "job",
+   "reason": "YEAR_MONTHS_DUPLICATE: x-x",
+   "error_code": "YEAR_MONTHS_DUPLICATE",
+   "message": "백테스트 실행 중 실패했습니다. 해외 지수 년봉의 근거 월봉이 중복됩니다. 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:closed_years",
+    "rust:core-engine-rust/src/index_year.rs:closed_years"
+   ]
+  },
+  {
+   "id": "R078",
+   "form": "code",
+   "path": "preflight",
+   "reason": "YEAR_MONTHS_DUPLICATE: x-x",
+   "error_code": "YEAR_MONTHS_DUPLICATE",
+   "message": "해외 지수 년봉의 근거 월봉이 중복됩니다. 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/index_year.rs:closed_years"
+   ]
+  },
+  {
+   "id": "R079",
+   "form": "code",
+   "path": "job",
+   "reason": "YEAR_MONTHS_INCOMPLETE: empty monthly input",
+   "error_code": "YEAR_MONTHS_INCOMPLETE",
+   "message": "백테스트 실행 중 실패했습니다. 해외 지수 년봉을 만들 월봉이 부족합니다. 기간을 확인하고, 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:closed_years",
+    "rust:core-engine-rust/src/index_year.rs:closed_years"
+   ]
+  },
+  {
+   "id": "R080",
+   "form": "code",
+   "path": "preflight",
+   "reason": "YEAR_MONTHS_INCOMPLETE: empty monthly input",
+   "error_code": "YEAR_MONTHS_INCOMPLETE",
+   "message": "해외 지수 년봉을 만들 월봉이 부족합니다. 기간을 확인하고, 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/index_year.rs:closed_years"
+   ]
+  },
+  {
+   "id": "R081",
+   "form": "code",
+   "path": "job",
+   "reason": "YEAR_NOT_CLOSED: x",
+   "error_code": "YEAR_NOT_CLOSED",
+   "message": "백테스트 실행 중 실패했습니다. 아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:closed_years",
+    "rust:core-engine-rust/src/index_year.rs:closed_years"
+   ]
+  },
+  {
+   "id": "R082",
+   "form": "code",
+   "path": "preflight",
+   "reason": "YEAR_NOT_CLOSED: x",
+   "error_code": "YEAR_NOT_CLOSED",
+   "message": "아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/index_year.rs:closed_years"
+   ]
+  },
+  {
+   "id": "R083",
+   "form": "code",
+   "path": "job",
+   "reason": "YEAR_SOURCE_UNVERIFIED: x: monthly source/basis/proof/OHLCV",
+   "error_code": "YEAR_SOURCE_UNVERIFIED",
+   "message": "백테스트 실행 중 실패했습니다. 해외 지수 년봉의 근거 월봉을 확인할 수 없습니다. 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:closed_years",
+    "lean:backtester/lean_backend/index_year.py:read_years",
+    "rust:core-engine-rust/src/index_year.rs:closed_years",
+    "rust:core-engine-rust/src/index_year.rs:read"
+   ]
+  },
+  {
+   "id": "R084",
+   "form": "code",
+   "path": "preflight",
+   "reason": "YEAR_SOURCE_UNVERIFIED: invalid monthly timestamp",
+   "error_code": "YEAR_SOURCE_UNVERIFIED",
+   "message": "해외 지수 년봉의 근거 월봉을 확인할 수 없습니다. 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/index_year.rs:closed_years",
+    "rust:core-engine-rust/src/index_year.rs:read"
+   ]
+  },
+  {
+   "id": "R085",
+   "form": "code",
+   "path": "job",
+   "reason": "benchmark_curve: invalid start date: x",
+   "error_code": "benchmark_curve",
+   "message": "백테스트 실행 중 실패했습니다. 비교 지수 캔들을 불러오지 못했습니다. 기간을 확인한 뒤 다시 실행하고, 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/report.rs:load_benchmark_curve"
+   ]
+  },
+  {
+   "id": "R086",
+   "form": "code",
+   "path": "job",
+   "reason": "historical_authority_unavailable: backtest loader has no durable backfill sink",
+   "error_code": "historical_authority_unavailable",
+   "message": "백테스트 실행 중 실패했습니다. 캔들 기준 달력을 확인할 수 없습니다. 잠시 후 다시 실행하고, 계속 실패하면 운영자 런북에 따라 캔들 저장 상태를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:submit"
+   ]
+  },
+  {
+   "id": "R087",
+   "form": "code",
+   "path": "preflight",
+   "reason": "historical_authority_unavailable: backtest loader has no durable backfill sink",
+   "error_code": "historical_authority_unavailable",
+   "message": "캔들 기준 달력을 확인할 수 없습니다. 잠시 후 다시 실행하고, 계속 실패하면 운영자 런북에 따라 캔들 저장 상태를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:submit"
+   ]
+  },
+  {
+   "id": "R088",
+   "form": "code",
+   "path": "job",
+   "reason": "historical_data_unavailable: x",
+   "error_code": "historical_data_unavailable",
+   "message": "백테스트 실행 중 실패했습니다. 캔들을 불러오지 못했습니다. 캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:domestic_backing_period",
+    "rust:core-engine-rust/src/backtester/data_loader.rs:domestic_period_visibility",
+    "rust:core-engine-rust/src/backtester/data_loader.rs:load",
+    "rust:core-engine-rust/src/backtester/data_loader.rs:load_candle_map"
+   ]
+  },
+  {
+   "id": "R089",
+   "form": "other",
+   "path": "job",
+   "reason": "Empty strategy content",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load_from_string"
+   ]
+  },
+  {
+   "id": "R090",
+   "form": "other",
+   "path": "job",
+   "reason": "Empty strategy file: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load"
+   ]
+  },
+  {
+   "id": "R091",
+   "form": "other",
+   "path": "preflight",
+   "reason": "Empty strategy file: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load"
+   ]
+  },
+  {
+   "id": "R092",
+   "form": "other",
+   "path": "job",
+   "reason": "Invalid YAML format: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load",
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load_from_string"
+   ]
+  },
+  {
+   "id": "R093",
+   "form": "other",
+   "path": "preflight",
+   "reason": "Invalid YAML format: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load"
+   ]
+  },
+  {
+   "id": "R094",
+   "form": "other",
+   "path": "job",
+   "reason": "Invalid path_or_content type: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load_schema_with_params"
+   ]
+  },
+  {
+   "id": "R095",
+   "form": "other",
+   "path": "job",
+   "reason": "Invalid strategy file format: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load"
+   ]
+  },
+  {
+   "id": "R096",
+   "form": "other",
+   "path": "preflight",
+   "reason": "Invalid strategy file format: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load"
+   ]
+  },
+  {
+   "id": "R097",
+   "form": "other",
+   "path": "job",
+   "reason": "Invalid strategy format: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load_from_string"
+   ]
+  },
+  {
+   "id": "R098",
+   "form": "other",
+   "path": "job",
+   "reason": "Invalid version format: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/schema.py:KisStrategyFile.validate_version"
+   ]
+  },
+  {
+   "id": "R099",
+   "form": "other",
+   "path": "preflight",
+   "reason": "Invalid version format: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/schema.py:KisStrategyFile.validate_version"
+   ]
+  },
+  {
+   "id": "R100",
+   "form": "other",
+   "path": "job",
+   "reason": "Strategy file not found: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load"
+   ]
+  },
+  {
+   "id": "R101",
+   "form": "other",
+   "path": "preflight",
+   "reason": "Strategy file not found: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/loader.py:StrategyFileLoader.load"
+   ]
+  },
+  {
+   "id": "R102",
+   "form": "other",
+   "path": "job",
+   "reason": "Unknown candlestick pattern: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/validator.py:IndicatorValidator.get_candlestick_init_code"
+   ]
+  },
+  {
+   "id": "R103",
+   "form": "other",
+   "path": "job",
+   "reason": "attributed monthly rows required",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:read_years"
+   ]
+  },
+  {
+   "id": "R104",
+   "form": "other",
+   "path": "job",
+   "reason": "bars_since(expr) expects 1 argument",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R105",
+   "form": "other",
+   "path": "preflight",
+   "reason": "bars_since(expr) expects 1 argument",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R106",
+   "form": "other",
+   "path": "job",
+   "reason": "beta/alpha benchmark 시장을 지원하지 않습니다: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:resolve_runtime_benchmark_targets"
+   ]
+  },
+  {
+   "id": "R107",
+   "form": "other",
+   "path": "job",
+   "reason": "candle-store start_date is after end_date",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore._fetch"
+   ]
+  },
+  {
+   "id": "R108",
+   "form": "other",
+   "path": "job",
+   "reason": "confirmed monthly coverage proof missing",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:read_years"
+   ]
+  },
+  {
+   "id": "R109",
+   "form": "other",
+   "path": "job",
+   "reason": "expected ')', got x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:parse_primary"
+   ]
+  },
+  {
+   "id": "R110",
+   "form": "other",
+   "path": "preflight",
+   "reason": "expected ')', got x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:parse_primary"
+   ]
+  },
+  {
+   "id": "R111",
+   "form": "other",
+   "path": "job",
+   "reason": "expected ']', got x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:parse_primary"
+   ]
+  },
+  {
+   "id": "R112",
+   "form": "other",
+   "path": "preflight",
+   "reason": "expected ']', got x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:parse_primary"
+   ]
+  },
+  {
+   "id": "R113",
+   "form": "other",
+   "path": "job",
+   "reason": "expression node x is missing expression",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/interpreter.rs:evaluate_condition_node"
+   ]
+  },
+  {
+   "id": "R114",
+   "form": "other",
+   "path": "preflight",
+   "reason": "expression node x is missing expression",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/interpreter.rs:evaluate_condition_node"
+   ]
+  },
+  {
+   "id": "R115",
+   "form": "other",
+   "path": "job",
+   "reason": "falling(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R116",
+   "form": "other",
+   "path": "preflight",
+   "reason": "falling(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R117",
+   "form": "other",
+   "path": "job",
+   "reason": "highest(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R118",
+   "form": "other",
+   "path": "preflight",
+   "reason": "highest(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R119",
+   "form": "other",
+   "path": "job",
+   "reason": "historical authority unavailable",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:read_years"
+   ]
+  },
+  {
+   "id": "R120",
+   "form": "other",
+   "path": "job",
+   "reason": "invalid US ET date/time: x x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:request_bound_ts"
+   ]
+  },
+  {
+   "id": "R121",
+   "form": "other",
+   "path": "preflight",
+   "reason": "invalid US ET date/time: x x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:request_bound_ts"
+   ]
+  },
+  {
+   "id": "R122",
+   "form": "other",
+   "path": "job",
+   "reason": "invalid bar label",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:calendar_bar_settlements"
+   ]
+  },
+  {
+   "id": "R123",
+   "form": "other",
+   "path": "job",
+   "reason": "invalid number: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:tokenize"
+   ]
+  },
+  {
+   "id": "R124",
+   "form": "other",
+   "path": "preflight",
+   "reason": "invalid number: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:tokenize"
+   ]
+  },
+  {
+   "id": "R125",
+   "form": "other",
+   "path": "job",
+   "reason": "invalid period",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:calendar_bar_settlements"
+   ]
+  },
+  {
+   "id": "R126",
+   "form": "other",
+   "path": "job",
+   "reason": "invalid source visibility response",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore.domestic_period_timestamps"
+   ]
+  },
+  {
+   "id": "R127",
+   "form": "other",
+   "path": "preflight",
+   "reason": "legacy indicator alias `x` is used with conflicting x: `x` vs `x`",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:merge_optional_metadata"
+   ]
+  },
+  {
+   "id": "R128",
+   "form": "other",
+   "path": "preflight",
+   "reason": "legacy indicator alias fallback required for `x` (`x`)",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:build_plan_from_legacy_strategy"
+   ]
+  },
+  {
+   "id": "R129",
+   "form": "other",
+   "path": "preflight",
+   "reason": "legacy x condition x is missing compare_to/value",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:append_strategy_logic_stage"
+   ]
+  },
+  {
+   "id": "R130",
+   "form": "other",
+   "path": "job",
+   "reason": "lowest(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R131",
+   "form": "other",
+   "path": "preflight",
+   "reason": "lowest(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R132",
+   "form": "other",
+   "path": "job",
+   "reason": "operator is required for non-candlestick conditions",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/schema.py:ConditionSchema.validate_comparison"
+   ]
+  },
+  {
+   "id": "R133",
+   "form": "other",
+   "path": "preflight",
+   "reason": "operator is required for non-candlestick conditions",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/schema.py:ConditionSchema.validate_comparison"
+   ]
+  },
+  {
+   "id": "R134",
+   "form": "other",
+   "path": "job",
+   "reason": "period overflow",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/data_loader.rs:domestic_period_visibility"
+   ]
+  },
+  {
+   "id": "R135",
+   "form": "other",
+   "path": "job",
+   "reason": "pivot_high(expr, span) or pivot_high(expr, left, right) expects 2 or 3 arguments",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R136",
+   "form": "other",
+   "path": "preflight",
+   "reason": "pivot_high(expr, span) or pivot_high(expr, left, right) expects 2 or 3 arguments",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R137",
+   "form": "other",
+   "path": "job",
+   "reason": "pivot_low(expr, span) or pivot_low(expr, left, right) expects 2 or 3 arguments",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R138",
+   "form": "other",
+   "path": "preflight",
+   "reason": "pivot_low(expr, span) or pivot_low(expr, left, right) expects 2 or 3 arguments",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R139",
+   "form": "other",
+   "path": "job",
+   "reason": "plotly가 필요합니다. 설치: pip install plotly",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/portfolio/visualizer.py:PortfolioVisualizer._check_plotly"
+   ]
+  },
+  {
+   "id": "R140",
+   "form": "other",
+   "path": "job",
+   "reason": "proof coordinate/source/basis/content mismatch",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:read_years"
+   ]
+  },
+  {
+   "id": "R141",
+   "form": "other",
+   "path": "job",
+   "reason": "proof_id mismatch",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:read_years"
+   ]
+  },
+  {
+   "id": "R142",
+   "form": "other",
+   "path": "job",
+   "reason": "provider raw hash mismatch",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:read_years"
+   ]
+  },
+  {
+   "id": "R143",
+   "form": "other",
+   "path": "job",
+   "reason": "rising(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R144",
+   "form": "other",
+   "path": "preflight",
+   "reason": "rising(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R145",
+   "form": "other",
+   "path": "job",
+   "reason": "risk_pct 진입 크기는 손절(stop_loss)이 있어야 합니다 — 손절폭이 없으면 '얼마를 잃을지'가 정의되지 않습니다.",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:LeanCodeGenerator._generate_sizing_helper"
+   ]
+  },
+  {
+   "id": "R146",
+   "form": "other",
+   "path": "job",
+   "reason": "row_hash mismatch",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/index_year.py:read_years"
+   ]
+  },
+  {
+   "id": "R147",
+   "form": "other",
+   "path": "job",
+   "reason": "slope(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R148",
+   "form": "other",
+   "path": "preflight",
+   "reason": "slope(expr, window) expects 2 arguments",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R149",
+   "form": "other",
+   "path": "job",
+   "reason": "start_date and end_date must use YYYY-MM-DD format",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:LeanCodeGenerator._generate_algorithm"
+   ]
+  },
+  {
+   "id": "R150",
+   "form": "other",
+   "path": "preflight",
+   "reason": "strategy graph runtime not fully supported yet: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/strategy.rs:ensure_strategy_runtime_supported"
+   ]
+  },
+  {
+   "id": "R151",
+   "form": "other",
+   "path": "job",
+   "reason": "strategy yaml endpoint returned invalid JSON",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/gateway_client.py:GatewayClient.fetch_strategy_yaml"
+   ]
+  },
+  {
+   "id": "R152",
+   "form": "other",
+   "path": "preflight",
+   "reason": "strategy yaml endpoint returned invalid JSON",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/gateway_client.py:GatewayClient.fetch_strategy_yaml"
+   ]
+  },
+  {
+   "id": "R153",
+   "form": "other",
+   "path": "job",
+   "reason": "strategy yaml endpoint returned unexpected payload: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/gateway_client.py:GatewayClient.fetch_strategy_yaml"
+   ]
+  },
+  {
+   "id": "R154",
+   "form": "other",
+   "path": "preflight",
+   "reason": "strategy yaml endpoint returned unexpected payload: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/gateway_client.py:GatewayClient.fetch_strategy_yaml"
+   ]
+  },
+  {
+   "id": "R155",
+   "form": "other",
+   "path": "job",
+   "reason": "strategy.id must be 1-64 characters using letters, numbers, '_' or '-'",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/schema.py:StrategyConfig.validate_strategy_id"
+   ]
+  },
+  {
+   "id": "R156",
+   "form": "other",
+   "path": "preflight",
+   "reason": "strategy.id must be 1-64 characters using letters, numbers, '_' or '-'",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/file/schema.py:StrategyConfig.validate_strategy_id"
+   ]
+  },
+  {
+   "id": "R157",
+   "form": "other",
+   "path": "job",
+   "reason": "symbol-properties-database.csv가 없습니다. setup_lean_data.sh 실행 필요: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/lean/executor.py:LeanExecutor.run"
+   ]
+  },
+  {
+   "id": "R158",
+   "form": "other",
+   "path": "job",
+   "reason": "unexpected token: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:parse_primary"
+   ]
+  },
+  {
+   "id": "R159",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unexpected token: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:parse_primary"
+   ]
+  },
+  {
+   "id": "R160",
+   "form": "other",
+   "path": "job",
+   "reason": "unexpected token: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:tokenize"
+   ]
+  },
+  {
+   "id": "R161",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unexpected token: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:tokenize"
+   ]
+  },
+  {
+   "id": "R162",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unknown runtime param reference: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:insert_operand_from_string"
+   ]
+  },
+  {
+   "id": "R163",
+   "form": "other",
+   "path": "job",
+   "reason": "unreachable",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore._fetch"
+   ]
+  },
+  {
+   "id": "R164",
+   "form": "other",
+   "path": "job",
+   "reason": "unsafe candle-store component: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:_safe_component"
+   ]
+  },
+  {
+   "id": "R165",
+   "form": "other",
+   "path": "job",
+   "reason": "unsupported backtest interval: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/mod.rs:parse"
+   ]
+  },
+  {
+   "id": "R166",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unsupported backtest interval: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/mod.rs:parse"
+   ]
+  },
+  {
+   "id": "R167",
+   "form": "other",
+   "path": "job",
+   "reason": "unsupported binary operator: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R168",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unsupported binary operator: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R169",
+   "form": "other",
+   "path": "job",
+   "reason": "unsupported function: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R170",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unsupported function: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R171",
+   "form": "other",
+   "path": "job",
+   "reason": "unsupported unary operator: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R172",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unsupported unary operator: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:eval_expr"
+   ]
+  },
+  {
+   "id": "R173",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unsupported x operand reference: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:insert_operand_from_string"
+   ]
+  },
+  {
+   "id": "R174",
+   "form": "other",
+   "path": "job",
+   "reason": "unterminated string literal",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:tokenize"
+   ]
+  },
+  {
+   "id": "R175",
+   "form": "other",
+   "path": "preflight",
+   "reason": "unterminated string literal",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/expression.rs:tokenize"
+   ]
+  },
+  {
+   "id": "R176",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph entrypoint `x` declares `x` but its trigger node declares `x`",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R177",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph entrypoint `x` does not match a trigger node id",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R178",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph entrypoint id `x` is duplicated",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R179",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph entrypoint id is required",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R180",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph runtime does not support action `x` on node x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R181",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph runtime does not support condition mode `x` on node x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R182",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph runtime does not support flow `x` on node x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R183",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph runtime does not support node kind `x` on node x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R184",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph runtime does not support trigger `x`; supported triggers: x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_graph_trigger"
+   ]
+  },
+  {
+   "id": "R185",
+   "form": "other",
+   "path": "preflight",
+   "reason": "watch-bot graph runtime expects state node x to declare state_action or legacy state value",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R186",
+   "form": "other",
+   "path": "job",
+   "reason": "x: recovery_conflict",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore._fetch"
+   ]
+  },
+  {
+   "id": "R187",
+   "form": "other",
+   "path": "job",
+   "reason": "x:x: expected 6 or 10 columns",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore._fetch"
+   ]
+  },
+  {
+   "id": "R188",
+   "form": "other",
+   "path": "job",
+   "reason": "x:x: non-finite OHLCV",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore._fetch"
+   ]
+  },
+  {
+   "id": "R189",
+   "form": "other",
+   "path": "job",
+   "reason": "x:x: non-numeric row",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore._fetch"
+   ]
+  },
+  {
+   "id": "R190",
+   "form": "other",
+   "path": "job",
+   "reason": "x:x: timestamp_not_strictly_increasing",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/historical_store.py:HistoricalCandleStore._fetch"
+   ]
+  },
+  {
+   "id": "R191",
+   "form": "other",
+   "path": "preflight",
+   "reason": "x operand cannot be null",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:insert_operand_from_yaml"
+   ]
+  },
+  {
+   "id": "R192",
+   "form": "other",
+   "path": "preflight",
+   "reason": "x operand is empty",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:insert_operand_from_string"
+   ]
+  },
+  {
+   "id": "R193",
+   "form": "other",
+   "path": "preflight",
+   "reason": "x operand uses unsupported YAML shape",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:insert_operand_from_yaml"
+   ]
+  },
+  {
+   "id": "R194",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "005930: 추가 지표 데이터의 값이나 공개 시각이 올바르지 않습니다. 데이터를 확인해 주세요.",
+   "error_code": null,
+   "message": "005930: 추가 지표 데이터의 값이나 공개 시각이 올바르지 않습니다. 데이터를 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R195",
+   "form": "sentence",
+   "path": "job",
+   "reason": "같은 지표가 서로 다른 계열로 참조됩니다: <expr ', '.join(sorted(conflicts))>. 계열마다 별도 alias 를 두세요.",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:collect_indicator_series"
+   ]
+  },
+  {
+   "id": "R196",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 상태를 점검해 주세요.",
+   "error_code": null,
+   "message": "거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 상태를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R197",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "거래 시간대를 선택해 주세요.",
+   "error_code": null,
+   "message": "거래 시간대를 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R198",
+   "form": "sentence",
+   "path": "job",
+   "reason": "국내 benchmark target을 매핑할 수 없습니다: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/series_fetch.rs:load_or_fetch_runtime_benchmark_tagged"
+   ]
+  },
+  {
+   "id": "R199",
+   "form": "sentence",
+   "path": "job",
+   "reason": "국내 종목과 미국 종목이 섞인 혼합 시장은 함께 백테스트할 수 없습니다. 같은 시장 종목만 선택해 주세요.",
+   "error_code": null,
+   "message": "국내 종목과 미국 종목이 섞인 혼합 시장은 함께 백테스트할 수 없습니다. 같은 시장 종목만 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:detect_market"
+   ]
+  },
+  {
+   "id": "R200",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "국내 종목과 미국 종목이 섞인 혼합 시장은 함께 백테스트할 수 없습니다. 같은 시장 종목만 선택해 주세요.",
+   "error_code": null,
+   "message": "국내 종목과 미국 종목이 섞인 혼합 시장은 함께 백테스트할 수 없습니다. 같은 시장 종목만 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:detect_market"
+   ]
+  },
+  {
+   "id": "R201",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "국내 주식 거래소와 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요.",
+   "error_code": null,
+   "message": "국내 주식 거래소와 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R202",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "국내 주식 또는 미국 주식을 선택해 주세요.",
+   "error_code": null,
+   "message": "국내 주식 또는 미국 주식을 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R203",
+   "form": "sentence",
+   "path": "job",
+   "reason": "국내 지수 데이터를 불러오지 못했습니다. 기간을 확인한 뒤 다시 시도해 주세요.",
+   "error_code": null,
+   "message": "국내 지수 데이터를 불러오지 못했습니다. 기간을 확인한 뒤 다시 시도해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._load_or_fetch_krx_benchmark_daily"
+   ]
+  },
+  {
+   "id": "R204",
+   "form": "sentence",
+   "path": "job",
+   "reason": "국장 장중 beta/alpha는 KRX 정규장(J)에서만 사용할 수 있습니다 (현재 session: x)",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/series_fetch.rs:validate_benchmark_session"
+   ]
+  },
+  {
+   "id": "R205",
+   "form": "sentence",
+   "path": "job",
+   "reason": "데이터 폴더가 없습니다: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/lean/executor.py:LeanExecutor.run"
+   ]
+  },
+  {
+   "id": "R206",
+   "form": "sentence",
+   "path": "job",
+   "reason": "매도 조건이 설정되지 않았습니다. sell_when()을 호출하세요.",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/dsl/builder.py:RuleBuilder.build"
+   ]
+  },
+  {
+   "id": "R207",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "매도 조건이 설정되지 않았습니다. sell_when()을 호출하세요.",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/dsl/builder.py:RuleBuilder.build"
+   ]
+  },
+  {
+   "id": "R208",
+   "form": "sentence",
+   "path": "job",
+   "reason": "매수 조건이 설정되지 않았습니다. buy_when()을 호출하세요.",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/dsl/builder.py:RuleBuilder.build"
+   ]
+  },
+  {
+   "id": "R209",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "매수 조건이 설정되지 않았습니다. buy_when()을 호출하세요.",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/dsl/builder.py:RuleBuilder.build"
+   ]
+  },
+  {
+   "id": "R210",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "미국 주식 7분봉은 거래 시간대 경계를 넘습니다. 1·3·5·10·15·30분봉 중 선택해 주세요.",
+   "error_code": null,
+   "message": "미국 주식 7분봉은 거래 시간대 경계를 넘습니다. 1·3·5·10·15·30분봉 중 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R211",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "미국 주식 거래 시간대를 선택해 주세요.",
+   "error_code": null,
+   "message": "미국 주식 거래 시간대를 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R212",
+   "form": "sentence",
+   "path": "job",
+   "reason": "미장 benchmark target을 매핑할 수 없습니다: x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/series_fetch.rs:load_or_fetch_runtime_benchmark_tagged"
+   ]
+  },
+  {
+   "id": "R213",
+   "form": "sentence",
+   "path": "job",
+   "reason": "미장 장중 beta/alpha는 정규장(regular)에서만 사용할 수 있습니다 (현재 session: x)",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/series_fetch.rs:validate_benchmark_session"
+   ]
+  },
+  {
+   "id": "R214",
+   "form": "sentence",
+   "path": "job",
+   "reason": "백테스트 실행 환경에 연결하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 백테스트 실행 환경의 연결 상태를 점검해 주세요.",
+   "error_code": null,
+   "message": "백테스트 실행 환경에 연결하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 백테스트 실행 환경의 연결 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._ensure_lean_ready"
+   ]
+  },
+  {
+   "id": "R215",
+   "form": "sentence",
+   "path": "job",
+   "reason": "백테스트 실행에 필요한 파일을 받지 못했습니다. 잠시 후 다시 시도해 주세요.",
+   "error_code": null,
+   "message": "백테스트 실행에 필요한 파일을 받지 못했습니다. 잠시 후 다시 시도해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._ensure_lean_ready"
+   ]
+  },
+  {
+   "id": "R216",
+   "form": "sentence",
+   "path": "job",
+   "reason": "백테스트 연산에 실패했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요.",
+   "error_code": null,
+   "message": "백테스트 연산에 실패했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._format_result"
+   ]
+  },
+  {
+   "id": "R217",
+   "form": "sentence",
+   "path": "job",
+   "reason": "보조 계열 x x 을(를) `forming` 과 완성 봉으로 섞어 참조할 수 없습니다 —                      조건들의 `candle_reference` 를 한쪽으로 통일하세요.",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:collect_series_visibility"
+   ]
+  },
+  {
+   "id": "R218",
+   "form": "sentence",
+   "path": "job",
+   "reason": "생성된 Lean 코드 구문 오류 (line 7): x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/generator.py:LeanCodeGenerator.generate"
+   ]
+  },
+  {
+   "id": "R219",
+   "form": "sentence",
+   "path": "job",
+   "reason": "선택한 실행 방식은 미국 주식의 일봉·주봉·월봉·년봉만 지원합니다. 캔들 주기를 변경해 주세요.",
+   "error_code": null,
+   "message": "선택한 실행 방식은 미국 주식의 일봉·주봉·월봉·년봉만 지원합니다. 캔들 주기를 변경해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._prepare_us_data"
+   ]
+  },
+  {
+   "id": "R220",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "설정값 탐색에 사용할 검증 구간 비율을 지정해 주세요.",
+   "error_code": null,
+   "message": "설정값 탐색에 사용할 검증 구간 비율을 지정해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R221",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "설정값 탐색에는 저장된 전략이 필요합니다. 저장된 전략을 선택해 주세요.",
+   "error_code": null,
+   "message": "설정값 탐색에는 저장된 전략이 필요합니다. 저장된 전략을 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R222",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "시장과 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요.",
+   "error_code": null,
+   "message": "시장과 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R223",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "실행 기간의 종목 구성을 확인할 수 없습니다. 종목 구성 자료와 확인 설정을 점검해 주세요.",
+   "error_code": null,
+   "message": "실행 기간의 종목 구성을 확인할 수 없습니다. 종목 구성 자료와 확인 설정을 점검해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R224",
+   "form": "sentence",
+   "path": "job",
+   "reason": "실행 조건이 달라 비교할 수 없습니다. 위험 관리, 종목, 기간, 캔들 주기, 시장, 거래 시간대, 거래소, 초기 자본, 증권사와 비용(수수료·매도세·슬리피지·적용 기준표), 거래량 대비 최대 체결 비율, 체결 방식, 자본 배분 방식과 재배분 주기, 당시 종목 구성 확인 설정이 같은 결과를 선택해 주세요.",
+   "error_code": null,
+   "message": "실행 조건이 달라 비교할 수 없습니다. 위험 관리, 종목, 기간, 캔들 주기, 시장, 거래 시간대, 거래소, 초기 자본, 증권사와 비용(수수료·매도세·슬리피지·적용 기준표), 거래량 대비 최대 체결 비율, 체결 방식, 자본 배분 방식과 재배분 주기, 당시 종목 구성 확인 설정이 같은 결과를 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/report.rs:compare"
+   ]
+  },
+  {
+   "id": "R225",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "실행 조건이 달라 비교할 수 없습니다. 위험 관리, 종목, 기간, 캔들 주기, 시장, 거래 시간대, 거래소, 초기 자본, 증권사와 비용(수수료·매도세·슬리피지·적용 기준표), 거래량 대비 최대 체결 비율, 체결 방식, 자본 배분 방식과 재배분 주기, 당시 종목 구성 확인 설정이 같은 결과를 선택해 주세요.",
+   "error_code": null,
+   "message": "실행 조건이 달라 비교할 수 없습니다. 위험 관리, 종목, 기간, 캔들 주기, 시장, 거래 시간대, 거래소, 초기 자본, 증권사와 비용(수수료·매도세·슬리피지·적용 기준표), 거래량 대비 최대 체결 비율, 체결 방식, 자본 배분 방식과 재배분 주기, 당시 종목 구성 확인 설정이 같은 결과를 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/report.rs:compare"
+   ]
+  },
+  {
+   "id": "R226",
+   "form": "sentence",
+   "path": "job",
+   "reason": "알 수 없는 진입 크기 기준입니다: x (가능: equity_pct, fixed_cash, fixed_qty, risk_pct)",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/converters.py:_convert_position_sizing"
+   ]
+  },
+  {
+   "id": "R227",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "알 수 없는 진입 크기 기준입니다: x (가능: equity_pct, fixed_cash, fixed_qty, risk_pct)",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/converters.py:_convert_position_sizing"
+   ]
+  },
+  {
+   "id": "R228",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "자본 배분 방식을 균등 고정 또는 주기적 균등 재배분으로 선택해 주세요.",
+   "error_code": null,
+   "message": "자본 배분 방식을 균등 고정 또는 주기적 균등 재배분으로 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R229",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "장 마감 시간대에는 백테스트할 수 없습니다. 거래 시간대를 선택해 주세요.",
+   "error_code": null,
+   "message": "장 마감 시간대에는 백테스트할 수 없습니다. 거래 시간대를 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R230",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "재배분 주기는 1개 이상의 캔들로 설정해 주세요.",
+   "error_code": null,
+   "message": "재배분 주기는 1개 이상의 캔들로 설정해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R231",
+   "form": "sentence",
+   "path": "job",
+   "reason": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
+   "error_code": null,
+   "message": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._resolve_yaml"
+   ]
+  },
+  {
+   "id": "R232",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
+   "error_code": null,
+   "message": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._resolve_yaml"
+   ]
+  },
+  {
+   "id": "R233",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "전략을 선택하거나 전략 파일을 올려 주세요.",
+   "error_code": null,
+   "message": "전략을 선택하거나 전략 파일을 올려 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R234",
+   "form": "sentence",
+   "path": "job",
+   "reason": "지원하지 않는 국내 지수입니다. 코스피, 코스닥 또는 코스피200을 선택해 주세요.",
+   "error_code": null,
+   "message": "지원하지 않는 국내 지수입니다. 코스피, 코스닥 또는 코스피200을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._load_or_fetch_krx_benchmark_daily"
+   ]
+  },
+  {
+   "id": "R235",
+   "form": "sentence",
+   "path": "job",
+   "reason": "지원하지 않는 기간봉 주기입니다. 주기를 다시 선택해 주세요.",
+   "error_code": null,
+   "message": "지원하지 않는 기간봉 주기입니다. 주기를 다시 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:resample_daily_bars"
+   ]
+  },
+  {
+   "id": "R236",
+   "form": "sentence",
+   "path": "job",
+   "reason": "지원하지 않는 분봉 주기입니다. 주기를 다시 선택해 주세요.",
+   "error_code": null,
+   "message": "지원하지 않는 분봉 주기입니다. 주기를 다시 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:interval_to_minutes"
+   ]
+  },
+  {
+   "id": "R237",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "지원하지 않는 캔들 주기입니다. 주기를 다시 선택해 주세요.",
+   "error_code": null,
+   "message": "지원하지 않는 캔들 주기입니다. 주기를 다시 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R238",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "지표 `x` 의 종류가 파라미터 `x` 로 지정됐지만 값을 찾을 수 없습니다. x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:build_plan_from_legacy_strategy"
+   ]
+  },
+  {
+   "id": "R239",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "지표 노드 `x` 에 indicator_id 가 없습니다. x",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/graph_runtime/model.rs:validate_watch_bot_nodes"
+   ]
+  },
+  {
+   "id": "R240",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "체결 방식을 캔들 종가 또는 호가 기준으로 선택해 주세요.",
+   "error_code": null,
+   "message": "체결 방식을 캔들 종가 또는 호가 기준으로 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R241",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "추가 지표 데이터의 종목이 비어 있습니다. 종목을 지정해 주세요.",
+   "error_code": null,
+   "message": "추가 지표 데이터의 종목이 비어 있습니다. 종목을 지정해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R242",
+   "form": "sentence",
+   "path": "job",
+   "reason": "캔들스틱 패턴 'x' (x)은(는) 현재 Lean 버전에서 지원하지 않습니다. x",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/codegen/validator.py:IndicatorValidator.get_candlestick_init_code"
+   ]
+  },
+  {
+   "id": "R243",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "탐색할 설정 조합은 최대 7개입니다. 범위를 줄여 주세요.",
+   "error_code": null,
+   "message": "탐색할 설정 조합은 최대 7개입니다. 범위를 줄여 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:expand_parameter_grid"
+   ]
+  },
+  {
+   "id": "R244",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "탐색할 설정 항목과 값을 하나 이상 입력해 주세요.",
+   "error_code": null,
+   "message": "탐색할 설정 항목과 값을 하나 이상 입력해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:expand_parameter_grid"
+   ]
+  },
+  {
+   "id": "R245",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요.",
+   "error_code": null,
+   "message": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:backtest_run"
+   ]
+  },
+  {
+   "id": "R246",
+   "form": "sentence",
+   "path": "job",
+   "reason": "휴지통",
+   "error_code": null,
+   "message": "휴지통",
+   "sites": [
+    "rust:core-engine-rust/src/candle_trash/predicate.rs:require_visible"
+   ]
+  },
+  {
+   "id": "R247",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "휴지통",
+   "error_code": null,
+   "message": "휴지통",
+   "sites": [
+    "rust:core-engine-rust/src/candle_trash/predicate.rs:require_visible"
+   ]
+  },
+  {
+   "id": "R248",
+   "form": "sentence",
+   "path": "job",
+   "reason": "휴지통 확인 불가",
+   "error_code": null,
+   "message": "휴지통 확인 불가",
+   "sites": [
+    "lean:backtester/lean_backend/candle_trash.py:is_trashed",
+    "rust:core-engine-rust/src/candle_trash/predicate.rs:require_visible"
+   ]
+  },
+  {
+   "id": "R249",
+   "form": "sentence",
+   "path": "preflight",
+   "reason": "휴지통 확인 불가",
+   "error_code": null,
+   "message": "휴지통 확인 불가",
+   "sites": [
+    "rust:core-engine-rust/src/candle_trash/predicate.rs:require_visible"
+   ]
+  },
+  {
+   "id": "R250",
+   "form": "other_collapsed",
+   "path": "job",
+   "reason": "benchmark_store_unavailable: canonical seed is missing",
+   "error_code": null,
+   "message": "백테스트 실행 중 오류가 발생했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요. 계속 실패하면 운영자 런북에 따라 실행 환경과 최근 오류를 점검해 주세요.",
+   "sites": [
+    "rust: 118 sites outside backtest modules (name-collision reach); see inventory.tsv"
+   ]
+  },
+  {
+   "id": "R251",
+   "form": "other_collapsed",
+   "path": "preflight",
+   "reason": "benchmark_store_unavailable: canonical seed is missing",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "rust: 113 sites outside backtest modules (name-collision reach); see inventory.tsv"
+   ]
+  },
+  {
+   "id": "R252",
+   "form": "code",
+   "path": "preflight",
+   "reason": "LEAN_TRADING_UNSUPPORTED: strategy.trading; LEAN_GRAPH_UNSUPPORTED: strategy.graph",
+   "error_code": "LEAN_TRADING_UNSUPPORTED",
+   "message": "추가 매매 단계는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/strategy_support.py:collect_lean_unsupported_strategy_features (via service.validate_lean_strategy)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R253",
+   "form": "code",
+   "path": "preflight",
+   "reason": "LEAN_STATE_UNSUPPORTED: strategy.state",
+   "error_code": "LEAN_STATE_UNSUPPORTED",
+   "message": "전략 상태값은 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/strategy_support.py:collect_lean_unsupported_strategy_features"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R254",
+   "form": "code",
+   "path": "preflight",
+   "reason": "LEAN_GRAPH_UNSUPPORTED: strategy.graph",
+   "error_code": "LEAN_GRAPH_UNSUPPORTED",
+   "message": "이 전략의 단계 구성은 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/strategy_support.py:collect_lean_unsupported_strategy_features"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R255",
+   "form": "code",
+   "path": "preflight",
+   "reason": "LEAN_ACTION_SIZING_UNSUPPORTED: strategy.entry.action",
+   "error_code": "LEAN_ACTION_SIZING_UNSUPPORTED",
+   "message": "조건별 매매 동작과 수량 설정은 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/strategy_support.py:collect_lean_unsupported_strategy_features"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R256",
+   "form": "code",
+   "path": "job",
+   "reason": "LEAN_TRADING_UNSUPPORTED: strategy.trading",
+   "error_code": "LEAN_TRADING_UNSUPPORTED",
+   "message": "백테스트 실행 중 실패했습니다. 추가 매매 단계는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:LeanBacktestService._perform_backtest (validate_lean_strategy again)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R257",
+   "form": "code",
+   "path": "preflight",
+   "reason": "LEAN_PROTECT_LEDGER_UNSUPPORTED: risk.profit_protect; 고점 추적 청산 확장·수익 보호·강세장 판정·종목별 하루 매수 횟수는 LEAN 에서 같은 수량·횟수를 보장하지 못합니다. 이 전략은 Rust 재생 엔진으로 실행하세요.",
+   "error_code": "LEAN_PROTECT_LEDGER_UNSUPPORTED",
+   "message": "수익 보호, 고점 추적 청산 확장, 강세장 판정과 종목별 하루 매수 횟수 제한은 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+   "sites": [
+    "lean:backtester/kis_backtest/core/risk_policy.py:protect_ledger_refusal"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R258",
+   "form": "code",
+   "path": "preflight",
+   "reason": "SCHEMA_VERSION_UNSUPPORTED: version='9.9'",
+   "error_code": "SCHEMA_VERSION_UNSUPPORTED",
+   "message": "지원하지 않는 전략 파일 버전입니다. 현재 버전으로 전략을 다시 저장해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:strategy_error (first pydantic message of KisStrategyFile.validate_version)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R259",
+   "form": "code",
+   "path": "preflight",
+   "reason": "KRX_TICK_DATE_UNSUPPORTED",
+   "error_code": "KRX_TICK_DATE_UNSUPPORTED",
+   "message": "지원하지 않는 과거 호가 단위 기간입니다. 시작일을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtester/engine.rs:run_with_series (bare code)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R260",
+   "form": "sentence",
+   "path": "job",
+   "reason": "005930: 국내 주식 일봉을 불러오지 못했습니다. 수집 대상 상태를 확인할 수 없습니다. 수집 대상에서 목록을 다시 확인하고, 계속 실패하면 운영자 런북에 따라 수집 서비스, 종목 마스터 읽기 상태와 저장 경로 권한을 점검해 주세요.",
+   "error_code": null,
+   "message": "005930: 국내 주식 일봉을 불러오지 못했습니다. 수집 대상 상태를 확인할 수 없습니다. 수집 대상에서 목록을 다시 확인하고, 계속 실패하면 운영자 런북에 따라 수집 서비스, 종목 마스터 읽기 상태와 저장 경로 권한을 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (수집 대상 확인 불가)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R261",
+   "form": "sentence",
+   "path": "job",
+   "reason": "005930: 국내 주식 분봉을 불러오지 못했습니다. 수집 대상의 휴지통에서 종목을 복원한 뒤 수집을 실행해 주세요.",
+   "error_code": null,
+   "message": "005930: 국내 주식 분봉을 불러오지 못했습니다. 수집 대상의 휴지통에서 종목을 복원한 뒤 수집을 실행해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (휴지통)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R262",
+   "form": "sentence",
+   "path": "job",
+   "reason": "005930: 국내 주식 일봉을 불러오지 못했습니다. 수집 대상에서 종목 상태를 확인하고 수집 대상으로 등록해 주세요.",
+   "error_code": null,
+   "message": "005930: 국내 주식 일봉을 불러오지 못했습니다. 수집 대상에서 종목 상태를 확인하고 수집 대상으로 등록해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (수집 대상 아님)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R263",
+   "form": "sentence",
+   "path": "job",
+   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집을 요청했습니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
+   "error_code": null,
+   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집을 요청했습니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (보충 수집 요청)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R264",
+   "form": "sentence",
+   "path": "job",
+   "reason": "BRK.B: 미국 주식 일봉을 불러오지 못했습니다. 캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요.",
+   "error_code": null,
+   "message": "BRK.B: 미국 주식 일봉을 불러오지 못했습니다. 캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (기본)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R265",
+   "form": "sentence",
+   "path": "job",
+   "reason": "서버가 재시작되어 백테스트가 중단되었습니다. 다시 실행해 주세요.",
+   "error_code": null,
+   "message": "서버가 재시작되어 백테스트가 중단되었습니다. 다시 실행해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/jobs.py:JobStore (restart recovery)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R266",
+   "form": "other",
+   "path": "strategy_read",
+   "reason": "while parsing a flow node\nexpected the node content, but found '<stream end>'",
+   "error_code": null,
+   "message": "전략 파일을 읽을 수 없습니다. 전략 목록을 새로고침하거나 파일 내용을 확인한 뒤 다시 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:strategy_error (yaml.YAMLError)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R267",
+   "form": "other",
+   "path": "strategy_read",
+   "reason": "1 validation error for KisStrategyFile\nmetadata\n  Field required [type=missing]",
+   "error_code": null,
+   "message": "전략 파일을 읽을 수 없습니다. 전략 목록을 새로고침하거나 파일 내용을 확인한 뒤 다시 선택해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:strategy_error (pydantic structural)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R268",
+   "form": "other",
+   "path": "strategy_read",
+   "reason": "invalid type: string \"골든크로스\", expected a sequence at line 4 column 2",
+   "error_code": null,
+   "message": "전략 파일을 읽을 수 없습니다. 전략 목록을 새로고침하거나 파일 내용을 확인한 뒤 다시 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/parser.rs:parse_yaml_str (serde)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R269",
+   "form": "other",
+   "path": "strategy_read",
+   "reason": "strategy not found: 골든크로스",
+   "error_code": null,
+   "message": "전략 파일을 읽을 수 없습니다. 전략 목록을 새로고침하거나 파일 내용을 확인한 뒤 다시 선택해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/main.rs:load_strategy_doc"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R270",
+   "form": "code",
+   "path": "strategy_read",
+   "reason": "UNKNOWN_EXECUTION_KEY: strategy.foo",
+   "error_code": "UNKNOWN_EXECUTION_KEY",
+   "message": "지원하지 않는 전략 항목이 있습니다. 전략 파일의 설정 항목을 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/parser_normalization.rs:normalize_document (via parse_yaml_str)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R271",
+   "form": "other",
+   "path": "preflight",
+   "reason": "LEAN 시작 전 거부: UNKNOWN_EXECUTION_KEY: strategy.알수없음",
+   "error_code": null,
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+   "sites": [
+    "(retired F2 form; kept as a regression row: a non-code prefix stays generic)"
+   ],
+   "manual": true
+  }
+ ]
+}

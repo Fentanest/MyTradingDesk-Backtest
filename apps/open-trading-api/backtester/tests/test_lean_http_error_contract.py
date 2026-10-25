@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -65,18 +68,32 @@ def test_lean_preflight_response_matches_rust_guidance(tmp_path, caplog, reason,
     assert response.json()["message"] == message
 
 
-def test_preflight_messages_hide_mixed_language_diagnostics():
-    from lean_backend.http_errors import PREFLIGHT_MESSAGES, preflight_error
+INVENTORY = json.loads((Path(__file__).parent / "fixtures/backtest_user_error_inventory.json").read_text(encoding="utf-8"))["rows"]
 
-    for reason in (
-        "strategy not found: 골든크로스",
-        "invalid type: string \"골든크로스\", expected a sequence at line 4 column 2",
-        "LEAN 시작 전 거부: UNKNOWN_EXECUTION_KEY: strategy.알수없음; OUTPUT_UNSUPPORTED: foo",
-    ):
-        assert preflight_error(reason) == (None, "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.")
-    for code in ("LEAN_MARKET_CONTEXT_UNSUPPORTED", "INDICATOR_UNSUPPORTED", "OUTPUT_UNSUPPORTED", "DAILY_MA_PERIOD_EXCEEDED"):
-        assert preflight_error(f"{code}: 노드 골든크로스: raw diagnostic") == (code, PREFLIGHT_MESSAGES[code])
-    assert preflight_error("전략을 다시 선택해 주세요.") == (None, "전략을 다시 선택해 주세요.")
+
+@pytest.mark.parametrize("row", INVENTORY, ids=[row["id"] for row in INVENTORY])
+def test_user_error_inventory_row(row):
+    """Every row of the error-source inventory; Rust backtest_api::response_tests reads the same rows."""
+    from lean_backend.http_errors import user_error
+
+    assert user_error(row["reason"], row["path"]) == (row["error_code"], row["message"])
+
+
+@pytest.mark.asyncio
+async def test_instrument_refusal_keeps_its_own_code(tmp_path):
+    """결함 2: load_krx_instruments 의 KRX_TICK_* 는 시장 미지원으로 감싸지지 않는다."""
+    from lean_backend.http_errors import user_error
+    from lean_backend.schemas import BacktestRunRequest
+    from lean_backend.service import LeanBacktestError
+    from lean_service_backtest_harness_support import build_backtest_service
+
+    document = (Path(__file__).resolve().parents[4] / "contracts/strategy/fixtures/F01-basic-roundtrip.kis.yaml").read_text()
+    service = build_backtest_service(tmp_path)
+    request = BacktestRunRequest(yaml_content=document, symbols=["999999"], start_date="2026-07-01",
+                                 end_date="2026-07-02", broker="kiwoom")
+    with pytest.raises(LeanBacktestError) as error:
+        await service.submit(request)
+    assert user_error(str(error.value), error.value.path)[0] == "KRX_TICK_METADATA_UNAVAILABLE"
 
 
 def test_lean_400_contract_fixture(tmp_path, caplog):
@@ -126,6 +143,13 @@ async def test_failed_jobs_use_execution_failure_guidance_and_log_reason(tmp_pat
     assert "serde" not in status["error"] and "/private" not in status["error"]
     assert "serde failure: 골든크로스 at /private/strategy.yaml" in caplog.text
     assert (await jobs.get("failed")).error == "serde failure: 골든크로스 at /private/strategy.yaml"
+
+    # 결함 1: 실행 중 원인별 한국어 안내(종목 앞머리 포함)는 작업 상태·목록에서 덮이지 않는다.
+    guidance = "005930: 국내 주식 일봉을 불러오지 못했습니다. 캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요."
+    await jobs.create(job_id="gap", strategy_name="test", symbols=request.symbols, start_date=request.start_date, end_date=request.end_date, interval="1d")
+    await jobs.update("gap", state="failed", error=guidance)
+    assert (await service.get_status("gap"))["error"] == guidance
+    assert (await service.get_status("gap"))["error_code"] is None
 
 
 def test_unreadable_collection_master_guidance_and_unreachable_lean_auth(caplog):

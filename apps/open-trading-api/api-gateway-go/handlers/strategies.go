@@ -277,7 +277,7 @@ func listStrategies(d *Deps) fiber.Handler {
 		items, err := listAll(d)
 		if err != nil {
 			log.Printf("strategy request failed: %v", err)
-			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
+			return errJSON(c, fiber.StatusInternalServerError, "전략 목록을 불러오지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 전략 저장 폴더의 읽기 권한을 확인해 주세요.")
 		}
 		cat := c.Query("category")
 		if cat != "" {
