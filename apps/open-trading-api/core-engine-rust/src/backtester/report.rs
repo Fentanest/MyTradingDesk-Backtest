@@ -152,29 +152,98 @@ pub fn compare(
 #[path = "report_pdf.rs"]
 mod pdf;
 
+// Keep PDF values aligned with backtest/page.tsx's display tables and fallbacks.
+fn interval_label(interval: &str) -> &str {
+    match interval {
+        "1d" => "일봉",
+        "1m" => "1분봉",
+        "3m" => "3분봉",
+        "5m" => "5분봉",
+        "10m" => "10분봉",
+        "15m" => "15분봉",
+        "30m" => "30분봉",
+        "60m" => "60분봉",
+        "120m" => "120분봉",
+        "240m" => "240분봉",
+        "1w" => "주봉",
+        "1mo" => "월봉",
+        "1y" => "년봉",
+        other => other,
+    }
+}
+
+fn session_label(session: &str) -> &str {
+    match session {
+        "J" => "한국거래소",
+        "NX" => "넥스트레이드",
+        "UN" => "통합",
+        "daytime" => "주간거래",
+        "premarket" => "프리마켓",
+        "regular" => "정규장",
+        "after" => "애프터마켓",
+        _ => "거래 시간대 미확인",
+    }
+}
+
+fn fill_model_label(fill_model: &str) -> &str {
+    match fill_model {
+        "candle_close" => "캔들 종가 체결",
+        "order_book" => "호가 체결",
+        _ => "체결 방식 미확인",
+    }
+}
+
+fn membership_mode_label(mode: &str) -> &str {
+    match mode {
+        "warn" => "증거 부족 경고",
+        "strict" => "미확정 실행 거부",
+        "off" => "검증 끄기",
+        other => other,
+    }
+}
+
 /// Deterministic PDF factsheet with a bundled Korean font. No wall-clock
 /// timestamp, random ID, or host font is used.
 pub fn deterministic_factsheet_pdf(result: &BacktestResult) -> Vec<u8> {
-    let lines = [
+    pdf::render(&factsheet_lines(result))
+}
+
+fn factsheet_lines(result: &BacktestResult) -> [String; 11] {
+    [
         "MyTradingDesk 백테스트 팩트시트".to_string(),
         format!("실행: {}", result.run_id),
         format!("전략: {}", result.strategy_name),
         format!(
             "기간: {} ~ {} ({})",
-            result.start_date, result.end_date, result.interval
+            result.start_date,
+            result.end_date,
+            interval_label(&result.interval)
         ),
         format!(
-            "시장·거래 시간대: {}/{}",
-            result.assumptions.market, result.assumptions.session
+            "시장·거래 시간대: {} · {}",
+            if result.assumptions.market == "us" {
+                "미국 주식"
+            } else {
+                "국내 주식"
+            },
+            session_label(&result.assumptions.session)
         ),
         format!("총 수익률: {:.2}%", result.net_profit_percent),
-        format!("최대 낙폭: {:.2}%", result.metrics.basic.max_drawdown),
+        format!(
+            "최대 낙폭: {:.2}%",
+            -result.metrics.basic.max_drawdown.abs()
+        ),
         format!("샤프 비율: {:.2}", result.metrics.risk.sharpe_ratio),
         format!("체결 거래: {}", result.trades_count),
-        format!("체결 방식: {}", result.assumptions.fill_model),
-        format!("거래 당시 상장 여부 확인: {}", result.membership_mode),
-    ];
-    pdf::render(&lines)
+        format!(
+            "체결 방식: {}",
+            fill_model_label(&result.assumptions.fill_model)
+        ),
+        format!(
+            "거래 당시 상장 여부 확인: {}",
+            membership_mode_label(&result.membership_mode)
+        ),
+    ]
 }
 
 pub fn load_benchmark_curve(
@@ -245,6 +314,103 @@ pub fn load_benchmark_curve(
 #[cfg(test)]
 mod n13_tests {
     use super::*;
+
+    #[test]
+    fn factsheet_values_match_screen_labels() {
+        for (value, label) in [
+            ("1d", "일봉"),
+            ("1m", "1분봉"),
+            ("3m", "3분봉"),
+            ("5m", "5분봉"),
+            ("10m", "10분봉"),
+            ("15m", "15분봉"),
+            ("30m", "30분봉"),
+            ("60m", "60분봉"),
+            ("120m", "120분봉"),
+            ("240m", "240분봉"),
+            ("1w", "주봉"),
+            ("1mo", "월봉"),
+            ("1y", "년봉"),
+            ("unknown", "unknown"),
+        ] {
+            assert_eq!(interval_label(value), label);
+        }
+        for (value, label) in [
+            ("J", "한국거래소"),
+            ("NX", "넥스트레이드"),
+            ("UN", "통합"),
+            ("daytime", "주간거래"),
+            ("premarket", "프리마켓"),
+            ("regular", "정규장"),
+            ("after", "애프터마켓"),
+            ("unknown", "거래 시간대 미확인"),
+        ] {
+            assert_eq!(session_label(value), label);
+        }
+        for (value, label) in [
+            ("candle_close", "캔들 종가 체결"),
+            ("order_book", "호가 체결"),
+            ("unknown", "체결 방식 미확인"),
+        ] {
+            assert_eq!(fill_model_label(value), label);
+        }
+        for (value, label) in [
+            ("warn", "증거 부족 경고"),
+            ("strict", "미확정 실행 거부"),
+            ("off", "검증 끄기"),
+            ("unknown", "unknown"),
+        ] {
+            assert_eq!(membership_mode_label(value), label);
+        }
+
+        let req = super::super::RunRequest {
+            start_date: "2024-01-01".into(),
+            end_date: "2024-01-02".into(),
+            interval: "1d".into(),
+            ..Default::default()
+        };
+        let mut result =
+            super::super::run(&req, &Default::default(), None, None, None, None).unwrap();
+        result.assumptions.market = "kr".into();
+        result.assumptions.session = "J".into();
+        result.assumptions.fill_model = "candle_close".into();
+        result.membership_mode = "warn".into();
+        result.metrics.basic.max_drawdown = 12.5;
+        let lines = factsheet_lines(&result);
+        assert_eq!(lines[3], "기간: 2024-01-01 ~ 2024-01-02 (일봉)");
+        assert_eq!(lines[4], "시장·거래 시간대: 국내 주식 · 한국거래소");
+        assert_eq!(lines[6], "최대 낙폭: -12.50%");
+        assert_eq!(lines[9], "체결 방식: 캔들 종가 체결");
+        assert_eq!(lines[10], "거래 당시 상장 여부 확인: 증거 부족 경고");
+        // Optional evidence export, using exactly the asserted factsheet input.
+        if let Some(dir) = std::env::var_os("QA_B_PDF_ARTIFACT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(
+                dir.join("factsheet.pdf"),
+                deterministic_factsheet_pdf(&result),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("factsheet-input.json"),
+                serde_json::to_vec_pretty(&result).unwrap(),
+            )
+            .unwrap();
+        }
+        result.metrics.basic.max_drawdown = -12.5;
+        result.assumptions.market = "us".into();
+        result.assumptions.session = "regular".into();
+        assert_eq!(factsheet_lines(&result)[6], "최대 낙폭: -12.50%");
+        assert_eq!(
+            factsheet_lines(&result)[4],
+            "시장·거래 시간대: 미국 주식 · 정규장"
+        );
+        result.assumptions.market = "unknown".into();
+        result.assumptions.session = "unknown".into();
+        assert_eq!(
+            factsheet_lines(&result)[4],
+            "시장·거래 시간대: 국내 주식 · 거래 시간대 미확인"
+        );
+    }
 
     #[test]
     fn n13_f3_report_curve_rejects_invalid_day_and_conflict() {
