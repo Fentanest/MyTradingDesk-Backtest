@@ -29,12 +29,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHECKPOINT_CAP: usize = 8 << 20;
-const MANIFEST_CAP: usize = 16 << 20;
+#[path = "ingestion_checkpoint.rs"]
+pub(crate) mod checkpoint;
+const CHECKPOINT_CAP: usize = checkpoint::READ_CAP;
+pub(crate) const MANIFEST_CAP: usize = checkpoint::MANIFEST_CAP;
 const ROW_CAP: usize = 100_000;
 const SUMMARY_CAP: usize = 256 << 10;
 const PAGE_CAP: usize = 1 << 20;
-const CACHE_CAP: usize = 64 << 20;
+// Shared by observation and expected-coordinate snapshots, including readers
+// holding an old Arc. Three measured generations (~28 MiB each) plus current
+// projections must fit; 256 MiB remains a hard retained-payload limit, not RSS.
+const CACHE_CAP: usize = 256 << 20;
+// Release cold-read measurements are recorded in QA-B-FIX-A-F1. Parsing stays
+// singleflight per reader; timeout does not release a still-running worker.
+pub(crate) const PROJECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH: Duration = Duration::from_secs(5);
 const RETENTION: Duration = Duration::from_secs(60);
 static RETAINED: AtomicUsize = AtomicUsize::new(0);
@@ -83,6 +91,10 @@ const ERRORS: &[&str] = &[
     "supply_unavailable",
     "label_unverified",
     "target_removed",
+    "storage_pending",
+    "requires_rebase",
+    "period_reset_receiving",
+    "calendar_projection_unavailable_before_prepare",
 ];
 #[cfg(test)]
 static READS: std::sync::LazyLock<Mutex<BTreeMap<std::path::PathBuf, usize>>> =
@@ -411,6 +423,9 @@ fn read_file(path: &Path, cap: usize) -> Result<Vec<u8>> {
             Failure("io_error", "checkpoint_io_error")
         }
     })?;
+    if file.metadata().map_err(|_| Failure("io_error", "checkpoint_io_error"))?.len() > cap as u64 {
+        return Err(Failure("too_large", "too_large"));
+    }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(cap as u64 + 1)
@@ -684,16 +699,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         "_us_update.json"
     });
-    let bytes = read_file(
-        &path,
-        if kr {
-            crate::candle_store::UPDATE_CHECKPOINT_READ_CAP
-        } else {
-            CHECKPOINT_CAP
-        },
-    )?;
-    let raw: Value =
-        serde_json::from_slice(&bytes).map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
+    let (raw, generation) = checkpoint::read(&path, CHECKPOINT_CAP)?;
     required(
         &raw,
         &[
@@ -835,7 +841,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
             if task_count as u64 != total {
                 return Err(invalid());
             }
-            if manifests.len() >= 2 {
+            if manifests.len() >= OWNERS.len() - 1 {
                 manifests.pop_front();
             }
             manifests.push_back(Manifest {
@@ -977,7 +983,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         Value::Null
     };
-    Block::new(summary, rows, format!("{owner}-{}", hash(&bytes)))
+    Block::new(summary, rows, format!("{owner}-{generation}"))
 }
 
 struct Cached {
@@ -1053,7 +1059,7 @@ impl Default for ProjectionCache {
             #[cfg(test)]
             worker_gate: WorkerGate::default(),
             #[cfg(test)]
-            deadline_ms: AtomicUsize::new(2000),
+            deadline_ms: AtomicUsize::new(PROJECTION_TIMEOUT.as_millis() as usize),
             #[cfg(test)]
             workers_started: AtomicUsize::new(0),
         }
@@ -1095,12 +1101,15 @@ impl ProjectionCache {
                 // is released during I/O so cached pages remain serviceable.
                 let mut manifests = {
                     let mut cache = this.state.lock().unwrap();
+                    // Reclaim expired cursor generations before reserving the next snapshot.
+                    cache.snapshots.retain(|block| block.retained());
                     std::mem::take(&mut cache.manifests)
                 };
                 let blocks = [
                     ectl(&engine.candle_ingestion),
                     campaign(&engine.data_root, OWNERS[1], &mut manifests),
                     campaign(&engine.data_root, OWNERS[2], &mut manifests),
+                    campaign(&engine.data_root, OWNERS[3], &mut manifests),
                 ];
                 let mut cache = this.state.lock().unwrap();
                 cache.snapshots.retain(|b| b.retained());
@@ -1108,7 +1117,7 @@ impl ProjectionCache {
                     match result {
                         Ok(block) => {
                             if let Some(old) = cache.current.remove(owner).and_then(|c| c.block) {
-                                if old.retained() {
+                                if old.retained() && old.acquired.lock().unwrap().is_some() {
                                     cache.snapshots.push_back(old);
                                 }
                             }
@@ -1142,7 +1151,7 @@ impl ProjectionCache {
             return Ok(());
         }
         #[cfg(not(test))]
-        let deadline = Duration::from_secs(2);
+        let deadline = PROJECTION_TIMEOUT;
         #[cfg(test)]
         let deadline = Duration::from_millis(self.deadline_ms.load(Ordering::SeqCst) as u64);
         tokio::time::timeout(deadline, notified)
@@ -1429,7 +1438,7 @@ impl ProjectionCache {
         let block = {
             let mut cache = self.state.lock().unwrap();
             cache.snapshots.retain(|b| b.retained());
-            if let Some(id) = id {
+            let block = if let Some(id) = id {
                 cache
                     .current
                     .get(query.owner.as_str())
@@ -1451,13 +1460,12 @@ impl ProjectionCache {
                         .failure
                         .unwrap_or(Failure("unavailable", "projection_unavailable")),
                 )?
-            }
+            };
+            // Pin the cursor generation while holding the same state lock as
+            // refresh eviction. A reader must not lose its lease in between.
+            block.acquired.lock().unwrap().get_or_insert_with(Instant::now);
+            block
         };
-        block
-            .acquired
-            .lock()
-            .unwrap()
-            .get_or_insert_with(Instant::now);
         if let Some((bytes, signature)) = encoded {
             use hmac::{Hmac, Mac};
             let key = CURSOR_KEY
@@ -1581,6 +1589,19 @@ mod n7s9 {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn checkpoint_budget_rejects_sparse_oversize_in_both_readers() {
+        assert_eq!(CHECKPOINT_CAP, checkpoint::READ_CAP);
+        let root = Root::new();
+        let path = root.0.join("candle-store/_update.json");
+        File::create(&path).unwrap().set_len(CHECKPOINT_CAP as u64 + 1).unwrap();
+        let error = checkpoint::read(&path, CHECKPOINT_CAP).err().unwrap();
+        assert_eq!((error.0, error.1), ("too_large", "too_large"));
+        let error = campaign(root.str(), "kr_incremental", &mut VecDeque::new()).err().unwrap();
+        assert_eq!((error.0, error.1), ("too_large", "too_large"));
+        crate::ingestion_coordinates::test_checkpoint_budget(root.str(), checkpoint::READ_CAP);
+    }
+
     fn fixture(root: &Root, kr: bool) -> Value {
         let manifest = if kr {
             json!([{"venue":"krx","code":"a","period":"D","key":"krx:a:D"},{"venue":"krx","code":"b","period":"D","key":"krx:b:D"}])
@@ -1736,15 +1757,44 @@ mod n7s9 {
         assert!(campaign(root.str(), OWNERS[1], &mut manifests).is_err());
     }
     #[test]
-    fn mk2_large_kr_checkpoint_keeps_reader_available_and_us_limit_unchanged() {
+    fn large_native_checkpoints_are_readable_for_both_markets() {
         let root = Root::new();
-        let v = fixture(&root, true);
-        let mut bytes = serde_json::to_vec(&v).unwrap();
-        bytes.resize(CHECKPOINT_CAP + 1024, b' ');
-        std::fs::write(root.0.join("candle-store/_update.json"), &bytes).unwrap();
-        assert!(campaign(root.str(), OWNERS[1], &mut VecDeque::new()).is_ok());
-        std::fs::write(root.0.join("candle-store/_us_update.json"), bytes).unwrap();
-        assert!(campaign(root.str(), OWNERS[2], &mut VecDeque::new()).is_err());
+        for kr in [true, false] {
+            let mut value = fixture(&root, kr);
+            if !kr { value["unresolved_count"] = json!(0); }
+            let mut bytes = serde_json::to_vec(&value).unwrap();
+            bytes.resize((8 << 20) + 1024, b' ');
+            let path = root.0.join("candle-store").join(if kr { "_update.json" } else { "_us_update.json" });
+            std::fs::write(&path, bytes).unwrap();
+            assert!(campaign(root.str(), if kr { OWNERS[1] } else { OWNERS[2] }, &mut VecDeque::new()).is_ok());
+            File::create(&path).unwrap().set_len(CHECKPOINT_CAP as u64 + 1).unwrap();
+            assert_eq!(read_file(&path, CHECKPOINT_CAP).unwrap_err().0, "too_large");
+        }
+    }
+
+    #[tokio::test]
+    async fn period_owner_is_refreshed_and_unread_generations_do_not_accumulate() {
+        let root = Root::new();
+        let mut value = fixture(&root, false);
+        value["unresolved_count"] = json!(0);
+        std::fs::write(root.0.join("candle-store/_us_period_update.json"), value.to_string()).unwrap();
+        let engine = engine(&root);
+        let cache = engine.candle_ingestion.observations.clone();
+        cache.ensure(engine.clone()).await.unwrap();
+        assert_eq!(cache.summary().unwrap()["ingestion_observability"][OWNERS[3]]["availability"], "available");
+        for _ in 0..3 {
+            cache.state.lock().unwrap().refreshed = None;
+            cache.ensure(engine.clone()).await.unwrap();
+            // Warm ensure returns immediately; wait for the refresh permit itself.
+            let permit = cache.refresh.lock().await;
+            drop(permit);
+        }
+        assert!(cache.state.lock().unwrap().snapshots.is_empty());
+        let first = cache.page(PageQuery::parse(None, false).unwrap()).unwrap();
+        cache.state.lock().unwrap().refreshed = None;
+        cache.ensure(engine.clone()).await.unwrap();
+        drop(cache.refresh.lock().await);
+        assert!(cache.state.lock().unwrap().snapshots.iter().any(|block| block.id == first["snapshot_id"]));
     }
 
     #[test]
@@ -2231,7 +2281,7 @@ mod n7s9 {
             .iter()
             .filter(|(path, _)| path.starts_with(&root.0))
             .collect();
-        assert_eq!(counts.len(), 2);
+        assert_eq!(counts.len(), OWNERS.len() - 1);
         assert!(counts.iter().all(|(_, count)| **count == 1));
         println!("n7s9 repeated GET file_reads={counts:?} singleton_workers=1");
     }
@@ -2299,6 +2349,83 @@ mod n7s9 {
         );
     }
     #[test]
+    fn collector_sized_files_and_three_retained_generations() {
+        let root = Root::new();
+        let count = 13_347;
+        let mut checkpoint = fixture(&root, true);
+        let mut coordinates = serde_json::Map::new();
+        let tasks: Vec<_> = (0..count).map(|i| {
+            let symbol = format!("{i:06}");
+            let period = if i + 1 == count { "Y" } else { "D" };
+            let bucket = if period == "Y" { "2025" } else { "2026-09-04" };
+            let mut state = row(&symbol, true);
+            state["campaign_id"] = json!("campaign-current");
+            state["timeframe"] = json!(period);
+            state["bucket_id"] = json!(bucket);
+            state["last_error_class"] = json!(ERRORS[i % ERRORS.len()]);
+            coordinates.insert(format!("campaign-current:equity:kr:krx:{symbol}:{period}:{bucket}"), state);
+            let mut task = json!({"venue":"krx","code":symbol,"period":period,"key":format!("krx:{symbol}:{period}")});
+            if period == "Y" {
+                task["catch_up"] = json!({"start":"2025-01-01","end":"2025-12-31","allowed":["2025"],"missing":["2025"]});
+            }
+            task
+        }).collect();
+        let mut manifest = serde_json::to_vec(&tasks).unwrap();
+        // Largest reported frozen manifest (US W/M/Y); the checkpoint covers
+        // the newer 28.3 MB domestic copy as well as the reported 26.5 MB file.
+        manifest.resize(29_191_950, b' ');
+        let reference = hash(&manifest);
+        std::fs::write(root.0.join("candle-store/update-campaigns").join(format!("{reference}.json")), &manifest).unwrap();
+        checkpoint["frozen_work_ref"] = json!(reference);
+        checkpoint["denominator"]["coordinates_hash"] = json!(reference);
+        checkpoint["denominator"]["coordinates_count"] = json!(count);
+        checkpoint["total"] = json!(count);
+        checkpoint["unresolved_count"] = json!(count);
+        checkpoint["coordinates"] = Value::Object(coordinates);
+        let mut bytes = serde_json::to_vec(&checkpoint).unwrap();
+        assert!(bytes.len() < 28_251_555);
+        bytes.resize(28_251_555, b' ');
+        std::fs::write(root.0.join("candle-store/_update.json"), &bytes).unwrap();
+        drop((checkpoint, bytes, manifest, tasks));
+        let started = Instant::now();
+        let mut manifests = VecDeque::new();
+        let generations: Vec<_> = (0..4).map(|_| campaign(root.str(), OWNERS[1], &mut manifests).unwrap()).collect();
+        for block in &generations {
+            assert_eq!(block.rows.len(), count);
+            assert_eq!(block.summary(None)["availability"], "available");
+        }
+        let retained: usize = generations.iter().map(|b| b._charge.0).sum();
+        assert!(retained > 64 << 20);
+        assert!(retained < CACHE_CAP);
+        let descriptors = crate::ingestion_coordinates::test_current_retry_descriptors(root.str(), OWNERS[1]).unwrap();
+        assert_eq!(descriptors.len(), count);
+        let yearly = descriptors.iter().find(|row| row.timeframe == "Y").unwrap();
+        assert_eq!(yearly.bucket_id, "2025");
+        assert_eq!(yearly.target_date, "2026-09-04"); // Retry window stays campaign-owned.
+        println!("collector_sized checkpoint_bytes=28251555 manifest_bytes=29191950 rows={count} generations=4 retained_bytes={retained} observation_plus_members_ms={}", started.elapsed().as_millis());
+    }
+
+    #[test]
+    #[ignore = "release measurement of an explicitly supplied read-only copy"]
+    fn copied_campaign_release_cost() {
+        let root = std::env::var("QA_B_COPIED_ROOT").expect("copied fixture root required");
+        let root = std::fs::canonicalize(root).unwrap();
+        assert!(root.components().any(|part| part.as_os_str() == ".sol-logs"));
+        let mut manifests = VecDeque::new();
+        let mut blocks = Vec::new();
+        for owner in &OWNERS[1..] {
+            let started = Instant::now();
+            let block = campaign(root.to_str().unwrap(), owner, &mut manifests).unwrap();
+            println!("copied owner={owner} observation_ms={} rows={} retained_bytes={}", started.elapsed().as_millis(), block.rows.len(), block._charge.0);
+            let started = Instant::now();
+            let descriptors = crate::ingestion_coordinates::test_current_retry_descriptors(root.to_str().unwrap(), owner).unwrap();
+            println!("copied owner={owner} expected_members_ms={} reported_members={}", started.elapsed().as_millis(), descriptors.len());
+            blocks.push(block);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "multi-GiB cap fixture; explicitly run in release")]
     fn maximum_checkpoint_manifest_projection_cost() {
         let root = Root::new();
         let mut v = fixture(&root, true);
@@ -2328,6 +2455,7 @@ mod n7s9 {
         assert!(block.summary.len() < SUMMARY_CAP);
     }
     #[test]
+    #[cfg_attr(debug_assertions, ignore = "multi-GiB cap fixture; explicitly run in release")]
     fn combined_maximum_input_projection_cost() {
         let root = Root::new();
         for kr in [true, false] {
@@ -2346,8 +2474,19 @@ mod n7s9 {
                 value["unresolved_count"] = json!(0);
                 std::fs::read(original).unwrap()
             };
+            if !kr {
+                let mut parsed: Value = serde_json::from_slice(&manifest).unwrap();
+                // The observation-only fixture above uses legacy D:date labels.
+                // Expected membership requires the native collector's date label.
+                for leg in parsed[1].as_array_mut().unwrap() {
+                    leg["bucket_id"] = leg["target_date"].clone();
+                }
+                value["denominator"]["coordinates_hash"] = json!(hash(&serde_json::to_vec(&parsed[1]).unwrap()));
+                manifest = serde_json::to_vec(&parsed).unwrap();
+            }
             manifest.resize(MANIFEST_CAP, b' ');
             let reference = hash(&manifest);
+            if kr { value["denominator"]["coordinates_hash"] = json!(reference); }
             value["frozen_work_ref"] = json!(reference);
             std::fs::write(
                 root.0
@@ -2368,6 +2507,7 @@ mod n7s9 {
             )
             .unwrap();
         }
+        std::fs::copy(root.0.join("candle-store/_us_update.json"), root.0.join("candle-store/_us_period_update.json")).unwrap();
         let service = CandleIngestionService::open(root.str()).unwrap();
         let mut manifests = VecDeque::new();
         let started = Instant::now();
@@ -2375,7 +2515,13 @@ mod n7s9 {
             ectl(&service).unwrap(),
             campaign(root.str(), OWNERS[1], &mut manifests).unwrap(),
             campaign(root.str(), OWNERS[2], &mut manifests).unwrap(),
+            campaign(root.str(), OWNERS[3], &mut manifests).unwrap(),
         ];
+        for owner in &OWNERS[1..] {
+            crate::ingestion_coordinates::test_current_retry_descriptors(root.str(), owner)
+                .unwrap_or_else(|error| panic!("{owner}: {error:?}"));
+        }
+        assert!(blocks.iter().map(|b| b._charge.0).sum::<usize>() < CACHE_CAP);
         println!("n7s9 combined_max_input cold_ms={} checkpoint_bytes_each={} manifest_bytes_each={} kr_tasks={} us_tasks=2 ectl_requests=0 retained_bytes={}",started.elapsed().as_millis(),CHECKPOINT_CAP,MANIFEST_CAP,ROW_CAP,blocks.iter().map(|b|b._charge.0).sum::<usize>());
         // The coordinator records this whole-worker measurement separately;
         // parallel correctness tests must not enforce a CPU scheduling target.

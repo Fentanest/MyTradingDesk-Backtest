@@ -52,10 +52,10 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
           );
         })}
         <div className="ds-backtester-sidebar-note">
-          <span className="ds-eyebrow">EXECUTION ENGINE</span>
-          <strong>QuantConnect LEAN</strong>
+          <span className="ds-eyebrow">실행 방식</span>
+          <strong>시장·전략별 엔진</strong>
           <span>
-            전략 형식에 따라 Rust 그래프 런타임으로 명시 라우팅됩니다.
+            시장·거래 시간대·전략에 맞는 엔진으로 실행합니다.
           </span>
         </div>
       </aside>
@@ -67,7 +67,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <strong>MTD Backtest</strong>
           </div>
           <span className="ds-topbar-title">{targetsPage ? "수집 대상" : candlePage ? "캔들 관리" : "백테스트 워크벤치"}</span>
-          <span className="ds-badge ds-badge--muted">{targetsPage || candlePage ? "CANDLE STORE" : "LEAN"}</span>
+          <span className="ds-badge ds-badge--muted">{targetsPage || candlePage ? "캔들 데이터" : "백테스트"}</span>
           <div className="ds-topbar-spacer" />
           <button
             className="ds-icon-btn"

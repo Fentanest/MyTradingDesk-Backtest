@@ -13,7 +13,7 @@ import {
   ReferenceLine,
   ReferenceDot,
 } from "recharts";
-import { cn, formatCurrency, formatPercent } from "@/lib/utils";
+import { cn, formatCurrency as compactCurrency, formatPercent } from "@/lib/utils";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -73,10 +73,12 @@ interface EquityChartProps {
   initialCapital: number;
   yAxisDomain: [number, number];
   symbolSeries?: SymbolCurveSeries[];
+  currency?: "KRW" | "USD";
 }
 
 /** Format axis values in Korean units (억/만) */
-function formatAxisValue(v: number): string {
+function formatAxisValue(v: number, currency: "KRW" | "USD"): string {
+  if (currency === "USD") return `$${new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(v)}`;
   if (v >= 100_000_000) return `${(v / 100_000_000).toFixed(1)}억`;
   return `${Math.round(v / 10_000).toLocaleString()}만`;
 }
@@ -103,7 +105,9 @@ function EquityTooltipInner({
   payload,
   tradeMarkers,
   symbolSeries,
+  currency,
 }: {
+  currency: "KRW" | "USD";
   active?: boolean;
   payload?: readonly any[];
   tradeMarkers: TradeMarker[];
@@ -111,6 +115,7 @@ function EquityTooltipInner({
 }) {
   if (!active || !payload?.length) return null;
 
+  const formatCurrency = (value: number) => currency === "USD" ? `${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD` : `${compactCurrency(value)}원`;
   const data = payload[0].payload as ChartDataPoint;
   const trades = tradeMarkers.filter((t) => t.date === data.date);
   const excessReturn =
@@ -321,6 +326,7 @@ export function EquityChart({
   initialCapital,
   yAxisDomain,
   symbolSeries = [],
+  currency = "KRW",
 }: EquityChartProps) {
   const hasBenchmark = useMemo(
     () => chartData.some((d) => d.benchmark !== null),
@@ -358,18 +364,19 @@ export function EquityChart({
     (props: any) => (
       <EquityTooltipInner
         {...props}
+        currency={currency}
         tradeMarkers={tradeMarkers}
         symbolSeries={symbolSeries}
       />
     ),
-    [symbolSeries, tradeMarkers],
+    [symbolSeries, tradeMarkers, currency],
   );
 
   return (
     <div className="ds-card ds-backtest-equity-card">
       <div className="ds-backtest-chart-head">
         <div>
-          <div className="ds-eyebrow">EQUITY CURVE</div>
+          <div className="ds-eyebrow">자산 변화</div>
           <h3 className="ds-prose-title">자산 추이</h3>
         </div>
         <ChartLegend
@@ -381,7 +388,7 @@ export function EquityChart({
 
       {/* Main equity chart */}
       <div className="ds-backtest-equity-chart">
-        <ResponsiveContainer width="100%" height="100%">
+        <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 320, height: 240 }}>
           <AreaChart
             data={chartData}
             margin={{ top: 10, right: 10, left: 0, bottom: 0 }}
@@ -421,7 +428,7 @@ export function EquityChart({
             />
             <YAxis
               tick={{ fontSize: 10 }}
-              tickFormatter={formatAxisValue}
+              tickFormatter={(value: number) => formatAxisValue(value, currency)}
               domain={yAxisDomain}
               width={70}
             />
@@ -522,10 +529,10 @@ export function EquityChart({
       {chartData.some((d) => d.drawdown < 0) && (
         <>
           <div className="ds-backtest-drawdown-head">
-            <h4 className="ds-eyebrow">DRAWDOWN</h4>
+            <h4 className="ds-eyebrow">최대 낙폭</h4>
           </div>
           <div className="ds-backtest-drawdown-chart">
-            <ResponsiveContainer width="100%" height="100%">
+            <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 320, height: 240 }}>
               <AreaChart
                 data={chartData}
                 margin={{ top: 0, right: 10, left: 0, bottom: 0 }}

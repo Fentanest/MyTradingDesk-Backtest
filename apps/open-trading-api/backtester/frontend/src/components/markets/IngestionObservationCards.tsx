@@ -2,7 +2,7 @@
  * A percentage, terminal request, failed poll, or stale checkpoint cannot
  * certify coverage. Local expiry uses monotonic time and performs no I/O. */
 import { useEffect, useState } from "react";
-import { OBSERVATION_OWNERS, observationPresentation, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
+import { coordinateStateLabel, OBSERVATION_OWNERS, observationPresentation, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
 
 export function IngestionObservationCards({ observations, freshness }: { observations: ObservationView | null; freshness: ObservationFreshness }) {
   const [clockMs, setClockMs] = useState(() => performance.now());
@@ -26,20 +26,21 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     document.addEventListener("visibilitychange", refresh);
     return () => { if (timer !== undefined) window.clearTimeout(timer); document.removeEventListener("visibilitychange", refresh); };
   }, [observations, freshness, clockMs, nowMs]);
-  const labels = { ectl: "요청 처리 이력", kr_incremental: "국장 증분 캠페인", us_incremental: "미장 증분 캠페인", us_period_incremental: "미장 주·월·년봉" };
-  return <section aria-label="적재 관측" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12, marginTop: 14 }}>
+  const labels = { ectl: "요청 처리 이력", kr_incremental: "국내 주식 수집", us_incremental: "미국 주식 수집", us_period_incremental: "미국 주식 주·월·년봉" };
+  return <section aria-label="시세 데이터 수집 상태" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12, marginTop: 14 }}>
     {OBSERVATION_OWNERS.map(owner => {
       const block = observations?.[owner] ?? { status: "unavailable" as const };
       const view = observationPresentation(block, freshness, nowMs);
-      return <article className="ds-card" key={owner} style={{ padding: 16 }}>
+      return <article className="ds-card" key={owner} style={{ padding: 16, minWidth: 0, overflowWrap: "anywhere" }}>
         <h3 style={{ marginTop: 0 }}>{labels[owner]}</h3>
         <span className={`ds-badge ${view.complete ? "ds-positive" : "ds-badge--muted"}`} data-coverage-complete={view.complete}>{view.label}</span>
         <p>요청·작업 처리율 {view.processing}</p>
         {block.status !== "ok" && block.legacyDiagnostics ? <p className="ds-muted">{block.legacyDiagnostics}</p> : null}
-        {owner !== "ectl" ? <p>이 캠페인이 기록한 완전성 {view.coverage} · 목표 거래일 {view.target}</p> : <p className="ds-muted">처리 종결은 데이터 완전성의 증명이 아닙니다.</p>}
+        {owner !== "ectl" ? <p>수집 기록상 확보율 {view.coverage} · 목표 거래일 {view.target}</p> : <p className="ds-muted">요청이 끝나도 누락된 데이터가 있을 수 있습니다.</p>}
         {block.status === "ok" ? <>
           <p className="ds-muted">원본 갱신 {block.value.source_updated_at ?? "기록 없음"}</p>
-          <p className="ds-muted">{block.value.reason ?? "현재 저장 파일 검증은 수행하지 않았습니다."}</p>
+          {block.value.degraded_reason ? <p className="ds-muted">갱신 지연 원인: {coordinateStateLabel(block.value.degraded_reason)}</p> : null}
+          <p className="ds-muted">{block.value.reason ? coordinateStateLabel(block.value.reason) : "현재 저장 파일의 누락 여부는 별도 확인이 필요합니다."}</p>
         </> : null}
       </article>;
     })}

@@ -30,8 +30,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHECKPOINT_CAP: usize = 8 << 20;
-const MANIFEST_CAP: usize = 16 << 20;
+const CHECKPOINT_CAP: usize = crate::ingestion_observability::checkpoint::READ_CAP;
+const MANIFEST_CAP: usize = crate::ingestion_observability::MANIFEST_CAP;
 const PAGE_CAP: usize = 1 << 20;
 const ROW_CAP: usize = 100_000;
 const EVIDENCE_FILE_CAP: u64 = 8 << 20;
@@ -81,6 +81,9 @@ fn read_bounded(path: &Path, cap: usize, absent: &'static str) -> Result<Vec<u8>
             Failure("io_error", "checkpoint_io_error")
         }
     })?;
+    if file.metadata().map_err(|_| Failure("io_error", "checkpoint_io_error"))?.len() > cap as u64 {
+        return Err(Failure("too_large", "too_large"));
+    }
     let mut bytes = Vec::new();
     file.by_ref()
         .take(cap as u64 + 1)
@@ -217,14 +220,21 @@ struct KrTask {
     code: String,
     period: String,
     key: String,
+    #[serde(default)]
+    catch_up: Option<KrCatchUp>,
+}
+
+#[derive(Deserialize)]
+struct KrCatchUp {
+    // CAL-0h freezes the last closed bucket in catch_up.end. Other plan fields
+    // describe collection work and are not needed to identify this coordinate.
+    end: String,
 }
 
 #[derive(Deserialize)]
 struct UsSymbol {
     symbol: String,
     exchange: String,
-    #[serde(flatten)]
-    _extra: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -233,8 +243,6 @@ struct UsLeg {
     period: String,
     target_date: String,
     bucket_id: String,
-    #[serde(flatten)]
-    _extra: BTreeMap<String, Value>,
 }
 
 fn reported_map(owner: &str, checkpoint: &Value) -> Result<BTreeMap<String, Value>> {
@@ -290,17 +298,8 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
     } else {
         "_us_update.json"
     });
-    let checkpoint_bytes = read_bounded(
-        &checkpoint_path,
-        if kr {
-            crate::candle_store::UPDATE_CHECKPOINT_READ_CAP
-        } else {
-            CHECKPOINT_CAP
-        },
-        "checkpoint_absent",
-    )?;
-    let checkpoint: Value = serde_json::from_slice(&checkpoint_bytes)
-        .map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
+    let (checkpoint, _) = crate::ingestion_observability::checkpoint::read(&checkpoint_path, CHECKPOINT_CAP)
+        .map_err(|error| Failure(error.0, error.1))?;
     let campaign = required_string(&checkpoint, "campaign_id")?.to_string();
     let target = normalize_date(required_string(&checkpoint, "target_date")?)?;
     let reference = required_string(&checkpoint, "frozen_work_ref")?.to_ascii_lowercase();
@@ -385,7 +384,9 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
                 return Err(Failure("invalid", "invalid_source"));
             }
             let task_target =
-                if task.period == "D" || crate::candle_store::minute_ncnt(&task.period).is_some() {
+                if let Some(plan) = &task.catch_up {
+                    &plan.end
+                } else if task.period == "D" || crate::candle_store::minute_ncnt(&task.period).is_some() {
                     kr_daily_targets.get(&task.venue).unwrap_or(&target)
                 } else {
                     &target
@@ -426,7 +427,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
             });
         }
     } else {
-        let (_plan, legs_raw): (Box<RawValue>, Box<RawValue>) =
+        let (_plan, legs_raw): (serde::de::IgnoredAny, &RawValue) =
             serde_json::from_slice(&manifest_bytes)
                 .map_err(|_| Failure("invalid", "invalid_source"))?;
         if sha(legs_raw.get().as_bytes()) != coordinates_hash {
@@ -479,7 +480,8 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
             });
         }
     }
-    members.sort_by_key(Member::sort_key);
+    // Materialized rows are sorted once below. Sorting members too recreated
+    // nine joined identity strings per comparison on full-market manifests.
     let mut identity = BTreeMap::<String, Option<String>>::new();
     for member in &members {
         let id = member.coordinate_id();
@@ -1558,7 +1560,7 @@ impl ExpectedCoordinateCache {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let Ok(permit) = self.build.clone().try_lock_owned() else {
-            return match tokio::time::timeout(Duration::from_secs(2), notified).await {
+            return match tokio::time::timeout(crate::ingestion_observability::PROJECTION_TIMEOUT, notified).await {
                 Ok(_) => self
                     .find(&scope, None, true)
                     .ok_or(Failure("unavailable", "projection_busy")),
@@ -1584,7 +1586,7 @@ impl ExpectedCoordinateCache {
             this.notify.notify_waiters();
             result
         });
-        match tokio::time::timeout(Duration::from_secs(2), task).await {
+        match tokio::time::timeout(crate::ingestion_observability::PROJECTION_TIMEOUT, task).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Failure("unavailable", "projection_unavailable")),
             Err(_) => Err(Failure("unavailable", "projection_timeout")),
@@ -1873,6 +1875,13 @@ pub(crate) fn test_current_retry_descriptors(
         .iter()
         .filter_map(|member| reported_fields(member).1)
         .collect())
+}
+
+#[cfg(test)]
+pub(crate) fn test_checkpoint_budget(root: &str, expected_cap: usize) {
+    assert_eq!(CHECKPOINT_CAP, expected_cap);
+    let error = load_members(root, "kr_incremental").err().unwrap();
+    assert_eq!((error.0, error.1), ("too_large", "too_large"));
 }
 
 #[cfg(test)]

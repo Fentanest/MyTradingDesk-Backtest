@@ -5,7 +5,8 @@ import fs from "node:fs";
 import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
-import { coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
+import { ApiError } from "./client";
+import { observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
 const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
@@ -52,8 +53,21 @@ test("N7S9 decoder to shared component suppresses completion for stale, blocked 
   }
   const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decodeIngestionObservability(envelope()), freshness: { receivedAtMs: performance.now(), readFailed: false } }));
   assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 1);
-  assert.match(html, /이 캠페인이 기록한 완전성/);
+  assert.match(html, /수집 기록상 확보율/);
   assert.match(html, /2026-09-04/);
+});
+
+test("retained observations show a Korean degradation reason without claiming completion", () => {
+  for (const [reason, label] of [["too_large", "조회 범위 초과"], ["unknown_degradation", "상태 미확인"]]) {
+    const decoded = decodeIngestionObservability(envelope(block({ degraded_reason: reason, projection_stale: true })));
+    const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decoded, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
+    assert.ok(html.includes(`갱신 지연 원인: ${label}`));
+    assert.match(html, /관측 갱신 지연/);
+    assert.match(html, /100\.0%/);
+    assert.match(html, /2026-09-04T01:00:00Z/);
+    assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 0);
+    assert.ok(!html.includes(reason));
+  }
 });
 
 test("N7S9 detail decoder rejects missing durable accounting and unknown states", () => {
@@ -80,11 +94,11 @@ test("N7S9 actual panel refresh failure and recovery preserve facts and revoke b
     let freshness = { receivedAtMs: null as number | null, readFailed: false };
     let failure = false;
     let error = "";
-    const refresh = new Function(getter, "setStatus", errorSetter, "messageOf", "setObservationFreshness", js)(
+    const refresh = new Function(getter, "setStatus", errorSetter, "observationError", "setObservationFreshness", js)(
       async () => { if (failure) throw Error("transport outage"); return name === "candle" ? decodeIngestionObservability(envelope()) : { ingestion_observability: envelope().ingestion_observability }; },
       (value: unknown) => { status = value; },
       (value: string) => { error = value; },
-      (cause: Error) => cause.message,
+      observationError,
       (value: typeof freshness | ((previous: typeof freshness) => typeof freshness)) => { freshness = typeof value === "function" ? value(freshness) : value; },
     );
     const view = () => name === "candle" ? status as ReturnType<typeof decodeIngestionObservability> : decodeIngestionObservability((status as { ingestion_observability: unknown }).ingestion_observability, true);
@@ -98,7 +112,7 @@ test("N7S9 actual panel refresh failure and recovery preserve facts and revoke b
     assert.equal(green(), 0, `${name} immediate transport failure`);
     assert.equal(JSON.stringify(status), retained, "counts and original timestamps unchanged");
     assert.equal(freshness.receivedAtMs, 1_000);
-    assert.equal(error, "transport outage");
+    assert.equal(error, "수집 현황을 조회하지 못했습니다. 잠시 후 새로고침해 주세요.");
     failure = false;
     now = 2_000;
     await refresh();
@@ -153,7 +167,7 @@ test("KR label unverified hold summary and coordinate decode together", () => {
   const row = { row_id: "synthetic-held", owner: "kr_incremental", snapshot_campaign_id: "campaign-current", origin_campaign_id: "campaign-current", asset: "equity", market: "kr", venue: "krx", symbol: "000002", timeframe: "D", bucket_id: "D:2026-09-04", execution_state: "settled", coverage_state: "missing_retryable", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 0, kis: 1 }, attempts_scope: "current_persisted_retry_cycle", source: "kis", source_reason: null, proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "label_unverified", last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" };
   const page = { schema_version: 1, population: "retained_coordinate_states", owner: "kr_incremental", snapshot_id: "kr-held", observed_at: "2026-09-05T07:10:30Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
   assert.deepEqual(decodeObservationPage(page, "kr_incremental").rows[0], row);
-  assert.equal(coordinateStateLabel(row.last_error_class), "라벨 미확인 보류");
+  assert.equal(coordinateStateLabel(row.last_error_class), "봉 시각 미확인 보류");
 });
 
 test("N7S9 all-Failed fixture satisfies contract §2.1 expectations", () => {
@@ -232,7 +246,11 @@ test("N15 supply unavailable US retained coordinate decodes without completing c
   const row = { row_id: "synthetic-us", owner: "us_incremental", snapshot_campaign_id: "current", origin_campaign_id: "origin", asset: "equity", market: "us", venue: "regular", symbol: "AAPL", timeframe: "D", bucket_id: "D:2026-09-04", execution_state: "settled", coverage_state: "supply_unavailable", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 1, kis: 0 }, attempts_scope: "current_persisted_retry_cycle", source: "ls", source_reason: null, proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "supply_unavailable", last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" };
   const page = { schema_version: 1, population: "retained_coordinate_states", owner: "us_incremental", snapshot_id: "us-1", observed_at: "2026-09-04T00:00:00Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
   assert.deepEqual(decodeObservationPage(page, "us_incremental").rows[0], row);
-  assert.equal(coordinateStateLabel(row.coverage_state), "공급 부재");
+  for (const code of ["storage_pending", "requires_rebase", "period_reset_receiving", "calendar_projection_unavailable_before_prepare"]) {
+    const updated = { ...row, coverage_state: "missing_retryable", last_error_class: code };
+    assert.deepEqual(decodeObservationPage({ ...page, rows: [updated] }, "us_incremental").rows[0], updated);
+  }
+  assert.equal(coordinateStateLabel(row.coverage_state), "공급 자료 없음");
   assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, coverage_state: "unknown" }] }, "us_incremental"), /protocol_error/);
   const us = decodeIngestionObservability(envelope()).us_incremental;
   assert.equal(observationPresentation(us).complete, false);
@@ -255,4 +273,32 @@ test("C5 target removal is a readable retained coordinate with short retry reaso
   assert.equal(coordinateStateLabel("target_removed"), "수집 중단");
   assert.equal(coordinateStateLabel("not_collection_target"), "수집 대상 아님");
   assert.equal(coordinateStateLabel("not_collected"), "저장 데이터 없음");
+});
+
+// QA-B-FIX-A 05: provider unavailability is valid data, never completion.
+test("provider unavailable remains unavailable, unknown availability is rejected", () => {
+  const raw = block({ availability: "unavailable", reason: "projection_unavailable", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, total: null, processed_count: null, blocker_count: null, processing_rate_percent: null, coverage_rate_percent: null, projection_age_ms: null, projection_stale: true });
+  const decoded = decodeObservationBlock(raw);
+  assert.equal(decoded.status, "ok");
+  assert.equal(observationPresentation(decoded).label, "자료 미제공");
+  assert.equal(observationPresentation(decoded).complete, false);
+  assert.equal(decodeObservationBlock({ ...raw, availability: "invented" }).status, "protocol_error");
+  assert.equal(coordinateStateLabel("settled"), "처리 종료");
+  assert.equal(coordinateStateLabel("unknown_internal_value"), "상태 미확인");
+});
+
+
+test("collector error classes and trash reasons have Korean labels", () => {
+  for (const code of ["storage_pending", "requires_rebase", "period_reset_receiving", "calendar_projection_unavailable_before_prepare", "permanent_delete_in_progress", "restore_expired", "saved_coordinate_missing", "invalid_symbol", "empty_symbols", "unknown_market", "수집 대상 종목 삭제 불가"]) {
+    assert.notEqual(coordinateStateLabel(code), "상태 미확인", code);
+  }
+});
+
+test("E-CTL terminal error classes have Korean labels", () => {
+  assert.equal(coordinateStateLabel("cap_reached"), "한국투자증권 대기열 한도 도달");
+  assert.equal(observationError(new ApiError(503, "unavailable", { error: { code: "invalid_projection" } })), "수집 현황 자료의 형식이 올바르지 않습니다. 잠시 후 새로고침해 주세요.");
+  for (const code of ["wall_clock_cap", "coverage_unattainable", "finalization_stale", "cap_reached", "period_reset_retired", "ingestion_failed"]) {
+    assert.match(coordinateStateLabel(code), /^[가-힣]/);
+    assert.notEqual(coordinateStateLabel(code), "상태 미확인");
+  }
 });
