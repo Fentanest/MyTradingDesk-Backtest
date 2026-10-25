@@ -26,7 +26,6 @@ from .schemas import (
 )
 from .service import LeanBacktestError, LeanBacktestService
 
-
 logger = logging.getLogger(__name__)
 
 

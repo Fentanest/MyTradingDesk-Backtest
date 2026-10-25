@@ -35,7 +35,6 @@ from zoneinfo import ZoneInfo
 import httpx
 import pandas as pd
 import yaml
-from pydantic import ValidationError
 from kis_backtest.codegen.generator import (
     CodeGenConfig,
     LeanCodeGenerator,
@@ -47,11 +46,16 @@ from kis_backtest.lean.executor import LeanExecutor, LeanRun
 from kis_backtest.lean.project_manager import LeanProject
 from kis_backtest.lean.result_formatter import parse_lean_value
 from kis_backtest.models.market_data import Bar, IndexBar
+from pydantic import ValidationError
 
 from . import shared_metrics
 from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_kr_costs
 from .gateway_client import GatewayClient
-from .historical_store import CandleStoreError, CandleStoreRangeError, HistoricalCandleStore
+from .historical_store import (
+    CandleStoreError,
+    CandleStoreRangeError,
+    HistoricalCandleStore,
+)
 from .historical_support import validate_historical_sources, validate_session_source
 from .http_errors import reason_code, user_error, with_code
 from .jobs import JobStore

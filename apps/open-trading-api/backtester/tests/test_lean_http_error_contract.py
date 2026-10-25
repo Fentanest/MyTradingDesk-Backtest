@@ -4,7 +4,6 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
 from lean_backend.http_errors import error_payload, install_error_handlers
 
 
@@ -114,6 +113,7 @@ async def test_instrument_refusal_keeps_its_own_code(tmp_path):
 def test_lean_400_contract_fixture(tmp_path, caplog):
     import json
     from pathlib import Path
+
     from lean_backend.app import create_app
     from lean_backend.service import LeanBacktestError
 
@@ -169,6 +169,7 @@ async def test_failed_jobs_use_execution_failure_guidance_and_log_reason(tmp_pat
 
 def test_unreadable_collection_master_guidance_and_unreachable_lean_auth(caplog):
     from datetime import date
+
     from lean_backend.historical_store import CandleStoreRangeError
     from lean_backend.service import candle_store_guidance
 
