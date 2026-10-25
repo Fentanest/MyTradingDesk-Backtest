@@ -29,14 +29,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Both native collectors persist per-coordinate state. Their observation readers
-// must admit the same bounded checkpoint size; the old US-only 8 MiB ceiling
-// rejected valid retained isolation histories before any filter could apply.
-const CHECKPOINT_CAP: usize = crate::candle_store::UPDATE_CHECKPOINT_READ_CAP;
-// Native frozen work currently exceeds 29 MB; keep both readers on the same
-// 64 MiB admission boundary as update checkpoints. Collectors have no manifest
-// write cap: larger future output remains an explicit too_large, never truncated.
-pub(crate) const MANIFEST_CAP: usize = CHECKPOINT_CAP;
+#[path = "ingestion_checkpoint.rs"]
+pub(crate) mod checkpoint;
+const CHECKPOINT_CAP: usize = checkpoint::READ_CAP;
+pub(crate) const MANIFEST_CAP: usize = checkpoint::MANIFEST_CAP;
 const ROW_CAP: usize = 100_000;
 const SUMMARY_CAP: usize = 256 << 10;
 const PAGE_CAP: usize = 1 << 20;
@@ -427,6 +423,9 @@ fn read_file(path: &Path, cap: usize) -> Result<Vec<u8>> {
             Failure("io_error", "checkpoint_io_error")
         }
     })?;
+    if file.metadata().map_err(|_| Failure("io_error", "checkpoint_io_error"))?.len() > cap as u64 {
+        return Err(Failure("too_large", "too_large"));
+    }
     let mut bytes = Vec::new();
     Read::by_ref(&mut file)
         .take(cap as u64 + 1)
@@ -700,18 +699,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         "_us_update.json"
     });
-    let bytes = read_file(
-        &path,
-        if kr {
-            crate::candle_store::UPDATE_CHECKPOINT_READ_CAP
-        } else {
-            CHECKPOINT_CAP
-        },
-    )?;
-    let raw: Value =
-        serde_json::from_slice(&bytes).map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
-    let generation = hash(&bytes);
-    drop(bytes);
+    let (raw, generation) = checkpoint::read(&path, CHECKPOINT_CAP)?;
     required(
         &raw,
         &[
@@ -2424,6 +2412,7 @@ mod n7s9 {
     }
 
     #[test]
+    #[cfg_attr(debug_assertions, ignore = "multi-GiB cap fixture; explicitly run in release")]
     fn maximum_checkpoint_manifest_projection_cost() {
         let root = Root::new();
         let mut v = fixture(&root, true);
@@ -2453,6 +2442,7 @@ mod n7s9 {
         assert!(block.summary.len() < SUMMARY_CAP);
     }
     #[test]
+    #[cfg_attr(debug_assertions, ignore = "multi-GiB cap fixture; explicitly run in release")]
     fn combined_maximum_input_projection_cost() {
         let root = Root::new();
         for kr in [true, false] {
@@ -2471,8 +2461,19 @@ mod n7s9 {
                 value["unresolved_count"] = json!(0);
                 std::fs::read(original).unwrap()
             };
+            if !kr {
+                let mut parsed: Value = serde_json::from_slice(&manifest).unwrap();
+                // The observation-only fixture above uses legacy D:date labels.
+                // Expected membership requires the native collector's date label.
+                for leg in parsed[1].as_array_mut().unwrap() {
+                    leg["bucket_id"] = leg["target_date"].clone();
+                }
+                value["denominator"]["coordinates_hash"] = json!(hash(&serde_json::to_vec(&parsed[1]).unwrap()));
+                manifest = serde_json::to_vec(&parsed).unwrap();
+            }
             manifest.resize(MANIFEST_CAP, b' ');
             let reference = hash(&manifest);
+            if kr { value["denominator"]["coordinates_hash"] = json!(reference); }
             value["frozen_work_ref"] = json!(reference);
             std::fs::write(
                 root.0
@@ -2493,6 +2494,7 @@ mod n7s9 {
             )
             .unwrap();
         }
+        std::fs::copy(root.0.join("candle-store/_us_update.json"), root.0.join("candle-store/_us_period_update.json")).unwrap();
         let service = CandleIngestionService::open(root.str()).unwrap();
         let mut manifests = VecDeque::new();
         let started = Instant::now();
@@ -2500,7 +2502,13 @@ mod n7s9 {
             ectl(&service).unwrap(),
             campaign(root.str(), OWNERS[1], &mut manifests).unwrap(),
             campaign(root.str(), OWNERS[2], &mut manifests).unwrap(),
+            campaign(root.str(), OWNERS[3], &mut manifests).unwrap(),
         ];
+        for owner in &OWNERS[1..] {
+            crate::ingestion_coordinates::test_current_retry_descriptors(root.str(), owner)
+                .unwrap_or_else(|error| panic!("{owner}: {error:?}"));
+        }
+        assert!(blocks.iter().map(|b| b._charge.0).sum::<usize>() < CACHE_CAP);
         println!("n7s9 combined_max_input cold_ms={} checkpoint_bytes_each={} manifest_bytes_each={} kr_tasks={} us_tasks=2 ectl_requests=0 retained_bytes={}",started.elapsed().as_millis(),CHECKPOINT_CAP,MANIFEST_CAP,ROW_CAP,blocks.iter().map(|b|b._charge.0).sum::<usize>());
         // The coordinator records this whole-worker measurement separately;
         // parallel correctness tests must not enforce a CPU scheduling target.

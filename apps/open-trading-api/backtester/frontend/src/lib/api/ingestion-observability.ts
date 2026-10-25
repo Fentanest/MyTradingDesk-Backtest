@@ -96,6 +96,7 @@ export async function getIngestionSummary(signal?: AbortSignal): Promise<Observa
 }
 export type ObservationPage = { schema_version: 1; population: string; owner: ObservationOwner; snapshot_id: string; observed_at: string; total: number; returned_count: number; next_cursor: string | null; rows: Record<string, unknown>[] };
 const stateLabels: Record<string, string> = {
+  wall_clock_cap: "수집 시간 한도 도달", coverage_unattainable: "요청 범위 확보 불가", finalization_stale: "확정 자료 갱신 대기", cap_reached: "수집 횟수 한도 도달", period_reset_retired: "기간 봉 재수집 종료", ingestion_failed: "수집 실패",
   storage_pending: "저장 처리 대기", requires_rebase: "저장 자료 기준 재설정 필요", period_reset_receiving: "기간 봉 다시 수집 중", calendar_projection_unavailable_before_prepare: "과거 거래일 달력 확인 대기",
   permanent_delete_in_progress: "영구 삭제 진행 중", restore_expired: "복원 기간 만료", saved_coordinate_missing: "저장된 봉 위치 없음", invalid_symbol: "종목 코드가 올바르지 않습니다", empty_symbols: "선택한 종목이 없습니다", unknown_market: "지원하지 않는 시장입니다", "수집 대상 종목 삭제 불가": "수집 대상 종목은 삭제할 수 없습니다",
   new: "대기", queued: "대기", running: "수집 중", pausing: "중지 중", paused: "중지됨", completed: "처리 완료", failed: "실패",

@@ -120,9 +120,6 @@ fn mark_scheduled_done(data_root: &str, venue: &str, date: NaiveDate) {
     SCHEDULED_DONE.lock().unwrap().insert(key, date);
 }
 
-/// Full coordinate states replace sparse failures in MK-2. Keep direct readers
-/// bounded while admitting the largest existing all-period KR campaigns.
-pub(crate) const UPDATE_CHECKPOINT_READ_CAP: usize = 64 << 20;
 pub(crate) mod collection_gate;
 mod halt;
 pub(crate) mod kis_pages;

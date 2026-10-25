@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHECKPOINT_CAP: usize = crate::candle_store::UPDATE_CHECKPOINT_READ_CAP;
+const CHECKPOINT_CAP: usize = crate::ingestion_observability::checkpoint::READ_CAP;
 const MANIFEST_CAP: usize = crate::ingestion_observability::MANIFEST_CAP;
 const PAGE_CAP: usize = 1 << 20;
 const ROW_CAP: usize = 100_000;
@@ -81,6 +81,9 @@ fn read_bounded(path: &Path, cap: usize, absent: &'static str) -> Result<Vec<u8>
             Failure("io_error", "checkpoint_io_error")
         }
     })?;
+    if file.metadata().map_err(|_| Failure("io_error", "checkpoint_io_error"))?.len() > cap as u64 {
+        return Err(Failure("too_large", "too_large"));
+    }
     let mut bytes = Vec::new();
     file.by_ref()
         .take(cap as u64 + 1)
@@ -232,8 +235,6 @@ struct KrCatchUp {
 struct UsSymbol {
     symbol: String,
     exchange: String,
-    #[serde(flatten)]
-    _extra: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -242,8 +243,6 @@ struct UsLeg {
     period: String,
     target_date: String,
     bucket_id: String,
-    #[serde(flatten)]
-    _extra: BTreeMap<String, Value>,
 }
 
 fn reported_map(owner: &str, checkpoint: &Value) -> Result<BTreeMap<String, Value>> {
@@ -299,18 +298,8 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
     } else {
         "_us_update.json"
     });
-    let checkpoint_bytes = read_bounded(
-        &checkpoint_path,
-        if kr {
-            crate::candle_store::UPDATE_CHECKPOINT_READ_CAP
-        } else {
-            CHECKPOINT_CAP
-        },
-        "checkpoint_absent",
-    )?;
-    let checkpoint: Value = serde_json::from_slice(&checkpoint_bytes)
-        .map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
-    drop(checkpoint_bytes);
+    let (checkpoint, _) = crate::ingestion_observability::checkpoint::read(&checkpoint_path, CHECKPOINT_CAP)
+        .map_err(|error| Failure(error.0, error.1))?;
     let campaign = required_string(&checkpoint, "campaign_id")?.to_string();
     let target = normalize_date(required_string(&checkpoint, "target_date")?)?;
     let reference = required_string(&checkpoint, "frozen_work_ref")?.to_ascii_lowercase();
@@ -438,7 +427,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
             });
         }
     } else {
-        let (_plan, legs_raw): (Box<RawValue>, Box<RawValue>) =
+        let (_plan, legs_raw): (serde::de::IgnoredAny, &RawValue) =
             serde_json::from_slice(&manifest_bytes)
                 .map_err(|_| Failure("invalid", "invalid_source"))?;
         if sha(legs_raw.get().as_bytes()) != coordinates_hash {

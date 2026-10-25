@@ -18,8 +18,8 @@ static PAGE_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("KIS single-send HTTP client")
 });
 
-pub(super) const COORDINATE_CAP: u32 = 512;
-pub(super) const EXECUTION_CAP: u64 = 65_536;
+pub(crate) const COORDINATE_CAP: u32 = 512;
+pub(crate) const EXECUTION_CAP: u64 = 65_536;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

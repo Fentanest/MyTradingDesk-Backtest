@@ -279,3 +279,10 @@ test("collector error classes and trash reasons have Korean labels", () => {
     assert.notEqual(coordinateStateLabel(code), "상태 미확인", code);
   }
 });
+
+test("E-CTL terminal error classes have Korean labels", () => {
+  for (const code of ["wall_clock_cap", "coverage_unattainable", "finalization_stale", "cap_reached", "period_reset_retired", "ingestion_failed"]) {
+    assert.match(coordinateStateLabel(code), /^[가-힣]/);
+    assert.notEqual(coordinateStateLabel(code), "상태 미확인");
+  }
+});

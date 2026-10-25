@@ -1607,7 +1607,7 @@ export default function BacktestPage() {
                   </button>
                 </div>
                 {!canUseRustArtifacts ? (
-                  <p className="ds-caption">LEAN 엔진의 결과는 상세 비교·보고서를 지원하지 않습니다.</p>
+                  <p className="ds-caption">국내 단일 전략 엔진의 결과는 상세 비교·보고서를 지원하지 않습니다.</p>
                 ) : null}
                 {comparisonError ? <p className="ds-caption ds-down">{comparisonError}</p> : null}
                 {comparison ? (
