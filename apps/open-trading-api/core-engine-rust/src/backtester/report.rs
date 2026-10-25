@@ -131,7 +131,7 @@ pub fn compare(
     right: &BacktestResult,
 ) -> Result<BacktestComparison, String> {
     if left.assumptions != right.assumptions {
-        return Err("실행 조건이 달라 비교할 수 없습니다. 종목, 기간, 자본, 시장, 거래 시간대, 비용, 체결 방식과 당시 종목 구성 확인 설정이 같은 결과를 선택해 주세요.".to_string());
+        return Err("실행 조건이 달라 비교할 수 없습니다. 위험 관리, 종목, 기간, 캔들 주기, 시장, 거래 시간대, 거래소, 초기 자본, 증권사와 비용(수수료·매도세·슬리피지·적용 기준표), 거래량 대비 최대 체결 비율, 체결 방식, 자본 배분 방식과 재배분 주기, 당시 종목 구성 확인 설정이 같은 결과를 선택해 주세요.".to_string());
     }
     Ok(BacktestComparison {
         schema_version: 1,

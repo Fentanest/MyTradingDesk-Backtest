@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 
 from .gateway_client import GatewayClient
-from .http_errors import error_response, install_error_handlers
+from .http_errors import error_response, install_error_handlers, preflight_error
 from .jobs import JobStore
 from .schemas import (
     BacktestResponse,
@@ -66,7 +66,8 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
 
     @app.exception_handler(LeanBacktestError)
     async def lean_backtest_error_handler(_, exc: LeanBacktestError) -> JSONResponse:
-        return error_response(400, {"success": False}, message=str(exc))
+        code, message = preflight_error(str(exc))
+        return error_response(400, {"success": False, "error_code": code}, message=message, code=code)
 
     # Track 12: filesystem/container failures are surfaced by real requests;
     # speculative work is not launched from readiness. Cross-service probing
@@ -97,7 +98,7 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
         try:
             job_id = await runtime.submit(request)
         except LeanBacktestError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return await lean_backtest_error_handler(None, exc)
         return BacktestResponse(success=True, job_id=job_id, status="running")
 
     @app.get("/api/backtest/jobs", response_model=JobListResponse)

@@ -269,7 +269,7 @@ func operatorPrincipalFrom(c *fiber.Ctx) string {
 // group. Individual handlers must never duplicate or weaken this check.
 func (o *OperatorControl) RequireOperator(c *fiber.Ctx) error {
 	if !o.Available() {
-		return writeErrorEnvelope(c, fiber.StatusServiceUnavailable, "운영자 인증을 사용할 수 없습니다. 관리자에게 문의해 주세요.", nil)
+		return writeErrorEnvelope(c, fiber.StatusServiceUnavailable, "운영자 인증이 설정되지 않았습니다. 설명서의 시스템 현황 운영 절차 중 「운영자 토큰」 절에 따라 토큰 파일을 설정하고 API 게이트웨이를 다시 시작해 주세요.", nil)
 	}
 	header := strings.TrimSpace(c.Get(fiber.HeaderAuthorization))
 	const prefix = "Bearer "

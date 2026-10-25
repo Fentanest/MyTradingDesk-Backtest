@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import shutil
@@ -49,14 +50,17 @@ from kis_backtest.models.market_data import Bar, IndexBar
 from . import shared_metrics
 from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_kr_costs
 from .gateway_client import GatewayClient
-from .historical_store import CandleStoreError, HistoricalCandleStore
+from .historical_store import CandleStoreError, CandleStoreRangeError, HistoricalCandleStore
 from .historical_support import validate_historical_sources, validate_session_source
+from .http_errors import preflight_error
 from .jobs import JobStore
 from .schemas import BacktestRunRequest
 from .strategy_support import (
     collect_lean_unsupported_strategy_features,
     validate_lean_document,
 )
+
+logger = logging.getLogger(__name__)
 
 LEAN_RAW_BASE = "https://raw.githubusercontent.com/QuantConnect/Lean/master/Data"
 KIS_MASTER_URLS = {
@@ -68,6 +72,20 @@ KIS_MASTER_URLS = {
 class LeanBacktestError(RuntimeError):
     """Raised when the Lean backtest flow fails in a user-facing way."""
 
+
+def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
+    logger.warning("Historical candle read failed: %s", exc, exc_info=True)
+    message = f"{symbol}: {kind}을 불러오지 못했습니다. "
+    if isinstance(exc, CandleStoreRangeError):
+        if exc.not_collected:
+            if exc.not_collected == "수집 대상 확인 불가":
+                return message + "수집 대상 상태를 확인할 수 없습니다. 시스템 현황에서 수집 서비스와 저장 경로의 권한을 확인해 주세요."
+            if exc.not_collected == "휴지통":
+                return message + "수집 대상의 휴지통에서 종목을 복원한 뒤 수집을 실행해 주세요."
+            return message + "캔들 수집 화면에서 수집 대상과 종목 상태를 확인하고 수집 대상으로 등록해 주세요."
+        if exc.request_id:
+            return message + "보충 수집을 요청했습니다. 캔들 수집 현황에서 완료 여부를 확인한 뒤 다시 실행해 주세요."
+    return message + "캔들 수집 현황에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요."
 
 def validate_lean_market_context(request: BacktestRunRequest) -> None:
     # Match the gateway's existing market/venue/session Rust-only routing set.
@@ -81,7 +99,7 @@ def validate_lean_market_context(request: BacktestRunRequest) -> None:
         raise LeanBacktestError(
             "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
             f"request.market={request.market}, venue={request.venue}, session={request.session}; "
-            "이 전략은 Rust 재생 엔진으로 실행하세요."
+            "실행 방식에서 캔들 재생을 선택해 주세요."
         )
 
 
@@ -218,8 +236,8 @@ def scan_corporate_event_jumps(bars, symbol: str) -> list[str]:
             if ratio < 0.5 or ratio > 2.0:
                 day = bar.time.strftime("%Y-%m-%d")
                 warnings.append(
-                    f"{symbol} {day} 인접 종가 x{ratio:.2f} 점프(감자/재상장 추정) — "
-                    f"이 구간을 걸친 수익률은 신뢰할 수 없습니다"
+                    f"{symbol} {day}: 직전 캔들 대비 종가가 {ratio:.2f}배로 변했습니다. "
+                    "이 구간을 포함한 수익률은 신뢰할 수 없습니다. 가격 변동 원인과 데이터를 확인해 주세요."
                 )
         prev = close
     return warnings
@@ -344,7 +362,7 @@ def validate_lean_strategy(strategy_yaml: str, param_overrides=None) -> None:
     if unsupported:
         raise LeanBacktestError(
             "LEAN 시작 전 거부: " + "; ".join(unsupported)
-            + ". 이 전략은 Rust 재생 엔진으로 실행하세요 (Rust 재생으로 실행)."
+            + ". 실행 방식에서 캔들 재생을 선택해 주세요."
             + " 역사 재현 불가 사건·형성 봉은 Rust에서도 완성봉 조건으로 변경해야 합니다."
         )
 
@@ -715,11 +733,20 @@ class LeanBacktestService:
         return job_id
 
     async def get_jobs(self) -> list[dict[str, Any]]:
-        return await self.jobs.list()
+        rows = await self.jobs.list()
+        for row in rows:
+            if row.get("error"):
+                row["error_code"], row["error"] = preflight_error(row["error"])
+        return rows
 
     async def get_status(self, job_id: str) -> dict[str, Any] | None:
         job = await self.jobs.get(job_id)
-        return None if job is None else job.snapshot()
+        if job is None:
+            return None
+        snapshot = job.snapshot()
+        if snapshot.get("error"):
+            snapshot["error_code"], snapshot["error"] = preflight_error(snapshot["error"])
+        return snapshot
 
     async def get_result(self, job_id: str) -> dict[str, Any] | None:
         job = await self.jobs.get(job_id)
@@ -749,6 +776,7 @@ class LeanBacktestService:
                 append_log="백테스트가 완료되었습니다.",
             )
         except Exception as exc:
+            logger.exception("LEAN backtest failed: job=%s", job_id)
             await self.jobs.update(
                 job_id,
                 state="failed",
@@ -1038,7 +1066,8 @@ class LeanBacktestService:
         try:
             return await self.gateway.fetch_strategy_yaml(request.strategy_id)
         except httpx.HTTPError as exc:
-            raise LeanBacktestError(f"전략 YAML 조회 실패: {exc}") from exc
+            logger.exception("Strategy YAML fetch failed")
+            raise LeanBacktestError("전략 파일을 불러오지 못했습니다. 전략 목록과 시스템 현황의 연결 상태를 확인해 주세요.") from exc
 
     def _prepare_workspace(self, job_id: str) -> JobWorkspace:
         root = self._job_workspace_root(job_id)
@@ -1317,8 +1346,7 @@ class LeanBacktestService:
                 )
             except CandleStoreError as exc:
                 raise LeanBacktestError(
-                    str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: benchmark candle-store가 없어 beta/alpha를 실행할 수 없습니다: "
-                    f"{target}@{timeframe}: {exc}"
+                    str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 캔들이 없어 시장 대비 민감도와 초과 수익률을 계산할 수 없습니다. 캔들 수집 현황을 확인해 주세요."
                 ) from exc
 
             projected = (await visible_rows(self.candle_store, stored, target, timeframe,
@@ -1341,8 +1369,8 @@ class LeanBacktestService:
                 converted.append(stamp + "," + ",".join(str(value) for value in values))
             if len(converted) < required:
                 raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: benchmark candle-store {target}@{timeframe} 봉이 "
-                    f"{len(converted)}/{required}개라 준비되지 않았습니다"
+                    f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 유효 캔들이 {len(converted)}개로 부족합니다. "
+                    f"{required}개 이상 필요합니다. 캔들 수집 현황을 확인해 주세요."
                 )
 
             destination = (
@@ -1374,7 +1402,7 @@ class LeanBacktestService:
                 asset_lines = source.read_text(encoding="utf-8").splitlines()
             except OSError as exc:
                 raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: {symbol} primary CSV가 없어 beta/alpha 교집합을 확인할 수 없습니다: {source}"
+                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 캔들이 없어 비교 지수와 같은 시각의 종가를 확인할 수 없습니다. 캔들 수집 현황을 확인해 주세요."
                 ) from exc
             asset_stamps: set[str] = set()
             for line in asset_lines:
@@ -1393,8 +1421,8 @@ class LeanBacktestService:
             )
             if intersections < required:
                 raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 {target}@{timeframe} 유효 timestamp 교집합 종가가 "
-                    f"{intersections}/{required}개라 beta/alpha를 실행할 수 없습니다"
+                    f"SERIES_INPUT_UNAVAILABLE: {symbol}과 비교 지수 {target}의 같은 시각 유효 종가가 {intersections}개로 부족합니다. "
+                    f"{required}개 이상 필요합니다. 캔들 수집 현황을 확인해 주세요."
                 )
         return resolved
 
@@ -1410,7 +1438,7 @@ class LeanBacktestService:
     ) -> None:
         if not is_daily_interval(interval):
             raise LeanBacktestError(
-                "선택한 실행 방식은 미국 주식의 일봉·주봉·월봉·연봉만 지원합니다. 캔들 주기를 변경해 주세요."
+                "선택한 실행 방식은 미국 주식의 일봉·주봉·월봉·년봉만 지원합니다. 캔들 주기를 변경해 주세요."
             )
         for symbol in symbols:
             try:
@@ -1423,7 +1451,7 @@ class LeanBacktestService:
                 )
             except CandleStoreError as exc:
                 raise LeanBacktestError(
-                    f"{symbol}: 미국 주식 일봉을 불러오지 못했습니다. 종목과 기간을 확인해 주세요."
+                    candle_store_guidance(exc, symbol, "미국 주식 일봉")
                 ) from exc
             if normalize_interval(interval) != "1d":
                 bars = resample_daily_bars(bars, interval)
@@ -1460,7 +1488,7 @@ class LeanBacktestService:
         try:
             return await self._read_candle_store(symbol, "D", start_date, end_date)
         except CandleStoreError as exc:
-            raise LeanBacktestError(f"{symbol}: 국내 주식 일봉을 불러오지 못했습니다. 종목과 기간을 확인해 주세요.") from exc
+            raise LeanBacktestError(candle_store_guidance(exc, symbol, "국내 주식 일봉")) from exc
 
     async def _load_or_fetch_krx_intraday(
         self,
@@ -1477,7 +1505,7 @@ class LeanBacktestService:
                 symbol, "1m", start_date, end_date
             )
         except CandleStoreError as exc:
-            raise LeanBacktestError(f"{symbol}: 국내 주식 분봉을 불러오지 못했습니다. 종목과 기간을 확인해 주세요.") from exc
+            raise LeanBacktestError(candle_store_guidance(exc, symbol, "국내 주식 분봉")) from exc
         return resample_bars(store_bars, interval)
 
     async def _load_or_fetch_krx_benchmark_daily(
@@ -1519,7 +1547,7 @@ class LeanBacktestService:
             docker_ready = await asyncio.to_thread(LeanExecutor.check_docker)
             if not docker_ready:
                 raise LeanBacktestError(
-                    "백테스트 실행 환경에 연결하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 관리자에게 문의해 주세요."
+                    "백테스트 실행 환경에 연결하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 시스템 현황에서 백테스트 실행 환경의 연결 상태를 확인해 주세요."
                 )
             await self.jobs.update(
                 job_id, progress=74, append_log="백테스트 실행 환경이 준비되었습니다."

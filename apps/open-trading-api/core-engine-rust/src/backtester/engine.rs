@@ -184,7 +184,7 @@ pub fn run_with_series(
                 .map(|dt| dt.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| ts.to_string());
             data_warnings.push(format!(
-                "{symbol} {day}: 전일 대비 종가가 {ratio:.2}배로 변했습니다. 이 구간을 포함한 수익률은 신뢰할 수 없습니다. 가격 변동 원인과 데이터를 확인해 주세요."
+                "{symbol} {day}: 직전 캔들 대비 종가가 {ratio:.2}배로 변했습니다. 이 구간을 포함한 수익률은 신뢰할 수 없습니다. 가격 변동 원인과 데이터를 확인해 주세요."
             ));
         }
     }

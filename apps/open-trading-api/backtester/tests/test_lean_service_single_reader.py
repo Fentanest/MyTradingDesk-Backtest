@@ -34,7 +34,7 @@ class MissingHistoricalStore:
 
 
 @pytest.mark.asyncio
-async def test_krx_intraday_missing_store_range_is_not_backfilled(tmp_path):
+async def test_krx_intraday_missing_store_range_is_not_backfilled(tmp_path, caplog):
     trading_date = date(2024, 5, 2)
     service = build_test_service(
         tmp_path,
@@ -51,3 +51,22 @@ async def test_krx_intraday_missing_store_range_is_not_backfilled(tmp_path):
             "vps",
         )
     assert "equity_kr:krx:005930:1m" in str(error.value.__cause__)
+
+    assert "보충 수집을 요청했습니다" in str(error.value)
+    assert "equity_kr:krx:005930:1m" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_krx_daily_not_collected_guides_registration(tmp_path, caplog):
+    class NotCollectedStore:
+        async def fetch_equity(self, **kwargs):
+            raise CandleStoreRangeError(
+                asset="equity_kr", market="krx", symbol=kwargs["symbol"],
+                timeframe="D", start_date=kwargs["start_date"], end_date=kwargs["end_date"],
+                not_collected="수집 대상 아님",
+            )
+    service = build_test_service(tmp_path, gateway=FailingGateway(), candle_store=NotCollectedStore())
+    with pytest.raises(LeanBacktestError, match="수집 대상으로 등록") as error:
+        await service._load_or_fetch_krx_daily("005930", date(2024, 5, 2), date(2024, 5, 2), "vps")
+    assert "보충 수집을 요청했습니다" not in str(error.value)
+    assert "not_collected=수집 대상 아님" in caplog.text

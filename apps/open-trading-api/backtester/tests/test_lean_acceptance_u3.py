@@ -44,7 +44,7 @@ async def test_u3_explicit_lean_rejects_unsupported_market_context(venue, sessio
     })
     with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED') as error:
         await service.submit(request)
-    assert '이 전략은 Rust 재생 엔진으로 실행' in str(error.value)
+    assert '실행 방식에서 캔들 재생을 선택' in str(error.value)
     assert f'venue={venue}' in str(error.value)
     assert f'session={session}' in str(error.value)
     service.jobs.create.assert_not_called()
@@ -70,7 +70,7 @@ async def test_u3_pre_job_acceptance(case, tmp_path):
             await service.submit(request)
         for code in case['lean_codes']:
             assert code in str(error.value)
-        assert '이 전략은 Rust 재생 엔진으로 실행' in str(error.value)
+        assert '실행 방식에서 캔들 재생을 선택' in str(error.value)
         service.jobs.create.assert_not_called()
         service._run_job.assert_not_called()
     else:

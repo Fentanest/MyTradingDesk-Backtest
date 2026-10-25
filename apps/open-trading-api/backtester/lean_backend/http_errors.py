@@ -25,6 +25,44 @@ HTTP_ERROR_CODES = {
 }
 
 
+
+PREFLIGHT_MESSAGES = {
+    "DAILY_MA_PERIOD_EXCEEDED": "일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
+    "COST_INPUT_INVALID": "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요.",
+    "RISK_POLICY_UNRESOLVED": "위험 관리 설정을 적용할 수 없습니다. 위험 관리 항목과 거래 시간대를 확인해 주세요.",
+    "SERIES_TARGET_UNSUPPORTED": "지원하지 않는 비교 대상입니다. 전략의 종목과 비교 지수를 확인해 주세요.",
+    "INDICATOR_PARAMETER_INVALID": "지표 설정값이 올바르지 않습니다. 지표의 기간과 입력값을 확인해 주세요.",
+    "RISK_LEGACY_KEY_REMOVED": "더 이상 지원하지 않는 위험 관리 항목이 있습니다. 전략의 위험 관리 설정을 갱신해 주세요.",
+    "UNKNOWN_EXECUTION_KEY": "지원하지 않는 전략 항목이 있습니다. 전략 파일의 설정 항목을 확인해 주세요.",
+    "SCHEMA_VERSION_UNSUPPORTED": "지원하지 않는 전략 파일 버전입니다. 현재 버전으로 전략을 다시 저장해 주세요.",
+    "EXECUTION_TYPE_MISMATCH": "전략 설정값의 형식이 올바르지 않습니다. 전략 파일을 확인해 주세요.",
+    "PARAM_UNDEFINED": "전략에 정의되지 않은 설정값이 있습니다. 전략 파일을 확인해 주세요.",
+    "PARAM_TYPE_MISMATCH": "전략 설정값의 형식이 맞지 않습니다. 입력값을 확인해 주세요.",
+    "PARAM_REFERENCE_INVALID": "전략 설정값의 참조가 올바르지 않습니다. 전략 파일을 확인해 주세요.",
+    "REFERENCE_UNKNOWN": "전략에서 참조하는 지표나 값을 찾을 수 없습니다. 전략 파일을 확인해 주세요.",
+    "REFERENCE_AMBIGUOUS": "전략의 참조 이름이 중복됩니다. 지표와 변수 이름을 확인해 주세요.",
+    "RISK_FIELD_INVALID": "위험 관리 입력값이 올바르지 않습니다. 범위와 필수 항목을 확인해 주세요.",
+    "SERIES_INPUT_UNAVAILABLE": "비교에 필요한 캔들이 부족합니다. 캔들 수집 현황에서 종목과 기간을 확인해 주세요.",
+    "OUTPUT_ALIAS_CONFLICT": "지표 출력 설정이 서로 다릅니다. 전략의 출력 항목을 확인해 주세요.",
+    "STATE_SEMANTICS_UNRESOLVED": "지원하지 않는 상태 설정입니다. 전략의 상태 범위와 저장 방식을 확인해 주세요.",
+    "HISTORICAL_FORMING_UNSUPPORTED": "진행 중인 캔들은 백테스트에 사용할 수 없습니다. 완성된 캔들로 설정해 주세요.",
+    "HISTORICAL_EVENT_UNSUPPORTED": "과거 캔들로 재현할 수 없는 실시간 조건입니다. 전략의 실행 조건을 확인해 주세요.",
+    "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE": "당시 시점의 재무 자료가 없어 실행할 수 없습니다. 전략의 재무 조건을 확인해 주세요.",
+    "COST_HISTORY_UNAVAILABLE": "실행 기간의 비용 자료가 없습니다. 기간과 비용 설정을 확인해 주세요.",
+    "KRX_TICK_METADATA_UNAVAILABLE": "국내 종목 정보를 확인할 수 없습니다. 캔들 수집 화면에서 종목 목록을 갱신해 주세요.",
+    "KRX_TICK_DATE_UNSUPPORTED": "지원하지 않는 과거 호가 단위 기간입니다. 시작일을 확인해 주세요."
+}
+
+
+def preflight_error(reason: str) -> tuple[str | None, str]:
+    """Match Rust preflight guidance while retaining the diagnostic code."""
+    prefix, separator, detail = reason.partition(":")
+    code = prefix if separator and prefix and all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for c in prefix) else None
+    detail = detail.lstrip() if code else reason
+    if detail and ("가" <= detail[0] <= "힣" or (code is None and any("가" <= c <= "힣" for c in detail))):
+        return code, detail
+    return code, PREFLIGHT_MESSAGES.get(code, "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.")
+
 def error_code(status: int) -> str:
     return HTTP_ERROR_CODES.get(status, "http_error")
 
@@ -42,7 +80,7 @@ def _message_from_details(details: Any, status: int) -> str:
     return {
         400: "요청 내용이 올바르지 않습니다. 입력값을 확인해 주세요.",
         401: "인증이 필요합니다. 로그인 상태를 확인해 주세요.",
-        403: "요청 권한이 없습니다. 관리자에게 문의해 주세요.",
+        403: "요청 권한이 없습니다. 시스템 현황에서 운영자 인증 설정을 확인해 주세요.",
         404: "요청한 항목을 찾을 수 없습니다. 목록을 새로고침해 주세요.",
         409: "현재 상태에서는 처리할 수 없습니다. 작업 상태를 확인해 주세요.",
         429: "요청이 많아 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",

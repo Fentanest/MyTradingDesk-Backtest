@@ -189,6 +189,50 @@ pub(crate) fn historical_replay_unsupported_reason(
     None
 }
 
+// Keep machine-readable refusal reasons separate from investor-facing guidance.
+fn preflight_rejection(reason: &str) -> Json<Value> {
+    warn!(reason, "backtest preflight rejected");
+    let (code, detail) = reason.split_once(':')
+        .filter(|(code, _)| !code.is_empty() && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+        .map(|(code, detail)| (Some(code), detail.trim_start()))
+        .unwrap_or((None, reason));
+    let message = if detail.starts_with(|c: char| ('가'..='힣').contains(&c))
+        || (code.is_none() && detail.chars().any(|c| ('가'..='힣').contains(&c))) {
+        detail
+    } else {
+        match code.unwrap_or_default() {
+            "DAILY_MA_PERIOD_EXCEEDED" => "일봉 이동평균 기간은 최대 240봉입니다. 기간을 줄여 주세요.",
+            "COST_INPUT_INVALID" => "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요.",
+            "RISK_POLICY_UNRESOLVED" => "위험 관리 설정을 적용할 수 없습니다. 위험 관리 항목과 거래 시간대를 확인해 주세요.",
+            "SERIES_TARGET_UNSUPPORTED" => "지원하지 않는 비교 대상입니다. 전략의 종목과 비교 지수를 확인해 주세요.",
+            "INDICATOR_PARAMETER_INVALID" => "지표 설정값이 올바르지 않습니다. 지표의 기간과 입력값을 확인해 주세요.",
+            "RISK_LEGACY_KEY_REMOVED" => "더 이상 지원하지 않는 위험 관리 항목이 있습니다. 전략의 위험 관리 설정을 갱신해 주세요.",
+            "UNKNOWN_EXECUTION_KEY" => "지원하지 않는 전략 항목이 있습니다. 전략 파일의 설정 항목을 확인해 주세요.",
+            "SCHEMA_VERSION_UNSUPPORTED" => "지원하지 않는 전략 파일 버전입니다. 현재 버전으로 전략을 다시 저장해 주세요.",
+            "EXECUTION_TYPE_MISMATCH" => "전략 설정값의 형식이 올바르지 않습니다. 전략 파일을 확인해 주세요.",
+            "PARAM_UNDEFINED" => "전략에 정의되지 않은 설정값이 있습니다. 전략 파일을 확인해 주세요.",
+            "PARAM_TYPE_MISMATCH" => "전략 설정값의 형식이 맞지 않습니다. 입력값을 확인해 주세요.",
+            "PARAM_REFERENCE_INVALID" => "전략 설정값의 참조가 올바르지 않습니다. 전략 파일을 확인해 주세요.",
+            "REFERENCE_UNKNOWN" => "전략에서 참조하는 지표나 값을 찾을 수 없습니다. 전략 파일을 확인해 주세요.",
+            "REFERENCE_AMBIGUOUS" => "전략의 참조 이름이 중복됩니다. 지표와 변수 이름을 확인해 주세요.",
+            "RISK_FIELD_INVALID" => "위험 관리 입력값이 올바르지 않습니다. 범위와 필수 항목을 확인해 주세요.",
+            "SERIES_INPUT_UNAVAILABLE" => "비교에 필요한 캔들이 부족합니다. 캔들 수집 현황에서 종목과 기간을 확인해 주세요.",
+            "OUTPUT_ALIAS_CONFLICT" => "지표 출력 설정이 서로 다릅니다. 전략의 출력 항목을 확인해 주세요.",
+            "STATE_SEMANTICS_UNRESOLVED" => "지원하지 않는 상태 설정입니다. 전략의 상태 범위와 저장 방식을 확인해 주세요.",
+            "HISTORICAL_FORMING_UNSUPPORTED" => "진행 중인 캔들은 백테스트에 사용할 수 없습니다. 완성된 캔들로 설정해 주세요.",
+            "HISTORICAL_EVENT_UNSUPPORTED" => "과거 캔들로 재현할 수 없는 실시간 조건입니다. 전략의 실행 조건을 확인해 주세요.",
+            "HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE" => "당시 시점의 재무 자료가 없어 실행할 수 없습니다. 전략의 재무 조건을 확인해 주세요.",
+            "COST_HISTORY_UNAVAILABLE" => "실행 기간의 비용 자료가 없습니다. 기간과 비용 설정을 확인해 주세요.",
+            "KRX_TICK_METADATA_UNAVAILABLE" => "국내 종목 정보를 확인할 수 없습니다. 캔들 수집 화면에서 종목 목록을 갱신해 주세요.",
+            "KRX_TICK_DATE_UNSUPPORTED" => "지원하지 않는 과거 호가 단위 기간입니다. 시작일을 확인해 주세요.",
+            _ => "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
+        }
+    };
+    let mut payload = json!({"success": false, "message": message});
+    if let Some(code) = code { payload["error_code"] = json!(code); }
+    Json(payload)
+}
+
 pub(crate) async fn backtest_run(
     State(state): State<Arc<EngineState>>,
     Json(req): Json<BacktestRunRequest>,
@@ -217,7 +261,7 @@ pub(crate) async fn backtest_run(
         .and_then(|contracts| contracts.session(selected_session).cloned())
     {
         Ok(definition) => definition,
-        Err(_message) => return Json(json!({"success":false,"message":"거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 관리자에게 문의해 주세요."})),
+        Err(_message) => return Json(json!({"success":false,"message":"거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 시스템 현황에서 코어 엔진 상태를 확인해 주세요."})),
     };
     if definition.is_us() != market.eq_ignore_ascii_case("us") {
         return Json(json!({
@@ -316,7 +360,7 @@ pub(crate) async fn backtest_run(
     }
     let costs = match resolve_request_costs(&state, &req, market) {
         Ok(costs) => costs,
-        Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
+        Err(message) => return preflight_rejection(&message),
     };
     let yaml_content = req.yaml_content.trim();
     if yaml_content.is_empty() && req.strategy_id.trim().is_empty() {
@@ -351,11 +395,11 @@ pub(crate) async fn backtest_run(
         }
         let strategy_doc = match parser::parse_yaml_str(req.yaml_content.as_str()) {
             Ok(doc) => doc,
-            Err(_err) => return Json(json!({"success": false, "message": "전략 파일을 읽을 수 없습니다. 전략을 다시 선택하거나 파일 내용을 확인해 주세요."})),
+            Err(err) => return preflight_rejection(&err.to_string()),
         };
         let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy) {
             Ok(prepared) => prepared,
-            Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
+            Err(message) => return preflight_rejection(&message),
         };
 
         let request = backtester::RunRequest {
@@ -398,7 +442,7 @@ pub(crate) async fn backtest_run(
 
     let strategy_doc = match load_strategy_doc(&state, &req.strategy_id) {
         Ok(doc) => doc,
-        Err(_err) => return Json(json!({"success": false, "message": "전략 파일을 읽을 수 없습니다. 전략을 다시 선택하거나 파일 내용을 확인해 주세요."})),
+        Err(err) => return preflight_rejection(&err.to_string()),
     };
     let candidate_params = match expand_parameter_grid(
         &req.param_overrides,
@@ -406,7 +450,7 @@ pub(crate) async fn backtest_run(
         req.max_grid_candidates,
     ) {
         Ok(rows) => rows,
-        Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
+        Err(message) => return preflight_rejection(&message),
     };
     if candidate_params.len() > 1 {
         if req.oos_fraction.is_none() {
@@ -419,7 +463,7 @@ pub(crate) async fn backtest_run(
         for params in candidate_params {
             let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy) {
                 Ok(prepared) => prepared,
-                Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
+                Err(message) => return preflight_rejection(&message),
             };
             prepared.push((params, buy, sell, graph_plan));
         }
@@ -464,7 +508,7 @@ pub(crate) async fn backtest_run(
     let params = candidate_params.into_iter().next().unwrap_or_default();
     let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy) {
         Ok(prepared) => prepared,
-        Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
+        Err(message) => return preflight_rejection(&message),
     };
     let request = backtester::RunRequest {
             bar_settlements: BTreeMap::new(),
@@ -1311,3 +1355,53 @@ pub(crate) fn prepare_risk_strategy(doc: &parser::KisStrategy, overrides: &BTree
 #[cfg(test)]
 #[path = "backtest_api/u36_preflight_tests.rs"]
 mod u36_preflight_tests;
+
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    async fn rejected_cost_response(cost: Value) -> Value {
+        let root = std::env::temp_dir().join(format!("qa-b-fix-t-f1-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state = Arc::new(EngineState {
+            candles: crate::candle::CandleStore::new(),
+            historical_candles: crate::historical_reader::HistoricalCandleCache::new(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            ls_auth: None,
+            candle_ingestion: Arc::new(crate::candle_ingestion::CandleIngestionService::open(root.to_str().unwrap()).unwrap()),
+            data_root: root.to_str().unwrap().into(),
+            gateway_internal_url: "http://127.0.0.1:9".into(),
+            backtest_jobs: backtester::JobStore::new(),
+        });
+        let mut payload = json!({
+            "symbols": ["AAPL"], "market": "us", "session": "regular",
+            "start_date": "2026-01-02", "end_date": "2026-03-31",
+            "initial_capital": 10000.0, "yaml_content": "unused: costs reject first"
+        });
+        payload.as_object_mut().unwrap().extend(cost.as_object().unwrap().clone());
+        let response = backtest_run(State(state.clone()), Json(serde_json::from_value(payload).unwrap())).await.0;
+        assert!(state.backtest_jobs.list().is_empty(), "preflight must not enqueue a job");
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn backtest_run_response_preserves_known_reason_code() {
+        let response = rejected_cost_response(json!({"broker": "unknown"})).await;
+        assert_eq!(response, json!({
+            "success": false, "error_code": "COST_INPUT_INVALID",
+            "message": "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요."
+        }));
+    }
+
+    #[tokio::test]
+    async fn backtest_run_response_preserves_korean_guidance() {
+        let response = rejected_cost_response(json!({"tax_rate": 0.01})).await;
+        assert_eq!(response, json!({
+            "success": false, "error_code": "COST_INPUT_INVALID",
+            "message": "미장 매도에는 거래세가 없습니다(tax_rate)"
+        }));
+    }
+}
