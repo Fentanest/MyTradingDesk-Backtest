@@ -211,6 +211,13 @@ def collect_series_refs(schema) -> list[tuple[str, str]]:
     return sorted(refs)
 
 
+# 비교 지수의 사용자 이름(오류 안내용).
+COMPARE_INDEX_NAMES = {
+    "kospi": "코스피", "kosdaq": "코스닥", "kospi200": "코스피200",
+    "spx": "S&P 500", "comp": "나스닥 종합", "dji": "다우존스 산업평균",
+}
+
+
 def collect_indicator_series(schema) -> dict[str, tuple[str, str]]:
     """지표 alias → (계열 대상, 주기).
 
@@ -253,10 +260,10 @@ def collect_indicator_series(schema) -> dict[str, tuple[str, str]]:
             walk(root)
 
     if conflicts:
+        # 사용자 안내 문장(원문 그대로 화면에 나간다): 내부 계열 표기·지표 별칭은 넣지 않는다.
         raise ValueError(
-            "같은 지표가 서로 다른 계열로 참조됩니다: "
-            + ", ".join(sorted(conflicts))
-            + ". 계열마다 별도 alias 를 두세요."
+            "같은 지표가 서로 다른 종목 또는 주기의 조건에 사용됐습니다. "
+            "대상과 주기마다 지표를 따로 추가해 주세요."
         )
     return mapping
 
@@ -400,15 +407,21 @@ class LeanCodeGenerator:
                     # 날짜 표현(자정), 분봉 ts 는 절대 시각이라 정렬이 성립하지
                     # 않는다. Rust 도 이 조합의 가시성을 정의하지 않는다.
                     raise ValueError(
-                        f"일봉 프레임 주 구독에는 분봉 보조 계열을 붙일 수 없습니다: "
-                        f"{target} {timeframe} (기본 구독 = self {primary[1]})"
+                        "일봉 이상으로 실행할 때는 분봉 조건을 함께 사용할 수 없습니다. "
+                        "조건 주기를 일봉 이상으로 바꾸거나 실행 주기를 분봉으로 바꿔 주세요."
                     )
             else:
                 # 지수는 일봉만 수집한다. 분봉 지수를 조용히 통과시키면 CSV 가
                 # 없어 조건이 영영 거짓이 된다.
                 if not is_daily_frame:
+                    if target in COMPARE_INDEX_NAMES:
+                        raise ValueError(
+                            f"지수 비교 조건({COMPARE_INDEX_NAMES[target]})은 일·주·월·년봉만 사용할 수 있습니다. "
+                            "지수 비교 조건을 일·주·월·년봉으로 바꿔 주세요."
+                        )
                     raise ValueError(
-                        f"지수 보조 계열은 일봉 프레임만 지원합니다: {target} {timeframe}"
+                        f"다른 종목 비교 조건({target})은 일·주·월·년봉만 사용할 수 있습니다. "
+                        "비교 조건을 일·주·월·년봉으로 바꿔 주세요."
                     )
             defs[self._series_key(target, tf)] = {"target": target, "timeframe": tf}
 

@@ -100,7 +100,7 @@ strategy:
 def test_minute_aux_on_daily_base_is_rejected() -> None:
     """일봉 ts 는 날짜 표현(자정), 분봉 ts 는 절대 시각 — 정렬이 성립하지 않는다."""
     schema = StrategyFileLoader.load_schema_with_params(INTRADAY_AUX_YAML, {})
-    with pytest.raises(ValueError, match="분봉 보조 계열을 붙일 수 없습니다"):
+    with pytest.raises(ValueError, match="일봉 이상으로 실행할 때는 분봉 조건을 함께 사용할 수 없습니다"):
         LeanCodeGenerator(schema, CodeGenConfig(market="krx", interval="1d", currency="KRW"))
 
 
@@ -182,7 +182,7 @@ def test_index_minute_aux_is_rejected() -> None:
     """지수는 일봉만 수집한다 — 조용히 통과시키면 조건이 영영 거짓이 된다."""
     yaml_text = MINUTE_AUX_YAML.replace("series_target: self", "series_target: kospi")
     schema = StrategyFileLoader.load_schema_with_params(yaml_text, {})
-    with pytest.raises(ValueError, match="지수 보조 계열"):
+    with pytest.raises(ValueError, match=r"지수 비교 조건\(코스피\)은 일·주·월·년봉만"):
         LeanCodeGenerator(
             schema,
             CodeGenConfig(market="krx", interval="5m", currency="KRW"),
