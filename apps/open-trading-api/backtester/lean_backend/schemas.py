@@ -79,7 +79,7 @@ class BacktestRunRequest(BaseModel):
     def validate_symbols(cls, value: list[str]) -> list[str]:
         cleaned = [item.strip() for item in value if item and item.strip()]
         if not cleaned:
-            raise ValueError("at least one symbol is required")
+            raise ValueError("종목을 하나 이상 선택해 주세요.")
         return cleaned
 
     @field_validator("mode")
@@ -94,7 +94,7 @@ class BacktestRunRequest(BaseModel):
         interval = value.strip().lower() or "1d"
         interval = INTERVAL_ALIASES.get(interval, interval)
         if interval not in VALID_INTERVALS:
-            raise ValueError(f"unsupported interval: {value}")
+            raise ValueError("지원하지 않는 캔들 주기입니다. 주기를 다시 선택해 주세요.")
         return interval
 
     @field_validator("market")
@@ -102,7 +102,7 @@ class BacktestRunRequest(BaseModel):
     def validate_market(cls, value: str) -> str:
         market = value.strip().lower() or "kr"
         if market not in {"kr", "us"}:
-            raise ValueError("market must be kr or us")
+            raise ValueError("국내 주식 또는 미국 주식을 선택해 주세요.")
         return market
 
     @field_validator("venue")
@@ -110,7 +110,7 @@ class BacktestRunRequest(BaseModel):
     def validate_venue(cls, value: str) -> str:
         venue = value.strip().lower() or "krx"
         if venue not in {"krx", "nxt", "unified"}:
-            raise ValueError("venue must be krx, nxt, or unified")
+            raise ValueError("한국거래소, 넥스트레이드 또는 통합을 선택해 주세요.")
         return venue
 
     @field_validator("start_date", "end_date")
@@ -122,9 +122,9 @@ class BacktestRunRequest(BaseModel):
     @model_validator(mode="after")
     def validate_request(self) -> "BacktestRunRequest":
         if not self.strategy_id.strip() and not self.yaml_content.strip():
-            raise ValueError("provide one of: strategy_id or yaml_content")
+            raise ValueError("전략을 선택하거나 전략 파일을 올려 주세요.")
         if date.fromisoformat(self.end_date) < date.fromisoformat(self.start_date):
-            raise ValueError("end_date must be greater than or equal to start_date")
+            raise ValueError("종료일은 시작일과 같거나 이후여야 합니다.")
         return self
 
 

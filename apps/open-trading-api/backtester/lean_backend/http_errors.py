@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from http import HTTPStatus
 from typing import Any
 
 from fastapi import FastAPI
@@ -39,11 +38,15 @@ def _message_from_details(details: Any, status: int) -> str:
             if isinstance(value, str) and value.strip():
                 return value.strip()
     if status == 422:
-        return "request validation failed"
-    try:
-        return HTTPStatus(status).phrase
-    except ValueError:
-        return f"HTTP {status}"
+        return "입력한 실행 조건이 올바르지 않습니다. 종목, 기간과 전략을 확인해 주세요."
+    return {
+        400: "요청 내용이 올바르지 않습니다. 입력값을 확인해 주세요.",
+        401: "인증이 필요합니다. 로그인 상태를 확인해 주세요.",
+        403: "요청 권한이 없습니다. 관리자에게 문의해 주세요.",
+        404: "요청한 항목을 찾을 수 없습니다. 목록을 새로고침해 주세요.",
+        409: "현재 상태에서는 처리할 수 없습니다. 작업 상태를 확인해 주세요.",
+        429: "요청이 많아 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+    }.get(status, "요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
 
 
 def error_payload(
@@ -87,5 +90,5 @@ def install_error_handlers(app: FastAPI) -> None:
         return error_response(
             500,
             {"type": type(exc).__name__},
-            message="internal server error",
+            message="서버 오류로 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
         )

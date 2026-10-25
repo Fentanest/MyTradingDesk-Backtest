@@ -52,7 +52,7 @@ impl JobStore {
             updated_at: now,
             result_available: false,
             error: None,
-            logs: vec!["Backtest queued".to_string()],
+            logs: vec!["백테스트 실행을 기다리고 있습니다.".to_string()],
         };
 
         let mut guard = self.inner.write().unwrap();
@@ -84,7 +84,7 @@ impl JobStore {
             job.status.updated_at = now;
             job.status.result_available = true;
             job.status.error = None;
-            job.status.logs.push("Backtest completed".to_string());
+            job.status.logs.push("백테스트가 완료되었습니다.".to_string());
             job.result = Some(result.clone());
             return;
         }
@@ -104,7 +104,7 @@ impl JobStore {
                     updated_at: now,
                     result_available: true,
                     error: None,
-                    logs: vec!["Backtest completed".to_string()],
+                    logs: vec!["백테스트가 완료되었습니다.".to_string()],
                 },
                 result: Some(result.clone()),
             },

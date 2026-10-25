@@ -108,18 +108,18 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
     async def get_status(job_id: str) -> JobStatusResponse:
         status = await runtime.get_status(job_id)
         if status is None:
-            raise HTTPException(status_code=404, detail="job not found")
+            raise HTTPException(status_code=404, detail="백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요.")
         return JobStatusResponse(success=True, data=status)
 
     @app.get("/api/backtest/{job_id}/result", response_model=BacktestResponse)
     async def get_result(job_id: str) -> BacktestResponse:
         status = await runtime.get_status(job_id)
         if status is None:
-            raise HTTPException(status_code=404, detail="job not found")
+            raise HTTPException(status_code=404, detail="백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요.")
         if status["state"] != "completed":
             if status["state"] == "failed":
-                return BacktestResponse(success=False, message=status.get("error") or "backtest failed")
-            raise HTTPException(status_code=409, detail="job is not completed yet")
+                return BacktestResponse(success=False, message=status.get("error") or "백테스트에 실패했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요.")
+            raise HTTPException(status_code=409, detail="백테스트가 아직 완료되지 않았습니다. 완료 후 다시 확인해 주세요.")
         result = await runtime.get_result(job_id)
         return BacktestResponse(success=True, data=result)
 
@@ -127,8 +127,8 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
     async def delete_job(job_id: str) -> DeleteJobResponse:
         deleted = await runtime.delete(job_id)
         if not deleted:
-            raise HTTPException(status_code=404, detail="job not found")
-        return DeleteJobResponse(success=True, job_id=job_id, message="deleted")
+            raise HTTPException(status_code=404, detail="백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요.")
+        return DeleteJobResponse(success=True, job_id=job_id, message="백테스트 작업을 삭제했습니다.")
 
     return app
 

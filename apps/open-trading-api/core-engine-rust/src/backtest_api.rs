@@ -142,7 +142,7 @@ fn expand_parameter_grid(
     let mut rows = vec![base.clone()];
     for (name, values) in grid {
         if name.trim().is_empty() || values.is_empty() {
-            return Err("parameter_grid keys and value lists must be non-empty".to_string());
+            return Err("탐색할 설정 항목과 값을 하나 이상 입력해 주세요.".to_string());
         }
         let mut next = Vec::new();
         for row in &rows {
@@ -151,7 +151,7 @@ fn expand_parameter_grid(
                 candidate.insert(name.clone(), value.clone());
                 next.push(candidate);
                 if next.len() > maximum {
-                    return Err(format!("parameter grid exceeds bounded maximum {maximum}"));
+                    return Err(format!("탐색할 설정 조합은 최대 {maximum}개입니다. 범위를 줄여 주세요."));
                 }
             }
         }
@@ -199,7 +199,7 @@ pub(crate) async fn backtest_run(
         req.market.trim()
     };
     if !matches!(market.to_ascii_lowercase().as_str(), "kr" | "us") {
-        return Json(json!({"success": false, "message": "market must be kr or us"}));
+        return Json(json!({"success": false, "message": "국내 주식 또는 미국 주식을 선택해 주세요."}));
     }
     let Some(selected_session) = req
         .session
@@ -209,7 +209,7 @@ pub(crate) async fn backtest_run(
     else {
         return Json(json!({
             "success": false,
-            "message": "backtest requires an explicit session/market_session"
+            "message": "거래 시간대를 선택해 주세요."
         }));
     };
     let definition = match crate::session_evaluation::SessionContracts::load()
@@ -217,27 +217,27 @@ pub(crate) async fn backtest_run(
         .and_then(|contracts| contracts.session(selected_session).cloned())
     {
         Ok(definition) => definition,
-        Err(message) => return Json(json!({"success":false,"message":message})),
+        Err(_message) => return Json(json!({"success":false,"message":"거래 시간대 정보를 확인할 수 없습니다. 시간대를 다시 선택하고, 계속 실패하면 관리자에게 문의해 주세요."})),
     };
     if definition.is_us() != market.eq_ignore_ascii_case("us") {
         return Json(json!({
             "success": false,
-            "message": "backtest session does not match market"
+            "message": "시장과 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요."
         }));
     }
     if market.eq_ignore_ascii_case("us") {
         let Some(session) = crate::us_session::parse_session_token(req.session.as_deref()) else {
             return Json(json!({
                 "success": false,
-                "message": "US backtest requires session=daytime/premarket/regular/after"
+                "message": "미국 주식 거래 시간대를 선택해 주세요."
             }));
         };
         if session == crate::us_session::CLOSED {
-            return Json(json!({"success": false, "message": "closed is not a backtest session"}));
+            return Json(json!({"success": false, "message": "장 마감 시간대에는 백테스트할 수 없습니다. 거래 시간대를 선택해 주세요."}));
         }
         let interval = match backtester::CandleInterval::parse(&req.interval) {
             Ok(interval) => interval,
-            Err(error) => return Json(json!({"success": false, "message": error.to_string()})),
+            Err(_error) => return Json(json!({"success": false, "message": "지원하지 않는 캔들 주기입니다. 주기를 다시 선택해 주세요."})),
         };
         // D/W/M/Y always consume official US regular-session bars. The stored
         // job session still supplies graph timezone/trading-date semantics.
@@ -246,7 +246,7 @@ pub(crate) async fn backtest_run(
                 return Json(json!({
                     "success": false,
                     "message": format!(
-                        "US {minutes}m grid crosses an ET session boundary; choose an exact grid (1/3/5/10/15/30m)"
+                        "미국 주식 {minutes}분봉은 거래 시간대 경계를 넘습니다. 1·3·5·10·15·30분봉 중 선택해 주세요."
                     )
                 }));
             }
@@ -262,14 +262,14 @@ pub(crate) async fn backtest_run(
         if !session.trim().eq_ignore_ascii_case(expected) {
             return Json(json!({
                 "success": false,
-                "message": format!("KR session/venue mismatch: session={session}, expected={expected}")
+                "message": "국내 주식 거래소와 거래 시간대가 맞지 않습니다. 실행 조건을 확인해 주세요."
             }));
         }
     }
     for (symbol, rows) in &req.feature_observations {
         if symbol.trim().is_empty() {
             return Json(
-                json!({"success": false, "message": "feature observation symbol is required"}),
+                json!({"success": false, "message": "추가 지표 데이터의 종목이 비어 있습니다. 종목을 지정해 주세요."}),
             );
         }
         for row in rows {
@@ -282,7 +282,7 @@ pub(crate) async fn backtest_run(
                 return Json(json!({
                     "success": false,
                     "message": format!(
-                        "invalid point-in-time feature observation for {symbol}: field/source/value/published_at/available_at"
+                        "{symbol}: 추가 지표 데이터의 값이나 공개 시각이 올바르지 않습니다. 데이터를 확인해 주세요."
                     )
                 }));
             }
@@ -290,13 +290,13 @@ pub(crate) async fn backtest_run(
     }
     if !matches!(req.fill_model.as_str(), "candle_close" | "order_book") {
         return Json(
-            json!({"success": false, "message": "fill_model must be candle_close or order_book"}),
+            json!({"success": false, "message": "체결 방식을 캔들 종가 또는 호가 기준으로 선택해 주세요."}),
         );
     }
     if req.fill_model == "order_book" && req.book_snapshots.is_empty() {
         return Json(json!({
             "success": false,
-            "message": "order_book fill_model requires timestamped book_snapshots; candle fallback is forbidden"
+            "message": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요."
         }));
     }
     if !matches!(
@@ -304,25 +304,25 @@ pub(crate) async fn backtest_run(
         "equal_static" | "equal_rebalance"
     ) {
         return Json(
-            json!({"success": false, "message": "portfolio_allocation must be equal_static or equal_rebalance"}),
+            json!({"success": false, "message": "자본 배분 방식을 균등 고정 또는 주기적 균등 재배분으로 선택해 주세요."}),
         );
     }
     if req.portfolio_allocation == "equal_rebalance"
         && req.rebalance_every_bars.unwrap_or_default() == 0
     {
         return Json(
-            json!({"success": false, "message": "equal_rebalance requires rebalance_every_bars > 0"}),
+            json!({"success": false, "message": "재배분 주기는 1개 이상의 캔들로 설정해 주세요."}),
         );
     }
     let costs = match resolve_request_costs(&state, &req, market) {
         Ok(costs) => costs,
-        Err(message) => return Json(json!({"success": false, "message": message})),
+        Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
     };
     let yaml_content = req.yaml_content.trim();
     if yaml_content.is_empty() && req.strategy_id.trim().is_empty() {
         return Json(json!({
             "success": false,
-            "message": "provide one of: strategy_id or yaml_content",
+            "message": "전략을 선택하거나 전략 파일을 올려 주세요.",
         }));
     }
     let membership_evidence = match crate::master::point_in_time_membership_evidence(
@@ -333,10 +333,10 @@ pub(crate) async fn backtest_run(
         &req.membership_mode,
     ) {
         Ok(evidence) => evidence,
-        Err(error) => {
+        Err(_error) => {
             return Json(json!({
                 "success": false,
-                "message": error.to_string(),
+                "message": "실행 기간의 종목 구성을 확인할 수 없습니다. 종목 구성 자료와 확인 설정을 점검해 주세요.",
                 "error_code": "point_in_time_membership_unverified",
             }))
         }
@@ -346,16 +346,16 @@ pub(crate) async fn backtest_run(
         if !req.parameter_grid.is_empty() {
             return Json(json!({
                 "success": false,
-                "message": "parameter_grid requires a saved strategy_id so every candidate uses the same canonical strategy document"
+                "message": "설정값 탐색에는 저장된 전략이 필요합니다. 저장된 전략을 선택해 주세요."
             }));
         }
         let strategy_doc = match parser::parse_yaml_str(req.yaml_content.as_str()) {
             Ok(doc) => doc,
-            Err(err) => return Json(json!({"success": false, "message": err.to_string()})),
+            Err(_err) => return Json(json!({"success": false, "message": "전략 파일을 읽을 수 없습니다. 전략을 다시 선택하거나 파일 내용을 확인해 주세요."})),
         };
         let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy) {
             Ok(prepared) => prepared,
-            Err(message) => return Json(json!({"success": false, "message": message})),
+            Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
         };
 
         let request = backtester::RunRequest {
@@ -398,7 +398,7 @@ pub(crate) async fn backtest_run(
 
     let strategy_doc = match load_strategy_doc(&state, &req.strategy_id) {
         Ok(doc) => doc,
-        Err(err) => return Json(json!({"success": false, "message": err.to_string()})),
+        Err(_err) => return Json(json!({"success": false, "message": "전략 파일을 읽을 수 없습니다. 전략을 다시 선택하거나 파일 내용을 확인해 주세요."})),
     };
     let candidate_params = match expand_parameter_grid(
         &req.param_overrides,
@@ -406,20 +406,20 @@ pub(crate) async fn backtest_run(
         req.max_grid_candidates,
     ) {
         Ok(rows) => rows,
-        Err(message) => return Json(json!({"success": false, "message": message})),
+        Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
     };
     if candidate_params.len() > 1 {
         if req.oos_fraction.is_none() {
             return Json(json!({
                 "success": false,
-                "message": "parameter grid requires oos_fraction so selection uses train data only"
+                "message": "설정값 탐색에 사용할 검증 구간 비율을 지정해 주세요."
             }));
         }
         let mut prepared = Vec::with_capacity(candidate_params.len());
         for params in candidate_params {
             let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy) {
                 Ok(prepared) => prepared,
-                Err(message) => return Json(json!({"success": false, "message": message})),
+                Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
             };
             prepared.push((params, buy, sell, graph_plan));
         }
@@ -464,7 +464,7 @@ pub(crate) async fn backtest_run(
     let params = candidate_params.into_iter().next().unwrap_or_default();
     let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy) {
         Ok(prepared) => prepared,
-        Err(message) => return Json(json!({"success": false, "message": message})),
+        Err(_message) => return Json(json!({"success": false, "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."})),
     };
     let request = backtester::RunRequest {
             bar_settlements: BTreeMap::new(),
@@ -560,7 +560,7 @@ pub(crate) async fn backtest_status(
 ) -> Json<Value> {
     match state.backtest_jobs.status(&job_id) {
         Some(status) => Json(json!({"success": true, "data": status})),
-        None => Json(json!({"success": false, "message": format!("job not found: {job_id}")})),
+        None => Json(json!({"success": false, "message": "백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요."})),
     }
 }
 
@@ -573,10 +573,10 @@ pub(crate) async fn backtest_result(
         None => match state.backtest_jobs.status(&job_id) {
             Some(status) => Json(json!({
                 "success": false,
-                "message": format!("job not completed: {job_id}"),
+                "message": "백테스트 결과가 아직 준비되지 않았습니다. 작업 상태를 확인해 주세요.",
                 "status": status,
             })),
-            None => Json(json!({"success": false, "message": format!("job not found: {job_id}")})),
+            None => Json(json!({"success": false, "message": "백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요."})),
         },
     }
 }
@@ -588,7 +588,7 @@ pub(crate) async fn backtest_delete(
     if state.backtest_jobs.remove(&job_id) {
         Json(json!({"success": true, "job_id": job_id}))
     } else {
-        Json(json!({"success": false, "message": format!("job not found: {job_id}")}))
+        Json(json!({"success": false, "message": "백테스트 작업을 찾을 수 없습니다. 실행 목록을 새로고침해 주세요."}))
     }
 }
 
@@ -603,10 +603,10 @@ pub(crate) async fn backtest_compare(
     Json(request): Json<BacktestCompareRequest>,
 ) -> Json<Value> {
     let Some(left) = state.backtest_jobs.result(request.left_job_id.trim()) else {
-        return Json(json!({"success": false, "message": "left completed job not found"}));
+        return Json(json!({"success": false, "message": "첫 번째 비교 결과를 찾을 수 없습니다. 완료된 작업을 선택해 주세요."}));
     };
     let Some(right) = state.backtest_jobs.result(request.right_job_id.trim()) else {
-        return Json(json!({"success": false, "message": "right completed job not found"}));
+        return Json(json!({"success": false, "message": "두 번째 비교 결과를 찾을 수 없습니다. 완료된 작업을 선택해 주세요."}));
     };
     match backtester::compare(&left, &right) {
         Ok(comparison) => Json(json!({"success": true, "data": comparison})),
@@ -623,7 +623,7 @@ pub(crate) async fn backtest_factsheet(
             .status(StatusCode::NOT_FOUND)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                "{\"success\":false,\"message\":\"completed job not found\"}",
+                "{\"success\":false,\"message\":\"완료된 백테스트 결과를 찾을 수 없습니다. 작업 상태를 확인해 주세요.\"}",
             ))
             .unwrap();
     };
@@ -656,14 +656,14 @@ fn enqueue_backtest_job(
     tokio::spawn(async move {
         state_for_task.backtest_jobs.mark_running(
             &job_id_for_task,
-            format!("Preparing {} symbols", request_for_task.symbols.len()),
+            format!("종목 시세 데이터 준비 중 ({}개)", request_for_task.symbols.len()),
         );
         match execute_backtest(&state_for_task, &request_for_task, buy, sell, graph_plan).await {
             Ok(mut result) => {
                 result.run_id = job_id_for_task.clone();
                 state_for_task
                     .backtest_jobs
-                    .mark_running(&job_id_for_task, "Backtest finished, saving result");
+                    .mark_running(&job_id_for_task, "백테스트 연산 완료. 결과를 저장하고 있습니다.");
                 state_for_task
                     .backtest_jobs
                     .save_result(&job_id_for_task, &result);
@@ -702,7 +702,7 @@ fn enqueue_backtest_grid_job(
         state_for_task.backtest_jobs.mark_running(
             &job_id_for_task,
             format!(
-                "Grid validation: {} candidates, parallelism {}",
+                "설정값 검증 중 ({}개 조합, 최대 {}개 동시 실행)",
                 candidates.len(),
                 max_parallelism
             ),
@@ -1257,7 +1257,7 @@ mod tests {
         assert_eq!(expanded, expand_parameter_grid(&base, &grid, 8).unwrap());
         assert!(expand_parameter_grid(&base, &grid, 3)
             .unwrap_err()
-            .contains("bounded maximum"));
+            .contains("최대 3개"));
 
         let empty_axis = BTreeMap::from([("fast".to_string(), Vec::new())]);
         assert!(expand_parameter_grid(&base, &empty_axis, 8).is_err());

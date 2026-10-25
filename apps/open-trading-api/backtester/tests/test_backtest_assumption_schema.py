@@ -55,3 +55,18 @@ def test_lean_us_assumptions_describe_the_regular_session_actually_run() -> None
     assert assumptions["market"] == "us"
     assert assumptions["session"] == "regular"
     assert assumptions["venue"] == "us"
+
+
+def test_request_messages_keep_required_inputs_and_date_equality() -> None:
+    import pytest
+    from pydantic import ValidationError
+    base = dict(strategy_id="fixture", symbols=["005930"], start_date="2026-01-02", end_date="2026-01-02")
+    assert BacktestRunRequest(**base).start_date == "2026-01-02"
+    for change, message in [
+        ({"symbols": []}, "종목을 하나 이상 선택해 주세요."),
+        ({"strategy_id": ""}, "전략을 선택하거나 전략 파일을 올려 주세요."),
+        ({"end_date": "2026-01-01"}, "종료일은 시작일과 같거나 이후여야 합니다."),
+    ]:
+        with pytest.raises(ValidationError) as error:
+            BacktestRunRequest(**(base | change))
+        assert message in str(error.value)

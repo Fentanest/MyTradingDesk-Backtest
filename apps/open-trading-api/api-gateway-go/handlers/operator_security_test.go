@@ -62,7 +62,7 @@ func TestOperatorRouteGroupFailsClosedWhenStartupTokenIsMissing(t *testing.T) {
 	}
 	defer response.Body.Close()
 	body, _ := io.ReadAll(response.Body)
-	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "operator credential is unavailable") {
+	if response.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(body), "운영자 인증을 사용할 수 없습니다.") {
 		t.Fatalf("expected fail-closed 503, got %d %s", response.StatusCode, body)
 	}
 }

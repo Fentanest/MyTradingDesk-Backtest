@@ -269,16 +269,16 @@ func operatorPrincipalFrom(c *fiber.Ctx) string {
 // group. Individual handlers must never duplicate or weaken this check.
 func (o *OperatorControl) RequireOperator(c *fiber.Ctx) error {
 	if !o.Available() {
-		return writeErrorEnvelope(c, fiber.StatusServiceUnavailable, errOperatorUnavailable.Error(), nil)
+		return writeErrorEnvelope(c, fiber.StatusServiceUnavailable, "운영자 인증을 사용할 수 없습니다. 관리자에게 문의해 주세요.", nil)
 	}
 	header := strings.TrimSpace(c.Get(fiber.HeaderAuthorization))
 	const prefix = "Bearer "
 	if !strings.HasPrefix(header, prefix) {
-		return writeErrorEnvelope(c, fiber.StatusUnauthorized, "operator authentication required", nil)
+		return writeErrorEnvelope(c, fiber.StatusUnauthorized, "운영자 인증이 필요합니다. 운영자 토큰을 입력해 주세요.", nil)
 	}
 	provided := []byte(strings.TrimSpace(strings.TrimPrefix(header, prefix)))
 	if len(provided) != len(o.token) || subtle.ConstantTimeCompare(provided, o.token) != 1 {
-		return writeErrorEnvelope(c, fiber.StatusUnauthorized, "operator authentication failed", nil)
+		return writeErrorEnvelope(c, fiber.StatusUnauthorized, "운영자 인증에 실패했습니다. 운영자 토큰을 확인해 주세요.", nil)
 	}
 	c.Locals(operatorPrincipalKey, operatorPrincipal)
 	return c.Next()

@@ -328,7 +328,7 @@ mod tests {
         right.strategy_name = "other".to_string();
         assert!(compare(&result, &right).is_ok());
         right.assumptions.slippage = 0.123;
-        assert!(compare(&result, &right).is_err());
+        assert!(compare(&result, &right).unwrap_err().contains("실행 조건이 달라 비교할 수 없습니다."));
     }
 
     #[test]

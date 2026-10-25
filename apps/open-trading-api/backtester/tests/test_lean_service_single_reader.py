@@ -42,7 +42,7 @@ async def test_krx_intraday_missing_store_range_is_not_backfilled(tmp_path):
         candle_store=MissingHistoricalStore(),
     )
 
-    with pytest.raises(LeanBacktestError, match="equity_kr:krx:005930:1m"):
+    with pytest.raises(LeanBacktestError, match="국내 주식 분봉을 불러오지 못했습니다") as error:
         await service._load_or_fetch_krx_intraday(
             "005930",
             trading_date,
@@ -50,3 +50,4 @@ async def test_krx_intraday_missing_store_range_is_not_backfilled(tmp_path):
             "1m",
             "vps",
         )
+    assert "equity_kr:krx:005930:1m" in str(error.value.__cause__)

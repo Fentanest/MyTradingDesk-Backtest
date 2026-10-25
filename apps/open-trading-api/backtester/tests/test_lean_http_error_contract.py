@@ -35,4 +35,4 @@ def test_lean_unhandled_exception_uses_nonempty_standard_envelope() -> None:
     response = TestClient(app, raise_server_exceptions=False).get("/failure")
     assert response.status_code == 500
     assert response.json()["code"] == "internal_error"
-    assert response.json()["message"] == "internal server error"
+    assert response.json()["message"] == "서버 오류로 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요."

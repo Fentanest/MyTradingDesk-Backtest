@@ -42,7 +42,7 @@ func RegisterBacktest(g fiber.Router, d *Deps) {
 	})
 	g.Get("/:job/factsheet.pdf", func(c *fiber.Ctx) error {
 		if !backtestJobIsRust(c.Params("job")) {
-			return errJSON(c, fiber.StatusBadRequest, "factsheet is available for Rust backtest jobs only")
+			return errJSON(c, fiber.StatusBadRequest, "이 실행 결과는 성과 보고서(PDF)를 지원하지 않습니다. 다른 실행 결과를 선택해 주세요.")
 		}
 		return routeBacktestJob(c, d, fiber.MethodGet, c.Params("job"), "/factsheet.pdf")
 	})

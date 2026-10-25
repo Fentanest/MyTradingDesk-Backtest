@@ -29,7 +29,7 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 		exchange := strings.ToLower(strings.TrimSpace(c.Query("exchange")))
 		all, err := store.load()
 		if err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			return errJSON(c, fiber.StatusInternalServerError, "종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
 		}
 		if q == "" {
 			return c.JSON(fiber.Map{
@@ -64,7 +64,7 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 	g.Get("/status", func(c *fiber.Ctx) error {
 		all, err := store.load()
 		if err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			return errJSON(c, fiber.StatusInternalServerError, "종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
 		}
 		kospiCount, kosdaqCount := countExchanges(all)
 		var updated any
@@ -85,7 +85,7 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 		code := c.Params("code")
 		all, err := store.load()
 		if err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			return errJSON(c, fiber.StatusInternalServerError, "종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
 		}
 		for _, s := range all {
 			if s.Code == code {
@@ -95,7 +95,7 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 				})
 			}
 		}
-		return errJSON(c, fiber.StatusNotFound, "symbol not found: "+code)
+		return errJSON(c, fiber.StatusNotFound, "종목을 찾을 수 없습니다. 종목 코드를 확인해 주세요.")
 	})
 }
 
@@ -224,7 +224,7 @@ func lsOverseasSymbolSearchHandler(store *lsOverseasSymbolStore) fiber.Handler {
 			add(row, lsOverseasScore(row, q, upperQuery))
 		}
 		if loadErr != nil && len(scored) == 0 {
-			return errJSON(c, fiber.StatusBadGateway, loadErr.Error())
+			return errJSON(c, fiber.StatusBadGateway, "미국 주식 종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
 		}
 
 		sort.SliceStable(scored, func(i, j int) bool {
