@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import shutil
@@ -34,6 +35,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pandas as pd
 import yaml
+from pydantic import ValidationError
 from kis_backtest.codegen.generator import (
     CodeGenConfig,
     LeanCodeGenerator,
@@ -49,14 +51,17 @@ from kis_backtest.models.market_data import Bar, IndexBar
 from . import shared_metrics
 from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_kr_costs
 from .gateway_client import GatewayClient
-from .historical_store import CandleStoreError, HistoricalCandleStore
+from .historical_store import CandleStoreError, CandleStoreRangeError, HistoricalCandleStore
 from .historical_support import validate_historical_sources, validate_session_source
+from .http_errors import reason_code, user_error, with_code
 from .jobs import JobStore
 from .schemas import BacktestRunRequest
 from .strategy_support import (
     collect_lean_unsupported_strategy_features,
     validate_lean_document,
 )
+
+logger = logging.getLogger(__name__)
 
 LEAN_RAW_BASE = "https://raw.githubusercontent.com/QuantConnect/Lean/master/Data"
 KIS_MASTER_URLS = {
@@ -66,8 +71,46 @@ KIS_MASTER_URLS = {
 
 
 class LeanBacktestError(RuntimeError):
-    """Raised when the Lean backtest flow fails in a user-facing way."""
+    """Raised when the Lean backtest flow fails in a user-facing way.
 
+    ``path`` picks the generic guidance for an uncoded reason (http_errors.user_error).
+    """
+
+    def __init__(self, reason: str, path: str = "preflight") -> None:
+        super().__init__(reason)
+        self.path = path
+
+
+def strategy_error(exc: Exception) -> LeanBacktestError:
+    """Wrap a strategy-document failure without hiding its refusal code.
+
+    pydantic puts the validator's ``CODE: path`` after a header line, so the
+    first error message is used as the reason. YAML syntax and structural
+    errors are an unreadable strategy file, as in Rust's YAML parser.
+    """
+    if isinstance(exc, ValidationError):
+        first = str(exc.errors()[0].get("msg", "")).removeprefix("Value error, ")
+        if reason_code(first)[0]:
+            return LeanBacktestError(first)
+        return LeanBacktestError(str(exc), path="strategy_read")
+    if isinstance(exc, yaml.YAMLError):
+        return LeanBacktestError(str(exc), path="strategy_read")
+    return LeanBacktestError(str(exc))
+
+
+def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
+    logger.warning("Historical candle read failed: %s", exc, exc_info=True)
+    message = f"{symbol}: {kind}을 불러오지 못했습니다. "
+    if isinstance(exc, CandleStoreRangeError):
+        if exc.not_collected:
+            if exc.not_collected == "수집 대상 확인 불가":
+                return message + "수집 대상 상태를 확인할 수 없습니다. 수집 대상에서 목록을 다시 확인하고, 계속 실패하면 운영자 런북에 따라 수집 서비스, 종목 마스터 읽기 상태와 저장 경로 권한을 점검해 주세요."
+            if exc.not_collected == "휴지통":
+                return message + "수집 대상의 휴지통에서 종목을 복원한 뒤 수집을 실행해 주세요."
+            return message + "수집 대상에서 종목 상태를 확인하고 수집 대상으로 등록해 주세요."
+        if exc.request_id:
+            return message + "보충 수집을 요청했습니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요."
+    return message + "캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요."
 
 def validate_lean_market_context(request: BacktestRunRequest) -> None:
     # Match the gateway's existing market/venue/session Rust-only routing set.
@@ -81,7 +124,7 @@ def validate_lean_market_context(request: BacktestRunRequest) -> None:
         raise LeanBacktestError(
             "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
             f"request.market={request.market}, venue={request.venue}, session={request.session}; "
-            "이 전략은 Rust 재생 엔진으로 실행하세요."
+            "실행 방식에서 캔들 재생을 선택해 주세요."
         )
 
 
@@ -128,7 +171,7 @@ def detect_market(symbols: list[str]) -> str:
     ):
         return "us"
     raise LeanBacktestError(
-        "혼합 시장(symbol 형식)이 감지되었습니다. 같은 시장 종목만 함께 백테스트하세요."
+        "국내 종목과 미국 종목이 섞인 혼합 시장은 함께 백테스트할 수 없습니다. 같은 시장 종목만 선택해 주세요."
     )
 
 
@@ -218,8 +261,8 @@ def scan_corporate_event_jumps(bars, symbol: str) -> list[str]:
             if ratio < 0.5 or ratio > 2.0:
                 day = bar.time.strftime("%Y-%m-%d")
                 warnings.append(
-                    f"{symbol} {day} 인접 종가 x{ratio:.2f} 점프(감자/재상장 추정) — "
-                    f"이 구간을 걸친 수익률은 신뢰할 수 없습니다"
+                    f"{symbol} {day}: 직전 캔들 대비 종가가 {ratio:.2f}배로 변했습니다. "
+                    "이 구간을 포함한 수익률은 신뢰할 수 없습니다. 가격 변동 원인과 데이터를 확인해 주세요."
                 )
         prev = close
     return warnings
@@ -340,20 +383,19 @@ def validate_lean_strategy(strategy_yaml: str, param_overrides=None) -> None:
     try:
         unsupported = collect_lean_unsupported_strategy_features(strategy_yaml, param_overrides)
     except (yaml.YAMLError, ValueError) as exc:
-        raise LeanBacktestError(str(exc)) from exc
+        raise strategy_error(exc) from exc
     if unsupported:
-        raise LeanBacktestError(
-            "LEAN 시작 전 거부: " + "; ".join(unsupported)
-            + ". 이 전략은 Rust 재생 엔진으로 실행하세요 (Rust 재생으로 실행)."
-            + " 역사 재현 불가 사건·형성 봉은 Rust에서도 완성봉 조건으로 변경해야 합니다."
-        )
+        # 첫 사유의 코드가 error_code·안내 문구를 정한다. 두 엔진 모두 거부하는 HISTORICAL_* 를
+        # 앞에 둔다(LEAN_* 문구의 「캔들 재생 선택」은 그때 해결책이 아니다).
+        unsupported.sort(key=lambda reason: not reason.startswith("HISTORICAL_"))
+        raise LeanBacktestError("; ".join(unsupported))
 
 
 def interval_to_minutes(interval: str) -> int:
     normalized = normalize_interval(interval)
     if normalized in INTRADAY_INTERVAL_MINUTES:
         return INTRADAY_INTERVAL_MINUTES[normalized]
-    raise LeanBacktestError(f"지원하지 않는 분봉 interval 입니다: {interval}")
+    raise LeanBacktestError("지원하지 않는 분봉 주기입니다. 주기를 다시 선택해 주세요.")
 
 
 def resample_daily_bars(bars: list[Bar], interval: str) -> list[Bar]:
@@ -364,7 +406,7 @@ def resample_daily_bars(bars: list[Bar], interval: str) -> list[Bar]:
         return []
     rule = DAILY_INTERVAL_RULES.get(normalized)
     if not rule:
-        raise LeanBacktestError(f"지원하지 않는 일봉 계열 interval 입니다: {interval}")
+        raise LeanBacktestError("지원하지 않는 기간봉 주기입니다. 주기를 다시 선택해 주세요.")
     frame = pd.DataFrame(
         [
             {
@@ -675,13 +717,13 @@ class LeanBacktestService:
             # 계약 1.2: 문서 오류 → LEAN_PROTECT_LEDGER_UNSUPPORTED 가 다른 LEAN 수용 검사보다 먼저.
             validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
         except (yaml.YAMLError, ValueError) as exc:
-            raise LeanBacktestError(str(exc)) from exc
+            raise strategy_error(exc) from exc
         validate_lean_market_context(request)
         try:
             has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
             validate_session_source(request, has_session, detect_market(request.symbols))
         except (yaml.YAMLError, ValueError) as exc:
-            raise LeanBacktestError(str(exc)) from exc
+            raise strategy_error(exc) from exc
         validate_lean_strategy(strategy_yaml, request.param_overrides)
         from kis_backtest.core.risk_policy import resolve_policy, validate_policy
         from kis_backtest.file.loader import StrategyYamlLoader
@@ -696,7 +738,7 @@ class LeanBacktestService:
             try:
                 instruments = load_krx_instruments(self.data_root, request.symbols, request.start_date, request.end_date)
             except ValueError as exc:
-                raise LeanBacktestError("LEAN_MARKET_CONTEXT_UNSUPPORTED: " + str(exc)) from exc
+                raise LeanBacktestError(with_code("KRX_TICK_METADATA_UNAVAILABLE", str(exc))) from exc
             # 비용 기본값을 정할 수 없으면 작업을 만들기 전에 거부한다.
             resolve_lean_costs(request, instruments)
         # Pin the checked saved document; the background job must execute these bytes.
@@ -715,11 +757,20 @@ class LeanBacktestService:
         return job_id
 
     async def get_jobs(self) -> list[dict[str, Any]]:
-        return await self.jobs.list()
+        rows = await self.jobs.list()
+        for row in rows:
+            if row.get("error"):
+                row["error_code"], row["error"] = user_error(row["error"], "job")
+        return rows
 
     async def get_status(self, job_id: str) -> dict[str, Any] | None:
         job = await self.jobs.get(job_id)
-        return None if job is None else job.snapshot()
+        if job is None:
+            return None
+        snapshot = job.snapshot()
+        if snapshot.get("error"):
+            snapshot["error_code"], snapshot["error"] = user_error(snapshot["error"], "job")
+        return snapshot
 
     async def get_result(self, job_id: str) -> dict[str, Any] | None:
         job = await self.jobs.get(job_id)
@@ -737,7 +788,7 @@ class LeanBacktestService:
     async def _run_job(self, job_id: str, request: BacktestRunRequest) -> None:
         try:
             await self.jobs.update(
-                job_id, state="running", progress=5, append_log="job started"
+                job_id, state="running", progress=5, append_log="백테스트를 시작했습니다."
             )
             result = await self._perform_backtest(job_id, request)
             await self.jobs.update(
@@ -746,15 +797,16 @@ class LeanBacktestService:
                 progress=100,
                 result=result,
                 strategy_name=result.get("strategy_name"),
-                append_log="job completed",
+                append_log="백테스트가 완료되었습니다.",
             )
         except Exception as exc:
+            logger.exception("LEAN backtest failed: job=%s", job_id)
             await self.jobs.update(
                 job_id,
                 state="failed",
                 progress=100,
                 error=str(exc),
-                append_log=f"job failed: {exc}",
+                append_log="백테스트에 실패했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요.",
             )
 
     async def _perform_backtest(
@@ -774,12 +826,12 @@ class LeanBacktestService:
         try:
             validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
         except (yaml.YAMLError, ValueError) as exc:
-            raise LeanBacktestError(str(exc)) from exc
+            raise strategy_error(exc) from exc
         try:
             has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
             validate_session_source(request, has_session, detect_market(request.symbols))
         except (yaml.YAMLError, ValueError) as exc:
-            raise LeanBacktestError(str(exc)) from exc
+            raise strategy_error(exc) from exc
         validate_lean_strategy(strategy_yaml, request.param_overrides)
         from kis_backtest.core.risk_policy import (
             apply_request,
@@ -794,7 +846,7 @@ class LeanBacktestService:
             validate_policy(risk_policy, request.interval)
         except ValueError as exc:
             raise LeanBacktestError(str(exc)) from exc
-        await self.jobs.update(job_id, progress=15, append_log="strategy yaml resolved")
+        await self.jobs.update(job_id, progress=15, append_log="전략 파일을 확인했습니다.")
 
         effective_yaml = yaml.safe_dump(apply_request(risk_document, risk_request), allow_unicode=True)
         schema = await asyncio.to_thread(
@@ -816,16 +868,16 @@ class LeanBacktestService:
         await self.jobs.update(
             job_id,
             strategy_name=strategy_name,
-            append_log=f"strategy parsed: {strategy_name}",
+            append_log="전략을 확인했습니다.",
         )
 
         workspace = await asyncio.to_thread(self._prepare_workspace, job_id)
-        await self.jobs.update(job_id, progress=25, append_log="workspace prepared")
+        await self.jobs.update(job_id, progress=25, append_log="백테스트 작업 공간을 준비했습니다.")
         await self.jobs.update(
-            job_id, progress=30, append_log="support files sync started"
+            job_id, progress=30, append_log="실행에 필요한 파일을 준비하고 있습니다."
         )
         await self._prepare_support_files(workspace)
-        await self.jobs.update(job_id, progress=35, append_log="support files ready")
+        await self.jobs.update(job_id, progress=35, append_log="실행에 필요한 파일을 준비했습니다.")
         timings["prepare"] = time.perf_counter() - _stage
         _stage = time.perf_counter()
 
@@ -866,17 +918,17 @@ class LeanBacktestService:
 
         await self.jobs.update(
             job_id,
-            append_log=f"warmup preroll: {warmup_bars} bars from {data_start_date}",
+            append_log=f"지표 계산에 필요한 이전 캔들 {warmup_bars}개를 준비하고 있습니다.",
         )
         extra_series = sorted({t for t, _ in series_refs if t and t != "self"})
         if extra_series:
             await self.jobs.update(
-                job_id, append_log=f"multi-series refs: {', '.join(extra_series)}"
+                job_id, append_log="전략에 필요한 추가 시세 데이터를 확인하고 있습니다."
             )
 
         if market == "krx":
             await self.jobs.update(
-                job_id, progress=40, append_log="preparing KRX market data"
+                job_id, progress=40, append_log="국내 주식 시세 데이터를 준비하고 있습니다."
             )
             data_warnings = await self._prepare_krx_data(
                 job_id=job_id,
@@ -891,11 +943,11 @@ class LeanBacktestService:
             )
             benchmark_symbol = "kospi" if is_daily_interval(request.interval) else None
             for warning in data_warnings:
-                await self.jobs.update(job_id, append_log=f"⚠ {warning}")
+                await self.jobs.update(job_id, append_log=warning)
         else:
             data_warnings = []
             await self.jobs.update(
-                job_id, progress=40, append_log="preparing US market data"
+                job_id, progress=40, append_log="미국 주식 시세 데이터를 준비하고 있습니다."
             )
             await self._prepare_us_data(
                 workspace=workspace,
@@ -906,7 +958,7 @@ class LeanBacktestService:
                 mode=request.mode,
             )
             benchmark_symbol = None
-        await self.jobs.update(job_id, progress=55, append_log="market data prepared")
+        await self.jobs.update(job_id, progress=55, append_log="시세 데이터를 준비했습니다.")
         timings["data_prep"] = time.perf_counter() - _stage
         _stage = time.perf_counter()
 
@@ -945,11 +997,7 @@ class LeanBacktestService:
         if benchmark_snapshot:
             await self.jobs.update(
                 job_id,
-                append_log="beta/alpha benchmark snapshot: "
-                + ", ".join(
-                    f"{symbol}/{alias}={target}"
-                    for (symbol, alias), target in sorted(benchmark_snapshot.items())
-                ),
+                append_log="시장 대비 성과 계산에 사용할 비교 지수를 확인했습니다.",
             )
         code = await asyncio.to_thread(
             LeanCodeGenerator(schema, config=config).generate,
@@ -970,21 +1018,21 @@ class LeanBacktestService:
             costs,
         )
         await self.jobs.update(
-            job_id, progress=70, append_log="lean project materialized"
+            job_id, progress=70, append_log="백테스트 실행을 준비했습니다."
         )
         timings["codegen"] = time.perf_counter() - _stage
         _stage = time.perf_counter()
         await self._ensure_lean_ready(job_id)
         await self.jobs.update(
-            job_id, progress=80, append_log="starting QuantConnect Lean execution"
+            job_id, progress=80, append_log="백테스트를 실행하고 있습니다."
         )
         lean_run = await self._execute_lean_with_limit(job_id, project)
         await self.jobs.update(
-            job_id, progress=92, append_log="lean execution finished"
+            job_id, progress=92, append_log="연산을 마쳤습니다. 결과를 정리하고 있습니다."
         )
         timings["lean_exec"] = time.perf_counter() - _stage
         _stage = time.perf_counter()
-        await self.jobs.update(job_id, progress=96, append_log="formatting lean result")
+        await self.jobs.update(job_id, progress=96, append_log="백테스트 결과를 정리하고 있습니다.")
         result = await asyncio.to_thread(
             self._format_result,
             lean_run,
@@ -999,7 +1047,7 @@ class LeanBacktestService:
         breakdown = " ".join(
             f"{name}={seconds:.2f}s" for name, seconds in timings.items()
         )
-        await self.jobs.update(job_id, append_log=f"⏱ stage timings: {breakdown}")
+        await self.jobs.update(job_id, append_log="백테스트 결과 정리를 마쳤습니다.")
         if isinstance(result, dict):
             result.setdefault("assumptions", {})["effective_risk_policy"] = risk_policy
             result["stage_timings"] = {
@@ -1016,10 +1064,10 @@ class LeanBacktestService:
     ) -> LeanRun:
         await self.jobs.update(
             job_id,
-            append_log=f"waiting for Lean execution slot (max={self.max_concurrent_runs})",
+            append_log="다른 백테스트가 끝나기를 기다리고 있습니다.",
         )
         async with self._lean_run_semaphore:
-            await self.jobs.update(job_id, append_log="Lean execution slot acquired")
+            await self.jobs.update(job_id, append_log="백테스트 실행 차례가 되었습니다.")
             return await asyncio.to_thread(
                 LeanExecutor.run,
                 project,
@@ -1042,7 +1090,8 @@ class LeanBacktestService:
         try:
             return await self.gateway.fetch_strategy_yaml(request.strategy_id)
         except httpx.HTTPError as exc:
-            raise LeanBacktestError(f"전략 YAML 조회 실패: {exc}") from exc
+            logger.exception("Strategy YAML fetch failed")
+            raise LeanBacktestError("전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.") from exc
 
     def _prepare_workspace(self, job_id: str) -> JobWorkspace:
         root = self._job_workspace_root(job_id)
@@ -1220,7 +1269,7 @@ class LeanBacktestService:
             except LeanBacktestError as exc:
                 await self.jobs.update(
                     job_id,
-                    append_log=f"benchmark skipped: {exc}",
+                    append_log="비교 지수 데이터를 불러오지 못해 시장 대비 성과를 계산하지 않았습니다.",
                 )
             else:
                 write_index_csv(
@@ -1257,7 +1306,7 @@ class LeanBacktestService:
             await prepare(self.candle_store, workspace, symbols, series_refs or [],
                           normalize_interval(interval), start_date - timedelta(days=AUX_DAILY_WARMUP_DAYS), end_date)
         except (CandleStoreError, ValueError) as exc:
-            raise LeanBacktestError(str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: auxiliary: {exc}") from exc
+            raise LeanBacktestError(with_code("SERIES_INPUT_UNAVAILABLE: auxiliary", str(exc))) from exc
 
         return data_warnings
 
@@ -1321,8 +1370,8 @@ class LeanBacktestService:
                 )
             except CandleStoreError as exc:
                 raise LeanBacktestError(
-                    str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: benchmark candle-store가 없어 beta/alpha를 실행할 수 없습니다: "
-                    f"{target}@{timeframe}: {exc}"
+                    str(exc) if reason_code(str(exc))[0]
+                    else f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 캔들이 없어 시장 대비 민감도와 초과 수익률을 계산할 수 없습니다. 캔들 관리에서 지수 캔들을 확인해 주세요."
                 ) from exc
 
             projected = (await visible_rows(self.candle_store, stored, target, timeframe,
@@ -1345,8 +1394,8 @@ class LeanBacktestService:
                 converted.append(stamp + "," + ",".join(str(value) for value in values))
             if len(converted) < required:
                 raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: benchmark candle-store {target}@{timeframe} 봉이 "
-                    f"{len(converted)}/{required}개라 준비되지 않았습니다"
+                    f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 유효 캔들이 {len(converted)}개로 부족합니다. "
+                    f"{required}개 이상 필요합니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
                 )
 
             destination = (
@@ -1378,7 +1427,7 @@ class LeanBacktestService:
                 asset_lines = source.read_text(encoding="utf-8").splitlines()
             except OSError as exc:
                 raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: {symbol} primary CSV가 없어 beta/alpha 교집합을 확인할 수 없습니다: {source}"
+                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 캔들이 없어 비교 지수와 같은 시각의 종가를 확인할 수 없습니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
                 ) from exc
             asset_stamps: set[str] = set()
             for line in asset_lines:
@@ -1397,8 +1446,8 @@ class LeanBacktestService:
             )
             if intersections < required:
                 raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 {target}@{timeframe} 유효 timestamp 교집합 종가가 "
-                    f"{intersections}/{required}개라 beta/alpha를 실행할 수 없습니다"
+                    f"SERIES_INPUT_UNAVAILABLE: {symbol}과 비교 지수 {target}의 같은 시각 유효 종가가 {intersections}개로 부족합니다. "
+                    f"{required}개 이상 필요합니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
                 )
         return resolved
 
@@ -1414,7 +1463,7 @@ class LeanBacktestService:
     ) -> None:
         if not is_daily_interval(interval):
             raise LeanBacktestError(
-                "현재 Lean 경로의 미국장 백테스트는 일봉 계열(1d/1w/1mo/1y)만 지원합니다."
+                "선택한 실행 방식은 미국 주식의 일봉·주봉·월봉·년봉만 지원합니다. 캔들 주기를 변경해 주세요."
             )
         for symbol in symbols:
             try:
@@ -1427,7 +1476,7 @@ class LeanBacktestService:
                 )
             except CandleStoreError as exc:
                 raise LeanBacktestError(
-                    f"{symbol} 미국장 일봉 준비 실패: {exc}"
+                    candle_store_guidance(exc, symbol, "미국 주식 일봉")
                 ) from exc
             if normalize_interval(interval) != "1d":
                 bars = resample_daily_bars(bars, interval)
@@ -1464,7 +1513,7 @@ class LeanBacktestService:
         try:
             return await self._read_candle_store(symbol, "D", start_date, end_date)
         except CandleStoreError as exc:
-            raise LeanBacktestError(f"{symbol} 국장 일봉 준비 실패: {exc}") from exc
+            raise LeanBacktestError(candle_store_guidance(exc, symbol, "국내 주식 일봉")) from exc
 
     async def _load_or_fetch_krx_intraday(
         self,
@@ -1481,7 +1530,7 @@ class LeanBacktestService:
                 symbol, "1m", start_date, end_date
             )
         except CandleStoreError as exc:
-            raise LeanBacktestError(f"{symbol} 국장 분봉 준비 실패: {exc}") from exc
+            raise LeanBacktestError(candle_store_guidance(exc, symbol, "국내 주식 분봉")) from exc
         return resample_bars(store_bars, interval)
 
     async def _load_or_fetch_krx_benchmark_daily(
@@ -1501,8 +1550,7 @@ class LeanBacktestService:
         index_code = DOMESTIC_INDEX_CODES.get(index_name)
         if index_code is None:
             raise LeanBacktestError(
-                f"지원하지 않는 국장 지수입니다: {index_name} "
-                f"(가능: {', '.join(sorted(DOMESTIC_INDEX_CODES))})"
+                "지원하지 않는 국내 지수입니다. 코스피, 코스닥 또는 코스피200을 선택해 주세요."
             )
         try:
             return await self.candle_store.fetch_index(
@@ -1513,33 +1561,32 @@ class LeanBacktestService:
                 end_date=end_date,
             )
         except CandleStoreError as exc:
-            raise LeanBacktestError(f"국장 지수 준비 실패: {exc}") from exc
+            raise LeanBacktestError("국내 지수 데이터를 불러오지 못했습니다. 기간을 확인한 뒤 다시 시도해 주세요.") from exc
 
     async def _ensure_lean_ready(self, job_id: str) -> None:
         await self.recover_stale_lean_containers()
         async with self._lean_runtime_lock:
             await self.jobs.update(
-                job_id, progress=72, append_log="checking docker runtime"
+                job_id, progress=72, append_log="백테스트 실행 환경을 확인하고 있습니다."
             )
             docker_ready = await asyncio.to_thread(LeanExecutor.check_docker)
             if not docker_ready:
                 raise LeanBacktestError(
-                    "Lean 실행용 Docker 런타임에 연결하지 못했습니다. "
-                    "lean-backtester 컨테이너에 Docker socket 마운트와 데몬 접근이 가능한지 확인하세요."
+                    "백테스트 실행 환경에 연결하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 백테스트 실행 환경의 연결 상태를 점검해 주세요."
                 )
             await self.jobs.update(
-                job_id, progress=74, append_log="docker runtime ready"
+                job_id, progress=74, append_log="백테스트 실행 환경이 준비되었습니다."
             )
 
             await self.jobs.update(
-                job_id, progress=76, append_log="checking quantconnect/lean image"
+                job_id, progress=76, append_log="백테스트 실행 파일을 확인하고 있습니다."
             )
             image_ready = await asyncio.to_thread(LeanExecutor.check_image)
             if not image_ready:
                 await self.jobs.update(
                     job_id,
                     progress=77,
-                    append_log="pulling quantconnect/lean image (first run may take several minutes)",
+                    append_log="백테스트 실행 파일을 받고 있습니다. 첫 실행은 수 분 걸릴 수 있습니다.",
                 )
                 pulled = await asyncio.to_thread(
                     LeanExecutor.pull_image,
@@ -1547,11 +1594,10 @@ class LeanBacktestService:
                 )
                 if not pulled:
                     raise LeanBacktestError(
-                        "공식 QuantConnect Lean 이미지를 내려받지 못했습니다. "
-                        "네트워크, Docker Hub 접근, 이미지 태그 설정을 확인하세요."
+                        "백테스트 실행에 필요한 파일을 받지 못했습니다. 잠시 후 다시 시도해 주세요."
                     )
             await self.jobs.update(
-                job_id, progress=78, append_log="quantconnect/lean image ready"
+                job_id, progress=78, append_log="백테스트 실행 파일이 준비되었습니다."
             )
 
     def _materialize_project(
@@ -1623,7 +1669,7 @@ class LeanBacktestService:
         costs: ResolvedCosts,
     ) -> dict[str, Any]:
         if not lean_run.success:
-            raise LeanBacktestError(lean_run.error or "Lean run failed")
+            raise LeanBacktestError("백테스트 연산에 실패했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요.")
         result = lean_run.load_result()
         stats = lean_run.get_statistics()
         start_equity = parse_lean_value(

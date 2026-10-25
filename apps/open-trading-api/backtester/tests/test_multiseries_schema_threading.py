@@ -116,5 +116,5 @@ def test_conflicting_series_for_one_alias_is_rejected() -> None:
         series_timeframe: 1d""",
     )
     schema = StrategyFileLoader.load_schema_with_params(conflicting, {})
-    with pytest.raises(ValueError, match="서로 다른 계열"):
+    with pytest.raises(ValueError, match="같은 지표가 서로 다른 종목 또는 주기의 조건에 사용됐습니다"):
         collect_indicator_series(schema)

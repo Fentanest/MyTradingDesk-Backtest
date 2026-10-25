@@ -43,6 +43,22 @@
     },
     {
       "service": "lean-backtester",
+      "status": 400,
+      "legacy": {
+        "detail": "LEAN_MARKET_CONTEXT_UNSUPPORTED: request.market=us, venue=us, session=regular; 실행 방식에서 캔들 재생을 선택해 주세요."
+      },
+      "expected": {
+        "code": "invalid_request",
+        "message": "선택한 시장, 거래소 또는 거래 시간대는 이 실행 방식에서 지원하지 않습니다. 실행 방식에서 캔들 재생을 선택해 주세요.",
+        "details": {
+          "success": false,
+          "error_code": "LEAN_MARKET_CONTEXT_UNSUPPORTED",
+          "reason": "LEAN_MARKET_CONTEXT_UNSUPPORTED: request.market=us, venue=us, session=regular; 실행 방식에서 캔들 재생을 선택해 주세요."
+        }
+      }
+    },
+    {
+      "service": "lean-backtester",
       "status": 404,
       "legacy": {"detail": "job not found"},
       "expected": {"code": "not_found", "message": "job not found", "details": "job not found"}

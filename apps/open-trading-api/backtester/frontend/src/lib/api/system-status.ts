@@ -48,22 +48,27 @@ function operatorErrorDTO(value: unknown): OperatorErrorDTO | null {
   };
 }
 
-/** Render only the reviewed E-CTL error DTO fields; never echo a raw response. */
+/** Keep diagnostic codes in the DTO; render only user-facing guidance. */
 export function formatOperatorError(cause: unknown): string {
   if (!(cause instanceof ApiError)) {
-    return cause instanceof Error ? cause.message : "요청을 완료하지 못했습니다.";
+    return "요청을 완료하지 못했습니다. 입력값과 연결 상태를 확인한 뒤 다시 시도해 주세요.";
   }
   const nested = operatorErrorDTO(cause.payload?.error);
   const flattened = operatorErrorDTO(cause.payload);
   const dto = nested ?? flattened;
-  if (!dto || (!dto.code && !dto.category && !dto.message)) {
-    return cause.payload?.message || `운영 요청 실패 (HTTP ${cause.statusCode})`;
-  }
-  const coordinates = [dto.code, dto.category].filter(Boolean).join(" / ");
+  const messages: Record<number, string> = {
+    400: "요청 내용이 올바르지 않습니다. 입력값을 확인해 주세요.",
+    401: "운영자 인증에 실패했습니다. 운영자 토큰을 확인해 주세요.",
+    403: "요청 권한이 없습니다. 운영자 권한을 확인해 주세요.",
+    404: "요청한 항목을 찾을 수 없습니다. 목록을 새로고침해 주세요.",
+    409: "항목의 상태가 바뀌어 처리하지 못했습니다. 목록을 새로고침해 주세요.",
+    410: "조회 기한이 지났습니다. 목록을 새로고침해 주세요.",
+    422: "요청 내용이 올바르지 않습니다. 입력값을 확인해 주세요.",
+    429: "요청이 많아 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+  };
   return [
-    coordinates ? `[${coordinates}]` : "",
-    dto.message || "E-CTL 요청을 완료하지 못했습니다.",
-    dto.resumable === undefined ? "" : dto.resumable ? "· 재개 가능" : "· 재개 불가",
+    (cause.statusCode === 503 && dto?.message?.startsWith("운영자 인증이 설정되지 않았습니다.") ? dto.message : messages[cause.statusCode]) ?? "요청을 완료하지 못했습니다. 운영자 런북에 따라 서비스 연결 상태와 최근 오류를 점검해 주세요.",
+    dto?.resumable === true ? "다시 시도할 수 있습니다." : "",
   ].filter(Boolean).join(" ");
 }
 

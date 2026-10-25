@@ -179,7 +179,7 @@ async def test_lean_projection_requires_exact_in_range_timestamp_intersections(
         "20260103,12,12,12,12,0\n",
         encoding="utf-8",
     )
-    with pytest.raises(LeanBacktestError, match="교집합 종가가 3/4"):
+    with pytest.raises(LeanBacktestError, match="같은 시각 유효 종가가 3개로 부족합니다. 4개 이상 필요합니다"):
         await service._prepare_runtime_benchmark_data(
             workspace,
             schema,

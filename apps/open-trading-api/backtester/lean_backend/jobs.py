@@ -126,8 +126,8 @@ class JobStore:
             job.state = "failed"
             job.progress = 100
             if not job.error:
-                job.error = "service restarted before the job finished"
-            job.logs.append("job interrupted: service restarted before completion")
+                job.error = "서버가 재시작되어 백테스트가 중단되었습니다. 다시 실행해 주세요."
+            job.logs.append("서버 재시작으로 작업 중단. 다시 실행해 주세요.")
             job.updated_at = utc_now_iso()
             self._persist(job)
 

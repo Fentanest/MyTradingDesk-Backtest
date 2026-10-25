@@ -184,7 +184,7 @@ pub fn run_with_series(
                 .map(|dt| dt.format("%Y-%m-%d").to_string())
                 .unwrap_or_else(|| ts.to_string());
             data_warnings.push(format!(
-                "{symbol} {day} 인접 종가 x{ratio:.2} 점프(감자/재상장 추정) — 이 구간을 걸친 수익률은 신뢰할 수 없습니다"
+                "{symbol} {day}: 직전 캔들 대비 종가가 {ratio:.2}배로 변했습니다. 이 구간을 포함한 수익률은 신뢰할 수 없습니다. 가격 변동 원인과 데이터를 확인해 주세요."
             ));
         }
     }
@@ -192,16 +192,16 @@ pub fn run_with_series(
     for evidence in &req.membership_evidence {
         if !crate::master::membership_status_verified(&evidence.status) {
             data_warnings.push(format!(
-                "{} PIT membership {}: {}",
-                evidence.symbol, evidence.status, evidence.reason
+                "{}: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다. 종목 구성 자료를 확인해 주세요.",
+                evidence.symbol
             ));
         } else if evidence.terminal_position_policy.as_deref()
             == Some("liquidate_at_last_observed_close")
         {
             data_warnings.push(format!(
-                "{} official terminal observation {}: 잔여 포지션은 마지막 관측 종가로 명시 청산",
+                "{}: 거래 종료 기록이 있습니다(마지막 관측일 {}). 잔여 보유 수량에는 마지막 관측 종가로 청산하는 규칙을 적용합니다.",
                 evidence.symbol,
-                evidence.last_observed_date.as_deref().unwrap_or("unknown")
+                evidence.last_observed_date.as_deref().unwrap_or("확인 불가")
             ));
         }
     }
@@ -213,7 +213,7 @@ pub fn run_with_series(
                 .is_none_or(|snapshots| snapshots.is_empty())
             {
                 data_warnings.push(format!(
-                    "{symbol} order_book snapshot 부재: 해당 시각 주문은 candle로 폴백하지 않고 미체결"
+                    "{symbol}: 해당 시각의 호가 데이터가 없어 주문을 미체결 처리했습니다. 호가 데이터를 확인해 주세요."
                 ));
             }
         }
@@ -376,6 +376,35 @@ fn carry_forward_value(curve: &BTreeMap<String, f64>, date: &str, default_value:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_warnings_preserve_quality_and_missing_evidence() {
+        let req = RunRequest {
+            symbols: vec!["AAPL".into()],
+            start_date: "2024-01-02".into(), end_date: "2024-01-03".into(),
+            interval: "1d".into(), market: "us".into(),
+            initial_capital: 1000.0, fill_model: "order_book".into(),
+            membership_evidence: vec![crate::master::PointInTimeMembershipEvidence {
+                symbol: "AAPL".into(), status: "unverified".into(), reason: "private_reason".into(),
+                generation: None, requested_start: "2024-01-02".into(), requested_end: "2024-01-03".into(),
+                source: None, first_observed_date: None, last_observed_date: None, terminal_position_policy: None,
+            }],
+            ..Default::default()
+        };
+        let start = chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let candles = HashMap::from([("AAPL".into(), vec![
+            Candle::new(start, 10.0, 10.0, 10.0, 10.0, 100.0),
+            Candle::new(start + 86400, 40.0, 40.0, 40.0, 40.0, 100.0),
+        ])]);
+        let result = run(&req, &candles, None, None, None, None).unwrap();
+        assert_eq!(result.data_warnings.len(), 3);
+        assert!(result.data_warnings.iter().any(|s| s.contains("수익률은 신뢰할 수 없습니다")));
+        assert!(result.data_warnings.iter().any(|s| s.contains("종목 구성에 포함되었는지 확인할 수 없습니다")));
+        assert!(result.data_warnings.iter().any(|s| s.contains("호가 데이터가 없어 주문을 미체결")));
+        assert!(!result.data_warnings.join(" ").contains("private_reason"));
+        assert_eq!(result.membership_evidence[0].status, "unverified");
+        assert_eq!(result.membership_evidence[0].reason, "private_reason");
+    }
 
     #[test]
     fn equal_rebalance_is_deterministic_and_preserves_total_capital() {

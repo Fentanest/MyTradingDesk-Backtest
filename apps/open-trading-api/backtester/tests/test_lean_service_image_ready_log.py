@@ -14,4 +14,4 @@ async def test_ensure_lean_ready_appends_ready_log(
     status = await ensure_ready_and_fetch_status(monkeypatch, tmp_path)
 
     assert status is not None
-    assert "quantconnect/lean image ready" in status["logs"]
+    assert "백테스트 실행 파일이 준비되었습니다." in status["logs"]

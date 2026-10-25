@@ -69,7 +69,7 @@ func TestSendExportedStrategyRejectsPythonAndZip(t *testing.T) {
 			if resp.StatusCode != http.StatusBadRequest {
 				t.Fatalf("expected 400 for %s, got %d body=%s", format, resp.StatusCode, body)
 			}
-			if !strings.Contains(body, "unsupported export format") {
+			if !strings.Contains(body, "선택한 파일 형식은 지원하지 않습니다.") {
 				t.Fatalf("unexpected %s export body: %s", format, body)
 			}
 		})

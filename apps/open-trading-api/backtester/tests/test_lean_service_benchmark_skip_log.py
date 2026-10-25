@@ -17,4 +17,4 @@ async def test_service_perform_backtest_records_benchmark_skip_log(
     _, status = await perform_benchmark_failure_backtest(service, monkeypatch)
 
     assert status is not None
-    assert any("benchmark skipped:" in entry for entry in status["logs"])
+    assert any("비교 지수 데이터를 불러오지 못해 시장 대비 성과를 계산하지 않았습니다." in entry for entry in status["logs"])

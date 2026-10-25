@@ -417,7 +417,7 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
                 std::fs::remove_file(&cache_path).ok();
                 summary.cache_misses += 1;
                 anyhow::bail!(
-                    "{symbol} {store_tf} candle store/cache is empty; run the LS updater first"
+                    "historical_data_unavailable: {symbol} {store_tf} candle store/cache is empty; run the LS updater first"
                 );
             } else {
                 summary.cache_hits += 1;
@@ -426,13 +426,13 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
         } else {
             summary.cache_misses += 1;
             anyhow::bail!(
-                "{symbol} {store_tf} candle store/cache is unavailable; run the LS updater first"
+                "historical_data_unavailable: {symbol} {store_tf} candle store/cache is unavailable; run the LS updater first"
             );
         };
         let candles = filter_request_session(candles, req, candle_interval);
         if candles.is_empty() {
             anyhow::bail!(
-                "{symbol} {store_tf} has no {} session bars in the requested ET window",
+                "historical_data_unavailable: {symbol} {store_tf} has no {} session bars in the requested ET window",
                 req.session_label()
             );
         }
