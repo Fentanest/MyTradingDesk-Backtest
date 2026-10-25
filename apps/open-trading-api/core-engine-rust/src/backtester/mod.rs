@@ -303,7 +303,7 @@ mod tests {
         let req = RunRequest {
             krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
             strategy_id: "test".to_string(),
-            strategy_name: "test".to_string(),
+            strategy_name: "한글 전략 삼성전자 AAPL 005930 (수익률 12.34%) \\ 검증".to_string(),
             symbols: vec!["005930".to_string()],
             start_date: "2024-01-01".to_string(),
             end_date: "2024-01-02".to_string(),
@@ -318,11 +318,21 @@ mod tests {
 
         let result = run(&req, &map, Some(&buy), None, None, None).unwrap();
         assert!(result.final_capital >= req.initial_capital);
-        assert_eq!(result.strategy_name, "test");
+        assert_eq!(result.strategy_name, req.strategy_name);
         assert!(!result.equity_curve.is_empty());
         let pdf = deterministic_factsheet_pdf(&result);
         assert!(pdf.starts_with(b"%PDF-1.4"));
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        let cmap = pdf_text.split_once("begincmap\n").unwrap().1.split_once("endcmap").unwrap().0;
+        assert!(cmap.contains("> <D55C>\n") && !cmap.contains("> <003F>\n"));
         assert_eq!(pdf, deterministic_factsheet_pdf(&result));
+        // Optional evidence export; normal unit tests do not write artifacts.
+        if let Some(dir) = std::env::var_os("QA_B_PDF_ARTIFACT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::write(dir.join("mixed-first.pdf"), &pdf).unwrap();
+            std::fs::write(dir.join("mixed-second.pdf"), deterministic_factsheet_pdf(&result)).unwrap();
+            std::fs::write(dir.join("mixed-result.json"), serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        }
         let mut right = result.clone();
         right.run_id = "right".to_string();
         right.strategy_name = "other".to_string();

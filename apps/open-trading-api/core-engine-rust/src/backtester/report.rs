@@ -149,77 +149,32 @@ pub fn compare(
     })
 }
 
-fn pdf_escape(value: &str) -> String {
-    value
-        .chars()
-        .map(|ch| if ch.is_ascii() { ch } else { '?' })
-        .collect::<String>()
-        .replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
-}
+#[path = "report_pdf.rs"]
+mod pdf;
 
-/// Small deterministic one-page PDF factsheet. It intentionally contains no
-/// wall-clock timestamp, random ID, or platform font dependency, so the exact
-/// same result serializes byte-for-byte on every host.
+/// Deterministic PDF factsheet with a bundled Korean font. No wall-clock
+/// timestamp, random ID, or host font is used.
 pub fn deterministic_factsheet_pdf(result: &BacktestResult) -> Vec<u8> {
     let lines = [
-        "MyTradingDesk Backtest Factsheet".to_string(),
-        format!("Run: {}", result.run_id),
-        format!("Strategy: {}", result.strategy_name),
+        "MyTradingDesk 백테스트 팩트시트".to_string(),
+        format!("실행: {}", result.run_id),
+        format!("전략: {}", result.strategy_name),
         format!(
-            "Window: {} to {} ({})",
+            "기간: {} ~ {} ({})",
             result.start_date, result.end_date, result.interval
         ),
         format!(
-            "Market/session: {}/{}",
+            "시장·세션: {}/{}",
             result.assumptions.market, result.assumptions.session
         ),
-        format!("Net return: {:.2}%", result.net_profit_percent),
-        format!("Max drawdown: {:.2}%", result.metrics.basic.max_drawdown),
-        format!("Sharpe: {:.2}", result.metrics.risk.sharpe_ratio),
-        format!("Trades: {}", result.trades_count),
-        format!("Fill model: {}", result.assumptions.fill_model),
-        format!("Membership: {}", result.membership_mode),
+        format!("총 수익률: {:.2}%", result.net_profit_percent),
+        format!("최대 낙폭: {:.2}%", result.metrics.basic.max_drawdown),
+        format!("샤프 비율: {:.2}", result.metrics.risk.sharpe_ratio),
+        format!("체결 거래: {}", result.trades_count),
+        format!("체결 모델: {}", result.assumptions.fill_model),
+        format!("시점별 유니버스(PIT): {}", result.membership_mode),
     ];
-    let mut stream = String::from("BT /F1 16 Tf 54 760 Td ");
-    for (index, line) in lines.iter().enumerate() {
-        if index > 0 {
-            stream.push_str("0 -24 Td ");
-        }
-        stream.push('(');
-        stream.push_str(&pdf_escape(line));
-        stream.push_str(") Tj ");
-    }
-    stream.push_str("ET");
-    let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
-        format!("<< /Length {} >>\nstream\n{}\nendstream", stream.len(), stream),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
-    ];
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = vec![0usize];
-    for (index, object) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n", index + 1, object).as_bytes());
-    }
-    let xref = out.len();
-    out.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
-    );
-    for offset in offsets.iter().skip(1) {
-        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
-            objects.len() + 1
-        )
-        .as_bytes(),
-    );
-    out
+    pdf::render(&lines)
 }
 
 pub fn load_benchmark_curve(
