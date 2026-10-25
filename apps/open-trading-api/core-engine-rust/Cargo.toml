@@ -45,6 +45,8 @@ anyhow = "1"
 thiserror = "1"
 flate2 = "1"
 encoding_rs = "0.8"
+# Parse the bundled factsheet font; no host fonts or handwritten TTF parser.
+ttf-parser = { version = "=0.25.1", default-features = false, features = ["std"] }
 aes = "0.8"
 base64 = "0.22"
 hmac = "0.12"

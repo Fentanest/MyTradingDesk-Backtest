@@ -78,7 +78,7 @@ Gateway의 `POST /api/backtest/run`은 명시 `engine=lean|rust`를 우선합니
 
 Rust의 국장 로더는 요청 `venue`의 store 축을 읽습니다. 미장 기본·self 보조 분봉은 요청 날짜를 ET 범위로 해석하고 선택 세션(`daytime/premarket/regular/after`)만 남기며, 분봉 실행에 쓰는 미장 일봉 보조계열은 해당 날짜 ET 16:00부터 보입니다. 시장·세션은 결과 assumption에도 남깁니다.
 
-`/api/backtest/compare`와 `/:job/factsheet.pdf`는 Rust 전용입니다. A/B 비교는 종목·기간·주기·시장/세션·거래소·비용·체결 모델·PIT 등 assumption 전체가 같은 결과만 허용합니다. assumption이 없는 과거 결과도 비교 입력으로 허용하지 않습니다. factsheet는 같은 결과에서 같은 바이트를 만드는 결정적 PDF입니다.
+`/api/backtest/compare`와 `/:job/factsheet.pdf`는 Rust 전용입니다. A/B 비교는 종목·기간·주기·시장/세션·거래소·비용·체결 모델·PIT 등 assumption 전체가 같은 결과만 허용합니다. assumption이 없는 과거 결과도 비교 입력으로 허용하지 않습니다. factsheet는 같은 결과에서 같은 바이트를 만드는 결정적 PDF입니다. 한글 표시는 실행 파일/PDF에 내장한 [Nanum Gothic Regular (Google Fonts, SIL OFL 1.1)](../../apps/open-trading-api/core-engine-rust/src/backtester/fonts/README.md)을 사용하며 호스트 글꼴에 의존하지 않습니다.
 
 ## YAML 전략이 Lean과 상호작용하는 방식
 
