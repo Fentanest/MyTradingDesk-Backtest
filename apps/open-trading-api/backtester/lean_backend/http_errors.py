@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,8 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+logger = logging.getLogger(__name__)
 
 HTTP_ERROR_CODES = {
     400: "invalid_request",
@@ -43,11 +46,29 @@ def reason_code(reason: str) -> tuple[str | None, str]:
     return None, reason.strip()
 
 
+# 한국어 안내 안에 섞이면 내부 진단으로 보는 흔적(규칙은 Rust backtest_api::has_internal_trace 와 같다).
+_TRACE_MARKERS = ("`", "://", "Traceback", "Error", "Exception", "panicked", "()", "line ")
+_FILE_SUFFIXES = (".py", ".rs", ".yaml", ".yml", ".json", ".csv", ".parquet", ".log")
+
+
+def _has_internal_trace(text: str) -> bool:
+    """Codes/snake_case keys, paths, file names, stack or exception markers, URLs."""
+    if any(marker in text for marker in _TRACE_MARKERS):
+        return True
+    for token in text.split():
+        bare = token.strip("()[]{}<>\"',.:;")
+        if bare.startswith("/") or bare.count("/") >= 2 or bare.endswith(_FILE_SUFFIXES):
+            return True
+        if any("_" in word and any(c.isalpha() for c in word) for word in re.split(r"[^A-Za-z0-9_]", token)):
+            return True
+    return False
+
+
 def _is_user_sentence(text: str) -> bool:
     prefix, separator, rest = text.partition(": ")
     if separator and _SYMBOL.fullmatch(prefix):
         text = rest
-    return bool(text) and "가" <= text[0] <= "힣" and not any(c.isascii() and c.isalpha() for c in text)
+    return bool(text) and "가" <= text[0] <= "힣" and not _has_internal_trace(text)
 
 
 def user_error(reason: str, path: str) -> tuple[str | None, str]:
@@ -117,10 +138,26 @@ def error_response(
     )
 
 
+def validation_details(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """JSON-safe copy of FastAPI's validation list (``ctx`` may hold the raised exception)."""
+    return [{"loc": list(e.get("loc", ())), "msg": str(e.get("msg", "")), "type": str(e.get("type", ""))} for e in errors]
+
+
+def validation_message(errors: list[dict[str, Any]]) -> str:
+    """First validator sentence when it is user guidance; otherwise the generic 422 message."""
+    for error in errors:
+        reason = str(error.get("msg", "")).removeprefix("Value error, ")
+        if _is_user_sentence(reason):
+            return reason
+    return _message_from_details(None, 422)
+
+
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(_, exc: RequestValidationError) -> JSONResponse:
-        return error_response(422, exc.errors())
+        details = validation_details(exc.errors())
+        logger.warning("request validation failed: %s", details)
+        return error_response(422, details, message=validation_message(details))
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error_handler(_, exc: StarletteHTTPException) -> JSONResponse:

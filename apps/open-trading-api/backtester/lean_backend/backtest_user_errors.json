@@ -1,5 +1,5 @@
 {
-  "policy": "백테스트 사용자 오류 안내의 정본. LEAN(lean_backend/http_errors.py)과 Rust(core-engine-rust/src/backtest_api.rs, 컴파일 시 포함)가 이 표 하나로 같은 규칙을 적용한다. 규칙: 사유의 첫 「:」 앞이 표의 코드이거나 대문자_밑줄 코드면 error_code 로 노출한다. 표에 있는 코드는 이 표 문구(실행 중이면 job_prefix 를 앞에 붙임). 그 밖에 사유(코드 뒤 설명, 없으면 사유 전체)가 사람용 한국어 문장(앞의 「종목코드: 」는 허용, 그 뒤 한글로 시작하고 영문자 없음)이면 그대로 보여 준다. 나머지는 경로별 일반 문구이며 원문은 서버 로그와 LEAN 400 details.reason 에만 둔다. 시험 데이터: backtester/tests/fixtures/backtest_user_error_inventory.json.",
+  "policy": "백테스트 사용자 오류 안내의 정본. LEAN(lean_backend/http_errors.py)과 Rust(core-engine-rust/src/backtest_api.rs, 컴파일 시 포함)가 이 표 하나로 같은 규칙을 적용한다. 규칙: 사유의 첫 「:」 앞이 표의 코드이거나 대문자_밑줄 코드면 error_code 로 노출한다. 표에 있는 코드는 이 표 문구(실행 중이면 job_prefix 를 앞에 붙임). 그 밖에 사유(코드 뒤 설명, 없으면 사유 전체)가 사람용 한국어 문장(앞의 「종목코드: 」는 허용, 그 뒤 한글로 시작하고 내부 흔적 — 대문자_밑줄 코드·snake_case 키, 파일 경로·파일명, 스택·예외 표지(Traceback·Error·Exception·panicked·line N·()·백틱), URL — 이 없음)이면 그대로 보여 준다. KRX·NXT·J·ETF·beta/alpha 같은 사용자 용어는 허용한다. 나머지는 경로별 일반 문구이며 원문은 서버 로그와 LEAN 400 details.reason 에만 둔다. 시험 데이터: backtester/tests/fixtures/backtest_user_error_inventory.json. LEAN 요청 검증(422)은 같은 문장 규칙으로 validator 문구를 보여 주고, 아니면 일반 입력 안내를 쓴다.",
   "job_prefix": "백테스트 실행 중 실패했습니다. ",
   "generic": {
     "preflight": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",

@@ -116,7 +116,10 @@ class BacktestRunRequest(BaseModel):
     @field_validator("start_date", "end_date")
     @classmethod
     def validate_date_format(cls, value: str) -> str:
-        date.fromisoformat(value)
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            raise ValueError("날짜를 YYYY-MM-DD 형식의 실제 날짜로 입력해 주세요.") from None
         return value
 
     @model_validator(mode="after")

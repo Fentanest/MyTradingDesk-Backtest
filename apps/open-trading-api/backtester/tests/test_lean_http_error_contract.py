@@ -72,11 +72,26 @@ INVENTORY = json.loads((Path(__file__).parent / "fixtures/backtest_user_error_in
 
 
 @pytest.mark.parametrize("row", INVENTORY, ids=[row["id"] for row in INVENTORY])
-def test_user_error_inventory_row(row):
+def test_user_error_inventory_row(row, tmp_path):
     """Every row of the error-source inventory; Rust backtest_api::response_tests reads the same rows."""
-    from lean_backend.http_errors import user_error
+    from lean_backend.http_errors import user_error, with_code
 
-    assert user_error(row["reason"], row["path"]) == (row["error_code"], row["message"])
+    if row["path"] == "request":  # LEAN request validators: the real 422 handler
+        from lean_backend.app import create_app
+
+        class Unused:
+            workspace_root = tmp_path
+            data_root = tmp_path
+
+        body = {"symbols": ["005930"], "start_date": "2026-01-02", "end_date": "2026-03-31",
+                "initial_capital": 10000, "yaml_content": "unused"} | row["request"]
+        response = TestClient(create_app(Unused())).post("/api/backtest/run", json=body)
+        assert (response.status_code, response.json()["code"], response.json()["message"]) == (422, "validation_error", row["message"])
+        assert isinstance(response.json()["details"], list)
+        return
+    reason = with_code(row["wrap"], row["reason"]) if "wrap" in row else row["reason"]
+    path = "preflight" if row["path"] == "http" else row["path"]  # http literals must already be user sentences
+    assert user_error(reason, path) == (row["error_code"], row["message"])
 
 
 @pytest.mark.asyncio

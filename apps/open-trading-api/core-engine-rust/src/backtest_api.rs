@@ -233,7 +233,26 @@ fn is_user_sentence(text: &str) -> bool {
                 && symbol.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'.' || b == b'-') => rest,
         _ => text,
     };
-    body.starts_with(|c: char| ('가'..='힣').contains(&c)) && !body.chars().any(|c| c.is_ascii_alphabetic())
+    body.starts_with(|c: char| ('가'..='힣').contains(&c)) && !has_internal_trace(body)
+}
+
+/// Internal diagnostics inside Korean text (same rule as LEAN `_has_internal_trace`):
+/// codes/snake_case keys, paths, file names, stack or exception markers, URLs.
+fn has_internal_trace(text: &str) -> bool {
+    const MARKERS: [&str; 8] = ["`", "://", "Traceback", "Error", "Exception", "panicked", "()", "line "];
+    const FILE_SUFFIXES: [&str; 8] = [".py", ".rs", ".yaml", ".yml", ".json", ".csv", ".parquet", ".log"];
+    if MARKERS.iter().any(|marker| text.contains(marker)) {
+        return true;
+    }
+    text.split_whitespace().any(|token| {
+        let bare = token.trim_matches(|c: char| "()[]{}<>\"',.:;".contains(c));
+        bare.starts_with('/')
+            || bare.matches('/').count() >= 2
+            || FILE_SUFFIXES.iter().any(|suffix| bare.ends_with(suffix))
+            || token
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|word| word.contains('_') && word.chars().any(|c| c.is_ascii_alphabetic()))
+    })
 }
 
 /// (error_code, message) shown to the user; same rule and table as LEAN `user_error`.
@@ -918,8 +937,13 @@ const INDEX_SERIES_LOOKBACK_DAYS: i64 = 420;
 /// 백테스트용 지수 계열. E2의 canonical index store가 요청 창을 모두 덮어야
 /// 하고, 부족하면 E1 `consumer_store_miss`를 남기고 명시 실패한다.
 #[allow(clippy::too_many_arguments)]
+/// Keep a reason's own code; add `code` only to an uncoded reason (LEAN `with_code`).
+fn with_code(code: &str, reason: String) -> String {
+    if reason_code(&reason).0.is_some() { reason } else { format!("{code}: {reason}") }
+}
+
 fn series_input_error(error: String) -> String {
-    if reason_code(&error).0.is_some() { error } else { format!("SERIES_INPUT_UNAVAILABLE: {error}") }
+    with_code("SERIES_INPUT_UNAVAILABLE", error)
 }
 
 async fn load_backtest_index_series(
@@ -1452,12 +1476,20 @@ mod response_tests {
         assert!(!rows.is_empty());
         for row in rows {
             let path = match row["path"].as_str().unwrap() {
-                "preflight" => ErrorPath::Preflight,
+                // http literals are returned as-is, so they must already be user sentences.
+                "preflight" | "http" => ErrorPath::Preflight,
                 "strategy_read" => ErrorPath::StrategyRead,
                 "job" => ErrorPath::Job,
+                // LEAN request-model validators (HTTP 422); asserted by the LEAN test only.
+                "request" => continue,
                 other => panic!("unknown path {other}"),
             };
-            let (code, message) = user_error(row["reason"].as_str().unwrap(), path);
+            let reason = row["reason"].as_str().unwrap().to_string();
+            let reason = match row["wrap"].as_str() {
+                Some(code) => with_code(code, reason),
+                None => reason,
+            };
+            let (code, message) = user_error(&reason, path);
             assert_eq!(
                 (json!(code), json!(message)),
                 (row["error_code"].clone(), row["message"].clone()),

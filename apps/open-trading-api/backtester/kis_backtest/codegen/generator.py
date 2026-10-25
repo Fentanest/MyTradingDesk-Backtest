@@ -162,7 +162,7 @@ def resolve_runtime_benchmark_targets(
                     "benchmark_target=auto를 해석할 수 없습니다"
                 )
         else:
-            raise ValueError(f"beta/alpha benchmark 시장을 지원하지 않습니다: {config.market}")
+            raise ValueError(f"시장 대비 민감도(beta/alpha)를 계산할 수 없는 시장입니다: {config.market}")
 
         for indicator in benchmark_indicators:
             alias = indicator.alias or indicator.id
