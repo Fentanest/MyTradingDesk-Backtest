@@ -4,8 +4,8 @@ export function userMessage(cause: unknown, fallback: string): string {
   const payload = record?.payload && typeof record.payload === "object"
     ? record.payload as Record<string, unknown> : record;
   const message = payload?.message ?? record?.message ?? cause;
-  // Match the server's Korean sentence rule; an English diagnostic containing
-  // one Korean word must not expose internal paths or implementation details.
-  if (typeof message === "string" && /^[가-힣]/.test(message.trim())) return message;
+  // Match the server's optional symbol prefix only for sentence detection.
+  // Preserve the original message; the server owns internal-trace filtering.
+  if (typeof message === "string" && /^[가-힣]/.test(message.trim().replace(/^[A-Z0-9][A-Z0-9.\-]{0,11}: /, ""))) return message;
   return fallback;
 }

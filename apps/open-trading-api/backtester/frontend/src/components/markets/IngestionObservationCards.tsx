@@ -39,6 +39,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
         {owner !== "ectl" ? <p>수집 기록상 확보율 {view.coverage} · 목표 거래일 {view.target}</p> : <p className="ds-muted">요청이 끝나도 누락된 데이터가 있을 수 있습니다.</p>}
         {block.status === "ok" ? <>
           <p className="ds-muted">원본 갱신 {block.value.source_updated_at ?? "기록 없음"}</p>
+          {block.value.degraded_reason ? <p className="ds-muted">갱신 지연 원인: {coordinateStateLabel(block.value.degraded_reason)}</p> : null}
           <p className="ds-muted">{block.value.reason ? coordinateStateLabel(block.value.reason) : "현재 저장 파일의 누락 여부는 별도 확인이 필요합니다."}</p>
         </> : null}
       </article>;

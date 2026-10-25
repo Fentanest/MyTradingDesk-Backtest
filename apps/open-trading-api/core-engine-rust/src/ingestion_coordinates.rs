@@ -1878,6 +1878,13 @@ pub(crate) fn test_current_retry_descriptors(
 }
 
 #[cfg(test)]
+pub(crate) fn test_checkpoint_budget(root: &str, expected_cap: usize) {
+    assert_eq!(CHECKPOINT_CAP, expected_cap);
+    let error = load_members(root, "kr_incremental").err().unwrap();
+    assert_eq!((error.0, error.1), ("too_large", "too_large"));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

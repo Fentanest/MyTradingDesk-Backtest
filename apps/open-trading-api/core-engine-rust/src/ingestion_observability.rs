@@ -1589,6 +1589,19 @@ mod n7s9 {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn checkpoint_budget_rejects_sparse_oversize_in_both_readers() {
+        assert_eq!(CHECKPOINT_CAP, checkpoint::READ_CAP);
+        let root = Root::new();
+        let path = root.0.join("candle-store/_update.json");
+        File::create(&path).unwrap().set_len(CHECKPOINT_CAP as u64 + 1).unwrap();
+        let error = checkpoint::read(&path, CHECKPOINT_CAP).err().unwrap();
+        assert_eq!((error.0, error.1), ("too_large", "too_large"));
+        let error = campaign(root.str(), "kr_incremental", &mut VecDeque::new()).err().unwrap();
+        assert_eq!((error.0, error.1), ("too_large", "too_large"));
+        crate::ingestion_coordinates::test_checkpoint_budget(root.str(), checkpoint::READ_CAP);
+    }
+
     fn fixture(root: &Root, kr: bool) -> Value {
         let manifest = if kr {
             json!([{"venue":"krx","code":"a","period":"D","key":"krx:a:D"},{"venue":"krx","code":"b","period":"D","key":"krx:b:D"}])

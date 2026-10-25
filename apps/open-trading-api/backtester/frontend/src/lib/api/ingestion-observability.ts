@@ -96,7 +96,7 @@ export async function getIngestionSummary(signal?: AbortSignal): Promise<Observa
 }
 export type ObservationPage = { schema_version: 1; population: string; owner: ObservationOwner; snapshot_id: string; observed_at: string; total: number; returned_count: number; next_cursor: string | null; rows: Record<string, unknown>[] };
 const stateLabels: Record<string, string> = {
-  wall_clock_cap: "수집 시간 한도 도달", coverage_unattainable: "요청 범위 확보 불가", finalization_stale: "확정 자료 갱신 대기", cap_reached: "수집 횟수 한도 도달", period_reset_retired: "기간 봉 재수집 종료", ingestion_failed: "수집 실패",
+  wall_clock_cap: "수집 시간 한도 도달", coverage_unattainable: "요청 범위 확보 불가", finalization_stale: "확정 자료 갱신 대기", cap_reached: "한국투자증권 대기열 한도 도달", period_reset_retired: "기간 봉 재수집 종료", ingestion_failed: "수집 실패",
   storage_pending: "저장 처리 대기", requires_rebase: "저장 자료 기준 재설정 필요", period_reset_receiving: "기간 봉 다시 수집 중", calendar_projection_unavailable_before_prepare: "과거 거래일 달력 확인 대기",
   permanent_delete_in_progress: "영구 삭제 진행 중", restore_expired: "복원 기간 만료", saved_coordinate_missing: "저장된 봉 위치 없음", invalid_symbol: "종목 코드가 올바르지 않습니다", empty_symbols: "선택한 종목이 없습니다", unknown_market: "지원하지 않는 시장입니다", "수집 대상 종목 삭제 불가": "수집 대상 종목은 삭제할 수 없습니다",
   new: "대기", queued: "대기", running: "수집 중", pausing: "중지 중", paused: "중지됨", completed: "처리 완료", failed: "실패",
@@ -107,6 +107,7 @@ const stateLabels: Record<string, string> = {
   none: "없음", basis_mismatch: "자료 기준 불일치", provider_global: "공급자 오류", provider_response_invalid: "공급 자료 형식 오류", provider_transient: "일시적 공급 오류", credential_unavailable: "증권사 연결 정보 확인 필요", generation_busy: "저장 데이터 갱신 중", nonpositive_price: "가격 오류", provider_empty: "공급 자료 없음", integrity_rejected: "자료 검증 실패", retry_exhausted: "재시도 횟수 소진",
   unsupported_version: "지원하지 않는 자료 형식", unsupported: "이 자료는 지원하지 않습니다", protocol_error: "응답 형식 오류", unavailable: "자료 미제공", absent: "자료 없음", invalid: "자료 검증 실패", io_error: "자료 읽기 실패", legacy: "이전 형식 자료", too_large: "조회 범위 초과",
   projection_unavailable: "수집 현황을 아직 확인할 수 없습니다. 잠시 후 새로고침해 주세요.", projection_timeout: "조회 시간이 초과되었습니다. 잠시 후 새로고침해 주세요.", projection_busy: "수집 현황을 조회 중입니다. 잠시 후 새로고침해 주세요.", snapshot_memory_limit: "조회 자료가 많습니다. 종목이나 주기를 좁혀 주세요.", detail_too_large: "조회 자료가 많습니다. 종목이나 주기를 좁혀 주세요.",
+  invalid_projection: "수집 현황 자료의 형식이 올바르지 않습니다. 잠시 후 새로고침해 주세요.",
   expected_bucket_evidence_not_projected: "수집 기록의 상세 검증은 아직 제공되지 않습니다.", verification_scope_too_large: "상세 검증 범위를 넘었습니다. 종목이나 주기를 좁혀 주세요.", evidence_too_large: "검증 자료가 조회 한도를 넘었습니다.", storage_unavailable: "저장 자료를 확인할 수 없습니다.", calendar_unavailable: "거래일 달력을 확인할 수 없습니다.", calendar_wait_stalled: "거래일 달력 확정을 기다리고 있습니다.", campaign_scope_blocked: "수집 조건을 확인할 수 없어 보류되었습니다.", collection_targets_filtered: "현재 수집 대상에서 제외된 항목이 있어 전체 수집률을 표시하지 않습니다.",
   queued_for_next_window: "다음 수집 시간 대기", waiting: "대기", rejected: "요청 거절", superseded: "새 요청으로 대체됨", expired: "유효기간 만료", outcome_unknown: "처리 결과 미확인", incomplete: "미완료", conflict: "자료 충돌", certified: "검증 완료", not_performed: "검증 미실시", reference_only: "참고 기록", checkpoint_absent: "수집 기록 없음", manifest_absent: "수집 대상 기록 없음", malformed_checkpoint: "수집 기록 형식 오류", manifest_hash_mismatch: "수집 대상 기록 불일치", inconsistent_checkpoint: "수집 기록 불일치", required_checkpoint_field_missing: "이전 수집 기록으로 상세 조회 불가", invalid_source: "수집 자료 검증 실패",
 };

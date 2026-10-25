@@ -5,6 +5,7 @@ import fs from "node:fs";
 import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
+import { ApiError } from "./client";
 import { observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
@@ -54,6 +55,19 @@ test("N7S9 decoder to shared component suppresses completion for stale, blocked 
   assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 1);
   assert.match(html, /수집 기록상 확보율/);
   assert.match(html, /2026-09-04/);
+});
+
+test("retained observations show a Korean degradation reason without claiming completion", () => {
+  for (const [reason, label] of [["too_large", "조회 범위 초과"], ["unknown_degradation", "상태 미확인"]]) {
+    const decoded = decodeIngestionObservability(envelope(block({ degraded_reason: reason, projection_stale: true })));
+    const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decoded, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
+    assert.ok(html.includes(`갱신 지연 원인: ${label}`));
+    assert.match(html, /관측 갱신 지연/);
+    assert.match(html, /100\.0%/);
+    assert.match(html, /2026-09-04T01:00:00Z/);
+    assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 0);
+    assert.ok(!html.includes(reason));
+  }
 });
 
 test("N7S9 detail decoder rejects missing durable accounting and unknown states", () => {
@@ -281,6 +295,8 @@ test("collector error classes and trash reasons have Korean labels", () => {
 });
 
 test("E-CTL terminal error classes have Korean labels", () => {
+  assert.equal(coordinateStateLabel("cap_reached"), "한국투자증권 대기열 한도 도달");
+  assert.equal(observationError(new ApiError(503, "unavailable", { error: { code: "invalid_projection" } })), "수집 현황 자료의 형식이 올바르지 않습니다. 잠시 후 새로고침해 주세요.");
   for (const code of ["wall_clock_cap", "coverage_unattainable", "finalization_stale", "cap_reached", "period_reset_retired", "ingestion_failed"]) {
     assert.match(coordinateStateLabel(code), /^[가-힣]/);
     assert.notEqual(coordinateStateLabel(code), "상태 미확인");
