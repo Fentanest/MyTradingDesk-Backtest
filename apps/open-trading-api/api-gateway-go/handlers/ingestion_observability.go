@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -65,7 +66,9 @@ func ingestionObservationProxy(d *Deps, route string) fiber.Handler {
 		if err != nil {
 			return c.Status(503).JSON(fiber.Map{"error": fiber.Map{"code": "projection_unavailable"}})
 		}
-		response, err := httpClientFactory(systemInventoryTimeout).Do(request)
+		// The core cold projection has a bounded 15s deadline. Leave transport
+		// headroom so its typed timeout reaches the caller instead of a 3s cutoff.
+		response, err := httpClientFactory(20 * time.Second).Do(request)
 		if err != nil {
 			return c.Status(503).JSON(fiber.Map{"error": fiber.Map{"code": "projection_unavailable"}})
 		}
@@ -149,7 +152,7 @@ func ingestionObservationSummary(result probeResult) map[string]any {
 				}
 			}
 		}
-		if !containsObservationEnum(block["availability"], "available", "absent", "invalid", "io_error", "legacy", "too_large") || !containsObservationEnum(block["coverage_state"], "reported_complete", "reported_incomplete", "blocked", "empty", "unavailable") || block["target_freshness"] != "not_evaluated" || block["current_store_verification"] != "not_performed" {
+		if !containsObservationEnum(block["availability"], "available", "absent", "invalid", "io_error", "legacy", "too_large", "unavailable") || !containsObservationEnum(block["coverage_state"], "reported_complete", "reported_incomplete", "blocked", "empty", "unavailable") || block["target_freshness"] != "not_evaluated" || block["current_store_verification"] != "not_performed" {
 			invalid = true
 		}
 		if v, ok := block["reported_coverage_complete"]; !ok {

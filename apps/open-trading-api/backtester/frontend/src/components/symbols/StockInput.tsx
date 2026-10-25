@@ -11,7 +11,9 @@ import {
   listBacktesterWorkspaceStocks,
   syncBacktesterWorkspaceStocks,
 } from "@/lib/api/workspace-state";
-import type { Symbol } from "@/types/symbols";
+import { searchTargetSymbols } from "@/lib/api/collection-targets";
+type Symbol = { code: string; name: string; exchange_name?: string };
+const validCode = (code: string, market: "kr" | "us") => market === "kr" ? /^\d{6}$/.test(code) : /^[A-Z][A-Z0-9.-]{0,15}$/.test(code);
 
 const STORAGE_KEY = "kis_backtester_stocks";
 const LEGACY_STORAGE_KEY = "kis_backtest_stocks";
@@ -22,6 +24,7 @@ interface StockWithName {
 }
 
 interface StockInputProps {
+  market: "kr" | "us";
   stocks: string[];
   onChange: (stocks: string[]) => void;
 }
@@ -88,7 +91,7 @@ function persistCachedStocks(entries: StockWithName[]) {
   localStorage.removeItem(LEGACY_STORAGE_KEY);
 }
 
-export function StockInput({ stocks, onChange }: StockInputProps) {
+export function StockInput({ stocks, onChange, market }: StockInputProps) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Symbol[]>([]);
   const [isOpen, setIsOpen] = useState(false);
@@ -97,23 +100,26 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
   const [stockNames, setStockNames] = useState<Record<string, string>>({});
   const [popularStocks, setPopularStocks] = useState<StockWithName[]>([]);
   const [needsCollection, setNeedsCollection] = useState(false);
+  const [searchNotice, setSearchNotice] = useState("");
+  const searchSequence = useRef(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const debounceRef = useRef<NodeJS.Timeout | null>(null);
   const isInitialLoadRef = useRef(true);
 
   // 마스터파일에서 종목명 조회 (코드 → 이름)
   const resolveStockName = useCallback(
     async (code: string): Promise<string | null> => {
       try {
-        const symbol = await getSymbolByCode(code);
+        const symbol = market === "us"
+          ? (await searchTargetSymbols("us", code)).find(item => item.code === code)
+          : await getSymbolByCode(code);
         return symbol?.name ?? null;
       } catch {
         return null;
       }
     },
-    [],
+    [market],
   );
 
   // 여러 종목 이름 일괄 조회
@@ -134,6 +140,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
 
   // 마스터파일 수집 여부 확인 (마운트 + 수집 완료 이벤트 시)
   useEffect(() => {
+    if (market === "us") return;
     const check = () =>
       getMasterStatus()
         .then((s) => setNeedsCollection(s.needs_update))
@@ -141,7 +148,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
     check();
     window.addEventListener("symbols-collected", check);
     return () => window.removeEventListener("symbols-collected", check);
-  }, []);
+  }, [market]);
 
   // 빠른 선택 종목 로드 (마스터파일에서 개별 조회)
   useEffect(() => {
@@ -149,7 +156,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
     async function loadPopular() {
       try {
         const resolved: StockWithName[] = [];
-        for (const code of POPULAR_CODES) {
+        for (const code of market === "kr" ? POPULAR_CODES : []) {
           if (cancelled) return;
           const name = await resolveStockName(code);
           if (name) resolved.push({ code, name });
@@ -163,7 +170,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
     return () => {
       cancelled = true;
     };
-  }, [resolveStockName]);
+  }, [market, resolveStockName]);
 
   // Load saved stocks from volume-backed workspace state with legacy browser migration
   useEffect(() => {
@@ -186,6 +193,8 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
 
       if (cancelled) return;
 
+      persistCachedStocks(mergedEntries);
+      mergedEntries = mergedEntries.filter(stock => validCode(stock.code, market));
       if (mergedEntries.length > 0) {
         const codes = mergedEntries.map((stock) => stock.code);
         const names = mergedEntries.reduce(
@@ -199,7 +208,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
         );
         onChange(codes);
         setStockNames(names);
-        persistCachedStocks(mergedEntries);
+
 
         const missingNameCodes = codes.filter((code) => !names[code]);
         if (missingNameCodes.length > 0) {
@@ -222,7 +231,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
     return () => {
       cancelled = true;
     };
-  }, [onChange, resolveMultipleNames]);
+  }, [market, onChange, resolveMultipleNames]);
 
   // Save to volume-backed workspace state when stocks change (초기 로드 시 skip)
   useEffect(() => {
@@ -231,49 +240,34 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
       code,
       name: stockNames[code] || "",
     }));
-    persistCachedStocks(stocksToSave);
-    syncBacktesterWorkspaceStocks(stocksToSave).catch(() => {
+    const merged = mergeStockEntries(stocksToSave, readCachedStocks().filter(stock => !validCode(stock.code, market)));
+    persistCachedStocks(merged);
+    syncBacktesterWorkspaceStocks(merged).catch(() => {
       // Keep local cache as a fallback when the API is temporarily unavailable.
     });
-  }, [stocks, stockNames]);
+  }, [stocks, stockNames, market]);
 
-  // Debounced search
-  const doSearch = useCallback(async (searchQuery: string) => {
-    if (!searchQuery.trim()) {
-      setResults([]);
-      setIsOpen(false);
-      return;
-    }
-
-    setIsLoading(true);
-    try {
-      const response = await searchSymbols(searchQuery, 8);
-      setResults(response.items);
-      setIsOpen(response.items.length > 0);
-      setHighlightIndex(-1);
-      if (response.items.length > 0) setNeedsCollection(false);
-    } catch {
-      setResults([]);
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
-
+  // Invalidate in-flight responses as soon as the query changes.
   useEffect(() => {
-    if (debounceRef.current) {
-      clearTimeout(debounceRef.current);
-    }
-
-    debounceRef.current = setTimeout(() => {
-      doSearch(query);
-    }, 200);
-
-    return () => {
-      if (debounceRef.current) {
-        clearTimeout(debounceRef.current);
+    const sequence = ++searchSequence.current;
+    setResults([]); setSearchNotice(""); setIsOpen(false);
+    if (!query.trim()) { setIsLoading(false); return; }
+    setIsLoading(true);
+    const timer = setTimeout(async () => {
+      try {
+        const items = market === "us" ? await searchTargetSymbols(market, query.trim()) : (await searchSymbols(query.trim(), 8)).items;
+        if (sequence !== searchSequence.current) return;
+        setResults(items); setIsOpen(true); setHighlightIndex(-1);
+        setSearchNotice(items.length ? "" : "검색 결과가 없습니다. 종목명이나 코드를 확인해 주세요.");
+        if (items.length) setNeedsCollection(false);
+      } catch {
+        if (sequence === searchSequence.current) setSearchNotice("종목을 검색하지 못했습니다. 잠시 후 다시 시도해 주세요.");
+      } finally {
+        if (sequence === searchSequence.current) setIsLoading(false);
       }
-    };
-  }, [query, doSearch]);
+    }, 200);
+    return () => { clearTimeout(timer); searchSequence.current++; };
+  }, [query, market]);
 
   // Close on click outside
   useEffect(() => {
@@ -310,10 +304,9 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
 
   const addStockByCode = useCallback(
     async (code: string, name?: string) => {
-      const trimmed = code.trim();
+      const trimmed = code.trim().toUpperCase();
       if (
-        trimmed.length === 6 &&
-        /^\d+$/.test(trimmed) &&
+        validCode(trimmed, market) &&
         !stocks.includes(trimmed)
       ) {
         onChange([...stocks, trimmed]);
@@ -335,7 +328,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
         setQuery("");
       }
     },
-    [stocks, onChange, resolveStockName],
+    [stocks, onChange, resolveStockName, market],
   );
 
   const removeStock = useCallback(
@@ -365,7 +358,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
           e.preventDefault();
           if (highlightIndex >= 0 && highlightIndex < results.length) {
             handleSelect(results[highlightIndex]);
-          } else if (query.length === 6 && /^\d+$/.test(query)) {
+          } else if (validCode(query.trim().toUpperCase(), market)) {
             addStockByCode(query);
           }
           break;
@@ -373,7 +366,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
           setIsOpen(false);
           break;
       }
-    } else if (e.key === "Enter" && query.length === 6 && /^\d+$/.test(query)) {
+    } else if (e.key === "Enter" && validCode(query.trim().toUpperCase(), market)) {
       e.preventDefault();
       addStockByCode(query);
     }
@@ -385,8 +378,8 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
       const pastedText = e.clipboardData.getData("text");
       const codes = pastedText
         .split(/[,\s]+/)
-        .filter((c) => c.trim().length === 6 && /^\d+$/.test(c.trim()))
-        .map((c) => c.trim());
+        .map((c) => c.trim().toUpperCase())
+        .filter((c) => validCode(c, market));
       const newCodes = codes.filter((c) => !stocks.includes(c));
       if (newCodes.length === 0) return;
 
@@ -400,7 +393,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
         }
       });
     },
-    [stocks, onChange, resolveMultipleNames],
+    [stocks, onChange, resolveMultipleNames, market],
   );
 
   const getStockName = (code: string): string => {
@@ -415,7 +408,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
       {needsCollection && (
         <div className="ds-backtest-alert ds-backtest-alert--warning ds-data-md">
           <AlertTriangle className="ds-icon ds-icon--sm" />
-          종목 데이터가 없습니다. 캔들 관리 화면에서 「국장 종목 목록 갱신」을 실행해 주세요.
+          종목 데이터가 없습니다. 캔들 관리 화면에서 「국내 주식 종목 목록 갱신」을 실행해 주세요.
         </div>
       )}
 
@@ -425,6 +418,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
           <Search className="ds-icon ds-icon--sm" />
           <input
             data-testid="backtest-stock-search-input"
+            aria-label="종목 검색"
             ref={inputRef}
             type="text"
             value={query}
@@ -432,7 +426,7 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             onFocus={() => query && results.length > 0 && setIsOpen(true)}
-            placeholder="종목명 또는 코드 검색 (예: 삼성전자, 005930)"
+            placeholder={market === "us" ? "종목명 또는 코드 검색 (예: Apple, AAPL)" : "종목명 또는 코드 검색 (예: 삼성전자, 005930)"}
             className="ds-input"
           />
           {query && !isLoading && (
@@ -479,6 +473,8 @@ export function StockInput({ stocks, onChange }: StockInputProps) {
           </div>
         )}
       </div>
+
+      {searchNotice && <p role="status">{searchNotice}</p>}
 
       {/* Selected Stocks */}
       {stocks.length > 0 && (

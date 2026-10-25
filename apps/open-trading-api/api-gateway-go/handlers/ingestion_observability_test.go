@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -121,5 +122,44 @@ func TestN7S9SystemSummaryKeepsOtherBlocksAndLegacyInventory(t *testing.T) {
 	payload["schema_version"] = float64(4)
 	if ingestionObservationSummary(result)["status"] != "unsupported_version" {
 		t.Fatal("future schema guessed")
+	}
+}
+
+// QA-B-FIX-A: the public proxy must let the core own its bounded cold deadline.
+func TestObservationColdDeadlineAndUnavailable(t *testing.T) {
+	old := httpClientFactory
+	defer func() { httpClientFactory = old }()
+	var timeout time.Duration
+	httpClientFactory = func(value time.Duration) *http.Client { timeout = value; return &http.Client{Timeout: value} }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		io.WriteString(w, `{"error":{"code":"projection_timeout","availability":"unavailable"}}`)
+	}))
+	defer upstream.Close()
+	app := fiber.New()
+	RegisterCandleIngestionPublic(app.Group("/api/candles/ingestion"), &Deps{RustEngine: upstream.URL})
+	response, err := app.Test(httptest.NewRequest("GET", "/api/candles/ingestion/summary", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	if timeout <= 15*time.Second || timeout > 20*time.Second || response.StatusCode != 503 || !strings.Contains(string(body), "projection_timeout") {
+		t.Fatalf("cold deadline/typed failure lost: %v %s", timeout, body)
+	}
+	block := map[string]any{
+		"authority": "us_update_checkpoint", "scope": "frozen_run_with_retained_isolation", "unit": "planned_leg", "availability": "unavailable", "coverage_state": "unavailable", "target_freshness": "not_evaluated", "evidence_level": "checkpoint_reported", "current_store_verification": "not_performed",
+		"snapshot_id": nil, "observed_at": nil, "source_updated_at": nil, "reason": "projection_unavailable", "target": nil, "market_timezone": "America/New_York", "coverage_complete": false, "projection_stale": true, "reported_coverage_complete": nil,
+		"total": nil, "processed_count": nil, "processing_rate_percent": nil, "coverage_rate_percent": nil, "blocker_count": nil, "projection_age_ms": nil,
+	}
+	raw := map[string]any{"schema_version": float64(1), "us_period_incremental": block}
+	result := probeResult{probe: sanitizedProbe{Status: "healthy"}, payload: map[string]any{"schema_version": float64(3), "ingestion_observability": raw}}
+	got := asMap(ingestionObservationSummary(result)["us_period_incremental"])
+	if got["availability"] != "unavailable" || got["coverage_complete"] != false {
+		t.Fatalf("valid unavailable rejected: %#v", got)
+	}
+	block["availability"] = "invented"
+	if asMap(ingestionObservationSummary(result)["us_period_incremental"])["status"] != "protocol_error" {
+		t.Fatal("unknown availability accepted")
 	}
 }

@@ -48,13 +48,13 @@ test("수집 대상: 국장·미장, 검색 추가·빼기·분봉 진행·전�
   await page.route("**/api/symbols/overseas/search?**", route => route.fulfill(json({ items: [{ code: "MSFT", name: "마이크로소프트" }] })));
   await open(page);
   await expect(page.getByText("모드: 전체", { exact: true })).toBeVisible();
-  await page.getByRole("tab", { name: "미장", exact: true }).click();
-  await expect(page.getByText("us 1m 진행 20%", { exact: true })).toBeVisible();
+  await page.getByRole("tab", { name: "미국 주식", exact: true }).click();
+  await expect(page.getByText("미국 주식 1분봉 진행 20%", { exact: true })).toBeVisible();
   await page.getByLabel("수집 종목 검색").fill("MSFT");
   await page.getByRole("button", { name: "검색", exact: true }).click();
   await page.getByRole("button", { name: "추가", exact: true }).click();
   await expect(page.getByRole("row").filter({ hasText: "MSFT" })).toContainText("진행");
-  await page.getByRole("row").filter({ hasText: "AAPL" }).getByRole("button", { name: "빼기" }).click();
+  await page.getByRole("row").filter({ hasText: "AAPL" }).getByRole("button", { name: "제외" }).click();
   await expect(page.getByText("수집 중단 · 저장 데이터 유지", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "전체", exact: true }).click();
   await expect(page.getByText("모드: 전체", { exact: true })).toBeVisible();

@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CHECKPOINT_CAP: usize = 8 << 20;
+const CHECKPOINT_CAP: usize = crate::candle_store::UPDATE_CHECKPOINT_READ_CAP;
 const MANIFEST_CAP: usize = 16 << 20;
 const PAGE_CAP: usize = 1 << 20;
 const ROW_CAP: usize = 100_000;
@@ -479,7 +479,8 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
             });
         }
     }
-    members.sort_by_key(Member::sort_key);
+    // Materialized rows are sorted once below. Sorting members too recreated
+    // nine joined identity strings per comparison on full-market manifests.
     let mut identity = BTreeMap::<String, Option<String>>::new();
     for member in &members {
         let id = member.coordinate_id();
@@ -1558,7 +1559,7 @@ impl ExpectedCoordinateCache {
         tokio::pin!(notified);
         notified.as_mut().enable();
         let Ok(permit) = self.build.clone().try_lock_owned() else {
-            return match tokio::time::timeout(Duration::from_secs(2), notified).await {
+            return match tokio::time::timeout(crate::ingestion_observability::PROJECTION_TIMEOUT, notified).await {
                 Ok(_) => self
                     .find(&scope, None, true)
                     .ok_or(Failure("unavailable", "projection_busy")),
@@ -1584,7 +1585,7 @@ impl ExpectedCoordinateCache {
             this.notify.notify_waiters();
             result
         });
-        match tokio::time::timeout(Duration::from_secs(2), task).await {
+        match tokio::time::timeout(crate::ingestion_observability::PROJECTION_TIMEOUT, task).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Failure("unavailable", "projection_unavailable")),
             Err(_) => Err(Failure("unavailable", "projection_timeout")),

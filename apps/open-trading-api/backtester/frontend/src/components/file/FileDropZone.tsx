@@ -26,7 +26,7 @@ export function FileDropZone({
     async (file: File) => {
       // 확장자 검증
       if (!file.name.match(/\.(yaml|yml|kis\.yaml)$/i)) {
-        setError("YAML 파일만 업로드할 수 있습니다 (.yaml, .yml)");
+        setError("전략 파일(.yaml, .yml)만 선택할 수 있습니다.");
         return;
       }
 
@@ -45,10 +45,10 @@ export function FileDropZone({
         if (result.success && result.data.valid) {
           onFileSelect(file, content);
         } else {
-          setError(result.data.errors.join(", ") || "파일 검증 실패");
+          setError("전략 파일의 형식이나 설정이 올바르지 않습니다. 파일 내용을 확인해 주세요.");
         }
       } catch (e) {
-        setError(e instanceof Error ? e.message : "파일 처리 중 오류 발생");
+        setError("전략 파일을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.");
       } finally {
         setIsValidating(false);
       }
@@ -103,6 +103,7 @@ export function FileDropZone({
     >
       <input
         type="file"
+        aria-label="전략 파일 선택"
         accept=".yaml,.yml"
         onChange={handleInputChange}
         className="ds-backtest-drop-input"
@@ -125,7 +126,7 @@ export function FileDropZone({
               <AlertCircle className="ds-icon ds-icon--lg" />
             </div>
             <p className="ds-prose-sm ds-backtest-danger-text">{error}</p>
-            <p className="ds-caption">다시 시도하세요.</p>
+            <p className="ds-caption">다시 시도해 주세요.</p>
           </>
         ) : selectedFile ? (
           <>
@@ -133,7 +134,7 @@ export function FileDropZone({
               <Check className="ds-icon ds-icon--lg" />
             </div>
             <p className="ds-prose-sm ds-backtest-success-text">
-              파일 로드 완료
+              파일 불러오기 완료
             </p>
             <p className="ds-caption ds-num">{selectedFile}</p>
           </>
@@ -143,10 +144,10 @@ export function FileDropZone({
               <Upload className="ds-icon ds-icon--lg" />
             </div>
             <p className="ds-prose-sm">
-              .kis.yaml 파일을 드래그하거나 클릭하여 선택
+              전략 파일(.yaml, .yml)을 끌어 놓거나 클릭해 선택
             </p>
             <p className="ds-caption">
-              전략 파일은 업로드 즉시 서버 계약으로 검증됩니다.
+              전략 파일을 올리면 형식과 설정을 검사합니다.
             </p>
           </>
         )}

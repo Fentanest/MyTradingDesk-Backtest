@@ -2,14 +2,14 @@
  * unavailable. A bad campaign is isolated; a 100% rate alone earns no badge.
  * Transport loss and monotonic client age revoke completion without rewriting
  * the retained server facts; wall-clock freshness guesses were rejected. */
-import { apiGet } from "./client";
+import { ApiError, apiGet } from "./client";
 export const OBSERVATION_OWNERS = ["ectl", "kr_incremental", "us_incremental", "us_period_incremental"] as const;
 export type ObservationOwner = typeof OBSERVATION_OWNERS[number];
 export type ObservationFailure = "unsupported_version" | "unsupported" | "protocol_error" | "unavailable";
 export type ObservationBlock = {
   authority: string; scope: string; unit: string; snapshot_id: string | null;
   observed_at: string | null; source_updated_at: string | null;
-  availability: "available" | "absent" | "invalid" | "io_error" | "legacy" | "too_large";
+  availability: "available" | "absent" | "invalid" | "io_error" | "legacy" | "too_large" | "unavailable";
   reason: string | null; target: Record<string, unknown> | null;
   coverage_state: "reported_complete" | "reported_incomplete" | "blocked" | "empty" | "unavailable";
   coverage_complete: boolean; reported_coverage_complete: boolean | null;
@@ -37,7 +37,7 @@ export function decodeObservationBlock(raw: unknown): DecodedBlock {
     && ["snapshot_id", "reason"].every(k => k in raw && nullableString(raw[k]))
     && ["observed_at", "source_updated_at"].every(k => k in raw && timestamp(raw[k]))
     && "target" in raw && (raw.target === null || object(raw.target))
-    && enumIn("availability", ["available", "absent", "invalid", "io_error", "legacy", "too_large"])
+    && enumIn("availability", ["available", "absent", "invalid", "io_error", "legacy", "too_large", "unavailable"])
     && enumIn("coverage_state", ["reported_complete", "reported_incomplete", "blocked", "empty", "unavailable"])
     && typeof raw.coverage_complete === "boolean" && typeof raw.projection_stale === "boolean"
     && (raw.reported_coverage_complete === null || typeof raw.reported_coverage_complete === "boolean")
@@ -80,22 +80,43 @@ export function decodeIngestionObservability(payload: unknown, nested = false): 
 }
 export type ObservationFreshness = { receivedAtMs: number | null; readFailed: boolean };
 export function observationPresentation(block: DecodedBlock, freshness?: ObservationFreshness, nowMs = performance.now()) {
-  if (block.status !== "ok") return { complete: false, label: block.status === "unsupported" ? "지원되지 않음" : block.status, processing: block.legacyProcessing === undefined ? "—" : `${block.legacyProcessing.toFixed(1)}%`, coverage: "—", target: "—" };
+  if (block.status !== "ok") return { complete: false, label: coordinateStateLabel(block.status), processing: block.legacyProcessing === undefined ? "—" : `${block.legacyProcessing.toFixed(1)}%`, coverage: "—", target: "—" };
   const v = block.value;
   const elapsed = freshness?.receivedAtMs == null ? null : nowMs - freshness.receivedAtMs;
   const stale = v.projection_stale || v.projection_age_ms === null || v.projection_age_ms > 15_000
     || freshness !== undefined && (elapsed === null || elapsed < 0 || v.projection_age_ms + elapsed > 15_000);
   const failed = freshness?.readFailed === true;
   const complete = v.availability === "available" && v.coverage_state === "reported_complete" && v.coverage_complete && v.reported_coverage_complete === true && v.blocker_count === 0 && !stale && !failed && !v.degraded_reason && (!v.calendar_wait || Object.keys(v.calendar_wait).length === 0);
-  const labels = { reported_complete: "캠페인 완료 기록", reported_incomplete: "캠페인 미완 기록", blocked: "차단 사유 있음", empty: "대상 없음", unavailable: "완전성 지원되지 않음" };
+  const labels = { reported_complete: "수집 완료 기록", reported_incomplete: "수집 미완료 기록", blocked: "차단 사유 있음", empty: "대상 없음", unavailable: "수집 상태 미확인" };
   const waitDays = v.calendar_wait ? Math.max(0, ...Object.values(v.calendar_wait).map(wait => wait.open_days)) : 0;
-  return { complete, label: failed ? "관측 갱신 실패" : stale ? "관측 갱신 지연" : v.calendar_wait && Object.keys(v.calendar_wait).length > 0 ? `달력 확정 대기 ${waitDays}일` : labels[v.coverage_state], processing: v.processing_rate_percent === null ? "—" : `${v.processing_rate_percent.toFixed(1)}%`, coverage: v.coverage_rate_percent === null ? "—" : `${v.coverage_rate_percent.toFixed(1)}%`, target: typeof v.target?.target_date === "string" ? v.target.target_date : "—" };
+  return { complete, label: failed ? "관측 갱신 실패" : v.availability !== "available" ? coordinateStateLabel(v.availability) : stale ? "관측 갱신 지연" : v.calendar_wait && Object.keys(v.calendar_wait).length > 0 ? `달력 확정 대기 ${waitDays}일` : labels[v.coverage_state], processing: v.processing_rate_percent === null ? "—" : `${v.processing_rate_percent.toFixed(1)}%`, coverage: v.coverage_rate_percent === null ? "—" : `${v.coverage_rate_percent.toFixed(1)}%`, target: typeof v.target?.target_date === "string" ? v.target.target_date : "—" };
 }
 export async function getIngestionSummary(signal?: AbortSignal): Promise<ObservationView> {
   return decodeIngestionObservability(await apiGet<unknown>("/api/candles/ingestion/summary", { signal }));
 }
 export type ObservationPage = { schema_version: 1; population: string; owner: ObservationOwner; snapshot_id: string; observed_at: string; total: number; returned_count: number; next_cursor: string | null; rows: Record<string, unknown>[] };
-export const coordinateStateLabel = (value: unknown) => value === "target_removed" ? "수집 중단" : value === "not_collection_target" ? "수집 대상 아님" : value === "not_collected" ? "저장 데이터 없음" : value === "supply_unavailable" ? "공급 부재" : value === "label_unverified" ? "라벨 미확인 보류" : String(value ?? "—");
+const stateLabels: Record<string, string> = {
+  new: "대기", queued: "대기", running: "수집 중", pausing: "중지 중", paused: "중지됨", completed: "처리 완료", failed: "실패",
+  ls_inflight: "LS증권 수집 중", ls_retry_wait: "LS증권 재시도 대기", kis_queued: "한국투자증권 대기", kis_inflight: "한국투자증권 수집 중", kis_retry_wait: "한국투자증권 재시도 대기", settled: "처리 종료",
+  complete_ls: "LS증권 수집 완료", complete_kis: "한국투자증권 수집 완료", no_trade_proved: "거래 없음 확인", not_expected: "수집 불필요",
+  missing_retryable: "누락 · 재시도 가능", fallback_unsupported: "보충 수집 미지원", quarantined: "오류로 보류", recovery_conflict: "저장 기록 충돌", missing_terminal: "미수집 · 재시도 종료",
+  target_removed: "수집 중단", not_collection_target: "수집 대상 아님", not_collected: "저장 데이터 없음", supply_unavailable: "공급 자료 없음", label_unverified: "봉 시각 미확인 보류",
+  none: "없음", basis_mismatch: "자료 기준 불일치", provider_global: "공급자 오류", provider_response_invalid: "공급 자료 형식 오류", provider_transient: "일시적 공급 오류", credential_unavailable: "증권사 연결 정보 확인 필요", generation_busy: "저장 데이터 갱신 중", nonpositive_price: "가격 오류", provider_empty: "공급 자료 없음", integrity_rejected: "자료 검증 실패", retry_exhausted: "재시도 횟수 소진",
+  unsupported_version: "지원하지 않는 자료 형식", unsupported: "이 자료는 지원하지 않습니다", protocol_error: "응답 형식 오류", unavailable: "자료 미제공", absent: "자료 없음", invalid: "자료 검증 실패", io_error: "자료 읽기 실패", legacy: "이전 형식 자료", too_large: "조회 범위 초과",
+  projection_unavailable: "수집 현황을 아직 확인할 수 없습니다. 잠시 후 새로고침해 주세요.", projection_timeout: "조회 시간이 초과되었습니다. 잠시 후 새로고침해 주세요.", projection_busy: "수집 현황을 조회 중입니다. 잠시 후 새로고침해 주세요.", snapshot_memory_limit: "조회 자료가 많습니다. 종목이나 주기를 좁혀 주세요.", detail_too_large: "조회 자료가 많습니다. 종목이나 주기를 좁혀 주세요.",
+  expected_bucket_evidence_not_projected: "수집 기록의 상세 검증은 아직 제공되지 않습니다.", verification_scope_too_large: "상세 검증 범위를 넘었습니다. 종목이나 주기를 좁혀 주세요.", evidence_too_large: "검증 자료가 조회 한도를 넘었습니다.", storage_unavailable: "저장 자료를 확인할 수 없습니다.", calendar_unavailable: "거래일 달력을 확인할 수 없습니다.", calendar_wait_stalled: "거래일 달력 확정을 기다리고 있습니다.", campaign_scope_blocked: "수집 조건을 확인할 수 없어 보류되었습니다.", collection_targets_filtered: "현재 수집 대상에서 제외된 항목이 있어 전체 수집률을 표시하지 않습니다.",
+  queued_for_next_window: "다음 수집 시간 대기", waiting: "대기", rejected: "요청 거절", superseded: "새 요청으로 대체됨", expired: "유효기간 만료", outcome_unknown: "처리 결과 미확인", incomplete: "미완료", conflict: "자료 충돌", certified: "검증 완료", not_performed: "검증 미실시", reference_only: "참고 기록", checkpoint_absent: "수집 기록 없음", manifest_absent: "수집 대상 기록 없음", malformed_checkpoint: "수집 기록 형식 오류", manifest_hash_mismatch: "수집 대상 기록 불일치", inconsistent_checkpoint: "수집 기록 불일치", required_checkpoint_field_missing: "이전 수집 기록으로 상세 조회 불가", invalid_source: "수집 자료 검증 실패",
+};
+export const coordinateStateLabel = (value: unknown) => value == null ? "—" : stateLabels[String(value)] ?? "상태 미확인";
+export const candlePeriodLabel = (value: string) => ({ D: "일봉", W: "주봉", M: "월봉", Y: "연봉" }[value] ?? (/^\d+m$/.test(value) ? `${value.slice(0, -1)}분봉` : "주기 미확인"));
+export const candleMarketLabel = (value: string) => ({ kr: "국내 주식", us: "미국 주식", krx: "한국거래소", nxt: "넥스트레이드", regular: "정규장" }[value] ?? "시장 미확인");
+export function observationError(cause: unknown): string {
+  const payload = cause instanceof ApiError ? cause.payload as { error?: { code?: string } } | undefined : undefined;
+  const code = payload?.error?.code ?? (cause instanceof Error ? cause.message : "");
+  if (code === "too_large") return "수집 기록이 조회 한도를 넘었습니다. 관리자에게 문의해 주세요.";
+  if (code && stateLabels[code]) return stateLabels[code];
+  return "수집 현황을 조회하지 못했습니다. 잠시 후 새로고침해 주세요.";
+}
 export function decodeObservationPage(raw: unknown, owner: ObservationOwner): ObservationPage {
   const nonempty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
   const validRow = (row: unknown) => {
