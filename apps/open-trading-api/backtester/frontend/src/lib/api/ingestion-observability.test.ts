@@ -296,7 +296,10 @@ test("collector error classes and trash reasons have Korean labels", () => {
 
 test("E-CTL terminal error classes have Korean labels", () => {
   assert.equal(coordinateStateLabel("cap_reached"), "한국투자증권 대기열 한도 도달");
-  assert.equal(observationError(new ApiError(503, "unavailable", { error: { code: "invalid_projection" } })), "수집 현황 자료의 형식이 올바르지 않습니다. 잠시 후 새로고침해 주세요.");
+  assert.equal(coordinateStateLabel("checkpoint_io_error"), "수집 기록 읽기 실패");
+  assert.equal(coordinateStateLabel("manifest_io_error"), "수집 대상 기록 읽기 실패");
+  assert.equal(coordinateStateLabel("summary_too_large"), "조회 범위 초과");
+  assert.equal(observationError(new ApiError(503, "unavailable", { error: { code: "invalid_projection" } })), "수집 현황 자료의 형식이 올바르지 않습니다. 잠시 후 새로고침해 주세요. 계속되면 관리자에게 문의해 주세요.");
   for (const code of ["wall_clock_cap", "coverage_unattainable", "finalization_stale", "cap_reached", "period_reset_retired", "ingestion_failed"]) {
     assert.match(coordinateStateLabel(code), /^[가-힣]/);
     assert.notEqual(coordinateStateLabel(code), "상태 미확인");

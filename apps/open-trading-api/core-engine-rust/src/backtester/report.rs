@@ -164,15 +164,15 @@ pub fn deterministic_factsheet_pdf(result: &BacktestResult) -> Vec<u8> {
             result.start_date, result.end_date, result.interval
         ),
         format!(
-            "시장·세션: {}/{}",
+            "시장·거래 시간대: {}/{}",
             result.assumptions.market, result.assumptions.session
         ),
         format!("총 수익률: {:.2}%", result.net_profit_percent),
         format!("최대 낙폭: {:.2}%", result.metrics.basic.max_drawdown),
         format!("샤프 비율: {:.2}", result.metrics.risk.sharpe_ratio),
         format!("체결 거래: {}", result.trades_count),
-        format!("체결 모델: {}", result.assumptions.fill_model),
-        format!("시점별 유니버스(PIT): {}", result.membership_mode),
+        format!("체결 방식: {}", result.assumptions.fill_model),
+        format!("거래 당시 상장 여부 확인: {}", result.membership_mode),
     ];
     pdf::render(&lines)
 }
