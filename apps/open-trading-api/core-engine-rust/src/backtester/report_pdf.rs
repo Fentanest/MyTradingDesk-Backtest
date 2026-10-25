@@ -3,6 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::io::Write as _;
+
+use flate2::{write::ZlibEncoder, Compression};
 
 const FONT: &[u8] = include_bytes!("fonts/NanumGothic-Regular.ttf");
 
@@ -71,6 +74,11 @@ pub(super) fn render(lines: &[String]) -> Vec<u8> {
             rows.push((size, row));
         }
     }
+    // Zlib has no timestamp or filename metadata, so identical font bytes
+    // produce identical FlateDecode streams.
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(FONT).expect("compress bundled font");
+    let compressed_font = encoder.finish().expect("finish bundled font compression");
     let bbox = font.global_bounding_box();
     let mut objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -82,7 +90,7 @@ pub(super) fn render(lines: &[String]) -> Vec<u8> {
             scale(i32::from(bbox.x_max)), scale(i32::from(bbox.y_max)),
             scale(i32::from(font.ascender())), scale(i32::from(font.descender())),
             scale(i32::from(font.capital_height().unwrap_or(font.ascender())))).into_bytes(),
-        stream(FONT, &format!("/Length1 {}", FONT.len())),
+        stream(&compressed_font, &format!("/Filter /FlateDecode /Length1 {}", FONT.len())),
         stream(cmap.as_bytes(), ""),
         stream(&gids, ""),
     ];

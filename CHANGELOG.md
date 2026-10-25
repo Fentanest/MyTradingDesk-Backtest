@@ -1,3 +1,9 @@
+## 2026-10-25 Codx — QA-B-PDF-F1 (정식 Opus 검수 대기)
+
+- PDF 팩트시트 항목을 화면과 같은 한국어로 바꾸고 숫자·단위 형식을 유지했다. 글꼴 설명에서 한자 미지원·빈칸 표시를 바로잡고 기존 실행 시험에 한글 ToUnicode 매핑 단언 1개를 추가했다.
+- 기존 flate2의 zlib 압축으로 FontFile2를 2,054,744→697,028바이트(66.08% 감소)로 줄였다. 원본 TTF·라이선스·의존성은 그대로이며 같은 입력의 PDF 바이트와 추출 한국어 11줄을 확인했다. 상세 검사 결과·미확인은 `docs/jobs/todo/QA-B-PDF-F1/REPORT.md`에 보존한다.
+- 전체 `cargo test --locked` 1회는 exit 0, 1,617 passed·0 failed·12 ignored였고 환경 실패는 없었다. `.target`은 검사 후 삭제했다.
+
 ## 2026-10-25 Codx — BT-P4-F1 문서 보완 (Astra 재검수 대기)
 
 - LEAN의 국장 KRX/J 전용 경계와 NXT/NX·통합/UN의 Rust 분기·명시 LEAN 거부를 복구했다. BT-P4 삭제분에서 확인한 YAML 자동 선택·historical event 거부·미장 ET 세션·Rust 비교 조건도 현행 코드에 맞춰 설명했다.

@@ -156,23 +156,23 @@ mod pdf;
 /// timestamp, random ID, or host font is used.
 pub fn deterministic_factsheet_pdf(result: &BacktestResult) -> Vec<u8> {
     let lines = [
-        "MyTradingDesk Backtest Factsheet".to_string(),
-        format!("Run: {}", result.run_id),
-        format!("Strategy: {}", result.strategy_name),
+        "MyTradingDesk 백테스트 팩트시트".to_string(),
+        format!("실행: {}", result.run_id),
+        format!("전략: {}", result.strategy_name),
         format!(
-            "Window: {} to {} ({})",
+            "기간: {} ~ {} ({})",
             result.start_date, result.end_date, result.interval
         ),
         format!(
-            "Market/session: {}/{}",
+            "시장·세션: {}/{}",
             result.assumptions.market, result.assumptions.session
         ),
-        format!("Net return: {:.2}%", result.net_profit_percent),
-        format!("Max drawdown: {:.2}%", result.metrics.basic.max_drawdown),
-        format!("Sharpe: {:.2}", result.metrics.risk.sharpe_ratio),
-        format!("Trades: {}", result.trades_count),
-        format!("Fill model: {}", result.assumptions.fill_model),
-        format!("Membership: {}", result.membership_mode),
+        format!("총 수익률: {:.2}%", result.net_profit_percent),
+        format!("최대 낙폭: {:.2}%", result.metrics.basic.max_drawdown),
+        format!("샤프 비율: {:.2}", result.metrics.risk.sharpe_ratio),
+        format!("체결 거래: {}", result.trades_count),
+        format!("체결 모델: {}", result.assumptions.fill_model),
+        format!("시점별 유니버스(PIT): {}", result.membership_mode),
     ];
     pdf::render(&lines)
 }

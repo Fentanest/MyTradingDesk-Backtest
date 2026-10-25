@@ -322,6 +322,9 @@ mod tests {
         assert!(!result.equity_curve.is_empty());
         let pdf = deterministic_factsheet_pdf(&result);
         assert!(pdf.starts_with(b"%PDF-1.4"));
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        let cmap = pdf_text.split_once("begincmap\n").unwrap().1.split_once("endcmap").unwrap().0;
+        assert!(cmap.contains("> <D55C>\n") && !cmap.contains("> <003F>\n"));
         assert_eq!(pdf, deterministic_factsheet_pdf(&result));
         // Optional evidence export; normal unit tests do not write artifacts.
         if let Some(dir) = std::env::var_os("QA_B_PDF_ARTIFACT_DIR") {
