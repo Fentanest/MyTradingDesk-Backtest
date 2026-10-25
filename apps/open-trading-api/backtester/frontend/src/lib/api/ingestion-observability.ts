@@ -96,6 +96,8 @@ export async function getIngestionSummary(signal?: AbortSignal): Promise<Observa
 }
 export type ObservationPage = { schema_version: 1; population: string; owner: ObservationOwner; snapshot_id: string; observed_at: string; total: number; returned_count: number; next_cursor: string | null; rows: Record<string, unknown>[] };
 const stateLabels: Record<string, string> = {
+  storage_pending: "저장 처리 대기", requires_rebase: "저장 자료 기준 재설정 필요", period_reset_receiving: "기간 봉 다시 수집 중", calendar_projection_unavailable_before_prepare: "과거 거래일 달력 확인 대기",
+  permanent_delete_in_progress: "영구 삭제 진행 중", restore_expired: "복원 기간 만료", saved_coordinate_missing: "저장된 봉 위치 없음", invalid_symbol: "종목 코드가 올바르지 않습니다", empty_symbols: "선택한 종목이 없습니다", unknown_market: "지원하지 않는 시장입니다", "수집 대상 종목 삭제 불가": "수집 대상 종목은 삭제할 수 없습니다",
   new: "대기", queued: "대기", running: "수집 중", pausing: "중지 중", paused: "중지됨", completed: "처리 완료", failed: "실패",
   ls_inflight: "LS증권 수집 중", ls_retry_wait: "LS증권 재시도 대기", kis_queued: "한국투자증권 대기", kis_inflight: "한국투자증권 수집 중", kis_retry_wait: "한국투자증권 재시도 대기", settled: "처리 종료",
   complete_ls: "LS증권 수집 완료", complete_kis: "한국투자증권 수집 완료", no_trade_proved: "거래 없음 확인", not_expected: "수집 불필요",
@@ -108,7 +110,7 @@ const stateLabels: Record<string, string> = {
   queued_for_next_window: "다음 수집 시간 대기", waiting: "대기", rejected: "요청 거절", superseded: "새 요청으로 대체됨", expired: "유효기간 만료", outcome_unknown: "처리 결과 미확인", incomplete: "미완료", conflict: "자료 충돌", certified: "검증 완료", not_performed: "검증 미실시", reference_only: "참고 기록", checkpoint_absent: "수집 기록 없음", manifest_absent: "수집 대상 기록 없음", malformed_checkpoint: "수집 기록 형식 오류", manifest_hash_mismatch: "수집 대상 기록 불일치", inconsistent_checkpoint: "수집 기록 불일치", required_checkpoint_field_missing: "이전 수집 기록으로 상세 조회 불가", invalid_source: "수집 자료 검증 실패",
 };
 export const coordinateStateLabel = (value: unknown) => value == null ? "—" : stateLabels[String(value)] ?? "상태 미확인";
-export const candlePeriodLabel = (value: string) => ({ D: "일봉", W: "주봉", M: "월봉", Y: "연봉" }[value] ?? (/^\d+m$/.test(value) ? `${value.slice(0, -1)}분봉` : "주기 미확인"));
+export const candlePeriodLabel = (value: string) => ({ D: "일봉", W: "주봉", M: "월봉", Y: "년봉" }[value] ?? (/^\d+m$/.test(value) ? `${value.slice(0, -1)}분봉` : "주기 미확인"));
 export const candleMarketLabel = (value: string) => ({ kr: "국내 주식", us: "미국 주식", krx: "한국거래소", nxt: "넥스트레이드", regular: "정규장" }[value] ?? "시장 미확인");
 export function observationError(cause: unknown): string {
   const payload = cause instanceof ApiError ? cause.payload as { error?: { code?: string } } | undefined : undefined;
@@ -135,7 +137,7 @@ export function decodeObservationPage(raw: unknown, owner: ObservationOwner): Ob
       && object(row.attempts) && ["ls", "kis"].every(k => typeof (row.attempts as Record<string, unknown>)[k] === "number" && nullableCount((row.attempts as Record<string, unknown>)[k]))
       && row.attempts_scope === "current_persisted_retry_cycle" && [null, "ls", "kis"].includes(row.source as null | string)
       && "source_reason" in row && (row.source === null ? row.source_reason === "not_recorded" : row.source_reason === null)
-      && "last_error_class" in row && (row.last_error_class === null || typeof row.last_error_class === "string" && ["none", "recovery_conflict", "basis_mismatch", "provider_global", "provider_response_invalid", "provider_transient", "credential_unavailable", "generation_busy", "nonpositive_price", "provider_empty", "integrity_rejected", "fallback_unsupported", "retry_exhausted", "supply_unavailable", "label_unverified", "target_removed"].includes(row.last_error_class))
+      && "last_error_class" in row && (row.last_error_class === null || typeof row.last_error_class === "string" && ["none", "recovery_conflict", "basis_mismatch", "provider_global", "provider_response_invalid", "provider_transient", "credential_unavailable", "generation_busy", "nonpositive_price", "provider_empty", "integrity_rejected", "fallback_unsupported", "retry_exhausted", "supply_unavailable", "label_unverified", "target_removed", "storage_pending", "requires_rebase", "period_reset_receiving", "calendar_projection_unavailable_before_prepare"].includes(row.last_error_class))
       && Array.isArray(row.proof_ids) && row.proof_ids.every(nonempty) && row.proof_validation === "not_performed"
       && row.tx_id === null && row.tx_id_reason === "not_recorded_in_checkpoint";
   };

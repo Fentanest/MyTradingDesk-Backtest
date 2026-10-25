@@ -4,6 +4,7 @@ import { useCallback, useState } from "react";
 import { Upload, FileText, AlertCircle, Check } from "@/generated/frontend-shared/ui/icons";
 import { cn } from "@/lib/utils";
 import { validateFile } from "@/lib/api";
+import { userMessage } from "@/lib/api/user-message";
 import type { ValidationResult } from "@/types";
 
 interface FileDropZoneProps {
@@ -45,10 +46,11 @@ export function FileDropZone({
         if (result.success && result.data.valid) {
           onFileSelect(file, content);
         } else {
-          setError("전략 파일의 형식이나 설정이 올바르지 않습니다. 파일 내용을 확인해 주세요.");
+          const fallback = "전략 파일의 형식이나 설정이 올바르지 않습니다. 파일 내용을 확인해 주세요.";
+          setError(result.data.errors?.map(reason => userMessage(reason, fallback)).join(" · ") || fallback);
         }
       } catch (e) {
-        setError("전략 파일을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.");
+        setError(userMessage(e, "전략 파일을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요."));
       } finally {
         setIsValidating(false);
       }

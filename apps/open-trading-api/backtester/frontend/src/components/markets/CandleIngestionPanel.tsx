@@ -1,5 +1,7 @@
 "use client";
 
+import { userMessage } from "@/lib/api/user-message";
+
 /**
  * 전 자산군 캔들 수집 및 보관 현황 보드.
  * N7-§9-O: summary 폴링과 불변 상세 페이지를 분리한다. 요청 종결을
@@ -220,7 +222,7 @@ export function CandleIngestionPanel() {
       const result = await collectSymbolMaster(market, operatorToken, {
         scope, idempotency_key: idempotencyKey, challenge_id: challenge.challenge_id,
       });
-      if (!result.success) throw new Error(result.errors.join(" · ") || "마스터 갱신 실패");
+      if (!result.success) throw new Error(result.errors.map(reason => userMessage(reason, "종목 목록을 갱신하지 못했습니다.")).join(" · ") || "종목 목록을 갱신하지 못했습니다.");
       setMasterResults(previous => ({ ...previous, [market]: `갱신 완료 · ${result.total_count.toLocaleString()}행 · ${result.updated_at ?? "시각 미확인"}` }));
       window.dispatchEvent(new Event("symbols-collected"));
       void refresh();
@@ -310,7 +312,7 @@ export function CandleIngestionPanel() {
           {detailOwner !== "ectl" ? <p className="ds-muted">수집기가 보관한 항목별 기록입니다. 전체 수집 대상은 위 표에서 확인해 주세요. 재시도 횟수는 현재 재시도 기간 기준입니다.</p> : <p className="ds-muted">행 수는 수집 요청에 기록된 저장 건수로, 현재 파일의 행 수와 다를 수 있습니다.</p>}
           {detailNotice && <p role="status">{detailNotice}</p>}
           {detailError ? <p role="alert">{detailError}</p> : null}
-          <p>보존된 필터 결과 {page?.total ?? "—"}건 · 이번 페이지 {page?.returned_count ?? "—"}건</p>
+          <p>검색 조건에 맞는 수집 기록 {page?.total ?? "—"}건 · 이번 페이지 {page?.returned_count ?? "—"}건</p>
           <table className="ds-table" style={{ width: "100%" }}>
             <thead><tr><th>종목·시장·봉 주기</th><th>상태</th><th>수집 출처</th><th>수집 기록 상세</th><th>오류 원인</th></tr></thead>
             <tbody>{page?.rows.map(row => {

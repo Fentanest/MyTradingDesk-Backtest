@@ -34,7 +34,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
         >
         <Link href="/backtest" className="ds-sidebar-brand">
           <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
-          <span>MyTradingDesk 백테스트</span>
+          <span>MTD Backtest</span>
         </Link>
         <div className="ds-sidebar-group">분석</div>
         {NAV_ITEMS.map((item) => {
@@ -64,7 +64,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
         <header className="ds-topbar ds-backtester-topbar">
           <div className="ds-backtester-mobile-brand">
             <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
-            <strong>MyTradingDesk 백테스트</strong>
+            <strong>MTD Backtest</strong>
           </div>
           <span className="ds-topbar-title">{targetsPage ? "수집 대상" : candlePage ? "캔들 관리" : "백테스트 워크벤치"}</span>
           <span className="ds-badge ds-badge--muted">{targetsPage || candlePage ? "캔들 데이터" : "백테스트"}</span>

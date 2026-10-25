@@ -31,7 +31,7 @@ use std::{
 };
 
 const CHECKPOINT_CAP: usize = crate::candle_store::UPDATE_CHECKPOINT_READ_CAP;
-const MANIFEST_CAP: usize = 16 << 20;
+const MANIFEST_CAP: usize = crate::ingestion_observability::MANIFEST_CAP;
 const PAGE_CAP: usize = 1 << 20;
 const ROW_CAP: usize = 100_000;
 const EVIDENCE_FILE_CAP: u64 = 8 << 20;
@@ -217,6 +217,15 @@ struct KrTask {
     code: String,
     period: String,
     key: String,
+    #[serde(default)]
+    catch_up: Option<KrCatchUp>,
+}
+
+#[derive(Deserialize)]
+struct KrCatchUp {
+    // CAL-0h freezes the last closed bucket in catch_up.end. Other plan fields
+    // describe collection work and are not needed to identify this coordinate.
+    end: String,
 }
 
 #[derive(Deserialize)]
@@ -301,6 +310,7 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
     )?;
     let checkpoint: Value = serde_json::from_slice(&checkpoint_bytes)
         .map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
+    drop(checkpoint_bytes);
     let campaign = required_string(&checkpoint, "campaign_id")?.to_string();
     let target = normalize_date(required_string(&checkpoint, "target_date")?)?;
     let reference = required_string(&checkpoint, "frozen_work_ref")?.to_ascii_lowercase();
@@ -385,7 +395,9 @@ fn load_members(root: &str, owner: &str) -> Result<(Vec<Member>, String, String,
                 return Err(Failure("invalid", "invalid_source"));
             }
             let task_target =
-                if task.period == "D" || crate::candle_store::minute_ncnt(&task.period).is_some() {
+                if let Some(plan) = &task.catch_up {
+                    &plan.end
+                } else if task.period == "D" || crate::candle_store::minute_ncnt(&task.period).is_some() {
                     kr_daily_targets.get(&task.venue).unwrap_or(&target)
                 } else {
                     &target

@@ -3,6 +3,7 @@ import test from "node:test";
 import fs from "node:fs";
 import ts from "typescript";
 import { ApiError } from "./client";
+import { userMessage } from "./user-message";
 import { formatKstYmd } from "../markets/shared/desk-format";
 
 // Exercise the actual page helpers without mounting Next's router.
@@ -35,7 +36,7 @@ test("QA-B restoring 404 clears the job, transport loss retains it", async () =>
   for (const status of [404, 503]) {
     let cleared = false;
     const noop = () => {};
-    const resolve = new Function("ApiError", "getBacktestJobStatus", "setIsRunning", "setJobProgress", "setJobStatusMessage", "setError", "clearActiveBacktestJob", js)(ApiError,
+    const resolve = new Function("userMessage", "ApiError", "getBacktestJobStatus", "setIsRunning", "setJobProgress", "setJobStatusMessage", "setError", "clearActiveBacktestJob", js)(userMessage, ApiError,
       async () => { throw new ApiError(status, "synthetic failure"); }, noop, noop, noop, noop, () => { cleared = true; });
     await resolve("bt-missing", { restoring: true });
     assert.equal(cleared, status === 404);

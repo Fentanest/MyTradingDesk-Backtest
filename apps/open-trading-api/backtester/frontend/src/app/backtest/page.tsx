@@ -43,6 +43,7 @@ import {
   waitForBacktestJobResult,
 } from "@/lib/api";
 import { ApiError } from "@/lib/api/client";
+import { userMessage } from "@/lib/api/user-message";
 import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { FileDropZone } from "@/components/file";
 import { StockInput } from "@/components/symbols";
@@ -73,37 +74,13 @@ const INTERVAL_OPTIONS = [
   { value: "240m", label: "240분봉" },
   { value: "1w", label: "주봉" },
   { value: "1mo", label: "월봉" },
-  { value: "1y", label: "연봉" },
+  { value: "1y", label: "년봉" },
 ] as const;
 
 const fixed = (value: number | null | undefined, digits: number) => Number.isFinite(value) ? value!.toFixed(digits) : "미제공";
 const formatPercent = (value: number, sign = true) => Number.isFinite(value) ? rawPercent(value, sign) : "미제공";
 const dateInput = (date: Date) => formatKstYmd(date).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
 const sessionLabel = (session: string) => ({ J: "한국거래소", NX: "넥스트레이드", UN: "통합", daytime: "주간거래", premarket: "프리마켓", regular: "정규장", after: "애프터마켓" }[session] ?? "거래 시간대 미확인");
-
-const JOB_LOG_MESSAGES: Record<string, string> = {
-  "job started": "백테스트 작업을 시작했습니다...",
-  "strategy yaml resolved": "전략 파일을 확인하는 중...",
-  "workspace prepared": "백테스트 작업을 준비하는 중...",
-  "support files sync started": "실행 파일을 준비하는 중...",
-  "support files ready": "실행 파일 준비 완료",
-  "preparing KRX market data": "국내 시세 데이터를 준비하는 중...",
-  "preparing US market data": "해외 시세 데이터를 준비하는 중...",
-  "market data prepared": "시장 데이터 준비 완료",
-  "lean project materialized": "전략을 준비하는 중...",
-  "checking docker runtime": "실행 환경을 확인하는 중...",
-  "docker runtime ready": "실행 환경 준비 완료",
-  "checking quantconnect/lean image":
-    "실행 프로그램을 확인하는 중...",
-  "pulling quantconnect/lean image (first run may take several minutes)":
-    "실행 프로그램을 내려받는 중입니다. 첫 실행은 수 분 걸릴 수 있습니다.",
-  "quantconnect/lean image ready": "실행 프로그램 준비 완료",
-  "starting QuantConnect Lean execution":
-    "백테스트를 시작하는 중...",
-  "lean execution finished": "실행 결과를 정리하는 중...",
-  "formatting lean result": "백테스트 결과를 정리하는 중...",
-  "job completed": "백테스트가 완료되었습니다.",
-};
 
 const ACTIVE_BACKTEST_JOB_STORAGE_KEY = "backtest:active-job:v1";
 const ACTIVE_BACKTEST_JOB_TTL_MS = 12 * 60 * 60 * 1000;
@@ -159,12 +136,7 @@ function clearActiveBacktestJob() {
 
 function getJobStatusMessage(status: BacktestJobStatus): string {
   const lastLog = status.logs?.[status.logs.length - 1];
-  if (lastLog) {
-    if (lastLog.startsWith("strategy parsed:")) {
-      return "전략을 해석하는 중...";
-    }
-    return JOB_LOG_MESSAGES[lastLog] || "백테스트 작업을 진행하고 있습니다.";
-  }
+  if (lastLog && /[가-힣]/.test(lastLog)) return lastLog;
   if (status.state === "queued") return "백테스트 작업을 대기열에 넣는 중...";
   if (status.state === "running") return "백테스트를 실행하는 중...";
   if (status.state === "completed") return "백테스트가 완료되었습니다.";
@@ -685,7 +657,7 @@ export default function BacktestPage() {
         const statusResponse = await getBacktestJobStatus(jobId);
         if (!statusResponse.success || !statusResponse.data) {
           throw new Error(
-            statusResponse.message || "백테스트 상태를 확인할 수 없습니다.",
+            userMessage(statusResponse, "백테스트 상태를 확인할 수 없습니다."),
           );
         }
 
@@ -702,7 +674,7 @@ export default function BacktestPage() {
             return;
           }
           throw new Error(
-            finalResponse.message || "백테스트 결과 데이터가 비어 있습니다",
+            userMessage(finalResponse, "백테스트 결과 데이터가 비어 있습니다"),
           );
         }
 
@@ -724,11 +696,11 @@ export default function BacktestPage() {
           return;
         }
         throw new Error(
-          finalResponse.message || "백테스트 결과 데이터가 비어 있습니다",
+          userMessage(finalResponse, "백테스트 결과 데이터가 비어 있습니다"),
         );
       } catch (e) {
         if (e instanceof ApiError && [404, 410].includes(e.statusCode)) shouldClearStoredJob = true;
-        setError(e instanceof Error ? e.message : "백테스트 실행 중 오류");
+        setError(userMessage(e, "백테스트를 완료하지 못했습니다."));
       } finally {
         if (shouldClearStoredJob) {
           clearActiveBacktestJob();
@@ -785,7 +757,7 @@ export default function BacktestPage() {
             ([key, values]) => !key.trim() || !Array.isArray(values) || values.length === 0,
           )
         ) {
-          throw new Error('파라미터 grid는 {"기간":[10,20]} 형태여야 합니다.');
+          throw new Error('설정값 탐색 범위는 {"기간":[10,20]} 형태여야 합니다.');
         }
         parameterGrid = parsed as Record<string, Array<number | string | boolean>>;
       }
@@ -878,11 +850,11 @@ export default function BacktestPage() {
         setError("백테스트 작업 ID가 비어 있습니다");
       } else {
         clearActiveBacktestJob();
-        setError(response.message || "백테스트 실패");
+        setError(userMessage(response, "백테스트를 완료하지 못했습니다."));
       }
     } catch (e) {
       clearActiveBacktestJob();
-      setError(e instanceof Error ? e.message : "백테스트 실행 중 오류");
+      setError(userMessage(e, "백테스트를 완료하지 못했습니다."));
     } finally {
       setIsRunning(false);
       setJobProgress(0);
@@ -981,12 +953,12 @@ export default function BacktestPage() {
     try {
       const response = await compareBacktests(result.run_id, compareJobId.trim());
       if (!response.success || !response.data) {
-        throw new Error(response.message || "비교 결과가 비어 있습니다.");
+        throw new Error(userMessage(response, "비교 결과가 비어 있습니다."));
       }
       setComparison(response.data);
     } catch (reason) {
       setComparison(null);
-      setComparisonError(reason instanceof Error ? reason.message : "백테스트 비교 실패");
+      setComparisonError(userMessage(reason, "백테스트 비교에 실패했습니다."));
     } finally {
       setComparisonLoading(false);
     }
@@ -1003,7 +975,7 @@ export default function BacktestPage() {
       anchor.click();
       URL.revokeObjectURL(url);
     } catch (reason) {
-      setComparisonError(reason instanceof Error ? reason.message : "팩트시트 다운로드 실패");
+      setComparisonError(userMessage(reason, "보고서를 내려받지 못했습니다."));
     }
   }, [result]);
   const mobileSelectionLabel = importedYaml
@@ -1314,8 +1286,8 @@ export default function BacktestPage() {
                   }}
                   className="ds-select"
                 >
-                  <option value="kr">국장</option>
-                  <option value="us">미장</option>
+                  <option value="kr">국내 주식</option>
+                  <option value="us">미국 주식</option>
                 </select>
               </div>
               <div className="ds-field">
@@ -1539,7 +1511,7 @@ export default function BacktestPage() {
                 <AlertTriangle className="ds-icon ds-icon--md" />
                 <div className="ds-stack ds-backtest-grow">
                   <p className="ds-prose-sm">
-                    <strong>{/^[가-힣\s·.,0-9%()]+$/.test(error) ? error : "백테스트를 완료하지 못했습니다."}</strong>
+                    <strong>{error}</strong>
                   </p>
                   <p className="ds-data-md">종목·기간·전략 설정을 확인한 뒤 다시 시도해 주세요. 연결 오류가 계속되면 관리자에게 문의해 주세요.</p>
                 </div>
@@ -1635,7 +1607,7 @@ export default function BacktestPage() {
                   </button>
                 </div>
                 {!canUseRustArtifacts ? (
-                  <p className="ds-caption">국내 단일 전략 엔진의 이전 결과는 상세 비교·보고서를 지원하지 않습니다.</p>
+                  <p className="ds-caption">LEAN 엔진의 결과는 상세 비교·보고서를 지원하지 않습니다.</p>
                 ) : null}
                 {comparisonError ? <p className="ds-caption ds-down">{comparisonError}</p> : null}
                 {comparison ? (
@@ -1654,7 +1626,7 @@ export default function BacktestPage() {
                 <div className="ds-backtest-alert ds-backtest-alert--danger">
                   <div className="ds-prose-sm">
                     <strong>
-                      가격 급변 등 데이터 문제가 발견되었습니다. 해당 종목과 기간을 확인하기 전에는 이 수익률을 판단에 사용하지 마세요.
+                      가격 급변 등 데이터 문제가 발견되어 이 결과의 수익률을 신뢰할 수 없습니다.
                     </strong>
                   </div>
                   <ul className="ds-backtest-list ds-data-md">

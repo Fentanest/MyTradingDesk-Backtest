@@ -33,13 +33,19 @@ use std::{
 // must admit the same bounded checkpoint size; the old US-only 8 MiB ceiling
 // rejected valid retained isolation histories before any filter could apply.
 const CHECKPOINT_CAP: usize = crate::candle_store::UPDATE_CHECKPOINT_READ_CAP;
-const MANIFEST_CAP: usize = 16 << 20;
+// Native frozen work currently exceeds 29 MB; keep both readers on the same
+// 64 MiB admission boundary as update checkpoints. Collectors have no manifest
+// write cap: larger future output remains an explicit too_large, never truncated.
+pub(crate) const MANIFEST_CAP: usize = CHECKPOINT_CAP;
 const ROW_CAP: usize = 100_000;
 const SUMMARY_CAP: usize = 256 << 10;
 const PAGE_CAP: usize = 1 << 20;
-const CACHE_CAP: usize = 64 << 20;
-// Maximum admitted checkpoints took 9.3s in the debug fixture. Keep a bounded
-// cold-read deadline above that work; singleflight and warm reads remain unchanged.
+// Shared by observation and expected-coordinate snapshots, including readers
+// holding an old Arc. Three measured generations (~28 MiB each) plus current
+// projections must fit; 256 MiB remains a hard retained-payload limit, not RSS.
+const CACHE_CAP: usize = 256 << 20;
+// Release cold-read measurements are recorded in QA-B-FIX-A-F1. Parsing stays
+// singleflight per reader; timeout does not release a still-running worker.
 pub(crate) const PROJECTION_TIMEOUT: Duration = Duration::from_secs(15);
 const REFRESH: Duration = Duration::from_secs(5);
 const RETENTION: Duration = Duration::from_secs(60);
@@ -89,6 +95,10 @@ const ERRORS: &[&str] = &[
     "supply_unavailable",
     "label_unverified",
     "target_removed",
+    "storage_pending",
+    "requires_rebase",
+    "period_reset_receiving",
+    "calendar_projection_unavailable_before_prepare",
 ];
 #[cfg(test)]
 static READS: std::sync::LazyLock<Mutex<BTreeMap<std::path::PathBuf, usize>>> =
@@ -700,6 +710,8 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     )?;
     let raw: Value =
         serde_json::from_slice(&bytes).map_err(|_| Failure("invalid", "malformed_checkpoint"))?;
+    let generation = hash(&bytes);
+    drop(bytes);
     required(
         &raw,
         &[
@@ -983,7 +995,7 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
     } else {
         Value::Null
     };
-    Block::new(summary, rows, format!("{owner}-{}", hash(&bytes)))
+    Block::new(summary, rows, format!("{owner}-{generation}"))
 }
 
 struct Cached {
@@ -2335,6 +2347,82 @@ mod n7s9 {
             "too_large"
         );
     }
+    #[test]
+    fn collector_sized_files_and_three_retained_generations() {
+        let root = Root::new();
+        let count = 13_347;
+        let mut checkpoint = fixture(&root, true);
+        let mut coordinates = serde_json::Map::new();
+        let tasks: Vec<_> = (0..count).map(|i| {
+            let symbol = format!("{i:06}");
+            let period = if i + 1 == count { "Y" } else { "D" };
+            let bucket = if period == "Y" { "2025" } else { "2026-09-04" };
+            let mut state = row(&symbol, true);
+            state["campaign_id"] = json!("campaign-current");
+            state["timeframe"] = json!(period);
+            state["bucket_id"] = json!(bucket);
+            state["last_error_class"] = json!(ERRORS[i % ERRORS.len()]);
+            coordinates.insert(format!("campaign-current:equity:kr:krx:{symbol}:{period}:{bucket}"), state);
+            let mut task = json!({"venue":"krx","code":symbol,"period":period,"key":format!("krx:{symbol}:{period}")});
+            if period == "Y" {
+                task["catch_up"] = json!({"start":"2025-01-01","end":"2025-12-31","allowed":["2025"],"missing":["2025"]});
+            }
+            task
+        }).collect();
+        let mut manifest = serde_json::to_vec(&tasks).unwrap();
+        // Largest reported frozen manifest (US W/M/Y); the checkpoint covers
+        // the newer 28.3 MB domestic copy as well as the reported 26.5 MB file.
+        manifest.resize(29_191_950, b' ');
+        let reference = hash(&manifest);
+        std::fs::write(root.0.join("candle-store/update-campaigns").join(format!("{reference}.json")), &manifest).unwrap();
+        checkpoint["frozen_work_ref"] = json!(reference);
+        checkpoint["denominator"]["coordinates_hash"] = json!(reference);
+        checkpoint["denominator"]["coordinates_count"] = json!(count);
+        checkpoint["total"] = json!(count);
+        checkpoint["unresolved_count"] = json!(count);
+        checkpoint["coordinates"] = Value::Object(coordinates);
+        let mut bytes = serde_json::to_vec(&checkpoint).unwrap();
+        assert!(bytes.len() < 28_251_555);
+        bytes.resize(28_251_555, b' ');
+        std::fs::write(root.0.join("candle-store/_update.json"), &bytes).unwrap();
+        drop((checkpoint, bytes, manifest, tasks));
+        let started = Instant::now();
+        let mut manifests = VecDeque::new();
+        let generations: Vec<_> = (0..4).map(|_| campaign(root.str(), OWNERS[1], &mut manifests).unwrap()).collect();
+        for block in &generations {
+            assert_eq!(block.rows.len(), count);
+            assert_eq!(block.summary(None)["availability"], "available");
+        }
+        let retained: usize = generations.iter().map(|b| b._charge.0).sum();
+        assert!(retained > 64 << 20);
+        assert!(retained < CACHE_CAP);
+        let descriptors = crate::ingestion_coordinates::test_current_retry_descriptors(root.str(), OWNERS[1]).unwrap();
+        assert_eq!(descriptors.len(), count);
+        let yearly = descriptors.iter().find(|row| row.timeframe == "Y").unwrap();
+        assert_eq!(yearly.bucket_id, "2025");
+        assert_eq!(yearly.target_date, "2026-09-04"); // Retry window stays campaign-owned.
+        println!("collector_sized checkpoint_bytes=28251555 manifest_bytes=29191950 rows={count} generations=4 retained_bytes={retained} observation_plus_members_ms={}", started.elapsed().as_millis());
+    }
+
+    #[test]
+    #[ignore = "release measurement of an explicitly supplied read-only copy"]
+    fn copied_campaign_release_cost() {
+        let root = std::env::var("QA_B_COPIED_ROOT").expect("copied fixture root required");
+        let root = std::fs::canonicalize(root).unwrap();
+        assert!(root.components().any(|part| part.as_os_str() == ".sol-logs"));
+        let mut manifests = VecDeque::new();
+        let mut blocks = Vec::new();
+        for owner in &OWNERS[1..] {
+            let started = Instant::now();
+            let block = campaign(root.to_str().unwrap(), owner, &mut manifests).unwrap();
+            println!("copied owner={owner} observation_ms={} rows={} retained_bytes={}", started.elapsed().as_millis(), block.rows.len(), block._charge.0);
+            let started = Instant::now();
+            let descriptors = crate::ingestion_coordinates::test_current_retry_descriptors(root.to_str().unwrap(), owner).unwrap();
+            println!("copied owner={owner} expected_members_ms={} reported_members={}", started.elapsed().as_millis(), descriptors.len());
+            blocks.push(block);
+        }
+    }
+
     #[test]
     fn maximum_checkpoint_manifest_projection_cost() {
         let root = Root::new();

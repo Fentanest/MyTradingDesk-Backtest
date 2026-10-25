@@ -23,7 +23,7 @@ test.describe("F-4 MyTradingDesk 배포 브랜딩", () => {
       waitUntil: "domcontentloaded",
     });
     await expect(page).toHaveTitle("MyTradingDesk Backtest");
-    await expect(page.getByText("MyTradingDesk 백테스트", { exact: true })).toHaveCount(2);
+    await expect(page.getByText("MTD Backtest", { exact: true })).toHaveCount(2);
     await expect(page.locator("body")).not.toContainText(
       /KIS (?:Backtest|Strategy Builder|Trading Desk|Auto Trading)/,
     );

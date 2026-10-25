@@ -134,3 +134,23 @@ test("QA-B 캔들: unavailable·조회 실패·410 첫 페이지 갱신 안내",
   expect(firstPages).toBe(2);
   await page.screenshot({ path: info.outputPath("candle-read-failure.png"), fullPage: true });
 });
+
+
+test("QA-B F1 한국어 진행·오류·파일 검증 사유와 상표", async ({ page }, info) => {
+  await symbols(page);
+  let failed = false;
+  const message = "미국 주식 60분봉: AAPL은 지원하지 않습니다.";
+  const progress = "전략 YAML을 확인했습니다: AAPL";
+  await page.addInitScript(() => sessionStorage.setItem("backtest:active-job:v1", JSON.stringify({ jobId: "bt-f1", savedAt: Date.now() })));
+  await page.route("**/api/backtest/bt-f1/status", route => route.fulfill(json({ success: true, data: { state: failed ? "failed" : "running", progress: 30, logs: [progress], error: failed ? message : undefined } })));
+  await page.route("**/api/files/validate", route => route.fulfill(json({ success: true, data: { valid: false, errors: ["전략 YAML: risk.stop_loss 값을 확인하세요."] } })));
+  await page.goto(`${gateway}/backtest/backtest`);
+  await expect(page.getByText("MTD Backtest", { exact: true })).toHaveCount(2);
+  await expect(page.getByText(progress, { exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("f1-korean-progress.png"), fullPage: true });
+  failed = true;
+  await expect(page.getByText(message, { exact: true })).toBeVisible();
+  await page.getByLabel("전략 파일 선택").setInputFiles({ name: "invalid.yaml", mimeType: "text/yaml", buffer: Buffer.from("version: 1.2") });
+  await expect(page.getByText("전략 YAML: risk.stop_loss 값을 확인하세요.", { exact: true })).toBeVisible();
+  await page.screenshot({ path: info.outputPath("f1-korean-errors.png"), fullPage: true });
+});

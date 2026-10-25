@@ -93,12 +93,12 @@ test("저장 데이터: 느린 조회 1회·비활성·207 미실행 새 요청�
   expect(dataReads).toBe(1); release();
   await expect(page.getByLabel("005930 선택")).toBeDisabled();
   await expect(page.getByLabel("UNKNOWN 선택")).toBeDisabled();
-  await expect(page.getByText("국장 전체 모드 · 상장 종목 삭제 불가 · 상폐 종목만 삭제 가능")).toBeVisible();
+  await expect(page.getByText("국내 주식 전체 모드 · 상장 종목 삭제 불가 · 상장폐지 종목만 삭제 가능")).toBeVisible();
   await page.screenshot({ path: info.outputPath("stored-data.png"), fullPage: true });
   for (const code of ["OLD1", "OLD2", "OLD3"]) await page.getByLabel(`${code} 선택`).check();
   await page.getByRole("button", { name: "선택 삭제 (3)", exact: true }).click();
   await expect(page.getByText("완료: OLD1", { exact: true })).toBeVisible();
-  await expect(page.getByText("OLD2: 결과 미확인 · storage_unavailable", { exact: true })).toBeVisible();
+  await expect(page.getByText("OLD2: 결과 미확인 · 저장 자료를 확인할 수 없습니다.", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "미실행 종목만 새 요청" })).toBeEnabled();
   await page.getByRole("button", { name: "미실행 종목만 새 요청" }).click();
   await expect(page.getByText("처리 완료", { exact: true })).toBeVisible();
@@ -123,7 +123,7 @@ test("백테스트 증권사 필수 선택·기존 등재 폼 제거", async ({ 
   await expect(page.getByTestId("backtest-run-button")).toBeDisabled();
   await page.route("**/api/candles/ingestion/**", route => route.fulfill(json({ code: "offline_unavailable", message: "관측 미확인" }, 503)));
   await page.goto(`${gateway}/backtest/markets/candle-store`);
-  await expect(page.getByRole("heading", { name: "캔들 적재 현황" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "캔들 수집 및 보관 현황" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "시계열 등재", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "등재", exact: true })).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("candle-observation.png"), fullPage: true });

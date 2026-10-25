@@ -232,6 +232,10 @@ test("N15 supply unavailable US retained coordinate decodes without completing c
   const row = { row_id: "synthetic-us", owner: "us_incremental", snapshot_campaign_id: "current", origin_campaign_id: "origin", asset: "equity", market: "us", venue: "regular", symbol: "AAPL", timeframe: "D", bucket_id: "D:2026-09-04", execution_state: "settled", coverage_state: "supply_unavailable", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 1, kis: 0 }, attempts_scope: "current_persisted_retry_cycle", source: "ls", source_reason: null, proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "supply_unavailable", last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" };
   const page = { schema_version: 1, population: "retained_coordinate_states", owner: "us_incremental", snapshot_id: "us-1", observed_at: "2026-09-04T00:00:00Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
   assert.deepEqual(decodeObservationPage(page, "us_incremental").rows[0], row);
+  for (const code of ["storage_pending", "requires_rebase", "period_reset_receiving", "calendar_projection_unavailable_before_prepare"]) {
+    const updated = { ...row, coverage_state: "missing_retryable", last_error_class: code };
+    assert.deepEqual(decodeObservationPage({ ...page, rows: [updated] }, "us_incremental").rows[0], updated);
+  }
   assert.equal(coordinateStateLabel(row.coverage_state), "공급 자료 없음");
   assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, coverage_state: "unknown" }] }, "us_incremental"), /protocol_error/);
   const us = decodeIngestionObservability(envelope()).us_incremental;
@@ -267,4 +271,11 @@ test("provider unavailable remains unavailable, unknown availability is rejected
   assert.equal(decodeObservationBlock({ ...raw, availability: "invented" }).status, "protocol_error");
   assert.equal(coordinateStateLabel("settled"), "처리 종료");
   assert.equal(coordinateStateLabel("unknown_internal_value"), "상태 미확인");
+});
+
+
+test("collector error classes and trash reasons have Korean labels", () => {
+  for (const code of ["storage_pending", "requires_rebase", "period_reset_receiving", "calendar_projection_unavailable_before_prepare", "permanent_delete_in_progress", "restore_expired", "saved_coordinate_missing", "invalid_symbol", "empty_symbols", "unknown_market", "수집 대상 종목 삭제 불가"]) {
+    assert.notEqual(coordinateStateLabel(code), "상태 미확인", code);
+  }
 });
