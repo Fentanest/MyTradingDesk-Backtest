@@ -6,7 +6,7 @@ import { formatOperatorError } from "./system-status";
 test("운영 오류는 내부 코드·영어·주소 대신 조치를 안내하고 원문 DTO를 보존한다", () => {
   const payload = { code: "unreviewed_code", message: "failed at http://private/seed", category: "snapshot", resumable: false };
   const cause = new ApiError(503, payload.message, payload);
-  assert.equal(formatOperatorError(cause), "요청을 완료하지 못했습니다. 시스템 현황에서 서비스 연결 상태와 최근 오류를 확인해 주세요.");
+  assert.equal(formatOperatorError(cause), "요청을 완료하지 못했습니다. 운영자 런북에 따라 서비스 연결 상태와 최근 오류를 점검해 주세요.");
   assert.equal(cause.payload, payload);
   assert.equal(payload.code, "unreviewed_code");
 });

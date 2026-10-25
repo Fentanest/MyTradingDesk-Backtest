@@ -40,9 +40,9 @@ def test_lean_unhandled_exception_uses_nonempty_standard_envelope() -> None:
 
 @pytest.mark.parametrize(("reason", "code", "message"), [
     ("COST_INPUT_INVALID: broker=unknown", "COST_INPUT_INVALID", "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요."),
-    ("COST_INPUT_INVALID: 미장 매도에는 거래세가 없습니다(tax_rate)", "COST_INPUT_INVALID", "미장 매도에는 거래세가 없습니다(tax_rate)"),
+    ("COST_INPUT_INVALID: 미장 매도에는 거래세가 없습니다(tax_rate)", "COST_INPUT_INVALID", "비용 입력값이 올바르지 않습니다. 증권사, 수수료, 매도세와 슬리피지를 확인해 주세요."),
 ])
-def test_lean_preflight_response_matches_rust_guidance(tmp_path, reason, code, message):
+def test_lean_preflight_response_matches_rust_guidance(tmp_path, caplog, reason, code, message):
     from lean_backend.app import create_app
     from lean_backend.service import LeanBacktestError
 
@@ -58,6 +58,86 @@ def test_lean_preflight_response_matches_rust_guidance(tmp_path, reason, code, m
         "initial_capital": 10000, "yaml_content": "unused"
     })
     assert response.status_code == 400
-    assert response.json()["code"] == code
+    assert response.json()["code"] == "invalid_request"
+    assert response.json()["details"]["reason"] == reason
+    assert reason in caplog.text
     assert response.json()["details"]["error_code"] == code
     assert response.json()["message"] == message
+
+
+def test_preflight_messages_hide_mixed_language_diagnostics():
+    from lean_backend.http_errors import PREFLIGHT_MESSAGES, preflight_error
+
+    for reason in (
+        "strategy not found: 골든크로스",
+        "invalid type: string \"골든크로스\", expected a sequence at line 4 column 2",
+        "LEAN 시작 전 거부: UNKNOWN_EXECUTION_KEY: strategy.알수없음; OUTPUT_UNSUPPORTED: foo",
+    ):
+        assert preflight_error(reason) == (None, "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.")
+    for code in ("LEAN_MARKET_CONTEXT_UNSUPPORTED", "INDICATOR_UNSUPPORTED", "OUTPUT_UNSUPPORTED", "DAILY_MA_PERIOD_EXCEEDED"):
+        assert preflight_error(f"{code}: 노드 골든크로스: raw diagnostic") == (code, PREFLIGHT_MESSAGES[code])
+    assert preflight_error("전략을 다시 선택해 주세요.") == (None, "전략을 다시 선택해 주세요.")
+
+
+def test_lean_400_contract_fixture(tmp_path, caplog):
+    import json
+    from pathlib import Path
+    from lean_backend.app import create_app
+    from lean_backend.service import LeanBacktestError
+
+    fixture = next(item for item in json.loads((Path(__file__).resolve().parents[2] / "contracts/http-error-contract.json").read_text())["fixtures"]
+                   if item["service"] == "lean-backtester" and item["status"] == 400)
+
+    class RejectedService:
+        workspace_root = tmp_path
+        data_root = tmp_path
+
+        async def submit(self, request):
+            raise LeanBacktestError(fixture["legacy"]["detail"])
+
+    response = TestClient(create_app(RejectedService())).post("/api/backtest/run", json={
+        "symbols": ["005930"], "start_date": "2026-01-02", "end_date": "2026-03-31",
+        "initial_capital": 10000, "yaml_content": "unused",
+    })
+    assert response.status_code == fixture["status"]
+    assert response.json() == fixture["expected"]
+    assert fixture["legacy"]["detail"] in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_jobs_use_execution_failure_guidance_and_log_reason(tmp_path, caplog):
+    from lean_backend.jobs import JobStore
+    from lean_backend.schemas import BacktestRunRequest
+    from lean_backend.service import LeanBacktestService
+
+    class FailingService(LeanBacktestService):
+        async def _perform_backtest(self, job_id, request):
+            raise RuntimeError("serde failure: 골든크로스 at /private/strategy.yaml")
+
+    jobs = JobStore(tmp_path / "jobs")
+    service = FailingService(gateway=None, jobs=jobs, workspace_root=tmp_path / "workspace", data_root=tmp_path)
+    request = BacktestRunRequest(symbols=["005930"], start_date="2026-01-02", end_date="2026-03-31", initial_capital=10000, yaml_content="unused")
+    await jobs.create(job_id="failed", strategy_name="test", symbols=request.symbols, start_date=request.start_date, end_date=request.end_date, interval="1d")
+    await service._run_job("failed", request)
+    status = await service.get_status("failed")
+    rows = await service.get_jobs()
+    assert status["error"] == rows[0]["error"]
+    assert status["error"].startswith("백테스트 실행 중 오류가 발생했습니다.")
+    assert "serde" not in status["error"] and "/private" not in status["error"]
+    assert "serde failure: 골든크로스 at /private/strategy.yaml" in caplog.text
+    assert (await jobs.get("failed")).error == "serde failure: 골든크로스 at /private/strategy.yaml"
+
+
+def test_unreadable_collection_master_guidance_and_unreachable_lean_auth(caplog):
+    from datetime import date
+    from lean_backend.historical_store import CandleStoreRangeError
+    from lean_backend.service import candle_store_guidance
+
+    error = CandleStoreRangeError(asset="equity_kr", market="krx", symbol="005930", timeframe="D",
+                                  start_date=date(2026, 1, 2), end_date=date(2026, 3, 31), not_collected="수집 대상 확인 불가")
+    message = candle_store_guidance(error, "005930", "국내 주식 일봉")
+    assert "수집 대상에서 목록을 다시 확인" in message
+    assert "종목 마스터 읽기 상태와 저장 경로 권한" in message
+    assert "시스템 현황" not in message
+    assert "수집 대상 확인 불가" in caplog.text
+    assert error_payload(403)["message"] == "요청 권한이 없어 처리할 수 없습니다."

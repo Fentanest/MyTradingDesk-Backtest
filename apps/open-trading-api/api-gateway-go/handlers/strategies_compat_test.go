@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -367,5 +368,46 @@ func TestNormalizeStrategyRiskDefaultsKeepsIntegralFloats(t *testing.T) {
 		got.RegimeGuard.RSIPeriod == nil || *got.RegimeGuard.RSIPeriod != 14 ||
 		got.RegimeGuard.TrendPeriod == nil || *got.RegimeGuard.TrendPeriod != 20 {
 		t.Fatalf("integral floats dropped: %#v", got)
+	}
+}
+
+func TestStrategyErrorsKeepStatusAndLogDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "shared", "strategies")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "broken.kis.yaml"), []byte("version: [골든크로스"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	defer log.SetOutput(previous)
+	app := fiber.New()
+	RegisterStrategies(app.Group("/api/strategies"), &Deps{DataRoot: root})
+	for _, tc := range []struct {
+		method, path, message string
+		status                int
+	}{
+		{http.MethodGet, "/api/strategies/없는전략", "전략 파일을 찾을 수 없습니다.", 404},
+		{http.MethodGet, "/api/strategies/broken", "전략 파일을 읽을 수 없습니다.", 500},
+		{http.MethodPost, "/api/strategies/build", "전략 생성 서비스에 연결할 수 없습니다.", 502},
+	} {
+		resp, err := app.Test(httptest.NewRequest(tc.method, tc.path, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := readBody(t, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != tc.status || !strings.Contains(body, tc.message) {
+			t.Fatalf("status=%d body=%s", resp.StatusCode, body)
+		}
+		if strings.Contains(body, root) || strings.Contains(body, "strategy not found") || strings.Contains(body, "yaml:") || strings.Contains(body, "upstream not configured") {
+			t.Fatalf("diagnostic leaked: %s", body)
+		}
+	}
+	if !strings.Contains(logs.String(), "strategy not found: 없는전략") || !strings.Contains(logs.String(), "yaml:") {
+		t.Fatalf("missing original diagnostics: %s", logs.String())
 	}
 }

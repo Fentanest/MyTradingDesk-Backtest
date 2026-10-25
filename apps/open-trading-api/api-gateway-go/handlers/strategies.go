@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -85,22 +86,26 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 		id := c.Params("id")
 		path, err := strategyPath(d, id)
 		if err != nil {
-			return errJSON(c, fiber.StatusNotFound, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusNotFound, "전략 파일을 찾을 수 없습니다. 전략 목록을 새로고침한 뒤 다시 선택해 주세요.")
 		}
 		f, err := os.Open(path)
 		if err != nil {
-			return errJSON(c, fiber.StatusNotFound, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusNotFound, "전략 파일을 찾을 수 없습니다. 전략 목록을 새로고침한 뒤 다시 선택해 주세요.")
 		}
 		defer f.Close()
 		raw, _ := io.ReadAll(f)
 
 		var doc map[string]any
 		if err := yaml.Unmarshal(raw, &doc); err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
 		}
 		parsed, err := parseStrategyFile(path)
 		if err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
 		}
 		doc["success"] = true
 		doc["data"] = fiber.Map{
@@ -128,15 +133,18 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 		id := c.Params("id")
 		path, err := strategyPath(d, id)
 		if err != nil {
-			return errJSON(c, fiber.StatusNotFound, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusNotFound, "전략 파일을 찾을 수 없습니다. 전략 목록을 새로고침한 뒤 다시 선택해 주세요.")
 		}
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return errJSON(c, fiber.StatusNotFound, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusNotFound, "전략 파일을 찾을 수 없습니다. 전략 목록을 새로고침한 뒤 다시 선택해 주세요.")
 		}
 		parsed, err := parseStrategyFile(path)
 		if err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
 		}
 		return c.JSON(fiber.Map{
 			"success": true,
@@ -158,11 +166,13 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 		id := c.Params("id")
 		path, err := strategyPath(d, id)
 		if err != nil {
-			return errJSON(c, fiber.StatusNotFound, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusNotFound, "전략 파일을 찾을 수 없습니다. 전략 목록을 새로고침한 뒤 다시 선택해 주세요.")
 		}
 		parsed, err := parseStrategyFile(path)
 		if err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
 		}
 		params := fiber.Map{}
 		for _, param := range parsed.Params {
@@ -266,7 +276,8 @@ func listStrategies(d *Deps) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		items, err := listAll(d)
 		if err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
 		}
 		cat := c.Query("category")
 		if cat != "" {
@@ -478,7 +489,8 @@ func strategyPath(d *Deps, id string) (string, error) {
 func buildStrategyHandler(d *Deps) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		if d.RustEngine == "" {
-			return errJSON(c, fiber.StatusBadGateway, "upstream not configured")
+			log.Print("strategy build upstream not configured")
+			return errJSON(c, fiber.StatusBadGateway, "전략 생성 서비스에 연결할 수 없습니다. 운영자 런북에 따라 코어 엔진 연결 설정을 확인해 주세요.")
 		}
 		req, err := http.NewRequest(
 			http.MethodPost,
@@ -486,24 +498,28 @@ func buildStrategyHandler(d *Deps) fiber.Handler {
 			bytes.NewReader(c.Body()),
 		)
 		if err != nil {
-			return errJSON(c, fiber.StatusBadGateway, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusBadGateway, "전략을 생성하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 연결 상태를 점검해 주세요.")
 		}
 		req.Header.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
 
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			return errJSON(c, fiber.StatusBadGateway, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusBadGateway, "전략을 생성하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 연결 상태를 점검해 주세요.")
 		}
 		defer resp.Body.Close()
 
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return errJSON(c, fiber.StatusBadGateway, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusBadGateway, "전략을 생성하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 코어 엔진 연결 상태를 점검해 주세요.")
 		}
 
 		var payload map[string]any
 		if err := json.Unmarshal(body, &payload); err != nil {
-			return errJSON(c, fiber.StatusBadGateway, "invalid build response")
+			log.Printf("strategy build response decode failed: %v", err)
+			return errJSON(c, fiber.StatusBadGateway, "전략 생성 결과를 읽을 수 없습니다. 잠시 후 다시 시도해 주세요.")
 		}
 		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 			return c.Status(resp.StatusCode).JSON(payload)
@@ -515,15 +531,18 @@ func buildStrategyHandler(d *Deps) fiber.Handler {
 		strategyID := asString(payload["strategy_id"])
 		yamlContent := asString(payload["yaml"])
 		if strategyID == "" || yamlContent == "" {
-			return errJSON(c, fiber.StatusBadGateway, "build response missing strategy artifact")
+			log.Print("strategy build response missing strategy artifact")
+			return errJSON(c, fiber.StatusBadGateway, "생성된 전략 파일이 없습니다. 전략 설정을 확인한 뒤 다시 생성해 주세요.")
 		}
 		if err := os.MkdirAll(strategiesDir(d), 0o755); err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 저장하지 못했습니다. 운영자 런북에 따라 저장 경로와 권한을 확인한 뒤 다시 시도해 주세요.")
 		}
 
 		filePath := filepath.Join(strategiesDir(d), strategyID+".kis.yaml")
 		if err := os.WriteFile(filePath, []byte(yamlContent), 0o644); err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, err.Error())
+			log.Printf("strategy request failed: %v", err)
+			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 저장하지 못했습니다. 운영자 런북에 따라 저장 경로와 권한을 확인한 뒤 다시 시도해 주세요.")
 		}
 
 		payload["file_path"] = filePath

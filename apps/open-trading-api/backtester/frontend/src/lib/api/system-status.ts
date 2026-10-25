@@ -67,7 +67,7 @@ export function formatOperatorError(cause: unknown): string {
     429: "요청이 많아 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.",
   };
   return [
-    (cause.statusCode === 503 && dto?.message?.startsWith("운영자 인증이 설정되지 않았습니다.") ? dto.message : messages[cause.statusCode]) ?? "요청을 완료하지 못했습니다. 시스템 현황에서 서비스 연결 상태와 최근 오류를 확인해 주세요.",
+    (cause.statusCode === 503 && dto?.message?.startsWith("운영자 인증이 설정되지 않았습니다.") ? dto.message : messages[cause.statusCode]) ?? "요청을 완료하지 못했습니다. 운영자 런북에 따라 서비스 연결 상태와 최근 오류를 점검해 주세요.",
     dto?.resumable === true ? "다시 시도할 수 있습니다." : "",
   ].filter(Boolean).join(" ");
 }

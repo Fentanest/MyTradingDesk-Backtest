@@ -1756,7 +1756,7 @@ fn period_label(period: &str) -> String {
         Some("D") => "일봉".to_string(),
         Some("W") => "주봉".to_string(),
         Some("M") => "월봉".to_string(),
-        Some("Y") => "연봉".to_string(),
+        Some("Y") => "년봉".to_string(),
         _ => match candle_store::minute_ncnt(period) {
             Some(n) => format!("{n}분봉"),
             None => format!("{period} 봉"),

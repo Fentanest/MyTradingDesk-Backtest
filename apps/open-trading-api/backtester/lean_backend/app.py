@@ -6,6 +6,7 @@ wiring. Historical data is injected only through ``HistoricalCandleStore``.
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -24,6 +25,9 @@ from .schemas import (
     JobStatusResponse,
 )
 from .service import LeanBacktestError, LeanBacktestService
+
+
+logger = logging.getLogger(__name__)
 
 
 def build_service() -> LeanBacktestService:
@@ -67,7 +71,8 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
     @app.exception_handler(LeanBacktestError)
     async def lean_backtest_error_handler(_, exc: LeanBacktestError) -> JSONResponse:
         code, message = preflight_error(str(exc))
-        return error_response(400, {"success": False, "error_code": code}, message=message, code=code)
+        logger.warning("LEAN backtest request rejected: %s", exc, exc_info=True)
+        return error_response(400, {"success": False, "error_code": code, "reason": str(exc)}, message=message)
 
     # Track 12: filesystem/container failures are surfaced by real requests;
     # speculative work is not launched from readiness. Cross-service probing

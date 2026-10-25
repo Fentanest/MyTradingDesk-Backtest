@@ -52,7 +52,7 @@ from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_
 from .gateway_client import GatewayClient
 from .historical_store import CandleStoreError, CandleStoreRangeError, HistoricalCandleStore
 from .historical_support import validate_historical_sources, validate_session_source
-from .http_errors import preflight_error
+from .http_errors import job_error
 from .jobs import JobStore
 from .schemas import BacktestRunRequest
 from .strategy_support import (
@@ -79,13 +79,13 @@ def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
     if isinstance(exc, CandleStoreRangeError):
         if exc.not_collected:
             if exc.not_collected == "수집 대상 확인 불가":
-                return message + "수집 대상 상태를 확인할 수 없습니다. 시스템 현황에서 수집 서비스와 저장 경로의 권한을 확인해 주세요."
+                return message + "수집 대상 상태를 확인할 수 없습니다. 수집 대상에서 목록을 다시 확인하고, 계속 실패하면 운영자 런북에 따라 수집 서비스, 종목 마스터 읽기 상태와 저장 경로 권한을 점검해 주세요."
             if exc.not_collected == "휴지통":
                 return message + "수집 대상의 휴지통에서 종목을 복원한 뒤 수집을 실행해 주세요."
-            return message + "캔들 수집 화면에서 수집 대상과 종목 상태를 확인하고 수집 대상으로 등록해 주세요."
+            return message + "수집 대상에서 종목 상태를 확인하고 수집 대상으로 등록해 주세요."
         if exc.request_id:
-            return message + "보충 수집을 요청했습니다. 캔들 수집 현황에서 완료 여부를 확인한 뒤 다시 실행해 주세요."
-    return message + "캔들 수집 현황에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요."
+            return message + "보충 수집을 요청했습니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요."
+    return message + "캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요."
 
 def validate_lean_market_context(request: BacktestRunRequest) -> None:
     # Match the gateway's existing market/venue/session Rust-only routing set.
@@ -363,7 +363,7 @@ def validate_lean_strategy(strategy_yaml: str, param_overrides=None) -> None:
         raise LeanBacktestError(
             "LEAN 시작 전 거부: " + "; ".join(unsupported)
             + ". 실행 방식에서 캔들 재생을 선택해 주세요."
-            + " 역사 재현 불가 사건·형성 봉은 Rust에서도 완성봉 조건으로 변경해야 합니다."
+            + " 역사 재현 불가 사건·형성 봉은 완성봉 조건으로 변경해야 합니다."
         )
 
 
@@ -736,7 +736,7 @@ class LeanBacktestService:
         rows = await self.jobs.list()
         for row in rows:
             if row.get("error"):
-                row["error_code"], row["error"] = preflight_error(row["error"])
+                row["error_code"], row["error"] = job_error(row["error"])
         return rows
 
     async def get_status(self, job_id: str) -> dict[str, Any] | None:
@@ -745,7 +745,7 @@ class LeanBacktestService:
             return None
         snapshot = job.snapshot()
         if snapshot.get("error"):
-            snapshot["error_code"], snapshot["error"] = preflight_error(snapshot["error"])
+            snapshot["error_code"], snapshot["error"] = job_error(snapshot["error"])
         return snapshot
 
     async def get_result(self, job_id: str) -> dict[str, Any] | None:
@@ -1067,7 +1067,7 @@ class LeanBacktestService:
             return await self.gateway.fetch_strategy_yaml(request.strategy_id)
         except httpx.HTTPError as exc:
             logger.exception("Strategy YAML fetch failed")
-            raise LeanBacktestError("전략 파일을 불러오지 못했습니다. 전략 목록과 시스템 현황의 연결 상태를 확인해 주세요.") from exc
+            raise LeanBacktestError("전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.") from exc
 
     def _prepare_workspace(self, job_id: str) -> JobWorkspace:
         root = self._job_workspace_root(job_id)
@@ -1346,7 +1346,7 @@ class LeanBacktestService:
                 )
             except CandleStoreError as exc:
                 raise LeanBacktestError(
-                    str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 캔들이 없어 시장 대비 민감도와 초과 수익률을 계산할 수 없습니다. 캔들 수집 현황을 확인해 주세요."
+                    str(exc) if str(exc).startswith('YEAR_') else f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 캔들이 없어 시장 대비 민감도와 초과 수익률을 계산할 수 없습니다. 캔들 관리을 확인해 주세요."
                 ) from exc
 
             projected = (await visible_rows(self.candle_store, stored, target, timeframe,
@@ -1370,7 +1370,7 @@ class LeanBacktestService:
             if len(converted) < required:
                 raise LeanBacktestError(
                     f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 유효 캔들이 {len(converted)}개로 부족합니다. "
-                    f"{required}개 이상 필요합니다. 캔들 수집 현황을 확인해 주세요."
+                    f"{required}개 이상 필요합니다. 캔들 관리을 확인해 주세요."
                 )
 
             destination = (
@@ -1402,7 +1402,7 @@ class LeanBacktestService:
                 asset_lines = source.read_text(encoding="utf-8").splitlines()
             except OSError as exc:
                 raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 캔들이 없어 비교 지수와 같은 시각의 종가를 확인할 수 없습니다. 캔들 수집 현황을 확인해 주세요."
+                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 캔들이 없어 비교 지수와 같은 시각의 종가를 확인할 수 없습니다. 캔들 관리을 확인해 주세요."
                 ) from exc
             asset_stamps: set[str] = set()
             for line in asset_lines:
@@ -1422,7 +1422,7 @@ class LeanBacktestService:
             if intersections < required:
                 raise LeanBacktestError(
                     f"SERIES_INPUT_UNAVAILABLE: {symbol}과 비교 지수 {target}의 같은 시각 유효 종가가 {intersections}개로 부족합니다. "
-                    f"{required}개 이상 필요합니다. 캔들 수집 현황을 확인해 주세요."
+                    f"{required}개 이상 필요합니다. 캔들 관리을 확인해 주세요."
                 )
         return resolved
 
@@ -1547,7 +1547,7 @@ class LeanBacktestService:
             docker_ready = await asyncio.to_thread(LeanExecutor.check_docker)
             if not docker_ready:
                 raise LeanBacktestError(
-                    "백테스트 실행 환경에 연결하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 시스템 현황에서 백테스트 실행 환경의 연결 상태를 확인해 주세요."
+                    "백테스트 실행 환경에 연결하지 못했습니다. 잠시 후 다시 시도하고, 계속 실패하면 운영자 런북에 따라 백테스트 실행 환경의 연결 상태를 점검해 주세요."
                 )
             await self.jobs.update(
                 job_id, progress=74, append_log="백테스트 실행 환경이 준비되었습니다."
