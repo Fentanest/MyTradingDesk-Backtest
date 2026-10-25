@@ -1,5 +1,5 @@
 {
- "about": "QA-B-FIX-T 오류 원천 전수표의 시험 데이터. 행마다 실제 변환 함수(LEAN http_errors.user_error·with_code, Rust backtest_api::user_error·with_code)에 reason·path(·wrap)를 넣어 error_code·message 를 단언한다. path=request 행은 LEAN 이 /api/backtest/run 에 request 를 덧붙여 보내 422 응답을 단언한다(LEAN 전용). path=http 는 처리 함수가 그대로 돌려주는 문구로, 규칙상 사람용 문장이어야 한다. 원천 목록은 .sol-logs/QA-B-FIX-T-F4/inventory.py(호출 그래프 과대 근사), 지점별 최종 문구는 inventory-table.tsv.",
+ "about": "QA-B-FIX-T 오류 원천 전수표의 시험 데이터. 행마다 실제 변환 함수(LEAN http_errors.user_error·with_code, Rust backtest_api::user_error·with_code)에 reason·path(·wrap)를 넣어 error_code·message 를 단언한다. path=request 행은 LEAN 이 /api/backtest/run 에 request 를 덧붙여 보내 422 응답을 단언한다(LEAN 전용). path=http 는 처리 함수가 그대로 돌려주는 문구로, 규칙상 사람용 문장이어야 한다. 원천 목록은 .sol-logs/QA-B-FIX-T-F5/inventory.py(호출 그래프 과대 근사), 지점별 최종 문구는 inventory-table.tsv.",
  "rows": [
   {
    "id": "R001",
@@ -3383,6 +3383,7 @@
    "sites": [
     "lean:backtester/lean_backend/app.py:117:create_app.get_status",
     "lean:backtester/lean_backend/app.py:124:create_app.get_result",
+    "lean:backtester/lean_backend/app.py:136:create_app.delete_job",
     "rust:core-engine-rust/src/backtest_api.rs:668:backtest_status",
     "rust:core-engine-rust/src/backtest_api.rs:684:backtest_result",
     "rust:core-engine-rust/src/backtest_api.rs:696:backtest_delete"
@@ -3544,6 +3545,17 @@
   },
   {
    "id": "R287",
+   "form": "http",
+   "path": "http",
+   "reason": "완료된 백테스트 결과를 찾을 수 없습니다. 작업 상태를 확인해 주세요.",
+   "error_code": null,
+   "message": "완료된 백테스트 결과를 찾을 수 없습니다. 작업 상태를 확인해 주세요.",
+   "sites": [
+    "rust:core-engine-rust/src/backtest_api.rs:731:backtest_factsheet"
+   ]
+  },
+  {
+   "id": "R288",
    "form": "sentence",
    "path": "preflight",
    "reason": "자본 배분 방식을 균등 고정 또는 주기적 균등 재배분으로 선택해 주세요.",
@@ -3554,7 +3566,7 @@
    ]
   },
   {
-   "id": "R288",
+   "id": "R289",
    "form": "sentence",
    "path": "preflight",
    "reason": "장 마감 시간대에는 백테스트할 수 없습니다. 거래 시간대를 선택해 주세요.",
@@ -3565,7 +3577,7 @@
    ]
   },
   {
-   "id": "R289",
+   "id": "R290",
    "form": "sentence",
    "path": "preflight",
    "reason": "재배분 주기는 1개 이상의 캔들로 설정해 주세요.",
@@ -3576,20 +3588,9 @@
    ]
   },
   {
-   "id": "R290",
-   "form": "sentence",
-   "path": "job",
-   "reason": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
-   "error_code": null,
-   "message": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
-   "sites": [
-    "lean:backtester/lean_backend/service.py:1094:LeanBacktestService._resolve_yaml"
-   ]
-  },
-  {
    "id": "R291",
    "form": "sentence",
-   "path": "preflight",
+   "path": "job",
    "reason": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
    "error_code": null,
    "message": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
@@ -3601,6 +3602,17 @@
    "id": "R292",
    "form": "sentence",
    "path": "preflight",
+   "reason": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
+   "error_code": null,
+   "message": "전략 파일을 불러오지 못했습니다. 전략 목록을 새로고침하고 다시 선택해 주세요. 계속 실패하면 운영자 런북에 따라 서비스 연결 상태를 점검해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:1094:LeanBacktestService._resolve_yaml"
+   ]
+  },
+  {
+   "id": "R293",
+   "form": "sentence",
+   "path": "preflight",
    "reason": "전략을 선택하거나 전략 파일을 올려 주세요.",
    "error_code": null,
    "message": "전략을 선택하거나 전략 파일을 올려 주세요.",
@@ -3609,7 +3621,7 @@
    ]
   },
   {
-   "id": "R293",
+   "id": "R294",
    "form": "sentence",
    "path": "job",
    "reason": "지원하지 않는 국내 지수입니다. 코스피, 코스닥 또는 코스피200을 선택해 주세요.",
@@ -3620,7 +3632,7 @@
    ]
   },
   {
-   "id": "R294",
+   "id": "R295",
    "form": "sentence",
    "path": "job",
    "reason": "지원하지 않는 기간봉 주기입니다. 주기를 다시 선택해 주세요.",
@@ -3631,7 +3643,7 @@
    ]
   },
   {
-   "id": "R295",
+   "id": "R296",
    "form": "sentence",
    "path": "job",
    "reason": "지원하지 않는 분봉 주기입니다. 주기를 다시 선택해 주세요.",
@@ -3642,7 +3654,7 @@
    ]
   },
   {
-   "id": "R296",
+   "id": "R297",
    "form": "sentence",
    "path": "preflight",
    "reason": "지원하지 않는 캔들 주기입니다. 주기를 다시 선택해 주세요.",
@@ -3653,7 +3665,7 @@
    ]
   },
   {
-   "id": "R297",
+   "id": "R298",
    "form": "sentence",
    "path": "preflight",
    "reason": "지표 `sma_1` 의 종류가 파라미터 `NX` 로 지정됐지만 값을 찾을 수 없습니다. x",
@@ -3664,7 +3676,7 @@
    ]
   },
   {
-   "id": "R298",
+   "id": "R299",
    "form": "sentence",
    "path": "preflight",
    "reason": "지표 노드 `sma_1` 에 indicator_id 가 없습니다. x",
@@ -3675,7 +3687,7 @@
    ]
   },
   {
-   "id": "R299",
+   "id": "R300",
    "form": "http",
    "path": "http",
    "reason": "첫 번째 비교 결과를 찾을 수 없습니다. 완료된 작업을 선택해 주세요.",
@@ -3686,7 +3698,7 @@
    ]
   },
   {
-   "id": "R300",
+   "id": "R301",
    "form": "sentence",
    "path": "preflight",
    "reason": "체결 방식을 캔들 종가 또는 호가 기준으로 선택해 주세요.",
@@ -3697,7 +3709,7 @@
    ]
   },
   {
-   "id": "R301",
+   "id": "R302",
    "form": "sentence",
    "path": "preflight",
    "reason": "추가 지표 데이터의 종목이 비어 있습니다. 종목을 지정해 주세요.",
@@ -3708,7 +3720,7 @@
    ]
   },
   {
-   "id": "R302",
+   "id": "R303",
    "form": "sentence",
    "path": "job",
    "reason": "캔들스틱 패턴 'sma_1' (x)은(는) 현재 Lean 버전에서 지원하지 않습니다. x",
@@ -3719,7 +3731,7 @@
    ]
   },
   {
-   "id": "R303",
+   "id": "R304",
    "form": "sentence",
    "path": "preflight",
    "reason": "탐색할 설정 조합은 최대 7개입니다. 범위를 줄여 주세요.",
@@ -3730,7 +3742,7 @@
    ]
   },
   {
-   "id": "R304",
+   "id": "R305",
    "form": "sentence",
    "path": "preflight",
    "reason": "탐색할 설정 항목과 값을 하나 이상 입력해 주세요.",
@@ -3741,7 +3753,7 @@
    ]
   },
   {
-   "id": "R305",
+   "id": "R306",
    "form": "sentence",
    "path": "preflight",
    "reason": "호가 기준 체결에는 시각별 호가 데이터가 필요합니다. 데이터를 추가하거나 체결 방식을 변경해 주세요.",
@@ -3752,7 +3764,7 @@
    ]
   },
   {
-   "id": "R306",
+   "id": "R307",
    "form": "sentence",
    "path": "job",
    "reason": "휴지통",
@@ -3763,7 +3775,7 @@
    ]
   },
   {
-   "id": "R307",
+   "id": "R308",
    "form": "sentence",
    "path": "preflight",
    "reason": "휴지통",
@@ -3774,7 +3786,7 @@
    ]
   },
   {
-   "id": "R308",
+   "id": "R309",
    "form": "sentence",
    "path": "job",
    "reason": "휴지통 확인 불가",
@@ -3788,7 +3800,7 @@
    ]
   },
   {
-   "id": "R309",
+   "id": "R310",
    "form": "sentence",
    "path": "preflight",
    "reason": "휴지통 확인 불가",
@@ -3799,7 +3811,7 @@
    ]
   },
   {
-   "id": "R310",
+   "id": "R311",
    "form": "other_collapsed",
    "path": "job",
    "reason": "x unavailable",
@@ -3810,7 +3822,7 @@
    ]
   },
   {
-   "id": "R311",
+   "id": "R312",
    "form": "other_collapsed",
    "path": "preflight",
    "reason": "x unavailable",
@@ -3821,7 +3833,7 @@
    ]
   },
   {
-   "id": "R312",
+   "id": "R313",
    "form": "code",
    "path": "preflight",
    "reason": "LEAN_TRADING_UNSUPPORTED: strategy.trading; LEAN_GRAPH_UNSUPPORTED: strategy.graph",
@@ -3833,7 +3845,7 @@
    "manual": true
   },
   {
-   "id": "R313",
+   "id": "R314",
    "form": "code",
    "path": "preflight",
    "reason": "LEAN_STATE_UNSUPPORTED: strategy.state",
@@ -3845,7 +3857,7 @@
    "manual": true
   },
   {
-   "id": "R314",
+   "id": "R315",
    "form": "code",
    "path": "preflight",
    "reason": "LEAN_GRAPH_UNSUPPORTED: strategy.graph",
@@ -3857,7 +3869,7 @@
    "manual": true
   },
   {
-   "id": "R315",
+   "id": "R316",
    "form": "code",
    "path": "preflight",
    "reason": "LEAN_ACTION_SIZING_UNSUPPORTED: strategy.entry.action",
@@ -3869,7 +3881,7 @@
    "manual": true
   },
   {
-   "id": "R316",
+   "id": "R317",
    "form": "code",
    "path": "job",
    "reason": "LEAN_TRADING_UNSUPPORTED: strategy.trading",
@@ -3881,7 +3893,7 @@
    "manual": true
   },
   {
-   "id": "R317",
+   "id": "R318",
    "form": "code",
    "path": "preflight",
    "reason": "SCHEMA_VERSION_UNSUPPORTED: version='9.9'",
@@ -3893,7 +3905,7 @@
    "manual": true
   },
   {
-   "id": "R318",
+   "id": "R319",
    "form": "code",
    "path": "job",
    "reason": "KRX_TICK_DATE_UNSUPPORTED",
@@ -3905,7 +3917,7 @@
    "manual": true
   },
   {
-   "id": "R319",
+   "id": "R320",
    "form": "code",
    "path": "preflight",
    "reason": "CANDLESTICK_CONDITION_CONFLICT",
@@ -3917,7 +3929,7 @@
    "manual": true
   },
   {
-   "id": "R320",
+   "id": "R321",
    "form": "sentence",
    "path": "job",
    "reason": "005930: 국내 주식 일봉을 불러오지 못했습니다. 수집 대상 상태를 확인할 수 없습니다. 수집 대상에서 목록을 다시 확인하고, 계속 실패하면 운영자 런북에 따라 수집 서비스, 종목 마스터 읽기 상태와 저장 경로 권한을 점검해 주세요.",
@@ -3929,7 +3941,7 @@
    "manual": true
   },
   {
-   "id": "R321",
+   "id": "R322",
    "form": "sentence",
    "path": "job",
    "reason": "005930: 국내 주식 분봉을 불러오지 못했습니다. 수집 대상의 휴지통에서 종목을 복원한 뒤 수집을 실행해 주세요.",
@@ -3941,7 +3953,7 @@
    "manual": true
   },
   {
-   "id": "R322",
+   "id": "R323",
    "form": "sentence",
    "path": "job",
    "reason": "005930: 국내 주식 일봉을 불러오지 못했습니다. 수집 대상에서 종목 상태를 확인하고 수집 대상으로 등록해 주세요.",
@@ -3953,7 +3965,7 @@
    "manual": true
   },
   {
-   "id": "R323",
+   "id": "R324",
    "form": "sentence",
    "path": "job",
    "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집을 요청했습니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
@@ -3965,7 +3977,7 @@
    "manual": true
   },
   {
-   "id": "R324",
+   "id": "R325",
    "form": "sentence",
    "path": "job",
    "reason": "BRK.B: 미국 주식 일봉을 불러오지 못했습니다. 캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요.",
@@ -3977,7 +3989,7 @@
    "manual": true
   },
   {
-   "id": "R325",
+   "id": "R326",
    "form": "sentence",
    "path": "job",
    "reason": "서버가 재시작되어 백테스트가 중단되었습니다. 다시 실행해 주세요.",
@@ -3989,7 +4001,7 @@
    "manual": true
   },
   {
-   "id": "R326",
+   "id": "R327",
    "form": "sentence",
    "path": "job",
    "reason": "데이터 폴더가 없습니다: /app/data/workspace/lean/x/data",
@@ -4001,19 +4013,19 @@
    "manual": true
   },
   {
-   "id": "R327",
+   "id": "R328",
    "form": "http",
    "path": "http",
-   "reason": "완료된 백테스트 결과를 찾을 수 없습니다. 작업 상태를 확인해 주세요.",
+   "reason": "백테스트에 실패했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요.",
    "error_code": null,
-   "message": "완료된 백테스트 결과를 찾을 수 없습니다. 작업 상태를 확인해 주세요.",
+   "message": "백테스트에 실패했습니다. 실행 조건을 확인한 뒤 다시 실행해 주세요.",
    "sites": [
-    "rust:core-engine-rust/src/backtest_api.rs:backtest_factsheet (raw JSON body literal)"
+    "lean:backtester/lean_backend/app.py:create_app.get_result (failed job without stored error; returned, not raised)"
    ],
    "manual": true
   },
   {
-   "id": "R328",
+   "id": "R329",
    "form": "other",
    "path": "strategy_read",
    "reason": "while parsing a flow node\nexpected the node content, but found '<stream end>'",
@@ -4025,7 +4037,7 @@
    "manual": true
   },
   {
-   "id": "R329",
+   "id": "R330",
    "form": "other",
    "path": "strategy_read",
    "reason": "1 validation error for KisStrategyFile\nmetadata\n  Field required [type=missing]",
@@ -4037,7 +4049,7 @@
    "manual": true
   },
   {
-   "id": "R330",
+   "id": "R331",
    "form": "other",
    "path": "strategy_read",
    "reason": "invalid type: string \"골든크로스\", expected a sequence at line 4 column 2",
@@ -4049,7 +4061,7 @@
    "manual": true
   },
   {
-   "id": "R331",
+   "id": "R332",
    "form": "other",
    "path": "strategy_read",
    "reason": "strategy not found: 골든크로스",
@@ -4061,7 +4073,7 @@
    "manual": true
   },
   {
-   "id": "R332",
+   "id": "R333",
    "form": "code",
    "path": "strategy_read",
    "reason": "UNKNOWN_EXECUTION_KEY: strategy.foo",
@@ -4073,7 +4085,7 @@
    "manual": true
   },
   {
-   "id": "R333",
+   "id": "R334",
    "form": "other",
    "path": "preflight",
    "reason": "LEAN 시작 전 거부: UNKNOWN_EXECUTION_KEY: strategy.알수없음",
@@ -4085,7 +4097,7 @@
    "manual": true
   },
   {
-   "id": "R334",
+   "id": "R335",
    "form": "request",
    "path": "request",
    "reason": "Input should be a valid number, unable to parse string as a number",
