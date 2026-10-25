@@ -42,7 +42,9 @@ pub struct Client {
     secret: Arc<Vec<u8>>,
     sequence: Arc<AtomicU64>,
     weekend_window_capability: Arc<AtomicBool>,
-    collection_health: Arc<tokio::sync::Mutex<Option<(std::time::Instant, Value)>>>,
+    // Tokio's monotonic clock: identical to std time in production, while
+    // paused-clock tests can place the 1s TTL boundary deterministically.
+    collection_health: Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, Value)>>>,
 }
 
 /// One coordinator request's LS continuation headers. Keeping the broker key
@@ -305,7 +307,7 @@ impl Client {
                 }
                 _ => Value::Null,
             };
-            *cache = Some((std::time::Instant::now(), value));
+            *cache = Some((tokio::time::Instant::now(), value));
         }
         let value = &cache.as_ref().expect("refreshed health").1;
         if value["key_pool"] != "v1" {

@@ -97,7 +97,22 @@ async fn mk2_fix1_fifo_waiters_prevent_campaign_reacquisition_and_cancel_cleanly
     server.abort();
 }
 
-#[tokio::test]
+/// Await loopback HTTP while the paused clock stays put. A running
+/// `spawn_blocking` task inhibits Tokio's auto-advance (documented test-util
+/// behavior), so neither the 1s health cache nor the 2s request timeout sees
+/// virtual time pass during real socket I/O.
+async fn frozen_io<F: std::future::Future>(io: F) -> F::Output {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || {
+        let _ = held.recv();
+    });
+    let out = io.await;
+    drop(release);
+    hold.await.unwrap();
+    out
+}
+
+#[tokio::test(start_paused = true)]
 async fn mk2_fix1_capabilities_singleflight_ttl_and_health_recovery() {
     let requests = Arc::new(AtomicUsize::new(0));
     let health = Arc::new(AtomicUsize::new(0));
@@ -114,16 +129,23 @@ async fn mk2_fix1_capabilities_singleflight_ttl_and_health_recovery() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let ls = crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{address}"));
-    let (a, b) = tokio::join!(
-        ls.healthy_collection_keys("t8451"),
-        ls.healthy_collection_keys("t8452")
-    );
+    let (a, b) = frozen_io(async {
+        tokio::join!(
+            ls.healthy_collection_keys("t8451"),
+            ls.healthy_collection_keys("t8452")
+        )
+    })
+    .await;
     assert_eq!((a, b), (0, 0));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     health.store(2, Ordering::SeqCst);
-    assert_eq!(ls.healthy_collection_keys("t8451").await, 0);
-    tokio::time::sleep(StdDuration::from_millis(1050)).await;
-    assert_eq!(ls.healthy_collection_keys("t8451").await, 2);
+    // The TTL boundary is placed on the paused clock, not on how long the
+    // test thread happened to be preempted.
+    tokio::time::advance(StdDuration::from_millis(999)).await;
+    assert_eq!(frozen_io(ls.healthy_collection_keys("t8451")).await, 0);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    tokio::time::advance(StdDuration::from_millis(1)).await;
+    assert_eq!(frozen_io(ls.healthy_collection_keys("t8451")).await, 2);
     assert_eq!(requests.load(Ordering::SeqCst), 2);
     server.abort();
 }

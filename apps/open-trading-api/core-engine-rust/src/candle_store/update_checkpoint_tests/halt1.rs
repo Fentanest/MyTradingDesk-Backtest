@@ -132,6 +132,8 @@ struct HaltExecutor {
     state: Option<Arc<EngineState>>,
     row_root: Option<String>,
     empty_ls_attempts: usize,
+    /// Signals each completed health observation (explicit, no wall-clock window).
+    observed: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 impl HaltExecutor {
     fn new(source: &str, status: &'static str) -> Self {
@@ -144,6 +146,7 @@ impl HaltExecutor {
             state: None,
             row_root: None,
             empty_ls_attempts: 0,
+            observed: None,
         }
     }
 }
@@ -166,10 +169,14 @@ impl UpdateExecutor for HaltExecutor {
     ) -> Pin<Box<dyn Future<Output = Option<halt::Snapshot>> + Send + 'a>> {
         self.prepares.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
-            Some(match &self.state {
+            let snapshot = match &self.state {
                 Some(state) => halt::prepare(state, date).await,
                 None => self.snap.clone(),
-            })
+            };
+            if let Some(observed) = &self.observed {
+                let _ = observed.send(());
+            }
+            Some(snapshot)
         })
     }
     fn halt_status<'a>(
@@ -1042,20 +1049,35 @@ async fn halt1_persistent_unverified_wait_writes_zero_then_recovery_once() {
     p.halt = Some(e.snap.clone());
     save_update_progress(&root, &p).unwrap();
     let mut writes = CheckpointWrites::watch(&root);
-    parallel_update::run(
-        &root,
-        &mut p,
-        &[t.clone()],
-        &e,
-        &UpdateTiming {
-            window: Some(std::time::Duration::from_millis(3200)),
-            ..fixture_timing()
-        },
-        std::time::Instant::now(),
-    )
-    .await
-    .unwrap();
-    assert!(e.prepares.load(Ordering::SeqCst) >= 2);
+    // Wait for two completed unverified re-observations by explicit signal,
+    // then cancel the dispatcher. A finite wall-clock window could close
+    // before the second one-second refresh under load.
+    let (observed, mut observations) = tokio::sync::mpsc::unbounded_channel();
+    e.observed = Some(observed);
+    {
+        let tasks = [t.clone()];
+        let timing = fixture_timing();
+        let run = parallel_update::run(
+            &root,
+            &mut p,
+            &tasks,
+            &e,
+            &timing,
+            std::time::Instant::now(),
+        );
+        tokio::pin!(run);
+        for _ in 0..2 {
+            tokio::select! {
+                // Take a queued signal before polling the dispatcher again, so
+                // no third refresh can slip in after the second one.
+                biased;
+                signal = observations.recv() => signal.unwrap(),
+                result = &mut run => panic!("dispatcher ended while health was unverified: {result:?}"),
+            }
+        }
+    }
+    e.observed = None;
+    assert_eq!(e.prepares.load(Ordering::SeqCst), 2);
     assert_eq!(
         writes.drain(&root),
         0,
