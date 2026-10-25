@@ -198,7 +198,7 @@ fn membership_mode_label(mode: &str) -> &str {
         "warn" => "증거 부족 경고",
         "strict" => "미확정 실행 거부",
         "off" => "검증 끄기",
-        other => other,
+        _ => "확인 설정 미확인",
     }
 }
 
@@ -228,10 +228,26 @@ fn factsheet_lines(result: &BacktestResult) -> [String; 11] {
             },
             session_label(&result.assumptions.session)
         ),
-        format!("총 수익률: {:.2}%", result.net_profit_percent),
+        format!(
+            "총 수익률: {}{:.2}%",
+            if result.net_profit_percent > 0.0 {
+                "+"
+            } else {
+                ""
+            },
+            if result.net_profit_percent == 0.0 {
+                0.0
+            } else {
+                result.net_profit_percent
+            }
+        ),
         format!(
             "최대 낙폭: {:.2}%",
-            -result.metrics.basic.max_drawdown.abs()
+            if result.metrics.basic.max_drawdown == 0.0 {
+                0.0
+            } else {
+                -result.metrics.basic.max_drawdown.abs()
+            }
         ),
         format!("샤프 비율: {:.2}", result.metrics.risk.sharpe_ratio),
         format!("체결 거래: {}", result.trades_count),
@@ -358,7 +374,9 @@ mod n13_tests {
             ("warn", "증거 부족 경고"),
             ("strict", "미확정 실행 거부"),
             ("off", "검증 끄기"),
-            ("unknown", "unknown"),
+            ("unknown", "확인 설정 미확인"),
+            ("WARN", "확인 설정 미확인"),
+            ("", "확인 설정 미확인"),
         ] {
             assert_eq!(membership_mode_label(value), label);
         }
@@ -376,9 +394,11 @@ mod n13_tests {
         result.assumptions.fill_model = "candle_close".into();
         result.membership_mode = "warn".into();
         result.metrics.basic.max_drawdown = 12.5;
+        result.net_profit_percent = 12.5;
         let lines = factsheet_lines(&result);
         assert_eq!(lines[3], "기간: 2024-01-01 ~ 2024-01-02 (일봉)");
         assert_eq!(lines[4], "시장·거래 시간대: 국내 주식 · 한국거래소");
+        assert_eq!(lines[5], "총 수익률: +12.50%");
         assert_eq!(lines[6], "최대 낙폭: -12.50%");
         assert_eq!(lines[9], "체결 방식: 캔들 종가 체결");
         assert_eq!(lines[10], "거래 당시 상장 여부 확인: 증거 부족 경고");
@@ -410,6 +430,13 @@ mod n13_tests {
             factsheet_lines(&result)[4],
             "시장·거래 시간대: 국내 주식 · 거래 시간대 미확인"
         );
+        result.metrics.basic.max_drawdown = 0.0;
+        result.net_profit_percent = 0.0;
+        result.membership_mode = "WARN".into();
+        let lines = factsheet_lines(&result);
+        assert_eq!(lines[5], "총 수익률: 0.00%");
+        assert_eq!(lines[6], "최대 낙폭: 0.00%");
+        assert_eq!(lines[10], "거래 당시 상장 여부 확인: 확인 설정 미확인");
     }
 
     #[test]

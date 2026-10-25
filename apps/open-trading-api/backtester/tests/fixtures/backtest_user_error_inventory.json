@@ -1234,13 +1234,13 @@
    "error_code": "benchmark_curve",
    "message": "백테스트 실행 중 실패했습니다. 비교 지수 캔들을 불러오지 못했습니다. 기간을 확인한 뒤 다시 실행하고, 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
    "sites": [
-    "rust:core-engine-rust/src/backtester/report.rs:232:load_benchmark_curve",
-    "rust:core-engine-rust/src/backtester/report.rs:234:load_benchmark_curve",
-    "rust:core-engine-rust/src/backtester/report.rs:238:load_benchmark_curve",
-    "rust:core-engine-rust/src/backtester/report.rs:244:load_benchmark_curve",
-    "rust:core-engine-rust/src/backtester/report.rs:255:load_benchmark_curve",
-    "rust:core-engine-rust/src/backtester/report.rs:261:load_benchmark_curve",
-    "rust:core-engine-rust/src/backtester/report.rs:283:load_benchmark_curve"
+    "rust:core-engine-rust/src/backtester/report.rs:272:load_benchmark_curve",
+    "rust:core-engine-rust/src/backtester/report.rs:274:load_benchmark_curve",
+    "rust:core-engine-rust/src/backtester/report.rs:278:load_benchmark_curve",
+    "rust:core-engine-rust/src/backtester/report.rs:284:load_benchmark_curve",
+    "rust:core-engine-rust/src/backtester/report.rs:295:load_benchmark_curve",
+    "rust:core-engine-rust/src/backtester/report.rs:301:load_benchmark_curve",
+    "rust:core-engine-rust/src/backtester/report.rs:323:load_benchmark_curve"
    ]
   },
   {
