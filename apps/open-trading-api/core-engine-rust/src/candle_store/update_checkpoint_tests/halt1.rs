@@ -809,17 +809,20 @@ async fn halt1_health_observation_failure_rechecks_after_checkpoint_and_wait() {
     for failure in ["restart", "timeout", "missing_tr", "invalid_body"] {
         let root = temp_data_root("halt-health-reobserve");
         let _owner = crate::series_ledger_store::test_owner(&root);
-        let health_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The coordinator keeps failing until the test signals recovery. A
+        // call-count switch made the pre-run admission assertion depend on the
+        // client's real-time 1s health cache still holding the first failure.
+        let recovered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let page_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let h = health_calls.clone();
+        let h = recovered.clone();
         let r = ready_calls.clone();
         let page = page_calls.clone();
         let app = axum::Router::new()
             .route("/v2/capabilities", axum::routing::get(move || {
                 let h = h.clone();
                 async move {
-                    if h.fetch_add(1, Ordering::SeqCst) == 0 {
+                    if !h.load(Ordering::SeqCst) {
                         match failure {
                             "timeout" => tokio::time::sleep(std::time::Duration::from_millis(2200)).await,
                             "missing_tr" => return (axum::http::StatusCode::OK, serde_json::json!({"key_pool":"v1", "trs":{}}).to_string()),
@@ -888,6 +891,9 @@ async fn halt1_health_observation_failure_rechecks_after_checkpoint_and_wait() {
                 .await,
             0
         );
+        // Recovery is visible only to an observation made after the signal:
+        // the cached failure predates the dispatcher's one-second wait below.
+        recovered.store(true, Ordering::SeqCst);
         // Round trip the actual checkpoint, then let the production dispatcher
         // re-observe after its existing one-second health wait.
         let mut loaded = parallel_update::load(&root).unwrap();
