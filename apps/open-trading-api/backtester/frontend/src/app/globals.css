@@ -206,6 +206,10 @@ body {
   text-decoration: none;
 }
 
+.ds-backtester-sidebar .ds-sidebar-group {
+  color: var(--ds-ink-muted);
+}
+
 .ds-primary-icon,
 .ds-primary-value {
   color: var(--ds-primary);
@@ -873,7 +877,6 @@ body {
 
   .ds-backtest-workbench {
     padding: var(--ds-space-md);
-    padding-bottom: 224px;
   }
 
   .ds-backtest-page-head {

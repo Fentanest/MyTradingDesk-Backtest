@@ -49,3 +49,57 @@ test("QA-B domestic trade price keeps the full won amount", () => {
   const render = new Function("resultIsUs", "trade", "formatCurrency", `return (${expression});`);
   assert.equal(render(false, { price: 100000000 }, () => { throw Error("must not compact a trade price"); }), "100,000,000원");
 });
+
+test("B03 a failed YAML replacement clears the previous strategy and blocks execution", async () => {
+  // Follow this file's existing approach: execute the real component callbacks
+  // with in-memory state/API fixtures, without a Next server or external files.
+  const dropSource = fs.readFileSync(new URL("../../components/file/FileDropZone.tsx", import.meta.url), "utf8");
+  const dropAst = ts.createSourceFile("FileDropZone.tsx", dropSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const initializer = (tree: ts.SourceFile, name: string) => {
+    let found: ts.Expression | undefined;
+    const visit = (node: ts.Node) => {
+      if (ts.isVariableDeclaration(node) && node.name.getText(tree) === name) found = node.initializer;
+      ts.forEachChild(node, visit);
+    };
+    visit(tree);
+    assert.ok(found, `actual ${name} declaration`);
+    if (ts.isCallExpression(found) && found.expression.getText(tree) === "useCallback") return found.arguments[0].getText(tree);
+    return found.getText(tree);
+  };
+  const compile = (expression: string, bindings: Record<string, unknown>) =>
+    new Function(...Object.keys(bindings), ts.transpile(`return (${expression});`, { target: ts.ScriptTarget.ES2022 }))(...Object.values(bindings));
+  let importedYaml: string | null = null;
+  let selectedId: string | null = "saved-strategy";
+  let runStarts = 0;
+  let valid = true;
+  const noop = () => {};
+  const state = () => ({ selectedId, importedYaml, selectedStocks: ["005930"], broker: "kis_bankis", startDate: "2026-10-01", endDate: "2026-10-02" });
+  const bindings = {
+    setImportedYaml: (value: string | null) => { importedYaml = value; },
+    setSelectedId: (value: string | null) => { selectedId = value; },
+  };
+  const handleFile = compile(initializer(dropAst, "handleFile"), {
+    onFileSelect: compile(initializer(ast, "handleImport"), bindings),
+    onImportReset: compile(initializer(ast, "handleImportReset"), bindings),
+    onValidationResult: noop,
+    validationSequence: { current: 0 },
+    setSelectedFile: noop, setIsValidating: noop, setError: noop, userMessage,
+    validateFile: async () => ({ success: valid, data: { valid, errors: valid ? [] : ["잘못된 YAML"] } }),
+  });
+  await handleFile({ name: "valid.yaml", text: async () => "strategy: valid" });
+  assert.equal(importedYaml, "strategy: valid");
+  assert.equal(selectedId, null);
+  assert.ok(compile(initializer(ast, "canRun"), state()));
+
+  valid = false;
+  await handleFile({ name: "invalid.yaml", text: async () => "strategy: [invalid" });
+  assert.equal(importedYaml, null, "previous uploaded strategy is released");
+  assert.equal(selectedId, null, "no saved strategy fallback remains");
+  assert.ok(!compile(initializer(ast, "canRun"), state()), "run button is disabled");
+  const handleRun = compile(initializer(ast, "handleRun"), {
+    ...state(),
+    setIsRunning: () => { runStarts++; },
+  });
+  await handleRun();
+  assert.equal(runStarts, 0, "run handler also refuses the cleared input");
+});

@@ -1165,6 +1165,7 @@ export default function BacktestPage() {
           <FileDropZone
             onFileSelect={handleImport}
             onImportReset={handleImportReset}
+            isImportActive={Boolean(importedYaml)}
             className="ds-backtest-file-drop"
           />
 

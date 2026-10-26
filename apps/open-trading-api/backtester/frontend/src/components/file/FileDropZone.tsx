@@ -10,6 +10,7 @@ import type { ValidationResult } from "@/types";
 interface FileDropZoneProps {
   onFileSelect: (file: File, content: string) => void;
   onImportReset: () => void;
+  isImportActive: boolean;
   onValidationResult?: (result: ValidationResult) => void;
   className?: string;
 }
@@ -17,6 +18,7 @@ interface FileDropZoneProps {
 export function FileDropZone({
   onFileSelect,
   onImportReset,
+  isImportActive,
   onValidationResult,
   className,
 }: FileDropZoneProps) {
@@ -142,7 +144,7 @@ export function FileDropZone({
             <p className="ds-prose-sm ds-backtest-danger-text">{error}</p>
             <p className="ds-caption">다시 시도해 주세요.</p>
           </>
-        ) : selectedFile ? (
+        ) : selectedFile && isImportActive ? (
           <>
             <div className="ds-backtest-drop-icon is-success">
               <Check className="ds-icon ds-icon--lg" />
