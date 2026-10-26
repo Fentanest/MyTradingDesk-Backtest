@@ -196,10 +196,11 @@ async def test_v2_us_minute_keeps_the_true_epoch_and_et_label(tmp_path):
 async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_path: Path, caplog) -> None:
     import hashlib
     import re
+
     import yaml
     from lean_backend.historical_store import CandleStoreFinalityError
-    from lean_backend.service import candle_store_guidance
     from lean_backend.http_errors import user_error
+    from lean_backend.service import candle_store_guidance
 
     # Materialize the checked-in deployment layout (no Docker or operational I/O).
     compose = yaml.safe_load((Path(__file__).resolve().parents[4] / "docker-compose.yml").read_text())
@@ -244,8 +245,9 @@ async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_pat
         await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
     assert "005930: 2026-10-23 봉은 다음 거래일 20:10 확정 대기" in user_error(candle_store_guidance(pending.value, "005930", "일봉"), "preflight")[1]
     # Service uses this exact reader; a later wall clock cannot promote the proof.
-    from lean_backend.service import LeanBacktestService
     from types import SimpleNamespace
+
+    from lean_backend.service import LeanBacktestService
     with pytest.raises(CandleStoreFinalityError, match="KRX_FINALITY_PENDING") as pending:
         await LeanBacktestService._read_candle_store(SimpleNamespace(candle_store=store), "005930", "D", day, day)
     write_verdict(True)
