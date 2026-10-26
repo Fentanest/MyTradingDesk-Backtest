@@ -11,6 +11,8 @@ parsing to OHLCV so provenance columns cannot hide valid history.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -246,6 +248,7 @@ class HistoricalCandleStore:
         zone = self._wall_zone(market, timeframe)
         bars: list[Bar] = []
         previous_ts: int | None = None
+        proofs: dict[str, dict] = {}
         if path.with_suffix(".csv.recovery-conflict").exists():
             raise CandleStoreDataError(f"{path}: recovery_conflict")
         try:
@@ -279,6 +282,14 @@ class HistoricalCandleStore:
                 if timeframe in DAILY_TIMEFRAMES
                 else instant.astimezone(zone).replace(tzinfo=None)
             )
+            if (not index and market == "krx" and timeframe in DAILY_TIMEFRAMES
+                    and start_date <= wall.date() <= end_date
+                    and not self._krx_final(columns, path, proofs)):
+                # Never silently shorten a requested strategy range to the last
+                # final row, or let the ordinary four-day coverage slack hide it.
+                raise CandleStoreError(
+                    f"SERIES_INPUT_UNAVAILABLE: KRX {timeframe} {wall.date()} 형성 중 또는 확정 증거 미확인"
+                )
             bars.append(
                 Bar(
                     time=wall,
@@ -305,6 +316,39 @@ class HistoricalCandleStore:
                 asset, market, symbol, timeframe, start_date, end_date
             )
         return selected
+
+    def _krx_final(self, columns: list[str], path: Path, proofs: dict[str, dict]) -> bool:
+        # Preserve archived history before the after-market change. New KIS
+        # observations, including old dates, always carry the F1 verdict.
+        day = datetime.fromtimestamp(int(columns[0]), UTC).date()
+        period = path.parent.name
+        bucket_end = (day + timedelta(days=6-day.weekday()) if period == "W" else
+                      date(day.year, day.month, 28) + timedelta(days=4) if period == "M" else
+                      date(day.year, 12, 31) if period == "Y" else day)
+        try:
+            if len(columns) != 10 or columns[6] != "kis":
+                return bucket_end < date(2026, 9, 14)
+            proof_id = columns[8]
+            if len(proof_id) != 64 or any(c not in "0123456789abcdef" for c in proof_id):
+                return False
+            if proof_id not in proofs:
+                payload = (self.root.parent / "candle-ingestion/row-proofs" / f"{proof_id}.json").read_bytes()
+                if hashlib.sha256(payload).hexdigest() != proof_id:
+                    return False
+                proofs[proof_id] = json.loads(payload)
+            proof = proofs[proof_id]
+            content = hashlib.sha256(",".join(columns[:8]).encode()).hexdigest()
+            if (proof.get("coordinate") != path.relative_to(self.root.parent).as_posix()
+                    or proof.get("source") != "kis" or proof.get("price_basis") != columns[7]
+                    or content not in proof.get("row_content_hashes", [])
+                    or hashlib.sha256((content + proof_id).encode()).hexdigest() != columns[9]):
+                return False
+            verdicts = proof.get("krx_finality")
+            if verdicts is None:
+                return bucket_end < date(2026, 9, 14)
+            return verdicts.get(content) is True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
 
     @staticmethod
     def _wall_zone(market: str, timeframe: str) -> ZoneInfo:

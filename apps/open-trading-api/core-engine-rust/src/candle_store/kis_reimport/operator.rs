@@ -372,7 +372,7 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Resul
                         "apply attempt lacks original settlement intent"
                     );
                     let captured = capture(root_str, &c.coordinate, hash)?;
-                    let rows = candidate_rows(&run, c)?;
+                    let rows = candidate_rows(&run, &root, c)?;
                     for basis in &captured.basis {
                         ensure!(
                             rows.iter().any(|r| bucket(r, &c.coordinate.period)

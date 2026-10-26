@@ -304,9 +304,12 @@ fn plan_inner(
             task.key.clone(),
             (update_bucket_id(&floor.to_string(), &task.period), ceiling),
         );
+        let refresh = crate::candle_wal::krx_finality::refreshable_provisional(
+            root, &coordinate, &task.period, now)?;
         stored.insert(
             task.key.clone(),
             rows.iter()
+                .filter(|c| !refresh.contains(&c.ts))
                 .filter_map(|c| bucket(c, &task.period))
                 .collect::<BTreeSet<_>>(),
         );
@@ -367,4 +370,37 @@ fn plan_inner(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod f1_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provisional_month_is_requested_again_at_next_trading_day_refresh() {
+        let root = std::env::temp_dir().join(format!("f1-period-{}", crate::candle_wal::tx_id()));
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root = root.to_str().unwrap();
+        let at = |s| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+        let ts = at("2026-09-01T00:00:00Z").timestamp();
+        let page = crate::candle_ingestion::ProviderProof {
+            provider: "kis".into(), endpoint_tr: "FHKST03010100".into(),
+            raw_response: "{}".into(), response_hash: crate::candle_csv::sha(b"{}"),
+            response_at: "2026-09-30T11:10:00Z".into(), ..Default::default()
+        };
+        crate::candle_provenance::scope(async {
+            crate::candle_provenance::capture(page);
+            merge_write_kis(root, "krx", "M", "005930", &[Candle::new(ts, 100., 101., 99., 100., 1000.)]).await.unwrap();
+        }).await;
+        let task = || UpdateTask { venue: "krx".into(), code: "005930".into(), period: "M".into(),
+            key: completed_key("krx", "005930", "M"), catch_up: None };
+        for (time, refresh) in [("2026-09-30T11:10:00Z", false), ("2026-10-01T11:09:59Z", false),
+                                ("2026-10-01T11:10:00Z", true)] {
+            let now = at(time);
+            let mut tasks = [task()];
+            plan(root, &mut tasks, now.with_timezone(&crate::util::kst_offset()).date_naive(), now).unwrap();
+            assert_eq!(tasks[0].catch_up.as_ref().is_some_and(|p| p.missing.contains("2026-09")), refresh, "{time}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

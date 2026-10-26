@@ -421,7 +421,7 @@ fn compare(
     Ok(result)
 }
 
-fn candidate_rows(run: &Path, c: &Candidate) -> Result<Vec<Row>> {
+fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Vec<Row>> {
     let root = run.to_str().context("non-UTF8 staging path")?;
     let mut rows = BTreeMap::<i64, Row>::new();
     let mut expected_cursor = serde_json::to_value(c.coordinate.cursor()?)?;
@@ -466,8 +466,9 @@ fn candidate_rows(run: &Path, c: &Candidate) -> Result<Vec<Row>> {
         );
         let mut provider = pending.provider.clone();
         provider.raw_response = String::from_utf8(raw)?;
-        let attributed = crate::candle_provenance::attribute_with(
+        let attributed = crate::candle_provenance::attribute_with_calendar(
             root,
+            canonical_root.to_str().context("canonical root encoding")?,
             &c.coordinate.path(),
             &candles,
             &c.coordinate.period,
@@ -490,7 +491,7 @@ fn candidate_rows(run: &Path, c: &Candidate) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-fn finish_coordinate(run: &Path, index: usize, c: &mut Candidate) -> Result<()> {
+fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Candidate) -> Result<()> {
     let original = (|| -> Result<Vec<Row>> {
         let rows = parse_csv(&read_fixed(
             run,
@@ -512,7 +513,7 @@ fn finish_coordinate(run: &Path, index: usize, c: &mut Candidate) -> Result<()> 
             return Ok(());
         }
     };
-    let rows = candidate_rows(run, c)?;
+    let rows = candidate_rows(run, canonical_root, c)?;
     let complete = c
         .cursor
         .as_ref()
@@ -764,7 +765,7 @@ async fn collect_inner(
             }
         }
         let c = &mut manifest.candidates[i];
-        if finish_coordinate(&run, i, c).is_err() {
+        if finish_coordinate(&run, canonical_root, i, c).is_err() {
             c.comparison.eligible = false;
             c.comparison.reasons = vec!["candidate_integrity_or_proof_failed".into()];
         }
@@ -932,7 +933,7 @@ async fn apply_coordinate_inner(
                 &json!({"request":page.page.request["gateway_request"]}),
             )?;
         }
-        let rows = candidate_rows(&run, c)?;
+        let rows = candidate_rows(&run, canonical_root, c)?;
         ensure!(
             rows.iter().map(Row::encode).collect::<String>().as_bytes() == fixed,
             "candidate proof image changed"

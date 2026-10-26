@@ -124,7 +124,7 @@ def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
             if exc.ingestion_state in {"paused", "pausing"}:
                 return message + "보충 수집이 일시정지 상태입니다. 캔들 관리에서 요청 상태를 확인해 주세요."
             if exc.ingestion_state == "completed":
-                return message + "기존 보충 수집은 완료 상태지만 요청 기간의 저장 데이터가 부족합니다. 운영자의 데이터 점검이 필요합니다."
+                return message + "기존 보충 수집은 완료 상태입니다. 잠시 뒤 다시 실행해도 요청 기간의 저장 데이터가 부족하면 운영자의 데이터 점검이 필요합니다."
             return message + "보충 수집 요청은 등록됐지만 현재 처리 상태를 확인하지 못했습니다. 캔들 관리에서 요청 상태를 확인해 주세요."
     return message + "캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요."
 

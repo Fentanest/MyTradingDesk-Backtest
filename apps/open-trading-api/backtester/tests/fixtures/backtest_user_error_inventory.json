@@ -4394,11 +4394,83 @@
    "id": "R359",
    "form": "sentence",
    "path": "job",
-   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집을 요청했습니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
+   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집 요청은 등록됐지만 현재 처리 상태를 확인하지 못했습니다. 캔들 관리에서 요청 상태를 확인해 주세요.",
    "error_code": null,
-   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집을 요청했습니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
+   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집 요청은 등록됐지만 현재 처리 상태를 확인하지 못했습니다. 캔들 관리에서 요청 상태를 확인해 주세요.",
    "sites": [
-    "lean:backtester/lean_backend/service.py:candle_store_guidance (보충 수집 요청)"
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (unknown)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R359-2",
+   "form": "sentence",
+   "path": "job",
+   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 기존 보충 수집이 실패했습니다. 캔들 관리에서 실패 사유와 재시도 가능 여부를 확인해 주세요. 백테스트를 다시 실행해도 자동으로 재수집되지 않습니다.",
+   "error_code": null,
+   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 기존 보충 수집이 실패했습니다. 캔들 관리에서 실패 사유와 재시도 가능 여부를 확인해 주세요. 백테스트를 다시 실행해도 자동으로 재수집되지 않습니다.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (failed)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R359-3",
+   "form": "sentence",
+   "path": "job",
+   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집 요청이 대기 중입니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
+   "error_code": null,
+   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집 요청이 대기 중입니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (new/queued)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R359-4",
+   "form": "sentence",
+   "path": "job",
+   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집이 진행 중입니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
+   "error_code": null,
+   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집이 진행 중입니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (running)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R359-5",
+   "form": "sentence",
+   "path": "job",
+   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집이 일시정지 상태입니다. 캔들 관리에서 요청 상태를 확인해 주세요.",
+   "error_code": null,
+   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 보충 수집이 일시정지 상태입니다. 캔들 관리에서 요청 상태를 확인해 주세요.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (paused/pausing)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R359-6",
+   "form": "sentence",
+   "path": "job",
+   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 기존 보충 수집은 완료 상태입니다. 잠시 뒤 다시 실행해도 요청 기간의 저장 데이터가 부족하면 운영자의 데이터 점검이 필요합니다.",
+   "error_code": null,
+   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 기존 보충 수집은 완료 상태입니다. 잠시 뒤 다시 실행해도 요청 기간의 저장 데이터가 부족하면 운영자의 데이터 점검이 필요합니다.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (completed)"
+   ],
+   "manual": true
+  },
+  {
+   "id": "R359-7",
+   "form": "sentence",
+   "path": "job",
+   "reason": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 기존 보충 수집이 저장 데이터와 공급자 데이터의 가격 기준 차이로 중단됐습니다. 운영자의 데이터 점검·재적재가 필요합니다. 백테스트를 다시 실행해도 자동으로 재수집되지 않습니다.",
+   "error_code": null,
+   "message": "AAPL: 미국 주식 일봉을 불러오지 못했습니다. 기존 보충 수집이 저장 데이터와 공급자 데이터의 가격 기준 차이로 중단됐습니다. 운영자의 데이터 점검·재적재가 필요합니다. 백테스트를 다시 실행해도 자동으로 재수집되지 않습니다.",
+   "sites": [
+    "lean:backtester/lean_backend/service.py:candle_store_guidance (basis_mismatch)"
    ],
    "manual": true
   },

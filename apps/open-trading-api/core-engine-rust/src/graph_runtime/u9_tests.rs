@@ -200,6 +200,7 @@ fn u9_f14_year_errors_benchmark_and_targets() {
         ..Default::default()
     };
     let proof = crate::candle_provenance::Proof {
+                krx_finality: None,
         schema_version: 2,
         coordinate: crate::candle_wal::coordinate(root_s, &path).unwrap(),
         source: "ls".into(),

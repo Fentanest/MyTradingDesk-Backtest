@@ -190,3 +190,43 @@ async def test_v2_us_minute_keeps_the_true_epoch_and_et_label(tmp_path):
         market="us", symbol="AAPL", timeframe="1m", start_date=date(2024, 7, 1), end_date=date(2024, 7, 1)
     )
     assert bars[0].time.timetuple()[:6] == (2024, 7, 1, 9, 30, 0)
+
+
+@pytest.mark.asyncio
+async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_path: Path) -> None:
+    import hashlib
+    from lean_backend.historical_store import CandleStoreError
+
+    day = date(2026, 10, 23)
+    ts = int(datetime(2026, 10, 23, tzinfo=UTC).timestamp())
+    coordinate = "candle-store/krx/D/005930.csv"
+    content_text = f"{ts},100,101,99,100,1000,kis,adjusted"
+    content = hashlib.sha256(content_text.encode()).hexdigest()
+
+    def write_verdict(final):
+        proof = dict(schema_version=3, coordinate=coordinate, source="kis", price_basis="adjusted",
+                     provider_proofs=[], row_content_hashes=[content], krx_finality={content: final})
+        payload = json.dumps(proof, sort_keys=True).encode()
+        proof_id = hashlib.sha256(payload).hexdigest()
+        proof_path = tmp_path / "candle-ingestion/row-proofs" / f"{proof_id}.json"
+        proof_path.parent.mkdir(parents=True, exist_ok=True)
+        proof_path.write_bytes(payload)
+        row_hash = hashlib.sha256((content + proof_id).encode()).hexdigest()
+        _write(tmp_path, "krx/D/005930.csv", [f"{content_text},{proof_id},{row_hash}"])
+
+    store = HistoricalCandleStore(tmp_path, "http://core.test")
+    write_verdict(False)
+    with pytest.raises(CandleStoreError, match="형성 중"):
+        await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
+    # Service uses this exact reader; a later wall clock cannot promote the proof.
+    from lean_backend.service import LeanBacktestService
+    from types import SimpleNamespace
+    with pytest.raises(CandleStoreError, match="형성 중"):
+        await LeanBacktestService._read_candle_store(SimpleNamespace(candle_store=store), "005930", "D", day, day)
+    write_verdict(True)
+    bars = await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
+    assert len(bars) == 1 and bars[0].close == 100
+    # Old protected/unknown post-aftermarket rows need the explicit reimport.
+    _write(tmp_path, "krx/D/005930.csv", [f"{ts},100,101,99,100,1000"])
+    with pytest.raises(CandleStoreError, match="확정 증거 미확인"):
+        await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)

@@ -6819,6 +6819,15 @@ mod tests {
         state.candle_ingestion.dispatch_next().unwrap().unwrap();
         state.candle_ingestion.fail(&id, "fetch_or_write", "ingestion_failed",
             "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요", false).unwrap();
+        // A retained LS failure precedes the current KIS request for the same key.
+        // Registration and status lookup must both select the current provider.
+        {
+            let mut ledger = state.candle_ingestion.ledger.lock().unwrap();
+            let mut legacy = ledger.requests.iter().find(|r| r.request_id == id).unwrap().clone();
+            legacy.request_id = "retained-ls-failure".into();
+            legacy.source = "ls:t8451,t8452".into();
+            ledger.requests.insert(0, legacy);
+        }
         let before = state.candle_ingestion.snapshot();
         let (_, Json(again)) = store_miss_handler(State(state.clone()), Json(miss())).await.unwrap();
         assert_eq!(again["ingestion"]["request_id"], id);
