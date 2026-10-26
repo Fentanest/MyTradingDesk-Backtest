@@ -261,6 +261,14 @@ fn plan_inner(
                 continue;
             }
         };
+        let refresh = match crate::candle_wal::krx_finality::refreshable_provisional(
+            root, &coordinate, &task.period, now) {
+            Ok(refresh) => refresh,
+            Err(error) => {
+                tracing::warn!(%coordinate, %error, "period completion skipped unreadable finality coordinate");
+                continue;
+            }
+        };
         if receiving {
             reset_receiving.insert(task.key.clone());
         }
@@ -304,8 +312,6 @@ fn plan_inner(
             task.key.clone(),
             (update_bucket_id(&floor.to_string(), &task.period), ceiling),
         );
-        let refresh = crate::candle_wal::krx_finality::refreshable_provisional(
-            root, &coordinate, &task.period, now)?;
         stored.insert(
             task.key.clone(),
             rows.iter()
@@ -401,6 +407,14 @@ mod f1_tests {
             plan(root, &mut tasks, now.with_timezone(&crate::util::kst_offset()).date_naive(), now).unwrap();
             assert_eq!(tasks[0].catch_up.as_ref().is_some_and(|p| p.missing.contains("2026-09")), refresh, "{time}");
         }
+        // One quarantined coordinate cannot cancel the healthy month's retry.
+        let broken = csv_path(root, "krx", "M", "000001");
+        std::fs::write(broken.with_extension("csv.recovery-conflict"), "fixture").unwrap();
+        let mut tasks = [UpdateTask { code: "000001".into(), key: completed_key("krx", "000001", "M"), ..task() }, task()];
+        let now = at("2026-10-01T11:10:00Z");
+        plan(root, &mut tasks, now.date_naive(), now).unwrap();
+        assert!(tasks[0].catch_up.is_none());
+        assert!(tasks[1].catch_up.as_ref().unwrap().missing.contains("2026-09"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

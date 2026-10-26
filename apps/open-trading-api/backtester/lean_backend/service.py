@@ -53,6 +53,7 @@ from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_
 from .gateway_client import GatewayClient
 from .historical_store import (
     CandleStoreError,
+    CandleStoreFinalityError,
     CandleStoreRangeError,
     HistoricalCandleStore,
 )
@@ -104,6 +105,8 @@ def strategy_error(exc: Exception) -> LeanBacktestError:
 
 def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
     logger.warning("Historical candle read failed: %s", exc, exc_info=True)
+    if isinstance(exc, CandleStoreFinalityError):
+        return str(exc)
     message = f"{symbol}: {kind}을 불러오지 못했습니다. "
     if isinstance(exc, CandleStoreRangeError):
         if exc.not_collected:

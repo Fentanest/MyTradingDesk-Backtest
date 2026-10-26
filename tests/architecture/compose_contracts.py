@@ -415,6 +415,7 @@ def test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts():
     expected = {
         "lean-backtester": {
             "${BACKTESTER_DATA_DIR:-./data/backtester}:/app/data",
+            "${CORE_ENGINE_DATA_DIR:-./data/core-engine}/candle-ingestion/row-proofs:/app/data/candle-ingestion/row-proofs:ro",
             "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
             "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index:ro",
             "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared:ro",

@@ -195,8 +195,30 @@ async def test_v2_us_minute_keeps_the_true_epoch_and_et_label(tmp_path):
 @pytest.mark.asyncio
 async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_path: Path) -> None:
     import hashlib
-    from lean_backend.historical_store import CandleStoreError
+    import re
+    import yaml
+    from lean_backend.historical_store import CandleStoreFinalityError
+    from lean_backend.service import candle_store_guidance
+    from lean_backend.http_errors import user_error
 
+    # Materialize the checked-in deployment layout (no Docker or operational I/O).
+    compose = yaml.safe_load((Path(__file__).resolve().parents[4] / "docker-compose.yml").read_text())
+    service = compose["services"]["lean-backtester"]
+    container_root = tmp_path / "container"
+    for volume in service["volumes"]:
+        resolved = re.sub(r"\$\{[^}:]+:-([^}]+)\}", r"\1", volume)
+        host, target, *_ = resolved.split(":")
+        if not host.startswith("./"):
+            continue
+        source = tmp_path / "host" / host.removeprefix("./")
+        source.mkdir(parents=True, exist_ok=True)
+        destination = container_root / target.lstrip("/")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.symlink_to(source, target_is_directory=True)
+    data_root = container_root / service["environment"]["DATA_ROOT"].lstrip("/")
+    # Proof producer writes beneath core-engine, not the backtester's writable root.
+    proof_root = tmp_path / "host/data/core-engine/candle-ingestion/row-proofs"
+    assert (data_root / "candle-ingestion/row-proofs").resolve() == proof_root
     day = date(2026, 10, 23)
     ts = int(datetime(2026, 10, 23, tzinfo=UTC).timestamp())
     coordinate = "candle-store/krx/D/005930.csv"
@@ -205,28 +227,50 @@ async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_pat
 
     def write_verdict(final):
         proof = dict(schema_version=3, coordinate=coordinate, source="kis", price_basis="adjusted",
-                     provider_proofs=[], row_content_hashes=[content], krx_finality={content: final})
+                     provider_proofs=[], row_content_hashes=[content])
+        if final is not None:
+            proof["krx_finality"] = {content: final}
         payload = json.dumps(proof, sort_keys=True).encode()
         proof_id = hashlib.sha256(payload).hexdigest()
-        proof_path = tmp_path / "candle-ingestion/row-proofs" / f"{proof_id}.json"
+        proof_path = proof_root / f"{proof_id}.json"
         proof_path.parent.mkdir(parents=True, exist_ok=True)
         proof_path.write_bytes(payload)
         row_hash = hashlib.sha256((content + proof_id).encode()).hexdigest()
-        _write(tmp_path, "krx/D/005930.csv", [f"{content_text},{proof_id},{row_hash}"])
+        _write(data_root, "krx/D/005930.csv", [f"{content_text},{proof_id},{row_hash}"])
 
-    store = HistoricalCandleStore(tmp_path, "http://core.test")
+    store = HistoricalCandleStore(data_root, "http://core.test")
     write_verdict(False)
-    with pytest.raises(CandleStoreError, match="형성 중"):
+    with pytest.raises(CandleStoreFinalityError, match="KRX_FINALITY_PENDING") as pending:
         await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
+    assert "다음 거래일 20:10 확정 대기" in user_error(candle_store_guidance(pending.value, "005930", "일봉"), "preflight")[1]
     # Service uses this exact reader; a later wall clock cannot promote the proof.
     from lean_backend.service import LeanBacktestService
     from types import SimpleNamespace
-    with pytest.raises(CandleStoreError, match="형성 중"):
+    with pytest.raises(CandleStoreFinalityError, match="KRX_FINALITY_PENDING") as pending:
         await LeanBacktestService._read_candle_store(SimpleNamespace(candle_store=store), "005930", "D", day, day)
     write_verdict(True)
     bars = await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
     assert len(bars) == 1 and bars[0].close == 100
+    write_verdict(None)
+    assert store._krx_final((data_root / coordinate).read_text().strip().split(","), data_root / coordinate, {}) is None, "old KIS proof is not post-9/14 finality"
     # Old protected/unknown post-aftermarket rows need the explicit reimport.
-    _write(tmp_path, "krx/D/005930.csv", [f"{ts},100,101,99,100,1000"])
-    with pytest.raises(CandleStoreError, match="확정 증거 미확인"):
+    _write(data_root, "krx/D/005930.csv", [f"{ts},100,101,99,100,1000"])
+    with pytest.raises(CandleStoreFinalityError, match="KRX_REIMPORT_REQUIRED") as reimport:
         await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
+    assert "재적재 전이라 이 기간은 확정 근거가 없습니다" in user_error(candle_store_guidance(reimport.value, "005930", "일봉"), "preflight")[1]
+
+
+@pytest.mark.parametrize("period,old,crossing", [
+    ("D", date(2015, 1, 2), date(2026, 9, 14)),
+    ("W", date(2026, 9, 7), date(2026, 9, 14)),
+    ("M", date(2026, 8, 1), date(2026, 9, 1)),
+    ("Y", date(2015, 1, 1), date(2026, 1, 1)),
+])
+def test_krx_f2_archived_buckets_do_not_require_calendar_or_kis_proofs(tmp_path, period, old, crossing):
+    store = HistoricalCandleStore(tmp_path, "http://core.test")
+    path = tmp_path / "candle-store/krx" / period / "005930.csv"
+    def columns(day):
+        ts = int(datetime.combine(day, datetime.min.time(), UTC).timestamp())
+        return f"{ts},100,101,99,100,1000,kis,adjusted,{'a'*64},{'b'*64}".split(",")
+    assert store._krx_final(columns(old), path, {}) is True
+    assert store._krx_final(columns(crossing), path, {}) is None

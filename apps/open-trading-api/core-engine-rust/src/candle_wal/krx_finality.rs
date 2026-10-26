@@ -10,6 +10,57 @@ pub(crate) fn applies(coordinate: &str, period: &str) -> bool {
     coordinate.starts_with("candle-store/krx/") && matches!(period, "D" | "W" | "M" | "Y")
 }
 
+/// F2: only buckets reaching the 2026-09-14 aftermarket need new evidence.
+/// Calendar coverage is deliberately irrelevant to the archived-history rule.
+pub(crate) fn archived(period: &str, ts: i64) -> Result<bool> {
+    let date = DateTime::from_timestamp(crate::candle_store::normalize_daily_ts(ts), 0).context("KRX date")?.date_naive();
+    let (_, end) = crate::candle_expectations::Timeframe::parse(period)?.bounds(date)?;
+    Ok(end < NaiveDate::from_ymd_opt(2026, 9, 14).unwrap())
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum BacktestFinalityError { Pending, ReimportRequired }
+
+impl std::fmt::Display for BacktestFinalityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Pending => "KRX_FINALITY_PENDING: KRX observation is provisional",
+            Self::ReimportRequired => "KRX_REIMPORT_REQUIRED: KRX finality evidence unavailable",
+        })
+    }
+}
+impl std::error::Error for BacktestFinalityError {}
+
+/// Same immutable row/proof binding as LEAN; no wall-clock promotion and no
+/// acceptance of old KIS/LS proofs after the cutoff. Cache only within this read.
+pub(crate) fn require_backtest_final(
+    root: &str, coordinate: &str, period: &str, rows: &[Row],
+) -> std::result::Result<(), BacktestFinalityError> {
+    use BacktestFinalityError::{Pending, ReimportRequired};
+    let mut proofs = BTreeMap::<String, crate::candle_provenance::Proof>::new();
+    for row in rows {
+        if archived(period, row.candle.ts).unwrap_or(false) { continue; }
+        if row.source != "kis" || !crate::candle_csv::is_hash(&row.proof_id) {
+            return Err(ReimportRequired);
+        }
+        if !proofs.contains_key(&row.proof_id) {
+            let bytes = fs::read(crate::candle_provenance::path(root, &row.proof_id)).map_err(|_| ReimportRequired)?;
+            if crate::candle_csv::sha(&bytes) != row.proof_id { return Err(ReimportRequired); }
+            proofs.insert(row.proof_id.clone(), serde_json::from_slice(&bytes).map_err(|_| ReimportRequired)?);
+        }
+        let proof = &proofs[&row.proof_id];
+        let content = row.content_hash();
+        if proof.coordinate != coordinate || proof.source != "kis" || proof.price_basis != row.price_basis
+            || !proof.row_content_hashes.contains(&content)
+            || row.row_hash != crate::candle_csv::sha(format!("{content}{}", row.proof_id).as_bytes())
+        { return Err(ReimportRequired); }
+        match proof.krx_finality.as_ref().and_then(|v| v.get(&content)) {
+            Some(true) => {}, Some(false) => return Err(Pending), None => return Err(ReimportRequired),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn price_differs(a: &Row, b: &Row) -> bool {
     [a.candle.open - b.candle.open, a.candle.high - b.candle.high,
      a.candle.low - b.candle.low, a.candle.close - b.candle.close]
@@ -80,18 +131,37 @@ pub(crate) fn classify(
     // replacement OHLCV. No-trade / absent minute data do not veto the new clock.
     let minute_coordinate = format!("candle-store/krx/1m/{}", coordinate.rsplit('/').next().unwrap_or(""));
     let minute_path = Path::new(root).join(&minute_coordinate);
-    let minutes = if minute_path.exists() { crate::candle_csv::read(&minute_path)? } else { Vec::new() };
-    let mut verdicts = BTreeMap::new();
-    for row in rows {
-        let date = DateTime::from_timestamp(row.candle.ts, 0).context("KRX date")?.date_naive();
-        let bounds = match (&engine, at) {
-            (Some(engine), Some(at)) => confirmation(engine, period, date, at).ok().flatten(),
+    let bounds: Vec<_> = rows.iter().map(|row| {
+        let date = DateTime::from_timestamp(row.candle.ts, 0)?.date_naive();
+        match (&engine, at) {
+            (Some(engine), Some(at)) if !archived(period, row.candle.ts).unwrap_or(false) =>
+                confirmation(engine, period, date, at).ok().flatten(),
             _ => None,
-        };
+        }
+    }).collect();
+    let span = bounds.iter().flatten().fold(None, |span, &(first, last)| {
+        Some(span.map_or((first, last), |(start, end): (NaiveDate, NaiveDate)| (start.min(first), end.max(last))))
+    });
+    let minutes = match span {
+        Some((first, last)) => read_witness_range(&minute_path,
+            first.and_hms_opt(9, 0, 0).unwrap().and_utc().timestamp() - 9 * 3600,
+            last.and_hms_opt(15, 30, 0).unwrap().and_utc().timestamp() - 9 * 3600),
+        None => Ok(Vec::new()),
+    };
+    if let Err(error) = &minutes {
+        tracing::warn!(%coordinate, %error, "KRX minute witness unavailable; confirmation held");
+    }
+    let mut verdicts = BTreeMap::new();
+    for (row, bounds) in rows.iter().zip(bounds) {
+        if archived(period, row.candle.ts)? {
+            verdicts.insert(row.content_hash(), true);
+            continue;
+        }
+        let date = DateTime::from_timestamp(row.candle.ts, 0).context("KRX date")?.date_naive();
         let stable = observations.get(&crate::candle_ingestion_fetch::index_bucket_start(period, date))
             .is_none_or(|values| values.windows(2).all(|w| w[0] == w[1]));
-        let mut confirmed = bounds.is_some() && stable;
-        if let Some((first, last)) = bounds {
+        let mut confirmed = bounds.is_some() && stable && minutes.is_ok();
+        if let (Some((first, last)), Ok(minutes)) = (bounds, &minutes) {
             let start = first.and_hms_opt(9, 0, 0).unwrap().and_utc().timestamp() - 9 * 3600;
             let end = last.and_hms_opt(15, 30, 0).unwrap().and_utc().timestamp() - 9 * 3600;
             // Observed regular-session prices are contradiction evidence only.
@@ -110,7 +180,11 @@ pub(crate) fn classify(
             let closing = witnesses.last().filter(|m| m.candle.ts == end);
             if opening.is_some() || closing.is_some() {
                 let evidence: Vec<_> = witnesses.iter().map(|r| (*r).clone()).collect();
-                crate::candle_provenance::verify(root, &minute_coordinate, &evidence)?;
+                if let Err(error) = crate::candle_provenance::verify(root, &minute_coordinate, &evidence) {
+                    tracing::warn!(%coordinate, %error, "KRX minute proof unavailable; confirmation held");
+                    verdicts.insert(row.content_hash(), false);
+                    continue;
+                }
             }
             if opening.is_some_and(|m| (row.candle.open - m.candle.open).abs() > 0.5)
                 || closing.is_some_and(|m| (row.candle.close - m.candle.close).abs() > 0.5)
@@ -130,6 +204,45 @@ pub(crate) fn classify(
     Ok(Some(verdicts))
 }
 
+/// Seek into sorted canonical CSV, then decode only the requested witness span.
+/// Missing history is optional; unreadable/corrupt available evidence holds finality.
+fn read_witness_range(path: &Path, start: i64, end: i64) -> Result<Vec<Row>> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    anyhow::ensure!(crate::candle_wal::readable(path), "recovery_conflict: minute witnesses");
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut hi = file.metadata()?.len();
+    let mut lo = 0;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    // At each probe discard the partial line; lo remains a known line boundary.
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        reader.seek(SeekFrom::Start(mid))?;
+        line.clear();
+        if mid > lo { reader.read_line(&mut line)?; line.clear(); }
+        if reader.read_line(&mut line)? == 0 { hi = mid; continue; }
+        let ts: i64 = line.split(',').next().context("minute timestamp")?.parse()?;
+        if ts < start { lo = reader.stream_position()?; } else { hi = mid; }
+    }
+    reader.seek(SeekFrom::Start(lo))?;
+    let mut rows: Vec<Row> = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 { break; }
+        let ts: i64 = line.split(',').next().context("minute timestamp")?.parse()?;
+        if ts > end { break; }
+        if ts < start { continue; }
+        let row = Row::parse(line.trim_end())?;
+        anyhow::ensure!(rows.last().is_none_or(|prev| prev.candle.ts < ts), "minute timestamps unordered");
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 /// Stored provisional periods need a fresh observation once their next trading
 /// day refresh is due. Presence alone must not retire W/M/Y from later campaigns.
 pub(crate) fn refreshable_provisional(
@@ -139,6 +252,7 @@ pub(crate) fn refreshable_provisional(
     if !applies(coordinate, period) { return Ok(result); }
     let Ok(engine) = ExpectationEngine::load(Path::new(root), 0) else { return Ok(result) };
     for row in crate::candle_csv::read(&Path::new(root).join(coordinate))? {
+        if archived(period, row.candle.ts)? { continue; }
         if row.source != "kis" || row.proof_id.is_empty() { continue; }
         let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
             crate::candle_provenance::path(root, &row.proof_id))?)?;
@@ -155,6 +269,25 @@ mod tests {
     use super::*;
     use crate::candle_expectations::{tests::{MemoryCalendar, entry, engine}, CalendarState};
     use chrono::Datelike;
+
+    #[test]
+    fn f2_archived_buckets_and_bounded_witness_read() {
+        let ts = |s| NaiveDate::parse_from_str(s, "%Y%m%d").unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        for (period, old, affected) in [("D", "20150102", "20260914"), ("W", "20260907", "20260914"),
+            ("M", "20260801", "20260901"), ("Y", "20150101", "20260101")] {
+            assert!(archived(period, ts(old)).unwrap());
+            assert!(!archived(period, ts(affected)).unwrap());
+        }
+        let root = std::env::temp_dir().join(format!("f2-witness-{}", super::tx_id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("minutes.csv");
+        let rows: Vec<_> = (1..=1000).map(|n| Row::legacy(crate::candle::Candle::new(n*60, 100., 101., 99., 100., 1.))).collect();
+        fs::write(&path, rows.iter().map(Row::encode).collect::<String>()).unwrap();
+        assert_eq!(read_witness_range(&path, 900*60, 902*60).unwrap(), rows[899..902]);
+        assert_eq!(read_witness_range(&path, 60, 60).unwrap(), rows[..1]);
+        assert!(read_witness_range(&path, 1001*60, 1002*60).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn next_official_trading_day_handles_weekend_holiday_period_end_and_holes() {
