@@ -53,3 +53,45 @@ test("LIVE3 N03 completed result keeps the stored job, a failed job clears it", 
     assert.equal(shown, item.cleared ? null : result, item.name);
   }
 });
+
+// F1 R1: once a new run is submitted, a reload while its request is still
+// pending must not reopen the previous completed result.
+test("LIVE3 F1 a pending new submission no longer points at the previous completed job", async () => {
+  let handleRun: ts.Expression | undefined;
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && node.name.getText(ast) === "handleRun") handleRun = node.initializer;
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  assert.ok(handleRun && ts.isCallExpression(handleRun), "actual handleRun declaration");
+  const storage = new Map<string, string>();
+  const window = { sessionStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => { storage.set(key, value); }, removeItem: (key: string) => { storage.delete(key); } } };
+  const helperStart = source.indexOf("const ACTIVE_BACKTEST_JOB_STORAGE_KEY");
+  const helperEnd = source.indexOf("\n}", source.indexOf("function clearActiveBacktestJob")) + 2;
+  const store = new Function("window", ts.transpile(`${source.slice(helperStart, helperEnd)}\nreturn { readActiveBacktestJob, writeActiveBacktestJob, clearActiveBacktestJob };`, { target: ts.ScriptTarget.ES2022 }))(window);
+  store.writeActiveBacktestJob("bt-old-completed");
+  let release: (value: unknown) => void = () => {};
+  const resolved: string[] = [];
+  const noop = () => {};
+  const bindings: Record<string, unknown> = {
+    ...store, userMessage,
+    selectedId: "sma", importedYaml: null, selectedStocks: ["AAPL"], startDate: "2026-09-01", endDate: "2026-09-03",
+    broker: "kis_bankis", commissionRate: "", taxRate: "", slippage: "", market: "us", usSession: "regular", venue: "krx",
+    interval: "1d", initialCapital: 100000, oosFractionPct: 30, bootstrapSamples: 1000, validationSeed: 42,
+    volumeParticipationPct: 10, membershipMode: "warn", parameterGridText: "", portfolioAllocation: "equal_static",
+    rebalanceEveryBars: 20, paramOverrides: {}, costRateInput: () => undefined,
+    runBacktest: () => new Promise(resolve => { release = resolve; }),
+    runCustomBacktest: () => { throw new Error("not used"); },
+    resolveBacktestJob: async (jobId: string) => { resolved.push(jobId); },
+    setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: noop, setResult: noop,
+    setComparison: noop, setComparisonError: noop,
+  };
+  const run = new Function(...Object.keys(bindings), ts.transpile(`return (${handleRun.arguments[0].getText(ast)});`, { target: ts.ScriptTarget.ES2022 }))(...Object.values(bindings));
+  const inFlight = run();
+  // A reload now mounts the page against the same tab session store.
+  assert.equal(store.readActiveBacktestJob(), null, "the previous completed job is not reopened while the new request is pending");
+  release({ success: true, job_id: "bt-new" });
+  await inFlight;
+  assert.equal(store.readActiveBacktestJob()?.jobId, "bt-new", "the new job keeps the existing reconnect key");
+  assert.deepEqual(resolved, ["bt-new"]);
+});

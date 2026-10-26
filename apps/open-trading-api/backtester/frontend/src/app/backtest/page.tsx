@@ -774,6 +774,10 @@ export default function BacktestPage() {
         parameterGrid = parsed as Record<string, Array<number | string | boolean>>;
       }
 
+      // The previous completed job is no longer the latest run: forget it before
+      // submitting, so a reload while this request is pending cannot reopen it.
+      clearActiveBacktestJob();
+
       // 1. Import된 YAML이 있으면 커스텀 백테스트
       if (importedYaml) {
         response = await runCustomBacktest(
