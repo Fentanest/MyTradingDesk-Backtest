@@ -997,7 +997,7 @@ export default function BacktestPage() {
   const runStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
     : result
-      ? `마지막 실행 완료 · ${strategyText(result.strategy_name)} · 수익률 ${formatPercent(result.net_profit_percent)}${
+      ? `마지막 실행 완료 · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
           result.data_warnings && result.data_warnings.length > 0
             ? " · ⚠ 신뢰 불가"
             : ""
@@ -1505,6 +1505,7 @@ export default function BacktestPage() {
               title={runStatusCopy}
               className={cn("ds-caption ds-backtest-grow ds-backtest-min-width ds-backtest-truncate", error && !isRunning && "ds-backtest-danger-text")}
             >
+              {error && !isRunning && <span aria-hidden="true">⚠ </span>}
               {runStatusCopy}
             </p>
             <button

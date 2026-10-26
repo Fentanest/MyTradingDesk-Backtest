@@ -83,7 +83,8 @@ test("LIVE2 failed execution renders its error beside the desktop run button", a
     ts.transpile(`const runStatusCopy = ${statusCopy.getText(ast)}; return (${feedback.getText(ast)});`,
       { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React }));
   const html = renderToStaticMarkup(render(React, isRunning, null, error, (...parts: unknown[]) => parts.filter(Boolean).join(" "), "오류 보기"));
-  assert.ok(html.includes(`마지막 실행 오류: ${failedMessage}`), "failed job error is rendered next to the run button");
+  const statusText = html.match(/<p\b[^>]*\brole="status"[^>]*>([\s\S]*?)<\/p>/)?.[1].replace(/<[^>]*>/g, "");
+  assert.equal(statusText, `⚠ 마지막 실행 오류: ${failedMessage}`, "status body shows the failed job error beside the run button");
 });
 
 test("B03 a failed YAML replacement clears the previous strategy and blocks execution", async () => {
