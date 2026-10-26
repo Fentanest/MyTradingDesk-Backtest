@@ -379,12 +379,25 @@ struct Page {
     limit: Option<usize>,
 }
 type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
-fn error(e: anyhow::Error) -> (StatusCode, Json<Value>) {
+fn error(e: anyhow::Error, path_category: &'static str) -> (StatusCode, Json<Value>) {
     let batch = e.downcast_ref::<BatchFailure>();
     let cause = batch.map_or(&e, |b| &b.cause);
     let refusal = cause.downcast_ref::<Refusal>();
     let status = refusal.map_or(StatusCode::SERVICE_UNAVAILABLE, |r| r.status);
     let reason = refusal.map_or("storage_unavailable", |r| r.reason);
+    if refusal.is_none() {
+        // Only typed categories: error text/paths may contain user data or secrets.
+        let io_kind = cause.downcast_ref::<std::io::Error>().map(|e| e.kind());
+        let json_kind = cause.downcast_ref::<serde_json::Error>().map(|e| e.classify());
+        let ledger_kind = cause.downcast_ref::<crate::series_ledger_store::StoreError>().map(|e| e.kind);
+        let error_kind = if io_kind.is_some() { "io" }
+            else if json_kind.is_some() { "json" }
+            else if ledger_kind.is_some() { "ledger" }
+            else if cause.is::<tokio::task::JoinError>() { "task_join" }
+            else { "internal" };
+        tracing::warn!(path_category, error_kind, ?io_kind, ?json_kind, ?ledger_kind,
+            "candle storage request unavailable");
+    }
     let mut body = json!({"status":if refusal.is_some() {"rejected"} else {"unavailable"},"reason":reason,"partial":false});
     if let Some(b) = batch {
         let partial = !b.items.is_empty() || !b.restored.is_empty();
@@ -412,9 +425,9 @@ async fn list_handler(
     UrlPath(m): UrlPath<String>,
     Query(page): Query<Page>,
 ) -> ApiResult {
-    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(error)?;
+    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(|e| error(e, "candle_trash/list"))?;
     let all: Vec<_> = records(&s.data_root)
-        .map_err(error)?
+        .map_err(|e| error(e, "candle_trash/list"))?
         .into_iter()
         .filter(|r| r.market == m.as_str() && r.state != "restored" && r.state != "deleted")
         .collect();
@@ -427,11 +440,11 @@ async fn delete_handler(
     UrlPath(m): UrlPath<String>,
     Json(body): Json<Codes>,
 ) -> ApiResult {
-    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(error)?;
+    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(|e| error(e, "candle_trash/delete"))?;
     let r = tokio::task::spawn_blocking(move || trash(&s.data_root, m, &body.codes))
         .await
-        .map_err(|e| error(e.into()))?
-        .map_err(error)?;
+        .map_err(|e| error(e.into(), "candle_trash/delete"))?
+        .map_err(|e| error(e, "candle_trash/delete"))?;
     Ok(Json(
         json!({"status":"ok","partial":false,"items":r.iter().map(projected).collect::<Vec<_>>()}),
     ))
@@ -441,9 +454,9 @@ async fn restore_handler(
     UrlPath(m): UrlPath<String>,
     Json(body): Json<Codes>,
 ) -> ApiResult {
-    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(error)?;
+    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(|e| error(e, "candle_trash/restore"))?;
     let restored = tokio::task::spawn_blocking(move || restore_batch(&s.data_root, m, &body.codes))
-        .await.map_err(|e| error(e.into()))?.map_err(error)?;
+        .await.map_err(|e| error(e.into(), "candle_trash/restore"))?.map_err(|e| error(e, "candle_trash/restore"))?;
     Ok(Json(json!({"status":"ok","partial":false,"restored":restored})))
 }
 fn restore_batch(root: &str, m: Market, codes: &[String]) -> Result<Vec<String>> {
@@ -468,7 +481,7 @@ async fn saved_handler(
     UrlPath(m): UrlPath<String>,
     Query(page): Query<Page>,
 ) -> ApiResult {
-    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(error)?;
+    let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(|e| error(e, "candle_data/list"))?;
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
         let (rows, observed_at) = saved_rows(&s.data_root, m)?;
         let hidden = hidden_symbols(&s.data_root, m)?;
@@ -482,7 +495,7 @@ async fn saved_handler(
                     "delete_reason":match collected { Some(true)=>Some("수집 대상 종목"),None=>Some("수집 대상 확인 불가"),_=>None }})
             }).collect();
         Ok(json!({"total":visible.len(),"items":items,"data_observed_at":observed_at}))
-    }).await.map_err(|e| error(e.into()))?.map_err(error)?;
+    }).await.map_err(|e| error(e.into(), "candle_data/list"))?.map_err(|e| error(e, "candle_data/list"))?;
     Ok(Json(result))
 }
 
@@ -622,6 +635,33 @@ pub(crate) fn recover_started(root: &str) -> Result<()> {
 mod tests {
     use super::*;
     use targets::Admission;
+
+    #[test]
+    fn live2_f1_internal_error_logs_categories_without_raw_data() {
+        let root = std::env::temp_dir().join(format!("trash-log-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let log_path = root.join("warning.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || log.try_clone().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let cause = std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                "private-path/user-content-secret");
+            let (status, Json(body)) = error(anyhow::Error::new(cause).context("private-context"), "candle_data/list");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body, json!({"status":"unavailable","reason":"storage_unavailable","partial":false}));
+            assert_eq!(error(invalid("invalid_symbol"), "candle_trash/delete").0, StatusCode::BAD_REQUEST);
+        });
+        let output = std::fs::read_to_string(&log_path).unwrap();
+        assert!(output.contains("WARN") && output.contains("candle_data/list"));
+        assert!(output.contains("error_kind=\"io\"") && output.contains("PermissionDenied"));
+        assert!(!output.contains("private-") && !output.contains("candle_trash/delete"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn live2_saved_files_remain_visible_under_ledger_budget_contention() {
         let root = std::env::temp_dir().join(format!("live2-saved-{}", crate::candle_wal::tx_id()));
@@ -743,7 +783,7 @@ mod tests {
         std::fs::create_dir_all(directory(root)).unwrap();
         std::fs::write(path(root, Market::Us, "MSFT").unwrap(), "{").unwrap();
         let codes = vec!["AAPL".into(), "MSFT".into(), "NVDA".into()];
-        let (status, Json(body)) = error(trash(root, Market::Us, &codes).unwrap_err());
+        let (status, Json(body)) = error(trash(root, Market::Us, &codes).unwrap_err(), "candle_trash/delete");
         assert_eq!(status, StatusCode::MULTI_STATUS);
         assert_eq!(body["items"][0]["symbol"], "AAPL");
         assert_eq!(body["failed"]["reason"], "storage_unavailable");
@@ -752,13 +792,13 @@ mod tests {
         let mut expired = load(root, Market::Us, "AAPL").unwrap().unwrap();
         expired.symbol = "MSFT".into(); expired.expires_at = Utc::now() - Duration::days(1);
         save(root, &expired).unwrap();
-        let (status, Json(body)) = error(restore_batch(root, Market::Us, &codes).unwrap_err());
+        let (status, Json(body)) = error(restore_batch(root, Market::Us, &codes).unwrap_err(), "candle_trash/restore");
         assert_eq!(status, StatusCode::MULTI_STATUS);
         assert_eq!(body["restored"], json!(["AAPL"]));
         assert_eq!(body["failed"]["reason"], "restore_expired");
         assert_eq!(body["failed"]["http_status"], 409);
         assert_eq!(body["pending"], json!(["NVDA"]));
-        assert_eq!(error(restore_batch(root, Market::Us, &["../bad".into()]).unwrap_err()).0, StatusCode::BAD_REQUEST);
+        assert_eq!(error(restore_batch(root, Market::Us, &["../bad".into()]).unwrap_err(), "candle_trash/restore").0, StatusCode::BAD_REQUEST);
         std::fs::remove_dir_all(root).unwrap();
     }
 
