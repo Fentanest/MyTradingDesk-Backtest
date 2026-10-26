@@ -483,6 +483,10 @@ body {
   font-weight: 700;
 }
 
+.ds-backtest-desktop-run-feedback {
+  min-width: 0;
+}
+
 .ds-backtest-alert {
   display: flex;
   gap: var(--ds-space-sm);
@@ -823,6 +827,10 @@ body {
 }
 
 @media (max-width: 900px) {
+  .ds-backtest-desktop-run-feedback {
+    display: none;
+  }
+
   .ds-backtester-main:has(.ds-backtest-mobile-run-bar) {
     margin-bottom: calc(var(--backtest-run-bar-height, 202px) + var(--ds-space-md));
   }

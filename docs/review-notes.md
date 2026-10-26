@@ -1,3 +1,10 @@
+## 2026-10-26 Codx — LIVE2-FIX-B-UI-F2 (구현 근거, Opus 정식 검수 대기)
+
+- R1 재현: 합성 실패 뒤 결과 열 오류 카드 top=-80.08px, 데스크톱 실행 버튼 근처 피드백 0건(1440×900, 양 테마). 기존 모바일 `isRunning/result/error` 문구를 공유하는 상태 영역을 실행 버튼 위에 추가했다. 새 상태·effect 없이 `role=status`, 긴 문구 툴팁, 수동 상세 보기를 제공한다.
+- 상세 보기는 기존 `focusBacktestAnchor`의 `behavior:auto`와 `focus({preventScroll:true})`를 재사용한다. 완료·실패 시 새 자동 이동을 추가하지 않아 사용자 스크롤을 빼앗지 않는다. 데스크톱 표시는 900px 이하에서 숨기며 모바일은 같은 문구 원천을 사용한다.
+- 최종 tsc·단위 43건·양 테마 실패/완료 브라우저 4건 통과. 유효 전후 캡처 20장과 입력·로그 해시 불일치 0건을 확인했다. 보존 커밋은 index.lock 읽기 전용 파일시스템 오류(exit 128)로 생성되지 않았다.
+- 요구사항·원문 위치·합성 입력·전후 캡처·검사 영수증·시행착오·커밋 시도 결과는 `.sol-logs/LIVE2-FIX-B-UI-F2/REPORT.md`에 기록한다. 사용자 지정 Sol 배정·기존 Jev Sol 0.82 기록을 재사용하며 정식 검수·통합·배포 판정은 아니다.
+
 ## 2026-10-26 Codx — LIVE2-FIX-B-UI-F1 (구현 근거, Opus 정식 검수 대기)
 
 - R1: 휴지통 `expires_at`을 `statusTimestamp`로 표시한다. 수기 TSX 13개 파일의 시각 필드 목록·원문 직접 출력 grep 결과 0건은 `.sol-logs/LIVE2-FIX-B-UI-F1/same-type-sweep.log`와 `temporal-field-inventory.log`에 있다. 날짜만 표시하는 저장 데이터 범위와 기존 체결 시각 포맷은 유지한다.

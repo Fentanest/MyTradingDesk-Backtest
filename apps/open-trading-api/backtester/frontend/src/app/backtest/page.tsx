@@ -11,6 +11,9 @@
  * The trade anchor is always materialized (including zero-result states), and
  * the empty result offers a direct settings CTA. A conditional trade anchor was
  * rejected because the persistent sidebar otherwise pointed at dead DOM.
+ * LIVE2-FIX-B-UI-F2 shares run feedback beside the desktop button and mobile
+ * card. Completion never takes the user's scroll/focus; details use the existing
+ * immediate anchor action only when requested.
  */
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -986,21 +989,21 @@ export default function BacktestPage() {
   const mobileSelectionLabel = importedYaml
     ? "커스텀 YAML"
     : selectedStrategy?.name || "전략 선택 필요";
-  const mobileResultLabel = result
+  const resultActionLabel = result
     ? "결과 보기"
     : error
       ? "오류 보기"
       : "결과 없음";
-  const mobileStatusCopy = isRunning
+  const runStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
     : result
-      ? `${strategyText(result.strategy_name)} · 수익률 ${formatPercent(result.net_profit_percent)}${
+      ? `마지막 실행 완료 · ${strategyText(result.strategy_name)} · 수익률 ${formatPercent(result.net_profit_percent)}${
           result.data_warnings && result.data_warnings.length > 0
             ? " · ⚠ 신뢰 불가"
             : ""
         }`
       : error
-        ? "마지막 실행 오류를 확인할 수 있습니다."
+        ? `마지막 실행 오류: ${error}`
         : "설정 후 바로 백테스트를 실행할 수 있습니다.";
 
   const scrollToSection = useCallback((target: HTMLDivElement | null) => {
@@ -1491,6 +1494,27 @@ export default function BacktestPage() {
               ) : null}
             </div>
             <p className="ds-hint">훈련·검증 구간을 나누어 기록합니다. 같은 기준값으로 거래 순서를 재추출합니다. 주문 수량은 설정한 봉 거래량 비율을 넘지 않습니다.</p>
+          </div>
+
+          <div
+            data-testid="backtest-desktop-run-feedback"
+            className="ds-row ds-backtest-desktop-run-feedback"
+          >
+            <p
+              role="status"
+              title={runStatusCopy}
+              className={cn("ds-caption ds-backtest-grow ds-backtest-min-width ds-backtest-truncate", error && !isRunning && "ds-backtest-danger-text")}
+            >
+              {runStatusCopy}
+            </p>
+            <button
+              type="button"
+              disabled={isRunning || (!result && !error)}
+              onClick={() => focusBacktestAnchor("backtest-results")}
+              className="ds-btn ds-btn--secondary ds-btn--sm"
+            >
+              {resultActionLabel}
+            </button>
           </div>
 
           {/* 실행 버튼 */}
@@ -2014,7 +2038,7 @@ export default function BacktestPage() {
               {mobileSelectionLabel}
             </p>
             <p className="ds-data-sm">
-              종목 {selectedStocks.length}개 · {mobileStatusCopy}
+              종목 {selectedStocks.length}개 · {runStatusCopy}
             </p>
           </div>
           <button
@@ -2052,7 +2076,7 @@ export default function BacktestPage() {
             disabled={!result && !error}
             className="ds-btn ds-btn--secondary ds-btn--sm"
           >
-            {mobileResultLabel}
+            {resultActionLabel}
           </button>
         </div>
       </div>
