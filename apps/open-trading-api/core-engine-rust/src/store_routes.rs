@@ -447,7 +447,8 @@ fn call_guard_left_value(max_calls: u32, calls_left: i64) -> Value {
 
 #[derive(serde::Deserialize)]
 pub(crate) struct UsBackfillStartQuery {
-    /// 받을 주기(콤마). 비면 일봉 계열 전부(D,W,M,Y).
+    /// 받을 주기(콤마). D/W/M/Y와 period_for_timeframe 별칭, 분봉 허용.
+    /// 비면 일봉 계열 전부(D,W,M,Y).
     periods: Option<String>,
     /// 1m 시드 깊이(거래일). 0/미지정이면 분봉을 건드리지 않는다 —
     /// 1m 1년은 15,750콜(4.8시간)이라 실수로 도는 일이 없어야 한다.
@@ -456,6 +457,19 @@ pub(crate) struct UsBackfillStartQuery {
     max_calls: Option<u32>,
     /// 완료 체크포인트를 무시하고 다시 받는다.
     force: Option<bool>,
+}
+
+fn us_backfill_periods(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .filter_map(|tok| {
+            let t = tok.trim();
+            if let Some(n) = candle_store::minute_ncnt(t) {
+                Some(format!("{n}m"))
+            } else {
+                candle_store::period_for_timeframe(t).map(str::to_string)
+            }
+        })
+        .collect()
 }
 
 /// POST /api/us-candles/backfill/start — 미장 유니버스 히스토리 백필.
@@ -471,19 +485,7 @@ pub(crate) async fn us_candle_backfill_start(
         ..Default::default()
     };
     if let Some(raw) = query.periods.as_deref() {
-        let parsed: Vec<String> = raw
-            .split(',')
-            .filter_map(|tok| {
-                let t = tok.trim();
-                if let Some(n) = candle_store::minute_ncnt(t) {
-                    Some(format!("{n}m"))
-                } else if us_candle_store::DAILY_PERIODS.contains(&t.to_uppercase().as_str()) {
-                    Some(t.to_uppercase())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let parsed = us_backfill_periods(raw);
         if !parsed.is_empty() {
             opts.periods = parsed;
         }
@@ -1918,6 +1920,14 @@ mod tests {
     use super::*;
 
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn live2_f1_us_backfill_accepts_timeframe_aliases_and_preserves_minutes() {
+        assert_eq!(us_backfill_periods(" 1d,weekly,1mo,yearly,1m,15M,invalid "),
+            vec!["D", "W", "M", "Y", "1m", "15m"]);
+        assert_eq!(us_backfill_periods("D,w,M,y"), vec!["D", "W", "M", "Y"]);
+        assert!(us_backfill_periods(" ,invalid").is_empty());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn calperf_rs_replay_does_not_hold_async_workers() {

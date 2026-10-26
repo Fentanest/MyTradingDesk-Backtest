@@ -666,11 +666,15 @@ fn unavailable_evidence(reason: &str, validation: &str) -> Value {
 }
 
 fn charge_evidence_file(path: &Path, evidence_bytes: &mut u64) -> bool {
+    charge_evidence_file_with_cap(path, evidence_bytes, EVIDENCE_FILE_CAP)
+}
+
+fn charge_evidence_file_with_cap(path: &Path, evidence_bytes: &mut u64, cap: u64) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return true;
     };
     let len = metadata.len();
-    if len > EVIDENCE_FILE_CAP || evidence_bytes.saturating_add(len) > EVIDENCE_TOTAL_CAP {
+    if len > cap || evidence_bytes.saturating_add(len) > EVIDENCE_TOTAL_CAP {
         return false;
     }
     *evidence_bytes += len;
@@ -1359,7 +1363,6 @@ pub(crate) struct ExpectedCoordinateCache {
     boot_nonce: String,
     snapshot_sequence: AtomicU64,
     build: Arc<tokio::sync::Mutex<()>>,
-    notify: tokio::sync::Notify,
     #[cfg(test)]
     retry_fixtures: Mutex<BTreeMap<String, RetryDescriptor>>,
 }
@@ -1378,7 +1381,6 @@ impl Default for ExpectedCoordinateCache {
             boot_nonce,
             snapshot_sequence: AtomicU64::new(0),
             build: Arc::new(tokio::sync::Mutex::new(())),
-            notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             retry_fixtures: Mutex::new(BTreeMap::new()),
         }
@@ -1411,15 +1413,16 @@ fn build_block(
     };
     let mut evidence_bytes = 0u64;
     if deep
-        && !charge_evidence_file(
+        && !charge_evidence_file_with_cap(
             &Path::new(root).join("shared/market-calendar/market-ledger.json"),
             &mut evidence_bytes,
+            crate::calendar_contract::MAX_MARKET_BYTES,
         )
     {
         return Err(Failure("too_large", "evidence_too_large"));
     }
     let calendar = if deep {
-        crate::data_integrity_ledger::load_market_calendar(root).ok()
+        crate::data_integrity_ledger::cached_market_calendar(root).ok()
     } else {
         None
     };
@@ -1431,7 +1434,7 @@ fn build_block(
                 root,
                 &member,
                 view.as_ref(),
-                calendar.as_ref(),
+                calendar.as_deref(),
                 &mut evidence_bytes,
             )
         } else {
@@ -1556,17 +1559,15 @@ impl ExpectedCoordinateCache {
         if let Some(block) = self.find(&scope, None, true) {
             return Ok(block);
         }
-        let notified = self.notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let Ok(permit) = self.build.clone().try_lock_owned() else {
-            return match tokio::time::timeout(crate::ingestion_observability::PROJECTION_TIMEOUT, notified).await {
-                Ok(_) => self
-                    .find(&scope, None, true)
-                    .ok_or(Failure("unavailable", "projection_busy")),
-                Err(_) => Err(Failure("unavailable", "projection_busy")),
-            };
-        };
+        // Another scope's completed build cannot satisfy this request. Queue
+        // behind it, recheck our own scope, then build under the same bound.
+        let deadline = tokio::time::Instant::now() + crate::ingestion_observability::PROJECTION_TIMEOUT;
+        let permit = tokio::time::timeout_at(deadline, self.build.clone().lock_owned())
+            .await
+            .map_err(|_| Failure("unavailable", "projection_busy"))?;
+        if let Some(block) = self.find(&scope, None, true) {
+            return Ok(block);
+        }
         let this = self.clone();
         let boot_nonce = self.boot_nonce.clone();
         let snapshot_sequence = self.snapshot_sequence.fetch_add(1, Ordering::Relaxed);
@@ -1583,10 +1584,9 @@ impl ExpectedCoordinateCache {
                     }
                 }
             }
-            this.notify.notify_waiters();
             result
         });
-        match tokio::time::timeout(crate::ingestion_observability::PROJECTION_TIMEOUT, task).await {
+        match tokio::time::timeout_at(deadline, task).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Failure("unavailable", "projection_unavailable")),
             Err(_) => Err(Failure("unavailable", "projection_timeout")),
@@ -2210,6 +2210,61 @@ mod tests {
             .unwrap()
             .projection_digest = digest;
         n7s9_2g_write(payload, &format::encode(&envelope).unwrap());
+    }
+
+    fn live2_projection_fixture() -> (std::path::PathBuf, Arc<crate::series_ledger_store::StoreHandle>) {
+        let root = std::env::temp_dir().join(format!("live2-projection-{}", crate::candle_wal::tx_id()));
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let manifest = json!([
+            {"venue":"krx","code":"005930","period":"D","key":"krx:005930:D"},
+            {"venue":"krx","code":"000020","period":"D","key":"krx:000020:D"}
+        ]).to_string();
+        let hash = sha(manifest.as_bytes());
+        let dir = root.join("candle-store/update-campaigns");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{hash}.json")), manifest).unwrap();
+        std::fs::write(root.join("candle-store/_update.json"), json!({
+            "campaign_id":"live2", "target_date":"2026-10-23", "frozen_work_ref":hash,
+            "denominator":{"coordinates_count":2,"coordinates_hash":hash}, "coordinates":{}
+        }).to_string()).unwrap();
+        (root, owner)
+    }
+
+    #[test]
+    fn live2_calendar_uses_calendar_contract_cap() {
+        let (root, owner) = live2_projection_fixture();
+        let path = root.join("shared/market-calendar/market-ledger.json");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.resize(14_398_535, b' '); // Real ledger size; still valid JSON.
+        std::fs::write(&path, bytes).unwrap();
+        let query = Query::parse(Some("owner=kr_incremental&symbol=005930")).unwrap();
+        let block = build_block(root.to_str().unwrap(), owner.clone(), &query, "test", 1).unwrap();
+        assert_eq!(block.rows.len(), 1);
+        let row: Value = serde_json::from_str(&block.rows[0].json).unwrap();
+        assert_eq!(row["identity"]["symbol"], "005930");
+        assert_eq!(row["evidence"]["coverage_complete"], false);
+        // Individual evidence limits and the calendar's own limit still apply.
+        assert!(!charge_evidence_file(&path, &mut 0));
+        File::create(&path).unwrap().set_len(crate::calendar_contract::MAX_MARKET_BYTES + 1).unwrap();
+        assert_eq!(build_block(root.to_str().unwrap(), owner, &query, "test", 2).err().unwrap().1, "evidence_too_large");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn live2_waiting_scope_builds_after_another_scope_releases() {
+        let (root, owner) = live2_projection_fixture();
+        let cache = Arc::new(ExpectedCoordinateCache::default());
+        let held = cache.build.clone().lock_owned().await;
+        let q1 = Query::parse(Some("owner=kr_incremental&symbol=005930")).unwrap();
+        let q2 = Query::parse(Some("owner=kr_incremental&symbol=000020")).unwrap();
+        let (first, second, _) = tokio::join!(biased;
+            cache.ensure(root.to_string_lossy().into_owned(), owner.clone(), q1.clone()),
+            cache.ensure(root.to_string_lossy().into_owned(), owner, q2.clone()),
+            async { drop(held); }
+        );
+        assert_eq!(first.unwrap().scope, q1.scope());
+        assert_eq!(second.unwrap().scope, q2.scope());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

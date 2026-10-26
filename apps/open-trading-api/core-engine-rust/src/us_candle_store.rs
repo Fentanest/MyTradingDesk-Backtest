@@ -839,9 +839,8 @@ pub fn read_for_timeframe(
         }
         return crate::candle_store::aggregate_minute_bars(&base, ncnt);
     }
-    let up = timeframe.trim().to_ascii_uppercase();
-    if DAILY_PERIODS.contains(&up.as_str()) {
-        return read_range(data_root, &up, symbol, from_ts, to_ts);
+    if let Some(period) = crate::candle_store::period_for_timeframe(timeframe) {
+        return read_range(data_root, period, symbol, from_ts, to_ts);
     }
     vec![]
 }
@@ -906,11 +905,7 @@ pub fn backing_period(data_root: &str, symbol: &str, timeframe: &str) -> Option<
         }
         return Some("1m".to_string());
     }
-    let up = timeframe.trim().to_ascii_uppercase();
-    if DAILY_PERIODS.contains(&up.as_str()) {
-        return Some(up);
-    }
-    None
+    crate::candle_store::period_for_timeframe(timeframe).map(str::to_string)
 }
 
 /// [`coverage`] 의 타임프레임 판 — [`backing_period`] 가 정한 실제 파일을 본다.
@@ -7024,6 +7019,26 @@ mod tests {
             assert_eq!(normalize_symbol(bad), None, "{bad}");
         }
         assert_eq!(normalize_symbol(&"A".repeat(17)), None);
+    }
+
+    #[test]
+    fn live2_period_aliases_read_the_same_native_files() {
+        let root = tmp_root("live2-period-aliases");
+        for (alias, period) in [("1d", "D"), ("1w", "W"), ("1mo", "M"), ("1y", "Y")] {
+            let path = csv_path(&root, period, "AAPL");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "1792713600,10,12,9,11,100\n").unwrap();
+            assert_eq!(backing_period(&root, "AAPL", alias).as_deref(), Some(period));
+            let native = read_for_timeframe(&root, "AAPL", period, None, None);
+            let aliased = read_for_timeframe(&root, "AAPL", alias, None, None);
+            assert_eq!(native.len(), 1);
+            assert_eq!(aliased.len(), native.len());
+            assert_eq!(aliased[0].ts, native[0].ts);
+            assert_eq!(aliased[0].close, native[0].close);
+        }
+        assert!(backing_period(&root, "AAPL", "2d").is_none());
+        assert!(read_for_timeframe(&root, "AAPL", "2d", None, None).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
