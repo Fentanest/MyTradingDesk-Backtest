@@ -670,13 +670,19 @@ mod tests {
         std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
         std::fs::write(&csv, "1792713600,10,12,9,11,100\n").unwrap();
         let root_str = root.to_str().unwrap();
-        let ledger = root.join("candle-ingestion/series-date-ledger.json");
-        std::fs::write(&ledger, json!({"series":[{
+        let ledger = serde_json::from_value(json!({
+            "schema_version":1,"reconciled_at":"2026-10-23T00:00:00Z",
+            "window_start":"20261023","window_end":"20261023","scan_complete":true,
+            "stats":{"files_discovered":1,"series_scanned":1,"bytes_read":0,"entries_written":0,
+                "limits":{"max_series":1,"max_bytes":1024,"max_entries":1,"max_wall_seconds":30}},
+            "series":[{
             "asset":"equity_us","market":"us","venue":"regular","symbol":"AAPL","timeframe":"D",
+            "store_ref":"candle-store/us/D/AAPL.csv","dates":[],
             "eligibility":{"listing_start_date":null,"listing_start_proof":"fixture",
                 "listing_end_date":null,"listing_end_proof":"fixture","eligibility_start_date":"20261023",
                 "eligibility_start_proof":"fixture","eligibility_end_date":null,"eligibility_end_proof":"fixture"}
-        }]}).to_string()).unwrap();
+        }]})).unwrap();
+        crate::series_ledger_store::test_materialize_physical(&root, &ledger);
         assert!(inventory(root_str, Market::Us).is_ok());
         let _occupied = owner.metadata.reserve(owner.metadata.remaining()).unwrap();
         assert!(inventory(root_str, Market::Us).is_err()); // retirement still fails closed

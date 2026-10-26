@@ -1,24 +1,29 @@
+## 2026-10-26 Codx — LIVE2-FIX-B-DATA-F2 구현 근거
+
+- `candle_trash`의 저장 목록 경합 시험이 원장 파일을 직접 작성해 고정 소유자 27개 계약에 위반됐다. 기존 `series_ledger_store::test_materialize_physical`에 합성 논리 원장을 넘겨 소유자 내부에서 fixture를 작성하도록 바꿨다. 소유자 목록·디렉터리 예외·제품 경로는 변경하지 않았다.
+- 경합 전 inventory 성공, 원장 메타데이터 예산 소진 후 inventory 실패, 저장 목록의 AAPL·파일 범위 노출 단언을 유지한다. 지정 검사·입력 해시 영수증·LIVE2 두 묶음의 시험 경계 확인 근거는 `.sol-logs/LIVE2-FIX-B-DATA-F2/REPORT.md`에 남긴다. Opus 5.5 서브에이전트 정식 검수는 별도다.
+
 ## 2026-10-26 Codx — LIVE2-FIX-B-DATA-F1 구현 근거
 
 - Opus 검수 N1에 따라 `candle_trash::error`에서 Refusal을 제외한 내부 오류만 경고한다. I/O 종류·JSON 분류·원장 오류 종류·task join 여부와 고정 API 경로 범주만 기록하며 오류 Display/Debug 원문은 사용하지 않는다. 기존 503·부분 성공·거부 응답 생성은 유지한다.
 - 같은 유형 후보인 미장 backfill은 대소문자 D/W/M/Y를 이미 받았으나 `1d`·`weekly`·`1mo` 등의 별칭은 누락했다. 저장소의 해당 endpoint 참조와 `BackfillOptions` 계약에서 충돌을 찾지 못해 공용 별칭 함수를 사용했다. 기존 분봉 우선 파싱·빈 결과 기본값·minute_days opt-in은 유지한다.
 - 국소 검사·입력 해시 영수증·계약 확인 범위와 미확인은 `.sol-logs/LIVE2-FIX-B-DATA-F1/REPORT.md`에 남긴다. Sol 구현 근거이며 Opus 5.5 서브에이전트 정식 검수는 별도다.
 
-## 2026-10-26 Codx — LIVE2-FIX-B-UI-F3 (구현 근거, Opus 정식 검수 대기)
+## 2026-10-26 Codx — LIVE2-FIX-B-UI-F3 (구현 근거, Opus 정식 검수 통과)
 
 - F2-1: 실제 실패 줄 computed color가 공용 `.ds-caption`에 밀리는 것을 재현했다. 앱 범위 선택자와 danger/ink 혼합색, 보이는 경고 기호를 적용했다. 캔버스 대비 밝음 5.33:1·어두움 7.64:1. 복원한 엔진 배지도 작은 글자 대비 5.40:1·8.28:1을 확보한다.
 - 같은 유형 훑기: 수기 TSX 13개·앱 CSS·공용 primitives 원문과 조건부 클래스 목록을 대조했다. 단축 속성을 펼친 실제 computed style 비교로 실패색, 상태 배지, 행 정렬, 실행 버튼 굵기, 요약 격자, 거래 토글 테두리, 모바일 상태 줄 숨김·실행 카드·작업 버튼 간격·상단 여백의 10개 그룹을 수정했다. 공용 원본과 generated 사본은 변경하지 않았다. 최종 백테스트·수집 대상·캔들 관리의 해당 앱 선택자에서 적용 순서 차이 0건. 다른 두 화면의 데이터 응답은 합성 503이며 정상 데이터 전체 기능 검증으로 확대하지 않는다.
 - F2-2: 실제 실패 콜백→공통 문구→데스크톱 JSX 렌더를 유지하며 status 본문만 단언한다. title을 보존한 본문 변경·삭제 변이 2건 모두 지정 AssertionError를 검출했다. 최종 tsc·단위 43건·브라우저 4건·변이 검증 2건 통과, 입력 해시 영수증을 보존했다.
 - 상세 원문·10개 그룹 표·양 테마 실측·캡처·실패 이력·커밋 결과는 `.sol-logs/LIVE2-FIX-B-UI-F3/REPORT.md`. Jev 배정 표는 쓰기 제한으로 미기록이며 사용자 지정 Sol 배정을 적용했다. Jev 1차 대조 R1 supported 0.88, 보충 R2 0.51·R3 0.48로 두 항목은 0.80 기준 미달·미확인이다. 정식 검수·Claude 감사·통합·배포 판정은 별도다.
 
-## 2026-10-26 Codx — LIVE2-FIX-B-UI-F2 (구현 근거, Opus 정식 검수 대기)
+## 2026-10-26 Codx — LIVE2-FIX-B-UI-F2 (구현 근거, Opus 정식 검수 통과)
 
 - R1 재현: 합성 실패 뒤 결과 열 오류 카드 top=-80.08px, 데스크톱 실행 버튼 근처 피드백 0건(1440×900, 양 테마). 기존 모바일 `isRunning/result/error` 문구를 공유하는 상태 영역을 실행 버튼 위에 추가했다. 새 상태·effect 없이 `role=status`, 긴 문구 툴팁, 수동 상세 보기를 제공한다.
 - 상세 보기는 기존 `focusBacktestAnchor`의 `behavior:auto`와 `focus({preventScroll:true})`를 재사용한다. 완료·실패 시 새 자동 이동을 추가하지 않아 사용자 스크롤을 빼앗지 않는다. 데스크톱 표시는 900px 이하에서 숨기며 모바일은 같은 문구 원천을 사용한다.
 - 최종 tsc·단위 43건·양 테마 실패/완료 브라우저 4건 통과. 유효 전후 캡처 20장과 입력·로그 해시 불일치 0건을 확인했다. 보존 커밋은 index.lock 읽기 전용 파일시스템 오류(exit 128)로 생성되지 않았다.
 - 요구사항·원문 위치·합성 입력·전후 캡처·검사 영수증·시행착오·커밋 시도 결과는 `.sol-logs/LIVE2-FIX-B-UI-F2/REPORT.md`에 기록한다. 사용자 지정 Sol 배정·기존 Jev Sol 0.82 기록을 재사용하며 정식 검수·통합·배포 판정은 아니다.
 
-## 2026-10-26 Codx — LIVE2-FIX-B-UI-F1 (구현 근거, Opus 정식 검수 대기)
+## 2026-10-26 Codx — LIVE2-FIX-B-UI-F1 (구현 근거, Opus 정식 검수 통과)
 
 - R1: 휴지통 `expires_at`을 `statusTimestamp`로 표시한다. 수기 TSX 13개 파일의 시각 필드 목록·원문 직접 출력 grep 결과 0건은 `.sol-logs/LIVE2-FIX-B-UI-F1/same-type-sweep.log`와 `temporal-field-inventory.log`에 있다. 날짜만 표시하는 저장 데이터 범위와 기존 체결 시각 포맷은 유지한다.
 - R2–R4: 앱 CSS 국소 덮어쓰기로 「분석」 대비 밝음 2.66→6.53:1, 어두움 3.03→5.68:1. 저장 전략 선택 뒤 업로드 완료 표시 0건. 모바일 padding-bottom 224→16px, 실행 카드 높이 202.84px·main 여백 218.84px, 전략 선택칸 하단 552.83px < 카드 상단 563.16px이고 좌표 hit-test 성공(양 테마).
