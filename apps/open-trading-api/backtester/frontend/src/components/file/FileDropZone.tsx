@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Upload, FileText, AlertCircle, Check } from "@/generated/frontend-shared/ui/icons";
 import { cn } from "@/lib/utils";
 import { validateFile } from "@/lib/api";
@@ -9,12 +9,16 @@ import type { ValidationResult } from "@/types";
 
 interface FileDropZoneProps {
   onFileSelect: (file: File, content: string) => void;
+  onImportReset: () => void;
+  isImportActive: boolean;
   onValidationResult?: (result: ValidationResult) => void;
   className?: string;
 }
 
 export function FileDropZone({
   onFileSelect,
+  onImportReset,
+  isImportActive,
   onValidationResult,
   className,
 }: FileDropZoneProps) {
@@ -22,9 +26,15 @@ export function FileDropZone({
   const [isValidating, setIsValidating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const validationSequence = useRef(0);
 
   const handleFile = useCallback(
     async (file: File) => {
+      const sequence = ++validationSequence.current;
+      // A replacement owns the input immediately, including read/validation failure.
+      onImportReset();
+      setSelectedFile(null);
+      setIsValidating(false);
       // 확장자 검증
       if (!file.name.match(/\.(yaml|yml|kis\.yaml)$/i)) {
         setError("전략 파일(.yaml, .yml)만 선택할 수 있습니다.");
@@ -41,6 +51,7 @@ export function FileDropZone({
 
         // 서버 검증
         const result = await validateFile(file);
+        if (sequence !== validationSequence.current) return;
         onValidationResult?.(result);
 
         if (result.success && result.data.valid) {
@@ -50,12 +61,13 @@ export function FileDropZone({
           setError(result.data.errors?.map(reason => userMessage(reason, fallback)).join(" · ") || fallback);
         }
       } catch (e) {
+        if (sequence !== validationSequence.current) return;
         setError(userMessage(e, "전략 파일을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요."));
       } finally {
-        setIsValidating(false);
+        if (sequence === validationSequence.current) setIsValidating(false);
       }
     },
-    [onFileSelect, onValidationResult],
+    [onFileSelect, onImportReset, onValidationResult],
   );
 
   const handleDrop = useCallback(
@@ -84,6 +96,8 @@ export function FileDropZone({
   const handleInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
+      // Allow retrying the same file after a failed read or validation request.
+      e.target.value = "";
       if (file) {
         handleFile(file);
       }
@@ -130,7 +144,7 @@ export function FileDropZone({
             <p className="ds-prose-sm ds-backtest-danger-text">{error}</p>
             <p className="ds-caption">다시 시도해 주세요.</p>
           </>
-        ) : selectedFile ? (
+        ) : selectedFile && isImportActive ? (
           <>
             <div className="ds-backtest-drop-icon is-success">
               <Check className="ds-icon ds-icon--lg" />

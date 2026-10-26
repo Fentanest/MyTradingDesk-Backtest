@@ -3,6 +3,7 @@
  */
 
 import { apiGet } from "./client";
+import { strategyText } from "../display";
 import type {
   StrategyListResponse,
   StrategyDetailResponse,
@@ -50,8 +51,8 @@ function normalizeParamMap(
 function normalizeStrategy(strategy: BackendStrategy): Strategy {
   return {
     id: strategy.id || "",
-    name: strategy.name || strategy.id || "",
-    description: strategy.description || "",
+    name: strategyText(strategy.name || strategy.id || ""),
+    description: strategyText(strategy.description || ""),
     category: strategy.category || "uncategorized",
     params: normalizeParamMap(strategy.params),
   };
@@ -84,8 +85,8 @@ export async function getStrategy(id: string): Promise<StrategyDetailResponse> {
   const strategy = (response.strategy || {}) as Record<string, unknown>;
   const detail: StrategyDetail = {
     id: String(strategy.id || id),
-    name: String(metadata.name || strategy.id || id),
-    description: String(metadata.description || ""),
+    name: strategyText(String(metadata.name || strategy.id || id)),
+    description: strategyText(String(metadata.description || "")),
     category: String(strategy.category || "uncategorized"),
     params: normalizeParamMap(strategy.params as BackendStrategy["params"]),
     indicators: Array.isArray(strategy.indicators)
@@ -128,7 +129,7 @@ export async function getStrategyYaml(id: string): Promise<{ success: boolean; d
     success: response.success !== false,
     data: {
       id: response.data?.id || id,
-      name: response.data?.name || id,
+      name: strategyText(response.data?.name || id),
       yaml: response.data?.yaml || "",
     },
   };

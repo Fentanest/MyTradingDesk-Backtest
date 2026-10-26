@@ -206,13 +206,18 @@ body {
   text-decoration: none;
 }
 
+.ds-backtester-sidebar .ds-sidebar-group {
+  color: var(--ds-ink-muted);
+}
+
 .ds-primary-icon,
 .ds-primary-value {
   color: var(--ds-primary);
 }
 
-.ds-backtest-status-success {
-  color: var(--ds-success);
+/* 앱 변형은 뒤에 로드되는 공용 프리미티브보다 구체적으로 지정한다. */
+.ds-backtester-shell .ds-backtest-status-success {
+  color: color-mix(in srgb, var(--ds-success) 60%, var(--ds-ink));
   background: color-mix(in srgb, var(--ds-success) 10%, var(--ds-surface));
   border-color: transparent;
 }
@@ -363,6 +368,18 @@ body {
   gap: var(--ds-space-xxs);
   text-align: center;
   pointer-events: none;
+  min-width: 0;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.ds-backtest-wide-field {
+  grid-column: 1 / -1;
+}
+
+.ds-backtester-shell .ds-input::placeholder {
+  color: var(--ds-ink-muted);
+  opacity: 1;
 }
 
 .ds-backtest-drop-icon {
@@ -377,9 +394,13 @@ body {
   background: var(--ds-primary-soft);
 }
 
-.ds-backtest-drop-icon.is-error,
-.ds-backtest-danger-text {
+.ds-backtest-drop-icon.is-error {
   color: var(--ds-danger);
+}
+
+/* 작은 실패 문구도 밝음/어두움 배경에서 AA 대비를 확보한다. */
+.ds-backtester-shell .ds-backtest-danger-text {
+  color: color-mix(in srgb, var(--ds-danger) 75%, var(--ds-ink));
 }
 
 .ds-backtest-drop-icon.is-success,
@@ -425,7 +446,7 @@ body {
   gap: var(--ds-space-sm);
 }
 
-.ds-backtest-align-start {
+.ds-backtester-shell .ds-backtest-align-start {
   align-items: flex-start;
 }
 
@@ -461,10 +482,14 @@ body {
   gap: var(--ds-space-xs);
 }
 
-.ds-backtest-run-button {
+.ds-backtester-shell .ds-backtest-run-button {
   width: 100%;
   min-height: 48px;
   font-weight: 700;
+}
+
+.ds-backtest-desktop-run-feedback {
+  min-width: 0;
 }
 
 .ds-backtest-alert {
@@ -535,7 +560,7 @@ body {
   }
 }
 
-.ds-backtest-summary-grid {
+.ds-backtester-shell .ds-backtest-summary-grid {
   gap: var(--ds-space-sm);
 }
 
@@ -614,7 +639,7 @@ body {
   margin-top: var(--ds-space-xxs);
 }
 
-.ds-backtest-trades-toggle {
+.ds-backtester-shell .ds-backtest-trades-toggle {
   width: 100%;
   border: 0;
   background: transparent;
@@ -807,6 +832,13 @@ body {
 }
 
 @media (max-width: 900px) {
+  .ds-backtester-shell .ds-backtest-desktop-run-feedback {
+    display: none;
+  }
+
+  .ds-backtester-main:has(.ds-backtest-mobile-run-bar) {
+    margin-bottom: calc(var(--backtest-run-bar-height, 202px) + var(--ds-space-md));
+  }
   .ds-sidebar.ds-backtester-sidebar {
     display: none;
   }
@@ -830,7 +862,7 @@ body {
     overflow: visible;
   }
 
-  .ds-backtest-mobile-run-bar {
+  .ds-backtester-shell .ds-backtest-mobile-run-bar {
     position: fixed;
     inset: auto var(--ds-space-md) calc(var(--ds-mobile-nav-h) + var(--ds-space-md) + env(safe-area-inset-bottom));
     z-index: 40;
@@ -840,7 +872,7 @@ body {
     backdrop-filter: blur(12px);
   }
 
-  .ds-backtest-mobile-actions {
+  .ds-backtester-shell .ds-backtest-mobile-actions {
     margin-top: var(--ds-space-xs);
     gap: var(--ds-space-xs);
   }
@@ -848,7 +880,7 @@ body {
 }
 
 @media (max-width: 600px) {
-  .ds-backtester-topbar {
+  .ds-backtester-shell .ds-backtester-topbar {
     padding: 0 var(--ds-space-sm);
   }
 
@@ -858,7 +890,6 @@ body {
 
   .ds-backtest-workbench {
     padding: var(--ds-space-md);
-    padding-bottom: 224px;
   }
 
   .ds-backtest-page-head {
@@ -871,7 +902,7 @@ body {
     text-align: left;
   }
 
-  .ds-backtest-summary-grid,
+  .ds-backtester-shell .ds-backtest-summary-grid,
   .ds-backtest-metrics-grid,
   .ds-backtest-page-head .ds-grid-2 {
     grid-template-columns: 1fr;
