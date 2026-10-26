@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 from calendar import monthrange
 from dataclasses import dataclass
@@ -23,6 +24,8 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from kis_backtest.models.market_data import Bar, IndexBar
+
+logger = logging.getLogger(__name__)
 
 DAILY_TIMEFRAMES = {"D", "W", "M", "Y"}
 KST = ZoneInfo("Asia/Seoul")
@@ -47,9 +50,10 @@ class CandleStoreError(RuntimeError):
 class CandleStoreFinalityError(CandleStoreError):
     """An observation is pending, or requires reimport evidence; never a store miss."""
 
-    def __init__(self, timeframe: str, day: date, verdict: bool | None) -> None:
-        self.code = "KRX_FINALITY_PENDING" if verdict is False else "KRX_REIMPORT_REQUIRED"
-        super().__init__(f"{self.code}: KRX {timeframe} {day}")
+    def __init__(self, symbol: str, day: date, verdict: bool | None, *, proof_error: bool = False) -> None:
+        self.code = ("KRX_PROOF_UNAVAILABLE" if proof_error else
+                     "KRX_FINALITY_PENDING" if verdict is False else "KRX_REIMPORT_REQUIRED")
+        super().__init__(f"{self.code}: {symbol}: {day}")
 
 
 @dataclass(frozen=True)
@@ -299,7 +303,7 @@ class HistoricalCandleStore:
                 # final row, or let the ordinary four-day coverage slack hide it.
                 verdict = self._krx_final(columns, path, proofs)
                 if verdict is not True:
-                    raise CandleStoreFinalityError(timeframe, wall.date(), verdict)
+                    raise CandleStoreFinalityError(symbol, wall.date(), verdict)
             bars.append(
                 Bar(
                     time=wall,
@@ -346,7 +350,7 @@ class HistoricalCandleStore:
             if proof_id not in proofs:
                 payload = (self.row_proofs / f"{proof_id}.json").read_bytes()
                 if hashlib.sha256(payload).hexdigest() != proof_id:
-                    return None
+                    raise ValueError("proof_hash_mismatch")
                 proofs[proof_id] = json.loads(payload)
             proof = proofs[proof_id]
             content = hashlib.sha256(",".join(columns[:8]).encode()).hexdigest()
@@ -354,14 +358,16 @@ class HistoricalCandleStore:
                     or proof.get("source") != "kis" or proof.get("price_basis") != columns[7]
                     or content not in proof.get("row_content_hashes", [])
                     or hashlib.sha256((content + proof_id).encode()).hexdigest() != columns[9]):
-                return None
+                raise ValueError("proof_row_binding_mismatch")
             verdicts = proof.get("krx_finality")
             if verdicts is None:
                 return None
             verdict = verdicts.get(content)
             return verdict if type(verdict) is bool else None
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("KRX proof unavailable: symbol=%s date=%s proof=%s cause=%s: %s",
+                           path.stem, day, columns[8], type(exc).__name__, exc)
+            raise CandleStoreFinalityError(path.stem, day, None, proof_error=True) from exc
 
     @staticmethod
     def _wall_zone(market: str, timeframe: str) -> ZoneInfo:

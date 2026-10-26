@@ -1,3 +1,11 @@
+## 2026-10-27 Codx — BT-KR-CLOSE-F3 시정·전 이력 재적재 결정
+
+- F2 Opus 재검수(27196cab)는 통과, N1~N3 비차단 시정이다. N1은 오류 생성과 공용 표 변환에서 문맥이 소실됐으므로 LEAN·Rust와 legacy parquet 거부까지 종목·첫 거부 날짜를 보존한다. 내부 문자열을 그대로 노출하지 않고 검증된 문맥만 공용 템플릿에 넣는다.
+- N2는 참조한 proof 파일의 I/O·해시·decode/binding 실패를 증명 없는 옛 행과 구분해 `KRX_PROOF_UNAVAILABLE` 및 원인 로그로 남긴다. N3는 LS 경계 등 모든 skip 판단 후 이전 행 삭제와 버킷 색인을 함께 갱신한다. 같은 버킷의 연속 두 재라벨 panic 반례를 추가했다.
+- **아래 F2 suffix 계획은 후속 사용자 결정으로 대체**됐다. 2026-10-27: 종목별 전 이력을 한투로 교체하는 기존 U10을 사용하며 신규 suffix 경로는 기각한다. W/M/Y는 기존 U30 범위와 보존 가드 내에서만 재수신한다. 현재 형성 tail·공급 미지원은 원본 유지/보류하며 조건 완화를 하지 않는다.
+- 보존 스캔의 U10 지원 KRX D 4,357좌표(9/14 이후 후보4,308 포함) 전 이력 기본 추정464,298호출. W/M/Y 재수신은 별도 추정이며 B6의 합성 병합 성능을 실제 apply I/O ETA로 쓰지 않는다. 계획 정본: `/home/better0101/projects/mytradingdesk-backtest-wt/bt-live3-data/.sol-logs/BT-KR-CLOSE-F3/REIMPORT-PLAN.md`.
+- F3는 구현자 국소 검사·준비만 수행한다. 실제 proof mount, trial의 두 엔진 거부→해제, I/O/복구 리허설, 현재 대상/달력은 실행자 확인 사항이다. Opus 정식 검수·Claude 감사·배포·재적재 실행을 대신하지 않는다.
+
 <a id="bt-kr-close-f2-evidence"></a>
 ## 2026-10-27 Codx — BT-KR-CLOSE-F2 확정 계약·보존 근거
 

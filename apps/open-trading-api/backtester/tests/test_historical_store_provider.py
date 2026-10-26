@@ -193,7 +193,7 @@ async def test_v2_us_minute_keeps_the_true_epoch_and_et_label(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_path: Path) -> None:
+async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_path: Path, caplog) -> None:
     import hashlib
     import re
     import yaml
@@ -242,7 +242,7 @@ async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_pat
     write_verdict(False)
     with pytest.raises(CandleStoreFinalityError, match="KRX_FINALITY_PENDING") as pending:
         await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
-    assert "다음 거래일 20:10 확정 대기" in user_error(candle_store_guidance(pending.value, "005930", "일봉"), "preflight")[1]
+    assert "005930: 2026-10-23 봉은 다음 거래일 20:10 확정 대기" in user_error(candle_store_guidance(pending.value, "005930", "일봉"), "preflight")[1]
     # Service uses this exact reader; a later wall clock cannot promote the proof.
     from lean_backend.service import LeanBacktestService
     from types import SimpleNamespace
@@ -251,13 +251,27 @@ async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_pat
     write_verdict(True)
     bars = await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
     assert len(bars) == 1 and bars[0].close == 100
+    columns = (data_root / coordinate).read_text().strip().split(",")
+    proof_path = proof_root / f"{columns[8]}.json"
+    saved = proof_path.read_bytes()
+    for corrupt in (False, True):
+        if corrupt:
+            proof_path.write_bytes(b"broken proof")
+        else:
+            proof_path.unlink()
+        with pytest.raises(CandleStoreFinalityError, match="KRX_PROOF_UNAVAILABLE") as unavailable:
+            await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
+        message = user_error(candle_store_guidance(unavailable.value, "005930", "일봉"), "job")[1]
+        assert "005930: 2026-10-23 봉은" in message and "운영자에게 증명 저장소" in message
+    assert "FileNotFoundError" in caplog.text and "proof_hash_mismatch" in caplog.text
+    proof_path.write_bytes(saved)
     write_verdict(None)
     assert store._krx_final((data_root / coordinate).read_text().strip().split(","), data_root / coordinate, {}) is None, "old KIS proof is not post-9/14 finality"
     # Old protected/unknown post-aftermarket rows need the explicit reimport.
     _write(data_root, "krx/D/005930.csv", [f"{ts},100,101,99,100,1000"])
     with pytest.raises(CandleStoreFinalityError, match="KRX_REIMPORT_REQUIRED") as reimport:
         await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
-    assert "재적재 전이라 이 기간은 확정 근거가 없습니다" in user_error(candle_store_guidance(reimport.value, "005930", "일봉"), "preflight")[1]
+    assert "005930: 2026-10-23 봉은 재적재 전이라 이 기간은 확정 근거가 없습니다" in user_error(candle_store_guidance(reimport.value, "005930", "일봉"), "preflight")[1]
 
 
 @pytest.mark.parametrize("period,old,crossing", [
@@ -273,4 +287,6 @@ def test_krx_f2_archived_buckets_do_not_require_calendar_or_kis_proofs(tmp_path,
         ts = int(datetime.combine(day, datetime.min.time(), UTC).timestamp())
         return f"{ts},100,101,99,100,1000,kis,adjusted,{'a'*64},{'b'*64}".split(",")
     assert store._krx_final(columns(old), path, {}) is True
-    assert store._krx_final(columns(crossing), path, {}) is None
+    from lean_backend.historical_store import CandleStoreFinalityError
+    with pytest.raises(CandleStoreFinalityError, match="KRX_PROOF_UNAVAILABLE"):
+        store._krx_final(columns(crossing), path, {})

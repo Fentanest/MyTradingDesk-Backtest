@@ -1523,6 +1523,7 @@ fn merged_rows(
     let mut has_legacy_rows = map.values().any(|r| r.source != "kis");
     for mut row in new {
         normalize(&mut row, period)?;
+        let mut replaced_ts = None;
         if krx_finality::applies(&c, period) && row.source == "kis" {
             let prior_ts = if period == "D" {
                 map.get(&row.candle.ts).filter(|prev| prev.source == "kis").map(|prev| prev.candle.ts)
@@ -1543,7 +1544,7 @@ fn merged_rows(
                 {
                     continue;
                 }
-                if prior_ts != row.candle.ts { map.remove(&prior_ts); }
+                if prior_ts != row.candle.ts { replaced_ts = Some(prior_ts); }
             }
         }
         if transition {
@@ -1620,6 +1621,11 @@ fn merged_rows(
             if prev.source == "kis" && row.source == "ls" && prev.price_basis != row.price_basis {
                 bail!("basis_mismatch: LS recovery basis differs");
             }
+        }
+        // Mutate the row and its bucket index only after every skip guard.
+        if let Some(prior_ts) = replaced_ts {
+            map.remove(&prior_ts);
+            kis_buckets.remove(&bucket(prior_ts)?);
         }
         if row.source == "kis" && krx_finality::applies(&c, period) && period != "D" {
             kis_buckets.insert(bucket(row.candle.ts)?, row.candle.ts);
@@ -2088,6 +2094,25 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].candle.close, 110.);
         assert_eq!(rows[0].source, "kis");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f3_skipped_period_relabels_preserve_bucket_and_index() {
+        let root = root("f3-period-skip");
+        let path = Path::new(&root).join("candle-store/krx/W/005930.csv");
+        // Two different KIS labels below a later LS boundary used to remove
+        // the old row, skip insertion, then panic through the stale index.
+        let old = proof_rows(&root, &path, "kis", &[candle(DAY - 7*86400, 100.)]);
+        let legacy = proof_rows(&root, &path, "ls", &[candle(DAY, 100.)]);
+        create_parent(&path).unwrap();
+        let original = old[0].encode() + &legacy[0].encode();
+        fs::write(&path, &original).unwrap();
+        let incoming = proof_rows(&root, &path, "kis", &[
+            candle(DAY - 6*86400, 100.), candle(DAY - 5*86400, 100.)]);
+        let merged = merged_rows(&root, &path, incoming, "W", MergeMode::KisAfterLegacy).unwrap();
+        assert_eq!(merged, [old[0].clone(), legacy[0].clone()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
         fs::remove_dir_all(root).unwrap();
     }
 

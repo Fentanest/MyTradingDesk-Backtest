@@ -461,9 +461,12 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
             );
         };
         if !req.is_us() && venue == "krx" && matches!(candle_interval, CandleInterval::Daily)
-            && candles.iter().any(|c| !crate::candle_wal::krx_finality::archived("D", c.ts).unwrap_or(false))
         {
-            anyhow::bail!("KRX_REIMPORT_REQUIRED: {symbol} legacy parquet has no post-aftermarket finality evidence");
+            if let Some(first) = candles.iter().filter(|c|
+                !crate::candle_wal::krx_finality::archived("D", c.ts).unwrap_or(false)).min_by_key(|c| c.ts) {
+                return Err(crate::candle_wal::krx_finality::BacktestFinalityError::new(
+                    "KRX_REIMPORT_REQUIRED", symbol, first.ts).into());
+            }
         }
         let candles = filter_request_session(candles, req, candle_interval);
         if candles.is_empty() {
@@ -852,8 +855,24 @@ mod tests {
             std::fs::write(proof_path, bytes).unwrap(); std::fs::write(&path, row.encode()).unwrap();
             let loader = ProvenHistoricalLoader::capture(data_root, &req).unwrap();
             let result = loader.domestic(data_root, "krx", "005930", "1d");
-            if let Some(code) = expected { assert!(result.unwrap_err().starts_with(code)); }
+            if let Some(code) = expected {
+                let reason = result.unwrap_err();
+                assert_eq!(reason, format!("{code} 005930: 2026-10-23"));
+                let (_, message) = crate::backtest_api::user_error(&reason, crate::backtest_api::ErrorPath::Job);
+                assert!(message.contains("005930: 2026-10-23 봉은"));
+            }
             else { assert_eq!(result.unwrap()[0].close, 100.); }
+        }
+        // Referenced proof storage failure differs from an old proof with no verdict.
+        let proof_path = crate::candle_provenance::path(data_root, &row.proof_id);
+        for corrupt in [false, true] {
+            if corrupt { std::fs::write(&proof_path, b"broken proof").unwrap(); }
+            else { std::fs::remove_file(&proof_path).unwrap(); }
+            let error = ProvenHistoricalLoader::capture(data_root, &req).unwrap()
+                .domestic(data_root, "krx", "005930", "1d").unwrap_err();
+            assert_eq!(error, "KRX_PROOF_UNAVAILABLE: 005930: 2026-10-23");
+            let (_, message) = crate::backtest_api::user_error(&error, crate::backtest_api::ErrorPath::Preflight);
+            assert!(message.contains("운영자에게 증명 저장소"));
         }
         // The request's older window does not inherit refusal from a later row.
         let old = Row::legacy(Candle::new(daily_ts("2015-01-02") - 9*3600, 100., 101., 99., 100., 1000.));

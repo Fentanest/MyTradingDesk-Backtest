@@ -19,14 +19,22 @@ pub(crate) fn archived(period: &str, ts: i64) -> Result<bool> {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum BacktestFinalityError { Pending, ReimportRequired }
+pub(crate) struct BacktestFinalityError {
+    code: &'static str,
+    symbol: String,
+    day: String,
+}
 
+impl BacktestFinalityError {
+    pub(crate) fn new(code: &'static str, symbol: &str, ts: i64) -> Self {
+        let day = DateTime::from_timestamp(crate::candle_store::normalize_daily_ts(ts), 0)
+            .map(|d| d.date_naive().to_string()).unwrap_or_default();
+        Self { code, symbol: symbol.into(), day }
+    }
+}
 impl std::fmt::Display for BacktestFinalityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Pending => "KRX_FINALITY_PENDING: KRX observation is provisional",
-            Self::ReimportRequired => "KRX_REIMPORT_REQUIRED: KRX finality evidence unavailable",
-        })
+        write!(f, "{}: {}: {}", self.code, self.symbol, self.day)
     }
 }
 impl std::error::Error for BacktestFinalityError {}
@@ -36,26 +44,36 @@ impl std::error::Error for BacktestFinalityError {}
 pub(crate) fn require_backtest_final(
     root: &str, coordinate: &str, period: &str, rows: &[Row],
 ) -> std::result::Result<(), BacktestFinalityError> {
-    use BacktestFinalityError::{Pending, ReimportRequired};
+    let symbol = coordinate.rsplit('/').next().unwrap_or("").trim_end_matches(".csv");
     let mut proofs = BTreeMap::<String, crate::candle_provenance::Proof>::new();
     for row in rows {
         if archived(period, row.candle.ts).unwrap_or(false) { continue; }
+        let refusal = |code| BacktestFinalityError::new(code, symbol, row.candle.ts);
+        let proof_error = |cause: &str| {
+            tracing::warn!(coordinate, ts = row.candle.ts, proof_id = %row.proof_id, cause,
+                "KRX proof unavailable");
+            refusal("KRX_PROOF_UNAVAILABLE")
+        };
         if row.source != "kis" || !crate::candle_csv::is_hash(&row.proof_id) {
-            return Err(ReimportRequired);
+            return Err(refusal("KRX_REIMPORT_REQUIRED"));
         }
         if !proofs.contains_key(&row.proof_id) {
-            let bytes = fs::read(crate::candle_provenance::path(root, &row.proof_id)).map_err(|_| ReimportRequired)?;
-            if crate::candle_csv::sha(&bytes) != row.proof_id { return Err(ReimportRequired); }
-            proofs.insert(row.proof_id.clone(), serde_json::from_slice(&bytes).map_err(|_| ReimportRequired)?);
+            let bytes = fs::read(crate::candle_provenance::path(root, &row.proof_id))
+                .map_err(|e| proof_error(&format!("proof_read_failed: {e}")))?;
+            if crate::candle_csv::sha(&bytes) != row.proof_id { return Err(proof_error("proof_hash_mismatch")); }
+            proofs.insert(row.proof_id.clone(), serde_json::from_slice(&bytes)
+                .map_err(|e| proof_error(&format!("proof_decode_failed: {e}")))?);
         }
         let proof = &proofs[&row.proof_id];
         let content = row.content_hash();
         if proof.coordinate != coordinate || proof.source != "kis" || proof.price_basis != row.price_basis
             || !proof.row_content_hashes.contains(&content)
             || row.row_hash != crate::candle_csv::sha(format!("{content}{}", row.proof_id).as_bytes())
-        { return Err(ReimportRequired); }
+        { return Err(proof_error("proof_row_binding_mismatch")); }
         match proof.krx_finality.as_ref().and_then(|v| v.get(&content)) {
-            Some(true) => {}, Some(false) => return Err(Pending), None => return Err(ReimportRequired),
+            Some(true) => {},
+            Some(false) => return Err(refusal("KRX_FINALITY_PENDING")),
+            None => return Err(refusal("KRX_REIMPORT_REQUIRED")),
         }
     }
     Ok(())

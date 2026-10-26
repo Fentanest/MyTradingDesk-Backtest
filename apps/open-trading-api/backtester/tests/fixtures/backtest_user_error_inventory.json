@@ -4614,18 +4614,54 @@
    "source": "LEAN historical_store.CandleStoreFinalityError / Rust data_loader",
    "form": "finality refusal",
    "path": "preflight",
-   "reason": "KRX_FINALITY_PENDING: KRX D 2026-10-23",
+   "reason": "KRX_FINALITY_PENDING: 005930: 2026-10-23",
    "error_code": "KRX_FINALITY_PENDING",
-   "message": "다음 거래일 20:10 확정 대기 중입니다. 마지막 거래일 봉은 다음 거래일 20:10 이후 한투 정정 응답을 확인해야 확정됩니다. 종료일을 앞당기거나 이후 다시 실행해 주세요. 정규장 가격 증거와 어긋나면 확정이 계속 보류됩니다."
+   "message": "005930: 2026-10-23 봉은 다음 거래일 20:10 확정 대기 중입니다. 마지막 거래일 봉은 다음 거래일 20:10 이후 한투 정정 응답을 확인해야 확정됩니다. 종료일을 앞당기거나 이후 다시 실행해 주세요. 정규장 가격 증거와 어긋나면 확정이 계속 보류됩니다."
   },
   {
    "id": "BT-KR-CLOSE-F2-KRX_REIMPORT_REQUIRED",
    "source": "LEAN historical_store.CandleStoreFinalityError / Rust data_loader",
    "form": "finality refusal",
    "path": "preflight",
-   "reason": "KRX_REIMPORT_REQUIRED: KRX D 2026-10-23",
+   "reason": "KRX_REIMPORT_REQUIRED: 005930: 2026-10-23",
    "error_code": "KRX_REIMPORT_REQUIRED",
-   "message": "재적재 전이라 이 기간은 확정 근거가 없습니다. 운영자의 재적재가 완료될 때까지 해당 기간의 국장 백테스트를 실행할 수 없습니다. 완료 후에는 자동으로 사용할 수 있습니다."
+   "message": "005930: 2026-10-23 봉은 재적재 전이라 이 기간은 확정 근거가 없습니다. 운영자의 재적재가 완료될 때까지 해당 기간의 국장 백테스트를 실행할 수 없습니다. 완료 후에는 자동으로 사용할 수 있습니다."
+  },
+  {
+   "id": "BT-KR-CLOSE-F3-job-KRX_FINALITY_PENDING",
+   "source": "LEAN / Rust finality",
+   "form": "finality refusal",
+   "path": "job",
+   "reason": "KRX_FINALITY_PENDING: 005930: 2026-10-23",
+   "error_code": "KRX_FINALITY_PENDING",
+   "message": "백테스트 실행 중 실패했습니다. 005930: 2026-10-23 봉은 다음 거래일 20:10 확정 대기 중입니다. 마지막 거래일 봉은 다음 거래일 20:10 이후 한투 정정 응답을 확인해야 확정됩니다. 종료일을 앞당기거나 이후 다시 실행해 주세요. 정규장 가격 증거와 어긋나면 확정이 계속 보류됩니다."
+  },
+  {
+   "id": "BT-KR-CLOSE-F3-job-KRX_REIMPORT_REQUIRED",
+   "source": "LEAN / Rust finality",
+   "form": "finality refusal",
+   "path": "job",
+   "reason": "KRX_REIMPORT_REQUIRED: 005930: 2026-10-23",
+   "error_code": "KRX_REIMPORT_REQUIRED",
+   "message": "백테스트 실행 중 실패했습니다. 005930: 2026-10-23 봉은 재적재 전이라 이 기간은 확정 근거가 없습니다. 운영자의 재적재가 완료될 때까지 해당 기간의 국장 백테스트를 실행할 수 없습니다. 완료 후에는 자동으로 사용할 수 있습니다."
+  },
+  {
+   "id": "BT-KR-CLOSE-F3-job-KRX_PROOF_UNAVAILABLE",
+   "source": "LEAN / Rust finality",
+   "form": "finality refusal",
+   "path": "job",
+   "reason": "KRX_PROOF_UNAVAILABLE: 005930: 2026-10-23",
+   "error_code": "KRX_PROOF_UNAVAILABLE",
+   "message": "백테스트 실행 중 실패했습니다. 005930: 2026-10-23 봉은 확정 증명을 읽거나 검증할 수 없어 사용할 수 없습니다. 운영자에게 증명 저장소의 마운트, 권한과 파일 무결성 점검을 요청해 주세요."
+  },
+  {
+   "id": "BT-KR-CLOSE-F3-malformed-context",
+   "source": "LEAN / Rust finality",
+   "form": "internal trace rejected",
+   "path": "preflight",
+   "reason": "KRX_PROOF_UNAVAILABLE: /app/data/005930.csv: 2026-10-23",
+   "error_code": "KRX_PROOF_UNAVAILABLE",
+   "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요."
   }
  ]
 }
