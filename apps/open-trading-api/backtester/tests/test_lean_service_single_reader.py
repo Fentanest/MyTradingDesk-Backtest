@@ -52,7 +52,7 @@ async def test_krx_intraday_missing_store_range_is_not_backfilled(tmp_path, capl
         )
     assert "equity_kr:krx:005930:1m" in str(error.value.__cause__)
 
-    assert "보충 수집을 요청했습니다" in str(error.value)
+    assert "현재 처리 상태를 확인하지 못했습니다" in str(error.value)
     assert "equity_kr:krx:005930:1m" in caplog.text
 
 

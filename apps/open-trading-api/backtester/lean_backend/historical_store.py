@@ -52,6 +52,8 @@ class CandleStoreRangeError(CandleStoreError):
     request_id: str | None = None
     # 코어 입구 판정이 결손 요청을 만들지 않은 사유(수집 대상 아님·휴지통·확인 불가).
     not_collected: str | None = None
+    ingestion_state: str | None = None
+    ingestion_error_class: str | None = None
 
     def __str__(self) -> str:
         request = f"; backfill={self.request_id}" if self.request_id else ""
@@ -325,6 +327,8 @@ class HistoricalCandleStore:
         end = datetime.combine(end_date, end_clock, zone)
         request_id: str | None = None
         not_collected: str | None = None
+        ingestion_state: str | None = None
+        ingestion_error_class: str | None = None
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -352,6 +356,10 @@ class HistoricalCandleStore:
             request = payload.get("request") if isinstance(payload, dict) else None
             if isinstance(request, dict):
                 request_id = str(request.get("idempotency_key") or "") or None
+            ingestion = payload.get("ingestion") if isinstance(payload, dict) else None
+            if isinstance(ingestion, dict):
+                ingestion_state = str(ingestion.get("state") or "") or None
+                ingestion_error_class = str(ingestion.get("error_class") or "") or None
         except (httpx.HTTPError, ValueError, TypeError):
             # The read still fails closed. Queue observability is best-effort only
             # when the control service itself is unavailable; no alternate data
@@ -366,4 +374,6 @@ class HistoricalCandleStore:
             end_date=end_date,
             request_id=request_id,
             not_collected=not_collected,
+            ingestion_state=ingestion_state,
+            ingestion_error_class=ingestion_error_class,
         )

@@ -2819,11 +2819,37 @@ pub async fn store_miss_handler(
         state.candle_ingestion.as_ref(),
     )
     .map(|request| {
+        // Registration is idempotent: a retained failed request is not a new
+        // runnable job. Report the current provider's exact request, without
+        // restarting it or exposing provider messages to the consumer UI.
+        let key = IngestionKey {
+            asset: request.key.asset.as_str().to_string(),
+            market: request.key.market.clone(),
+            symbol: request.key.symbol.clone(),
+            timeframe: normalize_timeframe(&request.key.timeframe),
+        };
+        let provider = provider_for(&key).ok();
+        let ledger = state.candle_ingestion.ledger.lock().unwrap();
+        let ingestion = ledger.requests.iter().find(|item| {
+            item.key == key && !is_retired(item)
+                && Some(item.source.as_str()) == provider
+                && item.request_source == "consumer_store_miss"
+        }).map(|item| json!({
+            "request_id": item.request_id,
+            "state": item.state,
+            "error_class": item.error.as_ref().map(|error| {
+                // Older persisted failures used the generic ingestion_failed.
+                if error.message.contains("basis_mismatch") { "basis_mismatch" }
+                else { error.error_class.as_str() }
+            }),
+            "resumable": item.error.as_ref().map(|error| error.resumable),
+        }));
         (
             StatusCode::ACCEPTED,
             Json(json!({
                 "status": "requested",
                 "request": request,
+                "ingestion": ingestion,
             })),
         )
     })
@@ -6772,6 +6798,35 @@ mod tests {
         assert_eq!(body["status"], "not_collected");
         assert_eq!(body["reason"], "수집 대상 확인 불가", "대상 파일이 없으면 모름 — 허용이 아니다");
         assert!(state.candle_ingestion.snapshot().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn store_miss_reports_retained_failure_without_restarting_or_dispatching() {
+        let (root, service) = service("store-miss-state");
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
+        let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
+        let miss = || serde_json::from_value(json!({
+            "key": {"asset": "equity_kr", "market": "krx", "symbol": "005930", "timeframe": "1d"},
+            "required_start_ts": 1769904000i64, "required_end_ts": 1792713600i64,
+        })).unwrap();
+        let (_, Json(first)) = store_miss_handler(State(state.clone()), Json(miss())).await.unwrap();
+        assert_eq!(first["ingestion"]["state"], "new");
+        let id = first["ingestion"]["request_id"].as_str().unwrap().to_string();
+        assert!(!state.candle_ingestion.wake_pending());
+        assert_eq!(first["request"]["idempotency_key"], "equity_kr:krx:005930:D");
+        state.candle_ingestion.start(&ControlScope { request_id: Some(id.clone()), ..ControlScope::default() }).unwrap();
+        state.candle_ingestion.dispatch_next().unwrap().unwrap();
+        state.candle_ingestion.fail(&id, "fetch_or_write", "ingestion_failed",
+            "basis_mismatch: scale mismatch — 한투 재적재(U10) 필요", false).unwrap();
+        let before = state.candle_ingestion.snapshot();
+        let (_, Json(again)) = store_miss_handler(State(state.clone()), Json(miss())).await.unwrap();
+        assert_eq!(again["ingestion"]["request_id"], id);
+        assert_eq!(again["ingestion"]["state"], "failed");
+        assert_eq!(again["ingestion"]["error_class"], "basis_mismatch");
+        assert_eq!(again["ingestion"]["resumable"], false);
+        assert!(again["ingestion"].get("message").is_none());
+        assert_eq!(state.candle_ingestion.snapshot(), before);
         let _ = std::fs::remove_dir_all(root);
     }
 

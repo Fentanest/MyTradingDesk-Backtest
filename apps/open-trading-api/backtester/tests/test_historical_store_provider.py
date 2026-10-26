@@ -147,6 +147,42 @@ def _v2(line: str) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("state", "error_class", "expected"), [
+    ("failed", "basis_mismatch", "가격 기준 차이로 중단"),
+    ("failed", "ingestion_failed", "기존 보충 수집이 실패"),
+    ("new", None, "요청이 대기 중"),
+    ("running", None, "수집이 진행 중"),
+    ("paused", None, "일시정지 상태"),
+    ("completed", None, "요청 기간의 저장 데이터가 부족"),
+])
+async def test_store_miss_guidance_uses_persisted_request_state(tmp_path, state, error_class, expected):
+    from lean_backend.service import candle_store_guidance
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(202, json={
+            "status": "requested",
+            "request": {"idempotency_key": "equity_kr:krx:005930:D"},
+            "ingestion": {"request_id": "ing-existing", "state": state,
+                          "error_class": error_class, "resumable": False},
+        })
+
+    store = HistoricalCandleStore(tmp_path, "http://core.test", transport=httpx.MockTransport(handler))
+    with pytest.raises(CandleStoreRangeError) as raised:
+        await store.fetch_equity(market="krx", symbol="005930", timeframe="D",
+                                 start_date=date(2026, 9, 1), end_date=date(2026, 10, 23))
+    message = candle_store_guidance(raised.value, "005930", "국내 주식 일봉")
+    assert expected in message
+    assert "보충 수집을 요청했습니다" not in message
+    assert len(calls) == 1
+    assert calls[0].url.path == "/internal/candles/ingestion/store-misses"
+    if state == "failed":
+        assert "자동으로 재수집되지 않습니다" in message
+
+
+@pytest.mark.asyncio
 async def test_v2_us_minute_keeps_the_true_epoch_and_et_label(tmp_path):
     ts = int(datetime(2024, 7, 1, 13, 30, tzinfo=UTC).timestamp())
     _write(tmp_path, "us/1m/AAPL.csv", [_v2(f"{ts},100,101,99,100,10")])
