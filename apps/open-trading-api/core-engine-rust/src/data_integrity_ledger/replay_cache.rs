@@ -146,25 +146,69 @@ pub(crate) fn pause_next_record(
 }
 
 #[cfg(test)]
-struct ReplayDelay {
-    duration: std::time::Duration,
+struct ReplayHold {
     started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 #[cfg(test)]
-static REPLAY_DELAY: LazyLock<Mutex<HashMap<String, ReplayDelay>>> =
+static REPLAY_HOLD: LazyLock<Mutex<HashMap<String, ReplayHold>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Releases a replay held by [`hold_next_replay`].
 #[cfg(test)]
-pub(crate) fn delay_next_replay(
-    data_root: &str,
-    duration: std::time::Duration,
-    started: std::sync::mpsc::Sender<()>,
-) {
-    REPLAY_DELAY
-        .lock()
-        .unwrap()
-        .insert(data_root.to_owned(), ReplayDelay { duration, started });
+pub(crate) struct HeldReplay {
+    release: std::sync::mpsc::Sender<()>,
+    stop_watchdog: std::sync::mpsc::Sender<()>,
+    watchdog: std::thread::JoinHandle<bool>,
+}
+
+#[cfg(test)]
+impl HeldReplay {
+    /// Release the replay; `true` means the hang watchdog had already done so.
+    pub(crate) fn release(self) -> bool {
+        let _ = self.stop_watchdog.send(());
+        let fired = self.watchdog.join().unwrap();
+        let _ = self.release.send(());
+        fired
+    }
+}
+
+/// Hold the next cold replay of `data_root`, under its write lock, until the
+/// returned handle releases it. The first receiver reports that the replay is
+/// held. A 30 s watchdog releases it only so a regression fails instead of
+/// hanging; no pass decision depends on that duration.
+#[cfg(test)]
+pub(crate) fn hold_next_replay(data_root: &str) -> (std::sync::mpsc::Receiver<()>, HeldReplay) {
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let (stop_watchdog, stop_rx) = std::sync::mpsc::channel::<()>();
+    let watchdog_release = release.clone();
+    let watchdog = std::thread::spawn(move || {
+        let fired = matches!(
+            stop_rx.recv_timeout(std::time::Duration::from_secs(30)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        if fired {
+            let _ = watchdog_release.send(());
+        }
+        fired
+    });
+    REPLAY_HOLD.lock().unwrap().insert(
+        data_root.to_owned(),
+        ReplayHold {
+            started,
+            release: release_rx,
+        },
+    );
+    (
+        started_rx,
+        HeldReplay {
+            release,
+            stop_watchdog,
+            watchdog,
+        },
+    )
 }
 
 pub(crate) fn load(data_root: &str) -> Result<Arc<MarketCalendarLedger>> {
@@ -216,10 +260,9 @@ fn load_generation_sync(data_root: &str) -> Result<(Arc<MarketCalendarLedger>, u
         }
     }
     #[cfg(test)]
-    if let Some(ReplayDelay { duration, started }) = REPLAY_DELAY.lock().unwrap().remove(data_root)
-    {
+    if let Some(ReplayHold { started, release }) = REPLAY_HOLD.lock().unwrap().remove(data_root) {
         let _ = started.send(());
-        std::thread::sleep(duration);
+        let _ = release.recv();
     }
     for retry in 0..=MAX_REPLAY_RETRIES {
         let recording = Recording::start();
@@ -318,8 +361,7 @@ mod tests {
     async fn calperf_rs_direct_cache_loads_leave_a_worker_for_light_tasks() {
         let (root, _, _) = fixture();
         let name = root.to_string_lossy().into_owned();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        delay_next_replay(&name, std::time::Duration::from_millis(350), started_tx);
+        let (started_rx, held) = hold_next_replay(&name);
         let first_root = name.clone();
         let first = tokio::spawn(async move { generation(&first_root) });
         tokio::task::spawn_blocking(move || {
@@ -329,14 +371,16 @@ mod tests {
         .unwrap()
         .expect("cold replay started");
         let second_root = name.clone();
-        let started_at = std::time::Instant::now();
         let second = tokio::spawn(async move { load_market_calendar(&second_root) });
         tokio::task::yield_now().await;
+        // Both direct loads now block on the held replay. The light timer must
+        // complete while it is still held; how long it took is not judged.
+        let timer_started = std::time::Instant::now();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let timer_elapsed = timer_started.elapsed();
         assert!(
-            started_at.elapsed() < std::time::Duration::from_millis(200),
-            "light async timer stalled behind direct cache calls: {:?}",
-            started_at.elapsed()
+            !held.release(),
+            "light async timer ran only after the held replay was released ({timer_elapsed:?})"
         );
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();

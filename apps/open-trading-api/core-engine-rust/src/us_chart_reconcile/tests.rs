@@ -921,9 +921,24 @@ async fn uc3_dispatch_does_not_block_and_suppresses_in_flight_duplicates() {
         rows[5].volume = field_volume;
         api_rows(rows, true)
     };
-    let started = std::time::Instant::now();
-    dispatch(&state, obs(symbol, "D", Some(api(101.0, 1_000.0)), None));
-    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    // The mock withholds every response until the gate opens below, so the
+    // recollection cannot finish: dispatch must return anyway. Run it off the
+    // test thread so a blocking regression fails at the 30 s hang guard
+    // instead of hanging; how quickly it returned is not judged.
+    let dispatched = {
+        let state = state.clone();
+        let observation = obs(symbol, "D", Some(api(101.0, 1_000.0)), None);
+        tokio::task::spawn_blocking(move || dispatch(&state, observation))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), dispatched)
+        .await
+        .expect("dispatch waited for the gated recollection")
+        .unwrap();
+    assert_eq!(
+        gate.available_permits(),
+        0,
+        "returned while the response was still withheld"
+    );
     // 백그라운드 재수집 요청이 모의 coordinator 에 닿을 때까지 기다린다(응답은 막혀 있다).
     for _ in 0..200 {
         if !mock.seen.lock().unwrap().is_empty() {

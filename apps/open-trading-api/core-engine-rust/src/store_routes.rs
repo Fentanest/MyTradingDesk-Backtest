@@ -1946,12 +1946,8 @@ mod tests {
         std::fs::rename(&replacement, &ledger_path).unwrap();
         // The changed inode invalidates the warm cache. Delay its replay while
         // the write lock is held, then let both real handlers contend for it.
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        crate::data_integrity_ledger::replay_cache::delay_next_replay(
-            root.to_str().unwrap(),
-            Duration::from_millis(350),
-            started_tx,
-        );
+        let (started_rx, held) =
+            crate::data_integrity_ledger::replay_cache::hold_next_replay(root.to_str().unwrap());
         let history_state = state.clone();
         let history = tokio::spawn(async move {
             historical_candles_read(
@@ -1972,7 +1968,6 @@ mod tests {
             .unwrap()
             .expect("cold replay started");
         let chart_state = state.clone();
-        let started_at = Instant::now();
         let chart = tokio::spawn(async move {
             candles_read_legacy(
                 State(chart_state),
@@ -1990,11 +1985,14 @@ mod tests {
             .await
         });
         tokio::task::yield_now().await;
+        // Both handlers now wait on the held replay. The light timer must
+        // complete while it is still held; how long it took is not judged.
+        let timer_started = Instant::now();
         tokio::time::sleep(Duration::from_millis(20)).await;
+        let timer_elapsed = timer_started.elapsed();
         assert!(
-            started_at.elapsed() < Duration::from_millis(200),
-            "light async timer stalled behind replay: {:?}",
-            started_at.elapsed()
+            !held.release(),
+            "light async timer ran only after the held replay was released ({timer_elapsed:?})"
         );
         let _ = history.await.unwrap();
         let _ = chart.await.unwrap();

@@ -985,7 +985,7 @@ mod n14_e_batch_tests {
                 max_bars: 10,
                 max_body_bytes: 8192,
                 max_response_bytes: 8192,
-                timeout_ms: 500,
+                timeout_ms: 30_000, // deadline not under test (as WTS W-INTEG-FIX)
                 concurrency: 1,
             }),
         )
@@ -1111,7 +1111,9 @@ mod n14_e_batch_tests {
                 &["005930".into()],
                 "J",
                 chrono::Utc::now(),
-                Ok(policy(200, 100, 4096)),
+                // As in WTS W-INTEG-FIX, the deadline is not under test; the 30 s cap only
+                // stops a loaded host from turning a fast status into a timeout.
+                Ok(policy(200, 30_000, 4096)),
             )
             .await;
             assert!(result["005930"]
@@ -1124,7 +1126,40 @@ mod n14_e_batch_tests {
         }
     }
 
-    #[tokio::test]
+    /// Polls `fetch` on the paused current-thread clock (as WTS W-INTEG-FIX). The test
+    /// future stays runnable through `yield_now`, so the scheduler only parks
+    /// with a zero timeout: loopback I/O keeps progressing but tokio never
+    /// auto-advances the paused clock while a request is still in flight.
+    /// Virtual time moves only when `step` says so, after the handler counted
+    /// the request it is about to hold. The std-clock deadline is a hang
+    /// watchdog only; no assertion depends on it.
+    async fn drive_paused<F: std::future::Future>(
+        fetch: F,
+        seen: &AtomicUsize,
+        step: Duration,
+    ) -> F::Output {
+        tokio::pin!(fetch);
+        let watchdog = std::time::Instant::now() + Duration::from_secs(30);
+        let mut advanced_for = 0;
+        loop {
+            tokio::select! {
+                result = &mut fetch => return result,
+                _ = tokio::task::yield_now() => {
+                    let arrived = seen.load(Ordering::SeqCst);
+                    if arrived > advanced_for {
+                        advanced_for = arrived;
+                        tokio::time::advance(step).await;
+                    }
+                    assert!(
+                        std::time::Instant::now() < watchdog,
+                        "real-time watchdog expired before the batch fetch finished"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn n14_e_chunk_timeout_cancels_remaining_chunks() {
         let seen = Arc::new(AtomicUsize::new(0));
         let seen_handler = seen.clone();
@@ -1133,6 +1168,8 @@ mod n14_e_batch_tests {
             async move {
                 assert_eq!(request.method(), axum::http::Method::POST);
                 assert_eq!(request.uri().path(), "/api/markets/realtime/candles/batch");
+                // Counted in the same poll that arms the 50 ms sleep, so the
+                // 10 ms advance below always lands while this answer is held.
                 seen.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 axum::http::StatusCode::OK
@@ -1140,12 +1177,19 @@ mod n14_e_batch_tests {
         });
         let (state, _, server, root) = state_for(app).await;
         let codes = vec!["005930".into(), "000660".into()];
-        let result = fetch_feed_minute_candles_batch_with_policy(
-            &state,
-            &codes,
-            "J",
-            chrono::Utc::now(),
-            Ok(policy(1, 10, 4096)),
+        // The first chunk's arrival advances time by exactly its 10 ms deadline
+        // while the handler still holds the answer. A second chunk sent anyway
+        // would reach the handler and fail the count below.
+        let result = drive_paused(
+            fetch_feed_minute_candles_batch_with_policy(
+                &state,
+                &codes,
+                "J",
+                chrono::Utc::now(),
+                Ok(policy(1, 10, 4096)),
+            ),
+            &seen,
+            Duration::from_millis(10),
         )
         .await;
         assert!(result
@@ -1177,7 +1221,7 @@ mod n14_e_batch_tests {
             &["005930".into()],
             "J",
             chrono::Utc::now(),
-            Ok(policy(1, 100, 4096)),
+            Ok(policy(1, 30_000, 4096)), // deadline not under test (as WTS W-INTEG-FIX)
         )
         .await;
         assert_eq!(
@@ -1188,26 +1232,33 @@ mod n14_e_batch_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn n14_e_cycle_deadline_is_distinct_from_chunk_deadline() {
         let seen = Arc::new(AtomicUsize::new(0));
         let seen_handler = seen.clone();
         let app = axum::Router::new().fallback(move |request: axum::extract::Request| { let seen = seen_handler.clone(); async move {
-            seen.fetch_add(1, Ordering::SeqCst);
             let body = axum::body::to_bytes(request.into_body(), 64 * 1024).await.unwrap();
             let input: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            // Counted in the same poll that arms the 50 ms sleep (see drive_paused).
+            seen.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(50)).await;
             let code = input["codes"][0].as_str().unwrap();
             axum::Json(serde_json::json!({"schema_version":1,"capability_revision":"test","venue":input["venue"],"market_session":input["market_session"],"trading_date":input["trading_date"],"as_of":input["as_of"],"results":[{"code":code,"status":"ok","bars":[{"ts":1,"o":1.0,"h":1.0,"l":1.0,"c":1.0,"v":1.0}],"newest_ts":1}]}))
         }});
         let (state, _, server, root) = state_for(app).await;
         let codes = (0..40).map(|index| format!("C{index}")).collect::<Vec<_>>();
-        let result = fetch_feed_minute_candles_batch_with_policy(
-            &state,
-            &codes,
-            "J",
-            chrono::Utc::now(),
-            Ok(policy(1, 500, 4096)),
+        // Every arrival advances 50 ms: each chunk ends well inside its 500 ms
+        // deadline while the 1500 ms cycle budget runs out at the 30th chunk.
+        let result = drive_paused(
+            fetch_feed_minute_candles_batch_with_policy(
+                &state,
+                &codes,
+                "J",
+                chrono::Utc::now(),
+                Ok(policy(1, 500, 4096)),
+            ),
+            &seen,
+            Duration::from_millis(50),
         )
         .await;
         assert!(result.values().any(|value| value
@@ -1240,7 +1291,7 @@ mod n14_e_batch_tests {
             &["A".into(), "B".into()],
             "J",
             chrono::Utc::now(),
-            Ok(policy(200, 100, 4096)),
+            Ok(policy(200, 30_000, 4096)), // deadline not under test (as WTS W-INTEG-FIX)
         )
         .await;
         assert_eq!(seen.load(Ordering::SeqCst), 1);

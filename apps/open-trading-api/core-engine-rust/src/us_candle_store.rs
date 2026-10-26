@@ -6647,6 +6647,20 @@ mod tests {
         d
     }
 
+    /// Await loopback HTTP on a paused clock without letting it move: a running
+    /// `spawn_blocking` task inhibits Tokio's auto-advance (documented
+    /// test-util behavior; same helper as mk2 fix1).
+    async fn frozen_io<F: std::future::Future>(io: F) -> F::Output {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let hold = tokio::task::spawn_blocking(move || {
+            let _ = held.recv();
+        });
+        let out = io.await;
+        drop(release);
+        hold.await.unwrap();
+        out
+    }
+
     /// One worker thread: immediate local failures must yield to /health/live,
     /// preserve unfinished cursors and avoid per-leg checkpoint rewrites.
     #[tokio::test]
@@ -6698,15 +6712,30 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, axum::Router::new().route("/health/live", axum::routing::get(crate::health_live))).await.unwrap();
         });
+        // The leg backoff and checkpoint interval run on Tokio's clock. Pause it
+        // so 50 ms / 1200 ms are positions on that clock, not wall-clock races.
+        tokio::time::pause();
         let worker = tokio::spawn(run_backfill(state, opts));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!worker.is_finished(), "instant errors must back off between legs");
         let checkpoint = std::fs::read(progress_path(&root)).unwrap();
-        let response = tokio::time::timeout(std::time::Duration::from_millis(500),
-            reqwest::Client::new().get(format!("http://{address}/health/live")).send()).await.unwrap().unwrap();
+        // The worker sits in its 1 s backoff, which cannot elapse during this
+        // request, so the answer arrives while the failing legs still run.
+        let response = frozen_io(
+            reqwest::Client::new()
+                .get(format!("http://{address}/health/live"))
+                .send(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(
+            !worker.is_finished(),
+            "/health/live answered while the failing legs still run"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         assert_eq!(std::fs::read(progress_path(&root)).unwrap(), checkpoint, "multiple failed legs share one checkpoint interval");
+        tokio::time::resume();
         tokio::time::timeout(std::time::Duration::from_secs(5), worker).await.unwrap().unwrap();
         let after = load_progress(&root);
         assert_eq!(after.errors, 3);
