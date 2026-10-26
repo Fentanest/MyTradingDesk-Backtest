@@ -542,6 +542,71 @@ def test_candle_routes_have_no_removed_wts_upstream():
     assert 'try_files $uri =404;' in nginx
 
 
+_ENTRY_PAGE_HARNESS = r"""
+const script = require("fs").readFileSync(0, "utf8");
+const stored = new Map(process.argv[1] ? [[process.argv[2], process.argv[1]]] : []);
+const writes = [];
+const attrs = { "data-theme": "light" };
+const root = { getAttribute: name => attrs[name], setAttribute: (name, value) => { attrs[name] = value; } };
+const cards = [];
+let click = null;
+const button = { textContent: "", addEventListener: (type, handler) => { if (type === "click") click = handler; } };
+const document = {
+  querySelector: selector => (selector === ".ds-root" ? root : null),
+  getElementById: id => (id === "themeToggle" ? button : id === "grid" ? { appendChild: card => cards.push(card) } : null),
+  createElement: () => ({}),
+};
+const localStorage = {
+  getItem: key => (stored.has(key) ? stored.get(key) : null),
+  setItem: (key, value) => { writes.push([key, value]); stored.set(key, value); },
+};
+new Function("document", "localStorage", script)(document, localStorage);
+const initial = attrs["data-theme"];
+click();
+process.stdout.write(JSON.stringify({ initial, after: attrs["data-theme"], writes, cards: cards.map(card => card.innerHTML) }));
+"""
+
+
+def _run_entry_page_script(script: str, stored_theme: str, key: str) -> dict:
+    node = shutil.which("node")
+    assert node, "node is required to execute the entry page script"
+    result = subprocess.run(
+        [node, "-e", _ENTRY_PAGE_HARNESS, stored_theme, key],
+        input=script,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+def test_entry_page_shares_backtester_theme_and_uses_user_wording():
+    # LIVE3 N04/N05/08/09: run the entry page's own script. The theme it reads
+    # and the theme its toggle writes must use the key the backtester's shared
+    # hook reads; small text stays off the faint token (below 4.5:1); the text
+    # a visitor sees names no engine, API, internal term or raw path.
+    entry = (ROOT / "apps/web-gateway/html/index.html").read_text(encoding="utf-8")
+    hook = (
+        ROOT / "apps/open-trading-api/frontend-shared/src/hooks/use-ds-theme.tsx"
+    ).read_text(encoding="utf-8")
+    key = re.search(r'DS_THEME_STORAGE_KEY = "([^"]+)"', hook).group(1)
+    script = re.search(r"<script>(.*?)</script>", entry, re.S).group(1)
+
+    chosen = _run_entry_page_script(script, "", key)
+    assert chosen["initial"] == "light"
+    assert chosen["after"] == "dark"
+    assert chosen["writes"] == [[key, "dark"]]
+    restored = _run_entry_page_script(script, "dark", key)
+    assert restored["initial"] == "dark"
+
+    style = re.search(r"<style>(.*?)</style>", entry, re.S).group(1)
+    assert "--ds-ink-faint" not in style
+    markup = re.sub(r"<!--.*?-->|<script>.*?</script>|<style>.*?</style>", " ", entry, flags=re.S)
+    visible = re.sub(r"<[^>]+>", " ", markup + " ".join(chosen["cards"]))
+    for internal in ("LEAN", "API", "좌표", "등재", "적재", "/backtest"):
+        assert internal not in visible, internal
+
+
 def test_web_gateway_compresses_large_payloads_without_gzipping_sse():
     nginx = (ROOT / "apps/web-gateway/nginx.conf").read_text(encoding="utf-8")
 

@@ -86,6 +86,9 @@ const formatPercent = (value: number, sign = true) => Number.isFinite(value) ? r
 const dateInput = (date: Date) => formatKstYmd(date).replace(/^(\d{4})(\d{2})(\d{2})$/, "$1-$2-$3");
 const sessionLabel = (session: string) => ({ J: "한국거래소", NX: "넥스트레이드", UN: "통합", daytime: "주간거래", premarket: "프리마켓", regular: "정규장", after: "애프터마켓" }[session] ?? "거래 시간대 미확인");
 
+// The engine marks daily-or-longer bars "UTC-date-label": boundaries are the candle date itself, with no clock time.
+const boundaryTimezoneLabel = (zone: string) => ({ "America/New_York": "미국 동부시간", "Asia/Seoul": "한국시간", "UTC-date-label": "캔들 날짜 기준" }[zone] ?? "시간대 미확인");
+
 const ACTIVE_BACKTEST_JOB_STORAGE_KEY = "backtest:active-job:v1";
 const ACTIVE_BACKTEST_JOB_TTL_MS = 12 * 60 * 60 * 1000;
 
@@ -653,7 +656,7 @@ export default function BacktestPage() {
       setJobProgress(5);
       setJobStatusMessage(
         restoring
-          ? "진행 중인 백테스트 작업에 다시 연결하는 중..."
+          ? "마지막 백테스트 작업을 다시 불러오는 중..."
           : "백테스트 작업을 시작하는 중...",
       );
 
@@ -671,12 +674,13 @@ export default function BacktestPage() {
 
         if (initialStatus.state === "completed") {
           const finalResponse = await getBacktestJobResult(jobId);
-          shouldClearStoredJob = true;
           if (finalResponse.success && finalResponse.data) {
+            // Keep the completed job id: returning to this page reopens its result.
             setResult(finalResponse.data);
             setError(null);
             return;
           }
+          shouldClearStoredJob = true;
           throw new Error(
             userMessage(finalResponse, "백테스트 결과 데이터가 비어 있습니다"),
           );
@@ -693,12 +697,12 @@ export default function BacktestPage() {
             setJobStatusMessage(getJobStatusMessage(status));
           },
         });
-        shouldClearStoredJob = true;
         if (finalResponse.success && finalResponse.data) {
           setResult(finalResponse.data);
           setError(null);
           return;
         }
+        shouldClearStoredJob = true;
         throw new Error(
           userMessage(finalResponse, "백테스트 결과 데이터가 비어 있습니다"),
         );
@@ -769,6 +773,10 @@ export default function BacktestPage() {
         }
         parameterGrid = parsed as Record<string, Array<number | string | boolean>>;
       }
+
+      // The previous completed job is no longer the latest run: forget it before
+      // submitting, so a reload while this request is pending cannot reopen it.
+      clearActiveBacktestJob();
 
       // 1. Import된 YAML이 있으면 커스텀 백테스트
       if (importedYaml) {
@@ -1729,7 +1737,7 @@ export default function BacktestPage() {
               {result.validation ? (
                 <div className="ds-card ds-stack">
                   <strong>구간 분리·거래 순서 검증</strong>
-                  {result.validation.rolling_oos ? <p className="ds-data-sm">확장형 {result.validation.rolling_oos.fold_count}회 분할 · 최초 훈련 {result.validation.rolling_oos.train_start}~{result.validation.rolling_oos.train_end}: {formatPercent(result.validation.rolling_oos.train_return_pct)} · 검증 구간 누적 성과 {formatPercent(result.validation.rolling_oos.aggregate_oos_return_pct)} · {result.validation.rolling_oos.boundary_timezone === "America/New_York" ? "미국 동부시간" : result.validation.rolling_oos.boundary_timezone === "Asia/Seoul" ? "한국시간" : "시간대 미확인"}<span className="ds-caption" style={{ display: "block" }}>현재 설정을 검증한 결과입니다. 최적 설정 선택은 설정값 탐색을 실행한 경우에만 표시합니다.</span></p> : null}
+                  {result.validation.rolling_oos ? <p className="ds-data-sm">확장형 {result.validation.rolling_oos.fold_count}회 분할 · 최초 훈련 {result.validation.rolling_oos.train_start}~{result.validation.rolling_oos.train_end}: {formatPercent(result.validation.rolling_oos.train_return_pct)} · 검증 구간 누적 성과 {formatPercent(result.validation.rolling_oos.aggregate_oos_return_pct)} · {boundaryTimezoneLabel(result.validation.rolling_oos.boundary_timezone)}<span className="ds-caption" style={{ display: "block" }}>현재 설정을 검증한 결과입니다. 최적 설정 선택은 설정값 탐색을 실행한 경우에만 표시합니다.</span></p> : null}
                   {result.validation.bootstrap ? <p className="ds-data-sm">재현 기준 {result.validation.seed} · {result.validation.bootstrap.samples.toLocaleString()}회 · 손익 하위 5% / 중앙값 / 상위 5% {formatCurrency(result.validation.bootstrap.p05_profit)} / {formatCurrency(result.validation.bootstrap.median_profit)} / {formatCurrency(result.validation.bootstrap.p95_profit)} · 파산확률 {formatPercent(result.validation.bootstrap.ruin_probability_pct)}</p> : null}
                 </div>
               ) : null}
