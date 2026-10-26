@@ -22,7 +22,6 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import httpx
-
 from kis_backtest.models.market_data import Bar, IndexBar
 
 logger = logging.getLogger(__name__)
