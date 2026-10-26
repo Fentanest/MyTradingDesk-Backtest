@@ -44,6 +44,7 @@ import {
 } from "@/lib/api";
 import { ApiError } from "@/lib/api/client";
 import { userMessage } from "@/lib/api/user-message";
+import { strategyText } from "@/lib/display";
 import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { FileDropZone } from "@/components/file";
 import { StockInput } from "@/components/symbols";
@@ -725,6 +726,10 @@ export default function BacktestPage() {
     setImportedYaml(content);
     setSelectedId(null);
   }, []);
+  const handleImportReset = useCallback(() => {
+    setImportedYaml(null);
+    setSelectedId(null);
+  }, []);
 
   // 백테스트 실행
   const handleRun = useCallback(async () => {
@@ -989,7 +994,7 @@ export default function BacktestPage() {
   const mobileStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
     : result
-      ? `${result.strategy_name} · 수익률 ${formatPercent(result.net_profit_percent)}${
+      ? `${strategyText(result.strategy_name)} · 수익률 ${formatPercent(result.net_profit_percent)}${
           result.data_warnings && result.data_warnings.length > 0
             ? " · ⚠ 신뢰 불가"
             : ""
@@ -1050,6 +1055,22 @@ export default function BacktestPage() {
       focusBacktestAnchor("backtest-results");
     }
   }, [focusBacktestAnchor, result]);
+
+  const mobileRunBarRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const bar = mobileRunBarRef.current;
+    const main = bar?.closest<HTMLElement>(".ds-backtester-main");
+    if (!bar || !main) return;
+    // Reserve the actual card height in the scroll viewport, also for wrapped errors.
+    const resize = new ResizeObserver(() => {
+      main.style.setProperty("--backtest-run-bar-height", `${bar.getBoundingClientRect().height}px`);
+    });
+    resize.observe(bar);
+    return () => {
+      resize.disconnect();
+      main.style.removeProperty("--backtest-run-bar-height");
+    };
+  }, []);
 
   return (
     <div className="ds-backtest-workbench">
@@ -1143,6 +1164,7 @@ export default function BacktestPage() {
           {/* 파일 드롭존 */}
           <FileDropZone
             onFileSelect={handleImport}
+            onImportReset={handleImportReset}
             className="ds-backtest-file-drop"
           />
 
@@ -1445,7 +1467,7 @@ export default function BacktestPage() {
                 <label className="ds-label">봉 거래량 참여 상한 (%)</label>
                 <input type="number" min="0.01" max="100" step="0.01" value={volumeParticipationPct} onChange={(e) => setVolumeParticipationPct(Number(e.target.value))} className="ds-input ds-num" />
               </div>
-              <div className="ds-field">
+              <div className="ds-field ds-backtest-wide-field">
                 <label className="ds-label">거래 당시 상장 여부 확인</label>
                 <select value={membershipMode} onChange={(e) => setMembershipMode(e.target.value as "off" | "warn" | "strict")} className="ds-select">
                   <option value="warn">증거 부족 경고</option>
@@ -1453,7 +1475,7 @@ export default function BacktestPage() {
                   <option value="off">검증 끄기</option>
                 </select>
               </div>
-              <div className="ds-field">
+              <div className="ds-field ds-backtest-wide-field">
                 <label className="ds-label">다종목 자본배분</label>
                 <select value={portfolioAllocation} onChange={(e) => setPortfolioAllocation(e.target.value as "equal_static" | "equal_rebalance")} className="ds-select">
                   <option value="equal_static">종목별 균등 고정 비중</option>
@@ -1531,7 +1553,7 @@ export default function BacktestPage() {
                 )}
               >
                 <div className="ds-row ds-backtest-wrap ds-data-lg">
-                  <span className="ds-prose-title">{result.strategy_name}</span>
+                  <span className="ds-prose-title">{strategyText(result.strategy_name)}</span>
                   <span>
                     기간 {result.start_date} ~ {result.end_date}
                   </span>
@@ -1693,7 +1715,7 @@ export default function BacktestPage() {
                     {result.grid_search.candidate_count}개 후보 · 훈련 구간만으로 후보 #{result.grid_search.selected_candidate} 선택 · 병렬 {result.grid_search.max_parallelism}
                   </p>
                   <p className="ds-caption">
-                    선택 설정 {Object.entries(result.grid_search.selected_params).map(([name, value]) => `${allStrategies.find(strategy => strategy.name === result.strategy_name)?.params?.[name]?.label ?? name}: ${value}`).join(" · ")} · 검증 구간은 설정 선택에 사용하지 않았습니다.
+                    선택 설정 {Object.entries(result.grid_search.selected_params).map(([name, value]) => `${allStrategies.find(strategy => strategy.name === strategyText(result.strategy_name))?.params?.[name]?.label ?? name}: ${value}`).join(" · ")} · 검증 구간은 설정 선택에 사용하지 않았습니다.
                   </p>
                 </div>
               ) : null}
@@ -1980,6 +2002,7 @@ export default function BacktestPage() {
       </div>
 
       <div
+        ref={mobileRunBarRef}
         data-testid="backtest-mobile-run-bar"
         className="ds-card ds-card--raised ds-backtest-mobile-run-bar"
       >

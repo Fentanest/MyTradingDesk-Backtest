@@ -363,6 +363,18 @@ body {
   gap: var(--ds-space-xxs);
   text-align: center;
   pointer-events: none;
+  min-width: 0;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+.ds-backtest-wide-field {
+  grid-column: 1 / -1;
+}
+
+.ds-backtester-shell .ds-input::placeholder {
+  color: var(--ds-ink-muted);
+  opacity: 1;
 }
 
 .ds-backtest-drop-icon {
@@ -807,6 +819,9 @@ body {
 }
 
 @media (max-width: 900px) {
+  .ds-backtester-main:has(.ds-backtest-mobile-run-bar) {
+    margin-bottom: calc(var(--backtest-run-bar-height, 202px) + var(--ds-space-md));
+  }
   .ds-sidebar.ds-backtester-sidebar {
     display: none;
   }

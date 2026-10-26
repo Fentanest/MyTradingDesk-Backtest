@@ -1,6 +1,7 @@
 "use client";
 
 import { userMessage } from "@/lib/api/user-message";
+import { statusTimestamp } from "@/lib/display";
 
 /**
  * 전 자산군 캔들 수집 및 보관 현황 보드.
@@ -223,11 +224,11 @@ export function CandleIngestionPanel() {
         scope, idempotency_key: idempotencyKey, challenge_id: challenge.challenge_id,
       });
       if (!result.success) throw new Error(result.errors.map(reason => userMessage(reason, "종목 목록을 갱신하지 못했습니다.")).join(" · ") || "종목 목록을 갱신하지 못했습니다.");
-      setMasterResults(previous => ({ ...previous, [market]: `갱신 완료 · ${result.total_count.toLocaleString()}행 · ${result.updated_at ?? "시각 미확인"}` }));
+      setMasterResults(previous => ({ ...previous, [market]: `갱신 완료 · ${result.total_count.toLocaleString()}행 · ${statusTimestamp(result.updated_at, "시각 미확인")}` }));
       window.dispatchEvent(new Event("symbols-collected"));
       void refresh();
     } catch (cause) {
-      setMasterResults(previous => ({ ...previous, [market]: `갱신 실패 · ${new Date().toISOString()} · ${formatOperatorError(cause)}` }));
+      setMasterResults(previous => ({ ...previous, [market]: `갱신 실패 · ${statusTimestamp(new Date().toISOString())} · ${formatOperatorError(cause)}` }));
     } finally {
       setMasterBusy("");
     }
@@ -321,8 +322,8 @@ export function CandleIngestionPanel() {
                 <td>{coordinateStateLabel(row.state ?? row.execution_state)} · {coordinateStateLabel(row.coverage_state)}</td>
                 <td>{row.source === "ls" ? "LS증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
                 <td>{detailOwner === "ectl" ? `저장 기록 ${String(row.durable_rows_written)}행` : <details><summary>검증 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개 · 저장 처리 번호 미기록</summary>
-                  <p>현재 재시도 기간 LS증권 {String((row.attempts as Record<string, unknown>)?.ls)}회 / 한국투자증권 {String((row.attempts as Record<string, unknown>)?.kis)}회 · 다음 시도 기록 {String(row.next_retry_at ?? "없음")}</p>
-                  <p>격리 이력 {row.was_isolated === true ? "있음" : "없음"} · 해결 시각 {String(row.resolved_at ?? "없음")}</p>
+                  <p>현재 재시도 기간 LS증권 {String((row.attempts as Record<string, unknown>)?.ls)}회 / 한국투자증권 {String((row.attempts as Record<string, unknown>)?.kis)}회 · 다음 시도 기록 {statusTimestamp(row.next_retry_at, "없음")}</p>
+                  <p>격리 이력 {row.was_isolated === true ? "있음" : "없음"} · 해결 시각 {statusTimestamp(row.resolved_at, "없음")}</p>
                 </details>}</td>
                 <td>{coordinateStateLabel(row.last_error_class)}</td></tr>;
             })}</tbody>

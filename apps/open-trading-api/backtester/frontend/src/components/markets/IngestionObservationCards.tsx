@@ -2,6 +2,7 @@
  * A percentage, terminal request, failed poll, or stale checkpoint cannot
  * certify coverage. Local expiry uses monotonic time and performs no I/O. */
 import { useEffect, useState } from "react";
+import { statusTimestamp } from "../../lib/display";
 import { coordinateStateLabel, OBSERVATION_OWNERS, observationPresentation, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
 
 export function IngestionObservationCards({ observations, freshness }: { observations: ObservationView | null; freshness: ObservationFreshness }) {
@@ -38,7 +39,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
         {block.status !== "ok" && block.legacyDiagnostics ? <p className="ds-muted">{block.legacyDiagnostics}</p> : null}
         {owner !== "ectl" ? <p>수집 기록상 확보율 {view.coverage} · 목표 거래일 {view.target}</p> : <p className="ds-muted">요청이 끝나도 누락된 데이터가 있을 수 있습니다.</p>}
         {block.status === "ok" ? <>
-          <p className="ds-muted">원본 갱신 {block.value.source_updated_at ?? "기록 없음"}</p>
+          <p className="ds-muted">원본 갱신 {statusTimestamp(block.value.source_updated_at, "기록 없음")}</p>
           {block.value.degraded_reason ? <p className="ds-muted">갱신 지연 원인: {coordinateStateLabel(block.value.degraded_reason)}</p> : null}
           <p className="ds-muted">{block.value.reason ? coordinateStateLabel(block.value.reason) : "현재 저장 파일의 누락 여부는 별도 확인이 필요합니다."}</p>
         </> : null}

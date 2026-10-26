@@ -64,7 +64,7 @@ test("retained observations show a Korean degradation reason without claiming co
     assert.ok(html.includes(`갱신 지연 원인: ${label}`));
     assert.match(html, /관측 갱신 지연/);
     assert.match(html, /100\.0%/);
-    assert.match(html, /2026-09-04T01:00:00Z/);
+    assert.match(html, /2026-09-04 10:00:00 KST/);
     assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 0);
     assert.ok(!html.includes(reason));
   }
