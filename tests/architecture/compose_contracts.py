@@ -541,6 +541,22 @@ def test_candle_routes_have_no_removed_wts_upstream():
     assert 'try_files $uri =404;' in nginx
 
 
+def test_entry_page_shares_backtester_theme_and_uses_user_wording():
+    # LIVE3 N04/N05/08/09: the static entry must persist the theme under the
+    # key the backtester's shared hook reads, keep small text off the faint
+    # token (below 4.5:1), and not expose engine names or internal terms.
+    entry = (ROOT / "apps/web-gateway/html/index.html").read_text(encoding="utf-8")
+    hook = (
+        ROOT / "apps/open-trading-api/frontend-shared/src/hooks/use-ds-theme.tsx"
+    ).read_text(encoding="utf-8")
+    key = re.search(r'DS_THEME_STORAGE_KEY = "([^"]+)"', hook).group(1)
+    assert f'var THEME_KEY = "{key}";' in entry
+    assert "mtd-theme" not in entry
+    assert "--ds-ink-faint" not in entry
+    for internal in ("LEAN", "API", "좌표", "등재", "적재", "lp-card-path"):
+        assert internal not in entry, internal
+
+
 def test_web_gateway_compresses_large_payloads_without_gzipping_sse():
     nginx = (ROOT / "apps/web-gateway/nginx.conf").read_text(encoding="utf-8")
 

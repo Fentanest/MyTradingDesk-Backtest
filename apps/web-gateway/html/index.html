@@ -12,6 +12,8 @@
   <link rel="stylesheet" href="/_gateway/design/primitives.css" />
   <style>
     body { margin: 0; }
+    /* 다크에서 내용 아래가 흰 바탕으로 남지 않게 화면 높이를 채운다. */
+    .ds-root { min-height: 100vh; }
     .lp-wrap { max-width: 1080px; margin: 0 auto; padding: 72px var(--ds-space-lg) 96px; }
     .lp-eyebrow { color: var(--ds-primary); font-weight: 700; letter-spacing: var(--ds-eyebrow-track);
                   font-size: var(--ds-eyebrow-size); text-transform: uppercase; }
@@ -29,11 +31,9 @@
     .lp-card-top { display: flex; align-items: center; gap: var(--ds-space-sm); }
     .lp-card-name { font-size: 22px; font-weight: 700; letter-spacing: -0.25px; }
     .lp-card-desc { color: var(--ds-ink-muted); font-size: var(--ds-data-md-size); line-height: 1.5; }
-    .lp-card-path { color: var(--ds-ink-faint); font-size: var(--ds-data-sm-size);
-                    font-variant-numeric: tabular-nums; margin-top: 6px; }
     .lp-card--danger:hover { border-color: var(--ds-down); }
     .lp-foot { margin-top: 56px; padding-top: var(--ds-space-lg); border-top: 1px solid var(--ds-hairline);
-               color: var(--ds-ink-faint); font-size: var(--ds-data-sm-size); line-height: 1.7; }
+               color: var(--ds-ink-muted); font-size: var(--ds-data-sm-size); line-height: 1.7; }
     .lp-topbar { display: flex; align-items: center; gap: var(--ds-space-sm);
                  padding: 0 var(--ds-space-lg); height: var(--ds-topbar-h);
                  border-bottom: 1px solid var(--ds-hairline); background: var(--ds-surface); }
@@ -53,16 +53,16 @@
     </header>
 
     <main class="lp-wrap">
-      <div class="lp-eyebrow">Workspaces</div>
+      <div class="lp-eyebrow">작업 공간</div>
       <h1 class="lp-title">어디로 갈까요?</h1>
       <p class="lp-sub">
-        LEAN 백테스트 실행과 결과 분석을 제공합니다.
+        전략 백테스트 실행·결과 분석과 캔들 수집 현황 확인을 제공합니다.
       </p>
 
       <div class="lp-grid" id="grid"></div>
 
       <div class="lp-foot">
-        백테스트와 캔들 관리 API는 같은 입구에서 사용합니다.
+        백테스트에 쓰는 캔들의 수집 상태는 캔들 관리에서 확인할 수 있습니다.
       </div>
     </main>
   </div>
@@ -70,8 +70,8 @@
   <script>
     // 이 프로젝트가 공개하는 백테스터·캔들 관리 입구.
     var SERVICES = [
-      { path: "/backtest", label: "백테스터", desc: "LEAN 엔진 백테스트 실행과 결과 분석" },
-      { path: "/backtest/markets/candle-store", label: "캔들 관리", desc: "캔들 적재 관측·시계열 등재·단일 좌표 재시도" }
+      { path: "/backtest", label: "백테스터", desc: "전략 백테스트 실행과 결과 분석" },
+      { path: "/backtest/markets/candle-store", label: "캔들 관리", desc: "캔들 수집·보관 현황 확인과 실패한 수집 다시 요청" }
     ];
 
     var grid = document.getElementById("grid");
@@ -84,16 +84,18 @@
         : "";
       a.innerHTML =
         '<div class="lp-card-top"><span class="lp-card-name">' + s.label + "</span>" + badge + "</div>" +
-        '<div class="lp-card-desc">' + s.desc + "</div>" +
-        '<div class="lp-card-path">' + s.path + "</div>";
+        '<div class="lp-card-desc">' + s.desc + "</div>";
       grid.appendChild(a);
     });
 
-    // 토큰이 다크를 갖고 있으니 입구도 같이 따른다.
+    // 토큰이 다크를 갖고 있으니 입구도 같이 따른다. 백테스터 공용 테마 훅
+    // (frontend-shared use-ds-theme.tsx)과 같은 "ds-theme" 키를 써야 이동해도 유지된다.
+    var THEME_KEY = "ds-theme";
     var root = document.querySelector(".ds-root");
     var btn = document.getElementById("themeToggle");
-    var saved = localStorage.getItem("mtd-theme");
-    if (saved) { root.setAttribute("data-theme", saved); }
+    var saved = null;
+    try { saved = localStorage.getItem(THEME_KEY); } catch (e) {}
+    if (saved === "dark" || saved === "light") { root.setAttribute("data-theme", saved); }
     function sync() {
       btn.textContent = root.getAttribute("data-theme") === "light" ? "다크" : "라이트";
     }
@@ -101,7 +103,7 @@
     btn.addEventListener("click", function () {
       var next = root.getAttribute("data-theme") === "light" ? "dark" : "light";
       root.setAttribute("data-theme", next);
-      localStorage.setItem("mtd-theme", next);
+      try { localStorage.setItem(THEME_KEY, next); } catch (e) {}
       sync();
     });
   </script>

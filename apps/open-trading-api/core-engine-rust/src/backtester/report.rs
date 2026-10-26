@@ -208,8 +208,8 @@ pub fn deterministic_factsheet_pdf(result: &BacktestResult) -> Vec<u8> {
     pdf::render(&factsheet_lines(result))
 }
 
-fn factsheet_lines(result: &BacktestResult) -> [String; 11] {
-    [
+fn factsheet_lines(result: &BacktestResult) -> Vec<String> {
+    let mut lines = vec![
         "MyTradingDesk 백테스트 팩트시트".to_string(),
         format!("실행: {}", result.run_id),
         format!("전략: {}", result.strategy_name),
@@ -228,6 +228,17 @@ fn factsheet_lines(result: &BacktestResult) -> [String; 11] {
             },
             session_label(&result.assumptions.session)
         ),
+    ];
+    // The result screen shows these constraints above its return cards and marks
+    // the run "신뢰 불가"; the exported report must carry the same warnings.
+    if !result.data_warnings.is_empty() {
+        lines.push(
+            "데이터 경고: 가격 급변 등 데이터 문제가 발견되어 이 결과의 수익률을 신뢰할 수 없습니다."
+                .to_string(),
+        );
+        lines.extend(result.data_warnings.iter().map(|warning| format!("- {warning}")));
+    }
+    lines.extend([
         format!(
             "총 수익률: {}{:.2}%",
             if result.net_profit_percent > 0.0 {
@@ -259,7 +270,8 @@ fn factsheet_lines(result: &BacktestResult) -> [String; 11] {
             "거래 당시 상장 여부 확인: {}",
             membership_mode_label(&result.membership_mode)
         ),
-    ]
+    ]);
+    lines
 }
 
 pub fn load_benchmark_curve(
@@ -437,6 +449,43 @@ mod n13_tests {
         assert_eq!(lines[5], "총 수익률: 0.00%");
         assert_eq!(lines[6], "최대 낙폭: 0.00%");
         assert_eq!(lines[10], "거래 당시 상장 여부 확인: 확인 설정 미확인");
+    }
+
+    #[test]
+    fn factsheet_carries_the_data_warnings_the_screen_shows() {
+        let req = super::super::RunRequest {
+            start_date: "2026-09-01".into(),
+            end_date: "2026-10-23".into(),
+            interval: "1d".into(),
+            ..Default::default()
+        };
+        let mut result =
+            super::super::run(&req, &Default::default(), None, None, None, None).unwrap();
+        result.assumptions.market = "us".into();
+        result.assumptions.session = "regular".into();
+        result.net_profit_percent = 1.89;
+        result.strategy_name = "SMA 골든/데드 크로스".into();
+        result.membership_mode = "warn".into();
+        let warning = "AAPL: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다. 종목 구성 자료를 확인해 주세요.";
+        result.data_warnings = vec![warning.to_string()];
+        let lines = factsheet_lines(&result);
+        let header = lines
+            .iter()
+            .position(|line| line.starts_with("데이터 경고: ") && line.contains("신뢰할 수 없습니다"))
+            .expect("warning header");
+        assert_eq!(lines[header + 1], format!("- {warning}"));
+        let returns = lines
+            .iter()
+            .position(|line| line.starts_with("총 수익률: "))
+            .unwrap();
+        assert!(header < returns, "warning precedes the return figures");
+        if let Some(dir) = std::env::var_os("QA_B_PDF_ARTIFACT_DIR") {
+            std::fs::write(
+                std::path::PathBuf::from(dir).join("factsheet-warnings.pdf"),
+                deterministic_factsheet_pdf(&result),
+            )
+            .unwrap();
+        }
     }
 
     #[test]
