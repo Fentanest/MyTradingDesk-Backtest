@@ -1,3 +1,8 @@
+## 2026-10-26 Codx — LIVE2-FIX-B-DATA-F2 구현 근거
+
+- `candle_trash`의 저장 목록 경합 시험이 원장 파일을 직접 작성해 고정 소유자 27개 계약에 위반됐다. 기존 `series_ledger_store::test_materialize_physical`에 합성 논리 원장을 넘겨 소유자 내부에서 fixture를 작성하도록 바꿨다. 소유자 목록·디렉터리 예외·제품 경로는 변경하지 않았다.
+- 경합 전 inventory 성공, 원장 메타데이터 예산 소진 후 inventory 실패, 저장 목록의 AAPL·파일 범위 노출 단언을 유지한다. 지정 검사·입력 해시 영수증·LIVE2 두 묶음의 시험 경계 확인 근거는 `.sol-logs/LIVE2-FIX-B-DATA-F2/REPORT.md`에 남긴다. Opus 5.5 서브에이전트 정식 검수는 별도다.
+
 ## 2026-10-26 Codx — LIVE2-FIX-B-DATA-F1 구현 근거
 
 - Opus 검수 N1에 따라 `candle_trash::error`에서 Refusal을 제외한 내부 오류만 경고한다. I/O 종류·JSON 분류·원장 오류 종류·task join 여부와 고정 API 경로 범주만 기록하며 오류 Display/Debug 원문은 사용하지 않는다. 기존 503·부분 성공·거부 응답 생성은 유지한다.
