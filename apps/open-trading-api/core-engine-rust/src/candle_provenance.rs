@@ -194,69 +194,72 @@ fn verify_impl(
     rows: &[Row],
     view: Option<&crate::series_ledger_store::ReadView>,
 ) -> Result<()> {
-    // New-reader proof caches reserve raw/decoded/string/hash-set capacity in
-    // the same 128MiB budget. Eight serialized bytes per retained input byte is
-    // charged together with explicit JSON container/string overhead before
-    // parsing, not a larger budget or new authority.
-    let mut memory = Vec::new();
-    let mut proofs = std::collections::HashMap::<
-        String,
-        (Proof, String, std::collections::HashSet<String>),
-    >::new();
-    for row in rows {
-        if row.source == "legacy_unattributed" {
-            continue;
-        }
-        let content = row.content_hash();
-        if !proofs.contains_key(&row.proof_id) {
-            let bytes = if let Some(view) = view {
-                let (bytes, ticket) = view.read_authority(&path(root, &row.proof_id), 8)?;
-                memory.push(ticket);
-                memory.push(view.reserve_json_authority(
-                    &bytes,
-                    std::mem::size_of::<Proof>()
-                        + std::mem::size_of::<ProviderProof>()
-                        + 4 * std::mem::size_of::<String>(),
-                )?);
-                bytes
-            } else {
-                std::fs::read(path(root, &row.proof_id))?
-            };
-            let proof: Proof = serde_json::from_slice(&bytes)?;
-            for page in &proof.provider_proofs {
-                let expected = format!("candle-ingestion/provider-raw/{}.json", page.response_hash);
-                if page.raw_response_ref != expected {
-                    bail!("provider raw hash mismatch");
-                }
-                let raw_path = Path::new(root).join(&expected);
-                let raw_hash = if let Some(view) = view {
-                    let (raw, _ticket) = view.read_authority(&raw_path, 1)?;
-                    sha(&raw)
-                } else {
-                    sha(&std::fs::read(&raw_path)?)
-                };
-                if raw_hash != page.response_hash {
-                    bail!("provider raw hash mismatch");
-                }
-            }
-            let contents = proof.row_content_hashes.iter().cloned().collect();
-            proofs.insert(row.proof_id.clone(), (proof, sha(&bytes), contents));
-        }
-        let (proof, proof_sha, contents) = &proofs[&row.proof_id];
-        if !contents.contains(&content) {
-            bail!("row content absent from proof");
-        }
-        if proof_sha != &row.proof_id {
+    // Group references, not cloned rows, so each proof/raw response is checked
+    // once and released before the next proof. Keeping every decoded proof for
+    // an entire deep minute series exhausted the shared transient budget.
+    let attributed_count = rows.iter().filter(|row| row.source != "legacy_unattributed").count();
+    let _index_memory = view.map(|view| view.reserve_authority(
+        attributed_count.saturating_mul(std::mem::size_of::<&Row>()),
+    )).transpose()?;
+    let mut ordered = Vec::with_capacity(attributed_count);
+    ordered.extend(rows.iter().filter(|row| row.source != "legacy_unattributed"));
+    ordered.sort_unstable_by(|a, b| a.proof_id.cmp(&b.proof_id));
+    let mut remaining = ordered.as_slice();
+    while let Some(first) = remaining.first() {
+        let end = remaining.partition_point(|row| row.proof_id == first.proof_id);
+        let (group, rest) = remaining.split_at(end);
+        remaining = rest;
+        // Preserve the existing pre-allocation accounting and budget. Only the
+        // lifetime of the completed proof changes; no verification is skipped.
+        let mut memory = Vec::new();
+        let bytes = if let Some(view) = view {
+            let (bytes, ticket) = view.read_authority(&path(root, &first.proof_id), 8)?;
+            memory.push(ticket);
+            memory.push(view.reserve_json_authority(
+                &bytes,
+                std::mem::size_of::<Proof>()
+                    + std::mem::size_of::<ProviderProof>()
+                    + 4 * std::mem::size_of::<String>(),
+            )?);
+            bytes
+        } else {
+            std::fs::read(path(root, &first.proof_id))?
+        };
+        let proof: Proof = serde_json::from_slice(&bytes)?;
+        if sha(&bytes) != first.proof_id {
             bail!("proof_id mismatch");
         }
-        if row.row_hash != sha(format!("{content}{}", row.proof_id).as_bytes()) {
-            bail!("row_hash mismatch");
+        for page in &proof.provider_proofs {
+            let expected = format!("candle-ingestion/provider-raw/{}.json", page.response_hash);
+            if page.raw_response_ref != expected {
+                bail!("provider raw hash mismatch");
+            }
+            let raw_path = Path::new(root).join(&expected);
+            let raw_hash = if let Some(view) = view {
+                let (raw, _ticket) = view.read_authority(&raw_path, 1)?;
+                sha(&raw)
+            } else {
+                sha(&std::fs::read(&raw_path)?)
+            };
+            if raw_hash != page.response_hash {
+                bail!("provider raw hash mismatch");
+            }
         }
-        if proof.coordinate != coordinate
-            || proof.source != row.source
-            || proof.price_basis != row.price_basis
-        {
-            bail!("proof coordinate/source/basis mismatch");
+        let contents: std::collections::HashSet<_> = proof.row_content_hashes.iter().collect();
+        for row in group {
+            let content = row.content_hash();
+            if !contents.contains(&content) {
+                bail!("row content absent from proof");
+            }
+            if row.row_hash != sha(format!("{content}{}", row.proof_id).as_bytes()) {
+                bail!("row_hash mismatch");
+            }
+            if proof.coordinate != coordinate
+                || proof.source != row.source
+                || proof.price_basis != row.price_basis
+            {
+                bail!("proof coordinate/source/basis mismatch");
+            }
         }
     }
     Ok(())

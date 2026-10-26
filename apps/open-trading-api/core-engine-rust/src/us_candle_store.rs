@@ -992,16 +992,24 @@ pub fn to_store_candles(bars: &[OverseasCandle]) -> Vec<Candle> {
 /// 진행 중 버킷을 잃지 않는다 — 읽기 시 라이브 레그(W 20일 / M 45일 / Y 400일)가
 /// 그 버킷을 항상 덮는다.
 ///
-/// 분봉은 대상이 아니다(절대 시각 규약이라 "진행 중 버킷"이 없다).
+/// 분봉도 canonical 승격은 ET 20:00에 닫힌 거래일까지다. 당일 분봉은
+/// 표시/실시간 경로가 맡고, 백필의 과거 묶음에 섞어 투영하지 않는다.
 pub(crate) fn settled_store_bars(
     bars: &[OverseasCandle],
     period: &str,
     now_ts: i64,
 ) -> Vec<Candle> {
     let minute = crate::candle_store::minute_ncnt(period).is_some();
+    let settled = full_session_settled_date(now_ts);
     to_store_candles(bars)
         .into_iter()
-        .filter(|c| minute || !is_unsettled_daily_bar(c.ts, period, now_ts))
+        .filter(|c| {
+            if minute {
+                us_session::at(c.ts).trading_date <= settled
+            } else {
+                !is_unsettled_daily_bar(c.ts, period, now_ts)
+            }
+        })
         .collect()
 }
 
@@ -2679,7 +2687,12 @@ async fn backfill_symbol_period(
 ) -> Result<BackfillLeg> {
     crate::candle_provenance::scope(async {
         let key = format!("us:{}:{}", sym.symbol, period);
-        let today = us_session::today_local_yyyymmdd();
+        let started = Utc::now();
+        let today = if crate::candle_store::minute_ncnt(period).is_some() {
+            full_session_settled_date(started.timestamp()).replace('-', "")
+        } else {
+            us_session::today_local_yyyymmdd()
+        };
         // **이어받기.** 직전 런이 예산에 끊겼으면 그 지점부터 판다. 종전 구현은 매 런
         // `sdate=하한 / edate=오늘` 로 처음부터 다시 긁어, 예산이 끊길 때마다 같은
         // 앞부분을 재구매했다 — "예산 소진 = 재개" 규약의 절반만 지킨 상태였다.
@@ -2687,6 +2700,7 @@ async fn backfill_symbol_period(
             .resume_edate
             .get(&key)
             .filter(|d| !d.is_empty())
+            .map(|d| d.min(&today))
             .cloned()
             .unwrap_or_else(|| today.clone());
         let floor = backfill_floor(period);
@@ -2762,7 +2776,7 @@ async fn backfill_symbol_period(
         let mut bars = if matches!(period, "W" | "M" | "Y") {
             to_store_candles(&fetched.candles)
         } else {
-            settled_store_bars(&fetched.candles, period, Utc::now().timestamp())
+            settled_store_bars(&fetched.candles, period, started.timestamp())
         };
         period_completion::filter_closed(&state.data_root, period, &mut bars, Utc::now())?;
         let rows = if bars.is_empty() {
@@ -5400,7 +5414,7 @@ async fn deepen_symbol(
                 ),
             }),
             DeepenVerdict::Honored => {
-                let bars = to_store_candles(&fetched.candles);
+                let bars = settled_store_bars(&fetched.candles, period, Utc::now().timestamp());
                 if !bars.is_empty() {
                     merge_write(&state.data_root, period, &sym.symbol, &bars).await?;
                 }
@@ -5967,6 +5981,19 @@ mod tests {
             .unwrap()
             .and_utc()
             .timestamp()
+    }
+
+    #[test]
+    fn restart_backfill_minutes_exclude_unsettled_day_until_full_close() {
+        let at = |day, hour| et_epoch(NaiveDate::from_ymd_opt(2026, 10, day).unwrap()
+            .and_hms_opt(hour, 0, 0).unwrap());
+        let closed = Candle::new(at(23, 19), 100.0, 101.0, 99.0, 100.0, 1.0);
+        let forming = Candle::new(at(26, 8), 100.0, 101.0, 99.0, 100.0, 1.0);
+        let rows = [from_store_candle(&closed, true), from_store_candle(&forming, true)];
+        let kept = settled_store_bars(&rows, "1m", at(26, 9));
+        assert_eq!(kept.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![closed.ts]);
+        assert_eq!(settled_store_bars(&rows, "1m", at(26, 20)).len(), 2);
+        assert_eq!(backfill_resume_edate("1m", "20261023"), "20261023");
     }
 
     /// C2(PLAN-v0.3 §3.2): 수집 대상 추가가 즉시 등록하는 미장 W/M/Y 적재는 페치 결과를
@@ -8441,7 +8468,7 @@ mod tests {
         );
         // W: 그 주(08-03~08-07)는 금요일에 닫혔으므로 셋 다 확정이다.
         assert_eq!(settled_store_bars(&bars, "W", now).len(), 3);
-        // 분봉은 대상이 아니다 — 절대 시각 규약이라 '진행 중 버킷'이 없다.
+        // 이 표본의 분봉 날짜도 이미 전체 세션이 닫혔다.
         assert_eq!(settled_store_bars(&bars, "1m", now).len(), 3);
     }
 

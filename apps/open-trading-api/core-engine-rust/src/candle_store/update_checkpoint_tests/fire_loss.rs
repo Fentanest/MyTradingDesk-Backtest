@@ -8,6 +8,91 @@
 //! UPDATE_GATE_TEST_LOCK serializes users of the process-wide UPDATE_RUNNING.
 use super::*;
 
+#[test]
+fn restart_scheduled_fire_uses_checkpoint_and_original_fire_interval() {
+    let day = NaiveDate::from_ymd_opt(2026, 10, 26).unwrap();
+    let mut p = UpdateProgress {
+        target_date: day.to_string(), venues: vec!["krx".into()],
+        stopped_because: "collectors_paused".into(), ..Default::default()
+    };
+    let fire = |p: &UpdateProgress, now| scheduled_boot_fire(p, "krx", now, (20, 10));
+    assert_eq!(fire(&p, day.and_hms_opt(20, 9, 0).unwrap()), None);
+    assert_eq!(fire(&p, day.and_hms_opt(21, 46, 0).unwrap()), Some(day));
+    let tomorrow = day + Duration::days(1);
+    assert_eq!(fire(&p, tomorrow.and_hms_opt(0, 30, 0).unwrap()), Some(day));
+    assert_eq!(fire(&p, tomorrow.and_hms_opt(20, 10, 0).unwrap()), Some(tomorrow));
+    assert_eq!(scheduled_boot_fire(&p, "nxt", day.and_hms_opt(22, 0, 0).unwrap(), (20, 30)), None);
+    p.stopped_because = "finished".into();
+    assert_eq!(fire(&p, day.and_hms_opt(22, 0, 0).unwrap()), None);
+    p.running = true; // abrupt process termination, not a graceful drain
+    assert_eq!(fire(&p, day.and_hms_opt(22, 0, 0).unwrap()), None);
+    p.stopped_because = "collectors_paused".into();
+    assert_eq!(fire(&p, day.and_hms_opt(22, 0, 0).unwrap()), None);
+}
+
+#[tokio::test]
+async fn restart_running_checkpoint_main_resume_keeps_one_campaign() {
+    let _serial = serial();
+    let root = temp_data_root("restart-running-one-campaign");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let crashed = UpdateProgress {
+        campaign_id: "crashed-scheduled".into(),
+        target_date: today().to_string(),
+        venues: krx(),
+        periods: scheduled_periods(),
+        running: true,
+        ..UpdateProgress::default()
+    };
+    save_update_progress(&root, &crashed).unwrap();
+    gate_released().await;
+    let boot = scheduled_boot_fire(&parallel_update::load(&root).unwrap(), "krx", at(21, 0), (20, 10));
+    // main.rs owns running-checkpoint recovery and takes UPDATE_RUNNING first.
+    assert!(spawn_update(state.clone(), krx(), scheduled_periods(), 0));
+    gate_released().await;
+    let after_main = current_update_progress(&root);
+    assert_eq!(after_main.campaign_id, "crashed-scheduled");
+    assert!(!after_main.running);
+    assert!(!scheduled_done(&root, "krx", today()));
+    let resumed = saved(&root).unwrap();
+    // Mirror the scheduler's boot decision: None waits until the next fire;
+    // Some polls after main releases the gate, exposing a second campaign.
+    if let Some(fire_date) = boot {
+        scheduled_fire_tick(&state, "krx", &scheduled_periods(), 0, fire_date, at(21, 5), (20, 10));
+        gate_released().await;
+    }
+    assert_eq!(current_update_progress(&root).campaign_id, "crashed-scheduled",
+        "boot polling must not start a second campaign after main resumes");
+    assert_eq!(saved(&root), Some(resumed));
+    assert_eq!(boot, None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn restart_drained_campaign_after_midnight_keeps_frozen_work() {
+    let root = temp_data_root("restart-midnight");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    let mut e = FixtureExecutor::default();
+    let mut first = run_krx(&root, fixture_now(), &mut e).await.unwrap();
+    first.stopped_because = "collectors_paused".into();
+    first.running = false;
+    first.retry_pending = true;
+    save_update_progress(&root, &first).unwrap();
+    e.calls.clear();
+    let midnight = fixture_now() + Duration::hours(4);
+    let resumed = run_krx(&root, midnight, &mut e).await.unwrap();
+    assert_eq!(resumed.campaign_id, first.campaign_id);
+    assert_eq!(resumed.target_date, first.target_date);
+    assert_eq!(serde_json::to_value(&resumed.denominator).unwrap(), serde_json::to_value(&first.denominator).unwrap());
+    assert!(e.calls.is_empty(), "completed coordinates must not be sent again");
+    // Next scheduled fire takes over a drained old campaign, as before.
+    save_update_progress(&root, &first).unwrap();
+    let next = run_krx(&root, fixture_now() + Duration::days(1), &mut e).await.unwrap();
+    assert_ne!(next.campaign_id, first.campaign_id);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn krx() -> Vec<String> {
     vec!["krx".to_string()]
 }
