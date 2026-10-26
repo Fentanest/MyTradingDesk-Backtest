@@ -1,5 +1,5 @@
 {
-  "policy": "백테스트 사용자 오류 안내의 정본. LEAN(lean_backend/http_errors.py)과 Rust(core-engine-rust/src/backtest_api.rs, 컴파일 시 포함)가 이 표 하나로 같은 규칙을 적용한다. 규칙: 사유의 첫 「:」 앞이 표의 코드이거나 대문자_밑줄 코드면 error_code 로 노출한다. 표에 있는 코드는 이 표 문구(실행 중이면 job_prefix 를 앞에 붙임). 그 밖에 사유(코드 뒤 설명, 없으면 사유 전체)가 사람용 한국어 문장(앞의 「종목코드: 」는 허용, 그 뒤 한글로 시작하고 내부 흔적 — 대문자_밑줄 코드·snake_case 키, 파일 경로·파일명, 스택·예외 표지(Traceback·Error·Exception·panicked·line N·()·백틱), URL — 이 없음)이면 그대로 보여 준다. KRX·NXT·J·ETF·beta/alpha 같은 사용자 용어는 허용한다. 나머지는 경로별 일반 문구이며 원문은 서버 로그와 LEAN 400 details.reason 에만 둔다. 시험 데이터: backtester/tests/fixtures/backtest_user_error_inventory.json. LEAN 요청 검증(422)은 같은 문장 규칙으로 validator 문구를 보여 주고, 아니면 일반 입력 안내를 쓴다.",
+  "policy": "백테스트 사용자 오류 안내의 정본. LEAN(lean_backend/http_errors.py)과 Rust(core-engine-rust/src/backtest_api.rs, 컴파일 시 포함)가 이 표 하나로 같은 규칙을 적용한다. 규칙: 사유의 첫 「:」 앞이 표의 코드이거나 대문자_밑줄 코드면 error_code 로 노출한다. 표에 있는 코드는 이 표 문구(실행 중이면 job_prefix 를 앞에 붙임). 그 밖에 사유(코드 뒤 설명, 없으면 사유 전체)가 사람용 한국어 문장(앞의 「종목코드: 」는 허용, 그 뒤 한글로 시작하고 내부 흔적 — 대문자_밑줄 코드·snake_case 키, 파일 경로·파일명, 스택·예외 표지(Traceback·Error·Exception·panicked·line N·()·백틱), URL — 이 없음)이면 그대로 보여 준다. KRX·NXT·J·ETF·beta/alpha 같은 사용자 용어는 허용한다. 나머지는 경로별 일반 문구이며 원문은 서버 로그와 LEAN 400 details.reason 에만 둔다. 시험 데이터: backtester/tests/fixtures/backtest_user_error_inventory.json. LEAN 요청 검증(422)은 같은 문장 규칙으로 validator 문구를 보여 주고, 아니면 일반 입력 안내를 쓴다. KRX 확정 관련 세 코드는 검증된 6자리 종목: YYYY-MM-DD 문맥을 표의 {symbol}/{date}에 삽입한다. 문맥이 잘못되면 경로별 일반 문구로 거부한다.",
   "job_prefix": "백테스트 실행 중 실패했습니다. ",
   "generic": {
     "preflight": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
@@ -61,6 +61,9 @@
     "KRX_TICK_DATE_UNSUPPORTED": "지원하지 않는 과거 호가 단위 기간입니다. 시작일을 확인해 주세요.",
     "historical_data_unavailable": "캔들을 불러오지 못했습니다. 캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요.",
     "historical_authority_unavailable": "캔들 기준 달력을 확인할 수 없습니다. 잠시 후 다시 실행하고, 계속 실패하면 운영자 런북에 따라 캔들 저장 상태를 점검해 주세요.",
-    "benchmark_curve": "비교 지수 캔들을 불러오지 못했습니다. 기간을 확인한 뒤 다시 실행하고, 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요."
+    "benchmark_curve": "비교 지수 캔들을 불러오지 못했습니다. 기간을 확인한 뒤 다시 실행하고, 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
+    "KRX_FINALITY_PENDING": "{symbol}: {date} 봉은 다음 거래일 20:10 확정 대기 중입니다. 마지막 거래일 봉은 다음 거래일 20:10 이후 한투 정정 응답을 확인해야 확정됩니다. 종료일을 앞당기거나 이후 다시 실행해 주세요. 정규장 가격 증거와 어긋나면 확정이 계속 보류됩니다.",
+    "KRX_REIMPORT_REQUIRED": "{symbol}: {date} 봉은 재적재 전이라 이 기간은 확정 근거가 없습니다. 운영자의 재적재가 완료될 때까지 해당 기간의 국장 백테스트를 실행할 수 없습니다. 완료 후에는 자동으로 사용할 수 있습니다.",
+    "KRX_PROOF_UNAVAILABLE": "{symbol}: {date} 봉은 확정 증명을 읽거나 검증할 수 없어 사용할 수 없습니다. 운영자에게 증명 저장소의 마운트, 권한과 파일 무결성 점검을 요청해 주세요."
   }
 }

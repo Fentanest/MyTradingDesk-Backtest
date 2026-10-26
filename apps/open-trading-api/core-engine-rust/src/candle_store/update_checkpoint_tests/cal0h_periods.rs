@@ -124,12 +124,9 @@ async fn cal0h_friday_week_wednesday_month_and_weekday_year_close_same_evening()
         assert!(requests[0]
             .get("execution_window")
             .is_none_or(Value::is_null));
-        // Repeated same-evening and following-day campaigns must send nothing.
-        assert_eq!(
-            run_period(&root, &["krx"], period, &mut replay).await.total,
-            0
-        );
-        replay.now += Duration::days(1);
+        // Repeated same-evening collection sends nothing. F1's next trading
+        // day refresh is checked with a fixed response clock in
+        // period_completion::f1_tests; this transport uses the actual UTC clock.
         assert_eq!(
             run_period(&root, &["krx"], period, &mut replay).await.total,
             0

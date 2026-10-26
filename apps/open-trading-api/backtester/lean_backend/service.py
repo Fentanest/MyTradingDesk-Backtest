@@ -53,6 +53,7 @@ from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_
 from .gateway_client import GatewayClient
 from .historical_store import (
     CandleStoreError,
+    CandleStoreFinalityError,
     CandleStoreRangeError,
     HistoricalCandleStore,
 )
@@ -104,6 +105,8 @@ def strategy_error(exc: Exception) -> LeanBacktestError:
 
 def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
     logger.warning("Historical candle read failed: %s", exc, exc_info=True)
+    if isinstance(exc, CandleStoreFinalityError):
+        return str(exc)
     message = f"{symbol}: {kind}을 불러오지 못했습니다. "
     if isinstance(exc, CandleStoreRangeError):
         if exc.not_collected:
@@ -113,7 +116,19 @@ def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
                 return message + "수집 대상의 휴지통에서 종목을 복원한 뒤 수집을 실행해 주세요."
             return message + "수집 대상에서 종목 상태를 확인하고 수집 대상으로 등록해 주세요."
         if exc.request_id:
-            return message + "보충 수집을 요청했습니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요."
+            if exc.ingestion_state == "failed":
+                if exc.ingestion_error_class == "basis_mismatch":
+                    return message + "기존 보충 수집이 저장 데이터와 공급자 데이터의 가격 기준 차이로 중단됐습니다. 운영자의 데이터 점검·재적재가 필요합니다. 백테스트를 다시 실행해도 자동으로 재수집되지 않습니다."
+                return message + "기존 보충 수집이 실패했습니다. 캔들 관리에서 실패 사유와 재시도 가능 여부를 확인해 주세요. 백테스트를 다시 실행해도 자동으로 재수집되지 않습니다."
+            if exc.ingestion_state in {"new", "queued"}:
+                return message + "보충 수집 요청이 대기 중입니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요."
+            if exc.ingestion_state == "running":
+                return message + "보충 수집이 진행 중입니다. 캔들 관리에서 완료 여부를 확인한 뒤 다시 실행해 주세요."
+            if exc.ingestion_state in {"paused", "pausing"}:
+                return message + "보충 수집이 일시정지 상태입니다. 캔들 관리에서 요청 상태를 확인해 주세요."
+            if exc.ingestion_state == "completed":
+                return message + "기존 보충 수집은 완료 상태입니다. 잠시 뒤 다시 실행해도 요청 기간의 저장 데이터가 부족하면 운영자의 데이터 점검이 필요합니다."
+            return message + "보충 수집 요청은 등록됐지만 현재 처리 상태를 확인하지 못했습니다. 캔들 관리에서 요청 상태를 확인해 주세요."
     return message + "캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요."
 
 def validate_lean_market_context(request: BacktestRunRequest) -> None:

@@ -1021,7 +1021,7 @@ fn parse_candle_line(line: &str) -> Option<Candle> {
 /// 일봉 계열이면 ts 를 규약(UTC 자정)으로 스냅한다. D는 일자당,
 /// W/M/Y는 각각 ISO 주·월·년 버킷당 가장 느진 라벨 1행을 남긴다.
 /// 분봉은 절대 시각 규약이라 그대로 둔다.
-fn collapse_daily_rows(rows: Vec<Candle>, period: &str) -> Vec<Candle> {
+pub(crate) fn collapse_daily_rows(rows: Vec<Candle>, period: &str) -> Vec<Candle> {
     if minute_ncnt(period).is_some() {
         return rows;
     }

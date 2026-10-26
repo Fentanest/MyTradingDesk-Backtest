@@ -259,15 +259,26 @@ fn has_internal_trace(text: &str) -> bool {
 pub(crate) fn user_error(reason: &str, path: ErrorPath) -> (Option<String>, String) {
     let table = user_errors();
     let (code, detail) = reason_code(reason);
+    let generic = &table.generic[match path {
+        ErrorPath::Preflight => "preflight",
+        ErrorPath::StrategyRead => "strategy_read",
+        ErrorPath::Job => "job",
+    }];
     let message = match code.and_then(|code| table.codes.get(code)) {
-        Some(message) if matches!(path, ErrorPath::Job) => format!("{}{message}", table.job_prefix),
-        Some(message) => message.clone(),
+        Some(template) => {
+            let message = if matches!(code, Some("KRX_FINALITY_PENDING" | "KRX_REIMPORT_REQUIRED" | "KRX_PROOF_UNAVAILABLE")) {
+                let Some((symbol, day)) = detail.split_once(": ").filter(|(symbol, day)|
+                    symbol.len() == 6 && symbol.bytes().all(|c| c.is_ascii_alphanumeric())
+                    && day.len() == 10 && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                        .is_ok_and(|date| date.to_string() == *day)) else {
+                    return (code.map(str::to_string), generic.clone());
+                };
+                template.replace("{symbol}", symbol).replace("{date}", day)
+            } else { template.clone() };
+            if matches!(path, ErrorPath::Job) { format!("{}{message}", table.job_prefix) } else { message }
+        },
         None if is_user_sentence(detail) => detail.to_string(),
-        None => table.generic[match path {
-            ErrorPath::Preflight => "preflight",
-            ErrorPath::StrategyRead => "strategy_read",
-            ErrorPath::Job => "job",
-        }].clone(),
+        None => generic.clone(),
     };
     (code.map(str::to_string), message)
 }

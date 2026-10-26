@@ -11,7 +11,11 @@ parsing to OHLCV so provenance columns cannot hide valid history.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import math
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -20,6 +24,8 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from kis_backtest.models.market_data import Bar, IndexBar
+
+logger = logging.getLogger(__name__)
 
 DAILY_TIMEFRAMES = {"D", "W", "M", "Y"}
 KST = ZoneInfo("Asia/Seoul")
@@ -41,6 +47,15 @@ class CandleStoreError(RuntimeError):
     """Base error for checked historical reads."""
 
 
+class CandleStoreFinalityError(CandleStoreError):
+    """An observation is pending, or requires reimport evidence; never a store miss."""
+
+    def __init__(self, symbol: str, day: date, verdict: bool | None, *, proof_error: bool = False) -> None:
+        self.code = ("KRX_PROOF_UNAVAILABLE" if proof_error else
+                     "KRX_FINALITY_PENDING" if verdict is False else "KRX_REIMPORT_REQUIRED")
+        super().__init__(f"{self.code}: {symbol}: {day}")
+
+
 @dataclass(frozen=True)
 class CandleStoreRangeError(CandleStoreError):
     asset: str
@@ -52,6 +67,8 @@ class CandleStoreRangeError(CandleStoreError):
     request_id: str | None = None
     # 코어 입구 판정이 결손 요청을 만들지 않은 사유(수집 대상 아님·휴지통·확인 불가).
     not_collected: str | None = None
+    ingestion_state: str | None = None
+    ingestion_error_class: str | None = None
 
     def __str__(self) -> str:
         request = f"; backfill={self.request_id}" if self.request_id else ""
@@ -122,6 +139,8 @@ class HistoricalCandleStore:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.root = data_root / "candle-store"
+        # Exact RO overlay from CORE_ENGINE_DATA_DIR in docker-compose.yml.
+        self.row_proofs = data_root / "candle-ingestion/row-proofs"
         self.core_engine_url = core_engine_url.rstrip("/")
         self.timeout = timeout
         self.transport = transport
@@ -244,6 +263,7 @@ class HistoricalCandleStore:
         zone = self._wall_zone(market, timeframe)
         bars: list[Bar] = []
         previous_ts: int | None = None
+        proofs: dict[str, dict] = {}
         if path.with_suffix(".csv.recovery-conflict").exists():
             raise CandleStoreDataError(f"{path}: recovery_conflict")
         try:
@@ -277,6 +297,13 @@ class HistoricalCandleStore:
                 if timeframe in DAILY_TIMEFRAMES
                 else instant.astimezone(zone).replace(tzinfo=None)
             )
+            if (not index and market == "krx" and timeframe in DAILY_TIMEFRAMES
+                    and start_date <= wall.date() <= end_date):
+                # Never silently shorten a requested strategy range to the last
+                # final row, or let the ordinary four-day coverage slack hide it.
+                verdict = self._krx_final(columns, path, proofs)
+                if verdict is not True:
+                    raise CandleStoreFinalityError(symbol, wall.date(), verdict)
             bars.append(
                 Bar(
                     time=wall,
@@ -304,6 +331,44 @@ class HistoricalCandleStore:
             )
         return selected
 
+    def _krx_final(self, columns: list[str], path: Path, proofs: dict[str, dict]) -> bool | None:
+        # F2 user decision: pre-aftermarket buckets retain historical finality,
+        # even with old KIS proofs or no calendar coverage. Crossing buckets do not.
+        day = datetime.fromtimestamp(int(columns[0]), UTC).date()
+        period = path.parent.name
+        bucket_end = (day + timedelta(days=6-day.weekday()) if period == "W" else
+                      date(day.year, day.month, monthrange(day.year, day.month)[1]) if period == "M" else
+                      date(day.year, 12, 31) if period == "Y" else day)
+        if bucket_end < date(2026, 9, 14):
+            return True
+        try:
+            if len(columns) != 10 or columns[6] != "kis":
+                return None
+            proof_id = columns[8]
+            if len(proof_id) != 64 or any(c not in "0123456789abcdef" for c in proof_id):
+                return None
+            if proof_id not in proofs:
+                payload = (self.row_proofs / f"{proof_id}.json").read_bytes()
+                if hashlib.sha256(payload).hexdigest() != proof_id:
+                    raise ValueError("proof_hash_mismatch")
+                proofs[proof_id] = json.loads(payload)
+            proof = proofs[proof_id]
+            content = hashlib.sha256(",".join(columns[:8]).encode()).hexdigest()
+            if (proof.get("coordinate") != path.relative_to(self.root.parent).as_posix()
+                    or proof.get("source") != "kis" or proof.get("price_basis") != columns[7]
+                    or content not in proof.get("row_content_hashes", [])
+                    or hashlib.sha256((content + proof_id).encode()).hexdigest() != columns[9]):
+                raise ValueError("proof_row_binding_mismatch")
+            verdicts = proof.get("krx_finality")
+            if verdicts is None:
+                return None
+            verdict = verdicts.get(content)
+            return verdict if type(verdict) is bool else None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("KRX proof unavailable: symbol=%s date=%s proof=%s cause=%s: %s",
+                           path.stem, day, columns[8], type(exc).__name__, exc)
+            raise CandleStoreFinalityError(path.stem, day, None, proof_error=True) from exc
+
     @staticmethod
     def _wall_zone(market: str, timeframe: str) -> ZoneInfo:
         if timeframe in DAILY_TIMEFRAMES:
@@ -325,6 +390,8 @@ class HistoricalCandleStore:
         end = datetime.combine(end_date, end_clock, zone)
         request_id: str | None = None
         not_collected: str | None = None
+        ingestion_state: str | None = None
+        ingestion_error_class: str | None = None
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout,
@@ -352,6 +419,10 @@ class HistoricalCandleStore:
             request = payload.get("request") if isinstance(payload, dict) else None
             if isinstance(request, dict):
                 request_id = str(request.get("idempotency_key") or "") or None
+            ingestion = payload.get("ingestion") if isinstance(payload, dict) else None
+            if isinstance(ingestion, dict):
+                ingestion_state = str(ingestion.get("state") or "") or None
+                ingestion_error_class = str(ingestion.get("error_class") or "") or None
         except (httpx.HTTPError, ValueError, TypeError):
             # The read still fails closed. Queue observability is best-effort only
             # when the control service itself is unavailable; no alternate data
@@ -366,4 +437,6 @@ class HistoricalCandleStore:
             end_date=end_date,
             request_id=request_id,
             not_collected=not_collected,
+            ingestion_state=ingestion_state,
+            ingestion_error_class=ingestion_error_class,
         )

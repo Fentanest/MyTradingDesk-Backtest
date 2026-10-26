@@ -19,6 +19,7 @@
 //! generations cover cycle boundaries, while this counter closes an in-cycle race.
 
 use crate::candle_csv::{sha, Row};
+pub(crate) mod krx_finality;
 use crate::series_ledger_store::{
     ErrorKind, LegacyWritePermit, NewWritePermit, ProjectionCheck, ReadView, RuntimeWritePermit,
     StoreError, StoreHandle, StoreSelection,
@@ -1511,8 +1512,41 @@ fn merged_rows(
             }
         }
     }
+    // D already has an exact timestamp index. Period labels can differ, so
+    // build the KIS bucket index once and maintain it as observations replace.
+    let mut kis_buckets = BTreeMap::new();
+    if krx_finality::applies(&c, period) && period != "D" {
+        for prev in map.values().filter(|r| r.source == "kis") {
+            kis_buckets.entry(bucket(prev.candle.ts)?).or_insert(prev.candle.ts);
+        }
+    }
+    let mut has_legacy_rows = map.values().any(|r| r.source != "kis");
     for mut row in new {
         normalize(&mut row, period)?;
+        let mut replaced_ts = None;
+        if krx_finality::applies(&c, period) && row.source == "kis" {
+            let prior_ts = if period == "D" {
+                map.get(&row.candle.ts).filter(|prev| prev.source == "kis").map(|prev| prev.candle.ts)
+            } else {
+                kis_buckets.get(&bucket(row.candle.ts)?).copied()
+            };
+            if let Some(prior_ts) = prior_ts {
+                let prev = &map[&prior_ts];
+                let old_final = kis_row_finality(root, "krx", period, prev)?;
+                if old_final != Some(false) && krx_finality::price_differs(prev, &row) {
+                    bail!("basis_mismatch: scale mismatch — 한투 재적재(U10) 필요");
+                }
+                // Retries/late responses cannot roll back a newer observation or
+                // turn an already protected row back into a provisional row.
+                if krx_finality::response_at(root, &row)? < krx_finality::response_at(root, prev)?
+                    || old_final == Some(true)
+                        && kis_row_finality(root, "krx", period, &row)? != Some(true)
+                {
+                    continue;
+                }
+                if prior_ts != row.candle.ts { replaced_ts = Some(prior_ts); }
+            }
+        }
         if transition {
             // U16: index legacy segments are immutable even when scales differ.
             // Do not compare LS values as evidence about KIS-to-KIS equivalence.
@@ -1559,17 +1593,22 @@ fn merged_rows(
             }
         }
         if row.source == "kis" && !transition {
-            for prev in map.values().filter(|r| r.source != "kis") {
-                if prev.source == "legacy_unattributed" || prev.price_basis != row.price_basis {
-                    bail!("basis_mismatch: existing basis unproved/incompatible");
+            if has_legacy_rows {
+                for prev in map.values().filter(|r| r.source != "kis") {
+                    if prev.source == "legacy_unattributed" || prev.price_basis != row.price_basis {
+                        bail!("basis_mismatch: existing basis unproved/incompatible");
+                    }
                 }
             }
             if let Some(prev) = map.get(&row.candle.ts) {
                 if prev.source == "ls" && (prev.candle.close - row.candle.close).abs() > 0.5 {
                     bail!("basis_mismatch: LS/KIS overlap close differs");
                 }
-                // Valid LS always wins; KIS only fills missing timestamps.
-                continue;
+                // KRX provisional KIS observations may be corrected in either
+                // normal writer mode. LS and other axes retain missing-only semantics.
+                if prev.source != "kis" || !krx_finality::applies(&c, period) {
+                    continue;
+                }
             }
         }
         if matches!(mode, MergeMode::MissingOnly) && map.contains_key(&row.candle.ts) {
@@ -1583,6 +1622,15 @@ fn merged_rows(
                 bail!("basis_mismatch: LS recovery basis differs");
             }
         }
+        // Mutate the row and its bucket index only after every skip guard.
+        if let Some(prior_ts) = replaced_ts {
+            map.remove(&prior_ts);
+            kis_buckets.remove(&bucket(prior_ts)?);
+        }
+        if row.source == "kis" && krx_finality::applies(&c, period) && period != "D" {
+            kis_buckets.insert(bucket(row.candle.ts)?, row.candle.ts);
+        }
+        has_legacy_rows |= row.source != "kis";
         map.insert(row.candle.ts, row);
     }
     let mut buckets: BTreeMap<i64, Row> = BTreeMap::new();
@@ -1621,6 +1669,12 @@ fn kis_row_finality(root: &str, venue: &str, period: &str, row: &Row) -> Result<
     let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
         crate::candle_provenance::path(root, &row.proof_id),
     )?)?;
+    if krx_finality::applies(&proof.coordinate, period) && krx_finality::archived(period, row.candle.ts)? {
+        return Ok(Some(true));
+    }
+    if let Some(finality) = &proof.krx_finality {
+        return Ok(finality.get(&row.content_hash()).copied());
+    }
     let date = chrono::DateTime::from_timestamp(row.candle.ts, 0)
         .context("invalid KIS overlap timestamp")?
         .date_naive();
@@ -1744,6 +1798,25 @@ mod tests {
         .unwrap()
     }
     const DAY: i64 = 1788220800; // 2026-09-01T00:00:00Z (date, never host timezone).
+
+    #[test]
+    #[ignore = "F2 explicit release performance measurement"]
+    fn f2_merge_release_performance() {
+        let root = root("f2-perf");
+        for period in ["D", "W"] {
+            let path = Path::new(&root).join(format!("candle-store/krx/{period}/005930.csv"));
+            for n in [2000, 5000, 10000] {
+                let stride = if period == "D" { 86400 } else { 7*86400 };
+                let candles: Vec<_> = (0..n).map(|i| candle(DAY - (n-i) as i64 * stride, 100.)).collect();
+                let rows = proof_rows(&root, &path, "kis", &candles);
+                let start = Instant::now();
+                let merged = merged_rows(&root, &path, rows, period, MergeMode::Replace).unwrap();
+                println!("F2 Replace {period} n={n} seconds={:.6}", start.elapsed().as_secs_f64());
+                assert_eq!(merged.len(), n);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn u10_runtime_recovery_parser_busy_does_not_latch_global_trust() {
@@ -1924,11 +1997,22 @@ mod tests {
 
     #[test]
     fn p5b_f2_unknown_kis_overlap_is_held_for_u10() {
+        const DAY: i64 = 1792713600; // 2026-10-23; post-aftermarket evidence remains required.
         let root = root("p5b-f2-unknown");
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
         let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
-        let old = proof_rows_at(&root, &path, "kis", &[candle(DAY, 100.)], "");
+        let mut old = proof_rows_at(&root, &path, "kis", &[candle(DAY, 100.)], "");
+        // This is an already-protected pre-F1 observation with no time proof.
+        // Do not silently reclassify old contamination under the new policy.
+        let mut proof: crate::candle_provenance::Proof = serde_json::from_slice(
+            &fs::read(crate::candle_provenance::path(&root, &old[0].proof_id)).unwrap()).unwrap();
+        proof.schema_version = 2;
+        proof.krx_finality = None;
+        let encoded = serde_json::to_vec(&proof).unwrap();
+        old[0].proof_id = sha(&encoded);
+        fs::write(crate::candle_provenance::path(&root, &old[0].proof_id), encoded).unwrap();
+        old[0].seal();
         assert_eq!(kis_row_finality(&root, "krx", "D", &old[0]).unwrap(), None);
         merge(&permit, &root, &path, old, "D", MergeMode::KisAfterLegacy).unwrap();
         let before = fs::read(&path).unwrap();
@@ -1948,6 +2032,7 @@ mod tests {
 
     #[test]
     fn p5b_f2_forming_kis_daily_can_become_confirmed() {
+        const DAY: i64 = 1792713600; // 2026-10-23; pre-9/14 is archived under F2.
         let root = root("p5b-f2-finalize");
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
@@ -1957,7 +2042,7 @@ mod tests {
             &path,
             "kis",
             &[candle(DAY, 100.)],
-            "2026-09-01T01:00:00Z", // 10:00 KST, before settlement.
+            "2026-10-23T01:00:00Z", // 10:00 KST, before settlement.
         );
         assert_eq!(
             kis_row_finality(&root, "krx", "D", &forming[0]).unwrap(),
@@ -1979,7 +2064,7 @@ mod tests {
             &path,
             "kis",
             &[candle(DAY, 105.)],
-            "2026-09-01T08:00:00Z",
+            "2026-10-23T08:00:00Z",
         );
         assert_eq!(
             kis_row_finality(&root, "krx", "D", &after_market[0]).unwrap(),
@@ -1990,7 +2075,7 @@ mod tests {
             &path,
             "kis",
             &[candle(DAY, 110.)],
-            "2026-09-01T11:10:00Z", // 20:10 KST, after settlement.
+            "2026-10-26T11:10:00Z", // NEXT trading day 20:10 KST (2026-10-27 decision).
         );
         assert_eq!(
             kis_row_finality(&root, "krx", "D", &confirmed[0]).unwrap(),
@@ -2009,6 +2094,107 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].candle.close, 110.);
         assert_eq!(rows[0].source, "kis");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f3_skipped_period_relabels_preserve_bucket_and_index() {
+        let root = root("f3-period-skip");
+        let path = Path::new(&root).join("candle-store/krx/W/005930.csv");
+        // Two different KIS labels below a later LS boundary used to remove
+        // the old row, skip insertion, then panic through the stale index.
+        let old = proof_rows(&root, &path, "kis", &[candle(DAY - 7*86400, 100.)]);
+        let legacy = proof_rows(&root, &path, "ls", &[candle(DAY, 100.)]);
+        create_parent(&path).unwrap();
+        let original = old[0].encode() + &legacy[0].encode();
+        fs::write(&path, &original).unwrap();
+        let incoming = proof_rows(&root, &path, "kis", &[
+            candle(DAY - 6*86400, 100.), candle(DAY - 5*86400, 100.)]);
+        let merged = merged_rows(&root, &path, incoming, "W", MergeMode::KisAfterLegacy).unwrap();
+        assert_eq!(merged, [old[0].clone(), legacy[0].clone()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f1_provisional_retry_correction_and_final_protection() {
+        const DAY: i64 = 1792713600; // F2 post-9/14 fixture.
+        let root = root("f1-observation");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let permit = crate::series_ledger_store::legacy_write(&root).unwrap();
+        let provisional = proof_rows_at(&root, &path, "kis", &[candle(DAY, 105.)], "2026-10-23T14:30:00Z");
+        assert_eq!(kis_row_finality(&root, "krx", "D", &provisional[0]).unwrap(), Some(false));
+        merge(&permit, &root, &path, provisional.clone(), "D", MergeMode::KisAfterLegacy).unwrap();
+        let newer = proof_rows_at(&root, &path, "kis", &[candle(DAY, 104.)], "2026-10-23T14:31:00Z");
+        merge(&permit, &root, &path, newer, "D", MergeMode::Upsert).unwrap();
+        merge(&permit, &root, &path, provisional.clone(), "D", MergeMode::Upsert).unwrap();
+        assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle.close, 104., "late provisional response cannot overwrite a newer observation");
+        // A changed next-day value is a correction, not a basis mismatch.
+        let corrected = proof_rows_at(&root, &path, "kis", &[candle(DAY, 100.)], "2026-10-26T11:10:00Z");
+        assert_eq!(kis_row_finality(&root, "krx", "D", &corrected[0]).unwrap(), Some(true));
+        merge(&permit, &root, &path, corrected, "D", MergeMode::Upsert).unwrap();
+        let before = fs::read(&path).unwrap();
+        // An old retry cannot undo a correction; conflicting final prices hold.
+        assert!(merge(&permit, &root, &path, provisional, "D", MergeMode::KisAfterLegacy).is_err());
+        let changed = proof_rows_at(&root, &path, "kis", &[candle(DAY, 90.), candle(DAY+86400, 90.)], "2026-10-27T11:10:00Z");
+        assert!(merge(&permit, &root, &path, changed, "D", MergeMode::KisAfterLegacy).unwrap_err().to_string().contains("basis_mismatch"));
+        assert_eq!(fs::read(&path).unwrap(), before, "partial merge commits no new rows");
+        // No-trade bars need no minute history to pass the official next-day clock.
+        let mut no_trade = candle(DAY, 100.); no_trade.volume = 0.;
+        let rows = proof_rows_at(&root, &path, "kis", &[no_trade], "2026-10-26T11:10:00Z");
+        assert_eq!(kis_row_finality(&root, "krx", "D", &rows[0]).unwrap(), Some(true));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f1_regular_price_contradiction_and_changing_pages_stay_provisional() {
+        const DAY: i64 = 1792713600; // F2 post-9/14 fixture.
+        let root = root("f1-contradiction");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let minute_path = Path::new(&root).join("candle-store/krx/1m/005930.csv");
+        let minute_coordinate = coordinate(&root, &minute_path).unwrap();
+        let raw = "{}";
+        let page = ProviderProof { provider: "ls".into(), endpoint_tr: "t8452".into(),
+            raw_response: raw.into(), response_hash: sha(raw.as_bytes()),
+            response_at: "2026-10-23T08:00:00Z".into(), ..Default::default() };
+        let minutes = crate::candle_provenance::attribute_with(&root, &minute_coordinate,
+            &[candle(DAY, 100.), candle(DAY+23400, 100.)], "1m", vec![page]).unwrap();
+        create_parent(&minute_path).unwrap();
+        fs::write(&minute_path, minutes.iter().map(Row::encode).collect::<String>()).unwrap();
+        let bad = proof_rows_at(&root, &path, "kis", &[candle(DAY, 105.)], "2026-10-26T11:10:00Z");
+        assert_eq!(kis_row_finality(&root, "krx", "D", &bad[0]).unwrap(), Some(false));
+        let mut wrong_low = candle(DAY, 100.); wrong_low.low = 90.;
+        let bad_low = proof_rows_at(&root, &path, "kis", &[wrong_low], "2026-10-26T11:10:00Z");
+        assert_eq!(kis_row_finality(&root, "krx", "D", &bad_low[0]).unwrap(), Some(false));
+        let good = proof_rows_at(&root, &path, "kis", &[candle(DAY, 100.)], "2026-10-26T11:10:00Z");
+        assert_eq!(kis_row_finality(&root, "krx", "D", &good[0]).unwrap(), Some(true));
+        // Unreadable optional evidence holds the verdict, not the daily write.
+        let saved = fs::read(&minute_path).unwrap();
+        fs::write(&minute_path, format!("{DAY},broken\n")).unwrap();
+        let unreadable = proof_rows_at(&root, &path, "kis", &[candle(DAY, 100.)], "2026-10-26T11:10:00Z");
+        assert_eq!(kis_row_finality(&root, "krx", "D", &unreadable[0]).unwrap(), Some(false));
+        fs::write(&minute_path, saved).unwrap();
+        let pages = [100, 101].map(|close| {
+            let raw = serde_json::json!({"output2":[{"stck_bsop_date":"20261023", "stck_oprc":"100",
+                "stck_hgpr":"101", "stck_lwpr":"99", "stck_clpr":close.to_string(), "acml_vol":"100"}]}).to_string();
+            ProviderProof { provider: "kis".into(), endpoint_tr: "FHKST03010100".into(),
+                response_hash: sha(raw.as_bytes()), raw_response: raw,
+                response_at: "2026-10-26T11:10:00Z".into(), ..Default::default() }
+        });
+        let changing = crate::candle_provenance::attribute_with(&root, &coordinate(&root, &path).unwrap(),
+            &[candle(DAY, 100.)], "D", pages.to_vec()).unwrap();
+        assert_eq!(kis_row_finality(&root, "krx", "D", &changing[0]).unwrap(), Some(false));
+        // Provider labels inside the same week also share the stability check.
+        let mut weekly_pages = pages.to_vec();
+        for page in &mut weekly_pages { page.response_at = "2026-10-26T11:10:00Z".into(); }
+        let weekly = crate::candle_provenance::attribute_with(&root, "candle-store/krx/W/005930.csv",
+            &[candle(DAY-4*86400, 100.)], "W", weekly_pages).unwrap();
+        assert_eq!(kis_row_finality(&root, "krx", "W", &weekly[0]).unwrap(), Some(false));
+        // Removing later evidence cannot promote a persisted held observation.
+        fs::remove_file(minute_path).unwrap();
+        assert_eq!(kis_row_finality(&root, "krx", "D", &bad[0]).unwrap(), Some(false));
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -2358,6 +2358,7 @@ mod tests {
         older.set_len(EVIDENCE_FILE_CAP + 1).unwrap();
         let write_proof = |id: &str, raw_ref: &str| {
             let proof = crate::candle_provenance::Proof {
+                krx_finality: None,
                 schema_version: 1,
                 coordinate: "fixture".into(),
                 source: "ls".into(),

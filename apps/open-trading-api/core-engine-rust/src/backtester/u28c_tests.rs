@@ -57,6 +57,24 @@ impl Fixture {
                 .collect::<String>(),
         );
     }
+    // F2: these graph fixtures exercise already-final input, including 9/14.
+    // Supply the immutable reader evidence instead of bypassing its new gate.
+    fn confirmed_krx_daily(&self, bars: &[Candle]) {
+        use crate::candle_csv::{sha, Row};
+        let coordinate = "candle-store/krx/D/005930.csv";
+        let mut rows: Vec<_> = bars.iter().map(|c| {
+            let mut row = Row::legacy(*c); row.source = "kis".into(); row.price_basis = "adjusted".into(); row
+        }).collect();
+        let hashes: Vec<_> = rows.iter().map(Row::content_hash).collect();
+        let proof = crate::candle_provenance::Proof { schema_version: 3, coordinate: coordinate.into(),
+            source: "kis".into(), price_basis: "adjusted".into(), provider_proofs: vec![],
+            krx_finality: Some(hashes.iter().map(|h| (h.clone(), true)).collect()), row_content_hashes: hashes };
+        let bytes = serde_json::to_string(&proof).unwrap();
+        let id = sha(bytes.as_bytes());
+        self.write(&format!("candle-ingestion/row-proofs/{id}.json"), &bytes);
+        for row in &mut rows { row.proof_id = id.clone(); row.seal(); }
+        self.write(coordinate, &rows.iter().map(Row::encode).collect::<String>());
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -198,8 +216,7 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
         "candle-store/krx/1m/005930.csv",
         &[bar(settlement - 60, 50.), bar(settlement, 50.)],
     );
-    f.bars(
-        "candle-store/krx/D/005930.csv",
+    f.confirmed_krx_daily(
         &[
             bar(ts("20260910"), 50.),
             bar(ts("20260911"), 50.),
@@ -434,8 +451,7 @@ async fn u28c_f1_old_row_outside_warmup_and_unverified_weekday_succeed() {
     let candles = &loaded.candles_by_symbol["005930"];
     assert_eq!(candles.len(), 3);
     assert_eq!(candles[0].ts, at("2026-08-31T00:00:00+09:00").timestamp());
-    f.bars(
-        "candle-store/krx/D/005930.csv",
+    f.confirmed_krx_daily(
         &[
             bar(ts("20260910"), 50.),
             bar(ts("20260911"), 50.),

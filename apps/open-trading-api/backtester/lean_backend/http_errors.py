@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,16 @@ def user_error(reason: str, path: str) -> tuple[str | None, str]:
     code, detail = reason_code(reason)
     if code in REASON_MESSAGES:
         message = REASON_MESSAGES[code]
+        if code in ("KRX_FINALITY_PENDING", "KRX_REIMPORT_REQUIRED", "KRX_PROOF_UNAVAILABLE"):
+            match = re.fullmatch(r"([A-Za-z0-9]{6}): ([0-9]{4}-[0-9]{2}-[0-9]{2})", detail)
+            if not match:
+                return code, USER_ERRORS["generic"][path]
+            symbol, day = match.groups()
+            try:
+                date.fromisoformat(day)
+            except ValueError:
+                return code, USER_ERRORS["generic"][path]
+            message = message.replace("{symbol}", symbol).replace("{date}", day)
         return code, USER_ERRORS["job_prefix"] + message if path == "job" else message
     if _is_user_sentence(detail):
         return code, detail

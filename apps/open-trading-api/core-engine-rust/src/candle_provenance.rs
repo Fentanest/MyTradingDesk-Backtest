@@ -42,6 +42,10 @@ pub struct Proof {
     pub price_basis: String,
     pub provider_proofs: Vec<ProviderProof>,
     pub row_content_hashes: Vec<String>,
+    /// BT-KR-CLOSE-F1: immutable observation verdict, keyed by row content hash.
+    /// Absence means the pre-2026-10-27 protection policy, never a new final row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub krx_finality: Option<std::collections::BTreeMap<String, bool>>,
 }
 
 pub fn path(root: &str, id: &str) -> PathBuf {
@@ -91,6 +95,17 @@ pub fn attribute(
 
 pub fn attribute_with(
     root: &str,
+    coordinate: &str,
+    candles: &[Candle],
+    period: &str,
+    pages: Vec<ProviderProof>,
+) -> Result<Vec<Row>> {
+    attribute_with_calendar(root, root, coordinate, candles, period, pages)
+}
+
+pub(crate) fn attribute_with_calendar(
+    root: &str,
+    calendar_root: &str,
     coordinate: &str,
     candles: &[Candle],
     period: &str,
@@ -156,8 +171,10 @@ pub fn attribute_with(
     let mut hashes: Vec<_> = rows.iter().map(Row::content_hash).collect();
     hashes.sort();
     hashes.dedup();
+    let krx_finality = crate::candle_wal::krx_finality::classify(calendar_root, coordinate, period, &rows, &pages)?;
     let proof = Proof {
-        schema_version: 2,
+        schema_version: if krx_finality.is_some() { 3 } else { 2 },
+        krx_finality,
         coordinate: coordinate.into(),
         source,
         price_basis: basis.into(),
