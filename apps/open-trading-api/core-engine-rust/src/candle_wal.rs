@@ -2595,7 +2595,7 @@ fn recover_new_coordinate(
             return Err(error);
         }
         Err(error) => {
-            tracing::warn!(coordinate=c, %error, "M2 coordinate recovery pending");
+            tracing::warn!(coordinate=c, error=%format!("{error:#}"), "M2 coordinate recovery pending");
             (
                 ProjectionCheck::StorageUnavailable,
                 Some("projection_unavailable"),
@@ -2638,9 +2638,10 @@ fn new_projection_from_wal(
     let (bytes, _wal_memory) = match view.read_authority(observed, 4) {
         Ok(bytes) => bytes,
         Err(e) if e.is_not_found() => return Ok(ProjectionCheck::MissingOrStaleReceipt),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).context("WAL authority read"),
     };
-    let _decode_memory = view.reserve_json_authority(&bytes, std::mem::size_of::<Record>())?;
+    let _decode_memory = view.reserve_json_authority(&bytes, std::mem::size_of::<Record>())
+        .context("WAL decode memory")?;
     let (records, valid) = match decode_records(&bytes) {
         Ok(decoded) => decoded,
         Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
@@ -2720,7 +2721,7 @@ fn new_projection_from_wal(
     let (bytes, _csv_memory) = match view.read_authority(&path, 1) {
         Ok(bytes) => bytes,
         Err(e) if e.is_not_found() => return Ok(ProjectionCheck::EvidenceConflict),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e).context("canonical CSV authority read"),
     };
     let actual_sha = sha(&bytes);
     if replacement_aborted {
@@ -2778,7 +2779,7 @@ fn new_projection_from_wal(
         .checked_mul(row_unit)
         .and_then(|n| bytes.len().checked_mul(2).and_then(|b| n.checked_add(b)))
         .context("authority row memory overflow")?;
-    let _row_memory = view.reserve_authority(charge)?;
+    let _row_memory = view.reserve_authority(charge).context("canonical row memory")?;
     let rows = match std::str::from_utf8(&bytes).ok().and_then(|text| {
         text.lines()
             .map(Row::parse)
@@ -2804,7 +2805,7 @@ fn new_projection_from_wal(
             return Ok(ProjectionCheck::EvidenceConflict);
         }
         if is_storage_error(&error) {
-            return Err(error);
+            return Err(error).context("row provenance authority");
         }
         return Ok(ProjectionCheck::EvidenceConflict);
     }

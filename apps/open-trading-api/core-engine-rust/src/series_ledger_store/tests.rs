@@ -1291,6 +1291,38 @@ fn m2_caller_startup_fixture_child() {
 }
 
 #[test]
+fn restart_proof_verification_releases_completed_proofs() {
+    let t = Temp::new();
+    let caps = Caps { max_hot_transient_bytes: 256 * 1024, ..Caps::default() };
+    let h = StoreHandle::open_owner(t.path(), &caps, resolver()).unwrap();
+    let root = t.path().to_str().unwrap();
+    let coordinate = "candle-store/us/1m/AAPL.csv";
+    let mut rows = Vec::new();
+    for batch in 0..8 {
+        let candles: Vec<_> = (0..128).map(|i| crate::candle::Candle::new(
+            1788271200 + (batch * 128 + i) * 60, 100.0, 101.0, 99.0, 100.0, 1.0,
+        )).collect();
+        rows.extend(crate::candle_provenance::attribute_with(root, coordinate, &candles, "1m", vec![
+            crate::candle_ingestion::ProviderProof {
+                provider: "ls".into(), endpoint_tr: "g3203".into(),
+                raw_response: "{}".into(), response_hash: sha(b"{}"),
+                request_hash: sha(format!("synthetic-{batch}").as_bytes()),
+                ..Default::default()
+            }
+        ]).unwrap());
+    }
+    // Interleaved proof references must not force all decoded proofs to coexist.
+    rows.sort_by_key(|row| row.candle.ts % 128);
+    let view = h.try_read_view().unwrap();
+    crate::candle_provenance::verify_with_view(root, coordinate, &rows, &view).unwrap();
+    assert_eq!(h.memory_usage().1, 0);
+    rows.last_mut().unwrap().row_hash = "corrupt".into();
+    assert!(crate::candle_provenance::verify_with_view(root, coordinate, &rows, &view)
+        .unwrap_err().to_string().contains("row_hash mismatch"));
+    assert_eq!(h.memory_usage().1, 0);
+}
+
+#[test]
 fn m2_caller_authority_memory_is_bounded_before_allocation() {
     let t = Temp::new();
     let caps = Caps {

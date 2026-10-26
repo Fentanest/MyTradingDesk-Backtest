@@ -4997,12 +4997,18 @@ async fn run_update_admitted<E: UpdateExecutor>(
     let today = now.with_timezone(&kst).format("%Y-%m-%d").to_string();
     // Only a process-interrupted running campaign resumes. A settled campaign with
     // coverage gaps starts a fresh campaign so one bad key never pins the universe.
-    // KR-FIRE-LOSS: a collector drain interrupts like a process stop, so a same-day
-    // trigger for the same venues resumes it. Other stops (window_exceeded,
+    // A drained fire also survives midnight until its next scheduled fire.
+    // Keep its frozen target, membership and provider attempt journal. Other stops (window_exceeded,
     // provider_breaker, ...) keep starting fresh.
     let resuming = previous.running
         || (previous.stopped_because == "collectors_paused"
-            && previous.target_date == today
+            && (previous.target_date == today
+                || previous.venues.iter().all(|venue| {
+                    parse_target_date(&previous.target_date) == Some(latest_scheduled_fire(
+                        now.with_timezone(&kst).naive_local(),
+                        parse_hhmm(&venue_update_time(venue)),
+                    ))
+                }))
             && previous.venues == requested_venues);
     let venues = if resuming && !previous.venues.is_empty() {
         previous.venues.clone()
@@ -6002,7 +6008,18 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         let state = state.clone();
         tokio::spawn(async move {
             let now_kst = || Utc::now().with_timezone(&crate::util::kst_offset()).naive_local();
-            let mut wait_for_fire = true;
+            // Read the durable checkpoint, including per-coordinate journals.
+            // A read error must not turn an interrupted fire into a day's sleep.
+            let mut boot_fire = loop {
+                match parallel_update::load(&state.data_root) {
+                    Ok(progress) => break scheduled_boot_fire(&progress, &venue, now_kst(), (hh, mm)),
+                    Err(error) => {
+                        tracing::warn!("candle daily startup checkpoint unavailable: {error:#}");
+                        tokio::time::sleep(std::time::Duration::from_secs(SCHEDULED_RETRY_POLL_SECS)).await;
+                    }
+                }
+            };
+            let mut wait_for_fire = boot_fire.is_none();
             loop {
                 if wait_for_fire {
                     tokio::time::sleep(crate::util::wait_until_next_kst_hhmm(hh, mm)).await;
@@ -6016,7 +6033,7 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
                 // and a long run of the other venue only delays it (07-10 lesson).
                 // spawn_update no longer consults the backfill RUNNING lock, so a
                 // backfill does not block it (per-file locks inside merge_write).
-                let fire_date = now_kst().date();
+                let fire_date = boot_fire.take().unwrap_or_else(|| now_kst().date());
                 while scheduled_fire_tick(
                     &state,
                     &venue,
@@ -6038,6 +6055,33 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
 
 /// Poll cadence of an unfinished scheduled fire (not a setting).
 const SCHEDULED_RETRY_POLL_SECS: u64 = 300;
+
+/// Most recent fire, including yesterday's fire when booting after midnight.
+fn latest_scheduled_fire(now: chrono::NaiveDateTime, (hh, mm): (u32, u32)) -> NaiveDate {
+    if now < now.date().and_hms_opt(hh, mm, 0).expect("valid fire time") {
+        now.date() - Duration::days(1)
+    } else {
+        now.date()
+    }
+}
+
+fn scheduled_boot_fire(
+    progress: &UpdateProgress,
+    venue: &str,
+    now: chrono::NaiveDateTime,
+    fire_hm: (u32, u32),
+) -> Option<NaiveDate> {
+    if !(progress.running || progress.stopped_because == "collectors_paused")
+        || !progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue))
+    {
+        return None;
+    }
+    let target = parse_target_date(&progress.target_date)?;
+    let latest = latest_scheduled_fire(now, fire_hm);
+    // A future/manual target cannot fire early. After the next fire, use its
+    // ordinary takeover path instead of extending the expired polling window.
+    (target <= latest).then_some(latest)
+}
 
 /// The venue's next scheduled fire after `fire_date`'s fire (KST).
 fn next_fire_after(fire_date: NaiveDate, (hh, mm): (u32, u32)) -> chrono::NaiveDateTime {
