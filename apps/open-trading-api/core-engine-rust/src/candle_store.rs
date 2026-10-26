@@ -6071,7 +6071,10 @@ fn scheduled_boot_fire(
     now: chrono::NaiveDateTime,
     fire_hm: (u32, u32),
 ) -> Option<NaiveDate> {
-    if !(progress.running || progress.stopped_because == "collectors_paused")
+    // main.rs owns running-checkpoint recovery via spawn_update, which does not
+    // mark scheduled completion. Boot polling here would start a second campaign
+    // once that recovery releases UPDATE_RUNNING. Only drained runs belong here.
+    if progress.running || progress.stopped_because != "collectors_paused"
         || !progress.venues.iter().any(|v| normalize_venue(v) == normalize_venue(venue))
     {
         return None;

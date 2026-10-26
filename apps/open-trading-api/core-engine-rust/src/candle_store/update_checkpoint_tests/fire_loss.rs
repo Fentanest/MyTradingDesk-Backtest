@@ -25,7 +25,47 @@ fn restart_scheduled_fire_uses_checkpoint_and_original_fire_interval() {
     p.stopped_because = "finished".into();
     assert_eq!(fire(&p, day.and_hms_opt(22, 0, 0).unwrap()), None);
     p.running = true; // abrupt process termination, not a graceful drain
-    assert_eq!(fire(&p, day.and_hms_opt(22, 0, 0).unwrap()), Some(day));
+    assert_eq!(fire(&p, day.and_hms_opt(22, 0, 0).unwrap()), None);
+    p.stopped_because = "collectors_paused".into();
+    assert_eq!(fire(&p, day.and_hms_opt(22, 0, 0).unwrap()), None);
+}
+
+#[tokio::test]
+async fn restart_running_checkpoint_main_resume_keeps_one_campaign() {
+    let _serial = serial();
+    let root = temp_data_root("restart-running-one-campaign");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    let state = fixture_engine(&root, None);
+    let crashed = UpdateProgress {
+        campaign_id: "crashed-scheduled".into(),
+        target_date: today().to_string(),
+        venues: krx(),
+        periods: scheduled_periods(),
+        running: true,
+        ..UpdateProgress::default()
+    };
+    save_update_progress(&root, &crashed).unwrap();
+    gate_released().await;
+    let boot = scheduled_boot_fire(&parallel_update::load(&root).unwrap(), "krx", at(21, 0), (20, 10));
+    // main.rs owns running-checkpoint recovery and takes UPDATE_RUNNING first.
+    assert!(spawn_update(state.clone(), krx(), scheduled_periods(), 0));
+    gate_released().await;
+    let after_main = current_update_progress(&root);
+    assert_eq!(after_main.campaign_id, "crashed-scheduled");
+    assert!(!after_main.running);
+    assert!(!scheduled_done(&root, "krx", today()));
+    let resumed = saved(&root).unwrap();
+    // Mirror the scheduler's boot decision: None waits until the next fire;
+    // Some polls after main releases the gate, exposing a second campaign.
+    if let Some(fire_date) = boot {
+        scheduled_fire_tick(&state, "krx", &scheduled_periods(), 0, fire_date, at(21, 5), (20, 10));
+        gate_released().await;
+    }
+    assert_eq!(current_update_progress(&root).campaign_id, "crashed-scheduled",
+        "boot polling must not start a second campaign after main resumes");
+    assert_eq!(saved(&root), Some(resumed));
+    assert_eq!(boot, None);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

@@ -1,3 +1,10 @@
+## 2026-10-26 Codx — BT-RESTART-RESUME-F1 원인·시정 (Opus 재검수 대기)
+
+- `scheduled_boot_fire`와 main의 `spawn_update`가 running 체크포인트를 함께 재개했다. 공유 `UPDATE_RUNNING`은 동시 실행만 막으며, main 경로는 예약 완료 표식을 쓰지 않아 그 종료 뒤 300초 폴링이 새 캠페인을 만들었다. 새 회귀 시험은 수정 전 실제 캠페인 ID 교체로 실패했다(exit 101, 선택 1).
+- 검수 제안 (a)를 적용: 기동 발동은 `!running && stopped_because == "collectors_paused"`에만 허용한다. 기존 running 재개 경로·저장 형식·예약 완료 판정·다음 정기 발동은 변경하지 않는다. 기존 `running → Some(day)` 단언을 `None`으로 고치고 잔존 drain 사유가 있어도 running이면 제외함을 확인한다.
+- 미장 일일 재개는 `spawn_daily_updater`의 pending/30초 루프가 소유하고 main은 독립 period 잔여분만 처리한다. 미장 전체 백필/옛 재개와 국장 백필/reseed는 각각 같은 RUNNING을 쓰고 완료 키를 다시 읽는다. 순차 worker 재호출 자체는 가능하나 완료 원장을 초기화해 전 종목을 다시 수집하는 이번 결함과는 다르다. 미완·stale·명시 reseed 대상 재시도는 기존 계약이다.
+- 상세 원문·형제 경로 범위·검사 영수증·미확인은 `.sol-logs/BT-RESTART-RESUME-F1/REPORT.md`에 기록한다. 자체 정식 검수·push·통합·배포는 수행하지 않는다.
+
 ## 2026-10-26 Codx — BT-RESTART-RESUME 구현 근거 (Opus 검수 대기)
 
 - 국장 기동은 무조건 다음 예약 시각까지 대기했고 drain 재개는 같은 날짜로 제한했다. 중단 체크포인트가 있는 venue만 기존 발동 폴링에 진입하고, 자정 뒤 다음 발동 전에는 고정 캠페인을 보존한다. 07-10의 별도 backfill 잠금·다음 발동 인계·maintenance admission은 유지한다.
