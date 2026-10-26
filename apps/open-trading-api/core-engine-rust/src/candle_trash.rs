@@ -143,9 +143,9 @@ pub(crate) fn restore_targets_locked(
     }
     Ok(())
 }
-/// Disk canonical paths UNION ledger identities; empty dates retain identity and
-/// remain discoverable for WAL/receipt retirement, never counted as saved rows.
-fn inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSet<String>>> {
+/// Physical saved-data discovery. Ledger-only coordinates have no saved file;
+/// checking them here would couple this listing to the shared ledger budget.
+fn disk_inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let venues: &[&str] = if market == Market::Kr {
         &["krx", "nxt", "unified"]
@@ -183,6 +183,13 @@ fn inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSet<Str
             }
         }
     }
+    Ok(out)
+}
+
+/// Retirement also includes ledger-only coordinates for WAL/receipt cleanup.
+/// Keep its authority checks even when physical saved-data discovery succeeds.
+fn inventory(root: &str, market: Market) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut out = disk_inventory(root, market)?;
     let owner = crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
     let view = owner.try_read_view()?;
     if view.selection() != crate::series_ledger_store::StoreSelection::NoStore {
@@ -490,7 +497,7 @@ fn saved_rows(root: &str, market: Market) -> Result<(SavedRows, String)> {
     }
     // Expensive CSV/ledger traversal holds neither TARGETS_LOCK nor cache lock.
     let mut rows = vec![];
-    for (symbol, coordinates) in inventory(root, market)? {
+    for (symbol, coordinates) in disk_inventory(root, market)? {
         let mut files = vec![];
         for c in coordinates {
             let path = Path::new(root).join(&c);
@@ -615,6 +622,31 @@ pub(crate) fn recover_started(root: &str) -> Result<()> {
 mod tests {
     use super::*;
     use targets::Admission;
+    #[test]
+    fn live2_saved_files_remain_visible_under_ledger_budget_contention() {
+        let root = std::env::temp_dir().join(format!("live2-saved-{}", crate::candle_wal::tx_id()));
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let csv = root.join("candle-store/us/D/AAPL.csv");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(&csv, "1792713600,10,12,9,11,100\n").unwrap();
+        let root_str = root.to_str().unwrap();
+        let ledger = root.join("candle-ingestion/series-date-ledger.json");
+        std::fs::write(&ledger, json!({"series":[{
+            "asset":"equity_us","market":"us","venue":"regular","symbol":"AAPL","timeframe":"D",
+            "eligibility":{"listing_start_date":null,"listing_start_proof":"fixture",
+                "listing_end_date":null,"listing_end_proof":"fixture","eligibility_start_date":"20261023",
+                "eligibility_start_proof":"fixture","eligibility_end_date":null,"eligibility_end_proof":"fixture"}
+        }]}).to_string()).unwrap();
+        assert!(inventory(root_str, Market::Us).is_ok());
+        let _occupied = owner.metadata.reserve(owner.metadata.remaining()).unwrap();
+        assert!(inventory(root_str, Market::Us).is_err()); // retirement still fails closed
+        let (rows, _) = saved_rows(root_str, Market::Us).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "AAPL");
+        assert_eq!(rows[0].1[0]["range"]["to_ts"], 1792713600_i64);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn trash_filter_restore_and_target_refusal() {
         let root = std::env::temp_dir().join(format!("trash-{}", crate::candle_wal::tx_id()));
