@@ -1,3 +1,9 @@
+## 2026-10-26 Codx — LIVE2-FIX-B-DATA-F4 되돌림과 이유
+
+- 총괄 결정과 F3 Opus 재판정에 따라 `5ebf0983`의 제품 변경(60초 지연·메타데이터 대체 진단·관련 시험·main 주석)을 되돌렸다. 두 Rust 파일은 `1ab97f42`와 바이트 단위로 동일하다. 정상 비동기 달력 작업을 늦춰 검사 창을 피하던 변경을 제거해 재결속→재개 지연을 복원한다.
+- 원인은 `strace -f`의 `<unfinished ...>` 앞줄에 실패 반환값이 없다는 이유로 성공한 open으로 세던 측정 오류다. 같은 PID의 openat 분할 줄을 합친 뒤 비음수 FD 반환만 세며 WAL·New reader·실제 서버의 세 집계 지점에 같은 파서를 쓴다. 기대 집합·기존 단언은 변경하지 않는다.
+- New reader fixture는 달력 재구성의 실패 기록과 `last_good_retained=true`를 확인한다. `calendar_bootstrap=executed`를 `reconcile_failed_last_good_retained`로 정정해 성공 재구성처럼 읽힐 여지를 없앴다. 검사·입력 해시·미확인은 `.sol-logs/LIVE2-FIX-B-DATA-F4/REPORT.md`에 기록하며 정식 검수는 Opus 5.5 서브에이전트가 별도로 수행한다.
+
 ## 2026-10-26 Codx — LIVE2-FIX-B-DATA-F3 원인·시정 근거
 
 - `1ab97f42`와 `0e8b7d6b`의 변경하지 않은 startup 스크립트는 각각 통과했으나, 두 strace에 달력 bootstrap의 `index/krx/D/001.csv` 열기 시도(ENOENT)가 있었다. 파일이 있는 합성 재현에서는 실제 open 성공과 `bootstrap → reconcile_market_calendar → index_intersection_with_missing → read_valid_daily_rows → replay_cache::open` 호출 스택을 확인했다. 이 경로는 B-DATA 3커밋 이전부터 동일했다.

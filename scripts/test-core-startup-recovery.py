@@ -28,6 +28,27 @@ RUST = ROOT / "apps/open-trading-api/core-engine-rust"
 RECOVERY_TEST = "candle_wal::tests::startup_recovery_child"
 
 
+def successful_readonly_opens(trace):
+    """Join strace -f openat fragments by PID before checking the return FD."""
+    pending = {}
+    for line in trace.splitlines():
+        match = re.match(r"(\d+)\s+(.*)", line)
+        if not match:
+            continue
+        pid, call = match.groups()
+        if call.startswith("openat(") and call.endswith("<unfinished ...>"):
+            pending[pid] = call.removesuffix("<unfinished ...>")
+            continue
+        if call.startswith("<... openat resumed>"):
+            start = pending.pop(pid, None)
+            if start is None:
+                continue
+            call = start + call.removeprefix("<... openat resumed>")
+        if (call.startswith("openat(") and "O_RDONLY" in call
+                and re.search(r"\)\s+=\s+\d+", call)):
+            yield call
+
+
 
 def preserve_evidence(name, source):
     destination = os.environ.get("P0_EVIDENCE_DIR")
@@ -200,10 +221,9 @@ def check_new_namespace(test_binary, server_binary, root):
                 "_us_progress-completions.snapshot.backup.json",
                 "_us_progress-completions.snapshot.json",
             }, list(completion_root.glob("*"))
-            print("actual_server physical2 calendar_bootstrap=executed completion_migration=runtime-new")
+            print("actual_server physical2 calendar_bootstrap=reconcile_failed_last_good_retained completion_migration=runtime-new")
             check_owner_busy(server_binary, data, root)
-            successful = [line for line in trace.read_text().splitlines()
-                          if "O_RDONLY" in line and "= -1" not in line]
+            successful = list(successful_readonly_opens(trace.read_text()))
             roots = [line for line in successful if "/metadata/roots>" in line]
             pages = [line for line in successful if "/metadata/pages/" in line and re.search(r'"[^"/]+\.json"', line)]
             payloads = [line for line in successful if "/series/" in line and re.search(r'"[^"/]+\.json"', line)]
@@ -270,9 +290,8 @@ def main():
             ], env={**os.environ, "N7D_STARTUP_FIXTURE": str(root)},
                 stdout=subprocess.DEVNULL, check=True)
             opened = [
-                match.group(1) for line in trace.read_text().splitlines()
-                if "O_RDONLY" in line
-                and (match := re.search(r'"([^"]+\.csv)"', line))
+                match.group(1) for line in successful_readonly_opens(trace.read_text())
+                if (match := re.search(r'"([^"]+\.csv)"', line))
             ]
             expected = {str(series / f"{index:06}.csv") for index in range(referenced)}
             preserve_evidence(f"wal-{referenced}.trace", trace)
@@ -323,9 +342,8 @@ def main():
                 else:
                     raise AssertionError(log_path.read_text())
                 opened = {
-                    match.group(1) for line in server_trace.read_text().splitlines()
-                    if "O_RDONLY" in line and "= -1" not in line
-                    and (match := re.search(r'"([^"]+\.csv)"', line))
+                    match.group(1) for line in successful_readonly_opens(server_trace.read_text())
+                    if (match := re.search(r'"([^"]+\.csv)"', line))
                 }
                 preserve_evidence("old-server.trace", server_trace)
                 preserve_evidence("old-server.log", log_path)
