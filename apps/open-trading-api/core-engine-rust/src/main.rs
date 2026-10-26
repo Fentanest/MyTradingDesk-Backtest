@@ -600,8 +600,8 @@ async fn engine_main() -> i32 {
         elapsed_ms = started.elapsed().as_millis(),
         "core-engine listening on {addr}"
     );
-    // Only initial projection of a store without a checkpoint may scan history,
-    // after the socket opens. Its status never gates process-local readiness.
+    // Bootstrap checks metadata now and defers calendar/initial-series scans to
+    // maintenance. Its status never gates process-local readiness.
     if root_admitted {
         tokio::task::spawn_blocking(move || data_integrity_ledger::bootstrap(state));
     }

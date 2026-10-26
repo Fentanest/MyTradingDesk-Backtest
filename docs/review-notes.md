@@ -1,3 +1,9 @@
+## 2026-10-26 Codx — LIVE2-FIX-B-DATA-F3 원인·시정 근거
+
+- `1ab97f42`와 `0e8b7d6b`의 변경하지 않은 startup 스크립트는 각각 통과했으나, 두 strace에 달력 bootstrap의 `index/krx/D/001.csv` 열기 시도(ENOENT)가 있었다. 파일이 있는 합성 재현에서는 실제 open 성공과 `bootstrap → reconcile_market_calendar → index_intersection_with_missing → read_valid_daily_rows → replay_cache::open` 호출 스택을 확인했다. 이 경로는 B-DATA 3커밋 이전부터 동일했다.
+- 기존 검사 파서는 strace의 unfinished/resumed 분할을 합치지 않아 실패한 open도 분할 시 집계할 수 있다. 당시 통합 실패의 원시 trace가 없어 그 실행의 분할 여부는 미확인이다. 기대값·검사기는 변경하지 않고, 실제 지수 재생과 초기 저장소 재구성을 60초 뒤 유지보수로 옮겼다. 기동 시 달력·필수 지수 원본의 고정 메타데이터 확인·누락 진단, 재구성 실패 시 last-good 유지, 초기 원장의 exclusive 재확인은 보존한다.
+- B-DATA의 목록·좌표 상세·미장 별칭·오류 기록 변경과 기동 호출 관계를 확인했다. 추가 기동 스캔 연결은 발견하지 못했으며, 기존 휴지통 복구/폐기 inventory 의미는 그대로다. 국소 실행·해시 영수증·무효 빌드 결과와 미확인은 `.sol-logs/LIVE2-FIX-B-DATA-F3/REPORT.md`에 남긴다. Opus 5.5 서브에이전트 검수는 별도다.
+
 ## 2026-10-26 Codx — LIVE2-FIX-B-DATA-F2 구현 근거
 
 - `candle_trash`의 저장 목록 경합 시험이 원장 파일을 직접 작성해 고정 소유자 27개 계약에 위반됐다. 기존 `series_ledger_store::test_materialize_physical`에 합성 논리 원장을 넘겨 소유자 내부에서 fixture를 작성하도록 바꿨다. 소유자 목록·디렉터리 예외·제품 경로는 변경하지 않았다.

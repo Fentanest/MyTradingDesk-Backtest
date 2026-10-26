@@ -2,6 +2,8 @@
 //! Full reconciliation streams each completed series into a guarded replacement
 //! and returns only its summary, so the legacy bootstrap path never retains the
 //! complete logical ledger beside its CSV scan state.
+//! LIVE2-F3: calendar seed replay and initial series reconciliation share the
+//! delayed maintenance path; opening the listener alone is not an O(WAL) boundary.
 //! Exclusive reconciliation must not recursively acquire a shared generation lease.
 //! N1 D-1 double-prime: dual readers precede v2 writers. Sparse exceptions
 //! bind the N2 contract and raw sources; unknown NXT dates never project KRX.
@@ -459,7 +461,7 @@ pub fn store_migration_status() -> &'static str {
     }
 }
 
-pub fn bootstrap(state: Arc<EngineState>) {
+pub fn bootstrap(state: Arc<EngineState>) -> tokio::task::JoinHandle<()> {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "integrity_reconcile");
     let data_root = state.data_root.clone();
@@ -467,6 +469,57 @@ pub fn bootstrap(state: Arc<EngineState>) {
         Ok(c) => tracing::info!(watermark=%c.watermark, "NXT cutover metadata loaded"),
         Err(e) => tracing::info!("NXT calendar unavailable until verified cutover: {e}"),
     }
+    // N7-D applies durable CSV transactions to this checkpoint. Presence is an
+    // O(1) bootstrap decision, not permission to deserialize a 399 MB projection
+    // or walk every CSV just to prove that a listener can answer health probes.
+    let series_selection =
+        crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(&data_root))
+            .and_then(|h| h.try_read_view())
+            .map(|v| v.selection());
+    let needs_series = matches!(
+        series_selection,
+        Ok(crate::series_ledger_store::StoreSelection::NoStore)
+    );
+    if needs_series {
+        STORE_MIGRATION.store(1, std::sync::atomic::Ordering::Release);
+    } else {
+        tracing::info!("N1 series-date checkpoint retained; startup full-store scan skipped");
+    }
+    // Preserve missing-input diagnostics using a fixed set of metadata probes.
+    // Existence does not validate the projection; seed replay stays deferred.
+    let inputs_present = (|| -> Result<()> {
+        let root = Path::new(&data_root);
+        fs::metadata(market_ledger_path(root))?;
+        if crate::official_calendar::binding(root).is_err() {
+            for seed in CALENDAR_EVIDENCE_INDEX_SYMBOLS
+                .map(|symbol| root.join(format!("candle-store/index/krx/D/{symbol}.csv")))
+                .into_iter()
+                .chain([root.join("candle-store/index/us/D/SPI@SPX.csv"),
+                        root.join("candle-store/index/us/D/DJI@DJI.csv")])
+            {
+                fs::metadata(&seed).with_context(|| format!("missing calendar seed {}", seed.display()))?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = inputs_present {
+        let _ = record_reconcile_failure(&data_root, "market_calendar", &error);
+        tracing::error!("N1 market calendar unavailable; last good retained: {error:#}");
+    }
+    tokio::spawn(async move {
+        // Gateway's first collection already has a one-minute grace period.
+        // Calendar seeds are historical CSVs too: never replay them at boot.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            bootstrap_projections(state, needs_series)
+        }).await {
+            tracing::error!("N1 deferred bootstrap task failed: {error}");
+        }
+    })
+}
+
+fn bootstrap_projections(state: Arc<EngineState>, needs_series: bool) {
+    let data_root = state.data_root.clone();
     let market = match reconcile_market_calendar(&data_root, Utc::now()) {
         Ok(ledger) => Some(ledger),
         Err(error) => {
@@ -475,19 +528,7 @@ pub fn bootstrap(state: Arc<EngineState>) {
             load_market_calendar(&data_root).ok()
         }
     };
-
-    // N7-D applies durable CSV transactions to this checkpoint. Presence is an
-    // O(1) bootstrap decision, not permission to deserialize a 399 MB projection
-    // or walk every CSV just to prove that a listener can answer health probes.
-    let series_selection =
-        crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(&data_root))
-            .and_then(|h| h.try_read_view())
-            .map(|v| v.selection());
-    if matches!(
-        series_selection,
-        Ok(crate::series_ledger_store::StoreSelection::NoStore)
-    ) {
-        STORE_MIGRATION.store(1, std::sync::atomic::Ordering::Release);
+    if needs_series {
         let requests = state.candle_ingestion.snapshot();
         let series_root = data_root.clone();
         tokio::task::spawn_blocking(move || {
@@ -511,8 +552,6 @@ pub fn bootstrap(state: Arc<EngineState>) {
                 STORE_MIGRATION.store(0, std::sync::atomic::Ordering::Release);
             }
         });
-    } else {
-        tracing::info!("N1 series-date checkpoint retained; startup full-store scan skipped");
     }
 
     tokio::spawn(async move {
@@ -3648,6 +3687,34 @@ mod tests {
 
     fn candle_line(date: &str, volume: f64) -> String {
         format!("{},10,11,9,10,{volume}\n", day_ts(date))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live2_f3_bootstrap_defers_index_replay_and_retains_last_good() {
+        let (_fixture, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+        let calendar_path = market_ledger_path(Path::new(&root));
+        let retained = r#"{"schema_version":2,"writer_revision":"","generated_at":"","entries":[]}"#;
+        write(&calendar_path, retained);
+        // A real seed that would fail immediately if bootstrap read it at boot.
+        for seed in ["krx/D/001", "krx/D/101", "krx/D/301", "us/D/SPI@SPX", "us/D/DJI@DJI"] {
+            write(&Path::new(&root).join(format!("candle-store/index/{seed}.csv")), "invalid-seed\n");
+        }
+        let failure = Path::new(&root).join("shared/data-integrity/reconcile-failures/market_calendar-latest.json");
+        let state = Arc::new(crate::series_fetch::tests::n7f_test_state(
+            Path::new(&root), "http://127.0.0.1:9",
+        ));
+        let maintenance = bootstrap(state);
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(59)).await;
+        tokio::task::yield_now().await;
+        assert!(!maintenance.is_finished());
+        assert!(!failure.exists(), "startup must not replay the unrelated seed");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        maintenance.await.unwrap();
+        let failure: serde_json::Value = serde_json::from_slice(&fs::read(failure).unwrap()).unwrap();
+        assert!(failure["message"].as_str().unwrap().contains("invalid calendar seed row"));
+        assert_eq!(failure["last_good_retained"], true);
+        assert_eq!(fs::read_to_string(calendar_path).unwrap(), retained);
     }
 
     #[test]
