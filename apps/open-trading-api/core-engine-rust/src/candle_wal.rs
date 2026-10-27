@@ -1178,9 +1178,15 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
 pub fn recover_all(root: &str) -> Result<()> {
     // A prior U30 receipt may own a coordinate needed by trash settlement.
     // Settle receipts first; both operations still precede all WAL replay.
-    crate::candle_store::period_reset::recover_all(root)?;
-    crate::candle_trash::recover_started(root)?;
-    recover_wals(root, None)
+    let phase = crate::boot_recovery_metrics::startup_phase("period_reset");
+    let result = crate::candle_store::period_reset::recover_all(root);
+    if let Some(p) = phase { p.finish(result.is_ok()); } result?;
+    let phase = crate::boot_recovery_metrics::startup_phase("trash");
+    let result = crate::candle_trash::recover_started(root);
+    if let Some(p) = phase { p.finish(result.is_ok()); } result?;
+    let phase = crate::boot_recovery_metrics::startup_phase("wal_recovery");
+    let result = recover_wals(root, None);
+    if let Some(p) = phase { p.finish(result.is_ok()); } result
 }
 
 /// Runtime reimport retains recovery/isolation semantics without inspecting
@@ -2608,6 +2614,13 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
+        let enumeration = crate::boot_recovery_metrics::startup_phase("wal_enumerate");
+        let count = fs::read_dir(directory(root))?.try_fold(0u64, |n, entry| {
+            let path = entry?.path();
+            Ok::<_, std::io::Error>(n + u64::from(path.extension().and_then(|x| x.to_str()) == Some("wal") && selected.is_none_or(|s| s.contains(&path))))
+        })?;
+        crate::boot_recovery_metrics::total(count);
+        if let Some(p) = enumeration { p.finish(true); }
         for entry in entries {
             let path = entry?.path();
             if path.extension().and_then(|x| x.to_str()) != Some("wal")
@@ -2628,8 +2641,10 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
             })()
             .context("recovery_scope_unresolved: WAL descriptor")?;
             let c = descriptor;
+            crate::boot_recovery_metrics::current_coordinate(&c);
             if crate::candle_store::period_reset::check_ready(root, &c).is_err() {
                 permit.handle().set_projection_pending(&c, Some("period_reset_incomplete"));
+                crate::boot_recovery_metrics::coordinate(false);
                 continue;
             }
             // All access recovery shares the caller's CSV lock. A busy coordinate
@@ -2651,6 +2666,7 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
                     .handle()
                     .set_projection_pending(&c, Some("writer_busy")),
             };
+            crate::boot_recovery_metrics::coordinate(!permit.handle().projection_pending(&c));
             permit.view().release_cached_metadata_pages()?;
         }
         Ok(())
@@ -2781,7 +2797,9 @@ fn recover_new_coordinate(
             return Err(error);
         }
         Err(error) => {
-            tracing::warn!(coordinate=c, error=%format!("{error:#}"), "M2 coordinate recovery pending");
+            if crate::boot_recovery_metrics::detail_warning() {
+                tracing::warn!(coordinate=c, error=%format!("{error:#}"), "M2 coordinate recovery pending");
+            }
             (
                 ProjectionCheck::StorageUnavailable,
                 Some("projection_unavailable"),
@@ -2789,7 +2807,9 @@ fn recover_new_coordinate(
         }
     };
     if let Some(reason) = reason {
-        tracing::warn!(coordinate = c, reason, "M2 coordinate recovery pending");
+        if crate::boot_recovery_metrics::detail_warning() {
+            tracing::warn!(coordinate = c, reason, "M2 coordinate recovery pending");
+        }
     }
     permit.handle().set_projection_pending(c, reason);
     Ok(status)

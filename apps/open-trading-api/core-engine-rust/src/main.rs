@@ -62,6 +62,7 @@ mod collection_targets;
 mod candle_trash;
 mod candle_cache_budget;
 mod candle_csv;
+mod boot_recovery_metrics;
 mod candle_due;
 pub mod candle_expectations;
 mod candle_ingestion;
@@ -216,12 +217,18 @@ async fn engine_main() -> i32 {
     }
 
     let started = std::time::Instant::now();
+    let initial_state = boot_recovery_metrics::Phase::start("state");
     let (engine, ledger_startup) = EngineState::new_with_ledger_owner();
+    initial_state.finish(ledger_startup.error.is_none());
+    let initialization = boot_recovery_metrics::Phase::start("settlement_migration_bootstrap");
     let root_admitted = ledger_startup.owner.is_some();
     let ledger_startup = Arc::new(ledger_startup);
     let state = Arc::new(engine);
     if root_admitted {
-        if let Err(error) = candle_store::kis_reimport::operator::recover(&state.data_root) {
+        let phase = boot_recovery_metrics::Phase::start("reimport_settlement");
+        let result = candle_store::kis_reimport::operator::recover(&state.data_root);
+        phase.finish(result.is_ok());
+        if let Err(error) = result {
             tracing::error!("reimport settlement recovery failed: {error:#}");
             // Settlement alarms belong to the affected run, not root admission.
         }
@@ -229,17 +236,24 @@ async fn engine_main() -> i32 {
     // PLAN-v0.3 §3.1: the collection-target migration record (kr/us = all) is
     // written before any campaign below can start or resume.
     if root_admitted {
-        if let Err(error) = collection_targets::ensure_migrated(&state.data_root) {
+        let phase = boot_recovery_metrics::Phase::start("target_migration");
+        let result = collection_targets::ensure_migrated(&state.data_root);
+        phase.finish(result.is_ok());
+        if let Err(error) = result {
             tracing::error!("collection targets migration failed: {error:#}");
         }
     }
     let ledger_writable = series_ledger_store::runtime_write(&state.data_root).is_ok();
     // Migrate any legacy venue-less candle store → candle-store/krx/ before reads.
+    let phase = boot_recovery_metrics::Phase::start("legacy_layout");
     candle_store::migrate_legacy_layout(&state.data_root);
+    phase.finish(true);
     // Daily timestamp normalization already runs on each read/merge. Scanning
     // all historical CSVs here adds no reader protection and delays readiness.
     if ledger_writable {
+        let phase = boot_recovery_metrics::Phase::start("ingestion_bootstrap_registration");
         candle_ingestion::bootstrap(state.clone());
+        phase.finish(true);
         coordinate_retry::spawn_dispatcher(state.clone());
         // UC-3 W/M/Y 교정 intent 가 주말 창 큐에 남아 있으면 구동기를 다시 띄운다.
         us_chart_reconcile::resume_weekend_intents(&state);
@@ -433,6 +447,8 @@ async fn engine_main() -> i32 {
         .allow_origin(Any)
         .allow_headers(Any);
 
+    initialization.finish(true);
+    let routing = boot_recovery_metrics::Phase::start("router");
     let app = Router::new()
         .merge(us_session_authority::routes(state.data_root.clone()))
         .merge(collection_targets::routes(state.clone()))
@@ -589,13 +605,17 @@ async fn engine_main() -> i32 {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2998);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    routing.finish(true);
+    let bind = boot_recovery_metrics::Phase::start("bind_listen");
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(listener) => listener,
         Err(error) => {
+            bind.finish(false);
             tracing::error!("core-engine listener bind failed on {addr}: {error}");
             return 1;
         }
     };
+    bind.finish(true);
     info!(
         elapsed_ms = started.elapsed().as_millis(),
         "core-engine listening on {addr}"
@@ -820,6 +840,7 @@ fn health_ready_response(
     if !ready {
         payload["status"] = json!("not_ready");
     }
+    if ready { boot_recovery_metrics::first_ready(); }
     let status = if ready {
         axum::http::StatusCode::OK
     } else {

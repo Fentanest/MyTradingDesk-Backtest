@@ -234,7 +234,7 @@ impl Dir {
             ));
         }
         let mut bytes = Vec::with_capacity((before.len() as usize).min(cap));
-        (&f).take((cap as u64).saturating_add(1))
+        crate::boot_recovery_metrics::CountRead { inner: &f, source: crate::boot_recovery_metrics::Source::Metadata }.take((cap as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(|e| StoreError::storage(path, e))?;
         if bytes.len() > cap {

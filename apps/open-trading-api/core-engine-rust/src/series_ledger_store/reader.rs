@@ -490,7 +490,7 @@ impl ReadView {
             .ok_or_else(|| StoreError::new(ErrorKind::CapacityExceeded, "authority accounting"))?;
         let ticket = self.reserve_authority(charge)?;
         let mut bytes = Vec::with_capacity(capacity);
-        file.take(capacity as u64)
+        crate::boot_recovery_metrics::CountRead { inner: file, source: crate::boot_recovery_metrics::source(path) }.take(capacity as u64)
             .read_to_end(&mut bytes)
             .map_err(|e| StoreError::storage("authority read", e))?;
         if bytes.len() > size {

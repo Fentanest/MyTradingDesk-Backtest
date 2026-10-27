@@ -55,7 +55,10 @@ impl EngineState {
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned))
             .unwrap_or(configured_root);
+        let _capture = crate::boot_recovery_metrics::Capture::start(true);
+        let admission = crate::boot_recovery_metrics::Phase::start("owner_admission");
         let mut ledger = crate::series_ledger_store::Startup::acquire(&data_root);
+        admission.finish(ledger.owner.is_some());
         if let Some(owner) = &ledger.owner {
             if let Err(error) = crate::candle_wal::recover_all(&data_root) {
                 tracing::error!("candle WAL startup recovery failed: {error:#}");
@@ -63,6 +66,8 @@ impl EngineState {
                 owner.block_startup_writes(ledger.error.clone().unwrap());
             }
         }
+        crate::boot_recovery_metrics::progress(true, if ledger.error.is_some() { "failed" } else { "complete" });
+        drop(_capture);
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
