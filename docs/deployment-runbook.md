@@ -43,9 +43,9 @@ bash scripts/deploy-compose.sh --verify
 
 ## Candle 공식 전환 출고 이월 (2026-10-15 Codx)
 
-Candle의 최종 source 검사와 runtime 인수를 구분한다. [0bc266e8 source 검수](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/candle-full-repair-review-20261015/report.md)는 전체 full/image/runtime 통과 자체가 아니며, 최종 gate 결과는 `.sol-logs/P8-CANDLE-FINAL-GATE/report.md`를 확인한다. 이전 `1abc0885` image7 build-only 증거를 새 후보 이미지로 승격하지 않는다. 최종 source image7 build·main 반영·기동은 Root 최종 gate 후 별도 실행 지시에서 고정한다.
+Candle의 최종 source 검사와 runtime 인수를 구분한다. [0bc266e8 source 검수](jobs/todo/split-review-candle/candle-full-repair-review-20261015/report.md)는 전체 full/image/runtime 통과 자체가 아니며, 최종 gate 결과는 `.sol-logs/P8-CANDLE-FINAL-GATE/report.md`를 확인한다. 이전 `1abc0885` image7 build-only 증거를 새 후보 이미지로 승격하지 않는다. 최종 source image7 build·main 반영·기동은 Root 최종 gate 후 별도 실행 지시에서 고정한다.
 
-[검증된 snapshot](/home/better0101/projects/mytradingdesk-backtest/docs/jobs/todo/split-review-candle/u10-exec/snapshot-final-20261015/report.md)의 원본/사본 manifest SHA `6a2ee0a9bf5935980320393481e1127e01bce634263ec2aca638dced783dfc9b`, `106357053363`파일바이트/`1312139`항목과 secret/token/env 제외를 인계한다. stopped/paused 8서비스는 계획된 상태이며 테스트 준비가 이를 복구할 사유가 아니다. 운영은 실제 `/home/better0101/projects/mytradingdesk-backtest`의 기존 Compose/env/data bind·프로젝트 `mtd-backtest`를 사용한다. Candle gateway/core는3097/3098이고 아래2997/2998 기록은 WTS다. 검증 worktree `./data`와 검사용 env로 운영을 띄우지 않는다.
+[검증된 snapshot](jobs/todo/split-review-candle/u10-exec/snapshot-final-20261015/report.md)의 원본/사본 manifest SHA `6a2ee0a9bf5935980320393481e1127e01bce634263ec2aca638dced783dfc9b`, `106357053363`파일바이트/`1312139`항목과 secret/token/env 제외를 인계한다. stopped/paused 8서비스는 계획된 상태이며 테스트 준비가 이를 복구할 사유가 아니다. 운영은 실제 `./`의 기존 Compose/env/data bind·프로젝트 `mtd-backtest`를 사용한다. Candle gateway/core는3097/3098이고 아래2997/2998 기록은 WTS다. 검증 worktree `./data`와 검사용 env로 운영을 띄우지 않는다.
 
 운영 담당은 snapshot 직전 system scope host unit 원상태를 사용한다. snapshot 완료 뒤 backtest egress timer/필요 refresh를 복구하여 새 coordinator firewall-ready를 먼저 충족하고, 나머지 기동·동일 revision producer/양 reader·세 계약 SHA·raw/source 배선·손실 가드·readiness/GET 인수를 완료한다. candle-quality는 인수 후 원상태로 복구하고 WTS units는 변경하지 않는다. official 모드/schema4 binding에는 legacy C 전진 의미를 붙이지 않으며 기존 schema3/C20260905·원장·CSV·raw/proof는 검증된 snapshot으로 보존한다. 고정입력·trial은 후속 실행 지시 범위이며 본실행11D/23WMY는 별도다. 신규 기동/복구 리허설을 실행했다고 표기하지 않는다.
 

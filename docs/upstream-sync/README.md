@@ -19,8 +19,8 @@
 8. **결과 포크 커밋** (이 병합으로 우리 저장소에 생긴 커밋 SHA·메시지)
 
 ## 원본 클론 위치(로컬 대조용)
-- TradingAgents: `/home/better0101/projects/mytradingdesk-refer/TradingAgents`
-- open-trading-api: `/home/better0101/projects/mytradingdesk-refer/open-trading-api`
+- TradingAgents: `../mytradingdesk-refer/TradingAgents`
+- open-trading-api: `../mytradingdesk-refer/open-trading-api`
 
 ---
 
@@ -61,8 +61,8 @@
 
 ```bash
 scripts/upstream-merge-scaffold.sh \
-  --upstream ~/projects/mytradingdesk-refer/TradingAgents \
-  --local    ~/projects/mytradingdesk/apps/tradingagents \
+  --upstream ../mytradingdesk-refer/TradingAgents \
+  --local    apps/tradingagents \
   --from v0.3.1 --to v0.4.0
 ```
 
@@ -141,7 +141,7 @@ base 파일수 111 / 포크 파일수 646
 
 ```bash
 scripts/upstream-merge-scaffold.sh \
-  --upstream ~/projects/mytradingdesk-refer/TradingAgents \
-  --local    ~/projects/mytradingdesk/apps/tradingagents \
+  --upstream ../mytradingdesk-refer/TradingAgents \
+  --local    apps/tradingagents \
   --local-rev 322bacd^ --from v0.2.5 --to v0.3.1 --expect-deletions 21
 ```

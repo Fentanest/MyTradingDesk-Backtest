@@ -9,8 +9,8 @@ OnFailure=mytradingdesk-backtest-ls-egress-alert@%n.service
 Type=oneshot
 RemainAfterExit=yes
 Environment=LS_EGRESS_FIREWALL_STATE_GID=1000
-Environment=LS_EGRESS_FIREWALL_STATE_FILE=/home/better0101/projects/mytradingdesk-backtest/data/operations/repair-ledger/mtd-backtest-ls-egress-firewall.state.json
-ExecStart=/home/better0101/projects/mytradingdesk-backtest/scripts/enforce-ls-egress-firewall.sh --bootstrap
+Environment=LS_EGRESS_FIREWALL_STATE_FILE=@PROJECT_ROOT@/data/operations/repair-ledger/mtd-backtest-ls-egress-firewall.state.json
+ExecStart=@PROJECT_ROOT@/scripts/enforce-ls-egress-firewall.sh --bootstrap
 
 [Install]
 WantedBy=sysinit.target

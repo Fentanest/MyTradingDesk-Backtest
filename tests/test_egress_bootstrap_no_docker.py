@@ -9,9 +9,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class EgressBootstrapTests(unittest.TestCase):
     def test_initial_state_resolution_does_not_call_docker(self):
-        service = (ROOT / "ops/systemd/mytradingdesk-backtest-ls-egress-bootstrap.service").read_text()
+        template = (ROOT / "ops/systemd/mytradingdesk-backtest-ls-egress-bootstrap.service").read_text()
+        self.assertNotIn("/home/", template)
+        # scripts/install-systemd-units.sh 가 설치 시점 checkout 경로로 채운다.
+        install_root = "/srv/mytradingdesk/mytradingdesk-backtest"
+        service = template.replace("@PROJECT_ROOT@", install_root)
         state_file = (
-            "/home/better0101/projects/mytradingdesk-backtest/data/operations/"
+            f"{install_root}/data/operations/"
             "repair-ledger/mtd-backtest-ls-egress-firewall.state.json"
         )
         service_lines = service.split("[Service]\n", 1)[1].split("[Install]", 1)[0].splitlines()
@@ -21,7 +25,7 @@ class EgressBootstrapTests(unittest.TestCase):
             "Environment="
         ).split("=", 1)
         self.assertIn(
-            "ExecStart=/home/better0101/projects/mytradingdesk-backtest/"
+            f"ExecStart={install_root}/"
             "scripts/enforce-ls-egress-firewall.sh --bootstrap",
             service_lines,
         )

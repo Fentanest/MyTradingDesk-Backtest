@@ -1,7 +1,7 @@
 # TradingAgents — Upstream Sync 원장
 
 - **Upstream**: https://github.com/TauricResearch/TradingAgents.git
-- **로컬 원본 클론**: `/home/better0101/projects/mytradingdesk-refer/TradingAgents`
+- **로컬 원본 클론**: `../mytradingdesk-refer/TradingAgents`
 - **우리 포크 위치**: `apps/tradingagents` (mytradingdesk 저장소에 vendoring, 자체 git 히스토리 없음)
 - **포크 성격**: upstream + 국장 데이터소스(KRX/OpenDART/Naver/Toss/BOK ECOS) + Web 런타임 + Docker 스택 튜닝
 

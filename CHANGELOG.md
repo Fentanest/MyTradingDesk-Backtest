@@ -1,3 +1,7 @@
+## 2026-10-27 Claude — 저장소 위치 정리
+
+- mytradingdesk 계열을 `~/projects/mytradingdesk/` 아래로 모았다. 문서·`.codex/config.toml`의 절대경로를 상대경로로 바꾸고, `ops/systemd` unit은 `@PROJECT_ROOT@` 자리표시자로 두어 `scripts/install-systemd-units.sh`가 설치 시점 checkout 경로로 채운다. 해당 시험(`tests/test_egress_bootstrap_no_docker.py`)도 렌더링 기준으로 고쳤다. worktree 연결은 상대경로다. 제품 코드·이미지는 바꾸지 않았다.
+
 ## 2026-10-26 Codx — BT-RESTART-RESUME-F1 (시정, Opus 재검수 대기)
 
 - 국장 기동 발동은 `running=false`인 `collectors_paused` 체크포인트만 처리한다. `running=true`는 기존 main 재개가 맡아, 재개 종료 후 스케줄러가 같은 발동일의 새 캠페인을 중복 시작하는 결함을 시정한다.
