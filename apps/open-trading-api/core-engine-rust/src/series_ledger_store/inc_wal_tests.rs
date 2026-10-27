@@ -2474,3 +2474,6 @@ fn cal0a_wal_legacy_weekend_replay_then_new_composite_proof() {
 
 #[path = "boot_fast_tests.rs"]
 mod boot_fast_tests;
+
+#[path = "boot_fast_startup_tests.rs"]
+mod boot_fast_startup_tests;

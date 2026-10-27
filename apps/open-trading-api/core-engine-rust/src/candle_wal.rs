@@ -4,13 +4,16 @@
 //! N7-D coordinate WAL. The canonical CSV rename is the only commit point.
 //! Proof -> synced unique CSV -> synced PREPARE -> rename + directory sync ->
 //! synced COMMIT -> N1 series-date projection -> APPLIED. APPLIED is only a redo
-//! optimization, never permission to skip canonical/evidence validation.
+//! optimization for runtime observers/writers, never a content-valid receipt.
+//! Explicit startup alone classifies fully settled transactions without content
+//! revalidation; unclassified transactions retain full recovery before readers.
 //! A torn final frame may be removed; a valid frame after damage proves middle
 //! corruption and isolates only this coordinate. Blind JSONL tail salvage and a
 //! second coverage ledger were rejected. No provider client is owned here.
-//! P0: startup visits WAL coordinates only. Hash and row validation share one
-//! canonical read; reopening the file doubles recovery I/O and can validate a
-//! different file generation from the one whose SHA matched PREPARE.
+//! Startup cost is a low-cost classification of WAL-bearing coordinates and
+//! accumulated WAL bytes, plus full evidence verification for unresolved work.
+//! Full validation hashes the same bytes it parses; every streaming replay is
+//! independently checked against the same expected hash.
 //! The root generation remains pinned for the full startup scan, but immutable
 //! metadata pages are released after each WAL coordinate so a dense journal set
 //! cannot turn the page cache into an unbounded full-metadata scan.
@@ -21,6 +24,7 @@
 use crate::candle_csv::{sha, Row};
 pub(crate) mod krx_finality;
 mod frames;
+mod startup;
 use crate::series_ledger_store::{
     ErrorKind, LegacyWritePermit, NewWritePermit, ProjectionCheck, ReadView, RuntimeWritePermit,
     StoreError, StoreHandle, StoreSelection,
@@ -1188,35 +1192,59 @@ fn recover_file(root: &str, wal: &Path, c: &str, permit: &LegacyWritePermit) -> 
     Ok(())
 }
 
-/// Run synchronously before constructing any task that can open candle readers
-/// or writers. One corrupt coordinate never stops unrelated recoveries.
+/// Caller-selected context; selected=None never implies a server startup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryContext { Runtime, Startup }
+
+/// Run server bootstrap synchronously before candle readers or writers exist.
+/// Runtime recover_all never inherits this settlement-only classification.
+pub(crate) fn recover_startup(root: &str) -> Result<()> {
+    recover(root, RecoveryContext::Startup)
+}
+
+/// Full-recovery harness for runtime/offline semantics, even for Applied WALs.
+/// Production runtime callers use recover_coordinates or the per-coordinate path.
+#[cfg(test)]
 pub fn recover_all(root: &str) -> Result<()> {
+    recover(root, RecoveryContext::Runtime)
+}
+
+fn recover(root: &str, context: RecoveryContext) -> Result<()> {
     // A prior U30 receipt may own a coordinate needed by trash settlement.
     // Settle receipts first; both operations still precede all WAL replay.
     let phase = crate::boot_recovery_metrics::startup_phase("period_reset");
     let result = crate::candle_store::period_reset::recover_all(root);
-    if let Some(p) = phase { p.finish(result.is_ok()); } result?;
+    if let Some(p) = phase {
+        p.finish(result.is_ok());
+    }
+    result?;
     let phase = crate::boot_recovery_metrics::startup_phase("trash");
     let result = crate::candle_trash::recover_started(root);
-    if let Some(p) = phase { p.finish(result.is_ok()); } result?;
+    if let Some(p) = phase {
+        p.finish(result.is_ok());
+    }
+    result?;
     let phase = crate::boot_recovery_metrics::startup_phase("wal_recovery");
-    let result = recover_wals(root, None);
-    if let Some(p) = phase { p.finish(result.is_ok()); } result
+    let result = recover_wals(root, None, context);
+    if let Some(p) = phase {
+        p.finish(result.is_ok());
+    }
+    result
 }
 
 /// Runtime reimport retains recovery/isolation semantics without inspecting
 /// another coordinate's WAL. Pending resets remain gated by check_ready below.
 pub(crate) fn recover_coordinates(root: &str, coordinates: &[String]) -> Result<()> {
     let selected: BTreeSet<_> = coordinates.iter().map(|c| wal_path(root, c)).collect();
-    recover_wals(root, Some(&selected))
+    recover_wals(root, Some(&selected), RecoveryContext::Runtime)
 }
 
-fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>) -> Result<()> {
+fn recover_wals(root: &str, selected: Option<&BTreeSet<PathBuf>>, context: RecoveryContext) -> Result<()> {
     let owner = StoreHandle::for_registered_root(Path::new(root))?;
     let view = owner.try_read_view()?;
     if view.selection() == StoreSelection::New {
         drop(view);
-        return recover_new_wal(root, &owner.try_new_write()?, selected);
+        return recover_new_wal(root, &owner.try_new_write()?, selected, context);
     }
     drop(view);
     let permit = owner.try_legacy_write()?;
@@ -1859,7 +1887,7 @@ mod tests {
         let parser = owner.parse.lock().unwrap();
         // The real New scan has already acquired its permit, exactly the
         // boundary where runtime recovery can contend with another reader.
-        let error = recover_new_wal(&root, &permit, None).unwrap_err();
+        let error = recover_new_wal(&root, &permit, None, RecoveryContext::Runtime).unwrap_err();
         assert_eq!(error.downcast_ref::<StoreError>().unwrap().kind, ErrorKind::GenerationBusy);
         drop(parser);
         let startup = crate::series_ledger_store::Startup { owner: Some(owner.clone()), error: None };
@@ -2637,7 +2665,12 @@ pub(crate) fn test_committed_unapplied(
 /// and invalid tails remain untouched. Share runtime's CSV lock, after
 /// generation admission and before the projection lock; never wait synchronously
 /// on a Tokio writer that may need this runtime thread to finish.
-fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeSet<PathBuf>>) -> Result<()> {
+fn recover_new_wal(
+    root: &str,
+    permit: &NewWritePermit,
+    selected: Option<&BTreeSet<PathBuf>>,
+    context: RecoveryContext,
+) -> Result<()> {
     let result = (|| {
         let entries = match fs::read_dir(directory(root)) {
             Ok(entries) => entries,
@@ -2647,10 +2680,17 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
         let enumeration = crate::boot_recovery_metrics::startup_phase("wal_enumerate");
         let count = fs::read_dir(directory(root))?.try_fold(0u64, |n, entry| {
             let path = entry?.path();
-            Ok::<_, std::io::Error>(n + u64::from(path.extension().and_then(|x| x.to_str()) == Some("wal") && selected.is_none_or(|s| s.contains(&path))))
+            Ok::<_, std::io::Error>(
+                n + u64::from(
+                    path.extension().and_then(|x| x.to_str()) == Some("wal")
+                        && selected.is_none_or(|s| s.contains(&path)),
+                ),
+            )
         })?;
         crate::boot_recovery_metrics::total(count);
-        if let Some(p) = enumeration { p.finish(true); }
+        if let Some(p) = enumeration {
+            p.finish(true);
+        }
         for entry in entries {
             let path = entry?.path();
             if path.extension().and_then(|x| x.to_str()) != Some("wal")
@@ -2673,7 +2713,9 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
             let c = descriptor;
             crate::boot_recovery_metrics::current_coordinate(&c);
             if crate::candle_store::period_reset::check_ready(root, &c).is_err() {
-                permit.handle().set_projection_pending(&c, Some("period_reset_incomplete"));
+                permit
+                    .handle()
+                    .set_projection_pending(&c, Some("period_reset_incomplete"));
                 crate::boot_recovery_metrics::reason("period_reset_incomplete");
                 crate::boot_recovery_metrics::coordinate(false);
                 continue;
@@ -2682,20 +2724,37 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
             // is pending, never grounds to stop unrelated coordinates.
             validate_recovery_scope(root, &c, permit, &path)?;
             let lock = crate::backfill_util::file_lock(&canonical(root, &c)?);
+            let mut skipped = false;
+            let mut verified = false;
             match lock.try_lock() {
                 Ok(_csv) => {
-                    if let Err(error) = recover_new_coordinate(root, &c, permit, &path) {
-                        if !error
-                            .downcast_ref::<StoreError>()
-                            .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
-                        {
-                            return Err(error);
+                    if context == RecoveryContext::Startup
+                        && startup::settled(root, &c, permit, &path)?
+                    {
+                        skipped = true;
+                    } else {
+                        match recover_new_coordinate(root, &c, permit, &path) {
+                            Ok(status) => verified = status == ProjectionCheck::Satisfied,
+                            Err(error)
+                                if error.downcast_ref::<StoreError>().is_some_and(|cause| {
+                                    cause.kind == ErrorKind::GenerationBusy
+                                }) => {}
+                            Err(error) => return Err(error),
                         }
                     }
                 }
-                Err(_) => { crate::boot_recovery_metrics::reason("writer_busy"); permit.handle().set_projection_pending(&c, Some("writer_busy")); },
+                Err(_) => {
+                    crate::boot_recovery_metrics::reason("writer_busy");
+                    permit
+                        .handle()
+                        .set_projection_pending(&c, Some("writer_busy"));
+                }
             };
-            crate::boot_recovery_metrics::coordinate(!permit.handle().projection_pending(&c));
+            if skipped {
+                crate::boot_recovery_metrics::skipped_settled();
+            } else {
+                crate::boot_recovery_metrics::coordinate(verified);
+            }
             permit.view().release_cached_metadata_pages()?;
         }
         Ok(())
@@ -2848,7 +2907,8 @@ fn recover_new_coordinate(
 }
 
 /// Real WAL and same-read canonical bytes are authority; local receipt binding
-/// alone never certifies coverage. This observer performs no mutation.
+/// alone never certifies coverage. This runtime observer never uses the startup
+/// settlement shortcut and performs no mutation.
 pub(crate) fn new_projection(root: &str, c: &str, view: &ReadView) -> Result<ProjectionCheck> {
     crate::candle_store::period_reset::check_ready(root, c)?;
     view.handle().check_startup_write()?;
@@ -2875,64 +2935,12 @@ fn new_projection_from_wal(
             observed.display()
         );
     }
-    let mut frames = match frames::Frames::open(observed, view) {
-        Ok(frames) => frames,
-        Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::MissingOrStaleReceipt),
-        Err(error) => return Err(error).context("WAL authority read"),
+    let state = match startup::transaction(observed, view)? {
+        startup::Decoded::Complete(state) => state,
+        startup::Decoded::Missing => return Ok(ProjectionCheck::MissingOrStaleReceipt),
+        startup::Decoded::Conflict => return Ok(ProjectionCheck::EvidenceConflict),
     };
-    let mut prepare = None;
-    let mut _prepare_memory = None;
-    let mut committed = false;
-    let mut applied = false;
-    let mut replacement_aborted = false;
-    loop {
-        let frames::ChargedRecord { record, memory } = match frames.next() {
-            Ok(Some(record)) => record,
-            Ok(None) => break,
-            Err(e) if is_storage_error(&e) => return Err(e),
-            Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
-        };
-        match record {
-            p @ Record::Prepare { .. } => {
-                if prepare.is_some() && !committed && !replacement_aborted {
-                    return Ok(ProjectionCheck::EvidenceConflict);
-                }
-                prepare = Some(p);
-                _prepare_memory = Some(memory);
-                committed = false;
-                applied = false;
-                replacement_aborted = false;
-            }
-            terminal => {
-                let Some(Record::Prepare {
-                    tx_id: expected, ..
-                }) = &prepare
-                else {
-                    return Ok(ProjectionCheck::EvidenceConflict);
-                };
-                match terminal {
-                    Record::Commit { tx_id } if &tx_id == expected => committed = true,
-                    Record::Applied { tx_id } if &tx_id == expected && committed => applied = true,
-                    Record::Abort { tx_id } if &tx_id == expected && !committed => {
-                        replacement_aborted = matches!(
-                            prepare,
-                            Some(Record::Prepare {
-                                replace_image: true,
-                                ..
-                            })
-                        );
-                        if !replacement_aborted {
-                            prepare = None;
-                            _prepare_memory = None;
-                        }
-                    }
-                    _ => return Ok(ProjectionCheck::EvidenceConflict),
-                }
-            }
-        }
-    }
-    if !frames.complete { return Ok(ProjectionCheck::MissingOrStaleReceipt); }
-    drop(frames);
+    let startup::Transaction { prepare, committed, applied, replacement_aborted, memory: _prepare_memory, .. } = *state;
     let Some(Record::Prepare {
         tx_id,
         coordinate: stored,

@@ -60,7 +60,7 @@ impl EngineState {
         let mut ledger = crate::series_ledger_store::Startup::acquire(&data_root);
         admission.finish(ledger.owner.is_some());
         if let Some(owner) = &ledger.owner {
-            if let Err(error) = crate::candle_wal::recover_all(&data_root) {
+            if let Err(error) = crate::candle_wal::recover_startup(&data_root) {
                 tracing::error!("candle WAL startup recovery failed: {error:#}");
                 ledger.error = Some(format!("candle WAL startup recovery failed: {error:#}"));
                 owner.block_startup_writes(ledger.error.clone().unwrap());

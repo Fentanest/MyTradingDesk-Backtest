@@ -36,6 +36,7 @@ pub(crate) fn source(path: &Path) -> Source {
 pub(crate) struct Counts {
     pub bytes: [u64; 7],
     pub verified: u64,
+    pub skipped_settled: u64,
     pub pending: u64,
     pub total: Option<u64>,
     pub validation_ns: u64,
@@ -220,6 +221,14 @@ impl<R: Read> Read for CountRead<R> {
         Ok(n)
     }
 }
+pub(crate) fn skipped_settled() {
+    ACTIVE.with(|a| {
+        if let Some(a) = a.borrow_mut().as_mut() {
+            a.counts.skipped_settled += 1;
+        }
+    });
+    progress(false, "settled_for_startup");
+}
 pub(crate) fn coordinate(ok: bool) {
     ACTIVE.with(|a| {
         if let Some(a) = a.borrow_mut().as_mut() {
@@ -235,8 +244,8 @@ pub(crate) fn coordinate(ok: bool) {
 pub(crate) fn progress(force: bool, outcome: &str) {
     ACTIVE.with(|cell| {
         let mut borrow = cell.borrow_mut(); let Some(a) = borrow.as_mut().filter(|a| a.startup) else { return };
-        let processed = a.counts.verified + a.counts.pending;
-        let interval_processed = processed - a.previous.verified - a.previous.pending;
+        let processed = a.counts.verified + a.counts.pending + a.counts.skipped_settled;
+        let interval_processed = processed - a.previous.verified - a.previous.pending - a.previous.skipped_settled;
         if !force && (a.last.elapsed() < Duration::from_secs(5) || (interval_processed < 250 && a.last.elapsed() < Duration::from_secs(10))) { return; }
         let delta = std::array::from_fn::<_, 7, _>(|i| a.counts.bytes[i] - a.previous.bytes[i]);
         let io = process_io();
@@ -244,7 +253,7 @@ pub(crate) fn progress(force: bool, outcome: &str) {
         tracing::info!(event="candle_wal_recovery_progress", scope="startup", boot_id=%boot().1, outcome,
             current_coordinate=%a.coordinate, current_phase=outcome, detail_warnings_suppressed=a.warnings.saturating_sub(20),
             full_attempted=a.counts.full_attempted, redo_applied=a.counts.redo_applied, scope_failed=a.counts.scope_failed,
-            processed, full_verified=a.counts.verified, pending=a.counts.pending, skipped_settled=0u64,
+            processed, full_verified=a.counts.verified, pending=a.counts.pending, skipped_settled=a.counts.skipped_settled,
             total_known=a.counts.total.is_some(), total_wals=?a.counts.total, elapsed_ms=a.since.elapsed().as_millis(), interval_ms=a.last.elapsed().as_millis(), interval_processed,
             reason_names="period_reset_incomplete,writer_busy,generation_busy,evidence_conflict,missing_or_stale_receipt,storage_unavailable,projection_unavailable", pending_by_reason=?a.counts.reasons,
             sources="wal,descriptor,settled,metadata,canonical_csv,row_proof,provider_raw", read_bytes=?a.counts.bytes, interval_read_bytes=?delta,
@@ -286,11 +295,12 @@ mod tests {
         full_attempted();
         redo_applied();
         scope_failed();
+        skipped_settled();
         coordinate(true);
         coordinate(false);
         let c = capture.counts();
         assert_eq!(c.bytes[Source::Proof as usize], 5);
-        assert_eq!((c.verified, c.pending), (1, 1));
+        assert_eq!((c.verified, c.pending, c.skipped_settled), (1, 1, 1));
         assert_eq!(
             (c.full_attempted, c.redo_applied, c.scope_failed),
             (2, 1, 1)

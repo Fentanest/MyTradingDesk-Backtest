@@ -1,8 +1,9 @@
 //! Rust Core Trading Engine for KIS Open API.
 //! N9-13 exports memory-only cycle aggregates in the existing readiness probe;
 //! an extra polling endpoint or metrics-dependent readiness gate was rejected.
-//! P0 startup: WAL recovery precedes readers; full candle healing/reconciliation
-//! on every boot was rejected because recovery must scale with the journal.
+//! Startup precedes readers: classify WAL-bearing coordinates and accumulated
+//! WAL bytes, then fully verify/recover unresolved transactions. Runtime reads,
+//! completion checks and writes never use the startup settlement shortcut.
 //! A rejected DATA_ROOT starts liveness only: background bootstrap must not
 //! create paths through a link rejected by the owner admission. A valid new
 //! namespace still permits unrelated calendar/workspace initialization.
