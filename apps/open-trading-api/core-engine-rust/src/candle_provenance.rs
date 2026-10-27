@@ -198,6 +198,7 @@ pub fn verify(root: &str, coordinate: &str, rows: &[Row]) -> Result<()> {
     verify_impl(root, coordinate, rows, None)
 }
 
+#[cfg(test)]
 pub(crate) fn verify_with_view(
     root: &str,
     coordinate: &str,
@@ -208,9 +209,14 @@ pub(crate) fn verify_with_view(
 }
 
 fn verify_impl(
-    root: &str, coordinate: &str, rows: &[Row], _view: Option<&crate::series_ledger_store::ReadView>,
+    root: &str, coordinate: &str, rows: &[Row], view: Option<&crate::series_ledger_store::ReadView>,
 ) -> Result<()> {
-    crate::candle_authority::verify(root, coordinate, &mut crate::candle_authority::Rows::Slice(rows), None).map(|_| ())
+    let result = crate::candle_authority::verify(root, coordinate, &mut crate::candle_authority::Rows::Slice(rows), None).map(|_| ());
+    result.map_err(|error| {
+        if view.is_some() && error.is::<std::io::Error>() {
+            crate::series_ledger_store::StoreError::storage("authority read", error.downcast::<std::io::Error>().unwrap()).into()
+        } else { error }
+    })
 }
 
 #[cfg(test)]
@@ -354,6 +360,42 @@ pub fn capture_ls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boot_fast_missing_evidence_preserves_io_and_integrity_error_precedence() {
+        use crate::candle_store::{classify_attempt_error, UpdateProvider, UpdateErrorKind};
+        use crate::boot_recovery_metrics::{Capture, Source};
+        let root = std::env::temp_dir().join(format!("boot-missing-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_str().unwrap();
+        let coordinate = "candle-store/us/1m/AAPL.csv";
+        let mut rows = attribute_with(root_s, coordinate, &[Candle::new(1788220800,100.,101.,99.,100.,1.)], "1m", vec![ProviderProof {
+            provider:"ls".into(),endpoint_tr:"g3203".into(),raw_response:"{}".into(),response_hash:sha(b"{}"),request_hash:sha(b"fixture"),..Default::default()
+        }]).unwrap();
+        let proof = path(root_s, &rows[0].proof_id);
+        let bytes = std::fs::read(&proof).unwrap();
+        std::fs::remove_dir_all(root.join("candle-ingestion/provider-raw")).unwrap();
+        let old = baseline_verify_impl(root_s, coordinate, &rows, None).unwrap_err();
+        let new = verify(root_s, coordinate, &rows).unwrap_err();
+        assert_eq!(new.downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+        let old = classify_attempt_error(UpdateProvider::Ls, old);
+        let new = classify_attempt_error(UpdateProvider::Ls, new);
+        assert_eq!(new.kind, UpdateErrorKind::Deterministic);
+        assert_eq!(new.error_class, old.error_class);
+        assert_ne!(new.error_class, "storage_pending");
+        let capture = Capture::start(false);
+        std::fs::write(&proof, [bytes.as_slice(), b" "].concat()).unwrap();
+        assert!(verify(root_s, coordinate, &rows).unwrap_err().to_string().contains("proof_id mismatch"));
+        assert_eq!(capture.counts().bytes[Source::Raw as usize], 0);
+        drop(capture);
+        let malformed = [bytes.as_slice(), b"x"].concat();
+        rows[0].proof_id = sha(&malformed); rows[0].seal();
+        std::fs::write(path(root_s, &rows[0].proof_id), malformed).unwrap();
+        assert!(verify(root_s, coordinate, &rows).unwrap_err().is::<serde_json::Error>());
+        std::fs::remove_file(path(root_s, &rows[0].proof_id)).unwrap();
+        assert_eq!(verify(root_s, coordinate, &rows).unwrap_err().downcast_ref::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn verifier_checks_content_membership_then_proof_then_final_hash() {
         let root = std::env::temp_dir().join(format!("n7d-proof-{}", crate::candle_wal::tx_id()));

@@ -324,16 +324,28 @@ pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Res
     if !is_committed(root, &c) {
         return Ok(false);
     }
-    let owner=StoreHandle::for_registered_root(Path::new(root))?;
-    let view=owner.try_read_view()?;
+    let owner = StoreHandle::for_registered_root(Path::new(root))?;
+    let view = owner.try_read_view()?;
     let mut last = None;
     if view.selection() == StoreSelection::New {
-        let mut frames=frames::Frames::open(&wal_path(root,&c),&view)?;
-        while let Some(frame)=frames.next()? { if let Record::Prepare {tx_id,new_sha,..}=frame.record {last=Some((tx_id,new_sha));} }
-        if !frames.complete { return Ok(false); }
+        let mut frames = frames::Frames::open(&wal_path(root, &c), &view)?;
+        while let Some(frame) = frames.next()? {
+            if let Record::Prepare { tx_id, new_sha, .. } = frame.record {
+                last = Some((tx_id, new_sha));
+            }
+        }
+        if !frames.complete {
+            return Ok(false);
+        }
     } else {
-        let bytes=fs::read(wal_path(root,&c))?;let mut at=0;
-        while let Some((record,next))=frame(&bytes,at) { if let Record::Prepare {tx_id,new_sha,..}=record {last=Some((tx_id,new_sha));} at=next; }
+        let bytes = fs::read(wal_path(root, &c))?;
+        let mut at = 0;
+        while let Some((record, next)) = frame(&bytes, at) {
+            if let Record::Prepare { tx_id, new_sha, .. } = record {
+                last = Some((tx_id, new_sha));
+            }
+            at = next;
+        }
     }
     let Some((tx, expected)) = last else {
         return Ok(false);
@@ -341,6 +353,7 @@ pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Res
     if !tx.starts_with(&format!("{intent}--")) || file_sha(path)?.as_deref() != Some(&expected) {
         return Ok(false);
     }
+    anyhow::ensure!(readable(path), "recovery_conflict: isolated CSV");
     let mut source = crate::candle_authority::Rows::open(root, path, &expected)?;
     crate::candle_authority::verify(root, &c, &mut source, None)?;
     Ok(true)
@@ -747,7 +760,7 @@ fn file_sha(path: &Path) -> Result<Option<String>> {
     let _measurement = crate::boot_recovery_metrics::Validation::start();
     match crate::candle_authority::hash_file(path, crate::boot_recovery_metrics::Source::Csv) {
         Ok(hash) => Ok(Some(hash)),
-        Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => Ok(None),
+        Err(error) if crate::candle_authority::is_not_found(&error) => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -2374,6 +2387,21 @@ mod tests {
         assert!(readable(&other));
         fs::remove_dir_all(root).unwrap();
     }
+    #[tokio::test]
+    async fn boot_fast_legacy_collection_receipt_rejects_isolation_marker() {
+        let root = root("collection-isolated");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = series(&root);
+        let rows = proof_rows(&root, &path, "ls", &[candle(DAY, 100.0)]);
+        collection_scope("collect-test".into(), async {
+            merge(&crate::series_ledger_store::legacy_write(&root).unwrap(), &root, &path, rows, "D", MergeMode::Upsert)
+        }).await.unwrap();
+        assert!(collection_committed(&root, &path, "collect-test").unwrap());
+        fs::write(marker(&path), "critical").unwrap();
+        assert!(collection_committed(&root, &path, "collect-test").unwrap_err().to_string().contains("recovery_conflict"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn foreign_canonical_or_missing_evidence_is_recovery_conflict() {
         for damage in ["canonical", "proof", "raw"] {
@@ -2680,6 +2708,7 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
             .downcast_ref::<StoreError>()
             .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy)
         {
+            crate::boot_recovery_metrics::scope_failed();
             permit.handle().block_startup_writes(format!("{error:#}"));
         }
     }
@@ -2836,6 +2865,7 @@ fn new_projection_from_wal(
     redo: Option<&NewWritePermit>,
 ) -> Result<ProjectionCheck> {
     let _measurement = crate::boot_recovery_metrics::Validation::start();
+    crate::boot_recovery_metrics::full_attempted();
     // Enumeration binds this exact WAL pathname to its descriptor before any
     // evidence is accepted. Re-deriving and reading another journal hid corrupt
     // extra WALs whose descriptor aliased a valid coordinate.
@@ -2847,7 +2877,7 @@ fn new_projection_from_wal(
     }
     let mut frames = match frames::Frames::open(observed, view) {
         Ok(frames) => frames,
-        Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::MissingOrStaleReceipt),
+        Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::MissingOrStaleReceipt),
         Err(error) => return Err(error).context("WAL authority read"),
     };
     let mut prepare = None;
@@ -2933,7 +2963,7 @@ fn new_projection_from_wal(
     let actual_sha = if replacement_aborted || !committed {
         match crate::candle_authority::hash_file(&path, crate::boot_recovery_metrics::Source::Csv) {
             Ok(hash) => hash,
-            Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::EvidenceConflict),
+            Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
             Err(error) => return Err(error),
         }
     } else { new_sha.clone() };
@@ -2969,12 +2999,12 @@ fn new_projection_from_wal(
     }
     let mut source = match crate::candle_authority::Rows::open(root, &path, &new_sha) {
         Ok(source) => source,
-        Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::EvidenceConflict),
+        Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
         Err(error) => return Err(error),
     };
     let row_count = match crate::candle_authority::verify(root, c, &mut source, Some(&proof_ids)) {
         Ok(count) => count,
-        Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::EvidenceConflict),
+        Err(error) if crate::candle_authority::is_not_found(&error) => return Ok(ProjectionCheck::EvidenceConflict),
         Err(error) if is_storage_error(&error) => return Err(error).context("row provenance authority"),
         Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
     };
@@ -2997,6 +3027,7 @@ fn new_projection_from_wal(
             root, c, &tx_id, &new_sha, permit,
         )?;
         terminalize_new_projection(root, c, observed, &tx_id, row_count, permit)?;
+        crate::boot_recovery_metrics::redo_applied();
         tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch, "new coordinate intent applied");
         return Ok(ProjectionCheck::Satisfied);
     }
@@ -3016,9 +3047,7 @@ fn new_projection_from_wal(
         },
     )?;
     let Some(permit) = redo.filter(|_| !applied) else {
-        return Ok(if !applied {
-            ProjectionCheck::MissingOrStaleReceipt
-        } else if status == ProjectionCheck::Satisfied && !same_terminal_transaction(observed, view, &tx_id, &new_sha)? {
+        return Ok(if !applied || (status == ProjectionCheck::Satisfied && !same_terminal_transaction(observed, view, &tx_id, &new_sha)?) {
             ProjectionCheck::MissingOrStaleReceipt
         } else {
             status
@@ -3059,20 +3088,40 @@ fn new_projection_from_wal(
         bail!("redo projection epoch changed");
     }
     terminalize_new_projection(root, c, observed, &tx_id, row_count, permit)?;
+        crate::boot_recovery_metrics::redo_applied();
     tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch,
         "M2 committed WAL redo settled and applied");
     Ok(ProjectionCheck::Satisfied)
 }
 
-fn same_terminal_transaction(path: &Path, view: &ReadView, tx: &str, expected_sha: &str) -> Result<bool> {
-    let current = view.handle().try_read_view()?;
-    if current.active().map(|a| &a.ledger_epoch) != view.active().map(|a| &a.ledger_epoch) { return Ok(false); }
-    let mut frames=frames::Frames::open(path,view)?; let mut matching=false; let mut terminal=false;
-    while let Some(frame)=frames.next()? {
+fn same_terminal_transaction(
+    path: &Path,
+    view: &ReadView,
+    tx: &str,
+    expected_sha: &str,
+) -> Result<bool> {
+    // Recheck ACTIVE, not an entire new metadata root/parser lease.
+    let handle = view.handle();
+    let raw = handle.namespace.read(
+        "ACTIVE.json",
+        handle.uid,
+        handle.caps.max_metadata_root_bytes,
+    )?;
+    let (current, _) = crate::series_ledger_store::format::decode_active(&raw.bytes, &handle.caps)?;
+    if Some(&current.ledger_epoch) != view.active().map(|a| &a.ledger_epoch) {
+        return Ok(false);
+    }
+    let mut frames = frames::Frames::open(path, view)?;
+    let mut matching = false;
+    let mut terminal = false;
+    while let Some(frame) = frames.next()? {
         match frame.record {
-            Record::Prepare {tx_id,new_sha,..} => {matching=tx_id==tx && new_sha==expected_sha;terminal=false;}
-            Record::Applied {tx_id} => terminal=matching && tx_id==tx,
-            _ => terminal=false,
+            Record::Prepare { tx_id, new_sha, .. } => {
+                matching = tx_id == tx && new_sha == expected_sha;
+                terminal = false;
+            }
+            Record::Applied { tx_id } => terminal = matching && tx_id == tx,
+            _ => terminal = false,
         }
     }
     Ok(frames.complete && terminal)
@@ -3151,35 +3200,80 @@ pub(crate) fn prepare_period_reset(root: &str, coordinate: &str, permit: &Runtim
 /// original physical-v2 budget failure is reported separately, never timed as
 /// a successful baseline. This test oracle does not publish or relax any cap.
 #[cfg(test)]
-pub(crate) fn baseline_commit_validation(root: &str, path: &Path, input: &[Row], view: &ReadView) -> Result<()> {
-    use std::io::Read;
+pub(crate) fn baseline_commit_validation(
+    root: &str,
+    path: &Path,
+    input: &[Row],
+    view: &ReadView,
+) -> Result<()> {
     use crate::boot_recovery_metrics::{CountRead, Source, Validation};
-    let c=coordinate(root,path)?;
+    use std::io::Read;
+    let c = coordinate(root, path)?;
     let read = |p: &Path, source| -> Result<Vec<u8>> {
-        let mut bytes=Vec::new(); CountRead {inner:std::fs::File::open(p)?,source}.read_to_end(&mut bytes)?; Ok(bytes)
+        let mut bytes = Vec::new();
+        CountRead {
+            inner: std::fs::File::open(p)?,
+            source,
+        }
+        .read_to_end(&mut bytes)?;
+        Ok(bytes)
     };
     {
-        let _span=Validation::start();
-        let wal=read(&wal_path(root,&c),Source::Wal)?;let (_,valid)=decode_records(&wal)?;anyhow::ensure!(valid==wal.len(),"baseline WAL tail");
-        let bytes=read(path,Source::Csv)?;let _hash=sha(&bytes);
-        let rows=std::str::from_utf8(&bytes)?.lines().map(Row::parse).collect::<Result<Vec<_>>>()?;
-        crate::candle_provenance::baseline_verify_impl(root,&c,&rows,None)?;
-        let _receipt=view.coordinate(&c)?;
-    }
-    {let _span=Validation::start();crate::candle_provenance::baseline_verify_impl(root,&c,input,None)?;}
-    let body=input.iter().map(Row::encode).collect::<String>();
-    {let _span=Validation::start();let _hash=sha(body.as_bytes());}
-    {
-        let _span=Validation::start();let calendar=crate::data_integrity_ledger::cached_market_calendar(root)?;
-        let existing=view.coordinate(&c)?.envelope.logical;
-        crate::data_integrity_ledger::baseline_project_wal_image_with_calendar(root,&c,Some(existing),input,None,&calendar,false)?;
+        let _span = Validation::start();
+        let wal = read(&wal_path(root, &c), Source::Wal)?;
+        let (_, valid) = decode_records(&wal)?;
+        anyhow::ensure!(valid == wal.len(), "baseline WAL tail");
+        let bytes = read(path, Source::Csv)?;
+        let _hash = sha(&bytes);
+        let rows = std::str::from_utf8(&bytes)?
+            .lines()
+            .map(Row::parse)
+            .collect::<Result<Vec<_>>>()?;
+        crate::candle_provenance::baseline_verify_impl(root, &c, &rows, None)?;
+        let _receipt = view.coordinate(&c)?;
     }
     {
-        let _span=Validation::start();let bytes=read(path,Source::Csv)?;
-        let rows=std::str::from_utf8(&bytes)?.lines().map(Row::parse).collect::<Result<Vec<_>>>()?;
-        crate::candle_provenance::baseline_verify_impl(root,&c,&rows,None)?;
-        crate::candle_integrity::validate_or_quarantine(root,&c,"csv_v2",&rows.iter().map(|r|r.candle).collect::<Vec<_>>())?;
+        let _span = Validation::start();
+        crate::candle_provenance::baseline_verify_impl(root, &c, input, None)?;
     }
-    for _ in 0..2 { let _span=Validation::start(); let bytes=read(path,Source::Csv)?; let _hash=sha(&bytes); }
+    let body = input.iter().map(Row::encode).collect::<String>();
+    {
+        let _span = Validation::start();
+        let _hash = sha(body.as_bytes());
+    }
+    {
+        let _span = Validation::start();
+        let calendar = crate::data_integrity_ledger::cached_market_calendar(root)?;
+        let existing = view.coordinate(&c)?.envelope.logical;
+        crate::data_integrity_ledger::baseline_project_wal_image_with_calendar(
+            root,
+            &c,
+            Some(existing),
+            input,
+            None,
+            &calendar,
+            false,
+        )?;
+    }
+    {
+        let _span = Validation::start();
+        let bytes = read(path, Source::Csv)?;
+        let rows = std::str::from_utf8(&bytes)?
+            .lines()
+            .map(Row::parse)
+            .collect::<Result<Vec<_>>>()?;
+        crate::candle_provenance::baseline_verify_impl(root, &c, &rows, None)?;
+        crate::candle_integrity::validate_or_quarantine(
+            root,
+            &c,
+            "csv_v2",
+            &rows.iter().map(|r| r.candle).collect::<Vec<_>>(),
+        )?;
+    }
+    for _ in 0..2 {
+        let _span = Validation::start();
+        let bytes = read(path, Source::Csv)?;
+        let _hash = sha(&bytes);
+    }
     Ok(())
 }

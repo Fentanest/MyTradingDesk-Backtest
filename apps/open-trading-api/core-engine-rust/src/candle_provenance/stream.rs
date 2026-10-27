@@ -10,7 +10,7 @@ use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor
 use std::{
     cell::RefCell,
     fmt,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek, SeekFrom},
     rc::Rc,
 };
 
@@ -185,6 +185,11 @@ impl<'de> Visitor<'de> for Pages<'_> {
             if page.raw_response_ref != expected {
                 return Err(de::Error::custom("provider raw hash mismatch"));
             }
+            // Preserve the first raw error, but finish parsing the proof so a
+            // malformed suffix takes precedence over an unavailable raw file.
+            if self.storage.borrow().is_some() {
+                continue;
+            }
             let hash = match authority::hash_file(
                 &std::path::Path::new(self.root).join(expected),
                 Source::Raw,
@@ -192,7 +197,7 @@ impl<'de> Visitor<'de> for Pages<'_> {
                 Ok(hash) => hash,
                 Err(error) => {
                     *self.storage.borrow_mut() = Some(error);
-                    return Err(de::Error::custom("provider raw storage"));
+                    continue;
                 }
             };
             if hash != page.response_hash {
@@ -240,7 +245,18 @@ pub(crate) fn verify_proof(
     basis: &str,
     slots: &mut [Slot],
 ) -> Result<()> {
-    let hash = authority::HashRead::new(authority::open(&super::path(root, id))?, Source::Proof);
+    let mut file = authority::open(&super::path(root, id))?;
+    // Authenticate the immutable proof before following raw references. Reuse
+    // this inode and rehash the parsing pass too; never lend a prior read's hash
+    // to bytes observed after an in-place modification.
+    {
+        let mut check = authority::HashRead::new(&mut file, Source::Proof);
+        let mut chunk = [0; 64 * 1024];
+        while check.read(&mut chunk)? != 0 {}
+        ensure!(check.digest() == id, "proof_id mismatch");
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let hash = authority::HashRead::new(file, Source::Proof);
     let allowance = Rc::new(authority::ScalarMemory::new(authority::budget(root)?));
     let mut input = DecodeRead {
         inner: BufReader::with_capacity(64 * 1024, hash),
@@ -264,14 +280,14 @@ pub(crate) fn verify_proof(
             decoder.end()
         })
     };
-    if let Some(error) = storage.into_inner() {
-        return Err(error);
-    }
     if let Some(error) = allowance.error.borrow_mut().take() {
         return Err(error);
     }
     result?;
     ensure!(input.inner.get_ref().digest() == id, "proof_id mismatch");
+    if let Some(error) = storage.into_inner() {
+        return Err(error);
+    }
     ensure!(
         slots.iter().all(|s| s.found == 1),
         "row content absent from proof"

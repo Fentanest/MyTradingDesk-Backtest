@@ -1293,7 +1293,9 @@ fn m2_caller_startup_fixture_child() {
 #[test]
 fn restart_proof_verification_releases_completed_proofs() {
     let t = Temp::new();
-    let caps = Caps { max_hot_transient_bytes: 256 * 1024, ..Caps::default() };
+    // IMPL1-F1 B2: preserve the original 256KiB headroom above the now-fixed
+    // verifier workspace; the proof-release and row_hash assertions stay intact.
+    let caps = Caps { max_hot_transient_bytes: crate::candle_authority::WORKSPACE + 256 * 1024, ..Caps::default() };
     let h = StoreHandle::open_owner(t.path(), &caps, resolver()).unwrap();
     let root = t.path().to_str().unwrap();
     let coordinate = "candle-store/us/1m/AAPL.csv";
@@ -1314,6 +1316,10 @@ fn restart_proof_verification_releases_completed_proofs() {
     // Interleaved proof references must not force all decoded proofs to coexist.
     rows.sort_by_key(|row| row.candle.ts % 128);
     let view = h.try_read_view().unwrap();
+    let occupied = h.transient.reserve(256 * 1024 + 1).unwrap();
+    let error = crate::candle_provenance::verify_with_view(root, coordinate, &rows, &view).unwrap_err();
+    assert_eq!(error.downcast_ref::<StoreError>().unwrap().kind, ErrorKind::CapacityExceeded);
+    drop(occupied);
     crate::candle_provenance::verify_with_view(root, coordinate, &rows, &view).unwrap();
     assert_eq!(h.memory_usage().1, 0);
     rows.last_mut().unwrap().row_hash = "corrupt".into();

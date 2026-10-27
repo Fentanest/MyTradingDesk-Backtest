@@ -56,7 +56,7 @@ fn add_hash(hash: &mut Sha256, value: &str, first: &mut bool) {
     *first = false;
 }
 fn finish(
-    hashes: &mut Vec<([u8; 32], u64)>,
+    hashes: &mut [([u8; 32], u64)],
     proofs: &BTreeSet<String>,
     attributed: bool,
 ) -> Observation {
@@ -136,105 +136,141 @@ pub(crate) fn summarize(
     drop(hashes);
     drop(proofs);
     let mut result = Summary::new(root)?;
-    let mut previous_date: Option<String> = None;
-    loop {
-        let mut next: Option<String> = None;
-        source.visit(|row, _| {
-            let d = date_key(row)?;
-            if previous_date.as_ref().is_none_or(|p| &d > p) && next.as_ref().is_none_or(|n| &d < n)
-            {
-                next = Some(d);
+    // Number dates once. Their small directory is charged with the existing
+    // date summaries; a window never scans the full image once per date.
+    let total = source.visit(|row, _| {
+        let date = date_key(row)?;
+        if !result.dates.contains_key(&date) {
+            result.insert(
+                date,
+                Observation {
+                    count: 0,
+                    attributed: true,
+                    hashes: String::new(),
+                    proof: String::new(),
+                },
+            )?;
+        }
+        Ok(())
+    })?;
+    let dates: Vec<_> = result.dates.keys().cloned().collect();
+    let index = |row: &Row| -> Result<usize> {
+        dates
+            .binary_search(&date_key(row)?)
+            .map_err(|_| anyhow::anyhow!("projection date changed between passes"))
+    };
+    type HashKey = (usize, [u8; 32], u64, bool);
+    let window_cap = BLOCK * std::mem::size_of::<Slot>() / std::mem::size_of::<HashKey>();
+    let mut after = None;
+    let mut processed = 0;
+    let mut current_date = None;
+    let mut hasher = Sha256::new();
+    let mut first = true;
+    while processed < total {
+        let mut window: BinaryHeap<HashKey> = BinaryHeap::with_capacity(window_cap);
+        source.visit(|row, ordinal| {
+            let mut hash = [0; 32];
+            hex::decode_to_slice(&row.row_hash, &mut hash)?;
+            let key = (
+                index(row)?,
+                hash,
+                ordinal as u64,
+                row.source != "legacy_unattributed",
+            );
+            if after.is_some_and(|a| key <= a) {
+                return Ok(());
+            }
+            if window.len() < window_cap {
+                window.push(key);
+            } else if window.peek().is_some_and(|max| &key < max) {
+                *window.peek_mut().unwrap() = key;
             }
             Ok(())
         })?;
-        let Some(date) = next else { break };
-        let mut after = None;
-        let mut hasher = Sha256::new();
-        let mut first = true;
-        let mut count = 0usize;
-        let mut attributed = true;
-        loop {
-            let mut window = BinaryHeap::with_capacity(BLOCK);
-            source.visit(|row, ordinal| {
-                if date_key(row)? != date {
-                    return Ok(());
+        ensure!(!window.is_empty(), "projection row window made no progress");
+        let ordered = window.into_sorted_vec();
+        after = ordered.last().copied();
+        processed += ordered.len();
+        for (date, hash, _, attributed) in ordered {
+            if current_date != Some(date) {
+                if let Some(previous) = current_date {
+                    result.dates.get_mut(&dates[previous]).unwrap().hashes =
+                        hex::encode(hasher.finalize_reset());
                 }
-                attributed &= row.source != "legacy_unattributed";
-                let mut h = [0; 32];
-                hex::decode_to_slice(&row.row_hash, &mut h)?;
-                let key = (h, ordinal as u64);
-                if after.is_some_and(|a| key <= a) {
-                    return Ok(());
-                }
-                if window.len() < BLOCK {
-                    window.push(key);
-                } else if window.peek().is_some_and(|max| &key < max) {
-                    *window.peek_mut().unwrap() = key;
-                }
-                Ok(())
-            })?;
-            if window.is_empty() {
-                break;
+                current_date = Some(date);
+                first = true;
             }
-            let ordered = window.into_sorted_vec();
-            after = ordered.last().copied();
-            for (h, _) in &ordered {
-                add_hash(&mut hasher, &hex::encode(h), &mut first);
-            }
-            count += ordered.len();
-            if ordered.len() < BLOCK {
-                break;
-            }
+            add_hash(&mut hasher, &hex::encode(hash), &mut first);
+            let entry = result.dates.get_mut(&dates[date]).unwrap();
+            entry.count += 1;
+            entry.attributed &= attributed;
         }
-        let mut after_proof: Option<String> = None;
-        let mut ph = Sha256::new();
-        let mut pfirst = true;
-        let mut proof_count = 0;
-        let mut only = String::new();
-        loop {
-            let mut window = BTreeSet::new();
-            source.visit(|row, _| {
-                if date_key(row)? != date
-                    || after_proof.as_ref().is_some_and(|a| &row.proof_id <= a)
-                {
-                    return Ok(());
+    }
+    if let Some(date) = current_date {
+        result.dates.get_mut(&dates[date]).unwrap().hashes = hex::encode(hasher.finalize());
+    }
+    // Select distinct (date, proof) pairs globally. D dates sharing a proof fit
+    // in one scan rather than D separate scans; duplicates across windows are
+    // excluded by the pair cursor, while row-hash duplicates kept their ordinal.
+    let mut after: Option<(usize, String)> = None;
+    let mut current_date = None;
+    let mut hasher = Sha256::new();
+    let mut first = true;
+    let mut count = 0;
+    let mut only = String::new();
+    loop {
+        let mut window: BTreeSet<(usize, String)> = BTreeSet::new();
+        source.visit(|row, _| {
+            let date = index(row)?;
+            let key = (date, row.proof_id.as_str());
+            if after.as_ref().is_some_and(|a| key <= (a.0, a.1.as_str())) {
+                return Ok(());
+            }
+            if window.len() < PROOFS
+                || window
+                    .last()
+                    .is_some_and(|last| key < (last.0, last.1.as_str()))
+            {
+                window.insert((date, row.proof_id.clone()));
+                if window.len() > PROOFS {
+                    window.pop_last();
                 }
-                if window.len() < PROOFS || window.last().is_some_and(|last| &row.proof_id < last) {
-                    window.insert(row.proof_id.clone());
-                    if window.len() > PROOFS {
-                        window.pop_last();
-                    }
-                }
-                Ok(())
-            })?;
-            if window.is_empty() {
-                break;
             }
-            after_proof = window.last().cloned();
-            for p in &window {
-                add_hash(&mut ph, p, &mut pfirst);
-                only = p.clone();
-                proof_count += 1;
-            }
-            if window.len() < PROOFS {
-                break;
-            }
+            Ok(())
+        })?;
+        if window.is_empty() {
+            break;
         }
-        let proof = if proof_count == 1 {
+        after = window.last().cloned();
+        let full = window.len() == PROOFS;
+        for (date, proof) in window {
+            if current_date != Some(date) {
+                if let Some(previous) = current_date {
+                    let digest = hex::encode(hasher.finalize_reset());
+                    result.dates.get_mut(&dates[previous]).unwrap().proof = if count == 1 {
+                        std::mem::take(&mut only)
+                    } else {
+                        digest
+                    };
+                }
+                current_date = Some(date);
+                first = true;
+                count = 0;
+            }
+            add_hash(&mut hasher, &proof, &mut first);
+            only = proof;
+            count += 1;
+        }
+        if !full {
+            break;
+        }
+    }
+    if let Some(date) = current_date {
+        result.dates.get_mut(&dates[date]).unwrap().proof = if count == 1 {
             only
         } else {
-            hex::encode(ph.finalize())
+            hex::encode(hasher.finalize())
         };
-        result.insert(
-            date.clone(),
-            Observation {
-                count,
-                attributed,
-                hashes: hex::encode(hasher.finalize()),
-                proof,
-            },
-        )?;
-        previous_date = Some(date);
     }
     Ok(result)
 }

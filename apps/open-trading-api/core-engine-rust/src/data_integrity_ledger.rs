@@ -3404,8 +3404,8 @@ pub(crate) fn project_wal_summary_with_calendar(
     for (date, observed) in dates {
         let existing = series.dates.iter().find(|d| d.trading_date == *date);
         let (period_closed, calendar_proof_id) = match &period_authority {
-            Some(authority) => authority.proof(&date, now)?,
-            None => (true, calendar_proof_for(calendar, &key, &date)?),
+            Some(authority) => authority.proof(date, now)?,
+            None => (true, calendar_proof_for(calendar, &key, date)?),
         };
         let complete = error.is_none()
             && observed.attributed

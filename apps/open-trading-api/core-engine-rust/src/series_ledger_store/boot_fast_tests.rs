@@ -99,6 +99,54 @@ fn boot_fast_projection_matches_frozen_projector_for_ordered_and_unordered_dates
 }
 
 #[test]
+fn boot_fast_reverse_dates_use_global_windows_not_per_date_reads() {
+    let (data, handle) = empty_store();
+    weekday_calendar(&data, "20120103");
+    let root = data.path().to_str().unwrap();
+    let c = "candle-store/us/1m/REVERSE.csv";
+    let input: Vec<_> = (0..32)
+        .rev()
+        .map(|day| {
+            Row::legacy(crate::candle::Candle::new(
+                utc("2009-01-05T14:00:00Z") + day * 86400,
+                100.,
+                101.,
+                99.,
+                100.,
+                1.,
+            ))
+        })
+        .collect();
+    let csv = input.iter().map(Row::encode).collect::<String>();
+    let path = data.path().join(c);
+    write(&path, csv.as_bytes());
+    let calendar = crate::data_integrity_ledger::cached_market_calendar(root).unwrap();
+    let expected = crate::data_integrity_ledger::baseline_project_wal_image_with_calendar(
+        root, c, None, &input, None, &calendar, false,
+    )
+    .unwrap();
+    let capture = Capture::start(false);
+    let mut source = candle_authority::Rows::open(root, &path, &sha(csv.as_bytes())).unwrap();
+    let summary = crate::data_integrity_ledger::summarize_wal_rows(root, c, &mut source).unwrap();
+    // One failed fast pass, one date-directory pass, one hash window, one
+    // distinct proof window. Increasing D here must not increase scan count.
+    assert_eq!(
+        capture.counts().bytes[crate::boot_recovery_metrics::Source::Csv as usize],
+        4 * csv.len() as u64
+    );
+    let actual = crate::data_integrity_ledger::project_wal_summary_with_calendar(
+        root, c, None, &summary, None, &calendar, false,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(actual).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+    drop(summary);
+    assert_eq!(handle.memory_usage().1, 0);
+}
+
+#[test]
 fn boot_fast_aapl_commit_performance_gate() {
     let (data, handle) = empty_store();
     weekday_calendar(&data, "20120103");

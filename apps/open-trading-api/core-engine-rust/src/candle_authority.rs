@@ -124,7 +124,17 @@ impl ScalarMemory {
     }
 }
 pub(crate) fn open(path: &Path) -> Result<File> {
-    File::open(path).map_err(|e| StoreError::storage("evidence open", e).into())
+    File::open(path).map_err(Into::into)
+}
+/// Legacy callers classify missing evidence as a coordinate conflict. Keep the
+/// original io::Error, while physical readers may still supply StoreError.
+pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        || error
+            .downcast_ref::<StoreError>()
+            .is_some_and(StoreError::is_not_found)
 }
 pub(crate) struct HashRead<R> {
     pub inner: R,
@@ -351,7 +361,7 @@ pub(crate) fn verify_checked(
     Ok(n)
 }
 fn check_block(root: &str, coordinate: &str, slots: &mut [Slot], groups: &[Group]) -> Result<()> {
-    slots.sort_unstable_by(|a, b| (a.group, a.hash).cmp(&(b.group, b.hash)));
+    slots.sort_unstable_by_key(|slot| (slot.group, slot.hash));
     for (index, group) in groups.iter().enumerate() {
         let start = slots.partition_point(|s| s.group < index as u32);
         let end = slots.partition_point(|s| s.group <= index as u32);
