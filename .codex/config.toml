@@ -4,4 +4,4 @@
 [sandbox_workspace_write]
 network_access = true
 # .git 쓰기(커밋) 허용 실험 — 동작하지 않으면 커밋은 비샌드박스 마무리 패스로 수행
-writable_roots = ["../.git"]
+writable_roots = ["/home/better0101/projects/mytradingdesk/mytradingdesk-backtest/.git"]  # 절대경로 필수: 상대경로는 worktree 의 .git 파일로 풀려 샌드박스가 기동 실패(10/27)
