@@ -2471,3 +2471,6 @@ fn cal0a_wal_legacy_weekend_replay_then_new_composite_proof() {
     assert_eq!(day.observed_rows, input.len());
     assert_eq!(day.calendar_proof_id, resolved.proof.proof_id);
 }
+
+#[path = "boot_fast_tests.rs"]
+mod boot_fast_tests;

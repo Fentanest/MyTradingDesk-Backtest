@@ -324,14 +324,16 @@ pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Res
     if !is_committed(root, &c) {
         return Ok(false);
     }
-    let bytes = fs::read(wal_path(root, &c))?;
-    let mut at = 0;
+    let owner=StoreHandle::for_registered_root(Path::new(root))?;
+    let view=owner.try_read_view()?;
     let mut last = None;
-    while let Some((record, next)) = frame(&bytes, at) {
-        if let Record::Prepare { tx_id, new_sha, .. } = record {
-            last = Some((tx_id, new_sha));
-        }
-        at = next;
+    if view.selection() == StoreSelection::New {
+        let mut frames=frames::Frames::open(&wal_path(root,&c),&view)?;
+        while let Some(frame)=frames.next()? { if let Record::Prepare {tx_id,new_sha,..}=frame.record {last=Some((tx_id,new_sha));} }
+        if !frames.complete { return Ok(false); }
+    } else {
+        let bytes=fs::read(wal_path(root,&c))?;let mut at=0;
+        while let Some((record,next))=frame(&bytes,at) { if let Record::Prepare {tx_id,new_sha,..}=record {last=Some((tx_id,new_sha));} at=next; }
     }
     let Some((tx, expected)) = last else {
         return Ok(false);
@@ -339,7 +341,7 @@ pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Res
     if !tx.starts_with(&format!("{intent}--")) || file_sha(path)?.as_deref() != Some(&expected) {
         return Ok(false);
     }
-    let mut source = crate::candle_authority::Rows::open(path, &expected)?;
+    let mut source = crate::candle_authority::Rows::open(root, path, &expected)?;
     crate::candle_authority::verify(root, &c, &mut source, None)?;
     Ok(true)
 }
@@ -742,6 +744,7 @@ pub(crate) fn terminalize_migration(root: &str, owner: &StoreHandle) -> Result<(
     )
 }
 fn file_sha(path: &Path) -> Result<Option<String>> {
+    let _measurement = crate::boot_recovery_metrics::Validation::start();
     match crate::candle_authority::hash_file(path, crate::boot_recovery_metrics::Source::Csv) {
         Ok(hash) => Ok(Some(hash)),
         Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => Ok(None),
@@ -786,7 +789,7 @@ pub fn commit_new<'a>(
     let temp_name = format!("{}.{}.tmp", path.file_name().unwrap().to_string_lossy(), tx);
     let tmp = path.with_file_name(&temp_name);
     let body = rows.iter().map(Row::encode).collect::<String>();
-    let new_sha = sha(body.as_bytes());
+    let new_sha = { let _measurement=crate::boot_recovery_metrics::Validation::start(); sha(body.as_bytes()) };
     let wal = wal_path(root, &c);
     let mut committed = false;
     let mut wal_started = false;
@@ -812,7 +815,7 @@ pub fn commit_new<'a>(
             create_parent(&tmp)?;
             let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             staged.write_all(body.as_bytes())?;
-            let mut checked = crate::candle_authority::Rows::open(&tmp, &new_sha)?;
+            let mut checked = crate::candle_authority::Rows::open(root, &tmp, &new_sha)?;
             let checked_rows = crate::candle_authority::verify_checked(root, &c, &mut checked, None, |row, i| {
                 anyhow::ensure!(rows.get(i).is_some_and(|input| input.encode() == row.encode()), "staged row differs from input"); Ok(())
             })?;
@@ -2643,6 +2646,7 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
             crate::boot_recovery_metrics::current_coordinate(&c);
             if crate::candle_store::period_reset::check_ready(root, &c).is_err() {
                 permit.handle().set_projection_pending(&c, Some("period_reset_incomplete"));
+                crate::boot_recovery_metrics::reason("period_reset_incomplete");
                 crate::boot_recovery_metrics::coordinate(false);
                 continue;
             }
@@ -2661,9 +2665,7 @@ fn recover_new_wal(root: &str, permit: &NewWritePermit, selected: Option<&BTreeS
                         }
                     }
                 }
-                Err(_) => permit
-                    .handle()
-                    .set_projection_pending(&c, Some("writer_busy")),
+                Err(_) => { crate::boot_recovery_metrics::reason("writer_busy"); permit.handle().set_projection_pending(&c, Some("writer_busy")); },
             };
             crate::boot_recovery_metrics::coordinate(!permit.handle().projection_pending(&c));
             permit.view().release_cached_metadata_pages()?;
@@ -2790,6 +2792,7 @@ fn recover_new_coordinate(
                 .downcast_ref::<StoreError>()
                 .is_some_and(|cause| cause.kind == ErrorKind::GenerationBusy) =>
         {
+            crate::boot_recovery_metrics::reason("generation_busy");
             permit
                 .handle()
                 .set_projection_pending(c, Some("generation_busy"));
@@ -2806,6 +2809,7 @@ fn recover_new_coordinate(
         }
     };
     if let Some(reason) = reason {
+        crate::boot_recovery_metrics::reason(reason);
         if crate::boot_recovery_metrics::detail_warning() {
             tracing::warn!(coordinate = c, reason, "M2 coordinate recovery pending");
         }
@@ -2831,6 +2835,7 @@ fn new_projection_from_wal(
     observed: &Path,
     redo: Option<&NewWritePermit>,
 ) -> Result<ProjectionCheck> {
+    let _measurement = crate::boot_recovery_metrics::Validation::start();
     // Enumeration binds this exact WAL pathname to its descriptor before any
     // evidence is accepted. Re-deriving and reading another journal hid corrupt
     // extra WALs whose descriptor aliased a valid coordinate.
@@ -2846,11 +2851,12 @@ fn new_projection_from_wal(
         Err(error) => return Err(error).context("WAL authority read"),
     };
     let mut prepare = None;
+    let mut _prepare_memory = None;
     let mut committed = false;
     let mut applied = false;
     let mut replacement_aborted = false;
     loop {
-        let record = match frames.next() {
+        let frames::ChargedRecord { record, memory } = match frames.next() {
             Ok(Some(record)) => record,
             Ok(None) => break,
             Err(e) if is_storage_error(&e) => return Err(e),
@@ -2862,6 +2868,7 @@ fn new_projection_from_wal(
                     return Ok(ProjectionCheck::EvidenceConflict);
                 }
                 prepare = Some(p);
+                _prepare_memory = Some(memory);
                 committed = false;
                 applied = false;
                 replacement_aborted = false;
@@ -2886,6 +2893,7 @@ fn new_projection_from_wal(
                         );
                         if !replacement_aborted {
                             prepare = None;
+                            _prepare_memory = None;
                         }
                     }
                     _ => return Ok(ProjectionCheck::EvidenceConflict),
@@ -2949,7 +2957,7 @@ fn new_projection_from_wal(
             return Ok(ProjectionCheck::EvidenceConflict);
         }
         let temp = path.with_file_name(&temp_name);
-        let mut staged = crate::candle_authority::Rows::open(&temp, &new_sha)?;
+        let mut staged = crate::candle_authority::Rows::open(root, &temp, &new_sha)?;
         crate::candle_authority::verify(root, c, &mut staged, None)?;
         append(observed, &Record::Abort { tx_id })?;
         fs::remove_file(temp)?;
@@ -2959,7 +2967,7 @@ fn new_projection_from_wal(
     if actual_sha != new_sha {
         return Ok(ProjectionCheck::EvidenceConflict);
     }
-    let mut source = match crate::candle_authority::Rows::open(&path, &new_sha) {
+    let mut source = match crate::candle_authority::Rows::open(root, &path, &new_sha) {
         Ok(source) => source,
         Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::EvidenceConflict),
         Err(error) => return Err(error),
@@ -3010,6 +3018,8 @@ fn new_projection_from_wal(
     let Some(permit) = redo.filter(|_| !applied) else {
         return Ok(if !applied {
             ProjectionCheck::MissingOrStaleReceipt
+        } else if status == ProjectionCheck::Satisfied && !same_terminal_transaction(observed, view, &tx_id, &new_sha)? {
+            ProjectionCheck::MissingOrStaleReceipt
         } else {
             status
         });
@@ -3022,12 +3032,11 @@ fn new_projection_from_wal(
         return Ok(ProjectionCheck::EvidenceConflict);
     }
     permit.check_coordinate(Path::new(root), c)?;
-    // Reserve the projection working set before invoking the hot writer, while
-    // the canonical rows and authority tickets remain charged. No shard scan.
-    let mut rows = Vec::new();
-    source.visit(|row, _| { rows.push(row.clone()); Ok(()) })?;
+    // Evidence rows have been released. Summarize the same open inode before
+    // reserving only date/payload publication work; no row-count charge.
+    let summary = crate::data_integrity_ledger::summarize_wal_rows(root, c, &mut source)?;
     let calendar = crate::data_integrity_ledger::cached_market_calendar(root)?;
-    let _projection_memory = coordinate.reserve_redo(view, &rows, &calendar)?;
+    let _projection_memory = coordinate.reserve_redo(view, &summary, &calendar)?;
     #[cfg(test)]
     TEST_REDO_RESERVED_BYTES.with(|v| v.set(permit.handle().memory_usage().1));
     tracing::info!(
@@ -3036,10 +3045,10 @@ fn new_projection_from_wal(
         "M2 redo transient workspace reserved"
     );
     drop(coordinate);
-    let commit = crate::series_ledger_store::writer::redo_wal_rows(
+    let commit = crate::series_ledger_store::writer::redo_wal_summary(
         root,
         c,
-        &rows,
+        &summary,
         &tx_id,
         &new_sha,
         permit,
@@ -3053,6 +3062,20 @@ fn new_projection_from_wal(
     tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch,
         "M2 committed WAL redo settled and applied");
     Ok(ProjectionCheck::Satisfied)
+}
+
+fn same_terminal_transaction(path: &Path, view: &ReadView, tx: &str, expected_sha: &str) -> Result<bool> {
+    let current = view.handle().try_read_view()?;
+    if current.active().map(|a| &a.ledger_epoch) != view.active().map(|a| &a.ledger_epoch) { return Ok(false); }
+    let mut frames=frames::Frames::open(path,view)?; let mut matching=false; let mut terminal=false;
+    while let Some(frame)=frames.next()? {
+        match frame.record {
+            Record::Prepare {tx_id,new_sha,..} => {matching=tx_id==tx && new_sha==expected_sha;terminal=false;}
+            Record::Applied {tx_id} => terminal=matching && tx_id==tx,
+            _ => terminal=false,
+        }
+    }
+    Ok(frames.complete && terminal)
 }
 
 fn terminalize_new_projection(
@@ -3122,4 +3145,41 @@ pub(crate) fn prepare_period_reset(root: &str, coordinate: &str, permit: &Runtim
         RuntimeWritePermit::Legacy(p) => recover_coordinate(p, root, &path),
         RuntimeWritePermit::New(p) => ensure_new_wal_ready(p, root, coordinate),
     }
+}
+
+/// Completed 07d7ab3e validation workload for the performance comparison. The
+/// original physical-v2 budget failure is reported separately, never timed as
+/// a successful baseline. This test oracle does not publish or relax any cap.
+#[cfg(test)]
+pub(crate) fn baseline_commit_validation(root: &str, path: &Path, input: &[Row], view: &ReadView) -> Result<()> {
+    use std::io::Read;
+    use crate::boot_recovery_metrics::{CountRead, Source, Validation};
+    let c=coordinate(root,path)?;
+    let read = |p: &Path, source| -> Result<Vec<u8>> {
+        let mut bytes=Vec::new(); CountRead {inner:std::fs::File::open(p)?,source}.read_to_end(&mut bytes)?; Ok(bytes)
+    };
+    {
+        let _span=Validation::start();
+        let wal=read(&wal_path(root,&c),Source::Wal)?;let (_,valid)=decode_records(&wal)?;anyhow::ensure!(valid==wal.len(),"baseline WAL tail");
+        let bytes=read(path,Source::Csv)?;let _hash=sha(&bytes);
+        let rows=std::str::from_utf8(&bytes)?.lines().map(Row::parse).collect::<Result<Vec<_>>>()?;
+        crate::candle_provenance::baseline_verify_impl(root,&c,&rows,None)?;
+        let _receipt=view.coordinate(&c)?;
+    }
+    {let _span=Validation::start();crate::candle_provenance::baseline_verify_impl(root,&c,input,None)?;}
+    let body=input.iter().map(Row::encode).collect::<String>();
+    {let _span=Validation::start();let _hash=sha(body.as_bytes());}
+    {
+        let _span=Validation::start();let calendar=crate::data_integrity_ledger::cached_market_calendar(root)?;
+        let existing=view.coordinate(&c)?.envelope.logical;
+        crate::data_integrity_ledger::baseline_project_wal_image_with_calendar(root,&c,Some(existing),input,None,&calendar,false)?;
+    }
+    {
+        let _span=Validation::start();let bytes=read(path,Source::Csv)?;
+        let rows=std::str::from_utf8(&bytes)?.lines().map(Row::parse).collect::<Result<Vec<_>>>()?;
+        crate::candle_provenance::baseline_verify_impl(root,&c,&rows,None)?;
+        crate::candle_integrity::validate_or_quarantine(root,&c,"csv_v2",&rows.iter().map(|r|r.candle).collect::<Vec<_>>())?;
+    }
+    for _ in 0..2 { let _span=Validation::start(); let bytes=read(path,Source::Csv)?; let _hash=sha(&bytes); }
+    Ok(())
 }

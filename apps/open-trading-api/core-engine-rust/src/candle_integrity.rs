@@ -228,6 +228,7 @@ fn violations_with_index_us_evidence(
 /// Valid input needs no candle copy; rejection retains the existing whole-batch
 /// quarantine contract and typed error.
 pub(crate) fn validate_rows_or_quarantine(root: &str, target: &str, rows: &[crate::candle_csv::Row]) -> anyhow::Result<()> {
+    let _measurement = crate::boot_recovery_metrics::Validation::start();
     if violations_iter(rows.iter().map(|r| r.candle)).is_empty() { return Ok(()); }
     Ok(validate_or_quarantine(root, target, "csv_v2", &rows.iter().map(|r| r.candle).collect::<Vec<_>>())?)
 }

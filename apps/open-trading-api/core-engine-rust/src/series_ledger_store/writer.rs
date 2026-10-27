@@ -194,6 +194,9 @@ fn validate_entry(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ProjectionInput<'a> { Rows(&'a [Row]), Summary(&'a crate::candle_authority::projection::Summary) }
+
 struct ExistingWrite<'a> {
     data_root: &'a str,
     handle: &'a StoreHandle,
@@ -201,7 +204,7 @@ struct ExistingWrite<'a> {
     entry: &'a MetadataEntryV2,
     identity: &'a Identity,
     coordinate: &'a str,
-    rows: &'a [Row],
+    rows: ProjectionInput<'a>,
     error: Option<&'a str>,
     tx_id: &'a str,
     new_sha: &'a str,
@@ -260,16 +263,14 @@ fn prepare_existing(
             &loaded
         }
     };
-    let projected = crate::data_integrity_ledger::project_wal_image_with_calendar(
-        data_root,
-        coordinate,
-        Some(current.logical),
-        rows,
-        error,
-        calendar,
-        replace_image,
-    )
-    .map_err(map_projection)?;
+    let projected = match rows {
+        ProjectionInput::Rows(rows) => crate::data_integrity_ledger::project_wal_image_with_calendar(
+            data_root, coordinate, Some(current.logical), rows, error, calendar, replace_image,
+        ),
+        ProjectionInput::Summary(summary) => crate::data_integrity_ledger::project_wal_summary_with_calendar(
+            data_root, coordinate, Some(current.logical), summary, error, calendar, replace_image,
+        ),
+    }.map_err(map_projection)?;
     // A hot update may never mutate eligibility; reconcile owns that metadata.
     if projected.eligibility != entry.eligibility {
         return Err(StoreError::new(
@@ -597,21 +598,21 @@ pub fn apply_wal_rows(
 /// Recovery may only replace a validated existing coordinate. Pin the calendar
 /// used for workspace accounting through projection; do not reopen a changed
 /// calendar or enter the new-coordinate metadata scan on this path.
-pub(crate) fn redo_wal_rows(
+pub(crate) fn redo_wal_summary(
     data_root: &str,
     coordinate: &str,
-    rows: &[Row],
+    summary: &crate::candle_authority::projection::Summary,
     tx_id: &str,
     new_sha: &str,
     permit: &NewWritePermit,
     calendar: &crate::data_integrity_ledger::MarketCalendarLedger,
     replace_image: bool,
 ) -> Result<HotCommit> {
-    with_wal_image_projection(
+    with_projection_input(
         replace_image,
         data_root,
         coordinate,
-        rows,
+        ProjectionInput::Summary(summary),
         None,
         tx_id,
         new_sha,
@@ -692,6 +693,23 @@ pub(crate) fn with_wal_image_projection(
     calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
     before_publish: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<HotCommit> {
+    with_projection_input(replace_image, data_root, coordinate, ProjectionInput::Rows(rows), error,
+        tx_id, new_sha, permit, calendar, before_publish)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn with_projection_input(
+    replace_image: bool,
+    data_root: &str,
+    coordinate: &str,
+    rows: ProjectionInput<'_>,
+    error: Option<&str>,
+    tx_id: &str,
+    new_sha: &str,
+    permit: &NewWritePermit,
+    calendar: Option<&crate::data_integrity_ledger::MarketCalendarLedger>,
+    before_publish: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<HotCommit> {
     let _hot_projection = permit.begin_hot_projection()?;
     let started = Instant::now();
     let identity = permit.check_coordinate(Path::new(data_root), coordinate)?;
@@ -758,7 +776,7 @@ pub(crate) fn with_wal_image_projection(
             &handle,
             &identity,
             coordinate,
-            rows,
+            match rows { ProjectionInput::Rows(rows) => rows, ProjectionInput::Summary(_) => return Err(anyhow::anyhow!("redo coordinate absent from metadata")) },
             error,
             tx_id,
             new_sha,

@@ -3273,6 +3273,27 @@ pub(crate) fn project_wal_image_with_calendar(
     calendar: &MarketCalendarLedger,
     replace_image: bool,
 ) -> Result<SeriesLedgerSeries> {
+    let _measurement = crate::boot_recovery_metrics::Validation::start();
+    let summary = summarize_wal_rows(data_root, coordinate, &mut crate::candle_authority::Rows::Slice(rows))?;
+    project_wal_summary_with_calendar(data_root, coordinate, existing, &summary, error, calendar, replace_image)
+}
+
+pub(crate) fn summarize_wal_rows(data_root: &str, coordinate: &str, source: &mut crate::candle_authority::Rows<'_>) -> Result<crate::candle_authority::projection::Summary> {
+    let root = Path::new(data_root);
+    let key = series_key_from_path(root, &root.join(coordinate)).ok_or_else(|| anyhow!("unrecognized WAL series {coordinate}"))?;
+    crate::candle_authority::projection::summarize(data_root, source, |row| {
+        let utc = DateTime::from_timestamp(row.candle.ts, 0).ok_or_else(|| anyhow!("invalid WAL timestamp"))?;
+        let date = if matches!(key.timeframe.as_str(), "D" | "W" | "M" | "Y") { utc.format("%Y%m%d").to_string() }
+            else { utc.with_timezone(&series_timezone(&key)).format("%Y%m%d").to_string() };
+        domestic_periods::date_key(&key, &date)
+    })
+}
+
+pub(crate) fn project_wal_summary_with_calendar(
+    data_root: &str, coordinate: &str, existing: Option<SeriesLedgerSeries>,
+    summary: &crate::candle_authority::projection::Summary, error: Option<&str>,
+    calendar: &MarketCalendarLedger, replace_image: bool,
+) -> Result<SeriesLedgerSeries> {
     let root = Path::new(data_root);
     let path = root.join(coordinate);
     let Some(key) = series_key_from_path(root, &path) else {
@@ -3353,22 +3374,7 @@ pub(crate) fn project_wal_image_with_calendar(
         }
         series.dates = normalized.into_values().collect();
     }
-    let mut dates = BTreeMap::<String, Vec<&crate::candle_csv::Row>>::new();
-    for row in rows {
-        let utc = DateTime::from_timestamp(row.candle.ts, 0)
-            .ok_or_else(|| anyhow!("invalid WAL timestamp"))?;
-        let date = if matches!(key.timeframe.as_str(), "D" | "W" | "M" | "Y") {
-            utc.format("%Y%m%d").to_string()
-        } else {
-            utc.with_timezone(&series_timezone(&key))
-                .format("%Y%m%d")
-                .to_string()
-        };
-        dates
-            .entry(domestic_periods::date_key(&key, &date)?)
-            .or_default()
-            .push(row);
-    }
+    let dates = &summary.dates;
     series.dates.retain(|entry| {
         crate::us_ticker_identity::retain_projected_date(
             coordinate,
@@ -3396,20 +3402,15 @@ pub(crate) fn project_wal_image_with_calendar(
         }
     }
     for (date, observed) in dates {
-        let existing = series.dates.iter().find(|d| d.trading_date == date);
+        let existing = series.dates.iter().find(|d| d.trading_date == *date);
         let (period_closed, calendar_proof_id) = match &period_authority {
             Some(authority) => authority.proof(&date, now)?,
             None => (true, calendar_proof_for(calendar, &key, &date)?),
         };
         let complete = error.is_none()
-            && observed.iter().all(|r| r.source != "legacy_unattributed")
+            && observed.attributed
             && (period_authority.is_none()
-                || ((period_closed || calendar_proof_id == CALENDAR_BEFORE_COVERAGE) && observed.len() == 1));
-        let mut hashes: Vec<_> = observed.iter().map(|r| r.row_hash.as_str()).collect();
-        hashes.sort();
-        let mut proof_ids: Vec<_> = observed.iter().map(|r| r.proof_id.as_str()).collect();
-        proof_ids.sort();
-        proof_ids.dedup();
+                || ((period_closed || calendar_proof_id == CALENDAR_BEFORE_COVERAGE) && observed.count == 1));
         let entry = SeriesDateEntry {
             trading_date: date.clone(),
             state: if error.is_some() {
@@ -3427,15 +3428,11 @@ pub(crate) fn project_wal_image_with_calendar(
             attempt_count: existing.map_or(0, |d| d.attempt_count),
             next_retry_at: existing.and_then(|d| d.next_retry_at.clone()),
             last_error_class: error.map(str::to_string),
-            proof_id: if proof_ids.len() == 1 {
-                proof_ids[0].into()
-            } else {
-                sha256_hex(proof_ids.join("|").as_bytes())
-            },
+            proof_id: observed.proof.clone(),
             request_hash: existing.map_or_else(String::new, |d| d.request_hash.clone()),
             calendar_proof_id,
-            observed_rows: observed.len(),
-            observed_rows_hash: sha256_hex(hashes.join("|").as_bytes()),
+            observed_rows: observed.count,
+            observed_rows_hash: observed.hashes.clone(),
             proof_kind: error
                 .unwrap_or(if complete {
                     "wal_commit_attributed"
@@ -3444,7 +3441,7 @@ pub(crate) fn project_wal_image_with_calendar(
                 })
                 .into(),
         };
-        if let Some(slot) = series.dates.iter_mut().find(|d| d.trading_date == date) {
+        if let Some(slot) = series.dates.iter_mut().find(|d| d.trading_date == *date) {
             *slot = entry;
         } else {
             series.dates.push(entry);
@@ -4880,4 +4877,205 @@ mod tests {
             updated_at: Utc::now().to_rfc3339(),
         }
     }
+}
+
+// Frozen 07d7ab3e projector: test-only reference, never a runtime fallback.
+#[cfg(test)]
+pub(crate) fn baseline_project_wal_image_with_calendar(
+    data_root: &str,
+    coordinate: &str,
+    existing: Option<SeriesLedgerSeries>,
+    rows: &[crate::candle_csv::Row],
+    error: Option<&str>,
+    calendar: &MarketCalendarLedger,
+    replace_image: bool,
+) -> Result<SeriesLedgerSeries> {
+    let root = Path::new(data_root);
+    let path = root.join(coordinate);
+    let Some(key) = series_key_from_path(root, &path) else {
+        return Err(anyhow!("unrecognized WAL series {coordinate}"));
+    };
+    let mut series = existing.unwrap_or_else(|| SeriesLedgerSeries {
+        asset: key.asset.clone(),
+        market: key.market.clone(),
+        venue: key.venue.clone(),
+        symbol: key.symbol.clone(),
+        timeframe: key.timeframe.clone(),
+        store_ref: coordinate.into(),
+        dates: Vec::new(),
+        eligibility: EligibilityEvidence {
+            listing_start_date: None,
+            listing_start_proof: String::new(),
+            listing_end_date: None,
+            listing_end_proof: String::new(),
+            eligibility_start_date: String::new(),
+            eligibility_start_proof: String::new(),
+            eligibility_end_date: None,
+            eligibility_end_proof: String::new(),
+        },
+    });
+    if series.store_ref != coordinate
+        || series.asset != key.asset
+        || series.market != key.market
+        || series.venue != key.venue
+        || series.symbol != key.symbol
+        || series.timeframe != key.timeframe
+    {
+        return Err(anyhow!("WAL coordinate identity mismatch"));
+    }
+    if let Some(error) = error {
+        for date in &mut series.dates {
+            date.state = SeriesDateState::Retry;
+            date.last_error_class = Some(error.into());
+            date.proof_kind = error.into();
+        }
+    }
+    let period_authority = domestic_periods::Authority::new(
+        data_root,
+        calendar,
+        &key.asset,
+        &key.market,
+        &key.venue,
+        &key.timeframe,
+    )?;
+    let now = Utc::now();
+    if let Some(authority) = &period_authority {
+        let mut normalized = BTreeMap::<String, SeriesDateEntry>::new();
+        for mut entry in std::mem::take(&mut series.dates) {
+            let date = domestic_periods::date_key(&key, &entry.trading_date)?;
+            let (closed, proof) = authority.proof(&date, now)?;
+            // Old physical slots are not evidence for the new logical hash.
+            // The canonical image below rebuilds observations on every replay.
+            entry.trading_date = date.clone();
+            entry.expected = closed;
+            entry.calendar_proof_id = proof;
+            // Remember retired observations before clearing physical-slot evidence.
+            // A bucket present in the replacement image gets a fresh entry below.
+            let removed = replace_image && error.is_none() && entry.observed_rows > 0;
+            if removed {
+                entry.proof_kind = "wal_replace_observation_removed".into();
+            }
+            entry.observed_rows = 0;
+            entry.observed_rows_hash.clear();
+            entry.state = SeriesDateState::Retry;
+            entry.proof_id.clear();
+            normalized
+                .entry(date)
+                .and_modify(|slot| {
+                    if removed {
+                        slot.proof_kind = entry.proof_kind.clone();
+                    }
+                })
+                .or_insert(entry);
+        }
+        series.dates = normalized.into_values().collect();
+    }
+    let mut dates = BTreeMap::<String, Vec<&crate::candle_csv::Row>>::new();
+    for row in rows {
+        let utc = DateTime::from_timestamp(row.candle.ts, 0)
+            .ok_or_else(|| anyhow!("invalid WAL timestamp"))?;
+        let date = if matches!(key.timeframe.as_str(), "D" | "W" | "M" | "Y") {
+            utc.format("%Y%m%d").to_string()
+        } else {
+            utc.with_timezone(&series_timezone(&key))
+                .format("%Y%m%d")
+                .to_string()
+        };
+        dates
+            .entry(domestic_periods::date_key(&key, &date)?)
+            .or_default()
+            .push(row);
+    }
+    series.dates.retain(|entry| {
+        crate::us_ticker_identity::retain_projected_date(
+            coordinate,
+            &entry.trading_date,
+            dates.contains_key(&entry.trading_date),
+            entry.observed_rows,
+        )
+    });
+    // Only full-image domestic replacement retires observations. Preserve the
+    // date slot and its expected/calendar/retry evidence; it is no longer Complete.
+    if replace_image && error.is_none() && matches!(key.venue.as_str(), "krx" | "nxt" | "unified") {
+        for entry in &mut series.dates {
+            if !dates.contains_key(&entry.trading_date) && entry.observed_rows > 0 {
+                entry.observed_rows = 0;
+                entry.observed_rows_hash.clear();
+                entry.proof_id.clear();
+                entry.proof_kind = "wal_replace_observation_removed".into();
+                if matches!(
+                    entry.state,
+                    SeriesDateState::Complete | SeriesDateState::Partial
+                ) {
+                    entry.state = SeriesDateState::Retry;
+                }
+            }
+        }
+    }
+    for (date, observed) in dates {
+        let existing = series.dates.iter().find(|d| d.trading_date == date);
+        let (period_closed, calendar_proof_id) = match &period_authority {
+            Some(authority) => authority.proof(&date, now)?,
+            None => (true, calendar_proof_for(calendar, &key, &date)?),
+        };
+        let complete = error.is_none()
+            && observed.iter().all(|r| r.source != "legacy_unattributed")
+            && (period_authority.is_none()
+                || ((period_closed || calendar_proof_id == CALENDAR_BEFORE_COVERAGE) && observed.len() == 1));
+        let mut hashes: Vec<_> = observed.iter().map(|r| r.row_hash.as_str()).collect();
+        hashes.sort();
+        let mut proof_ids: Vec<_> = observed.iter().map(|r| r.proof_id.as_str()).collect();
+        proof_ids.sort();
+        proof_ids.dedup();
+        let entry = SeriesDateEntry {
+            trading_date: date.clone(),
+            state: if error.is_some() {
+                SeriesDateState::Retry
+            } else if complete {
+                SeriesDateState::Complete
+            } else {
+                SeriesDateState::Partial
+            },
+            expected: if period_authority.is_some() {
+                period_closed
+            } else {
+                existing.is_some_and(|d| d.expected)
+            },
+            attempt_count: existing.map_or(0, |d| d.attempt_count),
+            next_retry_at: existing.and_then(|d| d.next_retry_at.clone()),
+            last_error_class: error.map(str::to_string),
+            proof_id: if proof_ids.len() == 1 {
+                proof_ids[0].into()
+            } else {
+                sha256_hex(proof_ids.join("|").as_bytes())
+            },
+            request_hash: existing.map_or_else(String::new, |d| d.request_hash.clone()),
+            calendar_proof_id,
+            observed_rows: observed.len(),
+            observed_rows_hash: sha256_hex(hashes.join("|").as_bytes()),
+            proof_kind: error
+                .unwrap_or(if complete {
+                    "wal_commit_attributed"
+                } else {
+                    "legacy_unattributed"
+                })
+                .into(),
+        };
+        if let Some(slot) = series.dates.iter_mut().find(|d| d.trading_date == date) {
+            *slot = entry;
+        } else {
+            series.dates.push(entry);
+        }
+    }
+    series
+        .dates
+        .sort_by(|a, b| a.trading_date.cmp(&b.trading_date));
+    if series
+        .dates
+        .iter()
+        .any(|entry| entry.calendar_proof_id.trim().is_empty())
+    {
+        return Err(anyhow!("WAL projection contains empty calendar proof ID"));
+    }
+    Ok(series)
 }

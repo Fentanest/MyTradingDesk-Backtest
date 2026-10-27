@@ -16,8 +16,8 @@ pub(crate) fn source(path: &Path) -> Source {
     }
 }
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Counts { pub bytes: [u64; 7], pub verified: u64, pub pending: u64, pub total: Option<u64> }
-struct Active { counts: Counts, since: Instant, last: Instant, previous: Counts, startup: bool, io_start: Option<[u64;4]>, io_last: Option<[u64;4]>, coordinate: String, warnings: u32 }
+pub(crate) struct Counts { pub bytes: [u64; 7], pub verified: u64, pub pending: u64, pub total: Option<u64>, pub validation_ns: u64, pub validation_calls: u64, pub reasons: [u64;7] }
+struct Active { counts: Counts, since: Instant, last: Instant, previous: Counts, startup: bool, io_start: Option<[u64;4]>, io_last: Option<[u64;4]>, coordinate: String, warnings: u32, validation_depth: usize }
 thread_local! { static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) }; }
 static BOOT: OnceLock<(Instant, String)> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
@@ -47,7 +47,7 @@ pub(crate) struct Capture { previous: Option<Active> }
 impl Capture {
     pub fn start(startup: bool) -> Self {
         let now = Instant::now();
-        let previous = ACTIVE.with(|a| a.replace(Some(Active { counts: Counts::default(), since: now, last: now, previous: Counts::default(), startup, io_start: process_io(), io_last: process_io(), coordinate: String::new(), warnings: 0 })));
+        let previous = ACTIVE.with(|a| a.replace(Some(Active { counts: Counts::default(), since: now, last: now, previous: Counts::default(), startup, io_start: process_io(), io_last: process_io(), coordinate: String::new(), warnings: 0, validation_depth: 0 })));
         Self { previous }
     }
     pub fn counts(&self) -> Counts { ACTIVE.with(|a| a.borrow().as_ref().unwrap().counts.clone()) }
@@ -55,6 +55,10 @@ impl Capture {
 impl Drop for Capture { fn drop(&mut self) { ACTIVE.with(|a| { a.replace(self.previous.take()); }); } }
 pub(crate) fn startup_phase(name: &'static str) -> Option<Phase> {
     ACTIVE.with(|a| a.borrow().as_ref().is_some_and(|a| a.startup)).then(|| Phase::start(name))
+}
+pub(crate) fn reason(reason: &str) {
+    let index = match reason { "period_reset_incomplete"=>0,"writer_busy"=>1,"generation_busy"=>2,"evidence_conflict"=>3,"missing_or_stale_receipt"=>4,"storage_unavailable"=>5,_=>6 };
+    ACTIVE.with(|a|{if let Some(a)=a.borrow_mut().as_mut(){a.counts.reasons[index]+=1;}});
 }
 pub(crate) fn current_coordinate(c: &str) { ACTIVE.with(|a| { if let Some(a) = a.borrow_mut().as_mut() { a.coordinate = c.to_owned(); } }); }
 pub(crate) fn detail_warning() -> bool { ACTIVE.with(|a| {
@@ -84,10 +88,11 @@ pub(crate) fn progress(force: bool, outcome: &str) {
         let delta = std::array::from_fn::<_, 7, _>(|i| a.counts.bytes[i] - a.previous.bytes[i]);
         let io = process_io();
         let delta_io = |from: Option<[u64;4]>| io.zip(from).map(|(v, old)| std::array::from_fn::<_,4,_>(|i| v[i].saturating_sub(old[i])));
-        tracing::info!(event="candle_wal_recovery_progress", boot_id=%boot().1, outcome,
+        tracing::info!(event="candle_wal_recovery_progress", scope="startup", boot_id=%boot().1, outcome,
             current_coordinate=%a.coordinate, current_phase=outcome, detail_warnings_suppressed=a.warnings.saturating_sub(20),
             processed, full_verified=a.counts.verified, pending=a.counts.pending, skipped_settled=0u64,
             total_known=a.counts.total.is_some(), total_wals=?a.counts.total, elapsed_ms=a.since.elapsed().as_millis(), interval_ms=a.last.elapsed().as_millis(), interval_processed,
+            reason_names="period_reset_incomplete,writer_busy,generation_busy,evidence_conflict,missing_or_stale_receipt,storage_unavailable,projection_unavailable", pending_by_reason=?a.counts.reasons,
             sources="wal,descriptor,settled,metadata,canonical_csv,row_proof,provider_raw", read_bytes=?a.counts.bytes, interval_read_bytes=?delta,
             process_io_delta=?delta_io(a.io_start), interval_process_io_delta=?delta_io(a.io_last));
         a.io_last = io;
@@ -115,4 +120,14 @@ mod tests {
         { let nested = Capture::start(false); add(Source::Wal, 4); assert_eq!(nested.counts().bytes[0], 4); }
         assert_eq!(capture.counts().bytes[0], 0);
     }
+}
+
+/// Nested validation spans count once; filesystem publication/fsync is reported
+/// separately as whole-commit wall time by the benchmark.
+pub(crate) struct Validation { started: Option<Instant> }
+impl Validation {
+    pub fn start() -> Self { Self { started: ACTIVE.with(|a| { let mut a=a.borrow_mut(); a.as_mut().map(|a| {a.validation_depth+=1;Instant::now()}) }) } }
+}
+impl Drop for Validation {
+    fn drop(&mut self) { if let Some(started)=self.started { ACTIVE.with(|a| { if let Some(a)=a.borrow_mut().as_mut() { a.validation_depth-=1;if a.validation_depth==0 { a.counts.validation_ns+=started.elapsed().as_nanos() as u64;a.counts.validation_calls+=1; } } }); } }
 }

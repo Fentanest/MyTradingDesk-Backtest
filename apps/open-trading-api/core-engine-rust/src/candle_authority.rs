@@ -1,73 +1,238 @@
 //! BT-BOOT-FAST bounded evidence. Hash the bytes fed to the existing codecs.
 //! A file source retains its open inode across replay; no path-based second read
 //! may borrow the hash of a previous read. No durable cache or scratch files.
-use crate::{candle_csv::{Row, sha}, boot_recovery_metrics::{self as metrics, Source}, series_ledger_store::{StoreHandle, StoreError, ErrorKind}};
-use anyhow::{Result, ensure};
+use crate::{
+    boot_recovery_metrics::{self as metrics, Source},
+    candle_csv::{sha, Row},
+    series_ledger_store::{ErrorKind, StoreError, StoreHandle},
+};
+use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::{Read, BufRead, BufReader, Seek, SeekFrom}, path::Path};
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::Path,
+};
+
+pub(crate) mod projection;
 
 pub(crate) const WORKSPACE: usize = 8 * 1024 * 1024;
 pub(crate) const BLOCK: usize = 114_688;
-// Within the reserved scalar workspace, bound the wire input before serde/Row
-// allocation. This is capacity failure, never evidence validity or a new format.
-pub(crate) const ITEM_WIRE: usize = 8 * 1024;
-pub(crate) fn capacity(detail: &str) -> anyhow::Error { StoreError::new(ErrorKind::CapacityExceeded, detail).into() }
-pub(crate) fn reserve(root: &str) -> Result<Option<crate::series_ledger_store::owner::Ticket>> {
+// Initial capacity is not an input-length limit. Unusually large individual
+// values retain extra, pre-allocation charges in the existing shared budget.
+const INITIAL_LINE: usize = 8 * 1024;
+pub(crate) fn capacity(detail: &str) -> anyhow::Error {
+    StoreError::new(ErrorKind::CapacityExceeded, detail).into()
+}
+pub(crate) fn budget(
+    root: &str,
+) -> Result<Option<std::sync::Arc<crate::series_ledger_store::owner::Budget>>> {
+    if !Path::new(root).is_absolute() {
+        return Ok(None);
+    }
     match StoreHandle::for_registered_root(Path::new(root)) {
-        Ok(owner) => Ok(Some(owner.transient.reserve(WORKSPACE)?)),
-        // Legacy standalone provenance consumers have no physical owner. They
-        // still use the same bounded allocations, but cannot invent a new owner.
-        Err(error) if error.kind == ErrorKind::OwnerMismatch && error.detail == "root is not registered" => Ok(None),
+        Ok(owner) => Ok(Some(owner.transient.clone())),
+        Err(error)
+            if error.kind == ErrorKind::OwnerMismatch
+                && error.detail == "root is not registered" =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
+    }
+}
+pub(crate) fn reserve(root: &str) -> Result<Option<crate::series_ledger_store::owner::Ticket>> {
+    budget(root)?
+        .map(|b| b.reserve(WORKSPACE))
+        .transpose()
+        .map_err(Into::into)
+}
+/// Serde retains its largest scratch buffer. Keep a high-water reservation for
+/// the whole decoder, even when accounting restarts for the next element.
+pub(crate) struct ScalarMemory {
+    budget: Option<std::sync::Arc<crate::series_ledger_store::owner::Budget>>,
+    ticket: std::cell::RefCell<Option<crate::series_ledger_store::owner::Ticket>>,
+    current: std::cell::Cell<usize>,
+    covered: std::cell::Cell<usize>,
+    pub error: std::cell::RefCell<Option<anyhow::Error>>,
+}
+impl ScalarMemory {
+    pub fn new(budget: Option<std::sync::Arc<crate::series_ledger_store::owner::Budget>>) -> Self {
+        Self {
+            budget,
+            ticket: std::cell::RefCell::new(None),
+            current: std::cell::Cell::new(0),
+            covered: std::cell::Cell::new(512 * 1024),
+            error: std::cell::RefCell::new(None),
+        }
+    }
+    pub fn reset(&self) {
+        self.current.set(0);
+    }
+    pub fn ensure(&self, bytes: usize) -> Result<()> {
+        if bytes <= self.covered.get() {
+            return Ok(());
+        }
+        let extra = bytes
+            .checked_sub(self.covered.get())
+            .and_then(|n| n.checked_add(65535))
+            .map(|n| n / 65536 * 65536)
+            .ok_or_else(|| capacity("scalar accounting overflow"))?;
+        let mut ticket = self.ticket.borrow_mut();
+        if let Some(ticket) = ticket.as_mut() {
+            ticket.grow(extra)?;
+        } else if let Some(budget) = &self.budget {
+            *ticket = Some(budget.reserve(extra)?);
+        } else if bytes > 128 * 1024 * 1024 - WORKSPACE {
+            return Err(capacity("standalone scalar workspace"));
+        }
+        self.covered.set(self.covered.get() + extra);
+        Ok(())
+    }
+    pub fn consume(&self, bytes: &[u8], json: bool) -> Result<()> {
+        // Same conservative quote/container accounting as reserve_json_authority,
+        // but only one scalar/ProviderProof is live. CSV shape is checked before
+        // Row::parse so malformed comma-heavy input cannot allocate a huge split vector.
+        let mut amount = bytes
+            .len()
+            .checked_mul(8)
+            .ok_or_else(|| capacity("scalar accounting overflow"))?;
+        if json {
+            let unit = 4
+                * (std::mem::size_of::<crate::candle_provenance::Proof>()
+                    + std::mem::size_of::<crate::candle_ingestion::ProviderProof>()
+                    + 4 * std::mem::size_of::<String>());
+            for byte in bytes {
+                let n = match byte {
+                    b'"' => 4 * std::mem::size_of::<String>(),
+                    b'[' | b'{' => unit,
+                    _ => 0,
+                };
+                amount = amount
+                    .checked_add(n)
+                    .ok_or_else(|| capacity("scalar accounting overflow"))?;
+            }
+        }
+        let next = self
+            .current
+            .get()
+            .checked_add(amount)
+            .ok_or_else(|| capacity("scalar accounting overflow"))?;
+        self.ensure(next)?;
+        self.current.set(next);
+        Ok(())
     }
 }
 pub(crate) fn open(path: &Path) -> Result<File> {
     File::open(path).map_err(|e| StoreError::storage("evidence open", e).into())
 }
-pub(crate) struct HashRead<R> { pub inner: R, hash: Sha256, source: Source }
+pub(crate) struct HashRead<R> {
+    pub inner: R,
+    hash: Sha256,
+    source: Source,
+}
 impl<R> HashRead<R> {
-    pub fn new(inner: R, source: Source) -> Self { Self { inner, hash: Sha256::new(), source } }
-    pub fn digest(&self) -> String { hex::encode(self.hash.clone().finalize()) }
+    pub fn new(inner: R, source: Source) -> Self {
+        Self {
+            inner,
+            hash: Sha256::new(),
+            source,
+        }
+    }
+    pub fn digest(&self) -> String {
+        hex::encode(self.hash.clone().finalize())
+    }
 }
 impl<R: Read> Read for HashRead<R> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(b)?;
-        self.hash.update(&b[..n]); metrics::add(self.source, n); metrics::progress(false, "evidence_read"); Ok(n)
+        self.hash.update(&b[..n]);
+        metrics::add(self.source, n);
+        metrics::progress(false, "evidence_read");
+        Ok(n)
     }
 }
 pub(crate) fn hash_file(path: &Path, source: Source) -> Result<String> {
-    let mut input = HashRead::new(open(path)?, source); let mut b = [0; 64 * 1024];
-    while input.read(&mut b)? != 0 {} Ok(input.digest())
+    let mut input = HashRead::new(open(path)?, source);
+    let mut b = [0; 64 * 1024];
+    while input.read(&mut b)? != 0 {}
+    Ok(input.digest())
 }
 
 pub(crate) enum Rows<'a> {
     Slice(&'a [Row]),
-    File { file: File, expected: String },
+    File {
+        file: File,
+        expected: String,
+        budget: Option<std::sync::Arc<crate::series_ledger_store::owner::Budget>>,
+    },
 }
 impl<'a> Rows<'a> {
-    pub fn open(path: &Path, expected: &str) -> Result<Self> { Ok(Self::File { file: open(path)?, expected: expected.into() }) }
+    pub fn open(root: &str, path: &Path, expected: &str) -> Result<Self> {
+        Ok(Self::File {
+            file: open(path)?,
+            expected: expected.into(),
+            budget: budget(root)?,
+        })
+    }
     pub fn visit(&mut self, mut f: impl FnMut(&Row, usize) -> Result<()>) -> Result<usize> {
         match self {
-            Self::Slice(rows) => { for (i, row) in rows.iter().enumerate() { f(row, i)?; } Ok(rows.len()) }
-            Self::File { file, expected } => {
+            Self::Slice(rows) => {
+                for (i, row) in rows.iter().enumerate() {
+                    f(row, i)?;
+                }
+                Ok(rows.len())
+            }
+            Self::File {
+                file,
+                expected,
+                budget,
+            } => {
                 file.seek(SeekFrom::Start(0))?;
-                let mut reader = BufReader::with_capacity(64 * 1024, HashRead::new(file, Source::Csv));
-                let mut line = Vec::with_capacity(ITEM_WIRE); let mut count = 0;
+                let mut reader =
+                    BufReader::with_capacity(64 * 1024, HashRead::new(file, Source::Csv));
+                let memory = ScalarMemory::new(budget.clone());
+                let mut line = Vec::with_capacity(INITIAL_LINE);
+                let mut count = 0;
                 loop {
                     line.clear();
+                    memory.reset();
                     loop {
-                        let available = reader.fill_buf()?; if available.is_empty() { break; }
-                        let n = available.iter().position(|v| *v == b'\n').map_or(available.len(), |i| i + 1);
-                        if line.len() + n > ITEM_WIRE { return Err(capacity("CSV scalar workspace")); }
-                        line.extend_from_slice(&available[..n]); reader.consume(n);
-                        if line.last() == Some(&b'\n') { break; }
+                        let available = reader.fill_buf()?;
+                        if available.is_empty() {
+                            break;
+                        }
+                        let n = available
+                            .iter()
+                            .position(|v| *v == b'\n')
+                            .map_or(available.len(), |i| i + 1);
+                        memory.consume(&available[..n], false)?;
+                        line.extend_from_slice(&available[..n]);
+                        reader.consume(n);
+                        if line.last() == Some(&b'\n') {
+                            break;
+                        }
                     }
-                    if line.is_empty() { break; }
-                    if line.last() == Some(&b'\n') { line.pop(); if line.last() == Some(&b'\r') { line.pop(); } }
-                    let row = Row::parse(std::str::from_utf8(&line)?)?;
-                    f(&row, count)?; count += 1;
+                    if line.is_empty() {
+                        break;
+                    }
+                    if line.last() == Some(&b'\n') {
+                        line.pop();
+                        if line.last() == Some(&b'\r') {
+                            line.pop();
+                        }
+                    }
+                    let text = std::str::from_utf8(&line)?;
+                    let commas = line.iter().filter(|b| **b == b',').count();
+                    ensure!(matches!(commas, 5 | 9), "invalid candle CSV shape");
+                    let row = Row::parse(text)?;
+                    f(&row, count)?;
+                    count += 1;
                 }
-                ensure!(reader.get_ref().digest() == *expected, "canonical CSV hash mismatch");
+                ensure!(
+                    reader.get_ref().digest() == *expected,
+                    "canonical CSV hash mismatch"
+                );
                 Ok(count)
             }
         }
@@ -75,53 +240,129 @@ impl<'a> Rows<'a> {
 }
 
 #[repr(C)]
-pub(crate) struct Slot { pub hash: [u8;32], pub ordinal: u64, pub group: u32, pub found: u32 }
+pub(crate) struct Slot {
+    pub hash: [u8; 32],
+    pub ordinal: u64,
+    pub group: u32,
+    pub found: u32,
+}
 const _: () = assert!(std::mem::size_of::<Slot>() == 48);
-struct Group { id: String, source: String, basis: String }
-pub(crate) fn verify(root: &str, coordinate: &str, rows: &mut Rows<'_>, expected_ids: Option<&[String]>) -> Result<usize> {
+struct Group {
+    id: String,
+    source: String,
+    basis: String,
+}
+pub(crate) fn verify(
+    root: &str,
+    coordinate: &str,
+    rows: &mut Rows<'_>,
+    expected_ids: Option<&[String]>,
+) -> Result<usize> {
     verify_checked(root, coordinate, rows, expected_ids, |_, _| Ok(()))
 }
-pub(crate) fn verify_checked(root: &str, coordinate: &str, rows: &mut Rows<'_>, expected_ids: Option<&[String]>, mut check: impl FnMut(&Row, usize) -> Result<()>) -> Result<usize> {
+pub(crate) fn verify_checked(
+    root: &str,
+    coordinate: &str,
+    rows: &mut Rows<'_>,
+    expected_ids: Option<&[String]>,
+    mut check: impl FnMut(&Row, usize) -> Result<()>,
+) -> Result<usize> {
+    let _measurement = crate::boot_recovery_metrics::Validation::start();
     let _ticket = reserve(root)?;
+    #[cfg(test)]
+    VERIFY_BARRIER.with(|b| {
+        if let Some(b) = b.borrow_mut().take() {
+            b.wait();
+            b.wait();
+        }
+    });
+    let representatives = ScalarMemory::new(budget(root)?);
     let mut slots = Vec::with_capacity(BLOCK);
-    let mut groups: Vec<Group> = Vec::new(); let mut group_bytes = 0;
-    if expected_ids.is_some_and(|ids| ids.len() > 512 * 1024) { return Err(capacity("WAL proof index workspace")); }
+    let mut groups: Vec<Group> = Vec::new();
+    let mut group_bytes = 0;
+    if expected_ids.is_some_and(|ids| ids.len() > 512 * 1024) {
+        return Err(capacity("WAL proof index workspace"));
+    }
     let mut visited = expected_ids.map(|ids| vec![false; ids.len()]);
     let n = rows.visit(|row, ordinal| {
         check(row, ordinal)?;
-        if row.source == "legacy_unattributed" { ensure!(row.proof_id.is_empty(), "legacy row cannot claim proof"); return Ok(()); }
+        if row.source == "legacy_unattributed" {
+            ensure!(row.proof_id.is_empty(), "legacy row cannot claim proof");
+            return Ok(());
+        }
         if let (Some(ids), Some(visited)) = (expected_ids, visited.as_mut()) {
             let mut found = false;
-            for (i, id) in ids.iter().enumerate() { if id == &row.proof_id { visited[i] = true; found = true; } }
+            for (i, id) in ids.iter().enumerate() {
+                if id == &row.proof_id {
+                    visited[i] = true;
+                    found = true;
+                }
+            }
             ensure!(found, "CSV proof absent from WAL");
         }
         let bytes = row.proof_id.len() + row.source.len() + row.price_basis.len() + 128;
         if slots.len() == BLOCK || group_bytes + bytes > 512 * 1024 {
             check_block(root, coordinate, &mut slots, &groups)?;
-            slots.clear(); groups.clear(); group_bytes = 0;
+            slots.clear();
+            groups.clear();
+            group_bytes = 0;
         }
-        if bytes > ITEM_WIRE { return Err(capacity("proof representative workspace")); }
+
         let index = if let Some(i) = groups.iter().position(|g| g.id == row.proof_id) {
-            ensure!(groups[i].source == row.source && groups[i].basis == row.price_basis, "proof source/basis mismatch"); i
+            ensure!(
+                groups[i].source == row.source && groups[i].basis == row.price_basis,
+                "proof source/basis mismatch"
+            );
+            i
         } else {
             group_bytes += bytes;
-            groups.push(Group { id: row.proof_id.clone(), source: row.source.clone(), basis: row.price_basis.clone() }); groups.len()-1
+            representatives.ensure(
+                group_bytes
+                    .checked_mul(2)
+                    .ok_or_else(|| capacity("representative accounting overflow"))?,
+            )?;
+            groups.push(Group {
+                id: row.proof_id.clone(),
+                source: row.source.clone(),
+                basis: row.price_basis.clone(),
+            });
+            groups.len() - 1
         };
         let content = row.content_hash();
-        ensure!(row.row_hash == sha(format!("{content}{}", row.proof_id).as_bytes()), "row_hash mismatch");
-        let mut hash = [0;32]; hex::decode_to_slice(&content, &mut hash)?;
-        slots.push(Slot { hash, ordinal: ordinal as u64, group: index as u32, found: 0 }); Ok(())
+        ensure!(
+            row.row_hash == sha(format!("{content}{}", row.proof_id).as_bytes()),
+            "row_hash mismatch"
+        );
+        let mut hash = [0; 32];
+        hex::decode_to_slice(&content, &mut hash)?;
+        slots.push(Slot {
+            hash,
+            ordinal: ordinal as u64,
+            group: index as u32,
+            found: 0,
+        });
+        Ok(())
     })?;
     check_block(root, coordinate, &mut slots, &groups)?;
-    ensure!(visited.as_ref().is_none_or(|v| v.iter().all(|v| *v)), "WAL proof absent from CSV");
+    ensure!(
+        visited.as_ref().is_none_or(|v| v.iter().all(|v| *v)),
+        "WAL proof absent from CSV"
+    );
     Ok(n)
 }
 fn check_block(root: &str, coordinate: &str, slots: &mut [Slot], groups: &[Group]) -> Result<()> {
-    slots.sort_unstable_by(|a,b| (a.group, a.hash).cmp(&(b.group,b.hash)));
+    slots.sort_unstable_by(|a, b| (a.group, a.hash).cmp(&(b.group, b.hash)));
     for (index, group) in groups.iter().enumerate() {
         let start = slots.partition_point(|s| s.group < index as u32);
         let end = slots.partition_point(|s| s.group <= index as u32);
-        crate::candle_provenance::stream::verify_proof(root, coordinate, &group.id, &group.source, &group.basis, &mut slots[start..end])?;
+        crate::candle_provenance::stream::verify_proof(
+            root,
+            coordinate,
+            &group.id,
+            &group.source,
+            &group.basis,
+            &mut slots[start..end],
+        )?;
     }
     Ok(())
 }
@@ -134,16 +375,77 @@ mod tests {
         let root = std::env::temp_dir().join(format!("boot-csv-{}", crate::candle_wal::tx_id()));
         std::fs::create_dir_all(&root).unwrap();
         let path = root.join("input.csv");
-        let first = Row::legacy(crate::candle::Candle::new(100,1.,2.,1.,2.,1.)).encode();
-        let second = Row::legacy(crate::candle::Candle::new(200,1.,2.,1.,2.,1.)).encode();
+        let first = Row::legacy(crate::candle::Candle::new(100, 1., 2., 1., 2., 1.)).encode();
+        let second = Row::legacy(crate::candle::Candle::new(200, 1., 2., 1., 2., 1.)).encode();
         std::fs::write(&path, &first).unwrap();
-        let mut source = Rows::open(&path, &sha(first.as_bytes())).unwrap();
-        let replacement = root.join("new.csv"); std::fs::write(&replacement, &second).unwrap(); std::fs::rename(replacement, &path).unwrap();
-        assert_eq!(source.visit(|row,_| { assert_eq!(row.candle.ts,100); Ok(()) }).unwrap(),1);
-        let mut wrong = Rows::open(&path, &sha(first.as_bytes())).unwrap();
-        assert!(wrong.visit(|_,_| Ok(())).unwrap_err().to_string().contains("hash mismatch"));
-        let crlf = first.replace('\n',"\r\n"); std::fs::write(&path,&crlf).unwrap();
-        let mut source = Rows::open(&path,&sha(crlf.as_bytes())).unwrap(); assert_eq!(source.visit(|_,_|Ok(())).unwrap(),1);
+        let mut source = Rows::open(root.to_str().unwrap(), &path, &sha(first.as_bytes())).unwrap();
+        let replacement = root.join("new.csv");
+        std::fs::write(&replacement, &second).unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        assert_eq!(
+            source
+                .visit(|row, _| {
+                    assert_eq!(row.candle.ts, 100);
+                    Ok(())
+                })
+                .unwrap(),
+            1
+        );
+        let mut wrong = Rows::open(root.to_str().unwrap(), &path, &sha(first.as_bytes())).unwrap();
+        assert!(wrong
+            .visit(|_, _| Ok(()))
+            .unwrap_err()
+            .to_string()
+            .contains("hash mismatch"));
+        let crlf = first.replace('\n', "\r\n");
+        std::fs::write(&path, &crlf).unwrap();
+        let mut source = Rows::open(root.to_str().unwrap(), &path, &sha(crlf.as_bytes())).unwrap();
+        assert_eq!(source.visit(|_, _| Ok(())).unwrap(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static VERIFY_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) }; }
+
+#[cfg(test)]
+mod scalar_tests {
+    use super::*;
+    #[test]
+    fn boot_fast_streaming_large_scalar_retains_existing_codec_without_length_cap() {
+        let root = std::env::temp_dir().join(format!("boot-scalar-{}", crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let root_s = root.to_str().unwrap();
+        let c = "candle-store/us/1m/LONG.csv";
+        let mut row = Row::legacy(crate::candle::Candle::new(100, 1., 2., 1., 2., 1.));
+        row.source = "ls".into();
+        row.price_basis = "x".repeat(16 * 1024);
+        let proof = crate::candle_provenance::Proof {
+            schema_version: 2,
+            coordinate: c.into(),
+            source: row.source.clone(),
+            price_basis: row.price_basis.clone(),
+            provider_proofs: vec![],
+            row_content_hashes: vec![row.content_hash()],
+            krx_finality: None,
+        };
+        let encoded = serde_json::to_vec(&proof).unwrap();
+        row.proof_id = sha(&encoded);
+        row.seal();
+        let proof_path = crate::candle_provenance::path(root_s, &row.proof_id);
+        std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
+        std::fs::write(proof_path, encoded).unwrap();
+        crate::candle_provenance::baseline_verify_impl(root_s, c, &[row.clone()], None).unwrap();
+        let path = root.join("large.csv");
+        let csv = row.encode();
+        std::fs::write(&path, &csv).unwrap();
+        let mut source = Rows::open(root_s, &path, &sha(csv.as_bytes())).unwrap();
+        assert_eq!(verify(root_s, c, &mut source, None).unwrap(), 1);
+        assert_eq!(owner.memory_usage().1, 0);
+        assert!(owner.transient.peak() <= 128 * 1024 * 1024);
+        drop(source);
+        drop(owner);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

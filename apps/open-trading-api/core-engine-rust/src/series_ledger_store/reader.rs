@@ -275,63 +275,21 @@ impl CoordinateRead {
     /// this envelope. Charge duplicate decode/serialization, bounded metadata,
     /// row grouping/hash vectors and worst-case added date records in advance.
     pub(crate) fn reserve_redo(
-        &self,
-        view: &ReadView,
-        rows: &[crate::candle_csv::Row],
+        &self, view: &ReadView, summary: &crate::candle_authority::projection::Summary,
         calendar: &crate::data_integrity_ledger::MarketCalendarLedger,
     ) -> Result<Ticket> {
         let caps = &view.handle().caps;
-        // Proof IDs are opaque strings, not assumed fixed-size hashes. Use the
-        // same pinned calendar the redo projector will consume, including JSON
-        // escaping/serialization copies in the reservation.
-        let proof_bytes = calendar
-            .entries
-            .iter()
-            .map(|e| e.proof.proof_id.len())
-            .max()
-            .unwrap_or(0)
+        let proof_bytes = calendar.entries.iter().map(|e| e.proof.proof_id.len()).max().unwrap_or(0)
             .max(crate::data_integrity_ledger::CALENDAR_BEFORE_COVERAGE.len())
             .max(crate::data_integrity_ledger::US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE.len());
-        let date_bytes = proof_bytes.checked_mul(8).and_then(|n| n.checked_add(4096));
-        // A UTC-day run can touch at most two market dates. Counting runs
-        // overestimates unsorted input without allocating a date set. This is
-        // solely a memory bound; the projector still owns all date semantics.
-        let mut previous_day = None;
-        let mut day_runs = 0usize;
-        let row_bytes = rows.iter().try_fold(0usize, |total, row| {
-            let day = row.candle.ts.div_euclid(86_400);
-            if previous_day != Some(day) {
-                day_runs = day_runs.checked_add(1)?;
-                previous_day = Some(day);
-            }
-            total
-                .checked_add(row.source.len())?
-                .checked_add(row.proof_id.len())?
-                .checked_add(row.row_hash.len())?
-                .checked_add(128)
-        });
-        let charge = row_bytes
-            .and_then(|n| n.checked_mul(2))
-            .and_then(|n| {
-                day_runs
-                    .checked_mul(2)?
-                    .min(rows.len())
-                    .checked_mul(date_bytes?)?
-                    .checked_add(n)
-            })
+        let charge = proof_bytes.checked_mul(8).and_then(|n| n.checked_add(4096))
+            .and_then(|n| n.checked_mul(summary.dates.len()))
             .and_then(|n| self._memory.bytes().checked_mul(3)?.checked_add(n))
-            .and_then(|n| {
-                caps.max_metadata_root_bytes
-                    .checked_mul(2)?
-                    .checked_add(caps.max_metadata_page_bytes)?
-                    .checked_mul(32)?
-                    .checked_add(n)
-            })
-            .ok_or_else(|| {
-                StoreError::new(ErrorKind::CapacityExceeded, "redo workspace overflow")
-            })?;
+            .and_then(|n| caps.max_metadata_root_bytes.checked_mul(2)?.checked_add(caps.max_metadata_page_bytes)?.checked_mul(32)?.checked_add(n))
+            .ok_or_else(|| StoreError::new(ErrorKind::CapacityExceeded, "redo workspace overflow"))?;
         view.reserve_authority(charge)
     }
+
 }
 /// A local envelope binding does not validate canonical CSV/proof or WAL tx.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -25,24 +25,31 @@ type OwnerRegistry = BTreeMap<(u64, u64), Weak<StoreHandle>>;
 static REGISTRY: LazyLock<Mutex<OwnerRegistry>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
 pub(crate) struct Budget {
     used: AtomicUsize,
+    peak: AtomicUsize,
     limit: usize,
 }
 impl Budget {
     fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             used: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
             limit,
         })
     }
+    #[cfg(test)]
+    pub(crate) fn reset_peak(&self) { self.peak.store(self.used.load(Ordering::Acquire), Ordering::Relaxed); }
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> usize { self.peak.load(Ordering::Relaxed) }
     pub fn remaining(&self) -> usize {
         self.limit.saturating_sub(self.used.load(Ordering::Acquire))
     }
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Result<Ticket> {
-        self.used
+        let previous = self.used
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 old.checked_add(bytes).filter(|n| *n <= self.limit)
             })
             .map_err(|_| StoreError::new(ErrorKind::CapacityExceeded, "retained memory budget"))?;
+        self.peak.fetch_max(previous + bytes, Ordering::Relaxed);
         Ok(Ticket {
             budget: self.clone(),
             bytes,

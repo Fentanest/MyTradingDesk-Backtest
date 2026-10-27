@@ -1,30 +1,79 @@
 //! Frame-sized reuse of the existing decoder; no all-journal Record vector.
 use super::*;
 use std::io::{Read, Seek, SeekFrom};
-pub(super) struct Frames<'a> { file: std::fs::File, length: u64, at: u64, pub complete: bool, view: &'a ReadView }
+pub(super) struct ChargedRecord {
+    pub record: Record,
+    pub memory: (
+        crate::series_ledger_store::owner::Ticket,
+        crate::series_ledger_store::owner::Ticket,
+    ),
+}
+pub(super) struct Frames<'a> {
+    file: std::fs::File,
+    length: u64,
+    at: u64,
+    pub complete: bool,
+    view: &'a ReadView,
+}
 impl<'a> Frames<'a> {
     pub fn open(path: &Path, view: &'a ReadView) -> Result<Self> {
-        let file = crate::candle_authority::open(path)?; let length = file.metadata()?.len();
-        Ok(Self { file, length, at: 0, complete: true, view })
+        let file = crate::candle_authority::open(path)?;
+        let length = file.metadata()?.len();
+        Ok(Self {
+            file,
+            length,
+            at: 0,
+            complete: true,
+            view,
+        })
     }
-    fn at(&mut self, at: u64) -> Result<Option<(Record, u64)>> {
+    fn at(&mut self, at: u64) -> Result<Option<(ChargedRecord, u64)>> {
         use crate::boot_recovery_metrics::{CountRead, Source};
-        if self.length.saturating_sub(at) < HEADER as u64 { return Ok(None); }
+        if self.length.saturating_sub(at) < HEADER as u64 {
+            return Ok(None);
+        }
         self.file.seek(SeekFrom::Start(at))?;
-        let mut reader = CountRead { inner: &mut self.file, source: Source::Wal };
-        let mut header = [0; HEADER]; reader.read_exact(&mut header)?;
+        let mut reader = CountRead {
+            inner: &mut self.file,
+            source: Source::Wal,
+        };
+        let mut header = [0; HEADER];
+        reader.read_exact(&mut header)?;
         let len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
-        if &header[..4] != MAGIC || len > MAX_FRAME || at + HEADER as u64 + len as u64 > self.length { return Ok(None); }
-        let _memory = self.view.reserve_authority((len + HEADER).checked_mul(4).context("frame size")?)?;
-        let mut bytes = Vec::with_capacity(HEADER + len); bytes.extend_from_slice(&header); bytes.resize(HEADER+len,0);
+        if &header[..4] != MAGIC || len > MAX_FRAME || at + HEADER as u64 + len as u64 > self.length
+        {
+            return Ok(None);
+        }
+        let _memory = self
+            .view
+            .reserve_authority((len + HEADER).checked_mul(4).context("frame size")?)?;
+        let mut bytes = Vec::with_capacity(HEADER + len);
+        bytes.extend_from_slice(&header);
+        bytes.resize(HEADER + len, 0);
         reader.read_exact(&mut bytes[HEADER..])?;
-        let _decode = self.view.reserve_json_authority(&bytes, std::mem::size_of::<Record>())?;
+        let _decode = self
+            .view
+            .reserve_json_authority(&bytes, std::mem::size_of::<Record>())?;
         // A checksum-valid malformed record remains an error, not torn tail.
         let (mut records, valid) = decode_records(&bytes)?;
-        Ok((valid == bytes.len()).then(|| records.pop().map(|r| (r, HEADER as u64 + len as u64))).flatten())
+        Ok((valid == bytes.len())
+            .then(|| {
+                records.pop().map(|record| {
+                    (
+                        ChargedRecord {
+                            record,
+                            memory: (_memory, _decode),
+                        },
+                        HEADER as u64 + len as u64,
+                    )
+                })
+            })
+            .flatten())
     }
-    pub fn next(&mut self) -> Result<Option<Record>> {
-        if self.at == self.length { return Ok(None); }
+    pub fn next(&mut self) -> Result<Option<ChargedRecord>> {
+        if self.at == self.length {
+            return Ok(None);
+        }
         let at = self.at;
         if let Some((record, consumed)) = self.at(at)? {
             self.at += consumed;
@@ -32,16 +81,26 @@ impl<'a> Frames<'a> {
         }
         // Only failure pays for resynchronization, with the same three cases
         // as decode_records. Reuse frame decoding rather than a new JSON parser.
-        for later in at+1..self.length.saturating_sub(HEADER as u64)+1 {
-            if self.at(later).ok().flatten().is_some() { bail!("middle WAL checksum/framing corruption"); }
+        for later in at + 1..self.length.saturating_sub(HEADER as u64) + 1 {
+            match self.at(later) {
+                Ok(Some(_)) => bail!("middle WAL checksum/framing corruption"),
+                Err(error) if is_storage_error(&error) => return Err(error),
+                _ => {}
+            }
         }
         self.file.seek(SeekFrom::Start(at))?;
-        let mut header = [0;HEADER];
-        if self.file.read(&mut header)? == HEADER && &header[..4] == MAGIC {
+        let mut header = [0; HEADER];
+        let n = self.file.read(&mut header)?;
+        crate::boot_recovery_metrics::add(crate::boot_recovery_metrics::Source::Wal, n);
+        if n == HEADER && &header[..4] == MAGIC {
             let len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as u64;
-            if len <= MAX_FRAME as u64 && at+HEADER as u64+len < self.length { bail!("middle WAL corruption before torn tail"); }
+            if len <= MAX_FRAME as u64 && at + HEADER as u64 + len < self.length {
+                bail!("middle WAL corruption before torn tail");
+            }
         }
-        self.complete = false; self.at = self.length; Ok(None)
+        self.complete = false;
+        self.at = self.length;
+        Ok(None)
     }
 }
 
@@ -55,28 +114,56 @@ mod tests {
         let owner = crate::series_ledger_store::test_owner(&root);
         let view = owner.try_read_view().unwrap();
         let path = root.join("input.wal");
-        let record = Record::Prepare { tx_id:"tx".into(), coordinate:"candle-store/us/1m/AAPL.csv".into(), old_sha:None, new_sha:sha(b"csv"), proof_ids:vec![], temp_name:"x.tmp".into(), replace_image:false };
-        append(&path, &record).unwrap(); append(&path, &Record::Commit { tx_id:"tx".into() }).unwrap();
+        let record = Record::Prepare {
+            tx_id: "tx".into(),
+            coordinate: "candle-store/us/1m/AAPL.csv".into(),
+            old_sha: None,
+            new_sha: sha(b"csv"),
+            proof_ids: vec![],
+            temp_name: "x.tmp".into(),
+            replace_image: false,
+        };
+        append(&path, &record).unwrap();
+        append(&path, &Record::Commit { tx_id: "tx".into() }).unwrap();
         let original = fs::read(&path).unwrap();
-        let mut tail = original.clone(); tail.extend_from_slice(b"NCW2\0\0");
-        let mut middle = original.clone(); middle[12] ^= 1;
+        let mut tail = original.clone();
+        tail.extend_from_slice(b"NCW2\0\0");
+        let mut middle = original.clone();
+        middle[12] ^= 1;
         let payload = br#"{"kind":"UNRECOGNIZED"}"#;
-        let len = (payload.len() as u32).to_be_bytes(); let mut hashed = len.to_vec(); hashed.extend_from_slice(payload);
-        let mut malformed = MAGIC.to_vec(); malformed.extend_from_slice(&len); malformed.extend_from_slice(&hex::decode(sha(&hashed)).unwrap()); malformed.extend_from_slice(payload);
+        let len = (payload.len() as u32).to_be_bytes();
+        let mut hashed = len.to_vec();
+        hashed.extend_from_slice(payload);
+        let mut malformed = MAGIC.to_vec();
+        malformed.extend_from_slice(&len);
+        malformed.extend_from_slice(&hex::decode(sha(&hashed)).unwrap());
+        malformed.extend_from_slice(payload);
         for bytes in [original, tail, middle, malformed] {
             fs::write(&path, &bytes).unwrap();
             let reference = decode_records(&bytes);
-            let mut stream = Frames::open(&path, &view).unwrap(); let mut decoded = Vec::new();
-            let result: Result<()> = (|| { while let Some(r) = stream.next()? { decoded.push(r); } Ok(()) })();
+            let mut stream = Frames::open(&path, &view).unwrap();
+            let mut decoded = Vec::new();
+            let result: Result<()> = (|| {
+                while let Some(r) = stream.next()? {
+                    decoded.push(r.record);
+                }
+                Ok(())
+            })();
             match reference {
                 Ok((records, valid)) => {
-                    result.unwrap(); assert_eq!(stream.complete, valid == bytes.len());
-                    assert_eq!(serde_json::to_value(records).unwrap(), serde_json::to_value(decoded).unwrap());
+                    result.unwrap();
+                    assert_eq!(stream.complete, valid == bytes.len());
+                    assert_eq!(
+                        serde_json::to_value(records).unwrap(),
+                        serde_json::to_value(decoded).unwrap()
+                    );
                 }
                 Err(_) => assert!(result.is_err()),
             }
         }
         assert_eq!(owner.memory_usage().1, 0);
-        drop(view); drop(owner); fs::remove_dir_all(root).unwrap();
+        drop(view);
+        drop(owner);
+        fs::remove_dir_all(root).unwrap();
     }
 }
