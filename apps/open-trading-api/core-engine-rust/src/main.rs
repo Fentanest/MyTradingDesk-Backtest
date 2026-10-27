@@ -62,6 +62,7 @@ mod collection_targets;
 mod candle_trash;
 mod candle_cache_budget;
 mod candle_csv;
+mod candle_authority;
 mod boot_recovery_metrics;
 mod candle_due;
 pub mod candle_expectations;

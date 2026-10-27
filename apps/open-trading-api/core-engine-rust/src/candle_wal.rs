@@ -20,6 +20,7 @@
 
 use crate::candle_csv::{sha, Row};
 pub(crate) mod krx_finality;
+mod frames;
 use crate::series_ledger_store::{
     ErrorKind, LegacyWritePermit, NewWritePermit, ProjectionCheck, ReadView, RuntimeWritePermit,
     StoreError, StoreHandle, StoreSelection,
@@ -338,8 +339,8 @@ pub(crate) fn collection_committed(root: &str, path: &Path, intent: &str) -> Res
     if !tx.starts_with(&format!("{intent}--")) || file_sha(path)?.as_deref() != Some(&expected) {
         return Ok(false);
     }
-    let rows = crate::candle_csv::read(path)?;
-    crate::candle_provenance::verify(root, &c, &rows)?;
+    let mut source = crate::candle_authority::Rows::open(path, &expected)?;
+    crate::candle_authority::verify(root, &c, &mut source, None)?;
     Ok(true)
 }
 
@@ -741,10 +742,10 @@ pub(crate) fn terminalize_migration(root: &str, owner: &StoreHandle) -> Result<(
     )
 }
 fn file_sha(path: &Path) -> Result<Option<String>> {
-    match fs::read(path) {
-        Ok(b) => Ok(Some(sha(&b))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+    match crate::candle_authority::hash_file(path, crate::boot_recovery_metrics::Source::Csv) {
+        Ok(hash) => Ok(Some(hash)),
+        Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -811,14 +812,12 @@ pub fn commit_new<'a>(
             create_parent(&tmp)?;
             let mut staged = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             staged.write_all(body.as_bytes())?;
-            let checked = crate::candle_csv::read(&tmp)?;
-            crate::candle_provenance::verify(root, &c, &checked)?;
-            crate::candle_integrity::validate_or_quarantine(
-                root,
-                &c,
-                "csv_v2",
-                &checked.iter().map(|row| row.candle).collect::<Vec<_>>(),
-            )?;
+            let mut checked = crate::candle_authority::Rows::open(&tmp, &new_sha)?;
+            let checked_rows = crate::candle_authority::verify_checked(root, &c, &mut checked, None, |row, i| {
+                anyhow::ensure!(rows.get(i).is_some_and(|input| input.encode() == row.encode()), "staged row differs from input"); Ok(())
+            })?;
+            anyhow::ensure!(checked_rows == rows.len(), "staged row count mismatch");
+            crate::candle_integrity::validate_rows_or_quarantine(root, &c, rows)?;
             if file_sha(&tmp)?.as_deref() != Some(new_sha.as_str()) {
                 bail!("temporary CSV hash mismatch");
             }
@@ -2841,25 +2840,22 @@ fn new_projection_from_wal(
             observed.display()
         );
     }
-    let (bytes, _wal_memory) = match view.read_authority(observed, 4) {
-        Ok(bytes) => bytes,
-        Err(e) if e.is_not_found() => return Ok(ProjectionCheck::MissingOrStaleReceipt),
-        Err(e) => return Err(e).context("WAL authority read"),
+    let mut frames = match frames::Frames::open(observed, view) {
+        Ok(frames) => frames,
+        Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::MissingOrStaleReceipt),
+        Err(error) => return Err(error).context("WAL authority read"),
     };
-    let _decode_memory = view.reserve_json_authority(&bytes, std::mem::size_of::<Record>())
-        .context("WAL decode memory")?;
-    let (records, valid) = match decode_records(&bytes) {
-        Ok(decoded) => decoded,
-        Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
-    };
-    if valid != bytes.len() {
-        return Ok(ProjectionCheck::MissingOrStaleReceipt);
-    }
     let mut prepare = None;
     let mut committed = false;
     let mut applied = false;
     let mut replacement_aborted = false;
-    for record in records {
+    loop {
+        let record = match frames.next() {
+            Ok(Some(record)) => record,
+            Ok(None) => break,
+            Err(e) if is_storage_error(&e) => return Err(e),
+            Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
+        };
         match record {
             p @ Record::Prepare { .. } => {
                 if prepare.is_some() && !committed && !replacement_aborted {
@@ -2897,6 +2893,8 @@ fn new_projection_from_wal(
             }
         }
     }
+    if !frames.complete { return Ok(ProjectionCheck::MissingOrStaleReceipt); }
+    drop(frames);
     let Some(Record::Prepare {
         tx_id,
         coordinate: stored,
@@ -2924,12 +2922,13 @@ fn new_projection_from_wal(
     if !readable(&path) {
         return Ok(ProjectionCheck::EvidenceConflict);
     }
-    let (bytes, _csv_memory) = match view.read_authority(&path, 1) {
-        Ok(bytes) => bytes,
-        Err(e) if e.is_not_found() => return Ok(ProjectionCheck::EvidenceConflict),
-        Err(e) => return Err(e).context("canonical CSV authority read"),
-    };
-    let actual_sha = sha(&bytes);
+    let actual_sha = if replacement_aborted || !committed {
+        match crate::candle_authority::hash_file(&path, crate::boot_recovery_metrics::Source::Csv) {
+            Ok(hash) => hash,
+            Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::EvidenceConflict),
+            Err(error) => return Err(error),
+        }
+    } else { new_sha.clone() };
     if replacement_aborted {
         return Ok(if old_sha.as_deref() == Some(actual_sha.as_str()) {
             ProjectionCheck::Satisfied
@@ -2950,16 +2949,8 @@ fn new_projection_from_wal(
             return Ok(ProjectionCheck::EvidenceConflict);
         }
         let temp = path.with_file_name(&temp_name);
-        let (staged, _memory) = view.read_authority(&temp, 4)?;
-        anyhow::ensure!(
-            sha(&staged) == new_sha,
-            "replacement temporary hash mismatch"
-        );
-        let rows = std::str::from_utf8(&staged)?
-            .lines()
-            .map(Row::parse)
-            .collect::<Result<Vec<_>>>()?;
-        crate::candle_provenance::verify_with_view(root, c, &rows, view)?;
+        let mut staged = crate::candle_authority::Rows::open(&temp, &new_sha)?;
+        crate::candle_authority::verify(root, c, &mut staged, None)?;
         append(observed, &Record::Abort { tx_id })?;
         fs::remove_file(temp)?;
         crate::backfill_util::sync_parent(&path)?;
@@ -2968,53 +2959,17 @@ fn new_projection_from_wal(
     if actual_sha != new_sha {
         return Ok(ProjectionCheck::EvidenceConflict);
     }
-    // Raw strings, row vector spare capacity, and proof-id set nodes are
-    // retained together. This is conservative accounting, not a new cap.
-    let count = bytes
-        .iter()
-        .filter(|b| **b == b'\n')
-        .count()
-        .saturating_add(1);
-    let row_capacity = count
-        .checked_next_power_of_two()
-        .context("authority row count overflow")?;
-    let row_unit = std::mem::size_of::<Row>()
-        + 3 * std::mem::size_of::<String>()
-        + 8 * std::mem::size_of::<usize>();
-    let charge = row_capacity
-        .checked_mul(row_unit)
-        .and_then(|n| bytes.len().checked_mul(2).and_then(|b| n.checked_add(b)))
-        .context("authority row memory overflow")?;
-    let _row_memory = view.reserve_authority(charge).context("canonical row memory")?;
-    let rows = match std::str::from_utf8(&bytes).ok().and_then(|text| {
-        text.lines()
-            .map(Row::parse)
-            .collect::<Result<Vec<_>>>()
-            .ok()
-    }) {
-        Some(rows) => rows,
-        None => return Ok(ProjectionCheck::EvidenceConflict),
+    let mut source = match crate::candle_authority::Rows::open(&path, &new_sha) {
+        Ok(source) => source,
+        Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::EvidenceConflict),
+        Err(error) => return Err(error),
     };
-    let actual: BTreeSet<_> = rows
-        .iter()
-        .filter(|r| !r.proof_id.is_empty())
-        .map(|r| r.proof_id.clone())
-        .collect();
-    if actual != proof_ids.into_iter().collect() {
-        return Ok(ProjectionCheck::EvidenceConflict);
-    }
-    if let Err(error) = crate::candle_provenance::verify_with_view(root, c, &rows, view) {
-        if error
-            .downcast_ref::<crate::series_ledger_store::StoreError>()
-            .is_some_and(|e| e.is_not_found())
-        {
-            return Ok(ProjectionCheck::EvidenceConflict);
-        }
-        if is_storage_error(&error) {
-            return Err(error).context("row provenance authority");
-        }
-        return Ok(ProjectionCheck::EvidenceConflict);
-    }
+    let row_count = match crate::candle_authority::verify(root, c, &mut source, Some(&proof_ids)) {
+        Ok(count) => count,
+        Err(error) if error.downcast_ref::<StoreError>().is_some_and(|e| e.is_not_found()) => return Ok(ProjectionCheck::EvidenceConflict),
+        Err(error) if is_storage_error(&error) => return Err(error).context("row provenance authority"),
+        Err(_) => return Ok(ProjectionCheck::EvidenceConflict),
+    };
     if !committed {
         // The verified new canonical image proves rename crossed the commit
         // point. COMMIT/redo use the ordinary v2 publication path below.
@@ -3033,7 +2988,7 @@ fn new_projection_from_wal(
         let commit = crate::series_ledger_store::writer::redo_new_coordinate(
             root, c, &tx_id, &new_sha, permit,
         )?;
-        terminalize_new_projection(root, c, observed, &tx_id, rows.len(), permit)?;
+        terminalize_new_projection(root, c, observed, &tx_id, row_count, permit)?;
         tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch, "new coordinate intent applied");
         return Ok(ProjectionCheck::Satisfied);
     }
@@ -3069,6 +3024,8 @@ fn new_projection_from_wal(
     permit.check_coordinate(Path::new(root), c)?;
     // Reserve the projection working set before invoking the hot writer, while
     // the canonical rows and authority tickets remain charged. No shard scan.
+    let mut rows = Vec::new();
+    source.visit(|row, _| { rows.push(row.clone()); Ok(()) })?;
     let calendar = crate::data_integrity_ledger::cached_market_calendar(root)?;
     let _projection_memory = coordinate.reserve_redo(view, &rows, &calendar)?;
     #[cfg(test)]
@@ -3092,7 +3049,7 @@ fn new_projection_from_wal(
     if &commit.epoch != epoch {
         bail!("redo projection epoch changed");
     }
-    terminalize_new_projection(root, c, observed, &tx_id, rows.len(), permit)?;
+    terminalize_new_projection(root, c, observed, &tx_id, row_count, permit)?;
     tracing::info!(coordinate=c, %tx_id, epoch=%commit.epoch,
         "M2 committed WAL redo settled and applied");
     Ok(ProjectionCheck::Satisfied)

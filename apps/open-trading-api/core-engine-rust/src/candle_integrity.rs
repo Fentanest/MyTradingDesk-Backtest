@@ -146,9 +146,12 @@ struct ProviderRepairRecord<'a> {
 }
 
 pub fn violations(rows: &[Candle]) -> Vec<CandleViolation> {
+    violations_iter(rows.iter().copied())
+}
+fn violations_iter(rows: impl Iterator<Item=Candle>) -> Vec<CandleViolation> {
     let mut out = Vec::new();
     let mut previous_ts = None;
-    for (index, row) in rows.iter().copied().enumerate() {
+    for (index, row) in rows.enumerate() {
         let kind = if row.ts <= 0 {
             Some(ViolationKind::NonpositiveTimestamp)
         } else if previous_ts.is_some_and(|previous| row.ts <= previous) {
@@ -221,6 +224,14 @@ fn violations_with_index_us_evidence(
 /// Validate one complete source batch and atomically quarantine it on any error.
 /// The canonical target is never opened here, so a returned error proves no
 /// partial ingestion occurred.
+/// Staged CSV was compared row-for-row with this input by the authority reader.
+/// Valid input needs no candle copy; rejection retains the existing whole-batch
+/// quarantine contract and typed error.
+pub(crate) fn validate_rows_or_quarantine(root: &str, target: &str, rows: &[crate::candle_csv::Row]) -> anyhow::Result<()> {
+    if violations_iter(rows.iter().map(|r| r.candle)).is_empty() { return Ok(()); }
+    Ok(validate_or_quarantine(root, target, "csv_v2", &rows.iter().map(|r| r.candle).collect::<Vec<_>>())?)
+}
+
 pub fn validate_or_quarantine(
     data_root: &str,
     target: &str,

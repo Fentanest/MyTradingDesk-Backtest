@@ -8,6 +8,8 @@
 //! The pre-existing Toss yield adapter retains unattributed compatibility rows;
 //! extending the LS/KIS enum or disabling unrelated history was rejected.
 
+pub(crate) mod stream;
+
 use crate::{
     candle::Candle,
     candle_csv::{sha, Row},
@@ -206,6 +208,13 @@ pub(crate) fn verify_with_view(
 }
 
 fn verify_impl(
+    root: &str, coordinate: &str, rows: &[Row], _view: Option<&crate::series_ledger_store::ReadView>,
+) -> Result<()> {
+    crate::candle_authority::verify(root, coordinate, &mut crate::candle_authority::Rows::Slice(rows), None).map(|_| ())
+}
+
+#[cfg(test)]
+pub(crate) fn baseline_verify_impl(
     root: &str,
     coordinate: &str,
     rows: &[Row],
@@ -240,7 +249,7 @@ fn verify_impl(
             )?);
             bytes
         } else {
-            std::fs::read(path(root, &first.proof_id))?
+            baseline_read(&path(root, &first.proof_id), crate::boot_recovery_metrics::Source::Proof)?
         };
         let proof: Proof = serde_json::from_slice(&bytes)?;
         if sha(&bytes) != first.proof_id {
@@ -256,7 +265,7 @@ fn verify_impl(
                 let (raw, _ticket) = view.read_authority(&raw_path, 1)?;
                 sha(&raw)
             } else {
-                sha(&std::fs::read(&raw_path)?)
+                sha(&baseline_read(&raw_path, crate::boot_recovery_metrics::Source::Raw)?)
             };
             if raw_hash != page.response_hash {
                 bail!("provider raw hash mismatch");
@@ -280,6 +289,14 @@ fn verify_impl(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn baseline_read(path: &Path, source: crate::boot_recovery_metrics::Source) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    crate::boot_recovery_metrics::CountRead { inner: std::fs::File::open(path)?, source }.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub fn capture_ls(
