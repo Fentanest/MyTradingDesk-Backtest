@@ -132,6 +132,33 @@ pub(super) fn settled(
     permit: &NewWritePermit,
     observed: &Path,
 ) -> Result<bool> {
+    match settled_inner(root, c, permit, observed) {
+        Err(error) if condition_unavailable(&error) => Ok(false),
+        result => result,
+    }
+}
+
+// Only transient resource/availability conditions fall back. Owner, scope,
+// malformed/oversized ACTIVE/root and durable storage failures still propagate
+// globally. Coordinate/WAL/settlement capacity is already handled as false in
+// settled_inner; do not reinterpret a root file-cap error as a transient one.
+fn condition_unavailable(error: &anyhow::Error) -> bool {
+    let transient_io = |io: &std::io::Error| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::TimedOut
+        )
+    };
+    error.downcast_ref::<StoreError>().is_some_and(|e| {
+        e.kind == ErrorKind::GenerationBusy || (e.kind == ErrorKind::StorageUnavailable && e.io.as_ref().is_some_and(transient_io))
+    }) || error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(transient_io)
+}
+
+fn settled_inner(root: &str, c: &str, permit: &NewWritePermit, observed: &Path) -> Result<bool> {
     permit.check_coordinate(Path::new(root), c)?;
     permit.handle().check_startup_write()?;
     if observed != wal_path(root, c)

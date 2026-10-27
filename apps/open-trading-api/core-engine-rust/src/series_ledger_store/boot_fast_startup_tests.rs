@@ -260,3 +260,46 @@ fn boot_fast_startup_does_not_bypass_pending_period_reset() {
     );
     assert_eq!(before, tree_bytes(data.path()));
 }
+
+#[test]
+fn boot_fast_startup_transient_classifier_errors_fall_back_without_hiding_trust_errors() {
+    let (data, handle) = empty_store();
+    let root = data.path().to_str().unwrap();
+    commit(&data, &handle, COORDINATE, &rows(&data, COORDINATE, DAY)).unwrap();
+    let permit = handle.try_new_write().unwrap();
+    let other = "candle-store/us/D/NEXT.csv";
+    commit(&data, &handle, other, &rows(&data, other, DAY)).unwrap();
+    assert_ne!(
+        permit.view().active(),
+        handle.try_read_view().unwrap().active()
+    );
+    let csv_lock = crate::backfill_util::file_lock(&data.path().join(COORDINATE));
+    {
+        let _csv = csv_lock.try_lock().unwrap();
+        let _parse = handle.parse.try_lock().unwrap();
+        // A changed ACTIVE needs a fresh view, whose parser is genuinely busy.
+        assert!(!candle_wal::test_startup_settled(root, COORDINATE, &permit).unwrap());
+    }
+    for (errno, falls_back) in [(libc::EAGAIN, true), (libc::EACCES, false)] {
+        paths::READ_FAULT.with(|fault| *fault.borrow_mut() = Some(("ACTIVE.json".into(), errno)));
+        let result = candle_wal::test_startup_settled(root, COORDINATE, &permit);
+        paths::READ_FAULT.with(|fault| *fault.borrow_mut() = None);
+        if falls_back {
+            assert!(!result.unwrap());
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    handle.check_startup_write().unwrap();
+    drop(permit);
+    let capture = Capture::start(false);
+    candle_wal::recover_coordinates(root, &[COORDINATE.into()]).unwrap();
+    assert_eq!(
+        (
+            capture.counts().skipped_settled,
+            capture.counts().full_attempted
+        ),
+        (0, 1)
+    );
+    assert_applied(&data, &handle, COORDINATE);
+}

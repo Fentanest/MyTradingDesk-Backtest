@@ -3135,6 +3135,11 @@ fn same_terminal_transaction(
     Ok(frames.complete && terminal)
 }
 
+#[cfg(test)]
+pub(crate) fn test_startup_settled(root: &str, c: &str, permit: &NewWritePermit) -> Result<bool> {
+    startup::settled(root, c, permit, &wal_path(root, c))
+}
+
 fn terminalize_new_projection(
     root: &str,
     c: &str,

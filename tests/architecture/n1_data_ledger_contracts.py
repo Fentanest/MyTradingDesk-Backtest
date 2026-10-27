@@ -103,9 +103,12 @@ M2_GUARDED = {
         "recover_file": "records(",
         "commit_new": "ensure_new_wal_ready(",
         "recover_new_wal": "file_lock(",
-        "new_projection_from_wal": "crate::series_ledger_store::writer::redo_wal_rows(",
+        "new_projection_from_wal": "crate::series_ledger_store::writer::redo_wal_summary(",
     },
-    "series_ledger_store/writer.rs": {"with_wal_image_projection": "prepare_existing("},
+    "series_ledger_store/writer.rs": {"with_projection_input": "prepare_existing("},
+    # Explicit read-only dependencies, not additional mutation owners.
+    "candle_wal/startup.rs": {},
+    "candle_wal/frames.rs": {},
     "data_integrity_ledger.rs": {
         "apply_wal_image": "SERIES_WRITE_LOCK",
         "reconcile_series_under_lease": "SERIES_WRITE_LOCK",
@@ -150,7 +153,7 @@ def _m2_check_boundaries(sources):
 def _m2_read_only(code):
     for forbidden in (
         "records(", "isolate(", "append(", "apply_wal_rows(", "apply_wal_image(", "redo_wal_rows(",
-        "with_wal_projection(", "with_wal_image_projection(", "redo_new_coordinate(", "terminalize_new_projection(", "immutable(", "remove_file(", "set_len(",
+        "redo_wal_summary(", "with_projection_input(", "with_wal_projection(", "with_wal_image_projection(", "redo_new_coordinate(", "terminalize_new_projection(", "immutable(", "remove_file(", "set_len(", "fs::write(", "write_all(", "write_synced(", "set_projection_pending(",
     ):
         # decode_records is pure and deliberately shares the frame decoder.
         assert forbidden not in code.replace("decode_records(", "decode_frames("), forbidden
@@ -161,15 +164,43 @@ def _m2_check_new_wal_redo(sources):
     source = sources["candle_wal.rs"]
     # Exact call arguments prove acquisition/borrowing, not just the presence of
     # a permit-looking token somewhere before a mutation in the same function.
-    startup = _m2_function(source, "recover_all")
-    assert "crate::candle_store::period_reset::recover_all(root)?;" in startup
-    assert "recover_wals(root, None)" in startup
+    compact = lambda text: re.sub(r"\s+", "", text)
+    assert "recover(root,RecoveryContext::Runtime)" in compact(_m2_function(source, "recover_all"))
+    assert "recover(root,RecoveryContext::Startup)" in compact(_m2_function(source, "recover_startup"))
+    startup = _m2_function(source, "recover")
+    stages = (
+        "let result = crate::candle_store::period_reset::recover_all(root);",
+        "result?;",
+        "let result = crate::candle_trash::recover_started(root);",
+        "result?;",
+        "let result = recover_wals(root, None, context);",
+    )
+    offset = 0
+    for token in stages:
+        at = startup.find(token, offset)
+        assert at >= 0, f"missing or out-of-order startup stage: {token}"
+        offset = at + len(token)
     admitted = _m2_function(source, "recover_wals")
-    assert "return recover_new_wal(root, &owner.try_new_write()?, selected);" in admitted
+    assert "returnrecover_new_wal(root,&owner.try_new_write()?,selected,context);" in compact(admitted)
     recovery = _m2_function(source, "recover_new_wal")
     assert "permit: &NewWritePermit" in recovery
-    assert "if let Err(error) = recover_new_coordinate(root, &c, permit, &path) {" in recovery
-    assert recovery.index("validate_recovery_scope(") < recovery.index("lock.try_lock()") < recovery.index("recover_new_coordinate(")
+    assert "match recover_new_coordinate(root, &c, permit, &path) {" in recovery
+    assert "context==RecoveryContext::Startup&&startup::settled(root,&c,permit,&path)?" in compact(recovery)
+    assert recovery.index("validate_recovery_scope(") < recovery.index("lock.try_lock()") < recovery.index("startup::settled(") < recovery.index("recover_new_coordinate(")
+    classification = sources["candle_wal/startup.rs"]
+    _m2_read_only(classification)
+    settled = _m2_function(classification, "settled_inner")
+    assert "permit: &NewWritePermit" in settled
+    assert settled.count("permit.check_coordinate(Path::new(root), c)?;") == 2
+    assert settled.index("permit.check_coordinate(") < settled.index("current_recovery_view(permit)") < settled.rindex("permit.check_coordinate(")
+    assert "transaction(observed, view)" in settled
+    transaction = _m2_function(classification, "transaction")
+    assert "frames::Frames::open(path, view)" in transaction
+    assert "frames.next()" in transaction and "frames.complete" in transaction
+    frames = sources["candle_wal/frames.rs"].split("\n#[cfg(test)]", 1)[0]
+    _m2_read_only(frames)
+    assert "reader.read_exact(&mut bytes[HEADER..])?;" in frames
+    assert "decode_records(&bytes)?" in frames
     scope = _m2_function(source, "validate_recovery_scope")
     assert "permit.check_coordinate(Path::new(root), c)?;" in scope
     assert "fresh.metadata_entry(c)" in re.sub(r"\s+", "", scope)
@@ -194,7 +225,7 @@ def _m2_check_new_wal_redo(sources):
     shared = _m2_function(source, "new_projection_from_wal")
     assert "redo: Option<&NewWritePermit>" in shared
     assert "observed != wal_path(root, c)" in shared
-    assert "read_authority(observed, 4)" in shared
+    assert "startup::transaction(observed, view)?" in shared
     new_start = shared.index("if view.metadata_entry(c)?.is_none() {")
     new_end = shared.index("    let coordinate = view.coordinate(c)?;", new_start)
     new_branch = shared[new_start:new_end]
@@ -208,14 +239,14 @@ def _m2_check_new_wal_redo(sources):
     commit_start = shared.index("    if !committed {", abort_end)
     assert prepare_gate < prepare_exit < abort_start < abort_end < commit_start < new_start
     abort = shared[abort_start:abort_end]
-    assert "verify_with_view(" in abort and "&Record::Abort { tx_id }" in abort
-    assert abort.index("verify_with_view(") < abort.index("append(") < abort.index("fs::remove_file(temp)?;")
+    assert "crate::candle_authority::verify(root, c, &mut staged, None)?;" in abort and "&Record::Abort { tx_id }" in abort
+    assert abort.index("crate::candle_authority::verify(") < abort.index("append(") < abort.index("fs::remove_file(temp)?;")
     assert "&Record::Commit" in shared[commit_start:new_start]
     _m2_read_only(shared[:abort_start])
     _m2_read_only(shared[abort_end:commit_start])
     assert "let Some(permit) = redo.filter(|_| !applied) else {" in new_branch
     assert new_branch.index("return Ok(ProjectionCheck::MissingOrStaleReceipt)") < new_branch.index("writer::redo_new_coordinate(") < new_branch.index("terminalize_new_projection(")
-    assert shared.index("if !committed") < shared.index("verify_with_view(") < new_start
+    assert shared.index("if !committed") < shared.index("crate::candle_authority::verify(") < new_start
     _m2_read_only(new_branch[:new_branch.index("let commit =")])
     gate_start = shared.index("let Some(permit) = redo.filter(|_| !applied) else {", new_end)
     gate_end = shared.index("    };", gate_start) + len("    };")
@@ -227,15 +258,15 @@ def _m2_check_new_wal_redo(sources):
     redo = shared[shared.index(gate) + len(gate):]
     ordered = (
         "permit.check_coordinate(Path::new(root), c)?;",
-        "crate::series_ledger_store::writer::redo_wal_rows(",
-        "terminalize_new_projection(root, c, observed, &tx_id, rows.len(), permit)?;",
+        "crate::series_ledger_store::writer::redo_wal_summary(",
+        "terminalize_new_projection(root, c, observed, &tx_id, row_count, permit)?;",
     )
     offset = 0
     for token in ordered:
         at = redo.find(token, offset)
         assert at >= 0, f"missing or out-of-order redo step: {token}"
         offset = at + len(token)
-    assert "redo_wal_rows(root,c,&rows,&tx_id,&new_sha,permit,&calendar,replace_image,)?" in re.sub(r"\s+", "", redo)
+    assert "redo_wal_summary(root,c,&summary,&tx_id,&new_sha,permit,&calendar,replace_image,)?" in re.sub(r"\s+", "", redo)
     terminal = _m2_function(source, "terminalize_new_projection")
     assert "permit: &NewWritePermit" in terminal
     tokens = ("permit.check_coordinate(", "fresh.coordinate(c)", 'sync_file_chain("ACTIVE.json"', "crate::candle_provenance::immutable(", "append(", "&Record::Applied")
@@ -245,10 +276,11 @@ def _m2_check_new_wal_redo(sources):
         assert at >= 0, f"missing or out-of-order terminal step: {token}"
         offset = at + len(token)
     writer = sources["series_ledger_store/writer.rs"]
-    publication = _m2_function(writer, "with_wal_image_projection")
+    publication = _m2_function(writer, "with_projection_input")
     assert publication.index("intent::persist(") < publication.index("before_publish()?") < publication.index("prepared.publish(")
     for name, callee, arguments in (
-        ("redo_wal_rows", "with_wal_image_projection", "replace_image, data_root, coordinate, rows, None, tx_id, new_sha, permit, Some(calendar), || Ok(()),"),
+        ("redo_wal_summary", "with_projection_input", "replace_image, data_root, coordinate, ProjectionInput::Summary(summary), None, tx_id, new_sha, permit, Some(calendar), || Ok(()),"),
+        ("with_wal_image_projection", "with_projection_input", "replace_image, data_root, coordinate, ProjectionInput::Rows(rows), error, tx_id, new_sha, permit, calendar, before_publish"),
         ("apply_wal_rows_inner", "with_wal_projection", "data_root, coordinate, rows, error, tx_id, new_sha, permit, calendar, || Ok(()),"),
     ):
         wrapper = _m2_function(writer, name)
@@ -335,15 +367,31 @@ def test_m2_boundary_scanner_rejects_old_or_unborrowed_recovery_call():
     base = RUST_LEDGER.parent
     sources = {name: (base / name).read_text() for name in M2_GUARDED}
     original = sources["candle_wal.rs"]
-    call = "if let Err(error) = recover_new_coordinate(root, &c, permit, &path) {"
+    call = "match recover_new_coordinate(root, &c, permit, &path) {"
     for replacement in (
         "recover_new_coordinate(root, &c, permit, &path)?;",
-        "if let Err(error) = recover_new_coordinate(root, &c, &owner.try_new_write()?, &path) {",
-        "if let Err(error) = recover_new_coordinate(root, &c, &path) {",
+        "match recover_new_coordinate(root, &c, &owner.try_new_write()?, &path) {",
+        "match recover_new_coordinate(root, &c, &path) {",
     ):
         altered = original.replace(call, replacement, 1)
         assert altered != original, replacement
         sources["candle_wal.rs"] = altered
+        with pytest.raises(AssertionError):
+            _m2_check_boundaries(sources)
+
+
+def test_m2_startup_classifier_rejects_mutation_and_missing_admission():
+    import pytest
+    base = RUST_LEDGER.parent
+    sources = {name: (base / name).read_text() for name in M2_GUARDED}
+    path = "candle_wal/startup.rs"
+    original = sources[path]
+    body = _m2_function(original, "settled_inner")
+    guard = "permit.check_coordinate(Path::new(root), c)?;"
+    for replacement in ("", "append(observed, &rogue_record())?; " + guard):
+        altered = body.replace(guard, replacement, 1)
+        assert altered != body
+        sources[path] = original.replace(body, altered, 1)
         with pytest.raises(AssertionError):
             _m2_check_boundaries(sources)
 

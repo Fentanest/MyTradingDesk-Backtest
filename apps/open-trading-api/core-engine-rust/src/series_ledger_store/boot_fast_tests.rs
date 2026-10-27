@@ -21,7 +21,7 @@ fn profile_rows(data: &Temp, c: &str, n: usize, pages: usize) -> Vec<Row> {
             let raw = serde_json::json!({"page":i,"payload":"x".repeat(67_650)}).to_string();
             crate::candle_ingestion::ProviderProof {
                 provider: "ls".into(),
-                endpoint_tr: "g3203".into(),
+                endpoint_tr: "boot-fast-fixture".into(),
                 response_hash: sha(raw.as_bytes()),
                 raw_response: raw,
                 request_hash: sha(format!("synthetic:{c}:{i}").as_bytes()),
