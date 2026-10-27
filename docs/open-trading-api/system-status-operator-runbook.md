@@ -86,7 +86,18 @@ U10 정지→작업→재개는 `paused=true`뿐 아니라 **drained=true, write
 
 기동 시 **기존 period_reset 영수증 복구 → 휴지통 deleting 정산 → WAL 재생**과 startup write admission 성공을 확인한다. 정지 파일이 있으면 은퇴 영수증은 보류되지만 일반 reset 복구는 수행돼야 한다. 실패 원문·미정산 영수증을 보존하고 정지 해제 후 복구·쓰기 차단 해제를 확인하기 전 정상 수집 재개로 판정하지 않는다.
 
-복제본 C4-F1은 WAL 29,769개·약 108GB 읽기에서 기준선 47.7분, deleting 복구 포함 45.3분이었다. 이는 운영 기동 시간 보장이 아니며 현재 300초 healthcheck 유예보다 길다. unhealthy만 보고 복구 중 프로세스를 재시작하지 말고 최신 로그·진행·readiness를 대조한다.
+복제본 C4-F1은 WAL 29,769개·약 108GB 읽기에서 기준선 47.7분, deleting 복구 포함 45.3분이었다. 이는 운영 기동 시간 보장이 아니다. BT-BOOT-FAST의 임시 core healthcheck 유예는 3000초, 배포 wait 기본값은 3600초다. unhealthy만 보고 복구 중 프로세스를 재시작하지 말고 최신 로그·진행·readiness를 대조한다.
+
+매 기동에서 완결 WAL+settled+현재 Bound receipt로 종결 분류된 좌표는 CSV/proof/raw를
+재검증하지 않는다. 첫 기동부터 적용되며 별도 이관은 없다. `skipped_settled`는 content
+검증 성공 건수가 아니다. 같은 boot_id의 skipped/full/pending, 단계 시간, 최근 진행 시각과
+구간 증가량을 인수 기록에 함께 남긴다. 다음 쓰기·완료 판정에서 잠복 손상이 발견될 수
+있으며 ready/pending 0을 전수 감사 완료로 해석하지 않는다. BT-BOOT-AUDIT은 별도 후속이다.
+
+coordinator 대기와 전체 compose wait가 모두 3600초를 사용하므로 coordinator 장애 판정도
+늦어질 수 있다. 기존 600초 override 여부와 실제 서비스 시작/health를 확인한다. 수리 뒤
+grace/wait 축소는 승인 복제본·첫 운영 기동의 실측을 근거로 함께 수행하며, 자동 축소는
+없다. 상세 기준은 [BT-BOOT-FAST 기동 대기·첫 출고](../deployment-runbook.md#bt-boot-fast-기동-대기첫-출고)를 따른다.
 
 출고 전 LS 비밀 파일의 존재/권한(값 제외)·미장 갱신 스위치와 실제 진행 캠페인을 확인한다. 정기 갱신 장시간·15일 시드 때문에 「09시 이후면 안전」 같은 고정 창은 없다. drain→출고·기동 복구→달력 재결속/readiness→resume과 다음 레그 확인은 [배포 런북](../deployment-runbook.md)을 따른다.
 

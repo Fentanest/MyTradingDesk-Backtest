@@ -111,7 +111,7 @@ def test_deploy_stages_coordinator_until_current_firewall_identity_is_ready():
     source = (ROOT / "scripts/deploy-compose.sh").read_text(encoding="utf-8")
     staged = "compose up -d --no-deps ls-coordinator core-engine"
     ready = "wait_for_coordinator_firewall_ready"
-    full = 'compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-600}"'
+    full = 'compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-3600}"'
 
     assert staged in source
     assert ready in source

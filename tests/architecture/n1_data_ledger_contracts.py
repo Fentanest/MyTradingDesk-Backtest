@@ -266,7 +266,7 @@ def test_m2_actual_callers_acquire_or_borrow_before_mutation():
     main = (base / "main.rs").read_text()
     state = (base / "state.rs").read_text()
     assert "Extension(ledger_startup)" in main
-    assert state.index("Startup::acquire") < state.index("candle_wal::recover_all")
+    assert state.index("Startup::acquire") < state.index("candle_wal::recover_startup")
 
 
 def test_m2_boundary_scanner_rejects_zero_selection():
@@ -364,6 +364,8 @@ M2_RAW_ACCESS_OWNERS = {
     "apps/open-trading-api/core-engine-rust/src/series_ledger_store/paths.rs": "single physical namespace owner",
     "apps/open-trading-api/core-engine-rust/src/series_ledger_store/tests.rs": "synthetic actual caller regressions",
     "apps/open-trading-api/core-engine-rust/src/series_ledger_store/inc_wal_tests.rs": "INC-WAL-1 synthetic receipt/redo actual caller regressions",
+    "apps/open-trading-api/core-engine-rust/src/series_ledger_store/boot_fast_tests.rs": "BT-BOOT-FAST: synthetic proof/redo/performance fixtures only",
+    "apps/open-trading-api/core-engine-rust/src/series_ledger_store/boot_fast_startup_tests.rs": "BT-BOOT-FAST: synthetic startup/runtime separation fixtures only",
     "apps/open-trading-api/core-engine-rust/src/state.rs": "owner precedes startup recovery",
     "apps/open-trading-api/core-engine-rust/src/us_candle_update/c0_tests.rs": "C0 denominator fixture",
     "apps/open-trading-api/core-engine-rust/src/us_candle_store.rs": "admitted US writer",
@@ -385,7 +387,7 @@ M2_RAW_ACCESS_OWNERS = {
 
 def _m2_check_repo_sources(sources):
     import re
-    pattern = re.compile(r"series-date-ledger\.json|candle_wal::(?:merge(?:_runtime)?|commit|recover_coordinate|recover_coordinates|recover_all)\(")
+    pattern = re.compile(r"series-date-ledger\.json|candle_wal::(?:merge(?:_runtime)?|commit|recover_coordinate|recover_coordinates|recover_all|recover_startup)\(")
     matched = {path for path, source in sources.items() if pattern.search(source)}
     assert matched, "no executable ownership selected"
     assert matched == set(M2_RAW_ACCESS_OWNERS), {
@@ -408,7 +410,7 @@ def _m2_repo_sources():
 
 def test_m2_repo_wide_raw_access_has_exact_owners():
     # Exact synthetic owners include INC-WAL-1 and MK-2; no directory exemption.
-    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 27
+    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 29
 
 
 def test_m2_repo_scanner_rejects_zero_and_new_unowned_consumer():

@@ -44,11 +44,13 @@ x-healthcheck-engine: &healthcheck-engine
 # 코어 전용: legacy 원장 기동 복구가 약 3분 30초(2026-09-23 배포 실측)라 10초 유예로는
 # unhealthy 로 판정돼 의존 서비스(api-gateway·UI)가 `created` 로 남았다. api-gateway 는
 # 코어 healthy 뒤에 뜨므로 짧은 유예(healthcheck-engine)를 유지한다.
+# BT-BOOT-FAST: 40분 이상 복구 관측을 덮는 임시 3000초 유예.
+# 실측 인수 뒤 배포 wait와 함께 축소한다(docs/deployment-runbook.md).
 x-healthcheck-core: &healthcheck-core
   interval: 15s
   timeout: 5s
   retries: 5
-  start_period: 300s
+  start_period: 3000s
 
 # 소스 빌드 이미지 이름의 유일한 정본. 서비스는 anchor로만 참조하고,
 # scripts/source-build-images.tsv는 이 맵의 key만 공유한다. 다른 namespace/tag가

@@ -101,6 +101,16 @@ core의 `series_ledger.pending_count`와 `pending_reasons`(사유별 좌표 수)
 `status:"ready"`를 유지한다. 이는 pending 0건이나 전체 원장 정상의 증거가 아니다.
 게이트웨이는 해당 상세를 `upstream`의 `name:"rust"` 항목 `payload.series_ledger`에 전달한다.
 
+BT-BOOT-FAST 적용 후 **부팅 직후** pending은 미종결 복구 실패와 부팅 판정에서
+발견한 좌표 문제를 반영한다. 마지막 APPLIED·같은 거래의 settled·현재 Bound receipt로
+종결 판정한 좌표는 부팅에서 CSV/proof/provider-raw를 재검증하지 않는다. 따라서
+pending 0건·ready는 종결 좌표의 증거 무결성 전수 감사 완료가 아니다. 같은 boot_id의
+`skipped_settled`, `full_verified`, `pending`, `full_attempted`, `redo_applied`를 함께 보존한다.
+다음 runtime 쓰기와 완료/coverage 판정은 전체 증거 검증을 유지한다. 쓰기에서 발견한
+실패는 pending에 추가될 수 있지만 읽기 전용 완료 판정이 pending 숫자를 반드시
+갱신하지는 않는다. 이 잠복 손상 발견 지연은 승인된 동작이다. `BT-BOOT-AUDIT`은
+별도 후속으로, 현재 주기적 전수 감시가 실행된다는 뜻이 아니다.
+
 인수자는 pending 좌표·사유 로그와 보존된 WAL·descriptor·canonical·proof·receipt를
 대조하여 건별 후속·담당을 기록한다. pending 좌표는 성공 coverage·완료 증명·다음
 PREPARE가 거절되며, 정상 좌표 진행 여부를 별도로 확인한다. 제한 접근 redo가
@@ -112,6 +122,33 @@ inspect/복구·재기동으로 경계를 재확인하기 전 임의로 해제�
 최종 통합 게이트에서 승인된 운영 복제본을 `--network none`으로 기동해 readiness·pending
 인수와 compose 의존 서비스 기동을 확인한다. 합성 fixture/HTTP 테스트 결과로 이 실기동을
 대체하지 않는다. 운영 데이터·Docker 접근이 금지된 구현 잡은 이를 필수 이월로 보고한다.
+— Codx
+
+## BT-BOOT-FAST 기동 대기·첫 출고
+
+core healthcheck `start_period=3000s`, 배포 실행기의 `COMPOSE_WAIT_TIMEOUT` 기본값은
+3600초다. coordinator 대기와 `compose up --wait` 양쪽이 같은 값을 쓰므로 두 대기의
+합은 이론상 7200초가 될 수 있다(빌드 시간 별도). coordinator 장애 확정도 이전보다
+최대 50분 늦어질 수 있다. 별도 환경 override가 600초로 남지 않았는지 값 하나만
+확인하고, 비밀값이 포함될 수 있는 전체 환경을 출력하지 않는다.
+
+3000초는 실패 유예이며 빠른 healthy 성공을 지연시키지 않는다. core healthy 이후
+api-gateway, api-gateway started 이후 UI, UI healthy와 gateway started 이후 web의
+기존 의존 조건을 유지한다. core→coordinator는 service_started이며 healthy로 바꾸지 않는다.
+현재 boot_id의 실제 단계·최근 진행량·PID/health와 core/gateway readiness를 확인한다.
+오래된 RUNNING 표시나 unhealthy만으로 복구 진행을 판단하거나 재시작을 반복하지 않는다.
+
+첫 수리 기동부터 기존 형식의 종결 WAL을 분류한다. 새 marker 생성이나 일회성 전수
+content 검증 이관은 없다. 조건 미달은 기존 전체 복구로 내려가므로 미종결이 많으면
+기동이 길어질 수 있다. 운영을 성능 시험 목적으로 재기동하거나 host cache를 비우지 않는다.
+기존 정지·인수·재개 순서와 별도 실행 권한, 위 WF-2 승인 복제본 게이트를 유지한다.
+
+축소는 문서상 후속 절차이며 자동 조정하지 않는다. 같은 최종 후보의 승인 복제본 정상
+기동과 첫 운영 기동에서 단계 완료·skip/full/pending 사유·의존 서비스 readiness를
+확인한 뒤 최대 정상 ready 시간 T_max를 기록한다. 제안 값은
+`S_new=60초 단위 올림(max(300초, 1.5*T_max+120초))`, `W_new=S_new+600초`다.
+별도 승인된 설정 변경으로 grace와 wait를 함께 축소한다. 300초 복귀 근거가 없으면
+3000/3600을 유지하고, 대량 미종결 복구는 정상 부팅 통계와 분리한다.
 — Codx
 
 ## CALIMP P2 → P3: reader-first and historical proof migration

@@ -93,7 +93,8 @@ def test_core_candle_startup_has_zero_wts_entries():
                      "candle_store::spawn_daily_updater", "us_candle_store::spawn_daily_updater",
                      "investor_flow_store::spawn_daily_updater", "investor_flow_store::spawn_investor_backfill"):
         assert required in main
-    assert "candle_wal::recover_all" in state
+    assert "candle_wal::recover_startup" in state
+    assert "candle_wal::recover_all" not in state
     assert "JobStore::new()" in state
 
 def test_gateway_registers_only_fixed_candle_backtest_surface():

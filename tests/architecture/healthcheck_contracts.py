@@ -43,8 +43,9 @@ def test_compose_healthcheck_inventory_and_policy_are_explicit() -> None:
     # and the feed's full 31-shard rebuild. Shorter grace periods caused
     # deploy --wait to fail immediately before both services self-recovered.
     assert probed["ls-coordinator"]["healthcheck"]["start_period"] == "60s"
-    # Core legacy-ledger startup recovery took ~3.5 min on the 2026-09-23 deploy.
-    assert probed["core-engine"]["healthcheck"]["start_period"] == "300s"
+    # BT-BOOT-FAST: temporary grace covers the observed 40+ minute recovery.
+    # Shrink grace and compose wait together only after measured acceptance.
+    assert probed["core-engine"]["healthcheck"]["start_period"] == "3000s"
 
     preserved_probes = {
         "backtester-ui": "/backtest",

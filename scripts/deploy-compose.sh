@@ -244,7 +244,7 @@ verify_running_containers() {
 
 wait_for_coordinator_firewall_ready() {
   local container_id health deadline
-  deadline=$((SECONDS + ${COMPOSE_WAIT_TIMEOUT:-600}))
+  deadline=$((SECONDS + ${COMPOSE_WAIT_TIMEOUT:-3600}))
   while (( SECONDS < deadline )); do
     container_id="$(compose ps --all --quiet ls-coordinator)"
     if [[ -n "${container_id}" && "${container_id}" != *$'\n'* ]]; then
@@ -299,7 +299,7 @@ case "${MODE}" in
     compose up -d --no-deps ls-coordinator core-engine
     wait_for_coordinator_firewall_ready
     # gateway 재생성은 Compose의 coordinator/core/lean healthy 의존을 따른다.
-    compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-600}"
+    compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-3600}"
     verify_images
     verify_running_containers
     echo "Compose 배포 완료: revision=${EXPECTED_REVISION} images=7 containers=7"
