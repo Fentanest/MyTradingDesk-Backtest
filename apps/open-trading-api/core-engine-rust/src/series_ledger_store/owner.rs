@@ -453,8 +453,8 @@ impl StoreHandle {
             .lock()
             .expect("startup write status") = Some(reason);
     }
-    /// Process diagnostics mirror durable WAL state; only successful redo/commit
-    /// clears a coordinate. Read-only receipt observations cannot clear it.
+    /// Process diagnostics mirror durable WAL and audit quarantine state.
+    /// Read-only receipt observations cannot clear a coordinate.
     pub(crate) fn set_projection_pending(&self, coordinate: &str, reason: Option<&str>) {
         let mut pending = self.recovery_pending.lock().expect("projection status");
         if let Some(reason) = reason {

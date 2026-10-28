@@ -1,5 +1,6 @@
 //! BT-BOOT-AUDIT A: synchronous, one-coordinate observation only. No worker,
-//! endpoint, repair, pending mutation or success cache. Fences never read bytes.
+//! endpoint, repair or success cache. inspect stays read-only; the separate B
+//! entry point may record a confirmed finding while its typed fence is held.
 use crate::{
     boot_recovery_metrics::Source,
     candle_authority::{self as authority, Rows},
@@ -24,6 +25,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+mod quarantine;
+pub(crate) use quarantine::{RecordContext, Recording};
 
 const RATE: f64 = 8.0 * 1024.0 * 1024.0;
 const BURST: f64 = 1024.0 * 1024.0;
@@ -59,9 +63,11 @@ pub(crate) struct Counters {
     pub fence_reads: u64,
     pub fence_decodes: u64,
     pub fence_sleeps: u64,
+    pub marker_write_ns: u64,
 }
 #[derive(Debug)]
 pub(crate) struct Report {
+    pub recording: Recording,
     pub outcome: Outcome,
     #[allow(dead_code)]
     // Returned identity consumed by the future C caller, exercised by A fixtures.
@@ -353,6 +359,7 @@ struct Observation {
     candidate: Option<Outcome>,
     detail: Option<String>,
     pending: bool,
+    scope_unresolved: bool,
 }
 impl Observation {
     fn new() -> Self {
@@ -366,6 +373,7 @@ impl Observation {
             candidate: None,
             detail: None,
             pending: false,
+            scope_unresolved: false,
         }
     }
     fn observe(&mut self, dir: &Dir, path: &str, h: &StoreHandle) -> Result<usize> {
@@ -558,6 +566,7 @@ fn prepare(h: &Arc<StoreHandle>, coordinate: &str) -> Observation {
         let identity = reader::resolve(h, coordinate)?;
         let hash = format::sha(coordinate.as_bytes());
         let bucket = usize::from_str_radix(&hash[..2], 16)?;
+        o.scope_unresolved = true;
         let reference = &root.pages[bucket];
         let (bytes, _m) = o.bytes(
             &h.namespace,
@@ -652,27 +661,85 @@ fn prepare(h: &Arc<StoreHandle>, coordinate: &str) -> Observation {
     }
     o
 }
-fn fence(h: &StoreHandle, o: &Observation, coordinate: &str, path: &Path) -> Result<()> {
+struct AuditLease {
+    shared: crate::series_ledger_store::owner::SharedLease,
+    _maintenance: crate::candle_store::collection_gate::Writer,
+}
+impl AuditLease {
+    fn acquire(h: &Arc<StoreHandle>) -> Result<Self> {
+        let (shared, maintenance) = h.audit_lease()?;
+        Ok(Self {
+            shared,
+            _maintenance: maintenance,
+        })
+    }
+}
+// Private fields: no caller can manufacture marker authority from a coordinate
+// or a report. The owner lease and the actual CSV lock outlive publication.
+struct AuditFenceGuard<'a> {
+    lease: &'a AuditLease,
+    observation: &'a Observation,
+    coordinate: &'a str,
+    _csv: tokio::sync::OwnedMutexGuard<()>,
+    control: Rc<RefCell<Control>>,
+    started: Instant,
+}
+impl Drop for AuditFenceGuard<'_> {
+    fn drop(&mut self) {
+        let mut c = self.control.borrow_mut();
+        c.in_fence = false;
+        c.counters.fences += 1;
+        let held = self.started.elapsed().as_nanos() as u64;
+        c.counters.fence_max_ns = c.counters.fence_max_ns.max(held);
+        if held > QUANTUM {
+            c.counters.fence_overruns += 1;
+        }
+    }
+}
+fn fence<'a>(
+    lease: &'a AuditLease,
+    o: &'a Observation,
+    coordinate: &'a str,
+    path: &Path,
+) -> Result<AuditFenceGuard<'a>> {
     let shared = current().expect("audit fence scope");
     cpu_pace(&mut shared.borrow_mut(), true)?;
-    let lock = crate::backfill_util::file_lock(path);
-    let _csv = lock.try_lock().map_err(|_| Stop(Outcome::Busy))?;
-    let start = Instant::now();
-    shared.borrow_mut().in_fence = true;
-    let result = o.stable(h, coordinate, start);
-    let mut c = shared.borrow_mut();
-    c.in_fence = false;
-    c.counters.fences += 1;
-    let held = start.elapsed().as_nanos() as u64;
-    c.counters.fence_max_ns = c.counters.fence_max_ns.max(held);
-    if held > QUANTUM {
-        c.counters.fence_overruns += 1;
-    }
-    if result? && held <= QUANTUM {
-        Ok(())
+    let csv = crate::backfill_util::file_lock(path)
+        .try_lock_owned()
+        .map_err(|_| Stop(Outcome::Busy))?;
+    let guard = AuditFenceGuard {
+        lease,
+        observation: o,
+        coordinate,
+        _csv: csv,
+        control: shared,
+        started: Instant::now(),
+    };
+    guard.control.borrow_mut().in_fence = true;
+    if o.stable(&lease.shared.handle, coordinate, guard.started)?
+        && guard.started.elapsed().as_nanos() as u64 <= QUANTUM
+    {
+        Ok(guard)
     } else {
         Err(Stop(Outcome::Changed).into())
     }
+}
+fn same_version(begin: &Observation, end: &Observation) -> bool {
+    let (Some(a), Some(b), Some(ai), Some(bi)) = (
+        &begin.transaction,
+        &end.transaction,
+        begin.canonical,
+        end.canonical,
+    ) else {
+        return false;
+    };
+    begin.active.as_ref().map(|a| &a.ledger_epoch) == end.active.as_ref().map(|a| &a.ledger_epoch)
+        && begin.payload_sha.is_some()
+        && begin.payload_sha == end.payload_sha
+        && a.tx == b.tx
+        && a.new_sha == b.new_sha
+        && a.proof_ids == b.proof_ids
+        && begin.files[ai].stamp == end.files[bi].stamp
 }
 
 /// The future C caller must run this on one blocking thread and pass its
@@ -688,6 +755,25 @@ pub(crate) fn inspect(h: &Arc<StoreHandle>, coordinate: &str, cancel: Arc<Atomic
         Rc::new(SystemClock {
             start: Instant::now(),
         }),
+        None,
+    )
+}
+/// B-only internal operation. No HTTP/CLI/scheduler is wired to it.
+#[allow(dead_code)] // Operational caller belongs to C after R/alert intake.
+pub(crate) fn inspect_and_record(
+    h: &Arc<StoreHandle>,
+    coordinate: &str,
+    cancel: Arc<AtomicBool>,
+    context: &RecordContext,
+) -> Report {
+    inspect_clock(
+        h,
+        coordinate,
+        cancel,
+        Rc::new(SystemClock {
+            start: Instant::now(),
+        }),
+        Some(context),
     )
 }
 fn inspect_clock(
@@ -695,8 +781,14 @@ fn inspect_clock(
     coordinate: &str,
     cancel: Arc<AtomicBool>,
     clock: Rc<dyn Clock>,
+    record: Option<&RecordContext>,
 ) -> Report {
     let mut report = Report {
+        recording: if record.is_some() {
+            Recording::NoFinding
+        } else {
+            Recording::NotRequested
+        },
         #[cfg(test)]
         read_trace: Vec::new(),
         outcome: Outcome::Unavailable,
@@ -736,16 +828,47 @@ fn inspect_clock(
     CONTROL.with(|c| *c.borrow_mut() = Some(control.clone()));
     let _scope = Scope;
     let result: Result<Outcome> = (|| {
-        let (_lease, _maintenance) = h.audit_lease()?;
+        let lease = AuditLease::acquire(h)?;
         reader::resolve(h, coordinate)?;
         let path = PathBuf::from(h.audit_root()).join(coordinate);
         let begin = prepare(h, coordinate);
         test_hook(3);
-        fence(h, &begin, coordinate, &path)?;
+        let first = fence(&lease, &begin, coordinate, &path)?;
         if let Some(outcome) = begin.candidate {
             report.detail = begin.detail.clone();
+            if record.is_some() && outcome == Outcome::GlobalTrust {
+                report.recording = first.hold_global()?;
+            } else if let Some(context) = record.filter(|_| outcome == Outcome::Corruption) {
+                drop(first);
+                let end = prepare(h, coordinate);
+                let marker = quarantine::prepare_marker(
+                    &end,
+                    coordinate,
+                    context,
+                    "coordinate_evidence",
+                    &h.transient,
+                )?;
+                let last = fence(&lease, &end, coordinate, &path)?;
+                if end.candidate == Some(Outcome::GlobalTrust) {
+                    report.recording = last.hold_global()?;
+                    return Ok(Outcome::GlobalTrust);
+                }
+                if marker.is_none() {
+                    report.recording = Recording::Unconfirmed;
+                    return Ok(outcome);
+                }
+                if !same_version(&begin, &end) || end.candidate != Some(Outcome::Corruption) {
+                    report.recording = Recording::Unconfirmed;
+                    return Ok(Outcome::Changed);
+                }
+                report.recording = last.record(marker)?;
+                if report.recording == Recording::GlobalHeld {
+                    return Ok(Outcome::GlobalTrust);
+                }
+            }
             return Ok(outcome);
         }
+        drop(first);
         let tx = begin
             .transaction
             .as_ref()
@@ -764,8 +887,27 @@ fn inspect_clock(
         test_hook(1);
         for attempt in 0..3 {
             let end = prepare(h, coordinate);
+            let outcome = match &content {
+                Ok(_) => Outcome::Verified,
+                Err(e) => classify(e, false),
+            };
+            let marker = if let Some(context) = record.filter(|_| {
+                outcome == Outcome::Corruption
+                    && end.candidate.is_none()
+                    && same_version(&begin, &end)
+            }) {
+                quarantine::prepare_marker(
+                    &end,
+                    coordinate,
+                    context,
+                    "canonical_proof_raw",
+                    &h.transient,
+                )?
+            } else {
+                None
+            };
             test_hook(2);
-            match fence(h, &end, coordinate, &path) {
+            let last = match fence(&lease, &end, coordinate, &path) {
                 Err(error)
                     if error
                         .downcast_ref::<Stop>()
@@ -775,33 +917,29 @@ fn inspect_clock(
                     continue
                 }
                 result => result?,
-            }
+            };
             if let Some(outcome) = end.candidate {
                 report.detail = end.detail.clone();
+                if record.is_some() && outcome == Outcome::GlobalTrust {
+                    report.recording = last.hold_global()?;
+                }
                 return Ok(outcome);
             }
-            let end_tx = end
-                .transaction
-                .as_ref()
-                .context("audit ending transaction")?;
-            let old_csv = &begin.files[begin.canonical.unwrap()].stamp;
-            let new_csv = &end.files[end.canonical.unwrap()].stamp;
-            if begin.active.as_ref().map(|a| &a.ledger_epoch)
-                != end.active.as_ref().map(|a| &a.ledger_epoch)
-                || begin.payload_sha != end.payload_sha
-                || tx.tx != end_tx.tx
-                || tx.new_sha != end_tx.new_sha
-                || old_csv != new_csv
-            {
+            if !same_version(&begin, &end) {
                 return Ok(Outcome::Changed);
             }
-            break;
+            if let Err(error) = &content {
+                report.detail = Some(format!("{error:#}"));
+            }
+            if record.is_some() && outcome == Outcome::Corruption {
+                report.recording = last.record(marker)?;
+                if report.recording == Recording::GlobalHeld {
+                    return Ok(Outcome::GlobalTrust);
+                }
+            }
+            return Ok(outcome);
         }
-        if let Err(error) = content {
-            report.detail = Some(format!("{error:#}"));
-            return Ok(classify(&error, false));
-        }
-        Ok(Outcome::Verified)
+        Err(Stop(Outcome::Changed).into())
     })();
     report.outcome = match result {
         Ok(outcome) => outcome,
@@ -810,11 +948,23 @@ fn inspect_clock(
             classify(&error, true)
         }
     };
+    if record.is_some()
+        && report.outcome == Outcome::GlobalTrust
+        && report.recording == Recording::NoFinding
+        && control.borrow().stop.is_none()
+    {
+        report.recording = quarantine::hold_admission_failure(h);
+    }
     if let Err(error) = cpu_pace(&mut control.borrow_mut(), true) {
         report.detail = Some(error.to_string());
     }
-    if let Some(reason) = control.borrow().stop {
-        report.outcome = reason;
+    if !matches!(
+        report.recording,
+        Recording::Quarantined | Recording::GlobalHeld
+    ) {
+        if let Some(reason) = control.borrow().stop {
+            report.outcome = reason;
+        }
     }
     report.counters = control.borrow().counters.clone();
     #[cfg(test)]
@@ -850,10 +1000,21 @@ pub(crate) fn inspect_test_clock(
     cancel: Arc<AtomicBool>,
     clock: Rc<dyn Clock>,
 ) -> Report {
-    inspect_clock(h, coordinate, cancel, clock)
+    inspect_clock(h, coordinate, cancel, clock, None)
 }
 
 #[cfg(test)]
 pub(crate) fn test_classify(error: &anyhow::Error) -> Outcome {
     classify(error, false)
+}
+
+#[cfg(test)]
+pub(crate) fn test_record(
+    h: &Arc<StoreHandle>,
+    coordinate: &str,
+    cancel: Arc<AtomicBool>,
+    clock: Rc<dyn Clock>,
+    context: &RecordContext,
+) -> Report {
+    inspect_clock(h, coordinate, cancel, clock, Some(context))
 }

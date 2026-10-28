@@ -315,3 +315,186 @@ fn boot_audit_a3_aapl_single_fixture() {
     eprintln!("AUDIT_A3 writer_same_lock_us={same_lock_us} other_write_us={other_write_us}");
     eprintln!("AUDIT_A3 elapsed_s={} cpu_ns={} bytes={:?} transient_peak={} fence_max_ns={} fence_overruns={}",started.elapsed().as_secs_f64(),report.counters.cpu_ns,report.counters.bytes,h.transient.peak(),report.counters.fence_max_ns,report.counters.fence_overruns);
 }
+
+fn record(data: &Temp, h: &Arc<StoreHandle>, c: &str) -> audit::Report {
+    let context = audit::RecordContext::new("b1:fixture").unwrap();
+    let _ = data;
+    audit::test_record(
+        h,
+        c,
+        Arc::new(AtomicBool::new(false)),
+        Rc::new(FakeClock::default()),
+        &context,
+    )
+}
+#[test]
+fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
+    use audit::Recording;
+    let (data, h) = empty_store();
+    let c = COORDINATE;
+    let crash = "candle-store/us/D/GOOG.csv";
+    let other = "candle-store/us/D/MSFT.csv";
+    let input = rows(&data, c, DAY);
+    commit(&data, &h, c, &input).unwrap();
+    commit(&data, &h, crash, &rows(&data, crash, DAY)).unwrap();
+    commit(&data, &h, other, &rows(&data, other, DAY)).unwrap();
+    let (tx, sha) = candle_wal::test_committed_receipt(data.path().to_str().unwrap(), c);
+    fs::write(data.path().join(c), b"private-corrupt-csv\n").unwrap();
+    fs::write(data.path().join(crash), b"private-corrupt-csv\n").unwrap();
+    let before = tree_bytes(data.path());
+    let usage = h.memory_usage();
+    let result = record(&data, &h, c);
+    assert_eq!(
+        (result.outcome, result.recording),
+        (Outcome::Corruption, Recording::Quarantined),
+        "{result:?}"
+    );
+    let marker = data.path().join(format!("{c}.recovery-conflict"));
+    let bytes = fs::read(&marker).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("private-corrupt-csv"));
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["schema"], "candle-audit-quarantine");
+    assert_eq!(value["version"], 1);
+    assert_eq!(value["coordinate"], c);
+    assert_eq!(value["tx_id"], tx);
+    assert_eq!(value["expected_sha"], sha);
+    assert_eq!(value["error_class"], "audit_evidence_conflict");
+    assert_eq!(value["source_kind"], "canonical_proof_raw");
+    assert_eq!(value["cycle_id"], "b1:fixture");
+    chrono::DateTime::parse_from_rfc3339(value["observed_at"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        h.recovery_status()["pending_reasons"]["audit_evidence_conflict"],
+        1
+    );
+    assert_eq!(wf2_startup(&h).readiness()["ready"], true);
+    assert_eq!(h.memory_usage(), usage);
+    assert!(result.counters.marker_write_ns > 0);
+    assert_eq!(result.counters.fence_reads, 0);
+    // Simulate process loss exactly after durable publication, before pending.
+    let pending_owner = h.clone();
+    let crashed_coordinate = crash.to_string();
+    audit::HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |stage| {
+            if stage == 4 {
+                assert!(!pending_owner.projection_pending(&crashed_coordinate));
+                panic!("fixture crash after durable marker");
+            }
+        }))
+    });
+    let crashed =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record(&data, &h, crash)));
+    audit::HOOK.with(|hook| hook.borrow_mut().take());
+    assert!(crashed.is_err());
+    assert!(data
+        .path()
+        .join(format!("{crash}.recovery-conflict"))
+        .exists());
+    assert_eq!(h.memory_usage(), usage);
+    for (path, bytes) in &before {
+        assert_eq!(
+            &fs::read(data.path().join(path)).unwrap(),
+            bytes,
+            "original changed: {path:?}"
+        );
+    }
+    assert_eq!(tree_bytes(data.path()).len(), before.len() + 2);
+    drop(h);
+    let restarted = owner(&data);
+    candle_wal::recover_startup(data.path().to_str().unwrap()).unwrap();
+    assert_eq!(wf2_startup(&restarted).readiness()["ready"], true);
+    assert_eq!(restarted.recovery_status()["pending_count"], 2);
+    assert_eq!(
+        crate::health_ready_response(
+            serde_json::json!({"status":"ready"}),
+            &wf2_startup(&restarted)
+        )
+        .status(),
+        axum::http::StatusCode::OK
+    );
+    assert!(!candle_wal::readable(&data.path().join(c)));
+    assert!(crate::candle_csv::read(&data.path().join(c))
+        .unwrap_err()
+        .to_string()
+        .contains("recovery_conflict"));
+    assert!(!candle_wal::is_committed(data.path().to_str().unwrap(), c));
+    let before = tree_bytes(data.path());
+    assert!(commit(&data, &restarted, c, &input).is_err());
+    assert_eq!(tree_bytes(data.path()), before);
+    commit(&data, &restarted, other, &rows(&data, other, DAY + 86400)).unwrap();
+    assert!(candle_wal::is_committed(
+        data.path().to_str().unwrap(),
+        other
+    ));
+    assert_eq!(wf2_startup(&restarted).readiness()["ready"], true);
+}
+
+#[test]
+fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
+    use audit::Recording;
+    let (data, h) = empty_store();
+    let c = COORDINATE;
+    commit(&data, &h, c, &rows(&data, c, DAY)).unwrap();
+    let before = tree_bytes(data.path());
+    let healthy = record(&data, &h, c);
+    assert_eq!(
+        (healthy.outcome, healthy.recording),
+        (Outcome::Verified, Recording::NoFinding)
+    );
+    assert_eq!(tree_bytes(data.path()), before);
+    let context = audit::RecordContext::new("b1:negative").unwrap();
+    let cancelled = audit::test_record(
+        &h,
+        c,
+        Arc::new(AtomicBool::new(true)),
+        Rc::new(FakeClock::default()),
+        &context,
+    );
+    assert_eq!(cancelled.outcome, Outcome::Cancelled);
+    assert_eq!(tree_bytes(data.path()), before);
+    let lock = crate::backfill_util::file_lock(&data.path().join(c));
+    let guard = lock.try_lock().unwrap();
+    assert_eq!(record(&data, &h, c).outcome, Outcome::Busy);
+    drop(guard);
+    assert_eq!(tree_bytes(data.path()), before);
+    fs::write(data.path().join(c), b"broken\n").unwrap();
+    paths::WRITE_FAULT
+        .with(|f| *f.borrow_mut() = Some(("parent_fsync".into(), ".recovery-conflict".into())));
+    let result = record(&data, &h, c);
+    paths::WRITE_FAULT.with(|f| f.borrow_mut().take());
+    assert_eq!(
+        (result.outcome, result.recording),
+        (Outcome::GlobalTrust, Recording::GlobalHeld)
+    );
+    assert!(data.path().join(format!("{c}.recovery-conflict")).exists());
+    assert_eq!(
+        h.recovery_status()["pending_reasons"]["audit_marker_durability_unknown"],
+        1
+    );
+    assert!(h.recovery_status()["pending_reasons"]
+        .get("audit_evidence_conflict")
+        .is_none());
+    assert_eq!(wf2_startup(&h).readiness()["ready"], false);
+    assert!(h.try_new_write().is_err());
+    assert_eq!(
+        crate::health_ready_response(serde_json::json!({"status":"ready"}), &wf2_startup(&h))
+            .status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    // Independent root trust failure cannot be down-scoped into quarantine.
+    let (global, owner) = empty_store();
+    commit(&global, &owner, c, &rows(&global, c, DAY)).unwrap();
+    fs::write(
+        global.path().join(paths::NAMESPACE).join("ACTIVE.json"),
+        b"{",
+    )
+    .unwrap();
+    let before = tree_bytes(global.path());
+    let result = record(&global, &owner, c);
+    assert_eq!(
+        (result.outcome, result.recording),
+        (Outcome::GlobalTrust, Recording::GlobalHeld)
+    );
+    assert_eq!(tree_bytes(global.path()), before);
+    assert_eq!(owner.recovery_status()["pending_count"], 0);
+    assert_eq!(wf2_startup(&owner).readiness()["ready"], false);
+}

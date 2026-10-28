@@ -292,3 +292,32 @@ def test_krx_f2_archived_buckets_do_not_require_calendar_or_kis_proofs(tmp_path,
     from lean_backend.historical_store import CandleStoreFinalityError
     with pytest.raises(CandleStoreFinalityError, match="KRX_PROOF_UNAVAILABLE"):
         store._krx_final(columns(crossing), path, {})
+
+
+@pytest.mark.asyncio
+async def test_audit_marker_blocks_historical_and_index_year(tmp_path: Path) -> None:
+    """B's marker is a presence gate; no provider request or R release here."""
+    from lean_backend.historical_store import CandleStoreDataError
+    from lean_backend.index_year import read_years
+
+    ts = int(datetime(2024, 5, 2, tzinfo=UTC).timestamp())
+    _write(tmp_path, "us/D/AAPL.csv", [f"{ts},1,3,0.5,2,9"])
+    path = tmp_path / "candle-store/us/D/AAPL.csv"
+    marker = path.with_suffix(".csv.recovery-conflict")
+    marker.write_text(json.dumps({"schema": "candle-audit-quarantine", "version": 1,
+        "coordinate": "candle-store/us/D/AAPL.csv", "epoch": "e" * 64,
+        "tx_id": "fixture", "expected_sha": "a" * 64,
+        "error_class": "audit_evidence_conflict", "source_kind": "canonical_proof_raw",
+        "observed_at": "2026-10-28T00:00:00Z", "cycle_id": "b1:fixture"}))
+
+    def no_transport(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"unexpected transport: {request.method}")
+
+    store = HistoricalCandleStore(tmp_path, "http://core.test", transport=httpx.MockTransport(no_transport))
+    with pytest.raises(CandleStoreDataError, match="recovery_conflict"):
+        await store.fetch_equity(market="us", symbol="AAPL", timeframe="1d",
+            start_date=date(2024, 5, 2), end_date=date(2024, 5, 2))
+    # The Y consumer checks the same marker before parsing its monthly source.
+    with pytest.raises(ValueError, match="recovery_conflict"):
+        read_years(path, ts)
+    assert marker.exists()
