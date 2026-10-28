@@ -46,6 +46,9 @@ def test_compose_healthcheck_inventory_and_policy_are_explicit() -> None:
     # BT-BOOT-FAST: temporary grace covers the observed 40+ minute recovery.
     # Shrink grace and compose wait together only after measured acceptance.
     assert probed["core-engine"]["healthcheck"]["start_period"] == "3000s"
+    # Gateway aggregates three sequential 4s probes and its own calendar check.
+    assert probed["api-gateway"]["healthcheck"]["timeout"] == "15s"
+    assert probed["api-gateway"]["healthcheck"]["interval"] == "20s"
 
     preserved_probes = {
         "backtester-ui": "/backtest",

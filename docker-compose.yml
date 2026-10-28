@@ -223,6 +223,9 @@ services:
     healthcheck:
       <<: *healthcheck-engine
       test: [ "CMD", "wget", "-qO-", "http://127.0.0.1:2997/health/ready" ]
+      # Three sequential upstream probes allow 4s each, plus local calendar checks.
+      timeout: 15s
+      interval: 20s
     restart: unless-stopped
 
   core-engine:

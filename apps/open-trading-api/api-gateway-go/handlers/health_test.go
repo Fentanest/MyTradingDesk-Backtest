@@ -7,9 +7,44 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 )
+
+func TestRegisterHealthAcceptsSlowCoreReadiness(t *testing.T) {
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(2200 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ready"}`))
+	}))
+	defer core.Close()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"status":"ready"}`))
+	}))
+	defer other.Close()
+
+	app := fiber.New()
+	RegisterHealth(app, &Deps{RustEngine: core.URL, LeanBacktest: other.URL, LSCoordinator: other.URL}, true)
+	resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/health/ready", nil), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Status   string           `json:"status"`
+		Upstream []UpstreamHealth `json:"upstream"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || body.Status != "healthy" {
+		t.Fatalf("slow ready core must stay healthy: code=%d body=%+v", resp.StatusCode, body)
+	}
+	if len(body.Upstream) != 3 || body.Upstream[0].Name != "rust" || body.Upstream[0].HTTPStatus != http.StatusOK || body.Upstream[0].Status != "healthy" {
+		t.Fatalf("slow core readiness was lost: %+v", body.Upstream)
+	}
+}
 
 func TestRegisterHealthReportsStructuredUpstreamStatus(t *testing.T) {
 	t.Parallel()

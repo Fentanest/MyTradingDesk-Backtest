@@ -1,3 +1,8 @@
+## 2026-10-28 Codx — BT-GW-READY-TIMEOUT (정식 검수 대기)
+
+- 게이트웨이 상류 readiness probe 제한을 1.5초에서 4초로 늘려 부하 시 2.2초 core 응답을 정상 집계한다. 순차 probe 3개와 자체 달력 검사를 고려해 api-gateway healthcheck만 timeout 15초·interval 20초로 조정한다.
+- 2.2초 지연 core 회귀시험 1개를 추가했다. core 캐시·readiness 경량화는 적용하지 않았다.
+
 ## 2026-10-27 Claude — 저장소 위치 정리
 
 - mytradingdesk 계열을 `~/projects/mytradingdesk/` 아래로 모았다. 문서·`.codex/config.toml`의 절대경로를 상대경로로 바꾸고, `ops/systemd` unit은 `@PROJECT_ROOT@` 자리표시자로 두어 `scripts/install-systemd-units.sh`가 설치 시점 checkout 경로로 채운다. 해당 시험(`tests/test_egress_bootstrap_no_docker.py`)도 렌더링 기준으로 고쳤다. worktree 연결은 상대경로다. 제품 코드·이미지는 바꾸지 않았다.

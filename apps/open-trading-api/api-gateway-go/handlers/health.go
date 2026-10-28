@@ -78,7 +78,8 @@ func probeUpstream(name, baseURL, healthPath string) UpstreamHealth {
 		}
 	}
 
-	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	// Core readiness can take 2.2s under I/O load; leave room for its evidence checks.
+	client := &http.Client{Timeout: 4 * time.Second}
 	req, err := http.NewRequest(http.MethodGet, strings.TrimRight(baseURL, "/")+healthPath, nil)
 	if err != nil {
 		return UpstreamHealth{

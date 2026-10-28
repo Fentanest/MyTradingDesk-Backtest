@@ -1,3 +1,9 @@
+## 2026-10-28 Codx — BT-GW-READY-TIMEOUT 구현 근거 (정식 검수 대기)
+
+- 승인 지시서의 안 1을 적용했다. 기존 1.5초 probe는 2.2초 지연 합성 core에서 timeout/503으로 실패하고, 4초 probe는 동일 입력에서 200·healthy를 반환한다. 기존 상류 실패의 503·legacy alias·로컬 liveness 의미는 유지한다.
+- 상류 3개가 순차 실행되므로 최대 probe 예산 12초에 자체 검사 여유를 둔 gateway 전용 Compose timeout 15초·interval 20초를 사용한다. 파일 I/O 자체의 상한 보장은 아니며 운영 부하 인수는 미실행이다.
+- health 관련 Go 시험 12건(최상위 6·하위 6), compose/healthcheck 계약 22건 통과. 상세 입력 해시·명령·원문·보고는 `.sol-logs/BT-GW-READY-TIMEOUT/REPORT.md`와 git-common-dir의 agent-ops 영수증에 보존한다. 정식 검수·통합·배포 판정은 별도다.
+
 ## 2026-10-26 Codx — BT-RESTART-RESUME-F1 원인·시정 (Opus 재검수 대기)
 
 - `scheduled_boot_fire`와 main의 `spawn_update`가 running 체크포인트를 함께 재개했다. 공유 `UPDATE_RUNNING`은 동시 실행만 막으며, main 경로는 예약 완료 표식을 쓰지 않아 그 종료 뒤 300초 폴링이 새 캠페인을 만들었다. 새 회귀 시험은 수정 전 실제 캠페인 ID 교체로 실패했다(exit 101, 선택 1).
