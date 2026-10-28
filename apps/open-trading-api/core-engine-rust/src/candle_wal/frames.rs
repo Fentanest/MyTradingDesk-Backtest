@@ -8,23 +8,29 @@ pub(super) struct ChargedRecord {
         crate::series_ledger_store::owner::Ticket,
     ),
 }
-pub(super) struct Frames<'a> {
+pub(super) struct Frames {
     file: std::fs::File,
     length: u64,
     at: u64,
     pub complete: bool,
-    view: &'a ReadView,
+    budget: std::sync::Arc<crate::series_ledger_store::owner::Budget>,
 }
-impl<'a> Frames<'a> {
-    pub fn open(path: &Path, view: &'a ReadView) -> Result<Self> {
+impl Frames {
+    pub fn open(path: &Path, view: &ReadView) -> Result<Self> {
         let file = crate::candle_authority::open(path)?;
+        Self::from_file(file, view.authority_budget())
+    }
+    pub fn from_file(
+        file: std::fs::File,
+        budget: std::sync::Arc<crate::series_ledger_store::owner::Budget>,
+    ) -> Result<Self> {
         let length = file.metadata()?.len();
         Ok(Self {
             file,
             length,
             at: 0,
             complete: true,
-            view,
+            budget,
         })
     }
     fn at(&mut self, at: u64) -> Result<Option<(ChargedRecord, u64)>> {
@@ -45,15 +51,29 @@ impl<'a> Frames<'a> {
             return Ok(None);
         }
         let _memory = self
-            .view
-            .reserve_authority((len + HEADER).checked_mul(4).context("frame size")?)?;
+            .budget
+            .reserve((len + HEADER).checked_mul(4).context("frame size")?)?;
         let mut bytes = Vec::with_capacity(HEADER + len);
         bytes.extend_from_slice(&header);
         bytes.resize(HEADER + len, 0);
         reader.read_exact(&mut bytes[HEADER..])?;
-        let _decode = self
-            .view
-            .reserve_json_authority(&bytes, std::mem::size_of::<Record>())?;
+        let strings = bytes.iter().filter(|b| **b == b'"').count();
+        let containers = bytes
+            .iter()
+            .filter(|b| matches!(**b, b'[' | b'{'))
+            .count()
+            .saturating_add(1);
+        let charge = strings
+            .checked_mul(std::mem::size_of::<String>())
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| {
+                containers
+                    .checked_mul(std::mem::size_of::<Record>())?
+                    .checked_mul(4)?
+                    .checked_add(n)
+            })
+            .context("frame JSON accounting overflow")?;
+        let _decode = self.budget.reserve(charge)?;
         // A checksum-valid malformed record remains an error, not torn tail.
         let (mut records, valid) = decode_records(&bytes)?;
         Ok((valid == bytes.len())
@@ -90,7 +110,11 @@ impl<'a> Frames<'a> {
         }
         self.file.seek(SeekFrom::Start(at))?;
         let mut header = [0; HEADER];
-        let n = self.file.read(&mut header)?;
+        let n = crate::candle_audit::read(
+            &mut self.file,
+            &mut header,
+            crate::boot_recovery_metrics::Source::Wal,
+        )?;
         crate::boot_recovery_metrics::add(crate::boot_recovery_metrics::Source::Wal, n);
         if n == HEADER && &header[..4] == MAGIC {
             let len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as u64;

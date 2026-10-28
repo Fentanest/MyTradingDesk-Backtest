@@ -27,6 +27,7 @@ pub(crate) fn capacity(detail: &str) -> anyhow::Error {
 pub(crate) fn budget(
     root: &str,
 ) -> Result<Option<std::sync::Arc<crate::series_ledger_store::owner::Budget>>> {
+    if let Some(budget) = crate::candle_audit::budget(root) { return Ok(Some(budget)); }
     if !Path::new(root).is_absolute() {
         return Ok(None);
     }
@@ -155,7 +156,7 @@ impl<R> HashRead<R> {
 }
 impl<R: Read> Read for HashRead<R> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(b)?;
+        let n = crate::candle_audit::read(&mut self.inner, b, self.source)?;
         self.hash.update(&b[..n]);
         metrics::add(self.source, n);
         metrics::progress(false, "evidence_read");
@@ -184,6 +185,9 @@ impl<'a> Rows<'a> {
             expected: expected.into(),
             budget: budget(root)?,
         })
+    }
+    pub(crate) fn from_file(root: &str, file: File, expected: &str) -> Result<Self> {
+        Ok(Self::File { file, expected: expected.into(), budget: budget(root)? })
     }
     pub fn visit(&mut self, mut f: impl FnMut(&Row, usize) -> Result<()>) -> Result<usize> {
         match self {
@@ -295,6 +299,7 @@ pub(crate) fn verify_checked(
     }
     let mut visited = expected_ids.map(|ids| vec![false; ids.len()]);
     let n = rows.visit(|row, ordinal| {
+        crate::candle_audit::pace()?;
         check(row, ordinal)?;
         if row.source == "legacy_unattributed" {
             ensure!(row.proof_id.is_empty(), "legacy row cannot claim proof");
