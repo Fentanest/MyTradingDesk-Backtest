@@ -46,6 +46,48 @@ fn boot_audit_a1_content_and_normal_writer_fences() {
     assert_eq!(report.counters.fences, 2);
     assert_eq!(tree_bytes(data.path()), before);
     assert_eq!(h.memory_usage(), base);
+    // B1: equal root bytes at an alias are not the epoch/generation root.
+    {
+        let namespace = data.path().join(paths::NAMESPACE);
+        let active_path = namespace.join("ACTIVE.json");
+        let original = fs::read(&active_path).unwrap();
+        let mut active: Value = serde_json::from_slice(&original).unwrap();
+        let root_bytes =
+            fs::read(namespace.join(active["metadata_root_ref"].as_str().unwrap())).unwrap();
+        let alias = namespace.join("alias-root.json");
+        fs::write(&alias, root_bytes).unwrap();
+        active["metadata_root_ref"] = "alias-root.json".into();
+        fs::write(&active_path, serde_json::to_vec(&active).unwrap()).unwrap();
+        assert_eq!(
+            h.try_read_view().err().unwrap().kind,
+            ErrorKind::InvalidPath
+        );
+        let before = tree_bytes(data.path());
+        let pending = h.recovery_status();
+        let report = run(&data, &h);
+        assert_eq!(report.outcome, Outcome::GlobalTrust, "{report:?}");
+        assert_eq!(report.counters.fences, 1);
+        assert_eq!(report.counters.fence_reads, 0);
+        assert_eq!(tree_bytes(data.path()), before);
+        assert_eq!(h.recovery_status(), pending);
+        assert_eq!(h.memory_usage(), base);
+        fs::write(&active_path, original).unwrap();
+        fs::remove_file(alias).unwrap();
+    }
+    // B2: serde's Io category retains EIO even when anyhow cannot downcast
+    // the wrapped OS error directly. Real syntax/data errors remain evidence.
+    let io: anyhow::Error =
+        serde_json::Error::io(std::io::Error::from_raw_os_error(libc::EIO)).into();
+    assert!(io.downcast_ref::<std::io::Error>().is_none());
+    assert_eq!(audit::test_classify(&io), Outcome::Unavailable);
+    let syntax: anyhow::Error = serde_json::from_slice::<Value>(br#"{"x": ]}"#)
+        .unwrap_err()
+        .into();
+    assert_eq!(audit::test_classify(&syntax), Outcome::Corruption);
+    let data_error: anyhow::Error = serde_json::from_slice::<u64>(br#""not-a-number""#)
+        .unwrap_err()
+        .into();
+    assert_eq!(audit::test_classify(&data_error), Outcome::Corruption);
     let root = data.path().to_str().unwrap();
     let proof: crate::candle_provenance::Proof = serde_json::from_slice(
         &fs::read(crate::candle_provenance::path(root, &input[0].proof_id)).unwrap(),

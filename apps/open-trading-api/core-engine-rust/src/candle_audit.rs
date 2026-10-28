@@ -442,6 +442,16 @@ fn classify(error: &anyhow::Error, scope: bool) -> Outcome {
             _ => Outcome::Corruption,
         };
     }
+    // A proof parsing pass wraps read failures in serde_json::Error; its
+    // source chain need not expose the original std::io::Error to anyhow.
+    if let Some(kind) = error
+        .downcast_ref::<serde_json::Error>()
+        .and_then(serde_json::Error::io_error_kind)
+    {
+        if kind != io::ErrorKind::NotFound {
+            return Outcome::Unavailable;
+        }
+    }
     if let Some(e) = error.downcast_ref::<io::Error>() {
         if e.kind() != io::ErrorKind::NotFound {
             return Outcome::Unavailable;
@@ -515,6 +525,16 @@ fn prepare(h: &Arc<StoreHandle>, coordinate: &str) -> Observation {
             Source::Metadata,
         )?;
         let (active, m) = decode(&bytes, |b| format::decode_active(b, &h.caps))?;
+        // Same pure ACTIVE path binding as reader::select, before following
+        // the ref. F0/F1 still confirm stability without invoking a reader.
+        if active.metadata_root_ref
+            != crate::series_ledger_store::paths::root_ref(
+                &active.ledger_epoch,
+                active.metadata_generation,
+            )
+        {
+            return Err(StoreError::new(ErrorKind::InvalidPath, "active root ref").into());
+        }
         o._memory.push(m);
         o.active = Some(active.clone());
         drop(bytes);
@@ -831,4 +851,9 @@ pub(crate) fn inspect_test_clock(
     clock: Rc<dyn Clock>,
 ) -> Report {
     inspect_clock(h, coordinate, cancel, clock)
+}
+
+#[cfg(test)]
+pub(crate) fn test_classify(error: &anyhow::Error) -> Outcome {
+    classify(error, false)
 }
