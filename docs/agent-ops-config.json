@@ -1,12 +1,14 @@
 {
   "schema_version": 1,
   "project": "MyTradingDesk",
-  "policy_version": "2026-09-24",
+  "policy_version": "2026-10-31",
   "models": {
-    "gemini": "gemini-3.8-flash",
+    "gemini": "gemini-4-argon-high",
     "implementation": "gpt-6.1-sol",
     "review": "gpt-6-astra",
-    "research": "gpt-5.6-terra"
+    "research": "gpt-5.6-terra",
+    "implementation_secondary": "claude-sonnet (herdr Claude worker)",
+    "implementation_fallback_after_3_failures": "claude-opus-5-5 (herdr Claude worker)"
   },
   "jev": {
     "model": "jev-latest",
@@ -113,13 +115,15 @@
     "decided_by": "claude",
     "tiers": {
       "standard": "gpt-6.1-sol",
-      "moderate": "claude-opus-5-5 (subagent)",
-      "hard": "gpt-6-astra"
+      "moderate": "claude-sonnet (herdr Claude worker)",
+      "hard": "gpt-6.1-sol",
+      "fallback_after_3_failures": "claude-opus-5-5 (herdr Claude worker)"
     },
     "review_of": {
-      "standard": "gpt-6-astra",
-      "moderate": "gpt-6-astra",
-      "hard": "claude-opus-5-5"
+      "standard": "claude-opus-5-5 (Astra 대행 가능)",
+      "moderate": "claude-opus-5-5 (Astra 대행 가능)",
+      "hard": "claude-opus-5-5 (Astra 대행 가능)",
+      "fallback_after_3_failures": "gpt-6-astra"
     },
     "jev_shadow_record": {
       "required": true,
@@ -127,6 +131,11 @@
       "scope": "product code, tests, config, ops tooling; docs-only excluded",
       "log": "docs/jobs/todo/jev-routing-log.md",
       "raw": "<git-common-dir>/agent-ops/routing/"
-    }
+    },
+    "note": "2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. hard=Sol 은 codex_direct 대체 경로에서 Sol 발주 전 Jev 기록 게이트를 유지하기 위함."
+  },
+  "dispatch_surface": {
+    "default": "herdr tab (docs/agent-dispatch-runbook.md §0)",
+    "fallback": "codex companion direct (scripts/codex_direct.py), agy -p"
   }
 }

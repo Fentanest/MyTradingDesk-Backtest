@@ -2,6 +2,49 @@
 
 2026-09-22 정리. 정책은 PROJECT_RULES.md, 정확한 모델은 `docs/agent-ops-config.json`이 정본이다. 첫 호출·설치 버전/환경 변경·복구 때 읽고 확인한 같은 계약은 재사용한다. 아래 명령은 사용자 Linux 호스트에서 실행한다. 문서·파일 생성은 호스트에서의 성공 증명이 아니다.
 
+## 0. 기본 실행 표면 — herdr (2026-10-26·10-27 사용자 지시, 2026-10-31 반영)
+
+사용자가 herdr 화면에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 herdr 페인(작업공간 탭)에서 대화형 세션으로 띄운다.** 대상은 Codex(Sol·Astra), Claude 작업자(Sonnet, 임시 구현 Opus), Gemini(agy)다. 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. herdr를 쓸 수 없을 때(`HERDR_ENV` 없음, herdr 서버 장애)만 §2 companion 직접 호출(`scripts/codex_direct.py`)·§3 `agy -p` 대체 경로를 쓰고 그 이유를 기록한다. OpenCode·Muse 는 쓰지 않는다.
+
+**권한 — 사용자 명시 승인(2026-10-26 「권한 차단당하지 말고」, 2026-10-28 「권한 빡빡할 필요 없다」).** 권한 질문·샌드박스 때문에 작업자가 멈추거나 빈 결과로 끝나지 않도록 아래 플래그로 시작한다. 모델은 항상 명시한다.
+
+| 역할 | `--kind` | `--` 뒤 인자 |
+|---|---|---|
+| Sol(구현 주력) | `codex` | `-C "$WT" -m gpt-6.1-sol --dangerously-bypass-approvals-and-sandbox` |
+| Astra(계획 검토·정식 검수) | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
+| Sonnet(구현) | `claude` | `--model sonnet --dangerously-skip-permissions` |
+| Opus(3회 실패 임시 구현·정식 검수) | `claude` | `--model opus --dangerously-skip-permissions` |
+| Gemini | `agy` | `--add-dir "$WT" --model gemini-4-argon-high --dangerously-skip-permissions` |
+
+**권한 범위 — 열린 쪽(2026-10-31 사용자 지시 「권한 플래그는 좀 더 열어주는 쪽으로」).** 위 플래그로 띄운 작업자는 작업서 범위 안에서 다음을 질문 없이 한다.
+- 자기 작업 worktree·작업 브랜치의 파일 쓰기와 **보존용 커밋**(샌드박스가 없으므로 git index 쓰기 가능 — 총괄 대리 커밋이 기본이 아니다). 통합 대상 브랜치 반영·원격 push 는 하지 않는다.
+- 네트워크(패키지·공식 문서·로컬 서비스 읽기 API), 운영 데이터 **읽기**, 컨테이너 상태·로그 읽기.
+- 작업서가 출고·운영 단계(배포, 재적재, 스냅샷, 시험용 일회용 컨테이너 등)로 지정한 경우의 docker·`sudo` 명령. 그 단계 밖에서 운영 서비스·운영 데이터를 바꾸지 않는다.
+- 유지하는 금지: 비밀값·토큰 열람/출력/전송, 실주문·주문 API, 승인 없는 출고·push, 다른 작업의 worktree 쓰기, 전역 설정(`~/.claude`, `~/.codex`, 셸 rc 등) 변경, 사용자가 쓰는 공용 서비스(adb 서버·Redis 운영 포트 등) 재시작.
+- 지킨 여부는 작업서의 사후 검사(`git status --short`, `find <경로> -newer <marker>`, 출고 기록)로 확인한다.
+- 총괄 Claude가 Claude Code 자동 모드 분류기에 막히면(「Create Unsafe Agents」 등) 우회하지 말고 사용자에게 알린다. 상시 허용은 사용자가 `~/.claude/settings.json`에 둔다: `permissions.allow`의 `Bash(herdr *)`와 `autoMode.allow`의 herdr 협업 위임 문구.
+
+### 절차
+
+총괄 Claude 자신이 herdr 페인 안에서 실행 중이어야 한다(`test "$HERDR_ENV" = 1`). 아니면 바깥에서 사용자의 herdr 세션을 조작하지 말고 herdr 안에서 다시 열어 달라고 요청한다. 명령 문법의 정본은 설치된 `herdr agent`/`herdr pane` 도움말이다.
+
+```bash
+WT=/절대/경로/작업-worktree; NAME=sol-<작업>        # 이름: [a-z][a-z0-9_-]{0,31}, 살아 있는 에이전트끼리 유일
+P=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$WT" --label "$NAME" --no-focus | jq -r .result.root_pane.pane_id)
+herdr agent start "$NAME" --kind codex --pane "$P" --timeout 60000 -- -C "$WT" -m gpt-6.1-sol --dangerously-bypass-approvals-and-sandbox
+herdr agent prompt "$NAME" "작업서 <경로> 를 읽고 수행하라. 결과는 <결과경로> 에 쓰고, 끝나면 그 경로와 한 줄 요약만 답하라."
+herdr agent wait "$NAME" --timeout 3600000        # 긴 작업: Bash run_in_background 로 걸어 완료 알림을 받는다
+herdr agent read "$NAME" --source recent-unwrapped --lines 200
+```
+
+- 배치: 담당자마다 탭 하나(라벨=에이전트 이름), `--no-focus`. ID 는 JSON 응답에서 읽는다.
+- 기동 확인: Codex 는 `~/.codex/sessions/<날짜>/` rollout 의 turn_context 로 model·cwd·sandbox 를 확인해 기록한다. 새로 시작한 Codex 세션은 Herdr World 에 자동 연결되지 않을 수 있다 — 그때 `pane.report_agent_session`(herdr 소켓, source `herdr:codex`, agent_session_id=thread ID)로 연결한다.
+- 대기·완료: `idle`/`done`은 입력 대기일 뿐이다. 결과 파일·diff·검사 출력으로 완료를 판정한다. `timeout`·`agent_prompt_stalled`는 미전달의 증거가 아니므로 같은 프롬프트를 바로 다시 보내지 말고 `agent get`/`agent read`부터 본다. `blocked`는 화면을 읽고 작업서 범위 안이면 `agent send-keys`, 밖이면 사용자에게 묻는다.
+- 후속: 같은 작업의 후속은 같은 이름으로 `agent prompt`해 세션을 잇는다. 다른 작업·다른 worktree는 새 탭·새 세션.
+- 정식 검수: 검수자 탭에 고정 후보·검수 worktree·정식 결과 경로를 지정해 한 번 발주하고 결과 파일을 회수한다. companion 잡 ID 기반 `dispatch-review`/`finish-review`는 herdr 를 못 쓸 때만.
+- 정리: 결과를 회수해 보고한 뒤 **자기가 만든 탭만** 닫는다. 사용자가 보는 중이면 남긴다. 다른 탭·워크스페이스·`herdr server stop`은 건드리지 않는다.
+- 검사 실행 주의: `validate-all`처럼 rustc 를 크게 돌리는 검사는 좁은 페인에서 진단 출력 ICE 가 관측됐다 — 터미널에 붙이지 않은 배경 실행(`setsid … </dev/null`)과 `COLUMNS=200 CARGO_TERM_WIDTH=200`로 돌린다.
+
 ## 1. 실행 유형과 worktree
 
 | 유형 | 모델·용도 | 실제 권한 |
@@ -18,7 +61,7 @@ worktree를 사용할 때 실제 호스트의 trusted 프로젝트 설정, linke
 
 필요한 의존성 준비는 지정 준비 담당이 실제 lock·설치 상태를 확인한 후 수행한다. 매 호출 무조건 재설치하지 않으며, 병렬 작업이 변경 가능한 node_modules·fixture를 공유하지 않는다. 준비 미완료를 테스트 통과로 바꾸지 않는다.
 
-## 2. Codex — 공식 플러그인 companion 직접 호출
+## 2. Codex — 공식 플러그인 companion 직접 호출(herdr 대체 경로)
 
 기존 **공식 Claude용 Codex 플러그인**을 유지한다. `Agent(codex:codex-rescue)`를 거치는 LLM 포워더 대신 그 플러그인의 `scripts/codex-companion.mjs`를 직접 부른다. 별도 Codex API·`nohup codex exec`·다른 하네스로 바꾸지 않는다.
 
@@ -54,13 +97,13 @@ python3 scripts/codex_direct.py --repo "$WORKTREE" cancel "$JOB"
 
 발주 예약은 실제 호출 전 저장하고 잡 ID·실제 실행값은 직후 보존한다. 응답을 잃어 발주 여부가 불명확한 경우 자동 재시도하지 않는다. 같은 worktree의 살아 있는 잡과 미확정 예약을 먼저 확인한다. 원인이 확인된 실패도 취소·종료·diff 보존 뒤에만 재발주한다.
 
-## 3. Gemini — 단일 모델, 셸 허용, 결과 회수
+## 3. Gemini — 단일 모델, 셸 허용, 결과 회수(herdr 대체 경로는 `agy -p`)
 
-모든 호출은 **`--model gemini-3.8-flash --effort high`**(agy 가 gemini-3.8-flash-high 로 해석)를 명시한다. `--mode plan`, 다른 모델 선택, 모델 생략을 쓰지 않는다(2026-10-03 사용자 지시로 3.1 Pro → 3.8 Flash). 기존 agy·구독 연결을 유지한다. 구 gemini CLI나 별도 API 과금으로 조용히 바꾸지 않는다.
+모든 호출은 **`--model gemini-4-argon-high`**를 명시한다. `--mode plan`, 다른 모델 선택, 모델 생략을 쓰지 않는다(2026-10-31 사용자 지시로 3.8 Flash → argon; 이전 2026-10-03 3.1 Pro → 3.8 Flash). 기존 agy·구독 연결을 유지한다. 구 gemini CLI나 별도 API 과금으로 조용히 바꾸지 않는다.
 
 ```bash
-agy --add-dir "$WORKTREE" --model gemini-3.8-flash \
-  --effort high --print-timeout 15m --log-file "$JOB_DIR/gemini.log" \
+agy --add-dir "$WORKTREE" --model gemini-4-argon-high \
+  --print-timeout 15m --log-file "$JOB_DIR/gemini.log" \
   -p "$(cat "$PROMPT_FILE")" < /dev/null \
   > "$JOB_DIR/gemini-out.md" 2> "$JOB_DIR/gemini-err.log"
 ```
@@ -69,7 +112,7 @@ agy --add-dir "$WORKTREE" --model gemini-3.8-flash \
 
 ```bash
 (cd "$WORKTREE" && nohup timeout "$SECONDS_LIMIT" \
-  agy --model gemini-3.8-flash --effort high -p "$(cat "$PROMPT_FILE")" \
+  agy --model gemini-4-argon-high -p "$(cat "$PROMPT_FILE")" \
   < /dev/null > "$JOB_DIR/gemini.log" 2>&1 &)
 ```
 

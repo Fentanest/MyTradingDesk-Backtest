@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the existing agy subscription connection with Gemini 3.8 Flash (effort high).
+"""Run the existing agy subscription connection with Gemini argon (gemini-4-argon-high; 2026-10-31 user instruction).
 
 The process is synchronous so its output can feed Jev and a subsequent agy
 invocation. An outer harness may run this helper asynchronously, but must
@@ -18,7 +18,7 @@ import time
 from codex_direct import DispatchError, atomic_json, digest, repo_root, state_home
 from jev_client import JevError, reject_secrets
 
-MODEL = "gemini-3.8-flash"
+MODEL = "gemini-4-argon-high"
 HEADER = """조사 작업이다. 제품 코드·테스트·설정 수정, 커밋·push·배포는 금지한다.
 셸·git 읽기·검색·조사 스크립트·공식 자료 조회는 사용할 수 있다.
 비밀 파일·키·계좌 식별값을 읽거나 출력·전송하지 말고 운영 데이터/서비스/실주문과 다른 잡의 worktree는 변경하지 마라.
@@ -31,7 +31,7 @@ HEADER = """조사 작업이다. 제품 코드·테스트·설정 수정, 커밋
 
 
 def build_argv(root: Path, prompt: str, seconds: int, log_path: Path) -> list[str]:
-    return ["agy", "--add-dir", str(root), "--model", MODEL, "--effort", "high",
+    return ["agy", "--add-dir", str(root), "--model", MODEL,
             "--print-timeout", str(seconds) + "s", "--log-file", str(log_path), "-p", prompt]
 
 

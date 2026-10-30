@@ -290,7 +290,7 @@ class DispatchContractTests(RepoFixture):
             with self.assertRaisesRegex(cd.DispatchError,'SANDBOX'):cd.verify_job(Path('/plugin'),self.root,'task-1','gpt-6-astra',True,{},timeout=0)
     def test_gemini_model_always_explicit(self):
         cmd=gr.build_argv(self.root,'abc',90,Path('/log'))
-        self.assertEqual(cmd[cmd.index('--model')+1],'gemini-3.8-flash');self.assertNotIn('--mode',cmd)
+        self.assertEqual(cmd[cmd.index('--model')+1],'gemini-4-argon-high');self.assertNotIn('--mode',cmd)
     def test_gemini_shell_allowed(self):
         self.assertIn('셸·git 읽기·검색',gr.HEADER);self.assertIn('운영',gr.HEADER)
     def test_no_plaintext_key_in_generated_config(self):
