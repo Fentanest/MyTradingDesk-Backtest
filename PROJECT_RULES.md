@@ -145,6 +145,8 @@ Gemini의 셸 명령·git 읽기·검색·스크립트·공식 자료 조회는 
 기존 mtd-scoped-verification·systematic-debugging·browser-verification·react-next-review·ui-review·frontend-design·trading-contract-review의 7종을 유지한다. `.claude/skills`의 검증·디자인 2종과 각 대응 복사본은 동일 내용을 유지한다.
 스킬은 역할·범위·승인·종료 기준을 바꾸지 않으며 모든 스킬·모델을 자동으로 연쇄 호출하지 않는다. 필요한 것만 읽는다. 승인된 테마를 재설계하지 않는다. 선택적 스킬 부재는 기본 도구로 가능한 작업을 막지 않는다. 설치·현재 인식·실행 성공을 구분한다. 문서만 덮어썼다고 API 인증·자동화·배포가 검증됐다고 보고하지 않는다.
 
+**팀 정본**(2026-10-31): 두 저장소 공용 운영 장부·인계·결정·배정 요약은 `~/projects/mytradingdesk/.team/`(ledger.md·HANDOFF.md·decisions.md·agent-assignment-canonical.md)에 둔다. 총괄이 단일 편집하며 세부 지시서·출고 기록·검사 로그는 각 저장소 `docs/jobs/todo`에 둔다.
+
 `CHANGELOG.md`에는 의미 있는 변경, `docs/review-notes.md`에는 핵심 판정·기각·실측, `docs/backlog.md`에는 살아 있는 후속을 기록한다. 상세 작업 정본은 gitignored `docs/jobs/todo`에서 관리하고 종료 시 오프라인 보존한다. 원시 로그·명령 사본·정상 결과를 상시 규칙에 쌓지 않는다. 필요한 영역의 이력만 검색한다. 서명은 Claude·Codx·Gemini다. 병렬 구현자는 공통 기록을 동시 수정하지 않고 통합 담당이 원래 서명을 보존해 취합한다.
 
 운영 보조 코드는 `<git-common-dir>/agent-ops`에 키 없는 상태·예약·검사 증거를 저장한다. 이는 제품·Git index/ref 변경이 아니다. 비밀 자료·운영 데이터·자격증명은 Jev에 보내지 않고, 전송 대상은 승인된 소스·요구사항·비식별 증거로 제한한다. API 키는 `TYPESAFE_API_KEY`에서만 읽고 파일·인자·로그에 넣지 않는다. 명령·경로·호스트 문제는 런북에 조건과 현재 적용 여부만 남긴다. 불가·기각에는 근거와 대안·선행조건을 함께 보고한다. 실제 미발주·미실행·미배포를 완료로 쓰지 않는다.
