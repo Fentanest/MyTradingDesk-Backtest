@@ -12,8 +12,7 @@
   },
   "jev": {
     "model": "jev-latest",
-    "support_probability_floor": 0.8,
-    "status": "disabled 2026-10-31 (user instruction)"
+    "support_probability_floor": 0.8
   },
   "review": {
     "max_tasks": 5,
@@ -117,7 +116,7 @@
     "tiers": {
       "standard": "gpt-6.1-sol",
       "moderate": "claude-sonnet (herdr Claude worker)",
-      "hard": "claude-opus-5-5 (herdr Claude worker, after 3 failures)",
+      "hard": "gpt-6.1-sol",
       "fallback_after_3_failures": "claude-opus-5-5 (herdr Claude worker)"
     },
     "review_of": {
@@ -127,18 +126,13 @@
       "fallback_after_3_failures": "gpt-6-astra"
     },
     "jev_shadow_record": {
-      "required": false,
+      "required": true,
       "until": "user_stops",
       "scope": "product code, tests, config, ops tooling; docs-only excluded",
       "log": "docs/jobs/todo/jev-routing-log.md",
-      "raw": "<git-common-dir>/agent-ops/routing/",
-      "status": "disabled 2026-10-31 (user instruction); records kept for history"
+      "raw": "<git-common-dir>/agent-ops/routing/"
     },
-    "note": "2026-10-31 사용자 지시: Sol 우선 배정(구현 주력), Sonnet 병렬·보조, 같은 작업 3회 이상 실패 시 Opus 임시 구현. Jev 사용 중단.",
-    "priority": [
-      "gpt-6.1-sol",
-      "claude-sonnet (herdr Claude worker)"
-    ]
+    "note": "2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. hard=Sol 은 codex_direct 대체 경로에서 Sol 발주 전 Jev 기록 게이트를 유지하기 위함."
   },
   "dispatch_surface": {
     "default": "herdr tab (docs/agent-dispatch-runbook.md §0)",
