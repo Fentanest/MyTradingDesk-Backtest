@@ -11,15 +11,16 @@
 | 역할 | Herdr World 프로필(이름·id) | `--kind` | `--` 뒤 인자 |
 |---|---|---|---|
 | 총괄 | Orchestrator(`firstmate`) — claude opus, permission auto | `claude` | (사용자가 World 에서 띄운다) |
-| 대리 총괄(총괄 사용량 소진·부재 시) | Deputy Orchestrator(`orchestrator-copy`) — codex gpt-6-astra | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
-| Sol(구현 주력) | Builder(sol)(`builder-copy-3`) — codex gpt-6.1-sol, effort high | `codex` | `-C "$WT" -m gpt-6.1-sol -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
+| 대리 총괄(총괄 사용량 소진·부재 시) | Deputy Orchestrator(`orchestrator-copy`) — codex gpt-6-astra, permission never | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
+| Sol(구현 주력) | Builder(sol)(`builder-copy-3`) — codex gpt-6.1-sol, effort high, permission never | `codex` | `-C "$WT" -m gpt-6.1-sol -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
 | Sonnet(구현자) | Builder(sonnet)(`builder-copy-2`) — claude sonnet, bypassPermissions | `claude` | `--model sonnet --dangerously-skip-permissions` |
 | Opus(3회 실패 임시 구현) | Builder(opus)(`builder-astra-copy`) — claude opus, bypassPermissions | `claude` | `--model opus --dangerously-skip-permissions` |
-| Astra(기본 정식 검수·계획 검토) | Reviewer(astra)(`reviewer-copy`) — codex gpt-6-astra, code-review 스킬 | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
+| Astra(기본 정식 검수·계획 검토) | Reviewer(astra)(`reviewer-copy`) — codex gpt-6-astra, permission never, code-review 스킬 | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
 | Gemini(조사) | Web Researcher(`new-agent`) — agy | `agy` | `--add-dir "$WT" --model gemini-4-argon-high --dangerously-skip-permissions` |
-| Terra(조사 대체·실제 화면 재순회·버그 재현) | QA Engineer(`new-agent-3`) — codex gpt-6.1-terra, effort high | `codex` | `-C "$WT" -m gpt-6.1-terra -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
+| Terra(조사 대체 — Gemini 한도 초과 시) | Code Analyst(`web-researcher-copy`) — codex gpt-6.1-terra, permission never | `codex` | `-C "$WT" -m gpt-6.1-terra --dangerously-bypass-approvals-and-sandbox` |
+| Terra(실제 화면 재순회·버그 재현) | QA Engineer(`new-agent-3`) — codex gpt-6.1-terra, effort high, permission never | `codex` | `-C "$WT" -m gpt-6.1-terra -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
 
-- **프로필 우선**: 사용자가 Herdr World 에서 프로필로 띄우면 그 프로필의 harness·모델·permission·role 이 적용되고 World Board·Town 에 담당자로 연결된다(세션 연결 수동 작업 불필요). 총괄이 CLI 로 띄울 때는 위 인자로 **같은 프로필의 모델·권한을 재현**하고, 탭 라벨은 프로필 이름 기반(`sol-<작업>`, `reviewer-astra-<작업>` 등)으로 한다. 프로필 permission 이 비어 있는 Codex 프로필(Builder(sol)·Reviewer(astra))은 CLI 인자의 권한 플래그(사용자 승인)를 따른다.
+- **프로필 우선**: 사용자가 Herdr World 에서 프로필로 띄우면 그 프로필의 harness·모델·permission·role 이 적용되고 World Board·Town 에 담당자로 연결된다(세션 연결 수동 작업 불필요). 총괄이 CLI 로 띄울 때는 위 인자로 **같은 프로필의 모델·권한을 재현**하고, 탭 라벨은 프로필 이름 기반(`sol-<작업>`, `reviewer-astra-<작업>` 등)으로 한다. Codex 프로필의 permission `never`(승인 질문 없음)는 CLI 의 `--dangerously-bypass-approvals-and-sandbox`와 같은 취지로 본다.
 - 이 프로젝트에서 쓰지 않는 프로필: Builder(opencode)(OpenCode 미사용), Builder(astra)(Astra 는 구현하지 않음), Reviewer(opus 기본 검수자 아님 — Claude 검수가 필요할 때만 총괄 판단). Advisor(fable)·Designer(opus)는 총괄이 필요할 때만 부르며 정식 검수·구현 배정을 대신하지 않는다.
 
 **권한 범위 — 최대 허용(2026-10-31 사용자 지시 「권한은 최대한 허락하는 쪽으로 모두 맞추고」).** 위 플래그로 띄운 작업자는 작업서의 일을 끝내는 데 필요한 명령을 질문 없이 실행한다.
