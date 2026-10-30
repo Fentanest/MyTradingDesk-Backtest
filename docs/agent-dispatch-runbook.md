@@ -8,13 +8,18 @@
 
 **권한 — 사용자 명시 승인(2026-10-26 「권한 차단당하지 말고」, 2026-10-28 「권한 빡빡할 필요 없다」).** 권한 질문·샌드박스 때문에 작업자가 멈추거나 빈 결과로 끝나지 않도록 아래 플래그로 시작한다. 모델은 항상 명시한다.
 
-| 역할 | `--kind` | `--` 뒤 인자 |
-|---|---|---|
-| Sol(구현 주력) | `codex` | `-C "$WT" -m gpt-6.1-sol --dangerously-bypass-approvals-and-sandbox` |
-| Astra(기본 정식 검수·계획 검토) | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
-| Sonnet(구현) | `claude` | `--model sonnet --dangerously-skip-permissions` |
-| Opus(3회 실패 임시 구현) | `claude` | `--model opus --dangerously-skip-permissions` |
-| Gemini | `agy` | `--add-dir "$WT" --model gemini-4-argon-high --dangerously-skip-permissions` |
+| 역할 | Herdr World 프로필(이름·id) | `--kind` | `--` 뒤 인자 |
+|---|---|---|---|
+| 총괄 | Orchestrator(`firstmate`) — claude opus, permission auto | `claude` | (사용자가 World 에서 띄운다) |
+| 대리 총괄(총괄 사용량 소진·부재 시) | Deputy Orchestrator(`orchestrator-copy`) — codex gpt-6-astra | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
+| Sol(구현 주력) | Builder(sol)(`builder-copy-3`) — codex gpt-6.1-sol, effort high | `codex` | `-C "$WT" -m gpt-6.1-sol -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
+| Sonnet(구현자) | Builder(sonnet)(`builder-copy-2`) — claude sonnet, bypassPermissions | `claude` | `--model sonnet --dangerously-skip-permissions` |
+| Opus(3회 실패 임시 구현) | Builder(opus)(`builder-astra-copy`) — claude opus, bypassPermissions | `claude` | `--model opus --dangerously-skip-permissions` |
+| Astra(기본 정식 검수·계획 검토) | Reviewer(astra)(`reviewer-copy`) — codex gpt-6-astra, code-review 스킬 | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
+| Gemini(조사) | Web Researcher(`new-agent`) — agy | `agy` | `--add-dir "$WT" --model gemini-4-argon-high --dangerously-skip-permissions` |
+
+- **프로필 우선**: 사용자가 Herdr World 에서 프로필로 띄우면 그 프로필의 harness·모델·permission·role 이 적용되고 World Board·Town 에 담당자로 연결된다(세션 연결 수동 작업 불필요). 총괄이 CLI 로 띄울 때는 위 인자로 **같은 프로필의 모델·권한을 재현**하고, 탭 라벨은 프로필 이름 기반(`sol-<작업>`, `reviewer-astra-<작업>` 등)으로 한다. 프로필 permission 이 비어 있는 Codex 프로필(Builder(sol)·Reviewer(astra))은 CLI 인자의 권한 플래그(사용자 승인)를 따른다.
+- 이 프로젝트에서 쓰지 않는 프로필: Builder(opencode)(OpenCode 미사용), Builder(astra)(Astra 는 구현하지 않음), Reviewer(opus 기본 검수자 아님 — Claude 검수가 필요할 때만 총괄 판단). Advisor(fable)·Designer(opus)·QA Engineer(codex gpt-6.1-terra)는 총괄이 필요할 때만 부르며 정식 검수·구현 배정을 대신하지 않는다. Gemini 한도 초과 시 조사 대체 Terra 는 별도 프로필 없이 CLI(`codex -m gpt-5.6-terra`)로 띄운다.
 
 **권한 범위 — 최대 허용(2026-10-31 사용자 지시 「권한은 최대한 허락하는 쪽으로 모두 맞추고」).** 위 플래그로 띄운 작업자는 작업서의 일을 끝내는 데 필요한 명령을 질문 없이 실행한다.
 - 허용: 자기 worktree·작업 브랜치의 파일 쓰기와 커밋(총괄 대리 커밋이 기본이 아니다), 네트워크, 작업 공간 안 패키지·도구 설치, docker·`sudo`, 운영 데이터·로그·컨테이너 상태 읽기, 시험용 일회용 서비스·컨테이너 기동과 정리, 작업서가 지정한 운영 단계(출고·재적재·스냅샷·기기 시험 등)의 실행.

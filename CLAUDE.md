@@ -16,7 +16,7 @@ Gemini는 `gemini-4-argon-high`로 고정한다(2026-10-31 사용자 지시, 이
 
 ## 호출·작업 공간
 
-외부 에이전트 호출의 기본은 **herdr 탭의 대화형 세션**이다(`docs/agent-dispatch-runbook.md` §0, 2026-10-26·10-31 사용자 지시). Sol·Astra(codex), Sonnet·Opus 작업자(claude), Gemini(agy)를 런북 §0 의 권한 플래그(사용자 승인)로 띄우고, 결과 파일·diff 로 완료를 판정한다. 아래 Codex companion 직접 호출과 `scripts/codex_direct.py`는 herdr 를 쓸 수 없을 때의 대체 경로다. `Agent(codex:codex-rescue)` 포워더는 이 프로젝트 기본 경로가 아니다. 호출 전 실제 설치본 `agents/codex-rescue.md`를 참조해 옵션 의미를 확인하되, 이 프로젝트의 명시적 모델·쓰기·worktree·신규/재개 선택을 일반 기본값으로 지우지 않는다.
+외부 에이전트 호출의 기본은 **herdr 탭의 대화형 세션**이다(`docs/agent-dispatch-runbook.md` §0, 2026-10-26·10-31 사용자 지시). 담당자는 **Herdr World 프로필**과 맞춘다: 총괄 Orchestrator, 대리 총괄 Deputy Orchestrator, Sol=Builder(sol), Sonnet=Builder(sonnet), Opus 임시 구현=Builder(opus), Astra 검수=Reviewer(astra), Gemini=Web Researcher(표·인자는 런북 §0). Sol·Astra(codex), Sonnet·Opus 작업자(claude), Gemini(agy)를 런북 §0 의 권한 플래그(사용자 승인)로 띄우고, 결과 파일·diff 로 완료를 판정한다. 아래 Codex companion 직접 호출과 `scripts/codex_direct.py`는 herdr 를 쓸 수 없을 때의 대체 경로다. `Agent(codex:codex-rescue)` 포워더는 이 프로젝트 기본 경로가 아니다. 호출 전 실제 설치본 `agents/codex-rescue.md`를 참조해 옵션 의미를 확인하되, 이 프로젝트의 명시적 모델·쓰기·worktree·신규/재개 선택을 일반 기본값으로 지우지 않는다.
 
 첫 호출·버전/환경 변경·복구 시 `docs/agent-dispatch-runbook.md`를 읽는다. 대체 경로를 쓸 때는 `scripts/codex_direct.py`를 사용한다. 같은 실행 계약을 매번 장문으로 재독하지 않는다. 실행기는 매 발주 설치본 해시와 필수 옵션·역할 매핑을 확인한다. 작업·검수는 각자의 worktree에서 발주·조회하며 주 저장소 cwd로 강제 복귀하지 않는다. 실제 잡과 Codex 세션의 모델·cwd·sandbox가 맞지 않거나 검증 불가능하면 해당 잡만 취소·보류하고 결과를 기다리지 않는다.
 

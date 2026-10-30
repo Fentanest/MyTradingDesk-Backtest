@@ -6,11 +6,12 @@
 
 | 역할 | 모델 |
 |---|---|
-| **기본 정식 검수**(Sol·Sonnet·Opus 구현분 모두, 2026-10-31 사용자 지시)·계획 기술 검토·중요 반박 | `gpt-6-astra` |
-| **구현 주력**: 배정된 구현·수정·국소 검사·작업 브랜치 보존용 커밋(2026-10-31 사용자 지시) | `gpt-6.1-sol` |
-| 구현자: Claude 가 배정한 구현(병렬·독립 작업 등)·국소 검사·보존용 커밋 | Sonnet(Claude 작업자, `--model sonnet`) |
-| 같은 세부 작업 구현이 3회 이상 실패했을 때만 그 작업의 임시 구현 | Opus 5.5(Claude 작업자) |
+| **기본 정식 검수**(Sol·Sonnet·Opus 구현분 모두, 2026-10-31 사용자 지시)·계획 기술 검토·중요 반박 | `gpt-6-astra` — World 프로필 Reviewer(astra) |
+| **구현 주력**: 배정된 구현·수정·국소 검사·작업 브랜치 보존용 커밋(2026-10-31 사용자 지시) | `gpt-6.1-sol` — World 프로필 Builder(sol) |
+| 구현자: Claude 가 배정한 구현(병렬·독립 작업 등)·국소 검사·보존용 커밋 | Sonnet(Claude 작업자) — World 프로필 Builder(sonnet) |
+| 같은 세부 작업 구현이 3회 이상 실패했을 때만 그 작업의 임시 구현 | Opus 5.5(Claude 작업자) — World 프로필 Builder(opus) |
 | 통합·원격 반영·배포 | 작업 묶음에서 지정한 Sol 한 명 |
+| 총괄 부재 시 대리 총괄 | Deputy Orchestrator — `gpt-6-astra`(Codex) |
 | Gemini 실제 한도 초과 시 조사만 대체 | `gpt-5.6-terra` |
 
 구현 담당은 세부 작업마다 Claude 가 배정 판정한다(PROJECT_RULES.md 「구현 배정과 Jev 배정 기록」). 작업지시서에 적힌 배정만 수행한다. 정식 검수는 기본 Astra 가 하며(2026-10-31 사용자 지시) 구현자는 자기 구현분을 검수하지 않는다.
