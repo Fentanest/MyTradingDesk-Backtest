@@ -120,9 +120,9 @@
       "fallback_after_3_failures": "claude-opus-5-5 (herdr Claude worker)"
     },
     "review_of": {
-      "standard": "claude-opus-5-5 (Astra 대행 가능)",
-      "moderate": "claude-opus-5-5 (Astra 대행 가능)",
-      "hard": "claude-opus-5-5 (Astra 대행 가능)",
+      "standard": "gpt-6-astra",
+      "moderate": "gpt-6-astra",
+      "hard": "gpt-6-astra",
       "fallback_after_3_failures": "gpt-6-astra"
     },
     "jev_shadow_record": {

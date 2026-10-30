@@ -11,18 +11,15 @@
 | 역할 | `--kind` | `--` 뒤 인자 |
 |---|---|---|
 | Sol(구현 주력) | `codex` | `-C "$WT" -m gpt-6.1-sol --dangerously-bypass-approvals-and-sandbox` |
-| Astra(계획 검토·정식 검수) | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
+| Astra(기본 정식 검수·계획 검토) | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
 | Sonnet(구현) | `claude` | `--model sonnet --dangerously-skip-permissions` |
-| Opus(3회 실패 임시 구현·정식 검수) | `claude` | `--model opus --dangerously-skip-permissions` |
+| Opus(3회 실패 임시 구현) | `claude` | `--model opus --dangerously-skip-permissions` |
 | Gemini | `agy` | `--add-dir "$WT" --model gemini-4-argon-high --dangerously-skip-permissions` |
 
-**권한 범위 — 열린 쪽(2026-10-31 사용자 지시 「권한 플래그는 좀 더 열어주는 쪽으로」).** 위 플래그로 띄운 작업자는 작업서 범위 안에서 다음을 질문 없이 한다.
-- 자기 작업 worktree·작업 브랜치의 파일 쓰기와 **보존용 커밋**(샌드박스가 없으므로 git index 쓰기 가능 — 총괄 대리 커밋이 기본이 아니다). 통합 대상 브랜치 반영·원격 push 는 하지 않는다.
-- 네트워크(패키지·공식 문서·로컬 서비스 읽기 API), 운영 데이터 **읽기**, 컨테이너 상태·로그 읽기.
-- 작업서가 출고·운영 단계(배포, 재적재, 스냅샷, 시험용 일회용 컨테이너 등)로 지정한 경우의 docker·`sudo` 명령. 그 단계 밖에서 운영 서비스·운영 데이터를 바꾸지 않는다.
-- 유지하는 금지: 비밀값·토큰 열람/출력/전송, 실주문·주문 API, 승인 없는 출고·push, 다른 작업의 worktree 쓰기, 전역 설정(`~/.claude`, `~/.codex`, 셸 rc 등) 변경, 사용자가 쓰는 공용 서비스(adb 서버·Redis 운영 포트 등) 재시작.
-- 지킨 여부는 작업서의 사후 검사(`git status --short`, `find <경로> -newer <marker>`, 출고 기록)로 확인한다.
-- 총괄 Claude가 Claude Code 자동 모드 분류기에 막히면(「Create Unsafe Agents」 등) 우회하지 말고 사용자에게 알린다. 상시 허용은 사용자가 `~/.claude/settings.json`에 둔다: `permissions.allow`의 `Bash(herdr *)`와 `autoMode.allow`의 herdr 협업 위임 문구.
+**권한 범위 — 최대 허용(2026-10-31 사용자 지시 「권한은 최대한 허락하는 쪽으로 모두 맞추고」).** 위 플래그로 띄운 작업자는 작업서의 일을 끝내는 데 필요한 명령을 질문 없이 실행한다.
+- 허용: 자기 worktree·작업 브랜치의 파일 쓰기와 커밋(총괄 대리 커밋이 기본이 아니다), 네트워크, 작업 공간 안 패키지·도구 설치, docker·`sudo`, 운영 데이터·로그·컨테이너 상태 읽기, 시험용 일회용 서비스·컨테이너 기동과 정리, 작업서가 지정한 운영 단계(출고·재적재·스냅샷·기기 시험 등)의 실행.
+- 남기는 금지(되돌릴 수 없거나 바깥에 영향이 가는 것만): 비밀값·토큰 출력·전송, 실주문·실결제·주문 API, 사용자 승인 없는 원격 push·출고·스토어 업로드, 운영 데이터 삭제·수동 수정(작업서가 지정한 운영 단계 제외), 다른 작업의 worktree 쓰기, 전역 설정(`~/.claude`·`~/.codex`·셸 rc 등) 변경, 여러 에이전트가 함께 쓰는 공용 서비스(adb 서버·운영 Redis 등) 재시작.
+- 지킨 여부는 작업서의 사후 검사(`git status --short`, `find <경로> -newer <marker>`, 운영 기록)로 확인한다.
 
 ### 절차
 
