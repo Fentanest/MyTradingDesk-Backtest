@@ -6,7 +6,7 @@
     "gemini": "gemini-4-argon-high",
     "implementation": "gpt-6.1-sol",
     "review": "gpt-6-astra",
-    "research": "gpt-5.6-terra",
+    "research": "gpt-6.1-terra",
     "implementation_secondary": "claude-sonnet (herdr Claude worker)",
     "implementation_fallback_after_3_failures": "claude-opus-5-5 (herdr Claude worker)"
   },
