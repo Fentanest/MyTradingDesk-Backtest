@@ -91,27 +91,36 @@ func TestMK1Fix1TransientOAuth5xxQuarantinesProd(t *testing.T) {
 	}
 }
 
-// R3: single-key env. Concurrency per (key,TR): with broker latency 300ms,
-// does a second concurrent same-TR request wait for the first to complete?
+// R3: single-key env. Concurrency per (key,TR): the held permit is released at
+// the send boundary, so three same-TR requests must all reach the broker while
+// none of them has been answered. Each broker handler holds its response until
+// all three sends have arrived (event, not wall-clock). A serialized
+// implementation never reaches three arrivals and the bounded wait fails.
 func TestMK1Fix1HeldPermitSerializesSameTR(t *testing.T) {
-	var mu sync.Mutex
-	var starts []time.Time
+	const sends = 3
+	var arrived atomic.Int64
+	allArrived := make(chan struct{})
+	var serialized atomic.Bool
 	e, _ := testEgress(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/oauth2/token" {
 			_, _ = w.Write([]byte(`{"access_token":"tok","expires_in":3600}`))
 			return
 		}
-		mu.Lock()
-		starts = append(starts, time.Now())
-		mu.Unlock()
-		time.Sleep(300 * time.Millisecond)
+		if arrived.Add(1) == sends {
+			close(allArrived)
+		}
+		select {
+		case <-allArrived:
+		case <-time.After(10 * time.Second):
+			serialized.Store(true)
+		}
 		_, _ = w.Write([]byte(`{"rsp_cd":"00000","t8451OutBlock":{}}`))
 	})
 	if _, err := e.token(context.Background(), "prod"); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
-	for i := 0; i < 3; i++ {
+	for i := 0; i < sends; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -122,18 +131,11 @@ func TestMK1Fix1HeldPermitSerializesSameTR(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	mu.Lock()
-	defer mu.Unlock()
-	if len(starts) != 3 {
-		t.Fatalf("business sends=%d", len(starts))
+	if got := arrived.Load(); got != sends {
+		t.Fatalf("business sends=%d", got)
 	}
-	if len(starts) == 3 {
-		gap1 := starts[1].Sub(starts[0])
-		gap2 := starts[2].Sub(starts[1])
-		t.Logf("send gaps with 1ms rate interval and 300ms latency: %v %v", gap1, gap2)
-		if starts[2].Sub(starts[0]) >= 250*time.Millisecond {
-			t.Errorf("same-TR sends waited for broker responses: %v %v", gap1, gap2)
-		}
+	if serialized.Load() {
+		t.Errorf("same-TR sends waited for broker responses: not all %d sends arrived before any response", sends)
 	}
 }
 
