@@ -429,6 +429,11 @@ fn classify(error: &anyhow::Error, scope: bool) -> Outcome {
     if let Some(e) = error.downcast_ref::<Stop>() {
         return e.0;
     }
+    // Only this record/descriptor binding defect crosses the coordinate
+    // evidence boundary. Other WAL, parser and IO failures keep their policy.
+    if error.is::<crate::candle_wal::AuditWalCoordinateMismatch>() {
+        return Outcome::GlobalTrust;
+    }
     if let Some(e) = error.downcast_ref::<StoreError>() {
         return match e.kind {
             ErrorKind::GenerationBusy | ErrorKind::CapacityExceeded => Outcome::Busy,

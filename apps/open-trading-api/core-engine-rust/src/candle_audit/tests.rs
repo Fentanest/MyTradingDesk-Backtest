@@ -497,4 +497,42 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
     assert_eq!(tree_bytes(global.path()), before);
     assert_eq!(owner.recovery_status()["pending_count"], 0);
     assert_eq!(wf2_startup(&owner).readiness()["ready"], false);
+
+    // B-S1: valid frame checksums and terminal tx, but a foreign PREPARE
+    // coordinate. Descriptor/path and all other evidence remain untouched.
+    let (mismatched, bound) = empty_store();
+    let other = "candle-store/us/D/MSFT.csv";
+    commit(&mismatched, &bound, c, &rows(&mismatched, c, DAY)).unwrap();
+    commit(&mismatched, &bound, other, &rows(&mismatched, other, DAY)).unwrap();
+    let journal = wal(&mismatched, c);
+    let mut history = records(&journal);
+    history
+        .iter_mut()
+        .rev()
+        .find(|r| r["kind"] == "PREPARE")
+        .unwrap()["coordinate"] = other.into();
+    write_records(&journal, &history);
+    let before = tree_bytes(mismatched.path());
+    let observed = run(&mismatched, &bound);
+    assert_eq!(observed.outcome, Outcome::GlobalTrust);
+    assert_eq!(observed.recording, Recording::NotRequested);
+    assert!(bound.check_startup_write().is_ok());
+    assert_eq!(tree_bytes(mismatched.path()), before);
+    let recorded = record(&mismatched, &bound, c);
+    assert_eq!(
+        (recorded.outcome, recorded.recording),
+        (Outcome::GlobalTrust, Recording::GlobalHeld)
+    );
+    assert_eq!(recorded.counters.marker_write_ns, 0);
+    assert_eq!(bound.recovery_status()["pending_count"], 0);
+    assert_eq!(tree_bytes(mismatched.path()), before);
+    let ready = wf2_startup(&bound).readiness();
+    assert_eq!(ready["ready"], false);
+    assert_eq!(ready["failure_scope"], "scope_unresolved");
+    assert_eq!(
+        crate::health_ready_response(serde_json::json!({"status":"ready"}), &wf2_startup(&bound))
+            .status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(bound.try_new_write().is_err());
 }
