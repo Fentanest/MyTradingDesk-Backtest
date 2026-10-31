@@ -746,6 +746,7 @@ pub(super) fn coordinate_status(parent: &Path, id: &str, index: usize, page: Opt
     let mut value = json!({"run_id":id,"artifact_sha256":sha(&bytes),"index":index,
         "coordinate":c.coordinate,"page_count":pages.len(),
         "eligible":c.comparison.eligible,"failure_summary":bounded(json!(c.comparison.reasons),16 * 1024)?,
+        "failure_detail":c.failure_detail,
         "candidate":bounded(json!(c),DETAIL_BYTES)?,"application":application(&run,index)?});
     for (key, path) in [("receipt", run.join(format!("applications/{index}/receipt.json"))),
         ("settlement", run.join(format!("settlement-{index}.json")))] {
@@ -769,7 +770,7 @@ pub(super) fn coordinate_summaries(parent: &Path, id: &str) -> Result<Value> {
     let coordinates: Vec<_> = m.candidates.iter().enumerate().map(|(index, c)| {
         json!({"run_id":id,"artifact_sha256":hash,"index":index,
             "coordinate":c.coordinate,"eligible":c.comparison.eligible,
-            "failure_summary":c.comparison.reasons,
+            "failure_summary":c.comparison.reasons,"failure_detail":c.failure_detail,
             "candidate":{"termination":c.termination,"calls":c.calls,
                 "remaining_calls":c.remaining_calls,"cursor":c.cursor,"pending":c.pending,
                 "last_successful_call":c.last_successful_call.unwrap_or(0)}})

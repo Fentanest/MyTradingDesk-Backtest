@@ -139,7 +139,10 @@ async fn mock(
             let raw_rows: Vec<_> = rows.iter().rev().filter_map(|r| {
                 let date = chrono::DateTime::from_timestamp(r.candle.ts, 0).unwrap().format("%Y%m%d").to_string();
                 if date < q["from"] || date > q["to"] { return None; }
-                Some(json!({"stck_bsop_date":date,"stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"10","bstp_nmix_oprc":"100","bstp_nmix_hgpr":"110","bstp_nmix_lwpr":"90","bstp_nmix_prpr":"105"}))
+                // A row whose candle breaks OHLC order is sent as such so integrity can be exercised.
+                let bad = r.candle.high < r.candle.low;
+                let (hgpr, lwpr) = if bad { ("90", "110") } else { ("110", "90") };
+                Some(json!({"stck_bsop_date":date,"stck_oprc":"100","stck_hgpr":hgpr,"stck_lwpr":lwpr,"stck_clpr":"105","acml_vol":"10","bstp_nmix_oprc":"100","bstp_nmix_hgpr":hgpr,"bstp_nmix_lwpr":lwpr,"bstp_nmix_prpr":"105"}))
             }).take(100).collect();
             let raw = json!({"rt_cd":"0","output2":raw_rows}).to_string();
             let index = family == "domestic-index";
@@ -424,6 +427,25 @@ async fn p5f1_missing_last_confirmed_bucket_is_rejected() {
     assert!(c.comparison.missing_buckets.is_empty());
     assert!(!c.comparison.eligible);
     assert_eq!(c.comparison.reasons, ["last_confirmed_bucket_missing"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn reimport_integrity_failure_records_page_kind_and_date_without_prices() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260901", "20260902");
+    f.original(&spec.coordinates[0], &[row("20260901")]);
+    let mut broken = row("20260902");
+    broken.candle = Candle::new(broken.candle.ts, 100.0, 90.0, 110.0, 105.0, 10.0);
+    let (url, _, server) = mock(&f, vec![row("20260901"), broken], 0).await;
+    let m = collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+    let c = &m.candidates[0];
+    // Existing summary value stays exactly as u10-prep.py compares it.
+    assert_eq!(c.comparison.reasons, ["candidate_integrity_or_proof_failed"]);
+    let detail = c.failure_detail.as_deref().unwrap();
+    assert!(detail.contains("candidate integrity failed"), "{detail}");
+    assert!(detail.contains("page=0") && detail.contains("OhlcOutsideRange") && detail.contains("date=2026-09-02"), "{detail}");
+    assert!(!detail.contains("105") && !detail.contains("110"), "{detail}");
     server.abort();
 }
 

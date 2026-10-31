@@ -127,6 +127,9 @@ pub(crate) struct Candidate {
     pub remaining_calls: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_successful_call: Option<u32>,
+    /// Bounded reason text of the error `finish_coordinate` raised (stage, page, date, kind; no prices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_detail: Option<String>,
     pub termination: String,
     pub comparison: Comparison,
     cursor: Option<Cursor>,
@@ -206,6 +209,7 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
             pending: None,
             pages: vec![],
             last_successful_call: None,
+            failure_detail: None,
         };
         if !supported {
             c.termination = "unsupported_coordinate".into();
@@ -425,7 +429,7 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Ve
     let root = run.to_str().context("non-UTF8 staging path")?;
     let mut rows = BTreeMap::<i64, Row>::new();
     let mut expected_cursor = serde_json::to_value(c.coordinate.cursor()?)?;
-    for pending in &c.pages {
+    for (page_no, pending) in c.pages.iter().enumerate() {
         // A resumed manifest must still refer to the original immutable proof,
         // not silently mint a replacement proof from altered journal metadata.
         let encoded = serde_json::to_vec(&serde_json::to_value(&pending.provider)?)?;
@@ -460,10 +464,17 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Ve
         )?;
         let payload: Value = serde_json::from_slice(&raw)?;
         let candles = kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)?;
-        ensure!(
-            crate::candle_integrity::violations(&candles).is_empty(),
-            "candidate integrity failed"
-        );
+        let violations = crate::candle_integrity::violations(&candles);
+        if let Some(first) = violations.first() {
+            // Page number, kind and date only; never the row's prices.
+            let date = chrono::DateTime::from_timestamp(first.row.ts, 0)
+                .map_or_else(|| first.row.ts.to_string(), |d| d.format("%Y-%m-%d").to_string());
+            anyhow::bail!(
+                "candidate integrity failed: page={page_no} kind={:?} date={date} violations={}",
+                first.kind,
+                violations.len()
+            );
+        }
         let mut provider = pending.provider.clone();
         provider.raw_response = String::from_utf8(raw)?;
         let attributed = crate::candle_provenance::attribute_with_calendar(
@@ -765,7 +776,8 @@ async fn collect_inner(
             }
         }
         let c = &mut manifest.candidates[i];
-        if finish_coordinate(&run, canonical_root, i, c).is_err() {
+        if let Err(e) = finish_coordinate(&run, canonical_root, i, c) {
+            c.failure_detail = Some(format!("{e:#}").chars().take(512).collect());
             c.comparison.eligible = false;
             c.comparison.reasons = vec!["candidate_integrity_or_proof_failed".into()];
         }
