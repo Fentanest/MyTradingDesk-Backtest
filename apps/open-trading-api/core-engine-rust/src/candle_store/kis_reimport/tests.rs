@@ -445,7 +445,36 @@ async fn reimport_integrity_failure_records_page_kind_and_date_without_prices() 
     let detail = c.failure_detail.as_deref().unwrap();
     assert!(detail.contains("candidate integrity failed"), "{detail}");
     assert!(detail.contains("page=0") && detail.contains("OhlcOutsideRange") && detail.contains("date=2026-09-02"), "{detail}");
+    assert!(detail.contains("violations=1") && detail.chars().count() <= 512, "{detail}");
     assert!(!detail.contains("105") && !detail.contains("110"), "{detail}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn reimport_immutable_collision_records_kind_without_local_paths() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260901", "20260902");
+    f.original(&spec.coordinates[0], &[row("20260901")]);
+    let (url, _, server) = mock(&f, vec![row("20260901"), row("20260902")], 0).await;
+    collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+    let run = f.staging.join(&spec.run_id);
+    std::fs::write(run.join("candidates/0.csv"), "synthetic collision").unwrap();
+
+    let failed = collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+    let c = &failed.candidates[0];
+    assert!(!c.comparison.eligible);
+    assert_eq!(c.comparison.reasons, ["candidate_integrity_or_proof_failed"]);
+    let detail = c.failure_detail.as_deref().unwrap();
+    assert_eq!(detail, "candidate seal failed: immutable evidence collision");
+    assert!(!detail.contains(f.root.to_str().unwrap()) && !detail.contains('/'), "{detail}");
+    assert!(detail.chars().count() <= 512);
+
+    let persisted: Manifest = serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(persisted.candidates[0].failure_detail.as_deref(), Some(detail));
+    let response = operator::coordinate_status(&f.staging, &spec.run_id, 0, None).unwrap();
+    let summaries = operator::coordinate_summaries(&f.staging, &spec.run_id).unwrap();
+    assert_eq!(response["failure_detail"], json!(detail));
+    assert_eq!(summaries["coordinates"][0]["failure_detail"], json!(detail));
     server.abort();
 }
 
