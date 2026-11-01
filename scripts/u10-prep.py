@@ -107,6 +107,14 @@ def plan(document, trial=False):
         calls += cost
     batches.append(dict(coordinates=batch, estimated_calls=calls))
     result = dict(family=family, batches=batches, trial=trial)
+    if family == "reimport" and "row_exception_approval" in document:
+        expected = document["row_exception_approval"]
+        if (not isinstance(expected, dict) or set(expected) != {"approval_file_sha256", "entry_count"}
+                or not isinstance(expected["approval_file_sha256"], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", expected["approval_file_sha256"])
+                or type(expected["entry_count"]) is not int or expected["entry_count"] < 0):
+            raise Stop("invalid expected row exception approval")
+        result["row_exception_approval"] = dict(expected)
     if required_ranges:
         result["required_ranges"] = required_ranges
     return result
@@ -262,13 +270,18 @@ class Runner:
         self.path, self.gateway, self.guard = Path(path), gateway, guard
         self.poll, self.timeout, self.action_interval = poll, timeout, action_interval
         digest = hashlib.sha256(encoded(planned).encode()).hexdigest()
-        self.state = json.loads(self.path.read_text()) if self.path.exists() else dict(
+        existing = self.path.exists()
+        self.state = json.loads(self.path.read_text()) if existing else dict(
             plan_sha256=digest, bundle_id="u10-" + uuid.uuid4().hex, batches=json.loads(json.dumps(planned["batches"])), events=[], pending=None)
         if self.state["plan_sha256"] != digest:
             raise Stop("fixed plan changed; use original state and input")
         if "required_ranges" in planned:
             self.state["required_ranges"] = planned["required_ranges"]
         self.family = planned["family"]
+        if existing and self.state.get("row_exception_approval") != planned.get("row_exception_approval"):
+            raise Stop("fixed row exception approval state changed")
+        if not existing and "row_exception_approval" in planned:
+            self.state["row_exception_approval"] = dict(planned["row_exception_approval"])
         self.persist()
 
     def persist(self):
@@ -308,10 +321,75 @@ class Runner:
         self.event("collectors_" + action, status=response)
         return response
 
+    def check_run_approval(self, value):
+        if self.family != "reimport":
+            return
+        if not isinstance(value, dict):
+            raise Stop("invalid run approval response")
+        expected = self.state.get("row_exception_approval")
+        wanted = expected["approval_file_sha256"] if expected and expected["entry_count"] else None
+        if ((expected and "approval_file_sha256" not in value)
+                or value.get("approval_file_sha256") != wanted):
+            raise Stop("run approval snapshot mismatch")
+
+    def check_current_approval(self):
+        expected = self.state.get("row_exception_approval")
+        if not expected:
+            raise Stop("new reimport requires expected row exception approval SHA/count")
+        status = self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/status",
+                                      deadline=time.monotonic() + self.timeout, guard=self.guard)
+        if (not isinstance(status, dict)
+                or status.get("current_approval_file_sha256") != expected["approval_file_sha256"]
+                or type(status.get("current_approval_entry_count")) is not int
+                or status["current_approval_entry_count"] != expected["entry_count"]
+                or not isinstance(status.get("runs"), list)
+                or any(not isinstance(v, dict) for v in status["runs"])):
+            raise Stop("current row exception approval SHA/count mismatch")
+
     def get(self, batch, deadline=None, guard=None):
-        return self.gateway.request("GET", "/api/system/ops/candle-ingestion/" + self.family + "/" + batch["run_id"],
+        value = self.gateway.request("GET", "/api/system/ops/candle-ingestion/" + self.family + "/" + batch["run_id"],
                                     deadline=time.monotonic() + self.timeout if deadline is None else deadline,
                                     guard=guard if guard is not None else lambda: self.guard(waiting=True))
+        self.check_run_approval(value)
+        return value
+
+    def exception_records(self, batch, artifact, details):
+        records = []
+        for j, detail in enumerate(details):
+            self.check_run_approval(detail)
+            if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
+                    or detail.get("coordinate") != batch["coordinates"][j]
+                    or detail.get("artifact_sha256") != artifact):
+                raise Stop("row exception coordinate artifact mismatch")
+            if self.state.get("row_exception_approval") and "row_exceptions_applied" not in detail:
+                raise Stop("missing row exception details")
+            rows = detail.get("row_exceptions_applied", [])
+            if not isinstance(rows, list):
+                raise Stop("invalid row exception details")
+            seen = set()
+            for row in rows:
+                if (not isinstance(row, dict)
+                        or not isinstance(row.get("date"), str) or not re.fullmatch(r"[0-9]{8}", row["date"]) or row["date"] in seen
+                        or row.get("violation_kind") not in ("ohlc_outside_range", "nonpositive_price")
+                        or not isinstance(row.get("raw_row_sha256"), str)
+                        or not re.fullmatch(r"[a-f0-9]{64}", row["raw_row_sha256"])
+                        or not isinstance(row.get("approval_ref"), str) or not row["approval_ref"].strip()
+                        or not isinstance(row.get("page_evidence"), list) or not row["page_evidence"]
+                        or not detail.get("approval_file_sha256")):
+                    raise Stop("invalid row exception details")
+                seen.add(row["date"])
+                for page in row["page_evidence"]:
+                    if (not isinstance(page, dict) or type(page.get("page_index")) is not int or page["page_index"] < 0
+                            or not isinstance(page.get("raw_response_ref"), str)
+                            or any(not isinstance(page.get(k), str) or not re.fullmatch(r"[a-f0-9]{64}", page[k])
+                                   for k in ("response_sha256", "provider_document_id"))
+                            or page["raw_response_ref"] != "candle-ingestion/provider-raw/" + page["response_sha256"] + ".json"):
+                        raise Stop("invalid row exception page evidence")
+            if rows:
+                records.append(dict(index=j, coordinate=detail["coordinate"], run_id=batch["run_id"],
+                                    artifact_sha256=artifact, approval_file_sha256=detail["approval_file_sha256"],
+                                    row_exceptions_applied=rows))
+        return records
 
     def resume(self):
         # Resolve an interrupted drain delivery before opening the latch. Run
@@ -321,6 +399,11 @@ class Runner:
         return self.collector("resume")
 
     def action(self, i, action, intent):
+        if self.family == "reimport" and action == "inspect" and not intent.get("run_id"):
+            if not self.state.get("row_exception_approval"):
+                raise Stop("new reimport requires expected row exception approval SHA/count; preserve legacy pending inspect for GET diagnosis")
+            if not self.state.get("pending"):
+                self.check_current_approval()
         self.guard()
         if action in ("inspect", "apply") and not self.state.get("pending"):
             self.drained()
@@ -475,6 +558,7 @@ class Runner:
                 deadline = time.monotonic() + self.timeout
                 snapshot = self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"] + "?coordinates=true",
                                                 deadline=deadline, guard=lambda: self.guard(waiting=True))
+                self.check_run_approval(snapshot)
                 details = snapshot.get("coordinates", [])
                 if (snapshot.get("run_id") != batch["run_id"]
                         or snapshot.get("artifact_sha256") != status.get("artifact_sha256")
@@ -482,6 +566,7 @@ class Runner:
                     raise Stop("coordinate snapshot binding mismatch")
                 if any(d.get("candidate", {}).get("termination") not in ("range_complete", "runtime_window_elapsed", "page_fetch_failed") for d in details):
                     raise Stop("ineligible/unsupported/cap/no-progress/provider contract failure")
+                records = self.exception_records(batch, status["artifact_sha256"], details)
                 self.page_fetch_failures(batch, status, details)
                 excluded = []
                 for j, detail in enumerate(details):
@@ -495,6 +580,7 @@ class Runner:
                         excluded.append(dict(index=j, coordinate=detail["coordinate"],
                                              reason=detail["failure_summary"][0], run_id=batch["run_id"],
                                              artifact_sha256=detail["artifact_sha256"]))
+                batch["row_exceptions"] = records
                 batch["excluded_provider_integrity"] = excluded
                 self.persist()
                 if all(d.get("candidate", {}).get("termination") == "range_complete" for d in details):
@@ -514,7 +600,13 @@ class Runner:
             self.verify_settlement(batch, self.wait(batch, "application"))
         self.state["summary"] = dict(
             applied_count=sum(b.get("applied_count", 0) for b in self.state["batches"]),
-            incomplete_count=sum(len(b.get("excluded_provider_integrity", [])) for b in self.state["batches"]))
+            incomplete_count=sum(len(b.get("excluded_provider_integrity", [])) for b in self.state["batches"]),
+            row_exception_candidates=[r for b in self.state["batches"] for r in b.get("row_exceptions", [])],
+            row_exception_applied=[r for b in self.state["batches"] if b.get("processed") for r in b.get("row_exceptions", [])
+                                  if r["index"] not in {e["index"] for e in b.get("excluded_provider_integrity", [])}])
+        if not self.state["summary"]["row_exception_candidates"]:
+            self.state["summary"].pop("row_exception_candidates")
+            self.state["summary"].pop("row_exception_applied")
         self.persist()
 
     def page_fetch_failures(self, batch, status, details):
@@ -560,6 +652,7 @@ class Runner:
             raise Stop("page_fetch_failed consecutive/unresolved limit reached")
 
     def verify_settlement(self, batch, status, record=True):
+        self.check_run_approval(status)
         count = len(batch["coordinates"])
         excluded = batch.get("excluded_provider_integrity", []) if self.family == "reimport" else []
         applied_count = count - len(excluded)
@@ -578,6 +671,25 @@ class Runner:
                 or status.get("artifact_sha256") != artifact
                 or any(e["artifact_sha256"] != artifact or e["run_id"] != batch["run_id"] for e in excluded)):
             raise Stop("settlement artifact mismatch")
+        for saved in batch.get("row_exceptions", []):
+            j = saved["index"]
+            if j in {e["index"] for e in excluded}:
+                continue
+            detail = self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/" + batch["run_id"]
+                                          + "?coordinate_index=" + str(j))
+            self.check_run_approval(detail)
+            receipt, settlement = detail.get("receipt") or {}, detail.get("settlement") or {}
+            if (detail.get("run_id") != batch["run_id"] or detail.get("index") != j
+                    or detail.get("artifact_sha256") != artifact or detail.get("coordinate") != saved["coordinate"]
+                    or detail.get("row_exceptions_applied") != saved["row_exceptions_applied"]
+                    or receipt.get("manifest_sha256") != artifact or receipt.get("run_id") != batch["run_id"]
+                    or receipt.get("coordinate") != saved["coordinate"] or receipt.get("projection") != "applied"
+                    or receipt.get("error") or settlement.get("error")
+                    or settlement.get("manifest_sha256") != artifact
+                    or settlement.get("result") not in ("settled", "unchanged_revision_or_already_settled")):
+                raise Stop("row exception receipt/settlement mismatch")
+            if record:
+                saved.update(receipt_manifest_sha256=receipt["manifest_sha256"], settlement_result=settlement["result"])
         if not record:
             return
         batch.update(settled=not excluded, processed=True, applied_count=status.get("applied_count", 0),
