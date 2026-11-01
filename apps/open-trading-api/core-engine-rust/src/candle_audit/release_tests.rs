@@ -533,12 +533,18 @@ fn boot_audit_r3_capability_and_marker_swap() {
     let case = Case::new(false);
     case.restore();
     let h = owner(&case.data);
+    // Isolate the marker gate from the earlier maintenance-pause gate.
+    let pause = case.data.path().join("candle-ingestion/collectors-paused.json");
+    let pause_bytes = fs::read(&pause).unwrap();
+    fs::remove_file(&pause).unwrap();
     let before = tree_bytes(case.data.path());
     assert_eq!(
         audit::inspect(&h, &case.c, Arc::new(AtomicBool::new(false))).outcome,
         audit::Outcome::Nonterminal
     );
     assert_eq!(tree_bytes(case.data.path()), before);
+    fs::write(&pause, pause_bytes).unwrap();
+    let before = tree_bytes(case.data.path());
     drop(h);
     case.cli("marker-swap", &["--apply"], 12, "replace-marker");
     assert_eq!(tree_bytes(case.data.path()), before);

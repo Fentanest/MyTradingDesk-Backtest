@@ -433,6 +433,7 @@ def test_m2_startup_classifier_rejects_mutation_and_missing_admission():
 # M1's two matching files below are frozen historical measurement code, not
 # production consumers. Other M1 files are not exempted by a directory wildcard.
 M2_RAW_ACCESS_OWNERS = {
+    "apps/open-trading-api/core-engine-rust/src/candle_audit/release_tests.rs": "BT-AUDIT-R cfg(test) isolated recover_startup post-release consumer fixture (Codx)",
     "apps/open-trading-api/core-engine-rust/src/candle_audit/tests.rs": "BT-BOOT-AUDIT-B cfg(test) durable marker/restart consumer fixture (Codx)",
     "apps/open-trading-api/core-engine-rust/src/candle_store/period_reset_tests.rs": "U28-D isolated reset/WAL restart fixtures (Codx)",
     "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/cal0h_periods.rs": "U28-D first KIS page WAL commit and full-floor restart fixture (Codx)",
@@ -493,7 +494,7 @@ def _m2_repo_sources():
 
 def test_m2_repo_wide_raw_access_has_exact_owners():
     # Exact synthetic owners include INC-WAL-1 and MK-2; no directory exemption.
-    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 30
+    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 31
 
 
 def test_m2_repo_scanner_rejects_zero_and_new_unowned_consumer():
