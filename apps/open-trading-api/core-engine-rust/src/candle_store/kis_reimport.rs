@@ -4,6 +4,7 @@
 //! Replace; F3 owns operator admission and the confirmed target decision.
 //! No scheduler, HTTP route or state settlement lives here.
 pub(crate) mod operator;
+mod row_exceptions;
 
 use super::{kis_market_code, kis_pages, update_bucket_id, UpdateTask};
 use crate::candle_csv::{sha, Row};
@@ -72,6 +73,8 @@ pub(crate) struct RunSpec {
     /// Fixed source revision/build identity supplied by the internal caller.
     pub code_version: String,
     pub coordinates: Vec<Coordinate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_exception_approval: Option<row_exceptions::ApprovalSnapshot>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -130,6 +133,8 @@ pub(crate) struct Candidate {
     /// Bounded safe stage/kind metadata (page/date for integrity; no paths or prices).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_exceptions_applied: Vec<row_exceptions::Applied>,
     pub termination: String,
     pub comparison: Comparison,
     cursor: Option<Cursor>,
@@ -210,6 +215,7 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
             pages: vec![],
             last_successful_call: None,
             failure_detail: None,
+            row_exceptions_applied: vec![],
         };
         if !supported {
             c.termination = "unsupported_coordinate".into();
@@ -425,7 +431,9 @@ fn compare(
     Ok(result)
 }
 
-fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Vec<Row>> {
+fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSpec) -> Result<(Vec<Row>, Vec<row_exceptions::Applied>)> {
+    let mut exceptions = row_exceptions::Replay::new(row_exceptions::pinned(spec)
+        .context("row exception approval validation failed")?, &c.coordinate);
     let root = run.to_str().context("non-UTF8 staging path")?;
     let mut rows = BTreeMap::<i64, Row>::new();
     // Every fallible boundary supplies a safe outer message. collect persists
@@ -477,6 +485,9 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Ve
         let payload: Value = serde_json::from_slice(&raw).context("page response JSON parsing failed")?;
         let candles = kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)
             .context("page row parsing failed")?;
+        let candles = if exceptions.active() {
+            exceptions.filter(&raw, candles, pending, page_no).context("row exception matching failed")?
+        } else { candles };
         let violations = crate::candle_integrity::violations(&candles);
         if let Some(first) = violations.first() {
             // Page number, kind and date only; never the row's prices.
@@ -514,10 +525,12 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Ve
     let rows: Vec<_> = rows.into_values().collect();
     crate::candle_provenance::verify(root, &c.coordinate.path(), &rows)
         .context("candidate row proof verification failed")?;
-    Ok(rows)
+    let applied = exceptions.finish(c.cursor.as_ref().is_some_and(|c| c.termination == Some(Termination::RangeComplete)))
+        .context("row exception completion failed")?;
+    Ok((rows, applied))
 }
 
-fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Candidate) -> Result<()> {
+fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Candidate, spec: &RunSpec) -> Result<()> {
     let original = (|| -> Result<Vec<Row>> {
         let rows = parse_csv(&read_fixed(
             run,
@@ -539,7 +552,8 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
             return Ok(());
         }
     };
-    let rows = candidate_rows(run, canonical_root, c)?;
+    let (rows, applied) = candidate_rows(run, canonical_root, c, spec)?;
+    c.row_exceptions_applied = applied;
     let complete = c
         .cursor
         .as_ref()
@@ -646,6 +660,7 @@ async fn collect_inner(
         !spec.code_version.is_empty() && !spec.coordinates.is_empty(),
         "missing fixed run inputs"
     );
+    row_exceptions::pinned(spec)?;
     let parent = staging_parent.canonicalize()?;
     let canonical = canonical_root.canonicalize()?;
     ensure!(
@@ -802,7 +817,8 @@ async fn collect_inner(
             }
         }
         let c = &mut manifest.candidates[i];
-        if let Err(e) = finish_coordinate(&run, canonical_root, i, c) {
+        c.row_exceptions_applied.clear();
+        if let Err(e) = finish_coordinate(&run, canonical_root, i, c, spec) {
             // finish_coordinate supplies safe outer messages; do not format its error chain.
             c.failure_detail = Some(e.to_string().chars().take(512).collect());
             c.comparison.eligible = false;
@@ -880,6 +896,7 @@ async fn apply_coordinate_inner(
         operator::valid_id(&spec.run_id),
         "invalid run ID"
     );
+    row_exceptions::pinned(spec)?;
     let parent = staging_parent.canonicalize()?;
     let root = canonical_root.canonicalize()?;
     ensure!(
@@ -972,7 +989,8 @@ async fn apply_coordinate_inner(
                 &json!({"request":page.page.request["gateway_request"]}),
             )?;
         }
-        let rows = candidate_rows(&run, canonical_root, c)?;
+        let (rows, applied) = candidate_rows(&run, canonical_root, c, spec)?;
+        ensure!(applied == c.row_exceptions_applied, "row exception replay evidence changed");
         ensure!(
             rows.iter().map(Row::encode).collect::<String>().as_bytes() == fixed,
             "candidate proof image changed"

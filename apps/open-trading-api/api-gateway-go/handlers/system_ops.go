@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -461,7 +462,7 @@ func getReimportCandleIngestion(d *Deps) fiber.Handler {
 	return getMaintenanceCandleIngestion(d, "reimport")
 }
 
-// Only the reimport status GET returns a list. Keep the object-only mutation,
+// Only the reimport status GET carries current approval metadata and runs. Keep mutation,
 // replay, run-detail and period-reset paths on callCoordinateRetryRust.
 func getReimportStatusRust(parent context.Context, target string) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
@@ -483,11 +484,18 @@ func getReimportStatusRust(parent context.Context, target string) (int, []byte, 
 		return 0, nil, errors.New("reimport status response too large")
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
-		var runs []map[string]any
-		if json.Unmarshal(payload, &runs) != nil || runs == nil {
-			return 0, nil, errors.New("invalid reimport status list")
+		var envelope struct {
+			SHA   string           `json:"current_approval_file_sha256"`
+			Count *int64           `json:"current_approval_entry_count"`
+			Runs  []map[string]any `json:"runs"`
 		}
-		for _, run := range runs {
+		if json.Unmarshal(payload, &envelope) != nil || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(envelope.SHA) || envelope.Count == nil || envelope.Runs == nil {
+			return 0, nil, errors.New("invalid reimport status metadata")
+		}
+		if *envelope.Count < 0 {
+			return 0, nil, errors.New("invalid reimport approval count")
+		}
+		for _, run := range envelope.Runs {
 			if run == nil {
 				return 0, nil, errors.New("invalid reimport status entry")
 			}
