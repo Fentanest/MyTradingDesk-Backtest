@@ -363,3 +363,17 @@ pub(crate) fn retirement_maintenance(root: &str, market: crate::collection_targe
 pub(crate) fn cancel_retirement_request(root: &str) {
     ACTIVE.lock().unwrap().entry(root_key(root)).or_default().retirement_pending=false;
 }
+
+// Caller supplies the owner's already-canonical root. No disk/content read,
+// queueing, or writer admission mutation occurs in an audit fence.
+pub(crate) fn audit_allowed(root: &str) -> bool {
+    ACTIVE.try_lock().is_ok_and(|all| all.get(root).is_none_or(|a| !a.maintenance && !a.retirement_pending))
+}
+
+pub(crate) fn audit_writer(root: &str) -> Result<Writer> {
+    let mut all = ACTIVE.try_lock().map_err(|_| anyhow::anyhow!("audit admission busy"))?;
+    let active = all.entry(root.to_owned()).or_default();
+    anyhow::ensure!(!active.maintenance && !active.retirement_pending, "audit maintenance busy");
+    active.writers += 1;
+    Ok(Writer { root: root.to_owned(), collector: false })
+}

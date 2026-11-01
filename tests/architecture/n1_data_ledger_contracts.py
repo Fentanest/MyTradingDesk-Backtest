@@ -108,6 +108,8 @@ M2_GUARDED = {
     "series_ledger_store/writer.rs": {"with_projection_input": "prepare_existing("},
     # Explicit read-only dependencies, not additional mutation owners.
     "candle_wal/startup.rs": {},
+    "candle_audit.rs": {},
+    "candle_audit/quarantine.rs": {},
     "candle_wal/frames.rs": {},
     "data_integrity_ledger.rs": {
         "apply_wal_image": "SERIES_WRITE_LOCK",
@@ -187,6 +189,22 @@ def _m2_check_new_wal_redo(sources):
     assert "match recover_new_coordinate(root, &c, permit, &path) {" in recovery
     assert "context==RecoveryContext::Startup&&startup::settled(root,&c,permit,&path)?" in compact(recovery)
     assert recovery.index("validate_recovery_scope(") < recovery.index("lock.try_lock()") < recovery.index("startup::settled(") < recovery.index("recover_new_coordinate(")
+    _m2_read_only(sources["candle_audit.rs"])
+    audit = sources["candle_audit.rs"]
+    assert "None," in _m2_function(audit, "inspect")
+    assert "Some(context)" in _m2_function(audit, "inspect_and_record")
+    assert "_csv: tokio::sync::OwnedMutexGuard<()>" in audit
+    assert "lease: &'a AuditLease" in audit
+    publisher = sources["candle_audit/quarantine.rs"]
+    assert "impl AuditFenceGuard<'_>" in publisher
+    publication = _m2_function(publisher, "record")
+    assert "self," in publication
+    assert publication.index("checked(") < publication.index(".atomic_write(")
+    assert "AtomicMode::CreateOnly" in publication
+    assert publication.index(".atomic_write(") < publication.index('Some("audit_evidence_conflict")')
+    assert 'Some("audit_marker_durability_unknown")' in publication
+    assert "block_startup_writes(" in publication
+
     classification = sources["candle_wal/startup.rs"]
     _m2_read_only(classification)
     settled = _m2_function(classification, "settled_inner")
@@ -196,7 +214,9 @@ def _m2_check_new_wal_redo(sources):
     assert "transaction(observed, view)" in settled
     transaction = _m2_function(classification, "transaction")
     assert "frames::Frames::open(path, view)" in transaction
-    assert "frames.next()" in transaction and "frames.complete" in transaction
+    assert "decode_transaction(frames)" in transaction
+    transaction_decoder = _m2_function(classification, "decode_transaction")
+    assert "frames.next()" in transaction_decoder and "frames.complete" in transaction_decoder
     frames = sources["candle_wal/frames.rs"].split("\n#[cfg(test)]", 1)[0]
     _m2_read_only(frames)
     assert "reader.read_exact(&mut bytes[HEADER..])?;" in frames
@@ -362,6 +382,20 @@ def test_m2_boundary_scanner_rejects_unguarded_redo():
             _m2_check_boundaries(sources)
 
 
+    audit_sources = {name: (base / name).read_text() for name in M2_GUARDED}
+    audit_sources["candle_audit.rs"] += "\nfn rogue_audit() { set_projection_pending(c, None); }\n"
+    with pytest.raises(AssertionError):
+        _m2_check_boundaries(audit_sources)
+
+    guarded = {name: (base / name).read_text() for name in M2_GUARDED}
+    original = guarded["candle_audit/quarantine.rs"]
+    altered = original.replace("impl AuditFenceGuard<'_>", "impl UnguardedAudit", 1)
+    assert altered != original
+    guarded["candle_audit/quarantine.rs"] = altered
+    with pytest.raises(AssertionError):
+        _m2_check_boundaries(guarded)
+
+
 def test_m2_boundary_scanner_rejects_old_or_unborrowed_recovery_call():
     import pytest
     base = RUST_LEDGER.parent
@@ -399,6 +433,8 @@ def test_m2_startup_classifier_rejects_mutation_and_missing_admission():
 # M1's two matching files below are frozen historical measurement code, not
 # production consumers. Other M1 files are not exempted by a directory wildcard.
 M2_RAW_ACCESS_OWNERS = {
+    "apps/open-trading-api/core-engine-rust/src/candle_audit/release_tests.rs": "BT-AUDIT-R cfg(test) isolated recover_startup post-release consumer fixture (Codx)",
+    "apps/open-trading-api/core-engine-rust/src/candle_audit/tests.rs": "BT-BOOT-AUDIT-B cfg(test) durable marker/restart consumer fixture (Codx)",
     "apps/open-trading-api/core-engine-rust/src/candle_store/period_reset_tests.rs": "U28-D isolated reset/WAL restart fixtures (Codx)",
     "apps/open-trading-api/core-engine-rust/src/candle_store/update_checkpoint_tests/cal0h_periods.rs": "U28-D first KIS page WAL commit and full-floor restart fixture (Codx)",
     "apps/open-trading-api/core-engine-rust/src/ingestion_coordinates_u28a_tests.rs": "U28-A cfg(test) isolated holiday-label legacy/v2 WAL replay and coverage fixture (Codx); retire with fixture",
@@ -458,7 +494,7 @@ def _m2_repo_sources():
 
 def test_m2_repo_wide_raw_access_has_exact_owners():
     # Exact synthetic owners include INC-WAL-1 and MK-2; no directory exemption.
-    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 29
+    assert len(_m2_check_repo_sources(_m2_repo_sources())) == 31
 
 
 def test_m2_repo_scanner_rejects_zero_and_new_unowned_consumer():

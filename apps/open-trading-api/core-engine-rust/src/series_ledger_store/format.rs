@@ -154,6 +154,7 @@ pub(crate) struct ParseBudget {
 }
 impl ParseBudget {
     fn charge<E: de::Error>(&mut self, n: usize) -> std::result::Result<(), E> {
+        crate::candle_audit::parse_charge(n).map_err(E::custom)?;
         self.used = self
             .used
             .checked_add(n)

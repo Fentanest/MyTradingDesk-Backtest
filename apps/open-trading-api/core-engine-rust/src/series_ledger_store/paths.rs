@@ -177,7 +177,7 @@ impl Dir {
         };
         parent.entry_exists(&name)
     }
-    fn parent(&self, path: &str) -> Result<(Self, String)> {
+    pub(crate) fn parent(&self, path: &str) -> Result<(Self, String)> {
         let parts = components(path)?;
         let mut d = self.clone();
         for p in &parts[..parts.len() - 1] {

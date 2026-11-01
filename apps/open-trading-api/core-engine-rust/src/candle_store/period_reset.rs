@@ -604,3 +604,12 @@ pub(crate) fn finish_receiving(root: &str, c: &str) -> Result<()> {
 #[cfg(test)]
 #[path = "period_reset_tests.rs"]
 mod tests;
+
+// Pure decode for the audit's already-accounted, stamp-bound observation.
+pub(crate) fn audit_ready(bytes: &[u8], coordinate: &str) -> Result<bool> {
+    let r: Reset = serde_json::from_slice(bytes)?;
+    anyhow::ensure!(r.coordinate == coordinate, "reset coordinate mismatch");
+    validate_receipt_coordinate(&r)?;
+    validate_execution(&r.execution_id)?;
+    Ok(r.stage == Stage::Settled)
+}
