@@ -38,6 +38,7 @@ struct ProofSeed<'a> {
     slots: &'a mut [Slot],
     storage: &'a RefCell<Option<anyhow::Error>>,
     allowance: Rc<authority::ScalarMemory>,
+    evidence: Option<&'a RefCell<authority::Evidence>>,
 }
 impl<'de> DeserializeSeed<'de> for ProofSeed<'_> {
     type Value = ();
@@ -94,6 +95,7 @@ impl<'de> Visitor<'de> for ProofSeed<'_> {
                     root: self.root,
                     storage: self.storage,
                     allowance: self.allowance.clone(),
+                    evidence: self.evidence,
                 })?,
                 "row_content_hashes" => map.next_value_seed(Hashes {
                     slots: &mut *self.slots,
@@ -163,6 +165,7 @@ struct Pages<'a> {
     root: &'a str,
     storage: &'a RefCell<Option<anyhow::Error>>,
     allowance: Rc<authority::ScalarMemory>,
+    evidence: Option<&'a RefCell<authority::Evidence>>,
 }
 impl<'de> DeserializeSeed<'de> for Pages<'_> {
     type Value = ();
@@ -190,16 +193,14 @@ impl<'de> Visitor<'de> for Pages<'_> {
             if self.storage.borrow().is_some() {
                 continue;
             }
-            let hash = match authority::hash_file(
-                &std::path::Path::new(self.root).join(expected),
-                Source::Raw,
-            ) {
-                Ok(hash) => hash,
-                Err(error) => {
-                    *self.storage.borrow_mut() = Some(error);
-                    continue;
-                }
-            };
+            let hash =
+                match authority::hash_observed(self.root, &expected, Source::Raw, self.evidence) {
+                    Ok(hash) => hash,
+                    Err(error) => {
+                        *self.storage.borrow_mut() = Some(error);
+                        continue;
+                    }
+                };
             if hash != page.response_hash {
                 return Err(de::Error::custom("provider raw hash mismatch"));
             }
@@ -244,8 +245,13 @@ pub(crate) fn verify_proof(
     source: &str,
     basis: &str,
     slots: &mut [Slot],
+    evidence: Option<&RefCell<authority::Evidence>>,
 ) -> Result<()> {
-    let mut file = authority::open(&super::path(root, id))?;
+    let path = format!("candle-ingestion/row-proofs/{id}.json");
+    let mut file = authority::observed_open(root, &path, evidence)?;
+    let before = evidence
+        .map(|_| authority::evidence_stamp(&file))
+        .transpose()?;
     // Authenticate the immutable proof before following raw references. Reuse
     // this inode and rehash the parsing pass too; never lend a prior read's hash
     // to bytes observed after an in-place modification.
@@ -273,6 +279,7 @@ pub(crate) fn verify_proof(
             slots,
             storage: &storage,
             allowance: allowance.clone(),
+            evidence,
         }
         .deserialize(&mut decoder)
         .and_then(|()| {
@@ -292,5 +299,18 @@ pub(crate) fn verify_proof(
         slots.iter().all(|s| s.found == 1),
         "row content absent from proof"
     );
+    if let Some(evidence) = evidence {
+        let hash = input.inner.into_inner();
+        evidence.borrow_mut().record(
+            authority::MeasuredFile {
+                kind: "proof".into(),
+                path,
+                sha256: hash.digest(),
+                bytes: hash.bytes,
+            },
+            hash.inner,
+            before.expect("release proof stamp"),
+        )?;
+    }
     Ok(())
 }

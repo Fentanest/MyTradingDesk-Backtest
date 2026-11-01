@@ -22,6 +22,8 @@ pub mod owner;
 pub mod paths;
 #[path = "series_ledger_store/reader.rs"]
 pub mod reader;
+#[path = "series_ledger_store/audit_release.rs"]
+pub(crate) mod audit_release;
 #[path = "series_ledger_store/tool.rs"]
 pub mod tool;
 #[path = "series_ledger_store/writer.rs"]

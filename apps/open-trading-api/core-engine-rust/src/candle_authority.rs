@@ -27,7 +27,9 @@ pub(crate) fn capacity(detail: &str) -> anyhow::Error {
 pub(crate) fn budget(
     root: &str,
 ) -> Result<Option<std::sync::Arc<crate::series_ledger_store::owner::Budget>>> {
-    if let Some(budget) = crate::candle_audit::budget(root) { return Ok(Some(budget)); }
+    if let Some(budget) = crate::candle_audit::budget(root) {
+        return Ok(Some(budget));
+    }
     if !Path::new(root).is_absolute() {
         return Ok(None);
     }
@@ -140,6 +142,7 @@ pub(crate) fn is_not_found(error: &anyhow::Error) -> bool {
 pub(crate) struct HashRead<R> {
     pub inner: R,
     hash: Sha256,
+    pub bytes: u64,
     source: Source,
 }
 impl<R> HashRead<R> {
@@ -147,6 +150,7 @@ impl<R> HashRead<R> {
         Self {
             inner,
             hash: Sha256::new(),
+            bytes: 0,
             source,
         }
     }
@@ -158,6 +162,7 @@ impl<R: Read> Read for HashRead<R> {
     fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
         let n = crate::candle_audit::read(&mut self.inner, b, self.source)?;
         self.hash.update(&b[..n]);
+        self.bytes += n as u64;
         metrics::add(self.source, n);
         metrics::progress(false, "evidence_read");
         Ok(n)
@@ -175,6 +180,7 @@ pub(crate) enum Rows<'a> {
     File {
         file: File,
         expected: String,
+        actual_sha: Option<String>,
         budget: Option<std::sync::Arc<crate::series_ledger_store::owner::Budget>>,
     },
 }
@@ -183,11 +189,23 @@ impl<'a> Rows<'a> {
         Ok(Self::File {
             file: open(path)?,
             expected: expected.into(),
+            actual_sha: None,
             budget: budget(root)?,
         })
     }
     pub(crate) fn from_file(root: &str, file: File, expected: &str) -> Result<Self> {
-        Ok(Self::File { file, expected: expected.into(), budget: budget(root)? })
+        Ok(Self::File {
+            file,
+            expected: expected.into(),
+            actual_sha: None,
+            budget: budget(root)?,
+        })
+    }
+    pub fn actual_sha(&self) -> Option<&str> {
+        match self {
+            Self::File { actual_sha, .. } => actual_sha.as_deref(),
+            Self::Slice(_) => None,
+        }
     }
     pub fn visit(&mut self, mut f: impl FnMut(&Row, usize) -> Result<()>) -> Result<usize> {
         match self {
@@ -200,8 +218,10 @@ impl<'a> Rows<'a> {
             Self::File {
                 file,
                 expected,
+                actual_sha,
                 budget,
             } => {
+                *actual_sha = None;
                 file.seek(SeekFrom::Start(0))?;
                 let mut reader =
                     BufReader::with_capacity(64 * 1024, HashRead::new(file, Source::Csv));
@@ -247,6 +267,7 @@ impl<'a> Rows<'a> {
                     reader.get_ref().digest() == *expected,
                     "canonical CSV hash mismatch"
                 );
+                *actual_sha = Some(reader.get_ref().digest());
                 Ok(count)
             }
         }
@@ -280,6 +301,16 @@ pub(crate) fn verify_checked(
     rows: &mut Rows<'_>,
     expected_ids: Option<&[String]>,
     mut check: impl FnMut(&Row, usize) -> Result<()>,
+) -> Result<usize> {
+    verify_observed(root, coordinate, rows, expected_ids, &mut check, None)
+}
+pub(crate) fn verify_observed(
+    root: &str,
+    coordinate: &str,
+    rows: &mut Rows<'_>,
+    expected_ids: Option<&[String]>,
+    mut check: impl FnMut(&Row, usize) -> Result<()>,
+    evidence: Option<&std::cell::RefCell<Evidence>>,
 ) -> Result<usize> {
     let _measurement = crate::boot_recovery_metrics::Validation::start();
     let _ticket = reserve(root)?;
@@ -317,7 +348,7 @@ pub(crate) fn verify_checked(
         }
         let bytes = row.proof_id.len() + row.source.len() + row.price_basis.len() + 128;
         if slots.len() == BLOCK || group_bytes + bytes > 512 * 1024 {
-            check_block(root, coordinate, &mut slots, &groups)?;
+            check_block(root, coordinate, &mut slots, &groups, evidence)?;
             slots.clear();
             groups.clear();
             group_bytes = 0;
@@ -358,14 +389,20 @@ pub(crate) fn verify_checked(
         });
         Ok(())
     })?;
-    check_block(root, coordinate, &mut slots, &groups)?;
+    check_block(root, coordinate, &mut slots, &groups, evidence)?;
     ensure!(
         visited.as_ref().is_none_or(|v| v.iter().all(|v| *v)),
         "WAL proof absent from CSV"
     );
     Ok(n)
 }
-fn check_block(root: &str, coordinate: &str, slots: &mut [Slot], groups: &[Group]) -> Result<()> {
+fn check_block(
+    root: &str,
+    coordinate: &str,
+    slots: &mut [Slot],
+    groups: &[Group],
+    evidence: Option<&std::cell::RefCell<Evidence>>,
+) -> Result<()> {
     slots.sort_unstable_by_key(|slot| (slot.group, slot.hash));
     for (index, group) in groups.iter().enumerate() {
         let start = slots.partition_point(|s| s.group < index as u32);
@@ -377,6 +414,7 @@ fn check_block(root: &str, coordinate: &str, slots: &mut [Slot], groups: &[Group
             &group.source,
             &group.basis,
             &mut slots[start..end],
+            evidence,
         )?;
     }
     Ok(())
@@ -462,5 +500,135 @@ mod scalar_tests {
         drop(source);
         drop(owner);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// Release-only observations: charges retained paths/FDs before storing them.
+/// The same opened bytes feed the existing decoder/hash; path reopens only
+/// confirm identity at the end, never supply a borrowed digest.
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct MeasuredFile {
+    pub kind: String,
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+struct EvidenceFd {
+    file: File,
+    stamp: EvidenceStamp,
+}
+pub(crate) struct Evidence {
+    dir: crate::series_ledger_store::paths::Dir,
+    uid: u32,
+    memory: crate::series_ledger_store::owner::Ticket,
+    pub files: Vec<MeasuredFile>,
+    fds: Vec<EvidenceFd>,
+}
+pub(crate) type EvidenceStamp = (u64, u64, u64, i64, i64, i64, i64);
+pub(crate) fn evidence_stamp(file: &File) -> Result<EvidenceStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata()?;
+    Ok((
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+impl Evidence {
+    pub fn new(h: &StoreHandle) -> Result<Self> {
+        Ok(Self {
+            dir: h.root.clone(),
+            uid: h.uid,
+            memory: h.transient.reserve(256)?,
+            files: vec![],
+            fds: vec![],
+        })
+    }
+    pub fn open(&self, path: &str) -> Result<File> {
+        Ok(self.dir.regular(path, self.uid, false)?)
+    }
+    pub fn record(
+        &mut self,
+        measured: MeasuredFile,
+        file: File,
+        before: EvidenceStamp,
+    ) -> Result<()> {
+        let after = evidence_stamp(&file)?;
+        ensure!(
+            before == after && measured.bytes == after.2,
+            "release evidence changed while read"
+        );
+        if let Some(i) = self.files.iter().position(|f| f.path == measured.path) {
+            ensure!(
+                self.files[i].sha256 == measured.sha256
+                    && self.files[i].bytes == measured.bytes
+                    && self.fds[i].stamp == after,
+                "release evidence changed between blocks"
+            );
+            return Ok(());
+        }
+        self.memory.grow(
+            measured
+                .path
+                .len()
+                .checked_mul(8)
+                .and_then(|n| n.checked_add(4096))
+                .ok_or_else(|| capacity("release evidence memory"))?,
+        )?;
+        self.files.push(measured);
+        self.fds.push(EvidenceFd { file, stamp: after });
+        Ok(())
+    }
+    pub fn stable(&self) -> Result<()> {
+        for (measured, fd) in self.files.iter().zip(&self.fds) {
+            ensure!(
+                evidence_stamp(&fd.file)? == fd.stamp
+                    && evidence_stamp(&self.open(&measured.path)?)? == fd.stamp,
+                "release evidence identity changed"
+            );
+        }
+        Ok(())
+    }
+}
+pub(crate) fn observed_open(
+    root: &str,
+    path: &str,
+    evidence: Option<&std::cell::RefCell<Evidence>>,
+) -> Result<File> {
+    match evidence {
+        Some(e) => e.borrow().open(path),
+        None => open(&Path::new(root).join(path)),
+    }
+}
+pub(crate) fn hash_observed(
+    root: &str,
+    path: &str,
+    source: Source,
+    evidence: Option<&std::cell::RefCell<Evidence>>,
+) -> Result<String> {
+    if let Some(e) = evidence {
+        let file = e.borrow().open(path)?;
+        let before = evidence_stamp(&file)?;
+        let mut input = HashRead::new(file, source);
+        let mut b = [0; 64 * 1024];
+        while input.read(&mut b)? != 0 {}
+        let digest = input.digest();
+        e.borrow_mut().record(
+            MeasuredFile {
+                kind: "raw".into(),
+                path: path.into(),
+                sha256: digest.clone(),
+                bytes: input.bytes,
+            },
+            input.inner,
+            before,
+        )?;
+        Ok(digest)
+    } else {
+        hash_file(&Path::new(root).join(path), source)
     }
 }

@@ -2480,3 +2480,6 @@ mod boot_fast_startup_tests;
 
 #[path = "../candle_audit/tests.rs"]
 mod audit_tests;
+
+#[path = "../candle_audit/release_tests.rs"]
+mod audit_release_tests;

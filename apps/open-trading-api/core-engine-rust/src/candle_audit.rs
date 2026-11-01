@@ -79,6 +79,8 @@ pub(crate) struct Report {
     pub new_sha: Option<String>,
     pub detail: Option<String>,
     pub counters: Counters,
+    pub rows_verified: Option<usize>,
+    pub canonical_sha256: Option<String>,
 }
 pub(crate) trait Clock {
     fn wall(&self) -> u64;
@@ -477,11 +479,19 @@ fn classify(error: &anyhow::Error, scope: bool) -> Outcome {
     }
 }
 
-fn prepare(h: &Arc<StoreHandle>, coordinate: &str) -> Observation {
+fn prepare(
+    h: &Arc<StoreHandle>,
+    coordinate: &str,
+    release: Option<&crate::series_ledger_store::audit_release::OfflineRelease>,
+    require_canonical: bool,
+) -> Observation {
     let mut o = Observation::new();
     let mut scope = true;
     let result: Result<()> = (|| {
         h.audit_admission()?;
+        if let Some(release) = release {
+            release.check_controls()?;
+        }
         o.pending = h.audit_pending(coordinate)?;
         // Presence gates have no content authority: pause/marker/reset cannot
         // be bypassed by inventing a receipt. Reset decoding is handled below.
@@ -490,7 +500,11 @@ fn prepare(h: &Arc<StoreHandle>, coordinate: &str) -> Observation {
             format!("{coordinate}.recovery-conflict"),
         ] {
             let i = o.observe(&h.root, &path, h)?;
-            if o.files[i].file.is_some() {
+            if release.is_some() {
+                if o.files[i].file.is_none() {
+                    return Err(Stop(Outcome::Nonterminal).into());
+                }
+            } else if o.files[i].file.is_some() {
                 return Err(Stop(Outcome::Nonterminal).into());
             }
         }
@@ -657,7 +671,9 @@ fn prepare(h: &Arc<StoreHandle>, coordinate: &str) -> Observation {
         o.transaction = Some(tx);
         let canonical = o.observe(&h.root, coordinate, h)?;
         o.canonical = Some(canonical);
-        ensure!(o.files[canonical].file.is_some(), "audit missing canonical");
+        if require_canonical {
+            ensure!(o.files[canonical].file.is_some(), "audit missing canonical");
+        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -761,6 +777,8 @@ pub(crate) fn inspect(h: &Arc<StoreHandle>, coordinate: &str, cancel: Arc<Atomic
             start: Instant::now(),
         }),
         None,
+        None,
+        None,
     )
 }
 /// B-only internal operation. No HTTP/CLI/scheduler is wired to it.
@@ -779,35 +797,16 @@ pub(crate) fn inspect_and_record(
             start: Instant::now(),
         }),
         Some(context),
+        None,
+        None,
     )
 }
-fn inspect_clock(
+fn control_scope(
     h: &Arc<StoreHandle>,
-    coordinate: &str,
     cancel: Arc<AtomicBool>,
     clock: Rc<dyn Clock>,
-    record: Option<&RecordContext>,
-) -> Report {
-    let mut report = Report {
-        recording: if record.is_some() {
-            Recording::NoFinding
-        } else {
-            Recording::NotRequested
-        },
-        #[cfg(test)]
-        read_trace: Vec::new(),
-        outcome: Outcome::Unavailable,
-        coordinate: coordinate.into(),
-        epoch: None,
-        tx: None,
-        new_sha: None,
-        detail: None,
-        counters: Counters::default(),
-    };
-    if current().is_some() {
-        report.detail = Some("nested audit refused".into());
-        return report;
-    }
+) -> (Rc<RefCell<Control>>, Scope) {
+    assert!(current().is_none(), "nested audit scope");
     let now = clock.wall();
     let cpu = clock.cpu();
     let control = Rc::new(RefCell::new(Control {
@@ -831,12 +830,46 @@ fn inspect_clock(
         parse_steps: 0,
     }));
     CONTROL.with(|c| *c.borrow_mut() = Some(control.clone()));
-    let _scope = Scope;
+    (control, Scope)
+}
+
+fn inspect_clock(
+    h: &Arc<StoreHandle>,
+    coordinate: &str,
+    cancel: Arc<AtomicBool>,
+    clock: Rc<dyn Clock>,
+    record: Option<&RecordContext>,
+    release: Option<&crate::series_ledger_store::audit_release::OfflineRelease>,
+    evidence: Option<&RefCell<authority::Evidence>>,
+) -> Report {
+    let mut report = Report {
+        recording: if record.is_some() {
+            Recording::NoFinding
+        } else {
+            Recording::NotRequested
+        },
+        #[cfg(test)]
+        read_trace: Vec::new(),
+        outcome: Outcome::Unavailable,
+        coordinate: coordinate.into(),
+        epoch: None,
+        tx: None,
+        new_sha: None,
+        detail: None,
+        counters: Counters::default(),
+        rows_verified: None,
+        canonical_sha256: None,
+    };
+    if current().is_some() {
+        report.detail = Some("nested audit refused".into());
+        return report;
+    }
+    let (control, _scope) = control_scope(h, cancel, clock);
     let result: Result<Outcome> = (|| {
         let lease = AuditLease::acquire(h)?;
         reader::resolve(h, coordinate)?;
         let path = PathBuf::from(h.audit_root()).join(coordinate);
-        let begin = prepare(h, coordinate);
+        let begin = prepare(h, coordinate, release, true);
         test_hook(3);
         let first = fence(&lease, &begin, coordinate, &path)?;
         if let Some(outcome) = begin.candidate {
@@ -845,7 +878,7 @@ fn inspect_clock(
                 report.recording = first.hold_global()?;
             } else if let Some(context) = record.filter(|_| outcome == Outcome::Corruption) {
                 drop(first);
-                let end = prepare(h, coordinate);
+                let end = prepare(h, coordinate, release, true);
                 let marker = quarantine::prepare_marker(
                     &end,
                     coordinate,
@@ -887,11 +920,45 @@ fn inspect_clock(
             .as_ref()
             .context("audit canonical fd")?
             .try_clone()?;
+        let canonical_evidence = release
+            .map(|_| -> Result<_> { Ok((file.try_clone()?, authority::evidence_stamp(&file)?)) })
+            .transpose()?;
         let mut rows = Rows::from_file(h.audit_root(), file, &tx.new_sha)?;
-        let content = authority::verify(h.audit_root(), coordinate, &mut rows, Some(&tx.proof_ids));
+        let content = if release.is_some() {
+            authority::verify_observed(
+                h.audit_root(),
+                coordinate,
+                &mut rows,
+                Some(&tx.proof_ids),
+                |_, _| Ok(()),
+                evidence,
+            )
+        } else {
+            authority::verify(h.audit_root(), coordinate, &mut rows, Some(&tx.proof_ids))
+        };
+        if let Ok(n) = &content {
+            report.rows_verified = Some(*n);
+            report.canonical_sha256 = rows.actual_sha().map(str::to_owned);
+            if let (Some(evidence), Some((file, before)), Some(sha)) = (
+                evidence,
+                canonical_evidence,
+                report.canonical_sha256.as_ref(),
+            ) {
+                evidence.borrow_mut().record(
+                    authority::MeasuredFile {
+                        kind: "canonical".into(),
+                        path: coordinate.into(),
+                        sha256: sha.clone(),
+                        bytes: before.2,
+                    },
+                    file,
+                    before,
+                )?;
+            }
+        }
         test_hook(1);
         for attempt in 0..3 {
-            let end = prepare(h, coordinate);
+            let end = prepare(h, coordinate, release, true);
             let outcome = match &content {
                 Ok(_) => Outcome::Verified,
                 Err(e) => classify(e, false),
@@ -1005,7 +1072,7 @@ pub(crate) fn inspect_test_clock(
     cancel: Arc<AtomicBool>,
     clock: Rc<dyn Clock>,
 ) -> Report {
-    inspect_clock(h, coordinate, cancel, clock, None)
+    inspect_clock(h, coordinate, cancel, clock, None, None, None)
 }
 
 #[cfg(test)]
@@ -1021,5 +1088,74 @@ pub(crate) fn test_record(
     clock: Rc<dyn Clock>,
     context: &RecordContext,
 ) -> Report {
-    inspect_clock(h, coordinate, cancel, clock, Some(context))
+    inspect_clock(h, coordinate, cancel, clock, Some(context), None, None)
+}
+
+/// Private release capability changes only the pause/marker presence gate.
+/// No recording, recovery, writer or pending-clear path is selected here.
+pub(crate) fn inspect_release(
+    cap: &crate::series_ledger_store::audit_release::OfflineRelease,
+    evidence: &RefCell<authority::Evidence>,
+) -> Report {
+    inspect_clock(
+        cap.handle(),
+        cap.coordinate(),
+        Arc::new(AtomicBool::new(false)),
+        Rc::new(SystemClock {
+            start: Instant::now(),
+        }),
+        None,
+        Some(cap),
+        Some(evidence),
+    )
+}
+pub(crate) struct ReleaseBinding {
+    pub epoch: String,
+    pub transaction: crate::candle_wal::AuditTransaction,
+    pub preservation_paths: Vec<String>,
+    _memory: Ticket,
+}
+pub(crate) fn release_binding(
+    cap: &crate::series_ledger_store::audit_release::OfflineRelease,
+) -> Result<ReleaseBinding> {
+    let h = cap.handle();
+    let (control, _scope) = control_scope(
+        h,
+        Arc::new(AtomicBool::new(false)),
+        Rc::new(SystemClock {
+            start: Instant::now(),
+        }),
+    );
+    let lease = AuditLease::acquire(h)?;
+    let observation = prepare(h, cap.coordinate(), Some(cap), false);
+    let path = PathBuf::from(h.audit_root()).join(cap.coordinate());
+    drop(fence(&lease, &observation, cap.coordinate(), &path)?);
+    cpu_pace(&mut control.borrow_mut(), true)?;
+    ensure!(
+        observation.candidate.is_none(),
+        "release binding: {:?}: {:?}",
+        observation.candidate,
+        observation.detail
+    );
+    let h = cap.handle();
+    let mut preservation_paths = Vec::new();
+    let mut memory = h.transient.reserve(256)?;
+    for observed in &observation.files {
+        if observed.file.is_none() && observed.path != cap.coordinate() {
+            continue;
+        }
+        let prefix = if observed.dir.identity()? == h.namespace.identity()? {
+            "candle-ingestion/series-ledger-v2/"
+        } else {
+            ""
+        };
+        memory.grow(prefix.len() + observed.path.len() + 128)?;
+        preservation_paths.push(format!("{prefix}{}", observed.path));
+    }
+    Ok(ReleaseBinding {
+        preservation_paths,
+        _memory: memory,
+        epoch: observation.active.context("release ACTIVE")?.ledger_epoch,
+        transaction: observation.transaction.context("release transaction")?,
+    })
 }
