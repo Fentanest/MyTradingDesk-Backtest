@@ -77,6 +77,7 @@ fn spec(period: &str, start: &str, target: &str) -> RunSpec {
     RunSpec {
         run_id: "fixed-run".into(),
         code_version: "4fef12b0+SPLIT-P5F1".into(),
+        row_exception_approval: None,
         coordinates: vec![Coordinate {
             venue: "krx".into(),
             period: period.into(),
@@ -139,9 +140,16 @@ async fn mock(
             let raw_rows: Vec<_> = rows.iter().rev().filter_map(|r| {
                 let date = chrono::DateTime::from_timestamp(r.candle.ts, 0).unwrap().format("%Y%m%d").to_string();
                 if date < q["from"] || date > q["to"] { return None; }
-                Some(json!({"stck_bsop_date":date,"stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"10","bstp_nmix_oprc":"100","bstp_nmix_hgpr":"110","bstp_nmix_lwpr":"90","bstp_nmix_prpr":"105"}))
+                // A row whose candle breaks OHLC order is sent as such so integrity can be exercised.
+                let bad = r.candle.high < r.candle.low;
+                let (hgpr, lwpr) = if bad { ("90", "110") } else { ("110", "90") };
+                let (hgpr,lwpr) = if r.candle.open == 0.0 { ("0","0") } else { (hgpr,lwpr) };
+                let op = r.candle.open.to_string();
+                let cl = r.candle.close.to_string();
+                let vol = r.candle.volume.to_string();
+                Some(json!({"stck_bsop_date":date,"stck_oprc":op,"stck_hgpr":hgpr,"stck_lwpr":lwpr,"stck_clpr":cl,"acml_vol":vol,"bstp_nmix_oprc":"100","bstp_nmix_hgpr":hgpr,"bstp_nmix_lwpr":lwpr,"bstp_nmix_prpr":"105"}))
             }).take(100).collect();
-            let raw = json!({"rt_cd":"0","output2":raw_rows}).to_string();
+            let raw = json!({"rt_cd":"0","output2":raw_rows,"fixture_page_call":count}).to_string();
             let index = family == "domestic-index";
             let mut query = json!({"FID_COND_MRKT_DIV_CODE":q["venue"],"FID_INPUT_ISCD":code,"FID_INPUT_DATE_1":q["from"],"FID_INPUT_DATE_2":q["to"],"FID_PERIOD_DIV_CODE":q["period"],"FID_ORG_ADJ_PRC":"0"});
             if index { query["FID_COND_MRKT_DIV_CODE"] = json!("U"); query.as_object_mut().unwrap().remove("FID_ORG_ADJ_PRC"); }
@@ -170,6 +178,164 @@ fn long_history() -> Vec<Row> {
                 .to_string())
         })
         .collect()
+}
+
+fn exception_spec(rows: &[Row]) -> RunSpec {
+    let mut spec = spec("D", "20260101", "20260720");
+    let mut entries: Vec<_> = rows.iter().filter_map(|r| {
+        let bad = crate::candle_integrity::violations(&[r.candle]);
+        let v = bad.first()?;
+        let date = chrono::DateTime::from_timestamp(r.candle.ts,0).unwrap().format("%Y%m%d").to_string();
+        let zero = r.candle.open == 0.0;
+        let raw = json!({"stck_bsop_date":date,"stck_oprc":r.candle.open.to_string(),
+            "stck_hgpr":if zero {"0"} else {"90"},"stck_lwpr":if zero {"0"} else {"110"},
+            "stck_clpr":r.candle.close.to_string(),"acml_vol":r.candle.volume.to_string(),
+            "bstp_nmix_oprc":"100","bstp_nmix_hgpr":if zero {"0"} else {"90"},
+            "bstp_nmix_lwpr":if zero {"0"} else {"110"},"bstp_nmix_prpr":"105"});
+        let strings: BTreeMap<String,String> = serde_json::from_value(raw.clone()).unwrap();
+        Some(json!({"provider":"kis","tr_id":"FHKST03010100","venue":"krx","market":"J","period":"D",
+            "code":"005930","fid_org_adj_prc":"0","date":date,"violation_kind":serde_json::to_value(v.kind).unwrap(),
+            "raw_row":raw,"raw_row_sha256":sha(&serde_json::to_vec(&strings).unwrap()),
+            "reason_note":"synthetic provider error","approval_ref":"synthetic reviewed approval",
+            "source_evidence":{"run_id":"source","coordinate_index":0,"page_index":0,
+                "raw_response_ref":format!("candle-ingestion/provider-raw/{}.json","a".repeat(64)),
+                "response_sha256":"a".repeat(64),"provider_document_id":"b".repeat(64)}}))
+    }).collect();
+    // Unused approvals outside this coordinate/request do not make it stale.
+    let mut other=entries[0].clone();other["code"]=json!("000660");entries.push(other);
+    let mut outside=entries[0].clone();outside["date"]=json!("20250101");outside["raw_row"]["stck_bsop_date"]=json!("20250101");
+    let strings: BTreeMap<String,String>=serde_json::from_value(outside["raw_row"].clone()).unwrap();
+    outside["raw_row_sha256"]=json!(sha(&serde_json::to_vec(&strings).unwrap()));entries.push(outside);
+    let bytes = json!({"schema_version":1,"row_hash_version":"kis-raw-row-strings-v1","entries":entries}).to_string();
+    spec.row_exception_approval = Some(row_exceptions::ApprovalSnapshot {
+        approval_file_sha256:sha(bytes.as_bytes()),approval_file_json:bytes,
+    });
+    spec
+}
+
+#[tokio::test]
+async fn provider_row_exceptions_collect_resume_apply_and_report() {
+    let f = Fixture::new();
+    let _owner = crate::series_ledger_store::test_owner(&f.canonical);
+    let mut rows = long_history();
+    for i in [14,104] { rows[i].candle.high=90.0; rows[i].candle.low=110.0; }
+    rows[110].candle = Candle::new(rows[110].candle.ts,0.0,0.0,0.0,0.0,0.0);
+    let spec = exception_spec(&rows);
+    let old: Vec<_> = rows.iter().filter(|r| crate::candle_integrity::violations(&[r.candle]).is_empty()).cloned().collect();
+    f.original(&spec.coordinates[0], &old);
+    let (url, _, server) = mock(&f,rows.clone(),2).await;
+    let first = collect(&f.staging,&f.canonical,&url,&spec).await.unwrap();
+    assert_eq!(first.candidates[0].termination,"page_fetch_failed");
+    assert!(first.candidates[0].row_exceptions_applied.is_empty(), "first normal page must not consume future approvals");
+    assert!(first.candidates[0].failure_detail.is_none(), "unreached approvals are not stale");
+    let m = collect(&f.staging,&f.canonical,&url,&spec).await.unwrap();
+    let c = &m.candidates[0];
+    assert!(c.comparison.eligible,"{:?} {:?}",c.comparison.reasons,c.failure_detail);
+    assert_eq!(c.row_exceptions_applied.len(),3);
+    assert_eq!(c.comparison.candidate.rows_by_source["kis"],198);
+    assert!(c.failure_detail.is_none());
+    let run = f.staging.join(&spec.run_id);
+    let detail = operator::coordinate_status(&f.staging,&spec.run_id,0,None).unwrap();
+    let summary = operator::coordinate_summaries(&f.staging,&spec.run_id).unwrap();
+    assert_eq!(detail["row_exceptions_applied"],summary["coordinates"][0]["row_exceptions_applied"]);
+    assert_eq!(detail["approval_file_sha256"],json!(spec.row_exception_approval.as_ref().unwrap().approval_file_sha256));
+    // Exact same row on a changed page remains one logical exclusion, with both
+    // current page occurrences; distinct raw at the date is never deduped away.
+    let p=&c.pages[1];
+    let raw=read_fixed(&run,&p.provider.raw_response_ref,&p.page.response_hash).unwrap();
+    let payload: Value=serde_json::from_slice(&raw).unwrap();
+    let candles=kis_pages::parse_task_rows(&c.coordinate.task(),&payload,&p.page.cursor_before).unwrap();
+    let mut replay=row_exceptions::Replay::new(row_exceptions::pinned(&spec).unwrap(),&c.coordinate);
+    replay.filter(&raw,candles.clone(),p,0).unwrap();
+    let mut other=payload.clone(); other["msg1"]=json!("different surrounding page");
+    let bytes=serde_json::to_vec(&other).unwrap();
+    let mut p2=p.clone();p2.page.response_hash=sha(&bytes);
+    replay.filter(&bytes,candles.clone(),&p2,1).unwrap();
+    let observed=replay.finish(false).unwrap();
+    assert_eq!(observed.len(),2);assert!(observed.iter().all(|r| r.page_evidence.len()==2));
+    let mut ambiguous=payload.clone();
+    let mut duplicate=ambiguous["output2"][0].clone();duplicate["extra"]=json!("different");
+    ambiguous["output2"].as_array_mut().unwrap().push(duplicate);
+    let mut replay=row_exceptions::Replay::new(row_exceptions::pinned(&spec).unwrap(),&c.coordinate);
+    assert!(replay.filter(&serde_json::to_vec(&ambiguous).unwrap(),candles,p,0).is_err());
+    let mut without=spec.clone();without.row_exception_approval=None;
+    assert!(candidate_rows(&run,&f.canonical,c,&without).is_err());
+    // Recomputed snapshot hashes cannot authorize changed raw rows or stale dates.
+    for stale in [false,true] {
+        let mut changed=spec.clone();
+        let snapshot=changed.row_exception_approval.as_mut().unwrap();
+        let mut file: Value=serde_json::from_str(&snapshot.approval_file_json).unwrap();
+        let original_entry=file["entries"][0].clone();
+        let entry=&mut file["entries"][0];
+        if stale {entry["date"]=json!("20260202");entry["raw_row"]["stck_bsop_date"]=json!("20260202");}
+        else {entry["raw_row"]["extra"]=json!("changed");}
+        let strings: BTreeMap<String,String>=serde_json::from_value(entry["raw_row"].clone()).unwrap();
+        entry["raw_row_sha256"]=json!(sha(&serde_json::to_vec(&strings).unwrap()));
+        if stale {file["entries"].as_array_mut().unwrap().push(original_entry);}
+        snapshot.approval_file_json=file.to_string();snapshot.approval_file_sha256=sha(snapshot.approval_file_json.as_bytes());
+        let error=candidate_rows(&run,&f.canonical,c,&changed).unwrap_err();
+        if stale {assert_eq!(error.to_string(),"row exception completion failed");}
+    }
+    let receipt = apply_coordinate(&f.staging,&f.canonical,&spec,0).await.unwrap();
+    assert_eq!(receipt.projection,"applied");
+    assert_eq!(receipt.manifest_sha256,sha(&std::fs::read(run.join("manifest.json")).unwrap()));
+    // The pinned synthetic file differs from the currently embedded real list.
+    assert_ne!(row_exceptions::embedded().unwrap().0,spec.row_exception_approval.as_ref().unwrap().approval_file_sha256);
+    let replay = candidate_rows(&run,&f.canonical,c,&spec).unwrap();
+    assert_eq!(replay.1,c.row_exceptions_applied);
+    // A fresh complete collection changes surrounding page bytes/call indices,
+    // while the exact approved row survives collect, proof validation and apply.
+    let f2=Fixture::new();
+    let _owner2=crate::series_ledger_store::test_owner(&f2.canonical);
+    f2.original(&spec.coordinates[0],&old);
+    let (url2,_,server2)=mock(&f2,rows,0).await;
+    let m2=collect(&f2.staging,&f2.canonical,&url2,&spec).await.unwrap();
+    assert!(m2.candidates[0].comparison.eligible);
+    let again=&m2.candidates[0].row_exceptions_applied;
+    assert_eq!(again[0].raw_row_sha256,c.row_exceptions_applied[0].raw_row_sha256);
+    assert_ne!(again[0].page_evidence,c.row_exceptions_applied[0].page_evidence);
+    assert_eq!(apply_coordinate(&f2.staging,&f2.canonical,&spec,0).await.unwrap().projection,"applied");
+    server2.abort();server.abort();
+}
+
+#[test]
+fn provider_row_exceptions_schema_old_spec_and_empty_run_status() {
+    let old = br#"{"run_id":"fixed-run","code_version":"old","coordinates":[]}"#;
+    let spec: RunSpec = serde_json::from_slice(old).unwrap();
+    assert_eq!(serde_json::to_vec(&spec).unwrap(),old);
+    assert_eq!(sha(&serde_json::to_vec(&spec).unwrap()),sha(old));
+    let f=Fixture::new();
+    let status=operator::status_envelope(f.canonical.to_str().unwrap()).unwrap();
+    assert_eq!(status["runs"],json!([]));
+    assert_eq!(status["current_approval_entry_count"],18);
+    let (hash,file)=row_exceptions::embedded().unwrap();
+    assert_eq!(file.entries.len(),18);
+    assert_eq!(status["current_approval_file_sha256"],hash);
+    // The generated PRE-1B row hash must also be Rust's full-object canonical hash.
+    let entry=&file.entries[0];
+    let encoded=serde_json::to_value(entry).unwrap();
+    assert_eq!(encoded["raw_row_sha256"],"625b626071b29949642d37f9afdcf76b49a87ce37a484f7a4e4692596a12f182");
+    let row: BTreeMap<String,String>=serde_json::from_value(encoded["raw_row"].clone()).unwrap();
+    assert_eq!(sha(&serde_json::to_vec(&row).unwrap()),encoded["raw_row_sha256"].as_str().unwrap());
+    let mut changed=spec.clone();
+    changed.row_exception_approval=row_exceptions::current_snapshot().unwrap();
+    changed.row_exception_approval.as_mut().unwrap().approval_file_json.push(' ');
+    assert!(row_exceptions::pinned(&changed).is_err());
+    let original=row_exceptions::current_snapshot().unwrap().unwrap().approval_file_json;
+    let mut numeric: Value=serde_json::from_str(&original).unwrap();
+    numeric["entries"][0]["raw_row"]["stck_oprc"]=json!(1364);
+    let mut unsupported: Value=serde_json::from_str(&original).unwrap();
+    unsupported["entries"][0]["violation_kind"]=json!("negative_volume");
+    let compact=serde_json::from_str::<Value>(&original).unwrap().to_string();
+    let duplicate=compact.replacen("\"stck_oprc\":\"1364\"", "\"stck_oprc\":\"1364\",\"stck_oprc\":\"1364\"",1);
+    assert_ne!(duplicate,compact);
+    for raw in [numeric.to_string(),unsupported.to_string(),duplicate] {
+        let mut invalid=spec.clone();
+        invalid.row_exception_approval=Some(row_exceptions::ApprovalSnapshot {
+            approval_file_sha256:sha(raw.as_bytes()),approval_file_json:raw,
+        });
+        assert!(row_exceptions::pinned(&invalid).is_err());
+    }
 }
 
 #[cfg(unix)]
@@ -424,6 +590,54 @@ async fn p5f1_missing_last_confirmed_bucket_is_rejected() {
     assert!(c.comparison.missing_buckets.is_empty());
     assert!(!c.comparison.eligible);
     assert_eq!(c.comparison.reasons, ["last_confirmed_bucket_missing"]);
+    server.abort();
+}
+
+#[tokio::test]
+async fn reimport_integrity_failure_records_page_kind_and_date_without_prices() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260901", "20260902");
+    f.original(&spec.coordinates[0], &[row("20260901")]);
+    let mut broken = row("20260902");
+    broken.candle = Candle::new(broken.candle.ts, 100.0, 90.0, 110.0, 105.0, 10.0);
+    let (url, _, server) = mock(&f, vec![row("20260901"), broken], 0).await;
+    let m = collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+    let c = &m.candidates[0];
+    // Existing summary value stays exactly as u10-prep.py compares it.
+    assert_eq!(c.comparison.reasons, ["candidate_integrity_or_proof_failed"]);
+    let detail = c.failure_detail.as_deref().unwrap();
+    assert!(detail.contains("candidate integrity failed"), "{detail}");
+    assert!(detail.contains("page=0") && detail.contains("OhlcOutsideRange") && detail.contains("date=2026-09-02"), "{detail}");
+    assert!(detail.contains("violations=1") && detail.chars().count() <= 512, "{detail}");
+    assert!(!detail.contains("105") && !detail.contains("110"), "{detail}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn reimport_immutable_collision_records_kind_without_local_paths() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260901", "20260902");
+    f.original(&spec.coordinates[0], &[row("20260901")]);
+    let (url, _, server) = mock(&f, vec![row("20260901"), row("20260902")], 0).await;
+    collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+    let run = f.staging.join(&spec.run_id);
+    std::fs::write(run.join("candidates/0.csv"), "synthetic collision").unwrap();
+
+    let failed = collect(&f.staging, &f.canonical, &url, &spec).await.unwrap();
+    let c = &failed.candidates[0];
+    assert!(!c.comparison.eligible);
+    assert_eq!(c.comparison.reasons, ["candidate_integrity_or_proof_failed"]);
+    let detail = c.failure_detail.as_deref().unwrap();
+    assert_eq!(detail, "candidate seal failed: immutable evidence collision");
+    assert!(!detail.contains(f.root.to_str().unwrap()) && !detail.contains('/'), "{detail}");
+    assert!(detail.chars().count() <= 512);
+
+    let persisted: Manifest = serde_json::from_slice(&std::fs::read(run.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(persisted.candidates[0].failure_detail.as_deref(), Some(detail));
+    let response = operator::coordinate_status(&f.staging, &spec.run_id, 0, None).unwrap();
+    let summaries = operator::coordinate_summaries(&f.staging, &spec.run_id).unwrap();
+    assert_eq!(response["failure_detail"], json!(detail));
+    assert_eq!(summaries["coordinates"][0]["failure_detail"], json!(detail));
     server.abort();
 }
 

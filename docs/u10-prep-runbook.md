@@ -3,6 +3,23 @@
 P8-U10-PREP / 기준 `6ea4a230` / 2026-10-14 / Codx.
 이 문서는 후속 승인된 운영 실행용이다. 이번 작업에서는 운영 POST·challenge·수집·삭제·drain·복구를 실행하지 않았다. 코드 반영/배포와 운영 실행 승인은 별도다.
 
+## 공급자 원문 오류 행 예외 승인 입력 (PRE-2/3)
+
+새 U10 reimport 입력은 검수·출고한 추적 계약 파일의 **원본 바이트 SHA와 entries 길이**를 다음처럼 함께 고정한다. 임의 경로/행 목록을 HTTP Intent에 보내지 않는다. 아래 SHA/count는 실행 예제가 아니라 형식이며, 실제 실행서에서 배포 revision·내장 파일과 대조한 값으로 작성한다.
+
+```json
+"row_exception_approval": {
+  "approval_file_sha256": "<검수·출고한 provider-row-exceptions.json 원본 SHA-256>",
+  "entry_count": 18
+}
+```
+
+`plan`/state는 이 기대값을 보존한다. 최초 새 run inspect 전에 인증된 공개 `GET /api/system/ops/candle-ingestion/reimport/status`의 `{current_approval_file_sha256,current_approval_entry_count,runs}`를 대조하며, 불일치·누락·구 배열이면 inspect/challenge 전에 중단한다. 수동 조회에서 run 목록은 `.runs`로 읽는다. 빈 entries 파일도 실제 파일 SHA/count=0을 입력하되 생성 run의 `approval_file_sha256`는 `null`이다. entries가 있으면 run SHA는 고정 파일 SHA다. inspect 후와 apply 전에도 저장 run SHA·manifest artifact SHA 및 좌표 성공 내역을 대조한다. Rust·Go·u10은 같은 고정 후보로 함께 반영한 뒤 사용한다.
+
+기존 input/state에 이 필드가 없으면 예외 없는 구 run으로만 재개한다. 구 input을 고쳐 새 목록을 주입하지 않으며, 해당 state로 신규 run을 만들려 하면 중단한다. run ID도 없는 구 pending inspect는 보존하고 서버 GET/기존 운영 증거로 먼저 정산하며 새 목록을 선택해 재전송하지 않는다. 기존 run 재개 때 현재 이미지 SHA를 읽어 덮어쓰지 않는다. 목록을 비워 출고해도 기존 고정 run이나 이미 적용한 데이터는 취소되지 않는다. 철회·복구는 제품 계약과 승인된 별도 실행서를 따른다.
+
+성공 행 제외는 batch의 `row_exceptions`에 좌표·run ID·artifact SHA·승인 파일 SHA·`row_exceptions_applied` 전체로 보존한다. 마지막 summary의 `row_exception_candidates`는 후보에서 제외한 논리 행의 좌표 내역이며 `row_exception_applied`는 receipt의 manifest SHA와 settlement까지 확인한 내역이다. `excluded_provider_integrity`의 부적격 좌표와 실패 전용 `failure_detail`에 성공 내역을 섞지 않는다. 상세·해시·영수증/정산이 어긋나면 apply 발주/완료 판정을 중단한다. 이 문구는 PRE-4 운영 trial·재적재 실행을 승인하지 않는다.
+
 ## 좌표와 보존 조건
 
 - U10 `reimport`는 D만 받는다. 주식 `venue=krx|nxt|unified`, 6자리 ASCII 영숫자 코드; 지수 `venue=index/krx`, 저장 코드 `001|101|301`. 필드 순서는 venue/period/code/start/target이다. **001→0001, 301→1001, 101→2001**이며 조사서의 101/301 매핑은 정정한다.

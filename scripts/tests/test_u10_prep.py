@@ -31,7 +31,9 @@ def server(fail_apply=False, eligible=True, status_override=None):
             body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or b'null')
             trace.append((method, self.path, body))
             status, result = 200, {}
-            if self.path.endswith('/collectors/status'):
+            if self.path.endswith('/reimport/status'):
+                result = dict(current_approval_file_sha256='b'*64, current_approval_entry_count=0, runs=[])
+            elif self.path.endswith('/collectors/status'):
                 result = dict(paused=paused[0], drained=paused[0])
             elif self.path.endswith('/challenges'):
                 cid = 'challenge-' + str(len(bindings))
@@ -57,7 +59,7 @@ def server(fail_apply=False, eligible=True, status_override=None):
                 if action == 'inspect':
                     if rid not in runs:
                         coordinates[rid] = intent['coordinates']
-                        runs[rid] = dict(run_id=rid, coordinate_count=len(intent['coordinates']), calls=1, remaining_calls=65535,
+                        runs[rid] = dict(approval_file_sha256=None, run_id=rid, coordinate_count=len(intent['coordinates']), calls=1, remaining_calls=65535,
                                          artifact_sha256='a'*64, inspecting=False, applying=False, inspection_result={'inspection':'complete'},
                                          settled_count=0, applied_count=0, unsettled_count=0, failed_count=0)
                     result = dict(run_id=rid, inspection='accepted')
@@ -69,8 +71,8 @@ def server(fail_apply=False, eligible=True, status_override=None):
             else:
                 rid = self.path.split('/')[-1].split('?')[0]
                 if self.path.endswith('?coordinates=true'):
-                    result = dict(run_id=rid, artifact_sha256='a'*64, coordinates=[
-                        dict(run_id=rid, artifact_sha256='a'*64, index=i, coordinate=c, eligible=eligible,
+                    result = dict(approval_file_sha256=None, run_id=rid, artifact_sha256='a'*64, coordinates=[
+                        dict(approval_file_sha256=None, row_exceptions_applied=[], run_id=rid, artifact_sha256='a'*64, index=i, coordinate=c, eligible=eligible,
                              candidate={'termination': 'range_complete' if eligible else 'cap_reached'})
                         for i, c in enumerate(coordinates[rid])])
                 elif '?' in self.path:
@@ -167,7 +169,7 @@ class U10PrepTests(unittest.TestCase):
     def test_resume_after_cancelled_drain_or_failed_run(self):
         with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
             source, state = Path(directory)/'input.json', Path(directory)/'state.json'
-            source.write_text(json.dumps(dict(family='reimport', coordinates=[coordinate()])))
+            source.write_text(json.dumps(dict(family='reimport', row_exception_approval=dict(approval_file_sha256='b'*64, entry_count=0), coordinates=[coordinate()])))
             planned = u.plan(json.loads(source.read_text()))
             runner = u.Runner(state, planned, u.HTTP(base, None), lambda **_:None)
             runner.collector('drain')
@@ -198,7 +200,7 @@ class U10PrepTests(unittest.TestCase):
             self.assertFalse(any('/reimport/' in p for _, p, _ in trace))
 
     def test_split_caps_and_exclusions(self):
-        planned = u.plan(dict(family='reimport', coordinates=[coordinate(f'{i:06}') for i in range(513)]))
+        planned = u.plan(dict(family='reimport', row_exception_approval=dict(approval_file_sha256='b'*64, entry_count=0), coordinates=[coordinate(f'{i:06}') for i in range(513)]))
         self.assertEqual(sum(len(b['coordinates']) for b in planned['batches']), 513)
         self.assertTrue(all(len(b['coordinates']) <= 512 and b['estimated_calls'] <= 49152 for b in planned['batches']))
         planned = u.plan(dict(family='period-reset', coordinates=[f'candle-store/krx/W/{i:06}.csv' for i in range(1001)]))
@@ -208,11 +210,11 @@ class U10PrepTests(unittest.TestCase):
 
     def test_daily_estimate_reserves_prefix_pages_without_changing_range(self):
         c = dict(venue='krx', period='D', code='005930', start='19850104', target='20261014')
-        planned = u.plan(dict(family='reimport', coordinates=[c]), trial=True)
+        planned = u.plan(dict(family='reimport', row_exception_approval=dict(approval_file_sha256='b'*64, entry_count=0), coordinates=[c]), trial=True)
         self.assertEqual(planned['batches'][0]['coordinates'], [c])
         self.assertEqual(planned['batches'][0]['estimated_calls'], 340)
         many = [dict(c, code=f'{i:06}') for i in range(145)]
-        planned = u.plan(dict(family='reimport', coordinates=many))
+        planned = u.plan(dict(family='reimport', row_exception_approval=dict(approval_file_sha256='b'*64, entry_count=0), coordinates=many))
         self.assertEqual([len(b['coordinates']) for b in planned['batches']], [144, 1])
         self.assertEqual([b['estimated_calls'] for b in planned['batches']], [48960, 340])
 
@@ -227,7 +229,7 @@ class U10PrepTests(unittest.TestCase):
     def test_trial_dry_run_never_challenges(self):
         with tempfile.TemporaryDirectory() as directory, server() as (base, trace, _):
             source, state = Path(directory)/'input.json', Path(directory)/'state.json'
-            source.write_text(json.dumps(dict(family='reimport', coordinates=[coordinate()])))
+            source.write_text(json.dumps(dict(family='reimport', row_exception_approval=dict(approval_file_sha256='b'*64, entry_count=0), coordinates=[coordinate()])))
             result = subprocess.run(['python3', str(SPEC.origin), 'run', '--trial', '--input', str(source), '--state', str(state), '--gateway', base], capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(trace, [])
@@ -241,7 +243,7 @@ class U10PrepTests(unittest.TestCase):
     def test_serial_apply_unknown_delivery_resumes_same_binding(self):
         with tempfile.TemporaryDirectory() as directory, server(fail_apply=True) as (base, trace, deliveries):
             path = Path(directory)/'state.json'
-            planned = u.plan(dict(family='reimport', coordinates=[coordinate()]), trial=True)
+            planned = u.plan(dict(family='reimport', row_exception_approval=dict(approval_file_sha256='b'*64, entry_count=0), coordinates=[coordinate()]), trial=True)
             http = u.HTTP(base, None)
             runner = u.Runner(path, planned, http, lambda **_: None, poll=0, action_interval=0)
             with self.assertRaises(u.Stop): runner.run()
@@ -261,7 +263,7 @@ class U10PrepTests(unittest.TestCase):
     def test_provider_cap_blocks_apply_and_next_run(self):
         with tempfile.TemporaryDirectory() as directory, server(eligible=False) as (base, trace, _):
             http = u.HTTP(base, None)
-            runner = u.Runner(Path(directory)/'state.json', u.plan(dict(family='reimport', coordinates=[coordinate()])), http, lambda **_:None, poll=0, action_interval=0)
+            runner = u.Runner(Path(directory)/'state.json', u.plan(dict(family='reimport', row_exception_approval=dict(approval_file_sha256='b'*64, entry_count=0), coordinates=[coordinate()])), http, lambda **_:None, poll=0, action_interval=0)
             with self.assertRaises(u.Stop): runner.run()
             self.assertFalse(any(p.endswith('/apply') for _,p,_ in trace))
 

@@ -372,7 +372,8 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Resul
                         "apply attempt lacks original settlement intent"
                     );
                     let captured = capture(root_str, &c.coordinate, hash)?;
-                    let rows = candidate_rows(&run, &root, c)?;
+                    let (rows, applied) = candidate_rows(&run, &root, c, &m.spec)?;
+                    ensure!(applied == c.row_exceptions_applied, "row exception replay evidence changed");
                     for basis in &captured.basis {
                         ensure!(
                             rows.iter().any(|r| bucket(r, &c.coordinate.period)
@@ -674,7 +675,7 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
         }
         if detail { applications.push(item); }
     }
-    let mut value = json!({"run_id":id,"coordinate_count":spec.coordinates.len(),
+    let mut value = json!({"run_id":id,"approval_file_sha256":row_exceptions::approval_hash(&spec)?,"coordinate_count":spec.coordinates.len(),
         "eligible_count":eligible,"ineligible_count":spec.coordinates.len().saturating_sub(eligible),
         "applied_count":applied,"settled_count":settled,"failed_count":failed,
         "unsettled_count":unsettled,"unsettled_reason_counts":reasons,
@@ -741,11 +742,13 @@ pub(super) fn coordinate_status(parent: &Path, id: &str, index: usize, page: Opt
     let run = parent.join(id);
     let bytes = std::fs::read(run.join("manifest.json"))?;
     let mut m: Manifest = serde_json::from_slice(&bytes)?;
+    let approval_hash = row_exceptions::approval_hash(&m.spec)?;
     let c = m.candidates.get_mut(index).context("coordinate index out of range")?;
     let pages = std::mem::take(&mut c.pages);
     let mut value = json!({"run_id":id,"artifact_sha256":sha(&bytes),"index":index,
         "coordinate":c.coordinate,"page_count":pages.len(),
         "eligible":c.comparison.eligible,"failure_summary":bounded(json!(c.comparison.reasons),16 * 1024)?,
+        "failure_detail":c.failure_detail,"approval_file_sha256":approval_hash,"row_exceptions_applied":c.row_exceptions_applied,
         "candidate":bounded(json!(c),DETAIL_BYTES)?,"application":application(&run,index)?});
     for (key, path) in [("receipt", run.join(format!("applications/{index}/receipt.json"))),
         ("settlement", run.join(format!("settlement-{index}.json")))] {
@@ -766,15 +769,17 @@ pub(super) fn coordinate_summaries(parent: &Path, id: &str) -> Result<Value> {
     let bytes = std::fs::read(parent.join(id).join("manifest.json"))?;
     let m: Manifest = serde_json::from_slice(&bytes)?;
     let hash = sha(&bytes);
+    let approval_hash = row_exceptions::approval_hash(&m.spec)?;
     let coordinates: Vec<_> = m.candidates.iter().enumerate().map(|(index, c)| {
         json!({"run_id":id,"artifact_sha256":hash,"index":index,
             "coordinate":c.coordinate,"eligible":c.comparison.eligible,
-            "failure_summary":c.comparison.reasons,
+            "failure_summary":c.comparison.reasons,"failure_detail":c.failure_detail,
+            "approval_file_sha256":approval_hash,"row_exceptions_applied":c.row_exceptions_applied,
             "candidate":{"termination":c.termination,"calls":c.calls,
                 "remaining_calls":c.remaining_calls,"cursor":c.cursor,"pending":c.pending,
                 "last_successful_call":c.last_successful_call.unwrap_or(0)}})
     }).collect();
-    let value = json!({"run_id":id,"artifact_sha256":hash,"coordinates":coordinates});
+    let value = json!({"run_id":id,"artifact_sha256":hash,"approval_file_sha256":approval_hash,"coordinates":coordinates});
     ensure!(serde_json::to_vec(&value)?.len() <= 1024 * 1024, "coordinate summary too large");
     Ok(value)
 }
@@ -796,6 +801,11 @@ pub(crate) fn summary(root: &str) -> Result<Value> {
     Ok(json!(runs))
 }
 
+pub(super) fn status_envelope(root: &str) -> Result<Value> {
+    let (hash, file) = row_exceptions::embedded()?;
+    Ok(json!({"current_approval_file_sha256":hash,"current_approval_entry_count":file.entries.len(),"runs":summary(root)?}))
+}
+
 pub(crate) async fn get_handler(
     State(state): State<Arc<EngineState>>,
     HttpPath(id): HttpPath<String>,
@@ -807,7 +817,7 @@ pub(crate) async fn get_handler(
         ensure!(!query.coordinates || (id != "status" && query.coordinate_index.is_none() && query.page_index.is_none()), "invalid coordinate summary query");
         if id == "status" {
             ensure!(query.coordinate_index.is_none(), "coordinate query requires run ID");
-            summary(&root)
+            status_envelope(&root)
         } else {
             let p = parent(Path::new(&root))?;
             if query.coordinates { return coordinate_summaries(&p, &id); }
@@ -886,16 +896,24 @@ pub(crate) async fn post_handler(
             for c in &intent.coordinates {
                 closed(c, chrono::Utc::now())?;
             }
+            if intent_path.exists() {
+                let saved: RunSpec = read(&intent_path)?;
+                ensure!(saved.run_id == id && saved.coordinates == intent.coordinates, "immutable run inputs changed");
+                row_exceptions::pinned(&saved)?;
+                saved
+            } else {
             let spec = RunSpec {
                 run_id: id.clone(),
                 code_version: format!("{}-P5F3", env!("CARGO_PKG_VERSION")),
                 coordinates: intent.coordinates,
+                row_exception_approval: row_exceptions::current_snapshot()?,
             };
             crate::candle_provenance::immutable(
                 &intent_path,
                 &serde_json::to_string_pretty(&spec)?,
             )?;
             spec
+            }
         } else {
             ensure!(
                 intent.coordinates.is_empty() && intent.artifact_sha256.is_empty(),

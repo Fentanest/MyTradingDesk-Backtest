@@ -227,8 +227,10 @@ func TestU10PreflightMaintenanceGET(t *testing.T) {
 		upstream, want   int
 		unauthenticated  bool
 	}{
-		{"empty-list", "reimport/status", `[]`, 200, 200, false},
-		{"run-list", "reimport/status", `[{"run_id":"fixed-run","unsettled_count":0}]`, 200, 200, false},
+		{"empty-list", "reimport/status", `{"current_approval_file_sha256":"` + strings.Repeat("a", 64) + `","current_approval_entry_count":0,"runs":[]}`, 200, 200, false},
+		{"run-list", "reimport/status", `{"current_approval_file_sha256":"` + strings.Repeat("b", 64) + `","current_approval_entry_count":18,"runs":[{"run_id":"fixed-run","unsettled_count":0}]}`, 200, 200, false},
+		{"old-array", "reimport/status", `[]`, 200, 503, false},
+		{"invalid-count", "reimport/status", `{"current_approval_file_sha256":"` + strings.Repeat("a", 64) + `","current_approval_entry_count":-1,"runs":[]}`, 200, 503, false},
 		{"malformed", "reimport/status", `[`, 200, 503, false},
 		{"null", "reimport/status", `null`, 200, 503, false},
 		{"wrong-shape", "reimport/status", `{}`, 200, 503, false},

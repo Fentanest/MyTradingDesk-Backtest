@@ -19,6 +19,7 @@ RUN mkdir -p src \
 # 2단계: 실제 소스 복사 후 빌드
 COPY contracts/candle-ingestion-seed-manifest.json /usr/src/contracts/candle-ingestion-seed-manifest.json
 COPY contracts/index-us-t3518-repairs.json /usr/src/contracts/index-us-t3518-repairs.json
+COPY contracts/provider-row-exceptions.json /usr/src/contracts/provider-row-exceptions.json
 COPY contracts/domestic-session-contract.json /usr/src/contracts/domestic-session-contract.json
 COPY contracts/us-minute-supply-policy-v1.json /usr/src/contracts/us-minute-supply-policy-v1.json
 # 백테스트 비용 기본표·사용자 오류 안내표(LEAN 과 같은 파일, costs.rs·backtest_api.rs 가 include_str! 로 포함)
