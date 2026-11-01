@@ -9,6 +9,7 @@
 !core-engine-rust/**
 !contracts/
 !contracts/candle-ingestion-seed-manifest.json
+!contracts/provider-row-exceptions.json
 !contracts/official-calendar-v1.schema.json
 !contracts/fixtures/
 !contracts/fixtures/official-calendar/
