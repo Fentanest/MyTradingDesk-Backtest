@@ -462,7 +462,8 @@ def _check_sources(sources: dict[str, str]) -> tuple[set[tuple[str, str]], int]:
         sources["apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"],
         "load",
     )
-    assert "load_required(" in loader
+    # BADROW passes the same protected loader generation to its physical-gap read.
+    assert "load_required_with_generation(" in loader
     assert "read_required(" in loader
 
     # series_fetch's small canonical validator is part of the same wrapper.

@@ -81,6 +81,13 @@ def build_test_service(
         catalog.parent.mkdir(parents=True, exist_ok=True)
         catalog.write_text(json.dumps([{"code": code, "market": "KOSPI", "etf_gubun": "0", "security_group": "ST"}
                                       for code in ("005930", "000660")]))
+    # BADROW requires an explicit migrated snapshot, even for an empty offline
+    # universe. Production absence must remain a retryable failure.
+    badrows = tmp_path / "data/shared/provider-bad-rows/state.json"
+    if not badrows.exists():
+        badrows.parent.mkdir(parents=True, exist_ok=True)
+        badrows.write_text(json.dumps(dict(schema_version=2, revision=1, approval_revision=1,
+            seed_migration=dict(version=1, seed_sha256="1"*64, count=0), items={}, events=[], recheck_progress=None)))
     service = LeanBacktestService(**kwargs)
 
     # Full backtest fixtures exercise data prep/codegen/result assembly, not

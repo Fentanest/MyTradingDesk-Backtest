@@ -462,6 +462,7 @@ fn spl_f1_b3_unverified_calendar_settlements() {
     let calendar = engine(MemoryCalendar(BTreeMap::new()));
     let ts = 1551661200; // Review input: 2019-03-04, 1m, empty calendar.
     let req = RunRequest {
+        start_date: "2019-03-04".into(), end_date: "2019-03-04".into(),
             krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
         symbols: vec!["S".into()],
         interval: "1m".into(),

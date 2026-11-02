@@ -128,7 +128,23 @@ export interface TradeInfo {
   profit_percent?: number;
 }
 
+export interface ProviderGaps {
+  schema_version: 1;
+  revision: number;
+  approval_revision: number;
+  checked_at: string;
+  snapshot_sha256: string;
+  determinate: boolean;
+  unhandled_count: number;
+  approved_excluded_count: number;
+  warmup_count: number;
+  items: Array<{ market: string; venue: string; session: string; symbol: string; period: string;
+    bucket: string; timestamp: number; status: string; violation_kinds: string[]; item_ids: string[];
+    raw_row_sha256s: string[]; observation_revisions: number[]; warmup: boolean }>;
+}
+
 export interface BacktestResult {
+  provider_gaps?: ProviderGaps;
   /**
    * 데이터 품질 경고(감자·재상장 점프 등). 두 엔진이 같은 필드를 낸다 —
    * 있으면 이 결과의 수익률은 신뢰 불가라는 뜻이라 UI 가 배지로 띄운다.
@@ -304,4 +320,10 @@ export interface EquityDataPoint {
 export interface DrawdownDataPoint {
   date: string;
   drawdown: number;
+}
+
+export function providerGapMessages(gaps?: ProviderGaps): string[] {
+  return gaps?.schema_version === 1 && gaps.determinate
+    ? [`공급자 오류 미처리 빈칸 ${gaps.unhandled_count}개`, `제외 확정 빈칸 ${gaps.approved_excluded_count}개`, `워밍업 공급자 오류 빈칸 ${gaps.warmup_count}개`]
+    : ["공급자 오류 빈칸: 과거 미측정"];
 }

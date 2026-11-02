@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { userMessage } from "@/lib/api/user-message";
 import { statusTimestamp } from "@/lib/display";
 
@@ -239,6 +240,7 @@ export function CandleIngestionPanel() {
         <header style={{ marginBottom: 18 }}>
           <div className="ds-stat-label">캔들 데이터 관리</div>
           <h1 style={{ margin: "4px 0" }}>캔들 수집 및 보관 현황</h1>
+          <Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">공급자 오류 관리</Link>
           <p className="ds-muted" style={{ margin: 0 }}>수집 요청 처리 내역과 수집 기록을 확인합니다. 요청이 끝나도 저장된 데이터에 누락이 있을 수 있습니다.</p>
         </header>
 
