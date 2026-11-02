@@ -46,6 +46,7 @@ pub(super) struct ProvenHistoricalLoader {
     expectations:
         crate::candle_expectations::ExpectationEngine<crate::candle_expectations::LedgerCalendar>,
     as_of: chrono::DateTime<chrono::Utc>,
+    request: RunRequest,
     request_start: i64,
     request_end: i64,
 }
@@ -59,6 +60,7 @@ impl ProvenHistoricalLoader {
             snapshot,
             expectations,
             as_of: chrono::Utc::now(),
+            request: req.clone(),
             request_start: request_start_bound_ts(req).map_err(|e| e.to_string())?,
             request_end: request_end_bound_ts(req).map_err(|e| e.to_string())?,
         })
@@ -151,6 +153,10 @@ impl ProvenHistoricalLoader {
                 Ok(crate::candle_store::read_for_timeframe(data_root, venue, symbol, timeframe))
             },
         )?;
+        if let Some(context) = &self.request.provider_gap_context {
+            context.observe(data_root, &self.request, symbol, &period, &raw)
+                .map_err(|_| "provider_gap_state_unavailable: backing proof unavailable".to_string())?;
+        }
         self.domestic_visibility(venue, timeframe, raw)
     }
 
@@ -195,9 +201,9 @@ impl ProvenHistoricalLoader {
             asset: crate::historical_reader::AssetClass::EquityUs,
             market: "us".to_string(),
             symbol: symbol.to_string(),
-            timeframe: period,
+            timeframe: period.clone(),
         };
-        self.load(
+        let raw = self.load(
             data_root,
             key,
             format!("backtest:equity-us:{timeframe}:{from_ts:?}:{to_ts:?}"),
@@ -206,7 +212,12 @@ impl ProvenHistoricalLoader {
                     data_root, symbol, timeframe, from_ts, to_ts,
                 ))
             },
-        )
+        )?;
+        if let Some(context) = &self.request.provider_gap_context {
+            context.observe(data_root, &self.request, symbol, &period, &raw)
+                .map_err(|_| "provider_gap_state_unavailable: backing proof unavailable".to_string())?;
+        }
+        Ok(raw)
     }
 }
 
@@ -354,6 +365,7 @@ pub struct CandleLoadSummary {
     pub candles_by_symbol: HashMap<String, Vec<Candle>>,
     pub cache_hits: usize,
     pub cache_misses: usize,
+    pub request_signal_count: usize,
 }
 
 pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<CandleLoadSummary> {
@@ -419,6 +431,7 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
             req,
             candle_interval,
         );
+        summary.request_signal_count += stored.iter().filter(|c| c.ts >= proven.request_start && c.ts <= proven.request_end).count();
         if !stored.is_empty() {
             summary.cache_hits += 1;
             summary.candles_by_symbol.insert(symbol.clone(), stored);
@@ -468,7 +481,8 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
                     "KRX_REIMPORT_REQUIRED", symbol, first.ts).into());
             }
         }
-        let candles = filter_request_session(candles, req, candle_interval);
+        let candles = filter_request_session(candles.into_iter().filter(|c| c.ts >= win_start && c.ts <= win_end).collect(), req, candle_interval);
+        summary.request_signal_count += candles.iter().filter(|c| c.ts >= proven.request_start && c.ts <= proven.request_end).count();
         if candles.is_empty() {
             anyhow::bail!(
                 "historical_data_unavailable: {symbol} {store_tf} has no {} session bars in the requested ET window",
@@ -478,6 +492,8 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
         summary.candles_by_symbol.insert(symbol.clone(), candles);
     }
 
+    if let Some(context) = &req.provider_gap_context { context.set_signal_count(summary.request_signal_count); }
+    super::provider_gaps::require_signal(req, &summary.candles_by_symbol)?;
     Ok(summary)
 }
 

@@ -475,6 +475,7 @@ pub(crate) async fn backtest_run(
         };
 
         let request = backtester::RunRequest {
+        provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
             krx_instruments: BTreeMap::new(),
             strategy_id: if req.strategy_id.trim().is_empty() {
@@ -540,6 +541,7 @@ pub(crate) async fn backtest_run(
             prepared.push((params, buy, sell, graph_plan));
         }
         let request = backtester::RunRequest {
+        provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
             krx_instruments: BTreeMap::new(),
             strategy_id: req.strategy_id.trim().to_string(),
@@ -583,6 +585,7 @@ pub(crate) async fn backtest_run(
         Err(message) => return preflight_rejection(&message),
     };
     let request = backtester::RunRequest {
+        provider_gap_context: None,
             bar_settlements: BTreeMap::new(),
             krx_instruments: BTreeMap::new(),
         strategy_id: req.strategy_id.trim().to_string(),
@@ -1003,6 +1006,8 @@ async fn execute_backtest(
         return Err(message);
     }
     let mut resolved_request = request.clone();
+    resolved_request.provider_gap_context = Some(std::sync::Arc::new(
+        backtester::provider_gaps::GapContext::capture(&state.data_root).map_err(|e| e.to_string())?));
     if !request.is_us() {
         resolved_request.krx_instruments = backtester::krx_tick::load_instruments(&state.data_root, &request.symbols, &request.start_date, &request.end_date).map_err(|e| e.to_string())?;
     }
@@ -1524,7 +1529,8 @@ mod response_tests {
             gateway_internal_url: "http://127.0.0.1:9".into(),
             backtest_jobs: backtester::JobStore::new(),
         };
-        let request = backtester::RunRequest { symbols: vec!["005930".into()], ..Default::default() };
+        let request = backtester::RunRequest {
+        provider_gap_context: None, symbols: vec!["005930".into()], ..Default::default() };
         state.backtest_jobs.submit(&request, "job-1");
         fail_job(&state, "job-1", "SERIES_INPUT_UNAVAILABLE: kospi@1d: coverage through 20260331");
         let status = serde_json::to_value(state.backtest_jobs.status("job-1").unwrap()).unwrap();

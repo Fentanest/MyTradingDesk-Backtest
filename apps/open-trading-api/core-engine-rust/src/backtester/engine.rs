@@ -66,6 +66,7 @@ pub fn run_with_series(
     if let Some(reason) = graph_plan.and_then(super::historical_unsupported_reason) {
         anyhow::bail!(reason);
     }
+    super::provider_gaps::require_signal(req, candles_by_symbol)?;
     let candle_interval = req.candle_interval()?;
     if graph_plan.is_some_and(|p| p.risk.max_daily_buys_per_symbol.is_some() || (req.is_us() && p.risk.policy.needs_clock())) {
         for candle in candles_by_symbol.values().flatten() {
@@ -306,6 +307,7 @@ pub fn run_with_series(
         membership_mode: req.membership_mode.clone(),
         membership_evidence: req.membership_evidence.clone(),
         data_warnings,
+        provider_gaps: req.provider_gap_context.as_ref().map(|c| c.result()),
     })
 }
 
