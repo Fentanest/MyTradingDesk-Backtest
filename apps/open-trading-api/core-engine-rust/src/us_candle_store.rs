@@ -6139,6 +6139,12 @@ mod tests {
         }
     }
 
+    /// 전역 `PROGRESS` 를 읽고/비우고/채우는 시험끼리 병렬 실행 중 서로 끼어들지 않게 직렬화한다.
+    static PROGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn progress_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn tmp_root(tag: &str) -> String {
         let dir = std::env::temp_dir().join(format!(
             "us-candle-{tag}-{}-{:?}",
@@ -6779,6 +6785,7 @@ mod tests {
     /// preserve unfinished cursors and avoid per-leg checkpoint rewrites.
     #[tokio::test]
     async fn c4_f2_collection_failures_yield_and_preserve_checkpoint() {
+        let _progress_serial = progress_test_guard();
         let root = tmp_root("c4-f2-liveness");
         let _owner = crate::series_ledger_store::test_owner(&root);
         crate::collection_targets::test_admit(&root, &[], &["AAPL", "MSFT", "NVDA"]);
@@ -7178,6 +7185,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn universe_manifest_backfill_read_failure_preserves_resume() {
+        let _progress_serial = progress_test_guard();
         let root = tmp_root("universe-backfill-resume");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = manifest_path(&root);
@@ -7634,6 +7642,7 @@ mod tests {
     /// 있는 전부"로 인정한다.
     #[tokio::test]
     async fn partial_store_is_not_used_as_the_history_leg() {
+        let _progress_serial = progress_test_guard();
         let root = tmp_root("coverage-gate");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let bars = to_store_candles(&ls_fresh_bars(1)); // 20260806~20260807
@@ -8219,6 +8228,7 @@ mod tests {
 
     #[test]
     fn transient_parser_contention_does_not_cache_skipped_completion_migration() {
+        let _progress_serial = progress_test_guard();
         let root = tmp_root("completion-migration-parse-busy");
         let owner = crate::series_ledger_store::test_owner(&root);
         *PROGRESS.lock().unwrap() = None;
@@ -8238,6 +8248,7 @@ mod tests {
 
     #[test]
     fn full_legacy_completion_ledger_migrates_losslessly_to_snapshot_and_journal() {
+        let _progress_serial = progress_test_guard();
         let root = tmp_root("completion-ledger-migration");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         *PROGRESS.lock().unwrap() = None;
