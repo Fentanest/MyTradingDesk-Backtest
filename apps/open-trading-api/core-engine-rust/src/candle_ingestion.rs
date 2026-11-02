@@ -207,6 +207,13 @@ pub struct ProviderProof {
     pub request_hash: String,
     pub raw_response_ref: String,
     pub response_hash: String,
+    /// SHA-256 of the provider bytes before secret redaction, set only when the
+    /// stored `raw_response` is a redacted error sample (hash differs by design).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_response_hash: String,
+    /// Non-empty marks a failed-response sample; it carries no completion proof.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_sample: String,
     pub retry_count: u32,
     pub rows_written: u64,
     pub rows_quarantined: u64,

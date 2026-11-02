@@ -369,6 +369,8 @@ fn ls_proof(
         request_hash: request_hash("ls", tr, body, &request.checkpoint.cursor),
         raw_response_ref: String::new(),
         response_hash: hex::encode(Sha256::digest(page.raw_response.as_bytes())),
+        source_response_hash: String::new(),
+        error_sample: String::new(),
         retry_count: page.retries,
         rows_written: 0,
         rows_quarantined: 0,
