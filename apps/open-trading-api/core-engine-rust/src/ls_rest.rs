@@ -73,6 +73,90 @@ struct OverseasChartRequest<'a> {
     max_physical_attempts: Option<u8>,
 }
 
+struct MissingBlockContext<'a> {
+    tr_cd: &'a str,
+    block: &'a str,
+    http_status: u16,
+    tr_cont: &'a str,
+    tr_cont_key: &'a str,
+    request_body: &'a Value,
+    raw_response: &'a str,
+    payload: &'a Value,
+}
+
+/// Replace values of credential-like keys (any depth) so evidence never holds secrets.
+fn redact_secrets(value: &mut Value) {
+    const NEEDLES: [&str; 8] = [
+        "token", "authorization", "appkey", "appsecret", "secret", "acnt", "account", "password",
+    ];
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                let k = key.to_ascii_lowercase();
+                if NEEDLES.iter().any(|needle| k.contains(needle)) {
+                    *child = Value::String("[REDACTED]".into());
+                } else {
+                    redact_secrets(child);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_secrets),
+        _ => {}
+    }
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Best-effort: persist secret-stripped provider bytes for a response that lacks
+/// an expected OutBlock. Failure never changes the returned error.
+fn preserve_missing_block_evidence(data_root: &str, ctx: &MissingBlockContext<'_>) {
+    use sha2::{Digest, Sha256};
+    let sha = hex::encode(Sha256::digest(ctx.raw_response.as_bytes()));
+    let mut body = ctx.request_body.clone();
+    redact_secrets(&mut body);
+    let mut redacted = ctx.payload.clone();
+    redact_secrets(&mut redacted);
+    let keys: serde_json::Map<String, Value> = ctx
+        .payload
+        .as_object()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), Value::String(json_type(v).into()))).collect())
+        .unwrap_or_default();
+    let now = chrono::Utc::now();
+    let doc = serde_json::json!({
+        "kind": "ls_missing_outblock_evidence",
+        "tr_cd": ctx.tr_cd,
+        "missing_block": ctx.block,
+        "captured_at": now.to_rfc3339(),
+        "http_status": ctx.http_status,
+        "rsp_cd": ctx.payload.get("rsp_cd"),
+        "rsp_msg": ctx.payload.get("rsp_msg"),
+        "tr_cont": ctx.tr_cont,
+        "tr_cont_key": ctx.tr_cont_key,
+        "top_level_keys": keys,
+        "request_body": body,
+        "raw_response_sha256": sha,
+        "raw_response_redacted": redacted,
+    });
+    let path = std::path::Path::new(data_root)
+        .join("candle-ingestion/provider-evidence/ls-missing-outblock")
+        .join(format!("{}-{}-{}.json", ctx.tr_cd, now.format("%Y%m%dT%H%M%S%.3fZ"), &sha[..16]));
+    let result = serde_json::to_string(&doc)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| crate::backfill_util::write_atomic(&path, &text));
+    if let Err(error) = result {
+        eprintln!("ls {} missing-outblock evidence not saved: {error:#}", ctx.tr_cd);
+    }
+}
+
 struct TrPageRequest<'a> {
     tr_cd: &'a str,
     body: Value,
@@ -1458,6 +1542,20 @@ impl LsAuth {
         }
         for block in [format!("{tr_cd}OutBlock"), format!("{tr_cd}OutBlock1")] {
             if payload.get(&block).is_none() {
+                // Evidence only: classification/retry/quarantine are unchanged.
+                preserve_missing_block_evidence(
+                    &crate::state::default_data_root(),
+                    &MissingBlockContext {
+                        tr_cd,
+                        block: &block,
+                        http_status,
+                        tr_cont: &tr_cont,
+                        tr_cont_key: &tr_cont_key,
+                        request_body: body,
+                        raw_response: &body_text,
+                        payload: &payload,
+                    },
+                );
                 return Err(anyhow!("ls {tr_cd} response missing expected {block}"));
             }
         }
@@ -2630,6 +2728,35 @@ pub fn parse_t1702_rows(payload: &Value) -> Vec<InvestorFlowRow> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn missing_outblock_evidence_is_saved_without_secrets() {
+        let root = std::env::temp_dir().join(format!("ls-outblock-ev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let raw = r#"{"rsp_cd":"00000","rsp_msg":"ok","access_token":"SECRET-TOKEN-XYZ","g3204OutBlock":{}}"#;
+        let payload: Value = serde_json::from_str(raw).unwrap();
+        let body = json!({"g3204InBlock":{"keysymbol":"AAPL","appkey":"SECRET-APPKEY"}});
+        preserve_missing_block_evidence(
+            root.to_str().unwrap(),
+            &MissingBlockContext {
+                tr_cd: "g3204",
+                block: "g3204OutBlock1",
+                http_status: 200,
+                tr_cont: "N",
+                tr_cont_key: "",
+                request_body: &body,
+                raw_response: raw,
+                payload: &payload,
+            },
+        );
+        let dir = root.join("candle-ingestion/provider-evidence/ls-missing-outblock");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(files.len(), 1);
+        let text = std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
+        assert!(!text.contains("SECRET-TOKEN-XYZ") && !text.contains("SECRET-APPKEY"));
+        assert!(text.contains("AAPL") && text.contains("g3204OutBlock1"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
     use super::*;
 
     #[tokio::test]

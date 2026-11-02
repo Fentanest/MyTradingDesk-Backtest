@@ -113,7 +113,7 @@ impl Default for EngineState {
     }
 }
 
-fn default_data_root() -> String {
+pub(crate) fn default_data_root() -> String {
     if let Ok(value) = std::env::var("DATA_ROOT") {
         if !value.trim().is_empty() {
             return value;
