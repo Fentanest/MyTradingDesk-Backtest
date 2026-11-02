@@ -4341,7 +4341,7 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
                             } else {
                                 "coverage_unattainable"
                             },
-                            &message,
+                            message,
                             false,
                         );
                     }

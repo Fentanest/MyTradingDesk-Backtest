@@ -374,9 +374,6 @@ pub fn tx_id() -> String {
 
 pub use crate::backfill_util::create_parent;
 
-pub fn write_synced(path: &Path, body: &[u8]) -> Result<()> {
-    write_synced_with(path, body, false)
-}
 pub fn write_synced_with(path: &Path, body: &[u8], private: bool) -> Result<()> {
     create_parent(path)?;
     let mut options = OpenOptions::new();

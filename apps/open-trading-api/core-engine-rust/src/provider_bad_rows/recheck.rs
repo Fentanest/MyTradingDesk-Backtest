@@ -28,7 +28,8 @@ pub(crate) struct PendingPage {
     pub complete: bool,
     pub cursor: String,
 }
-static LIVE: LazyLock<Mutex<BTreeMap<String, (Weak<AtomicBool>, String)>>> =
+type LiveEntry = (Weak<AtomicBool>, String);
+static LIVE: LazyLock<Mutex<BTreeMap<String, LiveEntry>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 pub(crate) fn live(root: &str) -> bool {
     LIVE.lock()

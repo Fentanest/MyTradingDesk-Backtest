@@ -421,14 +421,6 @@
           "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
         },
         {
-          "file": "src/historical_reader.rs",
-          "symbol": "store_path",
-          "code": "dead_code",
-          "owner": "BT-P2-F5 (Codx)",
-          "purpose": "유지·배선 확인: 현역 물리 generation의 저장 경로 접근자. 역사 캐시/CSV·WAL proof 시험과 직접 연결; 동명 HistoricalKey::store_path 호출과 구분한다. 근거: src/historical_reader.rs:HistoricalGeneration::store_path; src/candle.rs:generation_fixture",
-          "release_condition": "현역 시험 소비가 없어지거나 운영 배선되어 진단이 사라지면 이 exact 항목만 제거한다."
-        },
-        {
           "file": "src/investor_flow_store.rs",
           "symbol": "read_series",
           "code": "dead_code",

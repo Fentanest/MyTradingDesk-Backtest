@@ -940,7 +940,7 @@ async fn collect_pages(
             // Retry only this immutable response's storage, never fetch or
             // cursor/budget accounting. Each attempt has a fresh capture scope
             // with identical proof/intent; the writer retains its WAL recovery.
-            for retry in 0..=GENERATION_BUSY_RETRY_MS.len() {
+            for delay in GENERATION_BUSY_RETRY_MS.iter().copied().map(Some).chain(std::iter::once(None)) {
                 let result = crate::candle_provenance::scope(async {
                     crate::candle_provenance::capture(proof.clone());
                     crate::candle_wal::collection_scope(
@@ -957,11 +957,11 @@ async fn collect_pages(
                 })
                 .await;
                 match result {
-                    Err(error) if retry < GENERATION_BUSY_RETRY_MS.len()
+                    Err(error) if delay.is_some()
                         && error.downcast_ref::<crate::series_ledger_store::StoreError>()
                             .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy) => {
                         tokio::time::sleep(std::time::Duration::from_millis(
-                            GENERATION_BUSY_RETRY_MS[retry],
+                            delay.unwrap_or_default(),
                         )).await;
                     }
                     result => {
