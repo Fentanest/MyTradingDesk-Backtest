@@ -1,0 +1,146 @@
+package handlers
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v2"
+)
+
+func badRowTestBody() badRowBody {
+	return badRowBody{IdempotencyKey: "badrow-confirm-1", Reason: "exclude only", Items: []badRowSelection{{ID: strings.Repeat("a", 64), Revision: 1, RawRowSHA256: strings.Repeat("b", 64)}}}
+}
+
+func TestProviderBadRowsOperatorBoundary(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var calls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != badRowPrefix+"/approve" {
+			t.Errorf("unexpected route %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "" {
+			t.Error("bearer forwarded to core")
+		}
+		var body map[string]any
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			t.Error("invalid core body")
+		}
+		if len(body) != 3 || !strings.HasPrefix(body["ledger_request_id"].(string), "op-") {
+			t.Errorf("core payload keys=%v", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"status":"success","revision":2}`)
+	}))
+	defer core.Close()
+	app := fiber.New()
+	d := &Deps{Operator: control, RustEngine: core.URL, DataRoot: t.TempDir()}
+	RegisterProviderBadRows(app.Group("/api"), d)
+	RegisterSystemOps(app.Group("/api/system/ops", control.RequireOperator), d)
+	path := "/api/system/ops/provider-bad-rows/approve"
+	response, err := app.Test(httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != 401 || calls.Load() != 0 {
+		t.Fatal("unauthenticated mutation reached core")
+	}
+	body := badRowTestBody()
+	scope, ok := normalizeBadRows("approve", &body)
+	if !ok {
+		t.Fatal("normalization")
+	}
+	body.Scope = scope
+	binding := OperatorBinding{OperationClass: "provider_bad_row_approve", Scope: scope, IdempotencyKey: body.IdempotencyKey}
+	body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+	changed := body
+	changed.Reason = "changed after challenge"
+	response, _ = operatorJSONRequest(t, app, http.MethodPost, path, changed, "")
+	if response.StatusCode != 400 || calls.Load() != 0 {
+		t.Fatal("changed content accepted")
+	}
+	response, _ = operatorJSONRequest(t, app, http.MethodPost, path, body, "")
+	if response.StatusCode != 200 || calls.Load() != 1 {
+		t.Fatalf("valid operation status %d", response.StatusCode)
+	}
+	// A fresh challenge and the same idempotency binding replay without core IO.
+	body.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+	response, doc := operatorJSONRequest(t, app, http.MethodPost, path, body, "")
+	if response.StatusCode != 200 || doc["deduplicated"] != true || calls.Load() != 1 {
+		t.Fatalf("replay %d %v", response.StatusCode, doc)
+	}
+	oversized := badRowTestBody()
+	oversized.Items = make([]badRowSelection, 21)
+	for i := range oversized.Items {
+		oversized.Items[i] = body.Items[0]
+	}
+	response, _ = operatorJSONRequest(t, app, http.MethodPost, path, oversized, "")
+	if response.StatusCode != 400 || calls.Load() != 1 {
+		t.Fatal("21-row body accepted")
+	}
+}
+
+func TestProviderBadRowsReadProtectionAndNarrowProxy(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	var calls atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if !strings.HasPrefix(r.URL.Path, badRowPrefix) || r.Header.Get("Authorization") != "" {
+			t.Error("unsafe forwarding")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"items":[],"total":0}`)
+	}))
+	defer core.Close()
+	app := fiber.New()
+	RegisterProviderBadRows(app.Group("/api"), &Deps{Operator: control, RustEngine: core.URL})
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/api/candles/provider-bad-rows?market=kr&page_size=50", 200},
+		{"/api/candles/provider-bad-rows/summary", 200},
+		{"/api/candles/provider-bad-rows/" + strings.Repeat("a", 64), 401},
+		{"/api/candles/provider-bad-rows/" + strings.Repeat("a", 64) + "/history", 401},
+		{"/api/candles/provider-bad-rows?path=/etc/passwd", 400},
+		{"/api/candles/provider-bad-rows?market=kr&market=us", 400},
+		{"/api/candles/provider-bad-rows/not-a-hash/neighbors", 400},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			r, e := app.Test(httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if e != nil {
+				t.Fatal(e)
+			}
+			r.Body.Close()
+			if r.StatusCode != tc.status {
+				t.Fatalf("got %d expected %d", r.StatusCode, tc.status)
+			}
+		})
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("unexpected core calls %d", calls.Load())
+	}
+}
+
+func TestProviderBadRowsRateLimitsArePerOperationClass(t *testing.T) {
+	control, _ := newTestOperatorControl(t)
+	control.now = func() time.Time { return time.Unix(1000, 0) }
+	for _, class := range []string{"provider_bad_row_approve", "provider_bad_row_revoke", "provider_bad_row_refetch"} {
+		for i := 0; i < 6; i++ {
+			if _, err := control.AllowOperation(operatorPrincipal, class); err != nil {
+				t.Fatal(fmt.Sprintf("%s %d: %v", class, i, err))
+			}
+		}
+		if _, err := control.AllowOperation(operatorPrincipal, class); err == nil {
+			t.Fatal("seventh operation allowed")
+		}
+	}
+}

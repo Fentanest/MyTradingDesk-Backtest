@@ -152,7 +152,7 @@ func (b OperatorBinding) normalized() (OperatorBinding, error) {
 }
 
 func validOperatorOperationClass(value string) bool {
-	if collectionTargetOperationClass(value) {
+	if collectionTargetOperationClass(value) || badRowOperationClass(value) {
 		return true
 	}
 	switch value {

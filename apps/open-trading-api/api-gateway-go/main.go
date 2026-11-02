@@ -99,6 +99,7 @@ func main() {
 	handlers.RegisterWorkspaceState(api.Group("/workspace"), deps)
 	handlers.RegisterCandleIngestionPublic(api.Group("/candles/ingestion"), deps)
 	handlers.RegisterCollectionTargets(api.Group("/collection-targets"), deps)
+	handlers.RegisterProviderBadRows(api, deps)
 	handlers.RegisterSystem(api.Group("/system"), deps, cfg != nil)
 	// Authentication is installed on the entire operator group once. Handlers
 	// below it cannot accidentally expose a mutation or manual credential probe.
