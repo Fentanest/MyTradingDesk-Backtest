@@ -60,6 +60,7 @@ mod calperf_benchmark;
 mod candle;
 mod candlestick;
 mod collection_targets;
+mod provider_bad_rows;
 mod candle_trash;
 mod candle_cache_budget;
 mod candle_csv;
@@ -247,6 +248,15 @@ async fn engine_main() -> i32 {
         }
     }
     let ledger_writable = series_ledger_store::runtime_write(&state.data_root).is_ok();
+    if root_admitted {
+        let phase = boot_recovery_metrics::Phase::start("provider_bad_rows_migration");
+        let result = provider_bad_rows::ensure_migrated(&state.data_root);
+        phase.finish(result.is_ok());
+        if result.is_err() {
+            // Bad-row APIs fail closed; unrelated collectors retain fail-isolate.
+            tracing::error!("provider bad rows migration unavailable; state remains unknown");
+        }
+    }
     // Migrate any legacy venue-less candle store → candle-store/krx/ before reads.
     let phase = boot_recovery_metrics::Phase::start("legacy_layout");
     candle_store::migrate_legacy_layout(&state.data_root);
@@ -455,6 +465,7 @@ async fn engine_main() -> i32 {
     let app = Router::new()
         .merge(us_session_authority::routes(state.data_root.clone()))
         .merge(collection_targets::routes(state.clone()))
+        .merge(provider_bad_rows::routes(state.clone()))
         .merge(candle_trash::routes(state.clone()))
         .route("/health/live", get(health_live))
         .route("/health/ready", get(health_ready))

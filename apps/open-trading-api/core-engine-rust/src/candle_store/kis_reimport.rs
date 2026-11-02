@@ -6,6 +6,12 @@
 pub(crate) mod operator;
 mod row_exceptions;
 
+/// Unit 1 reuses the reviewed seed validator without changing reimport replay.
+pub(crate) fn initial_bad_row_seed() -> Result<(String, Value)> {
+    let (hash, file) = row_exceptions::embedded()?;
+    Ok((hash, serde_json::to_value(file)?))
+}
+
 use super::{kis_market_code, kis_pages, update_bucket_id, UpdateTask};
 use crate::candle_csv::{sha, Row};
 use anyhow::{ensure, Context, Result};

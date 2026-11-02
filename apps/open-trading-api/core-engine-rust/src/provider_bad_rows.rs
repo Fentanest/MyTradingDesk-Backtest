@@ -1,0 +1,1013 @@
+//! BADROW Unit 1: core-owned operational exclusions. No candle writes or fetches.
+//! State and history share one atomic snapshot. Missing/corrupt is unknown, not zero.
+//! Unit 2 owns ingestion/auto-clear and E-CTL connection; legacy reimport stays pinned.
+use anyhow::{anyhow, ensure, Context, Result};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+mod http;
+pub(crate) use http::routes;
+#[cfg(test)]
+mod tests;
+
+static LOCK: Mutex<()> = Mutex::new(());
+pub(crate) const BATCH_LIMIT: usize = 20;
+pub(crate) const REFETCH_CONCURRENCY: usize = 1;
+pub(crate) const REFETCH_COOLDOWN_SECONDS: i64 = 60;
+const KIS_HASH: &str = "kis-raw-row-strings-v1";
+const JSON_HASH: &str = "provider-json-row-v1";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Status {
+    DetectedUnhandled,
+    ApprovedExcluded,
+    ResolvedByProvider,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Observation {
+    pub market: String,
+    pub venue: String,
+    pub session: String,
+    pub symbol: String,
+    pub period: String,
+    pub provider: String,
+    pub tr_id: String,
+    pub price_basis: String,
+    /// Provider label date, ISO; minute timestamps are absolute storage labels.
+    pub date: Option<String>,
+    pub timestamp: Option<i64>,
+    pub raw_row: Value,
+    pub row_hash_version: String,
+    pub raw_row_sha256: String,
+    pub response_sha256: String,
+    pub raw_response_ref: String,
+    pub provider_document_id: String,
+    pub row_index: Option<usize>,
+    pub source_evidence: Value,
+    pub violation_kinds: Vec<String>,
+    pub problem_fields: Vec<String>,
+    pub parsed_ohlcv: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Decision {
+    pub raw_row_sha256: String,
+    pub observation_revision: u64,
+    pub reason: String,
+    pub actor: String,
+    pub ledger_request_id: String,
+    pub at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Refetch {
+    pub request_id: String,
+    pub state: String,
+    pub last_attempt_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Item {
+    pub id: String,
+    /// Changes only when the raw observation or operator decision changes.
+    pub revision: u64,
+    pub observation_revision: u64,
+    pub observation: Observation,
+    pub status: Status,
+    pub decision: Option<Decision>,
+    pub first_detected_at: String,
+    pub last_seen_at: String,
+    pub seen_count: u64,
+    pub last_checked_at: Option<String>,
+    pub next_check_at: Option<String>,
+    pub refetch: Option<Refetch>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Event {
+    pub sequence: u64,
+    pub item_id: String,
+    pub kind: String,
+    pub at: String,
+    pub actor: String,
+    pub ledger_request_id: Option<String>,
+    pub reason: Option<String>,
+    /// Immutable old/new observations and decisions survive reopening.
+    pub item: Item,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SeedMigration {
+    pub version: u32,
+    pub seed_sha256: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Snapshot {
+    pub schema_version: u32,
+    pub revision: u64,
+    pub approval_revision: u64,
+    pub seed_migration: SeedMigration,
+    pub items: BTreeMap<String, Item>,
+    pub events: Vec<Event>,
+}
+
+pub(crate) fn path(root: &str) -> PathBuf {
+    Path::new(root).join("shared/provider-bad-rows/state.json")
+}
+fn marker(root: &str) -> PathBuf {
+    path(root).with_file_name("migration.json")
+}
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn safe(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && s != "."
+        && s != ".."
+}
+fn instant(s: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(s)?.with_timezone(&Utc))
+}
+fn time(now: DateTime<Utc>) -> String {
+    now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, v)| (k.clone(), canonical_json(v)))
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(canonical_json).collect()),
+        _ => value.clone(),
+    }
+}
+pub(crate) fn row_hash(raw: &Value, version: &str) -> Result<String> {
+    ensure!(raw.is_object(), "raw_row_not_object");
+    ensure!(
+        matches!(version, KIS_HASH | JSON_HASH),
+        "unsupported_row_hash_version"
+    );
+    if version == KIS_HASH {
+        ensure!(
+            raw.as_object().unwrap().values().all(Value::is_string),
+            "kis_raw_row_not_strings"
+        );
+    }
+    Ok(crate::candle_csv::sha(&serde_json::to_vec(
+        &canonical_json(raw),
+    )?))
+}
+
+pub(crate) fn bucket(o: &Observation) -> Result<Option<String>> {
+    if o.period == "1m" {
+        return Ok(o.timestamp.map(|v| v.to_string()));
+    }
+    o.date
+        .as_deref()
+        .map(|date| {
+            let date = NaiveDate::parse_from_str(date, "%Y-%m-%d")?;
+            Ok(crate::candle_expectations::Timeframe::parse(&o.period)?.label(date))
+        })
+        .transpose()
+}
+fn validate_observation(o: &Observation) -> Result<()> {
+    ensure!(
+        matches!(o.market.as_str(), "kr" | "us") && safe(&o.symbol),
+        "invalid_coordinate"
+    );
+    ensure!(
+        matches!(o.period.as_str(), "D" | "W" | "M" | "Y" | "1m"),
+        "invalid_period"
+    );
+    ensure!(
+        (o.market == "kr"
+            && o.provider == "kis"
+            && matches!(o.venue.as_str(), "krx" | "nxt" | "unified"))
+            || (o.market == "us" && o.provider == "ls" && o.venue == "us"),
+        "invalid_provider_coordinate"
+    );
+    ensure!(
+        safe(&o.session) && safe(&o.tr_id) && safe(&o.price_basis),
+        "invalid_context"
+    );
+    ensure!(
+        row_hash(&o.raw_row, &o.row_hash_version)? == o.raw_row_sha256,
+        "row_hash_mismatch"
+    );
+    ensure!(
+        digest(&o.response_sha256)
+            && digest(&o.provider_document_id)
+            && o.raw_response_ref
+                == format!("candle-ingestion/provider-raw/{}.json", o.response_sha256),
+        "invalid_evidence_reference"
+    );
+    ensure!(
+        !o.violation_kinds.is_empty() && o.violation_kinds.iter().all(|s| safe(s)),
+        "invalid_violation_kind"
+    );
+    if let Some(ts) = o.timestamp {
+        ensure!(ts > 0, "invalid_storage_timestamp");
+    }
+    if o.period != "1m" {
+        ensure!(
+            o.date.is_some() == o.timestamp.is_some(),
+            "date_timestamp_mismatch"
+        );
+        if let (Some(d), Some(ts)) = (&o.date, o.timestamp) {
+            ensure!(
+                NaiveDate::parse_from_str(d, "%Y-%m-%d")?
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+                    .and_utc()
+                    .timestamp()
+                    == ts,
+                "date_timestamp_mismatch"
+            );
+        }
+    }
+    bucket(o)?;
+    Ok(())
+}
+fn identity(o: &Observation) -> Result<String> {
+    let label =
+        bucket(o)?.unwrap_or_else(|| format!("unknown:{}:{:?}", o.response_sha256, o.row_index));
+    Ok(crate::candle_csv::sha(&serde_json::to_vec(&(
+        o.market.as_str(),
+        o.venue.as_str(),
+        o.session.as_str(),
+        o.symbol.as_str(),
+        o.period.as_str(),
+        o.provider.as_str(),
+        o.tr_id.as_str(),
+        o.price_basis.as_str(),
+        label,
+    ))?))
+}
+
+pub(crate) fn load(root: &str) -> Result<Snapshot> {
+    let doc: Snapshot =
+        serde_json::from_slice(&std::fs::read(path(root)).context("badrow_state_unavailable")?)
+            .context("badrow_state_malformed")?;
+    ensure!(
+        doc.schema_version == 1
+            && doc.revision > 0
+            && doc.seed_migration.version == 1
+            && digest(&doc.seed_migration.seed_sha256),
+        "badrow_state_version"
+    );
+    for (id, item) in &doc.items {
+        validate_observation(&item.observation)?;
+        ensure!(
+            id == &item.id
+                && identity(&item.observation)? == *id
+                && item.revision > 0
+                && item.observation_revision > 0,
+            "invalid_item_identity"
+        );
+        instant(&item.first_detected_at)?;
+        instant(&item.last_seen_at)?;
+        if let Some(at) = &item.last_checked_at {
+            instant(at)?;
+        }
+        if let Some(at) = &item.next_check_at {
+            instant(at)?;
+        }
+        if item.status == Status::ApprovedExcluded {
+            let d = item
+                .decision
+                .as_ref()
+                .context("approved_decision_missing")?;
+            ensure!(
+                d.raw_row_sha256 == item.observation.raw_row_sha256
+                    && d.observation_revision == item.observation_revision
+                    && !d.reason.trim().is_empty()
+                    && !d.ledger_request_id.is_empty(),
+                "approved_decision_mismatch"
+            );
+        }
+    }
+    for (i, e) in doc.events.iter().enumerate() {
+        ensure!(
+            e.sequence == i as u64 + 1
+                && doc.items.contains_key(&e.item_id)
+                && e.item.id == e.item_id,
+            "badrow_history_invalid"
+        );
+    }
+    if marker(root).exists() {
+        let m: SeedMigration = serde_json::from_slice(&std::fs::read(marker(root))?)?;
+        ensure!(m == doc.seed_migration, "badrow_migration_mismatch");
+    }
+    Ok(doc)
+}
+fn save(root: &str, doc: &Snapshot) -> Result<()> {
+    crate::backfill_util::write_atomic(&path(root), &serde_json::to_string(doc)?)
+}
+fn event(
+    doc: &mut Snapshot,
+    item: &Item,
+    kind: &str,
+    actor: &str,
+    ledger: Option<&str>,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) {
+    doc.events.push(Event {
+        sequence: doc.events.len() as u64 + 1,
+        item_id: item.id.clone(),
+        kind: kind.into(),
+        at: time(now),
+        actor: actor.into(),
+        ledger_request_id: ledger.map(str::to_owned),
+        reason: reason.map(str::to_owned),
+        item: item.clone(),
+    });
+}
+
+/// Migration is called before collectors, only after root owner admission.
+pub(crate) fn ensure_migrated(root: &str) -> Result<()> {
+    let _guard = LOCK
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+    if path(root).try_exists()? {
+        let doc = load(root)?;
+        return crate::candle_provenance::immutable(
+            &marker(root),
+            &serde_json::to_string(&doc.seed_migration)?,
+        );
+    }
+    ensure!(
+        !marker(root).try_exists()?,
+        "badrow_state_missing_after_migration"
+    );
+    let (hash, seed) = crate::candle_store::kis_reimport::initial_bad_row_seed()?;
+    migrate(root, &hash, &seed, Utc::now())
+}
+
+fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Result<()> {
+    let entries = seed["entries"].as_array().context("seed_entries_missing")?;
+    let mut doc = Snapshot {
+        schema_version: 1,
+        revision: 1,
+        approval_revision: 1,
+        seed_migration: SeedMigration {
+            version: 1,
+            seed_sha256: seed_sha.into(),
+            count: entries.len(),
+        },
+        items: BTreeMap::new(),
+        events: vec![],
+    };
+    for entry in entries {
+        let src = &entry["source_evidence"];
+        let mut parsed = serde_json::Map::new();
+        for (name, field) in [
+            ("open", "stck_oprc"),
+            ("high", "stck_hgpr"),
+            ("low", "stck_lwpr"),
+            ("close", "stck_clpr"),
+            ("volume", "acml_vol"),
+        ] {
+            let value: f64 = entry["raw_row"][field]
+                .as_str()
+                .context("seed_number_missing")?
+                .trim()
+                .parse()?;
+            parsed.insert(name.into(), json!(value));
+        }
+        let mut problem_fields = vec![];
+        for name in ["open", "high", "low", "close"] {
+            if parsed[name].as_f64().unwrap() <= 0.0 {
+                problem_fields.push(name.to_string());
+            }
+        }
+        if entry["violation_kind"] == "ohlc_outside_range" {
+            let edge = parsed["open"]
+                .as_f64()
+                .unwrap()
+                .min(parsed["close"].as_f64().unwrap());
+            if parsed["low"].as_f64().unwrap() > edge {
+                problem_fields.push("low".into());
+            }
+            let edge = parsed["open"]
+                .as_f64()
+                .unwrap()
+                .max(parsed["close"].as_f64().unwrap());
+            if parsed["high"].as_f64().unwrap() < edge {
+                problem_fields.push("high".into());
+            }
+        }
+        let date = NaiveDate::parse_from_str(
+            entry["date"].as_str().context("seed_date_missing")?,
+            "%Y%m%d",
+        )?;
+        let o = Observation {
+            market: "kr".into(),
+            venue: "krx".into(),
+            session: "J".into(),
+            symbol: entry["code"].as_str().context("seed_code_missing")?.into(),
+            period: "D".into(),
+            provider: "kis".into(),
+            tr_id: "FHKST03010100".into(),
+            price_basis: "raw".into(),
+            date: Some(date.to_string()),
+            timestamp: Some(date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp()),
+            raw_row: entry["raw_row"].clone(),
+            row_hash_version: KIS_HASH.into(),
+            raw_row_sha256: entry["raw_row_sha256"]
+                .as_str()
+                .context("seed_hash_missing")?
+                .into(),
+            response_sha256: src["response_sha256"]
+                .as_str()
+                .context("seed_response_missing")?
+                .into(),
+            raw_response_ref: src["raw_response_ref"]
+                .as_str()
+                .context("seed_ref_missing")?
+                .into(),
+            provider_document_id: src["provider_document_id"]
+                .as_str()
+                .context("seed_proof_missing")?
+                .into(),
+            row_index: None,
+            source_evidence: src.clone(),
+            violation_kinds: vec![entry["violation_kind"]
+                .as_str()
+                .context("seed_kind_missing")?
+                .into()],
+            problem_fields,
+            parsed_ohlcv: Value::Object(parsed),
+        };
+        validate_observation(&o)?;
+        preserve_seed_raw(root, &o)?;
+        let mut item = new_item(o, now)?;
+        item.status = Status::ApprovedExcluded;
+        item.decision = Some(Decision {
+            raw_row_sha256: item.observation.raw_row_sha256.clone(),
+            observation_revision: 1,
+            reason: entry["reason_note"]
+                .as_str()
+                .context("seed_reason_missing")?
+                .into(),
+            actor: "seed_migration".into(),
+            ledger_request_id: entry["approval_ref"]
+                .as_str()
+                .context("seed_approval_missing")?
+                .into(),
+            at: time(now),
+        });
+        ensure!(!doc.items.contains_key(&item.id), "duplicate_seed_item");
+        event(
+            &mut doc,
+            &item,
+            "seed_migrated",
+            "seed_migration",
+            None,
+            None,
+            now,
+        );
+        doc.items.insert(item.id.clone(), item);
+    }
+    save(root, &doc)?;
+    crate::candle_provenance::immutable(&marker(root), &serde_json::to_string(&doc.seed_migration)?)
+}
+
+fn preserve_seed_raw(root: &str, o: &Observation) -> Result<()> {
+    let dest = Path::new(root).join(&o.raw_response_ref);
+    let bytes = if dest.try_exists()? {
+        std::fs::read(&dest)?
+    } else {
+        let root = Path::new(root).canonicalize()?;
+        let name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("seed_root_invalid")?;
+        let run = o.source_evidence["run_id"]
+            .as_str()
+            .context("seed_run_missing")?;
+        ensure!(digest(run), "seed_run_invalid");
+        std::fs::read(
+            root.with_file_name(format!("{name}-kis-reimport"))
+                .join(run)
+                .join(&o.raw_response_ref),
+        )
+        .context("seed_raw_unavailable")?
+    };
+    ensure!(
+        crate::candle_csv::sha(&bytes) == o.response_sha256,
+        "seed_raw_hash_mismatch"
+    );
+    let payload: Value = serde_json::from_slice(&bytes)?;
+    ensure!(
+        payload["output2"]
+            .as_array()
+            .is_some_and(|rows| rows.contains(&o.raw_row)),
+        "seed_row_absent_from_raw"
+    );
+    crate::candle_provenance::immutable(&dest, std::str::from_utf8(&bytes)?)
+}
+
+fn new_item(o: Observation, now: DateTime<Utc>) -> Result<Item> {
+    Ok(Item {
+        id: identity(&o)?,
+        revision: 1,
+        observation_revision: 1,
+        observation: o,
+        status: Status::DetectedUnhandled,
+        decision: None,
+        first_detected_at: time(now),
+        last_seen_at: time(now),
+        seen_count: 1,
+        last_checked_at: None,
+        next_check_at: Some(time(now)),
+        refetch: None,
+    })
+}
+
+/// Unit 2 supplies verified raw/proof context, not HTTP callers. Persists no candles.
+pub(crate) fn record(root: &str, o: Observation, now: DateTime<Utc>) -> Result<Item> {
+    validate_observation(&o)?;
+    let raw = std::fs::read(Path::new(root).join(&o.raw_response_ref))?;
+    ensure!(
+        crate::candle_csv::sha(&raw) == o.response_sha256,
+        "badrow_raw_hash_mismatch"
+    );
+    let payload: Value = serde_json::from_slice(&raw)?;
+    let field = if o.provider == "kis" {
+        "output2"
+    } else if o.period == "1m" {
+        "g3203OutBlock1"
+    } else {
+        "g3204OutBlock1"
+    };
+    let rows = payload[field]
+        .as_array()
+        .context("badrow_raw_rows_missing")?;
+    ensure!(
+        o.row_index.map_or_else(
+            || rows.contains(&o.raw_row),
+            |i| rows.get(i) == Some(&o.raw_row)
+        ),
+        "badrow_raw_row_mismatch"
+    );
+    let _guard = LOCK
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+    let mut doc = load(root)?;
+    let id = identity(&o)?;
+    let mut item = match doc.items.get(&id).cloned() {
+        Some(item) => item,
+        None => new_item(o.clone(), now)?,
+    };
+    let changed = item.observation.raw_row_sha256 != o.raw_row_sha256
+        || item.observation.row_hash_version != o.row_hash_version
+        || item.status == Status::ResolvedByProvider;
+    let is_new = !doc.items.contains_key(&id);
+    if changed {
+        item.revision += 1;
+        item.observation_revision += 1;
+        item.status = Status::DetectedUnhandled;
+        item.decision = None;
+        doc.approval_revision += 1;
+    }
+    item.observation = o;
+    item.last_seen_at = time(now);
+    if !is_new {
+        item.seen_count += 1;
+    }
+    item.last_checked_at = Some(time(now));
+    item.next_check_at = Some(time(now + Duration::days(7)));
+    if is_new || changed {
+        event(
+            &mut doc,
+            &item,
+            if is_new {
+                "auto_detected"
+            } else {
+                "observation_changed"
+            },
+            "collector",
+            None,
+            None,
+            now,
+        );
+    }
+    doc.items.insert(id, item.clone());
+    doc.revision += 1;
+    save(root, &doc)?;
+    Ok(item)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Selection {
+    pub id: String,
+    pub revision: u64,
+    pub raw_row_sha256: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Mutation {
+    pub items: Vec<Selection>,
+    pub reason: String,
+    pub ledger_request_id: String,
+}
+
+fn selected(doc: &Snapshot, items: &[Selection]) -> Result<Vec<Item>> {
+    ensure!(
+        !items.is_empty() && items.len() <= BATCH_LIMIT,
+        "batch_limit"
+    );
+    let mut seen = BTreeSet::new();
+    items
+        .iter()
+        .map(|s| {
+            ensure!(
+                digest(&s.id) && digest(&s.raw_row_sha256) && seen.insert(s.id.as_str()),
+                "invalid_selection"
+            );
+            let item = doc.items.get(&s.id).context("item_not_found")?;
+            ensure!(
+                item.revision == s.revision && item.observation.raw_row_sha256 == s.raw_row_sha256,
+                "item_changed"
+            );
+            Ok(item.clone())
+        })
+        .collect()
+}
+pub(crate) fn mutate(
+    root: &str,
+    action: &str,
+    request: &Mutation,
+    now: DateTime<Utc>,
+) -> Result<Snapshot> {
+    ensure!(matches!(action, "approve" | "revoke"), "invalid_action");
+    ensure!(
+        !request.reason.trim().is_empty()
+            && request.reason.chars().count() <= 1000
+            && request.ledger_request_id.starts_with("op-")
+            && safe(&request.ledger_request_id),
+        "invalid_mutation"
+    );
+    let _guard = LOCK
+        .lock()
+        .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
+    let mut doc = load(root)?;
+    // Durable replay also covers an upstream response lost after core commit.
+    if doc
+        .events
+        .iter()
+        .any(|e| e.ledger_request_id.as_deref() == Some(&request.ledger_request_id))
+    {
+        return Ok(doc);
+    }
+    let items = selected(&doc, &request.items)?;
+    let first = &items[0].observation;
+    for item in &items {
+        let o = &item.observation;
+        ensure!(
+            o.market == first.market
+                && o.period == first.period
+                && o.date == first.date
+                && o.date.is_some(),
+            "batch_group_mismatch"
+        );
+        ensure!(
+            item.status != Status::ResolvedByProvider,
+            "already_resolved"
+        );
+    }
+    for mut item in items {
+        item.revision += 1;
+        item.status = if action == "approve" {
+            Status::ApprovedExcluded
+        } else {
+            Status::DetectedUnhandled
+        };
+        item.decision = Some(Decision {
+            raw_row_sha256: item.observation.raw_row_sha256.clone(),
+            observation_revision: item.observation_revision,
+            reason: request.reason.trim().into(),
+            actor: "operator".into(),
+            ledger_request_id: request.ledger_request_id.clone(),
+            at: time(now),
+        });
+        event(
+            &mut doc,
+            &item,
+            if action == "approve" {
+                "operator_approved"
+            } else {
+                "operator_unapproved"
+            },
+            "operator",
+            Some(&request.ledger_request_id),
+            Some(request.reason.trim()),
+            now,
+        );
+        doc.items.insert(item.id.clone(), item);
+    }
+    doc.revision += 1;
+    doc.approval_revision += 1;
+    save(root, &doc)?;
+    Ok(doc)
+}
+
+pub(crate) fn refetch_guard(
+    doc: &Snapshot,
+    selections: &[Selection],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let items = selected(doc, selections)?;
+    let queued = doc
+        .items
+        .values()
+        .filter(|i| i.refetch.as_ref().is_some_and(|r| r.state == "queued"))
+        .count();
+    let running = doc
+        .items
+        .values()
+        .filter(|i| i.refetch.as_ref().is_some_and(|r| r.state == "running"))
+        .count();
+    ensure!(
+        queued + items.len() <= BATCH_LIMIT,
+        "refetch_capacity_exceeded"
+    );
+    ensure!(running < REFETCH_CONCURRENCY, "refetch_busy");
+    let mut coordinates = BTreeSet::new();
+    for item in items {
+        let o = &item.observation;
+        ensure!(
+            o.date.is_some() && o.timestamp.is_some(),
+            "refetch_date_unknown"
+        );
+        ensure!(
+            coordinates.insert((
+                o.market.clone(),
+                o.venue.clone(),
+                o.symbol.clone(),
+                o.period.clone()
+            )),
+            "duplicate_refetch_coordinate"
+        );
+        if let Some(r) = &item.refetch {
+            ensure!(
+                !matches!(r.state.as_str(), "queued" | "running"),
+                "refetch_already_pending"
+            );
+            if let Some(at) = &r.last_attempt_at {
+                ensure!(
+                    now.signed_duration_since(instant(at)?).num_seconds()
+                        >= REFETCH_COOLDOWN_SECONDS,
+                    "refetch_cooldown"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonical_rows(root: &str, o: &Observation) -> Result<Vec<crate::candle_csv::Row>> {
+    validate_observation(o)?;
+    let venue = if o.market == "us" {
+        "us"
+    } else {
+        o.venue.as_str()
+    };
+    let rows = crate::candle_csv::read(
+        &Path::new(root)
+            .join("candle-store")
+            .join(venue)
+            .join(&o.period)
+            .join(format!("{}.csv", o.symbol)),
+    )?;
+    ensure!(
+        crate::candle_integrity::violations(&rows.iter().map(|r| r.candle).collect::<Vec<_>>())
+            .is_empty(),
+        "canonical_integrity_unavailable"
+    );
+    Ok(rows)
+}
+fn represented(o: &Observation, rows: &[crate::candle_csv::Row]) -> Result<Option<bool>> {
+    let Some(wanted) = bucket(o)? else {
+        return Ok(None);
+    };
+    for r in rows {
+        let b = if o.period == "1m" {
+            r.candle.ts.to_string()
+        } else {
+            crate::candle_expectations::Timeframe::parse(&o.period)?.label(
+                DateTime::from_timestamp(r.candle.ts, 0)
+                    .context("canonical_date_invalid")?
+                    .date_naive(),
+            )
+        };
+        if b == wanted {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
+}
+pub(crate) fn public_item(root: &str, item: &Item) -> Result<Value> {
+    let o = &item.observation;
+    Ok(
+        json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":represented(o,&canonical_rows(root,o)?)?,"refetch":item.refetch}),
+    )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Filter {
+    pub market: Option<String>,
+    pub venue: Option<String>,
+    pub session: Option<String>,
+    pub symbol: Option<String>,
+    pub period: Option<String>,
+    pub status: Option<Status>,
+    pub violation_kind: Option<String>,
+    pub date_from: Option<String>,
+    pub date_to: Option<String>,
+    pub page: Option<usize>,
+    pub page_size: Option<usize>,
+}
+fn matches(item: &Item, f: &Filter) -> bool {
+    let o = &item.observation;
+    [
+        (f.market.as_ref(), &o.market),
+        (f.venue.as_ref(), &o.venue),
+        (f.session.as_ref(), &o.session),
+        (f.symbol.as_ref(), &o.symbol),
+        (f.period.as_ref(), &o.period),
+    ]
+    .iter()
+    .all(|(wanted, v)| wanted.is_none_or(|w| w == *v))
+        && f.status.as_ref().is_none_or(|s| s == &item.status)
+        && f.violation_kind
+            .as_ref()
+            .is_none_or(|v| o.violation_kinds.contains(v))
+        && f.date_from
+            .as_ref()
+            .is_none_or(|v| o.date.as_ref().is_some_and(|d| d >= v))
+        && f.date_to
+            .as_ref()
+            .is_none_or(|v| o.date.as_ref().is_some_and(|d| d <= v))
+}
+fn validate_filter(f: &Filter) -> Result<()> {
+    let size = f.page_size.unwrap_or(50);
+    let page = f.page.unwrap_or(1);
+    ensure!(
+        (1..=50).contains(&size) && page > 0 && page <= 1_000_000,
+        "invalid_pagination"
+    );
+    for v in [&f.date_from, &f.date_to].into_iter().flatten() {
+        NaiveDate::parse_from_str(v, "%Y-%m-%d").context("invalid_date_filter")?;
+    }
+    ensure!(
+        f.date_from
+            .as_ref()
+            .zip(f.date_to.as_ref())
+            .is_none_or(|(a, b)| a <= b),
+        "invalid_date_filter"
+    );
+    for v in [
+        &f.market,
+        &f.venue,
+        &f.session,
+        &f.symbol,
+        &f.period,
+        &f.violation_kind,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        ensure!(safe(v), "invalid_filter");
+    }
+    ensure!(
+        f.market.as_deref().is_none_or(|v| matches!(v, "kr" | "us"))
+            && f.period
+                .as_deref()
+                .is_none_or(|v| matches!(v, "D" | "W" | "M" | "Y" | "1m")),
+        "invalid_filter"
+    );
+    Ok(())
+}
+pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
+    validate_filter(f)?;
+    let size = f.page_size.unwrap_or(50);
+    let page = f.page.unwrap_or(1);
+    let doc = load(root)?;
+    let items: Vec<_> = doc.items.values().filter(|i| matches(i, f)).collect();
+    let view = items
+        .iter()
+        .skip((page - 1) * size)
+        .take(size)
+        .map(|i| public_item(root, i))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(
+        json!({"schema_version":1,"revision":doc.revision,"approval_revision":doc.approval_revision,"total":items.len(),"page":page,"page_size":size,"items":view}),
+    )
+}
+pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
+    validate_filter(f)?;
+    let doc = load(root)?;
+    let (mut unhandled, mut approved, mut resolved, mut old, mut ug, mut ag, mut unknown) =
+        (0, 0, 0, 0, 0, 0, 0);
+    let mut unhandled_keys = BTreeSet::new();
+    let mut approved_keys = BTreeSet::new();
+    for i in doc.items.values().filter(|i| matches(i, f)) {
+        let present = represented(&i.observation, &canonical_rows(root, &i.observation)?)?;
+        match i.status {
+            Status::DetectedUnhandled => {
+                unhandled += 1;
+                if now
+                    .signed_duration_since(instant(&i.first_detected_at)?)
+                    .num_days()
+                    >= 7
+                {
+                    old += 1;
+                }
+                if present == Some(false) {
+                    unhandled_keys.insert(format!(
+                        "{}:{}:{}:{}:{}:{:?}",
+                        i.observation.market,
+                        i.observation.venue,
+                        i.observation.session,
+                        i.observation.symbol,
+                        i.observation.period,
+                        bucket(&i.observation)?
+                    ));
+                }
+            }
+            Status::ApprovedExcluded => {
+                approved += 1;
+                if present == Some(false) {
+                    approved_keys.insert(format!(
+                        "{}:{}:{}:{}:{}:{:?}",
+                        i.observation.market,
+                        i.observation.venue,
+                        i.observation.session,
+                        i.observation.symbol,
+                        i.observation.period,
+                        bucket(&i.observation)?
+                    ));
+                }
+            }
+            Status::ResolvedByProvider => resolved += 1,
+        }
+        if present.is_none() {
+            unknown += 1;
+        }
+    }
+    ug += unhandled_keys.len();
+    ag += approved_keys.len();
+    Ok(
+        json!({"schema_version":1,"revision":doc.revision,"approval_revision":doc.approval_revision,"checked_at":time(now),"unhandled_count":unhandled,"approved_excluded_count":approved,"resolved_count":resolved,"old_unhandled_count":old,"unhandled_gap_count":ug,"approved_excluded_gap_count":ag,"unknown_gap_count":unknown,"refetch":{"connected":false,"worker_active":false,"last_tick_at":null,"queue_limit":BATCH_LIMIT,"concurrency_limit":REFETCH_CONCURRENCY,"coordinate_cooldown_seconds":REFETCH_COOLDOWN_SECONDS}}),
+    )
+}
+pub(crate) fn neighbors(root: &str, item: &Item) -> Result<Value> {
+    let ts = item.observation.timestamp.context("date_unknown")?;
+    let rows = canonical_rows(root, &item.observation)?;
+    let view = |r: &crate::candle_csv::Row| json!({"candle":r.candle,"source":r.source,"price_basis":r.price_basis,"proof_id":r.proof_id});
+    let mut before: Vec<_> = rows
+        .iter()
+        .filter(|r| r.candle.ts < ts)
+        .rev()
+        .take(3)
+        .map(view)
+        .collect();
+    before.reverse();
+    let after: Vec<_> = rows
+        .iter()
+        .filter(|r| r.candle.ts > ts)
+        .take(3)
+        .map(view)
+        .collect();
+    Ok(json!({"id":item.id,"before":before,"after":after}))
+}
