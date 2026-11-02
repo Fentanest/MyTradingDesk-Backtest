@@ -64,6 +64,7 @@ def test_core_candle_startup_has_zero_wts_entries():
     assert re.findall(r'\.merge\(([^\n]+)', main) == [
         'us_session_authority::routes(state.data_root.clone()))',
         'collection_targets::routes(state.clone()))',
+        'provider_bad_rows::routes(state.clone()))',
         'candle_trash::routes(state.clone()))',
     ]
     assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/us_session_authority.rs")) == [
@@ -78,6 +79,18 @@ def test_core_candle_startup_has_zero_wts_entries():
     # BT-C4: approved candle-only data/trash API; original WTS exclusions stay.
     assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/candle_trash.rs")) == [
         "/api/candle-data/:market", "/api/candle-trash/:market", "/api/candle-trash/:market/restore",
+    ]
+    # BADROW U1: explicit metadata-only surface; no public core mutation route.
+    assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/provider_bad_rows/http.rs")) == [
+        "/internal/candles/provider-bad-rows",
+        "/internal/candles/provider-bad-rows/summary",
+        "/internal/candles/provider-bad-rows/:id",
+        "/internal/candles/provider-bad-rows/:id/history",
+        "/internal/candles/provider-bad-rows/:id/neighbors",
+        "/internal/candles/provider-bad-rows/approve",
+        "/internal/candles/provider-bad-rows/revoke",
+        "/internal/candles/provider-bad-rows/refetch",
+        "/internal/candles/provider-bad-rows/refetch/:request_id",
     ]
     for forbidden in ("state.watch_bot", "spawn_realtime_demand_export", "run_job_loop", "ws::ws_handler"):
         assert forbidden not in main
@@ -102,7 +115,7 @@ def test_gateway_registers_only_fixed_candle_backtest_surface():
     assert re.findall(r'handlers\.(Register\w+)\(', main) == [
         "RegisterHealth", "RegisterMarketCalendarQuery", "RegisterStrategies",
         "RegisterFiles", "RegisterSymbols", "RegisterSymbolMasterCollections", "RegisterBacktest", "RegisterWorkspaceState",
-        "RegisterCandleIngestionPublic", "RegisterCollectionTargets", "RegisterSystem", "RegisterSystemOps",
+        "RegisterCandleIngestionPublic", "RegisterCollectionTargets", "RegisterProviderBadRows", "RegisterSystem", "RegisterSystemOps",
         "RegisterCandleIngestion",
     ]
     for forbidden in (
@@ -118,6 +131,25 @@ def test_gateway_registers_only_fixed_candle_backtest_surface():
     ]
     assert 'g.Post("/execute"' not in source("api-gateway-go/handlers/strategies.go")
     assert "RegisterN18Supervised(g, d)" not in source("api-gateway-go/handlers/system_ops.go")
+
+
+def test_badrow_nginx_exposes_metadata_only_and_migrates_before_collectors():
+    nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    for route, method in (
+        ('location ~ "^/api/candles/provider-bad-rows(/summary|/[a-f0-9]{64}(/history|/neighbors)?)?$" {', "GET"),
+        ("location ~ ^/api/system/ops/provider-bad-rows/(approve|revoke|refetch)$ {", "POST"),
+        ("location ~ ^/api/system/ops/provider-bad-rows/refetch/[A-Za-z0-9@._:-]+$ {", "GET"),
+    ):
+        block = nginx.split(route, 1)[1].split("\n        }", 1)[0]
+        assert f"limit_except {method} {{ deny all; }}" in block
+        assert "proxy_pass $up_api$request_uri;" in block
+        assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
+    main = source("core-engine-rust/src/main.rs")
+    assert main.index("provider_bad_rows::ensure_migrated") < main.index("candle_ingestion::bootstrap")
+    gateway = source("api-gateway-go/handlers/provider_bad_rows.go")
+    assert 'public.Get("/:id", op.RequireOperator' in gateway
+    assert 'public.Get("/:id/history", op.RequireOperator' in gateway
+    assert 'api.Group("/system/ops/provider-bad-rows", op.RequireOperator)' in gateway
 
 def test_symbol_master_nginx_allows_only_exact_collection_posts():
     nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
