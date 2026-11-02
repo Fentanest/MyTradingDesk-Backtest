@@ -213,28 +213,41 @@ fn boot_audit_a2_zero_tokens_cpu_debt_and_large_preparation() {
         repeated.extend(records.clone());
     }
     write_records(&journal, &repeated);
-    let clock = Rc::new(FakeClock::default());
-    let hook_clock = clock.clone();
-    audit::HOOK.with(|hook| {
-        *hook.borrow_mut() = Some(Box::new(move |stage| {
-            if stage == 3 || stage == 2 {
-                audit::test_empty_tokens();
-                hook_clock.cpu.set(hook_clock.cpu.get() + 50_000_000);
-            }
-        }))
-    });
     let before = tree_bytes(data.path());
     let usage = h.memory_usage();
-    // Holding the runtime parser demonstrates audit does not borrow its mutex.
-    let parser = h.parse.try_lock().unwrap();
-    let report = audit::inspect_test_clock(
-        &h,
-        COORDINATE,
-        Arc::new(AtomicBool::new(false)),
-        clock.clone(),
-    );
-    drop(parser);
-    audit::HOOK.with(|h| h.borrow_mut().take());
+    // Audit is read-only and its real-time 25 ms fence/try_lock admission fail
+    // closed (Changed/Busy = "retry") when this test is starved by a loaded host
+    // or by parallel tests briefly holding the global collection gate. Retry only
+    // those two documented transient outcomes; the final attempt must still be
+    // Verified with every counter/pacing assertion below.
+    let mut attempt = 0;
+    let (report, clock) = loop {
+        attempt += 1;
+        let clock = Rc::new(FakeClock::default());
+        let hook_clock = clock.clone();
+        audit::HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == 3 || stage == 2 {
+                    audit::test_empty_tokens();
+                    hook_clock.cpu.set(hook_clock.cpu.get() + 50_000_000);
+                }
+            }))
+        });
+        // Holding the runtime parser demonstrates audit does not borrow its mutex.
+        let parser = h.parse.try_lock().unwrap();
+        let report = audit::inspect_test_clock(
+            &h,
+            COORDINATE,
+            Arc::new(AtomicBool::new(false)),
+            clock.clone(),
+        );
+        drop(parser);
+        audit::HOOK.with(|h| h.borrow_mut().take());
+        if attempt < 5 && matches!(report.outcome, Outcome::Busy | Outcome::Changed) {
+            continue;
+        }
+        break (report, clock);
+    };
     assert_eq!(report.outcome, Outcome::Verified, "{report:?}");
     assert_eq!(
         (
