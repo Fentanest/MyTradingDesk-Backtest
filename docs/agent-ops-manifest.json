@@ -9,8 +9,8 @@
   "github_modified": false,
   "secret_material_included": false,
   "tests": {
-    "command": ".sol-logs/OPS-REMOVE-JEV/container-python.sh -m unittest discover -s tests/agent_ops -v",
-    "count": 68,
+    "command": "python3 -m unittest discover -s tests/agent_ops -v",
+    "count": 69,
     "status": "passed",
     "scope": "local evidence, authorization, review lifecycle, Git/temp fixtures and real Node subprocess invoking fake plugin",
     "live_codex_or_agy": "not_run"
@@ -103,8 +103,8 @@
     {
       "path": "scripts/agent_ops.py",
       "operation": "add",
-      "bytes": 39413,
-      "sha256": "b58671697f06d8a79e9164deef21b896bf7213d40a4a314da42dfc55c3ed3bc3"
+      "bytes": 39487,
+      "sha256": "26d6d208a527ec4474a18d5309048b9a4164f6bfa2c25efdfd1149b3465a18f8"
     },
     {
       "path": "scripts/codex_direct.py",
@@ -125,8 +125,8 @@
     {
       "path": "tests/agent_ops/test_agent_ops.py",
       "operation": "add",
-      "bytes": 29074,
-      "sha256": "e63fb1e4833659da7db0a30aceb744ae4ac4a147d075bcfe8aaf3aac1792de08"
+      "bytes": 29764,
+      "sha256": "fed891bc9cb3f650aa6a452b8bd945630faabc01c20bb6071d6fe771c33ceead"
     }
   ],
   "self_hash_excluded": true,

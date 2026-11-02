@@ -46,7 +46,8 @@ def reject_secrets(text: str) -> None:
         r"(?i)(?:authorization\s*[:=]\s*[\"']?\s*bearer\s+)[A-Za-z0-9._-]{12,}",
         r"(?i)(?:api[_-]?key|appsecret|client[_-]?secret|access[_-]?token|password)\s*[:=]\s*[\"'][A-Za-z0-9_./+=-]{16,}[\"']",
     ]
-    if any(re.search(p, text) for p in patterns):
+    key = os.environ.get("TYPESAFE_API_KEY", "")
+    if (key and key in text) or any(re.search(p, text) for p in patterns):
         raise OpsError("SENSITIVE_CONTENT_BLOCKED; remove the secret, not the check")
 
 

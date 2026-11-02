@@ -119,6 +119,17 @@ class EvidenceAndQueueTests(RepoFixture):
         self.task['tests']=[{'id':'u1','input_paths':['src/search.py']}]
         receipt=ops.run_test(self.root,self.task,'u1',[sys.executable,'-c','print("Ran 0 tests")'],'unit',10)
         self.assertFalse(receipt['passed'])
+    def test_known_secret_value_in_child_output_is_redacted(self):
+        marker='synthetic-only-inert-marker-20261102'
+        self.task['tests']=[{'id':'u1','input_paths':['src/search.py']}]
+        with patch.dict(os.environ, {'TYPESAFE_API_KEY':marker}):
+            receipt=ops.run_test(self.root,self.task,'u1',
+                [sys.executable,'-c','import os; print(os.environ["TYPESAFE_API_KEY"]); print("Ran 1 test")'],'unit',10)
+        log=Path(receipt['log_path']).read_text()
+        self.assertNotIn(marker,log)
+        self.assertEqual(log,'OUTPUT_WITH_SENSITIVE_CONTENT_REDACTED')
+        self.assertFalse(receipt['passed'])
+        self.assertIsNone(receipt['exit_code'])
     def test_stale_test_invalidated(self):
         self.task['tests']=[{'id':'u1','input_paths':['src/search.py']}]
         ops.run_test(self.root,self.task,'u1',[sys.executable,'-c','print("Ran 2 tests")'],'unit',10)
