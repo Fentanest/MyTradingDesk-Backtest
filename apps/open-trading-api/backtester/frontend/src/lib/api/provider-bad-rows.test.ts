@@ -58,10 +58,11 @@ test("required fields missing are an explicit error; a valid v2 sample (US minut
   } finally { globalThis.fetch = original; }
 });
 
-test("workerNotice: first tick pending is booting, stale/stopped after a tick stays an alert", () => {
-  const base = { ...goodRefetch, connected: true } as Parameters<typeof workerNotice>[0];
-  assert.equal(workerNotice({ ...base, worker_status: "unknown", last_tick_at: null }), "booting");
-  assert.equal(workerNotice({ ...base, worker_status: "unknown", last_tick_at: "2026-10-20T00:00:00Z" }), "stopped");
-  assert.equal(workerNotice({ ...base, worker_active: true, worker_status: "idle", last_tick_at: "2026-10-20T00:00:00Z" }), "none");
-  assert.equal(workerNotice({ ...base, connected: false }), "none");
+test("workerNotice: booting only within 180s of worker start with no tick; later or after a tick is an alert", () => {
+  const base = { ...goodRefetch, connected: true, worker_status: "unknown", worker_started_at: "2026-10-20T00:00:00Z" } as Parameters<typeof workerNotice>[0];
+  assert.equal(workerNotice(base, "2026-10-20T00:00:30Z"), "booting");
+  assert.equal(workerNotice(base, "2026-10-20T00:03:01Z"), "stopped");
+  assert.equal(workerNotice({ ...base, last_tick_at: "2026-10-20T00:00:10Z" }, "2026-10-20T00:00:30Z"), "stopped");
+  assert.equal(workerNotice({ ...base, worker_active: true, worker_status: "idle" }, "2026-10-20T00:00:30Z"), "none");
+  assert.equal(workerNotice({ ...base, connected: false }, "2026-10-20T00:00:30Z"), "none");
 });

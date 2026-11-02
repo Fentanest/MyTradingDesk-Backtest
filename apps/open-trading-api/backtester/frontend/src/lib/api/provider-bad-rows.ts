@@ -25,13 +25,15 @@ export type PublicItem = {
 export type ListPage = { schema_version: number; revision: number; approval_revision: number; total: number; page: number; page_size: number; items: PublicItem[] };
 export type RecheckSummary = {
   connected: boolean; worker_active: boolean; worker_status: "not_connected" | "running" | "idle" | "stopped" | "unknown";
-  last_tick_at: string | null; last_attempt_at: string | null; last_completed_at: string | null; last_failure_at: string | null; last_failure: string | null;
+  last_tick_at: string | null; worker_started_at?: string | null; last_attempt_at: string | null; last_completed_at: string | null; last_failure_at: string | null; last_failure: string | null;
   due_count: number; queued_count: number; running_count: number; delayed_count: number; failure_count: number;
 };
-/** connected 인데 첫 tick 이 아직 없으면 기동 대기, 그 외 비활성은 경보. */
-export function workerNotice(r: RecheckSummary): "none" | "booting" | "stopped" {
+/** 첫 tick 이 없고 worker 기동 후 180초(서버 신선도 기준) 이내일 때만 기동 대기, 그 외 비활성은 경보. */
+export function workerNotice(r: RecheckSummary, checkedAt: string): "none" | "booting" | "stopped" {
   if (!r.connected || r.worker_active) return "none";
-  return r.last_tick_at === null ? "booting" : "stopped";
+  if (r.last_tick_at !== null || !r.worker_started_at) return "stopped";
+  const age = (Date.parse(checkedAt) - Date.parse(r.worker_started_at)) / 1000;
+  return age >= 0 && age <= 180 ? "booting" : "stopped";
 }
 export type Summary = {
   schema_version: number; revision: number; approval_revision: number; checked_at: string;
@@ -85,7 +87,7 @@ function decodeSummary(raw: unknown): Summary {
   if (!object(raw) || raw.schema_version !== 2 || !str(raw.checked_at)
     || !["revision", "approval_revision", "unhandled_count", "approved_excluded_count", "resolved_count", "old_unhandled_count", "unhandled_gap_count", "approved_excluded_gap_count", "unknown_gap_count"].every(k => count(raw[k]))
     || !object(r) || typeof r.connected !== "boolean" || typeof r.worker_active !== "boolean" || !oneOf(r.worker_status, WORKERS)
-    || !["last_tick_at", "last_attempt_at", "last_completed_at", "last_failure_at"].every(k => nstr(r[k])) || !(r.last_failure === null || oneOf(r.last_failure, REASONS))
+    || !["last_tick_at", "last_attempt_at", "last_completed_at", "last_failure_at"].every(k => nstr(r[k])) || !(r.worker_started_at === undefined || nstr(r.worker_started_at)) || !(r.last_failure === null || oneOf(r.last_failure, REASONS))
     || !["due_count", "queued_count", "running_count", "delayed_count", "failure_count"].every(k => count(r[k]))) throw new Error("provider-bad-rows: unsupported summary response");
   return raw as unknown as Summary;
 }

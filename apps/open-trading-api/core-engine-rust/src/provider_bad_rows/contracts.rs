@@ -353,6 +353,7 @@ pub(crate) struct RecheckSummary {
     pub worker_active: bool,
     pub worker_status: WorkerStatus,
     pub last_tick_at: Option<String>,
+    pub worker_started_at: Option<String>,
     pub last_attempt_at: Option<String>,
     pub last_completed_at: Option<String>,
     pub last_failure_at: Option<String>,
