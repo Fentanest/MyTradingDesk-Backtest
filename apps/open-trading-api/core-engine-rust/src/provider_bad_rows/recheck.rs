@@ -574,7 +574,10 @@ pub(crate) fn spawn(state: Arc<EngineState>) {
             }
         }
         let _active = Active(token);
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        // The first tick waits one period: a tick at boot would contend with
+        // startup try-lock admissions (e.g. the US completion ledger migration).
+        let period = std::time::Duration::from_secs(60);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tick.tick().await;
             if let Err(error) = tick_once(&state, Utc::now()) {
