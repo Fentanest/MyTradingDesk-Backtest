@@ -67,6 +67,7 @@ function errorText(cause: unknown): string {
     if (cause.statusCode === 503) return "오류 행 저장소를 읽지 못했습니다. 빈 목록이 아닙니다. 잠시 후 다시 확인해 주세요.";
     if (cause.statusCode === 502) return "서버 연결에 실패했습니다. 빈 목록이 아닙니다.";
     if (cause.statusCode === 429) return "요청 한도(작업 종류별 분당 6회) 또는 재확인 한도를 넘었습니다. 잠시 후 다시 시도해 주세요.";
+    if (cause.statusCode === 409 && (cause.payload as { error?: { code?: string } } | undefined)?.error?.code === "collectors_paused_or_maintenance") return "수집 정지 또는 점검 중이라 등록되지 않았습니다. 수집 재개 후 다시 시도해 주세요.";
     if (cause.statusCode === 409) return "항목이 바뀌었거나 이미 처리 중입니다. 목록을 새로고침한 뒤 다시 확인해 주세요.";
   }
   return formatOperatorError(cause);

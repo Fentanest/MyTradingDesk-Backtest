@@ -58,6 +58,9 @@ pub(crate) fn register(
     automatic: bool,
     now: DateTime<Utc>,
 ) -> Result<Value> {
+    // Same collector guard as the ingestion worker: pause/drain refuses, and the
+    // guard is held through registration so `drained` cannot be observed mid-write.
+    let _collector = crate::candle_store::collection_gate::collector(&state.data_root)?;
     let _permit = crate::series_ledger_store::runtime_write(&state.data_root)?;
     ensure!(
         safe(&r.ledger_request_id)
@@ -591,6 +594,11 @@ pub(crate) fn spawn(state: Arc<EngineState>) {
     });
 }
 pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
+    // Paused/draining/maintenance: skip the whole tick without writing; existing
+    // reservations resume on the first tick after resume.
+    let Ok(_collector) = crate::candle_store::collection_gate::collector(&state.data_root) else {
+        return Ok(());
+    };
     let _permit = crate::series_ledger_store::runtime_write(&state.data_root)?;
     {
         let _lock = LOCK

@@ -68,6 +68,7 @@ fn reply(result: Result<Value>) -> Reply {
                 | "already_resolved"
                 | "refetch_busy"
                 | "refetch_already_pending"
+                | "collectors_paused_or_maintenance"
                 | "date_unknown" => (StatusCode::CONFLICT, msg.as_str()),
                 "refetch_capacity_exceeded" | "refetch_cooldown" => {
                     (StatusCode::TOO_MANY_REQUESTS, msg.as_str())
@@ -164,4 +165,16 @@ async fn refetch_status_handler(
     State(s):State<Arc<crate::state::EngineState>>,UrlPath(id):UrlPath<String>,
 )->Reply {
     blocking(move||recheck::status(&s.data_root,&id)).await
+}
+
+#[cfg(test)]
+mod pause_reply_tests {
+    use super::*;
+    #[test]
+    fn collector_pause_refusal_keeps_domain_code() {
+        let (status, Json(v)) = reply(Err(anyhow!("collectors_paused_or_maintenance")));
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(v["error"]["code"], "collectors_paused_or_maintenance");
+        assert_eq!(v["error"]["resumable"], false);
+    }
 }
