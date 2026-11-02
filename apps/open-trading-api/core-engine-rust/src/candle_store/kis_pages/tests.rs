@@ -1,4 +1,30 @@
 use super::*;
+use serde_json::json;
+
+#[test]
+fn unit2_prepare_pending_classifies_before_numeric_page_failure() {
+    for all_bad in [false,true] {
+        let root=std::env::temp_dir().join(format!("unit2-prepare-{}",crate::candle_wal::tx_id()));
+        std::fs::create_dir_all(&root).unwrap();let root_str=root.to_str().unwrap();
+        crate::provider_bad_rows::tests::initialize(root_str);
+        let task=UpdateTask{venue:"krx".into(),code:"005930".into(),period:"D".into(),key:"fixture".into(),catch_up:None};
+        let cursor=Cursor::new("D","20030102","20030104").unwrap();
+        let rows=(2..=4).map(|day|json!({"stck_bsop_date":format!("2003010{day}"),"stck_oprc":if all_bad || day==2 {"malformed"} else {"100"},"stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"})).collect::<Vec<_>>();
+        let raw=json!({"rt_cd":"0","output2":rows}).to_string();
+        let pending=prepare_page_inner(root_str,&task,&cursor,200,&json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes())}),Some(root_str)).unwrap();
+        assert!(pending.page.cursor_after.finished());
+        let mut proof=pending.provider.clone();
+        let replay=classify_stock_page(root_str,"kis-page",&task,&cursor,&mut proof,true).unwrap();
+        assert_eq!(replay.rows.len(),if all_bad {0} else {2});assert_eq!(replay.oldest(),Some(cursor.start));
+        assert_eq!(std::fs::read_to_string(root.join(&proof.raw_response_ref)).unwrap(),raw);
+        let unknown=json!({"rt_cd":"0","output2":[{"stck_bsop_date":"unknown","stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"}]}).to_string();
+        assert!(prepare_page_inner(root_str,&task,&cursor,200,&json!({"raw_response":unknown,"response_sha256":crate::candle_csv::sha(unknown.as_bytes())}),Some(root_str)).is_err());
+        let doc=crate::provider_bad_rows::load(root_str).unwrap();let item=doc.items.values().find(|i|i.observation.date.is_none()).unwrap();
+        assert_eq!(item.observation.problem_fields,vec!["stck_bsop_date"]);
+        assert!(item.observation.timestamp.is_none());
+        let _=std::fs::remove_dir_all(root);
+    }
+}
 
 #[test]
 fn u10_short_daily_suffix_preserves_prefix_and_serialized_cursor() {

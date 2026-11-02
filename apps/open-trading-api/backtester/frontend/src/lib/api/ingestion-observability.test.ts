@@ -143,6 +143,11 @@ test("N7S9 page producer fields are required with owner-specific nullable errors
     assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: 1 }] }, owner), /protocol_error/);
     assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: "unknown-error-enum", last_error_summary: null }] }, owner), /protocol_error/);
     if (owner === "kr_incremental") {
+      for (const coverage of ["provider_gap_unhandled", "provider_gap_excluded"]) {
+        assert.equal(decodeObservationPage({ ...page, rows: [{ ...row, coverage_state: coverage }] }, owner).rows.length, 1);
+        assert.match(coordinateStateLabel(coverage), /공급자 오류/);
+        assert.notEqual(coordinateStateLabel(coverage), coordinateStateLabel("complete_kis"));
+      }
       assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: "unknown-error-enum", last_error_summary: "Unknown" }] }, owner), /protocol_error/);
       for (const value of ["none", "recovery_conflict", "basis_mismatch", "provider_global", "provider_response_invalid", "provider_transient", "nonpositive_price", "provider_empty", "integrity_rejected", "fallback_unsupported", "retry_exhausted"]) {
         assert.equal(decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: value, last_error_summary: "Campaign recorded a typed failure; inspect private diagnostics" }] }, owner).rows.length, 1);

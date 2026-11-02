@@ -248,7 +248,7 @@ impl CorrectionEvidence {
         ] {
             ensure!(digest(h), "invalid_correction_proof");
         }
-        ensure!(safe(&self.wal_transaction_id), "invalid_wal_transaction");
+        ensure!(wal_transaction_id(&self.wal_transaction_id), "invalid_wal_transaction");
         instant(&self.stored_at)?;
         for h in [&self.wal_receipt_sha256, &self.finality_proof_id]
             .into_iter()
@@ -282,6 +282,41 @@ impl CorrectionEvidence {
             "invalid_finality_proof"
         );
         Ok(())
+    }
+}
+
+/// WAL IDs are references, not paths or operator/request IDs. Keep the common
+/// `safe` grammar unchanged. Writers produce a fresh nanos-pid-sequence ID,
+/// optionally prefixed by a collection attempt or KH-1 page proof intent.
+fn wal_transaction_id(value: &str) -> bool {
+    fn fresh(value: &str) -> bool {
+        let parts: Vec<_> = value.split('-').collect();
+        parts.len() == 3 && parts.iter().enumerate().all(|(index, part)| {
+            !part.is_empty() && part.len() <= if index == 1 { 10 } else { 20 }
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && part.parse::<u64>().is_ok_and(|number| number.to_string() == *part)
+        })
+    }
+    if value.is_empty() || value.len() > 128 { return false; }
+    if let Some((intent, tx)) = value.split_once("--") {
+        (intent.strip_prefix("kh1:").is_some_and(digest) || fresh(intent)) && fresh(tx)
+    } else { fresh(value) }
+}
+
+#[cfg(test)]
+mod wal_id_tests {
+    use super::*;
+    #[test]
+    fn writer_transaction_ids_are_lossless_and_path_safe() {
+        let tx = crate::candle_wal::tx_id();
+        for id in [tx.clone(), format!("{tx}--{tx}"),format!("kh1:{}--{tx}","a".repeat(64))] {
+            assert!(wal_transaction_id(&id), "{id}");
+        }
+        for id in ["../1-2-3", "1-2-3/../x", "kh1:abc--1-2-3", "1-2-3--1-2-3--1-2-3", "01-2-3", "1-2", "1-2-3\n"] {
+            assert!(!wal_transaction_id(id), "{id}");
+        }
+        assert!(!wal_transaction_id(&format!("kh1:{}--1-2-3", "a".repeat(129))));
+        assert!(!safe(&format!("kh1:{}--{tx}","a".repeat(64))));
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -81,6 +81,8 @@ pub(crate) struct RunSpec {
     pub coordinates: Vec<Coordinate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_exception_approval: Option<row_exceptions::ApprovalSnapshot>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub badrow_policy:Option<crate::provider_bad_rows::policy::Policy>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -141,6 +143,8 @@ pub(crate) struct Candidate {
     pub failure_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_exceptions_applied: Vec<row_exceptions::Applied>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub provider_bad_rows:Vec<String>,
     pub termination: String,
     pub comparison: Comparison,
     cursor: Option<Cursor>,
@@ -222,6 +226,7 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
             last_successful_call: None,
             failure_detail: None,
             row_exceptions_applied: vec![],
+            provider_bad_rows:vec![],
         };
         if !supported {
             c.termination = "unsupported_coordinate".into();
@@ -442,6 +447,7 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSp
         .context("row exception approval validation failed")?, &c.coordinate);
     let root = run.to_str().context("non-UTF8 staging path")?;
     let mut rows = BTreeMap::<i64, Row>::new();
+    let mut bad_labels=std::collections::BTreeSet::new();
     // Every fallible boundary supplies a safe outer message. collect persists
     // only that message, never a lower error's paths or response contents.
     let mut expected_cursor = serde_json::to_value(
@@ -489,9 +495,19 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSp
             &pending.page.response_hash,
         ).context("page response read/hash validation failed")?;
         let payload: Value = serde_json::from_slice(&raw).context("page response JSON parsing failed")?;
-        let candles = kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)
-            .context("page row parsing failed")?;
-        let candles = if exceptions.active() {
+        let candles = if spec.badrow_policy.is_some() && c.coordinate.venue!="index/krx" {
+            let mut proof=pending.provider.clone();
+            proof.raw_response=String::from_utf8(raw.clone()).context("raw response encoding")?;
+            let observed_at=chrono::DateTime::parse_from_rfc3339(&proof.response_at)?.with_timezone(&chrono::Utc);
+            let page=crate::provider_bad_rows::ingestion::classify(canonical_root.to_str().context("canonical root encoding")?,
+                "kis-reimport",&crate::provider_bad_rows::ingestion::Coordinate {market:"kr",venue:&c.coordinate.venue,session:kis_market_code(&c.coordinate.venue),symbol:&c.coordinate.code,period:&c.coordinate.period},
+                &mut proof,Some((pending.page.cursor_before.window_start,pending.page.cursor_before.inner_end)),|ts|Ok(Some(ts)),
+                observed_at,true)?;
+            ensure!(!page.unknown_date,"provider row date unknown");
+            bad_labels.extend(page.labels.iter().filter(|l|l.bad_item_id.is_some()).map(|l|l.timestamp));page.rows
+        } else { kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)
+            .context("page row parsing failed")? };
+        let candles = if spec.badrow_policy.is_none() && exceptions.active() {
             exceptions.filter(&raw, candles, pending, page_no).context("row exception matching failed")?
         } else { candles };
         let violations = crate::candle_integrity::violations(&candles);
@@ -528,10 +544,22 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSp
             .context("range completion encoding failed")? == expected_cursor,
         "unproved range completion"
     );
+    if spec.badrow_policy.is_some() {
+        let original=parse_csv(&read_fixed(run,c.original_ref.as_deref().context("original reference missing")?,c.original_sha256.as_deref().context("original hash missing")?)?)?;
+        for old in original.into_iter().filter(|old|!rows.contains_key(&old.candle.ts) && bad_labels.contains(&old.candle.ts)).collect::<Vec<_>>() {
+            ensure!(old.source=="kis" && old.price_basis=="adjusted" && !old.proof_id.is_empty(),"existing_row_protected");
+            crate::candle_provenance::verify(canonical_root.to_str().context("canonical root encoding")?,&c.coordinate.path(),std::slice::from_ref(&old))?;
+            if c.coordinate.venue=="krx" {
+                crate::candle_wal::krx_finality::require_backtest_final(canonical_root.to_str().context("canonical root encoding")?,&c.coordinate.path(),&c.coordinate.period,std::slice::from_ref(&old)).map_err(|_|anyhow::anyhow!("existing_row_protected"))?;
+            }
+            copy_row_proofs(canonical_root,run,&c.coordinate.path(),std::slice::from_ref(&old))?;
+            rows.insert(old.candle.ts,old);
+        }
+    }
     let rows: Vec<_> = rows.into_values().collect();
     crate::candle_provenance::verify(root, &c.coordinate.path(), &rows)
         .context("candidate row proof verification failed")?;
-    let applied = exceptions.finish(c.cursor.as_ref().is_some_and(|c| c.termination == Some(Termination::RangeComplete)))
+    let applied = exceptions.finish(spec.badrow_policy.is_none() && c.cursor.as_ref().is_some_and(|c| c.termination == Some(Termination::RangeComplete)))
         .context("row exception completion failed")?;
     Ok((rows, applied))
 }
@@ -559,12 +587,17 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
         }
     };
     let (rows, applied) = candidate_rows(run, canonical_root, c, spec)?;
+    if spec.badrow_policy.is_some() {
+        let doc=crate::provider_bad_rows::load(canonical_root.to_str().context("root encoding")?)?;
+        let responses=c.pages.iter().map(|p|p.page.response_hash.as_str()).collect::<std::collections::BTreeSet<_>>();
+        c.provider_bad_rows=doc.items.values().filter(|i|i.observation.market=="kr" && i.observation.venue==c.coordinate.venue && i.observation.symbol==c.coordinate.code && i.observation.period==c.coordinate.period && responses.contains(i.observation.response_sha256.as_str())).map(|i|i.id.clone()).collect();
+    }
     c.row_exceptions_applied = applied;
     let complete = c
         .cursor
         .as_ref()
         .is_some_and(|cursor| cursor.termination == Some(Termination::RangeComplete));
-    c.comparison = compare(&c.coordinate, &old, &rows, complete)
+    c.comparison = policy_comparison(canonical_root,c,&old,&rows,complete,spec)
         .context("candidate comparison failed")?;
     if c.termination != "range_complete" {
         c.comparison.eligible = false;
@@ -594,6 +627,26 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
         c.candidate_sha256 = Some(hash);
     }
     Ok(())
+}
+
+fn provider_gap_buckets(root:&Path,c:&Candidate)->Result<std::collections::BTreeSet<String>> {
+    if c.provider_bad_rows.is_empty() {return Ok(Default::default());}
+    let root=root.to_str().context("root encoding")?;
+    let gaps=crate::provider_bad_rows::ingestion::gaps(root,"kr",&c.coordinate.venue,&c.coordinate.code,&c.coordinate.period,None)?;
+    let doc=crate::provider_bad_rows::load(root)?;
+    gaps.item_ids.iter().filter(|id|c.provider_bad_rows.contains(id)).filter_map(|id|doc.items.get(id))
+        .filter_map(|i|crate::provider_bad_rows::bucket(&i.observation).transpose()).collect()
+}
+fn policy_comparison(root:&Path,c:&Candidate,old:&[Row],new:&[Row],complete:bool,spec:&RunSpec)->Result<Comparison> {
+    let mut comparison=compare(&c.coordinate,old,new,complete)?;
+    if spec.badrow_policy.is_some() {
+        let target=NaiveDate::parse_from_str(&c.coordinate.target,"%Y%m%d")?.to_string();
+        if provider_gap_buckets(root,c)?.contains(&update_bucket_id(&target,&c.coordinate.period)) {
+            comparison.reasons.retain(|r|r!="last_confirmed_bucket_missing");
+            comparison.eligible=comparison.reasons.is_empty();
+        }
+    }
+    Ok(comparison)
 }
 
 fn comparison_table(manifest: &Manifest) -> String {
@@ -787,18 +840,19 @@ async fn collect_inner(
                     envelope["raw_response"].as_str().context("missing raw")?,
                 )?;
                 let mut dates = std::collections::BTreeSet::new();
-                for row in raw["output2"].as_array().context("missing output2")? {
+                for row in raw["output2"].as_array().context("missing output2")?.iter().filter(|_|spec.badrow_policy.is_none()) {
                     ensure!(
                         dates.insert(row["stck_bsop_date"].as_str().context("missing date")?),
                         "duplicate raw date"
                     );
                 }
-                kis_pages::prepare_page(
+                kis_pages::prepare_page_inner(
                     run.to_str().context("non-UTF8 staging")?,
                     &c.coordinate.task(),
                     &cursor,
                     response.http_status,
                     &envelope,
+                    spec.badrow_policy.as_ref().map(|_|canonical_root.to_str().context("canonical root encoding")).transpose()?,
                 )
             })();
             match pending {
@@ -958,6 +1012,9 @@ async fn apply_coordinate_inner(
     let lock = crate::backfill_util::file_lock(&path);
     let _guard = lock.lock().await;
     let checked = (|| -> Result<(Vec<u8>, Vec<Row>, Vec<Row>)> {
+        if let Some(policy)=&spec.badrow_policy {
+            policy.check_coordinate(canonical_root.to_str().context("root encoding")?,&c.coordinate.venue,&c.coordinate.code,&c.coordinate.period)?;
+        }
         ensure!(
             c.coordinate.supported()
                 && !(c.coordinate.venue == "unified" && c.coordinate.period != "D"),
@@ -1007,7 +1064,7 @@ async fn apply_coordinate_inner(
                 .as_ref()
                 .is_some_and(|v| v.termination == Some(Termination::RangeComplete));
         ensure!(
-            compare(&c.coordinate, &old_rows, &rows, complete)?.eligible,
+            policy_comparison(canonical_root,c,&old_rows,&rows,complete,spec)?.eligible,
             "range no longer eligible"
         );
         ensure!(
@@ -1033,6 +1090,7 @@ async fn apply_coordinate_inner(
         }
     };
     let attempt = run.join(format!("applications/{index}"));
+    if let Some(policy)=&spec.badrow_policy {policy.check_coordinate(canonical_root.to_str().context("root encoding")?,&c.coordinate.venue,&c.coordinate.code,&c.coordinate.period)?;}
     crate::candle_wal::create_parent(&attempt)?;
     ensure!(
         attempt.parent().unwrap().canonicalize()? == run.join("applications"),
@@ -1068,6 +1126,12 @@ async fn apply_coordinate_inner(
     // Only the validated domestic reimport opts into replacement projection/recovery.
     let mut image = crate::candle_wal::write_admission::WriteInput::from(rows);
     image.replace_image = true;
+    let policy_guard=if let Some(policy)=&spec.badrow_policy {
+        match policy.lock_coordinate(root_str,&c.coordinate.venue,&c.coordinate.code,&c.coordinate.period) {
+            Ok(guard)=>Some(guard),
+            Err(error)=>{receipt.projection="recheck_required".into();receipt.error=Some(error.to_string());crate::backfill_util::write_atomic(&receipt_path,&serde_json::to_string_pretty(&receipt)?)?;return Ok(receipt);}
+        }
+    } else {None};
     let result = crate::candle_wal::merge_runtime(
         &permit,
         root_str,
@@ -1076,6 +1140,7 @@ async fn apply_coordinate_inner(
         &c.coordinate.period,
         crate::candle_wal::MergeMode::Replace,
     );
+    drop(policy_guard);
     let binding = crate::candle_wal::replacement_receipt(
         root_str,
         &c.coordinate.path(),
@@ -1099,6 +1164,17 @@ async fn apply_coordinate_inner(
         receipt.error = Some(format!("{error:#}"));
     }
     crate::backfill_util::write_atomic(&receipt_path, &serde_json::to_string_pretty(&receipt)?)?;
+    if receipt.projection=="applied" && spec.badrow_policy.is_some() {
+        for pending in &c.pages {
+            let mut proof=pending.provider.clone();
+            proof.raw_response=String::from_utf8(read_fixed(&run,&proof.raw_response_ref,&proof.response_hash)?).context("raw response encoding")?;
+            let at=chrono::DateTime::parse_from_rfc3339(&proof.response_at)?.with_timezone(&chrono::Utc);
+            let page=crate::provider_bad_rows::ingestion::classify(root_str,"kis-reimport",
+                &crate::provider_bad_rows::ingestion::Coordinate{market:"kr",venue:&c.coordinate.venue,session:kis_market_code(&c.coordinate.venue),symbol:&c.coordinate.code,period:&c.coordinate.period},
+                &mut proof,Some((pending.page.cursor_before.window_start,pending.page.cursor_before.inner_end)),|ts|Ok(Some(ts)),at,true)?;
+            crate::provider_bad_rows::settlement::normal_stored(root_str,&page.labels,&spec.run_id,&c.coordinate.period,chrono::Utc::now())?;
+        }
+    }
     Ok(receipt)
 }
 

@@ -32,7 +32,7 @@ def server(fail_apply=False, eligible=True, status_override=None):
             trace.append((method, self.path, body))
             status, result = 200, {}
             if self.path.endswith('/reimport/status'):
-                result = dict(current_approval_file_sha256='b'*64, current_approval_entry_count=0, runs=[])
+                result = dict(current_approval_source='operational', badrow_policy_version=1, current_approval_revision=1, current_approval_file_sha256='b'*64, current_approval_entry_count=0, runs=[])
             elif self.path.endswith('/collectors/status'):
                 result = dict(paused=paused[0], drained=paused[0])
             elif self.path.endswith('/challenges'):
@@ -59,7 +59,7 @@ def server(fail_apply=False, eligible=True, status_override=None):
                 if action == 'inspect':
                     if rid not in runs:
                         coordinates[rid] = intent['coordinates']
-                        runs[rid] = dict(approval_file_sha256=None, run_id=rid, coordinate_count=len(intent['coordinates']), calls=1, remaining_calls=65535,
+                        runs[rid] = dict(approval_file_sha256='b'*64, run_id=rid, coordinate_count=len(intent['coordinates']), calls=1, remaining_calls=65535,
                                          artifact_sha256='a'*64, inspecting=False, applying=False, inspection_result={'inspection':'complete'},
                                          settled_count=0, applied_count=0, unsettled_count=0, failed_count=0)
                     result = dict(run_id=rid, inspection='accepted')
@@ -71,8 +71,8 @@ def server(fail_apply=False, eligible=True, status_override=None):
             else:
                 rid = self.path.split('/')[-1].split('?')[0]
                 if self.path.endswith('?coordinates=true'):
-                    result = dict(approval_file_sha256=None, run_id=rid, artifact_sha256='a'*64, coordinates=[
-                        dict(approval_file_sha256=None, row_exceptions_applied=[], run_id=rid, artifact_sha256='a'*64, index=i, coordinate=c, eligible=eligible,
+                    result = dict(approval_file_sha256='b'*64, run_id=rid, artifact_sha256='a'*64, coordinates=[
+                        dict(approval_file_sha256='b'*64, row_exceptions_applied=[], run_id=rid, artifact_sha256='a'*64, index=i, coordinate=c, eligible=eligible,
                              candidate={'termination': 'range_complete' if eligible else 'cap_reached'})
                         for i, c in enumerate(coordinates[rid])])
                 elif '?' in self.path:
@@ -97,6 +97,22 @@ def server(fail_apply=False, eligible=True, status_override=None):
 
 
 class U10PrepTests(unittest.TestCase):
+    def test_operational_snapshot_mismatch_stops_before_inspect(self):
+        class Gateway:
+            def __init__(self, value): self.value, self.calls = value, []
+            def request(self, method, path, **kwargs):
+                self.calls.append((method, path))
+                return self.value
+        with tempfile.TemporaryDirectory() as directory:
+            planned = u.plan(dict(family='reimport', row_exception_approval=dict(approval_file_sha256='a'*64, entry_count=18), coordinates=[coordinate()]))
+            old = dict(current_approval_file_sha256='a'*64, current_approval_entry_count=18, runs=[])
+            changed = old | dict(current_approval_source='operational', badrow_policy_version=1, current_approval_revision=2, current_approval_file_sha256='b'*64)
+            for status in (old, changed):
+                gateway = Gateway(status)
+                runner = u.Runner(Path(directory)/'state.json', planned, gateway, lambda **_:None)
+                with self.assertRaises(u.Stop): runner.check_current_approval()
+                self.assertEqual(gateway.calls, [('GET', '/api/system/ops/candle-ingestion/reimport/status')])
+
     def test_recovered_reset_receive_preserves_failed_history_without_ack(self):
         coordinate = dict(coordinate='candle-store/krx/W/005930.csv', start='20250106', target='20261005')
         status = dict(run_id='recovered-run', artifact_sha256='a'*64, coordinate_count=1,

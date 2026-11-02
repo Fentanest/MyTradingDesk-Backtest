@@ -630,6 +630,13 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                         .push(format!("{}:{}", leg.symbol.symbol, leg.target_date));
                 }
                 item.state.execution_state = Execution::Settled;
+                if crate::provider_bad_rows::path(root).try_exists()? {
+                    let gaps=crate::provider_bad_rows::ingestion::gaps(root,"us","us",&leg.symbol.symbol,&leg.period,None)?;
+                    if gaps.unhandled+gaps.excluded>0 {
+                        item.state.coverage_state=if gaps.unhandled>0 {Coverage::ProviderGapUnhandled} else {Coverage::ProviderGapExcluded};
+                        item.state.provider_bad_rows=gaps.item_ids;item.state.provider_gap_unhandled_count=gaps.unhandled;item.state.provider_gap_excluded_count=gaps.excluded;
+                    }
+                }
                 item.state.proof_ids = proofs;
                 item.state.source = if kis { "kis" } else { "ls" }.into();
                 let complete = item.state.coverage_state.is_complete();
@@ -883,7 +890,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         .await
         .and_then(|outcome| {
             anyhow::ensure!(
-                outcome.stored_rows > 0 && !outcome.proof_ids.is_empty(),
+                (outcome.stored_rows > 0 && !outcome.proof_ids.is_empty()) || outcome.provider_gaps.unhandled+outcome.provider_gaps.excluded>0,
                 "ls_no_data_without_proof: executor returned no committed target"
             );
             Ok(outcome)
@@ -919,7 +926,13 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                         .map_or_else(Vec::new, |plan| plan.windows);
                 }
                 item.state.execution_state = Execution::Settled;
-                item.state.coverage_state = if outcome.verified_target_zero_volume {
+                item.state.provider_bad_rows=outcome.provider_gaps.item_ids.clone();
+                item.state.provider_gap_unhandled_count=outcome.provider_gaps.unhandled;
+                item.state.provider_gap_excluded_count=outcome.provider_gaps.excluded;
+                item.state.coverage_state = if outcome.provider_gaps.unhandled>0 {
+                    Coverage::ProviderGapUnhandled
+                } else if outcome.provider_gaps.excluded>0 {Coverage::ProviderGapExcluded
+                } else if outcome.verified_target_zero_volume {
                     Coverage::NoTradeProved
                 } else if provider == Provider::Ls
                     && item

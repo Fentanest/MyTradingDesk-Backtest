@@ -155,26 +155,13 @@ async fn refetch_handler(
     State(s): State<Arc<crate::state::EngineState>>,
     Json(r): Json<Mutation>,
 ) -> Reply {
-    let check = tokio::task::spawn_blocking(move || {
-        refetch_guard(&load(&s.data_root)?, &r.items, Utc::now())
-    })
-    .await;
-    match check {
-        Ok(Ok(())) => (
-            StatusCode::NOT_IMPLEMENTED,
-            Json(
-                json!({"error":{"code":"refetch_not_connected","message":"Unit 2 ingestion connection is pending","resumable":false},"registered":false,"queue_limit":BATCH_LIMIT,"concurrency_limit":REFETCH_CONCURRENCY,"coordinate_cooldown_seconds":REFETCH_COOLDOWN_SECONDS}),
-            ),
-        ),
-        Ok(Err(e)) => reply(Err(e)),
-        Err(_) => reply(Err(anyhow!("badrow_worker_failed"))),
-    }
+    let state=s.clone();
+    let result=blocking(move||recheck::register(&s,&r,false,Utc::now())).await;
+    if result.0.is_success() {crate::candle_ingestion::spawn_worker(state);}
+    result
 }
-async fn refetch_status_handler() -> Reply {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(
-            json!({"error":{"code":"refetch_not_connected","resumable":false},"registered":false}),
-        ),
-    )
+async fn refetch_status_handler(
+    State(s):State<Arc<crate::state::EngineState>>,UrlPath(id):UrlPath<String>,
+)->Reply {
+    blocking(move||recheck::status(&s.data_root,&id)).await
 }

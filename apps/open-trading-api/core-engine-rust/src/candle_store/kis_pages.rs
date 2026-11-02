@@ -398,7 +398,7 @@ pub(super) async fn fetch(
 ) -> Result<Pending> {
     let (status, envelope) =
         request_page(&state.gateway_internal_url, task, cursor, admission, false).await?;
-    prepare_page_inner(&state.data_root, task, cursor, status, &envelope, true)
+    prepare_page_inner(&state.data_root, task, cursor, status, &envelope, Some(&state.data_root))
 }
 
 // Only public response metadata is retained. Never serialize reqwest errors,
@@ -491,6 +491,7 @@ pub(super) async fn request_page(
     Ok((status.as_u16(), envelope))
 }
 
+#[cfg(test)]
 pub(super) fn prepare_page(
     proof_root: &str,
     task: &UpdateTask,
@@ -499,12 +500,12 @@ pub(super) fn prepare_page(
     envelope: &Value,
 ) -> Result<Pending> {
     // Legacy U10 runs replay their pinned policy, without operational side effects.
-    prepare_page_inner(proof_root, task, cursor, status, envelope, false)
+    prepare_page_inner(proof_root, task, cursor, status, envelope, None)
 }
 
-fn prepare_page_inner(
+pub(super) fn prepare_page_inner(
     proof_root: &str, task: &UpdateTask, cursor: &Cursor, status: u16,
-    envelope: &Value, operational: bool,
+    envelope: &Value, operational_root: Option<&str>,
 ) -> Result<Pending> {
     cursor.check_period_bounds(&task.period)?;
     let query = cursor.query(&task.venue, &task.period);
@@ -552,8 +553,8 @@ fn prepare_page_inner(
         .as_array()
         .context("KIS page output2 missing")?
         .len();
-    let classified = if operational && task.venue != "index/krx" {
-        Some(classify_stock_page(proof_root, "kis-page", task, cursor, &mut proof)?)
+    let classified = if let Some(root)=operational_root.filter(|_|task.venue!="index/krx") {
+        Some(classify_stock_page(root, "kis-page", task, cursor, &mut proof, false)?)
     } else { None };
     let mut rows = if let Some(page) = &classified { page.rows.clone() }
         else { parse_task_rows(task, &payload, cursor)? };
@@ -626,7 +627,7 @@ fn prepare_page_inner(
 }
 
 fn classify_stock_page(root: &str, request_id: &str, task: &UpdateTask, cursor: &Cursor,
-    proof: &mut ProviderProof) -> Result<crate::provider_bad_rows::ingestion::Page> {
+    proof: &mut ProviderProof, replay_page:bool) -> Result<crate::provider_bad_rows::ingestion::Page> {
     use crate::provider_bad_rows::ingestion::{classify, Coordinate};
     classify(root, request_id, &Coordinate {market:"kr",venue:&task.venue,
         session:kis_market_code(&task.venue),symbol:&task.code,period:&task.period},
@@ -635,7 +636,13 @@ fn classify_stock_page(root: &str, request_id: &str, task: &UpdateTask, cursor: 
             let mut row = vec![Candle::new(ts,1.,1.,1.,1.,0.)];
             normalize_minute_storage(&mut row,&task.venue)?;
             Ok(row.first().map(|r|r.ts))
-        }, Utc::now())
+        }, Utc::now(), replay_page)
+}
+pub(crate) fn settle_request(root:&str,request:&crate::candle_ingestion::IngestionRequest,proof:&mut ProviderProof)->Result<()> {
+    let cursor:Cursor=serde_json::from_str(&proof.cursor_before)?;
+    let task=UpdateTask{venue:request.key.market.clone(),code:request.key.symbol.clone(),period:request.key.timeframe.clone(),key:request.request_id.clone(),catch_up:None};
+    let page=classify_stock_page(root,&request.request_id,&task,&cursor,proof,true)?;
+    crate::provider_bad_rows::settlement::normal_stored(root,&page.labels,&request.request_id,&task.period,Utc::now())
 }
 
 pub(super) async fn collect(
@@ -887,7 +894,7 @@ async fn collect_pages(
             "KIS pending raw hash mismatch"
         );
         let classified = classify_stock_page(&state.data_root, "kis-page", task,
-            &pending.page.cursor_before, &mut pending.provider)?;
+            &pending.page.cursor_before, &mut pending.provider, true)?;
         anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");
         let bad_target = parse_target_date(target).is_some_and(|d| classified.labels.iter().any(|l|
             l.bad_item_id.is_some() && DateTime::from_timestamp(l.raw_timestamp,0).is_some_and(|t|t.date_naive()==d)));
@@ -942,6 +949,7 @@ async fn collect_pages(
                 .await
             })
             .await?;
+            crate::provider_bad_rows::settlement::normal_stored(&state.data_root,&classified.labels,"kis-page",&task.period,Utc::now())?;
         }
         let journal = progress
             .coordinates
@@ -973,6 +981,11 @@ async fn collect_pages(
     let expected = Cursor::new(&task.period, &full_start, &target.replace('-', ""))?;
     if journal.cursor.finished() && journal.cursor.start <= expected.start {
         super::period_reset::finish_receiving(&state.data_root, &coordinate)?;
+    }
+    let gaps=crate::provider_bad_rows::ingestion::gaps(&state.data_root,"kr",&task.venue,&task.code,&task.period,
+        Some((journal.cursor.start,journal.cursor.end)))?;
+    if gaps.unhandled+gaps.excluded>0 {
+        return Ok(UpdateProviderSuccess::ProviderGap{rows:stored,proof_ids:gaps.item_ids,unhandled:gaps.unhandled,excluded:gaps.excluded});
     }
     if require_target
         && (task.period == "1m"
@@ -1079,10 +1092,13 @@ pub(crate) async fn fetch_queue(
         }),
     )
     .await?;
+    state.candle_ingestion.reserve_badrow_call(&request.request_id,Utc::now())?;
     let mut pending = fetch(state, &task, &cursor, admission.as_ref()).await?;
     let classified = classify_stock_page(&state.data_root, &request.request_id, &task,
-        &cursor, &mut pending.provider)?;
-    anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: request range unverified");
+        &cursor, &mut pending.provider, true)?;
+    if classified.unknown_date {
+        return Err(anyhow!("provider_row_date_unknown: request range unverified").into());
+    }
     if venue == "krx" && matches!(task.period.as_str(), "W" | "M") {
         crate::provider_bad_rows::ingestion::stage_labels(&state.data_root,&request.request_id,&classified.labels)?;
     }

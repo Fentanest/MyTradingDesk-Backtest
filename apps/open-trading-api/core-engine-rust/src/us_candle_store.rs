@@ -679,12 +679,18 @@ async fn merge_write_source<'a>(
         new,
     )?;
     let new = filtered.as_slice();
+    let badrows=crate::provider_bad_rows::ingestion::captured_ls(data_root,&symbol,period)?;
+    let normal=crate::provider_bad_rows::ingestion::retain_normal(new,&badrows);
+    let new=normal.as_slice();
     crate::candle_integrity::validate_or_quarantine(
         data_root,
         &format!("equity/us/{period}/{symbol}"),
         source,
         new,
     )?;
+    if new.is_empty() && badrows.labels.iter().any(|l|l.bad_item_id.is_some()) {
+        return Ok(crate::candle_csv::read(&csv_path(data_root,period,&symbol))?.len());
+    }
     let lock = crate::backfill_util::file_lock(&csv_path(data_root, period, &symbol));
     let lock_timer = update_metrics::timer(update_metrics::Phase::StorageLock);
     let _guard = lock.lock().await;
@@ -716,7 +722,7 @@ async fn merge_write_source<'a>(
         })
         .collect();
     let rows = crate::candle_provenance::attribute(data_root, &coordinate, &normalized, period)?;
-    crate::candle_wal::merge_runtime(
+    let count=crate::candle_wal::merge_runtime(
         &permit,
         data_root,
         &path,
@@ -727,7 +733,9 @@ async fn merge_write_source<'a>(
         } else {
             crate::candle_wal::MergeMode::Upsert
         },
-    )
+    )?;
+    crate::provider_bad_rows::settlement::normal_stored(data_root,&badrows.labels,"ls-writer",period,Utc::now())?;
+    Ok(count)
 }
 
 async fn write_period(
@@ -744,13 +752,20 @@ async fn write_period(
         bars,
     )?;
     let bars = filtered.as_slice();
+    let badrows=crate::provider_bad_rows::ingestion::captured_ls(root,symbol,period)?;
+    let normal=crate::provider_bad_rows::ingestion::retain_normal(bars,&badrows);
+    let bars=normal.as_slice();
     let path = csv_path(root, period, symbol);
     let lock = crate::backfill_util::file_lock(&path);
     let _lock = lock.lock().await;
     let old = crate::candle_csv::read(&path)?;
     let existing: Vec<_> = old.iter().map(|r| r.candle).collect();
+    let bad_buckets=badrows.labels.iter().filter(|l|l.bad_item_id.is_some())
+        .filter_map(|l|crate::provider_bad_rows::bucket(&l.source).transpose()).collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let protected=old.iter().filter(|r|crate::candle_store::period_completion::bucket(&r.candle,period).is_some_and(|b|bad_buckets.contains(&b))).cloned().collect::<Vec<_>>();
+    let mut membership=bars.to_vec();membership.extend(protected.iter().map(|r|r.candle));
     if replace {
-        let replaced = period_completion::membership(bars, period);
+        let replaced = period_completion::membership(&membership, period);
         anyhow::ensure!(
             period_completion::membership(&existing, period).is_subset(&replaced),
             "recovery_conflict: rebase would drop stored buckets"
@@ -768,8 +783,10 @@ async fn write_period(
         bars,
     )?;
     let coordinate = crate::candle_wal::coordinate(root, &path)?;
-    let attributed = crate::candle_provenance::attribute(root, &coordinate, bars, period)?;
-    crate::candle_wal::merge_runtime(
+    let mut attributed = crate::candle_provenance::attribute(root, &coordinate, bars, period)?;
+    if replace { attributed.extend(protected);attributed.sort_by_key(|r|r.candle.ts);attributed.dedup_by_key(|r|r.candle.ts); }
+    if attributed.is_empty() && !bad_buckets.is_empty() {return Ok(old.len());}
+    let count=crate::candle_wal::merge_runtime(
         &permit,
         root,
         &path,
@@ -780,7 +797,9 @@ async fn write_period(
         } else {
             crate::candle_wal::MergeMode::Upsert
         },
-    )
+    )?;
+    crate::provider_bad_rows::settlement::normal_stored(root,&badrows.labels,"ls-writer",period,Utc::now())?;
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -3367,6 +3386,7 @@ fn pending_collection_tick(state: &Arc<EngineState>) {
 /// [`cold_daily_back_days`]. **이 값이 회전 간격보다 좁으면 스토어에 구멍이 남는다.**
 #[derive(Debug, Default)]
 struct UpdatePeriodOutcome {
+    provider_gaps:crate::provider_bad_rows::ingestion::Gaps,
     stored_rows: usize,
     proof_ids: Vec<String>,
     observed_target_row: bool,
@@ -3466,8 +3486,9 @@ async fn update_symbol_period(
                 .candles
                 .retain(|c| c.trading_date.as_str() <= target_trading_date);
             let bars = to_store_candles(&fetched.candles);
+            let badrows=crate::provider_bad_rows::ingestion::captured_ls(&state.data_root,&sym.symbol,period)?;
             anyhow::ensure!(
-                !bars.is_empty()
+                (!bars.is_empty() || badrows.labels.iter().any(|l|l.bad_item_id.is_some()))
                     && !fetched.truncated
                     && fetched.end_signal.is_some()
                     && fetched
@@ -3478,6 +3499,7 @@ async fn update_symbol_period(
             );
             let stored_rows = merge_write(&state.data_root, period, &sym.symbol, &bars).await?;
             return Ok(UpdatePeriodOutcome {
+                provider_gaps: if crate::provider_bad_rows::path(&state.data_root).try_exists()? {crate::provider_bad_rows::ingestion::gaps(&state.data_root,"us","us",&sym.symbol,period,None)?} else {Default::default()},
                 stored_rows,
                 proof_ids: committed_target_proofs(
                     &state.data_root,
@@ -3560,6 +3582,8 @@ async fn update_symbol_period(
             .candles
             .retain(|c| c.trading_date.as_str() <= target_trading_date);
         let mut bars = to_store_candles(&fetched.candles);
+        let badrows=crate::provider_bad_rows::ingestion::captured_ls(&state.data_root,&sym.symbol,period)?;
+        let target_bad=badrows.labels.iter().any(|l|l.bad_item_id.is_some() && l.source.date.as_deref()==Some(target_trading_date));
         period_completion::filter_closed(&state.data_root, period, &mut bars, Utc::now())?;
         anyhow::ensure!(
             fetched
@@ -3567,7 +3591,7 @@ async fn update_symbol_period(
                 .iter()
                 .filter(|c| c.trading_date == target_trading_date)
                 .count()
-                == 1,
+                == 1 || target_bad,
             "ls_no_data_without_proof: exact due target row missing or duplicated"
         );
         let stored_rows = merge_write(&state.data_root, period, &sym.symbol, &bars).await?;
@@ -3575,6 +3599,7 @@ async fn update_symbol_period(
             admission.complete(Utc::now().timestamp())?;
         }
         Ok(UpdatePeriodOutcome {
+            provider_gaps: if crate::provider_bad_rows::path(&state.data_root).try_exists()? {crate::provider_bad_rows::ingestion::gaps(&state.data_root,"us","us",&sym.symbol,period,None)?} else {Default::default()},
             stored_rows,
             proof_ids: committed_target_proofs(
                 &state.data_root,
@@ -3597,6 +3622,13 @@ pub(crate) fn committed_target_proofs(
     symbol: &str,
     target: &str,
 ) -> Result<Vec<String>> {
+    if crate::provider_bad_rows::path(root).try_exists()? {
+        let gaps=crate::provider_bad_rows::ingestion::gaps(root,"us","us",symbol,period,None)?;
+        if !gaps.item_ids.is_empty() && !crate::candle_csv::read(&csv_path(root,period,symbol))?.iter().any(|r|
+            (if period=="1m" {us_session::at(r.candle.ts).trading_date} else {chrono::DateTime::from_timestamp(r.candle.ts,0).map(|d|d.date_naive().to_string()).unwrap_or_default()})==target) {
+            return Ok(vec![]);
+        }
+    }
     let path = csv_path(root, period, symbol);
     let coordinate = crate::candle_wal::coordinate(root, &path)?;
     anyhow::ensure!(

@@ -14,10 +14,13 @@ use std::{
 mod contracts;
 mod http;
 pub(crate) mod ingestion;
+pub(crate) mod settlement;
+pub(crate) mod policy;
+pub(crate) mod recheck;
 pub(crate) use contracts::*;
 pub(crate) use http::routes;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 static LOCK: Mutex<()> = Mutex::new(());
 pub(crate) const BATCH_LIMIT: usize = 20;
@@ -1213,12 +1216,12 @@ pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Valu
     ug += unhandled_keys.len();
     // A gap with any unhandled row is not simultaneously a fully approved gap.
     ag += approved_keys.difference(&unhandled_keys).count();
-    let rechecks = recheck_summary(&doc, f, now)?;
+    let rechecks = recheck_summary(root, &doc, f, now)?;
     Ok(
         json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"checked_at":time(now),"unhandled_count":unhandled,"approved_excluded_count":approved,"resolved_count":resolved,"old_unhandled_count":old,"unhandled_gap_count":ug,"approved_excluded_gap_count":ag,"unknown_gap_count":unknown,"refetch":rechecks}),
     )
 }
-fn recheck_summary(doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<RecheckSummary> {
+fn recheck_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<RecheckSummary> {
     let mut out = RecheckSummary {
         connected: false,
         worker_active: false,
@@ -1304,6 +1307,15 @@ fn recheck_summary(doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<Rec
                 }
                 _ => {}
             }
+        }
+    }
+    if recheck::live(root) {
+        out.connected=true;out.worker_active=true;
+        out.worker_status=if crate::candle_ingestion::worker_running() {WorkerStatus::Running}
+            else if running.is_empty() {WorkerStatus::Idle}
+            else {out.worker_active=false;WorkerStatus::Stopped};
+        if out.last_tick_at.as_deref().and_then(|at|instant(at).ok()).is_none_or(|at|now.signed_duration_since(at).num_seconds()>180) {
+            out.worker_status=WorkerStatus::Unknown;out.worker_active=false;
         }
     }
     out.queued_count = queued.len();

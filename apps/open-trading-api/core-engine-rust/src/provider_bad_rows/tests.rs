@@ -1,6 +1,86 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn initialize(root:&str) {
+    let (_,mut seed)=crate::candle_store::kis_reimport::initial_bad_row_seed().unwrap();
+    let rows=seed["entries"].as_array().unwrap().iter().map(|e|e["raw_row"].clone()).collect::<Vec<_>>();
+    let raw=json!({"output2":rows}).to_string();let sha=crate::candle_csv::sha(raw.as_bytes());
+    let reference=format!("candle-ingestion/provider-raw/{sha}.json");
+    crate::candle_provenance::immutable(&Path::new(root).join(&reference),&raw).unwrap();
+    for entry in seed["entries"].as_array_mut().unwrap() {
+        entry["source_evidence"]["raw_response_ref"]=json!(reference);
+        entry["source_evidence"]["response_sha256"]=json!(sha);
+    }
+    let hash=crate::candle_csv::sha(&serde_json::to_vec(&seed).unwrap());
+    migrate(root,&hash,&seed,Utc::now()).unwrap();
+}
+
+#[test]
+fn unit2_raw_classification_preserves_bad_oldest_target_and_all_bad() {
+    for market in ["kr","us"] {
+        for all_bad in [false,true] {
+            let f=Fixture::new();
+            let rows=(0..3).map(|n| {
+                let bad=all_bad || n==0;
+                if market=="kr" {json!({"stck_bsop_date":format!("2003010{}",n+2),"stck_oprc":if bad {"broken"} else {"100"},"stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"})}
+                else {json!({"date":format!("2003010{}",n+2),"open":if bad {json!("broken")} else {json!(100)},"high":110,"low":90,"close":105,"volume":1})}
+            }).collect::<Vec<_>>();
+            let raw=if market=="kr" {json!({"rt_cd":"0","output2":rows})} else {json!({"rsp_cd":"00000","g3204OutBlock1":rows})}.to_string();
+            let mut proof=crate::candle_ingestion::ProviderProof{provider:if market=="kr" {"kis"} else {"ls"}.into(),endpoint_tr:if market=="kr" {"FHKST03010100"} else {"g3204"}.into(),response_hash:crate::candle_csv::sha(raw.as_bytes()),raw_response:raw.clone(),response_at:time(f.now),http_status:200,..Default::default()};
+            let c=ingestion::Coordinate{market,venue:if market=="kr" {"krx"} else {"us"},session:if market=="kr" {"J"} else {"regular"},symbol:if market=="kr" {"005930"} else {"AAPL"},period:"D"};
+            let page=ingestion::classify(&f.root,"unit2-raw",&c,&mut proof,None,|ts|Ok(Some(ts)),f.now,false).unwrap();
+            assert_eq!(page.rows.len(),if all_bad {0} else {2});assert_eq!(page.labels.len(),3);
+            assert_eq!(std::fs::read_to_string(Path::new(&f.root).join(&proof.raw_response_ref)).unwrap(),raw);
+            assert_eq!(page.oldest(),page.labels.iter().map(|l|l.timestamp).min());
+            let doc=load(&f.root).unwrap();
+            for label in page.labels.iter().filter(|l|l.bad_item_id.is_some()) {
+                let item=&doc.items[label.bad_item_id.as_ref().unwrap()];
+                assert_eq!(item.observation.row_index,Some(label.source.row_index.unwrap()));
+                assert_eq!(item.last_checked_at,Some(time(f.now)));assert_eq!(item.status,Status::DetectedUnhandled);
+                assert!(item.observation.parsed_ohlcv.open.is_none());
+            }
+            assert_eq!(ingestion::gaps(&f.root,market,c.venue,c.symbol,"D",None).unwrap().unhandled,if all_bad {3} else {1});
+        }
+    }
+}
+
+#[test]
+fn unit2_due_uses_actual_observation_time_and_unknown_dates_never_send() {
+    let f=Fixture::new();let checked=f.now-Duration::days(8);
+    let date=(f.now-Duration::days(10)).format("%Y%m%d").to_string();
+    let row=json!({"stck_bsop_date":date,"stck_cntg_hour":"093000","stck_oprc":"0","stck_hgpr":"110","stck_lwpr":"90","stck_prpr":"105","cntg_vol":"1"});
+    let raw=json!({"output2":[row]}).to_string();
+    let mut proof=crate::candle_ingestion::ProviderProof{provider:"kis".into(),endpoint_tr:"FHKST03010230".into(),response_hash:crate::candle_csv::sha(raw.as_bytes()),raw_response:raw,response_at:time(checked),http_status:200,..Default::default()};
+    let c=ingestion::Coordinate{market:"kr",venue:"krx",session:"J",symbol:"005930",period:"1m"};
+    let page=ingestion::classify(&f.root,"due-old-minute",&c,&mut proof,None,|ts|Ok(Some(ts+60)),f.now,false).unwrap();
+    let id=page.labels[0].bad_item_id.as_ref().unwrap();
+    let item=load(&f.root).unwrap().items[id].clone();
+    assert_eq!(item.last_checked_at,Some(time(checked)));assert!(recheck::due(&item,f.now));
+    let mut unknown=item.clone();unknown.observation.timestamp=None;unknown.observation.date=None;
+    assert!(!recheck::due(&unknown,f.now));
+    let mut normal=page.labels[0].source.raw_row.clone();normal["stck_oprc"]=json!("100");
+    let raw=json!({"output2":[normal]}).to_string();
+    proof.raw_response=raw;proof.response_hash=crate::candle_csv::sha(proof.raw_response.as_bytes());proof.response_at=time(f.now);
+    ingestion::classify(&f.root,"due-observed-minute",&c,&mut proof,None,|ts|Ok(Some(ts+60)),f.now,false).unwrap();
+    let item=load(&f.root).unwrap().items[id].clone();
+    assert_eq!(item.last_checked_at,Some(time(f.now)));assert!(!recheck::due(&item,f.now));
+    assert_eq!(item.status,Status::DetectedUnhandled);assert!(item.correction.is_none(),"receiving a normal row alone cannot resolve it");
+}
+
+#[test]
+fn unit2_operational_policy_pin_ignores_telemetry_and_rejects_revocation() {
+    let f=Fixture::new();let item=f.item();let before=policy::current(&f.root).unwrap();
+    assert_eq!(before.count().unwrap(),18);
+    let guard=before.lock_coordinate(&f.root,&item.observation.venue,&item.observation.symbol,&item.observation.period).unwrap();
+    assert!(LOCK.try_lock().is_err());drop(guard);
+    record(&f.root,item.observation.clone(),f.now+Duration::hours(1)).unwrap();
+    assert_eq!(before.approval_snapshot_sha256,policy::current(&f.root).unwrap().approval_snapshot_sha256);
+    mutate(&f.root,"revoke",&f.mutation(&item,"op-policy-revoke"),f.now+Duration::hours(2)).unwrap();
+    let after=policy::current(&f.root).unwrap();assert_eq!(after.count().unwrap(),17);
+    assert_ne!(before.approval_snapshot_sha256,after.approval_snapshot_sha256);
+    let o=&item.observation;
+    assert_eq!(before.check_coordinate(&f.root,&o.venue,&o.symbol,&o.period).unwrap_err().to_string(),"approval_changed");
+}
 struct Fixture {
     root: String,
     now: DateTime<Utc>,
@@ -458,7 +538,7 @@ fn schema_v2_evidence_states_are_typed_nullable_and_consistent() {
         normal_row_content_sha256: "b".repeat(64),
         row_proof_id: "c".repeat(64),
         response_sha256: "d".repeat(64),
-        wal_transaction_id: "wal-fixture".into(),
+        wal_transaction_id: "1793570400000000000-12345-0".into(),
         wal_receipt_sha256: None,
         stored_at: time(f.now),
         settled_at: None,
@@ -582,7 +662,7 @@ fn reviewer_b2_r1_reopened_result_remains_readable_and_throttled() {
             normal_row_content_sha256: "e".repeat(64),
             row_proof_id: "f".repeat(64),
             response_sha256: "a".repeat(64),
-            wal_transaction_id: "wal-recurrence".into(),
+            wal_transaction_id: "1793570400000000000-12345-1".into(),
             wal_receipt_sha256: (!pending_wal).then(|| "b".repeat(64)),
             stored_at: time(f.now),
             settled_at: (!pending_wal).then(|| time(f.now)),

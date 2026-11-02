@@ -101,6 +101,7 @@ fn parse_file(bytes: &[u8]) -> Result<ApprovalFile> {
     Ok(file)
 }
 pub(super) fn embedded() -> Result<(String, ApprovalFile)> { Ok((sha(EMBEDDED), parse_file(EMBEDDED)?)) }
+#[cfg(test)]
 pub(super) fn current_snapshot() -> Result<Option<ApprovalSnapshot>> {
     let (hash, file) = embedded()?;
     Ok(if file.entries.is_empty() { None } else { Some(ApprovalSnapshot {
@@ -116,6 +117,7 @@ pub(super) fn pinned(spec: &RunSpec) -> Result<Option<ApprovalFile>> {
     }).transpose()
 }
 pub(super) fn approval_hash(spec: &RunSpec) -> Result<Option<String>> {
+    if let Some(policy)=&spec.badrow_policy { policy.count()?;return Ok(Some(policy.approval_snapshot_sha256.clone())); }
     pinned(spec)?;
     Ok(spec.row_exception_approval.as_ref().map(|s| s.approval_file_sha256.clone()))
 }

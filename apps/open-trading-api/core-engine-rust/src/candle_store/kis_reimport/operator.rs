@@ -267,15 +267,17 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
             continue;
         }
         let saved_failure = p.failures.get(&b.task.key).cloned();
+        let gaps=if crate::provider_bad_rows::path(root).try_exists()? {crate::provider_bad_rows::ingestion::gaps(root,"kr",&c.venue,&c.code,&c.period,None)?} else {Default::default()};
         store::settle_task(
             &mut p,
             &b.task,
-            store::UpdateCoverageState::CompleteKis,
+            if gaps.unhandled>0 {store::UpdateCoverageState::ProviderGapUnhandled} else if gaps.excluded>0 {store::UpdateCoverageState::ProviderGapExcluded} else {store::UpdateCoverageState::CompleteKis},
             "kis",
             &[],
             &now,
         );
         let state = p.coordinates.get_mut(&b.id).unwrap();
+        state.provider_bad_rows=gaps.item_ids;state.provider_gap_unhandled_count=gaps.unhandled;state.provider_gap_excluded_count=gaps.excluded;
         state.last_error_class.clear();
         state.last_error.clear();
         if let Some(journal) = &mut state.kis_pages {
@@ -377,7 +379,8 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Resul
                     for basis in &captured.basis {
                         ensure!(
                             rows.iter().any(|r| bucket(r, &c.coordinate.period)
-                                .is_ok_and(|(b, _)| b == basis.state.bucket_id)),
+                                .is_ok_and(|(b, _)| b == basis.state.bucket_id))
+                                || (m.spec.badrow_policy.is_some() && provider_gap_buckets(&root,c)?.contains(&basis.state.bucket_id)),
                             "candidate lacks basis target bucket"
                         );
                     }
@@ -681,6 +684,7 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
         "unsettled_count":unsettled,"unsettled_reason_counts":reasons,
         "unsettled":if unsettled <= MAX_UNSETTLED { pending } else { vec![] },
         "unsettled_omitted":unsettled > MAX_UNSETTLED,"calls":calls,"remaining_calls":remaining});
+    if let Some(policy)=&spec.badrow_policy {value["approval_source"]=json!("operational");value["badrow_policy_version"]=json!(policy.version);value["approval_revision"]=json!(policy.approval_revision);}
     value["unsettled"] = bounded(value["unsettled"].take(), PUBLIC_PENDING_BYTES)?;
     for (key, file, field) in [
         ("inspection_result", "inspection-result.json", "inspection"),
@@ -748,7 +752,7 @@ pub(super) fn coordinate_status(parent: &Path, id: &str, index: usize, page: Opt
     let mut value = json!({"run_id":id,"artifact_sha256":sha(&bytes),"index":index,
         "coordinate":c.coordinate,"page_count":pages.len(),
         "eligible":c.comparison.eligible,"failure_summary":bounded(json!(c.comparison.reasons),16 * 1024)?,
-        "failure_detail":c.failure_detail,"approval_file_sha256":approval_hash,"row_exceptions_applied":c.row_exceptions_applied,
+        "failure_detail":c.failure_detail,"approval_file_sha256":approval_hash,"row_exceptions_applied":c.row_exceptions_applied,"provider_bad_rows":c.provider_bad_rows,
         "candidate":bounded(json!(c),DETAIL_BYTES)?,"application":application(&run,index)?});
     for (key, path) in [("receipt", run.join(format!("applications/{index}/receipt.json"))),
         ("settlement", run.join(format!("settlement-{index}.json")))] {
@@ -774,7 +778,7 @@ pub(super) fn coordinate_summaries(parent: &Path, id: &str) -> Result<Value> {
         json!({"run_id":id,"artifact_sha256":hash,"index":index,
             "coordinate":c.coordinate,"eligible":c.comparison.eligible,
             "failure_summary":c.comparison.reasons,"failure_detail":c.failure_detail,
-            "approval_file_sha256":approval_hash,"row_exceptions_applied":c.row_exceptions_applied,
+            "approval_file_sha256":approval_hash,"row_exceptions_applied":c.row_exceptions_applied,"provider_bad_rows":c.provider_bad_rows,
             "candidate":{"termination":c.termination,"calls":c.calls,
                 "remaining_calls":c.remaining_calls,"cursor":c.cursor,"pending":c.pending,
                 "last_successful_call":c.last_successful_call.unwrap_or(0)}})
@@ -802,8 +806,9 @@ pub(crate) fn summary(root: &str) -> Result<Value> {
 }
 
 pub(super) fn status_envelope(root: &str) -> Result<Value> {
-    let (hash, file) = row_exceptions::embedded()?;
-    Ok(json!({"current_approval_file_sha256":hash,"current_approval_entry_count":file.entries.len(),"runs":summary(root)?}))
+    let policy=crate::provider_bad_rows::policy::current(root)?;
+    Ok(json!({"current_approval_source":"operational","badrow_policy_version":policy.version,"current_approval_revision":policy.approval_revision,
+        "current_approval_file_sha256":policy.approval_snapshot_sha256,"current_approval_entry_count":policy.count()?,"runs":summary(root)?}))
 }
 
 pub(crate) async fn get_handler(
@@ -906,7 +911,8 @@ pub(crate) async fn post_handler(
                 run_id: id.clone(),
                 code_version: format!("{}-P5F3", env!("CARGO_PKG_VERSION")),
                 coordinates: intent.coordinates,
-                row_exception_approval: row_exceptions::current_snapshot()?,
+                row_exception_approval: None,
+                badrow_policy:Some(crate::provider_bad_rows::policy::current(root.to_str().context("root encoding")?)?),
             };
             crate::candle_provenance::immutable(
                 &intent_path,

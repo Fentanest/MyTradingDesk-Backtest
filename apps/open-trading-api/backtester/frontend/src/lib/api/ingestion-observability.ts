@@ -101,7 +101,7 @@ const stateLabels: Record<string, string> = {
   permanent_delete_in_progress: "영구 삭제 진행 중", restore_expired: "복원 기간 만료", saved_coordinate_missing: "저장된 봉 위치 없음", invalid_symbol: "종목 코드가 올바르지 않습니다", empty_symbols: "선택한 종목이 없습니다", unknown_market: "지원하지 않는 시장입니다", "수집 대상 종목 삭제 불가": "수집 대상 종목은 삭제할 수 없습니다",
   new: "대기", queued: "대기", running: "수집 중", pausing: "중지 중", paused: "중지됨", completed: "처리 완료", failed: "실패",
   ls_inflight: "LS증권 수집 중", ls_retry_wait: "LS증권 재시도 대기", kis_queued: "한국투자증권 대기", kis_inflight: "한국투자증권 수집 중", kis_retry_wait: "한국투자증권 재시도 대기", settled: "처리 종료",
-  complete_ls: "LS증권 수집 완료", complete_kis: "한국투자증권 수집 완료", no_trade_proved: "거래 없음 확인", not_expected: "수집 불필요",
+  provider_gap_unhandled: "공급자 오류 · 미처리 빈칸", provider_gap_excluded: "공급자 오류 · 제외 확정 결손", complete_ls: "LS증권 수집 완료", complete_kis: "한국투자증권 수집 완료", no_trade_proved: "거래 없음 확인", not_expected: "수집 불필요",
   missing_retryable: "누락 · 재시도 가능", fallback_unsupported: "보충 수집 미지원", quarantined: "오류로 보류", recovery_conflict: "저장 기록 충돌", missing_terminal: "미수집 · 재시도 종료",
   target_removed: "수집 중단", not_collection_target: "수집 대상 아님", not_collected: "저장 데이터 없음", supply_unavailable: "공급 자료 없음", label_unverified: "봉 시각 미확인 보류",
   none: "없음", basis_mismatch: "자료 기준 불일치", provider_global: "공급자 오류", provider_response_invalid: "공급 자료 형식 오류", provider_transient: "일시적 공급 오류", credential_unavailable: "증권사 연결 정보 확인 필요", generation_busy: "저장 데이터 갱신 중", nonpositive_price: "가격 오류", provider_empty: "공급 자료 없음", integrity_rejected: "자료 검증 실패", retry_exhausted: "재시도 횟수 소진",
@@ -137,7 +137,7 @@ export function decodeObservationPage(raw: unknown, owner: ObservationOwner): Ob
       && ["created_at", "updated_at"].every(k => nonempty(row[k]) && timestamp(row[k]));
     return row.owner === owner && ["snapshot_campaign_id", "origin_campaign_id", "asset", "market", "venue", "symbol", "timeframe", "bucket_id"].every(k => nonempty(row[k]))
       && typeof row.execution_state === "string" && ["queued", "ls_inflight", "ls_retry_wait", "kis_queued", "kis_inflight", "kis_retry_wait", "settled"].includes(row.execution_state)
-      && typeof row.coverage_state === "string" && ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed"].includes(row.coverage_state)
+      && typeof row.coverage_state === "string" && ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed", "provider_gap_unhandled", "provider_gap_excluded"].includes(row.coverage_state)
       && typeof row.was_isolated === "boolean" && "next_retry_at" in row && timestamp(row.next_retry_at) && "resolved_at" in row && timestamp(row.resolved_at)
       && object(row.attempts) && ["ls", "kis"].every(k => typeof (row.attempts as Record<string, unknown>)[k] === "number" && nullableCount((row.attempts as Record<string, unknown>)[k]))
       && row.attempts_scope === "current_persisted_retry_cycle" && [null, "ls", "kis"].includes(row.source as null | string)

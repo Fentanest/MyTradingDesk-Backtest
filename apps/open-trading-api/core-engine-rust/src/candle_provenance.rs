@@ -35,6 +35,9 @@ pub fn capture(proof: ProviderProof) {
 pub fn active() -> bool {
     CAPTURE.try_with(|_| ()).is_ok()
 }
+pub(crate) fn captured() -> Vec<ProviderProof> {
+    CAPTURE.try_with(|pages|pages.borrow().clone()).unwrap_or_default()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Proof {

@@ -424,6 +424,7 @@ impl incremental::Executor for StoredDailyRequest {
             })
             .await?;
             Ok(UpdatePeriodOutcome {
+                provider_gaps:Default::default(),
                 stored_rows,
                 proof_ids: committed_target_proofs(
                     &self.root,

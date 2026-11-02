@@ -95,6 +95,10 @@ class Allowance:
 # Exact handwritten runtime callers. These are the only executable paths that
 # may reach a historical price transport (or the approved today-only LS leg).
 TRANSPORT_ALLOWLIST = {
+    "apps/open-trading-api/core-engine-rust/src/provider_bad_rows/ingestion.rs": Allowance(
+        "BADROW Unit 2 classification owner (Codx)",
+        "classifies retained KIS/LS raw pages and persists metadata/proofs; no provider transport",
+    ),
     "apps/open-trading-api/core-engine-rust/src/candle_store/kis_reimport.rs": Allowance(
         "SPLIT-P5F1/F2 inspection and apply owner (Codx)",
         "bounded inspection transport writes staging only; maintenance apply uses fixed proofs and WAL without transport",
@@ -282,6 +286,11 @@ REGISTRY_ALLOWLIST = {
 }
 
 EXACT_NON_RUNTIME_EXCLUSIONS = {
+    "apps/open-trading-api/core-engine-rust/src/provider_bad_rows/tests.rs": (
+        "test_fixture",
+        "BADROW Unit 2 offline row fixtures owner (Codx)",
+        "synthetic KIS/LS raw-row classification evidence; cfg(test) module without broker sends",
+    ),
     "apps/open-trading-api/core-engine-rust/src/us_ticker_identity/registry.json": (
         "documentation",
         "US ticker identity evidence owner (Codx)",

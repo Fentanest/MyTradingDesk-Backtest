@@ -319,6 +319,8 @@ pub struct EligibilityEvidence {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct SeriesDateEntry {
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub provider_bad_rows:Vec<String>,
     pub trading_date: String,
     pub state: SeriesDateState,
     pub expected: bool,
@@ -2122,6 +2124,7 @@ fn reconcile_series_under_lease(
     let _writer = SERIES_WRITE_LOCK
         .lock()
         .map_err(|_| anyhow!("series ledger lock poisoned"))?;
+    let badrows=if crate::provider_bad_rows::path(data_root).try_exists()? {Some(crate::provider_bad_rows::load(data_root)?)} else {None};
     let started = Instant::now();
     let root = Path::new(data_root);
     let window_end = now.date_naive();
@@ -2254,13 +2257,28 @@ fn reconcile_series_under_lease(
                 .and_then(|request| request_proofs.get(&request.request_id))
                 .and_then(|proofs| proofs.iter().find(|proof| proof_covers(proof, &date)));
             let no_trade_hash = daily_zero.get(&series_date_identity(&file.key, &date));
-            let (mut state, proof_kind) = series_state(
+            let (mut state, mut proof_kind) = series_state(
                 &file.key,
                 observed,
                 latest_request,
                 retained_proof,
                 no_trade_hash.is_some(),
             );
+            let mut provider_bad_rows=Vec::new();
+            if observed.is_none_or(|o|o.rows==0) {
+                if let Some(doc)=&badrows {
+                    let mut unhandled=false;
+                    for item in doc.items.values().filter(|i|i.status!=crate::provider_bad_rows::Status::ResolvedByProvider) {
+                        let o=&item.observation;
+                        if o.symbol!=file.key.symbol || o.period!=file.key.timeframe || o.venue!=file.key.venue {continue;}
+                        let matches=if o.period=="1m" && o.market=="us" {o.timestamp.is_some_and(|ts|crate::us_session::at(ts).trading_date.replace('-',"")==date)}
+                            else if o.period=="1m" || o.period=="D" {o.date.as_ref().is_some_and(|d|d.replace('-',"")==date)}
+                            else {NaiveDate::parse_from_str(&date,"%Y%m%d").ok().and_then(|d|crate::candle_expectations::Timeframe::parse(&o.period).ok().map(|tf|tf.label(d))).is_some_and(|b|crate::provider_bad_rows::bucket(o).ok().flatten()==Some(b))};
+                        if matches {provider_bad_rows.push(item.id.clone());unhandled|=item.status==crate::provider_bad_rows::Status::DetectedUnhandled;}
+                    }
+                    if !provider_bad_rows.is_empty() {state=if unhandled {SeriesDateState::Retry} else {SeriesDateState::Terminal};proof_kind=if unhandled {"provider_row_pending"} else {"provider_row_excluded"}.into();}
+                }
+            }
             if period_authority.is_some()
                 && state == SeriesDateState::Complete
                 && ((!period_closed && calendar_proof_id != CALENDAR_BEFORE_COVERAGE)
@@ -2272,7 +2290,7 @@ fn reconcile_series_under_lease(
             let last_error_class = latest_request
                 .and_then(|request| request.error.as_ref())
                 .map(|error| error.error_class.clone());
-            let next_retry_at = matches!(state, SeriesDateState::Retry | SeriesDateState::Partial)
+            let next_retry_at = (provider_bad_rows.is_empty() && matches!(state, SeriesDateState::Retry | SeriesDateState::Partial))
                 .then(|| bounded_next_retry(now, attempt_count, latest_request))
                 .transpose()?
                 .map(|value| value.to_rfc3339());
@@ -2305,9 +2323,11 @@ fn reconcile_series_under_lease(
                 "provider_raw_ref": retained_proof.map(|proof| proof.raw_response_ref.as_str()).unwrap_or(""),
                 "daily_zero_hash": no_trade_hash,
                 "proof_kind": &proof_kind,
+                "provider_bad_rows": &provider_bad_rows,
             });
             let proof_id = sha256_hex(&serde_json::to_vec(&proof_material)?);
             date_entries.push(SeriesDateEntry {
+                provider_bad_rows,
                 trading_date: date,
                 state,
                 expected: is_expected,
@@ -3412,6 +3432,7 @@ pub(crate) fn project_wal_summary_with_calendar(
             && (period_authority.is_none()
                 || ((period_closed || calendar_proof_id == CALENDAR_BEFORE_COVERAGE) && observed.count == 1));
         let entry = SeriesDateEntry {
+            provider_bad_rows:existing.map(|d|d.provider_bad_rows.clone()).unwrap_or_default(),
             trading_date: date.clone(),
             state: if error.is_some() {
                 SeriesDateState::Retry
@@ -5028,6 +5049,7 @@ pub(crate) fn baseline_project_wal_image_with_calendar(
         proof_ids.sort();
         proof_ids.dedup();
         let entry = SeriesDateEntry {
+            provider_bad_rows:existing.map(|d|d.provider_bad_rows.clone()).unwrap_or_default(),
             trading_date: date.clone(),
             state: if error.is_some() {
                 SeriesDateState::Retry

@@ -485,15 +485,21 @@ func getReimportStatusRust(parent context.Context, target string) (int, []byte, 
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		var envelope struct {
-			SHA   string           `json:"current_approval_file_sha256"`
-			Count *int64           `json:"current_approval_entry_count"`
-			Runs  []map[string]any `json:"runs"`
+			Source        string           `json:"current_approval_source"`
+			PolicyVersion *uint64          `json:"badrow_policy_version"`
+			Revision      *uint64          `json:"current_approval_revision"`
+			SHA           string           `json:"current_approval_file_sha256"`
+			Count         *int64           `json:"current_approval_entry_count"`
+			Runs          []map[string]any `json:"runs"`
 		}
 		if json.Unmarshal(payload, &envelope) != nil || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(envelope.SHA) || envelope.Count == nil || envelope.Runs == nil {
 			return 0, nil, errors.New("invalid reimport status metadata")
 		}
 		if *envelope.Count < 0 {
 			return 0, nil, errors.New("invalid reimport approval count")
+		}
+		if envelope.Source != "" && (envelope.Source != "operational" || envelope.PolicyVersion == nil || *envelope.PolicyVersion != 1 || envelope.Revision == nil || *envelope.Revision == 0) {
+			return 0, nil, errors.New("invalid operational approval metadata")
 		}
 		for _, run := range envelope.Runs {
 			if run == nil {
