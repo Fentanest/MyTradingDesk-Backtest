@@ -5,16 +5,18 @@
  * WTS 전역 레일과 브로커 인증 설정은 이 프로젝트 화면에서 제외한다.
  */
 
-import { type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Database, LayoutGrid, Moon, Play, Sun } from "@/generated/frontend-shared/ui/icons";
+import { getUnhandledCount } from "@/lib/api/provider-bad-rows";
 import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 
 const NAV_ITEMS = [
   { href: "/backtest", label: "백테스트", icon: Play },
   { href: "/collection-targets", label: "수집 대상", icon: Database },
   { href: "/markets/candle-store", label: "캔들 관리", icon: Database },
+  { href: "/provider-bad-rows", label: "공급자 오류", icon: Database },
 ] as const;
 
 export function BacktesterShell({ children }: { children: ReactNode }) {
@@ -22,7 +24,19 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const candlePage = pathname.endsWith("/markets/candle-store");
   const targetsPage = pathname.endsWith("/collection-targets");
-  const activeHref = targetsPage ? "/collection-targets" : candlePage ? "/markets/candle-store" : "/backtest";
+  const badRowsPage = pathname.endsWith("/provider-bad-rows");
+  const [unhandled, setUnhandled] = useState<number | undefined>();
+  useEffect(() => {
+    let active = true; let timer: ReturnType<typeof setTimeout>;
+    const load = async () => {
+      if (document.visibilityState === "visible") { const n = await getUnhandledCount(); if (active) setUnhandled(n); }
+      if (active) timer = setTimeout(load, 60000);
+    };
+    void load();
+    return () => { active = false; clearTimeout(timer); };
+  }, []);
+  const badge = (href: string) => href === "/provider-bad-rows" && unhandled ? <span className="ds-badge ds-badge--down" aria-label={`미처리 ${unhandled}건`}>{unhandled}</span> : null;
+  const activeHref = badRowsPage ? "/provider-bad-rows" : targetsPage ? "/collection-targets" : candlePage ? "/markets/candle-store" : "/backtest";
 
   return (
     <div className="ds-root ds-global-frame" data-theme={theme} data-market="kr">
@@ -47,7 +61,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
               aria-current={active ? "page" : undefined}
             >
               <item.icon className="ds-icon ds-icon--md" />
-              {item.label}
+              {item.label}{badge(item.href)}
             </Link>
           );
         })}
@@ -66,8 +80,8 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
             <strong>MTD Backtest</strong>
           </div>
-          <span className="ds-topbar-title">{targetsPage ? "수집 대상" : candlePage ? "캔들 관리" : "백테스트 워크벤치"}</span>
-          <span className="ds-badge ds-badge--muted">{targetsPage || candlePage ? "캔들 데이터" : "백테스트"}</span>
+          <span className="ds-topbar-title">{badRowsPage ? "공급자 오류" : targetsPage ? "수집 대상" : candlePage ? "캔들 관리" : "백테스트 워크벤치"}</span>
+          <span className="ds-badge ds-badge--muted">{targetsPage || candlePage || badRowsPage ? "캔들 데이터" : "백테스트"}</span>
           <div className="ds-topbar-spacer" />
           <button
             className="ds-icon-btn"
@@ -89,14 +103,14 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
         </footer>
       </div>
 
-      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색" style={{ gridTemplateColumns: "repeat(3, minmax(0, 1fr))" }}>
+      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
         {NAV_ITEMS.map(item => {
           const active = item.href === activeHref;
           return <Link key={item.href} href={item.href}
             className={`ds-backtester-mobile-nav-item ds-m-nav-item${active ? " is-active" : ""}`}
             aria-current={active ? "page" : undefined}>
             <item.icon className="ds-icon ds-icon--md" />
-            <span>{item.label}</span>
+            <span>{item.label}{badge(item.href)}</span>
           </Link>;
         })}
       </nav>

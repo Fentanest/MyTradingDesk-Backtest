@@ -255,11 +255,11 @@ def test_m3_mobile_satellites_and_backtester_share_responsive_contracts():
     ).read_text(encoding="utf-8")
     # SPLIT-P5G: BacktesterShell은 존재하며 캔들 프로젝트의 수집 대상 화면을 포함한 세 화면을 탐색한다.
     navigation = shell.split("const NAV_ITEMS = [", 1)[1].split("] as const", 1)[0]
-    assert navigation.count("href:") == 3
+    assert navigation.count("href:") == 4
     assert 'href: "/backtest"' in navigation
     assert 'href: "/markets/candle-store"' in navigation
     assert 'href: "/collection-targets"' in navigation
     assert 'aria-current={active ? "page" : undefined}' in shell
-    assert 'gridTemplateColumns: "repeat(3, minmax(0, 1fr))"' in shell
+    assert 'gridTemplateColumns: "repeat(4, minmax(0, 1fr))"' in shell
     assert "/trading" not in shell
     assert "GlobalNavFrame" not in shell
