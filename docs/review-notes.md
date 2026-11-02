@@ -1,3 +1,5 @@
+- 2026-11-02 Codx: BT-BADROW 통합 — U30·Unit 1~4의 고정 검수 후보를 순서대로 merge하고 API 문서 v3/저장 schema 2 및 WAL fixture 정합을 확인했다. Unit 5는 계약 개정이며 최종 필수 검사·운영 인수·출고 판정은 `.sol-logs/BT-BADROW-INTEG/REPORT.md`에서 구분한다.
+
 ## 2026-10-28 Codx — BT-GW-READY-TIMEOUT 구현 근거 (정식 검수 대기)
 
 - 2026-11-02 Codx: OPS-REMOVE-JEV 구현 — `check`는 로컬 원문·계획 해시·검사 영수증만 기록하고 의미상 충족 여부는 정식 검수자가 전체 요구사항·소스·증거로 직접 대조한다. 기존 direct 발주기의 폐기된 배정 JSON 의존을 제거하고 실제 검수 모델과 구현자가 같은 경우의 거부를 유지했다. 정식 검수 판정은 미수행이며 결과·검사 로그는 `.sol-logs/OPS-REMOVE-JEV/REPORT.md`에 남긴다.
