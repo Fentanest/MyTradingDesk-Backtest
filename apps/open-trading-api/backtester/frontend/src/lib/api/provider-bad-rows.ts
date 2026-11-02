@@ -28,6 +28,11 @@ export type RecheckSummary = {
   last_tick_at: string | null; last_attempt_at: string | null; last_completed_at: string | null; last_failure_at: string | null; last_failure: string | null;
   due_count: number; queued_count: number; running_count: number; delayed_count: number; failure_count: number;
 };
+/** connected 인데 첫 tick 이 아직 없으면 기동 대기, 그 외 비활성은 경보. */
+export function workerNotice(r: RecheckSummary): "none" | "booting" | "stopped" {
+  if (!r.connected || r.worker_active) return "none";
+  return r.last_tick_at === null ? "booting" : "stopped";
+}
 export type Summary = {
   schema_version: number; revision: number; approval_revision: number; checked_at: string;
   unhandled_count: number; approved_excluded_count: number; resolved_count: number; old_unhandled_count: number;

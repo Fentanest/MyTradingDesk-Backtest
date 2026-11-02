@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { ApiError } from "./client";
-import { badRowBinding, badRowQuery, changeBadRows, getBadRows, getBadRowSummary, goJsonString, normalizeBatch } from "./provider-bad-rows";
+import { badRowBinding, badRowQuery, changeBadRows, getBadRows, getBadRowSummary, goJsonString, normalizeBatch, workerNotice } from "./provider-bad-rows";
 
 const h = (c: string) => c.repeat(64);
 
@@ -56,4 +56,12 @@ test("required fields missing are an explicit error; a valid v2 sample (US minut
     globalThis.fetch = async () => Response.json({ ...summary, refetch: {} });
     await assert.rejects(getBadRowSummary({ market: "kr" }));
   } finally { globalThis.fetch = original; }
+});
+
+test("workerNotice: first tick pending is booting, stale/stopped after a tick stays an alert", () => {
+  const base = { ...goodRefetch, connected: true } as Parameters<typeof workerNotice>[0];
+  assert.equal(workerNotice({ ...base, worker_status: "unknown", last_tick_at: null }), "booting");
+  assert.equal(workerNotice({ ...base, worker_status: "unknown", last_tick_at: "2026-10-20T00:00:00Z" }), "stopped");
+  assert.equal(workerNotice({ ...base, worker_active: true, worker_status: "idle", last_tick_at: "2026-10-20T00:00:00Z" }), "none");
+  assert.equal(workerNotice({ ...base, connected: false }), "none");
 });
