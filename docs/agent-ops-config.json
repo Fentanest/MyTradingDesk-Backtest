@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "project": "MyTradingDesk",
-  "policy_version": "2026-10-31",
+  "policy_version": "2026-11-02",
   "models": {
     "gemini": "gemini-4-argon-high",
     "implementation": "gpt-6.1-sol",
@@ -9,10 +9,6 @@
     "research": "gpt-6.1-terra",
     "implementation_secondary": "claude-sonnet (herdr Claude worker)",
     "implementation_fallback_after_3_failures": "claude-opus-5-5 (herdr Claude worker)"
-  },
-  "jev": {
-    "model": "jev-latest",
-    "support_probability_floor": 0.8
   },
   "review": {
     "max_tasks": 5,
@@ -56,10 +52,6 @@
     },
     {
       "glob": "scripts/codex_direct.py",
-      "reason": "agent_authority_or_review_control"
-    },
-    {
-      "glob": "scripts/jev_client.py",
       "reason": "agent_authority_or_review_control"
     },
     {
@@ -125,14 +117,7 @@
       "hard": "gpt-6-astra",
       "fallback_after_3_failures": "gpt-6-astra"
     },
-    "jev_shadow_record": {
-      "required": true,
-      "until": "user_stops",
-      "scope": "product code, tests, config, ops tooling; docs-only excluded",
-      "log": "docs/jobs/todo/jev-routing-log.md",
-      "raw": "<git-common-dir>/agent-ops/routing/"
-    },
-    "note": "2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. hard=Sol 은 codex_direct 대체 경로에서 Sol 발주 전 Jev 기록 게이트를 유지하기 위함."
+    "note": "2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 구현 담당 배정은 Claude 가 판정한다."
   },
   "dispatch_surface": {
     "default": "herdr tab (docs/agent-dispatch-runbook.md §0)",

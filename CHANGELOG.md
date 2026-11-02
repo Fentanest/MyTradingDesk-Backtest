@@ -1,5 +1,7 @@
 ## 2026-10-28 Codx — BT-GW-READY-TIMEOUT (정식 검수 대기)
 
+- 2026-11-02 Codx: OPS-REMOVE-JEV — 운영 규칙·보조 도구에서 Jev 호출·배정 기록 의존을 제거했다. Claude 구현 배정·Astra 정식 검수·국소 검사 증거를 유지하고 Gemini 모델 검사를 `gemini-4-argon-high`로 정합했다. 보존 커밋 단계이며 통합·배포는 별도다.
+
 - 게이트웨이 상류 readiness probe 제한을 1.5초에서 4초로 늘려 부하 시 2.2초 core 응답을 정상 집계한다. 순차 probe 3개와 자체 달력 검사를 고려해 api-gateway healthcheck만 timeout 15초·interval 20초로 조정한다.
 - 2.2초 지연 core 회귀시험 1개를 추가했다. core 캐시·readiness 경량화는 적용하지 않았다.
 

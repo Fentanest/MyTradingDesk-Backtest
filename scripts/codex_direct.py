@@ -249,26 +249,13 @@ def invoke(plugin: Path, workspace: Path, command: str, job: str, env: dict) -> 
                workspace, env=env, timeout=30)
 
 
-def require_claude_astra_routing(root: Path, task_id: Any) -> None:
-    """A hard-implementation launch needs the routing record in which Claude chose Astra."""
-    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", task_id):
-        raise DispatchError("HARD_IMPLEMENTATION_REQUIRES_CLAUDE_ASTRA_ROUTING: routing_task_id missing")
-    found = [p for p in sorted((state_home(root) / "routing").glob("*.json"))
-             if re.fullmatch(r"[0-9]{8}-" + re.escape(task_id) + r"\.json", p.name)
-             and (read_json(p, {}) or {}).get("task_id") == task_id]
-    if len(found) != 1:
-        raise DispatchError("HARD_IMPLEMENTATION_REQUIRES_CLAUDE_ASTRA_ROUTING: no routing record")
-    if (read_json(found[0], {}) or {}).get("claude") != "astra":
-        raise DispatchError("HARD_IMPLEMENTATION_REQUIRES_CLAUDE_ASTRA_ROUTING: Claude did not route it to Astra")
-
-
 def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = None) -> dict:
     root = repo_root(root)
     workspace = repo_root(request["workspace"])
     if state_home(root).resolve() != state_home(workspace).resolve():
         raise DispatchError("WORKSPACE_BELONGS_TO_ANOTHER_REPOSITORY")
     role, execution = request.get("role"), request.get("execution")
-    # 2026-09-24: hard implementation goes to Astra only when Claude routed that task to Astra.
+    # Claude assigns implementations; the request still needs explicit approval.
     implementers = {"implementation", "hard_implementation"}
     if role not in implementers | {"review", "research"} or execution not in {"research", "verification", "implementation"}:
         raise DispatchError("INVALID_ROLE_OR_EXECUTION_TYPE")
@@ -280,9 +267,8 @@ def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = N
     if role == "hard_implementation":
         if not hard_model:
             raise DispatchError("MISSING_IMPLEMENTATION_ROUTING_CONFIG")
-        require_claude_astra_routing(root, request.get("routing_task_id"))
-    if role == "review" and hard_model and request.get("implemented_by") == hard_model:
-        raise DispatchError("ASTRA_IMPLEMENTATION_REVIEWED_BY_OPUS")
+    if role == "review" and request.get("implemented_by") == config["models"]["review"]:
+        raise DispatchError("IMPLEMENTER_CANNOT_REVIEW_OWN_WORK")
     if role == "research" and execution != "research":
         raise DispatchError("RESEARCH_MUST_USE_READ_ONLY_EXECUTION")
     if role == "research" and request.get("fallback_reason") != "gemini_quota_exceeded":
