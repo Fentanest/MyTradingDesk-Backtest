@@ -17,6 +17,7 @@ pub(crate) mod krx_tick;
 mod metrics;
 mod portfolio;
 mod report;
+pub(crate) mod provider_gaps;
 mod series_loader;
 mod validation;
 
@@ -33,6 +34,7 @@ pub use series_loader::{build_graph_series, required_benchmark_through_ts, domes
 
 #[derive(Debug, Clone, Default)]
 pub struct RunRequest {
+    pub provider_gap_context: Option<std::sync::Arc<provider_gaps::GapContext>>,
     pub krx_instruments: BTreeMap<String, krx_tick::KrxInstrument>,
     /// Calendar-confirmed bar label → settlement instant; populated before replay.
     pub bar_settlements: BTreeMap<i64, i64>,
@@ -305,8 +307,8 @@ mod tests {
             strategy_id: "test".to_string(),
             strategy_name: "한글 전략 삼성전자 AAPL 005930 (수익률 12.34%) \\ 검증".to_string(),
             symbols: vec!["005930".to_string()],
-            start_date: "2024-01-01".to_string(),
-            end_date: "2024-01-02".to_string(),
+            start_date: "2026-07-01".to_string(),
+            end_date: "2026-07-02".to_string(),
             interval: "1d".to_string(),
             venue: None,
             initial_capital: 100_000.0,
@@ -363,8 +365,8 @@ mod tests {
             strategy_id: "test".to_string(),
             strategy_name: "test".to_string(),
             symbols: vec!["005930".to_string()],
-            start_date: "2024-01-01".to_string(),
-            end_date: "2024-01-02".to_string(),
+            start_date: "2026-07-01".to_string(),
+            end_date: "2026-07-02".to_string(),
             interval: "1d".to_string(),
             venue: None,
             initial_capital: 100_000.0,

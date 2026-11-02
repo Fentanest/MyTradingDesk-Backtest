@@ -831,6 +831,20 @@ class LeanBacktestService:
     async def _perform_backtest(
         self, job_id: str, request: BacktestRunRequest
     ) -> dict[str, Any]:
+        from .provider_gaps import GapInput, current
+        try:
+            gaps = GapInput(self.data_root, request)
+        except ValueError as exc:
+            raise LeanBacktestError(str(exc)) from exc
+        token = current.set(gaps)
+        try:
+            result = await self._perform_backtest_with_input(job_id, request)
+            result['provider_gaps'] = gaps.result()
+            return result
+        finally:
+            current.reset(token)
+
+    async def _perform_backtest_with_input(self, job_id, request):
         validate_lean_market_context(request)
         # Phase-0 profiling: per-stage wall-clock so the real bottleneck (LEAN cold
         # start vs data prep vs codegen vs report) is measured on each run and surfaced
@@ -977,6 +991,11 @@ class LeanBacktestService:
                 mode=request.mode,
             )
             benchmark_symbol = None
+        from .provider_gaps import current
+        try:
+            await current.get().require_signal(self.candle_store)
+        except ValueError as exc:
+            raise LeanBacktestError(str(exc)) from exc
         await self.jobs.update(job_id, progress=55, append_log="시세 데이터를 준비했습니다.")
         timings["data_prep"] = time.perf_counter() - _stage
         _stage = time.perf_counter()
@@ -1246,6 +1265,9 @@ class LeanBacktestService:
                 collect_jumps(symbol, bars)
                 if normalize_interval(interval) != "1d":
                     bars = resample_daily_bars(bars, interval)
+                from .provider_gaps import current
+                if current.get() is not None:
+                    bars = current.get().final_bars(symbol, bars, normalize_interval(interval))
                 write_equity_csv(
                     bars,
                     workspace.data_dir
@@ -1302,6 +1324,9 @@ class LeanBacktestService:
                 symbol, start_date, end_date, interval, mode
             )
             collect_jumps(symbol, bars)
+            from .provider_gaps import current
+            if current.get() is not None:
+                bars = current.get().final_bars(symbol, bars, normalize_interval(interval))
             write_equity_csv(
                 bars,
                 workspace.data_dir
@@ -1499,6 +1524,9 @@ class LeanBacktestService:
                 ) from exc
             if normalize_interval(interval) != "1d":
                 bars = resample_daily_bars(bars, interval)
+            from .provider_gaps import current
+            if current.get() is not None:
+                bars = current.get().final_bars(symbol, bars, normalize_interval(interval))
             write_equity_csv(
                 bars,
                 workspace.data_dir

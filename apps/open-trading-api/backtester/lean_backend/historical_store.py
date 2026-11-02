@@ -314,15 +314,26 @@ class HistoricalCandleStore:
                 )
             )
 
+        from .provider_gaps import current
+        gap_input = None if index else current.get()
+        if gap_input is not None:
+            # File integrity/finality above always precede gap classification.
+            try:
+                gap_input.observe(market, symbol, timeframe, bars, start_date)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise CandleStoreError('provider_gap_state_unavailable: backing proof unavailable') from exc
         slack = timedelta(days={"W": 10, "M": 35, "Y": 366}.get(timeframe, 4))
         if (
             not bars
             or bars[0].time.date() > start_date + slack
             or bars[-1].time.date() < end_date - slack
         ):
-            await self._raise_range(
-                asset, market, symbol, timeframe, start_date, end_date
-            )
+            missing = set()
+            if bars:
+                missing = {start_date + timedelta(days=n) for n in range((end_date-start_date).days+1)
+                           if start_date + timedelta(days=n) < bars[0].time.date() or start_date + timedelta(days=n) > bars[-1].time.date()}
+            if gap_input is None or not await gap_input.explained(self, market, symbol, timeframe, missing):
+                await self._raise_range(asset, market, symbol, timeframe, start_date, end_date)
         selected = [bar for bar in bars if start_date <= bar.time.date() <= end_date]
         if not selected:
             await self._raise_range(

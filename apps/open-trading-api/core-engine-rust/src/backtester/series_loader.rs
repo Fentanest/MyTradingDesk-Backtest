@@ -434,6 +434,12 @@ pub fn build_graph_series(
         context_by_symbol.insert(symbol.clone(), context);
     }
 
+    if let Some(context) = &req.provider_gap_context {
+        let start = super::data_loader::request_start_bound_ts(req).map_err(|e| e.to_string())?;
+        let end = super::data_loader::request_end_bound_ts(req).map_err(|e| e.to_string())?;
+        context.set_signal_count(base_by_symbol.values().flatten().filter(|c| c.ts >= start && c.ts <= end).count());
+        super::provider_gaps::require_signal(req, &base_by_symbol).map_err(|e| e.to_string())?;
+    }
     Ok(GraphSeriesData {
         base_by_symbol,
         context_by_symbol,

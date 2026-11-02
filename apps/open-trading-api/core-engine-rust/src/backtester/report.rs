@@ -124,6 +124,8 @@ pub struct BacktestResult {
     /// 숨기지도 조작하지도 않고 **"이 숫자는 신뢰 불가"를 명시**한다.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub data_warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_gaps: Option<super::provider_gaps::ProviderGaps>,
 }
 
 pub fn compare(
@@ -271,6 +273,7 @@ fn factsheet_lines(result: &BacktestResult) -> Vec<String> {
             membership_mode_label(&result.membership_mode)
         ),
     ]);
+    lines.extend(super::provider_gaps::lines(result.provider_gaps.as_ref()));
     lines
 }
 
@@ -394,13 +397,15 @@ mod n13_tests {
         }
 
         let req = super::super::RunRequest {
+            symbols: vec!["report-fixture".into()], market: "us".into(),
             start_date: "2024-01-01".into(),
             end_date: "2024-01-02".into(),
             interval: "1d".into(),
             ..Default::default()
         };
         let mut result =
-            super::super::run(&req, &Default::default(), None, None, None, None).unwrap();
+            super::super::run(&req, &std::collections::HashMap::from([("report-fixture".into(), vec![crate::candle::Candle::new(
+                super::super::data_loader::request_start_bound_ts(&req).unwrap(), 100., 100., 100., 100., 1.)])]), None, None, None, None).unwrap();
         result.assumptions.market = "kr".into();
         result.assumptions.session = "J".into();
         result.assumptions.fill_model = "candle_close".into();
@@ -454,13 +459,15 @@ mod n13_tests {
     #[test]
     fn factsheet_carries_the_data_warnings_the_screen_shows() {
         let req = super::super::RunRequest {
+            symbols: vec!["report-fixture".into()], market: "us".into(),
             start_date: "2026-09-01".into(),
             end_date: "2026-10-23".into(),
             interval: "1d".into(),
             ..Default::default()
         };
         let mut result =
-            super::super::run(&req, &Default::default(), None, None, None, None).unwrap();
+            super::super::run(&req, &std::collections::HashMap::from([("report-fixture".into(), vec![crate::candle::Candle::new(
+                super::super::data_loader::request_start_bound_ts(&req).unwrap(), 100., 100., 100., 100., 1.)])]), None, None, None, None).unwrap();
         result.assumptions.market = "us".into();
         result.assumptions.session = "regular".into();
         result.net_profit_percent = 1.89;
@@ -468,6 +475,12 @@ mod n13_tests {
         result.membership_mode = "warn".into();
         let warning = "AAPL: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다. 종목 구성 자료를 확인해 주세요.";
         result.data_warnings = vec![warning.to_string()];
+        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../../../tests/fixtures/provider-gaps.json")).unwrap();
+        result.provider_gaps = Some(super::super::provider_gaps::ProviderGaps { schema_version:1, determinate:true,
+            unhandled_count: fixture["expected_a"]["unhandled_count"].as_u64().unwrap() as usize,
+            approved_excluded_count: 1, ..Default::default() });
+        assert!(factsheet_lines(&result).contains(&"공급자 오류 미처리 빈칸 9개".into()));
+        assert!(deterministic_factsheet_pdf(&result).starts_with(b"%PDF-1.4"));
         let lines = factsheet_lines(&result);
         let header = lines
             .iter()

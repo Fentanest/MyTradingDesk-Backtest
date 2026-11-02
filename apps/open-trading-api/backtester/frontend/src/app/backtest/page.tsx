@@ -16,6 +16,8 @@
  * immediate anchor action only when requested.
  */
 
+import { providerGapMessages } from "@/types/backtest";
+import { apiGet } from "@/lib/api/client";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import {
   Loader2,
@@ -611,6 +613,37 @@ export default function BacktestPage() {
   }, []);
 
   // 결과
+  const [gapPreview, setGapPreview] = useState("공급자 오류 영향: 종목과 기간을 선택하세요.");
+  useEffect(() => {
+    const controller = new AbortController();
+    if (!selectedStocks.length || !startDate || !endDate || startDate > endDate) {
+      setGapPreview("공급자 오류 영향: 종목과 기간을 선택하세요.");
+      return () => controller.abort();
+    }
+    setGapPreview("공급자 오류 영향을 확인하고 있습니다.");
+    const period = ({ "1d": "D", "1w": "W", "1mo": "M", "1y": "Y" } as Record<string, string>)[interval] || "1m";
+    const periods = period === "1m" || period === "D" ? [period] : ["D", period];
+    const timer = setTimeout(async () => {
+      try {
+        const totals = await Promise.all(periods.map(async (physical) => {
+          const rows = await Promise.all(selectedStocks.map(symbol => {
+            const query = new URLSearchParams({ market, venue: market === "us" ? "us" : venue, symbol,
+              session: physical === "1m" && market === "us" ? usSession : market === "us" ? "regular" : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
+              period: physical, date_from: startDate, date_to: endDate });
+            return apiGet<{ schema_version: number; unhandled_gap_count: number; approved_excluded_gap_count: number }>(
+              `/api/candles/provider-bad-rows/summary?${query}`, { signal: controller.signal });
+          }));
+          if (rows.some(r => r.schema_version !== 2 || !Number.isInteger(r.unhandled_gap_count) || !Number.isInteger(r.approved_excluded_gap_count))) throw new Error("unavailable");
+          return `${physical}: 미처리 ${rows.reduce((n, r) => n + r.unhandled_gap_count, 0)}개 · 제외 확정 ${rows.reduce((n, r) => n + r.approved_excluded_gap_count, 0)}개`;
+        }));
+        if (!controller.signal.aborted) setGapPreview(`입력 후보 공급자 오류 빈칸 — ${totals.join(" / ")}. 실제 입력 영향은 실행 결과에 고정합니다.`);
+      } catch {
+        if (!controller.signal.aborted) setGapPreview("공급자 오류 영향 조회 실패. 실행 시 상태를 다시 확인합니다.");
+      }
+    }, 250);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [selectedStocks, startDate, endDate, interval, market, venue, usSession]);
+
   const [isRunning, setIsRunning] = useState(false);
   const [jobProgress, setJobProgress] = useState(0);
   const [jobStatusMessage, setJobStatusMessage] =
@@ -1005,7 +1038,7 @@ export default function BacktestPage() {
   const runStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
     : result
-      ? `마지막 실행 완료 · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
+      ? `마지막 실행 완료 · ${result.provider_gaps?.determinate ? `공급자 오류 미처리 빈칸 ${result.provider_gaps.unhandled_count}개 · 제외 확정 ${result.provider_gaps.approved_excluded_count}개` : "공급자 오류 빈칸 과거 미측정"} · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
           result.data_warnings && result.data_warnings.length > 0
             ? " · ⚠ 신뢰 불가"
             : ""
@@ -1219,6 +1252,8 @@ export default function BacktestPage() {
               <p className="ds-caption">{selectedStrategy.description}</p>
             )}
           </div>
+
+          <div className="ds-card ds-caption" role="status">{gapPreview} <a className="ds-link" href="/backtest/provider-bad-rows">공급자 오류 관리</a></div>
 
           {/* 파라미터 설정 (전략 선택 시만 표시) */}
           {selectedStrategy?.params &&
@@ -1674,6 +1709,16 @@ export default function BacktestPage() {
                     <MetricComparison label="거래 횟수 차이" value={comparison.trade_count_delta.toLocaleString()} />
                   </div>
                 ) : null}
+              </div>
+
+              <div className="ds-backtest-alert" role="status">
+                {result.provider_gaps?.schema_version === 1 && result.provider_gaps.determinate ? <>
+                  {providerGapMessages(result.provider_gaps).map(message => <p key={message}>{message}</p>)}
+                  <p>실행 시점 기준</p>
+                  {result.provider_gaps.items.map(g => <a className="ds-link" key={[g.market,g.venue,g.session,g.symbol,g.period,g.bucket].join(":")}
+                    href={`/backtest/provider-bad-rows?${new URLSearchParams({ market: g.market, venue: g.venue, session: g.session, symbol: g.symbol, period: g.period, ...(g.warmup ? {} : { date_from: result.start_date, date_to: result.end_date }) })}`}>
+                    {g.symbol} {g.period} {g.bucket} {g.warmup ? "워밍업" : ""} · 오류 관리 </a>)}
+                </> : <p>{providerGapMessages()[0]}</p>}
               </div>
 
               {/* 데이터 품질 경고 — 감자·재상장 점프가 구간에 있으면 이 결과의
