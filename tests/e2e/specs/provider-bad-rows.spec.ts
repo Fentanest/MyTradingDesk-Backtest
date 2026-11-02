@@ -2,7 +2,7 @@ import { expect, test } from "../support/n13-offline";
 const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:18080";
 const json = (body: unknown, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
 const h = (c: string) => c.repeat(64);
-const refetch = (state: string, outcome: string | null) => ({ observation_revision: 1, request_id: "req-1", state, queued_at: "2026-10-20T00:00:00Z", started_at: state === "queued" ? null : "2026-10-20T00:00:01Z", last_attempt_at: state === "queued" ? null : "2026-10-20T00:00:01Z", completed_at: outcome ? "2026-10-20T00:00:09Z" : null, next_retry_at: null, result: outcome ? { outcome, reason: null, result_ref: null, response_sha256: null, provider_document_id: null } : null });
+const refetch = (state: string, outcome: string | null) => ({ observation_revision: 1, request_id: "req-1", state, queued_at: "2026-10-20T00:00:00Z", started_at: state === "queued" ? null : "2026-10-20T00:00:01Z", last_attempt_at: state === "queued" ? null : "2026-10-20T00:00:01Z", completed_at: outcome ? "2026-10-20T00:00:09Z" : null, next_retry_at: null, result: outcome ? { outcome, reason: null, result_ref: { request_id: "req-1", artifact_sha256: h("c") }, response_sha256: h("d"), provider_document_id: h("f") } : null });
 const item = (n: string, status: string, market = "kr", rf: unknown = null) => ({
   id: h(n), revision: 1, observation_revision: 1, market, venue: market === "us" ? "us" : "krx", session: market === "us" ? "regular" : "J", symbol: market === "us" ? "AAPL" : `00${n}930`, period: market === "us" ? "1m" : "D", provider: "p", tr_id: "x", price_basis: "raw",
   date: "2026-10-20", timestamp: market === "us" ? 1760967000 : 1, bucket: "b", status, violation_kinds: ["ohlc_outside_range"], problem_fields: ["high"],
@@ -42,7 +42,7 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
   await page.getByLabel("공급자 오류 운영자 토큰").fill("offline-operator");
   await expect(page.getByText("고가 144 < 시가 1364/종가 1365").first()).toBeVisible();
   await expect(page.getByText("테스트전자").first()).toBeVisible();
-  // detail open, then the item leaves the filtered list (server-side change) -> no crash, notice shown
+  // open a detail, then approve directly: the detail must close with the reload
   await page.getByRole("button", { name: "열기" }).first().click();
   await expect(page.getByText("앞뒤 3봉 비교")).toBeVisible();
   // approve then revoke
@@ -53,9 +53,9 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
   await page.getByRole("button", { name: "확인하고 실행" }).click();
   await expect(page.getByText("2건 예외 처리 완료")).toBeVisible();
   expect(posts.find(p => p.action === "approve")!.body.items).toHaveLength(2);
-  // approved items no longer match the default 미처리 filter: the open detail must close gracefully
-  await expect(page.getByText("열어 둔 항목이 현재 목록에 없습니다", { exact: false })).toBeVisible({ timeout: 15000 });
-  await page.getByRole("button", { name: "닫기" }).click();
+  // a successful direct action reloads the list and closes the open detail (no vanished-item notice on this path)
+  await expect(page.getByText("앞뒤 3봉 비교")).toBeHidden();
+  await expect(page.getByText("열어 둔 항목이 현재 목록에 없습니다", { exact: false })).toHaveCount(0);
   await page.getByLabel("처리 상태").selectOption("approved_excluded");
   await page.getByRole("button", { name: "조회", exact: true }).click();
   await page.getByLabel(/001930.*선택/).check();
@@ -91,4 +91,25 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
   await expect(page.getByLabel("종목 (이름·코드)")).toHaveValue("AAPL");
   await page.getByRole("button", { name: "조회", exact: true }).click();
   await expect.poll(() => queries.at(-1) ?? "").toContain("symbol=AAPL");
+});
+
+test("공급자 오류: 열어 둔 항목이 서버 쪽 변경으로 목록에서 빠지면 무음 갱신이 안내를 보인다", async ({ page }) => {
+  let removed = false;
+  await page.route("**/api/system/ops/provider-bad-rows/refetch/*", route => route.fulfill(json({ state: "running" })));
+  await page.route("**/api/symbols/**search**", route => route.fulfill(json({ items: [] })));
+  await page.route("**/api/candles/provider-bad-rows/summary**", route => route.fulfill(json(summary("detected_unhandled"))));
+  await page.route("**/api/candles/provider-bad-rows/*/neighbors", route => route.fulfill(json({ id: h("1"), before: [], after: [] })));
+  // A queued request keeps the 5-second silent polling path active without any button action.
+  await page.route("**/api/candles/provider-bad-rows?**", route => {
+    const items = removed ? [item("2", "detected_unhandled", "kr", refetch("queued", null))] : [item("1", "detected_unhandled", "kr", refetch("queued", null)), item("2", "detected_unhandled", "kr", refetch("queued", null))];
+    route.fulfill(json({ schema_version: 2, revision: 1, approval_revision: 1, total: items.length, page: 1, page_size: 50, items }));
+  });
+  await page.goto(`${gateway}/backtest/provider-bad-rows`);
+  await page.getByLabel("공급자 오류 운영자 토큰").fill("offline-operator");
+  await page.getByRole("button", { name: "열기" }).first().click();
+  await expect(page.getByText("앞뒤 3봉 비교")).toBeVisible();
+  removed = true; // the server resolved/approved the item elsewhere; no UI action here
+  await expect(page.getByText("열어 둔 항목이 현재 목록에 없습니다", { exact: false })).toBeVisible({ timeout: 20000 });
+  await page.getByRole("button", { name: "닫기" }).click();
+  await expect(page.getByText("열어 둔 항목이 현재 목록에 없습니다", { exact: false })).toHaveCount(0);
 });
