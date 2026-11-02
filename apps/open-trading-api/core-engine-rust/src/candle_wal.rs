@@ -375,8 +375,17 @@ pub fn tx_id() -> String {
 pub use crate::backfill_util::create_parent;
 
 pub fn write_synced(path: &Path, body: &[u8]) -> Result<()> {
+    write_synced_with(path, body, false)
+}
+pub fn write_synced_with(path: &Path, body: &[u8], private: bool) -> Result<()> {
     create_parent(path)?;
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    let mut file = options.open(path)?;
     file.write_all(body)?;
     file.sync_all()?;
     crate::backfill_util::sync_parent(path)

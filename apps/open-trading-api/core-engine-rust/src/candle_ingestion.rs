@@ -207,6 +207,13 @@ pub struct ProviderProof {
     pub request_hash: String,
     pub raw_response_ref: String,
     pub response_hash: String,
+    /// SHA-256 of the provider bytes before secret redaction, set only when the
+    /// stored `raw_response` is a redacted error sample (hash differs by design).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_response_hash: String,
+    /// Non-empty marks a failed-response sample; it carries no completion proof.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_sample: String,
     pub retry_count: u32,
     pub rows_written: u64,
     pub rows_quarantined: u64,
@@ -4848,6 +4855,16 @@ pub(crate) fn persist_provider_proof(
     request_id: &str,
     proof: &mut ProviderProof,
 ) -> Result<String> {
+    persist_provider_proof_with(data_root, request_id, proof, false)
+}
+
+/// `private` creates raw and proof files owner-only from the first byte.
+pub(crate) fn persist_provider_proof_with(
+    data_root: &str,
+    request_id: &str,
+    proof: &mut ProviderProof,
+    private: bool,
+) -> Result<String> {
     let response_hash = hex::encode(Sha256::digest(proof.raw_response.as_bytes()));
     if proof.response_hash != response_hash {
         return Err(anyhow!(
@@ -4867,7 +4884,7 @@ pub(crate) fn persist_provider_proof(
             ));
         }
     } else {
-        crate::backfill_util::write_atomic(&raw_path, &proof.raw_response)?;
+        crate::backfill_util::write_atomic_with(&raw_path, &proof.raw_response, private)?;
     }
     proof.raw_response_ref = raw_relative;
     let encoded = serde_json::to_string(&serde_json::to_value(&*proof)?)?;
@@ -4882,7 +4899,7 @@ pub(crate) fn persist_provider_proof(
         .join(format!(
             "{request_id}-{response_hash}-{stage}-{document_hash}.json"
         ));
-    crate::candle_provenance::immutable(&proof_path, &encoded)?;
+    crate::candle_provenance::immutable_with(&proof_path, &encoded, private)?;
     Ok(document_hash)
 }
 

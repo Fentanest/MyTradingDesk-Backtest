@@ -73,6 +73,158 @@ struct OverseasChartRequest<'a> {
     max_physical_attempts: Option<u8>,
 }
 
+struct MissingBlockContext<'a> {
+    tr_cd: &'a str,
+    block: &'a str,
+    http_status: u16,
+    tr_cont: &'a str,
+    tr_cont_key: &'a str,
+    request_body: &'a Value,
+    raw_response: &'a str,
+    payload: &'a Value,
+}
+
+/// Compare keys/messages without separators or case: `app_key`, `App-Key`, `APPKEY`.
+fn secret_like(text: &str) -> bool {
+    const NEEDLES: [&str; 13] = [
+        "token", "authorization", "appkey", "appsecret", "secret", "acnt", "accno", "account",
+        "password", "apikey", "credential", "bearer", "cookie",
+    ];
+    let normalized: String = text
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    NEEDLES.iter().any(|needle| normalized.contains(needle))
+}
+
+/// A string value naming any secret keyword is dropped whole, whatever its separator.
+fn redact_text(text: &str) -> String {
+    if secret_like(text) {
+        "[REDACTED]".into()
+    } else {
+        text.into()
+    }
+}
+
+/// Redact credential-like keys and secret-bearing strings at any depth.
+fn redact_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if secret_like(key) {
+                    *child = Value::String("[REDACTED]".into());
+                } else {
+                    redact_secrets(child);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_secrets),
+        Value::String(text) => *text = redact_text(text),
+        _ => {}
+    }
+}
+
+/// Request evidence is limited to the chart parameters the caller builds.
+fn chart_request_evidence(body: &Value) -> Value {
+    const ALLOWED: [&str; 12] = [
+        "sujung", "delaygb", "keysymbol", "exchcd", "symbol", "gubun", "qrycnt", "comp_yn",
+        "sdate", "edate", "cts_date", "cts_info",
+    ];
+    let mut out = serde_json::Map::new();
+    if let Some(block) = body.as_object().and_then(|root| root.values().find_map(Value::as_object)) {
+        for key in ALLOWED {
+            if let Some(value) = block.get(key) {
+                out.insert(key.into(), value.clone());
+            }
+        }
+    }
+    let mut value = Value::Object(out);
+    redact_secrets(&mut value);
+    value
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Best-effort: keep a secret-stripped copy of a response that lacks an expected
+/// OutBlock through the existing content-addressed provider-raw/provider-proofs
+/// path. It is an error sample (no end proof, own request id) and is never
+/// captured into the row provenance scope. Failure never changes the returned error.
+fn preserve_missing_block_evidence(data_root: &str, ctx: &MissingBlockContext<'_>) {
+    use sha2::{Digest, Sha256};
+    let result = (|| -> Result<()> {
+        let request = chart_request_evidence(ctx.request_body);
+        let request_text = serde_json::to_string(&request)?;
+        let request_hash = hex::encode(Sha256::digest(request_text.as_bytes()));
+        let mut redacted = ctx.payload.clone();
+        redact_secrets(&mut redacted);
+        let redacted_text = serde_json::to_string(&redacted)?;
+        let response_hash = hex::encode(Sha256::digest(redacted_text.as_bytes()));
+        let request_id = format!("ls-outblock-error-{}", &request_hash[..16]);
+        let proofs = std::path::Path::new(data_root).join("candle-ingestion/provider-proofs");
+        let prefix = format!("{request_id}-{response_hash}-pre-");
+        if let Ok(entries) = std::fs::read_dir(&proofs) {
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                    return Ok(()); // same request + same response already preserved
+                }
+            }
+        }
+        let message = match redacted.get("rsp_msg") {
+            Some(Value::String(text)) => text.clone(),
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        let top_level_types: Vec<String> = ctx
+            .payload
+            .as_object()
+            .map(|m| m.iter().map(|(k, v)| format!("{k}:{}", json_type(v))).collect())
+            .unwrap_or_default();
+        let mut proof = crate::candle_ingestion::ProviderProof {
+            provider: "ls".into(),
+            endpoint_tr: ctx.tr_cd.into(),
+            request_date_start: request["sdate"].as_str().unwrap_or("").into(),
+            request_date_end: request["edate"].as_str().unwrap_or("").into(),
+            cursor_before: ["cts_date", "cts_time", "cts_info"]
+                .into_iter()
+                .filter_map(|key| {
+                    let v = request.get(key)?.as_str()?.trim();
+                    (!v.is_empty()).then(|| format!("{key}={v}"))
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            tr_cont: ctx.tr_cont.into(),
+            tr_cont_key: redact_text(ctx.tr_cont_key),
+            expected_out_blocks: vec![format!("{}OutBlock", ctx.tr_cd), format!("{}OutBlock1", ctx.tr_cd)],
+            observed_out_blocks: top_level_types,
+            http_status: ctx.http_status,
+            provider_code: redacted.get("rsp_cd").and_then(Value::as_str).unwrap_or("").into(),
+            provider_message: message,
+            response_at: chrono::Utc::now().to_rfc3339(),
+            request_hash,
+            response_hash,
+            source_response_hash: hex::encode(Sha256::digest(ctx.raw_response.as_bytes())),
+            error_sample: format!("missing_outblock:{} request={request_text}", ctx.block),
+            raw_response: redacted_text,
+            ..Default::default()
+        };
+        crate::candle_ingestion::persist_provider_proof_with(data_root, &request_id, &mut proof, true)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!("ls {} missing-outblock evidence not saved: {error:#}", ctx.tr_cd);
+    }
+}
+
 struct TrPageRequest<'a> {
     tr_cd: &'a str,
     body: Value,
@@ -1458,6 +1610,20 @@ impl LsAuth {
         }
         for block in [format!("{tr_cd}OutBlock"), format!("{tr_cd}OutBlock1")] {
             if payload.get(&block).is_none() {
+                // Evidence only: classification/retry/quarantine are unchanged.
+                preserve_missing_block_evidence(
+                    &crate::state::default_data_root(),
+                    &MissingBlockContext {
+                        tr_cd,
+                        block: &block,
+                        http_status,
+                        tr_cont: &tr_cont,
+                        tr_cont_key: &tr_cont_key,
+                        request_body: body,
+                        raw_response: &body_text,
+                        payload: &payload,
+                    },
+                );
                 return Err(anyhow!("ls {tr_cd} response missing expected {block}"));
             }
         }
@@ -2630,7 +2796,136 @@ pub fn parse_t1702_rows(payload: &Value) -> Vec<InvestorFlowRow> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
+
+    fn evidence_proofs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(root.join("candle-ingestion/provider-proofs"))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default()
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() { out.extend(walk(&path)); } else { out.push(path); }
+        }
+        out
+    }
+
+    /// Private writers create the file 0600 even under a permissive umask (temp included).
+    #[cfg(unix)]
+    #[test]
+    fn private_writers_create_owner_only_files_under_open_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ls-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = unsafe { libc::umask(0) };
+        crate::backfill_util::write_atomic_with(&root.join("a.json"), "x", true).unwrap();
+        crate::candle_wal::write_synced_with(&root.join("b.json"), b"x", true).unwrap();
+        unsafe { libc::umask(old) };
+        for name in ["a.json", "b.json"] {
+            let mode = std::fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Reviewer counterexamples: key variants, nested/array secrets, secret in rsp_msg
+    /// (object and string), unknown request keys, one stored proof for repeats, 0600.
+    #[test]
+    fn missing_outblock_evidence_is_redacted_deduped_and_private() {
+        let root = std::env::temp_dir().join(format!("ls-outblock-ev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let raw = r#"{"rsp_cd":"00000","rsp_msg":{"access_token":"SECRET-MSG-TOKEN"},"details":[{"app_key":"SECRET-APPKEY","accno":"SECRET-ACCNO"}],"note":"Bearer SECRET-BEARER","g3204OutBlock":{}}"#;
+        let payload: Value = serde_json::from_str(raw).unwrap();
+        let body = json!({"g3204InBlock":{"keysymbol":"AAPL","sdate":"20260101","edate":"20260102","cts_date":"","cts_info":"access_token=SECRET-CURSOR","authorization":"SECRET-AUTH","extra":"SECRET-EXTRA"}});
+        let ctx = MissingBlockContext {
+            tr_cd: "g3204", block: "g3204OutBlock1", http_status: 200, tr_cont: "N",
+            tr_cont_key: "token=SECRET-CONT", request_body: &body, raw_response: raw, payload: &payload,
+        };
+        for _ in 0..3 {
+            preserve_missing_block_evidence(root.to_str().unwrap(), &ctx);
+        }
+        let proofs = evidence_proofs(&root);
+        assert_eq!(proofs.len(), 1, "same request+response is stored once");
+        let proof_text = std::fs::read_to_string(&proofs[0]).unwrap();
+        let proof: Value = serde_json::from_str(&proof_text).unwrap();
+        let raw_path = root.join(proof["raw_response_ref"].as_str().unwrap());
+        let raw_text = std::fs::read_to_string(&raw_path).unwrap();
+        for text in [&proof_text, &raw_text] {
+            for secret in ["SECRET-MSG-TOKEN", "SECRET-APPKEY", "SECRET-ACCNO", "SECRET-BEARER", "SECRET-CONT", "SECRET-AUTH", "SECRET-EXTRA", "SECRET-CURSOR"] {
+                assert!(!text.contains(secret), "{secret} leaked");
+            }
+        }
+        assert!(proof_text.contains("AAPL") && proof_text.contains("g3204OutBlock1"));
+        assert_ne!(proof["source_response_hash"], proof["response_hash"]);
+        assert_eq!(
+            proof["source_response_hash"].as_str().unwrap(),
+            { use sha2::Digest; hex::encode(sha2::Sha256::digest(raw.as_bytes())) }
+        );
+        assert!(proof.get("end_proof").is_none());
+        // Spaced message without separator is dropped whole.
+        let spaced: Value = json!({"rsp_cd":"00000","rsp_msg":"app_key SECRET-SPACED","g3204OutBlock":{}});
+        let spaced_raw = spaced.to_string();
+        preserve_missing_block_evidence(
+            root.to_str().unwrap(),
+            &MissingBlockContext { raw_response: &spaced_raw, payload: &spaced, ..ctx },
+        );
+        let mut seen = 0;
+        for entry in walk(&root) {
+            seen += 1;
+            assert!(!std::fs::read_to_string(&entry).unwrap().contains("SECRET-SPACED"));
+        }
+        assert!(seen >= 4);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&proofs[0], &raw_path] {
+                assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Real error path: missing block stays the same error, one send, evidence kept.
+    #[tokio::test]
+    async fn post_overseas_chart_missing_block_keeps_error_and_saves_evidence() {
+        let root = std::env::temp_dir().join(format!("ls-outblock-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::env::set_var("DATA_ROOT", &root);
+        let sends = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = sends.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(_v): axum::Json<Value>| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                axum::Json(json!({"status":200,"headers":{},"payload":{"rsp_cd":"00000","rsp_msg":{"access_token":"SECRET-REAL-TOKEN"},"g3204OutBlock":{}},
+                    "sent_at":"2026-11-02T00:00:00Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = LsAuth::test_fixture_at(&format!("http://{address}"));
+        let body = json!({"g3204InBlock":{"keysymbol":"82AAPL","sdate":"20260101","edate":"20260102","cts_date":"","cts_info":""}});
+        let error = client
+            .post_overseas_chart(OverseasChartRequest {
+                tr_cd: "g3204", body: &body, first_page: true, lane: "", work_unit: "",
+                execution_window: None, max_physical_attempts: None,
+            })
+            .await
+            .err()
+            .expect("missing block is still an error");
+        assert_eq!(error.to_string(), "ls g3204 response missing expected g3204OutBlock1");
+        assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1, "no resend");
+        let proofs = evidence_proofs(&root);
+        assert_eq!(proofs.len(), 1);
+        assert!(!std::fs::read_to_string(&proofs[0]).unwrap().contains("SECRET-REAL-TOKEN"));
+        server.abort();
+        std::env::remove_var("DATA_ROOT");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn uc2_retry_reenters_physical_budget_and_forwards_one_attempt() {
