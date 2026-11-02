@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import math
+import re
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -19,6 +20,19 @@ def compact(value):
 
 def digest(value):
     return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def _safe_id(value):
+    return isinstance(value, str) and value not in {'.', '..'} and re.fullmatch(r'[A-Za-z0-9._-]{1,64}', value) is not None
+
+
+def _rfc3339(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})', value):
+        raise ValueError('invalid refetch instant')
+    # chrono accepts RFC3339 leap seconds; Python datetime needs 59 to check
+    # the remaining date/offset fields. This validator does not alter storage.
+    parsed = value[:17] + ('59' if value[17:19]=='60' else value[17:19]) + value[19:]
+    datetime.fromisoformat(parsed.replace('t', 'T').replace('z', 'Z'))
 
 
 def bucket(day, period):
@@ -99,7 +113,7 @@ class GapInput:
                 raise ValueError('approval mismatch')
         r = item['refetch']
         if r is not None:
-            if set(r) != set('observation_revision request_id state queued_at started_at last_attempt_at completed_at next_retry_at result'.split()) or not 0 < r['observation_revision'] <= item['observation_revision'] or r['state'] not in {'queued', 'running', 'completed', 'failed', 'deferred', 'unconfirmed'}:
+            if set(r) != set('observation_revision request_id state queued_at started_at last_attempt_at completed_at next_retry_at result'.split()) or type(r['observation_revision']) is not int or not 0 < r['observation_revision'] < 2**64 or r['observation_revision'] > item['observation_revision'] or r['state'] not in {'queued', 'running', 'completed', 'failed', 'deferred', 'unconfirmed'}:
                 raise ValueError('invalid refetch')
             if r['result'] is not None and r['result']['outcome'] not in {'still_invalid', 'normal_stored_wal_pending', 'normal_stored_finality_pending', 'resolved_by_provider', 'row_absent', 'range_not_reached', 'provider_retention_expired', 'blocked', 'failed'}:
                 raise ValueError('invalid result')
@@ -254,9 +268,12 @@ def _evidence(item):
         raise ValueError('invalid resolution')
     r = item['refetch']
     if r:
-        for name in ('queued_at','started_at','last_attempt_at','completed_at','next_retry_at'):
-            if r[name] is not None and datetime.fromisoformat(r[name]).tzinfo is None:
-                raise ValueError('invalid refetch instant')
+        if not _safe_id(r['request_id']):
+            raise ValueError('invalid refetch request')
+        _rfc3339(r['queued_at'])  # required string, unlike the four nullable instants
+        for name in ('started_at','last_attempt_at','completed_at','next_retry_at'):
+            if r[name] is not None:
+                _rfc3339(r[name])
         pending = r['state'] in {'queued','running'}
         if (pending and (r['completed_at'] is not None or r['result'] is not None)
                 or not pending and (r['completed_at'] is None or r['result'] is None)
@@ -270,6 +287,8 @@ def _evidence(item):
         reference = result['result_ref']
         if reference is not None and (set(reference) != {'request_id','artifact_sha256'} or reference['request_id'] != r['request_id'] or not digest(reference['artifact_sha256'])):
             raise ValueError('invalid result reference')
+        if any(result[name] is not None and not digest(result[name]) for name in ('response_sha256','provider_document_id')):
+            raise ValueError('invalid refetch evidence')
         if r['state'] in {'completed','unconfirmed'} and (reference is None or not digest(result['response_sha256']) or not digest(result['provider_document_id'])):
             raise ValueError('missing result evidence')
         if set(result) != {'outcome', 'reason', 'result_ref', 'response_sha256', 'provider_document_id'} or result['reason'] not in {None, 'window_closed', 'target_removed', 'date_unknown', 'pending_settlement', 'price_basis_conflict', 'storage_unavailable', 'provider_unavailable', 'credential_rejected', 'budget_exhausted', 'provider_no_data', 'unexplained_response'}:
@@ -277,5 +296,7 @@ def _evidence(item):
         if r['observation_revision'] < item['observation_revision']:
             return  # preserved historical metadata never controls current gap eligibility
         required = {'normal_stored_wal_pending':'wal_pending', 'normal_stored_finality_pending':'finality_pending', 'resolved_by_provider':'eligible_settled'}.get(result['outcome'])
+        if result['outcome']=='resolved_by_provider' and item['status']!='resolved_by_provider':
+            raise ValueError('refetch resolution missing')
         if required and (not c or c['state'] != required):
             raise ValueError('result correction mismatch')

@@ -43,9 +43,10 @@ impl GapContext {
     pub fn set_signal_count(&self, count: usize) { *self.signal_count.lock().unwrap() = Some(count); }
     pub fn result(&self) -> ProviderGaps { self.summary.lock().unwrap().clone() }
     /// Match the physical series, never the derived display interval. Presence
-    /// comes from checked CSV rows, not workflow/correction/refetch metadata.
+    /// comes from physical rows checked against the returned input generation,
+    /// never from derived timestamps or workflow/correction/refetch metadata.
     pub fn observe(&self, root: &str, req: &RunRequest, symbol: &str, period: &str,
-        candles: &[Candle]) -> Result<()> {
+        generation: &crate::historical_reader::HistoricalGeneration) -> Result<()> {
         let venue = if req.is_us() { "us".into() } else { req.venue_label() };
         let market = if req.is_us() { "us" } else { "kr" };
         let session = if period == "1m" { req.session_label() } else if req.is_us() { "regular".into() }
@@ -55,7 +56,10 @@ impl GapContext {
         let end = super::data_loader::request_end_bound_ts(req)?;
         let low = start.saturating_sub(super::data_loader::warmup_span_secs(interval));
         let path = std::path::Path::new(root).join(format!("candle-store/{venue}/{period}/{symbol}.csv"));
+        ensure!(generation.store_path().as_ref() == Some(&path) && generation.is_current(),
+            "provider_gap_state_unavailable: backing generation changed; retry");
         let stored = crate::candle_csv::read(&path)?;
+        ensure!(generation.is_current(), "provider_gap_state_unavailable: backing generation changed; retry");
         let key = |ts: i64| -> Result<String> {
             if period == "1m" { return Ok(ts.to_string()); }
             let day = chrono::DateTime::from_timestamp(ts, 0).ok_or_else(|| anyhow::anyhow!("invalid label"))?.date_naive();
@@ -97,7 +101,6 @@ impl GapContext {
         summary.warmup_count = summary.items.iter().filter(|g| g.warmup).count();
         // Request eligibility is evaluated on the final, session/visibility-filtered
         // base bars by the caller. Auxiliary observations only add warnings.
-        let _ = candles;
         Ok(())
     }
 }
@@ -190,6 +193,31 @@ mod tests {
         let saved = req.provider_gap_context.as_ref().unwrap().result();
         assert_eq!((saved.unhandled_count,saved.approved_excluded_count,saved.warmup_count),(9,1,0));
         assert_eq!(saved.items.iter().find(|g| g.bucket == "2026-08-04").unwrap().raw_row_sha256s.len(),2);
+        // U4-B1: pin execution A, then atomically publish corrected CSV B.
+        // A warm cache hit must return A's generation too. Presence may retry,
+        // but must never use B to erase a warning from execution input A.
+        let (expectations, snapshot) = crate::series_fetch::freshness::load_proven(root_s).unwrap();
+        let _ = expectations;
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let physical = crate::historical_reader::HistoricalKey { asset: crate::historical_reader::AssetClass::EquityKr,
+            market: "krx".into(), symbol: "005930".into(), timeframe: "D".into() };
+        let (input_a, _) = cache.load_required_with_generation(root_s, physical.clone(), "badrow-race", None, None,
+            &snapshot, || Ok(bars.clone())).unwrap();
+        let (_, generation_a) = cache.load_required_with_generation(root_s, physical, "badrow-race", None, None,
+            &snapshot, || panic!("same generation must hit the cache")).unwrap();
+        let corrected_ts = NaiveDate::from_ymd_opt(2026, 8, 4).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
+        assert!(!input_a.iter().any(|c| c.ts == corrected_ts));
+        let mut corrected = input_a.to_vec();
+        corrected.push(Candle::new(corrected_ts,100.,100.,100.,100.,10.));
+        corrected.sort_by_key(|c| c.ts);
+        write("candle-store/krx/D/005930.next", corrected.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>().as_bytes());
+        std::fs::rename(root.join("candle-store/krx/D/005930.next"), root.join("candle-store/krx/D/005930.csv")).unwrap();
+        let fresh_context = GapContext::capture(root_s).unwrap();
+        let error = fresh_context.observe(root_s, &req, "005930", "D", &generation_a).unwrap_err().to_string();
+        assert!(error.contains("backing generation changed; retry"), "{error}");
+        assert_eq!(saved.unhandled_count,9);
+        // Restore the original physical fixture for the independent warmup case.
+        write("candle-store/krx/D/005930.csv", bars.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>().as_bytes());
         write("shared/provider-bad-rows/state.json", b"broken");
         assert_eq!(req.provider_gap_context.as_ref().unwrap().result().unhandled_count,9);
         assert!(GapContext::capture(root_s).unwrap_err().to_string().starts_with("provider_gap_state_unavailable"));

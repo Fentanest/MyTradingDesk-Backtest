@@ -37,6 +37,10 @@ def setup(root, request):
 @pytest.mark.asyncio
 async def test_edges_only_allow_exact_explanation_and_result_is_frozen(tmp_path):
     gaps, store = setup(tmp_path, FIXTURE['request_a'])
+    # Review §4 exact (a): no older warmup row may mask leading-edge slack.
+    csv = tmp_path/'candle-store/krx/D/005930.csv'
+    first = int(datetime(2026,8,10,tzinfo=UTC).timestamp())
+    csv.write_text(''.join(line+'\n' for line in csv.read_text().splitlines() if int(line.split(',')[0]) >= first))
     token = current.set(gaps)
     try:
         bars = await store.fetch_equity(market='krx', symbol='005930', timeframe='D', start_date=date(2026,8,3), end_date=date(2026,8,21))
@@ -82,5 +86,53 @@ async def test_all_request_gap_with_only_warmup_fails_after_final_transform(tmp_
         assert 'fillForward=True' not in code and 'fillForward = True' not in code
         with pytest.raises(ValueError, match='요청 구간 전체가 공급자 오류 빈칸'):
             await gaps.require_signal(store)
+    finally:
+        current.reset(token)
+
+
+def refetch_fixture(item, *, completed=False):
+    request = dict(observation_revision=item['observation_revision'], request_id='u4-refetch', state='queued',
+                   queued_at='2026-11-02T02:00:00Z', started_at=None, last_attempt_at=None,
+                   completed_at=None, next_retry_at=None, result=None)
+    if completed:
+        request.update(state='completed', started_at='2026-11-02T02:00:01Z', last_attempt_at='2026-11-02T02:00:01Z',
+                       completed_at='2026-11-02T02:00:02Z', result=dict(outcome='still_invalid', reason=None,
+                       result_ref=dict(request_id='u4-refetch', artifact_sha256='a'*64), response_sha256='b'*64, provider_document_id='c'*64))
+    return request
+
+
+@pytest.mark.parametrize('invalid', [dict(request_id='', queued_at=None), dict(request_id=''), dict(queued_at=None)])
+def test_u4_b2_malformed_refetch_is_unavailable_before_loading_bars(tmp_path, invalid):
+    gaps, _ = setup(tmp_path, FIXTURE['request_a'])
+    state = json.loads(json.dumps(FIXTURE['state']))
+    item = next(i for i in state['items'].values() if i['status']=='detected_unhandled')
+    item['refetch'] = refetch_fixture(item) | invalid
+    (tmp_path/'shared/provider-bad-rows/state.json').write_text(json.dumps(state))
+    with pytest.raises(ValueError, match='provider_gap_state_unavailable'):
+        GapInput(tmp_path, gaps.request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['queued', 'current_completed', 'past_completed'])
+async def test_u4_b2_valid_current_and_historical_refetch_remain_loadable(tmp_path, phase):
+    import copy
+    gaps, store = setup(tmp_path, FIXTURE['request_a'])
+    state = copy.deepcopy(FIXTURE['state'])
+    item = next(i for i in state['items'].values() if i['status']=='detected_unhandled')
+    item['refetch'] = refetch_fixture(item, completed=phase!='queued')
+    if phase=='past_completed':
+        prior = copy.deepcopy(item)
+        state['events'].append(dict(sequence=1, item_id=item['id'], kind='refetch_finished', at='2026-11-02T02:00:02Z',
+                                    actor='recheck_service', ledger_request_id=None, reason=None, item=prior))
+        item['observation_revision'] += 1
+        item['revision'] += 1
+    (tmp_path/'shared/provider-bad-rows/state.json').write_text(json.dumps(state))
+    valid = GapInput(tmp_path, gaps.request)
+    token = current.set(valid)
+    try:
+        bars = await store.fetch_equity(market='krx', symbol='005930', timeframe='D', start_date=date(2026,8,3), end_date=date(2026,8,21))
+        assert len(valid.final_bars('005930', bars, '1d')) == 5
+        await valid.require_signal(store)
+        assert valid.result()['unhandled_count']==9
     finally:
         current.reset(token)
