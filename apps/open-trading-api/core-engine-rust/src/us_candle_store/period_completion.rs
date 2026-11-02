@@ -265,7 +265,7 @@ pub(super) fn complete(
     let path = csv_path(root, period, symbol);
     let coord = crate::candle_wal::coordinate(root, &path)?;
     let gap_buckets=if crate::provider_bad_rows::path(root).try_exists()? {
-        let gaps=crate::provider_bad_rows::ingestion::gaps(root,"us","us",symbol,period,None)?;
+        let gaps=provider_gaps_in_range(root, symbol, period, &plan.start, &plan.end)?;
         let doc=crate::provider_bad_rows::load(root)?;
         gaps.item_ids.iter().filter_map(|id|doc.items.get(id)).filter_map(|i|crate::provider_bad_rows::bucket(&i.observation).transpose()).collect::<Result<BTreeSet<_>>>()?
     } else {BTreeSet::new()};
@@ -379,7 +379,7 @@ pub(super) async fn collect(
     let stored_rows = write_period(&state.data_root, &sym.symbol, period, &bars, rebase).await?;
     let proof_ids = complete(&state.data_root, &sym.symbol, period, plan)?;
     Ok(UpdatePeriodOutcome {
-        provider_gaps: if crate::provider_bad_rows::path(&state.data_root).try_exists()? {crate::provider_bad_rows::ingestion::gaps(&state.data_root,"us","us",&sym.symbol,period,None)?} else {Default::default()},
+        provider_gaps: provider_gaps_in_range(&state.data_root, &sym.symbol, period, &plan.start, &plan.end)?,
         stored_rows,
         proof_ids,
         ..Default::default()

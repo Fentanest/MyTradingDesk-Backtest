@@ -78,12 +78,14 @@ pub(crate) fn register(
     let items = selected(&doc, &r.items)?;
     let existing = items
         .iter()
-        .filter_map(|i| i.refetch.as_ref())
-        .filter(|r| matches!(r.state, RefetchState::Queued | RefetchState::Running))
-        .map(|r| r.request_id.clone())
+        .filter_map(|i| {
+            let r = i.refetch.as_ref()?;
+            matches!(r.state, RefetchState::Queued | RefetchState::Running)
+                .then(|| json!({"id":i.id,"request_id":r.request_id}))
+        })
         .collect::<Vec<_>>();
     if existing.len() == items.len() {
-        return Ok(json!({"registered":true,"request_ids":existing,"deduplicated":true}));
+        return Ok(json!({"registered":true,"items":existing,"deduplicated":true}));
     }
     ensure!(
         jobs.values().filter(|j| !j.finished).count() + items.len() <= BATCH_LIMIT,
@@ -582,7 +584,7 @@ pub(crate) fn spawn(state: Arc<EngineState>) {
         }
     });
 }
-fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
+pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
     let _permit = crate::series_ledger_store::runtime_write(&state.data_root)?;
     {
         let _lock = LOCK
@@ -625,8 +627,16 @@ fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
         }
     }
     let doc = load(&state.data_root)?;
+    let jobs = state.candle_ingestion.badrow_jobs();
+    let automatic_id = |item: &Item| format!(
+        "op-auto-{}",
+        &crate::candle_csv::sha(format!("{}:{}", item.id, now.date_naive()).as_bytes())[..48]
+    );
     let candidate = doc.items.values().find(|item| {
         due(item, now)
+            // Completed pre-send deferrals remain due, but their daily ID is
+            // already spent. They must not hide later due coordinates.
+            && !jobs.values().any(|job| job.ledger_request_id == automatic_id(item))
             && crate::collection_targets::Market::parse(&item.observation.market).is_some_and(
                 |market| {
                     crate::collection_targets::equity_admission(
@@ -647,11 +657,7 @@ fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
                 raw_row_sha256: item.observation.raw_row_sha256.clone(),
             }],
             reason: "scheduled provider-row recheck".into(),
-            ledger_request_id: format!(
-                "op-auto-{}",
-                &crate::candle_csv::sha(format!("{}:{}", item.id, now.date_naive()).as_bytes())
-                    [..48]
-            ),
+            ledger_request_id: automatic_id(item),
         };
         register(state, &r, true, now)?;
     }

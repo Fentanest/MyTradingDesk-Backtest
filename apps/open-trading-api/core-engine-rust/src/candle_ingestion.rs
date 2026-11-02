@@ -8363,6 +8363,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn unit2_fix1_tick_skips_same_day_presend_deferral() {
+        use crate::provider_bad_rows as br;
+        let (root, service) = service("fix1-tick");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap();
+        br::tests::initialize(root_str);
+        let now = Utc::now();
+        let mut doc = br::load(root_str).unwrap();
+        let symbols = doc.items.values().map(|i|i.observation.symbol.clone()).collect::<Vec<_>>();
+        let symbols = symbols.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::collection_targets::test_admit(&root, &symbols, &[]);
+        for item in doc.items.values_mut() { item.next_check_at=Some((now-chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs,true)); }
+        let expected = doc.items.keys().take(2).cloned().collect::<Vec<_>>();
+        std::fs::write(br::path(root_str),serde_json::to_vec(&doc).unwrap()).unwrap();
+        let state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        br::recheck::tick_once(&state, now).unwrap();
+        let first = state.candle_ingestion.snapshot().remove(0);
+        assert_eq!(state.candle_ingestion.badrow_jobs()[&first.request_id].item.id, expected[0]);
+        // A different operation ID replaying the already-active selection uses
+        // the same items[] envelope as normal registration and ledger replay.
+        let item = br::load(root_str).unwrap().items[&expected[0]].clone();
+        let replay = br::recheck::register(&state, &br::Mutation {
+            items:vec![br::Selection{id:item.id,revision:item.revision,raw_row_sha256:item.observation.raw_row_sha256}],
+            reason:"active registration replay".into(),ledger_request_id:"op-fix1-replay".into()
+        }, false, now).unwrap();
+        assert_eq!(replay["items"][0]["request_id"],first.request_id);
+        assert!(replay.get("request_ids").is_none());
+        state.candle_ingestion.fail(&first.request_id,"gate","window_closed","window closed",false).unwrap();
+        br::recheck::finished(&state,&first,None,Some("window_closed")).unwrap();
+        let later = now + chrono::Duration::minutes(2);
+        let deferred = br::load(root_str).unwrap().items[&expected[0]].clone();
+        assert!(chrono::DateTime::parse_from_rfc3339(deferred.refetch.as_ref().unwrap().next_retry_at.as_ref().unwrap()).unwrap() <= later);
+        br::recheck::tick_once(&state,later).unwrap();
+        let jobs = state.candle_ingestion.badrow_jobs();
+        assert_eq!(jobs.len(),2,"a due same-day deferral must not hide the next item");
+        assert!(jobs.values().any(|j|j.item.id==expected[1] && !j.finished));
+        assert!(jobs.values().all(|j|j.reservations.is_empty()),"registration never sends a broker request");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn unit2_refetch_reuses_ectl_and_replays_pending_without_another_send() {
         use std::sync::atomic::AtomicUsize;

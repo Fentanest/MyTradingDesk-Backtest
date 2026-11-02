@@ -1461,7 +1461,7 @@ pub(crate) async fn recollect(
     }
     .into();
     if crate::provider_bad_rows::path(&state.data_root).exists() {
-        match crate::provider_bad_rows::ingestion::gaps(&state.data_root,"us","us",&spec.symbol,period,None) {
+        match crate::us_candle_store::provider_gaps_in_range(&state.data_root, &spec.symbol, period, &spec.from, &spec.to) {
             Ok(gaps)=>{
                 report.unhandled_gaps=gaps.unhandled;report.excluded_gaps=gaps.excluded;report.provider_bad_rows=gaps.item_ids;
                 if !report.provider_bad_rows.is_empty() {
