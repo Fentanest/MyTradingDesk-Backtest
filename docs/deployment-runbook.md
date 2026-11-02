@@ -256,12 +256,13 @@ good immutable bundle directories; do not run cleanup during cutover.
 
 Deployment verification: compare `state.current.bundle` and each imported
 `proof.official.generation_sha256`, replay both Go and Rust, check readiness
-(including legacy/unverified rows), date GET, KRX index regular close, minute
+(including legacy/unverified rows), date GET, imported KRX regular/closing-auction end, minute
 expectations, collection boundary_wait and U10 `target_period_closed` for W/M/Y.
 Held/stale and >7-day expiry must revoke the affected scope. US early-close
 daytime is unknown; premarket and the approved 13:00–17:00 after remain usable.
-An unknown phase must not authorize orders. Run the final full gate and obtain
-Opus 5.5 review/Claude audit before any integration or deployment.
+Unknown dates/phases remain unavailable to the corresponding candle authorities;
+no WTS order route is restored. Run the final full gate and obtain
+Reviewer(sonnet) review/Claude audit before any integration or deployment.
 
 Rollback: stop the new producer in the separately approved switch window,
 restore the saved **prior images plus legacy ledger/C1 generation/raw/binding/

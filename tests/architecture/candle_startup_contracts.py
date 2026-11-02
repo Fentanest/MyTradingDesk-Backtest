@@ -125,7 +125,12 @@ def test_gateway_registers_only_fixed_candle_backtest_surface():
         "registerUnusedTRRoutes", "registerObservedUnusedTRRoutes",
     ):
         assert forbidden not in main
-    assert "deps.MarketCalendar.Start()" in main
+    # CALIMP P3 retains gateway readers; core owns the sole calendar producer.
+    assert "deps.MarketCalendar = handlers.NewMarketCalendarService(deps)" in main
+    assert "deps.MarketCalendar.Start()" not in main
+    assert "crate::official_calendar::import::producer::start(data_root);" in source(
+        "core-engine-rust/src/data_integrity_ledger.rs"
+    )
     assert re.findall(r'app\.(Get|Post|All)\("([^"]+)"', main) == [
         ("Get", "/metrics"), ("All", "/api/engine/*")
     ]

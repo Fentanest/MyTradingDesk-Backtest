@@ -91,8 +91,9 @@ Compose가 exact mount와 RW/RO를 선언한다. `data/strategy-builder`·Tradin
 `core-engine-rust/src/official_calendar/import/producer.rs` owns external calendar
 GET, immutable bundle validation, scheduled publication and the frozen/import
 ledger. `api-gateway-go/handlers/market_calendar_import.go` independently replays
-those proofs for gateway readiness. Public calendar queries proxy the Rust canonical reader;
-removed WTS order/freshness projections are not restored. Core startup/periodic legacy reconcile,
+those proofs for retained ledger recovery/test seams. Public calendar queries proxy
+the Rust canonical reader; removed WTS order/freshness projections are not restored.
+The gateway readiness metadata remains C1-specific and is a P3 deployment carryover. Core startup/periodic legacy reconcile,
 Go calendar `Start` and Python C1 refresh/rebind no longer run automatically.
 NXT price archive keeps its independent price-list walk until P4 input separation.
 No new service, writable mount or broker permission is introduced. — Codx

@@ -3,6 +3,12 @@
 - pending 응답 저장에서 parser 점유가 기존 admission 재시도를 소진하면 즉시 격리되는 반례를 합성 physical-v2 root/실제 mutex/단일 mock 응답으로 재현했다. 저장 호출만 제한 재시도하고 fetch·page checkpoint·다른 오류 경계는 유지했다.
 - 동일 raw/proof/kh1 의도의 merge-before-checkpoint 재생에서 CSV 바이트와 provenance가 보존되고, 지속 경합은 기존 격리 후 실제 executor가 다음 좌표를 저장한다. 과거 운영 5건의 동일 메시지만으로 내부 try_lock 한 줄이나 당시 소유자를 각각 단정하지 않는다.
 - 상세 국소 시험·입력 해시·실패 구분과 멱등 근거는 `.sol-logs/BT-KR-GENBUSY-RETRY/REPORT.md`에 보존한다. 전체 회귀·push·통합·운영 출고는 수행하지 않는다.
+## 2026-11-03 Codx — BT-CALIMP-P3-REBASE (Reviewer(sonnet) 검수 대기)
+
+- 원 P3 8f6badf1·F1 f9102e12·F2 236fe7d3를 순서대로 cherry-pick -x 했다. ef0ed034의 도달 불가능 WTS 경로 삭제를 유지하며, 남은 Go 역사 reader seam은 p1_calendar_readers_support_test.go로 옮겼다. 실제 공개 달력은 market_calendar_query.go가 Rust에 프록시한다.
+- Go41·Python13·Rust41·architecture10 국소105건 통과. Go C1 자동 기동의 낡은 단언은 core import producer 단독 소유 경계로 바꿨고 라우트/보안 단언은 유지했다.
+- state/ledger는 공동 파일시스템 transaction이 아닌 fail-closed 별도 원자 교체다. Rust는 import/legacy counts를 표시하나 현재 Go readiness는 C1 전용이므로 정합이 잔여다. 동결 SHA는 replayed value이며 원시 wire hash와 구분하고, 실제 원장/동결·원복·그림자 비교/생산자 valid scope는 출고 전 인수다.
+- 원 커밋 대응·충돌 근거·8항목 표·명령/입력 해시/중단 구분은 `.sol-logs/BT-CALIMP-P3-REBASE/REPORT.md`에 보존한다. 운영/생산자 수정·이관·출고/전체 회귀는 수행하지 않았다.
 
 - 2026-11-02 Codx: BT-BADROW 통합 — U30·Unit 1~4의 고정 검수 후보를 순서대로 merge하고 API 문서 v3/저장 schema 2 및 WAL fixture 정합을 확인했다. Unit 5는 계약 개정이며 최종 필수 검사·운영 인수·출고 판정은 `.sol-logs/BT-BADROW-INTEG/REPORT.md`에서 구분한다.
 
