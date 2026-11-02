@@ -113,7 +113,7 @@ async fn detail_handler(
 ) -> Reply {
     blocking(move||{
         let item=item(&s.data_root,&id)?;
-        Ok(json!({"item":public_item(&s.data_root,&item)?,"observation":item.observation,"decision":item.decision}))
+        Ok(json!({"item":public_item(&s.data_root,&item)?,"observation":item.observation,"conflicting_observations":item.conflicting_observations,"decision":item.decision}))
     }).await
 }
 async fn history_handler(

@@ -11,7 +11,9 @@ use std::{
     sync::Mutex,
 };
 
+mod contracts;
 mod http;
+pub(crate) use contracts::*;
 pub(crate) use http::routes;
 #[cfg(test)]
 mod tests;
@@ -52,29 +54,22 @@ pub(crate) struct Observation {
     pub raw_response_ref: String,
     pub provider_document_id: String,
     pub row_index: Option<usize>,
-    pub source_evidence: Value,
+    pub source_evidence: SourceEvidence,
     pub violation_kinds: Vec<String>,
     pub problem_fields: Vec<String>,
-    pub parsed_ohlcv: Value,
+    pub parsed_ohlcv: ParsedOhlcv,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Decision {
     pub raw_row_sha256: String,
+    pub raw_row_sha256s: Vec<String>,
     pub observation_revision: u64,
     pub reason: String,
-    pub actor: String,
+    pub actor: Actor,
     pub ledger_request_id: String,
     pub at: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Refetch {
-    pub request_id: String,
-    pub state: String,
-    pub last_attempt_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +80,8 @@ pub(crate) struct Item {
     pub revision: u64,
     pub observation_revision: u64,
     pub observation: Observation,
+    /// Concurrent distinct raw rows of this exact provider label, not old revisions.
+    pub conflicting_observations: Vec<Observation>,
     pub status: Status,
     pub decision: Option<Decision>,
     pub first_detected_at: String,
@@ -93,6 +90,8 @@ pub(crate) struct Item {
     pub last_checked_at: Option<String>,
     pub next_check_at: Option<String>,
     pub refetch: Option<Refetch>,
+    pub correction: Option<CorrectionEvidence>,
+    pub resolution: Option<ResolutionEvidence>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,9 +99,9 @@ pub(crate) struct Item {
 pub(crate) struct Event {
     pub sequence: u64,
     pub item_id: String,
-    pub kind: String,
+    pub kind: EventKind,
     pub at: String,
-    pub actor: String,
+    pub actor: Actor,
     pub ledger_request_id: Option<String>,
     pub reason: Option<String>,
     /// Immutable old/new observations and decisions survive reopening.
@@ -126,6 +125,7 @@ pub(crate) struct Snapshot {
     pub seed_migration: SeedMigration,
     pub items: BTreeMap<String, Item>,
     pub events: Vec<Event>,
+    pub recheck_progress: Option<RecheckProgress>,
 }
 
 pub(crate) fn path(root: &str) -> PathBuf {
@@ -227,6 +227,31 @@ fn validate_observation(o: &Observation) -> Result<()> {
                 == format!("candle-ingestion/provider-raw/{}.json", o.response_sha256),
         "invalid_evidence_reference"
     );
+    let source = &o.source_evidence;
+    ensure!(
+        source.raw_response_ref == o.raw_response_ref
+            && source.response_sha256 == o.response_sha256
+            && source.provider_document_id == o.provider_document_id,
+        "source_evidence_mismatch"
+    );
+    ensure!(
+        source.run_id.as_deref().is_some_and(digest)
+            || source.request_id.as_deref().is_some_and(safe),
+        "source_request_missing"
+    );
+    ensure!(
+        [
+            o.parsed_ohlcv.open,
+            o.parsed_ohlcv.high,
+            o.parsed_ohlcv.low,
+            o.parsed_ohlcv.close,
+            o.parsed_ohlcv.volume
+        ]
+        .into_iter()
+        .flatten()
+        .all(f64::is_finite),
+        "nonfinite_parsed_value"
+    );
     ensure!(
         !o.violation_kinds.is_empty() && o.violation_kinds.iter().all(|s| safe(s)),
         "invalid_violation_kind"
@@ -255,8 +280,11 @@ fn validate_observation(o: &Observation) -> Result<()> {
     Ok(())
 }
 fn identity(o: &Observation) -> Result<String> {
-    let label =
-        bucket(o)?.unwrap_or_else(|| format!("unknown:{}:{:?}", o.response_sha256, o.row_index));
+    // Provider-label identity is independent of the physical W/M/Y gap bucket.
+    let label = match (&o.date, o.timestamp) {
+        (Some(date), Some(ts)) => format!("label:{date}:{ts}"),
+        _ => format!("unknown:{}:{:?}", o.response_sha256, o.row_index),
+    };
     Ok(crate::candle_csv::sha(&serde_json::to_vec(&(
         o.market.as_str(),
         o.venue.as_str(),
@@ -275,7 +303,7 @@ pub(crate) fn load(root: &str) -> Result<Snapshot> {
         serde_json::from_slice(&std::fs::read(path(root)).context("badrow_state_unavailable")?)
             .context("badrow_state_malformed")?;
     ensure!(
-        doc.schema_version == 1
+        doc.schema_version == 2
             && doc.revision > 0
             && doc.seed_migration.version == 1
             && digest(&doc.seed_migration.seed_sha256),
@@ -283,6 +311,59 @@ pub(crate) fn load(root: &str) -> Result<Snapshot> {
     );
     for (id, item) in &doc.items {
         validate_observation(&item.observation)?;
+        let mut hashes = BTreeSet::from([item.observation.raw_row_sha256.as_str()]);
+        for other in &item.conflicting_observations {
+            validate_observation(other)?;
+            ensure!(
+                identity(other)? == *id
+                    && other.row_hash_version == item.observation.row_hash_version
+                    && hashes.insert(&other.raw_row_sha256),
+                "invalid_conflict_group"
+            );
+        }
+        if let Some(r) = &item.refetch {
+            r.validate()?;
+        }
+        if let Some(e) = &item.correction {
+            e.validate(&item.observation)?;
+        }
+        match (&item.status, &item.resolution) {
+            (Status::ResolvedByProvider, Some(e)) => {
+                instant(&e.resolved_at)?;
+                e.correction.validate(&item.observation)?;
+                ensure!(
+                    e.observation_revision == item.observation_revision
+                        && e.raw_row_sha256s == current_hashes(item)
+                        && e.correction.state == CorrectionState::EligibleSettled
+                        && item.correction.as_ref() == Some(&e.correction),
+                    "invalid_resolution_evidence"
+                );
+            }
+            (Status::ResolvedByProvider, None) => anyhow::bail!("resolution_evidence_missing"),
+            (_, Some(_)) => anyhow::bail!("unexpected_resolution_evidence"),
+            _ => {}
+        }
+        if let Some(result) = item.refetch.as_ref().and_then(|r| r.result.as_ref()) {
+            match result.outcome {
+                RefetchOutcome::NormalStoredWalPending => ensure!(
+                    item.correction
+                        .as_ref()
+                        .is_some_and(|c| c.state == CorrectionState::WalPending),
+                    "refetch_correction_missing"
+                ),
+                RefetchOutcome::NormalStoredFinalityPending => ensure!(
+                    item.correction
+                        .as_ref()
+                        .is_some_and(|c| c.state == CorrectionState::FinalityPending),
+                    "refetch_correction_missing"
+                ),
+                RefetchOutcome::ResolvedByProvider => ensure!(
+                    item.status == Status::ResolvedByProvider,
+                    "refetch_resolution_missing"
+                ),
+                _ => {}
+            }
+        }
         ensure!(
             id == &item.id
                 && identity(&item.observation)? == *id
@@ -305,12 +386,30 @@ pub(crate) fn load(root: &str) -> Result<Snapshot> {
                 .context("approved_decision_missing")?;
             ensure!(
                 d.raw_row_sha256 == item.observation.raw_row_sha256
+                    && d.raw_row_sha256s == current_hashes(item)
                     && d.observation_revision == item.observation_revision
                     && !d.reason.trim().is_empty()
                     && !d.ledger_request_id.is_empty(),
                 "approved_decision_mismatch"
             );
         }
+    }
+    if let Some(p) = &doc.recheck_progress {
+        for at in [
+            &p.last_tick_at,
+            &p.last_attempt_at,
+            &p.last_completed_at,
+            &p.last_failure_at,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            instant(at)?;
+        }
+        ensure!(
+            p.last_failure_at.is_some() == p.last_failure.is_some(),
+            "invalid_recheck_failure"
+        );
     }
     for (i, e) in doc.events.iter().enumerate() {
         ensure!(
@@ -332,8 +431,8 @@ fn save(root: &str, doc: &Snapshot) -> Result<()> {
 fn event(
     doc: &mut Snapshot,
     item: &Item,
-    kind: &str,
-    actor: &str,
+    kind: EventKind,
+    actor: Actor,
     ledger: Option<&str>,
     reason: Option<&str>,
     now: DateTime<Utc>,
@@ -341,9 +440,9 @@ fn event(
     doc.events.push(Event {
         sequence: doc.events.len() as u64 + 1,
         item_id: item.id.clone(),
-        kind: kind.into(),
+        kind,
         at: time(now),
-        actor: actor.into(),
+        actor,
         ledger_request_id: ledger.map(str::to_owned),
         reason: reason.map(str::to_owned),
         item: item.clone(),
@@ -373,7 +472,7 @@ pub(crate) fn ensure_migrated(root: &str) -> Result<()> {
 fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Result<()> {
     let entries = seed["entries"].as_array().context("seed_entries_missing")?;
     let mut doc = Snapshot {
-        schema_version: 1,
+        schema_version: 2,
         revision: 1,
         approval_revision: 1,
         seed_migration: SeedMigration {
@@ -383,6 +482,7 @@ fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Resu
         },
         items: BTreeMap::new(),
         events: vec![],
+        recheck_progress: None,
     };
     for entry in entries {
         let src = &entry["source_evidence"];
@@ -457,13 +557,13 @@ fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Resu
                 .context("seed_proof_missing")?
                 .into(),
             row_index: None,
-            source_evidence: src.clone(),
+            source_evidence: serde_json::from_value(src.clone())?,
             violation_kinds: vec![entry["violation_kind"]
                 .as_str()
                 .context("seed_kind_missing")?
                 .into()],
             problem_fields,
-            parsed_ohlcv: Value::Object(parsed),
+            parsed_ohlcv: serde_json::from_value(Value::Object(parsed))?,
         };
         validate_observation(&o)?;
         preserve_seed_raw(root, &o)?;
@@ -471,12 +571,13 @@ fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Resu
         item.status = Status::ApprovedExcluded;
         item.decision = Some(Decision {
             raw_row_sha256: item.observation.raw_row_sha256.clone(),
+            raw_row_sha256s: current_hashes(&item),
             observation_revision: 1,
             reason: entry["reason_note"]
                 .as_str()
                 .context("seed_reason_missing")?
                 .into(),
-            actor: "seed_migration".into(),
+            actor: Actor::SeedMigration,
             ledger_request_id: entry["approval_ref"]
                 .as_str()
                 .context("seed_approval_missing")?
@@ -487,8 +588,8 @@ fn migrate(root: &str, seed_sha: &str, seed: &Value, now: DateTime<Utc>) -> Resu
         event(
             &mut doc,
             &item,
-            "seed_migrated",
-            "seed_migration",
+            EventKind::SeedMigrated,
+            Actor::SeedMigration,
             None,
             None,
             now,
@@ -509,8 +610,10 @@ fn preserve_seed_raw(root: &str, o: &Observation) -> Result<()> {
             .file_name()
             .and_then(|s| s.to_str())
             .context("seed_root_invalid")?;
-        let run = o.source_evidence["run_id"]
-            .as_str()
+        let run = o
+            .source_evidence
+            .run_id
+            .as_deref()
             .context("seed_run_missing")?;
         ensure!(digest(run), "seed_run_invalid");
         std::fs::read(
@@ -540,6 +643,7 @@ fn new_item(o: Observation, now: DateTime<Utc>) -> Result<Item> {
         revision: 1,
         observation_revision: 1,
         observation: o,
+        conflicting_observations: vec![],
         status: Status::DetectedUnhandled,
         decision: None,
         first_detected_at: time(now),
@@ -548,11 +652,28 @@ fn new_item(o: Observation, now: DateTime<Utc>) -> Result<Item> {
         last_checked_at: None,
         next_check_at: Some(time(now)),
         refetch: None,
+        correction: None,
+        resolution: None,
     })
 }
 
 /// Unit 2 supplies verified raw/proof context, not HTTP callers. Persists no candles.
 pub(crate) fn record(root: &str, o: Observation, now: DateTime<Utc>) -> Result<Item> {
+    record_inner(root, o, now, false)
+}
+/// Unit 2 calls this for raw variants concurrently observed at the same label.
+pub(crate) fn record_conflict(root: &str, o: Observation, now: DateTime<Utc>) -> Result<Item> {
+    record_inner(root, o, now, true)
+}
+fn current_hashes(item: &Item) -> Vec<String> {
+    std::iter::once(&item.observation)
+        .chain(item.conflicting_observations.iter())
+        .map(|o| o.raw_row_sha256.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+fn record_inner(root: &str, o: Observation, now: DateTime<Utc>, concurrent: bool) -> Result<Item> {
     validate_observation(&o)?;
     let raw = std::fs::read(Path::new(root).join(&o.raw_response_ref))?;
     ensure!(
@@ -586,18 +707,42 @@ pub(crate) fn record(root: &str, o: Observation, now: DateTime<Utc>) -> Result<I
         Some(item) => item,
         None => new_item(o.clone(), now)?,
     };
-    let changed = item.observation.raw_row_sha256 != o.raw_row_sha256
-        || item.observation.row_hash_version != o.row_hash_version
-        || item.status == Status::ResolvedByProvider;
     let is_new = !doc.items.contains_key(&id);
+    let known = std::iter::once(&item.observation)
+        .chain(item.conflicting_observations.iter())
+        .any(|old| {
+            old.raw_row_sha256 == o.raw_row_sha256 && old.row_hash_version == o.row_hash_version
+        });
+    let changed = !is_new && (!known || item.status == Status::ResolvedByProvider);
     if changed {
         item.revision += 1;
         item.observation_revision += 1;
         item.status = Status::DetectedUnhandled;
         item.decision = None;
+        item.correction = None;
+        item.resolution = None;
         doc.approval_revision += 1;
     }
-    item.observation = o;
+    if concurrent && !known && !is_new {
+        ensure!(
+            item.observation.row_hash_version == o.row_hash_version,
+            "conflict_hash_version_mismatch"
+        );
+        item.conflicting_observations.push(o);
+        item.conflicting_observations
+            .sort_by(|a, b| a.raw_row_sha256.cmp(&b.raw_row_sha256));
+    } else if !known || is_new {
+        item.observation = o;
+        item.conflicting_observations.clear();
+    } else if item.observation.raw_row_sha256 == o.raw_row_sha256 {
+        item.observation = o;
+    } else if let Some(old) = item
+        .conflicting_observations
+        .iter_mut()
+        .find(|old| old.raw_row_sha256 == o.raw_row_sha256)
+    {
+        *old = o;
+    }
     item.last_seen_at = time(now);
     if !is_new {
         item.seen_count += 1;
@@ -609,11 +754,13 @@ pub(crate) fn record(root: &str, o: Observation, now: DateTime<Utc>) -> Result<I
             &mut doc,
             &item,
             if is_new {
-                "auto_detected"
+                EventKind::AutoDetected
+            } else if concurrent {
+                EventKind::ConflictDetected
             } else {
-                "observation_changed"
+                EventKind::ObservationChanged
             },
-            "collector",
+            Actor::Collector,
             None,
             None,
             now,
@@ -713,9 +860,10 @@ pub(crate) fn mutate(
         };
         item.decision = Some(Decision {
             raw_row_sha256: item.observation.raw_row_sha256.clone(),
+            raw_row_sha256s: current_hashes(&item),
             observation_revision: item.observation_revision,
             reason: request.reason.trim().into(),
-            actor: "operator".into(),
+            actor: Actor::Operator,
             ledger_request_id: request.ledger_request_id.clone(),
             at: time(now),
         });
@@ -723,11 +871,11 @@ pub(crate) fn mutate(
             &mut doc,
             &item,
             if action == "approve" {
-                "operator_approved"
+                EventKind::OperatorApproved
             } else {
-                "operator_unapproved"
+                EventKind::OperatorUnapproved
             },
-            "operator",
+            Actor::Operator,
             Some(&request.ledger_request_id),
             Some(request.reason.trim()),
             now,
@@ -749,13 +897,25 @@ pub(crate) fn refetch_guard(
     let queued = doc
         .items
         .values()
-        .filter(|i| i.refetch.as_ref().is_some_and(|r| r.state == "queued"))
-        .count();
+        .filter_map(|i| {
+            i.refetch
+                .as_ref()
+                .filter(|r| r.state == RefetchState::Queued)
+                .map(|r| r.request_id.as_str())
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
     let running = doc
         .items
         .values()
-        .filter(|i| i.refetch.as_ref().is_some_and(|r| r.state == "running"))
-        .count();
+        .filter_map(|i| {
+            i.refetch
+                .as_ref()
+                .filter(|r| r.state == RefetchState::Running)
+                .map(|r| r.request_id.as_str())
+        })
+        .collect::<BTreeSet<_>>()
+        .len();
     ensure!(
         queued + items.len() <= BATCH_LIMIT,
         "refetch_capacity_exceeded"
@@ -777,21 +937,31 @@ pub(crate) fn refetch_guard(
             )),
             "duplicate_refetch_coordinate"
         );
-        if let Some(r) = &item.refetch {
-            ensure!(
-                !matches!(r.state.as_str(), "queued" | "running"),
-                "refetch_already_pending"
-            );
-            if let Some(at) = &r.last_attempt_at {
+        for other in doc
+            .items
+            .values()
+            .filter(|other| coordinate_key(&other.observation) == coordinate_key(o))
+        {
+            if let Some(r) = &other.refetch {
                 ensure!(
-                    now.signed_duration_since(instant(at)?).num_seconds()
-                        >= REFETCH_COOLDOWN_SECONDS,
-                    "refetch_cooldown"
+                    !matches!(r.state, RefetchState::Queued | RefetchState::Running),
+                    "refetch_already_pending"
                 );
+                if let Some(at) = &r.last_attempt_at {
+                    ensure!(
+                        now.signed_duration_since(instant(at)?).num_seconds()
+                            >= REFETCH_COOLDOWN_SECONDS,
+                        "refetch_cooldown"
+                    );
+                }
             }
         }
     }
     Ok(())
+}
+
+fn coordinate_key(o: &Observation) -> (&str, &str, &str, &str) {
+    (&o.market, &o.venue, &o.symbol, &o.period)
 }
 
 fn canonical_rows(root: &str, o: &Observation) -> Result<Vec<crate::candle_csv::Row>> {
@@ -838,7 +1008,7 @@ fn represented(o: &Observation, rows: &[crate::candle_csv::Row]) -> Result<Optio
 pub(crate) fn public_item(root: &str, item: &Item) -> Result<Value> {
     let o = &item.observation;
     Ok(
-        json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":represented(o,&canonical_rows(root,o)?)?,"refetch":item.refetch}),
+        json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":represented(o,&canonical_rows(root,o)?)?,"refetch":item.refetch,"correction":item.correction,"resolution":item.resolution}),
     )
 }
 
@@ -931,7 +1101,7 @@ pub(crate) fn list(root: &str, f: &Filter) -> Result<Value> {
         .map(|i| public_item(root, i))
         .collect::<Result<Vec<_>>>()?;
     Ok(
-        json!({"schema_version":1,"revision":doc.revision,"approval_revision":doc.approval_revision,"total":items.len(),"page":page,"page_size":size,"items":view}),
+        json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"total":items.len(),"page":page,"page_size":size,"items":view}),
     )
 }
 pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Value> {
@@ -986,10 +1156,104 @@ pub(crate) fn summary(root: &str, f: &Filter, now: DateTime<Utc>) -> Result<Valu
         }
     }
     ug += unhandled_keys.len();
-    ag += approved_keys.len();
+    // A gap with any unhandled row is not simultaneously a fully approved gap.
+    ag += approved_keys.difference(&unhandled_keys).count();
+    let rechecks = recheck_summary(&doc, f, now)?;
     Ok(
-        json!({"schema_version":1,"revision":doc.revision,"approval_revision":doc.approval_revision,"checked_at":time(now),"unhandled_count":unhandled,"approved_excluded_count":approved,"resolved_count":resolved,"old_unhandled_count":old,"unhandled_gap_count":ug,"approved_excluded_gap_count":ag,"unknown_gap_count":unknown,"refetch":{"connected":false,"worker_active":false,"last_tick_at":null,"queue_limit":BATCH_LIMIT,"concurrency_limit":REFETCH_CONCURRENCY,"coordinate_cooldown_seconds":REFETCH_COOLDOWN_SECONDS}}),
+        json!({"schema_version":2,"revision":doc.revision,"approval_revision":doc.approval_revision,"checked_at":time(now),"unhandled_count":unhandled,"approved_excluded_count":approved,"resolved_count":resolved,"old_unhandled_count":old,"unhandled_gap_count":ug,"approved_excluded_gap_count":ag,"unknown_gap_count":unknown,"refetch":rechecks}),
     )
+}
+fn recheck_summary(doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -> Result<RecheckSummary> {
+    let mut out = RecheckSummary {
+        connected: false,
+        worker_active: false,
+        worker_status: WorkerStatus::NotConnected,
+        last_tick_at: doc
+            .recheck_progress
+            .as_ref()
+            .and_then(|p| p.last_tick_at.clone()),
+        last_attempt_at: doc
+            .recheck_progress
+            .as_ref()
+            .and_then(|p| p.last_attempt_at.clone()),
+        last_completed_at: doc
+            .recheck_progress
+            .as_ref()
+            .and_then(|p| p.last_completed_at.clone()),
+        last_failure_at: doc
+            .recheck_progress
+            .as_ref()
+            .and_then(|p| p.last_failure_at.clone()),
+        last_failure: doc.recheck_progress.as_ref().and_then(|p| p.last_failure),
+        due_count: 0,
+        queued_count: 0,
+        running_count: 0,
+        delayed_count: 0,
+        failure_count: 0,
+        queue_limit: BATCH_LIMIT,
+        concurrency_limit: REFETCH_CONCURRENCY,
+        coordinate_cooldown_seconds: REFETCH_COOLDOWN_SECONDS,
+    };
+    let (mut queued, mut running) = (BTreeSet::new(), BTreeSet::new());
+    for item in doc.items.values().filter(|i| matches(i, f)) {
+        let due = item.status != Status::ResolvedByProvider
+            && item.observation.date.is_some()
+            && item.observation.timestamp.is_some()
+            && item
+                .next_check_at
+                .as_deref()
+                .map(instant)
+                .transpose()?
+                .is_some_and(|at| at <= now);
+        if due {
+            out.due_count += 1;
+        }
+        for r in item.refetch.iter() {
+            for (source, dest) in [
+                (&r.last_attempt_at, &mut out.last_attempt_at),
+                (&r.completed_at, &mut out.last_completed_at),
+            ] {
+                if let Some(at) = source {
+                    if dest
+                        .as_deref()
+                        .map(instant)
+                        .transpose()?
+                        .is_none_or(|old| instant(at).is_ok_and(|new| new > old))
+                    {
+                        *dest = Some(at.clone());
+                    }
+                }
+            }
+            match r.state {
+                RefetchState::Queued => {
+                    queued.insert(r.request_id.as_str());
+                }
+                RefetchState::Running => {
+                    running.insert(r.request_id.as_str());
+                }
+                RefetchState::Deferred if due => out.delayed_count += 1,
+                RefetchState::Failed => {
+                    out.failure_count += 1;
+                    if let Some(at) = &r.completed_at {
+                        if out
+                            .last_failure_at
+                            .as_deref()
+                            .map(instant)
+                            .transpose()?
+                            .is_none_or(|old| instant(at).is_ok_and(|new| new > old))
+                        {
+                            out.last_failure_at = Some(at.clone());
+                            out.last_failure = r.result.as_ref().and_then(|result| result.reason);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.queued_count = queued.len();
+    out.running_count = running.len();
+    Ok(out)
 }
 pub(crate) fn neighbors(root: &str, item: &Item) -> Result<Value> {
     let ts = item.observation.timestamp.context("date_unknown")?;

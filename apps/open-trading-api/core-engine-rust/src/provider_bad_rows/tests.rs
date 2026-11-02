@@ -86,7 +86,7 @@ fn reviewed_seed_and_restart_preserve_18_decisions() {
         .items
         .values()
         .all(|i| !i.observation.problem_fields.is_empty()
-            && i.observation.parsed_ohlcv["open"].is_number()));
+            && i.observation.parsed_ohlcv.open.is_some()));
     let item = f.item();
     mutate(&f.root, "revoke", &f.mutation(&item, "op-revoke"), f.now).unwrap();
     ensure_migrated(&f.root).unwrap();
@@ -125,6 +125,8 @@ fn observation_replay_and_changed_raw_preserve_approval_history() {
         "candle-ingestion/provider-raw/{}.json",
         changed.response_sha256
     );
+    changed.source_evidence.response_sha256 = changed.response_sha256.clone();
+    changed.source_evidence.raw_response_ref = changed.raw_response_ref.clone();
     crate::candle_provenance::immutable(&Path::new(&f.root).join(&changed.raw_response_ref), &raw)
         .unwrap();
     let reopened = record(&f.root, changed, f.now + Duration::days(2)).unwrap();
@@ -167,7 +169,10 @@ fn atomic_failure_before_snapshot_and_restart_after_commit() {
     assert_eq!(after.items[&item.id].status, Status::DetectedUnhandled);
     ensure_migrated(&f.root).unwrap();
     let restarted = load(&f.root).unwrap();
-    assert_eq!(restarted.events.last().unwrap().kind, "operator_unapproved");
+    assert_eq!(
+        restarted.events.last().unwrap().kind,
+        EventKind::OperatorUnapproved
+    );
     let replay = mutate(&f.root, "revoke", &request, f.now).unwrap();
     assert_eq!(replay.revision, after.revision);
 }
@@ -239,11 +244,8 @@ fn refetch_skeleton_guards_never_register_work() {
     let selected = f.mutation(&item, "op-refetch").items;
     let mut doc = load(&f.root).unwrap();
     refetch_guard(&doc, &selected, f.now).unwrap();
-    doc.items.get_mut(&item.id).unwrap().refetch = Some(Refetch {
-        request_id: "refetch-test".into(),
-        state: "failed".into(),
-        last_attempt_at: Some(time(f.now)),
-    });
+    doc.items.get_mut(&item.id).unwrap().refetch =
+        Some(refetch_fixture(RefetchState::Failed, f.now, "refetch-test"));
     assert_eq!(
         refetch_guard(&doc, &selected, f.now)
             .unwrap_err()
@@ -251,13 +253,11 @@ fn refetch_skeleton_guards_never_register_work() {
         "refetch_cooldown"
     );
     refetch_guard(&doc, &selected, f.now + Duration::seconds(60)).unwrap();
-    doc.items
-        .get_mut(&item.id)
-        .unwrap()
-        .refetch
-        .as_mut()
-        .unwrap()
-        .state = "running".into();
+    doc.items.get_mut(&item.id).unwrap().refetch = Some(refetch_fixture(
+        RefetchState::Running,
+        f.now,
+        "refetch-test",
+    ));
     assert_eq!(
         refetch_guard(&doc, &selected, f.now)
             .unwrap_err()
@@ -270,4 +270,294 @@ fn refetch_skeleton_guards_never_register_work() {
         .items
         .values()
         .all(|i| i.refetch.is_none()));
+}
+
+fn observed(f: &Fixture, date: &str, period: &str) -> Observation {
+    let mut o = f.item().observation;
+    o.symbol = "005930".into();
+    o.period = period.into();
+    o.date = Some(date.into());
+    o.timestamp = Some(
+        NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp(),
+    );
+    o.raw_row["stck_bsop_date"] = json!(date.replace('-', ""));
+    o.raw_row_sha256 = row_hash(&o.raw_row, &o.row_hash_version).unwrap();
+    let raw = serde_json::to_string(&json!({"output2":[o.raw_row]})).unwrap();
+    o.response_sha256 = crate::candle_csv::sha(raw.as_bytes());
+    o.raw_response_ref = format!("candle-ingestion/provider-raw/{}.json", o.response_sha256);
+    o.source_evidence.response_sha256 = o.response_sha256.clone();
+    o.source_evidence.raw_response_ref = o.raw_response_ref.clone();
+    crate::candle_provenance::immutable(&Path::new(&f.root).join(&o.raw_response_ref), &raw)
+        .unwrap();
+    o
+}
+
+#[test]
+fn reviewer_b1_distinct_provider_labels_remain_current_items() {
+    let f = Fixture::new();
+    // Newest first, then an older label of the same cross-year ISO week.
+    let newest = record(&f.root, observed(&f, "2003-01-02", "W"), f.now).unwrap();
+    let older = record(&f.root, observed(&f, "2002-12-30", "W"), f.now).unwrap();
+    assert_ne!(
+        newest.id, older.id,
+        "provider labels must not collapse into a physical gap ID"
+    );
+    for date in ["2003-01-02", "2002-12-30"] {
+        let view = list(
+            &f.root,
+            &Filter {
+                symbol: Some("005930".into()),
+                period: Some("W".into()),
+                date_from: Some(date.into()),
+                date_to: Some(date.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(view["total"], 1);
+    }
+    let summary = summary(
+        &f.root,
+        &Filter {
+            symbol: Some("005930".into()),
+            period: Some("W".into()),
+            ..Default::default()
+        },
+        f.now,
+    )
+    .unwrap();
+    assert_eq!(summary["unhandled_count"], 2);
+    assert_eq!(summary["unhandled_gap_count"], 1);
+    let doc = mutate(
+        &f.root,
+        "approve",
+        &f.mutation(&newest, "op-latest-label"),
+        f.now,
+    )
+    .unwrap();
+    assert_eq!(
+        doc.items[&newest.id].observation.date.as_deref(),
+        Some("2003-01-02")
+    );
+    assert_eq!(doc.items[&older.id].status, Status::DetectedUnhandled);
+    // Distinct raw rows at the same provider timestamp stay a current conflict
+    // group, rather than being hidden in a historical event.
+    let mut other = newest.observation.clone();
+    other.raw_row["stck_hgpr"] = json!("1");
+    other.raw_row_sha256 = row_hash(&other.raw_row, &other.row_hash_version).unwrap();
+    let raw = serde_json::to_string(&json!({"output2":[other.raw_row]})).unwrap();
+    other.response_sha256 = crate::candle_csv::sha(raw.as_bytes());
+    other.raw_response_ref = format!(
+        "candle-ingestion/provider-raw/{}.json",
+        other.response_sha256
+    );
+    other.source_evidence.response_sha256 = other.response_sha256.clone();
+    other.source_evidence.raw_response_ref = other.raw_response_ref.clone();
+    crate::candle_provenance::immutable(&Path::new(&f.root).join(&other.raw_response_ref), &raw)
+        .unwrap();
+    let conflict = record_conflict(&f.root, other.clone(), f.now).unwrap();
+    assert_eq!(conflict.id, newest.id);
+    assert_eq!(conflict.conflicting_observations.len(), 1);
+    assert_eq!(conflict.status, Status::DetectedUnhandled);
+    let approved = mutate(
+        &f.root,
+        "approve",
+        &f.mutation(&conflict, "op-conflict-group"),
+        f.now,
+    )
+    .unwrap();
+    assert_eq!(
+        approved.items[&conflict.id]
+            .decision
+            .as_ref()
+            .unwrap()
+            .raw_row_sha256s
+            .len(),
+        2
+    );
+    let replay = record_conflict(&f.root, other, f.now).unwrap();
+    assert_eq!(replay.status, Status::ApprovedExcluded);
+    assert_eq!(replay.revision, approved.items[&conflict.id].revision);
+    assert_eq!(public_item(&f.root, &replay).unwrap()["conflict_count"], 1);
+    assert_eq!(
+        load(&f.root).unwrap().items[&older.id]
+            .observation
+            .date
+            .as_deref(),
+        Some("2002-12-30")
+    );
+}
+
+#[test]
+fn reviewer_b3_refetch_limits_cover_other_date_of_same_coordinate() {
+    let f = Fixture::new();
+    let a = record(&f.root, observed(&f, "2026-09-01", "D"), f.now).unwrap();
+    let b = record(&f.root, observed(&f, "2026-09-02", "D"), f.now).unwrap();
+    let mut doc = load(&f.root).unwrap();
+    doc.items.get_mut(&a.id).unwrap().refetch =
+        Some(refetch_fixture(RefetchState::Queued, f.now, "r1"));
+    let choose = |i: &Item| f.mutation(i, "op-refetch-other-date").items;
+    assert!(refetch_guard(&doc, &choose(&a), f.now).is_err());
+    let pending = refetch_guard(&doc, &choose(&b), f.now);
+    doc.items.get_mut(&a.id).unwrap().refetch =
+        Some(refetch_fixture(RefetchState::Failed, f.now, "r1"));
+    assert!(refetch_guard(&doc, &choose(&a), f.now).is_err());
+    let cooldown = refetch_guard(&doc, &choose(&b), f.now + Duration::seconds(59));
+    assert!(
+        pending.is_err() && cooldown.is_err(),
+        "same-coordinate other-date bypass: {pending:?}, {cooldown:?}"
+    );
+    refetch_guard(&doc, &choose(&b), f.now + Duration::seconds(60)).unwrap();
+}
+
+fn refetch_fixture(state: RefetchState, now: DateTime<Utc>, id: &str) -> Refetch {
+    let terminal = matches!(
+        state,
+        RefetchState::Failed
+            | RefetchState::Deferred
+            | RefetchState::Completed
+            | RefetchState::Unconfirmed
+    );
+    Refetch {
+        request_id: id.into(),
+        state,
+        queued_at: time(now),
+        started_at: (state != RefetchState::Queued).then(|| time(now)),
+        last_attempt_at: (state != RefetchState::Queued).then(|| time(now)),
+        completed_at: terminal.then(|| time(now)),
+        next_retry_at: None,
+        result: terminal.then(|| RefetchResult {
+            outcome: RefetchOutcome::Failed,
+            reason: Some(RecheckReason::ProviderUnavailable),
+            result_ref: None,
+            response_sha256: None,
+            provider_document_id: None,
+        }),
+    }
+}
+
+#[test]
+fn schema_v2_evidence_states_are_typed_nullable_and_consistent() {
+    let f = Fixture::new();
+    let original = f.item();
+    let view = public_item(&f.root, &original).unwrap();
+    for key in ["correction", "resolution", "refetch"] {
+        assert!(view[key].is_null());
+    }
+    let mut doc = load(&f.root).unwrap();
+    let evidence = CorrectionEvidence {
+        state: CorrectionState::WalPending,
+        selected_provider_timestamp: original.observation.timestamp.unwrap(),
+        selection_proof_id: "a".repeat(64),
+        normal_row_content_sha256: "b".repeat(64),
+        row_proof_id: "c".repeat(64),
+        response_sha256: "d".repeat(64),
+        wal_transaction_id: "wal-fixture".into(),
+        wal_receipt_sha256: None,
+        stored_at: time(f.now),
+        settled_at: None,
+        finality: FinalityState::Pending,
+        finality_proof_id: None,
+    };
+    let mut refetch = refetch_fixture(RefetchState::Completed, f.now, "schema-result");
+    refetch.result = Some(RefetchResult {
+        outcome: RefetchOutcome::NormalStoredWalPending,
+        reason: None,
+        result_ref: Some(ResultReference {
+            request_id: "schema-result".into(),
+            artifact_sha256: "e".repeat(64),
+        }),
+        response_sha256: Some("d".repeat(64)),
+        provider_document_id: Some("f".repeat(64)),
+    });
+    doc.items.get_mut(&original.id).unwrap().correction = Some(evidence.clone());
+    doc.items.get_mut(&original.id).unwrap().refetch = Some(refetch.clone());
+    save(&f.root, &doc).unwrap();
+    let loaded = load(&f.root).unwrap();
+    let view = public_item(&f.root, &loaded.items[&original.id]).unwrap();
+    assert_eq!(view["correction"]["state"], "wal_pending");
+    assert_eq!(
+        view["refetch"]["result"]["outcome"],
+        "normal_stored_wal_pending"
+    );
+    assert!(view["resolution"].is_null());
+    let mut pending = evidence.clone();
+    pending.state = CorrectionState::FinalityPending;
+    pending.wal_receipt_sha256 = Some("e".repeat(64));
+    pending.settled_at = Some(time(f.now));
+    doc.items.get_mut(&original.id).unwrap().correction = Some(pending.clone());
+    doc.items
+        .get_mut(&original.id)
+        .unwrap()
+        .refetch
+        .as_mut()
+        .unwrap()
+        .result
+        .as_mut()
+        .unwrap()
+        .outcome = RefetchOutcome::NormalStoredFinalityPending;
+    save(&f.root, &doc).unwrap();
+    load(&f.root).unwrap();
+    let mut final_evidence = pending;
+    final_evidence.state = CorrectionState::EligibleSettled;
+    final_evidence.finality = FinalityState::Confirmed;
+    final_evidence.finality_proof_id = Some("f".repeat(64));
+    let item = doc.items.get_mut(&original.id).unwrap();
+    item.status = Status::ResolvedByProvider;
+    item.correction = Some(final_evidence.clone());
+    item.resolution = Some(ResolutionEvidence {
+        resolved_at: time(f.now),
+        observation_revision: item.observation_revision,
+        raw_row_sha256s: current_hashes(item),
+        correction: final_evidence,
+    });
+    item.refetch
+        .as_mut()
+        .unwrap()
+        .result
+        .as_mut()
+        .unwrap()
+        .outcome = RefetchOutcome::ResolvedByProvider;
+    save(&f.root, &doc).unwrap();
+    load(&f.root).unwrap();
+    let summary = summary(&f.root, &Filter::default(), f.now).unwrap();
+    assert_eq!(summary["refetch"]["last_completed_at"], time(f.now));
+    assert_eq!(summary["refetch"]["worker_status"], "not_connected");
+    assert_eq!(summary["refetch"]["worker_active"], false);
+    // A newly queued request must not erase the last completed attempt, and a
+    // persisted tick is not a liveness certificate for this unconnected Unit.
+    doc.recheck_progress = Some(RecheckProgress {
+        last_tick_at: Some(time(f.now)),
+        last_attempt_at: Some(time(f.now)),
+        last_completed_at: Some(time(f.now)),
+        last_failure_at: None,
+        last_failure: None,
+    });
+    doc.items.get_mut(&original.id).unwrap().refetch = Some(refetch_fixture(
+        RefetchState::Queued,
+        f.now + Duration::seconds(60),
+        "next-request",
+    ));
+    save(&f.root, &doc).unwrap();
+    load(&f.root).unwrap();
+    let summary = super::summary(&f.root, &Filter::default(), f.now).unwrap();
+    assert_eq!(summary["refetch"]["last_completed_at"], time(f.now));
+    assert_eq!(summary["refetch"]["worker_active"], false);
+    let mut invalid = serde_json::to_value(&refetch).unwrap();
+    invalid["state"] = json!("arbitrary-state");
+    assert!(serde_json::from_value::<Refetch>(invalid).is_err());
+    let mut invalid = serde_json::to_value(&original.observation.source_evidence).unwrap();
+    invalid["free_bag"] = json!({"final":true});
+    assert!(serde_json::from_value::<SourceEvidence>(invalid).is_err());
+    let mut invalid = serde_json::to_value(&evidence).unwrap();
+    invalid["finality"] = json!("magic-final");
+    assert!(serde_json::from_value::<CorrectionEvidence>(invalid).is_err());
+    doc.schema_version = 1;
+    save(&f.root, &doc).unwrap();
+    assert!(load(&f.root).is_err());
 }
