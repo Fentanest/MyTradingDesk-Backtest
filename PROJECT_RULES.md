@@ -1,6 +1,6 @@
 # PROJECT_RULES.md — 공통 운영 정책 정본
 
-정책 버전: 2026-11-02(Jev 제거; 검수 배정 — 계획 검토 Reviewer(astra)·정식 검수 Reviewer(sol)/Reviewer(sonnet) 교차·같은 오류 3회 수정 실패 시 Reviewer(astra); 구현 주력 Sol·Sonnet, 3회 실패 Opus 임시 구현, Gemini argon, herdr 실행·열린 권한; 2026-10-03 Codex 지시 제한). 이 파일은 역할·승인·증거·검수·종료 정책의 정본이다. 실제 모델 지정은 `docs/agent-ops-config.json`, 역할별 행동은 `CLAUDE.md`·`AGENTS.md`·`GEMINI.md`, 호출 방법은 `docs/agent-dispatch-runbook.md`를 따른다. 정책을 역할 파일·스킬에서 다시 정의하지 않는다. 최신 명시적 사용자 지시가 우선하며, 환경의 안전 제한을 문서로 우회하지 않는다. 규칙 참조는 제목으로 한다.
+정책 버전: 2026-11-02(GitHub 보관 1일; Jev 제거; 검수 배정 — 계획 검토 Reviewer(astra)·정식 검수 Reviewer(sol)/Reviewer(sonnet) 교차·같은 오류 3회 수정 실패 시 Reviewer(astra); 구현 주력 Sol·Sonnet, 3회 실패 Opus 임시 구현, Gemini argon, herdr 실행·열린 권한; 2026-10-03 Codex 지시 제한). 이 파일은 역할·승인·증거·검수·종료 정책의 정본이다. 실제 모델 지정은 `docs/agent-ops-config.json`, 역할별 행동은 `CLAUDE.md`·`AGENTS.md`·`GEMINI.md`, 호출 방법은 `docs/agent-dispatch-runbook.md`를 따른다. 정책을 역할 파일·스킬에서 다시 정의하지 않는다. 최신 명시적 사용자 지시가 우선하며, 환경의 안전 제한을 문서로 우회하지 않는다. 규칙 참조는 제목으로 한다.
 
 ## 제품 계약 — 변경하지 않는다
 
@@ -89,6 +89,8 @@ gitignored 지시서·로컬 규칙·스킬·환경 설정이 새 worktree로 �
 승인된 자기 작업 브랜치의 보존용 커밋에는 매번 정식 검수·Claude 최종 판정을 요구하지 않는다. 중간 상태를 저장할 수 있으나 구현 완료·검수 통과로 표시하지 않는다. 비밀값·무관한 사용자 변경을 포함하지 않고 기존 강제 검사·hooks·브랜치 보호를 우회하지 않는다. 보존용 커밋 허가는 push·통합·배포 허가가 아니다.
 
 검수·테스트용 임시 통합 후보는 만들 수 있다. 정식 통합 대상 브랜치 반영은 필요한 정식 검수·최종 후보 필수 검사·Claude 감사 판정·해당 반영 권한을 충족한 뒤 지정된 한 명이 수행한다. 원격 push는 기존 명시 승인 범위만 따른다. 배포를 유발하는 push에는 배포 조건을 적용한다. main에서 직접 저장하면서 ‘보존용’이라며 검수 조건을 우회하지 않는다.
+
+**GitHub 보관 기간 1일**(2026-11-02 사용자 지시): 별도 브랜치·빌드를 GitHub 에 올리거나 GitHub Actions 산출물·로그·캐시·패키지를 만들 때도 보관 기간을 **1일**로 설정한다(예: `actions/upload-artifact` 의 `retention-days: 1`, 저장소 기본 artifact·log retention 1일). 원격 push 자체는 기존 승인 범위를 따르며 이 규칙이 push 허가가 아니다.
 
 제출 커밋을 고정하고 수정 시 새 커밋·무효화 범위를 남긴다. 통합은 고정 커밋을 지정 순서로 merge 또는 cherry-pick 중 한 방식으로 한다. 충돌 없음이나 각 브랜치 통과를 통합 후보 통과로 간주하지 않는다. 새 계약 판단은 총괄에게 해당 쟁점만 넘긴다. 커밋·원격 반영·실제 배포·운영 인수 상태를 구분한다.
 
