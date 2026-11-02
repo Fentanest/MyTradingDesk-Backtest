@@ -72,9 +72,9 @@ impl ProvenHistoricalLoader {
         key: crate::historical_reader::HistoricalKey,
         view: String,
         raw_loader: impl FnOnce() -> Result<Vec<Candle>, String>,
-    ) -> Result<Vec<Candle>, String> {
+    ) -> Result<(Vec<Candle>, crate::historical_reader::HistoricalGeneration), String> {
         self.cache
-            .load_required(
+            .load_required_with_generation(
                 data_root,
                 key.clone(),
                 &view,
@@ -98,7 +98,7 @@ impl ProvenHistoricalLoader {
                     }
                 },
             )
-            .map(|candles| candles.to_vec())
+            .map(|(candles, generation)| (candles.to_vec(), generation))
             .map_err(|error| {
                 let error = error.to_string();
                 if error.starts_with("KRX_") { error }
@@ -120,7 +120,7 @@ impl ProvenHistoricalLoader {
             symbol: symbol.to_string(),
             timeframe: period.clone(),
         };
-        let raw = self.load(
+        let (raw, generation) = self.load(
             data_root,
             key.clone(),
             format!("backtest:equity-kr:{venue}:{timeframe}"),
@@ -154,7 +154,7 @@ impl ProvenHistoricalLoader {
             },
         )?;
         if let Some(context) = &self.request.provider_gap_context {
-            context.observe(data_root, &self.request, symbol, &period, &raw)
+            context.observe(data_root, &self.request, symbol, &period, &generation)
                 .map_err(|_| "provider_gap_state_unavailable: backing proof unavailable".to_string())?;
         }
         self.domestic_visibility(venue, timeframe, raw)
@@ -203,7 +203,7 @@ impl ProvenHistoricalLoader {
             symbol: symbol.to_string(),
             timeframe: period.clone(),
         };
-        let raw = self.load(
+        let (raw, generation) = self.load(
             data_root,
             key,
             format!("backtest:equity-us:{timeframe}:{from_ts:?}:{to_ts:?}"),
@@ -214,7 +214,7 @@ impl ProvenHistoricalLoader {
             },
         )?;
         if let Some(context) = &self.request.provider_gap_context {
-            context.observe(data_root, &self.request, symbol, &period, &raw)
+            context.observe(data_root, &self.request, symbol, &period, &generation)
                 .map_err(|_| "provider_gap_state_unavailable: backing proof unavailable".to_string())?;
         }
         Ok(raw)
