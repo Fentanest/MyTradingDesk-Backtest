@@ -8421,6 +8421,40 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn badrow_recheck_tick_and_register_respect_collector_pause() {
+        use crate::provider_bad_rows as br;
+        let (root, service) = service("recheck-pause");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap();
+        br::tests::initialize(root_str);
+        let now = Utc::now();
+        let mut doc = br::load(root_str).unwrap();
+        let symbols = doc.items.values().map(|i| i.observation.symbol.clone()).collect::<Vec<_>>();
+        let symbols = symbols.iter().map(String::as_str).collect::<Vec<_>>();
+        crate::collection_targets::test_admit(&root, &symbols, &[]);
+        for item in doc.items.values_mut() { item.next_check_at = Some((now - chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)); }
+        std::fs::write(br::path(root_str), serde_json::to_vec(&doc).unwrap()).unwrap();
+        let before = std::fs::read(br::path(root_str)).unwrap();
+        let state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1"));
+        let gate = crate::candle_store::collection_gate::control;
+        gate(root_str, "drain").unwrap();
+        br::recheck::tick_once(&state, now).unwrap();
+        assert_eq!(std::fs::read(br::path(root_str)).unwrap(), before, "paused tick must not write");
+        assert!(state.candle_ingestion.badrow_jobs().is_empty());
+        let item = doc.items.values().next().unwrap().clone();
+        let m = br::Mutation {
+            items: vec![br::Selection { id: item.id, revision: item.revision, raw_row_sha256: item.observation.raw_row_sha256 }],
+            reason: "manual".into(), ledger_request_id: "op-pause-manual".into(),
+        };
+        assert!(br::recheck::register(&state, &m, false, now).is_err());
+        assert_eq!(gate(root_str, "status").unwrap()["drained"], true);
+        gate(root_str, "resume").unwrap();
+        br::recheck::tick_once(&state, now + chrono::Duration::minutes(1)).unwrap();
+        assert_eq!(state.candle_ingestion.badrow_jobs().len(), 1, "resumed tick registers due item");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn unit2_refetch_reuses_ectl_and_replays_pending_without_another_send() {
         use std::sync::atomic::AtomicUsize;
