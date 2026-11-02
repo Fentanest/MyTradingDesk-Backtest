@@ -1402,7 +1402,8 @@ impl CandleIngestionService {
             RequestState::Queued
         };
         request.updated_at = Utc::now().to_rfc3339();
-        let completed_key = if complete && request.source.starts_with("kis:") {
+        let completed_key = if complete && request.source.starts_with("kis:")
+            && (!staged_krx_period(&request.key) || request.state == RequestState::Completed) {
             Some(request.key.clone())
         } else { None };
         let state = request.state;
@@ -1416,6 +1417,15 @@ impl CandleIngestionService {
             } else if key.asset == "index_kr" { store_path(&self.data_root, &key, "")? } else { return Ok(state) };
             let coordinate = crate::candle_wal::coordinate(&self.data_root, &path)?;
             crate::candle_store::period_reset::finish_receiving(&self.data_root, &coordinate)?;
+            if staged_krx_period(&key) {
+                let staging = Path::new(&self.data_root).join("candle-ingestion/staging")
+                    .join(format!("{request_id}.csv"));
+                match std::fs::remove_file(&staging) {
+                    Ok(()) => crate::backfill_util::sync_parent(&staging)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
         Ok(state)
     }
@@ -1845,6 +1855,11 @@ pub async fn merge_write(
     )
 }
 
+fn staged_krx_period(key: &IngestionKey) -> bool {
+    key.asset == "equity_kr" && key.market == "krx"
+        && matches!(key.timeframe.as_str(), "W" | "M")
+}
+
 /// Persist a paged request outside the canonical tree and publish it only
 /// after the provider has supplied an explicit terminal page. A failed or
 /// interrupted request may leave a resumable staging file, never a partial
@@ -1858,10 +1873,28 @@ pub async fn stage_page_and_commit(
     fresh: &[Candle],
     complete: bool,
 ) -> Result<usize> {
-    let permit = crate::series_ledger_store::runtime_write(data_root)?;
+    let equity_period = staged_krx_period(key);
+    let _maintenance_writer = if equity_period {
+        Some(crate::candle_store::collection_gate::writer(data_root)?)
+    } else { None };
+    let normalized_root;
+    let data_root = if equity_period {
+        validate_registration_key(key)?;
+        anyhow::ensure!(key.symbol.len() == 6 && key.symbol.bytes().all(|b| b.is_ascii_alphanumeric())
+            && resolved_symbol == key.symbol && source.starts_with("kis:"), "invalid KRX period staging identity");
+        anyhow::ensure!(!request_id.is_empty() && request_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "invalid KRX staging request ID");
+        normalized_root = std::fs::canonicalize(data_root)?;
+        normalized_root.to_str().context("non-UTF8 root")?
+    } else { data_root };
+    let permit = if equity_period {
+        crate::series_ledger_store::runtime_write_after_contention(data_root).await?
+    } else { crate::series_ledger_store::runtime_write(data_root)? };
+    anyhow::ensure!(!equity_period || !crate::candle_store::is_ingestion_excluded(&key.symbol),
+        "KRX period ingestion excluded; original preserved");
     let target = format!(
         "{}/{}/{}/{}",
-        key.asset, key.market, key.timeframe, resolved_symbol
+        if equity_period { "equity" } else { &key.asset }, key.market, key.timeframe, resolved_symbol
     );
     crate::candle_integrity::validate_or_quarantine(data_root, &target, source, fresh)?;
     let staging = Path::new(data_root)
@@ -1869,12 +1902,23 @@ pub async fn stage_page_and_commit(
         .join(format!("{request_id}.csv"));
     let lock = crate::backfill_util::file_lock(&staging);
     let _guard = lock.lock().await;
-    let path = store_path(data_root, key, resolved_symbol)?;
+    // Global store_path deliberately continues rejecting equity assets.
+    let path = if equity_period {
+        Path::new(data_root).join("candle-store/krx").join(&key.timeframe)
+            .join(format!("{}.csv", key.symbol))
+    } else { store_path(data_root, key, resolved_symbol)? };
     let coordinate = crate::candle_wal::coordinate(data_root, &path)?;
+    if equity_period {
+        permit.check_coordinate(Path::new(data_root), &coordinate)?;
+        anyhow::ensure!(crate::candle_wal::readable(&path), "recovery_conflict: coordinate isolated");
+    }
     let mut rows = crate::candle_csv::read(&staging)?
         .into_iter()
         .map(|r| (r.candle.ts, r))
         .collect::<BTreeMap<_, _>>();
+    if equity_period {
+        crate::candle_provenance::verify(data_root, &coordinate, &rows.values().cloned().collect::<Vec<_>>())?;
+    }
     let normalized: Vec<_> = fresh
         .iter()
         .copied()
@@ -1903,7 +1947,7 @@ pub async fn stage_page_and_commit(
         rows.insert(row.candle.ts, row);
     }
     let staged: Vec<_> = rows.into_values().collect();
-    if staged.is_empty() {
+    if staged.is_empty() && !equity_period {
         return Ok(0);
     }
     crate::backfill_util::write_atomic(
@@ -1921,8 +1965,7 @@ pub async fn stage_page_and_commit(
     // U30: select the latest supplied label across ALL pages before the WAL
     // compares incoming observations with protected canonical buckets. Keep the
     // selected Row/proof intact; raw evidence for both labels remains retained.
-    let staged = if key.asset == "equity_kr" && key.market == "krx"
-        && matches!(key.timeframe.as_str(), "W" | "M") && source.starts_with("kis:")
+    let staged = if equity_period
     {
         let timeframe = crate::candle_expectations::Timeframe::parse(&key.timeframe)?;
         let mut seen = std::collections::BTreeSet::new();
@@ -1948,14 +1991,16 @@ pub async fn stage_page_and_commit(
         &path,
         staged,
         &key.timeframe,
-        if key.asset == "index_kr" && source.starts_with("kis:") {
+        if equity_period || key.asset == "index_kr" && source.starts_with("kis:") {
             crate::candle_wal::MergeMode::KisAfterLegacy
         } else {
             crate::candle_wal::MergeMode::Upsert
         },
     )?;
-    std::fs::remove_file(&staging)?;
-    crate::backfill_util::sync_parent(&staging)?;
+    if !equity_period {
+        std::fs::remove_file(&staging)?;
+        crate::backfill_util::sync_parent(&staging)?;
+    } // KRX W/M cleanup follows durable Completed checkpoint + reset settlement.
     Ok(committed)
 }
 
@@ -4257,14 +4302,14 @@ fn record_ingestion_failure(
 }
 
 #[derive(Debug)]
-struct IngestOutcome {
-    checkpoint: Checkpoint,
-    complete: bool,
-    terminal_error: Option<String>,
+pub(crate) struct IngestOutcome {
+    pub(crate) checkpoint: Checkpoint,
+    pub(crate) complete: bool,
+    pub(crate) terminal_error: Option<String>,
 }
 
 #[cfg(test)]
-async fn ingest_one(state: &EngineState, request: &IngestionRequest) -> Result<IngestOutcome> {
+pub(crate) async fn ingest_one(state: &EngineState, request: &IngestionRequest) -> Result<IngestOutcome> {
     ingest_one_with_clock(state, request, Utc::now).await
 }
 
@@ -4308,6 +4353,18 @@ where
         None
     };
     let _ledger_permit = crate::series_ledger_store::runtime_write(&state.data_root)?;
+    let period_staging = staged_krx_period(&request.key);
+    let staging = Path::new(&state.data_root).join("candle-ingestion/staging")
+        .join(format!("{}.csv", request.request_id));
+    if period_staging {
+        validate_registration_key(&request.key)?;
+        anyhow::ensure!(!crate::candle_store::is_ingestion_excluded(&request.key.symbol),
+            "KRX period ingestion excluded; original preserved");
+        // The previous page-wise equity writer never created this request's
+        // staging. Its old nonempty cursor cannot establish a complete prefix.
+        anyhow::ensure!(request.checkpoint.cursor.is_empty() || staging.try_exists()?,
+            "KRX period staging prefix unverified; preserve request and budget for operator review");
+    }
     crate::candle_provenance::scope(async {
         // A pre-existing file is only a short-circuit when it covers the requested
         // boundaries. "has one row" was the false completion that stranded W3.
@@ -4321,7 +4378,9 @@ where
             ensure_current_finalization_date(request, clock())?;
         }
         let integrity_recollection = request.request_source == "integrity_recollection";
-        if before.target_satisfied && !force_period_finalization && !integrity_recollection {
+        if before.target_satisfied && !force_period_finalization && !integrity_recollection
+            && !(period_staging && (request.required_start_ts.is_some()
+                || request.required_end_ts.is_some() || staging.try_exists()?)) {
             return Ok(IngestOutcome {
                 checkpoint: Checkpoint {
                     cursor: "coverage_satisfied".to_string(),
@@ -4492,6 +4551,10 @@ where
         crate::candle_provenance::capture(provider_proof.clone());
         let rows = fetched.rows;
         let count = match request.key.asset.as_str() {
+            "equity_kr" if period_staging => {
+                stage_page_and_commit(&state.data_root, &request.request_id, &request.key,
+                    &resolved_symbol, &request.source, &rows, provider_complete).await?
+            }
             "equity_kr" => {
                 crate::candle_store::merge_write_kis(
                     &state.data_root,
@@ -4562,7 +4625,9 @@ where
                 },
                 resolved_symbol,
                 rows_written: count as u64,
-                last_timestamp: rows.last().map(|row| row.ts),
+                last_timestamp: if period_staging {
+                    coverage_audit(&state.data_root, request).last_timestamp
+                } else { rows.last().map(|row| row.ts) },
                 oldest_provider_date: [
                     request.checkpoint.oldest_provider_date.as_str(),
                     provider_proof.oldest_observed_date.as_str(),
@@ -8141,37 +8206,102 @@ mod tests {
 
     #[tokio::test]
     async fn u30_terminal_staging_selects_latest_supplied_row_across_pages() {
-        let (root, _service) = service("u30-staged-labels");
+        use std::sync::atomic::AtomicUsize;
+        let (root, service) = service("u30-staged-labels");
         let _owner = crate::series_ledger_store::test_owner(&root);
+        let root_str = root.to_str().unwrap();
+        crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let key = IngestionKey { asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into() };
-        let path = store_path(root.to_str().unwrap(), &key, "005930").unwrap();
-        let mut raw_paths = Vec::new();
-        for (label, price, complete) in [("20030102", 120., false), ("20021230", 100., true)] {
-            let ts = NaiveDate::parse_from_str(label, "%Y%m%d").unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-            let raw = json!({"output2":[{"stck_bsop_date":label,"stck_oprc":price.to_string(),
-                "stck_hgpr":(price+1.).to_string(),"stck_lwpr":(price-1.).to_string(),
-                "stck_clpr":price.to_string(),"acml_vol":"9"}]}).to_string();
-            let hash = crate::candle_csv::sha(raw.as_bytes());
-            raw_paths.push(root.join("candle-ingestion/provider-raw").join(format!("{hash}.json")));
-            let count = crate::candle_provenance::scope(async {
-                crate::candle_provenance::capture(ProviderProof {
-                    provider:"kis".into(),endpoint_tr:"FHKST03010100".into(),raw_response:raw,
-                    response_hash:hash,response_at:"2026-10-16T00:00:00Z".into(),..Default::default()
-                });
-                stage_page_and_commit(root.to_str().unwrap(), "u30-late-label", &key, "005930", "kis:primary",
-                    &[Candle::new(ts, price, price+1., price-1., price, 9.)], complete).await
-            }).await.unwrap();
-            assert_eq!(count, usize::from(complete));
-            if !complete { assert!(!path.exists()); }
-        }
-        let rows = crate::candle_csv::read(&path).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].candle.ts, integrity_date_timestamp("20030102").unwrap());
-        assert_eq!(rows[0].candle.close, 120.);
-        assert_eq!(rows[0].candle.volume, 9.);
-        crate::candle_provenance::verify(root.to_str().unwrap(),
-            &crate::candle_wal::coordinate(root.to_str().unwrap(), &path).unwrap(), &rows).unwrap();
-        assert!(raw_paths.iter().all(|p| p.is_file()), "both supplied labels retain their raw proof");
+        assert!(store_path(root_str, &key, "005930").is_err(), "global equity rejection stays intact");
+        let coordinate = "candle-store/krx/W/005930.csv";
+        crate::candle_store::period_reset::reset(root_str, "u30-restart", &[coordinate.into()]).unwrap();
+        let start = integrity_date_timestamp("20021230").unwrap();
+        let (id, _) = service.register_required(key.clone(), "user_registration", Some(start), Some(start)).unwrap();
+        let scope = ControlScope { request_id:Some(id.clone()), ..Default::default() };
+        service.start(&scope).unwrap();
+        let first = service.dispatch_next().unwrap().unwrap();
+        let path = root.join(coordinate);
+        let staging = root.join("candle-ingestion/staging").join(format!("{id}.csv"));
+        // Seed the earlier *partial page* at the existing staging boundary.
+        // The depth test exercises actual fetch -> staging -> partial checkpoints.
+        let raw = json!({"output2":[{"stck_bsop_date":"20030102","stck_oprc":"120",
+            "stck_hgpr":"121","stck_lwpr":"119","stck_clpr":"120","acml_vol":"9"}]}).to_string();
+        let hash = crate::candle_csv::sha(raw.as_bytes());
+        let count = crate::candle_provenance::scope(async {
+            crate::candle_provenance::capture(ProviderProof { provider:"kis".into(),endpoint_tr:"FHKST03010100".into(),
+                raw_response:raw,response_hash:hash,response_at:"2026-10-16T00:00:00Z".into(),..Default::default() });
+            stage_page_and_commit(root_str, &id, &key, "005930", &first.source,
+                &[Candle::new(integrity_date_timestamp("20030102").unwrap(),120.,121.,119.,120.,9.)],false).await
+        }).await.unwrap();
+        assert_eq!(count, 0);
+        assert!(!path.exists());
+        let chosen = crate::candle_csv::read(&staging).unwrap().remove(0);
+        service.checkpoint(&id, Checkpoint::default(), 0, false).unwrap();
+        assert!(crate::candle_store::period_reset::receiving(root_str, coordinate).unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol", axum::routing::get(move || {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let rows = if n < 2 { vec![json!({"stck_bsop_date":"20021230","stck_oprc":"100",
+                    "stck_hgpr":"101","stck_lwpr":"99","stck_clpr":"100","acml_vol":"2"})] } else { vec![] };
+                let raw = json!({"rt_cd":"0","output2":rows}).to_string();
+                axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        state.gateway_internal_url = url;
+        let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+        let terminal = ingest_one(&state, &request).await.unwrap();
+        assert!(terminal.complete && terminal.terminal_error.is_none());
+        assert!(staging.is_file(), "WAL commit must not remove pre-checkpoint evidence");
+        assert_eq!(crate::candle_csv::read(&path).unwrap(), vec![chosen.clone()]);
+        assert_eq!(state.candle_ingestion.snapshot()[0].state, RequestState::Running);
+        assert!(crate::candle_store::period_reset::receiving(root_str, coordinate).unwrap());
+        let committed = std::fs::read(&path).unwrap();
+        // Stop here, before the terminal checkpoint, then reopen/re-dispatch.
+        state.candle_ingestion = Arc::new(CandleIngestionService::open(root_str).unwrap());
+        let resumed = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+        let repeated = ingest_one(&state, &resumed).await.unwrap();
+        assert!(repeated.complete);
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        assert!(staging.is_file());
+        // A terminal empty retry still publishes the earlier staged Row.
+        let empty = ingest_one(&state, &resumed).await.unwrap();
+        assert!(empty.complete);
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        state.candle_ingestion.checkpoint(&id, empty.checkpoint, 100, true).unwrap();
+        assert_eq!(state.candle_ingestion.snapshot()[0].state, RequestState::Completed);
+        assert!(!crate::candle_store::period_reset::receiving(root_str, coordinate).unwrap());
+        assert!(!staging.exists(), "cleanup is after Completed checkpoint and receipt settlement");
+        crate::candle_provenance::verify(root_str, coordinate, &crate::candle_csv::read(&path).unwrap()).unwrap();
+        assert!(chosen.proof_id == crate::candle_csv::read(&path).unwrap()[0].proof_id);
+        // An old cursor without the new path's staging cannot buy another page.
+        let mut old = resumed.clone();
+        old.checkpoint.cursor = "old-pagewise-cursor".into();
+        let error = ingest_one(&state, &old).await.unwrap_err();
+        assert!(error.to_string().contains("staging prefix unverified"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // Preserve the two guards previously supplied by merge_write_kis.
+        let maintenance = crate::candle_store::collection_gate::maintenance(root_str).unwrap();
+        assert!(stage_page_and_commit(root_str, &id, &key, "005930", &first.source, &[], true).await.is_err());
+        drop(maintenance);
+        let excluded = IngestionKey { symbol:"008500".into(), ..key };
+        assert!(stage_page_and_commit(root_str, &id, &excluded, "008500", &first.source, &[], true)
+            .await.unwrap_err().to_string().contains("excluded"));
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        let marker = path.with_extension("csv.recovery-conflict");
+        std::fs::write(&marker, "synthetic isolation").unwrap();
+        let allowed = IngestionKey { symbol:"005930".into(), ..excluded };
+        assert!(stage_page_and_commit(root_str, &id, &allowed, "005930", &first.source, &[], true)
+            .await.unwrap_err().to_string().contains("coordinate isolated"));
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+        std::fs::remove_file(marker).unwrap();
+        server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -1546,7 +1546,7 @@ async fn u28d_first_partial_kis_save_keeps_entire_floor_until_range_finished() {
 
 #[tokio::test]
 async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guard() {
-    use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
+    use crate::candle_ingestion::{Checkpoint, IngestionKey, IngestionRequest, RequestState};
     let root = temp_data_root("u30-archived-depth");
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["005930"]);
@@ -1626,31 +1626,38 @@ async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guar
         resolver:None,state:RequestState::Running,attempt:0,progress_percent:0,checkpoint:Checkpoint::default(),
         error:None,restarted_from:None,created_at:Utc::now().to_rfc3339(),updated_at:Utc::now().to_rfc3339(),
     };
-    let mut raw_dates = BTreeSet::new();
-    let mut proofs = Vec::new();
+    crate::collection_targets::test_admit(Path::new(&root), &["005930"], &[]);
+    let (id, _) = state.candle_ingestion.register_required(request.key.clone(), "user_registration",
+        request.required_start_ts, request.required_end_ts).unwrap();
+    state.candle_ingestion.start(&crate::candle_ingestion::ControlScope {
+        request_id:Some(id.clone()), ..Default::default()
+    }).unwrap();
     loop {
-        request.attempt += 1;
-        let result = super::super::kis_pages::fetch_queue(&state, &request).await.unwrap();
-        let (rows, proof, complete, cursor) = match result {
-            FetchOutcome::Complete { rows, proof, .. } => (rows, proof, true, String::new()),
-            FetchOutcome::Partial { rows, proof, resume_cursor, .. } => (rows, proof, false, resume_cursor),
-            _ => panic!("expected supplied page"),
-        };
-        let raw: Value = serde_json::from_str(&proof.raw_response).unwrap();
-        raw_dates.extend(raw["output2"].as_array().unwrap().iter().map(|r| r["stck_bsop_date"].as_str().unwrap().to_string()));
-        proofs.push(proof.clone());
-        let count = crate::candle_provenance::scope(async {
-            crate::candle_provenance::capture(proof);
-            crate::candle_ingestion::stage_page_and_commit(&root, &request.request_id,
-                &request.key, "005930", "kis:primary", &rows.rows, complete).await
-        }).await.unwrap();
+        request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+        let outcome = crate::candle_ingestion::ingest_one(&state, &request).await.unwrap();
+        assert!(outcome.terminal_error.is_none());
+        let count = outcome.checkpoint.rows_written;
+        let complete = outcome.complete;
+        state.candle_ingestion.checkpoint(&id, outcome.checkpoint, if complete {100} else {0}, complete).unwrap();
         if complete { assert_eq!(count, 2177); break; }
         assert_eq!(count, 0, "partial pages must not publish a partial canonical history");
-        request.checkpoint.cursor = cursor;
         assert!(request.attempt < 100);
     }
-    assert_eq!(raw_dates, dates.into_iter().collect());
     assert_eq!(request.attempt, 42);
+    assert_eq!(state.candle_ingestion.snapshot()[0].state, RequestState::Completed);
+    assert!(!Path::new(&root).join("candle-ingestion/staging").join(format!("{id}.csv")).exists());
+    let mut raw_dates = BTreeSet::new();
+    let mut raw_count = 0;
+    for entry in std::fs::read_dir(Path::new(&root).join("candle-ingestion/provider-raw")).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(path.file_stem().unwrap().to_str().unwrap(), crate::candle_csv::sha(&bytes));
+        let raw: Value = serde_json::from_slice(&bytes).unwrap();
+        raw_dates.extend(raw["output2"].as_array().unwrap().iter().map(|r| r["stck_bsop_date"].as_str().unwrap().to_string()));
+        raw_count += 1;
+    }
+    assert_eq!(raw_count, 42);
+    assert_eq!(raw_dates, dates.into_iter().collect());
     let path = csv_path(&root, "krx", "W", "005930");
     let rows = crate::candle_csv::read(&path).unwrap();
     let coordinate = crate::candle_wal::coordinate(&root, &path).unwrap();
@@ -1671,9 +1678,6 @@ async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guar
     assert_eq!(stored_buckets, expected.keys().copied().collect());
     assert!(original.is_subset(&stored_buckets));
     assert!(stored.iter().any(|c| c.ts == candle("2025-12-29").ts));
-    for proof in &proofs {
-        assert_eq!(std::fs::read_to_string(Path::new(&root).join(&proof.raw_response_ref)).unwrap(), proof.raw_response);
-    }
     // Re-observing a DIFFERENT price for a protected canonical week still fails.
     let before = std::fs::read(&path).unwrap();
     let conflict = kis_gateway(vec!["20030102".into()]).await;
@@ -1681,13 +1685,8 @@ async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guar
     request.checkpoint = Checkpoint::default();
     request.required_start_ts = Some(candle("2002-12-30").ts);
     request.required_end_ts = request.required_start_ts;
-    let result = super::super::kis_pages::fetch_queue(&conflict_state, &request).await.unwrap();
-    let FetchOutcome::Complete { rows, proof, .. } = result else { panic!("expected conflict page") };
-    let error = crate::candle_provenance::scope(async {
-        crate::candle_provenance::capture(proof);
-        crate::candle_ingestion::stage_page_and_commit(&root, "u30-conflict", &request.key,
-            "005930", "kis:primary", &rows.rows, true).await
-    }).await.unwrap_err();
+    request.request_id = "u30-conflict".into();
+    let error = crate::candle_ingestion::ingest_one(&conflict_state, &request).await.unwrap_err();
     assert!(error.to_string().contains("basis_mismatch"), "{error:#}");
     assert_eq!(std::fs::read(&path).unwrap(), before);
     server.abort();
@@ -1702,6 +1701,7 @@ async fn u30_period_exemption_keeps_bucket_end_and_market_boundaries() {
     let root = temp_data_root("u30-boundaries");
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["005930"]);
+    std::fs::remove_file(Path::new(&root).join("shared/market-calendar/market-ledger.json")).unwrap();
     // No calendar exists for any requested bucket. Only archived KRX W/M
     // observations may pass. The 2026 Y path remains completely unchanged.
     for (market, period, label, exempt) in [
