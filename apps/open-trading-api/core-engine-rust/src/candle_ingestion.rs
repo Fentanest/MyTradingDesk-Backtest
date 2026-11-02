@@ -5176,7 +5176,7 @@ mod tests {
             seen.fetch_add(1, Ordering::SeqCst);
             async move {
                 let raw = json!({"rt_cd":"0", "output2":[{
-                    "stck_bsop_date":"19850104", "stck_oprc":"100", "stck_hgpr":"101",
+                    "stck_bsop_date":"20260918", "stck_oprc":"100", "stck_hgpr":"101",
                     "stck_lwpr":"99", "stck_clpr":"100", "acml_vol":"2"
                 }]}).to_string();
                 axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
@@ -5191,8 +5191,8 @@ mod tests {
         state.gateway_internal_url = url;
         let (id, _) = state.candle_ingestion.register_required(IngestionKey {
             asset:"equity_kr".into(), market:"krx".into(), symbol:"005930".into(), timeframe:"W".into()
-        }, "consumer_store_miss", Some(integrity_date_timestamp("19841231").unwrap()),
-            Some(integrity_date_timestamp("19841231").unwrap())).unwrap();
+        }, "consumer_store_miss", Some(integrity_date_timestamp("20260914").unwrap()),
+            Some(integrity_date_timestamp("20260914").unwrap())).unwrap();
         let scope = ControlScope { request_id: Some(id.clone()), ..ControlScope::default() };
         state.candle_ingestion.start(&scope).unwrap();
         // Persist the boundary fixture instead of issuing 511 redundant HTTP calls.
@@ -5204,7 +5204,7 @@ mod tests {
         }
         let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
         assert_eq!(request.attempt, 512);
-        // Missing historical calendar: the last allowed page is still fetched,
+        // Missing non-exempt calendar: the last allowed page is still fetched,
         // but cannot advance the checkpoint or claim completion.
         let error = crate::candle_store::kis_pages::fetch_queue(&state, &request).await.err().unwrap();
         assert!(error.cause.contains("boundary_wait_calendar"), "{}", error.cause);

@@ -1060,8 +1060,7 @@ pub(crate) async fn fetch_queue(
         let mut date = DateTime::from_timestamp(cursor.window_start, 0).unwrap().date_naive();
         let now = Utc::now();
         let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
-        let engine = ExpectationEngine::load(Path::new(&state.data_root), 0)
-            .context("boundary_wait_calendar: KIS period page")?;
+        let mut engine = None;
         let timeframe = Timeframe::parse(&task.period)?;
         let observed: BTreeSet<_> = candles.iter()
             .filter_map(|c| period_completion::bucket(c, &task.period)).collect();
@@ -1074,8 +1073,22 @@ pub(crate) async fn fetch_queue(
         let mut allowed = BTreeSet::new();
         while date <= end {
             let label = timeframe.label(date);
+            let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+            // U30: archived KRX W/M observations do not require a retained
+            // calendar. This admits supplied buckets, not inferred trading weeks.
+            if venue == "krx" && matches!(task.period.as_str(), "W" | "M")
+                && crate::candle_wal::krx_finality::archived(&task.period, ts)?
+            {
+                if observed.contains(&label) { allowed.insert(label); }
+                date = index_next_bucket(&task.period, date);
+                continue;
+            }
+            if engine.is_none() {
+                engine = Some(ExpectationEngine::load(Path::new(&state.data_root), 0)
+                    .context("boundary_wait_calendar: KIS period page")?);
+            }
             let covered = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() >= covered_start;
-            let decision = Decision::from_outcome(engine.expected_periods(
+            let decision = Decision::from_outcome(engine.as_ref().unwrap().expected_periods(
                 update_session(venue), venue, &task.period,
                 DateRange { start: date, end: date, as_of: now },
             )?);

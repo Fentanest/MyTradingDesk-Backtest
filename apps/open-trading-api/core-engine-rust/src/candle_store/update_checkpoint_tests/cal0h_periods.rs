@@ -1414,8 +1414,8 @@ async fn k2_u30_weekly_calendar_gap_and_missing_closed_period_retry() {
     let root = temp_data_root("k2-u30-weekly");
     let _owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["005930"]);
-    let calendar = |start: &str| {
-        let entries: Vec<_> = crate::candle_expectations::tests::period_calendar(start, "19850113")
+    let calendar = |start: &str, end: &str| {
+        let entries: Vec<_> = crate::candle_expectations::tests::period_calendar(start, end)
             .0.into_values().collect();
         std::fs::write(Path::new(&root).join("shared/market-calendar/market-ledger.json"),
             serde_json::to_vec(&serde_json::json!({"schema_version":2,
@@ -1423,7 +1423,7 @@ async fn k2_u30_weekly_calendar_gap_and_missing_closed_period_retry() {
     };
     // U30 raw history started 19850104, but calendar coverage excluded old
     // buckets. Synthetic prices; preserve that observed provider date/weekly label.
-    calendar("19850107");
+    calendar("19850107", "19850113");
     let gateway = kis_gateway(vec!["19850104".into(), "19850111".into()]).await;
     let state = fixture_engine_with_gateway(&root, None, &gateway.url);
     let request = IngestionRequest {
@@ -1435,29 +1435,38 @@ async fn k2_u30_weekly_calendar_gap_and_missing_closed_period_retry() {
         checkpoint: Checkpoint::default(), error: None, restarted_from: None,
         created_at: "2026-10-16T00:00:00Z".into(), updated_at: "2026-10-16T00:00:00Z".into(),
     };
-    let first = super::super::kis_pages::fetch_queue(&state, &request).await;
-    assert!(first.is_err(), "U30: excluded historical bucket must not become Complete");
-    assert!(first.err().unwrap().cause.contains("boundary_wait_calendar"));
+    let first = super::super::kis_pages::fetch_queue(&state, &request).await.unwrap();
+    let FetchOutcome::Complete { rows, .. } = first else { panic!("expected archived history") };
+    assert_eq!(rows.rows.iter().map(|c| c.ts).collect::<Vec<_>>(),
+        [candle("1985-01-04").ts, candle("1985-01-11").ts]);
     assert!(Path::new(&root).join("candle-ingestion/provider-raw").is_dir());
 
-    calendar("19841231");
-    let missing = kis_gateway(vec!["19850111".into()]).await;
-    let missing_state = fixture_engine_with_gateway(&root, None, &missing.url);
-    let second = super::super::kis_pages::fetch_queue(&missing_state, &request).await;
-    assert!(second.is_err(), "a closed period absent from a short page is incomplete");
-    assert!(second.err().unwrap().cause.contains("period_missing"));
+    // The exemption does not turn post-cutoff unknown or missing weeks into
+    // completion. Retry the exact same checkpoint once authority is available.
+    let mut recent = request.clone();
+    recent.required_start_ts = Some(candle("2026-09-14").ts);
+    recent.required_end_ts = Some(candle("2026-09-21").ts);
+    let recent_gateway = kis_gateway(vec!["20260918".into(), "20260925".into()]).await;
+    let recent_state = fixture_engine_with_gateway(&root, None, &recent_gateway.url);
+    let unknown = super::super::kis_pages::fetch_queue(&recent_state, &recent).await.err().unwrap();
+    assert!(unknown.cause.contains("boundary_wait_calendar"));
+    assert_eq!(recent.checkpoint, request.checkpoint);
 
-    // Retry the unchanged checkpoint after evidence and rows are both available.
-    let result = super::super::kis_pages::fetch_queue(&state, &request).await.unwrap();
-    let FetchOutcome::Complete { rows, .. } = result else { panic!("expected complete history") };
-    assert_eq!(rows.rows.iter().map(|c| crate::candle_ingestion_fetch::index_bucket_start("W", DateTime::from_timestamp(c.ts, 0).unwrap().date_naive()).to_string())
-        .collect::<Vec<_>>(), ["1984-12-31", "1985-01-07"]);
-    let queries = gateway.queries.lock().unwrap();
+    calendar("20260914", "20260927");
+    let missing = kis_gateway(vec!["20260925".into()]).await;
+    let missing_state = fixture_engine_with_gateway(&root, None, &missing.url);
+    let error = super::super::kis_pages::fetch_queue(&missing_state, &recent).await.err().unwrap();
+    assert!(error.cause.contains("period_missing"));
+    let result = super::super::kis_pages::fetch_queue(&recent_state, &recent).await.unwrap();
+    let FetchOutcome::Complete { rows, .. } = result else { panic!("expected complete recent history") };
+    assert_eq!(rows.rows.len(), 2);
+    let queries = recent_gateway.queries.lock().unwrap();
     assert_eq!(queries.len(), 2);
     assert_eq!(queries[0], queries[1], "failed page must remain retryable");
     drop(queries);
     gateway.server.abort();
     missing.server.abort();
+    recent_gateway.server.abort();
     std::fs::remove_dir_all(root).unwrap();
 }
 
