@@ -62,6 +62,8 @@ const EXECUTIONS: &[&str] = &[
     "settled",
 ];
 const COVERAGES: &[&str] = &[
+    "provider_gap_unhandled",
+    "provider_gap_excluded",
     "complete_ls",
     "complete_kis",
     "no_trade_proved",

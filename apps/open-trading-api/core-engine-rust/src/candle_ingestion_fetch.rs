@@ -393,7 +393,9 @@ fn checked_ls_outcome(
     data: FetchedSeed,
 ) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
     let mut proof = ls_proof(request, tr, body, page, &cursor_after);
-    let no_data = data.rows.is_empty() && data.skipped_rows.is_empty();
+    let no_data = if request.request_source=="provider_bad_row_refetch" {
+        page.payload.is_null() || page.payload[format!("{tr}OutBlock1")].as_array().is_some_and(Vec::is_empty)
+    } else {data.rows.is_empty() && data.skipped_rows.is_empty()};
     if page.payload.is_null() {
         if proof.provider_code != "IGW40011" {
             return Err(FetchError {
@@ -586,8 +588,12 @@ fn request_range_date(
     timestamp: Option<i64>,
     clock: MarketClock,
 ) -> Option<String> {
-    let instant = chrono::DateTime::from_timestamp(timestamp?, 0)?;
-    if request.request_source == "integrity_recollection" {
+    let mut timestamp=timestamp?;
+    if request.request_source=="provider_bad_row_refetch" && request.key.asset=="equity_us" && request.key.timeframe=="1m" {
+        timestamp=timestamp.checked_add(60)?; // LS query date is the original end label.
+    }
+    let instant = chrono::DateTime::from_timestamp(timestamp, 0)?;
+    if request.request_source == "integrity_recollection" || (request.request_source=="provider_bad_row_refetch" && !request.key.timeframe.ends_with('m')) {
         return Some(instant.format("%Y%m%d").to_string());
     }
     Some(match clock {
@@ -624,7 +630,10 @@ async fn fetch_overseas_equity(
 ) -> std::result::Result<FetchOutcome<FetchedSeed>, FetchError> {
     let old_cursor = strip_continuation_key(request.checkpoint.cursor.trim());
     let (cts_date, cts_aux) = cursor_pair(old_cursor);
-    let (start, end) = equity_request_dates(request, MarketClock::NewYork);
+    let (mut start, end) = equity_request_dates(request, MarketClock::NewYork);
+    if request.request_source=="provider_bad_row_refetch" && start==end {
+        start=crate::us_session::shift_yyyymmdd(&start,-1); // Equal dates mean unbounded history to LS.
+    }
     let exchange = crate::us_candle_store::exchcd_for_symbol(&state.data_root, &request.key.symbol)
         .ok_or_else(|| anyhow!("US symbol is absent from canonical universe"))?;
     let minute = request.key.timeframe.ends_with('m');
@@ -671,7 +680,8 @@ async fn fetch_overseas_equity(
         )
     };
     let admission = weekend_period_admission(state, request, &exchange, &start, &end).await?;
-    let page_result = match admission.as_ref() {
+    state.candle_ingestion.reserve_badrow_call(&request.request_id,Utc::now())?;
+    let send=async {match admission.as_ref() {
         Some(admission) => {
             ls(state)?
                 .call_ingestion_page_windowed(
@@ -702,7 +712,10 @@ async fn fetch_overseas_equity(
                 fetch.await
             }
         }
-    };
+    }};
+    let page_result=if request.request_source=="provider_bad_row_refetch" {
+        crate::ls_rest::single_send_scope(send).await
+    } else {send.await};
     let page = match page_result {
         Ok(page) => page,
         Err(error) => {
@@ -734,11 +747,14 @@ async fn fetch_overseas_equity(
         .map(|row| row.local_date.clone())
         .filter(|date| !date.is_empty())
         .min();
-    let rows = crate::us_candle_store::settled_store_bars(
+    let mut rows = crate::us_candle_store::settled_store_bars(
         &provider_rows,
         &request.key.timeframe,
         Utc::now().timestamp(),
     );
+    if request.request_source=="provider_bad_row_refetch" {
+        rows.retain(|row|Some(row.ts)==request.required_end_ts);
+    }
     let block_name = format!("{tr}OutBlock");
     let block = page.payload.get(&block_name).unwrap_or(&Value::Null);
     let next = format!(
@@ -763,6 +779,21 @@ async fn fetch_overseas_equity(
         },
     )
     .map_err(|error| isolate_weekend_fetch_error(error, admission.as_ref()))?;
+    if request.request_source=="provider_bad_row_refetch" && provider_rows.iter().any(|row|Some(row.ts)==request.required_end_ts) {
+        // This server-owned request covers one exact provider label, not the
+        // auxiliary date padding used to avoid LS's equal-date unbounded query.
+        let outcome=match outcome {
+            FetchOutcome::Partial{rows,mut proof,..}=>{
+                proof.partial_resume_cursor.clear();
+                FetchOutcome::Complete{rows,proof,end_proof:EndProof::RequestedRangeCovered{
+                    required_start_date:request_range_date(request,request.required_start_ts,MarketClock::NewYork).unwrap(),
+                    oldest_page_date:oldest_page_date.clone().unwrap(),
+                }}
+            }
+            other=>other,
+        };
+        return Ok(attach_weekend_admission(outcome,admission));
+    }
     let outcome = complete_at_requested_range_floor(
         outcome,
         Some(&start),

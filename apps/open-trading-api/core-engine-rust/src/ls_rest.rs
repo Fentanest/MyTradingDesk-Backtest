@@ -42,6 +42,11 @@
 //! W/M/Y legs; D/minute and forming interactive legs retain their existing path.
 
 use anyhow::{anyhow, Context, Result};
+tokio::task_local! {static BADROW_SINGLE_SEND:bool;}
+pub(crate) async fn single_send_scope<F:std::future::Future>(future:F)->F::Output {
+    BADROW_SINGLE_SEND.scope(true,future).await
+}
+pub(crate) fn chart_response_success(code:&str)->bool {matches!(code.trim(),"00000"|"00001"|"00136")}
 use serde_json::Value;
 
 use crate::candle::Candle;
@@ -1601,7 +1606,7 @@ impl LsAuth {
                 work_unit: tr_cd,
                 continuation: LsContinuation::new(continuation_key, continuation),
                 execution_window,
-                max_physical_attempts: None,
+                max_physical_attempts: BADROW_SINGLE_SEND.try_with(|value|*value).unwrap_or(false).then_some(1),
             })
             .await?;
         let status_ok = response.status_ok();
@@ -2447,7 +2452,7 @@ pub fn parse_g3203_candles(payload: &Value) -> Vec<OverseasCandle> {
 }
 
 // Raw shape and numeric failures must survive the permissive legacy parser.
-fn g3203_parse_errors(payload: &Value, rows: &[OverseasCandle]) -> usize {
+pub(crate) fn g3203_parse_errors(payload: &Value, rows: &[OverseasCandle]) -> usize {
     let Some(raw) = payload["g3203OutBlock1"].as_array() else {
         return 1;
     };

@@ -327,7 +327,7 @@ class Runner:
         if not isinstance(value, dict):
             raise Stop("invalid run approval response")
         expected = self.state.get("row_exception_approval")
-        wanted = expected["approval_file_sha256"] if expected and expected["entry_count"] else None
+        wanted = expected["approval_file_sha256"] if expected and (expected["entry_count"] or self.state.get("current_approval_source") == "operational") else None
         if ((expected and "approval_file_sha256" not in value)
                 or value.get("approval_file_sha256") != wanted):
             raise Stop("run approval snapshot mismatch")
@@ -339,12 +339,19 @@ class Runner:
         status = self.gateway.request("GET", "/api/system/ops/candle-ingestion/reimport/status",
                                       deadline=time.monotonic() + self.timeout, guard=self.guard)
         if (not isinstance(status, dict)
+                or status.get("current_approval_source") != "operational"
+                or status.get("badrow_policy_version") != 1
+                or type(status.get("current_approval_revision")) is not int
                 or status.get("current_approval_file_sha256") != expected["approval_file_sha256"]
                 or type(status.get("current_approval_entry_count")) is not int
                 or status["current_approval_entry_count"] != expected["entry_count"]
                 or not isinstance(status.get("runs"), list)
                 or any(not isinstance(v, dict) for v in status["runs"])):
             raise Stop("current row exception approval SHA/count mismatch")
+        self.state["current_approval_source"] = "operational"
+        self.state["current_approval_revision"] = status["current_approval_revision"]
+        self.state["badrow_policy_version"] = 1
+        save(self.path, self.state)
 
     def get(self, batch, deadline=None, guard=None):
         value = self.gateway.request("GET", "/api/system/ops/candle-ingestion/" + self.family + "/" + batch["run_id"],

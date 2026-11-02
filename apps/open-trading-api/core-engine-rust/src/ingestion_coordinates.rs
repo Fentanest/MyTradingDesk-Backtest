@@ -615,6 +615,8 @@ fn retry_fields(member: &Member, descriptor: Option<&RetryDescriptor>) -> Value 
             || descriptor.execution_state == "kis_queued");
     let reason = if !daily {
         Some("manual_dispatch_not_supported")
+    } else if matches!(descriptor.coverage_state.as_str(),"provider_gap_unhandled"|"provider_gap_excluded") {
+        Some("provider_row_recheck_owned")
     } else if descriptor.coverage_state == "target_removed" {
         Some("not_collection_target")
     } else if eligible {
@@ -1917,6 +1919,7 @@ mod tests {
 
     fn n7s9_2g_date_entry(date: &str) -> crate::data_integrity_ledger::SeriesDateEntry {
         crate::data_integrity_ledger::SeriesDateEntry {
+            provider_bad_rows:vec![],
             trading_date: date.replace('-', ""),
             state: crate::data_integrity_ledger::SeriesDateState::Retry,
             expected: true,

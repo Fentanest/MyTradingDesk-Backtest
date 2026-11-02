@@ -308,7 +308,7 @@ export function CandleIngestionPanel() {
           <input className="ds-input" aria-label="목록 종목 코드" maxLength={128} value={filterSymbol} onChange={event => setFilterSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
           <select className="ds-select" aria-label="목록 상태 필터" value={filterState} onChange={event => setFilterState(event.target.value)}>
             <option value="">모든 상태</option>
-            {(detailOwner === "ectl" ? ["new", "queued", "running", "pausing", "paused", "completed", "failed"] : ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed"]).map(value => <option key={value} value={value}>{coordinateStateLabel(value)}</option>)}
+            {(detailOwner === "ectl" ? ["new", "queued", "running", "pausing", "paused", "completed", "failed"] : ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed", "provider_gap_unhandled", "provider_gap_excluded"]).map(value => <option key={value} value={value}>{coordinateStateLabel(value)}</option>)}
           </select>
           {detailOwner !== "ectl" ? <p className="ds-muted">수집기가 보관한 항목별 기록입니다. 전체 수집 대상은 위 표에서 확인해 주세요. 재시도 횟수는 현재 재시도 기간 기준입니다.</p> : <p className="ds-muted">행 수는 수집 요청에 기록된 저장 건수로, 현재 파일의 행 수와 다를 수 있습니다.</p>}
           {detailNotice && <p role="status">{detailNotice}</p>}

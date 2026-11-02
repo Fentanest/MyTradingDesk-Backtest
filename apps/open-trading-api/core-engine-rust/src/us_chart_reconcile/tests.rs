@@ -6,6 +6,27 @@ use crate::candle::Candle;
 use crate::candle_ingestion::{EndProof, ProviderProof};
 use axum::extract::{Path as AxumPath, Query as AxumQuery, State as AxumState};
 
+#[tokio::test]
+async fn unit2_uc3_accounts_numeric_rows_before_parse_errors_and_empty_guards() {
+    for all_bad in [false,true] {
+        let root=root("unit2-badrow");let _owner=crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(&root);
+        let rows=vec![candle_m("20260902","1000",100.),candle_m("20260902","1001",100.),candle_m("20260902","1002",100.)];
+        let mut payload=g3203_payload(&rows);
+        for (n,row) in payload["g3203OutBlock1"].as_array_mut().unwrap().iter_mut().enumerate() {if all_bad || n==0 {row["open"]=json!("malformed");}}
+        let responder:Responder=Arc::new(move |_|(200,payload.clone()));let mock=mock(responder,None).await;
+        let state=engine(&root,Some(&mock.base));
+        let report=recollect(&state,&RecollectSpec{symbol:"UCMIN".into(),exchcd:"82".into(),period:"1m".into(),from:"20260902".into(),to:"20260902".into(),obligations:vec![],store_only:vec![],execution_window:None},chrono::Utc::now().timestamp()).await;
+        assert!(report.error.is_none(),"{report:?}");assert_eq!(report.outcome,"provider_gap_unhandled");
+        assert_eq!(report.merged_rows,if all_bad {0} else {2});assert_eq!(report.unhandled_gaps,if all_bad {3} else {1});
+        assert_eq!(mock.seen.lock().unwrap().len(),1);
+        let stored=crate::candle_csv::read(&store_path(&root,"1m","UCMIN").unwrap()).unwrap();
+        assert_eq!(stored.len(),if all_bad {0} else {2});
+        if all_bad {assert!(!store_path(&root,"1m","UCMIN").unwrap().exists());}
+        mock.server.abort();let _=std::fs::remove_dir_all(root);
+    }
+}
+
 // --- 공용 도우미 -----------------------------------------------------------------
 
 fn d(raw: &str) -> NaiveDate {

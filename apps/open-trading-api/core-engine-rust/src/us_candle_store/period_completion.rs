@@ -213,9 +213,13 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
         }
         // CALREPLAY Busy settles only this execution slice, not provider recovery.
         // Its persisted backoff must survive even after multiple LS/KIS attempts.
+        let stored = rows(root, &item.leg);
+        let missing: BTreeSet<_> = plan.missing.difference(&membership(&stored, &item.leg.period)).cloned().collect();
+        let known=crate::provider_bad_rows::ingestion::buckets_for_items(root,&item.state.provider_bad_rows).unwrap_or_default();
+        let gap_only=matches!(item.state.coverage_state,crate::candle_store::UpdateCoverageState::ProviderGapUnhandled|crate::candle_store::UpdateCoverageState::ProviderGapExcluded) && !missing.is_empty() && missing.is_subset(&known);
         if item.state.last_error_class == "generation_busy"
             || item.state.execution_state != crate::candle_store::UpdateExecutionState::Settled
-            || item.state.ls_attempts < 2
+            || (item.state.ls_attempts < 2 && !gap_only)
         {
             continue;
         }
@@ -228,21 +232,15 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
         {
             continue;
         }
-        let stored = rows(root, &item.leg);
-        let missing: BTreeSet<_> = plan
-            .missing
-            .difference(&membership(&stored, &item.leg.period))
-            .cloned()
-            .collect();
         if item.state.coverage_state.is_complete() || missing.is_empty() {
             st.period_exhausted.remove(&key);
         } else if item.state.execution_state == crate::candle_store::UpdateExecutionState::Settled
-            && item.state.ls_attempts >= 2
+            && (gap_only || (item.state.ls_attempts >= 2
             && (item.state.coverage_state
                 == crate::candle_store::UpdateCoverageState::FallbackUnsupported
                 || item.state.kis_attempts >= 1
                 || item.leg.period == "Y"
-                || item.state.last_error_class == "recovery_conflict")
+                || item.state.last_error_class == "recovery_conflict")))
         {
             st.period_exhausted.insert(
                 key,
@@ -251,7 +249,7 @@ pub(super) fn record_exhausted(root: &str, st: &mut UsUpdateState) {
                     allowed: plan.allowed.clone(),
                     missing,
                     campaign_id: item.state.campaign_id.clone(),
-                    error_class: item.state.last_error_class.clone(),
+                    error_class: if gap_only {if item.state.coverage_state==crate::candle_store::UpdateCoverageState::ProviderGapExcluded {"provider_row_excluded"} else {"provider_row_pending"}.into()} else {item.state.last_error_class.clone()},
                 },
             );
         }
@@ -266,18 +264,24 @@ pub(super) fn complete(
 ) -> Result<Vec<String>> {
     let path = csv_path(root, period, symbol);
     let coord = crate::candle_wal::coordinate(root, &path)?;
+    let gap_buckets=if crate::provider_bad_rows::path(root).try_exists()? {
+        let gaps=provider_gaps_in_range(root, symbol, period, &plan.start, &plan.end)?;
+        let doc=crate::provider_bad_rows::load(root)?;
+        gaps.item_ids.iter().filter_map(|id|doc.items.get(id)).filter_map(|i|crate::provider_bad_rows::bucket(&i.observation).transpose()).collect::<Result<BTreeSet<_>>>()?
+    } else {BTreeSet::new()};
+    let stored = crate::candle_csv::read(&path)?;
+    if stored.is_empty() && !plan.missing.is_empty() && plan.missing.is_subset(&gap_buckets) {return Ok(vec![]);}
     anyhow::ensure!(
         crate::candle_wal::is_committed(root, &coord),
         "ls_no_data_without_proof: period WAL missing"
     );
-    let stored = crate::candle_csv::read(&path)?;
     crate::candle_provenance::verify(root, &coord, &stored)?;
     let found: BTreeSet<_> = stored
         .iter()
         .filter_map(|r| bucket(&r.candle, period))
         .collect();
     anyhow::ensure!(
-        plan.missing.is_subset(&found),
+        plan.missing.difference(&found).all(|b|gap_buckets.contains(b)),
         "ls_no_data_without_proof: period buckets missing"
     );
     let proofs: BTreeSet<_> = stored
@@ -289,7 +293,7 @@ pub(super) fn complete(
         .map(|r| r.proof_id.clone())
         .collect();
     anyhow::ensure!(
-        !proofs.is_empty(),
+        !proofs.is_empty() || !gap_buckets.is_empty(),
         "ls_no_data_without_proof: period provenance missing"
     );
     Ok(proofs.into_iter().collect())
@@ -375,6 +379,7 @@ pub(super) async fn collect(
     let stored_rows = write_period(&state.data_root, &sym.symbol, period, &bars, rebase).await?;
     let proof_ids = complete(&state.data_root, &sym.symbol, period, plan)?;
     Ok(UpdatePeriodOutcome {
+        provider_gaps: provider_gaps_in_range(&state.data_root, &sym.symbol, period, &plan.start, &plan.end)?,
         stored_rows,
         proof_ids,
         ..Default::default()

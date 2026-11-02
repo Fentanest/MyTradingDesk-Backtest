@@ -630,6 +630,13 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                         .push(format!("{}:{}", leg.symbol.symbol, leg.target_date));
                 }
                 item.state.execution_state = Execution::Settled;
+                if crate::provider_bad_rows::path(root).try_exists()? {
+                    let gaps=update_provider_gaps(root, &leg.symbol.symbol, &leg.period, &leg.target_date, leg.daily_back_days, leg.completion.as_ref())?;
+                    if gaps.unhandled+gaps.excluded>0 {
+                        item.state.coverage_state=if gaps.unhandled>0 {Coverage::ProviderGapUnhandled} else {Coverage::ProviderGapExcluded};
+                        item.state.provider_bad_rows=gaps.item_ids;item.state.provider_gap_unhandled_count=gaps.unhandled;item.state.provider_gap_excluded_count=gaps.excluded;
+                    }
+                }
                 item.state.proof_ids = proofs;
                 item.state.source = if kis { "kis" } else { "ls" }.into();
                 let complete = item.state.coverage_state.is_complete();
@@ -883,7 +890,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         .await
         .and_then(|outcome| {
             anyhow::ensure!(
-                outcome.stored_rows > 0 && !outcome.proof_ids.is_empty(),
+                (outcome.stored_rows > 0 && !outcome.proof_ids.is_empty()) || outcome.provider_gaps.unhandled+outcome.provider_gaps.excluded>0,
                 "ls_no_data_without_proof: executor returned no committed target"
             );
             Ok(outcome)
@@ -919,7 +926,13 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                         .map_or_else(Vec::new, |plan| plan.windows);
                 }
                 item.state.execution_state = Execution::Settled;
-                item.state.coverage_state = if outcome.verified_target_zero_volume {
+                item.state.provider_bad_rows=outcome.provider_gaps.item_ids.clone();
+                item.state.provider_gap_unhandled_count=outcome.provider_gaps.unhandled;
+                item.state.provider_gap_excluded_count=outcome.provider_gaps.excluded;
+                item.state.coverage_state = if outcome.provider_gaps.unhandled>0 {
+                    Coverage::ProviderGapUnhandled
+                } else if outcome.provider_gaps.excluded>0 {Coverage::ProviderGapExcluded
+                } else if outcome.verified_target_zero_volume {
                     Coverage::NoTradeProved
                 } else if provider == Provider::Ls
                     && item
@@ -2188,6 +2201,7 @@ mod tests {
         global: bool,
         empty: bool,
         walk_missing: bool,
+        gap_root: Option<String>,
         physical_caps: Vec<(Provider, Option<u8>)>,
     }
     impl Executor for Fixture {
@@ -2250,6 +2264,7 @@ mod tests {
             let global = self.global;
             let empty = self.empty;
             let walk_missing = self.walk_missing;
+            let gap_root = self.gap_root.clone();
             Box::pin(async move {
                 admission?;
                 if busy {
@@ -2267,20 +2282,97 @@ mod tests {
                 if bad {
                     anyhow::bail!("nonpositive price fixture");
                 }
+                let provider_gaps = gap_root.as_deref().map(|root| {
+                    update_provider_gaps(root, &leg.symbol.symbol, &leg.period,
+                        &leg.target_date, leg.daily_back_days, leg.completion.as_ref())
+                }).transpose()?.unwrap_or_default();
                 if empty {
-                    return Ok(UpdatePeriodOutcome::default());
+                    return Ok(UpdatePeriodOutcome { provider_gaps, ..Default::default() });
                 }
                 if walk_missing {
                     anyhow::bail!("target minute walk missing or incomplete");
                 }
                 Ok(UpdatePeriodOutcome {
                     stored_rows: 1,
-                    proof_ids: vec!["fixture-committed-target".into()],
+                    proof_ids: if let Some(root) = gap_root.as_deref() {
+                        committed_target_proofs(root, &leg.period, &leg.symbol.symbol, &leg.target_date)?
+                    } else { vec!["fixture-committed-target".into()] },
+                    provider_gaps,
                     ..Default::default()
                 })
             })
         }
     }
+    fn fix1_old_gap(root: &str, symbol: &str) {
+        crate::provider_bad_rows::tests::initialize(root);
+        let raw = serde_json::json!({"rsp_cd":"00000","g3204OutBlock1":[{
+            "date":"20030102","open":"broken","high":"110","low":"90","close":"105","volume":"1"
+        }]}).to_string();
+        let mut proof = crate::candle_ingestion::ProviderProof {
+            provider:"ls".into(), endpoint_tr:"g3204".into(),
+            response_hash:crate::candle_csv::sha(raw.as_bytes()), raw_response:raw,
+            response_at:Utc::now().to_rfc3339(), http_status:200, ..Default::default()
+        };
+        crate::provider_bad_rows::ingestion::classify(root, "fix1-old-gap",
+            &crate::provider_bad_rows::ingestion::Coordinate {
+                market:"us", venue:"us", session:"regular", symbol, period:"D"
+            }, &mut proof, None, |ts| Ok(Some(ts)), Utc::now(), false).unwrap();
+        assert_eq!(crate::provider_bad_rows::ingestion::gaps(root,"us","us",symbol,"D",None).unwrap().unhandled, 1);
+    }
+
+    #[tokio::test]
+    async fn unit2_fix1_old_gap_does_not_block_new_committed_target() {
+        let root = root("fix1-gap-normal");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let leg = leg(0);
+        crate::collection_targets::test_admit(&root, &[], &[&leg.symbol.symbol]);
+        fix1_old_gap(&root, &leg.symbol.symbol);
+        crate::candle_provenance::scope(async {
+            let raw = serde_json::json!({"rsp_cd":"00000","g3204OutBlock1":[{
+                "date":"20260904","open":"100","high":"110","low":"90","close":"105","volume":"1"
+            }]}).to_string();
+            crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
+                provider:"ls".into(), endpoint_tr:"g3204".into(),
+                response_hash:crate::candle_csv::sha(raw.as_bytes()), raw_response:raw,
+                response_at:Utc::now().to_rfc3339(), http_status:200, ..Default::default()
+            });
+            let ts = NaiveDate::parse_from_str(&leg.target_date,"%Y-%m-%d").unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
+            merge_write(&root, "D", &leg.symbol.symbol, &[Candle::new(ts,100.,110.,90.,105.,1.)]).await.unwrap();
+        }).await;
+        let mut st = state();
+        let mut previous = fresh(&st, &leg);
+        previous.state.was_isolated = true;
+        st.isolated.insert(key(&leg), previous);
+        let mut executor = Fixture { gap_root:Some(root.clone()), ..Default::default() };
+        assert_eq!(one(&root, &mut st, &leg, &mut executor, &mut RunBudget::new(20), &policy()).await.unwrap(), Disposition::Settled(true));
+        let item = &st.isolated[&key(&leg)];
+        assert_eq!(item.state.coverage_state, Coverage::CompleteLs);
+        assert!(item.state.resolved_at.is_some());
+        assert!(item.state.provider_bad_rows.is_empty());
+        assert_eq!(crate::provider_bad_rows::ingestion::gaps(&root,"us","us",&leg.symbol.symbol,"D",None).unwrap().unhandled,1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unit2_fix1_old_gap_cannot_settle_missing_target_as_gap() {
+        let root = root("fix1-gap-no-target");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let leg = leg(0);
+        crate::collection_targets::test_admit(&root, &[], &[&leg.symbol.symbol]);
+        fix1_old_gap(&root, &leg.symbol.symbol);
+        assert!(committed_target_proofs(&root, "D", &leg.symbol.symbol, &leg.target_date).is_err(),
+            "an unrelated gap cannot exempt the exact-target proof requirement");
+        let mut st = state();
+        let mut executor = Fixture { empty:true, gap_root:Some(root.clone()), ..Default::default() };
+        assert_eq!(one(&root, &mut st, &leg, &mut executor, &mut RunBudget::new(20), &policy()).await.unwrap(), Disposition::Settled(false));
+        let item = &st.isolated[&key(&leg)];
+        assert!(!matches!(item.state.coverage_state, Coverage::ProviderGapUnhandled | Coverage::ProviderGapExcluded));
+        assert_eq!(item.state.last_error_class, "provider_empty");
+        assert!(item.state.last_error.contains("ls_no_data_without_proof"));
+        assert!(item.state.resolved_at.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn state() -> UsUpdateState {
         UsUpdateState {
             campaign_id: "fixture-campaign".into(),

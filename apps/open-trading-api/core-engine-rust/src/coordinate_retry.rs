@@ -746,6 +746,7 @@ fn mapped_error(message: &str) -> (StatusCode, Json<Value>) {
 }
 
 fn eligibility(descriptor: &RetryDescriptor) -> Result<()> {
+    anyhow::ensure!(!matches!(descriptor.coverage_state.as_str(),"provider_gap_unhandled"|"provider_gap_excluded"),"provider_row_recheck_owned");
     anyhow::ensure!(
         matches!(descriptor.timeframe.as_str(), "D" | "W" | "M" | "Y"),
         "manual_dispatch_not_supported"

@@ -728,6 +728,8 @@ pub enum UpdateCoverageState {
     /// 공급자를 부르지 않고 정산한다 — 분모에 남고(동결 계획·해시 불변) 결손으로
     /// 세지 않는다. 근거(`proof_ids`)는 판정 순간의 수집 대상 파일 해시다.
     TargetRemoved,
+    ProviderGapUnhandled,
+    ProviderGapExcluded,
 }
 
 impl UpdateCoverageState {
@@ -744,6 +746,8 @@ impl UpdateCoverageState {
             Self::RecoveryConflict => "recovery_conflict",
             Self::MissingTerminal => "missing_terminal",
             Self::TargetRemoved => "target_removed",
+            Self::ProviderGapUnhandled => "provider_gap_unhandled",
+            Self::ProviderGapExcluded => "provider_gap_excluded",
         }
     }
 
@@ -787,6 +791,9 @@ pub struct UpdateCoordinateState {
     pub bucket_id: String,
     pub execution_state: UpdateExecutionState,
     pub coverage_state: UpdateCoverageState,
+    pub provider_bad_rows:Vec<String>,
+    pub provider_gap_unhandled_count:usize,
+    pub provider_gap_excluded_count:usize,
     pub ls_attempts: u32,
     pub kis_attempts: u32,
     pub kis_pages: Option<kis_pages::Journal>,
@@ -3141,6 +3148,7 @@ impl UpdateProvider {
 
 #[derive(Clone, Debug)]
 enum UpdateProviderSuccess {
+    ProviderGap {rows:usize,proof_ids:Vec<String>,unhandled:usize,excluded:usize},
     Complete {
         rows: usize,
         proof_ids: Vec<String>,
@@ -3800,6 +3808,7 @@ fn require_stored_target<E: UpdateExecutor>(
     provider: UpdateProvider,
     outcome: std::result::Result<UpdateProviderSuccess, UpdateAttemptError>,
 ) -> std::result::Result<UpdateProviderSuccess, UpdateAttemptError> {
+    if matches!(outcome,Ok(UpdateProviderSuccess::ProviderGap{..})) {return outcome;}
     if task.catch_up.is_none()
         && (!matches!(outcome, Ok(UpdateProviderSuccess::Complete { .. }))
             || !is_daily_family(&task.period)
@@ -4490,6 +4499,16 @@ async fn run_one_update_task<E: UpdateExecutor>(
                 outcome,
             ),
         ) {
+            Ok(UpdateProviderSuccess::ProviderGap{rows,proof_ids,unhandled,excluded}) => {
+                let coverage=if unhandled>0 {UpdateCoverageState::ProviderGapUnhandled} else {UpdateCoverageState::ProviderGapExcluded};
+                let id=coordinate_id(progress,task);
+                if let Some(state)=progress.coordinates.get_mut(&id) {
+                    state.provider_bad_rows=proof_ids;state.provider_gap_unhandled_count=unhandled;state.provider_gap_excluded_count=excluded;
+                }
+                settle_task(progress,task,coverage,"kis",&[],&Utc::now().to_rfc3339());
+                tracing::warn!(coordinate=%task.key,normal_stored=rows,unhandled_gaps=unhandled,excluded_gaps=excluded,"provider row gaps retained after traversal");
+                return Ok(TaskDisposition::Settled);
+            }
             Ok(UpdateProviderSuccess::Complete { rows, proof_ids }) => {
                 let now = Utc::now().to_rfc3339();
                 settle_task(

@@ -398,7 +398,7 @@ pub(super) async fn fetch(
 ) -> Result<Pending> {
     let (status, envelope) =
         request_page(&state.gateway_internal_url, task, cursor, admission, false).await?;
-    prepare_page(&state.data_root, task, cursor, status, &envelope)
+    prepare_page_inner(&state.data_root, task, cursor, status, &envelope, Some(&state.data_root))
 }
 
 // Only public response metadata is retained. Never serialize reqwest errors,
@@ -491,12 +491,21 @@ pub(super) async fn request_page(
     Ok((status.as_u16(), envelope))
 }
 
+#[cfg(test)]
 pub(super) fn prepare_page(
     proof_root: &str,
     task: &UpdateTask,
     cursor: &Cursor,
     status: u16,
     envelope: &Value,
+) -> Result<Pending> {
+    // Legacy U10 runs replay their pinned policy, without operational side effects.
+    prepare_page_inner(proof_root, task, cursor, status, envelope, None)
+}
+
+pub(super) fn prepare_page_inner(
+    proof_root: &str, task: &UpdateTask, cursor: &Cursor, status: u16,
+    envelope: &Value, operational_root: Option<&str>,
 ) -> Result<Pending> {
     cursor.check_period_bounds(&task.period)?;
     let query = cursor.query(&task.venue, &task.period);
@@ -544,19 +553,26 @@ pub(super) fn prepare_page(
         .as_array()
         .context("KIS page output2 missing")?
         .len();
-    let mut rows = parse_task_rows(task, &payload, cursor)?;
+    let classified = if let Some(root)=operational_root.filter(|_|task.venue!="index/krx") {
+        Some(classify_stock_page(root, "kis-page", task, cursor, &mut proof, false)?)
+    } else { None };
+    let mut rows = if let Some(page) = &classified { page.rows.clone() }
+        else { parse_task_rows(task, &payload, cursor)? };
+    anyhow::ensure!(!classified.as_ref().is_some_and(|p| p.unknown_date),
+        "provider_row_date_unknown: original cursor range unverified");
+    let oldest = classified.as_ref().and_then(|p| p.oldest()).or_else(|| rows.first().map(|r|r.ts));
     // A short suffix alone cannot prove exhaustion (U10). Only the existing
     // selected-venue calendar may retire its unreturned prefix without a probe.
     // N1 listing_start_date is the first stored row, NOT a proven listing date.
     let prefix_calendar = if task.period == "D" && count < cursor.page_size {
-        rows.first().filter(|r| r.ts > cursor.window_start).and_then(|oldest| {
+        oldest.filter(|ts| *ts > cursor.window_start).and_then(|oldest| {
             use crate::candle_expectations::{DateRange, ExpectationEngine, PeriodOutcome};
             let engine = ExpectationEngine::load(Path::new(proof_root), 0).ok()?;
             match engine.expected_periods(
                 update_session(&task.venue), &task.venue, "D",
                 DateRange {
                     start: DateTime::from_timestamp(cursor.window_start, 0)?.date_naive(),
-                    end: DateTime::from_timestamp(oldest.ts - cursor.unit, 0)?.date_naive(),
+                    end: DateTime::from_timestamp(oldest - cursor.unit, 0)?.date_naive(),
                     as_of: Utc::now(),
                 },
             ).ok()? {
@@ -578,13 +594,13 @@ pub(super) fn prepare_page(
     let reason = next.advance(
         &task.period,
         if previous_date { 0 } else { count },
-        rows.first().map(|r| r.ts),
+        oldest,
         None,
         prefix_calendar.is_some(),
     );
-    let held = if task.period == "1m" {
+    let held = if task.period == "1m" && classified.is_none() {
         normalize_minute_storage(&mut rows, &task.venue)?
-    } else { vec![] };
+    } else { classified.as_ref().map(|p|p.held_labels.clone()).unwrap_or_default() };
     next.label_unverified |= !held.is_empty();
     let reason = if !held.is_empty() {
         format!("{reason}; label_unverified: 라벨 미확인 보류 {}/{}/{} date={} raw_ts={held:?}; P8 원문 대조 필요",
@@ -608,6 +624,25 @@ pub(super) fn prepare_page(
             cursor_after: next,
         },
     })
+}
+
+fn classify_stock_page(root: &str, request_id: &str, task: &UpdateTask, cursor: &Cursor,
+    proof: &mut ProviderProof, replay_page:bool) -> Result<crate::provider_bad_rows::ingestion::Page> {
+    use crate::provider_bad_rows::ingestion::{classify, Coordinate};
+    classify(root, request_id, &Coordinate {market:"kr",venue:&task.venue,
+        session:kis_market_code(&task.venue),symbol:&task.code,period:&task.period},
+        proof, Some((cursor.window_start,cursor.inner_end)), |ts| {
+            if task.period != "1m" { return Ok(Some(ts)); }
+            let mut row = vec![Candle::new(ts,1.,1.,1.,1.,0.)];
+            normalize_minute_storage(&mut row,&task.venue)?;
+            Ok(row.first().map(|r|r.ts))
+        }, Utc::now(), replay_page)
+}
+pub(crate) fn settle_request(root:&str,request:&crate::candle_ingestion::IngestionRequest,proof:&mut ProviderProof)->Result<()> {
+    let cursor:Cursor=serde_json::from_str(&proof.cursor_before)?;
+    let task=UpdateTask{venue:request.key.market.clone(),code:request.key.symbol.clone(),period:request.key.timeframe.clone(),key:request.request_id.clone(),catch_up:None};
+    let page=classify_stock_page(root,&request.request_id,&task,&cursor,proof,true)?;
+    crate::provider_bad_rows::settlement::normal_stored(root,&page.labels,&request.request_id,&task.period,Utc::now())
 }
 
 pub(super) async fn collect(
@@ -858,8 +893,12 @@ async fn collect_pages(
             crate::candle_csv::sha(raw.as_bytes()) == pending.page.response_hash,
             "KIS pending raw hash mismatch"
         );
-        let payload: Value = serde_json::from_str(&raw)?;
-        let mut rows = parse_rows(&payload, &pending.page.cursor_before)?;
+        let classified = classify_stock_page(&state.data_root, "kis-page", task,
+            &pending.page.cursor_before, &mut pending.provider, true)?;
+        anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");
+        let bad_target = parse_target_date(target).is_some_and(|d| classified.labels.iter().any(|l|
+            l.bad_item_id.is_some() && DateTime::from_timestamp(l.raw_timestamp,0).is_some_and(|t|t.date_naive()==d)));
+        let mut rows = classified.rows;
         if let Some(end) = daily_end {
             rows.retain(|row| row.ts <= end);
         }
@@ -874,6 +913,7 @@ async fn collect_pages(
                 ts >= cursor.window_start && ts <= cursor.inner_end
             })
             && halt::missing_target(&rows, target)
+            && !bad_target
         {
             anyhow::bail!("ls_no_data_without_proof: KIS primary target absent before merge");
         }
@@ -881,7 +921,7 @@ async fn collect_pages(
             plan.retain(&task.period, &mut rows);
         }
         if task.period == "1m" {
-            let held = normalize_minute_storage(&mut rows, &task.venue)?;
+            let held = classified.held_labels;
             if !held.is_empty() {
                 pending.page.cursor_after.label_unverified = true;
                 if !pending.page.reason.contains("label_unverified") {
@@ -909,6 +949,7 @@ async fn collect_pages(
                 .await
             })
             .await?;
+            crate::provider_bad_rows::settlement::normal_stored(&state.data_root,&classified.labels,"kis-page",&task.period,Utc::now())?;
         }
         let journal = progress
             .coordinates
@@ -940,6 +981,11 @@ async fn collect_pages(
     let expected = Cursor::new(&task.period, &full_start, &target.replace('-', ""))?;
     if journal.cursor.finished() && journal.cursor.start <= expected.start {
         super::period_reset::finish_receiving(&state.data_root, &coordinate)?;
+    }
+    let gaps=crate::provider_bad_rows::ingestion::gaps(&state.data_root,"kr",&task.venue,&task.code,&task.period,
+        Some((journal.cursor.start,journal.cursor.end)))?;
+    if gaps.unhandled+gaps.excluded>0 {
+        return Ok(UpdateProviderSuccess::ProviderGap{rows:stored,proof_ids:gaps.item_ids,unhandled:gaps.unhandled,excluded:gaps.excluded});
     }
     if require_target
         && (task.period == "1m"
@@ -1046,13 +1092,22 @@ pub(crate) async fn fetch_queue(
         }),
     )
     .await?;
+    state.candle_ingestion.reserve_badrow_call(&request.request_id,Utc::now())?;
     let mut pending = fetch(state, &task, &cursor, admission.as_ref()).await?;
-    let payload: Value =
-        serde_json::from_str(&pending.provider.raw_response).map_err(anyhow::Error::from)?;
-    let mut candles = parse_rows(&payload, &cursor)?;
-    if task.period == "1m" {
-        normalize_minute_storage(&mut candles, venue)?;
+    let classified = classify_stock_page(&state.data_root, &request.request_id, &task,
+        &cursor, &mut pending.provider, true)?;
+    if classified.unknown_date {
+        return Err(anyhow!("provider_row_date_unknown: request range unverified").into());
     }
+    if venue == "krx" && matches!(task.period.as_str(), "W" | "M") {
+        crate::provider_bad_rows::ingestion::stage_labels(&state.data_root,&request.request_id,&classified.labels)?;
+    }
+    let observed_bad = if matches!(task.period.as_str(), "W" | "M" | "Y") {
+        let tf = crate::candle_expectations::Timeframe::parse(&task.period)?;
+        classified.labels.iter().filter_map(|l|DateTime::from_timestamp(l.timestamp,0)
+            .map(|t|tf.label(t.date_naive()))).collect::<BTreeSet<_>>()
+    } else { BTreeSet::new() };
+    let mut candles = classified.rows;
     if matches!(task.period.as_str(), "W" | "M" | "Y") {
         use crate::candle_due::Decision;
         use crate::candle_expectations::{DateRange, ExpectationEngine, Timeframe};
@@ -1060,11 +1115,11 @@ pub(crate) async fn fetch_queue(
         let mut date = DateTime::from_timestamp(cursor.window_start, 0).unwrap().date_naive();
         let now = Utc::now();
         let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
-        let engine = ExpectationEngine::load(Path::new(&state.data_root), 0)
-            .context("boundary_wait_calendar: KIS period page")?;
+        let mut engine = None;
         let timeframe = Timeframe::parse(&task.period)?;
-        let observed: BTreeSet<_> = candles.iter()
+        let mut observed: BTreeSet<_> = candles.iter()
             .filter_map(|c| period_completion::bucket(c, &task.period)).collect();
+        observed.extend(observed_bad);
         let next = &pending.page.cursor_after;
         // A full page leaves an older prefix (or a floor probe) for the next
         // request. Verify only the slice this cursor advance would retire.
@@ -1074,8 +1129,22 @@ pub(crate) async fn fetch_queue(
         let mut allowed = BTreeSet::new();
         while date <= end {
             let label = timeframe.label(date);
+            let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+            // U30: archived KRX W/M observations do not require a retained
+            // calendar. This admits supplied buckets, not inferred trading weeks.
+            if venue == "krx" && matches!(task.period.as_str(), "W" | "M")
+                && crate::candle_wal::krx_finality::archived(&task.period, ts)?
+            {
+                if observed.contains(&label) { allowed.insert(label); }
+                date = index_next_bucket(&task.period, date);
+                continue;
+            }
+            if engine.is_none() {
+                engine = Some(ExpectationEngine::load(Path::new(&state.data_root), 0)
+                    .context("boundary_wait_calendar: KIS period page")?);
+            }
             let covered = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() >= covered_start;
-            let decision = Decision::from_outcome(engine.expected_periods(
+            let decision = Decision::from_outcome(engine.as_ref().unwrap().expected_periods(
                 update_session(venue), venue, &task.period,
                 DateRange { start: date, end: date, as_of: now },
             )?);

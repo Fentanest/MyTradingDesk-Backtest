@@ -227,6 +227,8 @@ func TestU10PreflightMaintenanceGET(t *testing.T) {
 		upstream, want   int
 		unauthenticated  bool
 	}{
+		{"operational", "reimport/status", `{"current_approval_source":"operational","badrow_policy_version":1,"current_approval_revision":3,"current_approval_file_sha256":"` + strings.Repeat("a", 64) + `","current_approval_entry_count":0,"runs":[]}`, 200, 200, false},
+		{"invalid-operational", "reimport/status", `{"current_approval_source":"operational","badrow_policy_version":2,"current_approval_file_sha256":"` + strings.Repeat("a", 64) + `","current_approval_entry_count":0,"runs":[]}`, 200, 503, false},
 		{"empty-list", "reimport/status", `{"current_approval_file_sha256":"` + strings.Repeat("a", 64) + `","current_approval_entry_count":0,"runs":[]}`, 200, 200, false},
 		{"run-list", "reimport/status", `{"current_approval_file_sha256":"` + strings.Repeat("b", 64) + `","current_approval_entry_count":18,"runs":[{"run_id":"fixed-run","unsettled_count":0}]}`, 200, 200, false},
 		{"old-array", "reimport/status", `[]`, 200, 503, false},

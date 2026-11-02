@@ -97,10 +97,13 @@ pub(super) fn record_exhausted(root: &str, progress: &mut UpdateProgress, tasks:
         let Some(state) = progress.coordinates.get(&coordinate_id(progress, task)) else {
             continue;
         };
+        let missing=plan.remaining(root,task);
+        let known=crate::provider_bad_rows::ingestion::buckets_for_items(root,&state.provider_bad_rows).unwrap_or_default();
+        let gap_only=matches!(state.coverage_state,UpdateCoverageState::ProviderGapUnhandled|UpdateCoverageState::ProviderGapExcluded) && !missing.is_empty() && missing.is_subset(&known);
         if state.coverage_state.is_complete() {
             progress.period_exhausted.remove(&task.key);
         } else if state.execution_state == UpdateExecutionState::Settled
-            && (state.kis_attempts >= 2 || state.last_error_class == "recovery_conflict")
+            && (gap_only || state.kis_attempts >= 2 || state.last_error_class == "recovery_conflict")
             && state.last_error_class != "generation_busy"
         {
             progress.period_exhausted.insert(
@@ -108,9 +111,9 @@ pub(super) fn record_exhausted(root: &str, progress: &mut UpdateProgress, tasks:
                 PeriodExhaustion {
                     stored_hash: Some(stored_hash(root, task)),
                     allowed: plan.allowed.clone(),
-                    missing: plan.remaining(root, task),
+                    missing,
                     campaign_id: progress.campaign_id.clone(),
-                    error_class: state.last_error_class.clone(),
+                    error_class: if gap_only {if state.coverage_state==UpdateCoverageState::ProviderGapExcluded {"provider_row_excluded"} else {"provider_row_pending"}.into()} else {state.last_error_class.clone()},
                 },
             );
         }
@@ -381,6 +384,24 @@ fn plan_inner(
 #[cfg(test)]
 mod f1_tests {
     use super::*;
+    #[test]
+    fn unit2_known_gap_retires_general_period_fill_without_hiding_other_missing() {
+        let root=std::env::temp_dir().join(format!("unit2-gap-owner-{}",crate::candle_wal::tx_id()));
+        let _owner=crate::series_ledger_store::test_owner(&root);let root_str=root.to_str().unwrap();
+        crate::provider_bad_rows::tests::initialize(root_str);
+        let raw=serde_json::json!({"rt_cd":"0","output2":[{"stck_bsop_date":"20030102","stck_oprc":"100","stck_hgpr":"1","stck_lwpr":"90","stck_clpr":"105","acml_vol":"1"}]}).to_string();
+        let mut proof=crate::candle_ingestion::ProviderProof{provider:"kis".into(),endpoint_tr:"FHKST03010100".into(),response_hash:crate::candle_csv::sha(raw.as_bytes()),raw_response:raw,response_at:Utc::now().to_rfc3339(),http_status:200,..Default::default()};
+        let page=crate::provider_bad_rows::ingestion::classify(root_str,"gap-owner",&crate::provider_bad_rows::ingestion::Coordinate{market:"kr",venue:"krx",session:"J",symbol:"005930",period:"W"},&mut proof,None,|ts|Ok(Some(ts)),Utc::now(),false).unwrap();
+        let mut task=UpdateTask{venue:"krx".into(),code:"005930".into(),period:"W".into(),key:"krx:005930:W".into(),catch_up:Some(PeriodCompletion{calendar_start:None,start:"2002-12-30".into(),end:"2003-01-05".into(),allowed:BTreeSet::from(["2003-W01".into()]),missing:BTreeSet::from(["2003-W01".into()])})};
+        let mut progress=UpdateProgress{campaign_id:"unit2-gap".into(),target_date:"2003-01-05".into(),..Default::default()};
+        let id=coordinate_id(&progress,&task);
+        progress.coordinates.insert(id,UpdateCoordinateState{execution_state:UpdateExecutionState::Settled,coverage_state:UpdateCoverageState::ProviderGapUnhandled,kis_attempts:1,provider_bad_rows:vec![page.labels[0].bad_item_id.clone().unwrap()],..Default::default()});
+        record_exhausted(root_str,&mut progress,&[task.clone()]);
+        let saved=&progress.period_exhausted[&task.key];assert_eq!(saved.missing,task.catch_up.as_ref().unwrap().missing);assert_eq!(saved.error_class,"provider_row_pending");
+        progress.period_exhausted.clear();task.catch_up.as_mut().unwrap().allowed.insert("2003-W02".into());task.catch_up.as_mut().unwrap().missing.insert("2003-W02".into());
+        record_exhausted(root_str,&mut progress,&[task]);assert!(progress.period_exhausted.is_empty(),"unexplained missing bucket keeps its ordinary fill path");
+        let _=std::fs::remove_dir_all(root);
+    }
 
     #[tokio::test]
     async fn provisional_month_is_requested_again_at_next_trading_day_refresh() {

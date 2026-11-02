@@ -1180,6 +1180,10 @@ impl Verify {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct RecollectReport {
+    pub provider_bad_rows:Vec<String>,
+    pub provider_gap_keys:Vec<i64>,
+    pub unhandled_gaps:usize,
+    pub excluded_gaps:usize,
     pub from: String,
     pub to: String,
     /// `succeeded`(병합 + 재조회 검증 통과) | `unresolved`(병합했으나 교정 의무·검증 미해결)
@@ -1215,6 +1219,7 @@ impl RecollectReport {
         }
         spec.obligations
             .iter()
+            .filter(|o|!self.provider_gap_keys.contains(&o.key))
             .filter(|o| self.verify.unresolved.iter().any(|u| u.key == o.key))
             .cloned()
             .collect()
@@ -1303,6 +1308,9 @@ pub(crate) async fn recollect(
         return report;
     }
     let (sdate, edate, stop_before) = fetch_bounds(period, &spec.from, &spec.to);
+    let _permit=match crate::series_ledger_store::runtime_write(&state.data_root) {
+        Ok(permit)=>permit,Err(_)=>{report.error=Some("storage_unavailable".into());return report;}
+    };
     let from_date = parse_date(&spec.from);
     let days = from_date
         .zip(parse_date(&spec.to))
@@ -1376,11 +1384,14 @@ pub(crate) async fn recollect(
             if fetched.truncated {
                 return Err("provider_walk_truncated".into());
             }
-            if fetched.parse_errors > 0 {
+            let badrows=crate::provider_bad_rows::ingestion::captured_ls(&root,&symbol,period)
+                .map_err(|_|"provider_row_evidence_unavailable".to_string())?;
+            let explained=crate::provider_bad_rows::ingestion::explained_ls_parse_errors(&badrows);
+            if fetched.parse_errors > explained {
                 return Err(format!("provider_parse_errors: {}", fetched.parse_errors));
             }
             let mut excluded = 0;
-            let rows: Vec<OverseasCandle> = fetched
+            let mut rows: Vec<OverseasCandle> = fetched
                 .candles
                 .iter()
                 .filter(|candle| {
@@ -1408,9 +1419,10 @@ pub(crate) async fn recollect(
                 })
                 .cloned()
                 .collect();
-            if rows.is_empty() {
+            if rows.is_empty() && !badrows.labels.iter().any(|l|l.bad_item_id.is_some()) {
                 return Err("provider_window_empty".into());
             }
+            rows.retain(|row|!badrows.labels.iter().any(|l|l.bad_item_id.is_some() && l.timestamp==row.ts));
             let bars = crate::us_candle_store::to_store_candles(&rows);
             let stored = crate::us_candle_store::merge_write(&root, period, &symbol, &bars)
                 .await
@@ -1448,6 +1460,21 @@ pub(crate) async fn recollect(
         "unresolved"
     }
     .into();
+    if crate::provider_bad_rows::path(&state.data_root).exists() {
+        match crate::us_candle_store::provider_gaps_in_range(&state.data_root, &spec.symbol, period, &spec.from, &spec.to) {
+            Ok(gaps)=>{
+                report.unhandled_gaps=gaps.unhandled;report.excluded_gaps=gaps.excluded;report.provider_bad_rows=gaps.item_ids;
+                if !report.provider_bad_rows.is_empty() {
+                    if let Ok(doc)=crate::provider_bad_rows::load(&state.data_root) {
+                        report.provider_gap_keys=report.provider_bad_rows.iter().filter_map(|id|doc.items.get(id)?.observation.timestamp)
+                            .filter_map(|ts|if is_minute(period) {Some(ts)} else {daily_key(ts,period)}).collect();
+                    }
+                    report.outcome=if gaps.unhandled>0 {"provider_gap_unhandled"} else {"provider_gap_excluded"}.into();
+                }
+            }
+            Err(_)=>{report.outcome="failed".into();report.error=Some("provider_row_evidence_unavailable".into());}
+        }
+    }
     report
 }
 

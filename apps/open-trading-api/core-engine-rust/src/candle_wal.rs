@@ -1409,6 +1409,48 @@ pub(crate) fn replacement_receipt(
     Ok(result)
 }
 
+/// BADROW resolution needs the real transaction plus the canonical/proof
+/// binding. A receipt filename or a previously stored row alone is insufficient.
+pub(crate) fn normal_row_settlement(root: &str, path: &Path, proof: &str) -> Result<Option<(String,Option<String>)>> {
+    let c=coordinate(root,path)?;
+    anyhow::ensure!(readable(path), "recovery_conflict: isolated correction");
+    let owner=StoreHandle::for_registered_root(Path::new(root))?;
+    let view=owner.try_read_view()?;
+    let mut records=Vec::new();
+    if view.selection()==StoreSelection::New {
+        let mut frames=frames::Frames::open(&wal_path(root,&c),&view)?;
+        while let Some(frame)=frames.next()? { records.push(frame.record); }
+        anyhow::ensure!(frames.complete,"incomplete correction WAL");
+    } else {
+        let bytes=match fs::read(wal_path(root,&c)) { Ok(b)=>b,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()) };
+        let (decoded,valid)=decode_records(&bytes)?;
+        anyhow::ensure!(valid==bytes.len(),"incomplete correction WAL");
+        records=decoded;
+    }
+    let (mut result,mut committed,mut applied)=(None,false,false);
+    let actual=file_sha(path)?;
+    for record in records {
+        match record {
+            Record::Prepare {tx_id,coordinate,new_sha,proof_ids,..}=>{
+                result=(coordinate==c && actual.as_deref()==Some(&new_sha) && proof_ids.iter().any(|id|id==proof)).then_some(tx_id);
+                committed=false;applied=false;
+            }
+            Record::Commit{tx_id}=>{committed=result.as_ref()==Some(&tx_id);}
+            Record::Applied{tx_id}=>{applied=committed && result.as_ref()==Some(&tx_id);}
+            Record::Abort{..}=>{result=None;committed=false;applied=false;}
+        }
+    }
+    let Some(tx)=result.filter(|_|committed) else {return Ok(None)};
+    anyhow::ensure!(crate::series_ledger_store::paths::components(&tx).is_ok_and(|parts|parts.len()==1),"invalid correction transaction reference");
+    let receipt=if applied {
+        let bytes=fs::read(directory(root).join(format!("{tx}.settled.json")))?;
+        let value:serde_json::Value=serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(value["tx_id"].as_str()==Some(&tx) && value["coordinate"].as_str()==Some(&c),"correction settlement mismatch");
+        Some(sha(&bytes))
+    } else {None};
+    Ok(Some((tx,receipt)))
+}
+
 #[derive(Clone, Copy)]
 pub enum MergeMode {
     Upsert,

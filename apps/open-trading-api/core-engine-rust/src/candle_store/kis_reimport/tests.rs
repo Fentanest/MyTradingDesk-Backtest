@@ -78,6 +78,7 @@ fn spec(period: &str, start: &str, target: &str) -> RunSpec {
         run_id: "fixed-run".into(),
         code_version: "4fef12b0+SPLIT-P5F1".into(),
         row_exception_approval: None,
+        badrow_policy: None,
         coordinates: vec![Coordinate {
             venue: "krx".into(),
             period: period.into(),
@@ -299,18 +300,22 @@ async fn provider_row_exceptions_collect_resume_apply_and_report() {
 }
 
 #[test]
-fn provider_row_exceptions_schema_old_spec_and_empty_run_status() {
+fn unit2_provider_row_exceptions_schema_old_spec_and_operational_status() {
     let old = br#"{"run_id":"fixed-run","code_version":"old","coordinates":[]}"#;
     let spec: RunSpec = serde_json::from_slice(old).unwrap();
     assert_eq!(serde_json::to_vec(&spec).unwrap(),old);
     assert_eq!(sha(&serde_json::to_vec(&spec).unwrap()),sha(old));
     let f=Fixture::new();
+    crate::provider_bad_rows::tests::initialize(f.canonical.to_str().unwrap());
     let status=operator::status_envelope(f.canonical.to_str().unwrap()).unwrap();
     assert_eq!(status["runs"],json!([]));
     assert_eq!(status["current_approval_entry_count"],18);
     let (hash,file)=row_exceptions::embedded().unwrap();
     assert_eq!(file.entries.len(),18);
-    assert_eq!(status["current_approval_file_sha256"],hash);
+    assert_eq!(status["current_approval_source"],"operational");
+    let policy=crate::provider_bad_rows::policy::current(f.canonical.to_str().unwrap()).unwrap();
+    assert_eq!(status["current_approval_file_sha256"],policy.approval_snapshot_sha256);
+    assert_ne!(status["current_approval_file_sha256"],hash);
     // The generated PRE-1B row hash must also be Rust's full-object canonical hash.
     let entry=&file.entries[0];
     let encoded=serde_json::to_value(entry).unwrap();
@@ -336,6 +341,28 @@ fn provider_row_exceptions_schema_old_spec_and_empty_run_status() {
         });
         assert!(row_exceptions::pinned(&invalid).is_err());
     }
+}
+
+#[tokio::test]
+async fn unit2_operational_collect_seals_target_gap_and_apply_checks_current_pin() {
+    let f=Fixture::new();let _owner=crate::series_ledger_store::test_owner(&f.canonical);
+    crate::provider_bad_rows::tests::initialize(f.canonical.to_str().unwrap());
+    let mut spec=spec("D","20030102","20030104");
+    spec.badrow_policy=Some(crate::provider_bad_rows::policy::current(f.canonical.to_str().unwrap()).unwrap());
+    let mut rows=vec![row("20030102"),row("20030103"),row("20030104")];
+    f.original(&spec.coordinates[0],&rows[..2]);rows[2].candle.high=90.;rows[2].candle.low=110.;
+    let before=std::fs::read(f.canonical.join(spec.coordinates[0].path())).unwrap();
+    let (url,calls,server)=mock(&f,rows,0).await;
+    let m=collect(&f.staging,&f.canonical,&url,&spec).await.unwrap();let c=&m.candidates[0];
+    assert!(c.comparison.eligible,"{:?} {:?}",c.comparison.reasons,c.failure_detail);
+    assert_eq!(c.provider_bad_rows.len(),1);assert_eq!(c.comparison.candidate.rows_by_source["kis"],2);
+    assert_eq!(calls.load(Ordering::SeqCst),1);assert!(c.row_exceptions_applied.is_empty());
+    let root=f.canonical.to_str().unwrap();let doc=crate::provider_bad_rows::load(root).unwrap();let item=&doc.items[&c.provider_bad_rows[0]];
+    crate::provider_bad_rows::mutate(root,"approve",&crate::provider_bad_rows::Mutation{items:vec![crate::provider_bad_rows::Selection{id:item.id.clone(),revision:item.revision,raw_row_sha256:item.observation.raw_row_sha256.clone()}],reason:"synthetic operator exclusion".into(),ledger_request_id:"op-new-pin".into()},chrono::Utc::now()).unwrap();
+    let receipt=apply_coordinate(&f.staging,&f.canonical,&spec,0).await.unwrap();
+    assert_eq!(receipt.projection,"recheck_required");assert!(receipt.error.as_deref().unwrap().contains("approval_changed"));
+    assert_eq!(std::fs::read(f.canonical.join(spec.coordinates[0].path())).unwrap(),before);
+    assert!(!f.staging.join("fixed-run/applications/0").exists());server.abort();
 }
 
 #[cfg(unix)]
