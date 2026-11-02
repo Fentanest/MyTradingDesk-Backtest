@@ -146,6 +146,67 @@ impl Drop for Fixture {
     }
 }
 
+/// Production boot: the 18-row raw exists only under the sibling `<root>-kis-reimport/<run>/`.
+fn sibling_seed_case(tamper: bool) -> (std::path::PathBuf, String, Result<()>, String, Vec<u8>) {
+    let base = std::env::temp_dir().join(format!(
+        "badrow-sib-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let root = base.join("core");
+    std::fs::create_dir_all(&root).unwrap();
+    let root_s = root.to_string_lossy().into_owned();
+    let (_, mut seed) = crate::candle_store::kis_reimport::initial_bad_row_seed().unwrap();
+    let rows: Vec<Value> = seed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["raw_row"].clone())
+        .collect();
+    let raw = serde_json::to_string(&json!({"output2":rows})).unwrap();
+    let sha = crate::candle_csv::sha(raw.as_bytes());
+    let reference = format!("candle-ingestion/provider-raw/{sha}.json");
+    let run = seed["entries"][0]["source_evidence"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for e in seed["entries"].as_array_mut().unwrap() {
+        e["source_evidence"]["response_sha256"] = json!(sha);
+        e["source_evidence"]["raw_response_ref"] = json!(reference);
+    }
+    let sibling = base.join("core-kis-reimport").join(&run).join(&reference);
+    std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+    let written = if tamper { format!("{raw} ") } else { raw.clone() };
+    std::fs::write(&sibling, &written).unwrap();
+    let hash = crate::candle_csv::sha(&serde_json::to_vec(&seed).unwrap());
+    let now = DateTime::parse_from_rfc3339("2026-11-02T02:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let result = migrate(&root_s, &hash, &seed, now);
+    (base, reference, result, root_s, raw.into_bytes())
+}
+
+#[test]
+fn migrate_copies_seed_raw_from_sibling_run_path() {
+    let (base, reference, result, root, raw) = sibling_seed_case(false);
+    result.unwrap();
+    assert_eq!(std::fs::read(Path::new(&root).join(&reference)).unwrap(), raw);
+    assert!(path(&root).exists());
+    assert!(marker(&root).exists());
+    assert_eq!(load(&root).unwrap().items.len(), 18);
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn migrate_rejects_tampered_sibling_seed_raw_without_state() {
+    let (base, reference, result, root, _) = sibling_seed_case(true);
+    assert_eq!(result.unwrap_err().to_string(), "seed_raw_hash_mismatch");
+    assert!(!path(&root).exists());
+    assert!(!marker(&root).exists());
+    assert!(!Path::new(&root).join(&reference).exists());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn reviewed_seed_and_restart_preserve_18_decisions() {
     let (hash, seed) = crate::candle_store::kis_reimport::initial_bad_row_seed().unwrap();
