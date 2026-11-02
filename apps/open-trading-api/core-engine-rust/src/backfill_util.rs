@@ -142,14 +142,26 @@ fn tmp_path(path: &Path) -> PathBuf {
 /// behind a progress entry that says the symbol is completed. Creates parent
 /// directories as needed.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    write_atomic_with(path, contents, false)
+}
+
+/// `private` creates the temp (and so the final) file owner-only from the start.
+pub fn write_atomic_with(path: &Path, contents: &str, private: bool) -> Result<()> {
     create_parent(path)?;
     let tmp = tmp_path(path).with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),
         ATOMIC_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let mut file =
-        std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
     file.write_all(contents.as_bytes())
         .with_context(|| format!("write {}", tmp.display()))?;
     file.sync_all()

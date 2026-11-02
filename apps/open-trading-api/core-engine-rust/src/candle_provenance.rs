@@ -62,6 +62,9 @@ pub fn path(root: &str, id: &str) -> PathBuf {
 /// Publish once, refuse different contents. Same-directory hard-link publishes a
 /// fully synced inode without overwriting a concurrent publisher's final proof.
 pub fn immutable(path: &Path, bytes: &str) -> Result<()> {
+    immutable_with(path, bytes, false)
+}
+pub fn immutable_with(path: &Path, bytes: &str, private: bool) -> Result<()> {
     if path.exists() {
         if std::fs::read(path)? != bytes.as_bytes() {
             bail!("immutable evidence collision: {}", path.display());
@@ -71,7 +74,7 @@ pub fn immutable(path: &Path, bytes: &str) -> Result<()> {
     }
     crate::candle_wal::create_parent(path)?;
     let tmp = path.with_extension(format!("{}.tmp", crate::candle_wal::tx_id()));
-    crate::candle_wal::write_synced(&tmp, bytes.as_bytes())?;
+    crate::candle_wal::write_synced_with(&tmp, bytes.as_bytes(), private)?;
     match std::fs::hard_link(&tmp, path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

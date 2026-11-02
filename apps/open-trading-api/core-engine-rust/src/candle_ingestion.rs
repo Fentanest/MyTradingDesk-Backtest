@@ -4855,6 +4855,16 @@ pub(crate) fn persist_provider_proof(
     request_id: &str,
     proof: &mut ProviderProof,
 ) -> Result<String> {
+    persist_provider_proof_with(data_root, request_id, proof, false)
+}
+
+/// `private` creates raw and proof files owner-only from the first byte.
+pub(crate) fn persist_provider_proof_with(
+    data_root: &str,
+    request_id: &str,
+    proof: &mut ProviderProof,
+    private: bool,
+) -> Result<String> {
     let response_hash = hex::encode(Sha256::digest(proof.raw_response.as_bytes()));
     if proof.response_hash != response_hash {
         return Err(anyhow!(
@@ -4874,7 +4884,7 @@ pub(crate) fn persist_provider_proof(
             ));
         }
     } else {
-        crate::backfill_util::write_atomic(&raw_path, &proof.raw_response)?;
+        crate::backfill_util::write_atomic_with(&raw_path, &proof.raw_response, private)?;
     }
     proof.raw_response_ref = raw_relative;
     let encoded = serde_json::to_string(&serde_json::to_value(&*proof)?)?;
@@ -4889,7 +4899,7 @@ pub(crate) fn persist_provider_proof(
         .join(format!(
             "{request_id}-{response_hash}-{stage}-{document_hash}.json"
         ));
-    crate::candle_provenance::immutable(&proof_path, &encoded)?;
+    crate::candle_provenance::immutable_with(&proof_path, &encoded, private)?;
     Ok(document_hash)
 }
 

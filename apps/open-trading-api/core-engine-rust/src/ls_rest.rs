@@ -98,9 +98,9 @@ fn secret_like(text: &str) -> bool {
     NEEDLES.iter().any(|needle| normalized.contains(needle))
 }
 
-/// A string value is dropped when it names a secret in `key=value`/`key: value`/bearer form.
+/// A string value naming any secret keyword is dropped whole, whatever its separator.
 fn redact_text(text: &str) -> String {
-    if secret_like(text) && (text.contains('=') || text.contains(':') || text.to_ascii_lowercase().contains("bearer")) {
+    if secret_like(text) {
         "[REDACTED]".into()
     } else {
         text.into()
@@ -194,7 +194,14 @@ fn preserve_missing_block_evidence(data_root: &str, ctx: &MissingBlockContext<'_
             endpoint_tr: ctx.tr_cd.into(),
             request_date_start: request["sdate"].as_str().unwrap_or("").into(),
             request_date_end: request["edate"].as_str().unwrap_or("").into(),
-            cursor_before: request_cursor(ctx.request_body),
+            cursor_before: ["cts_date", "cts_time", "cts_info"]
+                .into_iter()
+                .filter_map(|key| {
+                    let v = request.get(key)?.as_str()?.trim();
+                    (!v.is_empty()).then(|| format!("{key}={v}"))
+                })
+                .collect::<Vec<_>>()
+                .join(","),
             tr_cont: ctx.tr_cont.into(),
             tr_cont_key: redact_text(ctx.tr_cont_key),
             expected_out_blocks: vec![format!("{}OutBlock", ctx.tr_cd), format!("{}OutBlock1", ctx.tr_cd)],
@@ -210,30 +217,12 @@ fn preserve_missing_block_evidence(data_root: &str, ctx: &MissingBlockContext<'_
             raw_response: redacted_text,
             ..Default::default()
         };
-        crate::candle_ingestion::persist_provider_proof(data_root, &request_id, &mut proof)?;
-        restrict_permissions(&std::path::Path::new(data_root).join(&proof.raw_response_ref));
-        if let Ok(entries) = std::fs::read_dir(&proofs) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                    restrict_permissions(&entry.path());
-                }
-            }
-        }
+        crate::candle_ingestion::persist_provider_proof_with(data_root, &request_id, &mut proof, true)?;
         Ok(())
     })();
     if let Err(error) = result {
         eprintln!("ls {} missing-outblock evidence not saved: {error:#}", ctx.tr_cd);
     }
-}
-
-fn restrict_permissions(path: &std::path::Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 struct TrPageRequest<'a> {
@@ -2816,6 +2805,33 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() { out.extend(walk(&path)); } else { out.push(path); }
+        }
+        out
+    }
+
+    /// Private writers create the file 0600 even under a permissive umask (temp included).
+    #[cfg(unix)]
+    #[test]
+    fn private_writers_create_owner_only_files_under_open_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("ls-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = unsafe { libc::umask(0) };
+        crate::backfill_util::write_atomic_with(&root.join("a.json"), "x", true).unwrap();
+        crate::candle_wal::write_synced_with(&root.join("b.json"), b"x", true).unwrap();
+        unsafe { libc::umask(old) };
+        for name in ["a.json", "b.json"] {
+            let mode = std::fs::metadata(root.join(name)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Reviewer counterexamples: key variants, nested/array secrets, secret in rsp_msg
     /// (object and string), unknown request keys, one stored proof for repeats, 0600.
     #[test]
@@ -2824,7 +2840,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let raw = r#"{"rsp_cd":"00000","rsp_msg":{"access_token":"SECRET-MSG-TOKEN"},"details":[{"app_key":"SECRET-APPKEY","accno":"SECRET-ACCNO"}],"note":"Bearer SECRET-BEARER","g3204OutBlock":{}}"#;
         let payload: Value = serde_json::from_str(raw).unwrap();
-        let body = json!({"g3204InBlock":{"keysymbol":"AAPL","sdate":"20260101","edate":"20260102","cts_date":"","authorization":"SECRET-AUTH","extra":"SECRET-EXTRA"}});
+        let body = json!({"g3204InBlock":{"keysymbol":"AAPL","sdate":"20260101","edate":"20260102","cts_date":"","cts_info":"access_token=SECRET-CURSOR","authorization":"SECRET-AUTH","extra":"SECRET-EXTRA"}});
         let ctx = MissingBlockContext {
             tr_cd: "g3204", block: "g3204OutBlock1", http_status: 200, tr_cont: "N",
             tr_cont_key: "token=SECRET-CONT", request_body: &body, raw_response: raw, payload: &payload,
@@ -2839,7 +2855,7 @@ mod tests {
         let raw_path = root.join(proof["raw_response_ref"].as_str().unwrap());
         let raw_text = std::fs::read_to_string(&raw_path).unwrap();
         for text in [&proof_text, &raw_text] {
-            for secret in ["SECRET-MSG-TOKEN", "SECRET-APPKEY", "SECRET-ACCNO", "SECRET-BEARER", "SECRET-CONT", "SECRET-AUTH", "SECRET-EXTRA"] {
+            for secret in ["SECRET-MSG-TOKEN", "SECRET-APPKEY", "SECRET-ACCNO", "SECRET-BEARER", "SECRET-CONT", "SECRET-AUTH", "SECRET-EXTRA", "SECRET-CURSOR"] {
                 assert!(!text.contains(secret), "{secret} leaked");
             }
         }
@@ -2850,6 +2866,19 @@ mod tests {
             { use sha2::Digest; hex::encode(sha2::Sha256::digest(raw.as_bytes())) }
         );
         assert!(proof.get("end_proof").is_none());
+        // Spaced message without separator is dropped whole.
+        let spaced: Value = json!({"rsp_cd":"00000","rsp_msg":"app_key SECRET-SPACED","g3204OutBlock":{}});
+        let spaced_raw = spaced.to_string();
+        preserve_missing_block_evidence(
+            root.to_str().unwrap(),
+            &MissingBlockContext { raw_response: &spaced_raw, payload: &spaced, ..ctx },
+        );
+        let mut seen = 0;
+        for entry in walk(&root) {
+            seen += 1;
+            assert!(!std::fs::read_to_string(&entry).unwrap().contains("SECRET-SPACED"));
+        }
+        assert!(seen >= 4);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
