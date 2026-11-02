@@ -61,14 +61,14 @@
     {
       "path": "docs/agent-dispatch-runbook.md",
       "operation": "replace",
-      "bytes": 21484,
-      "sha256": "9d5418461a4ba59fcbf057de57ed049f7ae75302ed03911ac78699439c1fafe5"
+      "bytes": 22331,
+      "sha256": "1036511c892e7f68bf7e1cab5029c72dc2f4243ec3866476b042c46f4f9d1253"
     },
     {
       "path": "docs/agent-ops-config.json",
       "operation": "add",
-      "bytes": 3220,
-      "sha256": "3d0670eabcb6d6689203f704aa322dfe9dca689de0fa90b242c40421f5c2a73e"
+      "bytes": 3338,
+      "sha256": "5055f62c4afa75af6df55eed2887355db2028771d8e01b62003de0a81fbd840f"
     },
     {
       "path": "docs/agent-ops-examples/dispatch.example.json",
@@ -79,14 +79,14 @@
     {
       "path": "docs/agent-ops-examples/task.example.json",
       "operation": "add",
-      "bytes": 1081,
-      "sha256": "5472022581a4b32ca4aef764624f83964619fdb3e4efd6227c52fc3871fd6564"
+      "bytes": 1116,
+      "sha256": "65a2ee135291588f37c7c2479eb4bee8cc5df1283c832b13ec7c50040eec4a55"
     },
     {
       "path": "docs/agent-ops-guide.md",
       "operation": "add",
-      "bytes": 10012,
-      "sha256": "707ae85dd99edac5fb4c5d8568b48e902269483d9582ed4033cc4441f33dbb61"
+      "bytes": 11465,
+      "sha256": "fb2eaa23bf1897e6448d2d9196c75ddcc981b1d8f6dbc2f303e160b590c098b0"
     },
     {
       "path": "docs/project-contracts.md",
@@ -103,14 +103,14 @@
     {
       "path": "scripts/agent_ops.py",
       "operation": "add",
-      "bytes": 39487,
-      "sha256": "26d6d208a527ec4474a18d5309048b9a4164f6bfa2c25efdfd1149b3465a18f8"
+      "bytes": 40578,
+      "sha256": "01d061c5a85da85c1a1a0f690d433e9973d501bb508af30c0bf1bce6a5b46d30"
     },
     {
       "path": "scripts/codex_direct.py",
       "operation": "add",
-      "bytes": 20509,
-      "sha256": "d19e47125a2d9aee6df20316396e08aa2cceeb36a28e0a1b84e41f1123da3da9"
+      "bytes": 22269,
+      "sha256": "1aa2f56ae6951fe0fe5b03f46c56b2ae0e6cc1faedac2fd5020f0f3545dc4b52"
     },
     {
       "path": "scripts/gemini_research.py",
@@ -125,8 +125,8 @@
     {
       "path": "tests/agent_ops/test_agent_ops.py",
       "operation": "add",
-      "bytes": 29764,
-      "sha256": "fed891bc9cb3f650aa6a452b8bd945630faabc01c20bb6071d6fe771c33ceead"
+      "bytes": 33990,
+      "sha256": "e0f93a91b06f640362647fd218ece58860c56ccf5116be5386ccf3a886f97163"
     }
   ],
   "self_hash_excluded": true,

@@ -139,7 +139,7 @@ agy --add-dir "$WORKTREE" --model gemini-4-argon-high \
 
 정식 검수자가 전체 요구사항·소스·검사 증거를 직접 대조한다. 도구 입력·예외 처리는 `docs/agent-ops-guide.md`를 따른다.
 
-`check`는 로컬 원문·검사 증거 기록과 누적/보충/검수 필요를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 검수할 때만 고정 후보의 별도 review worktree를 준비하고 `dispatch-review`를 실행한다. `--dispatch --review-worktree ...`를 주면 check가 검수 필요로 판정한 경우 같은 발주기를 호출한다. 담당 모델은 Astra로 고정되며 정식 검수 결과는 `finish-review`로 회수한다. 일반 단계에 Claude의 재승인을 끼워 넣지 않는다.
+`check`는 로컬 원문·검사 증거 기록과 누적/보충/검수 필요를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 검수할 때만 고정 후보의 별도 review worktree를 준비하고 `dispatch-review`를 실행한다. `--dispatch --review-worktree ...`를 주면 check가 검수 필요로 판정한 경우 같은 발주기를 호출한다. `review_assignment`에 따라 기본 Reviewer(sol), `implemented_by=gpt-6.1-sol`이면 Reviewer(sonnet), Sonnet·Opus 구현분이면 Reviewer(sol)을 선택한다. `--review-kind plan` 또는 `--same-blocker-fixes 3` 이상(같은 차단이 수정 후에도 남은 회차, 기본 0)이면 Reviewer(astra)를 선택한다. 두 옵션은 `check --dispatch`에도 적용된다. 구현자와 같은 모델 검수는 거부한다. Claude 비대화형 실행 수단이 없는 현재 대체 경로는 Sonnet 배정을 companion으로 넘기지 않고 예약 전에 `herdr Reviewer(sonnet) 필요` 오류(exit 2)로 중단한다. herdr §0의 Reviewer(sonnet)으로 발주하고 companion 모델로 바꾸지 않는다. 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`도 같은 선택기를 쓰며, `request_mode` 자체로 검토 종류를 추정하지 않는다. 정식 검수 결과는 `finish-review`로 회수한다. 일반 단계에 Claude의 재승인을 끼워 넣지 않는다.
 
 이 코드 설치는 전역 Stop hook·MCP·새 daemon을 설치하지 않는다. 구현 종료/영역 전환 단계가 해당 명령을 실제 호출해야 작동한다. 기존 플러그인의 자동 review gate가 켜져 있으면 건별 중복 검수가 발생할 수 있으므로 현재 설정을 확인해 이번 묶음 정책과 충돌하는지 기록한다. 관련 설정을 조용히 바꾸거나 CI 필수 검사와 혼동하지 않는다.
 

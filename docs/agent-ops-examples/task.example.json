@@ -37,5 +37,6 @@
     }
   ],
   "high_risk_reasons": [],
-  "completion_requested": false
+  "completion_requested": false,
+  "implemented_by": "gpt-6.1-sol"
 }

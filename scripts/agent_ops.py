@@ -21,7 +21,7 @@ from typing import Any
 
 from codex_direct import (DispatchError, atomic_json, digest, dispatch, find_plugin,
                           git, inspect_job, locked, plugin_contract, read_json,
-                          repo_root, run, state_home)
+                          repo_root, require_codex_reviewer, review_model, run, state_home)
 
 VERSION = 1
 MAX_FILE_BYTES = 5 * 1024 * 1024
@@ -361,6 +361,7 @@ def check_task(root: Path, task: dict) -> dict:
     snap = identity(root, base, extras)
     key = digest(canonical({"contract": contract_hash, "source": snap["digest"],
                             "evidence": [r["evidence"] for r in task["requirements"]],
+                            "implemented_by": task.get("implemented_by"),
                             "policy": digest(canonical(config))}))
     home = state_home(root)
     with locked(home / "reviews.lock"):
@@ -466,7 +467,8 @@ def boundary(root: Path, batch_id: str, event: str, next_description: str = "") 
     return {"batch_id": batch_id, "action": "review_required", "reason": event}
 
 
-def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg: str | None = None) -> dict:
+def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg: str | None = None,
+                    *, review_kind: str = "result", same_blocker_fixes: int = 0) -> dict:
     config = load_config(root); safe_id(batch_id)
     review = repo_root(review_workspace)
     if review == root or not (review / ".git").is_file():
@@ -485,6 +487,12 @@ def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg
         if not batch.get("force_review"): raise OpsError("REVIEW_NOT_DUE; use boundary for an explicit justified review")
         if any(t.get("assessment_status") == "assessing" for t in pending.values()):
             raise OpsError("ASSESSMENT_STILL_RUNNING")
+        assignment = {"review_kind": review_kind, "same_blocker_fixes": same_blocker_fixes,
+                      "implemented_by": [t["task"]["implemented_by"] for t in batch["tasks"].values()
+                                         if "implemented_by" in t["task"]]}
+        model = review_model(assignment, config)
+        # A known unsupported route must not leave an unresolved launch reservation.
+        require_codex_reviewer(model)
         # The candidate must be a committed fixed source. A working commit is not a review approval.
         dirty = git_names(root, "status", "--porcelain", "-z", "--untracked-files=normal")
         if dirty: raise OpsError("FIXED_COMMITTED_CANDIDATE_REQUIRED; preserve changes on the work branch first")
@@ -492,13 +500,15 @@ def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg
         if git(review, "rev-parse", "HEAD") != candidate or git_names(review, "status", "--porcelain", "-z", "--untracked-files=normal"):
             raise OpsError("REVIEW_WORKTREE_MUST_MATCH_CLEAN_CANDIDATE")
         target = identity(root, batch["last_review_commit"])
-        review_key = digest(canonical({"source": target["digest"], "requirements": {k: v["contract_hash"] for k, v in pending.items()}}))
+        review_key = digest(canonical({"source": target["digest"], "requirements": {k: v["contract_hash"] for k, v in pending.items()},
+                                       "assignment": assignment, "model": model}))
         existing = batch["reviews"].get(review_key)
         if existing:
             return {**existing, "deduplicated": True}
         record = {"key": review_key, "status": "launching", "candidate": candidate,
                   "baseline": batch["last_review_commit"], "target_digest": target["digest"],
-                  "workspace": str(review), "task_versions": {k: v["assessment_key"] for k, v in pending.items()}}
+                  "workspace": str(review), "model": model, **assignment,
+                  "task_versions": {k: v["assessment_key"] for k, v in pending.items()}}
         batch["reviews"][review_key] = record; save_ledger(root, ledger)
     # Put transfer data INSIDE the review workspace; no parent transcript or secrets.
     folder = review / "docs/jobs/todo/agent-ops" / review_key[:16]
@@ -506,7 +516,7 @@ def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg
     packet = {"schema_version": VERSION, "batch_id": batch_id, "review_key": review_key,
               "candidate_commit": candidate, "baseline_commit": record["baseline"], "target_digest": target["digest"],
               "requirements": [], "regression_requirements": [], "local_evidence_records": [], "test_receipts": [],
-              "report_path": str(folder / "review-result.json")}
+              "report_path": str(folder / "review-result.json"), "model": model, **assignment}
     try:
         for task_id, prior in batch["tasks"].items():
             if task_id not in pending and set(prior.get("input_paths", [])) & set(target["changed"]):
@@ -537,7 +547,7 @@ def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg
         atomic_json(folder / "review-input.json", packet)
         prompt = folder / "review-prompt.txt"
         prompt.write_text(
-            "역할: Astra 정식 기술 검수. 총괄·감사·제품 구현·커밋·push·배포 금지.\n"
+            f"역할: {model} {'계획 기술 검토' if review_kind == 'plan' else '정식 기술 검수'}. 총괄·감사·제품 구현·커밋·push·배포 금지.\n"
             f"작업 공간: {review}\n기준: {record['baseline']}\n고정 후보: {candidate}\n"
             f"먼저 PROJECT_RULES.md와 AGENTS.md의 검수 역할을 읽고 {folder / 'review-input.json'}을 읽어라.\n"
             "묶음의 전체 요구사항·regression_requirements와 누적 diff 및 실제 소비 경로·검사 증거를 직접 대조해라.\n"
@@ -552,13 +562,9 @@ def dispatch_review(root: Path, batch_id: str, review_workspace: str, plugin_arg
             encoding="utf-8")
         request = {"task_id": "review-" + review_key[:20], "role": "review", "execution": "verification",
                    "workspace": str(review), "isolated_verification_workspace": True,
-                   "prompt_file": str(prompt), "request_mode": "plan-and-implement",
+                   "prompt_file": str(prompt), "request_mode": "plan-only" if review_kind == "plan" else "plan-and-implement",
                    "implementation_authorized": False, "approval_reference": "approved-batch:" + batch_id,
-                   "target_digest": target["digest"]}
-        # Preserve the implementation identity for the dispatcher's self-review guard.
-        implementers = {t.get("task", {}).get("implemented_by") for t in batch["tasks"].values()}
-        if config["models"]["review"] in implementers:
-            request["implemented_by"] = config["models"]["review"]
+                   "target_digest": target["digest"], "model": model, **assignment}
         launched = dispatch(root, request, config, plugin_arg)
         record.update({"status": launched["status"], "job_id": launched.get("job_id"),
                        "report_path": packet["report_path"], "dispatch_key": launched.get("key")})
@@ -631,9 +637,13 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("doctor"); p.add_argument("--plugin-root")
     p = sub.add_parser("check"); p.add_argument("--task", required=True); p.add_argument("--dispatch", action="store_true"); p.add_argument("--review-worktree"); p.add_argument("--plugin-root")
+    p.add_argument("--review-kind", choices=["plan", "result"], default="result")
+    p.add_argument("--same-blocker-fixes", type=int, default=0)
     p = sub.add_parser("run-test"); p.add_argument("--task", required=True); p.add_argument("--id", required=True); p.add_argument("--kind", choices=["unit", "browser", "build", "static"], default="unit"); p.add_argument("--timeout", type=float, default=600); p.add_argument("command", nargs=argparse.REMAINDER)
     p = sub.add_parser("boundary"); p.add_argument("--batch", required=True); p.add_argument("--event", choices=["area", "final", "integrate", "deploy", "high-risk", "manual"], required=True); p.add_argument("--next-description", default="")
     p = sub.add_parser("dispatch-review"); p.add_argument("--batch", required=True); p.add_argument("--review-worktree", required=True); p.add_argument("--plugin-root")
+    p.add_argument("--review-kind", choices=["plan", "result"], default="result")
+    p.add_argument("--same-blocker-fixes", type=int, default=0)
     p = sub.add_parser("finish-review"); p.add_argument("--batch", required=True); p.add_argument("--job", required=True)
     sub.add_parser("status")
     args = parser.parse_args()
@@ -650,9 +660,11 @@ def main() -> int:
             task = read_json(Path(args.task)); result = check_task(root, task)
             if args.dispatch and result["action"] == "review_required":
                 if not args.review_worktree: raise OpsError("REVIEW_WORKTREE_REQUIRED_FOR_DISPATCH; assessment remains recorded")
-                result["dispatch"] = dispatch_review(root, task["batch_id"], args.review_worktree, args.plugin_root)
+                result["dispatch"] = dispatch_review(root, task["batch_id"], args.review_worktree, args.plugin_root,
+                    review_kind=args.review_kind, same_blocker_fixes=args.same_blocker_fixes)
         elif args.cmd == "boundary": result = boundary(root, args.batch, args.event, args.next_description)
-        elif args.cmd == "dispatch-review": result = dispatch_review(root, args.batch, args.review_worktree, args.plugin_root)
+        elif args.cmd == "dispatch-review": result = dispatch_review(root, args.batch, args.review_worktree, args.plugin_root,
+            review_kind=args.review_kind, same_blocker_fixes=args.same_blocker_fixes)
         elif args.cmd == "finish-review": result = finish_review(root, args.batch, args.job)
         else: result = summary_status(root)
         print(json.dumps(result, ensure_ascii=False, indent=2))
