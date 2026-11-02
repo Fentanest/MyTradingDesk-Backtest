@@ -28,13 +28,16 @@ pub(crate) struct PendingPage {
     pub complete: bool,
     pub cursor: String,
 }
-static LIVE: LazyLock<Mutex<BTreeMap<String, Weak<AtomicBool>>>> =
+static LIVE: LazyLock<Mutex<BTreeMap<String, (Weak<AtomicBool>, String)>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 pub(crate) fn live(root: &str) -> bool {
     LIVE.lock()
         .ok()
-        .and_then(|m| m.get(root).and_then(Weak::upgrade))
+        .and_then(|m| m.get(root).and_then(|(w, _)| w.upgrade()))
         .is_some_and(|v| v.load(Ordering::Acquire))
+}
+pub(crate) fn started_at(root: &str) -> Option<String> {
+    LIVE.lock().ok().and_then(|m| m.get(root).map(|(_, at)| at.clone()))
 }
 fn request(item: &Item, id: &str, now: DateTime<Utc>, watermark: Option<String>) -> Refetch {
     Refetch {
@@ -561,10 +564,10 @@ pub(crate) fn spawn(state: Arc<EngineState>) {
     let token = Arc::new(AtomicBool::new(true));
     {
         let Ok(mut map) = LIVE.lock() else { return };
-        if map.get(&state.data_root).and_then(Weak::upgrade).is_some() {
+        if map.get(&state.data_root).and_then(|(w, _)| w.upgrade()).is_some() {
             return;
         }
-        map.insert(state.data_root.clone(), Arc::downgrade(&token));
+        map.insert(state.data_root.clone(), (Arc::downgrade(&token), time(Utc::now())));
     }
     tokio::spawn(async move {
         struct Active(Arc<AtomicBool>);

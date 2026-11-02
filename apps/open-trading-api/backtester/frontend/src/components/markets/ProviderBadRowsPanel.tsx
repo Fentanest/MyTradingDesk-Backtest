@@ -5,7 +5,7 @@ import { ApiError } from "@/lib/api/client";
 import { searchTargetSymbols } from "@/lib/api/collection-targets";
 import { candleMarketLabel, candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import {
-  changeBadRows, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary, getRefetchStatus,
+  changeBadRows, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary, getRefetchStatus, workerNotice,
   type BadRowAction, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
 } from "@/lib/api/provider-bad-rows";
 import { formatOperatorError } from "@/lib/api/system-status";
@@ -247,7 +247,8 @@ export function ProviderBadRowsPanel() {
         {summary.old_unhandled_count > 0 && <p role="alert" className="ds-negative">7일 이상 방치된 미처리 {summary.old_unhandled_count}건이 있습니다.</p>}
         {r && <>
           {!r.connected && <p role="status">자동 다시 받기가 서버에 연결되어 있지 않습니다. 현재는 예외 처리·취소만 사용할 수 있고 자동 확인은 동작하지 않습니다.</p>}
-          {r.connected && !r.worker_active && <p role="alert" className="ds-negative">자동 확인 작업이 동작 중이 아닙니다({r.worker_status}).</p>}
+          {workerNotice(r, summary.checked_at) === "booting" && <p role="status" className="ds-muted">자동 확인 작업이 기동 대기 중입니다. 첫 확인 주기(최대 약 1분) 전까지 정상일 수 있습니다.</p>}
+          {workerNotice(r, summary.checked_at) === "stopped" && <p role="alert" className="ds-negative">자동 확인 작업이 동작 중이 아닙니다({r.worker_status}).</p>}
           {r.failure_count > 0 && <p role="alert" className="ds-negative">자동 확인 실패 {r.failure_count}건 · 마지막 실패 {statusTimestamp(r.last_failure_at)}</p>}
           <p className="ds-muted">확인 대기 {r.due_count} · 등록 {r.queued_count} · 진행 {r.running_count} · 지연 {r.delayed_count} · 마지막 시도 {statusTimestamp(r.last_attempt_at)}</p>
         </>}

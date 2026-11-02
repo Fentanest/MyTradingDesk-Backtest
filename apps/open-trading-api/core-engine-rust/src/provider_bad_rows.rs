@@ -1230,6 +1230,7 @@ fn recheck_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -
             .recheck_progress
             .as_ref()
             .and_then(|p| p.last_tick_at.clone()),
+        worker_started_at: None,
         last_attempt_at: doc
             .recheck_progress
             .as_ref()
@@ -1310,7 +1311,7 @@ fn recheck_summary(root: &str, doc: &Snapshot, f: &Filter, now: DateTime<Utc>) -
         }
     }
     if recheck::live(root) {
-        out.connected=true;out.worker_active=true;
+        out.connected=true;out.worker_active=true;out.worker_started_at=recheck::started_at(root);
         out.worker_status=if crate::candle_ingestion::worker_running() {WorkerStatus::Running}
             else if running.is_empty() {WorkerStatus::Idle}
             else {out.worker_active=false;WorkerStatus::Stopped};
