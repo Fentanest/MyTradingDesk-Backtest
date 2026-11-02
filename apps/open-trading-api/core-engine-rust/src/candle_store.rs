@@ -6446,6 +6446,10 @@ mod update_checkpoint_tests {
     }
 
     async fn provider(root: &str, rows: Vec<crate::candle_csv::Row>) -> Provider {
+        // Unit 2: KIS stock pages always read the bad-row state (boot runs ensure_migrated).
+        if !crate::provider_bad_rows::path(root).exists() {
+            crate::provider_bad_rows::tests::initialize(root);
+        }
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let last_date = Arc::new(Mutex::new("99999999".to_string()));
         let minute_dates = Arc::new(Mutex::new(Vec::<String>::new()));

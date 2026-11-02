@@ -1320,6 +1320,7 @@ async fn u28b_f1_backfill_1985_stores_older_requested_buckets() {
     use super::super::kis_pages::{self, Journal};
     let root = temp_data_root("u28b-f1-backfill");
     let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
     seed_closed_ls(&root, "krx", "D", "000001", &[candle("2025-01-02")]).await.unwrap();

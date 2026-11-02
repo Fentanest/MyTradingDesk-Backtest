@@ -173,8 +173,9 @@ impl Executor for Profile {
                 crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
                     provider: "ls".into(),
                     endpoint_tr: collection_tr(&leg.period).into(),
-                    raw_response: "{}".into(),
-                    response_hash: crate::candle_csv::sha(b"{}"),
+                    // Unit 2: merge_write classifies the captured raw response.
+                    raw_response: CAL0K_RAW.into(),
+                    response_hash: crate::candle_csv::sha(CAL0K_RAW.as_bytes()),
                     request_hash: crate::candle_csv::sha(key(leg).as_bytes()),
                     ..Default::default()
                 });
@@ -205,6 +206,7 @@ impl Executor for Profile {
         })
     }
 }
+const CAL0K_RAW: &str = "{\"rsp_cd\":\"00000\",\"g3203OutBlock1\":[],\"g3204OutBlock1\":[]}";
 struct Store {
     root: String,
     _owner: Arc<crate::series_ledger_store::StoreHandle>,
@@ -216,6 +218,7 @@ impl Store {
             .to_string_lossy()
             .into_owned();
         let owner = crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(&root);
         Self {
             root,
             _owner: owner,

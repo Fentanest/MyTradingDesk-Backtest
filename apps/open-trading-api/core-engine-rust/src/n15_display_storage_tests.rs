@@ -152,6 +152,9 @@ async fn n15_r2_us_admission_precedes_owner_and_proof_creation() {
     unchanged(&root, &before, "us-admission-empty-root");
 }
 
+// Unit 2: merge_write classifies the captured raw response, which must carry the row block.
+const SYNTHETIC_RAW: &str = "{\"rsp_cd\":\"00000\",\"g3203OutBlock1\":[],\"g3204OutBlock1\":[]}";
+
 fn proof(period: &str, provider: &str) -> ProviderProof {
     ProviderProof {
         provider: provider.into(),
@@ -166,14 +169,17 @@ fn proof(period: &str, provider: &str) -> ProviderProof {
         request_date_start: "20260901".into(),
         request_date_end: "20260902".into(),
         request_hash: sha(format!("synthetic {period} {provider}").as_bytes()),
-        raw_response: "{\"synthetic\":true}".into(),
-        response_hash: sha(b"{\"synthetic\":true}"),
+        raw_response: SYNTHETIC_RAW.into(),
+        response_hash: sha(SYNTHETIC_RAW.as_bytes()),
         end_proof: Some(EndProof::TrContN),
         ..Default::default()
     }
 }
 
 async fn seed_official(root: &str) {
+    if !crate::provider_bad_rows::path(root).exists() {
+        crate::provider_bad_rows::tests::initialize(root);
+    }
     for period in ["1m", "D", "W", "M", "Y"] {
         let ts = if period == "1m" { DAY + 14 * 3600 } else { DAY };
         let bars = [Candle::new(ts, 100.0, 102.0, 99.0, 101.0, 10.0)];
