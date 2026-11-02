@@ -90,6 +90,53 @@ pub(crate) fn resolve(h: &StoreHandle, coordinate: &str) -> Result<Identity> {
         )
     })
 }
+pub(crate) fn validate_page(h: &StoreHandle, active: &ActiveV2, reference: &PageRefV2, page: &MetadataPageV2) -> Result<()> {
+        if page.ledger_epoch != active.ledger_epoch || page.bucket != reference.bucket {
+            return Err(format::invalid("root/page binding"));
+        }
+        for e in &page.entries {
+            if resolve(h, &e.store_ref)? != e.identity() {
+                return Err(StoreError::new(
+                    ErrorKind::IdentityMismatch,
+                    "page identity",
+                ));
+            }
+            let hash = format::sha(e.store_ref.as_bytes());
+            if hash[..2] != page.bucket
+                || e.payload_ref != paths::payload_ref(&page.ledger_epoch, &e.store_ref)
+            {
+                return Err(StoreError::new(
+                    ErrorKind::InvalidPath,
+                    "page payload ref/bucket",
+                ));
+            }
+        }
+    Ok(())
+}
+pub(crate) fn validate_coordinate(active: &ActiveV2, identity: &Identity, entry: &MetadataEntryV2, store_ref: &str, envelope: &CoordinateEnvelopeV2) -> Result<ReceiptBinding> {
+        if envelope.ledger_epoch != active.ledger_epoch
+            || logical_identity(&envelope.logical) != *identity
+            || envelope.logical.store_ref != store_ref
+            || envelope.logical.eligibility != entry.eligibility
+        {
+            return Err(StoreError::new(
+                ErrorKind::IdentityMismatch,
+                "page/coordinate binding",
+            ));
+        }
+        let receipt = if let Some(r) = &envelope.projection_receipt {
+            if r.ledger_epoch == active.ledger_epoch
+                && r.projection_digest == projection_digest(&envelope.logical)?
+            {
+                ReceiptBinding::Bound
+            } else {
+                ReceiptBinding::MissingOrStale
+            }
+        } else {
+            ReceiptBinding::MissingOrStale
+        };
+    Ok(receipt)
+}
 struct Page {
     value: MetadataPageV2,
     _memory: Ticket,
@@ -410,6 +457,10 @@ impl ReadView {
         self.lease.handle.transient.reserve(bytes)
     }
 
+    pub(crate) fn authority_budget(&self) -> std::sync::Arc<super::owner::Budget> {
+        self.lease.handle.transient.clone()
+    }
+
     /// Reserve decoder/container overhead before parsing even malformed arrays
     /// of empty strings. Raw-byte multipliers alone undercount those inputs.
     /// Counting delimiters inside quoted text over-reserves safely; this is
@@ -571,26 +622,7 @@ impl ReadView {
             return Err(format::invalid("metadata page digest"));
         }
         let (page, n) = decode_page(&raw.bytes, &h.caps)?;
-        if page.ledger_epoch != s.active.ledger_epoch || page.bucket != reference.bucket {
-            return Err(format::invalid("root/page binding"));
-        }
-        for e in &page.entries {
-            if resolve(h, &e.store_ref)? != e.identity() {
-                return Err(StoreError::new(
-                    ErrorKind::IdentityMismatch,
-                    "page identity",
-                ));
-            }
-            let hash = format::sha(e.store_ref.as_bytes());
-            if hash[..2] != page.bucket
-                || e.payload_ref != paths::payload_ref(&page.ledger_epoch, &e.store_ref)
-            {
-                return Err(StoreError::new(
-                    ErrorKind::InvalidPath,
-                    "page payload ref/bucket",
-                ));
-            }
-        }
+        validate_page(h, &s.active, reference, &page)?;
         Ok((page, n))
     }
     pub(crate) fn with_page<T>(
@@ -801,27 +833,7 @@ impl ReadView {
         let mut caps = h.caps.clone();
         caps.max_hot_transient_bytes = caps.max_hot_transient_bytes.min(h.transient.remaining());
         let (envelope, n) = decode_coordinate(&raw.bytes, &caps)?;
-        if envelope.ledger_epoch != s.active.ledger_epoch
-            || logical_identity(&envelope.logical) != identity
-            || envelope.logical.store_ref != store_ref
-            || envelope.logical.eligibility != entry.eligibility
-        {
-            return Err(StoreError::new(
-                ErrorKind::IdentityMismatch,
-                "page/coordinate binding",
-            ));
-        }
-        let receipt = if let Some(r) = &envelope.projection_receipt {
-            if r.ledger_epoch == s.active.ledger_epoch
-                && r.projection_digest == projection_digest(&envelope.logical)?
-            {
-                ReceiptBinding::Bound
-            } else {
-                ReceiptBinding::MissingOrStale
-            }
-        } else {
-            ReceiptBinding::MissingOrStale
-        };
+        let receipt = validate_coordinate(&s.active, &identity, &entry, store_ref, &envelope)?;
         Ok(CoordinateRead {
             envelope,
             receipt_binding: receipt,

@@ -215,7 +215,7 @@ pub(crate) struct CountRead<R> {
 }
 impl<R: Read> Read for CountRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
+        let n = crate::candle_audit::read(&mut self.inner, buf, self.source)?;
         add(self.source, n);
         progress(false, "read");
         Ok(n)

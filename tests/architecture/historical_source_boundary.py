@@ -181,6 +181,10 @@ TRANSPORT_ALLOWLIST = {
 
 # Registries contain the same identifiers but cannot initiate a request alone.
 REGISTRY_ALLOWLIST = {
+    "apps/open-trading-api/core-engine-rust/src/candle_audit/release_tests.rs": Allowance(
+        "BT-AUDIT-R cfg(test) offline release regression owner (Codx)",
+        "synthetic ls/t3518 provider proof and raw fixture only; no real broker transport",
+    ),
     "apps/open-trading-api/core-engine-rust/src/candle_store/kis_reimport/tests.rs": Allowance(
         "SPLIT-P5F1 inspection regression owner (Codx)",
         "cfg(test) synthetic KIS envelope on loopback only; no real broker transport",

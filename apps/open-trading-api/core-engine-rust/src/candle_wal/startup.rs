@@ -21,11 +21,14 @@ pub(super) enum Decoded {
 /// Exact former new_projection_from_wal state machine, also used by startup.
 /// Retain the PREPARE tickets until its strings/proof list are released.
 pub(super) fn transaction(path: &Path, view: &ReadView) -> Result<Decoded> {
-    let mut frames = match frames::Frames::open(path, view) {
+    let frames = match frames::Frames::open(path, view) {
         Ok(frames) => frames,
         Err(e) if crate::candle_authority::is_not_found(&e) => return Ok(Decoded::Missing),
         Err(e) => return Err(e).context("WAL authority read"),
     };
+    decode_transaction(frames)
+}
+pub(super) fn decode_transaction(mut frames: frames::Frames) -> Result<Decoded> {
     let mut state = Transaction {
         prepare: None,
         committed: false,
@@ -152,7 +155,8 @@ fn condition_unavailable(error: &anyhow::Error) -> bool {
         )
     };
     error.downcast_ref::<StoreError>().is_some_and(|e| {
-        e.kind == ErrorKind::GenerationBusy || (e.kind == ErrorKind::StorageUnavailable && e.io.as_ref().is_some_and(transient_io))
+        e.kind == ErrorKind::GenerationBusy
+            || (e.kind == ErrorKind::StorageUnavailable && e.io.as_ref().is_some_and(transient_io))
     }) || error
         .downcast_ref::<std::io::Error>()
         .is_some_and(transient_io)
@@ -222,4 +226,13 @@ fn settled_inner(root: &str, c: &str, permit: &NewWritePermit, observed: &Path) 
     permit.check_coordinate(Path::new(root), c)?;
     handle.check_startup_write()?;
     Ok(true)
+}
+
+pub(super) fn audit_settlement(bytes: &[u8], c: &str, tx: &str) -> Result<()> {
+    let value: Settlement = serde_json::from_slice(bytes)?;
+    anyhow::ensure!(
+        value.coordinate == c && value.tx_id == tx,
+        "audit settlement binding"
+    );
+    Ok(())
 }

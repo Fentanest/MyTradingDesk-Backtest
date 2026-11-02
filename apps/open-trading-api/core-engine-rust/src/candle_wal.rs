@@ -3290,3 +3290,31 @@ pub(crate) fn baseline_commit_validation(
     }
     Ok(())
 }
+
+// Read-only audit adapter: shares the actual WAL state machine and retained
+// frame reservations. No recovery/terminalization/marker writes are reachable.
+#[derive(Debug, thiserror::Error)]
+#[error("audit WAL coordinate mismatch")]
+pub(crate) struct AuditWalCoordinateMismatch;
+
+pub(crate) struct AuditTransaction {
+    pub tx: String,
+    pub new_sha: String,
+    pub proof_ids: Vec<String>,
+    _memory: Option<(crate::series_ledger_store::owner::Ticket, crate::series_ledger_store::owner::Ticket)>,
+}
+pub(crate) fn audit_transaction(file: fs::File, budget: std::sync::Arc<crate::series_ledger_store::owner::Budget>, c: &str) -> Result<Option<AuditTransaction>> {
+    let state = match startup::decode_transaction(frames::Frames::from_file(file, budget)?)? {
+        startup::Decoded::Missing => return Ok(None),
+        startup::Decoded::Conflict => bail!("audit WAL evidence conflict"),
+        startup::Decoded::Complete(state) => state,
+    };
+    if !state.last_applied || !state.applied || !state.committed { return Ok(None); }
+    let Some(Record::Prepare { tx_id, coordinate, new_sha, proof_ids, .. }) = state.prepare else { return Ok(None); };
+    if coordinate != c { return Err(AuditWalCoordinateMismatch.into()); }
+    anyhow::ensure!(crate::series_ledger_store::paths::components(&tx_id).is_ok_and(|p| p.len() == 1) && crate::candle_csv::is_hash(&new_sha), "audit transaction identity");
+    Ok(Some(AuditTransaction { tx: tx_id, new_sha, proof_ids, _memory: state.memory }))
+}
+pub(crate) fn audit_settlement(bytes: &[u8], c: &str, tx: &str) -> Result<()> {
+    startup::audit_settlement(bytes, c, tx)
+}

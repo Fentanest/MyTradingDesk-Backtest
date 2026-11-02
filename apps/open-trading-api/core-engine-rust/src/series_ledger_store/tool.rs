@@ -319,6 +319,10 @@ fn failure(error: StoreError) -> (i32, Status) {
 }
 
 pub fn run(raw: impl IntoIterator<Item = String>) -> i32 {
+    let raw: Vec<String> = raw.into_iter().collect();
+    if raw.first().is_some_and(|s| s == "audit-release") {
+        return super::audit_release::run(raw.into_iter().skip(1));
+    }
     match parse(raw).and_then(|args| execute(&args)) {
         Ok(status) => {
             emit(&status);

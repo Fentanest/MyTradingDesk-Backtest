@@ -6691,3 +6691,11 @@ mod n17_absolute_regressions {
 #[cfg(test)]
 #[path = "series_fetch/n17_tests.rs"]
 mod n17_tests;
+
+#[cfg(test)]
+pub(crate) fn audit_release_test_cycle_read(path: std::path::PathBuf, candles: Vec<candle::Candle>) {
+    let mut cache = RuntimeSeriesCache::new();
+    let n = candles.len();
+    cache.insert("R-1".into(), CachedRuntimeSeries { candles, source: Some(path) });
+    assert_eq!(cycle_cache_hit(&cache, "R-1", |_| true).unwrap().unwrap().len(), n);
+}

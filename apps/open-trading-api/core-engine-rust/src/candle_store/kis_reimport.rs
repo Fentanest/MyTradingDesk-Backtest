@@ -4,6 +4,7 @@
 //! Replace; F3 owns operator admission and the confirmed target decision.
 //! No scheduler, HTTP route or state settlement lives here.
 pub(crate) mod operator;
+mod row_exceptions;
 
 use super::{kis_market_code, kis_pages, update_bucket_id, UpdateTask};
 use crate::candle_csv::{sha, Row};
@@ -72,6 +73,8 @@ pub(crate) struct RunSpec {
     /// Fixed source revision/build identity supplied by the internal caller.
     pub code_version: String,
     pub coordinates: Vec<Coordinate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_exception_approval: Option<row_exceptions::ApprovalSnapshot>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -127,6 +130,11 @@ pub(crate) struct Candidate {
     pub remaining_calls: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_successful_call: Option<u32>,
+    /// Bounded safe stage/kind metadata (page/date for integrity; no paths or prices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_exceptions_applied: Vec<row_exceptions::Applied>,
     pub termination: String,
     pub comparison: Comparison,
     cursor: Option<Cursor>,
@@ -206,6 +214,8 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
             pending: None,
             pages: vec![],
             last_successful_call: None,
+            failure_detail: None,
+            row_exceptions_applied: vec![],
         };
         if !supported {
             c.termination = "unsupported_coordinate".into();
@@ -421,14 +431,22 @@ fn compare(
     Ok(result)
 }
 
-fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Vec<Row>> {
+fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSpec) -> Result<(Vec<Row>, Vec<row_exceptions::Applied>)> {
+    let mut exceptions = row_exceptions::Replay::new(row_exceptions::pinned(spec)
+        .context("row exception approval validation failed")?, &c.coordinate);
     let root = run.to_str().context("non-UTF8 staging path")?;
     let mut rows = BTreeMap::<i64, Row>::new();
-    let mut expected_cursor = serde_json::to_value(c.coordinate.cursor()?)?;
-    for pending in &c.pages {
+    // Every fallible boundary supplies a safe outer message. collect persists
+    // only that message, never a lower error's paths or response contents.
+    let mut expected_cursor = serde_json::to_value(
+        c.coordinate.cursor().context("candidate cursor validation failed")?,
+    ).context("candidate cursor encoding failed")?;
+    for (page_no, pending) in c.pages.iter().enumerate() {
         // A resumed manifest must still refer to the original immutable proof,
         // not silently mint a replacement proof from altered journal metadata.
-        let encoded = serde_json::to_vec(&serde_json::to_value(&pending.provider)?)?;
+        let encoded = serde_json::to_vec(
+            &serde_json::to_value(&pending.provider).context("page proof encoding failed")?,
+        ).context("page proof encoding failed")?;
         ensure!(
             sha(&encoded) == pending.page.provider_document_id,
             "page proof identity changed"
@@ -438,34 +456,51 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Ve
             pending.page.response_hash, pending.page.provider_document_id
         );
         ensure!(
-            read_fixed(run, &proof_path, &pending.page.provider_document_id)? == encoded,
+            read_fixed(run, &proof_path, &pending.page.provider_document_id)
+                .context("page proof read/hash validation failed")? == encoded,
             "provider proof changed"
         );
         ensure!(
             pending.provider.response_hash == pending.page.response_hash
                 && pending.provider.request_hash
-                    == sha(&serde_json::to_vec(&pending.page.request)?)
-                && serde_json::to_value(&pending.page.cursor_before)? == expected_cursor
+                    == sha(&serde_json::to_vec(&pending.page.request)
+                        .context("page request encoding failed")?)
+                && serde_json::to_value(&pending.page.cursor_before)
+                    .context("page cursor encoding failed")? == expected_cursor
                 && pending.provider.cursor_before
-                    == serde_json::to_string(&pending.page.cursor_before)?
+                    == serde_json::to_string(&pending.page.cursor_before)
+                        .context("page cursor encoding failed")?
                 && pending.provider.cursor_after
-                    == serde_json::to_string(&pending.page.cursor_after)?,
+                    == serde_json::to_string(&pending.page.cursor_after)
+                        .context("page cursor encoding failed")?,
             "page proof/cursor chain mismatch"
         );
-        expected_cursor = serde_json::to_value(&pending.page.cursor_after)?;
+        expected_cursor = serde_json::to_value(&pending.page.cursor_after)
+            .context("page cursor encoding failed")?;
         let raw = read_fixed(
             run,
             &pending.provider.raw_response_ref,
             &pending.page.response_hash,
-        )?;
-        let payload: Value = serde_json::from_slice(&raw)?;
-        let candles = kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)?;
-        ensure!(
-            crate::candle_integrity::violations(&candles).is_empty(),
-            "candidate integrity failed"
-        );
+        ).context("page response read/hash validation failed")?;
+        let payload: Value = serde_json::from_slice(&raw).context("page response JSON parsing failed")?;
+        let candles = kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)
+            .context("page row parsing failed")?;
+        let candles = if exceptions.active() {
+            exceptions.filter(&raw, candles, pending, page_no).context("row exception matching failed")?
+        } else { candles };
+        let violations = crate::candle_integrity::violations(&candles);
+        if let Some(first) = violations.first() {
+            // Page number, kind and date only; never the row's prices.
+            let date = chrono::DateTime::from_timestamp(first.row.ts, 0)
+                .map_or_else(|| first.row.ts.to_string(), |d| d.format("%Y-%m-%d").to_string());
+            anyhow::bail!(
+                "candidate integrity failed: page={page_no} kind={:?} date={date} violations={}",
+                first.kind,
+                violations.len()
+            );
+        }
         let mut provider = pending.provider.clone();
-        provider.raw_response = String::from_utf8(raw)?;
+        provider.raw_response = String::from_utf8(raw).context("page response encoding failed")?;
         let attributed = crate::candle_provenance::attribute_with_calendar(
             root,
             canonical_root.to_str().context("canonical root encoding")?,
@@ -473,7 +508,7 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Ve
             &candles,
             &c.coordinate.period,
             vec![provider],
-        )?;
+        ).context("candidate row attribution failed")?;
         for row in attributed {
             if let Some(previous) = rows.get(&row.candle.ts) {
                 ensure!(previous.candle == row.candle, "conflicting page overlap");
@@ -483,15 +518,19 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate) -> Result<Ve
         }
     }
     ensure!(
-        serde_json::to_value(c.cursor.as_ref().context("missing cursor")?)? == expected_cursor,
+        serde_json::to_value(c.cursor.as_ref().context("missing cursor")?)
+            .context("range completion encoding failed")? == expected_cursor,
         "unproved range completion"
     );
     let rows: Vec<_> = rows.into_values().collect();
-    crate::candle_provenance::verify(root, &c.coordinate.path(), &rows)?;
-    Ok(rows)
+    crate::candle_provenance::verify(root, &c.coordinate.path(), &rows)
+        .context("candidate row proof verification failed")?;
+    let applied = exceptions.finish(c.cursor.as_ref().is_some_and(|c| c.termination == Some(Termination::RangeComplete)))
+        .context("row exception completion failed")?;
+    Ok((rows, applied))
 }
 
-fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Candidate) -> Result<()> {
+fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Candidate, spec: &RunSpec) -> Result<()> {
     let original = (|| -> Result<Vec<Row>> {
         let rows = parse_csv(&read_fixed(
             run,
@@ -513,12 +552,14 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
             return Ok(());
         }
     };
-    let rows = candidate_rows(run, canonical_root, c)?;
+    let (rows, applied) = candidate_rows(run, canonical_root, c, spec)?;
+    c.row_exceptions_applied = applied;
     let complete = c
         .cursor
         .as_ref()
         .is_some_and(|cursor| cursor.termination == Some(Termination::RangeComplete));
-    c.comparison = compare(&c.coordinate, &old, &rows, complete)?;
+    c.comparison = compare(&c.coordinate, &old, &rows, complete)
+        .context("candidate comparison failed")?;
     if c.termination != "range_complete" {
         c.comparison.eligible = false;
         c.comparison.reasons.push(c.termination.clone());
@@ -532,7 +573,17 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
             ensure!(fixed == &hash, "sealed candidate changed");
         }
         let relative = format!("candidates/{index}.csv");
-        crate::candle_provenance::immutable(&run.join(&relative), &bytes)?;
+        crate::candle_provenance::immutable(&run.join(&relative), &bytes).map_err(|e| {
+            let message = e.to_string();
+            let safe = if message == "immutable evidence collision"
+                || message.starts_with("immutable evidence collision: ")
+            {
+                "candidate seal failed: immutable evidence collision"
+            } else {
+                "candidate seal write failed"
+            };
+            e.context(safe)
+        })?;
         c.candidate_ref = Some(relative);
         c.candidate_sha256 = Some(hash);
     }
@@ -609,6 +660,7 @@ async fn collect_inner(
         !spec.code_version.is_empty() && !spec.coordinates.is_empty(),
         "missing fixed run inputs"
     );
+    row_exceptions::pinned(spec)?;
     let parent = staging_parent.canonicalize()?;
     let canonical = canonical_root.canonicalize()?;
     ensure!(
@@ -765,7 +817,10 @@ async fn collect_inner(
             }
         }
         let c = &mut manifest.candidates[i];
-        if finish_coordinate(&run, canonical_root, i, c).is_err() {
+        c.row_exceptions_applied.clear();
+        if let Err(e) = finish_coordinate(&run, canonical_root, i, c, spec) {
+            // finish_coordinate supplies safe outer messages; do not format its error chain.
+            c.failure_detail = Some(e.to_string().chars().take(512).collect());
             c.comparison.eligible = false;
             c.comparison.reasons = vec!["candidate_integrity_or_proof_failed".into()];
         }
@@ -841,6 +896,7 @@ async fn apply_coordinate_inner(
         operator::valid_id(&spec.run_id),
         "invalid run ID"
     );
+    row_exceptions::pinned(spec)?;
     let parent = staging_parent.canonicalize()?;
     let root = canonical_root.canonicalize()?;
     ensure!(
@@ -933,7 +989,8 @@ async fn apply_coordinate_inner(
                 &json!({"request":page.page.request["gateway_request"]}),
             )?;
         }
-        let rows = candidate_rows(&run, canonical_root, c)?;
+        let (rows, applied) = candidate_rows(&run, canonical_root, c, spec)?;
+        ensure!(applied == c.row_exceptions_applied, "row exception replay evidence changed");
         ensure!(
             rows.iter().map(Row::encode).collect::<String>().as_bytes() == fixed,
             "candidate proof image changed"

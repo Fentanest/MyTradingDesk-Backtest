@@ -64,6 +64,11 @@ impl Ticket {
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
+    pub(crate) fn shrink_to(&mut self, bytes: usize) {
+        assert!(bytes <= self.bytes);
+        self.budget.used.fetch_sub(self.bytes - bytes, Ordering::AcqRel);
+        self.bytes = bytes;
+    }
     pub fn grow(&mut self, bytes: usize) -> Result<()> {
         let next = self
             .bytes
@@ -289,6 +294,40 @@ impl StoreHandle {
             _guard: guard,
         })
     }
+    // Audit receives the registered owner directly; no hidden OWNER read or
+    // parser mutex is acquired here. Prepared bytes authenticate it separately.
+    pub(crate) fn audit_lease(self: &Arc<Self>) -> Result<(SharedLease, crate::candle_store::collection_gate::Writer)> {
+        self.audit_admission()?;
+        let guard = self.lease.clone().try_read_owned()
+            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "audit generation busy"))?;
+        Ok((SharedLease { handle: self.clone(), _guard: guard },
+            crate::candle_store::collection_gate::audit_writer(&self.maintenance_root)
+                .map_err(|e| StoreError::new(ErrorKind::GenerationBusy, e.to_string()))?))
+    }
+    pub(crate) fn audit_root(&self) -> &str { &self.maintenance_root }
+    pub(crate) fn audit_owner_sha(&self) -> &str { &self.owner_sha }
+    pub(crate) fn audit_admission(&self) -> Result<()> {
+        let status = self.startup_write_error.try_lock()
+            .map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "audit admission busy"))?;
+        if status.is_some() { return Err(StoreError::new(ErrorKind::StorageUnavailable, "startup admission revoked")); }
+        if !crate::candle_store::collection_gate::audit_allowed(&self.maintenance_root) {
+            return Err(StoreError::new(ErrorKind::GenerationBusy, "audit maintenance/retirement busy"));
+        }
+        let current = Dir::open_root(Path::new(&self.maintenance_root))?;
+        if current.identity()? != self.root.identity()? || current.descend(paths::NAMESPACE, false)?.identity()? != self.namespace.identity()? {
+            return Err(StoreError::new(ErrorKind::OwnerMismatch, "audit namespace replaced"));
+        }
+        let lock = self.namespace.regular("OWNER.lock", self.uid, false)?;
+        let a = self.lock.metadata().map_err(|e| StoreError::storage("audit owner", e))?;
+        let b = lock.metadata().map_err(|e| StoreError::storage("audit owner path", e))?;
+        if a.dev() != b.dev() || a.ino() != b.ino() || a.nlink() != 1 {
+            return Err(StoreError::new(ErrorKind::OwnerMismatch, "audit owner lock replaced"));
+        }
+        Ok(())
+    }
+    pub(crate) fn audit_pending(&self, coordinate: &str) -> Result<bool> {
+        Ok(self.recovery_pending.try_lock().map_err(|_| StoreError::new(ErrorKind::GenerationBusy, "audit pending busy"))?.contains_key(coordinate))
+    }
     pub fn try_read_view(self: &Arc<Self>) -> Result<reader::ReadView> {
         reader::ReadView::open(self.shared()?)
     }
@@ -414,8 +453,8 @@ impl StoreHandle {
             .lock()
             .expect("startup write status") = Some(reason);
     }
-    /// Process diagnostics mirror durable WAL state; only successful redo/commit
-    /// clears a coordinate. Read-only receipt observations cannot clear it.
+    /// Process diagnostics mirror durable WAL and audit quarantine state.
+    /// Read-only receipt observations cannot clear a coordinate.
     pub(crate) fn set_projection_pending(&self, coordinate: &str, reason: Option<&str>) {
         let mut pending = self.recovery_pending.lock().expect("projection status");
         if let Some(reason) = reason {

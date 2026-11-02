@@ -3,7 +3,7 @@ use super::*;
 use crate::{boot_recovery_metrics::Capture, candle_authority};
 use std::time::Instant;
 
-fn profile_rows(data: &Temp, c: &str, n: usize, pages: usize) -> Vec<Row> {
+pub(super) fn profile_rows(data: &Temp, c: &str, n: usize, pages: usize) -> Vec<Row> {
     let candles: Vec<_> = (0..n)
         .map(|i| {
             crate::candle::Candle::new(
