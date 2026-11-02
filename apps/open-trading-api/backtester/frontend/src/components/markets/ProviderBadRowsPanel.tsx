@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
+import { searchTargetSymbols } from "@/lib/api/collection-targets";
 import { candleMarketLabel, candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import {
-  changeBadRows, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary,
+  changeBadRows, getBadRowDetail, getBadRowHistory, getBadRowNeighbors, getBadRows, getBadRowSummary, getRefetchStatus,
   type BadRowAction, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
 } from "@/lib/api/provider-bad-rows";
 import { formatOperatorError } from "@/lib/api/system-status";
@@ -22,6 +23,13 @@ const OUTCOME_LABEL: Record<string, string> = {
   row_absent: "원문 미출현", range_not_reached: "범위 미도달", provider_retention_expired: "공급자 보관 기간 만료", blocked: "차단", failed: "실패",
 };
 const fmt = (v: number | null) => v === null ? "해석 불가" : v.toLocaleString("ko-KR", { maximumFractionDigits: 6 });
+/** Market-zone clock for a normalized absolute minute label, plus the original label. */
+const marketTime = (ts: number, market: "kr" | "us") => {
+  const text = new Intl.DateTimeFormat("sv-SE", { timeZone: market === "us" ? "America/New_York" : "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ts * 1000));
+  return `${text} ${market === "us" ? "ET(미국 동부)" : "KST"} · 라벨 ${ts}`;
+};
+const VENUES: Record<string, string[]> = { kr: ["krx", "nxt", "unified"], us: ["us"] };
+const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: ["regular", "premarket", "aftermarket"] };
 const kindText = (k: string) => KIND_LABEL[k] ?? "기타 오류";
 const row = { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } as const;
 const problemStyle = { background: "var(--ds-negative-soft, rgba(220,38,38,.15))", fontWeight: 700 } as const;
@@ -89,6 +97,13 @@ export function ProviderBadRowsPanel() {
   const [revision, setRevision] = useState(0);
   const [ready, setReady] = useState(false);
   const lock = useRef(false);
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  const names = useRef(new Map<string, string>());
+  const [nameStamp, setNameStamp] = useState(0);
+  const [symbolQuery, setSymbolQuery] = useState("");
+  const [candidates, setCandidates] = useState<{ code: string; name: string }[]>([]);
+  const [tick, setTick] = useState(0);
   const pending = useRef<{ key: string; sig: string } | null>(null);
 
   useEffect(() => { const f = initialFilters(); setFilters(f); setDraft(f); setReady(true); }, []);
@@ -115,6 +130,57 @@ export function ProviderBadRowsPanel() {
     setSummary(null); void load();
     return () => { active = false; clearTimeout(timer); ctl.abort(); };
   }, [filters.market, revision, ready]);
+
+  // Silent refresh: keeps the table; selections whose revision/raw changed are dropped, never silently rebound.
+  useEffect(() => {
+    if (!ready || tick === 0) return;
+    const ctl = new AbortController();
+    getBadRows(filtersRef.current, ctl.signal).then(next => {
+      setList(next); setError("");
+      setSelected(prev => {
+        const kept: Record<string, PublicItem> = {};
+        for (const [id, old] of Object.entries(prev)) { const cur = next.items.find(i => i.id === id); if (cur && cur.revision === old.revision && cur.raw_row_sha256 === old.raw_row_sha256 && cur.status === old.status) kept[id] = cur; }
+        if (Object.keys(kept).length !== Object.keys(prev).length) setConfirm(null);
+        return kept;
+      });
+    }).catch(c => { if (!ctl.signal.aborted) setError(errorText(c)); });
+    return () => ctl.abort();
+  }, [tick, ready]);
+
+  const activeRequests = Array.from(new Set((list?.items ?? []).flatMap(i => i.refetch && (i.refetch.state === "queued" || i.refetch.state === "running") ? [i.refetch.request_id] : [])));
+  const activeKey = activeRequests.join(",");
+  useEffect(() => {
+    if (!ready) return;
+    let active = true; let timer: ReturnType<typeof setTimeout>;
+    const ids = activeKey ? activeKey.split(",") : [];
+    const loop = () => { timer = setTimeout(async () => {
+      if (document.visibilityState === "visible") {
+        // Status path is only a change signal; the list stays the displayed truth. 501 = not connected.
+        if (token) await Promise.allSettled(ids.slice(0, 20).map(id => getRefetchStatus(id, token)));
+        if (active) setTick(v => v + 1);
+      }
+      if (active) loop();
+    }, ids.length ? 5000 : 60000); };
+    loop();
+    return () => { active = false; clearTimeout(timer); };
+  }, [ready, activeKey, token]);
+
+  // Names come from the existing symbol catalog; a miss shows the code only.
+  const symbolsKey = (list?.items ?? []).map(i => `${i.market}:${i.symbol}`).join(",");
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      for (const key of new Set(symbolsKey ? symbolsKey.split(",") : [])) {
+        if (!active) return;
+        if (names.current.has(key)) continue;
+        const [m, code] = key.split(":");
+        try { const hit = (await searchTargetSymbols(m as "kr" | "us", code)).find(x => x.code.toUpperCase() === code.toUpperCase()); names.current.set(key, hit?.name ?? ""); if (active) setNameStamp(v => v + 1); }
+        catch { /* leave unnamed; retry on next list */ }
+      }
+    })();
+    return () => { active = false; };
+  }, [symbolsKey]);
+  const nameOf = (i: PublicItem) => { void nameStamp; return names.current.get(`${i.market}:${i.symbol}`) ?? ""; };
 
   const picked = Object.values(selected);
   const first = picked[0];
@@ -145,8 +211,19 @@ export function ProviderBadRowsPanel() {
     } finally { lock.current = false; setBusy(false); }
   }
 
-  const applyDraft = () => setFilters({ ...draft, page: 1 });
-  const setMarket = (market: "kr" | "us") => { const next = { market, status: draft.status }; setDraft(next); setFilters(next); };
+  async function applyDraft() {
+    const text = symbolQuery.trim(); setCandidates([]);
+    if (!text) { setFilters({ ...draft, symbol: undefined, page: 1 }); return; }
+    try {
+      const found = await searchTargetSymbols(draft.market, text);
+      const exact = found.find(x => x.code.toUpperCase() === text.toUpperCase());
+      if (exact || found.length === 1) { const code = (exact ?? found[0]).code; setSymbolQuery(code); setFilters({ ...draft, symbol: code, page: 1 }); }
+      else if (found.length > 1) setCandidates(found.slice(0, 10));
+      else if (/^[A-Za-z0-9.-]+$/.test(text)) setFilters({ ...draft, symbol: text.toUpperCase(), page: 1 });
+      else setError("종목을 찾을 수 없습니다. 종목명이나 코드를 확인해 주세요.");
+    } catch (c) { setError(errorText(c)); }
+  }
+  const setMarket = (market: "kr" | "us") => { const next = { market, status: draft.status }; setSymbolQuery(""); setCandidates([]); setDraft(next); setFilters(next); };
   const pages = list ? Math.max(1, Math.ceil(list.total / list.page_size)) : 1;
   const stale = summary && Date.now() - Date.parse(summary.checked_at) > 10 * 60 * 1000;
   const r = summary?.refetch;
@@ -169,7 +246,7 @@ export function ProviderBadRowsPanel() {
           <span className="ds-badge ds-badge--down">미처리 오류 {summary.unhandled_count}건</span>
           <span className="ds-badge">미처리 빈칸 {summary.unhandled_gap_count}곳</span>
           <span className="ds-badge ds-badge--muted">제외 확정 {summary.approved_excluded_count}건 · 확정 결손 {summary.approved_excluded_gap_count}곳</span>
-          <span className="ds-badge ds-badge--up">최근 정상화 {summary.resolved_count}건</span>
+          <span className="ds-badge ds-badge--up">정상화 {summary.resolved_count}건 (현재 누계)</span>
           {summary.unknown_gap_count > 0 && <span className="ds-badge ds-badge--muted">날짜 미확인 {summary.unknown_gap_count}건</span>}
         </div>
         <p className="ds-muted">확인 시각 {statusTimestamp(summary.checked_at)}. 항목 수와 빈칸 수는 다르게 셉니다(같은 빈칸에 여러 항목 가능).</p>
@@ -184,7 +261,7 @@ export function ProviderBadRowsPanel() {
       </>}
     </section>
 
-    <form className="ds-card" style={{ padding: 16, marginBottom: 16, ...row }} aria-label="필터" onSubmit={e => { e.preventDefault(); applyDraft(); }}>
+    <form className="ds-card" style={{ padding: 16, marginBottom: 16, ...row }} aria-label="필터" onSubmit={e => { e.preventDefault(); void applyDraft(); }}>
       <label className="ds-stack">처리 상태
         <select className="ds-select" value={draft.status ?? ""} onChange={e => setDraft({ ...draft, status: e.target.value || undefined })}>
           <option value="">전체</option>{Object.entries(STATUS_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
@@ -197,15 +274,21 @@ export function ProviderBadRowsPanel() {
         <select className="ds-select" value={draft.violation_kind ?? ""} onChange={e => setDraft({ ...draft, violation_kind: e.target.value || undefined })}>
           <option value="">전체</option>{Object.entries(KIND_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </select></label>
-      <label className="ds-stack">거래소/세션
-        <input className="ds-input" value={draft.venue ?? ""} placeholder="krx, nxt, us" onChange={e => setDraft({ ...draft, venue: e.target.value || undefined })} /></label>
-      <label className="ds-stack">종목 코드
-        <input className="ds-input" value={draft.symbol ?? ""} onChange={e => setDraft({ ...draft, symbol: e.target.value.trim().toUpperCase() || undefined })} /></label>
+      <label className="ds-stack">거래소
+        <select className="ds-select" value={draft.venue ?? ""} onChange={e => setDraft({ ...draft, venue: e.target.value || undefined })}>
+          <option value="">전체</option>{VENUES[draft.market].map(v => <option key={v} value={v}>{candleMarketLabel(v) === "시장 미확인" ? v : `${candleMarketLabel(v)} (${v})`}</option>)}
+        </select></label>
+      <label className="ds-stack">세션
+        <input className="ds-input" list="badrow-sessions" value={draft.session ?? ""} placeholder="예: J, regular" onChange={e => setDraft({ ...draft, session: e.target.value.trim() || undefined })} />
+        <datalist id="badrow-sessions">{SESSIONS[draft.market].map(v => <option key={v} value={v} />)}</datalist></label>
+      <label className="ds-stack">종목 (이름·코드)
+        <input className="ds-input" value={symbolQuery} onChange={e => { setSymbolQuery(e.target.value); setCandidates([]); }} /></label>
       <label className="ds-stack">시작일
         <input className="ds-input" type="date" value={draft.date_from ?? ""} onChange={e => setDraft({ ...draft, date_from: e.target.value || undefined })} /></label>
       <label className="ds-stack">종료일
         <input className="ds-input" type="date" value={draft.date_to ?? ""} onChange={e => setDraft({ ...draft, date_to: e.target.value || undefined })} /></label>
       <button className="ds-btn ds-btn--primary" disabled={loading}>조회</button>
+      {candidates.length > 0 && <div role="group" aria-label="종목 후보" style={row}>{candidates.map(c => <button type="button" key={c.code} className="ds-btn ds-btn--sm" onClick={() => { setSymbolQuery(c.code); setCandidates([]); setFilters({ ...draft, symbol: c.code, page: 1 }); }}>{c.code} {c.name}</button>)}</div>}
       <button type="button" className="ds-btn" disabled={loading || busy} onClick={() => setRevision(v => v + 1)}>새로고침</button>
     </form>
 
@@ -243,8 +326,8 @@ export function ProviderBadRowsPanel() {
           const cell = (f: keyof PublicItem["parsed_ohlcv"]) => <td key={f} style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", ...(bad.has(f) ? problemStyle : {}) }}>{fmt(item.parsed_ohlcv[f])}{bad.has(f) ? " ⚠" : ""}</td>;
           return <tr key={item.id} aria-selected={openId === item.id}>
             <td><input type="checkbox" aria-label={`${item.symbol} ${item.date ?? "날짜 미확인"} 선택`} checked={!!selected[item.id]} disabled={disabled} onChange={e => toggle(item, e.target.checked)} /></td>
-            <td>{item.symbol}<br /><small>{candleMarketLabel(item.venue)} · {candlePeriodLabel(item.period)}</small></td>
-            <td>{item.date ?? "날짜 미확인"}{item.period === "1m" && item.timestamp !== null ? <small><br />{statusTimestamp(new Date(item.timestamp * 1000).toISOString())}</small> : null}</td>
+            <td>{nameOf(item) || item.symbol}<br /><small>{nameOf(item) ? `${item.symbol} · ` : ""}{candleMarketLabel(item.venue)}({item.venue}) · 세션 {item.session} · {candlePeriodLabel(item.period)}</small></td>
+            <td>{item.date ?? "날짜 미확인"}{item.period === "1m" && item.timestamp !== null ? <small><br />{marketTime(item.timestamp, item.market)}</small> : null}</td>
             <td>{problemText(item)}{item.conflict_count > 0 && <small><br />같은 시각 다른 원문 {item.conflict_count}건 추가</small>}</td>
             {cell("open")}{cell("high")}{cell("low")}{cell("close")}{cell("volume")}
             <td><span className={`ds-badge ${item.status === "detected_unhandled" ? "ds-badge--down" : item.status === "resolved_by_provider" ? "ds-badge--up" : "ds-badge--muted"}`}>{STATUS_LABEL[item.status]}</span><br /><small>{refetchText(item)}</small></td>
@@ -260,11 +343,11 @@ export function ProviderBadRowsPanel() {
       </div>
     </section>}
 
-    {openId && list && <DetailPanel key={openId} item={list.items.find(i => i.id === openId)!} token={token} />}
+    {openId && list && <DetailPanel key={openId} item={list.items.find(i => i.id === openId)!} token={token} name={nameOf(list.items.find(i => i.id === openId)!)} />}
   </div>;
 }
 
-function DetailPanel({ item, token }: { item: PublicItem; token: string }) {
+function DetailPanel({ item, token, name }: { item: PublicItem; token: string; name: string }) {
   const [neighbors, setNeighbors] = useState<Neighbors | null>(null);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [history, setHistory] = useState<HistoryEvent[] | null>(null);
@@ -272,17 +355,19 @@ function DetailPanel({ item, token }: { item: PublicItem; token: string }) {
   const load = useCallback((signal: AbortSignal) => {
     getBadRowNeighbors(item.id, signal).then(setNeighbors).catch(c => { if (!signal.aborted) setNErr(errorText(c)); });
     if (!token) return;
-    getBadRowDetail(item.id, token, signal).then(setDetail).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
+    getBadRowDetail(item.id, token, signal).then(d => { setDetail(d); setDErr(""); }).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
     getBadRowHistory(item.id, token, signal).then(r => setHistory(r.events)).catch(c => { if (!signal.aborted) setDErr(errorText(c)); });
   }, [item.id, token]);
-  useEffect(() => { const ctl = new AbortController(); load(ctl.signal); return () => ctl.abort(); }, [load]);
+  const stamp = `${item.revision}:${item.status}:${item.refetch?.state ?? ""}:${item.refetch?.completed_at ?? ""}`;
+  useEffect(() => { const ctl = new AbortController(); load(ctl.signal); return () => ctl.abort(); }, [load, stamp]);
   const bad = new Set(item.problem_fields);
-  const ts = (t: number) => item.period === "1m" ? statusTimestamp(new Date(t * 1000).toISOString()) : new Date(t * 1000).toISOString().slice(0, 10);
+  const ts = (t: number) => item.period === "1m" ? marketTime(t, item.market) : new Date(t * 1000).toISOString().slice(0, 10);
   const line = (key: string, label: string, c: { ts: number; open: number; high: number; low: number; close: number; volume: number } | null) =>
     <tr key={key}><td>{label}</td><td>{c ? ts(c.ts) : item.date ?? "날짜 미확인"}</td>
       {(["open", "high", "low", "close", "volume"] as const).map(f => <td key={f} style={{ textAlign: "right", fontVariantNumeric: "tabular-nums", ...(!c && bad.has(f) ? problemStyle : {}) }}>{c ? c[f].toLocaleString("ko-KR") : `${fmt(item.parsed_ohlcv[f])}${bad.has(f) ? " ⚠" : ""}`}</td>)}</tr>;
   return <section className="ds-card" style={{ padding: 16, marginTop: 16 }} aria-label="상세">
-    <h2>{item.symbol} · {item.date ?? "날짜 미확인"} 상세</h2>
+    <h2>{name ? `${name} (${item.symbol})` : item.symbol} · {item.date ?? "날짜 미확인"} 상세</h2>
+    <p><small>{candleMarketLabel(item.venue)}({item.venue}) · 세션 {item.session} · {candlePeriodLabel(item.period)}{item.period === "1m" && item.timestamp !== null ? ` · ${marketTime(item.timestamp, item.market)}` : ""}</small></p>
     <p>{problemText(item)} — {impactText(item)}. {item.status === "detected_unhandled" ? "미처리는 백테스트 결과에 경고하며, 예외 처리 후에도 봉을 만들지 않습니다." : ""}</p>
     {item.correction && <p>정상값 저장 상태: {{ wal_pending: "저장 완료 · 정산 대기", finality_pending: "정산 완료 · 확정 대기", eligible_settled: "정산·확정 완료" }[item.correction.state]}</p>}
     <h3>앞뒤 3봉 비교 <small className="ds-muted">(참고용 · 보정 값으로 쓰지 않음)</small></h3>

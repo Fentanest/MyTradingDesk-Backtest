@@ -7,7 +7,7 @@ import { issueOperatorChallenge } from "./system-status";
 
 export type BadRowStatus = "detected_unhandled" | "approved_excluded" | "resolved_by_provider";
 export type ParsedOhlcv = { open: number | null; high: number | null; low: number | null; close: number | null; volume: number | null };
-export type RefetchResult = { outcome: string; reason: string | null; result_ref: unknown; response_sha256: string | null; provider_document_id: string | null };
+export type RefetchResult = { outcome: "still_invalid" | "normal_stored_wal_pending" | "normal_stored_finality_pending" | "resolved_by_provider" | "row_absent" | "range_not_reached" | "provider_retention_expired" | "blocked" | "failed"; reason: string | null; result_ref: unknown; response_sha256: string | null; provider_document_id: string | null };
 export type Refetch = {
   observation_revision: number; request_id: string; state: "queued" | "running" | "completed" | "failed" | "deferred" | "unconfirmed";
   queued_at: string; started_at: string | null; last_attempt_at: string | null; completed_at: string | null; next_retry_at: string | null; result: RefetchResult | null;
@@ -45,18 +45,59 @@ export type BadRowAction = "approve" | "revoke" | "refetch";
 
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const STATUSES = ["detected_unhandled", "approved_excluded", "resolved_by_provider"];
-const validItem = (v: unknown) => object(v) && typeof v.id === "string" && typeof v.revision === "number" && typeof v.observation_revision === "number"
-  && (v.market === "kr" || v.market === "us") && typeof v.symbol === "string" && typeof v.period === "string" && typeof v.status === "string" && STATUSES.includes(v.status)
-  && Array.isArray(v.violation_kinds) && Array.isArray(v.problem_fields) && object(v.parsed_ohlcv) && typeof v.raw_row_sha256 === "string";
+const REFETCH_STATES = ["queued", "running", "completed", "failed", "deferred", "unconfirmed"];
+const OUTCOMES = ["still_invalid", "normal_stored_wal_pending", "normal_stored_finality_pending", "resolved_by_provider", "row_absent", "range_not_reached", "provider_retention_expired", "blocked", "failed"];
+const REASONS = ["window_closed", "target_removed", "date_unknown", "pending_settlement", "price_basis_conflict", "storage_unavailable", "provider_unavailable", "credential_rejected", "budget_exhausted", "provider_no_data", "unexplained_response"];
+const WORKERS = ["not_connected", "running", "idle", "stopped", "unknown"];
+const CORRECTIONS = ["wal_pending", "finality_pending", "eligible_settled"];
+const FINALITY = ["pending", "confirmed", "not_required"];
+const str = (v: unknown) => typeof v === "string" && v !== "";
+const nstr = (v: unknown) => v === null || typeof v === "string";
+const num = (v: unknown) => typeof v === "number" && Number.isFinite(v);
+const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+const nnum = (v: unknown) => v === null || num(v);
+const oneOf = (v: unknown, values: string[]) => typeof v === "string" && values.includes(v);
+const validRefetch = (v: unknown) => v === null || (object(v) && count(v.observation_revision) && str(v.request_id) && oneOf(v.state, REFETCH_STATES) && str(v.queued_at)
+  && ["started_at", "last_attempt_at", "completed_at", "next_retry_at"].every(k => nstr(v[k]))
+  && (v.result === null || (object(v.result) && oneOf(v.result.outcome, OUTCOMES) && (v.result.reason === null || oneOf(v.result.reason, REASONS)))));
+const validCorrection = (v: unknown) => v === null || (object(v) && oneOf(v.state, CORRECTIONS) && oneOf(v.finality, FINALITY) && str(v.stored_at) && nstr(v.settled_at));
+const validItem = (v: unknown) => object(v) && str(v.id) && count(v.revision) && count(v.observation_revision)
+  && (v.market === "kr" || v.market === "us") && ["venue", "session", "symbol", "period", "provider", "tr_id", "price_basis", "raw_row_sha256", "first_detected_at", "last_seen_at"].every(k => str(v[k]))
+  && nstr(v.date) && nnum(v.timestamp) && nstr(v.bucket) && oneOf(v.status, STATUSES)
+  && Array.isArray(v.violation_kinds) && v.violation_kinds.every(str) && Array.isArray(v.problem_fields) && v.problem_fields.every(str)
+  && object(v.parsed_ohlcv) && ["open", "high", "low", "close", "volume"].every(k => k in (v.parsed_ohlcv as object) && nnum((v.parsed_ohlcv as Record<string, unknown>)[k]))
+  && Array.isArray(v.current_raw_row_sha256s) && count(v.conflict_count) && nstr(v.last_checked_at) && nstr(v.next_check_at)
+  && (v.canonical_present === null || typeof v.canonical_present === "boolean") && typeof v.refetch_is_current === "boolean"
+  && validRefetch(v.refetch) && validCorrection(v.correction) && (v.resolution === null || (object(v.resolution) && str(v.resolution.resolved_at)));
 
-/** An old/foreign response is an error, not an empty list. */
+/** Missing/unknown required fields are an explicit error, never an empty list or false/0. */
 function decodeList(raw: unknown): ListPage {
-  if (!object(raw) || raw.schema_version !== 2 || !Array.isArray(raw.items) || typeof raw.total !== "number" || !raw.items.every(validItem)) throw new Error("provider-bad-rows: unsupported list response");
+  if (!object(raw) || raw.schema_version !== 2 || !Array.isArray(raw.items) || !["revision", "approval_revision", "total", "page", "page_size"].every(k => count(raw[k])) || !raw.items.every(validItem)) throw new Error("provider-bad-rows: unsupported list response");
   return raw as unknown as ListPage;
 }
 function decodeSummary(raw: unknown): Summary {
-  if (!object(raw) || raw.schema_version !== 2 || typeof raw.unhandled_count !== "number" || !object(raw.refetch)) throw new Error("provider-bad-rows: unsupported summary response");
+  const r = object(raw) ? raw.refetch : null;
+  if (!object(raw) || raw.schema_version !== 2 || !str(raw.checked_at)
+    || !["revision", "approval_revision", "unhandled_count", "approved_excluded_count", "resolved_count", "old_unhandled_count", "unhandled_gap_count", "approved_excluded_gap_count", "unknown_gap_count"].every(k => count(raw[k]))
+    || !object(r) || typeof r.connected !== "boolean" || typeof r.worker_active !== "boolean" || !oneOf(r.worker_status, WORKERS)
+    || !["last_tick_at", "last_attempt_at", "last_completed_at", "last_failure_at"].every(k => nstr(r[k])) || !(r.last_failure === null || oneOf(r.last_failure, REASONS))
+    || !["due_count", "queued_count", "running_count", "delayed_count", "failure_count"].every(k => count(r[k]))) throw new Error("provider-bad-rows: unsupported summary response");
   return raw as unknown as Summary;
+}
+function decodeDetail(raw: unknown): Detail {
+  const obs = (o: unknown) => object(o) && str(o.raw_row_sha256) && str(o.response_sha256) && "raw_row" in o && (o.row_index === null || count(o.row_index)) && object(o.source_evidence) && count(o.source_evidence.page_index);
+  if (!object(raw) || !validItem(raw.item) || !obs(raw.observation) || !Array.isArray(raw.conflicting_observations) || !raw.conflicting_observations.every(obs)
+    || !(raw.decision === null || (object(raw.decision) && str(raw.decision.reason) && str(raw.decision.at)))) throw new Error("provider-bad-rows: unsupported detail response");
+  return raw as unknown as Detail;
+}
+function decodeHistory(raw: unknown): { id: string; events: HistoryEvent[] } {
+  if (!object(raw) || !Array.isArray(raw.events) || !raw.events.every(e => object(e) && count(e.sequence) && str(e.kind) && str(e.at) && nstr(e.reason))) throw new Error("provider-bad-rows: unsupported history response");
+  return raw as unknown as { id: string; events: HistoryEvent[] };
+}
+function decodeNeighbors(raw: unknown): Neighbors {
+  const n = (v: unknown) => object(v) && object(v.candle) && ["ts", "open", "high", "low", "close", "volume"].every(k => num((v.candle as Record<string, unknown>)[k]));
+  if (!object(raw) || !Array.isArray(raw.before) || !Array.isArray(raw.after) || !raw.before.every(n) || !raw.after.every(n)) throw new Error("provider-bad-rows: unsupported neighbors response");
+  return raw as unknown as Neighbors;
 }
 
 const root = "/api/candles/provider-bad-rows";
@@ -70,9 +111,11 @@ const withQuery = (path: string, filters: Filters) => `${path}?${badRowQuery(fil
 
 export const getBadRows = async (filters: Filters, signal?: AbortSignal) => decodeList(await apiGet<unknown>(withQuery(root, filters), { signal }));
 export const getBadRowSummary = async (filters: Filters, signal?: AbortSignal) => decodeSummary(await apiGet<unknown>(withQuery(`${root}/summary`, { ...filters, page: undefined }), { signal }));
-export const getBadRowNeighbors = (id: string, signal?: AbortSignal) => apiGet<Neighbors>(`${root}/${id}/neighbors`, { signal });
-export const getBadRowDetail = (id: string, token: string, signal?: AbortSignal) => apiGet<Detail>(`${root}/${id}`, { ...auth(token), signal });
-export const getBadRowHistory = (id: string, token: string, signal?: AbortSignal) => apiGet<{ id: string; events: HistoryEvent[] }>(`${root}/${id}/history`, { ...auth(token), signal });
+export const getBadRowNeighbors = async (id: string, signal?: AbortSignal) => decodeNeighbors(await apiGet<unknown>(`${root}/${id}/neighbors`, { signal }));
+export const getBadRowDetail = async (id: string, token: string, signal?: AbortSignal) => decodeDetail(await apiGet<unknown>(`${root}/${id}`, { ...auth(token), signal }));
+export const getBadRowHistory = async (id: string, token: string, signal?: AbortSignal) => decodeHistory(await apiGet<unknown>(`${root}/${id}/history`, { ...auth(token), signal }));
+/** Active-request status path (fixed API). Unit 2 defines the body; the UI only uses it as a "changed, reload the list" signal. 501 = not connected. */
+export const getRefetchStatus = (requestId: string, token: string, signal?: AbortSignal) => apiGet<unknown>(`/api/system/ops/provider-bad-rows/refetch/${encodeURIComponent(requestId)}`, { ...auth(token), signal });
 
 /** Nav badge: undefined means "unknown" (never rendered as zero). */
 export async function getUnhandledCount(signal?: AbortSignal): Promise<number | undefined> {
