@@ -1968,6 +1968,11 @@ pub async fn stage_page_and_commit(
     let staged = if equity_period
     {
         let timeframe = crate::candle_expectations::Timeframe::parse(&key.timeframe)?;
+        let labels_path = Path::new(data_root).join("candle-ingestion/staging")
+            .join(format!("{request_id}.labels.json"));
+        let original_labels = if labels_path.try_exists()? {
+            Some(crate::provider_bad_rows::ingestion::selected_labels(data_root,request_id,&key.timeframe)?)
+        } else { None };
         let mut seen = std::collections::BTreeSet::new();
         let mut selected = Vec::with_capacity(staged.len());
         for row in staged.into_iter().rev() {
@@ -1976,7 +1981,10 @@ pub async fn stage_page_and_commit(
             {
                 let date = chrono::DateTime::from_timestamp(row.candle.ts, 0)
                     .context("invalid staged period label")?.date_naive();
-                if !seen.insert(timeframe.label(date)) { continue; }
+                let bucket = timeframe.label(date);
+                if original_labels.as_ref().and_then(|m|m.get(&bucket))
+                    .is_some_and(|(ts,bad)|*bad || *ts != row.candle.ts) { continue; }
+                if !seen.insert(bucket) { continue; }
             }
             selected.push(row);
         }

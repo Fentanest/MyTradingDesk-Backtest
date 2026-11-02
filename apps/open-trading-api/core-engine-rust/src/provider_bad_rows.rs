@@ -13,6 +13,7 @@ use std::{
 
 mod contracts;
 mod http;
+pub(crate) mod ingestion;
 pub(crate) use contracts::*;
 pub(crate) use http::routes;
 #[cfg(test)]
