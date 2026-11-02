@@ -9,6 +9,7 @@ import {
   type BadRowAction, type Detail, type Filters, type HistoryEvent, type ListPage, type Neighbors, type PublicItem, type Summary,
 } from "@/lib/api/provider-bad-rows";
 import { formatOperatorError } from "@/lib/api/system-status";
+import { filtersFromSearch, keepSelection, refreshList, resolveOpen, symbolQueryFor } from "@/lib/api/provider-bad-rows-view";
 import { statusTimestamp } from "@/lib/display";
 
 const STATUS_LABEL: Record<string, string> = { detected_unhandled: "미처리", approved_excluded: "제외 확정", resolved_by_provider: "정정 저장 완료" };
@@ -29,7 +30,7 @@ const marketTime = (ts: number, market: "kr" | "us") => {
   return `${text} ${market === "us" ? "ET(미국 동부)" : "KST"} · 라벨 ${ts}`;
 };
 const VENUES: Record<string, string[]> = { kr: ["krx", "nxt", "unified"], us: ["us"] };
-const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: ["regular", "premarket", "aftermarket"] };
+const SESSIONS: Record<string, string[]> = { kr: ["J", "NX", "UN"], us: ["regular", "premarket", "after"] };
 const kindText = (k: string) => KIND_LABEL[k] ?? "기타 오류";
 const row = { display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" } as const;
 const problemStyle = { background: "var(--ds-negative-soft, rgba(220,38,38,.15))", fontWeight: 700 } as const;
@@ -71,14 +72,6 @@ function errorText(cause: unknown): string {
   return formatOperatorError(cause);
 }
 
-function initialFilters(): Filters {
-  const q = typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
-  const market = q.get("market") === "us" ? "us" : "kr";
-  const f: Filters = { market, status: q.get("status") ?? "detected_unhandled" };
-  for (const key of ["venue", "session", "symbol", "period", "violation_kind", "date_from", "date_to"] as const) { const v = q.get(key); if (v) f[key] = v; }
-  return f;
-}
-
 export function ProviderBadRowsPanel() {
   const [token, setToken] = useState("");
   const [filters, setFilters] = useState<Filters>({ market: "kr", status: "detected_unhandled" });
@@ -97,8 +90,7 @@ export function ProviderBadRowsPanel() {
   const [revision, setRevision] = useState(0);
   const [ready, setReady] = useState(false);
   const lock = useRef(false);
-  const filtersRef = useRef(filters);
-  filtersRef.current = filters;
+  const draftSeq = useRef(0);
   const names = useRef(new Map<string, string>());
   const [nameStamp, setNameStamp] = useState(0);
   const [symbolQuery, setSymbolQuery] = useState("");
@@ -106,7 +98,7 @@ export function ProviderBadRowsPanel() {
   const [tick, setTick] = useState(0);
   const pending = useRef<{ key: string; sig: string } | null>(null);
 
-  useEffect(() => { const f = initialFilters(); setFilters(f); setDraft(f); setReady(true); }, []);
+  useEffect(() => { const f = filtersFromSearch(window.location.search); setFilters(f); setDraft(f); setSymbolQuery(symbolQueryFor(f)); setReady(true); }, []);
 
   useEffect(() => {
     if (!ready) return;
@@ -131,38 +123,37 @@ export function ProviderBadRowsPanel() {
     return () => { active = false; clearTimeout(timer); ctl.abort(); };
   }, [filters.market, revision, ready]);
 
-  // Silent refresh: keeps the table; selections whose revision/raw changed are dropped, never silently rebound.
+  // Silent refresh bound to the current filters/market: a filter or market change (or unmount)
+  // aborts it and a late response is dropped. Selections whose revision/raw/status changed are
+  // dropped, never silently rebound.
+  const handledTick = useRef(0);
   useEffect(() => {
-    if (!ready || tick === 0) return;
+    if (!ready || tick === 0 || handledTick.current === tick) return;
+    handledTick.current = tick;
     const ctl = new AbortController();
-    getBadRows(filtersRef.current, ctl.signal).then(next => {
+    refreshList(filters, ctl.signal, next => {
       setList(next); setError("");
-      setSelected(prev => {
-        const kept: Record<string, PublicItem> = {};
-        for (const [id, old] of Object.entries(prev)) { const cur = next.items.find(i => i.id === id); if (cur && cur.revision === old.revision && cur.raw_row_sha256 === old.raw_row_sha256 && cur.status === old.status) kept[id] = cur; }
-        if (Object.keys(kept).length !== Object.keys(prev).length) setConfirm(null);
-        return kept;
-      });
+      setSelected(prev => { const { kept, dropped } = keepSelection(prev, next.items); if (dropped) setConfirm(null); return kept; });
     }).catch(c => { if (!ctl.signal.aborted) setError(errorText(c)); });
     return () => ctl.abort();
-  }, [tick, ready]);
+  }, [tick, ready, filters, revision]);
 
   const activeRequests = Array.from(new Set((list?.items ?? []).flatMap(i => i.refetch && (i.refetch.state === "queued" || i.refetch.state === "running") ? [i.refetch.request_id] : [])));
   const activeKey = activeRequests.join(",");
   useEffect(() => {
     if (!ready) return;
-    let active = true; let timer: ReturnType<typeof setTimeout>;
+    let active = true; let timer: ReturnType<typeof setTimeout>; const ctl = new AbortController();
     const ids = activeKey ? activeKey.split(",") : [];
     const loop = () => { timer = setTimeout(async () => {
       if (document.visibilityState === "visible") {
         // Status path is only a change signal; the list stays the displayed truth. 501 = not connected.
-        if (token) await Promise.allSettled(ids.slice(0, 20).map(id => getRefetchStatus(id, token)));
-        if (active) setTick(v => v + 1);
+        if (token) await Promise.allSettled(ids.slice(0, 20).map(id => getRefetchStatus(id, token, ctl.signal)));
+        if (active && !ctl.signal.aborted) setTick(v => v + 1);
       }
       if (active) loop();
     }, ids.length ? 5000 : 60000); };
     loop();
-    return () => { active = false; clearTimeout(timer); };
+    return () => { active = false; clearTimeout(timer); ctl.abort(); };
   }, [ready, activeKey, token]);
 
   // Names come from the existing symbol catalog; a miss shows the code only.
@@ -213,17 +204,19 @@ export function ProviderBadRowsPanel() {
 
   async function applyDraft() {
     const text = symbolQuery.trim(); setCandidates([]);
+    const seq = ++draftSeq.current; const market = draft.market;
     if (!text) { setFilters({ ...draft, symbol: undefined, page: 1 }); return; }
     try {
-      const found = await searchTargetSymbols(draft.market, text);
+      const found = await searchTargetSymbols(market, text);
+      if (seq !== draftSeq.current) return; // market/filters changed while searching
       const exact = found.find(x => x.code.toUpperCase() === text.toUpperCase());
       if (exact || found.length === 1) { const code = (exact ?? found[0]).code; setSymbolQuery(code); setFilters({ ...draft, symbol: code, page: 1 }); }
       else if (found.length > 1) setCandidates(found.slice(0, 10));
       else if (/^[A-Za-z0-9.-]+$/.test(text)) setFilters({ ...draft, symbol: text.toUpperCase(), page: 1 });
       else setError("종목을 찾을 수 없습니다. 종목명이나 코드를 확인해 주세요.");
-    } catch (c) { setError(errorText(c)); }
+    } catch (c) { if (seq === draftSeq.current) setError(errorText(c)); }
   }
-  const setMarket = (market: "kr" | "us") => { const next = { market, status: draft.status }; setSymbolQuery(""); setCandidates([]); setDraft(next); setFilters(next); };
+  const setMarket = (market: "kr" | "us") => { draftSeq.current++; const next = { market, status: draft.status }; setSymbolQuery(""); setCandidates([]); setDraft(next); setFilters(next); };
   const pages = list ? Math.max(1, Math.ceil(list.total / list.page_size)) : 1;
   const stale = summary && Date.now() - Date.parse(summary.checked_at) > 10 * 60 * 1000;
   const r = summary?.refetch;
@@ -343,7 +336,12 @@ export function ProviderBadRowsPanel() {
       </div>
     </section>}
 
-    {openId && list && <DetailPanel key={openId} item={list.items.find(i => i.id === openId)!} token={token} name={nameOf(list.items.find(i => i.id === openId)!)} />}
+    {openId && list && (() => {
+      const open = resolveOpen(list, openId);
+      return open
+        ? <DetailPanel key={openId} item={open} token={token} name={nameOf(open)} />
+        : <p role="status">열어 둔 항목이 현재 목록에 없습니다(상태가 바뀌었거나 다른 쪽으로 이동). <button className="ds-btn ds-btn--sm" onClick={() => setOpenId(null)}>닫기</button></p>;
+    })()}
   </div>;
 }
 

@@ -2,7 +2,7 @@ import { expect, test } from "../support/n13-offline";
 const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:18080";
 const json = (body: unknown, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
 const h = (c: string) => c.repeat(64);
-const refetch = (state: string, outcome: string | null) => ({ observation_revision: 1, request_id: "req-1", state, queued_at: "2026-10-20T00:00:00Z", started_at: state === "queued" ? null : "2026-10-20T00:00:01Z", last_attempt_at: null, completed_at: outcome ? "2026-10-20T00:00:09Z" : null, next_retry_at: null, result: outcome ? { outcome, reason: null, result_ref: null, response_sha256: null, provider_document_id: null } : null });
+const refetch = (state: string, outcome: string | null) => ({ observation_revision: 1, request_id: "req-1", state, queued_at: "2026-10-20T00:00:00Z", started_at: state === "queued" ? null : "2026-10-20T00:00:01Z", last_attempt_at: state === "queued" ? null : "2026-10-20T00:00:01Z", completed_at: outcome ? "2026-10-20T00:00:09Z" : null, next_retry_at: null, result: outcome ? { outcome, reason: null, result_ref: null, response_sha256: null, provider_document_id: null } : null });
 const item = (n: string, status: string, market = "kr", rf: unknown = null) => ({
   id: h(n), revision: 1, observation_revision: 1, market, venue: market === "us" ? "us" : "krx", session: market === "us" ? "regular" : "J", symbol: market === "us" ? "AAPL" : `00${n}930`, period: market === "us" ? "1m" : "D", provider: "p", tr_id: "x", price_basis: "raw",
   date: "2026-10-20", timestamp: market === "us" ? 1760967000 : 1, bucket: "b", status, violation_kinds: ["ohlc_outside_range"], problem_fields: ["high"],
@@ -32,14 +32,19 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
     if (fail) return route.fulfill(json({ error: { code: "badrow_state_unavailable" } }, 503));
     if (url.searchParams.get("market") === "us") return route.fulfill(json({ schema_version: 2, revision: 1, approval_revision: 1, total: 1, page: 1, page_size: 50, items: [item("3", "detected_unhandled", "us")] }));
     let rf = null;
-    if (refetching) { phase += 1; rf = phase < 2 ? refetch("queued", null) : phase < 3 ? refetch("running", null) : refetch("completed", "row_absent"); }
-    route.fulfill(json({ schema_version: 2, revision: 1, approval_revision: 1, total: 2, page: 1, page_size: 50, items: [item("1", status, "kr", rf), item("2", status, "kr", rf)] }));
+    if (refetching) { phase += 1; rf = phase < 2 ? refetch("queued", null) : phase < 3 ? refetch("running", null) : refetch("unconfirmed", "row_absent"); }
+    const wanted = url.searchParams.get("status");
+    const items = [item("1", status, "kr", rf), item("2", status, "kr", rf)].filter(i => !wanted || i.status === wanted);
+    route.fulfill(json({ schema_version: 2, revision: 1, approval_revision: 1, total: items.length, page: 1, page_size: 50, items }));
   });
 
   await page.goto(`${gateway}/backtest/provider-bad-rows`);
   await page.getByLabel("공급자 오류 운영자 토큰").fill("offline-operator");
   await expect(page.getByText("고가 144 < 시가 1364/종가 1365").first()).toBeVisible();
   await expect(page.getByText("테스트전자").first()).toBeVisible();
+  // detail open, then the item leaves the filtered list (server-side change) -> no crash, notice shown
+  await page.getByRole("button", { name: "열기" }).first().click();
+  await expect(page.getByText("앞뒤 3봉 비교")).toBeVisible();
   // approve then revoke
   await page.getByLabel(/001930.*선택/).check(); await page.getByLabel(/002930.*선택/).check();
   await page.getByLabel("처리 사유").fill("공급자 원문 오류");
@@ -48,6 +53,9 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
   await page.getByRole("button", { name: "확인하고 실행" }).click();
   await expect(page.getByText("2건 예외 처리 완료")).toBeVisible();
   expect(posts.find(p => p.action === "approve")!.body.items).toHaveLength(2);
+  // approved items no longer match the default 미처리 filter: the open detail must close gracefully
+  await expect(page.getByText("열어 둔 항목이 현재 목록에 없습니다", { exact: false })).toBeVisible({ timeout: 15000 });
+  await page.getByRole("button", { name: "닫기" }).click();
   await page.getByLabel("처리 상태").selectOption("approved_excluded");
   await page.getByRole("button", { name: "조회", exact: true }).click();
   await page.getByLabel(/001930.*선택/).check();
@@ -76,4 +84,11 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
   fail = true;
   await page.getByRole("button", { name: "새로고침", exact: true }).click();
   await expect(page.getByRole("alert").filter({ hasText: "빈 목록이 아닙니다" })).toBeVisible();
+
+  // result link keeps the symbol scope when filters are re-applied
+  fail = false;
+  await page.goto(`${gateway}/backtest/provider-bad-rows?market=us&symbol=AAPL&session=regular`);
+  await expect(page.getByLabel("종목 (이름·코드)")).toHaveValue("AAPL");
+  await page.getByRole("button", { name: "조회", exact: true }).click();
+  await expect.poll(() => queries.at(-1) ?? "").toContain("symbol=AAPL");
 });
