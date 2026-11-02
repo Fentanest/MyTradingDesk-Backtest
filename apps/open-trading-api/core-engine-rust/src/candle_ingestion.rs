@@ -1918,6 +1918,28 @@ pub async fn stage_page_and_commit(
         // progress cannot precede the canonical rename in the final page WAL.
         return Ok(crate::candle_csv::read(&path)?.len());
     }
+    // U30: select the latest supplied label across ALL pages before the WAL
+    // compares incoming observations with protected canonical buckets. Keep the
+    // selected Row/proof intact; raw evidence for both labels remains retained.
+    let staged = if key.asset == "equity_kr" && key.market == "krx"
+        && matches!(key.timeframe.as_str(), "W" | "M") && source.starts_with("kis:")
+    {
+        let timeframe = crate::candle_expectations::Timeframe::parse(&key.timeframe)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut selected = Vec::with_capacity(staged.len());
+        for row in staged.into_iter().rev() {
+            if row.source == "kis"
+                && crate::candle_wal::krx_finality::archived(&key.timeframe, row.candle.ts)?
+            {
+                let date = chrono::DateTime::from_timestamp(row.candle.ts, 0)
+                    .context("invalid staged period label")?.date_naive();
+                if !seen.insert(timeframe.label(date)) { continue; }
+            }
+            selected.push(row);
+        }
+        selected.reverse();
+        selected
+    } else { staged };
     let lock = crate::backfill_util::file_lock(&path);
     let _canonical_guard = lock.lock().await;
     let committed = crate::candle_wal::merge_runtime(
@@ -8115,6 +8137,42 @@ mod tests {
             .unwrap()
             .exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn u30_terminal_staging_selects_latest_supplied_row_across_pages() {
+        let (root, _service) = service("u30-staged-labels");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let key = IngestionKey { asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into() };
+        let path = store_path(root.to_str().unwrap(), &key, "005930").unwrap();
+        let mut raw_paths = Vec::new();
+        for (label, price, complete) in [("20030102", 120., false), ("20021230", 100., true)] {
+            let ts = NaiveDate::parse_from_str(label, "%Y%m%d").unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+            let raw = json!({"output2":[{"stck_bsop_date":label,"stck_oprc":price.to_string(),
+                "stck_hgpr":(price+1.).to_string(),"stck_lwpr":(price-1.).to_string(),
+                "stck_clpr":price.to_string(),"acml_vol":"9"}]}).to_string();
+            let hash = crate::candle_csv::sha(raw.as_bytes());
+            raw_paths.push(root.join("candle-ingestion/provider-raw").join(format!("{hash}.json")));
+            let count = crate::candle_provenance::scope(async {
+                crate::candle_provenance::capture(ProviderProof {
+                    provider:"kis".into(),endpoint_tr:"FHKST03010100".into(),raw_response:raw,
+                    response_hash:hash,response_at:"2026-10-16T00:00:00Z".into(),..Default::default()
+                });
+                stage_page_and_commit(root.to_str().unwrap(), "u30-late-label", &key, "005930", "kis:primary",
+                    &[Candle::new(ts, price, price+1., price-1., price, 9.)], complete).await
+            }).await.unwrap();
+            assert_eq!(count, usize::from(complete));
+            if !complete { assert!(!path.exists()); }
+        }
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].candle.ts, integrity_date_timestamp("20030102").unwrap());
+        assert_eq!(rows[0].candle.close, 120.);
+        assert_eq!(rows[0].candle.volume, 9.);
+        crate::candle_provenance::verify(root.to_str().unwrap(),
+            &crate::candle_wal::coordinate(root.to_str().unwrap(), &path).unwrap(), &rows).unwrap();
+        assert!(raw_paths.iter().all(|p| p.is_file()), "both supplied labels retain their raw proof");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

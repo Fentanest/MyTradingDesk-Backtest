@@ -1543,3 +1543,192 @@ async fn u28d_first_partial_kis_save_keeps_entire_floor_until_range_finished() {
     std::fs::remove_dir_all(path.with_file_name(format!("{}-kis-reimport", path.file_name().unwrap().to_str().unwrap()))).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guard() {
+    use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
+    let root = temp_data_root("u30-archived-depth");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["005930"]);
+    use_real_writer_ledger(&root);
+    // Frozen date distribution from the 42 retained response hashes (10/16).
+    // Prices/volumes below are SYNTHETIC, not a validation of live weekly prices.
+    let shifted = concat!(
+        "19850104 19850528 19860104 19860311 19860506 19880524 19880607 19880816 19880927 19881004 ",
+        "19890104 19890208 19890718 19891004 19891010 19891226 19900103 19901005 19910103 19910924 ",
+        "19920103 19920206 19930302 19930406 19940607 19940816 19940922 19941004 19950103 19950202 ",
+        "19950502 19950718 19951226 19960103 19960221 19970103 19970506 19970918 19980103 19981007 ",
+        "19990218 19990302 19990406 20000104 20000502 20000718 20000914 20001226 20010102 20011004 ",
+        "20020102 20020214 20020702 20030506 20040302 20040406 20040930 20050607 20050816 20050920 ",
+        "20051004 20060131 20060502 20060718 20061226 20070102 20070220 20070927 20080102 20080506 ",
+        "20080513 20080916 20090128 20100216 20100302 20110607 20110816 20110914 20111004 20120125 ",
+        "20120529 20121002 20130102 20130212 20140507 20140911 20150526 20150930 20160211 20160607 ",
+        "20160816 20161004 20170131 20170502 20171010 20171226 20180102 20180508 20180927 20190102 ",
+        "20190207 20190507 20200128 20200818 20210302 20210817 20210923 20211005 20211012 20220203 ",
+        "20220607 20220816 20220913 20221004 20221011 20230125 20230502 20230530 20231004 20231010 ",
+        "20231226 20240102 20240213 20240507 20240919 20250131 20250304 20250507 20251010 20260219 ",
+        "20260303 20260526 20260818 20261006 ",
+    );
+    let shifted: BTreeMap<_, _> = shifted.split_whitespace().map(|label| {
+        let date = NaiveDate::parse_from_str(label, "%Y%m%d").unwrap();
+        (crate::candle_ingestion_fetch::index_bucket_start("W", date), label.to_string())
+    }).collect();
+    let mut date = NaiveDate::from_ymd_opt(1984, 12, 31).unwrap();
+    let last = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
+    let mut dates = Vec::new();
+    while date <= last {
+        if !["1986-12-29", "1987-12-28", "2017-10-02"].contains(&date.to_string().as_str()) {
+            dates.push(shifted.get(&date).cloned().unwrap_or_else(|| date.format("%Y%m%d").to_string()));
+        }
+        date += Duration::days(7);
+    }
+    dates.extend(["20030102", "20040102", "20090102"].map(str::to_string));
+    dates.sort();
+    assert_eq!(dates.len(), 2180);
+    let expected: BTreeMap<_, _> = dates.iter().map(|d| {
+        let date = NaiveDate::parse_from_str(d, "%Y%m%d").unwrap();
+        (crate::candle_ingestion_fetch::index_bucket_start("W", date), d.clone())
+    }).collect();
+    assert_eq!(expected.len(), 2177);
+    // The original backup's 2,176 buckets are these except the last supplied week.
+    let original: BTreeSet<_> = expected.keys().copied().filter(|d| *d != last).collect();
+    assert_eq!(original.len(), 2176);
+    let entries: Vec<_> = crate::candle_expectations::tests::period_calendar("20260914", "20261012")
+        .0.into_values().collect();
+    std::fs::write(Path::new(&root).join("shared/market-calendar/market-ledger.json"),
+        serde_json::to_vec(&serde_json::json!({"schema_version":2,"generated_at":"2026-11-02T00:00:00Z","entries":entries})).unwrap()).unwrap();
+    let supplied = dates.clone();
+    let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol",
+        axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+            let dates = supplied.clone();
+            async move {
+                let rows: Vec<_> = dates.iter().rev().filter(|d| **d >= q["from"] && **d <= q["to"])
+                    .map(|d| {
+                        let price = 100 + d.parse::<u32>().unwrap() % 23;
+                        serde_json::json!({"stck_bsop_date":d,"stck_oprc":price.to_string(),
+                            "stck_hgpr":(price+1).to_string(),"stck_lwpr":(price-1).to_string(),
+                            "stck_clpr":price.to_string(),"acml_vol":d.parse::<u32>().unwrap().to_string()})
+                    }).collect();
+                let raw = serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
+                axum::Json(serde_json::json!({"raw_response":raw,
+                    "response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":q}))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = fixture_engine_with_gateway(&root, None, &url);
+    let mut request = IngestionRequest {
+        request_id:"u30-depth".into(),
+        key:IngestionKey { asset:"equity_kr".into(),market:"krx".into(),symbol:"005930".into(),timeframe:"W".into() },
+        source:"kis:primary".into(),request_source:"user_registration".into(),seed_depth_days:30,
+        required_start_ts:Some(candle("1984-12-31").ts),required_end_ts:Some(candle("2026-10-05").ts),
+        resolver:None,state:RequestState::Running,attempt:0,progress_percent:0,checkpoint:Checkpoint::default(),
+        error:None,restarted_from:None,created_at:Utc::now().to_rfc3339(),updated_at:Utc::now().to_rfc3339(),
+    };
+    let mut raw_dates = BTreeSet::new();
+    let mut proofs = Vec::new();
+    loop {
+        request.attempt += 1;
+        let result = super::super::kis_pages::fetch_queue(&state, &request).await.unwrap();
+        let (rows, proof, complete, cursor) = match result {
+            FetchOutcome::Complete { rows, proof, .. } => (rows, proof, true, String::new()),
+            FetchOutcome::Partial { rows, proof, resume_cursor, .. } => (rows, proof, false, resume_cursor),
+            _ => panic!("expected supplied page"),
+        };
+        let raw: Value = serde_json::from_str(&proof.raw_response).unwrap();
+        raw_dates.extend(raw["output2"].as_array().unwrap().iter().map(|r| r["stck_bsop_date"].as_str().unwrap().to_string()));
+        proofs.push(proof.clone());
+        let count = crate::candle_provenance::scope(async {
+            crate::candle_provenance::capture(proof);
+            crate::candle_ingestion::stage_page_and_commit(&root, &request.request_id,
+                &request.key, "005930", "kis:primary", &rows.rows, complete).await
+        }).await.unwrap();
+        if complete { assert_eq!(count, 2177); break; }
+        assert_eq!(count, 0, "partial pages must not publish a partial canonical history");
+        request.checkpoint.cursor = cursor;
+        assert!(request.attempt < 100);
+    }
+    assert_eq!(raw_dates, dates.into_iter().collect());
+    assert_eq!(request.attempt, 42);
+    let path = csv_path(&root, "krx", "W", "005930");
+    let rows = crate::candle_csv::read(&path).unwrap();
+    let coordinate = crate::candle_wal::coordinate(&root, &path).unwrap();
+    crate::candle_provenance::verify(&root, &coordinate, &rows).unwrap();
+    let stored = read_candles(&root, "krx", "W", "005930");
+    assert_eq!(stored.len(), 2177);
+    for row in &rows {
+        let date = DateTime::from_timestamp(row.candle.ts, 0).unwrap().date_naive();
+        let bucket = crate::candle_ingestion_fetch::index_bucket_start("W", date);
+        let label = &expected[&bucket];
+        assert_eq!(date.format("%Y%m%d").to_string(), *label);
+        assert_eq!(row.source, "kis");
+        assert_eq!(row.candle.close, f64::from(100 + label.parse::<u32>().unwrap() % 23));
+        assert_eq!(row.candle.volume, f64::from(label.parse::<u32>().unwrap()));
+    }
+    let stored_buckets: BTreeSet<_> = stored.iter().map(|c|
+        crate::candle_ingestion_fetch::index_bucket_start("W", DateTime::from_timestamp(c.ts, 0).unwrap().date_naive())).collect();
+    assert_eq!(stored_buckets, expected.keys().copied().collect());
+    assert!(original.is_subset(&stored_buckets));
+    assert!(stored.iter().any(|c| c.ts == candle("2025-12-29").ts));
+    for proof in &proofs {
+        assert_eq!(std::fs::read_to_string(Path::new(&root).join(&proof.raw_response_ref)).unwrap(), proof.raw_response);
+    }
+    // Re-observing a DIFFERENT price for a protected canonical week still fails.
+    let before = std::fs::read(&path).unwrap();
+    let conflict = kis_gateway(vec!["20030102".into()]).await;
+    let conflict_state = fixture_engine_with_gateway(&root, None, &conflict.url);
+    request.checkpoint = Checkpoint::default();
+    request.required_start_ts = Some(candle("2002-12-30").ts);
+    request.required_end_ts = request.required_start_ts;
+    let result = super::super::kis_pages::fetch_queue(&conflict_state, &request).await.unwrap();
+    let FetchOutcome::Complete { rows, proof, .. } = result else { panic!("expected conflict page") };
+    let error = crate::candle_provenance::scope(async {
+        crate::candle_provenance::capture(proof);
+        crate::candle_ingestion::stage_page_and_commit(&root, "u30-conflict", &request.key,
+            "005930", "kis:primary", &rows.rows, true).await
+    }).await.unwrap_err();
+    assert!(error.to_string().contains("basis_mismatch"), "{error:#}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    server.abort();
+    conflict.server.abort();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+
+#[tokio::test]
+async fn u30_period_exemption_keeps_bucket_end_and_market_boundaries() {
+    use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
+    let root = temp_data_root("u30-boundaries");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["005930"]);
+    // No calendar exists for any requested bucket. Only archived KRX W/M
+    // observations may pass. The 2026 Y path remains completely unchanged.
+    for (market, period, label, exempt) in [
+        ("krx", "W", "20260907", true), ("krx", "W", "20260914", false),
+        ("krx", "M", "20260801", true), ("krx", "M", "20260901", false),
+        ("krx", "Y", "20250101", false), ("krx", "Y", "20260101", false),
+        ("nxt", "W", "20260907", false),
+    ] {
+        let gateway = kis_gateway(vec![label.into()]).await;
+        let state = fixture_engine_with_gateway(&root, None, &gateway.url);
+        let ts = NaiveDate::parse_from_str(label, "%Y%m%d").unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let request = IngestionRequest {
+            request_id:"u30-boundary".into(),
+            key:IngestionKey { asset:"equity_kr".into(),market:market.into(),symbol:"005930".into(),timeframe:period.into() },
+            source:"kis:primary".into(),request_source:"user_registration".into(),seed_depth_days:30,
+            required_start_ts:Some(ts),required_end_ts:Some(ts),resolver:None,state:RequestState::Running,
+            attempt:1,progress_percent:0,checkpoint:Checkpoint::default(),error:None,restarted_from:None,
+            created_at:Utc::now().to_rfc3339(),updated_at:Utc::now().to_rfc3339(),
+        };
+        let result = super::super::kis_pages::fetch_queue(&state, &request).await;
+        if exempt {
+            let FetchOutcome::Complete { rows, .. } = result.unwrap() else { panic!("expected historical bucket") };
+            assert_eq!(rows.rows.len(), 1, "{market}/{period}/{label}");
+        } else {
+            assert!(result.err().unwrap().cause.contains("boundary_wait_calendar"), "{market}/{period}/{label}");
+        }
+        gateway.server.abort();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
