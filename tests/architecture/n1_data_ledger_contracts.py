@@ -89,7 +89,7 @@ M2_GUARDED = {
     },
     "us_candle_store.rs": {
         "merge_write_source": "validate_or_quarantine(",
-        "load_progress": "COMPLETION_LEDGER_IO.lock()",
+        "load_progress_checked": "COMPLETION_LEDGER_IO.lock()",
     },
     "candle_ingestion.rs": {
         "merge_write": "validate_or_quarantine(",
