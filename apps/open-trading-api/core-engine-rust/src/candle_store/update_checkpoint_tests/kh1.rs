@@ -158,6 +158,7 @@ async fn kh1_new_core_old_gateway_rejects_once_without_downgrade() {
 async fn kh1_pending_response_and_merge_before_checkpoint_replay_without_send() {
     let root = temp_data_root("kh1-pending");
     let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
     let (url, seen, handle) = minute_gateway(usize::MAX, false).await;
     let state = fixture_engine_with_gateway(&root, None, &url);
     let task = task("krx:005930:1m");
@@ -453,6 +454,7 @@ async fn kh1_legacy_without_kis_target_is_provider_empty_and_runs_halt_classific
     ] {
         let root = temp_data_root("kh1-halt-legacy");
         let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(&root);
         // A published target can count as stored only after calendar settlement.
         crate::candle_due::fixtures::write_ledgers(&root, &["005930"]);
         use_real_writer_ledger(&root);

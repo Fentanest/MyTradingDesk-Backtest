@@ -153,14 +153,19 @@ fn synthetic_proof(tr: &str) -> ProviderProof {
         request_date_start: "20260101".into(),
         request_date_end: "20261231".into(),
         request_hash: crate::candle_csv::sha(format!("uc3 seed {tr}").as_bytes()),
-        raw_response: "{\"synthetic\":true}".into(),
-        response_hash: crate::candle_csv::sha(b"{\"synthetic\":true}"),
+        raw_response: SYNTHETIC_RAW.into(),
+        response_hash: crate::candle_csv::sha(SYNTHETIC_RAW.as_bytes()),
         end_proof: Some(EndProof::TrContN),
         ..Default::default()
     }
 }
+// Unit 2: merge_write classifies the captured raw response, which must carry the row block.
+const SYNTHETIC_RAW: &str = "{\"rsp_cd\":\"00000\",\"g3203OutBlock1\":[],\"g3204OutBlock1\":[]}";
 
 async fn seed(root: &str, period: &str, symbol: &str, bars: &[Candle]) {
+    if !crate::provider_bad_rows::path(root).exists() {
+        crate::provider_bad_rows::tests::initialize(root);
+    }
     let tr = if is_minute(period) { "g3203" } else { "g3204" };
     crate::candle_provenance::scope(async {
         crate::candle_provenance::capture(synthetic_proof(tr));

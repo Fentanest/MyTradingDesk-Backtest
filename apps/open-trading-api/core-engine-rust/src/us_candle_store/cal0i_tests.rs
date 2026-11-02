@@ -390,8 +390,13 @@ fn cal0i_early_close_uses_regular_override_not_after_session() {
 }
 
 async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) -> Result<usize> {
+    if !crate::provider_bad_rows::path(root).exists() {
+        crate::provider_bad_rows::tests::initialize(root);
+    }
     crate::candle_provenance::scope(async {
-        let raw = serde_json::to_string(bars)?;
+        // Unit 2: merge_write classifies the captured raw response, which must carry the row block.
+        let _ = bars;
+        let raw = "{\"rsp_cd\":\"00000\",\"g3204OutBlock1\":[]}".to_string();
         crate::candle_provenance::capture(crate::candle_ingestion::ProviderProof {
             provider: "ls".into(),
             endpoint_tr: "g3204".into(),

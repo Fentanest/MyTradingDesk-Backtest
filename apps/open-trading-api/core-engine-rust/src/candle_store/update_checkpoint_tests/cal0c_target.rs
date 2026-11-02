@@ -1740,6 +1740,7 @@ async fn cal0c_r5_resumed_window_edge_target_is_in_kis_supplement_range() {
     let root = temp_data_root("cal0c-r5-kis-edge");
     let owner = crate::series_ledger_store::test_owner(&root);
     write_master(&root, &["000001"]);
+    crate::provider_bad_rows::tests::initialize(&root);
     // Latest confirmed trading day before Fri 2026-09-18 is Wed 2026-08-19,
     // exactly 30 days back (the default D window / lookback).
     let mut day = ymd(2026, 8, 20);

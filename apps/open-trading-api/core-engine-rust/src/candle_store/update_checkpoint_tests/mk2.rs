@@ -372,6 +372,8 @@ async fn provider(
     tokio::sync::mpsc::UnboundedReceiver<usize>,
     Arc<tokio::sync::Semaphore>,
 ) {
+    // Unit 2: KIS stock pages always read the bad-row state (boot runs ensure_migrated).
+    crate::provider_bad_rows::tests::initialize(root);
     // Each HTTP handler reports entry, then waits for an explicit test release.
     let (entered, requests) = tokio::sync::mpsc::unbounded_channel();
     let release = Arc::new(tokio::sync::Semaphore::new(0));
