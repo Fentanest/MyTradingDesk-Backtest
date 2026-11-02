@@ -40,6 +40,7 @@ pub(crate) enum EventKind {
     SeedMigrated,
     AutoDetected,
     ObservationChanged,
+    ObservationSuperseded,
     ConflictDetected,
     OperatorApproved,
     OperatorUnapproved,
@@ -88,13 +89,13 @@ pub(crate) enum RecheckReason {
     ProviderNoData,
     UnexplainedResponse,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResultReference {
     pub request_id: String,
     pub artifact_sha256: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RefetchResult {
     pub outcome: RefetchOutcome,
@@ -103,9 +104,11 @@ pub(crate) struct RefetchResult {
     pub response_sha256: Option<String>,
     pub provider_document_id: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Refetch {
+    /// Target observation; retained across a later bad-row reopening.
+    pub observation_revision: u64,
     pub request_id: String,
     pub state: RefetchState,
     pub queued_at: String,
@@ -118,6 +121,10 @@ pub(crate) struct Refetch {
 impl Refetch {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(safe(&self.request_id), "invalid_refetch_request");
+        ensure!(
+            self.observation_revision > 0,
+            "invalid_refetch_observation_revision"
+        );
         instant(&self.queued_at)?;
         for at in [
             &self.started_at,

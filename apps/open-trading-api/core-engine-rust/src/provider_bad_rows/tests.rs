@@ -424,6 +424,7 @@ fn refetch_fixture(state: RefetchState, now: DateTime<Utc>, id: &str) -> Refetch
             | RefetchState::Unconfirmed
     );
     Refetch {
+        observation_revision: 1,
         request_id: id.into(),
         state,
         queued_at: time(now),
@@ -560,4 +561,165 @@ fn schema_v2_evidence_states_are_typed_nullable_and_consistent() {
     doc.schema_version = 1;
     save(&f.root, &doc).unwrap();
     assert!(load(&f.root).is_err());
+}
+
+#[test]
+fn reviewer_b2_r1_reopened_result_remains_readable_and_throttled() {
+    for state in [
+        CorrectionState::EligibleSettled,
+        CorrectionState::WalPending,
+        CorrectionState::FinalityPending,
+    ] {
+        let f = Fixture::new();
+        let original = record(&f.root, observed(&f, "2026-09-01", "D"), f.now).unwrap();
+        let mut item = original.clone();
+        let pending_wal = state == CorrectionState::WalPending;
+        let resolved = state == CorrectionState::EligibleSettled;
+        let correction = CorrectionEvidence {
+            state,
+            selected_provider_timestamp: item.observation.timestamp.unwrap(),
+            selection_proof_id: "d".repeat(64),
+            normal_row_content_sha256: "e".repeat(64),
+            row_proof_id: "f".repeat(64),
+            response_sha256: "a".repeat(64),
+            wal_transaction_id: "wal-recurrence".into(),
+            wal_receipt_sha256: (!pending_wal).then(|| "b".repeat(64)),
+            stored_at: time(f.now),
+            settled_at: (!pending_wal).then(|| time(f.now)),
+            finality: if resolved {
+                FinalityState::Confirmed
+            } else {
+                FinalityState::Pending
+            },
+            finality_proof_id: resolved.then(|| "c".repeat(64)),
+        };
+        item.correction = Some(correction.clone());
+        if resolved {
+            item.status = Status::ResolvedByProvider;
+            item.resolution = Some(ResolutionEvidence {
+                resolved_at: time(f.now),
+                observation_revision: item.observation_revision,
+                raw_row_sha256s: current_hashes(&item),
+                correction,
+            });
+        }
+        let mut refetch = refetch_fixture(RefetchState::Completed, f.now, "r-resolved");
+        refetch.result = Some(RefetchResult {
+            outcome: match state {
+                CorrectionState::EligibleSettled => RefetchOutcome::ResolvedByProvider,
+                CorrectionState::WalPending => RefetchOutcome::NormalStoredWalPending,
+                CorrectionState::FinalityPending => RefetchOutcome::NormalStoredFinalityPending,
+            },
+            reason: None,
+            result_ref: Some(ResultReference {
+                request_id: "r-resolved".into(),
+                artifact_sha256: "e".repeat(64),
+            }),
+            response_sha256: Some("a".repeat(64)),
+            provider_document_id: Some("f".repeat(64)),
+        });
+        item.refetch = Some(refetch.clone());
+        let mut doc = load(&f.root).unwrap();
+        doc.items.insert(item.id.clone(), item.clone());
+        save(&f.root, &doc).unwrap();
+        load(&f.root).expect("valid reviewer source fixture before recurrence");
+        let reopened = record(
+            &f.root,
+            item.observation.clone(),
+            f.now + Duration::seconds(1),
+        )
+        .expect("bad recurrence persisted");
+        assert_eq!(reopened.status, Status::DetectedUnhandled);
+        assert!(
+            reopened.correction.is_none() && reopened.resolution.is_none(),
+            "new bad observation must have no normal evidence"
+        );
+        assert!(reopened.observation_revision > item.observation_revision);
+        let after =
+            load(&f.root).expect("record must not write a snapshot rejected by its own loader");
+        assert_eq!(
+            reopened.refetch.as_ref().unwrap().observation_revision,
+            item.observation_revision
+        );
+        assert_eq!(
+            public_item(&f.root, &reopened).unwrap()["refetch_is_current"],
+            false
+        );
+        // Keep current-frame guards and require real old-frame evidence.
+        let mut bad = after.clone();
+        bad.items
+            .get_mut(&reopened.id)
+            .unwrap()
+            .refetch
+            .as_mut()
+            .unwrap()
+            .observation_revision = reopened.observation_revision;
+        save(&f.root, &bad).unwrap();
+        assert!(load(&f.root).is_err());
+        let mut bad = after.clone();
+        bad.events
+            .retain(|event| event.kind != EventKind::ObservationSuperseded);
+        save(&f.root, &bad).unwrap();
+        assert_eq!(
+            load(&f.root).unwrap_err().to_string(),
+            "refetch_history_missing"
+        );
+        save(&f.root, &after).unwrap();
+        assert!(
+            after
+                .events
+                .iter()
+                .any(|e| e.item.observation_revision == item.observation_revision
+                    && e.item.correction == item.correction
+                    && e.item.resolution.as_ref().map(|r| r.resolved_at.as_str())
+                        == item.resolution.as_ref().map(|r| r.resolved_at.as_str())
+                    && e.item.refetch.as_ref().map(|r| r.request_id.as_str())
+                        == Some("r-resolved")),
+            "past result and proofs must remain in history"
+        );
+        ensure_migrated(&f.root).unwrap();
+        let filter = Filter {
+            symbol: Some("005930".into()),
+            date_from: Some("2026-09-01".into()),
+            date_to: Some("2026-09-01".into()),
+            ..Default::default()
+        };
+        assert_eq!(list(&f.root, &filter).unwrap()["total"], 1);
+        super::summary(&f.root, &filter, f.now).unwrap();
+        assert_eq!(
+            reopened.refetch.as_ref().unwrap().last_attempt_at,
+            Some(time(f.now))
+        );
+        let other = record(
+            &f.root,
+            observed(&f, "2026-09-02", "D"),
+            f.now + Duration::seconds(2),
+        )
+        .unwrap();
+        let doc = load(&f.root).unwrap();
+        assert_eq!(
+            refetch_guard(
+                &doc,
+                &f.mutation(&other, "op-retry").items,
+                f.now + Duration::seconds(59)
+            )
+            .unwrap_err()
+            .to_string(),
+            "refetch_cooldown"
+        );
+        refetch_guard(
+            &doc,
+            &f.mutation(&other, "op-retry").items,
+            f.now + Duration::seconds(60),
+        )
+        .unwrap();
+        mutate(
+            &f.root,
+            "approve",
+            &f.mutation(&reopened, "op-after-recurrence"),
+            f.now + Duration::seconds(60),
+        )
+        .unwrap();
+        load(&f.root).expect("follow-up mutation stays readable");
+    }
 }

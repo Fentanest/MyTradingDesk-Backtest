@@ -298,6 +298,58 @@ fn identity(o: &Observation) -> Result<String> {
     ))?))
 }
 
+// Current correction/resolution guards also validate archived target frames.
+fn validate_item_evidence(item: &Item) -> Result<()> {
+    if let Some(e) = &item.correction {
+        e.validate(&item.observation)?;
+    }
+    match (&item.status, &item.resolution) {
+        (Status::ResolvedByProvider, Some(e)) => {
+            instant(&e.resolved_at)?;
+            e.correction.validate(&item.observation)?;
+            ensure!(
+                e.observation_revision == item.observation_revision
+                    && e.raw_row_sha256s == current_hashes(item)
+                    && e.correction.state == CorrectionState::EligibleSettled
+                    && item.correction.as_ref() == Some(&e.correction),
+                "invalid_resolution_evidence"
+            );
+        }
+        (Status::ResolvedByProvider, None) => anyhow::bail!("resolution_evidence_missing"),
+        (_, Some(_)) => anyhow::bail!("unexpected_resolution_evidence"),
+        _ => {}
+    }
+    Ok(())
+}
+fn validate_refetch_result(item: &Item, r: &Refetch) -> Result<()> {
+    ensure!(
+        r.observation_revision == item.observation_revision,
+        "refetch_target_mismatch"
+    );
+    if let Some(result) = r.result.as_ref() {
+        match result.outcome {
+            RefetchOutcome::NormalStoredWalPending => ensure!(
+                item.correction
+                    .as_ref()
+                    .is_some_and(|c| c.state == CorrectionState::WalPending),
+                "refetch_correction_missing"
+            ),
+            RefetchOutcome::NormalStoredFinalityPending => ensure!(
+                item.correction
+                    .as_ref()
+                    .is_some_and(|c| c.state == CorrectionState::FinalityPending),
+                "refetch_correction_missing"
+            ),
+            RefetchOutcome::ResolvedByProvider => ensure!(
+                item.status == Status::ResolvedByProvider,
+                "refetch_resolution_missing"
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn load(root: &str) -> Result<Snapshot> {
     let doc: Snapshot =
         serde_json::from_slice(&std::fs::read(path(root)).context("badrow_state_unavailable")?)
@@ -324,44 +376,34 @@ pub(crate) fn load(root: &str) -> Result<Snapshot> {
         if let Some(r) = &item.refetch {
             r.validate()?;
         }
-        if let Some(e) = &item.correction {
-            e.validate(&item.observation)?;
-        }
-        match (&item.status, &item.resolution) {
-            (Status::ResolvedByProvider, Some(e)) => {
-                instant(&e.resolved_at)?;
-                e.correction.validate(&item.observation)?;
+        validate_item_evidence(item)?;
+        if let Some(r) = &item.refetch {
+            ensure!(
+                r.observation_revision <= item.observation_revision,
+                "invalid_refetch_observation_revision"
+            );
+            if r.observation_revision == item.observation_revision {
+                validate_refetch_result(item, r)?;
+            } else if r.result.is_some() {
+                // A stale completed result is valid only against its retained
+                // target frame, never as evidence about this new observation.
+                let past = doc
+                    .events
+                    .iter()
+                    .rev()
+                    .find(|event| {
+                        event.item_id == *id
+                            && event.item.observation_revision == r.observation_revision
+                            && event.item.refetch.as_ref() == Some(r)
+                    })
+                    .context("refetch_history_missing")?;
+                validate_observation(&past.item.observation)?;
                 ensure!(
-                    e.observation_revision == item.observation_revision
-                        && e.raw_row_sha256s == current_hashes(item)
-                        && e.correction.state == CorrectionState::EligibleSettled
-                        && item.correction.as_ref() == Some(&e.correction),
-                    "invalid_resolution_evidence"
+                    identity(&past.item.observation)? == *id,
+                    "refetch_history_identity_mismatch"
                 );
-            }
-            (Status::ResolvedByProvider, None) => anyhow::bail!("resolution_evidence_missing"),
-            (_, Some(_)) => anyhow::bail!("unexpected_resolution_evidence"),
-            _ => {}
-        }
-        if let Some(result) = item.refetch.as_ref().and_then(|r| r.result.as_ref()) {
-            match result.outcome {
-                RefetchOutcome::NormalStoredWalPending => ensure!(
-                    item.correction
-                        .as_ref()
-                        .is_some_and(|c| c.state == CorrectionState::WalPending),
-                    "refetch_correction_missing"
-                ),
-                RefetchOutcome::NormalStoredFinalityPending => ensure!(
-                    item.correction
-                        .as_ref()
-                        .is_some_and(|c| c.state == CorrectionState::FinalityPending),
-                    "refetch_correction_missing"
-                ),
-                RefetchOutcome::ResolvedByProvider => ensure!(
-                    item.status == Status::ResolvedByProvider,
-                    "refetch_resolution_missing"
-                ),
-                _ => {}
+                validate_item_evidence(&past.item)?;
+                validate_refetch_result(&past.item, r)?;
             }
         }
         ensure!(
@@ -713,8 +755,20 @@ fn record_inner(root: &str, o: Observation, now: DateTime<Utc>, concurrent: bool
         .any(|old| {
             old.raw_row_sha256 == o.raw_row_sha256 && old.row_hash_version == o.row_hash_version
         });
-    let changed = !is_new && (!known || item.status == Status::ResolvedByProvider);
+    let changed = !is_new
+        && (!known || item.status == Status::ResolvedByProvider || item.correction.is_some());
     if changed {
+        if item.refetch.is_some() || item.correction.is_some() || item.resolution.is_some() {
+            event(
+                &mut doc,
+                &item,
+                EventKind::ObservationSuperseded,
+                Actor::Collector,
+                None,
+                None,
+                now,
+            );
+        }
         item.revision += 1;
         item.observation_revision += 1;
         item.status = Status::DetectedUnhandled;
@@ -1008,7 +1062,7 @@ fn represented(o: &Observation, rows: &[crate::candle_csv::Row]) -> Result<Optio
 pub(crate) fn public_item(root: &str, item: &Item) -> Result<Value> {
     let o = &item.observation;
     Ok(
-        json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":represented(o,&canonical_rows(root,o)?)?,"refetch":item.refetch,"correction":item.correction,"resolution":item.resolution}),
+        json!({"id":item.id,"revision":item.revision,"observation_revision":item.observation_revision,"market":o.market,"venue":o.venue,"session":o.session,"symbol":o.symbol,"period":o.period,"provider":o.provider,"tr_id":o.tr_id,"price_basis":o.price_basis,"date":o.date,"timestamp":o.timestamp,"bucket":bucket(o)?,"status":item.status,"violation_kinds":o.violation_kinds,"problem_fields":o.problem_fields,"parsed_ohlcv":o.parsed_ohlcv,"raw_row_sha256":o.raw_row_sha256,"current_raw_row_sha256s":current_hashes(item),"conflict_count":item.conflicting_observations.len(),"first_detected_at":item.first_detected_at,"last_seen_at":item.last_seen_at,"last_checked_at":item.last_checked_at,"next_check_at":item.next_check_at,"canonical_present":represented(o,&canonical_rows(root,o)?)?,"refetch":item.refetch,"refetch_is_current":item.refetch.as_ref().is_some_and(|r|r.observation_revision==item.observation_revision),"correction":item.correction,"resolution":item.resolution}),
     )
 }
 
