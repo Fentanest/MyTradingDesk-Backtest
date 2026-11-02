@@ -2,11 +2,20 @@
 
 운영 실행·정지는 총괄, 해제 승인은 사용자 사건별로 받는다. 계획 승인·코드 검수·dry-run 성공은 사건별 승인을 대신하지 않는다. 구현자와 검수자는 합성 fixture만 사용한다. C 자동 격리 활성화는 별도 승인 사항이다.
 
+## 0. 도구와 실행 조건
+
+- 실제 CLI는 `series-ledger-tool audit-release` 하나다(dry-run / `--restore-only` / `--apply`). `audit-quarantine status/inspect/release` 같은 하위 명령은 없다. 사건 현황은 marker 파일과 receipt로만 본다.
+- `series-ledger-tool`은 별도 cargo bin이라 **출고 이미지에 들어 있지 않다**(이미지에는 `core-engine-rust`만 있음). 승인된 소스 revision에서 `cargo build --release --locked --bin series-ledger-tool`(`CARGO_BUILD_JOBS=2`)로 빌드하고 산출물 SHA-256·빌드 명령·rustc 버전을 사건 기록에 남긴다. 그 SHA를 manifest `tool_sha256`에 쓴다.
+- 실행 파일은 **실행 uid 소유의 regular 파일(nlink=1)** 이어야 한다. 아니면 도구가 `OwnerMismatch`(exit 11, 변경 전 거절)로 거절한다. 컨테이너에서 실행하면 컨테이너 uid 소유 사본을 쓰고 SHA가 같음을 확인한다.
+- **복합 mount root**: 데이터 root가 여러 bind mount의 합성(예: 서비스의 `/app/data`에 `candle-store/*`, `shared`, `investor-flow-store`를 별도 호스트 디렉터리로 mount)이면 호스트 단일 경로로는 `candle-store/…` 좌표가 보이지 않는다. `--data-root`는 **서비스가 실제로 보는 것과 같은 mount 배치**를 재현한 실행 환경(같은 이미지·`--network none`·동일 mount 표)의 정규 경로로 정하고, manifest의 `root_realpath`·모든 `{dev,ino}`를 그 환경 안에서 `stat`으로 얻는다. 사건 디렉터리는 root 밖에 별도 mount한다.
+
 ## 1. 사건 고정과 정지
 
 사건 ID, 정규 CSV 좌표 한 개, 발견 cycle/시각, error_class/source_kind, 원 오류 로그, marker를 고정한다. `collectors-paused.json`을 유지하고 기존 drain의 `paused=true`, `drained=true`, `writers=0`, `inflight=0`, `us_campaigns=0`, `maintenance=false`를 확인한다. core, Rust/LEAN 소비자, 자동 재시작, 같은 root를 변경하는 정비·재적재·호스트 작업의 **실제 종료**를 기록한다. pause 파일 존재나 새 오프라인 프로세스의 빈 메모리 map은 종료 증명이 아니다.
 
 실제 root·사건 경로와 승인된 mount 표를 비교한다. 사건 경로는 root 밖이며 root의 symlink/hardlink/bind alias가 아니어야 한다. CLI는 no-follow FD와 조상 inode를 검사한다. 다른 하위 디렉터리에 대한 bind mount 별칭 여부는 총괄이 확인하며 불명확하면 중단한다. 새 전역 scheduler나 외부 flock 아래 자식 CLI를 사용하지 않는다.
+
+**복제본 리허설 전용 사건 생성**: 사건 도구 `audit-rehearsal-fixture`(브랜치 `bt-r-rehearsal-tool` 커밋 `386287c5`, 개발용 bin·출고 이미지 제외)가 `--data-root --coordinate --case-dir(새 경로) --rehearsal-root-confirm(정규 root 경로)`로 좌표 canonical을 보존·손상시키고 기존 `inspect_and_record`로 marker를 만든다. root가 임시 디렉터리 또는 `.sol-logs` 하위가 아니면 거부한다. **주의**: 일반 audit은 pause가 이미 있으면 Nonterminal이라 marker를 만들지 못하는데, 이 도구는 canonical을 먼저 손상시킨 뒤에 그 결과를 알게 된다. pause 순서는 도구가 정하지 않으므로 사건 생성 전에 순서를 정하고 손상 후 상태를 확인한다(리허설 r3에서는 pause 파일을 임시로 옮겼다가 동일 SHA로 원복했으며 이는 정해진 절차가 아니다). 운영에는 쓰지 않는다.
 
 ## 2. 보존과 manifest 고정
 
@@ -27,6 +36,10 @@
 | `absent_originals` | 보존 시 유실된 정확한 root 상대 경로 목록; 부재 근거를 완료 기록에 보존 |
 | `preservation_complete` | `{record:{path,sha256},completed_at,executor}`. sync·부재·mount·정지 점검도 기록 |
 | `restore_files` | 아래 한 파일 DTO 목록. 승인 목적지 집합과 정확히 같아야 함 |
+
+**보존 최소 목록**(도구가 누락 시 exit 12 `required original preservation/absence record missing`으로 하나씩 알려 준다; 미리 모두 포함한다). root 상대 `original_path` 기준: marker, 손상 canonical, 복원 입력(좋은 canonical), `collectors-paused.json`, `candle-ingestion/wal/<sha256(coordinate)>.wal`과 `.coordinate`, 현재 최종 거래의 `candle-ingestion/wal/<tx_id>.settled.json`, `series-ledger-v2/OWNER.json`·`ACTIVE.json`, ACTIVE가 가리키는 metadata root, 대상 좌표 bucket의 metadata page와 그 payload(`epochs/<epoch>/series/<h2>/<h>.json`), WAL이 참조하는 모든 `row-proofs/<id>.json`과 그 proof가 참조하는 provider raw. 유실은 `absent_originals`에 둔다.
+
+**manifest 작성 절차**: ① 새 사건 디렉터리(root 밖)를 만든다. ② 위 목록을 `saved-N`로 복사·fsync하고 bytes/SHA-256을 `preservation`에 기록한다. ③ `revision_evidence`(이미지·빌드 revision 근거)·`error_log`(원 오류+marker)·`preservation_complete` 기록 파일을 사건 안에 쓰고 SHA를 잰다. ④ root·namespace·`OWNER.lock`·marker·사건 디렉터리의 `{dev,ino}`를 실행 환경에서 얻고 `OWNER.json`의 SHA와 `installation_id`(JSON 값 그대로)를 넣는다. ⑤ manifest를 사건 안에 새 파일로 쓰고 SHA-256을 승인 대상으로 고정한다. manifest나 보존 목록을 고치면 **새 사건 디렉터리·새 manifest SHA**로 다시 한다(덮어쓰지 않는다).
 
 복원 파일 DTO는 `source`(사건 상대 보존 경로), `destination`(root 상대 정확한 파일), `bytes`, `sha256`, `before_sha256`(원 대상 부재이면 JSON null), `reference_proof_id`(raw이면 현재 WAL에 결속된 proof ID, 그 외 null), `affected_coordinates`다. 공유 proof/raw는 영향 좌표를 전부 기록한다. 소스는 `preservation`에 있어야 한다.
 
@@ -75,6 +88,8 @@ apply 0 뒤에도 durable pause를 유지한다. core를 정상 재기동하고 
 대상 runtime full 완료/coverage(`is_committed` → `new_projection`), 같은 좌표 Rust warm/evaluation 직접 읽기와 LEAN historical/year 직접 소비자 결과를 보존한다. 단순 readable/CSV 존재/HTTP200만으로 갈음하지 않는다. 다른 좌표의 bytes·거래·보호와 정상 진행도 따로 확인한다. 새 관리 HTTP API를 만들지 않는다.
 
 복제본에서는 정상 PREPARE/commit 한 번까지 인수한다. **운영에 시험 commit을 만들지 않는다.** 운영은 full receipt·대상 완료/reader·readiness를 확인하고, revision 변경이면 [배포 런북](deployment-runbook.md)의 drain → 출고 → 달력 재결속/readiness → 승인 resume 및 실제 다음 레그 진행을 따른다. 다음 commit이 아직 없으면 미확인이다. resume 누락을 완료로 보고하지 않는다.
+
+**복제본 리허설 r3에서 미확인으로 남은 항목**(네트워크 없는 복제본에 commit을 일으키는 기존 진입점과 US 좌표 읽기 전용 진입점이 없었다): 정상 PREPARE/commit 1회, 같은 좌표 Rust warm/evaluation 직접 읽기, 대상 runtime full/coverage. readiness·pending 0·LEAN 직접 소비자 읽기만 확인했다. 이 항목은 완료로 쓰지 않으며 운영에 시험 commit을 만들어 대신하지 않는다.
 
 재기동/recovery/reader/full 실패면 pause·정지를 유지한다. 승인 실행자인 총괄이 보존 원 marker로 재보호하거나 추가 수리할지 별도로 판단한다. 코드 rollback은 사건 파일 자동 원복이 아니다. 실패·미정산이 해소된 뒤 총괄이 resolved 시각과 근거를 기록하며 과거 감사 발견 수/checkpoint 이력을 지우지 않는다.
 

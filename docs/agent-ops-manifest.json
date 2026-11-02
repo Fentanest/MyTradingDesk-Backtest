@@ -49,8 +49,8 @@
     {
       "path": "PROJECT_RULES.md",
       "operation": "replace",
-      "bytes": 27727,
-      "sha256": "97293f7b6c42ffba8fe4601b1de0ed6d6049a8e630cf5ea25835457b476aa0c6"
+      "bytes": 28171,
+      "sha256": "5b15018d1c4f46906fad7bc2c9ce392e4cdb659fc330fa078ea39889be710d88"
     },
     {
       "path": "docs/AGENT_OPS_MIGRATION.md",
@@ -91,8 +91,8 @@
     {
       "path": "docs/project-contracts.md",
       "operation": "add",
-      "bytes": 31244,
-      "sha256": "90b2c1b3c23568273e21e9242e023f9c4b71d33540a08e7436a6679776c9e691"
+      "bytes": 37308,
+      "sha256": "093042a64063eb8eb1fdff81222ea14fa3e49e9c1196463cc2edef5b2a230b1d"
     },
     {
       "path": "docs/verification-guide.md",
