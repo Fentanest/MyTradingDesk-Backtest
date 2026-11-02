@@ -522,6 +522,7 @@ pub fn bootstrap(state: Arc<EngineState>) {
 
 pub(crate) const CALENDAR_EVIDENCE_INDEX_SYMBOLS: [&str; 3] = ["001", "101", "301"];
 
+#[cfg(test)]
 async fn reconcile_calendar_poll_once<R: Send + 'static>(
     root: &Path,
     reconcile: impl FnOnce() -> R + Send + 'static,
@@ -535,6 +536,7 @@ async fn reconcile_calendar_poll_once<R: Send + 'static>(
     (revision, tokio::task::spawn_blocking(reconcile).await)
 }
 
+#[cfg(test)]
 fn calendar_seed_revision(root: &Path) -> Option<Vec<std::time::SystemTime>> {
     let mut paths = vec![
         root.join("nxt-archiver/calendar-rule-projection.json"),
