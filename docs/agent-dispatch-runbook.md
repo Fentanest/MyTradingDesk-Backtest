@@ -4,7 +4,7 @@
 
 ## 0. 기본 실행 표면 — herdr (2026-10-26·10-27 사용자 지시, 2026-10-31 반영)
 
-사용자가 herdr 화면에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 herdr 페인(작업공간 탭)에서 대화형 세션으로 띄운다.** 대상은 Codex(Sol·Astra), Claude 작업자(Sonnet, 임시 구현 Opus), Gemini(agy)다. 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. herdr를 쓸 수 없을 때(`HERDR_ENV` 없음, herdr 서버 장애)만 §2 companion 직접 호출(`scripts/codex_direct.py`)·§3 `agy -p` 대체 경로를 쓰고 그 이유를 기록한다. OpenCode·Muse 는 쓰지 않는다.
+사용자가 herdr 화면에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 herdr 페인(작업공간 탭)에서 대화형 세션으로 띄운다.** 대상은 Codex(Sol, Reviewer(sol)·Reviewer(astra)), Claude 작업자(Sonnet, 임시 구현 Opus, Reviewer(sonnet)), Gemini(agy)다. 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. herdr를 쓸 수 없을 때(`HERDR_ENV` 없음, herdr 서버 장애)만 §2 companion 직접 호출(`scripts/codex_direct.py`)·§3 `agy -p` 대체 경로를 쓰고 그 이유를 기록한다. OpenCode·Muse 는 쓰지 않는다.
 
 **권한 — 사용자 명시 승인(2026-10-26 「권한 차단당하지 말고」, 2026-10-28 「권한 빡빡할 필요 없다」).** 권한 질문·샌드박스 때문에 작업자가 멈추거나 빈 결과로 끝나지 않도록 아래 플래그로 시작한다. 모델은 항상 명시한다.
 
@@ -15,12 +15,14 @@
 | Sol(구현 주력) | Builder(sol)(`builder-copy-3`) — codex gpt-6.1-sol, effort high, permission never | `codex` | `-C "$WT" -m gpt-6.1-sol -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
 | Sonnet(구현자) | Builder(sonnet)(`builder-copy-2`) — claude sonnet, bypassPermissions | `claude` | `--model sonnet --dangerously-skip-permissions` |
 | Opus(3회 실패 임시 구현) | Builder(opus)(`builder-astra-copy`) — claude opus, bypassPermissions | `claude` | `--model opus --dangerously-skip-permissions` |
-| Astra(기본 정식 검수·계획 검토) | Reviewer(astra)(`reviewer-copy`) — codex gpt-6-astra, permission never, code-review 스킬 | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
+| 계획 검토(`!계획!`·`!계획만!`)·같은 오류 3회 수정 실패 검수 | Reviewer(astra)(`reviewer-copy`) — codex gpt-6-astra, permission never, code-review 스킬 | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
+| 정식 검수 기본 — Sonnet·Opus 구현분 | Reviewer(sol)(`reviewer-astra-copy`) — codex gpt-6.1-sol, permission never, code-review 스킬 | `codex` | `-C "$WT" -m gpt-6.1-sol --dangerously-bypass-approvals-and-sandbox` |
+| 정식 검수 — Sol 구현분(대척점 교차) | Reviewer(sonnet)(`reviewer-astra-copy-2`) — claude sonnet, bypassPermissions, code-review 스킬 | `claude` | `--model sonnet --dangerously-skip-permissions` |
 | Gemini(조사) | Web Researcher(`new-agent`) — agy | `agy` | `--add-dir "$WT" --model gemini-4-argon-high --dangerously-skip-permissions` |
 | Terra(조사 대체 — Gemini 한도 초과 시) | Code Analyst(`web-researcher-copy`) — codex gpt-6.1-terra, permission never | `codex` | `-C "$WT" -m gpt-6.1-terra --dangerously-bypass-approvals-and-sandbox` |
 | Terra(실제 화면 재순회·버그 재현) | QA Engineer(`new-agent-3`) — codex gpt-6.1-terra, effort high, permission never | `codex` | `-C "$WT" -m gpt-6.1-terra -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
 
-- **프로필 우선**: 사용자가 Herdr World 에서 프로필로 띄우면 그 프로필의 harness·모델·permission·role 이 적용되고 World Board·Town 에 담당자로 연결된다(세션 연결 수동 작업 불필요). 총괄이 CLI 로 띄울 때는 위 인자로 **같은 프로필의 모델·권한을 재현**하고, 탭 라벨은 프로필 이름 기반(`sol-<작업>`, `reviewer-astra-<작업>` 등)으로 한다. Codex 프로필의 permission `never`(승인 질문 없음)는 CLI 의 `--dangerously-bypass-approvals-and-sandbox`와 같은 취지로 본다.
+- **프로필 우선**: 사용자가 Herdr World 에서 프로필로 띄우면 그 프로필의 harness·모델·permission·role 이 적용되고 World Board·Town 에 담당자로 연결된다(세션 연결 수동 작업 불필요). 총괄이 CLI 로 띄울 때는 위 인자로 **같은 프로필의 모델·권한을 재현**하고, 탭 라벨은 프로필 이름 기반(`sol-<작업>`, `reviewer-astra-<작업>`·`reviewer-sol-<작업>`·`reviewer-sonnet-<작업>` 등)으로 한다. Codex 프로필의 permission `never`(승인 질문 없음)는 CLI 의 `--dangerously-bypass-approvals-and-sandbox`와 같은 취지로 본다.
 - 이 프로젝트에서 쓰지 않는 프로필: Builder(opencode)(OpenCode 미사용), Builder(astra)(Astra 는 구현하지 않음), Reviewer(opus 기본 검수자 아님 — Claude 검수가 필요할 때만 총괄 판단). Advisor(fable)·Designer(opus)는 총괄이 필요할 때만 부르며 정식 검수·구현 배정을 대신하지 않는다.
 
 **권한 범위 — 최대 허용(2026-10-31 사용자 지시 「권한은 최대한 허락하는 쪽으로 모두 맞추고」).** 위 플래그로 띄운 작업자는 작업서의 일을 끝내는 데 필요한 명령을 질문 없이 실행한다.
@@ -53,8 +55,8 @@ herdr agent read "$NAME" --source recent-unwrapped --lines 200
 
 | 유형 | 모델·용도 | 실제 권한 |
 |---|---|---|
-| 조사/순수 원문 대조 | Gemini, 한도 초과 조사 대체 Terra, 순수 계획 판독 Astra | 원문 읽기·검색·허용 조사 스크립트. 제품 수정 없음 |
-| 격리 검수 재현 | Astra | 검수 worktree의 임시 빌드·테스트·보고 쓰기. 제품 원본·커밋·push·배포 금지 |
+| 조사/순수 원문 대조 | Gemini, 한도 초과 조사 대체 Terra, 순수 계획 판독 Reviewer(astra) | 원문 읽기·검색·허용 조사 스크립트. 제품 수정 없음 |
+| 격리 검수 재현 | Reviewer(sol)·Reviewer(sonnet)(구현자 대척점), 3회 수정 실패 시 Reviewer(astra) | 검수 worktree의 임시 빌드·테스트·보고 쓰기. 제품 원본·커밋·push·배포 금지 |
 | 구현 | Sol | 승인된 자기 구현 worktree의 제품 수정·국소 검사·보존 커밋 |
 
 쓰기 sandbox와 제품 구현 허가는 별개다. 검수에 필요한 쓰기를 막아 증거가 0개인 상태를 정상 검수로 만들지 않는다. 반대로 `--write`를 주고 ‘수정하지 마’라는 프롬프트만으로 운영·다른 worktree까지 보호됐다고 주장하지 않는다.

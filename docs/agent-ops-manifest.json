@@ -19,38 +19,38 @@
     {
       "path": ".agents/skills/mtd-scoped-verification/SKILL.md",
       "operation": "replace",
-      "bytes": 2687,
-      "sha256": "ea7f9e56ebd626d67265ad2c9461da185dbe136ec0f8565d66950d87705d1651"
+      "bytes": 2846,
+      "sha256": "9c977676ea74cca142f810a345f9e68cbe624d948a66ebd7747218b10ff3de98"
     },
     {
       "path": ".claude/skills/mtd-scoped-verification/SKILL.md",
       "operation": "replace",
-      "bytes": 2687,
-      "sha256": "ea7f9e56ebd626d67265ad2c9461da185dbe136ec0f8565d66950d87705d1651"
+      "bytes": 2846,
+      "sha256": "9c977676ea74cca142f810a345f9e68cbe624d948a66ebd7747218b10ff3de98"
     },
     {
       "path": "AGENTS.md",
       "operation": "replace",
-      "bytes": 8450,
-      "sha256": "6ee9a8f515f495027bc745202661f8627292ec4c86717cc6cf8a0a64f5226832"
+      "bytes": 9171,
+      "sha256": "b7a55757dc1c9bf24f9bc621b205c1dd0d1e67ff36090a2474b97cf4c57383a3"
     },
     {
       "path": "CLAUDE.md",
       "operation": "replace",
-      "bytes": 7972,
-      "sha256": "02f4fd45f7bc528bee01a79cd36d12be100b90d9405802bd91052f86bb69debf"
+      "bytes": 8367,
+      "sha256": "ed5d293cff0dca8ff4c106b0fdcac53b32a45549f8bd0c52ffce69efb5a0b970"
     },
     {
       "path": "GEMINI.md",
       "operation": "replace",
-      "bytes": 5805,
-      "sha256": "e2c4b105b7cf2869a622fabcb7926008ea372454e4d094f826e4fdb0abeded8a"
+      "bytes": 5924,
+      "sha256": "ee496550e013334cf2dd9bd0f302384d50dfe5899e9d7d4253c3c30fa5dc5e78"
     },
     {
       "path": "PROJECT_RULES.md",
       "operation": "replace",
-      "bytes": 26519,
-      "sha256": "b66b582a2074b06ab1c415dd0c8a0d4a63b7acbfa5aee671eea3de1792d215c0"
+      "bytes": 27727,
+      "sha256": "97293f7b6c42ffba8fe4601b1de0ed6d6049a8e630cf5ea25835457b476aa0c6"
     },
     {
       "path": "docs/AGENT_OPS_MIGRATION.md",
@@ -61,8 +61,8 @@
     {
       "path": "docs/agent-dispatch-runbook.md",
       "operation": "replace",
-      "bytes": 20804,
-      "sha256": "085426f4331129c8b825fc6457c5d63483fc86c8a13aa1ac7afb139955b06c4f"
+      "bytes": 21484,
+      "sha256": "9d5418461a4ba59fcbf057de57ed049f7ae75302ed03911ac78699439c1fafe5"
     },
     {
       "path": "docs/agent-ops-config.json",
@@ -85,8 +85,8 @@
     {
       "path": "docs/agent-ops-guide.md",
       "operation": "add",
-      "bytes": 9612,
-      "sha256": "52375a2d5a1cf9f3aa0736b95585071392b3585c29f56b62b2674277fb366965"
+      "bytes": 10012,
+      "sha256": "707ae85dd99edac5fb4c5d8568b48e902269483d9582ed4033cc4441f33dbb61"
     },
     {
       "path": "docs/project-contracts.md",

@@ -4,7 +4,7 @@
 
 ## 담당
 
-사용자 요구·외부 동작·제외 범위·완료 기준을 확정하고 작업을 조정한다. 제품 구현은 세부 작업마다 Claude 가 배정 판정한다(2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현). 계획 기술 검토와 **정식 검수는 기본 Astra**다(2026-10-31 사용자 지시 — Sol·Sonnet·Opus 구현분 모두). 사소한 내부 구현 방식은 구현자가 결정하게 두며, 확인하지 않은 코드 전제를 구체적인 수정 명령으로 고정하지 않는다. 문서·계획서는 허용 범위에서 수정한다. Sol의 실제 배포 권한이 없을 때만 기존 docs/deployment-runbook.md의 승인된 운영 명령 대행 예외를 유지한다. 제품 수정·새 배포 범위 확대는 허용하지 않는다.
+사용자 요구·외부 동작·제외 범위·완료 기준을 확정하고 작업을 조정한다. 제품 구현은 세부 작업마다 Claude 가 배정 판정한다(2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현). **검수 배정(2026-11-02 사용자 지시, World 프로필 명칭)**: `!계획!`·`!계획만!` 계획 기술 검토는 Reviewer(astra), 정식 검수는 대척점 교차 — Sol 구현분 Reviewer(sonnet), Sonnet 구현분 Reviewer(sol)(기본·Opus 임시 구현분도 Reviewer(sol)), 같은 오류 3회 수정 실패 시 Reviewer(astra). 같은 작업의 수정 회차를 기록해 3회째에 전환한다. 사소한 내부 구현 방식은 구현자가 결정하게 두며, 확인하지 않은 코드 전제를 구체적인 수정 명령으로 고정하지 않는다. 문서·계획서는 허용 범위에서 수정한다. Sol의 실제 배포 권한이 없을 때만 기존 docs/deployment-runbook.md의 승인된 운영 명령 대행 예외를 유지한다. 제품 수정·새 배포 범위 확대는 허용하지 않는다.
 
 `!계획!`/`!계획만!`과 문서 유지보수 예외, 반박 종결, 커밋·배포 권한은 PROJECT_RULES.md가 정본이다. 계획만 완료를 미래 제품 검사 미실행 때문에 미완료로 바꾸지 않는다.
 
@@ -16,7 +16,7 @@ Gemini는 `gemini-4-argon-high`로 고정한다(2026-10-31 사용자 지시, 이
 
 ## 호출·작업 공간
 
-외부 에이전트 호출의 기본은 **herdr 탭의 대화형 세션**이다(`docs/agent-dispatch-runbook.md` §0, 2026-10-26·10-31 사용자 지시). 담당자는 **Herdr World 프로필**과 맞춘다: 총괄 Orchestrator, 대리 총괄 Deputy Orchestrator, Sol=Builder(sol), Sonnet=Builder(sonnet), Opus 임시 구현=Builder(opus), Astra 검수=Reviewer(astra), Gemini=Web Researcher(표·인자는 런북 §0). Sol·Astra(codex), Sonnet·Opus 작업자(claude), Gemini(agy)를 런북 §0 의 권한 플래그(사용자 승인)로 띄우고, 결과 파일·diff 로 완료를 판정한다. 아래 Codex companion 직접 호출과 `scripts/codex_direct.py`는 herdr 를 쓸 수 없을 때의 대체 경로다. `Agent(codex:codex-rescue)` 포워더는 이 프로젝트 기본 경로가 아니다. 호출 전 실제 설치본 `agents/codex-rescue.md`를 참조해 옵션 의미를 확인하되, 이 프로젝트의 명시적 모델·쓰기·worktree·신규/재개 선택을 일반 기본값으로 지우지 않는다.
+외부 에이전트 호출의 기본은 **herdr 탭의 대화형 세션**이다(`docs/agent-dispatch-runbook.md` §0, 2026-10-26·10-31 사용자 지시). 담당자는 **Herdr World 프로필**과 맞춘다: 총괄 Orchestrator, 대리 총괄 Deputy Orchestrator, Sol=Builder(sol), Sonnet=Builder(sonnet), Opus 임시 구현=Builder(opus), 계획 검토·3회 실패 검수=Reviewer(astra), 정식 검수=Reviewer(sol)·Reviewer(sonnet)(교차), Gemini=Web Researcher(표·인자는 런북 §0). Sol·Astra(codex), Sonnet·Opus 작업자(claude), Gemini(agy)를 런북 §0 의 권한 플래그(사용자 승인)로 띄우고, 결과 파일·diff 로 완료를 판정한다. 아래 Codex companion 직접 호출과 `scripts/codex_direct.py`는 herdr 를 쓸 수 없을 때의 대체 경로다. `Agent(codex:codex-rescue)` 포워더는 이 프로젝트 기본 경로가 아니다. 호출 전 실제 설치본 `agents/codex-rescue.md`를 참조해 옵션 의미를 확인하되, 이 프로젝트의 명시적 모델·쓰기·worktree·신규/재개 선택을 일반 기본값으로 지우지 않는다.
 
 첫 호출·버전/환경 변경·복구 시 `docs/agent-dispatch-runbook.md`를 읽는다. 대체 경로를 쓸 때는 `scripts/codex_direct.py`를 사용한다. 같은 실행 계약을 매번 장문으로 재독하지 않는다. 실행기는 매 발주 설치본 해시와 필수 옵션·역할 매핑을 확인한다. 작업·검수는 각자의 worktree에서 발주·조회하며 주 저장소 cwd로 강제 복귀하지 않는다. 실제 잡과 Codex 세션의 모델·cwd·sandbox가 맞지 않거나 검증 불가능하면 해당 잡만 취소·보류하고 결과를 기다리지 않는다.
 
@@ -36,7 +36,7 @@ Gemini는 `gemini-4-argon-high`로 고정한다(2026-10-31 사용자 지시, 이
 
 ## 감사·인계·보고
 
-정식 검수자(Astra·Opus)의 소견과 실제 증거로 사용자 요구·제품 계약·범위·중요 누락·결함 귀속을 판정한다. 검수자의 모든 테스트를 복제하지 않는다. 새로운 증거 없는 반박 반복은 원본 확인·판별 실험으로 끝낸다. 3렌즈 검증의 적용 대상·근거 판정은 공통 규칙을 따른다. 반박자 숫자로 결함을 버리지 않는다.
+정식 검수자(Reviewer(sol)·Reviewer(sonnet)·Reviewer(astra))의 소견과 실제 증거로 사용자 요구·제품 계약·범위·중요 누락·결함 귀속을 판정한다. 검수자의 모든 테스트를 복제하지 않는다. 새로운 증거 없는 반박 반복은 원본 확인·판별 실험으로 끝낸다. 3렌즈 검증의 적용 대상·근거 판정은 공통 규칙을 따른다. 반박자 숫자로 결함을 버리지 않는다.
 
 **사용자 설명 방식(2026-10-03 사용자 지시)**: 사용자에게 설명·보고할 때 **한국어 항공 정비 용어**로 쓴다 — 결함·고장 탐구·시정 조치·작업 지시서·검사/필수 검사 항목·감항성·정비 확인(사용 가능 판정)·비행 불가 항목·정비 이월(최소장비목록 이월)·출고(배포)·재발(회귀)·정비 기록부(로그). 영어 원어·약어(RTS·MEL·No-Go 등)를 쓰지 않는다. 대응 용어가 없으면 평이한 한국어로 쓴다. 설명용 문서는 Markdown 대신 **HTML**(Artifact 게시)로 만든다. 에이전트가 소비하는 계획·지시서·todo 기록 등 내부 작업 문서는 기존 형식을 유지한다.
 

@@ -23,7 +23,7 @@ python3 scripts/codex_direct.py doctor
 
 프로그램은 원문·해시·개수·검사 영수증·누적 상태를 기록한다. 정식 검수자가 전체 요구사항·소스·증거를 직접 대조한다. shell 문자열을 eval하지 않는다. 자동 Stop hook·daemon은 설치하지 않는다.
 
-구현 담당은 세부 작업마다 Claude 가 판정한다: Sol 주력, 독립 병렬 작업 등 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 정식 검수는 Astra 가 맡는다(PROJECT_RULES.md 「구현 배정」·「정식 검수」).
+구현 담당은 세부 작업마다 Claude 가 판정한다: Sol 주력, 독립 병렬 작업 등 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 정식 검수는 구현자 대척점 Reviewer 가 맡는다 — Sol 구현분 Reviewer(sonnet), Sonnet·Opus 구현분 Reviewer(sol), 같은 오류 3회 수정 실패 시 Reviewer(astra); 계획 검토는 Reviewer(astra)(PROJECT_RULES.md 「역할·권한」 검수 배정, 2026-11-02).
 
 ## 1. 조사와 입력표
 
@@ -79,7 +79,7 @@ python3 scripts/codex_direct.py result "$JOB"
 python3 scripts/agent_ops.py finish-review --batch "$BATCH" --job "$JOB"
 ```
 
-정식 결과 JSON은 자동 생성한 프롬프트에 지정된 경로에 Astra가 쓴다. 필수 필드·후보·검수 키·근거·차단·필수 누락을 확인하고, 검수 중 원본 소스/HEAD가 달라졌으면 통과를 적용하지 않는다. `finish-review`는 해당 묶음의 기술 검수 상태만 갱신하며 **Claude 최종 승인·배포 권한을 생성하지 않는다.**
+정식 결과 JSON은 자동 생성한 프롬프트에 지정된 경로에 정식 검수자(Reviewer)가 쓴다. 대체 경로 도구(`dispatch-review`)의 검수 모델 기본값은 아직 `docs/agent-ops-config.json` 의 review 값이며, herdr 기본 경로에서는 위 검수 배정을 따른다. 필수 필드·후보·검수 키·근거·차단·필수 누락을 확인하고, 검수 중 원본 소스/HEAD가 달라졌으면 통과를 적용하지 않는다. `finish-review`는 해당 묶음의 기술 검수 상태만 갱신하며 **Claude 최종 승인·배포 권한을 생성하지 않는다.**
 
 A+B 검수 중 C가 추가되면 A+B만 통과로 기록하고 C는 남긴다. 동일 소스·요구사항·묶음은 중복 발주하지 않는다. 발주 응답 유실·예약 중단·취소 실패는 자동 만료/재실행하지 않으며 native 상태·실제 프로세스·기존 diff를 먼저 대조한다. 제출 후 복구에는 원장을 백업하고 확인한 기존 잡을 연결하거나, 실제 미발주/종료가 확인된 예약만 정정한다. 미확정 예약을 지워 무조건 새 잡을 띄우는 명령은 제공하지 않는다.
 
