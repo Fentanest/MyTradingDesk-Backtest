@@ -893,6 +893,8 @@ async fn collect_pages(
             crate::candle_csv::sha(raw.as_bytes()) == pending.page.response_hash,
             "KIS pending raw hash mismatch"
         );
+        // The journal keeps only the raw ref; classify's proof persistence verifies the bytes.
+        pending.provider.raw_response = raw.clone();
         let classified = classify_stock_page(&state.data_root, "kis-page", task,
             &pending.page.cursor_before, &mut pending.provider, true)?;
         anyhow::ensure!(!classified.unknown_date, "provider_row_date_unknown: pending range unverified");

@@ -1282,6 +1282,7 @@ async fn u28b_pending_period_replay_excludes_forming_bucket_without_resend() {
     use super::super::kis_pages::{self, Journal};
     let root = temp_data_root("u28b-pending");
     let _owner = crate::series_ledger_store::test_owner(&root);
+    crate::provider_bad_rows::tests::initialize(&root);
     write_master(&root, &["000001"]);
     use_real_writer_ledger(&root);
     let mut task = task("krx:000001:W");
