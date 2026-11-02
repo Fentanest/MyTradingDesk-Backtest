@@ -2287,10 +2287,19 @@ fn maybe_compact_completion_ledger(data_root: &str, progress: &UsProgress) {
 }
 
 fn load_progress(data_root: &str) -> UsProgress {
+    load_progress_checked(data_root).0
+}
+
+/// The flag is true when the split migration was skipped only because admission
+/// was transiently busy (parser contention); such a result must not be cached.
+fn load_progress_checked(data_root: &str) -> (UsProgress, bool) {
     crate::candle_trash::checkpoint_scope(|| {
     // Admission precedes the completion mutex and stays alive through migration.
     // A status read still returns legacy facts when the store is read-only.
-    let migration_permit = crate::series_ledger_store::runtime_write(data_root).ok();
+    let admission = crate::series_ledger_store::runtime_write(data_root);
+    let admission_busy = matches!(&admission, Err(error)
+        if error.kind == crate::series_ledger_store::ErrorKind::GenerationBusy);
+    let migration_permit = admission.ok();
     let mut progress: UsProgress =
         crate::backfill_util::load_progress_json(&progress_path(data_root));
     let legacy_completed = std::mem::take(&mut progress.completed);
@@ -2356,7 +2365,8 @@ fn load_progress(data_root: &str) -> UsProgress {
             );
         }
     }
-    progress
+    let deferred = migrated && admission_busy;
+    (progress, deferred)
     })
 }
 
@@ -2377,8 +2387,10 @@ pub fn current_progress(data_root: &str) -> UsProgress {
     if let Some(p) = PROGRESS.lock().unwrap().clone() {
         return p;
     }
-    let progress = load_progress(data_root);
-    *PROGRESS.lock().unwrap() = Some(progress.clone());
+    let (progress, migration_deferred) = load_progress_checked(data_root);
+    if !migration_deferred {
+        *PROGRESS.lock().unwrap() = Some(progress.clone());
+    }
     progress
 }
 
@@ -8203,6 +8215,25 @@ mod tests {
         assert!(!completion_snapshot_backup_path(&root).exists());
         assert!(!completion_journal_path(&root).exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transient_parser_contention_does_not_cache_skipped_completion_migration() {
+        let root = tmp_root("completion-migration-parse-busy");
+        let owner = crate::series_ledger_store::test_owner(&root);
+        *PROGRESS.lock().unwrap() = None;
+        let parse = owner.parse.lock().unwrap();
+        let _ = current_progress(&root);
+        assert!(!completion_snapshot_path(&root).exists());
+        drop(parse);
+        let _ = current_progress(&root);
+        assert!(completion_snapshot_path(&root).exists());
+        assert!(completion_snapshot_backup_path(&root).exists());
+        assert!(completion_journal_path(&root).exists());
+        assert!(progress_path(&root).exists());
+        *PROGRESS.lock().unwrap() = None;
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
