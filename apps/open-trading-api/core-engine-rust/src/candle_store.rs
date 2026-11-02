@@ -6177,6 +6177,7 @@ fn spawn_scheduled_update(
 
 #[cfg(test)]
 mod update_checkpoint_tests {
+    mod genbusy;
     mod cal0c_target;
     mod cal0h_periods;
     mod fire_loss;

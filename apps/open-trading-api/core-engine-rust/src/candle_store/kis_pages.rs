@@ -936,21 +936,40 @@ async fn collect_pages(
             proof.raw_response = raw;
             // Each page has its own provenance capture and commit identity. A
             // merge-before-checkpoint crash replays this same immutable page.
-            stored += crate::candle_provenance::scope(async {
-                crate::candle_provenance::capture(proof);
-                crate::candle_wal::collection_scope(
-                    format!("kh1:{}", pending.page.provider_document_id),
-                    merge_write_kis(
-                        &state.data_root,
-                        &task.venue,
-                        &task.period,
-                        &task.code,
-                        &rows,
-                    ),
-                )
-                .await
-            })
-            .await?;
+            let intent = format!("kh1:{}", pending.page.provider_document_id);
+            // Retry only this immutable response's storage, never fetch or
+            // cursor/budget accounting. Each attempt has a fresh capture scope
+            // with identical proof/intent; the writer retains its WAL recovery.
+            for retry in 0..=GENERATION_BUSY_RETRY_MS.len() {
+                let result = crate::candle_provenance::scope(async {
+                    crate::candle_provenance::capture(proof.clone());
+                    crate::candle_wal::collection_scope(
+                        intent.clone(),
+                        merge_write_kis(
+                            &state.data_root,
+                            &task.venue,
+                            &task.period,
+                            &task.code,
+                            &rows,
+                        ),
+                    )
+                    .await
+                })
+                .await;
+                match result {
+                    Err(error) if retry < GENERATION_BUSY_RETRY_MS.len()
+                        && error.downcast_ref::<crate::series_ledger_store::StoreError>()
+                            .is_some_and(|e| e.kind == crate::series_ledger_store::ErrorKind::GenerationBusy) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            GENERATION_BUSY_RETRY_MS[retry],
+                        )).await;
+                    }
+                    result => {
+                        stored += result?;
+                        break;
+                    }
+                }
+            }
             crate::provider_bad_rows::settlement::normal_stored(&state.data_root,&classified.labels,"kis-page",&task.period,Utc::now())?;
         }
         let journal = progress
