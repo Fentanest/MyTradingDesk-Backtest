@@ -33,6 +33,7 @@ import {
 import { formatOperatorError, issueOperatorChallenge } from "@/lib/api/system-status";
 import { collectSymbolMaster } from "@/lib/api/symbols";
 import { IngestionObservationCards } from "./IngestionObservationCards";
+import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
 
 export function CandleIngestionPanel() {
   const [status, setStatus] = useState<ObservationView | null>(null);
@@ -247,6 +248,8 @@ export function CandleIngestionPanel() {
         {error ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{error}</div> : null}
 
         <IngestionObservationCards observations={status} freshness={observationFreshness} />
+
+        <CoordinateIssuesPanel observations={status} freshness={observationFreshness} />
 
         <section className="ds-card" style={{ padding: 16, marginTop: 14 }}>
           <h2 style={{ marginTop: 0 }}>종목 목록 갱신</h2>
