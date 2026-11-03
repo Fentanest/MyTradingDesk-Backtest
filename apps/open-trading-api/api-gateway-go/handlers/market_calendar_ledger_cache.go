@@ -4,6 +4,7 @@ import (
 	"os"
 	"slices"
 	"syscall"
+	"time"
 )
 
 // A generation includes every file actually consulted by ledger replay. Missing
@@ -15,9 +16,10 @@ type marketLedgerFile struct {
 }
 
 type marketLedgerGeneration struct {
-	files  map[string]marketLedgerFile
-	ledger marketCalendarLedger
-	index  map[[3]string]marketLedgerLookup
+	files     map[string]marketLedgerFile
+	ledger    marketCalendarLedger
+	expiresAt time.Time
+	index     map[[3]string]marketLedgerLookup
 }
 
 type marketLedgerLookup struct {
@@ -26,6 +28,9 @@ type marketLedgerLookup struct {
 }
 
 func (g *marketLedgerGeneration) unchanged() bool {
+	if !g.expiresAt.IsZero() && !time.Now().Before(g.expiresAt) {
+		return false
+	}
 	for path, before := range g.files {
 		after, err := os.Stat(path)
 		if before.missing {

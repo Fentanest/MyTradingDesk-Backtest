@@ -285,6 +285,7 @@ def run_once(archive_root: str, candle_root: str, diagnostics_root: str) -> None
     )
 
 
+# Retained for P4 removal/offline compatibility; the daemon no longer calls this.
 def wait_with_rule_refresh(seconds: float, archive_root: str) -> None:
     # Official HTTP collection is independent of archive/walk success. Existing
     # local legacy projection checks retain their separate 30-second cadence.
@@ -351,7 +352,7 @@ def main() -> int:
             next_run_at=next_run.isoformat(),
         )
         log(f"다음 실행까지 {wait / 3600:.1f}시간 대기")
-        wait_with_rule_refresh(wait, a.archive_root)
+        time.sleep(max(0, wait))  # P3: no C1 scheduler during archive wait.
         for attempt in range(RETRY_MAX + 1):
             try:
                 run_once(a.archive_root, a.candle_root, a.diagnostics_root)
@@ -377,7 +378,7 @@ def main() -> int:
                     error_count=attempt + 1,
                 )
                 log(f"실패({e}) — {backoff / 60:.0f}분 후 재시도 ({attempt + 1}/{RETRY_MAX})")
-                wait_with_rule_refresh(backoff, a.archive_root)
+                time.sleep(backoff)  # P3: no C1 scheduler during retry.
 
 
 if __name__ == "__main__":

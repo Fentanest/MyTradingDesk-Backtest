@@ -148,6 +148,10 @@ fn import_accepts_shared_python_vectors_and_consumers() {
             .unwrap(),
         SlotOutcome::Unavailable { .. }
     ));
+    let context = crate::us_session_authority::desk_context(root.to_str().unwrap(),"NAS",
+        timestamp(&json!("2026-11-27T06:00:00Z")).unwrap().timestamp(),&["2026-11-27".into()]).unwrap();
+    assert_eq!(context.authority.state,"unknown");
+    assert_eq!(context.authority.reason,"import_session_unverified");
     let nxt = ledger::market_date_entry(root.to_str().unwrap(), "kr", "nxt", "20260102").unwrap();
     assert!(!windows(&nxt, &Contract::load().unwrap())
         .unwrap()
@@ -188,7 +192,8 @@ fn conversion_mismatch_and_missing_bundle_isolate_dates() {
 fn import_freshness_warning_expiry_and_held_cache_invalidation() {
     let (root, v, b) = fixture();
     let now = timestamp(&v["now"]).unwrap();
-    let e = b.entry(&select(&v, "krx", "20261012"), now).unwrap();
+    let mut e = b.entry(&select(&v, "krx", "20261012"), now).unwrap();
+    e.date = (now + chrono::Duration::days(30)).format("%Y%m%d").to_string();
     let at = timestamp(&e.proof.official.as_ref().unwrap().entry["last_valid_checked_at"]).unwrap();
     assert_eq!(health(&e, at + chrono::Duration::hours(48))["stale"], false);
     assert_eq!(
@@ -203,7 +208,8 @@ fn import_freshness_warning_expiry_and_held_cache_invalidation() {
         &e,
         at + chrono::Duration::days(7) + chrono::Duration::seconds(1)
     ));
-    assert_eq!(expires(&e), Some(at.timestamp() + EXPIRE + 1));
+    assert!(expires(&e).is_some_and(|expiry| expiry > now.timestamp() && expiry <= at.timestamp() + EXPIRE + 1));
+    e.date = "20261012".into();
     let nxt = b.entry(&select(&v, "nxt", "20261012"), now).unwrap();
     save(&root, &ledger(vec![e, nxt]));
     assert!(ledger::load_market_calendar(root.to_str().unwrap())
@@ -244,10 +250,32 @@ fn import_freshness_warning_expiry_and_held_cache_invalidation() {
     state = b.state.clone();
     state["current"]["bundle"] = json!(id);
     write(root.join(STORE).join("state.json"), &state);
-    let aged = Bundle::load(&root)
-        .unwrap()
-        .entry(&select(&v, "krx", "20261012"), Utc::now())
-        .unwrap();
+    // Use a future coordinate for expiration; past rows now have no deadline.
+    let mut aged_bundle = Bundle::load(&root).unwrap();
+    let day = (Utc::now() + chrono::Duration::days(30)).format("%Y%m%d").to_string();
+    let mut rows: Vec<Value> = serde_json::from_slice(&fs::read(dir.join("calendar-2026.json")).unwrap()).unwrap();
+    let mut row = rows.iter().find(|r| r["venue"] == "krx" && r["date"] == "20261012").unwrap().clone();
+    row["date"] = json!(day);
+    rows.push(row);
+    let raw = serde_json::to_vec(&rows).unwrap();
+    for f in aged_bundle.manifest["files"].as_array_mut().unwrap() {
+        if f["path"] == "calendar-2026.json" { f["sha256"] = json!(hash(&raw)); }
+    }
+    let manifest_raw = serde_json::to_vec(&aged_bundle.manifest).unwrap();
+    let id = hash(&manifest_raw);
+    let new_dir = root.join(STORE).join("bundles").join(&id);
+    fs::create_dir_all(&new_dir).unwrap();
+    for f in arr(&aged_bundle.manifest["files"]) {
+        fs::copy(dir.join(text(&f["path"])),new_dir.join(text(&f["path"]))).unwrap();
+    }
+    fs::write(new_dir.join("calendar-2026.json"), &raw).unwrap();
+    fs::write(new_dir.join("manifest.json"), manifest_raw).unwrap();
+    state["current"]["bundle"] = json!(id);
+    state["current"]["files"]["calendar-2026.json"] = json!(hash(&raw));
+    write(root.join(STORE).join("state.json"), &state);
+    let aged_bundle = Bundle::load(&root).unwrap();
+    let (row, _) = aged_bundle.projection("kr", "krx", &day, Utc::now()).unwrap();
+    let aged = aged_bundle.entry(&row, Utc::now()).unwrap();
     save(&root, &ledger(vec![aged]));
     assert!(super::super::admitted(
         &ledger::load_market_calendar(root.to_str().unwrap())
@@ -475,3 +503,94 @@ mod previous_reader {
         "/../contracts/fixtures/market-calendar/legacy-replay-bcda3686.rs"
     ));
 }
+
+#[test]
+fn producer_switch_failure_retention_and_legacy_reconcile_guard() {
+    let (root, v, b) = fixture();
+    let now = timestamp(&v["now"]).unwrap();
+    let mut frozen = json!({"kind":FROZEN,"cutoff":"20260101","migrated_at":now.to_rfc3339(),
+        "original_binding_raw":"{}","original_binding_sha256":hash(b"{}"),
+        "slot_contract_sha256":Contract::load().unwrap().sha256,
+        "entries":[{"kind":FROZEN,"projection":{"market":"kr","venue":"nxt","date":"20251231","state":"confirmed_closed"},
+        "resolved_windows":[],"resolved_close":null}]});
+    frozen["content_sha256"]=json!(sha(&frozen)); write(root.join(FREEZE),&frozen);
+    let mut m = b.manifest.clone();
+    let mut files = BTreeMap::new();
+    for f in arr(&m["files"]) {
+        files.insert(text(&f["path"]).to_string(),fs::read(root.join(STORE).join("bundles").join(text(&b.state["current"]["bundle"])).join(text(&f["path"]))).unwrap());
+    }
+    // Full domestic year composition: one known open week, all other dates closed.
+    let mut rows: Vec<Value> = serde_json::from_slice(&files["calendar-2026.json"]).unwrap();
+    let mut day = date("20260101").unwrap();
+    while day.year() == 2026 {
+        let d=day.format("%Y%m%d").to_string();
+        for venue in ["krx","nxt"] {
+            if !rows.iter().any(|r|r["venue"]==venue && r["date"]==d) {
+                rows.push(json!({"date":d,"venue":venue,"status":"closed","sessions":[]}));
+            }
+        }
+        day=day.succ_opt().unwrap();
+    }
+    files.insert("calendar-2026.json".into(),serde_json::to_vec(&rows).unwrap());
+    for f in m["files"].as_array_mut().unwrap() { f["sha256"]=json!(hash(&files[text(&f["path"])])); }
+    m["generation_id"]=json!("P3-new");
+    let raw=serde_json::to_vec(&m).unwrap(); let mut state=b.state.clone();
+    producer::record_manifest(&mut state,&m,&raw,now);
+    producer::install(&root,&mut state,&m,&raw,&files,now).unwrap();
+    let first=fs::read(ledger_path(&root)).unwrap();
+    let clock=state["current"]["downloaded_at"].clone();
+    producer::install(&root,&mut state,&m,&raw,&files,now+chrono::Duration::minutes(1)).unwrap();
+    assert_eq!(state["current"]["downloaded_at"],clock,"C3 redownload proof stable");
+    let old=ledger::load_market_calendar(root.to_str().unwrap()).unwrap();
+    assert!(old.entries.iter().filter(|e|e.venue=="krx").all(super::super::admitted));
+    let bytes=fs::read(ledger_path(&root)).unwrap();
+    ledger::reconcile_market_calendar(root.to_str().unwrap(),now).unwrap();
+    assert_eq!(fs::read(ledger_path(&root)).unwrap(),bytes,"C2 no legacy writes");
+    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for (frame,label) in [("W","20261012"),("M","20261001"),("Y","20260101")] {
+        let response=crate::market_calendar_response(root.to_str().unwrap(),&crate::MarketCalendarQuery {
+            market:"kr".into(),venue:Some("krx".into()),date:label.into(),timeframe:Some(frame.into())},
+            timestamp(&json!("2026-12-31T23:00:00Z")).unwrap());
+        let raw=rt.block_on(axum::body::to_bytes(response.into_body(),1<<20)).unwrap();
+        let value:Value=serde_json::from_slice(&raw).unwrap();
+        assert_eq!(value["target_period_closed"],true,"{frame}: {value}");
+    }
+    let current=state["current"].clone();
+    m["generation_id"]=json!("P3-broken");m["scopes"][0]["validity"]=json!("held");
+    let raw=serde_json::to_vec(&m).unwrap();producer::record_manifest(&mut state,&m,&raw,now);
+    write(root.join(STORE).join("state.json"),&state);
+    files.insert("calendar-2026.json".into(),b"corrupt".to_vec());
+    assert!(producer::install(&root,&mut state,&m,&raw,&files,now).is_err());
+    assert_eq!(state["current"],current);assert_eq!(fs::read(ledger_path(&root)).unwrap(),bytes);
+    assert!(ledger::market_date_entry(root.to_str().unwrap(),"kr","krx","20261012").is_err());
+    assert!(ledger::market_date_entry(root.to_str().unwrap(),"kr","nxt","20261012").is_ok());
+    assert!(first.len()>1000);
+    let base=timestamp(&json!("2026-10-18T21:29:00Z")).unwrap();
+    assert_eq!(producer::next_fetch(base),timestamp(&json!("2026-10-18T21:30:00Z")).unwrap());
+    // Optional read-only public bundle input; all writes stay in the isolated output.
+    if let Ok(store)=std::env::var("CALIMP_TEST_PUBLIC_STORE") {
+        let store=std::path::PathBuf::from(store);
+        let source:Value=serde_json::from_slice(&fs::read(store.join("state.json")).unwrap()).unwrap();
+        let dir=store.join("bundles").join(text(&source["current"]["bundle"]));
+        let raw=fs::read(dir.join("manifest.json")).unwrap();
+        let manifest:Value=serde_json::from_slice(&raw).unwrap();
+        let files=arr(&manifest["files"]).iter().map(|f| {
+            (text(&f["path"]).to_string(),fs::read(dir.join(text(&f["path"]))).unwrap())
+        }).collect();
+        let out=std::path::PathBuf::from(std::env::var("CALIMP_TEST_EXPORT").unwrap());
+        assert!(!out.exists(),"isolated export must be new");
+        write(out.join(FREEZE),&frozen);
+        let mut state=json!({"schema_version":1});
+        producer::record_manifest(&mut state,&manifest,&raw,now);
+        producer::install(&out,&mut state,&manifest,&raw,&files,now).unwrap();
+        let replay=ledger::load_market_calendar(out.to_str().unwrap()).unwrap();
+        let summary=json!({"generation":state["current"],"rows":replay.entries.len(),
+            "admitted":replay.entries.iter().filter(|e|super::super::admitted(e)).count(),
+            "readiness":super::super::readiness(&out)});
+        write(out.join("isolated-result.json"),&summary);
+        println!("public isolated replay: {summary}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+mod f1;

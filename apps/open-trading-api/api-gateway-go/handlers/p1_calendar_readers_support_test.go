@@ -23,13 +23,6 @@ func (s *MarketCalendarService) MarketDateEntry(market, venue, date string) (mar
 	if parsed, err := time.ParseInLocation("20060102", date, time.UTC); err != nil || parsed.Format("20060102") != date {
 		return empty, fmt.Errorf("invalid calendar date")
 	}
-	if market == "kr" && venue == "nxt" {
-		c, e := readNxtCutover(s.root)
-		_, officialErr := readOfficialBinding(filepath.Dir(filepath.Dir(s.root)), os.ReadFile)
-		if officialErr != nil && (e != nil || date > c.Watermark) {
-			return empty, fmt.Errorf("nxt_calendar_unready")
-		}
-	}
 	ledger, e := s.readMarketLedger()
 	if e != nil {
 		return empty, e
@@ -48,10 +41,20 @@ func (s *MarketCalendarService) MarketDateEntry(market, venue, date string) (mar
 			found = &copy
 		}
 	}
+	if market == "kr" && venue == "nxt" && (found == nil || !importTagged(*found)) {
+		c, e := readNxtCutover(s.root)
+		_, officialErr := readOfficialBinding(filepath.Dir(filepath.Dir(s.root)), os.ReadFile)
+		if officialErr != nil && (e != nil || date > c.Watermark) {
+			return empty, fmt.Errorf("nxt_calendar_unready")
+		}
+	}
 	if found != nil && market == "kr" && venue == "nxt" {
 		if _, err := readOfficialBinding(filepath.Dir(filepath.Dir(s.root)), os.ReadFile); err == nil && !officialAdmitted(*found) {
 			return empty, fmt.Errorf("official date unverified")
 		}
+	}
+	if found != nil && officialTagged(*found) && !officialAdmitted(*found) {
+		return empty, fmt.Errorf("official date unverified")
 	}
 	if found == nil || (!calendarConfirmed(found.State) && !officialAdmitted(*found)) || found.Proof.ProofID == "" {
 		return empty, fmt.Errorf("calendar_unverified")
@@ -70,7 +73,7 @@ func (s *MarketCalendarService) MarketBoundaryEntry(market, venue, date string) 
 	if err != nil {
 		return entry, err
 	}
-	if officialAdmitted(entry) && strings.HasSuffix(entry.State, "open") && len(oa(entry.Proof.Official.Entry["windows"])) == 0 {
+	if officialAdmitted(entry) && strings.HasSuffix(entry.State, "open") && len(officialWindows(entry)) == 0 {
 		return entry, fmt.Errorf("boundary_history_unverified")
 	}
 	if entry.State == calendarConfirmedOpen && entry.BoundaryOverrides == nil && !officialAdmitted(entry) && !(market == "kr" && venue == "nxt") {
@@ -89,7 +92,7 @@ func (s *MarketCalendarService) krDays() ([]calendarDayEvidence, error) {
 		if entry.Market != "kr" || entry.Venue != "krx" || len(entry.Date) != 8 {
 			continue
 		}
-		if entry.State == calendarUnverified {
+		if entry.State == calendarUnverified || officialTagged(entry) && !officialAdmitted(entry) {
 			continue
 		}
 		if entry.Proof.ProofID == "" || entry.Source == "" {

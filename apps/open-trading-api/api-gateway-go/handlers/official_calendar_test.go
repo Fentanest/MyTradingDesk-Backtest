@@ -45,6 +45,24 @@ func officialTestRoot(t *testing.T) (string, officialObject) {
 	}
 	return root, p
 }
+
+func TestOfficialReaderReadinessLabelsLegacyWithoutChangingC1Status(t *testing.T) {
+	root, fixture := officialTestRoot(t)
+	result := officialReaderReadiness(root)
+	if result["reader"] != "legacy-c1" || result["deprecated"] != true ||
+		result["status"] != "binding_required" || result["generation_sha256"] != oo(fixture["wire"])["generation_sha256"] {
+		t.Fatalf("C1 cutover status/generation or legacy label changed: %v", result)
+	}
+	if err := os.Remove(filepath.Join(root, "nxt-archiver", "official-calendar.json")); err != nil {
+		t.Fatal(err)
+	}
+	result = officialReaderReadiness(root)
+	if result["reader"] != "legacy-c1" || result["deprecated"] != true ||
+		result["status"] != "input_unavailable" || osText(result["reason"]) == "" {
+		t.Fatalf("missing C1 input must remain a labeled legacy diagnostic: %v", result)
+	}
+}
+
 func TestOfficialCalendarC1Parity(t *testing.T) {
 	if got := plainOfficial("<b>&copy;&NotEqualTilde;&#x80;&#1;</b><unfinished"); got != "©≂̸€ <unfinished" {
 		t.Fatalf("C1 HTML semantic parity: %q", got)

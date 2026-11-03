@@ -85,3 +85,15 @@ Compose가 exact mount와 RW/RO를 선언한다. `data/strategy-builder`·Tradin
 현재 운영 문서 진입점은 [문서 인덱스](docs/open-trading-api/README.md)다. 과거 WTS 문서와 검수 이력은 당시 근거로 보존하며 현재 명령으로 실행하지 않는다. 완료 변경·판정·살아 있는 후속은 각각 CHANGELOG.md·docs/review-notes.md·docs/backlog.md에 남기고 원시 로그는 작업 산출물에 둔다.
 
 — Codx (2026-10-25)
+
+### CALIMP P3 calendar producer (2026-10-19)
+
+`core-engine-rust/src/official_calendar/import/producer.rs` owns external calendar
+GET, immutable bundle validation, scheduled publication and the frozen/import
+ledger. `api-gateway-go/handlers/market_calendar_import.go` independently replays
+those proofs for retained ledger recovery/test seams. Public calendar queries proxy
+the Rust canonical reader; removed WTS order/freshness projections are not restored.
+The gateway readiness metadata remains C1-specific and is a P3 deployment carryover. Core startup/periodic legacy reconcile,
+Go calendar `Start` and Python C1 refresh/rebind no longer run automatically.
+NXT price archive keeps its independent price-list walk until P4 input separation.
+No new service, writable mount or broker permission is introduced. — Codx

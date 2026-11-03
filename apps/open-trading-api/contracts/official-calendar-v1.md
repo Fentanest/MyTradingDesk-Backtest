@@ -223,7 +223,11 @@ Import freshness is re-evaluated on admission and at replay-cache expiry.
 Use the installed valid scope's own `last_checked_at`, capped by download time;
 never trust another scope's generation time or extend age on a redownload.
 Pending held/stale downgrades revoke the affected scope even when download
-failed. More than 48 hours warns; more than 7 days is unverified. This P2 clock
+failed. After P3-F1, the 48-hour warning and seven-day expiry apply only to
+**today and future dates**, using Asia/Seoul for KR and America/New_York for US.
+Past dates keep the last verified external value without an age deadline;
+held/stale still revokes them. The replay cache also expires at local midnight
+so an expired today's row is reconsidered when it becomes past. This clock
 is distinct from the retained C1 24-hour warning-only rule. Readiness exposes
 new-proof row counts, unverified counts and warnings; date API health retains
 proof kind and failure reason. W/M/Y uses verified composition and the final
@@ -236,5 +240,31 @@ output directory outside the input root, and writes `frozen-history.json` plus
 `market-calendar-ledger.json` there. It checks input stability before output.
 Installing those files is a separately authorized P3 operation, not this tool's
 responsibility. Existing unavailable historical states remain unavailable.
+
+— Codx
+
+## CALIMP P3 producer (2026-10-19)
+
+The core integrity startup owns public import at startup and 06:30/07:30/12:00/
+18:00 KST. A failed startup fetch has at most twelve five-minute retries, ending
+at the first success or returning to the regular schedule when exhausted.
+Its old C1/rule reconciliation and gateway/Python automatic collectors
+are stopped, with definitions retained until P4. An existing validated frozen
+archive is required for publication. Both Go and Rust independently replay
+external bytes and projections; import NXT authority does not need C1 binding.
+Same-manifest re-downloads preserve the proof's `downloaded_at`. Latest scope
+revocations are published before fetching year files, even on subsequent failure.
+Each file is atomically replaced; readers withhold mismatched generations during
+publication/crash recovery. The next successful scheduled/startup import repairs that gap.
+Readiness counts the entire mixed ledger so import rows cannot hide invalid C1
+rows. Rollback and slot-contract rebinding follow `docs/deployment-runbook.md`.
+— Codx
+
+P3-F1 preserves previously verified past rows when a new bundle omits their year
+or row. Readers revalidate the original manifest/files and entire original proof,
+while applying current scope revocations; omitted future dates remain unverified.
+An omitted scope does not release a previously observed held/stale signal. Cleanup
+keeps all state/ledger references (including retained history) and the newest
+three received bundles. Cleanup errors do not undo publication.
 
 — Codx

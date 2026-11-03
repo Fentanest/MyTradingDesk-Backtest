@@ -17,6 +17,7 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
+from zoneinfo import ZoneInfo
 
 BASE_URL = "https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v1/"
 CUTOVER = "20260101"
@@ -170,10 +171,13 @@ def fetch(store, get=http_get, now=None):
                                                "evidence_generation": scope.get("evidence_generation"),
                                                "generation_id": manifest["generation_id"]}
         state["current"] = {"bundle": bundle_id, "generation_id": manifest["generation_id"],
-                            "downloaded_at": iso(now),
+                            "downloaded_at": (state.get("current") or {}).get("downloaded_at")
+                            if (state.get("current") or {}).get("bundle") == bundle_id else iso(now),
                             "files": {item["path"]: item["sha256"] for item in manifest["files"]}}
         state["bundle_scopes"] = view
-        state["pending_downgrades"] = {}
+        for key, scope in view.items():
+            if scope_ok(scope):
+                state["pending_downgrades"].pop(key, None)
         state["last_success_download_at"] = iso(now)
         state["last_attempt"]["ok"] = True
     except (BundleError, OSError, ValueError, KeyError, TypeError) as error:
@@ -230,7 +234,7 @@ class Contracts:
                                    else bounds[w["end_boundary"]] for w in slot[axis] if w["emission"] != "None")
                          for axis in ("krx", "nxt")}
         # periods.rs: an official day with a KRX after-market window counts its lag from this end.
-        self.krx_after_close = next(bounds[w["end_boundary"]] for w in slot["krx"] if w["code"] == "krx_aftermarket")
+        self.krx_after_close = max(bounds[w["end_boundary"]] for w in slot["krx"] if w["code"] == "krx_aftermarket")
         selector = self.kr["effective_selector"]
         self.effective_from = selector["rules"][0]["effective_from"].replace("-", "")
         self.legacy_boundaries = selector["legacy_overrides"]["boundaries"]
@@ -308,12 +312,20 @@ def convert_bundle(manifest, files, state, now, contracts):
                 "source_row_sha256": [sha(canonical(rows[k])) for k in used],
                 "converter_version": CONVERTER_VERSION, "downloaded_at": current.get("downloaded_at")}
 
-    def gate(venue, year):
+    def gate(venue, year, date):
         key = scope_key(venue, year)
         scope = scopes.get(key)
         if not scope_ok(scope):
             return f"scope_{(scope or {}).get('validity') or 'absent'}:{key}", None
-        freshness, _ = scope_freshness(state, key, now)
+        checked = min(parse_at(scope["last_checked_at"]), parse_at(current["downloaded_at"]))
+        if checked > now:
+            return f"scope_future:{key}", None
+        zone = KR_ZONE if venue in ("krx", "nxt") else US_ZONE
+        last_covered = checked.astimezone(ZoneInfo(zone)).date() + dt.timedelta(days=7)
+        if date < now.astimezone(ZoneInfo(zone)).strftime("%Y%m%d") and date <= last_covered.strftime("%Y%m%d"):
+            return None, "fresh"
+        age = now - checked
+        freshness = "expired" if age > EXPIRE_AFTER else "warn" if age > WARN_AFTER else "fresh"
         return (f"scope_expired:{key}", None) if freshness == "expired" else (None, freshness)
 
     entries = []
@@ -328,7 +340,7 @@ def convert_bundle(manifest, files, state, now, contracts):
                 entries.append(unverified("kr", venue, date, "duplicate_row"))
                 continue
             row = rows[key]
-            blocked, freshness = gate(venue, year)
+            blocked, freshness = gate(venue, year, date)
             if blocked:
                 entries.append(unverified("kr", venue, date, blocked))
                 continue
@@ -365,7 +377,7 @@ def convert_us(date, year, rows, duplicates, scopes, gate, proof, contracts):
         if unpublished_hold(scope):
             held.append(venue)
             continue
-        blocked, venue_freshness = gate(venue, year)
+        blocked, venue_freshness = gate(venue, year, date)
         if blocked:
             return [unverified("us", "regular", date, blocked)]
         if (venue, date) not in rows:
@@ -555,6 +567,8 @@ def ext_close(entry, contracts):
         return None
     overrides = entry["boundary_overrides"]
     if overrides is None:
+        if entry["venue"] == "krx" and entry["date"] >= contracts.effective_from:
+            return contracts.krx_after_close
         return contracts.kr_close[entry["venue"]]
     return max(secs(w["end"]) for w in overrides["windows"])  # SinglePrint point is its end too
 

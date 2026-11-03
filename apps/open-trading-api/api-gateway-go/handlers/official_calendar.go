@@ -778,9 +778,19 @@ type officialEvidence struct {
 }
 
 func officialAdmitted(e marketCalendarLedgerEntry) bool {
+	return officialAdmittedAt(e, time.Now())
+}
+func officialAdmittedAt(e marketCalendarLedgerEntry, now time.Time) bool {
 	p := e.Proof.Official
 	if p == nil || !p.verified || e.State == calendarUnverified {
 		return false
+	}
+	if e.Proof.Kind == calendarFrozen {
+		return true
+	}
+	if e.Proof.Kind == calendarImport {
+		at, err := time.Parse(time.RFC3339Nano, osText(p.Entry["last_valid_checked_at"]))
+		return err == nil && !now.Before(at) && (importPastCovered(e.Market, e.Date, now, at) || now.Sub(at) <= 7*24*time.Hour)
 	}
 	at, err := time.Parse(time.RFC3339Nano, osText(oo(p.Entry["proof"])["last_verified_at"]))
 	return err == nil && !time.Now().Before(at)
@@ -842,9 +852,10 @@ func officialGenerationRefreshable(e, current marketCalendarLedgerEntry) bool {
 }
 
 func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) error {
+	s.replayImported(ledger)
 	tagged := false
 	for _, e := range ledger.Entries {
-		tagged = tagged || officialTagged(e)
+		tagged = tagged || officialTagged(e) && !importTagged(e)
 	}
 	root := filepath.Dir(filepath.Dir(s.root))
 	hasKR := false
@@ -883,7 +894,7 @@ func (s *MarketCalendarService) replayOfficial(ledger *marketCalendarLedger) err
 	c, err := readOfficialCalendar(root, slotContractDir(), s.readLedgerReplayFile)
 	binding, be := readOfficialBinding(root, s.readLedgerReplayFile)
 	for i, e := range ledger.Entries {
-		if !officialTagged(e) {
+		if !officialTagged(e) || importTagged(e) {
 			continue
 		}
 		valid := err == nil && be == nil && ledger.SchemaVersion == 3 && binding["producer_revision"] == c.doc["producer_revision"]
@@ -974,16 +985,18 @@ func officialScheduleHash() string {
 	return calendarHash(raw)
 }
 func officialReaderReadiness(root string) officialObject {
+	// C1-only diagnostic, not the P3 import reader or the health up/down gate.
+	// Retain its legacy status/generation fields for the C1 cutover tools.
 	c, e := readOfficialCalendar(root, slotContractDir(), os.ReadFile)
 	if e != nil {
-		return officialObject{"status": "input_unavailable", "reason": e.Error()}
+		return officialObject{"reader": "legacy-c1", "deprecated": true, "status": "input_unavailable", "reason": e.Error()}
 	}
 	status := "binding_required"
 	if b, e := readOfficialBinding(root, os.ReadFile); e == nil && b["producer_revision"] == c.doc["producer_revision"] {
 		status = "ready"
 	}
 	today := time.Now().In(kstZone).Format("20060102")
-	return officialObject{"status": status, "generation_sha256": c.doc["generation_sha256"], "coverage": c.coverage(), "review_pending": c.doc["review_pending"], "krx": c.decision("krx", today, time.Now()), "nxt": c.decision("nxt", today, time.Now())}
+	return officialObject{"reader": "legacy-c1", "deprecated": true, "status": status, "generation_sha256": c.doc["generation_sha256"], "coverage": c.coverage(), "review_pending": c.doc["review_pending"], "krx": c.decision("krx", today, time.Now()), "nxt": c.decision("nxt", today, time.Now())}
 }
 
 func (c *officialCalendar) coverage() officialObject {

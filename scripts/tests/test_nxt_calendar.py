@@ -831,15 +831,22 @@ class OfficialCalendarTest(unittest.TestCase):
         result=self.o.refresh(self.root,CONTRACT,unreadable_rule_list,self.now)
         self.assertEqual(self.row(result,'nxt','20261015')['state'],'unverified')
 
-    def test_official_archive_refresh_precedes_failed_walk(self):
+    def test_p3_archive_keeps_price_walk_without_c1_refresh(self):
         module=runpy.run_path(str(CONTRACT.parents[3]/'scripts/nxt-archive.py'))
         main=module['main']
         def fail_walk(*args):raise RuntimeError('walk fixture fails')
-        with patch.dict(main.__globals__,trading_days=fail_walk), patch.object(self.o,'Transport',return_value=self.fetch), patch('sys.argv',['nxt-archive.py','--out',str(self.root/'archive'),'--contract',str(CONTRACT),'--calendar-only']):
+        with patch.dict(main.__globals__,trading_days=fail_walk), patch.object(self.o,'safe_refresh') as refresh, patch('sys.argv',['nxt-archive.py','--out',str(self.root/'archive'),'--contract',str(CONTRACT),'--calendar-only']):
             with self.assertRaisesRegex(RuntimeError,'walk fixture fails'):main()
-        self.assertTrue((self.root/'official-calendar.json').exists())
+        refresh.assert_not_called()
+        self.assertFalse((self.root/'official-calendar.json').exists())
 
-    def test_official_existing_daemon_refreshes_during_wait_and_recovers(self):
+    def test_p3_daemon_does_not_start_legacy_wait_helper(self):
+        module=runpy.run_path(str(CONTRACT.parents[3]/'scripts/nxt-archive-daily.py'))
+        main=module['main']
+        with patch.dict(main.__globals__,write_status=lambda *a,**k:None), patch.dict(main.__globals__,wait_with_rule_refresh=unittest.mock.Mock()), patch.object(main.__globals__['time'],'sleep',side_effect=RuntimeError('wait boundary')), patch('sys.argv',['nxt-archive-daily.py','--archive-root',str(self.root/'archive')]):
+            with self.assertRaisesRegex(RuntimeError,'wait boundary'):main()
+            main.__globals__['wait_with_rule_refresh'].assert_not_called()
+    def test_retained_legacy_wait_helper_refreshes_offline(self):
         module=runpy.run_path(str(CONTRACT.parents[3]/'scripts/nxt-archive-daily.py'))
         wait=module['wait_with_rule_refresh']
         clock=[0.0]; calls=[]

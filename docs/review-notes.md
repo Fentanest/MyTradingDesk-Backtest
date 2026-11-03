@@ -3,6 +3,12 @@
 - pending 응답 저장에서 parser 점유가 기존 admission 재시도를 소진하면 즉시 격리되는 반례를 합성 physical-v2 root/실제 mutex/단일 mock 응답으로 재현했다. 저장 호출만 제한 재시도하고 fetch·page checkpoint·다른 오류 경계는 유지했다.
 - 동일 raw/proof/kh1 의도의 merge-before-checkpoint 재생에서 CSV 바이트와 provenance가 보존되고, 지속 경합은 기존 격리 후 실제 executor가 다음 좌표를 저장한다. 과거 운영 5건의 동일 메시지만으로 내부 try_lock 한 줄이나 당시 소유자를 각각 단정하지 않는다.
 - 상세 국소 시험·입력 해시·실패 구분과 멱등 근거는 `.sol-logs/BT-KR-GENBUSY-RETRY/REPORT.md`에 보존한다. 전체 회귀·push·통합·운영 출고는 수행하지 않는다.
+## 2026-11-03 Codx — BT-CALIMP-P3-REBASE (Reviewer(sonnet) 검수 대기)
+
+- 원 P3 8f6badf1·F1 f9102e12·F2 236fe7d3를 순서대로 cherry-pick -x 했다. ef0ed034의 도달 불가능 WTS 경로 삭제를 유지하며, 남은 Go 역사 reader seam은 p1_calendar_readers_support_test.go로 옮겼다. 실제 공개 달력은 market_calendar_query.go가 Rust에 프록시한다.
+- Go41·Python13·Rust41·architecture10 국소105건 통과. Go C1 자동 기동의 낡은 단언은 core import producer 단독 소유 경계로 바꿨고 라우트/보안 단언은 유지했다.
+- state/ledger는 공동 파일시스템 transaction이 아닌 fail-closed 별도 원자 교체다. Rust는 import/legacy counts를 표시하나 현재 Go readiness는 C1 전용이므로 정합이 잔여다. 동결 SHA는 replayed value이며 원시 wire hash와 구분하고, 실제 원장/동결·원복·그림자 비교/생산자 valid scope는 출고 전 인수다.
+- 원 커밋 대응·충돌 근거·8항목 표·명령/입력 해시/중단 구분은 `.sol-logs/BT-CALIMP-P3-REBASE/REPORT.md`에 보존한다. 운영/생산자 수정·이관·출고/전체 회귀는 수행하지 않았다.
 
 - 2026-11-02 Codx: BT-BADROW 통합 — U30·Unit 1~4의 고정 검수 후보를 순서대로 merge하고 API 문서 v3/저장 schema 2 및 WAL fixture 정합을 확인했다. Unit 5는 계약 개정이며 최종 필수 검사·운영 인수·출고 판정은 `.sol-logs/BT-BADROW-INTEG/REPORT.md`에서 구분한다.
 
@@ -173,6 +179,18 @@
 - `os.write`의 반환 길이를 소비해 전부 쓰고, 중간 실패·0바이트 쓰기에서는 교체 전에 오류를 내며 기존 파일과 임시 파일 정리 계약을 유지한다. `.env` 주석 제거 후 빈 값은 보존하고 `$` 값은 모든 파일 쓰기 전에 거부한다.
 - 추가 시험 4건·직접 관련 기존 시험 6건이 통과했다. 지문 계산 삭제·변경 건수가 0인 재시도의 지문 전달 생략·단일 쓰기 복원·기존 파서 복원·보간 거부 제거 변이 5건은 각각 선택 1건에서 실패했다. 실제 docker 대신 fixture 실행 파일만 호출했다.
 - 명령·exit·건수·입력 해시·되돌림 diff는 `.sol-logs/DEPLOY-KEYS/f2/evidence.md`, 6줄 인계 요약은 `.sol-logs/DEPLOY-KEYS/report-f2.md`에 보존한다. 운영 비밀 접근·실제 배포·다른 모델 호출 없이 지정 수리만 수행했다.
+
+## 2026-10-19 Codx — CALIMP-P3-CANDLE-F2 구현 근거(정식 검수 대기)
+
+- A′는 시장 현지 마지막 valid 확인일+7일까지만 과거 만료·경고를 면제한다. D는 저장된 projection/전체 행 대조로 재생만으로 unknown을 승격하지 않으며, E는 Rust producer의 기존 행별 실패 강등을 유지하고, 정상 보존행에는 재검증 결과의 runtime verified 값을 이어받아 writer의 전체 설치 중단을 수리했다. Rust replay cache는 import 재생과 expires를 그대로 호출한다.
+- 추가 반례·되돌림 변이·지정 세 언어 검사·입력 해시는 `.sol-logs/CALIMP-P3-CANDLE/report-f2.md`에 기록한다. 사용자 금지에 따라 다른 모델/Jev·운영 접근·출고는 실행하지 않는다. held 뒤 누락 연도 복구 한계는 런북·backlog에만 이월한다.
+
+## 2026-10-19 Codx — CALIMP-P3-CANDLE-F1 수리 근거(정식 재검수 대기)
+
+- 지난 날짜에도 7일 만료를 적용하고 새 묶음의 누락 행을 삭제하던 원인을 수정했다. KR KST·US America/New_York의 오늘 이전만 만료·48시간 경고에서 제외하며, held/stale와 무결성 검증은 유지한다. 누락된 지난 행은 원 proof/묶음을 재검증하고 최신 철회를 적용하며, 누락 미래 행은 미확인이다. 자정에는 캐시도 재평가한다.
+- 첫 받기 실패 뒤 5분 간격 최대12회 재시도·성공 중단, state/원장 참조+최근3개 묶음 보존을 연결했다. 정리 오류는 정리만 중단하며 실패한 후보의 미참조 묶음도 같은 정리 대상이다. 동결 런북은 provider-cache/provider-raw를 포함한 실제 원장 또는 완전한 사본만 허용하도록 명시했다.
+- 지정 반례와 되돌림 변이20건, 요구된 Rust·Go·Python 검사 명령/선택 건수/입력 해시/로그·초기 시험 실패는 `.sol-logs/CALIMP-P3-CANDLE/report-f1.md`와 `f1/`에 보존한다. Rust의 기존 사본 게이트2건(ignored)과 Go의 승인 사본 전용 검사1건(skip)은 입력 미제공으로 제외됐으며 운영 자료를 읽어 채우지 않았다. Python은 단일 묶음 그림자 변환기로 원장 보존 writer가 아니므로 A/C·철회만 적용하며 B는 Rust writer와 Rust/Go reader에서 처리한다.
+- 다른 모델/Jev 호출은 사용자 금지로0이다. 실제 Git common-dir가 허용 쓰기 경로 밖이라 staging exit128(read-only); 작업 변경만 보존했다. 운영 쓰기·원격 반영·재기동·출고는 하지 않았으며 정식 재검수는 Opus 담당이다.
 
 ## 2026-10-19 Codx — P8-U10-F6 국소 구현 근거(정식 검수 대기)
 
@@ -489,3 +507,13 @@ replay 캐시에서도 갱신한다. 동결 도구는 기존 C1 판독기의 날
 ## 2026-10-23 Codx — BT-C4 구현 근거(정식 검수 아님)
 
 미장 전체 실행이 보유하던 원장 쓰기 허가를 실제 변이에 한정하고, 활성 동결 종목 집합과 정비 요청을 기존 collection gate에서 함께 직렬화했다. 휴지통은 좌표를 없애지 않고 reads를 가리며, 영구 은퇴만 원장 dates·WAL·체크포인트를 U30 단계로 정산한다. 보안 경계 단언 삭제는 없고, 투자자 수급은 범위 밖이다. `docs/bt-c4-handoff.md`에 승인 요구·소비자·실행 조건·C5 응답 계약·검증 증거를 연결했다.
+
+## 2026-10-19 Codx — CALIMP-P3-CANDLE 구현 판단(정식 검수 아님)
+
+- C1: Go도 manifest/file/source-row SHA와 P1 동형 변환을 재검증한다. NXT 새 proof는 C1 binding이 필요 없고, KRX 지수 신선도는 정규+종가단일가의 15:30 종료를 사용한다. 만료는 매 판정과 캐시 만료에 반영한다.
+- C2: 코어 기동은 기존 원장 판독만, 주기 writer는 외부 import만 한다. 수동으로 남은 reconcile도 import state/행이 있으면 쓰지 않는다. 삭제는 P4.
+- C3: 같은 manifest의 재수신은 proof.downloaded_at을 고정한다. transport 성공 시각은 따로 기록한다. state/ledger는 개별 원자 교체라 교체 중 mismatch는 미확인; 다음 기동/지정 시각에 재투영한다.
+- P2 동결은 공식 행만 포함한다. 이전 US/index 비공식 근거는 재생성 없이 보존하며, 동결에서 빠진 이전 공식 좌표는 전환을 차단한다.
+- NXT 가격 아카이브 날짜 page-walk는 C1과 독립이어서 유지했다. C1 refresh/규칙투영/후보 생성의 자동 실행은 정지했다. 입력 분리·코드 삭제는 P4다.
+- 공개 2026/2027 자료는 격리 경로에만 GET했다. 운영 원장·WTS 저장소·브로커·비밀값·호스트 설정은 접근/변경하지 않았다. nft 커널 판독은 권한 제한으로 미확인; Compose/정책 소스 판독과 실제 공개 GET 성공을 구분했다.
+- 상세 명령·선택 건수·격리 이행 결과·미확인 사항: `.sol-logs/CALIMP-P3-CANDLE/report.md`. 다른 모델 호출 금지에 따라 Jev/Opus 호출은 없으며 정식 검수 통과를 주장하지 않는다.

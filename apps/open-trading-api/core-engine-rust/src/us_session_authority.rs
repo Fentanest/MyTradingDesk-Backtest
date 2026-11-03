@@ -153,6 +153,17 @@ fn session(code: &str) -> Result<&str> {
         _ => bail!("unknown_session_window"),
     }
 }
+fn unknown_import_window(contract: &Contract, entry: &MarketCalendarEntry, date: NaiveDate, at: i64) -> Result<bool> {
+    if !entry.state.is_open() || entry.proof.kind != crate::official_calendar::import::IMPORT { return Ok(false); }
+    let Some(p) = entry.proof.official.as_ref() else { return Ok(false); };
+    let unknown = p.entry["projection"]["unverified_windows"].as_array();
+    for w in contract.axes.get("us").context("missing_us_axis")? {
+        if unknown.is_some_and(|a| a.iter().any(|v| v.as_str() == Some(&w.code)))
+            && local_epoch(date,w.start)? <= at && at < local_epoch(date,w.end)? { return Ok(true); }
+    }
+    Ok(false)
+}
+
 fn windows(
     contract: &Contract,
     entry: &MarketCalendarEntry,
@@ -235,6 +246,10 @@ fn evaluate(root: &str, exchange: &str, at: i64, after_decision: impl FnOnce()) 
             return Ok(());
         }
         validate_live_entry(&snapshot.contract, &entry)?;
+        if unknown_import_window(&snapshot.contract,&entry,date,at)? {
+            answer.reason = "import_session_unverified".into();
+            return Ok(());
+        }
         let applied = windows(&snapshot.contract, &entry, date)?;
         for w in &applied {
             for edge in [w.start, w.end] {
@@ -423,6 +438,10 @@ fn evaluate_snapshot(
         return Ok(answer);
     }
     validate_live_entry(&snapshot.contract, &entry)?;
+    if unknown_import_window(&snapshot.contract,&entry,date,at)? {
+        answer.reason = "import_session_unverified".into();
+        return Ok(answer);
+    }
     let applied = windows(&snapshot.contract, &entry, date)?;
     for window in &applied {
         for edge in [window.start, window.end] {
