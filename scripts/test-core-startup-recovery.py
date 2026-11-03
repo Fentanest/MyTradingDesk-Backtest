@@ -179,6 +179,8 @@ def check_new_namespace(test_binary, server_binary, root):
                    env={**os.environ, "M2_CALLER_STARTUP_FIXTURE": str(data)}, check=True)
     before = {str(p.relative_to(data)): hashlib.sha256(p.read_bytes()).hexdigest()
               for p in data.rglob("*") if p.is_file()}
+    calendar_failure = data / "shared/market-calendar/import/state.json"
+    assert not calendar_failure.exists(), "fixture must not preseed a startup failure"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
@@ -204,15 +206,37 @@ def check_new_namespace(test_binary, server_binary, root):
                     time.sleep(.05)
             else:
                 raise AssertionError(log_path.read_text())
-            # A valid New owner still starts the separate calendar bootstrap.
+            # A valid New owner still starts the separate P3 calendar import.
+            # Missing frozen history fails publication: retain the prior ledger
+            # and absent current bundle, while persisting any scope revocations.
             # Runtime-selected write admission also permits the bounded progress
             # split migration; it must publish exactly its four known files.
-            calendar_failure = data / "shared/data-integrity/reconcile-failures/market_calendar-latest.json"
             deadline = time.monotonic() + 5
-            while not calendar_failure.exists() and time.monotonic() < deadline:
+            calendar_state = {}
+            while time.monotonic() < deadline:
+                if calendar_failure.exists():
+                    calendar_state = json.loads(calendar_failure.read_text())
+                    if calendar_state.get("last_attempt", {}).get("error"):
+                        break
                 time.sleep(.02)
             assert calendar_failure.exists(), log_path.read_text()
-            assert json.loads(calendar_failure.read_text())["last_good_retained"] is True
+            preserve_evidence("new-reader-calendar-failure.json", calendar_failure)
+            assert calendar_state["schema_version"] == 1, calendar_state
+            attempt = calendar_state["last_attempt"]
+            assert attempt["ok"] is False and isinstance(attempt["error"], str) and attempt["error"].strip(), calendar_state
+            assert attempt["at"], calendar_state
+            assert calendar_state.get("current") is None, calendar_state
+            assert calendar_state.get("last_success_download_at") is None, calendar_state
+            downgrades = calendar_state.get("pending_downgrades", {})
+            assert isinstance(downgrades, dict), calendar_state
+            if "latest_manifest" in calendar_state:
+                assert "pending_downgrades" in calendar_state, calendar_state
+            for key, scope in downgrades.items():
+                assert key == f"{scope['venue']}-{scope['year']}", calendar_state
+                assert scope["validity"] != "valid" or scope["included"] is not True, calendar_state
+            calendar_ledger = "shared/market-calendar/market-ledger.json"
+            assert hashlib.sha256((data / calendar_ledger).read_bytes()).hexdigest() == before[calendar_ledger]
+            preserve_evidence("new-reader-calendar-ledger.json", data / calendar_ledger)
             completion_root = data / "candle-store"
             completion_files = {path.name for path in completion_root.glob("_us_progress*")}
             assert completion_files == {
@@ -221,7 +245,7 @@ def check_new_namespace(test_binary, server_binary, root):
                 "_us_progress-completions.snapshot.backup.json",
                 "_us_progress-completions.snapshot.json",
             }, list(completion_root.glob("*"))
-            print("actual_server physical2 calendar_bootstrap=reconcile_failed_last_good_retained completion_migration=runtime-new")
+            print(f"actual_server physical2 calendar_bootstrap=import_failed previous_bundle=none retained_ledger=true pending_downgrades={len(downgrades)} completion_migration=runtime-new")
             check_owner_busy(server_binary, data, root)
             successful = list(successful_readonly_opens(trace.read_text()))
             roots = [line for line in successful if "/metadata/roots>" in line]
