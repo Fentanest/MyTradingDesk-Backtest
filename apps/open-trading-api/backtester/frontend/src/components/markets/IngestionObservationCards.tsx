@@ -35,7 +35,8 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     return { owner, block, view: observationPresentation(block, freshness, nowMs), health: campaignHealth(block, observations?.servedAt, freshness, nowMs) };
   });
   // 상태 배지는 화면 위 한 곳에만 둔다.
-  const overall = freshness.readFailed || views.some(x => x.block.status !== "ok") ? { text: "확인 필요", cls: "ds-badge--down" }
+  const unknown = (x: typeof views[number]) => x.owner !== "ectl" && x.health.label === "상태 미확인" && x.view.label !== "관측 갱신 지연";
+  const overall = freshness.readFailed || views.some(x => x.block.status !== "ok" || unknown(x)) ? { text: "확인 필요", cls: "ds-badge--down" }
     : views.some(x => x.health.warning) ? { text: "지연", cls: "ds-badge--down" }
     : views.some(x => x.view.label === "관측 갱신 지연") ? { text: "갱신 지연", cls: "ds-badge--muted" }
     : { text: "정상", cls: "ds-badge--up" };
