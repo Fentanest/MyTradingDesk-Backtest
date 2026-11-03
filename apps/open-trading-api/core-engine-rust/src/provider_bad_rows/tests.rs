@@ -890,7 +890,14 @@ fn wmy_bad_rows_classify_view_approve_revoke_and_queue_without_send() {
         refetch_guard(&load(&f.root).unwrap(),&f.mutation(&revoked,"op-wmy-recheck").items,f.now).unwrap();
         let _owner=crate::series_ledger_store::test_owner(Path::new(&f.root));
         crate::collection_targets::test_admit(Path::new(&f.root), &["005930"], &[]);
-        let state=crate::candle_store::update_checkpoint_tests::fixture_engine(&f.root,None);
+        let state=crate::state::EngineState {
+            candles:crate::candle::CandleStore::new(),
+            historical_candles:crate::historical_reader::HistoricalCandleCache::new(),
+            http:reqwest::Client::new(),ls_auth:None,
+            candle_ingestion:std::sync::Arc::new(crate::candle_ingestion::CandleIngestionService::open(&f.root).unwrap()),
+            data_root:f.root.clone(),gateway_internal_url:"http://127.0.0.1:1".into(),
+            backtest_jobs:crate::backtester::JobStore::new(),
+        };
         let registered=recheck::register(&state,&f.mutation(&revoked,"op-wmy-recheck"),false,f.now).unwrap();
         let request_id=registered["items"][0]["request_id"].as_str().unwrap();
         let service=&state.candle_ingestion;
