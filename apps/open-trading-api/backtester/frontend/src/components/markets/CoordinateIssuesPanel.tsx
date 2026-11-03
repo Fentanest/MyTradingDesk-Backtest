@@ -124,7 +124,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
             <td>{issueKindLabel(row.issue_kind)}{row.issue_kind === "other" && row.last_error_class != null ? ` · ${coordinateStateLabel(row.last_error_class)}` : ""}</td>
             <td>{attemptsText(attempts)}</td>
             <td>{shortTime(row.last_seen_at)}</td>
-            <td><span className="ds-badge ds-badge--muted" title={coordinateStateLabel(row.execution_state)}>{coordinateStateLabel(row.coverage_state)}</span></td>
+            <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }} title={coordinateStateLabel(row.execution_state)}>{coordinateStateLabel(row.coverage_state)}</span></td>
           </tr>;
         })}</tbody>
       </table>

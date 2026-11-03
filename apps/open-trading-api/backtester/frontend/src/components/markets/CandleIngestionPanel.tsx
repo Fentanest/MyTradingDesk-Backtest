@@ -307,10 +307,10 @@ export function CandleIngestionPanel() {
               const terminalStale = retry && ["superseded", "expired"].includes(retry.state);
               return <tr key={row.row_id}>
                 <td><b>{row.identity.symbol}</b><br /><small className="ds-muted">{candleMarketLabel(row.identity.venue)} · {candlePeriodLabel(row.identity.timeframe)} · {row.identity.bucket_id}</small></td>
-                <td><span className="ds-badge ds-badge--muted">{coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{coordinateStateLabel(row.reported.coverage_state ?? "보고 없음")}</small></td>
-                <td><span className={`ds-badge ${!expectedUntrusted && row.evidence.coverage_complete ? "ds-badge--up" : "ds-badge--muted"}`}>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "인증 완료" : coordinateStateLabel(row.evidence.coverage_state)}</span><br /><small className="ds-muted">{expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</small></td>
+                <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{coordinateStateLabel(row.reported.coverage_state ?? "보고 없음")}</small></td>
+                <td><span style={{ whiteSpace: "normal" }} className={`ds-badge ${!expectedUntrusted && row.evidence.coverage_complete ? "ds-badge--up" : "ds-badge--muted"}`}>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "인증 완료" : coordinateStateLabel(row.evidence.coverage_state)}</span><br /><small className="ds-muted">{expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</small></td>
                 <td>
-                  {retry ? <div><span className="ds-badge ds-badge--muted">{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts)}</small></div> : null}
+                  {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts)}</small></div> : null}
                   {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--sm" disabled={expectedUntrusted || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
                   {retry?.not_before ? <small className="ds-muted"><br />다음 가능 {shortTime(retry.not_before, retry.not_before)}</small> : null}
                 </td>
@@ -343,7 +343,7 @@ export function CandleIngestionPanel() {
             <tbody>{page?.rows.map(row => {
               const key = (row.key ?? row) as Record<string, unknown>;
               return <tr key={String(row.row_id)}><td><b>{String(key.symbol)}</b><br /><small className="ds-muted">{candleMarketLabel(String(key.venue ?? key.market))} · {candlePeriodLabel(String(key.timeframe))}</small></td>
-                <td><span className="ds-badge ds-badge--muted">{coordinateStateLabel(row.state ?? row.execution_state)}</span>{row.coverage_state ? <><br /><small className="ds-muted">{coordinateStateLabel(row.coverage_state)}</small></> : null}</td>
+                <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.state ?? row.execution_state)}</span>{row.coverage_state ? <><br /><small className="ds-muted">{coordinateStateLabel(row.coverage_state)}</small></> : null}</td>
                 <td>{row.source === "ls" ? "LS 증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
                 <td>{detailOwner === "ectl" ? `저장 ${Number(row.durable_rows_written).toLocaleString("ko-KR")}행` : <details><summary>검증 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개</summary>
                   <small className="ds-muted">{attemptsText(row.attempts)}<br />다음 시도 {shortTime(row.next_retry_at, "없음")} · 해결 {shortTime(row.resolved_at, "없음")}<br />격리 이력 {row.was_isolated === true ? "있음" : "없음"} · 저장 처리 번호 미기록</small>
