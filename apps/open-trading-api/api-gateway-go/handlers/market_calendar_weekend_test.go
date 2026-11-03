@@ -117,6 +117,13 @@ func TestCAL0aSharedWeekendReaderParity(t *testing.T) {
 				t.Fatalf("got %#v want %#v", got, *c.Expected)
 			}
 			if c.Entry.Venue == "nxt" {
+				ledgerRaw, err := json.Marshal(ledger)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writeCalendarBytesAtomic(filepath.Join(s.root, "market-ledger.json"), ledgerRaw); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := s.MarketDateEntry("kr", "nxt", c.Entry.Date); err == nil || err.Error() != "nxt_calendar_unready" {
 					t.Fatalf("watermark bypass: %v", err)
 				}
