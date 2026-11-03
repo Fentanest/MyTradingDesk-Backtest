@@ -95,7 +95,7 @@ export function CandleReimportPanel() {
       if (saved) { const restored = JSON.parse(saved) as ReimportCoordinate[]; validateCoordinates(restored); setPlan(restored); }
       else setPlan([]);
     } catch { setPlan([]); }
-    setActive({ family: chosenFamily, id }); setUnknown(false); setRun(null); setObserved(0); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
+    setManual([false,false,false]); setActive({ family: chosenFamily, id }); setUnknown(false); setRun(null); setObserved(0); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
   }
   const completed = run && !running && application === "complete" && run.unsettled_count === 0 && (chosenFamily === "reimport" ? run.settled_count === run.coordinate_count && run.applied_count === run.coordinate_count && run.failed_count === 0 : run.unreceived_count === 0);
   return <div style={{ maxWidth: 1200, margin: "0 auto", padding: 24, display: "grid", gap: 16 }}>
@@ -108,12 +108,12 @@ export function CandleReimportPanel() {
     {notice && <p role="status">{notice}</p>}
     <section className="ds-card" style={panel}><h2>1. 대상 확인</h2>
       <div style={rowStyle}>
-        <label>거래소 <select aria-label="재적재 거래소" className="ds-select" disabled={frozen} value={venue} onChange={e => { setVenue(e.target.value); setPlan([]); }}><option value="krx">한국거래소</option><option value="nxt">넥스트레이드</option><option value="unified">통합</option><option value="index/krx">한국거래소 지수</option></select></label>
-        <label>봉 주기 <select aria-label="재적재 봉 주기" className="ds-select" disabled={frozen} value={period} onChange={e => { setPeriod(e.target.value); setPlan([]); }} >{["D","W","M","Y"].map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}</select></label>
-        <label>시작일 <input aria-label="재적재 시작일" className="ds-input" type="date" disabled={frozen} value={start} onChange={e => { setStart(e.target.value); setPlan([]); }} /></label>
-        <label>마지막 기간 <input aria-label="재적재 마지막 기간" className="ds-input" type="date" disabled={frozen} value={target} onChange={e => { setTarget(e.target.value); setPlan([]); }} /></label>
+        <label>거래소 <select aria-label="재적재 거래소" className="ds-select" disabled={frozen} value={venue} onChange={e => { setVenue(e.target.value); setPlan([]); setManual([false,false,false]); }}><option value="krx">한국거래소</option><option value="nxt">넥스트레이드</option><option value="unified">통합</option><option value="index/krx">한국거래소 지수</option></select></label>
+        <label>봉 주기 <select aria-label="재적재 봉 주기" className="ds-select" disabled={frozen} value={period} onChange={e => { setPeriod(e.target.value); setPlan([]); setManual([false,false,false]); }} >{["D","W","M","Y"].map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}</select></label>
+        <label>시작일 <input aria-label="재적재 시작일" className="ds-input" type="date" disabled={frozen} value={start} onChange={e => { setStart(e.target.value); setPlan([]); setManual([false,false,false]); }} /></label>
+        <label>마지막 기간 <input aria-label="재적재 마지막 기간" className="ds-input" type="date" disabled={frozen} value={target} onChange={e => { setTarget(e.target.value); setPlan([]); setManual([false,false,false]); }} /></label>
       </div>
-      <label>종목 코드 <textarea className="ds-input" aria-label="재적재 종목 코드" rows={2} placeholder="쉼표 또는 줄바꿈으로 구분" value={codes} disabled={frozen} onChange={e => { setCodes(e.target.value); setPlan([]); }} /></label>
+      <label>종목 코드 <textarea className="ds-input" aria-label="재적재 종목 코드" rows={2} placeholder="쉼표 또는 줄바꿈으로 구분" value={codes} disabled={frozen} onChange={e => { setCodes(e.target.value); setPlan([]); setManual([false,false,false]); }} /></label>
       <small className="ds-muted">주봉은 월요일, 월봉은 1일, 연봉은 1월 1일 기준입니다. 닫히지 않은 기간과 기존 형성 봉은 서버가 보류할 수 있습니다.</small>
       <div style={rowStyle}><button className="ds-btn" disabled={frozen} onClick={preview}>대상 확인</button>{active && <button className="ds-btn" disabled={busy || running || unknown} onClick={() => { setActive(null); setPlan([]); setManual([false,false,false]); }}>새 대상 준비</button>}</div>
       {plan.length > 0 && <div style={{ overflowX: "auto" }}><table className="ds-table"><thead><tr><th>종목</th><th>거래소</th><th>주기</th><th>시작</th><th>마지막</th></tr></thead><tbody>{plan.map(c => <tr key={resetPath(c)}><td><b>{nameOf("kr",c.code) || c.code}</b>{nameOf("kr",c.code) && <small className="ds-muted"><br />{c.code}</small>}</td><td>{candleMarketLabel(c.venue)}</td><td>{candlePeriodLabel(c.period)}</td><td>{c.start}</td><td>{c.target}</td></tr>)}</tbody></table></div>}
