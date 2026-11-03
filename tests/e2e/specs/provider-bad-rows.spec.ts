@@ -40,7 +40,7 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
 
   await page.goto(`${gateway}/backtest/provider-bad-rows`);
   await page.getByLabel("공급자 오류 운영자 토큰").fill("offline-operator");
-  await expect(page.getByText("고가 144 < 시가 1364/종가 1365").first()).toBeVisible();
+  await expect(page.getByText("고가 144가 종가 1,365보다 낮음").first()).toBeVisible();
   await expect(page.getByText("테스트전자").first()).toBeVisible();
   // open a detail, then approve directly: the detail must close with the reload
   await page.getByRole("button", { name: "열기" }).first().click();
@@ -75,7 +75,8 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
   await expect(page.getByText("원문 미출현").first()).toBeVisible({ timeout: 30000 });
   // US minute: session filter is a separate query key and ET is shown with the original label
   await page.getByRole("tab", { name: "미국 주식" }).click();
-  await page.getByLabel("세션").fill("regular");
+  await page.getByRole("button", { name: "더 보기" }).click();
+  await page.getByLabel("세션").selectOption("regular");
   await page.getByRole("button", { name: "조회", exact: true }).click();
   await expect(page.getByText(/ET\(미국 동부\)/).first()).toBeVisible();
   expect(queries.some(q => q.includes("session=regular") && !q.includes("venue=regular"))).toBe(true);
