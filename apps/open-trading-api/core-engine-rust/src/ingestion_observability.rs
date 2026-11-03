@@ -98,6 +98,94 @@ const ERRORS: &[&str] = &[
     "period_reset_receiving",
     "calendar_projection_unavailable_before_prepare",
 ];
+const ISSUE_KINDS: &[&str] = &[
+    "ls_period_unconfirmed",
+    "kis_scale_mismatch",
+    "basis_other",
+    "generation_busy",
+    "ls_missing_outblock",
+    "target_unproven",
+    "integrity_rejected",
+    "kis_page_cap",
+    "other",
+];
+
+// Only classify known persisted messages. Private diagnostics never enter the DTO.
+fn issue_kind_of(class: &str, message: &str) -> &'static str {
+    match class {
+        "basis_mismatch" if message.contains("LS 마지막 기간 봉 확정 미확인") => {
+            "ls_period_unconfirmed"
+        }
+        "basis_mismatch" if message.contains("scale mismatch") => "kis_scale_mismatch",
+        "basis_mismatch" => "basis_other",
+        "generation_busy" => "generation_busy",
+        "integrity_rejected" => "integrity_rejected",
+        "provider_empty"
+            if (message.contains("ls_no_data_without_proof")
+                && message.contains("(target_date_missing)"))
+                || message.contains("KIS primary target absent before merge")
+                || message.contains("target_date_missing") =>
+        {
+            "target_unproven"
+        }
+        _ if message.contains("KIS page cap_reached: range incomplete") => "kis_page_cap",
+        "provider_response_invalid" => {
+            let words: Vec<_> = message.split_whitespace().collect();
+            if words.windows(6).any(|w| {
+                w[0] == "ls"
+                    && ["g3203", "g3204", "t8451", "t8452"].contains(&w[1])
+                    && w[2..5] == ["response", "missing", "expected"]
+                    && (w[5] == format!("{}OutBlock", w[1]) || w[5] == format!("{}OutBlock1", w[1]))
+            }) {
+                "ls_missing_outblock"
+            } else {
+                "other"
+            }
+        }
+        _ => "other",
+    }
+}
+
+fn stopped_reason(raw: Option<&str>) -> Value {
+    let Some(reason) = raw.filter(|s| !s.is_empty()) else {
+        return Value::Null;
+    };
+    let code = reason.split_once(':').map_or(reason, |(code, _)| code);
+    json!(match code {
+        "collectors_paused"
+        | "window_exceeded"
+        | "collection_wait_window_exceeded"
+        | "provider_breaker"
+        | "manual_retry_budget_exhausted"
+        | "scope_blocked"
+        | "boundary_wait_calendar"
+        | "boundary_not_due"
+        | "no_collection_targets"
+        | "settled_coverage_complete"
+        | "settled_with_gaps"
+        | "runaway_guard"
+        | "journal_unavailable"
+        | "bad_target_date"
+        | "target_already_complete"
+        | "no_ls_credentials"
+        | "collection_targets_unavailable"
+        | "superseded"
+        | "replacement_pending"
+        | "campaign_manifest_unavailable"
+        | "listing_validity_unavailable"
+        | "update_failed" => code,
+        "scope_blocked(universe_unavailable)" => "scope_blocked",
+        _ => "unknown",
+    })
+}
+
+fn optional_time(value: Option<&Value>) -> Result<Value> {
+    match value {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::String(s)) if s.is_empty() => Ok(Value::Null),
+        Some(value) => utc(value),
+    }
+}
 #[cfg(test)]
 static READS: std::sync::LazyLock<Mutex<BTreeMap<std::path::PathBuf, usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(BTreeMap::new()));
@@ -531,6 +619,10 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
     }
     let execution = string(raw, "execution_state")?;
     let coverage = string(raw, "coverage_state")?;
+    let issue_kind = raw.get("issue_kind").and_then(Value::as_str)
+        .filter(|kind| ISSUE_KINDS.contains(kind))
+        .unwrap_or_else(|| issue_kind_of(&state.last_error_class, &state.last_error));
+    let held = state.was_isolated && !state.coverage_state.is_complete();
     let mut filters = BTreeMap::new();
     for (key, value) in [
         ("origin_campaign_id", state.campaign_id.as_str()),
@@ -540,6 +632,8 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
         ("timeframe", &state.timeframe),
         ("execution_state", execution),
         ("coverage_state", coverage),
+        ("issue_kind", issue_kind),
+        ("held", if held { "true" } else { "false" }),
         (
             "source",
             if state.source.is_empty() {
@@ -571,6 +665,7 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
         "asset":state.asset,"market":state.market,"venue":state.venue,"symbol":state.symbol,"timeframe":state.timeframe,"bucket_id":state.bucket_id,
         "execution_state":state.execution_state,"coverage_state":state.coverage_state,"was_isolated":state.was_isolated,
         "resolved_at":utc(&raw["resolved_at"])?,"next_retry_at":utc(&raw["next_retry_at"])?,
+        "issue_kind":issue_kind,"last_seen_at":optional_time(raw.get("last_seen_at"))?,
         "attempts":{"ls":state.ls_attempts,"kis":state.kis_attempts},"attempts_scope":"current_persisted_retry_cycle",
         "source":if state.source.is_empty(){Value::Null}else{json!(state.source)},"source_reason":if state.source.is_empty(){json!("not_recorded")}else{Value::Null},
         "proof_ids":state.proof_ids,"proof_validation":"not_performed","tx_id":null,"tx_id_reason":"not_recorded_in_checkpoint",
@@ -917,6 +1012,40 @@ fn campaign(root: &str, owner: &str, manifests: &mut VecDeque<Manifest>) -> Resu
         }
     }
     let mut summary = base(owner);
+    let mut issue_counts: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut issue_counts_by_timeframe: BTreeMap<&str, BTreeMap<&str, u64>> = BTreeMap::new();
+    for row in &rows {
+        let filter = |key: &str| {
+            row.filters
+                .iter()
+                .find(|(k, _)| k.as_ref() == key)
+                .map(|(_, v)| v.as_ref())
+        };
+        if filter("held") == Some("true") {
+            let kind = filter("issue_kind").expect("coordinate kind");
+            let timeframe = filter("timeframe").expect("coordinate timeframe");
+            *issue_counts.entry(kind).or_default() += 1;
+            *issue_counts_by_timeframe
+                .entry(timeframe)
+                .or_default()
+                .entry(kind)
+                .or_default() += 1;
+        }
+    }
+    summary["issue_counts"] = json!(issue_counts);
+    summary["issue_counts_by_timeframe"] = json!(issue_counts_by_timeframe);
+    summary["started_at"] = optional_time(raw.get("started_at"))?;
+    summary["finished_at"] = optional_time(raw.get("finished_at"))?;
+    summary["retry_pending"] = if kr {
+        match raw.get("retry_pending") {
+            None | Some(Value::Null) => Value::Null,
+            Some(Value::Bool(v)) => json!(v),
+            _ => return Err(invalid()),
+        }
+    } else {
+        Value::Null
+    };
+    summary["stopped_reason"] = raw.get("stopped_reason").cloned().unwrap_or(Value::Null);
     summary["source_updated_at"] = updated;
     summary["campaign_id"] = json!(campaign_id);
     if !kr {
@@ -1208,7 +1337,7 @@ pub async fn summary_handler(
         }
         if excluded>0 {
             let item=&mut summary["ingestion_observability"][owner];
-            for field in ["total","processed_count","blocker_count","processing_rate_percent","coverage_rate_percent","coverage_counts","state_counts"] { item[field]=Value::Null; }
+            for field in ["total","processed_count","blocker_count","processing_rate_percent","coverage_rate_percent","coverage_counts","state_counts","issue_counts","issue_counts_by_timeframe"] { item[field]=Value::Null; }
             item["coverage_complete"]=json!(false); item["coverage_state"]=json!("unavailable");
             item["reason"]=json!("collection_targets_filtered"); item["excluded_count"]=json!(excluded);
         }
@@ -1297,6 +1426,8 @@ impl PageQuery {
                 "source",
                 "error_class",
                 "was_isolated",
+                "issue_kind",
+                "held",
             ][..]
         } else {
             &[
@@ -1322,6 +1453,8 @@ impl PageQuery {
                 "source" => Some(&["ls", "kis", "none"]),
                 "error_class" => Some(ERRORS),
                 "was_isolated" => Some(&["true", "false"]),
+                "issue_kind" => Some(ISSUE_KINDS),
+                "held" => Some(&["true"]),
                 "state" => Some(&[
                     "new",
                     "queued",
@@ -1696,6 +1829,202 @@ mod n7s9 {
 
         })
     }
+    #[test]
+    fn obs_s1_issue_kinds_use_known_messages_without_exposing_diagnostics() {
+        for (class, message, expected) in [
+            (
+                "basis_mismatch",
+                "basis_mismatch: LS 마지막 기간 봉 확정 미확인: appsecret=SECRET",
+                "ls_period_unconfirmed",
+            ),
+            (
+                "basis_mismatch",
+                "basis_mismatch: scale mismatch",
+                "kis_scale_mismatch",
+            ),
+            (
+                "basis_mismatch",
+                "existing basis unproved/incompatible",
+                "basis_other",
+            ),
+            ("generation_busy", "GenerationBusy", "generation_busy"),
+            (
+                "provider_response_invalid",
+                "ls g3204 response missing expected g3204OutBlock1",
+                "ls_missing_outblock",
+            ),
+            (
+                "provider_response_invalid",
+                "KIS response missing expected g3204OutBlock",
+                "other",
+            ),
+            (
+                "provider_response_invalid",
+                "ls arbitrary response missing expected arbitraryOutBlock",
+                "other",
+            ),
+            (
+                "provider_empty",
+                "ls_no_data_without_proof: LS empty (target_date_missing)",
+                "target_unproven",
+            ),
+            (
+                "provider_empty",
+                "KIS primary target absent before merge",
+                "target_unproven",
+            ),
+            ("provider_empty", "target_date_missing", "target_unproven"),
+            ("provider_empty", "empty response", "other"),
+            (
+                "integrity_rejected",
+                "private rejection",
+                "integrity_rejected",
+            ),
+            (
+                "provider_transient",
+                "KIS page cap_reached: range incomplete",
+                "kis_page_cap",
+            ),
+        ] {
+            let mut raw = row("a", true);
+            raw["last_error_class"] = json!(class);
+            raw["last_error"] = json!(message);
+            let projected = coordinate(OWNERS[1], "campaign-current", &raw, None).unwrap();
+            let value: Value = serde_json::from_str(&projected.json).unwrap();
+            assert_eq!(value["issue_kind"], expected, "{class}");
+            assert_eq!(value["last_seen_at"], "2026-09-04T01:00:00.000Z");
+            assert!(value.get("last_error").is_none());
+            assert!(!projected.json.contains("SECRET"));
+        }
+        assert_eq!(stopped_reason(None), Value::Null);
+        assert_eq!(stopped_reason(Some("")), Value::Null);
+        assert_eq!(
+            stopped_reason(Some("collectors_paused")),
+            "collectors_paused"
+        );
+        assert_eq!(stopped_reason(Some("private appsecret=SECRET")), "unknown");
+        assert_eq!(
+            stopped_reason(Some("listing_validity_unavailable:appsecret=SECRET")),
+            "listing_validity_unavailable"
+        );
+    }
+
+    #[tokio::test]
+    async fn obs_s1_held_counts_match_pages_keep_blockers_and_mask_excluded_targets() {
+        let root = Root::new();
+        let mut kr = fixture(&root, true);
+        let mut resolved = row("a", true);
+        resolved["campaign_id"] = json!("campaign-current");
+        resolved["coverage_state"] = json!("complete_ls");
+        resolved["resolved_at"] = json!("2026-09-04T03:00:00+02:00");
+        resolved["last_error_class"] = json!("basis_mismatch");
+        resolved["last_error"] = json!("LS 마지막 기간 봉 확정 미확인 appsecret=SECRET");
+        let mut held = row("b", true);
+        held["campaign_id"] = json!("campaign-current");
+        held["timeframe"] = json!("W");
+        held["bucket_id"] = json!("W:2026-09-04");
+        held["last_error_class"] = json!("basis_mismatch");
+        held["last_error"] = json!("scale mismatch appsecret=SECRET");
+        kr["coordinates"] = json!({
+            "campaign-current:equity:kr:krx:a:D:D:2026-09-04":resolved,
+            "campaign-current:equity:kr:krx:b:W:W:2026-09-04":held,
+        });
+        kr["coverage_counts"] = json!({"complete_ls":1});
+        kr["scope_blocks"] = json!({"calendar":{}});
+        kr["unresolved_count"] = json!(2); // one missing coordinate + one scope block
+        kr["started_at"] = json!("2026-09-04T10:00:00+09:00");
+        kr["finished_at"] = json!("2026-09-04T10:01:00+09:00");
+        kr["stopped_because"] = json!("collectors_paused");
+        kr["retry_pending"] = json!(true);
+        save(&root, true, &kr);
+
+        let mut us = fixture(&root, false);
+        let mut carry = row("AAPL", false);
+        carry["last_error_class"] = json!("provider_response_invalid");
+        carry["last_error"] = json!("ls g3204 response missing expected g3204OutBlock1");
+        us["isolated"] = json!({"us:regular:AAPL:D:D:2026-09-04":{"state":carry,"leg":{"symbol":{"symbol":"AAPL"},"period":"D","bucket_id":"D:2026-09-04"}}});
+        us["unresolved_count"] = json!(1);
+        us["stopped_because"] =
+            json!("campaign_manifest_unavailable:https://private/?appsecret=SECRET");
+        save(&root, false, &us);
+        std::fs::write(
+            root.0.join("candle-store/_us_period_update.json"),
+            us.to_string(),
+        )
+        .unwrap();
+        let state = engine(&root);
+        let Json(summary) = summary_handler(State(state.clone())).await.unwrap();
+        let obs = &summary["ingestion_observability"];
+        assert_eq!(
+            obs[OWNERS[1]]["issue_counts"],
+            json!({"kis_scale_mismatch":1})
+        );
+        assert_eq!(
+            obs[OWNERS[1]]["issue_counts_by_timeframe"],
+            json!({"W":{"kis_scale_mismatch":1}})
+        );
+        assert_eq!(obs[OWNERS[1]]["blocker_count"], 1);
+        assert_eq!(obs[OWNERS[1]]["started_at"], "2026-09-04T01:00:00.000Z");
+        assert_eq!(obs[OWNERS[1]]["finished_at"], "2026-09-04T01:01:00.000Z");
+        assert_eq!(obs[OWNERS[1]]["retry_pending"], true);
+        assert_eq!(obs[OWNERS[1]]["stopped_reason"], "collectors_paused");
+        for owner in [OWNERS[2], OWNERS[3]] {
+            assert_eq!(obs[owner]["issue_counts"], json!({"ls_missing_outblock":1}));
+            assert_eq!(
+                obs[owner]["stopped_reason"],
+                "campaign_manifest_unavailable"
+            );
+            assert!(obs[owner]["retry_pending"].is_null());
+            let Json(page) = coordinates_handler(
+                State(state.clone()),
+                RawQuery(Some(format!(
+                    "owner={owner}&held=true&issue_kind=ls_missing_outblock"
+                ))),
+            )
+            .await
+            .unwrap();
+            assert_eq!(page["total"], 1);
+            assert_eq!(page["rows"][0]["origin_campaign_id"], "campaign-old");
+            assert_eq!(page["rows"][0]["snapshot_campaign_id"], "campaign-current");
+        }
+        let Json(page) = coordinates_handler(
+            State(state.clone()),
+            RawQuery(Some("owner=kr_incremental&held=true".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["rows"][0]["symbol"], "b");
+        let Json(history) = coordinates_handler(
+            State(state.clone()),
+            RawQuery(Some("owner=kr_incremental&was_isolated=true".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(history["total"], 2); // history semantics are unchanged
+        assert!(!format!("{summary}{page}{history}").contains("appsecret"));
+        assert!(!summary.to_string().contains("https://private"));
+        assert!(PageQuery::parse(Some("owner=kr_incremental&held=false"), true).is_err());
+
+        std::fs::write(
+            root.0.join("shared/catalog/kr/symbols.json"),
+            r#"[{"code":"a","name":"a","market":"KOSPI"}]"#,
+        )
+        .unwrap();
+        let Json(filtered) = summary_handler(State(state.clone())).await.unwrap();
+        let filtered = &filtered["ingestion_observability"][OWNERS[1]];
+        assert_eq!(filtered["reason"], "collection_targets_filtered");
+        assert!(filtered["issue_counts"].is_null());
+        assert!(filtered["issue_counts_by_timeframe"].is_null());
+        let Json(page) = coordinates_handler(
+            State(state),
+            RawQuery(Some("owner=kr_incremental&held=true".into())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["total"], 0);
+    }
+
     #[test]
     fn raw_failures_and_kr_blockers_are_distinct() {
         let root = Root::new();

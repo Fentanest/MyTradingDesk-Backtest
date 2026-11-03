@@ -11,6 +11,31 @@ import { observationError, decodeObservationBlock, coordinateStateLabel, decodeI
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
 const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
 
+test("OBS-S1 optional campaign evidence validates counts and times without breaking old responses", () => {
+  const evidence = { started_at: "2026-09-04T01:00:00Z", finished_at: null, retry_pending: true, stopped_reason: "collectors_paused", issue_counts: { kis_scale_mismatch: 1 }, issue_counts_by_timeframe: { W: { kis_scale_mismatch: 1 } } };
+  const decoded = decodeObservationBlock(block(evidence));
+  assert.equal(decoded.status, "ok");
+  if (decoded.status === "ok") assert.deepEqual(decoded.value.issue_counts, evidence.issue_counts);
+  assert.equal(decodeObservationBlock(block()).status, "ok");
+  assert.equal(decodeObservationBlock(block({ ...evidence, issue_counts: null, issue_counts_by_timeframe: null, retry_pending: null })).status, "ok");
+  for (const bad of [{ started_at: "2026-09-04T01:00:00" }, { finished_at: 4 }, { retry_pending: "true" }, { stopped_reason: 3 }, { issue_counts: { other: -1 } }, { issue_counts_by_timeframe: { W: { other: "1" } } }]) {
+    assert.equal(decodeObservationBlock(block({ ...evidence, ...bad })).status, "protocol_error");
+  }
+});
+
+test("OBS-S1 coordinate evidence is optional, typed, and forward compatible", () => {
+  const row = { row_id: "s1", owner: "us_incremental", snapshot_campaign_id: "now", origin_campaign_id: "old", asset: "equity", market: "us", venue: "regular", symbol: "AAPL", timeframe: "D", bucket_id: "D:2026-09-04", execution_state: "settled", coverage_state: "missing_retryable", was_isolated: true, resolved_at: null, next_retry_at: null, attempts: { ls: 1, kis: 0 }, attempts_scope: "current_persisted_retry_cycle", source: "ls", source_reason: null, proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", last_error_class: "provider_response_invalid", last_error_summary: "Typed failure" };
+  const page = { schema_version: 1, population: "retained_coordinate_states", owner: "us_incremental", snapshot_id: "s1", observed_at: "2026-09-04T01:00:00Z", total: 1, returned_count: 1, next_cursor: null, rows: [row] };
+  assert.equal(decodeObservationPage(page, "us_incremental").rows.length, 1);
+  for (const kind of ["ls_missing_outblock", "future_kind"]) {
+    const evidence = { ...row, issue_kind: kind, last_seen_at: "2026-09-04T01:00:00Z" };
+    assert.deepEqual(decodeObservationPage({ ...page, rows: [evidence] }, "us_incremental").rows[0], evidence);
+  }
+  for (const bad of [{ issue_kind: 1 }, { issue_kind: "" }, { last_seen_at: "2026-09-04T01:00:00" }]) {
+    assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, ...bad }] }, "us_incremental"), /protocol_error/);
+  }
+});
+
 test("N7S9 additive v3 preserves unavailable ECTL and 100-percent incomplete US", () => {
   const decoded = decodeIngestionObservability(envelope());
   assert.equal(observationPresentation(decoded.ectl).complete, false);

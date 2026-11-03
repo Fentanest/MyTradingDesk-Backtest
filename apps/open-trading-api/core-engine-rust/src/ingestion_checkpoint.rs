@@ -57,6 +57,9 @@ impl View {
                 "campaign_id"
                     | "target_date"
                     | "updated_at"
+                    | "started_at"
+                    | "finished_at"
+                    | "retry_pending"
                     | "execution_settled"
                     | "coverage_complete"
                     | "done"
@@ -92,6 +95,7 @@ impl View {
                     | "source"
                     | "next_retry_at"
                     | "last_error_class"
+                    | "last_seen_at"
                     | "proof_ids"
                     | "resolved_at"
                     | "was_isolated"
@@ -116,8 +120,19 @@ impl<'de> DeserializeSeed<'de> for View {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
                 let mut fields = Map::new();
+                let mut private_error: Option<String> = None;
                 while let Some(key) = map.next_key::<String>()? {
-                    if let Some(child) = self.0.child(&key) {
+                    if matches!(self.0, View::State) && key == "last_error" {
+                        // Derive the public code here; raw diagnostics must not
+                        // get cloned into either reader's retained members.
+                        private_error = map.next_value()?;
+                    } else if matches!(self.0, View::Checkpoint) && key == "stopped_because" {
+                        let reason: Option<String> = map.next_value()?;
+                        fields.insert(
+                            "stopped_reason".into(),
+                            super::stopped_reason(reason.as_deref()),
+                        );
+                    } else if let Some(child) = self.0.child(&key) {
                         fields.insert(key, map.next_value_seed(child)?);
                     } else if self.0.keep(&key) {
                         fields.insert(key, map.next_value::<Value>()?);
@@ -126,6 +141,14 @@ impl<'de> DeserializeSeed<'de> for View {
                         // become Value trees or get cloned into expected-coordinate members.
                         map.next_value::<IgnoredAny>()?;
                     }
+                }
+                if matches!(self.0, View::State) {
+                    let class = fields
+                        .get("last_error_class")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let kind = super::issue_kind_of(class, private_error.as_deref().unwrap_or(""));
+                    fields.insert("issue_kind".into(), Value::String(kind.into()));
                 }
                 Ok(Value::Object(fields))
             }
@@ -199,8 +222,9 @@ mod tests {
         let value = from_slice(br#"{"coordinates":{"k":{"symbol":"005930","kis_pages":{"pages":[{"request":{"large":"unused"}}]},"last_error":"private"}},"isolated":{"k":{"state":{"kis_pages":[1,2,3],"symbol":"AAPL"},"leg":{"symbol":{"symbol":"AAPL","name":"unused"},"completion":{"allowed":["unused"]}}}},"period_exhausted":{"unused":[1,2,3]},"inflight":null}"#).unwrap();
         assert_eq!(
             value["coordinates"]["k"],
-            serde_json::json!({"symbol":"005930"})
+            serde_json::json!({"symbol":"005930","issue_kind":"other"})
         );
+        assert!(value["coordinates"]["k"].get("last_error").is_none());
         assert!(value["isolated"]["k"]["state"].get("kis_pages").is_none());
         assert!(value["isolated"]["k"]["leg"].get("completion").is_none());
         assert!(value.get("period_exhausted").is_none());

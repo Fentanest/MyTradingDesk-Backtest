@@ -31,7 +31,7 @@ func TestN7S9FixedProxyPreservesCursorTypedErrorsAndBounds(t *testing.T) {
 			io.WriteString(w, `{"error":{"code":"snapshot_expired"}}`)
 			return
 		}
-		if r.URL.RawQuery != "owner=us_incremental&limit=2&source=none" {
+		if r.URL.RawQuery != "owner=us_incremental&limit=2&source=none&held=true&issue_kind=ls_missing_outblock" {
 			t.Errorf("query was changed: %s", r.URL.RawQuery)
 		}
 		io.WriteString(w, `{"schema_version":1,"rows":[{"proof_ids":["one","two"],"tx_id":null}]}`)
@@ -52,7 +52,7 @@ func TestN7S9FixedProxyPreservesCursorTypedErrorsAndBounds(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatal("invalid queries reached core")
 	}
-	response, err := app.Test(httptest.NewRequest("GET", "/api/candles/ingestion/coordinates?owner=us_incremental&limit=2&source=none", nil))
+	response, err := app.Test(httptest.NewRequest("GET", "/api/candles/ingestion/coordinates?owner=us_incremental&limit=2&source=none&held=true&issue_kind=ls_missing_outblock", nil))
 	if err != nil {
 		t.Fatal(err)
 	}

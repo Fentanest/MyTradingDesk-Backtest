@@ -6,6 +6,9 @@ import { ApiError, apiGet } from "./client";
 export const OBSERVATION_OWNERS = ["ectl", "kr_incremental", "us_incremental", "us_period_incremental"] as const;
 export type ObservationOwner = typeof OBSERVATION_OWNERS[number];
 export type ObservationFailure = "unsupported_version" | "unsupported" | "protocol_error" | "unavailable";
+export const OBSERVATION_ISSUE_KINDS = ["ls_period_unconfirmed", "kis_scale_mismatch", "basis_other", "generation_busy", "ls_missing_outblock", "target_unproven", "integrity_rejected", "kis_page_cap", "other"] as const;
+export type ObservationIssueKind = typeof OBSERVATION_ISSUE_KINDS[number];
+export type ObservationIssueCounts = Record<string, number>;
 export type ObservationBlock = {
   authority: string; scope: string; unit: string; snapshot_id: string | null;
   observed_at: string | null; source_updated_at: string | null;
@@ -20,6 +23,10 @@ export type ObservationBlock = {
   current_store_verification: "not_performed";
   market_timezone?: string | null; degraded_reason?: string | null;
   calendar_wait?: Record<string, { since_target_date: string; open_days: number }>;
+  started_at?: string | null; finished_at?: string | null;
+  retry_pending?: boolean | null; stopped_reason?: string | null;
+  issue_counts?: ObservationIssueCounts | null;
+  issue_counts_by_timeframe?: Record<string, ObservationIssueCounts> | null;
   [key: string]: unknown;
 };
 export type DecodedBlock = { status: "ok"; value: ObservationBlock } | { status: ObservationFailure; legacyProcessing?: number; legacyDiagnostics?: string };
@@ -29,6 +36,7 @@ const nullableString = (v: unknown) => v === null || typeof v === "string";
 const nullableCount = (v: unknown) => v === null || typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const nullableRate = (v: unknown) => v === null || typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100;
 const timestamp = (v: unknown) => v === null || typeof v === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(v) && Number.isFinite(Date.parse(v));
+const issueCounts = (v: unknown) => object(v) && Object.values(v).every(n => typeof n === "number" && nullableCount(n));
 export function decodeObservationBlock(raw: unknown): DecodedBlock {
   if (!object(raw)) return { status: "protocol_error" };
   if (raw.status === "protocol_error" || raw.status === "unavailable") return { status: raw.status };
@@ -46,6 +54,11 @@ export function decodeObservationBlock(raw: unknown): DecodedBlock {
     && enumIn("evidence_level", ["request_state_reported", "checkpoint_reported"])
     && raw.target_freshness === "not_evaluated" && raw.current_store_verification === "not_performed";
   if (!valid) return { status: "protocol_error" };
+  if (["started_at", "finished_at"].some(k => k in raw && !timestamp(raw[k]))
+    || "retry_pending" in raw && raw.retry_pending !== null && typeof raw.retry_pending !== "boolean"
+    || "stopped_reason" in raw && !nullableString(raw.stopped_reason)
+    || "issue_counts" in raw && raw.issue_counts !== null && !issueCounts(raw.issue_counts)
+    || "issue_counts_by_timeframe" in raw && raw.issue_counts_by_timeframe !== null && (!object(raw.issue_counts_by_timeframe) || !Object.values(raw.issue_counts_by_timeframe).every(issueCounts))) return { status: "protocol_error" };
   if (raw.calendar_wait !== undefined && (!object(raw.calendar_wait) || Object.values(raw.calendar_wait).some(wait =>
     !object(wait) || typeof wait.since_target_date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(wait.since_target_date)
       || typeof wait.open_days !== "number" || !Number.isSafeInteger(wait.open_days) || wait.open_days < 0))) return { status: "protocol_error" };
@@ -94,7 +107,8 @@ export function observationPresentation(block: DecodedBlock, freshness?: Observa
 export async function getIngestionSummary(signal?: AbortSignal): Promise<ObservationView> {
   return decodeIngestionObservability(await apiGet<unknown>("/api/candles/ingestion/summary", { signal }));
 }
-export type ObservationPage = { schema_version: 1; population: string; owner: ObservationOwner; snapshot_id: string; observed_at: string; total: number; returned_count: number; next_cursor: string | null; rows: Record<string, unknown>[] };
+export type ObservationRow = Record<string, unknown> & { issue_kind?: string; last_seen_at?: string | null };
+export type ObservationPage = { schema_version: 1; population: string; owner: ObservationOwner; snapshot_id: string; observed_at: string; total: number; returned_count: number; next_cursor: string | null; rows: ObservationRow[] };
 const stateLabels: Record<string, string> = {
   wall_clock_cap: "수집 시간 한도 도달", coverage_unattainable: "요청 범위 확보 불가", finalization_stale: "확정 자료 갱신 대기", cap_reached: "한국투자증권 대기열 한도 도달", period_reset_retired: "기간 봉 재수집 종료", ingestion_failed: "수집 실패",
   storage_pending: "저장 처리 대기", requires_rebase: "저장 자료 기준 재설정 필요", period_reset_receiving: "기간 봉 다시 수집 중", calendar_projection_unavailable_before_prepare: "과거 거래일 달력 확인 대기",
@@ -135,6 +149,9 @@ export function decodeObservationPage(raw: unknown, owner: ObservationOwner): Ob
       && typeof row.attempt === "number" && nullableCount(row.attempt)
       && "last_timestamp" in row && (row.last_timestamp === null || typeof row.last_timestamp === "number" && Number.isSafeInteger(row.last_timestamp))
       && ["created_at", "updated_at"].every(k => nonempty(row[k]) && timestamp(row[k]));
+    // New evidence is optional for old servers. Future string codes remain
+    // readable so the label owner can present an unknown cause safely.
+    if ("issue_kind" in row && !nonempty(row.issue_kind) || "last_seen_at" in row && !timestamp(row.last_seen_at)) return false;
     return row.owner === owner && ["snapshot_campaign_id", "origin_campaign_id", "asset", "market", "venue", "symbol", "timeframe", "bucket_id"].every(k => nonempty(row[k]))
       && typeof row.execution_state === "string" && ["queued", "ls_inflight", "ls_retry_wait", "kis_queued", "kis_inflight", "kis_retry_wait", "settled"].includes(row.execution_state)
       && typeof row.coverage_state === "string" && ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed", "provider_gap_unhandled", "provider_gap_excluded"].includes(row.coverage_state)
