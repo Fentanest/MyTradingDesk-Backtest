@@ -185,6 +185,10 @@ TRANSPORT_ALLOWLIST = {
 
 # Registries contain the same identifiers but cannot initiate a request alone.
 REGISTRY_ALLOWLIST = {
+    "apps/open-trading-api/core-engine-rust/src/ingestion_observability.rs": Allowance(
+        "OBS-S1 held-coordinate diagnostics owner (Codx)",
+        "exact LS TR names classify persisted error messages into public issue codes; no historical candle or broker transport access",
+    ),
     "apps/open-trading-api/core-engine-rust/src/candle_audit/release_tests.rs": Allowance(
         "BT-AUDIT-R cfg(test) offline release regression owner (Codx)",
         "synthetic ls/t3518 provider proof and raw fixture only; no real broker transport",
