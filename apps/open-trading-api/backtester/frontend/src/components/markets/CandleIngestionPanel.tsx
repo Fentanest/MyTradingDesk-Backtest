@@ -56,6 +56,10 @@ export function CandleIngestionPanel() {
   const [expectedNotice, setExpectedNotice] = useState("");
   const [expectedLoading, setExpectedLoading] = useState(false);
   const expectedSequence = useRef(0);
+  const [expTrail, setExpTrail] = useState<(string | undefined)[]>([]);
+  const expCur = useRef<string | undefined>(undefined);
+  const [trail, setTrail] = useState<(string | undefined)[]>([]);
+  const cur = useRef<string | undefined>(undefined);
   const [operatorToken, setOperatorToken] = useState("");
   const [retryByCoordinate, setRetryByCoordinate] = useState<Record<string, CoordinateRetry>>({});
   const [retryBusy, setRetryBusy] = useState("");
@@ -92,6 +96,7 @@ export function CandleIngestionPanel() {
 
   const loadPage = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const sequence = ++pageSequence.current;
+    if (!cursor) { setTrail([]); cur.current = undefined; }
     setDetailLoading(true); setDetailNotice("");
     try {
       const filters: Record<string, string> = filterSymbol ? { symbol: filterSymbol } : {};
@@ -115,6 +120,7 @@ export function CandleIngestionPanel() {
 
   const loadExpected = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const sequence = ++expectedSequence.current;
+    if (!cursor) { setExpTrail([]); expCur.current = undefined; }
     setExpectedLoading(true); setExpectedNotice("");
     try {
       const filters: Record<string, string> = {};
@@ -317,7 +323,7 @@ export function CandleIngestionPanel() {
               </tr>;
             })}</tbody>
           </table>
-          <div><button className="ds-btn" disabled={expectedLoading || !expected?.next_cursor} onClick={() => void loadExpected(expected?.next_cursor ?? undefined)}>다음 수집 항목</button></div>
+          <div style={{ display: "flex", gap: 8 }}><button className="ds-btn" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { setExpTrail(t => [...t, expCur.current]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
         </section>
 
         <section className="ds-card" style={sectionStyle}>
@@ -353,7 +359,8 @@ export function CandleIngestionPanel() {
           </table>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="ds-btn" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
-            <button className="ds-btn" disabled={detailLoading || !page?.next_cursor} onClick={() => void loadPage(page?.next_cursor ?? undefined)}>다음 페이지</button>
+            <button className="ds-btn" disabled={detailLoading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void loadPage(prev); }}>이전</button>
+            <button className="ds-btn" disabled={detailLoading || !page?.next_cursor} onClick={() => { setTrail(t => [...t, cur.current]); cur.current = page?.next_cursor ?? undefined; void loadPage(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>
           </div>
         </section>
       </div>

@@ -89,7 +89,7 @@ export function expectedRequestIsCurrent(sequence: number, currentSequence: numb
 }
 
 export async function getExpectedCoordinates(owner: ExpectedCoordinatePage["owner"], filters: Record<string, string> = {}, cursor?: string, signal?: AbortSignal): Promise<ExpectedCoordinatePage> {
-  const query = new URLSearchParams({ owner, ...filters, limit: filters.limit ?? "100" });
+  const query = new URLSearchParams({ owner, ...filters, limit: filters.limit ?? "20" });
   if (cursor) query.set("cursor", cursor);
   return decodeExpectedCoordinatePage(await apiGet<unknown>(`/api/candles/ingestion/expected-coordinates?${query}`, { signal }), owner);
 }

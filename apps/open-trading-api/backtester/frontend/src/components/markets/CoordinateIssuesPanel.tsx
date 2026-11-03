@@ -27,6 +27,8 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
   const [notice, setNotice] = useState("");
   const [loading, setLoading] = useState(false);
   const sequence = useRef(0);
+  const [trail, setTrail] = useState<(string | undefined)[]>([]);
+  const cur = useRef<string | undefined>(undefined);
 
   // W1 배지 링크(?owner=&kind=#coordinate-issues)에서 선택을 읽는다. 같은 화면에서 query 만
   // 바뀌어도(Next soft navigation) 반영되도록 searchParams 를 따른다. 선택이 바뀌면 아래
@@ -53,6 +55,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
 
   const load = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const mine = ++sequence.current;
+    if (!cursor) { setTrail([]); cur.current = undefined; }
     setLoading(true); setNotice("");
     const filters: Record<string, string> = { held: "true" };
     if (kind) filters.issue_kind = kind;
@@ -129,7 +132,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
         })}</tbody>
       </table>
       {page && page.rows.length === 0 && !loading ? <p className="ds-muted" style={{ margin: 0 }}>조건에 맞는 보류 항목이 없습니다.</p> : null}
-      <div><button className="ds-btn" disabled={loading || !page?.next_cursor} onClick={() => void load(page?.next_cursor ?? undefined)}>다음 페이지</button></div>
+      <div style={{ display: "flex", gap: 8 }}><button className="ds-btn" disabled={loading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void load(prev); }}>이전</button><button className="ds-btn" disabled={loading || !page?.next_cursor} onClick={() => { setTrail(t => [...t, cur.current]); cur.current = page?.next_cursor ?? undefined; void load(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
     </section>
   );
 }

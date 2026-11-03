@@ -63,9 +63,10 @@ export function IngestionObservationCards({ observations, freshness }: { observa
         </div>
         {block.status !== "ok" && block.legacyDiagnostics ? <p className="ds-muted" style={{ margin: 0 }}>{block.legacyDiagnostics}</p> : null}
         {owner === "ectl" ? <>
-          {tile("처리율", view.processing)}
+          {view.processing === "—" ? <p style={{ margin: 0 }}>자료 없음</p> : tile("처리율", view.processing)}
           <p className="ds-muted" style={{ margin: 0 }}>요청이 끝나도 누락된 데이터가 있을 수 있습니다.</p>
         </> : <>
+          {!hasProgress && pct === null ? <p style={{ margin: 0 }}>자료 없음</p> : <>
           <div>
             {hasProgress ? <div className="ds-stat-value" style={{ fontSize: 22 }}>{v.processed_count!.toLocaleString("ko-KR")}<span className="ds-muted" style={{ fontSize: 14, fontWeight: 400 }}> / {v.total!.toLocaleString("ko-KR")} 처리</span></div> : <div className="ds-stat-value" style={{ fontSize: 22 }}>—</div>}
             <div className="ds-progress" style={{ marginTop: 6 }} role="progressbar" aria-label="처리율" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}><span style={{ width: `${pct ?? 0}%` }} /></div>
@@ -75,6 +76,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
             {tile("보류", counts === undefined || counts === null ? "—" : held.toLocaleString("ko-KR"), held > 0 ? "var(--ds-down)" : undefined)}
             {tile("범위 차단", v?.blocker_count == null ? "—" : v.blocker_count.toLocaleString("ko-KR"))}
           </div>
+          </>}
           <dl style={{ margin: 0 }}>
             {row("저장 확보율", view.coverage)}
             {row("목표 거래일", shortDate(view.target))}

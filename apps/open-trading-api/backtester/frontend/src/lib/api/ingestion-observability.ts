@@ -227,7 +227,7 @@ export function decodeObservationPage(raw: unknown, owner: ObservationOwner): Ob
   return raw as ObservationPage;
 }
 export async function getIngestionPage(owner: ObservationOwner, filters: Record<string, string> = {}, cursor?: string, signal?: AbortSignal): Promise<ObservationPage> {
-  const query = new URLSearchParams({ ...filters, limit: "100" });
+  const query = new URLSearchParams({ ...filters, limit: "20" });
   if (owner !== "ectl") query.set("owner", owner);
   if (cursor) query.set("cursor", cursor);
   const raw = await apiGet<unknown>(`/api/candles/ingestion/${owner === "ectl" ? "requests" : "coordinates"}?${query}`, { signal });
