@@ -12,3 +12,10 @@ test("short time and attempts text", () => {
   assert.equal(shortTime(null), "기록 없음");
   assert.equal(attemptsText({ ls: 0, kis: 1 }), "LS 증권 0회 · 한국투자 1회");
 });
+
+test("failure explanations do not render raw diagnostics", async () => {
+  const { nativeFailureReason } = await import("./ingestion-display");
+  assert.match(nativeFailureReason("basis_mismatch"),/가격 기준/);
+  assert.match(nativeFailureReason(undefined),/확인하지 못/);
+  assert.doesNotMatch(nativeFailureReason("https://private/?secret=example"),/private|secret/);
+});
