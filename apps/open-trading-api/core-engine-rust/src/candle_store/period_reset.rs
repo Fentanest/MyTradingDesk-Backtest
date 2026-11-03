@@ -242,6 +242,9 @@ pub(crate) fn reset_bound_steps_live(
             crate::backfill_util::write_atomic(&shared, &serde_json::to_string(&files)?)?;
         }
         for c in coordinates {
+            if service.is_some() {
+                super::kis_reimport::operator::check_stop(&directory(root).join("runs").join(execution_id))?;
+            }
             let permit = crate::series_ledger_store::runtime_write(root)?;
             permit.check_coordinate(Path::new(root), &c)?;
             let path = Path::new(root).join(&c);

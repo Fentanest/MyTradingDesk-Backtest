@@ -16,12 +16,14 @@ const NAV_ITEMS = [
   { href: "/backtest", label: "백테스트", icon: Play },
   { href: "/collection-targets", label: "수집 대상", icon: Database },
   { href: "/markets/candle-store", label: "수집 현황", icon: Database },
+  { href: "/markets/candle-reimport", label: "이력 다시 적재", icon: Database },
   { href: "/provider-bad-rows", label: "잘못된 봉 처리", icon: Database },
 ] as const;
 
 export function BacktesterShell({ children }: { children: ReactNode }) {
   const [theme, toggleTheme] = useDsTheme();
   const pathname = usePathname();
+  const reimportPage = pathname.endsWith("/markets/candle-reimport");
   const candlePage = pathname.endsWith("/markets/candle-store");
   const targetsPage = pathname.endsWith("/collection-targets");
   const badRowsPage = pathname.endsWith("/provider-bad-rows");
@@ -36,7 +38,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
     return () => { active = false; clearTimeout(timer); };
   }, []);
   const badge = (href: string) => href === "/provider-bad-rows" && unhandled ? <span className="ds-badge ds-badge--down" aria-label={`미처리 ${unhandled}건`}>{unhandled}</span> : null;
-  const activeHref = badRowsPage ? "/provider-bad-rows" : targetsPage ? "/collection-targets" : candlePage ? "/markets/candle-store" : "/backtest";
+  const activeHref = reimportPage ? "/markets/candle-reimport" : badRowsPage ? "/provider-bad-rows" : targetsPage ? "/collection-targets" : candlePage ? "/markets/candle-store" : "/backtest";
 
   return (
     <div className="ds-root ds-global-frame" data-theme={theme} data-market="kr">
@@ -80,8 +82,8 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
             <strong>MTD Backtest</strong>
           </div>
-          <span className="ds-topbar-title">{badRowsPage ? "잘못된 봉 처리" : targetsPage ? "수집 대상" : candlePage ? "수집 현황" : "백테스트 워크벤치"}</span>
-          <span className="ds-badge ds-badge--muted">{targetsPage || candlePage || badRowsPage ? "캔들 데이터" : "백테스트"}</span>
+          <span className="ds-topbar-title">{reimportPage ? "이력 다시 적재" : badRowsPage ? "잘못된 봉 처리" : targetsPage ? "수집 대상" : candlePage ? "수집 현황" : "백테스트 워크벤치"}</span>
+          <span className="ds-badge ds-badge--muted">{targetsPage || candlePage || badRowsPage || reimportPage ? "캔들 데이터" : "백테스트"}</span>
           <div className="ds-topbar-spacer" />
           <button
             className="ds-icon-btn"

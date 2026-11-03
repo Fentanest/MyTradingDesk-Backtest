@@ -394,7 +394,7 @@ func periodResetBinding(body periodResetBody, action string) (OperatorBinding, s
 	return OperatorBinding{OperationClass: "ingestion_period_reset_" + strings.ReplaceAll(action, "-", "_"), Scope: OperatorScope{RequestID: "reset1:" + digestString(string(encoded))}, IdempotencyKey: body.IdempotencyKey}, string(encoded)
 }
 func validMaintenanceRunID(id string) bool {
-	return len(id) > 0 && len(id) <= 128 && strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == "" && !oneOf(id, "period-reset", "status", "inspect", "apply", "acknowledge", "confirm-release", "cleanup")
+	return len(id) > 0 && len(id) <= 128 && strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") == "" && !oneOf(id, "period-reset", "status", "inspect", "apply", "acknowledge", "confirm-release", "cleanup", "stop")
 }
 func reimportCandleIngestion(d *Deps) fiber.Handler { return maintenanceCandleIngestion(d, false) }
 func maintenanceCandleIngestion(d *Deps, reset bool) fiber.Handler {
@@ -406,14 +406,14 @@ func maintenanceCandleIngestion(d *Deps, reset bool) fiber.Handler {
 		if reset {
 			family = "period-reset"
 			var body periodResetBody
-			if !oneOf(action, "inspect", "apply", "acknowledge", "confirm-release", "cleanup") || strictJSON(c.Body(), &body) != nil {
+			if !oneOf(action, "inspect", "apply", "acknowledge", "confirm-release", "cleanup", "stop") || strictJSON(c.Body(), &body) != nil {
 				return operatorError(c, fiber.StatusBadRequest, "invalid_reset", "validation", "invalid reset request", false)
 			}
 			binding, intent = periodResetBinding(body, action)
 			runID, challenge = body.Intent.RunID, body.ChallengeID
 		} else {
 			var body reimportBody
-			if !oneOf(action, "inspect", "apply", "acknowledge") || strictJSON(c.Body(), &body) != nil {
+			if !oneOf(action, "inspect", "apply", "acknowledge", "stop") || strictJSON(c.Body(), &body) != nil {
 				return operatorError(c, fiber.StatusBadRequest, "invalid_reimport", "validation", "invalid reimport request", false)
 			}
 			binding, intent = reimportBinding(body, action)

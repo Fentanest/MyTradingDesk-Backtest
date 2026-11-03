@@ -1,0 +1,153 @@
+"use client";
+import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
+import { useSymbolNames } from "@/lib/use-symbol-names";
+import { apiPost } from "@/lib/api/client";
+import { formatOperatorError } from "@/lib/api/system-status";
+import { candlePeriodLabel, candleMarketLabel } from "@/lib/api/ingestion-observability";
+import { collectorAction, getCollectors, getMaintenanceRun, getMaintenanceRuns, maintenanceAction, phaseValue, resetPath, validateCoordinates, type Collectors, type MaintenanceRun, type ReimportCoordinate, type ReimportFamily } from "@/lib/api/candle-reimport";
+
+const panel = { padding: 20, display: "grid", gap: 12 } as const;
+const rowStyle = { display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" } as const;
+const phaseLabel: Record<string, string> = { complete: "완료", failed: "실패", stopped: "중단", interrupted: "중단 후 확인 필요", applying: "적용 중", accepted: "접수됨" };
+export function CandleReimportPanel() {
+  const [token, setToken] = useState("");
+  const [venue, setVenue] = useState("krx"); const [period, setPeriod] = useState("D");
+  const [codes, setCodes] = useState(""); const [start, setStart] = useState(""); const [target, setTarget] = useState("");
+  const [plan, setPlan] = useState<ReimportCoordinate[]>([]);
+  const [active, setActive] = useState<{ family: ReimportFamily; id: string } | null>(null);
+  const [run, setRun] = useState<MaintenanceRun | null>(null); const [history, setHistory] = useState<MaintenanceRun[]>([]);
+  const [collectors, setCollectors] = useState<Collectors | null>(null); const [observed, setObserved] = useState(0);
+  const [error, setError] = useState(""); const [notice, setNotice] = useState(""); const [busy, setBusy] = useState(false);
+  const [manual, setManual] = useState([false, false, false]); const [confirm, setConfirm] = useState<"inspect" | "apply" | "receive" | "resume-inspect" | null>(null);
+  const [approvedHash, setApprovedHash] = useState("");
+  const [unknown, setUnknown] = useState(false); const [tick, setTick] = useState(0);
+  const nameOf = useSymbolNames(plan.map(c => ({ market: "kr", code: c.code })));
+  const epoch = useRef(0); const gate = useRef(false);
+  const family: ReimportFamily = period === "D" ? "reimport" : "period-reset";
+  const chosenFamily = active?.family ?? family;
+  useEffect(() => {
+    const revision = ++epoch.current; const controller = new AbortController(); let timer: ReturnType<typeof setTimeout>;
+    setObserved(0); setRun(null); setCollectors(null); setHistory([]);
+    if (!token) return () => controller.abort();
+    const load = async () => {
+      try {
+        const [c, h, r] = await Promise.all([getCollectors(token, controller.signal), getMaintenanceRuns(chosenFamily, token, controller.signal), active ? getMaintenanceRun(active.family, active.id, token, controller.signal) : Promise.resolve(null)]);
+        if (controller.signal.aborted || revision !== epoch.current) return;
+        setCollectors(c); setHistory(h); setRun(r); if (r?.target_coordinates) setPlan(r.target_coordinates); setObserved(performance.now()); setError("");
+      } catch (cause) { if (!controller.signal.aborted && revision === epoch.current) { setObserved(0); setError(formatOperatorError(cause)); } }
+      if (!controller.signal.aborted && revision === epoch.current) timer = setTimeout(load, 2000);
+    };
+    void load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [token, chosenFamily, active, tick]);
+  const fresh = observed > 0 && performance.now() - observed < 15000;
+  const ready = token.trim() !== "" && fresh && collectors?.drained === true && manual.every(Boolean);
+  const running = !!run && (run.inspecting === true || run.applying);
+  const anotherRunning = history.some(r => r.run_id !== active?.id && (r.inspecting || r.applying));
+  const inspection = run ? phaseValue(run, "inspection") : "";
+  const application = run ? phaseValue(run, "application") : "";
+  const frozen = !!active || busy;
+  function preview() {
+    try {
+      const selected = codes.split(/[\s,]+/).filter(Boolean).map(code => ({ venue, period, code, start: start.replaceAll("-", ""), target: target.replaceAll("-", "") }));
+      validateCoordinates(selected); setPlan(selected); setError("");
+    } catch (cause) { setPlan([]); setError((cause as Error).message); }
+  }
+  async function perform(action: "drain" | "stop" | "inspect" | "apply" | "receive" | "resume-inspect") {
+    if (gate.current) return; gate.current = true;
+    const revision = epoch.current; setBusy(true); setConfirm(null); setError(""); setNotice("");
+    try {
+      if (action === "drain") {
+        await collectorAction("drain", token); setNotice("수집 일시 정지를 요청했습니다. 서버의 정지 완료 확인을 기다려 주세요.");
+      } else if (action === "receive") {
+        if (!active || !run || chosenFamily !== "period-reset" || application !== "complete" || !ready || run.unsettled_count !== 0 || !run.coordinates || run.coordinates.length !== plan.length || !plan.every(c => run.coordinates!.includes(resetPath(c)))) throw new Error("수신 대상을 확인해 주세요.");
+        validateCoordinates(plan);
+        await collectorAction("resume", token);
+        for (const c of plan) {
+          const epochDate = (date: string) => Date.parse(`${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6,8)}T00:00:00Z`) / 1000;
+          await apiPost("/api/candles/ingestion/registrations", { asset: c.venue === "index/krx" ? "index_kr" : "equity_kr", market: c.venue === "index/krx" ? "krx" : c.venue, symbol: c.code, timeframe: c.period, required_start_ts: epochDate(c.start), required_end_ts: epochDate(c.target) }, { headers: { Authorization: `Bearer ${token}` } });
+        }
+        setNotice("수신 요청을 등록했습니다. 다른 대기 수집도 함께 허용됩니다. 미수신 건수가 0이 될 때까지 완료가 아닙니다.");
+      } else if (action === "stop" && chosenFamily === "period-reset" && application === "complete" && !running) {
+        await collectorAction("drain", token); setNotice("수신 중단을 요청했습니다. 수집기 정지 완료를 확인해 주세요. 다른 수집도 함께 정지합니다.");
+      } else {
+        if (action !== "stop" && !ready) throw new Error("준비 확인이 필요합니다.");
+        if (!active) validateCoordinates(plan);
+        if (action === "apply" && (running || !approvedHash || approvedHash !== run?.artifact_sha256)) throw new Error("검사 결과가 바뀌었습니다. 다시 확인해 주세요.");
+        const id = active?.id ?? (family === "period-reset" ? `ui-${crypto.randomUUID()}` : "");
+        const response = await maintenanceAction(chosenFamily, action === "resume-inspect" ? "inspect" : action, token, id, action === "apply" ? approvedHash : action === "stop" && chosenFamily === "period-reset" ? run?.artifact_sha256 ?? "" : "", active ? [] : plan);
+        if (revision !== epoch.current) return;
+        if (!active && response.run_id) {
+          sessionStorage.setItem(`candle-reimport-plan:${chosenFamily}:${response.run_id}`, JSON.stringify(plan));
+          setActive({ family, id: response.run_id });
+        }
+        setNotice(action === "stop" ? "중단을 요청했습니다. 현재 처리의 정산 후 중단 여부를 확인합니다. 이미 적용한 자료와 백업은 보존됩니다." : "요청을 접수했습니다. 아래 서버 상태로 진행을 확인합니다.");
+      }
+      setTick(t => t + 1);
+    } catch (cause) {
+      if (revision === epoch.current) { setUnknown(action !== "drain"); setObserved(0); setError(`${formatOperatorError(cause)} 결과는 미확인입니다. 작업 목록에서 같은 작업을 조회한 뒤 계속하세요.`); setTick(t => t + 1); }
+    } finally { gate.current = false; setBusy(false); }
+  }
+  function selectRun(id: string) {
+    try {
+      const saved = sessionStorage.getItem(`candle-reimport-plan:${chosenFamily}:${id}`);
+      if (saved) { const restored = JSON.parse(saved) as ReimportCoordinate[]; validateCoordinates(restored); setPlan(restored); }
+      else setPlan([]);
+    } catch { setPlan([]); }
+    setActive({ family: chosenFamily, id }); setUnknown(false); setRun(null); setObserved(0); setNotice("기존 작업을 조회합니다. 수신 범위는 원래 계획과 대조해 주세요.");
+  }
+  const completed = run && !running && application === "complete" && run.unsettled_count === 0 && (chosenFamily === "reimport" ? run.settled_count === run.coordinate_count && run.applied_count === run.coordinate_count && run.failed_count === 0 : run.unreceived_count === 0);
+  return <div style={{ maxWidth: 1200, margin: "0 auto", padding: 24, display: "grid", gap: 16 }}>
+    <header style={rowStyle}><div style={{ flex: 1 }}><h1>이력 다시 적재</h1><p className="ds-muted">대상을 확인한 뒤 후보 검사·적용·수신을 순서대로 진행합니다.</p></div><Link href="/markets/candle-store" className="ds-btn">수집 현황</Link></header>
+    <section className="ds-card" style={panel}>
+      <label>운영자 토큰 <input type="password" className="ds-input" autoComplete="off" aria-label="재적재 운영자 토큰" value={token} disabled={busy} onChange={e => setToken(e.target.value)} /></label>
+      <div style={rowStyle}><b>{!fresh ? "수집기 상태 미확인" : collectors?.drained ? "수집기 정지 완료" : collectors?.paused ? "수집기 정지 대기" : "수집 허용 중"}</b><button className="ds-btn" disabled={!token || busy} onClick={() => void perform("drain")}>수집 일시 정지</button><button className="ds-btn" disabled={busy || !token} onClick={() => setTick(t => t + 1)}>상태 다시 확인</button></div>
+    </section>
+    {error && <p role="alert" className="ds-card" style={{ padding: 16, color: "var(--ds-danger)" }}>{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    <section className="ds-card" style={panel}><h2>1. 대상 확인</h2>
+      <div style={rowStyle}>
+        <label>거래소 <select aria-label="재적재 거래소" className="ds-select" disabled={frozen} value={venue} onChange={e => { setVenue(e.target.value); setPlan([]); }}><option value="krx">한국거래소</option><option value="nxt">넥스트레이드</option><option value="unified">통합</option><option value="index/krx">한국거래소 지수</option></select></label>
+        <label>봉 주기 <select aria-label="재적재 봉 주기" className="ds-select" disabled={frozen} value={period} onChange={e => { setPeriod(e.target.value); setPlan([]); }} >{["D","W","M","Y"].map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}</select></label>
+        <label>시작일 <input aria-label="재적재 시작일" className="ds-input" type="date" disabled={frozen} value={start} onChange={e => { setStart(e.target.value); setPlan([]); }} /></label>
+        <label>마지막 기간 <input aria-label="재적재 마지막 기간" className="ds-input" type="date" disabled={frozen} value={target} onChange={e => { setTarget(e.target.value); setPlan([]); }} /></label>
+      </div>
+      <label>종목 코드 <textarea className="ds-input" aria-label="재적재 종목 코드" rows={2} placeholder="쉼표 또는 줄바꿈으로 구분" value={codes} disabled={frozen} onChange={e => { setCodes(e.target.value); setPlan([]); }} /></label>
+      <small className="ds-muted">주봉은 월요일, 월봉은 1일, 연봉은 1월 1일 기준입니다. 닫히지 않은 기간과 기존 형성 봉은 서버가 보류할 수 있습니다.</small>
+      <div style={rowStyle}><button className="ds-btn" disabled={frozen} onClick={preview}>대상 확인</button>{active && <button className="ds-btn" disabled={busy || running || unknown} onClick={() => { setActive(null); setPlan([]); setManual([false,false,false]); }}>새 대상 준비</button>}</div>
+      {plan.length > 0 && <div style={{ overflowX: "auto" }}><table className="ds-table"><thead><tr><th>종목</th><th>거래소</th><th>주기</th><th>시작</th><th>마지막</th></tr></thead><tbody>{plan.map(c => <tr key={resetPath(c)}><td><b>{nameOf("kr",c.code) || c.code}</b>{nameOf("kr",c.code) && <small className="ds-muted"><br />{c.code}</small>}</td><td>{candleMarketLabel(c.venue)}</td><td>{candlePeriodLabel(c.period)}</td><td>{c.start}</td><td>{c.target}</td></tr>)}</tbody></table></div>}
+    </section>
+    <section className="ds-card" style={panel}><h2>2. 실행 준비</h2>
+      <details><summary>서버에서 수행할 준비 순서와 명령</summary><ol><li>위에서 수집 일시 정지를 요청하고 정지 완료를 확인합니다.</li><li>기존 운영 절차에 따라 쓰는 서비스를 정지하고 복구 스냅샷을 검증합니다.<pre style={{ overflowX: "auto" }}>docker compose stop core-engine api-gateway<br />sudo rsync -aHAX --numeric-ids &lt;자료경로&gt;/ &lt;별도스냅샷경로&gt;/</pre></li><li>자료·보관 볼륨의 여유를 확인하고 스냅샷 검증 후 서비스를 기동합니다.<pre style={{ overflowX: "auto" }}>df -B1 &lt;자료경로&gt; &lt;보관경로&gt;<br />docker compose up -d core-engine api-gateway</pre>실제 경로·서비스 목록과 스냅샷 검증은 기존 재적재 런북을 따릅니다. 서버가 이 명령을 대신 실행하지 않습니다.</li></ol></details>
+      {["복구 스냅샷과 원본 전체 범위를 검증했습니다", "스냅샷·후보·백업·저널을 보관할 디스크 공간을 확인했습니다", "날짜·기간 닫힘과 공급자 조회 가능성을 확인했습니다"].map((text, i) => <label key={text}><input type="checkbox" checked={manual[i]} disabled={busy || running} onChange={e => setManual(m => m.map((v,j) => i === j ? e.target.checked : v))} /> {text}</label>)}
+      <small className="ds-muted">위 항목은 운영자 확인입니다. 서비스 재기동 뒤에도 수집기는 정지 상태로 유지해야 합니다.</small>
+      <button className="ds-btn ds-btn--primary" disabled={!ready || busy || !!active || !plan.length || unknown || anotherRunning} onClick={() => setConfirm("inspect")}>{family === "reimport" ? "후보 수집 시작…" : "초기화 대상 검사…"}</button>
+    </section>
+    {active && <section className="ds-card" style={panel}><h2>3. 진행과 결과</h2>
+      <div style={rowStyle}><b>{!fresh ? "상태 미확인" : completed ? "재적재 완료" : run?.stopped ? "중단 확인 · 미완료" : run?.stop_requested ? "중단 요청 · 정산 대기" : running ? "처리 중" : application === "failed" ? "적용 실패 · 미완료" : application === "complete" ? chosenFamily === "period-reset" ? "초기화 완료 · 수신 미완료" : "일부 제외 · 미완료" : inspection === "failed" ? "후보 검사 실패 · 미완료" : "다음 단계 확인"}</b><details><summary>작업 참조</summary><code>{active.id}</code></details></div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(130px,1fr))", gap: 16 }}>
+        {[["대상",run?.coordinate_count],["적용",chosenFamily === "reimport" ? run?.applied_count : run?.settled_count],["정산",run?.settled_count],["미정산",run?.unsettled_count],...(chosenFamily === "period-reset" ? [["미수신",run?.unreceived_count]] : [["검사 부적격",inspection === "complete" ? run?.ineligible_count : undefined]])].map(([label,value]) => <div key={String(label)}><small className="ds-muted">{label}</small><div style={{ fontSize: 28, fontWeight: 700 }}>{value ?? "—"}</div></div>)}
+      </div>
+      <div style={rowStyle}><span>후보 검사 <b>{running && run?.inspecting ? "진행 중" : phaseLabel[inspection] ?? "미실행"}</b></span><span>적용 <b>{phaseLabel[application] ?? "미실행"}</b></span></div>
+      {run && <>{chosenFamily === "reimport" && <label>후보 검사 <progress max={Math.max(1,run.coordinate_count)} value={run.inspected_count ?? 0} /> {run.inspected_count ?? "—"} / {run.coordinate_count}</label>}<label>{chosenFamily === "period-reset" ? "초기화 정산" : "적용 정산"} <progress max={Math.max(1,run.coordinate_count)} value={run.settled_count} /> {run.settled_count} / {run.coordinate_count}</label>{chosenFamily === "period-reset" && <label>실제 수신 <progress max={Math.max(1,run.coordinate_count)} value={run.unreceived_count === undefined ? 0 : run.coordinate_count-run.unreceived_count} /> {run.unreceived_count === undefined ? "미확인" : `${run.coordinate_count-run.unreceived_count} / ${run.coordinate_count}`}</label>}</>}
+      <small className="ds-muted">적용·초기화 완료와 전체 이력 수신 완료는 다릅니다. 중단은 현재 페이지·좌표의 정산 뒤에 확인되며 적용한 자료를 되돌리지 않습니다.</small>
+      <div style={rowStyle}>
+        <button className="ds-btn" disabled={!ready || busy || running || unknown || chosenFamily !== "reimport" || application === "complete"} onClick={() => setConfirm("resume-inspect")}>같은 후보 수집 이어받기…</button>
+        <button className="ds-btn ds-btn--primary" disabled={!ready || busy || running || unknown || !run?.artifact_sha256 || inspection !== "complete" || completed || (chosenFamily === "reimport" && !run?.eligible_count)} onClick={() => { setApprovedHash(run?.artifact_sha256 ?? ""); setConfirm("apply"); }}>{chosenFamily === "reimport" ? "검사한 후보 적용…" : "검사한 대상 초기화…"}</button>
+        {chosenFamily === "period-reset" && <button className="ds-btn ds-btn--primary" disabled={!ready || busy || running || unknown || application !== "complete" || !plan.length || !run?.unreceived_count} onClick={() => setConfirm("receive")}>고정 범위 수신 시작…</button>}
+        <button className="ds-btn" disabled={!token || !run || busy || run.stopped || !fresh} onClick={() => void perform("stop")}>재적재 중단</button>
+      </div>
+      {chosenFamily === "period-reset" && <p className="ds-muted">수신 중에는 상단의 수집 일시 정지로 멈춥니다. 다른 수집도 함께 정지합니다. 수신 시작은 다른 대기 수집도 허용합니다.</p>}
+      {run?.coordinate_failures && run.coordinate_failures.length > 0 && <div style={{ overflowX: "auto" }}><table className="ds-table"><caption>검사에서 제외한 대상</caption><thead><tr><th>종목</th><th>주기</th><th>실패 이유</th></tr></thead><tbody>{run.coordinate_failures.map(f => <tr key={resetPath(f.coordinate)}><td>{f.coordinate.code}</td><td>{candlePeriodLabel(f.coordinate.period)}</td><td>{f.reason}</td></tr>)}</tbody></table></div>}
+    </section>}
+    {confirm && <section className="ds-card" role="alertdialog" aria-label="재적재 실행 확인" style={panel}>
+      <h2>{confirm === "apply" ? "검사한 대상에 적용할까요?" : confirm === "receive" ? "고정 범위의 수신을 허용할까요?" : "검사를 시작할까요?"}</h2>
+      <p>{confirm === "apply" ? "검사 당시 고정한 자료를 적용합니다. 원본 보관과 정산 결과를 확인해야 합니다." : confirm === "receive" ? "수집기 정지가 풀리며 다른 대기 수집도 시작될 수 있습니다." : chosenFamily === "reimport" ? "공급자에게 실제 조회를 보내 후보를 수집합니다. 적용은 검사 결과를 본 뒤 별도로 실행합니다." : "대상 파일과 재확보 가능성을 검사합니다. 초기화는 별도로 확인합니다."}</p>
+      <div style={rowStyle}><button className="ds-btn ds-btn--primary" disabled={busy || !ready || confirm === "apply" && approvedHash !== run?.artifact_sha256} onClick={() => void perform(confirm)}>확인하고 실행</button><button className="ds-btn" onClick={() => setConfirm(null)}>취소</button></div>
+    </section>}
+    <section className="ds-card" style={panel}><h2>기존 작업</h2><small className="ds-muted">브라우저를 닫아도 서버 작업은 중단되지 않습니다. 응답이 끊겼다면 같은 작업부터 조회합니다.</small>
+      {!token ? <p>토큰을 입력하면 조회합니다.</p> : !fresh ? <p>작업 목록 미확인</p> : history.length === 0 ? <p>기록된 작업이 없습니다.</p> : <div style={{ overflowX: "auto" }}><table className="ds-table"><thead><tr><th>작업</th><th>대상</th><th>정산</th><th>상태</th><th>조회</th></tr></thead><tbody>{history.map((h, index) => <tr key={h.run_id}><td>{chosenFamily === "reimport" ? "일봉" : "기간봉"} 작업 {index + 1}</td><td>{h.coordinate_count}</td><td>{h.settled_count}</td><td>{h.stopped ? "중단" : h.inspecting || h.applying ? "처리 중" : phaseValue(h,"application") === "complete" && (chosenFamily === "period-reset" ? h.unreceived_count !== 0 : h.ineligible_count !== 0 || h.settled_count !== h.coordinate_count) ? "일부 미완료" : phaseLabel[phaseValue(h,"application")] ?? "대기"}</td><td><button className="ds-btn" disabled={busy} onClick={() => selectRun(h.run_id)}>열기</button></td></tr>)}</tbody></table></div>}
+    </section>
+  </div>;
+}
