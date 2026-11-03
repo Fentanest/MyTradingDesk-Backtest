@@ -253,6 +253,7 @@ mod tests {
 
     fn sell(profit: f64) -> TradeInfo {
         TradeInfo {
+            fee: 0.0,
             reason: "fixture".into(),
             symbol: "005930".to_string(),
             direction: "Sell".to_string(),

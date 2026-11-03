@@ -28,6 +28,9 @@ func RegisterBacktest(g fiber.Router, d *Deps) {
 		}
 		return proxyToLean(c, d, fiber.MethodPost, "/api/backtest/run")
 	})
+	g.Get("/confirmed-end-date", func(c *fiber.Ctx) error {
+		return proxyToLean(c, d, fiber.MethodGet, "/api/backtest/confirmed-end-date")
+	})
 	g.Get("/jobs", func(c *fiber.Ctx) error {
 		return mergeBacktestJobs(c, d)
 	})

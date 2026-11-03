@@ -19,7 +19,7 @@ def parse_lean_value(val: Any) -> float:
     if isinstance(val, (int, float)):
         return float(val)
     if isinstance(val, str):
-        val = val.replace("%", "").replace("$", "").replace(",", "").strip()
+        val = val.replace("%", "").replace("$", "").replace("₩", "").replace(",", "").strip()
         try:
             return float(val)
         except ValueError:

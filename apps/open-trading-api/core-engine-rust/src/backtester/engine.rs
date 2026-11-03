@@ -243,6 +243,7 @@ pub fn run_with_series(
     );
 
     Ok(BacktestResult {
+        input_settings: None,
         run_id: format!("bt-{}", chrono::Utc::now().timestamp_millis()),
         strategy_id: req.strategy_id.clone(),
         strategy_name: req.strategy_name.clone(),

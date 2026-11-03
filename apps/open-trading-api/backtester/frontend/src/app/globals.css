@@ -836,8 +836,8 @@ body {
     display: none;
   }
 
-  .ds-backtester-main:has(.ds-backtest-mobile-run-bar) {
-    margin-bottom: calc(var(--backtest-run-bar-height, 202px) + var(--ds-space-md));
+  .ds-backtester-main:has(.ds-backtest-mobile-run-bar) .ds-backtest-workbench {
+    padding-bottom: calc(var(--backtest-run-bar-height, 202px) + var(--ds-mobile-nav-h) + 2 * var(--ds-space-md));
   }
   .ds-sidebar.ds-backtester-sidebar {
     display: none;
@@ -920,4 +920,22 @@ body {
   .ds-backtest-equity-chart {
     height: 300px;
   }
+}
+
+/* BT-FIX-RUN: touch targets belong to this workbench, not other collection pages. */
+.ds-backtest-workbench button,
+.ds-backtest-workbench input,
+.ds-backtest-workbench select,
+.ds-backtester-topbar a {
+  min-height: 32px;
+}
+.ds-backtest-equity-card { overflow: visible; }
+.ds-backtest-equity-chart { margin-top: 210px; }
+.ds-backtest-chart-tooltip { max-width: min(280px, calc(100vw - 64px)); }
+.ds-backtest-desktop-run-feedback p { white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 900px) {
+  .ds-backtest-workbench button { min-width: 32px; }
+  .ds-backtest-mobile-run-bar p { overflow-wrap: anywhere; }
+  .ds-backtest-mobile-run-bar .ds-data-sm { max-height: 4.5em; overflow-y: auto; }
+  .ds-backtester-topbar a { margin-left: auto; font-size: 12px; }
 }

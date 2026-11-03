@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   AreaChart,
   Area,
@@ -56,6 +56,7 @@ export interface TradeMarker {
 
 export interface SymbolCurveSeries {
   symbol: string;
+  label?: string;
   dataKey: string;
   color: string;
 }
@@ -164,7 +165,7 @@ function EquityTooltipInner({
               className="ds-dot"
               style={{ backgroundColor: series.color }}
             />
-            <span className="ds-data-md">{series.symbol}</span>
+            <span className="ds-data-md">{series.label ?? series.symbol}</span>
             <span className="ds-data-md ds-num ds-backtest-push">
               {formatCurrency(value)}
             </span>
@@ -295,7 +296,7 @@ function ChartLegend({
             className="ds-backtest-legend-line"
             style={{ backgroundColor: series.color }}
           />
-          <span className="ds-data-md">{series.symbol}</span>
+          <span className="ds-data-md">{series.label ?? series.symbol}</span>
         </div>
       ))}
       {hasTrades && (
@@ -321,13 +322,26 @@ function ChartLegend({
 }
 
 export function EquityChart({
-  chartData,
+  chartData: allChartData,
   tradeMarkers,
   initialCapital,
   yAxisDomain,
   symbolSeries = [],
   currency = "KRW",
 }: EquityChartProps) {
+  const [windowRange, setWindowRange] = useState<[number, number] | null>(null);
+  const start = Math.min(windowRange?.[0] ?? 0, Math.max(0, allChartData.length - 2));
+  const end = Math.min(windowRange?.[1] ?? allChartData.length, allChartData.length);
+  const chartData = allChartData.slice(start, Math.max(start + 2, end));
+  const zoom = (factor: number) => {
+    const size = Math.max(2, Math.min(allChartData.length, Math.round(chartData.length * factor)));
+    const nextStart = Math.max(0, Math.min(allChartData.length - size, start + Math.floor((chartData.length - size) / 2)));
+    setWindowRange([nextStart, nextStart + size]);
+  };
+  const pan = (direction: number) => {
+    const nextStart = Math.max(0, Math.min(allChartData.length - chartData.length, start + direction * Math.max(1, Math.floor(chartData.length / 3))));
+    setWindowRange([nextStart, nextStart + chartData.length]);
+  };
   const hasBenchmark = useMemo(
     () => chartData.some((d) => d.benchmark !== null),
     [chartData],
@@ -386,12 +400,21 @@ export function EquityChart({
         />
       </div>
 
+      <div className="ds-row ds-backtest-wrap" aria-label="차트 구간 조작">
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => zoom(0.5)} disabled={chartData.length <= 2}>확대</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => zoom(2)} disabled={chartData.length === allChartData.length}>축소</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => pan(-1)} disabled={start === 0}>이전 구간</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => pan(1)} disabled={end >= allChartData.length}>다음 구간</button>
+        <button type="button" className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setWindowRange(null)}>전체 기간</button>
+      </div>
+      <p className="ds-caption" data-testid="backtest-chart-range">{chartData[0]?.date} ~ {chartData.at(-1)?.date} · 비교선은 초기자본으로 환산한 매수 후 보유 자산입니다.</p>
+      {/* Tooltips live in a reserved strip above the plot, away from curves. */}
       {/* Main equity chart */}
       <div className="ds-backtest-equity-chart">
         <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 320, height: 240 }}>
           <AreaChart
             data={chartData}
-            margin={{ top: 10, right: 10, left: 0, bottom: 0 }}
+            margin={{ top: 10, right: 26, left: 0, bottom: 10 }}
           >
             <defs>
               <linearGradient id="gradStrategy" x1="0" y1="0" x2="0" y2="1">
@@ -425,6 +448,7 @@ export function EquityChart({
               tick={{ fontSize: 10 }}
               tickFormatter={formatXAxisLabel}
               interval={xInterval}
+              padding={{ left: 18, right: 24 }}
             />
             <YAxis
               tick={{ fontSize: 10 }}
@@ -432,14 +456,14 @@ export function EquityChart({
               domain={yAxisDomain}
               width={70}
             />
-            <Tooltip content={renderEquityTooltip} />
+            <Tooltip content={renderEquityTooltip} position={{ x: 4, y: -210 }} wrapperStyle={{ zIndex: 5, pointerEvents: "none" }} />
             <ReferenceLine
               y={initialCapital}
               stroke={CHART_COLORS.reference}
               strokeDasharray="3 3"
               label={{
                 value: "초기자본",
-                position: "insideTopRight",
+                position: "insideTopLeft",
                 fontSize: 10,
                 fill: CHART_COLORS.reference,
               }}
@@ -473,7 +497,7 @@ export function EquityChart({
                 dot={false}
                 connectNulls
                 activeDot={{ r: 3 }}
-                name={series.symbol}
+                name={series.label ?? series.symbol}
               />
             ))}
             {/* Buy/Sell markers (grouped by date+type) */}
@@ -561,6 +585,7 @@ export function EquityChart({
                   tick={{ fontSize: 9 }}
                   tickFormatter={formatXAxisLabel}
                   interval={xInterval}
+              padding={{ left: 18, right: 24 }}
                 />
                 <YAxis
                   tick={{ fontSize: 9 }}

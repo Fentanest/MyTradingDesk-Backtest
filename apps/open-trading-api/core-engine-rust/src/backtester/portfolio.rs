@@ -595,6 +595,7 @@ pub(crate) fn run_single_symbol(
                         reason: signal.reason.clone(),
                                         symbol: symbol.to_string(),
                                         direction: "Buy".to_string(),
+                                        fee: round2(fee),
                                         quantity: qty,
                                         price: round4(fill),
                                         time: trade_time_string_for_market(
@@ -655,6 +656,7 @@ pub(crate) fn run_single_symbol(
                         reason: signal.reason.clone(),
                         symbol: symbol.to_string(),
                         direction: "Buy".to_string(),
+                                        fee: round2(fee),
                         quantity: qty,
                         // 원종가가 아니라 **실제 체결가**를 남긴다 — 종가를 적으면
                         // 거래 내역만 보고는 슬리피지가 반영됐는지 알 수 없다.
@@ -730,6 +732,7 @@ pub(crate) fn run_single_symbol(
                         reason: signal.reason.clone(),
                         symbol: symbol.to_string(),
                         direction: "Sell".to_string(),
+                        fee: round2(fee + tax),
                         quantity: qty,
                         price: round4(fill),
                         time: trade_time_string_for_market(candle.ts, candle_interval, req.is_us()),

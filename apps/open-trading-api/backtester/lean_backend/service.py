@@ -1782,10 +1782,14 @@ class LeanBacktestService:
             else equity_curve
         )
 
-        trades = self._load_trades(result)
+        # Fill-event fees are the actual ledger charges, including sell taxes.
+        events_path = lean_run.output_dir / "Algorithm-order-events.json"
+        order_events = json.loads(events_path.read_text()) if events_path.is_file() else []
+        trades = self._load_trades(result, order_events)
         payload = {
             "run_id": lean_run.project.run_id,
             "strategy_id": request.strategy_id or "custom_yaml",
+            "input_settings": request.model_dump(exclude={"access_token", "mode"}),
             "strategy_name": strategy_name,
             "start_date": request.start_date,
             "end_date": request.end_date,
@@ -2075,7 +2079,7 @@ class LeanBacktestService:
             return timedelta(0)
         return delta
 
-    def _load_trades(self, result: dict[str, Any]) -> list[dict[str, Any]]:
+    def _load_trades(self, result: dict[str, Any], order_events: list[dict] | None = None) -> list[dict[str, Any]]:
         orders = result.get("orders", {})
         if isinstance(orders, dict):
             records = list(orders.values())
@@ -2095,8 +2099,15 @@ class LeanBacktestService:
             else:
                 symbol_value = str(symbol_payload)
             direction = "Buy" if int(order.get("direction", 0)) == 0 else "Sell"
+            fees = [event for event in (order_events or [])
+                    if event.get("orderId") == order.get("id") and event.get("status") in ("filled", "partiallyFilled")]
+            closed = [trade for trade in result.get("totalPerformance", {}).get("closedTrades", [])
+                      if order.get("id") in trade.get("orderIds", [])
+                      and trade.get("exitTime") == order.get("lastFillTime", order.get("time"))]
             trades.append(
                 {
+                    **({"fee": sum(float(e.get("orderFeeAmount", 0)) for e in fees)} if fees else {}),
+                    **({"profit": sum(float(t["profitLoss"]) - float(t.get("totalFees", 0)) for t in closed)} if closed else {}),
                     "symbol": symbol_value.upper(),
                     "direction": direction,
                     "quantity": abs(int(float(order.get("quantity", 0) or 0))),

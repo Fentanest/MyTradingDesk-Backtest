@@ -80,6 +80,7 @@ pub struct BacktestComparison {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TradeInfo {
+    pub fee: f64,
     pub reason: String,
     pub symbol: String,
     pub direction: String,
@@ -94,6 +95,8 @@ pub struct TradeInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_settings: Option<serde_json::Value>,
     pub run_id: String,
     pub strategy_id: String,
     pub strategy_name: String,

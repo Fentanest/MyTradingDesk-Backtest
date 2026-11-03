@@ -22,6 +22,13 @@ const fallbackFontVars = {
 export const metadata: Metadata = {
   title: BACKTEST_APP_TITLE,
   description: "MyTradingDesk 백테스트 워크벤치",
+  icons: {
+    icon: [
+      { url: `${process.env.NEXT_PUBLIC_BASE_PATH || ""}/icon.svg`, type: "image/svg+xml" },
+      { url: `${process.env.NEXT_PUBLIC_BASE_PATH || ""}/icon.png`, type: "image/png", sizes: "512x512" },
+    ],
+    shortcut: `${process.env.NEXT_PUBLIC_BASE_PATH || ""}/favicon.ico?v=bt-20261104`,
+  },
 };
 
 export const viewport: Viewport = {
