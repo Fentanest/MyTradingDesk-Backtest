@@ -154,7 +154,7 @@ pub(crate) fn build_performance_metrics(
     } else {
         realized_profit_percents.iter().sum::<f64>() / realized_profit_percents.len() as f64
     };
-    let probabilistic_sharpe = probabilistic_sharpe_ratio(&daily_returns, sharpe);
+    let probabilistic_sharpe = probabilistic_sharpe_ratio(&daily_returns, sharpe / periods_per_year.sqrt());
     let benchmark_stats = benchmark_statistics(
         equity_curve,
         benchmark_curve,
@@ -502,6 +502,18 @@ fn probabilistic_sharpe_ratio(returns: &[f64], sharpe: f64) -> f64 {
 
     let z_score = sharpe * (samples - 1.0).sqrt() / denominator.sqrt();
     normal_cdf(z_score) * 100.0
+}
+
+#[test]
+fn probabilistic_sharpe_uses_per_period_ratio() {
+    // Four returns: mean 1%, std 1%, skew 0, kurtosis 1. z = sqrt(3).
+    let req = RunRequest { initial_capital: 100.0, interval: "1d".into(), ..Default::default() };
+    let curve = BTreeMap::from([
+        ("1".into(),100.0), ("2".into(),100.0), ("3".into(),102.0),
+        ("4".into(),102.0), ("5".into(),104.04),
+    ]);
+    let metrics = build_performance_metrics(&req, &curve, None, &[], &[], 0.0, 0.0, 0);
+    assert!((metrics.risk.probabilistic_sharpe - 95.84).abs() < 0.02);
 }
 
 fn skewness(values: &[f64]) -> f64 {

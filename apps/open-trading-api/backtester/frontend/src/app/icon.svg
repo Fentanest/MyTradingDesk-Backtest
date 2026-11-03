@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title">
+  <title id="title">MyTradingDesk Backtest — MTD historical replay</title>
+  <rect width="512" height="512" fill="#245bee"/>
+  <path d="M72 312V140l60 92 60-92v172 M218 140h104 M270 140v172 M348 140v172h42c58 0 58-172 0-172h-42"
+    fill="none" stroke="#fff" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Historical replay distinguishes Backtest from the WTS MTD monogram. -->
+  <path d="M248 370l-66 44 66 44z M330 370l-66 44 66 44z" fill="#ffd166"/>
+</svg>

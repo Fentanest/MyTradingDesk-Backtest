@@ -309,6 +309,20 @@ pub(crate) async fn backtest_run(
     State(state): State<Arc<EngineState>>,
     Json(req): Json<BacktestRunRequest>,
 ) -> Json<Value> {
+    // Only user-visible simulation inputs; legacy access_token/mode are excluded.
+    let input_settings = json!({
+        "strategy_id": req.strategy_id, "yaml_content": req.yaml_content,
+        "symbols": req.symbols, "start_date": req.start_date, "end_date": req.end_date,
+        "interval": req.interval, "initial_capital": req.initial_capital,
+        "market": req.market, "session": req.session, "venue": req.venue,
+        "broker": req.broker, "commission_rate": req.commission_rate,
+        "tax_rate": req.tax_rate, "slippage": req.slippage,
+        "param_overrides": req.param_overrides, "parameter_grid": req.parameter_grid,
+        "oos_fraction": req.oos_fraction, "bootstrap_samples": req.bootstrap_samples,
+        "validation_seed": req.validation_seed, "max_volume_participation_pct": req.max_volume_participation_pct,
+        "membership_mode": req.membership_mode, "portfolio_allocation": req.portfolio_allocation,
+        "rebalance_every_bars": req.rebalance_every_bars
+    });
     let market = if req.market.trim().is_empty() {
         "kr"
     } else {
@@ -510,7 +524,7 @@ pub(crate) async fn backtest_run(
             membership_evidence: membership_evidence.clone(),
             feature_observations: req.feature_observations.clone(),
         };
-        return enqueue_backtest_job(state, request, buy, sell, graph_plan);
+        return enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings);
     }
 
     let strategy_doc = match load_strategy_doc(&state, &req.strategy_id) {
@@ -577,6 +591,7 @@ pub(crate) async fn backtest_run(
             request,
             prepared,
             req.max_grid_parallelism.clamp(1, 4),
+            input_settings,
         );
     }
     let params = candidate_params.into_iter().next().unwrap_or_default();
@@ -616,7 +631,7 @@ pub(crate) async fn backtest_run(
         membership_evidence,
         feature_observations: req.feature_observations.clone(),
     };
-    enqueue_backtest_job(state, request, buy, sell, graph_plan)
+    enqueue_backtest_job(state, request, buy, sell, graph_plan, input_settings)
 }
 
 /// 요청 비용을 비용 기본표로 해석한다. 정할 수 없으면 작업을 만들기 전에 거부한다.
@@ -765,6 +780,7 @@ fn enqueue_backtest_job(
     buy: Option<dsl::Condition>,
     sell: Option<dsl::Condition>,
     graph_plan: Option<graph_runtime::model::RuntimeGraphPlan>,
+    input_settings: Value,
 ) -> Json<Value> {
     let job_id = new_backtest_job_id();
     state.backtest_jobs.submit(&request, &job_id);
@@ -780,6 +796,7 @@ fn enqueue_backtest_job(
         match execute_backtest(&state_for_task, &request_for_task, buy, sell, graph_plan).await {
             Ok(mut result) => {
                 result.run_id = job_id_for_task.clone();
+                result.input_settings = Some(input_settings);
                 state_for_task
                     .backtest_jobs
                     .mark_running(&job_id_for_task, "백테스트 연산 완료. 결과를 저장하고 있습니다.");
@@ -810,6 +827,7 @@ fn enqueue_backtest_grid_job(
     request: backtester::RunRequest,
     candidates: Vec<PreparedGridCandidate>,
     max_parallelism: usize,
+    input_settings: Value,
 ) -> Json<Value> {
     let job_id = new_backtest_job_id();
     let candidate_count = candidates.len();
@@ -917,6 +935,7 @@ fn enqueue_backtest_grid_job(
             .collect();
         let mut selected = completed.swap_remove(selected_position).2;
         selected.run_id = job_id_for_task.clone();
+        selected.input_settings = Some(input_settings);
         if let Some(rolling) = selected
             .validation
             .as_mut()

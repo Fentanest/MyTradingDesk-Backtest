@@ -32,7 +32,7 @@ test("QA-B KST date at UTC evening and nonfinite/null metrics", () => {
 // original 12-hour recovery contract instead of discarding a running job.
 test("QA-B restoring 404 clears the job, transport loss retains it", async () => {
   const start = source.indexOf("    async (jobId: string, options?: { restoring?: boolean }) => {");
-  const end = source.indexOf("\n    },\n    [],", start) + "\n    }".length;
+  const end = source.indexOf("\n    },\n    [restoreResult],", start) + "\n    }".length;
   assert.ok(start > 0 && end > start);
   const js = ts.transpile(`return (${source.slice(start, end)});`, { target: ts.ScriptTarget.ES2022 });
   for (const status of [404, 503]) {
@@ -65,7 +65,7 @@ test("LIVE2 failed execution renders its error beside the desktop run button", a
   visit(ast);
   assert.ok(statusCopy && feedback, "actual desktop feedback and shared status expression");
   const start = source.indexOf("    async (jobId: string, options?: { restoring?: boolean }) => {");
-  const end = source.indexOf("\n    },\n    [],", start) + "\n    }".length;
+  const end = source.indexOf("\n    },\n    [restoreResult],", start) + "\n    }".length;
   const failedMessage = "선택한 기간의 데이터가 없습니다. 기간을 바꿔 주세요.";
   let error: string | null = null;
   let isRunning = false;
@@ -136,6 +136,7 @@ test("B03 a failed YAML replacement clears the previous strategy and blocks exec
   const handleRun = compile(initializer(ast, "handleRun"), {
     ...state(),
     setIsRunning: () => { runStarts++; },
+    setError: noop,
   });
   await handleRun();
   assert.equal(runStarts, 0, "run handler also refuses the cleared input");

@@ -92,6 +92,8 @@ function persistCachedStocks(entries: StockWithName[]) {
 }
 
 export function StockInput({ stocks, onChange, market }: StockInputProps) {
+  const stocksRef = useRef(stocks);
+  stocksRef.current = stocks;
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Symbol[]>([]);
   const [isOpen, setIsOpen] = useState(false);
@@ -206,7 +208,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
           },
           {} as Record<string, string>,
         );
-        onChange(codes);
+        if (stocksRef.current.length === 0) onChange(codes);
         setStockNames(names);
 
 

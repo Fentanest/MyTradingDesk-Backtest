@@ -11,7 +11,7 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 from .gateway_client import GatewayClient
@@ -104,6 +104,16 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
         except LeanBacktestError as exc:
             return await lean_backtest_error_handler(None, exc)
         return BacktestResponse(success=True, job_id=job_id, status="running")
+
+    @app.get("/api/backtest/confirmed-end-date")
+    async def confirmed_end_date(symbols: str = Query(max_length=256), interval: str = "1d"):
+        from .historical_store import HistoricalCandleStore, CandleStoreError
+        try:
+            store = HistoricalCandleStore(runtime.data_root, "")
+            value = store.latest_confirmed_end_date(symbols.split(","), interval)
+        except (OSError, ValueError, CandleStoreError) as exc:
+            raise HTTPException(status_code=503, detail="마지막 확정 봉을 확인할 수 없습니다. 종료일을 직접 선택하세요.") from exc
+        return {"success": True, "data": {"end_date": value}}
 
     @app.get("/api/backtest/jobs", response_model=JobListResponse)
     async def list_jobs() -> JobListResponse:

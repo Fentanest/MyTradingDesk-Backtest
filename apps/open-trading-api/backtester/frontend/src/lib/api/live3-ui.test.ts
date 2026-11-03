@@ -24,7 +24,7 @@ test("LIVE3 N02 daily boundary label follows the engine's UTC-date-label meaning
 // result cannot be shown are still forgotten.
 test("LIVE3 N03 completed result keeps the stored job, a failed job clears it", async () => {
   const start = source.indexOf("    async (jobId: string, options?: { restoring?: boolean }) => {");
-  const end = source.indexOf("\n    },\n    [],", start) + "\n    }".length;
+  const end = source.indexOf("\n    },\n    [restoreResult],", start) + "\n    }".length;
   assert.ok(start > 0 && end > start);
   const js = ts.transpile(`return (${source.slice(start, end)});`, { target: ts.ScriptTarget.ES2022 });
   const result = { run_id: "bt-fixture" };
@@ -44,7 +44,7 @@ test("LIVE3 N03 completed result keeps the stored job, a failed job clears it", 
       waitForBacktestJobResult: async () => ({ success: true, data: result }),
       getJobStatusMessage: () => "상태",
       setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: noop,
-      setResult: (value: unknown) => { shown = value; },
+      restoreResult: (value: unknown) => { shown = value; },
       clearActiveBacktestJob: () => { cleared = true; },
     };
     const resolve = new Function(...Object.keys(bindings), js)(...Object.values(bindings));
@@ -65,7 +65,7 @@ test("LIVE3 F1 a pending new submission no longer points at the previous complet
   visit(ast);
   assert.ok(handleRun && ts.isCallExpression(handleRun), "actual handleRun declaration");
   const storage = new Map<string, string>();
-  const window = { sessionStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => { storage.set(key, value); }, removeItem: (key: string) => { storage.delete(key); } } };
+  const window = { location: { href: "http://localhost/backtest/backtest" }, history: { replaceState: (_state: unknown, _unused: string, url: URL) => { window.location.href = String(url); } }, sessionStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => { storage.set(key, value); }, removeItem: (key: string) => { storage.delete(key); } } };
   const helperStart = source.indexOf("const ACTIVE_BACKTEST_JOB_STORAGE_KEY");
   const helperEnd = source.indexOf("\n}", source.indexOf("function clearActiveBacktestJob")) + 2;
   const store = new Function("window", ts.transpile(`${source.slice(helperStart, helperEnd)}\nreturn { readActiveBacktestJob, writeActiveBacktestJob, clearActiveBacktestJob };`, { target: ts.ScriptTarget.ES2022 }))(window);

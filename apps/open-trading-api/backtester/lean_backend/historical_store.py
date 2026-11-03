@@ -144,6 +144,54 @@ class HistoricalCandleStore:
         self.timeout = timeout
         self.transport = transport
 
+    def latest_confirmed_end_date(self, symbols: list[str], interval: str) -> str | None:
+        """Read existing KRX proofs only; never enqueue history or promote by age."""
+        timeframe = normalize_timeframe(interval)
+        if timeframe not in DAILY_TIMEFRAMES or not symbols:
+            return None
+        latest = []
+        for symbol in symbols:
+            if len(symbol) != 6 or not symbol.isascii() or not symbol.isdigit():
+                raise ValueError("종목 코드를 확인하세요")
+            path = self.root / "krx" / timeframe / f"{symbol}.csv"
+            if not path.is_file() or path.with_suffix(".csv.recovery-conflict").exists():
+                return None
+            proofs: dict[str, dict] = {}
+            found = None
+            for line in reversed(path.read_text(encoding="utf-8").splitlines()):
+                columns = line.split(",")
+                if len(columns) not in (6, 10):
+                    raise CandleStoreDataError("확정 봉 자료를 확인할 수 없습니다")
+                if self._krx_final(columns, path, proofs) is True:
+                    found = datetime.fromtimestamp(int(columns[0]), UTC).date().isoformat()
+                    break
+            if found is None:
+                return None
+            if timeframe != "D":
+                # W/M/Y labels may be a period's first day. The date input needs
+                # an actual final trading day, not that bucket label or a guessed weekday.
+                bucket = date.fromisoformat(found)
+                first = (bucket - timedelta(days=bucket.weekday()) if timeframe == "W" else
+                         date(bucket.year, bucket.month, 1) if timeframe == "M" else date(bucket.year, 1, 1))
+                last = (first + timedelta(days=6) if timeframe == "W" else
+                        date(bucket.year, bucket.month, monthrange(bucket.year, bucket.month)[1]) if timeframe == "M" else date(bucket.year, 12, 31))
+                daily_path = self.root / "krx" / "D" / f"{symbol}.csv"
+                if not daily_path.is_file() or daily_path.with_suffix(".csv.recovery-conflict").exists():
+                    return None
+                found = None
+                for line in reversed(daily_path.read_text(encoding="utf-8").splitlines()):
+                    columns = line.split(",")
+                    if len(columns) not in (6, 10):
+                        raise CandleStoreDataError("확정 봉 자료를 확인할 수 없습니다")
+                    day = datetime.fromtimestamp(int(columns[0]), UTC).date()
+                    if first <= day <= last and self._krx_final(columns, daily_path, proofs) is True:
+                        found = day.isoformat()
+                        break
+                if found is None:
+                    return None
+            latest.append(found)
+        return min(latest)
+
     async def domestic_period_timestamps(self, timeframe, labels, start, end):
         """Use replay's proven calendar clock; an unavailable authority fails closed."""
         try:

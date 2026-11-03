@@ -124,6 +124,8 @@ export interface TradeInfo {
   quantity: number;
   price: number;
   time: string;
+  /** 실제 체결 비용(매도세 포함). 이전 결과는 미기록. */
+  fee?: number;
   profit?: number;
   profit_percent?: number;
 }
@@ -151,6 +153,8 @@ export interface BacktestResult {
    */
   data_warnings?: string[];
   run_id: string;
+  strategy_id?: string;
+  input_settings?: Partial<BacktestRequest>;
   strategy_name: string;
   start_date: string;
   end_date: string;
