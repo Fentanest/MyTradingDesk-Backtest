@@ -33,18 +33,19 @@ def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
 
     assert 'className="ds-sidebar ds-backtester-sidebar"' in source
     assert 'className="ds-backtester-mobile-nav ds-m-nav"' in source
-    # SPLIT-P5G §10: 셸은 유지되며 모바일도 백테스트·수집 대상·수집 현황·잘못된 봉 처리 네 항목을 탐색한다(BT-BADROW U3).
+    # BT-FEAT: 셸과 모바일은 재적재를 포함한 다섯 항목을 함께 탐색한다.
     navigation = source[source.index("const NAV_ITEMS = [") : source.index("] as const;")]
-    assert navigation.count("href:") == 4
+    assert navigation.count("href:") == 5
     assert 'href: "/backtest"' in navigation
     assert 'href: "/markets/candle-store"' in navigation
     assert 'href: "/collection-targets"' in navigation
     assert 'href: "/provider-bad-rows"' in navigation
+    assert 'href: "/markets/candle-reimport", label: "이력 다시 적재"' in navigation
     assert source.count("NAV_ITEMS.map") == 2
     mobile = source[source.index('<nav className="ds-backtester-mobile-nav') : source.index("</nav>")]
     assert "NAV_ITEMS.map" in mobile
     assert "ds-backtester-mobile-nav-item ds-m-nav-item" in mobile
-    assert 'gridTemplateColumns: "repeat(4, minmax(0, 1fr))"' in mobile
+    assert 'gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(0, 1fr))`' in mobile
 
 
 def test_remaining_operator_panels_and_clients_keep_tokens_out_of_storage():

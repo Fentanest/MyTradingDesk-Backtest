@@ -390,7 +390,11 @@ def test_backtester_ds_rewrite_preserves_run_resume_and_result_contracts():
     assert "runBacktest({" in page
     assert "runCustomBacktest(" in page
     assert "writeActiveBacktestJob(response.job_id)" in page
-    assert "resolveBacktestJob(activeJob.jobId" in page
+    assert (
+        'const jobId = new URL(window.location.href).searchParams.get("run") || readActiveBacktestJob()?.jobId;\n'
+        '    if (!jobId) return;\n'
+        '    void resolveBacktestJob(jobId, { restoring: true });'
+    ) in page
     assert 'data-testid="backtest-loading-overlay"' in page
     assert 'data-testid="backtest-result-header"' in page
     assert 'id="backtest-trades"' in page

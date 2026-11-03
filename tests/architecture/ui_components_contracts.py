@@ -253,13 +253,15 @@ def test_m3_mobile_satellites_and_backtester_share_responsive_contracts():
     shell = (
         backtester / "components" / "layout" / "BacktesterShell.tsx"
     ).read_text(encoding="utf-8")
-    # SPLIT-P5G: BacktesterShell은 존재하며 캔들 프로젝트의 수집 대상 화면을 포함한 세 화면을 탐색한다.
+    # BT-FEAT: 재적재를 포함한 다섯 메뉴와 같은 수의 모바일 열을 유지한다.
     navigation = shell.split("const NAV_ITEMS = [", 1)[1].split("] as const", 1)[0]
-    assert navigation.count("href:") == 4
+    assert navigation.count("href:") == 5
     assert 'href: "/backtest"' in navigation
     assert 'href: "/markets/candle-store"' in navigation
     assert 'href: "/collection-targets"' in navigation
+    assert 'href: "/provider-bad-rows"' in navigation
+    assert 'href: "/markets/candle-reimport", label: "이력 다시 적재"' in navigation
     assert 'aria-current={active ? "page" : undefined}' in shell
-    assert 'gridTemplateColumns: "repeat(4, minmax(0, 1fr))"' in shell
+    assert 'gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(0, 1fr))`' in shell
     assert "/trading" not in shell
     assert "GlobalNavFrame" not in shell
