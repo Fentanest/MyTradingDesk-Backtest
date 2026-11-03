@@ -43,8 +43,9 @@ def test_latest_end_date_uses_row_proof_not_elapsed_wall_clock(tmp_path):
     path.write_text("\n".join(rows))
     assert store.latest_confirmed_end_date(["005930"], "1d") == "2026-10-30"
 
-    from fastapi.testclient import TestClient
     from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
     from lean_backend.app import create_app
     app = create_app(SimpleNamespace(data_root=tmp_path))
     with TestClient(app) as client:

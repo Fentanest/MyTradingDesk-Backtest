@@ -107,7 +107,7 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
 
     @app.get("/api/backtest/confirmed-end-date")
     async def confirmed_end_date(symbols: str = Query(max_length=256), interval: str = "1d"):
-        from .historical_store import HistoricalCandleStore, CandleStoreError
+        from .historical_store import CandleStoreError, HistoricalCandleStore
         try:
             store = HistoricalCandleStore(runtime.data_root, "")
             value = store.latest_confirmed_end_date(symbols.split(","), interval)
