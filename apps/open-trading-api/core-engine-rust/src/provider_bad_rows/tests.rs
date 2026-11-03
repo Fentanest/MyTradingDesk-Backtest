@@ -864,3 +864,41 @@ fn reviewer_b2_r1_reopened_result_remains_readable_and_throttled() {
         load(&f.root).expect("follow-up mutation stays readable");
     }
 }
+
+#[test]
+fn wmy_bad_rows_classify_view_approve_revoke_and_queue_without_send() {
+    for period in ["W", "M", "Y"] {
+        let f = Fixture::new();
+        let o = observed(&f, "2025-01-02", period);
+        let mut proof = crate::candle_ingestion::ProviderProof {
+            provider: "kis".into(), endpoint_tr: "FHKST03010100".into(),
+            response_hash: o.response_sha256.clone(),
+            raw_response: std::fs::read_to_string(Path::new(&f.root).join(&o.raw_response_ref)).unwrap(),
+            response_at: time(f.now), http_status: 200, ..Default::default()
+        };
+        let coordinate = ingestion::Coordinate { market:"kr", venue:"krx", session:"J", symbol:"005930", period };
+        let page = ingestion::classify(&f.root, "wmy-raw", &coordinate, &mut proof, None, |ts| Ok(Some(ts)), f.now, false).unwrap();
+        let id = page.labels[0].bad_item_id.as_ref().unwrap();
+        let item = load(&f.root).unwrap().items[id].clone();
+        let view = list(&f.root, &Filter { period:Some(period.into()), symbol:Some("005930".into()), ..Default::default() }).unwrap();
+        assert_eq!(view["total"],1);
+        assert_eq!(view["items"][0]["period"],period);
+        assert!(page.rows.is_empty(), "invalid rows never become candles");
+        let approved = mutate(&f.root,"approve",&f.mutation(&item,"op-wmy-approve"),f.now).unwrap().items[id].clone();
+        assert_eq!(approved.status,Status::ApprovedExcluded);
+        let revoked = mutate(&f.root,"revoke",&f.mutation(&approved,"op-wmy-revoke"),f.now).unwrap().items[id].clone();
+        refetch_guard(&load(&f.root).unwrap(),&f.mutation(&revoked,"op-wmy-recheck").items,f.now).unwrap();
+        let _owner=crate::series_ledger_store::test_owner(Path::new(&f.root));
+        crate::collection_targets::test_admit(Path::new(&f.root), &["005930"], &[]);
+        let state=crate::candle_store::update_checkpoint_tests::fixture_engine(&f.root,None);
+        let registered=recheck::register(&state,&f.mutation(&revoked,"op-wmy-recheck"),false,f.now).unwrap();
+        let request_id=registered["items"][0]["request_id"].as_str().unwrap();
+        let service=&state.candle_ingestion;
+        let requests=service.snapshot();
+        assert_eq!(requests[0].key.timeframe,period);
+        assert_eq!(requests[0].required_start_ts,o.timestamp);
+        assert_eq!(requests[0].required_end_ts,o.timestamp);
+        assert_eq!(requests[0].state,crate::candle_ingestion::RequestState::Queued);
+        assert!(service.badrow_jobs()[request_id].reservations.is_empty());
+    }
+}
