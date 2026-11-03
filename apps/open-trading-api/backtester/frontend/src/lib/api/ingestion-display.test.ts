@@ -1,0 +1,14 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { attemptsText, campaignLabel, shortTime } from "./ingestion-display";
+
+test("campaign id becomes a human label and unknown ids stay generic", () => {
+  assert.equal(campaignLabel("kr-equity-2026-11-02-1793617800003"), "국장 11/02 수집");
+  assert.equal(campaignLabel("us-equity-2026-10-30-1"), "미장 10/30 수집");
+  assert.equal(campaignLabel("weird"), "수집 기록");
+});
+test("short time and attempts text", () => {
+  assert.equal(shortTime("2026-11-02T13:04:09Z"), "11/02 22:04");
+  assert.equal(shortTime(null), "기록 없음");
+  assert.equal(attemptsText({ ls: 0, kis: 1 }), "LS 증권 0회 · 한국투자 1회");
+});

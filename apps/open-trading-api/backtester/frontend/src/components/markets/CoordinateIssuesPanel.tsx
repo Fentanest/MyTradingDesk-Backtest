@@ -10,7 +10,7 @@ import {
   candleMarketLabel, candlePeriodLabel, coordinateStateLabel, getIngestionPage, issueKindLabel, issueKindNote, observationError,
   type ObservationFreshness, type ObservationOwner, type ObservationPage, type ObservationView,
 } from "@/lib/api/ingestion-observability";
-import { statusTimestamp } from "@/lib/display";
+import { attemptsText, campaignLabel, shortTime } from "@/lib/api/ingestion-display";
 
 type CoordinateOwner = Exclude<ObservationOwner, "ectl">;
 const OWNERS: Array<[CoordinateOwner, string]> = [["kr_incremental", "국내"], ["us_incremental", "미국"], ["us_period_incremental", "미국 주·월·년봉"]];
@@ -84,9 +84,15 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
   const note = issueKindNote(kind);
 
   return (
-    <section id="coordinate-issues" className="ds-card" style={{ padding: 16, marginTop: 14, overflowX: "auto" }}>
-      <h2 style={{ marginTop: 0 }}>보류된 수집 항목 (좌표 단위)</h2>
-      <p className="ds-muted">이 목록은 종목·주기·구간 <b>수집 항목(좌표)</b> 단위입니다. 공급자가 보낸 <b>봉(행) 단위</b> 오류는 <Link href="/provider-bad-rows">공급자 오류 관리</Link>에서 보고 처리합니다. 최근 관측 스냅샷 기준이며, 미국은 과거 캠페인에서 남은 보류를 포함합니다. 새 캠페인이 시작되면 달라질 수 있습니다. 목록은 위 요약과 다른 시점의 스냅샷일 수 있습니다.</p>
+    <section id="coordinate-issues" className="ds-card" style={{ padding: 16, marginTop: 14, display: "flex", flexDirection: "column", gap: 12 }}>
+      <div>
+        <h2 style={{ margin: 0 }}>보류된 수집 항목</h2>
+        <p className="ds-muted" style={{ margin: "4px 0 0" }}>종목·주기·구간 단위로 보류된 항목입니다. 보기 전용이며 이 화면에서는 처리할 수 없습니다.</p>
+        <details>
+          <summary className="ds-muted" style={{ cursor: "pointer" }}>안내 보기</summary>
+          <p className="ds-muted" style={{ margin: "6px 0 0" }}>공급자가 보낸 <b>봉 단위</b> 오류는 <Link href="/provider-bad-rows">잘못된 봉 처리</Link>에서 확인합니다. 최근 관측 기준이며 미국은 과거 수집에서 남은 보류를 포함합니다. 새 수집이 시작되면 달라질 수 있고, 위 요약과 다른 시점의 자료일 수 있습니다.</p>
+        </details>
+      </div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
         {OWNERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm${owner === value ? " ds-btn--primary" : ""}`} aria-pressed={owner === value} onClick={() => select(value, "")}>{label}</button>)}
         <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => setTimeframe(event.target.value)}>
@@ -94,33 +100,36 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
         </select>
         <input className="ds-input" aria-label="보류 항목 종목 코드" maxLength={128} value={symbol} onChange={event => setSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
       </div>
-      <div role="group" aria-label="보류 사유" style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
-        {counts ? <>
-          <button className={`ds-btn ds-btn--sm${kind === "" ? " ds-btn--primary" : ""}`} aria-pressed={kind === ""} onClick={() => select(owner, "")}>전체 보류 {totalHeld?.toLocaleString()}</button>
-          {chips.map(([name, n]) => <button key={name} className={`ds-btn ds-btn--sm${kind === name ? " ds-btn--primary" : ""}`} aria-pressed={kind === name} onClick={() => select(owner, name)}>{issueKindLabel(name)} {n.toLocaleString()}</button>)}
-        </> : <span className="ds-muted">사유별 건수를 확인할 수 없습니다(요약 미제공 또는 일부 대상 제외).</span>}
+      <div>
+        <div className="ds-stat-label" style={{ marginBottom: 6 }}>보류 사유 (건수 큰 순 · 눌러서 걸러 보기)</div>
+        <div role="group" aria-label="보류 사유" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {counts ? <>
+            <button className={`ds-btn ds-btn--sm${kind === "" ? " ds-btn--primary" : ""}`} aria-pressed={kind === ""} onClick={() => select(owner, "")}>전체 보류 {totalHeld?.toLocaleString()}</button>
+            {chips.sort((a, b) => b[1] - a[1]).map(([name, n]) => <button key={name} className={`ds-btn ds-btn--sm${kind === name ? " ds-btn--primary" : ""}`} aria-pressed={kind === name} onClick={() => select(owner, name)}>{issueKindLabel(name)} {n.toLocaleString()}</button>)}
+          </> : <span className="ds-muted">사유별 건수를 확인할 수 없습니다(요약 미제공 또는 일부 대상 제외).</span>}
+        </div>
       </div>
-      {freshness.readFailed ? <p className="ds-muted">요약 갱신에 실패해 사유별 건수가 최신이 아닐 수 있습니다.</p> : null}
-      {note ? <p className="ds-muted" style={{ marginBottom: 0 }}>{note}</p> : null}
-      <p className="ds-muted">이 항목은 지금 화면에서 처리할 수 없습니다(처리 방식은 별도 결정 대기).</p>
-      {notice && <p role="status">{notice}</p>}
-      {error ? <p role="alert" className="ds-negative">{error}</p> : null}
-      <p role="status">검색 조건에 맞는 보류 항목 {page?.total ?? "—"}건 · 이번 페이지 {page?.returned_count ?? "—"}건</p>
-      <table className="ds-table" style={{ width: "100%" }}>
-        <thead><tr><th>종목</th><th>시장구분</th><th>주기</th><th>구간</th><th>원 캠페인</th><th>사유</th><th>시도</th><th>마지막 확인</th><th>상태</th></tr></thead>
+      {freshness.readFailed ? <p className="ds-muted" style={{ margin: 0 }}>요약 갱신에 실패해 사유별 건수가 최신이 아닐 수 있습니다.</p> : null}
+      {note ? <details open><summary className="ds-muted" style={{ cursor: "pointer" }}>이 사유는 무엇인가요?</summary><p className="ds-muted" style={{ margin: "6px 0 0" }}>{note}</p></details> : null}
+      {notice && <p role="status" style={{ margin: 0 }}>{notice}</p>}
+      {error ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{error}</p> : null}
+      <div role="status" className="ds-muted">조건에 맞는 보류 항목 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
+      <table className="ds-table" style={{ width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" }}>
+        <thead><tr><th style={{ width: "20%" }}>종목</th><th style={{ width: "20%" }}>주기·구간</th><th style={{ width: "22%" }}>사유</th><th style={{ width: "16%" }}>시도</th><th style={{ width: "10%" }}>마지막 확인</th><th style={{ width: "12%" }}>상태</th></tr></thead>
         <tbody>{page?.rows.map(row => {
           const attempts = row.attempts as Record<string, unknown>;
           return <tr key={String(row.row_id)}>
-            <td>{String(row.symbol)}</td><td>{candleMarketLabel(String(row.venue))}</td><td>{candlePeriodLabel(String(row.timeframe))}</td><td>{String(row.bucket_id)}</td><td>{String(row.origin_campaign_id)}</td>
+            <td><b>{String(row.symbol)}</b><br /><small className="ds-muted">{candleMarketLabel(String(row.venue))}</small></td>
+            <td>{candlePeriodLabel(String(row.timeframe))} · {String(row.bucket_id)}<br /><small className="ds-muted" title={String(row.origin_campaign_id)}>{campaignLabel(row.origin_campaign_id)}</small></td>
             <td>{issueKindLabel(row.issue_kind)}{row.issue_kind === "other" && row.last_error_class != null ? ` · ${coordinateStateLabel(row.last_error_class)}` : ""}</td>
-            <td>LS {String(attempts.ls)}회 / 한투 {String(attempts.kis)}회<br /><small className="ds-muted">현재 재시도 기간 기준</small></td>
-            <td>{statusTimestamp(row.last_seen_at, "기록 없음")}</td>
-            <td>{coordinateStateLabel(row.execution_state)} · {coordinateStateLabel(row.coverage_state)}</td>
+            <td>{attemptsText(attempts)}</td>
+            <td>{shortTime(row.last_seen_at)}</td>
+            <td><span className="ds-badge ds-badge--muted" title={coordinateStateLabel(row.execution_state)}>{coordinateStateLabel(row.coverage_state)}</span></td>
           </tr>;
         })}</tbody>
       </table>
-      {page && page.rows.length === 0 && !loading ? <p className="ds-muted">조건에 맞는 보류 항목이 없습니다.</p> : null}
-      <button className="ds-btn" disabled={loading || !page?.next_cursor} onClick={() => void load(page?.next_cursor ?? undefined)}>다음 페이지</button>
+      {page && page.rows.length === 0 && !loading ? <p className="ds-muted" style={{ margin: 0 }}>조건에 맞는 보류 항목이 없습니다.</p> : null}
+      <div><button className="ds-btn" disabled={loading || !page?.next_cursor} onClick={() => void load(page?.next_cursor ?? undefined)}>다음 페이지</button></div>
     </section>
   );
 }

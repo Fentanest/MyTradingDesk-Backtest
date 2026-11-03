@@ -15,8 +15,8 @@ import { useDsTheme } from "@/generated/frontend-shared/hooks/use-ds-theme";
 const NAV_ITEMS = [
   { href: "/backtest", label: "백테스트", icon: Play },
   { href: "/collection-targets", label: "수집 대상", icon: Database },
-  { href: "/markets/candle-store", label: "캔들 관리", icon: Database },
-  { href: "/provider-bad-rows", label: "공급자 오류", icon: Database },
+  { href: "/markets/candle-store", label: "수집 현황", icon: Database },
+  { href: "/provider-bad-rows", label: "잘못된 봉 처리", icon: Database },
 ] as const;
 
 export function BacktesterShell({ children }: { children: ReactNode }) {
@@ -80,7 +80,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
             <LayoutGrid className="ds-icon ds-icon--md ds-primary-icon" />
             <strong>MTD Backtest</strong>
           </div>
-          <span className="ds-topbar-title">{badRowsPage ? "공급자 오류" : targetsPage ? "수집 대상" : candlePage ? "캔들 관리" : "백테스트 워크벤치"}</span>
+          <span className="ds-topbar-title">{badRowsPage ? "잘못된 봉 처리" : targetsPage ? "수집 대상" : candlePage ? "수집 현황" : "백테스트 워크벤치"}</span>
           <span className="ds-badge ds-badge--muted">{targetsPage || candlePage || badRowsPage ? "캔들 데이터" : "백테스트"}</span>
           <div className="ds-topbar-spacer" />
           <button

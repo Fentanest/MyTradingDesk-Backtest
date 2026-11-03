@@ -1,0 +1,30 @@
+/** 수집 현황 화면의 표시 전용 변환. 내부 식별자를 사람이 읽는 말로 바꾸고 원본 값은 바꾸지 않는다. */
+import { statusTimestamp } from "../display";
+
+/** `kr-equity-2026-11-02-1793617800003` → `국장 11/02 수집`. 읽을 수 없으면 일반 이름을 쓴다. */
+export function campaignLabel(id: unknown): string {
+  if (typeof id !== "string") return "수집 기록";
+  const match = /^(kr|us)[-_][a-z0-9_]+?-(\d{4})-(\d{2})-(\d{2})(?:-|$)/i.exec(id);
+  if (!match) return "수집 기록";
+  return `${match[1].toLowerCase() === "kr" ? "국장" : "미장"} ${match[3]}/${match[4]} 수집`;
+}
+
+/** KST 기준 짧은 시각 `11/02 22:04`. 시각이 없으면 대체 문구. */
+export function shortTime(value: unknown, fallback = "기록 없음"): string {
+  const full = statusTimestamp(value, "");
+  const match = /^\d{4}-(\d{2})-(\d{2}) (\d{2}:\d{2}):\d{2} KST$/.exec(full);
+  return match ? `${match[1]}/${match[2]} ${match[3]}` : fallback;
+}
+
+/** `2026-11-02` → `11/02`. 형식이 다르면 원문. */
+export function shortDate(value: unknown, fallback = "—"): string {
+  if (typeof value !== "string" || !value) return fallback;
+  const match = /^\d{4}-(\d{2})-(\d{2})$/.exec(value);
+  return match ? `${match[1]}/${match[2]}` : value;
+}
+
+/** 증권사별 시도 횟수를 한 줄로. */
+export function attemptsText(attempts: unknown): string {
+  const a = (attempts ?? {}) as Record<string, unknown>;
+  return `LS 증권 ${String(a.ls ?? "—")}회 · 한국투자 ${String(a.kis ?? "—")}회`;
+}
