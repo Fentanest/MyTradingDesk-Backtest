@@ -140,9 +140,9 @@ export function campaignHealth(block: DecodedBlock, servedAt: string | null | un
 }
 
 const issueLabels: Record<ObservationIssueKind, string> = {
-  ls_period_unconfirmed: "LS 기간봉 확정·가격 기준 확인 필요", kis_scale_mismatch: "한투 봉 가격 기준 불일치",
-  basis_other: "그 밖의 가격 기준 불일치", generation_busy: "저장소 점유", ls_missing_outblock: "LS 응답 블록 누락",
-  target_unproven: "목표 구간 자료 확인 필요", integrity_rejected: "자료 검증 실패", kis_page_cap: "한투 조회 한도 도달", other: "기타",
+  ls_period_unconfirmed: "LS 증권 기간봉 확인 필요", kis_scale_mismatch: "한국투자 가격 기준 불일치",
+  basis_other: "그 밖의 가격 기준 불일치", generation_busy: "저장소 점유", ls_missing_outblock: "LS 증권 응답 누락",
+  target_unproven: "목표 구간 자료 확인 필요", integrity_rejected: "자료 검증 실패", kis_page_cap: "한국투자 조회 한도 도달", other: "기타",
 };
 export const issueKindLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(issueLabels, value) ? issueLabels[value as ObservationIssueKind] : "원인 미확인";
 const issueNotes: Partial<Record<ObservationIssueKind, string>> = {
@@ -227,7 +227,7 @@ export function decodeObservationPage(raw: unknown, owner: ObservationOwner): Ob
   return raw as ObservationPage;
 }
 export async function getIngestionPage(owner: ObservationOwner, filters: Record<string, string> = {}, cursor?: string, signal?: AbortSignal): Promise<ObservationPage> {
-  const query = new URLSearchParams({ ...filters, limit: "100" });
+  const query = new URLSearchParams({ ...filters, limit: "20" });
   if (owner !== "ectl") query.set("owner", owner);
   if (cursor) query.set("cursor", cursor);
   const raw = await apiGet<unknown>(`/api/candles/ingestion/${owner === "ectl" ? "requests" : "coordinates"}?${query}`, { signal });

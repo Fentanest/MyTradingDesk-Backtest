@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { statusTimestamp } from "../../lib/display";
+import { shortDate, shortTime } from "../../lib/api/ingestion-display";
 import { campaignHealth, issueKindLabel, coordinateStateLabel, OBSERVATION_OWNERS, observationPresentation, type ObservationFreshness, type ObservationView } from "../../lib/api/ingestion-observability";
 
 export function IngestionObservationCards({ observations, freshness }: { observations: ObservationView | null; freshness: ObservationFreshness }) {
@@ -28,51 +29,86 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     document.addEventListener("visibilitychange", refresh);
     return () => { if (timer !== undefined) window.clearTimeout(timer); document.removeEventListener("visibilitychange", refresh); };
   }, [observations, freshness, clockMs, nowMs]);
-  const labels = { ectl: "요청 처리 이력", kr_incremental: "국내 주식 수집", us_incremental: "미국 주식 수집", us_period_incremental: "미국 주식 주·월·년봉" };
-  return <section aria-label="시세 데이터 수집 상태" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 12, marginTop: 14 }}>
-    {OBSERVATION_OWNERS.map(owner => {
-      const block = observations?.[owner] ?? { status: "unavailable" as const };
-      const view = observationPresentation(block, freshness, nowMs);
-      const health = campaignHealth(block, observations?.servedAt, freshness, nowMs);
+  const labels = { ectl: "요청 처리 이력", kr_incremental: "국내 주식", us_incremental: "미국 주식", us_period_incremental: "미국 주·월·년봉" };
+  const views = OBSERVATION_OWNERS.map(owner => {
+    const block = observations?.[owner] ?? { status: "unavailable" as const };
+    return { owner, block, view: observationPresentation(block, freshness, nowMs), health: campaignHealth(block, observations?.servedAt, freshness, nowMs) };
+  });
+  // 상태 배지는 화면 위 한 곳에만 둔다.
+  const overall = freshness.readFailed || views.some(x => x.block.status !== "ok") ? { text: "확인 필요", cls: "ds-badge--down" }
+    : views.some(x => x.health.warning) ? { text: "지연", cls: "ds-badge--down" }
+    : views.some(x => x.view.label === "관측 갱신 지연") ? { text: "갱신 지연", cls: "ds-badge--muted" }
+    : { text: "정상", cls: "ds-badge--up" };
+  const row = (name: string, value: string) => <div style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "3px 0" }}><dt className="ds-muted">{name}</dt><dd style={{ margin: 0, textAlign: "right" }}>{value}</dd></div>;
+  const tile = (name: string, value: string, tone?: string) => <div className="ds-stat" style={{ minWidth: 0 }}><div className="ds-stat-label">{name}</div><div className="ds-stat-value" style={tone ? { color: tone } : undefined}>{value}</div></div>;
+  return <section aria-label="시세 데이터 수집 상태" style={{ marginTop: 14 }}>
+    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
+      <span className={`ds-badge ${overall.cls}`} role={overall.text === "정상" ? undefined : "status"}>{overall.text}</span>
+      <span className="ds-muted">{overall.text === "정상" ? "수집 기록이 최신입니다" : overall.text === "갱신 지연" ? "화면 자료가 15초 넘게 갱신되지 않았습니다" : overall.text === "지연" ? "수집 기록이 15분 넘게 갱신되지 않은 항목이 있습니다 (일시 중지일 수 있음)" : "일부 자료를 확인하지 못했습니다"}</span>
+    </div>
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12 }}>
+    {views.map(({ owner, block, view, health }) => {
       const v = block.status === "ok" ? block.value : null;
       const counts = v?.issue_counts;
       const issues = Object.entries(counts ?? {}).filter(([, count]) => count > 0).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
       const remaining = issues.slice(5).reduce((sum, [, count]) => sum + count, 0);
-      return <article className="ds-card" key={owner} style={{ padding: 16, minWidth: 0, overflowWrap: "anywhere" }}>
-        <h3 style={{ marginTop: 0 }}>{labels[owner]}</h3>
-        <span className={`ds-badge ${view.complete ? "ds-positive" : "ds-badge--muted"}`} data-coverage-complete={view.complete}>{view.label}</span>
-        {owner === "ectl" || block.status !== "ok" || block.value.total === null || block.value.processed_count === null ? <p>요청·작업 처리율 {view.processing}</p> : null}
-        {block.status !== "ok" && block.legacyDiagnostics ? <p className="ds-muted">{block.legacyDiagnostics}</p> : null}
-        {owner !== "ectl" ? <p>수집 기록상 확보율 {view.coverage} · 목표 거래일 {view.target}</p> : <p className="ds-muted">요청이 끝나도 누락된 데이터가 있을 수 있습니다.</p>}
-        {owner !== "ectl" ? <div aria-label="수집 건강">
-          <p className={health.warning ? "ds-negative" : "ds-muted"} role={health.warning ? "alert" : undefined}>
-            {health.label}
-            {health.warning ? " (일시 중지일 수 있음)" : ""}
-          </p>
-          {health.ageMs !== null ? <p className="ds-muted">최근 갱신 {Math.floor(health.ageMs / 60_000).toLocaleString("ko-KR")}분 전</p> : null}
-          {v?.started_at ? <p className="ds-muted">시작 {statusTimestamp(v.started_at, "기록 없음")}</p> : null}
-          {v?.finished_at ? <p className="ds-muted">기록상 종료 {statusTimestamp(v.finished_at, "기록 없음")}</p> : null}
-          {health.averagePerHour !== null ? <p className="ds-muted">시작 후 대기 시간 포함 누적 평균 약 {health.averagePerHour.toLocaleString("ko-KR", { maximumFractionDigits: 1 })}건/시간</p> : null}
-          {v && v.total !== null && v.processed_count !== null ? <p>{v.processed_count.toLocaleString("ko-KR")} / {v.total.toLocaleString("ko-KR")} 처리 ({view.processing})</p> : null}
-          {v && counts !== undefined ? <>
-            <p>보류 {counts == null ? "확인 불가" : `${issues.reduce((sum, [, count]) => sum + count, 0).toLocaleString("ko-KR")}건`} · 범위 차단 {v.blocker_count === null ? "확인 불가" : `${v.blocker_count.toLocaleString("ko-KR")}건`}</p>
+      const held = issues.reduce((sum, [, count]) => sum + count, 0);
+      const pct = v?.processing_rate_percent ?? null;
+      const hasProgress = v !== null && v.total !== null && v.processed_count !== null;
+      const stale = view.label === "관측 갱신 지연";
+      return <article className="ds-card" key={owner} style={{ padding: 16, minWidth: 0, overflowWrap: "anywhere", display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+          <h3 style={{ margin: 0 }}>{labels[owner]}</h3>
+          {stale ? null : <span className={`ds-badge ${view.complete ? "ds-badge--up" : "ds-badge--muted"}`} data-coverage-complete={view.complete}>{view.label}</span>}
+        </div>
+        {block.status !== "ok" && block.legacyDiagnostics ? <p className="ds-muted" style={{ margin: 0 }}>{block.legacyDiagnostics}</p> : null}
+        {owner === "ectl" ? <>
+          {view.processing === "—" ? <p style={{ margin: 0 }}>자료 없음</p> : tile("처리율", view.processing)}
+          <p className="ds-muted" style={{ margin: 0 }}>요청이 끝나도 누락된 데이터가 있을 수 있습니다.</p>
+        </> : <>
+          {!hasProgress && pct === null ? <p style={{ margin: 0 }}>자료 없음</p> : <>
+          <div>
+            {hasProgress ? <div className="ds-stat-value" style={{ fontSize: 22 }}>{v.processed_count!.toLocaleString("ko-KR")}<span className="ds-muted" style={{ fontSize: 14, fontWeight: 400 }}> / {v.total!.toLocaleString("ko-KR")} 처리</span></div> : <div className="ds-stat-value" style={{ fontSize: 22 }}>—</div>}
+            <div className="ds-progress" style={{ marginTop: 6 }} role="progressbar" aria-label="처리율" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}><span style={{ width: `${pct ?? 0}%` }} /></div>
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 8 }}>
+            {tile("처리율", view.processing)}
+            {tile("보류", counts === undefined || counts === null ? "—" : held.toLocaleString("ko-KR"), held > 0 ? "var(--ds-down)" : undefined)}
+            {tile("범위 차단", v?.blocker_count == null ? "—" : v.blocker_count.toLocaleString("ko-KR"))}
+          </div>
+          </>}
+          <dl style={{ margin: 0 }}>
+            {row("저장 확보율", view.coverage)}
+            {row("목표 거래일", shortDate(view.target))}
+            {row("시작", shortTime(v?.started_at))}
+            {v?.finished_at ? row("종료", shortTime(v.finished_at)) : null}
+            {health.ageMs !== null ? row("최근 갱신", `${Math.floor(health.ageMs / 60_000).toLocaleString("ko-KR")}분 전`) : row("최근 갱신", shortTime(v?.source_updated_at))}
+            {health.averagePerHour !== null ? row("평균 속도", `약 ${health.averagePerHour.toLocaleString("ko-KR", { maximumFractionDigits: 1 })}건/시간`) : null}
+            {row("진행 상태", health.label)}
+          </dl>
+          {counts ? <div>
+            <div className="ds-stat-label" style={{ marginBottom: 6 }}>보류 사유 (건수 큰 순 · 누르면 목록 이동)</div>
             <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-              {issues.slice(0, 5).map(([kind, count]) => <Link key={kind} className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }} href={`/markets/candle-store?owner=${owner}&kind=${encodeURIComponent(kind)}#coordinate-issues`}>{issueKindLabel(kind)} {count.toLocaleString("ko-KR")}</Link>)}
-              {remaining > 0 ? <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>그 외 사유 합계 {remaining.toLocaleString("ko-KR")}</span> : null}
+              {issues.slice(0, 5).map(([kind, count]) => <Link key={kind} className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal", textDecoration: "underline" }} href={`/markets/candle-store?owner=${owner}&kind=${encodeURIComponent(kind)}#coordinate-issues`}>{issueKindLabel(kind)} {count.toLocaleString("ko-KR")}</Link>)}
+              {remaining > 0 ? <span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>그 외 {remaining.toLocaleString("ko-KR")}</span> : null}
             </div>
-            {counts && (counts.ls_period_unconfirmed > 0 || counts.kis_scale_mismatch > 0) ? <p className="ds-muted">지금 화면에서 처리할 수 없는 기준 불일치입니다(보기만 제공).</p> : null}
-            {counts && counts.generation_busy > 0 ? <p className="ds-muted">저장소 점유로 보류된 기록입니다. 재시도 여부는 상태·다음 가능 시각에 따릅니다.</p> : null}
-            {counts && counts.integrity_rejected > 0 ? <p><Link href="/provider-bad-rows">공급자 오류 관리</Link>에서 봉 단위 오류를 확인하세요.</p> : null}
-            {owner !== "kr_incremental" && typeof v.superseded_count === "number" && v.superseded_count > 0 ? <p className="ds-muted">새 요청으로 대체된 횟수 {v.superseded_count}회 (마지막 {statusTimestamp(v.last_superseded?.settled_at, "기록 없음")})</p> : null}
-            <p className="ds-muted">최근 관측 스냅샷 기준{owner !== "kr_incremental" ? " · 미국은 과거 캠페인에서 남은 보류 포함" : ""}. 새 캠페인이 시작되면 달라질 수 있습니다.</p>
-          </> : null}
-        </div> : null}
-        {block.status === "ok" ? <>
-          <p className="ds-muted">원본 갱신 {statusTimestamp(block.value.source_updated_at, "기록 없음")}</p>
-          {block.value.degraded_reason ? <p className="ds-muted">갱신 지연 원인: {coordinateStateLabel(block.value.degraded_reason)}</p> : null}
-          <p className="ds-muted">{block.value.reason ? coordinateStateLabel(block.value.reason) : "현재 저장 파일의 누락 여부는 별도 확인이 필요합니다."}</p>
-        </> : null}
+          </div> : null}
+          <details>
+            <summary className="ds-muted" style={{ cursor: "pointer" }}>안내 보기</summary>
+            <div className="ds-muted" style={{ display: "grid", gap: 6, marginTop: 6 }}>
+              {counts && (counts.ls_period_unconfirmed > 0 || counts.kis_scale_mismatch > 0) ? <p style={{ margin: 0 }}>가격 기준 불일치는 이 화면에서 처리할 수 없고 보기만 제공합니다.</p> : null}
+              {counts && counts.generation_busy > 0 ? <p style={{ margin: 0 }}>저장소 점유로 보류된 항목입니다. 재시도 여부는 상태·다음 가능 시각에 따릅니다.</p> : null}
+              {counts && counts.integrity_rejected > 0 ? <p style={{ margin: 0 }}>봉 단위 오류는 <Link href="/provider-bad-rows">잘못된 봉 처리</Link>에서 확인하세요.</p> : null}
+              {owner !== "kr_incremental" && typeof v?.superseded_count === "number" && v.superseded_count > 0 ? <p style={{ margin: 0 }}>새 요청으로 대체된 횟수 {v.superseded_count}회 (마지막 {shortTime(v.last_superseded?.settled_at)})</p> : null}
+              <p style={{ margin: 0 }}>최근 관측 기준이며{owner !== "kr_incremental" ? " 미국은 과거 수집에서 남은 보류를 포함합니다. " : " "}새 수집이 시작되면 달라질 수 있습니다. 현재 저장 파일의 누락 여부는 별도 확인이 필요합니다.</p>
+              {v?.degraded_reason ? <p style={{ margin: 0 }}>갱신 지연 원인: {coordinateStateLabel(v.degraded_reason)}</p> : null}
+              {v?.reason ? <p style={{ margin: 0 }}>{coordinateStateLabel(v.reason)}</p> : null}
+              {v ? <p style={{ margin: 0 }} title={statusTimestamp(v.source_updated_at, "기록 없음")}>원본 갱신 {shortTime(v.source_updated_at)} (한국 시간)</p> : null}
+            </div>
+          </details>
+        </>}
       </article>;
     })}
+    </div>
   </section>;
 }

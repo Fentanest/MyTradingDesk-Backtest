@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { userMessage } from "@/lib/api/user-message";
 import { statusTimestamp } from "@/lib/display";
+import { attemptsText, shortTime } from "@/lib/api/ingestion-display";
 
 /**
  * 전 자산군 캔들 수집 및 보관 현황 보드.
@@ -55,6 +56,10 @@ export function CandleIngestionPanel() {
   const [expectedNotice, setExpectedNotice] = useState("");
   const [expectedLoading, setExpectedLoading] = useState(false);
   const expectedSequence = useRef(0);
+  const [expTrail, setExpTrail] = useState<(string | undefined)[]>([]);
+  const expCur = useRef<string | undefined>(undefined);
+  const [trail, setTrail] = useState<(string | undefined)[]>([]);
+  const cur = useRef<string | undefined>(undefined);
   const [operatorToken, setOperatorToken] = useState("");
   const [retryByCoordinate, setRetryByCoordinate] = useState<Record<string, CoordinateRetry>>({});
   const [retryBusy, setRetryBusy] = useState("");
@@ -91,6 +96,7 @@ export function CandleIngestionPanel() {
 
   const loadPage = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const sequence = ++pageSequence.current;
+    if (!cursor) { setTrail([]); cur.current = undefined; }
     setDetailLoading(true); setDetailNotice("");
     try {
       const filters: Record<string, string> = filterSymbol ? { symbol: filterSymbol } : {};
@@ -114,6 +120,7 @@ export function CandleIngestionPanel() {
 
   const loadExpected = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const sequence = ++expectedSequence.current;
+    if (!cursor) { setExpTrail([]); expCur.current = undefined; }
     setExpectedLoading(true); setExpectedNotice("");
     try {
       const filters: Record<string, string> = {};
@@ -236,13 +243,18 @@ export function CandleIngestionPanel() {
     }
   }
 
+  const secondary = { margin: 0 } as const;
+  const tile = (name: string, value: unknown, tone?: string) => <div className="ds-stat"><div className="ds-stat-label">{name}</div><div className="ds-stat-value" style={tone ? { color: tone } : undefined}>{typeof value === "number" ? value.toLocaleString("ko-KR") : "—"}</div></div>;
+  const sectionStyle = { padding: 16, marginTop: 14, display: "flex", flexDirection: "column", gap: 12 } as const;
+  const tableStyle = { width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" } as const;
   return (
       <div style={{ width: "100%", maxWidth: 1500, margin: "0 auto", padding: 24 }}>
-        <header style={{ marginBottom: 18 }}>
-          <div className="ds-stat-label">캔들 데이터 관리</div>
-          <h1 style={{ margin: "4px 0" }}>캔들 수집 및 보관 현황</h1>
-          <Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">공급자 오류 관리</Link>
-          <p className="ds-muted" style={{ margin: 0 }}>수집 요청 처리 내역과 수집 기록을 확인합니다. 요청이 끝나도 저장된 데이터에 누락이 있을 수 있습니다.</p>
+        <header style={{ marginBottom: 18, display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+          <div>
+            <h1 style={{ margin: 0 }}>수집 현황</h1>
+            <p className="ds-muted" style={{ margin: "4px 0 0" }}>수집 요청의 처리 내역과 저장 기록을 확인합니다. 요청이 끝나도 저장된 데이터에 누락이 있을 수 있습니다.</p>
+          </div>
+          <Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">잘못된 봉 처리</Link>
         </header>
 
         {error ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{error}</div> : null}
@@ -251,26 +263,33 @@ export function CandleIngestionPanel() {
 
         <CoordinateIssuesPanel observations={status} freshness={observationFreshness} />
 
-        <section className="ds-card" style={{ padding: 16, marginTop: 14 }}>
-          <h2 style={{ marginTop: 0 }}>종목 목록 갱신</h2>
-          <p className="ds-muted">한국투자증권 종목 목록을 갱신합니다. 국내 목록은 수집 대상에 즉시 반영됩니다. 넥스트레이드 거래 종목은 별도로 관리합니다.</p>
+        <section className="ds-card" style={sectionStyle}>
+          <div>
+            <h2 style={{ margin: 0 }}>종목 목록 갱신</h2>
+            <details>
+              <summary className="ds-muted" style={{ cursor: "pointer" }}>안내 보기</summary>
+              <p className="ds-muted" style={{ margin: "6px 0 0" }}>한국투자증권 종목 목록을 갱신합니다. 국내 목록은 수집 대상에 즉시 반영됩니다. 넥스트레이드 거래 종목은 별도로 관리합니다.</p>
+            </details>
+          </div>
           <label className="ds-stack">
             운영자 토큰
             <input className="ds-input" aria-label="운영자 토큰" type="password" autoComplete="off" value={operatorToken} onChange={event => setOperatorToken(event.target.value)} placeholder="목록 갱신·재수집용 운영자 토큰" />
           </label>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button className="ds-btn" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("kr")}>{masterBusy === "kr" ? "국내 주식 목록 갱신 중" : "국내 주식 종목 목록 갱신"}</button>
             <button className="ds-btn" disabled={!operatorToken || !!masterBusy} onClick={() => void refreshMaster("us")}>{masterBusy === "us" ? "미국 주식 목록 갱신 중" : "미국 주식 종목 목록 갱신"}</button>
           </div>
           <div role="status" aria-live="polite">
-            {masterResults.kr ? <p>국내 주식: {masterResults.kr}</p> : null}
-            {masterResults.us ? <p>미국 주식: {masterResults.us}</p> : null}
+            {masterResults.kr ? <p style={secondary}>국내 주식: {masterResults.kr}</p> : null}
+            {masterResults.us ? <p style={secondary}>미국 주식: {masterResults.us}</p> : null}
           </div>
         </section>
 
-        <section className="ds-card" style={{ padding: 16, marginTop: 14, overflowX: "auto" }}>
-          <h2>전체 수집 항목</h2>
-          <p className="ds-muted">수집을 시작할 때 정한 종목·주기별 목록입니다. 저장 기록과 검증 결과를 확인하고 문제가 있는 항목을 다시 수집할 수 있습니다.</p>
+        <section className="ds-card" style={sectionStyle}>
+          <div>
+            <h2 style={{ margin: 0 }}>전체 수집 항목</h2>
+            <p className="ds-muted" style={{ margin: "4px 0 0" }}>수집을 시작할 때 정한 종목·주기별 목록입니다. 문제가 있는 항목은 다시 수집할 수 있습니다.</p>
+          </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <select className="ds-select" aria-label="수집 항목 시장" value={expectedOwner} onChange={event => setExpectedOwner(event.target.value as ExpectedCoordinatePage["owner"])}>
               <option value="kr_incremental">국내 주식 전체 수집 항목</option><option value="us_incremental">미국 주식 전체 수집 항목</option><option value="us_period_incremental">미국 주식 주·월·년봉 수집 항목</option>
@@ -281,60 +300,68 @@ export function CandleIngestionPanel() {
             </select>
             <button className="ds-btn" disabled={expectedLoading} onClick={() => void loadExpected()}>최신 상태 새로고침</button>
           </div>
-          {expectedNotice && <p role="status">{expectedNotice}</p>}
-          {expectedError ? <p role="alert" className="ds-negative">{expectedError}</p> : null}
-          <p role="status">전체 {expected?.total ?? "—"} · 인증 {expected?.counts.certified ?? "—"} · 미완료 {expected?.counts.incomplete ?? "—"} · 검증 불가 {expected?.counts.unavailable ?? "—"} · 충돌 {expected?.counts.conflict ?? "—"}
-            {expectedUntrusted && expected ? " · 검증 상태 미확인 · 새로고침 필요" : ""}</p>
-          <table className="ds-table" style={{ width: "100%" }}>
-            <thead><tr><th>수집 항목</th><th>진행 상태</th><th>검증 결과</th><th>재수집</th></tr></thead>
+          {expectedNotice && <p role="status" style={secondary}>{expectedNotice}</p>}
+          {expectedError ? <p role="alert" className="ds-negative" style={secondary}>{expectedError}</p> : null}
+          <div role="status" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12 }}>
+            {tile("전체", expected?.total)}{tile("검증 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("검증 불가", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-down)" : undefined)}
+          </div>
+          {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>검증 상태 미확인 · 새로고침이 필요합니다.</p> : null}
+          <table className="ds-table" style={tableStyle}>
+            <thead><tr><th style={{ width: "26%" }}>수집 항목</th><th style={{ width: "22%" }}>진행 상태</th><th style={{ width: "26%" }}>검증 결과</th><th style={{ width: "26%" }}>재수집</th></tr></thead>
             <tbody>{expected?.rows.map(row => {
               const retry = retryByCoordinate[row.coordinate_id];
               const terminalStale = retry && ["superseded", "expired"].includes(retry.state);
               return <tr key={row.row_id}>
-                <td>{row.identity.symbol} / {candleMarketLabel(row.identity.venue)} / {candlePeriodLabel(row.identity.timeframe)} / {row.identity.bucket_id}</td>
-                <td>{coordinateStateLabel(row.reported.execution_state)} · {coordinateStateLabel(row.reported.coverage_state ?? "보고 없음")}</td>
-                <td>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "인증 완료" : coordinateStateLabel(row.evidence.coverage_state)} · {expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</td>
+                <td><b>{row.identity.symbol}</b><br /><small className="ds-muted">{candleMarketLabel(row.identity.venue)} · {candlePeriodLabel(row.identity.timeframe)} · {row.identity.bucket_id}</small></td>
+                <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{coordinateStateLabel(row.reported.coverage_state ?? "보고 없음")}</small></td>
+                <td><span style={{ whiteSpace: "normal" }} className={`ds-badge ${!expectedUntrusted && row.evidence.coverage_complete ? "ds-badge--up" : "ds-badge--muted"}`}>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "인증 완료" : coordinateStateLabel(row.evidence.coverage_state)}</span><br /><small className="ds-muted">{expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</small></td>
                 <td>
-                  {retry ? <span>{coordinateStateLabel(retry.state)}{retry.reason ? ` · ${coordinateStateLabel(retry.reason)}` : ""} · LS증권 {retry.attempts.ls}/한국투자증권 {retry.attempts.kis}</span> : null}
-                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn" disabled={expectedUntrusted || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <span>{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</span>}
-                  {retry?.not_before ? <small> · 다음 가능 {retry.not_before}</small> : null}
+                  {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts)}</small></div> : null}
+                  {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--sm" disabled={expectedUntrusted || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
+                  {retry?.not_before ? <small className="ds-muted"><br />다음 가능 {shortTime(retry.not_before, retry.not_before)}</small> : null}
                 </td>
               </tr>;
             })}</tbody>
           </table>
-          <button className="ds-btn" disabled={expectedLoading || !expected?.next_cursor} onClick={() => void loadExpected(expected?.next_cursor ?? undefined)}>다음 수집 항목</button>
+          <div style={{ display: "flex", gap: 8 }}><button className="ds-btn" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { setExpTrail(t => [...t, expCur.current]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
         </section>
 
-        <section className="ds-card" style={{ padding: 16, marginTop: 14, overflowX: "auto" }}>
-          <h2>수집 기록·예외 목록</h2>
-          <select className="ds-select" aria-label="관측 원천" value={detailOwner} onChange={event => { setDetailOwner(event.target.value as ObservationOwner); setFilterState(""); }}>
-            <option value="ectl">요청 이력</option><option value="kr_incremental">국내 주식 수집 기록</option><option value="us_incremental">미국 주식 수집 기록</option><option value="us_period_incremental">미국 주식 주·월·년봉 수집 기록</option>
-          </select>
-          <input className="ds-input" aria-label="목록 종목 코드" maxLength={128} value={filterSymbol} onChange={event => setFilterSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
-          <select className="ds-select" aria-label="목록 상태 필터" value={filterState} onChange={event => setFilterState(event.target.value)}>
-            <option value="">모든 상태</option>
-            {(detailOwner === "ectl" ? ["new", "queued", "running", "pausing", "paused", "completed", "failed"] : ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed", "provider_gap_unhandled", "provider_gap_excluded"]).map(value => <option key={value} value={value}>{coordinateStateLabel(value)}</option>)}
-          </select>
-          {detailOwner !== "ectl" ? <p className="ds-muted">수집기가 보관한 항목별 기록입니다. 전체 수집 대상은 위 표에서 확인해 주세요. 재시도 횟수는 현재 재시도 기간 기준입니다.</p> : <p className="ds-muted">행 수는 수집 요청에 기록된 저장 건수로, 현재 파일의 행 수와 다를 수 있습니다.</p>}
-          {detailNotice && <p role="status">{detailNotice}</p>}
-          {detailError ? <p role="alert">{detailError}</p> : null}
-          <p>검색 조건에 맞는 수집 기록 {page?.total ?? "—"}건 · 이번 페이지 {page?.returned_count ?? "—"}건</p>
-          <table className="ds-table" style={{ width: "100%" }}>
-            <thead><tr><th>종목·시장·봉 주기</th><th>상태</th><th>수집 출처</th><th>수집 기록 상세</th><th>오류 원인</th></tr></thead>
+        <section className="ds-card" style={sectionStyle}>
+          <div>
+            <h2 style={{ margin: 0 }}>수집 기록·예외 목록</h2>
+            <p className="ds-muted" style={{ margin: "4px 0 0" }}>{detailOwner !== "ectl" ? "수집기가 보관한 항목별 기록입니다. 재시도 횟수는 현재 재시도 기간 기준입니다." : "행 수는 수집 요청에 기록된 저장 건수로, 현재 파일의 행 수와 다를 수 있습니다."}</p>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <select className="ds-select" aria-label="관측 원천" value={detailOwner} onChange={event => { setDetailOwner(event.target.value as ObservationOwner); setFilterState(""); }}>
+              <option value="ectl">요청 이력</option><option value="kr_incremental">국내 주식 수집 기록</option><option value="us_incremental">미국 주식 수집 기록</option><option value="us_period_incremental">미국 주식 주·월·년봉 수집 기록</option>
+            </select>
+            <input className="ds-input" aria-label="목록 종목 코드" maxLength={128} value={filterSymbol} onChange={event => setFilterSymbol(event.target.value)} placeholder="종목 코드 정확히 입력" />
+            <select className="ds-select" aria-label="목록 상태 필터" value={filterState} onChange={event => setFilterState(event.target.value)}>
+              <option value="">모든 상태</option>
+              {(detailOwner === "ectl" ? ["new", "queued", "running", "pausing", "paused", "completed", "failed"] : ["complete_ls", "complete_kis", "no_trade_proved", "not_expected", "missing_retryable", "fallback_unsupported", "quarantined", "recovery_conflict", "missing_terminal", "supply_unavailable", "target_removed", "provider_gap_unhandled", "provider_gap_excluded"]).map(value => <option key={value} value={value}>{coordinateStateLabel(value)}</option>)}
+            </select>
+          </div>
+          {detailNotice && <p role="status" style={secondary}>{detailNotice}</p>}
+          {detailError ? <p role="alert" style={secondary}>{detailError}</p> : null}
+          <div className="ds-muted">조건에 맞는 수집 기록 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
+          <table className="ds-table" style={tableStyle}>
+            <thead><tr><th style={{ width: "24%" }}>종목·시장·주기</th><th style={{ width: "20%" }}>상태</th><th style={{ width: "14%" }}>수집 출처</th><th style={{ width: "26%" }}>저장·검증</th><th style={{ width: "16%" }}>오류 원인</th></tr></thead>
             <tbody>{page?.rows.map(row => {
               const key = (row.key ?? row) as Record<string, unknown>;
-              return <tr key={String(row.row_id)}><td>{[key.symbol, candleMarketLabel(String(key.venue ?? key.market)), candlePeriodLabel(String(key.timeframe))].join(" / ")}</td>
-                <td>{coordinateStateLabel(row.state ?? row.execution_state)} · {coordinateStateLabel(row.coverage_state)}</td>
-                <td>{row.source === "ls" ? "LS증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
-                <td>{detailOwner === "ectl" ? `저장 기록 ${String(row.durable_rows_written)}행` : <details><summary>검증 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개 · 저장 처리 번호 미기록</summary>
-                  <p>현재 재시도 기간 LS증권 {String((row.attempts as Record<string, unknown>)?.ls)}회 / 한국투자증권 {String((row.attempts as Record<string, unknown>)?.kis)}회 · 다음 시도 기록 {statusTimestamp(row.next_retry_at, "없음")}</p>
-                  <p>격리 이력 {row.was_isolated === true ? "있음" : "없음"} · 해결 시각 {statusTimestamp(row.resolved_at, "없음")}</p>
+              return <tr key={String(row.row_id)}><td><b>{String(key.symbol)}</b><br /><small className="ds-muted">{candleMarketLabel(String(key.venue ?? key.market))} · {candlePeriodLabel(String(key.timeframe))}</small></td>
+                <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.state ?? row.execution_state)}</span>{row.coverage_state ? <><br /><small className="ds-muted">{coordinateStateLabel(row.coverage_state)}</small></> : null}</td>
+                <td>{row.source === "ls" ? "LS 증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
+                <td>{detailOwner === "ectl" ? `저장 ${Number(row.durable_rows_written).toLocaleString("ko-KR")}행` : <details><summary>검증 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개</summary>
+                  <small className="ds-muted">{attemptsText(row.attempts)}<br />다음 시도 {shortTime(row.next_retry_at, "없음")} · 해결 {shortTime(row.resolved_at, "없음")}<br />격리 이력 {row.was_isolated === true ? "있음" : "없음"} · 저장 처리 번호 미기록</small>
                 </details>}</td>
                 <td>{coordinateStateLabel(row.last_error_class)}</td></tr>;
             })}</tbody>
           </table>
-          <button className="ds-btn" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
-          <button className="ds-btn" disabled={detailLoading || !page?.next_cursor} onClick={() => void loadPage(page?.next_cursor ?? undefined)}>다음 페이지</button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button className="ds-btn" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
+            <button className="ds-btn" disabled={detailLoading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void loadPage(prev); }}>이전</button>
+            <button className="ds-btn" disabled={detailLoading || !page?.next_cursor} onClick={() => { setTrail(t => [...t, cur.current]); cur.current = page?.next_cursor ?? undefined; void loadPage(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button>
+          </div>
         </section>
       </div>
   );

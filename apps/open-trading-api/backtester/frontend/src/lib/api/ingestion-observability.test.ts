@@ -78,7 +78,7 @@ test("N7S9 decoder to shared component suppresses completion for stale, blocked 
   }
   const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decodeIngestionObservability(envelope()), freshness: { receivedAtMs: performance.now(), readFailed: false } }));
   assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 1);
-  assert.match(html, /수집 기록상 확보율/);
+  assert.match(html, /저장 확보율/);
   assert.match(html, /2026-09-04/);
 });
 
@@ -87,7 +87,6 @@ test("retained observations show a Korean degradation reason without claiming co
     const decoded = decodeIngestionObservability(envelope(block({ degraded_reason: reason, projection_stale: true })));
     const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decoded, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
     assert.ok(html.includes(`갱신 지연 원인: ${label}`));
-    assert.match(html, /관측 갱신 지연/);
     assert.match(html, /100\.0%/);
     assert.match(html, /2026-09-04 10:00:00 KST/);
     assert.equal((html.match(/data-coverage-complete="true"/g) ?? []).length, 0);
@@ -385,13 +384,13 @@ test("OBS-W1 cumulative average freezes at finished_at and omits invalid duratio
 test("OBS-W1 cards render held counts, safe Korean labels, owner links and unlinked combined remainder", () => {
   const view = campaignView({ issue_counts: { ls_period_unconfirmed: 8, kis_scale_mismatch: 7, generation_busy: 6, integrity_rejected: 5, other: 4, future_kind: 3, basis_other: 2 }, blocker_count: 1, stopped_reason: "campaign_manifest_unavailable:private-suffix" });
   const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: view, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
-  assert.match(html, /보류 35건/); assert.match(html, /범위 차단 1건/);
+  assert.match(html, /보류<\/div><div class="ds-stat-value"[^>]*>35</); assert.match(html, /범위 차단<\/div><div class="ds-stat-value">1</);
   assert.match(html, /owner=kr_incremental&amp;kind=ls_period_unconfirmed#coordinate-issues/);
   assert.match(html, /owner=kr_incremental&amp;kind=other#coordinate-issues/);
-  assert.match(html, /<span[^>]*>그 외 사유 합계 5<\/span>/);
+  assert.match(html, /<span[^>]*>그 외 5<\/span>/);
   assert.ok(!html.includes("private-suffix"));
   assert.equal(issueKindLabel("future_kind"), "원인 미확인");
   assert.equal(stoppedReasonLabel("future_stop"), "상태 미확인");
   const old = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decodeIngestionObservability(envelope()), freshness: { receivedAtMs: performance.now(), readFailed: false } }));
-  assert.ok(!old.includes("누적 평균")); assert.ok(!old.includes("보류 0건"));
+  assert.ok(!old.includes("누적 평균")); assert.ok(!old.includes("보류 0"));
 });
