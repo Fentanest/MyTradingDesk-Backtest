@@ -40,7 +40,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
     : views.some(x => x.health.warning) ? { text: "지연", cls: "ds-badge--down" }
     : views.some(x => x.view.label === "관측 갱신 지연") ? { text: "갱신 지연", cls: "ds-badge--muted" }
     : { text: "정상", cls: "ds-badge--up" };
-  const row = (name: string, value: string) => <div style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "3px 0" }}><dt className="ds-muted">{name}</dt><dd style={{ margin: 0, textAlign: "right" }}>{value}</dd></div>;
+  const row = (name: string, value: string, hint?: string) => <div style={{ padding: "3px 0" }}><div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}><dt className="ds-muted">{name}</dt><dd style={{ margin: 0, textAlign: "right" }}>{value}</dd></div>{hint ? <small className="ds-muted">{hint}</small> : null}</div>;
   const tile = (name: string, value: string, tone?: string) => <div className="ds-stat" style={{ minWidth: 0 }}><div className="ds-stat-label">{name}</div><div className="ds-stat-value" style={tone ? { color: tone } : undefined}>{value}</div></div>;
   return <section aria-label="시세 데이터 수집 상태" style={{ marginTop: 14 }}>
     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
@@ -84,7 +84,7 @@ export function IngestionObservationCards({ observations, freshness }: { observa
             {row("시작", shortTime(v?.started_at))}
             {v?.finished_at ? row("종료", shortTime(v.finished_at)) : null}
             {health.ageMs !== null ? row("최근 갱신", `${Math.floor(health.ageMs / 60_000).toLocaleString("ko-KR")}분 전`) : row("최근 갱신", shortTime(v?.source_updated_at))}
-            {health.averagePerHour !== null ? row("평균 속도", `약 ${health.averagePerHour.toLocaleString("ko-KR", { maximumFractionDigits: 1 })}건/시간`) : null}
+            {health.averagePerHour !== null ? row("평균 속도", `약 ${health.averagePerHour.toLocaleString("ko-KR", { maximumFractionDigits: 1 })}건/시간`, "시작 후 대기 시간 포함 누적 평균") : null}
             {row("진행 상태", health.label)}
           </dl>
           {counts ? <div>

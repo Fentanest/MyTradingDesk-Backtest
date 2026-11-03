@@ -123,7 +123,7 @@ test("백테스트 증권사 필수 선택·기존 등재 폼 제거", async ({ 
   await expect(page.getByTestId("backtest-run-button")).toBeDisabled();
   await page.route("**/api/candles/ingestion/**", route => route.fulfill(json({ code: "offline_unavailable", message: "관측 미확인" }, 503)));
   await page.goto(`${gateway}/backtest/markets/candle-store`);
-  await expect(page.getByRole("heading", { name: "캔들 수집 및 보관 현황" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "수집 현황" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "시계열 등재", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "등재", exact: true })).toHaveCount(0);
   await page.screenshot({ path: info.outputPath("candle-observation.png"), fullPage: true });

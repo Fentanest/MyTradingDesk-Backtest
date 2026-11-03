@@ -129,7 +129,7 @@ test("QA-B 캔들: unavailable·조회 실패·410 첫 페이지 갱신 안내",
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await expect(page.getByText("조회 시간이 초과되었습니다. 잠시 후 새로고침해 주세요.")).toBeVisible();
   await expect(page.getByText("응답 형식 오류")).toHaveCount(0);
-  await page.getByRole("button", { name: "다음 페이지", exact: true }).click();
+  await page.getByRole("button", { name: "다음 (20줄씩)", exact: true }).click();
   await expect(page.getByText("목록의 유효기간이 지나 최신 첫 페이지로 갱신했습니다.")).toBeVisible();
   expect(firstPages).toBe(2);
   await page.screenshot({ path: info.outputPath("candle-read-failure.png"), fullPage: true });

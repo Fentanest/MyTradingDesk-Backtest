@@ -10,6 +10,7 @@ import {
   candleMarketLabel, candlePeriodLabel, coordinateStateLabel, getIngestionPage, issueKindLabel, issueKindNote, observationError,
   type ObservationFreshness, type ObservationOwner, type ObservationPage, type ObservationView,
 } from "@/lib/api/ingestion-observability";
+import { useSymbolNames } from "@/lib/use-symbol-names";
 import { attemptsText, campaignLabel, shortTime } from "@/lib/api/ingestion-display";
 
 type CoordinateOwner = Exclude<ObservationOwner, "ectl">;
@@ -80,6 +81,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
     return () => controller.abort();
   }, [ready, load]);
 
+  const nameOf = useSymbolNames(page?.rows.map(row => ({ market: row.market, code: String(row.symbol) })) ?? []);
   const block = observations?.[owner];
   const counts = block?.status === "ok" ? block.value.issue_counts ?? null : null;
   const totalHeld = counts ? Object.values(counts).reduce((sum, n) => sum + n, 0) : null;
@@ -122,7 +124,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
         <tbody>{page?.rows.map(row => {
           const attempts = row.attempts as Record<string, unknown>;
           return <tr key={String(row.row_id)}>
-            <td><b>{String(row.symbol)}</b><br /><small className="ds-muted">{candleMarketLabel(String(row.venue))}</small></td>
+            <td><b>{nameOf(row.market, String(row.symbol)) || String(row.symbol)}</b><br /><small className="ds-muted">{nameOf(row.market, String(row.symbol)) ? `${String(row.symbol)} · ` : ""}{candleMarketLabel(String(row.venue))}</small></td>
             <td>{candlePeriodLabel(String(row.timeframe))} · {String(row.bucket_id)}<br /><small className="ds-muted" title={String(row.origin_campaign_id)}>{campaignLabel(row.origin_campaign_id)}</small></td>
             <td>{issueKindLabel(row.issue_kind)}{row.issue_kind === "other" && row.last_error_class != null ? ` · ${coordinateStateLabel(row.last_error_class)}` : ""}</td>
             <td>{attemptsText(attempts)}</td>

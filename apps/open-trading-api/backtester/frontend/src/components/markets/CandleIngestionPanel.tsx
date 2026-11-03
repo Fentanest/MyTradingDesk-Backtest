@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { userMessage } from "@/lib/api/user-message";
 import { statusTimestamp } from "@/lib/display";
+import { useSymbolNames } from "@/lib/use-symbol-names";
 import { attemptsText, shortTime } from "@/lib/api/ingestion-display";
 
 /**
@@ -67,6 +68,7 @@ export function CandleIngestionPanel() {
   const [masterResults, setMasterResults] = useState<Partial<Record<"kr" | "us", string>>>({});
   const [clock, setClock] = useState(0);
 
+  const nameOf = useSymbolNames([...(expected?.rows.map(row => ({ market: row.identity.market, code: row.identity.symbol })) ?? []), ...(page?.rows.map(row => { const k = (row.key ?? row) as Record<string, unknown>; return { market: k.market, code: String(k.symbol) }; }) ?? [])]);
   const refresh = useCallback(async (signal?: AbortSignal) => {
     try {
       const next = await getIngestionSummary(signal);
@@ -313,7 +315,7 @@ export function CandleIngestionPanel() {
               const retry = retryByCoordinate[row.coordinate_id];
               const terminalStale = retry && ["superseded", "expired"].includes(retry.state);
               return <tr key={row.row_id}>
-                <td><b>{row.identity.symbol}</b><br /><small className="ds-muted">{candleMarketLabel(row.identity.venue)} · {candlePeriodLabel(row.identity.timeframe)} · {row.identity.bucket_id}</small></td>
+                <td><b>{nameOf(row.identity.market, row.identity.symbol) || row.identity.symbol}</b><br /><small className="ds-muted">{nameOf(row.identity.market, row.identity.symbol) ? `${row.identity.symbol} · ` : ""}{candleMarketLabel(row.identity.venue)} · {candlePeriodLabel(row.identity.timeframe)} · {row.identity.bucket_id}</small></td>
                 <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{coordinateStateLabel(row.reported.coverage_state ?? "보고 없음")}</small></td>
                 <td><span style={{ whiteSpace: "normal" }} className={`ds-badge ${!expectedUntrusted && row.evidence.coverage_complete ? "ds-badge--up" : "ds-badge--muted"}`}>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "인증 완료" : coordinateStateLabel(row.evidence.coverage_state)}</span><br /><small className="ds-muted">{expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</small></td>
                 <td>
@@ -349,7 +351,7 @@ export function CandleIngestionPanel() {
             <thead><tr><th style={{ width: "24%" }}>종목·시장·주기</th><th style={{ width: "20%" }}>상태</th><th style={{ width: "14%" }}>수집 출처</th><th style={{ width: "26%" }}>저장·검증</th><th style={{ width: "16%" }}>오류 원인</th></tr></thead>
             <tbody>{page?.rows.map(row => {
               const key = (row.key ?? row) as Record<string, unknown>;
-              return <tr key={String(row.row_id)}><td><b>{String(key.symbol)}</b><br /><small className="ds-muted">{candleMarketLabel(String(key.venue ?? key.market))} · {candlePeriodLabel(String(key.timeframe))}</small></td>
+              return <tr key={String(row.row_id)}><td><b>{nameOf(key.market, String(key.symbol)) || String(key.symbol)}</b><br /><small className="ds-muted">{nameOf(key.market, String(key.symbol)) ? `${String(key.symbol)} · ` : ""}{candleMarketLabel(String(key.venue ?? key.market))} · {candlePeriodLabel(String(key.timeframe))}</small></td>
                 <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.state ?? row.execution_state)}</span>{row.coverage_state ? <><br /><small className="ds-muted">{coordinateStateLabel(row.coverage_state)}</small></> : null}</td>
                 <td>{row.source === "ls" ? "LS 증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
                 <td>{detailOwner === "ectl" ? `저장 ${Number(row.durable_rows_written).toLocaleString("ko-KR")}행` : <details><summary>검증 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개</summary>

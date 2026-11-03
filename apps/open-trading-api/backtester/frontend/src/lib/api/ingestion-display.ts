@@ -28,3 +28,4 @@ export function attemptsText(attempts: unknown): string {
   const a = (attempts ?? {}) as Record<string, unknown>;
   return `LS 증권 ${String(a.ls ?? "—")}회 · 한국투자 ${String(a.kis ?? "—")}회`;
 }
+

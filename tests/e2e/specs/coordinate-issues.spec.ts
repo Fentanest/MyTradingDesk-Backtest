@@ -42,9 +42,9 @@ test("OBS-W23 좌표 단위 보류 목록: 칩·필터·2쪽 cursor·구 응답�
   await page.goto(`${gateway}/backtest/markets/candle-store`);
   await expect(panel(page).getByRole("button", { name: "국내", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(panel(page).getByText("보류 항목 7건")).toBeVisible();
-  await page.getByLabel("시세 데이터 수집 상태").getByRole("link", { name: /LS 응답 블록 누락 101/ }).click();
+  await page.getByLabel("시세 데이터 수집 상태").getByRole("link", { name: /LS 증권 응답 누락 101/ }).click();
   await expect(panel(page).getByRole("button", { name: "미국", exact: true })).toHaveAttribute("aria-pressed", "true");
-  await expect(panel(page).getByRole("button", { name: /LS 응답 블록 누락 101/ })).toHaveAttribute("aria-pressed", "true");
+  await expect(panel(page).getByRole("button", { name: /LS 증권 응답 누락 101/ })).toHaveAttribute("aria-pressed", "true");
   await expect(panel(page).getByText("보류 항목 101건 · 이번 페이지 100건")).toBeVisible();
   await expect(panel(page).getByText("오류 응답 보관 기능이 있으나")).toBeVisible();
   expect(requests.at(-1)!.searchParams.get("owner")).toBe("us_incremental");
@@ -57,7 +57,7 @@ test("OBS-W23 좌표 단위 보류 목록: 칩·필터·2쪽 cursor·구 응답�
     await page.evaluate(() => document.documentElement.removeAttribute("data-theme"));
   }
   // cursor 다음 페이지: 1행
-  await panel(page).getByRole("button", { name: "다음 페이지" }).click();
+  await panel(page).getByRole("button", { name: "다음 (20줄씩)" }).click();
   await expect(panel(page).getByText("이번 페이지 1건")).toBeVisible();
   expect(requests.at(-1)!.searchParams.get("cursor")).toBe("100");
   // 주기 필터 전환 → cursor 초기화
@@ -68,7 +68,7 @@ test("OBS-W23 좌표 단위 보류 목록: 칩·필터·2쪽 cursor·구 응답�
   // 목록 탭을 국내로 바꾼 뒤(URL 도 갱신) 같은 미국 배지를 다시 클릭하면 미국 OutBlock 으로 돌아온다
   await panel(page).getByRole("button", { name: "국내", exact: true }).click();
   await expect(panel(page).getByText("보류 항목 7건")).toBeVisible();
-  await page.getByLabel("시세 데이터 수집 상태").getByRole("link", { name: /LS 응답 블록 누락 101/ }).click();
+  await page.getByLabel("시세 데이터 수집 상태").getByRole("link", { name: /LS 증권 응답 누락 101/ }).click();
   await expect(panel(page).getByRole("button", { name: "미국", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(panel(page).getByText("보류 항목 101건 · 이번 페이지 100건")).toBeVisible();
   expect(requests.at(-1)!.searchParams.get("owner")).toBe("us_incremental");
@@ -79,15 +79,15 @@ test("OBS-W23 좌표 단위 보류 목록: 칩·필터·2쪽 cursor·구 응답�
   // 국내 탭: OutBlock 칩 없음, 사유별 건수·구 응답 「원인 미확인」
   await panel(page).getByRole("button", { name: "국내", exact: true }).click();
   await expect(panel(page).getByRole("button", { name: "전체 보류 7" })).toBeVisible();
-  await expect(panel(page).getByRole("button", { name: /LS 응답 블록 누락/ })).toHaveCount(0);
+  await expect(panel(page).getByRole("button", { name: /LS 증권 응답 누락/ })).toHaveCount(0);
   await expect(panel(page).getByText("보류 항목 7건")).toBeVisible();
   await expect(panel(page).getByRole("cell", { name: "원인 미확인", exact: true })).toHaveCount(1);
   await expect(panel(page).getByRole("cell", { name: "기타 · 공급 자료 없음" })).toHaveCount(1);
-  await panel(page).getByRole("button", { name: /한투 봉 가격 기준 불일치 2/ }).click();
+  await panel(page).getByRole("button", { name: /한국투자 가격 기준 불일치 2/ }).click();
   await expect(panel(page).getByText("보류 항목 2건")).toBeVisible();
   expect(requests.at(-1)!.searchParams.get("issue_kind")).toBe("kis_scale_mismatch");
   // 처리 버튼·토큰 입력 없음(패널 안)
-  await expect(panel(page).getByText("지금 화면에서 처리할 수 없습니다")).toBeVisible();
+  await expect(panel(page).getByText("이 화면에서는 처리할 수 없습니다")).toBeVisible();
   await expect(panel(page).locator("input[type=password]")).toHaveCount(0);
   await expect(panel(page).getByRole("button", { name: /다시 수집|재수집|처리$/ })).toHaveCount(0);
 });

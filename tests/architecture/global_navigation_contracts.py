@@ -33,7 +33,7 @@ def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
 
     assert 'className="ds-sidebar ds-backtester-sidebar"' in source
     assert 'className="ds-backtester-mobile-nav ds-m-nav"' in source
-    # SPLIT-P5G §10: 셸은 유지되며 모바일도 백테스트·수집 대상·캔들 관리·공급자 오류 네 항목을 탐색한다(BT-BADROW U3).
+    # SPLIT-P5G §10: 셸은 유지되며 모바일도 백테스트·수집 대상·수집 현황·잘못된 봉 처리 네 항목을 탐색한다(BT-BADROW U3).
     navigation = source[source.index("const NAV_ITEMS = [") : source.index("] as const;")]
     assert navigation.count("href:") == 4
     assert 'href: "/backtest"' in navigation
