@@ -105,7 +105,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
         </footer>
       </div>
 
-      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색" style={{ gridTemplateColumns: "repeat(4, minmax(0, 1fr))" }}>
+      <nav className="ds-backtester-mobile-nav ds-m-nav" aria-label="모바일 주요 탐색" style={{ gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(0, 1fr))` }}>
         {NAV_ITEMS.map(item => {
           const active = item.href === activeHref;
           return <Link key={item.href} href={item.href}
