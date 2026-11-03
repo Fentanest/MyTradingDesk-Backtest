@@ -76,7 +76,7 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
   // US minute: session filter is a separate query key and ET is shown with the original label
   await page.getByRole("tab", { name: "미국 주식" }).click();
   await page.getByRole("button", { name: "더 보기" }).click();
-  await page.getByLabel("세션").fill("regular");
+  await page.getByLabel("세션").selectOption("regular");
   await page.getByRole("button", { name: "조회", exact: true }).click();
   await expect(page.getByText(/ET\(미국 동부\)/).first()).toBeVisible();
   expect(queries.some(q => q.includes("session=regular") && !q.includes("venue=regular"))).toBe(true);
