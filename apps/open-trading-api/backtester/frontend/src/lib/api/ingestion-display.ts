@@ -29,3 +29,12 @@ export function attemptsText(attempts: unknown): string {
   return `LS 증권 ${String(a.ls ?? "—")}회 · 한국투자 ${String(a.kis ?? "—")}회`;
 }
 
+
+/** Machine bucket prefixes are redundant beside the period column. */
+export function bucketLabel(value: unknown): string {
+  return typeof value === "string" ? value.replace(/^(D|W|M|Y):/, "") : "구간 미확인";
+}
+export function indexName(asset: unknown, code: string): string {
+  if (!String(asset).includes("index")) return "";
+  return ({ "001": "코스피 지수", "0001": "코스피 지수", "301": "코스닥 지수", "1001": "코스닥 지수", "101": "코스피200 지수", "2001": "코스피200 지수" } as Record<string,string>)[code] ?? "지수명 미확인";
+}

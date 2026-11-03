@@ -324,6 +324,6 @@ export interface DrawdownDataPoint {
 
 export function providerGapMessages(gaps?: ProviderGaps): string[] {
   return gaps?.schema_version === 1 && gaps.determinate
-    ? [`공급자 오류 미처리 빈칸 ${gaps.unhandled_count}개`, `제외 확정 빈칸 ${gaps.approved_excluded_count}개`, `워밍업 공급자 오류 빈칸 ${gaps.warmup_count}개`]
-    : ["공급자 오류 빈칸: 과거 미측정"];
+    ? [`증권사 데이터 오류 미처리 빈칸 ${gaps.unhandled_count}개`, `제외 확정 빈칸 ${gaps.approved_excluded_count}개`, `워밍업 증권사 데이터 오류 빈칸 ${gaps.warmup_count}개`]
+    : ["증권사 데이터 오류 빈칸: 과거 미측정"];
 }

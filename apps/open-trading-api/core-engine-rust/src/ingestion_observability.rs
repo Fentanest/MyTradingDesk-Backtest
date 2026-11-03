@@ -107,6 +107,10 @@ const ISSUE_KINDS: &[&str] = &[
     "target_unproven",
     "integrity_rejected",
     "kis_page_cap",
+    "provider_transient",
+    "supply_unavailable",
+    "fallback_unsupported",
+    "retry_exhausted",
     "other",
 ];
 
@@ -129,6 +133,10 @@ fn issue_kind_of(class: &str, message: &str) -> &'static str {
             "target_unproven"
         }
         _ if message.contains("KIS page cap_reached: range incomplete") => "kis_page_cap",
+        "provider_transient" => "provider_transient",
+        "supply_unavailable" => "supply_unavailable",
+        "fallback_unsupported" => "fallback_unsupported",
+        "retry_exhausted" => "retry_exhausted",
         "provider_response_invalid" => {
             let words: Vec<_> = message.split_whitespace().collect();
             if words.windows(6).any(|w| {
@@ -620,7 +628,7 @@ fn coordinate(owner: &str, campaign: &str, raw: &Value, key: Option<&str>) -> Re
     let execution = string(raw, "execution_state")?;
     let coverage = string(raw, "coverage_state")?;
     let issue_kind = raw.get("issue_kind").and_then(Value::as_str)
-        .filter(|kind| ISSUE_KINDS.contains(kind))
+        .filter(|kind| *kind != "other" && ISSUE_KINDS.contains(kind))
         .unwrap_or_else(|| issue_kind_of(&state.last_error_class, &state.last_error));
     let held = state.was_isolated && !state.coverage_state.is_complete();
     let mut filters = BTreeMap::new();
@@ -1331,13 +1339,28 @@ pub async fn summary_handler(
     let mut visibility = crate::candle_trash::ObservationFilter::new(&engine.data_root);
     for (owner, block) in blocks {
         let mut excluded=0;
+        let mut visible_issues: BTreeMap<String, u64> = BTreeMap::new();
+        let mut visible_by_timeframe: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
         for row in block.rows.iter() {
+            let is_held = row.filters.iter().any(|(k, v)| k.as_ref() == "held" && v.as_ref() == "true");
             let row:Value=serde_json::from_str(&row.json).expect("encoded row");
             if !visibility.visible(&row).map_err(|_| Failure("unavailable","collection_visibility_unavailable").response())? { excluded+=1; }
+            else if is_held {
+                let kind = row["issue_kind"].as_str().unwrap_or("other").to_string();
+                *visible_issues.entry(kind.clone()).or_default() += 1;
+                *visible_by_timeframe.entry(row["timeframe"].as_str().unwrap_or("").to_string()).or_default().entry(kind).or_default() += 1;
+            }
         }
         if excluded>0 {
             let item=&mut summary["ingestion_observability"][owner];
+            // Frozen run totals remain useful historical facts. They must not
+            // become completion rates for today's different target membership.
+            item["recorded_totals"]=json!({"total":item["total"],"processed_count":item["processed_count"],"processing_rate_percent":item["processing_rate_percent"]});
             for field in ["total","processed_count","blocker_count","processing_rate_percent","coverage_rate_percent","coverage_counts","state_counts","issue_counts","issue_counts_by_timeframe"] { item[field]=Value::Null; }
+            if owner != "ectl" {
+                item["issue_counts"]=json!(visible_issues);
+                item["issue_counts_by_timeframe"]=json!(visible_by_timeframe);
+            }
             item["coverage_complete"]=json!(false); item["coverage_state"]=json!("unavailable");
             item["reason"]=json!("collection_targets_filtered"); item["excluded_count"]=json!(excluded);
         }
@@ -1848,6 +1871,8 @@ mod n7s9 {
                 "basis_other",
             ),
             ("generation_busy", "GenerationBusy", "generation_busy"),
+            ("provider_transient", "private timeout", "provider_transient"),
+            ("supply_unavailable", "private", "supply_unavailable"),
             (
                 "provider_response_invalid",
                 "ls g3204 response missing expected g3204OutBlock1",
@@ -2014,8 +2039,9 @@ mod n7s9 {
         let Json(filtered) = summary_handler(State(state.clone())).await.unwrap();
         let filtered = &filtered["ingestion_observability"][OWNERS[1]];
         assert_eq!(filtered["reason"], "collection_targets_filtered");
-        assert!(filtered["issue_counts"].is_null());
-        assert!(filtered["issue_counts_by_timeframe"].is_null());
+        assert_eq!(filtered["issue_counts"], json!({}));
+        assert_eq!(filtered["issue_counts_by_timeframe"], json!({}));
+        assert_eq!(filtered["recorded_totals"]["total"], summary["ingestion_observability"][OWNERS[1]]["total"]);
         let Json(page) = coordinates_handler(
             State(state),
             RawQuery(Some("owner=kr_incremental&held=true".into())),

@@ -16,6 +16,7 @@
  * immediate anchor action only when requested.
  */
 
+import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import { providerGapMessages } from "@/types/backtest";
 import { apiGet } from "@/lib/api/client";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -613,14 +614,14 @@ export default function BacktestPage() {
   }, []);
 
   // 결과
-  const [gapPreview, setGapPreview] = useState("공급자 오류 영향: 종목과 기간을 선택하세요.");
+  const [gapPreview, setGapPreview] = useState("증권사 데이터 오류 영향: 종목과 기간을 선택하세요.");
   useEffect(() => {
     const controller = new AbortController();
     if (!selectedStocks.length || !startDate || !endDate || startDate > endDate) {
-      setGapPreview("공급자 오류 영향: 종목과 기간을 선택하세요.");
+      setGapPreview("증권사 데이터 오류 영향: 종목과 기간을 선택하세요.");
       return () => controller.abort();
     }
-    setGapPreview("공급자 오류 영향을 확인하고 있습니다.");
+    setGapPreview("증권사 데이터 오류 영향을 확인하고 있습니다.");
     const period = ({ "1d": "D", "1w": "W", "1mo": "M", "1y": "Y" } as Record<string, string>)[interval] || "1m";
     const periods = period === "1m" || period === "D" ? [period] : ["D", period];
     const timer = setTimeout(async () => {
@@ -634,11 +635,11 @@ export default function BacktestPage() {
               `/api/candles/provider-bad-rows/summary?${query}`, { signal: controller.signal });
           }));
           if (rows.some(r => r.schema_version !== 2 || !Number.isInteger(r.unhandled_gap_count) || !Number.isInteger(r.approved_excluded_gap_count))) throw new Error("unavailable");
-          return `${physical}: 미처리 ${rows.reduce((n, r) => n + r.unhandled_gap_count, 0)}개 · 제외 확정 ${rows.reduce((n, r) => n + r.approved_excluded_gap_count, 0)}개`;
+          return `${candlePeriodLabel(physical)}: 미처리 ${rows.reduce((n, r) => n + r.unhandled_gap_count, 0)}개 · 제외 확정 ${rows.reduce((n, r) => n + r.approved_excluded_gap_count, 0)}개`;
         }));
-        if (!controller.signal.aborted) setGapPreview(`입력 후보 공급자 오류 빈칸 — ${totals.join(" / ")}. 실제 입력 영향은 실행 결과에 고정합니다.`);
+        if (!controller.signal.aborted) setGapPreview(`입력 후보 증권사 데이터 오류 빈칸 — ${totals.join(" / ")}. 실제 입력 영향은 실행 결과에 고정합니다.`);
       } catch {
-        if (!controller.signal.aborted) setGapPreview("공급자 오류 영향 조회 실패. 실행 시 상태를 다시 확인합니다.");
+        if (!controller.signal.aborted) setGapPreview("증권사 데이터 오류 영향 조회 실패. 실행 시 상태를 다시 확인합니다.");
       }
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
@@ -1038,7 +1039,7 @@ export default function BacktestPage() {
   const runStatusCopy = isRunning
     ? `${jobStatusMessage} · ${jobProgress}%`
     : result
-      ? `마지막 실행 완료 · ${result.provider_gaps?.determinate ? `공급자 오류 미처리 빈칸 ${result.provider_gaps.unhandled_count}개 · 제외 확정 ${result.provider_gaps.approved_excluded_count}개` : "공급자 오류 빈칸 과거 미측정"} · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
+      ? `마지막 실행 완료 · ${result.provider_gaps?.determinate ? `증권사 데이터 오류 미처리 빈칸 ${result.provider_gaps.unhandled_count}개 · 제외 확정 ${result.provider_gaps.approved_excluded_count}개` : "증권사 데이터 오류 빈칸 과거 미측정"} · 수익률 ${formatPercent(result.net_profit_percent)} · ${strategyText(result.strategy_name)}${
           result.data_warnings && result.data_warnings.length > 0
             ? " · ⚠ 신뢰 불가"
             : ""
@@ -1253,7 +1254,7 @@ export default function BacktestPage() {
             )}
           </div>
 
-          <div className="ds-card ds-caption" role="status">{gapPreview} <a className="ds-link" href="/backtest/provider-bad-rows">공급자 오류 관리</a></div>
+          <div className="ds-card ds-caption" role="status">{gapPreview} <a className="ds-link" href="/backtest/provider-bad-rows">잘못된 봉 처리</a></div>
 
           {/* 파라미터 설정 (전략 선택 시만 표시) */}
           {selectedStrategy?.params &&
@@ -1395,8 +1396,8 @@ export default function BacktestPage() {
                   <option value="unified">통합 (KRX+NXT)</option>
                 </select>
                 <p className="ds-hint">
-                  과거 봉을 어느 시장 기준으로 받을지. KRX·NXT는 종가·거래량이
-                  다릅니다(NXT는 2025-03 이후).
+                  과거 봉을 어느 시장 기준으로 받을지. 한국거래소·넥스트레이드는 종가·거래량이
+                  다릅니다(넥스트레이드는 2025-03 이후).
                 </p>
               </div> : <div className="ds-field">
                 <label className="ds-label">미국 거래 시간대 (미국 동부시간)</label>
