@@ -8,11 +8,11 @@ const now = "2026-11-03T01:00:00Z";
 const block = (over: Record<string, unknown>) => ({ authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", market_timezone: "Asia/Seoul", availability: "available", reason: null, snapshot_id: "s", observed_at: now, source_updated_at: now, target: { target_date: "2026-11-02" }, coverage_state: "reported_incomplete", coverage_complete: false, reported_coverage_complete: false, total: 500, processed_count: 480, blocker_count: 0, processing_rate_percent: 96, coverage_rate_percent: 90, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...over });
 const ectl = { status: "unavailable" };
 const summary = (failed = false) => json({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl,
-  kr_incremental: block({ issue_counts: { ls_period_unconfirmed: 3, kis_scale_mismatch: 2, generation_busy: 1 } }),
+  kr_incremental: block({ issue_counts: { ls_period_unconfirmed: 3, kis_scale_mismatch: 2, generation_busy: 1, other: 1 } }),
   us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", issue_counts: { ls_missing_outblock: 101 } }),
   us_period_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", issue_counts: {} }) } });
-const row = (owner: string, i: number, kind: string | undefined, timeframe = "D") => ({ row_id: `${owner}-${i}`, owner, snapshot_campaign_id: "c1", origin_campaign_id: "c0-2026-10-30", asset: "equity", market: owner.startsWith("kr") ? "kr" : "us", venue: owner.startsWith("kr") ? "krx" : "regular", symbol: `S${String(i).padStart(4, "0")}`, timeframe, bucket_id: "2026-10-30", execution_state: "settled", coverage_state: "quarantined", was_isolated: true, next_retry_at: null, resolved_at: null, attempts: { ls: 2, kis: 1 }, attempts_scope: "current_persisted_retry_cycle", source: null, source_reason: "not_recorded", last_error_class: "basis_mismatch", last_error_summary: "x", proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", ...(kind ? { issue_kind: kind, last_seen_at: now } : {}) });
-const kr = [...Array(3)].map((_, i) => row("kr_incremental", i, "ls_period_unconfirmed", "W")).concat([...Array(2)].map((_, i) => row("kr_incremental", 10 + i, "kis_scale_mismatch")), [row("kr_incremental", 20, undefined)]);
+const row = (owner: string, i: number, kind: string | undefined, timeframe = "D", errorClass = "basis_mismatch") => ({ row_id: `${owner}-${i}`, owner, snapshot_campaign_id: "c1", origin_campaign_id: "c0-2026-10-30", asset: "equity", market: owner.startsWith("kr") ? "kr" : "us", venue: owner.startsWith("kr") ? "krx" : "regular", symbol: `S${String(i).padStart(4, "0")}`, timeframe, bucket_id: "2026-10-30", execution_state: "settled", coverage_state: "quarantined", was_isolated: true, next_retry_at: null, resolved_at: null, attempts: { ls: 2, kis: 1 }, attempts_scope: "current_persisted_retry_cycle", source: null, source_reason: "not_recorded", last_error_class: errorClass, last_error_summary: "x", proof_ids: [], proof_validation: "not_performed", tx_id: null, tx_id_reason: "not_recorded_in_checkpoint", ...(kind ? { issue_kind: kind, last_seen_at: now } : {}) });
+const kr = [...Array(3)].map((_, i) => row("kr_incremental", i, "ls_period_unconfirmed", "W")).concat([...Array(2)].map((_, i) => row("kr_incremental", 10 + i, "kis_scale_mismatch")), [row("kr_incremental", 20, undefined), row("kr_incremental", 21, "other", "D", "provider_empty")]);
 
 async function mock(page: Page, requests: URL[], opts: { failCoordinates?: boolean } = {}) {
   await page.route("**/api/candles/provider-bad-rows/summary**", route => route.fulfill(json({ error: "n13_fixture_unavailable" }, 503)));
@@ -38,13 +38,24 @@ const panel = (page: Page) => page.locator("#coordinate-issues");
 test("OBS-W23 좌표 단위 보류 목록: 칩·필터·2쪽 cursor·구 응답·처리 버튼 없음", async ({ page }, info) => {
   const requests: URL[] = [];
   await mock(page, requests);
-  await page.goto(`${gateway}/backtest/markets/candle-store?owner=us_incremental&kind=ls_missing_outblock#coordinate-issues`);
-  // 카드 배지 링크와 같은 URL 로 도착: 미국 탭 + 사유 필터, 서버에 held=true·issue_kind 전달
+  // 국내 상태로 먼저 연 뒤, W1 카드의 미국 OutBlock 배지를 실제로 클릭한다(같은 화면 query 변경).
+  await page.goto(`${gateway}/backtest/markets/candle-store`);
+  await expect(panel(page).getByRole("button", { name: "국내", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(panel(page).getByText("보류 항목 7건")).toBeVisible();
+  await page.getByLabel("시세 데이터 수집 상태").getByRole("link", { name: /LS 응답 블록 누락 101/ }).click();
   await expect(panel(page).getByRole("button", { name: "미국", exact: true })).toHaveAttribute("aria-pressed", "true");
   await expect(panel(page).getByRole("button", { name: /LS 응답 블록 누락 101/ })).toHaveAttribute("aria-pressed", "true");
   await expect(panel(page).getByText("보류 항목 101건 · 이번 페이지 100건")).toBeVisible();
   await expect(panel(page).getByText("오류 응답 보관 기능이 있으나")).toBeVisible();
+  expect(requests.at(-1)!.searchParams.get("owner")).toBe("us_incremental");
   expect(requests.at(-1)!.searchParams.get("issue_kind")).toBe("ls_missing_outblock");
+  await expect(panel(page).locator("tbody tr")).toHaveCount(100);
+  await expect(panel(page).locator("tbody tr").first()).toContainText("정규장");
+  if (shotDir) { // 카드 배지 클릭 후 목록
+    await panel(page).scrollIntoViewIfNeeded(); await page.screenshot({ path: `${shotDir}/${info.project.name}-light.png` });
+    await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark")); await page.screenshot({ path: `${shotDir}/${info.project.name}-dark.png` });
+    await page.evaluate(() => document.documentElement.removeAttribute("data-theme"));
+  }
   // cursor 다음 페이지: 1행
   await panel(page).getByRole("button", { name: "다음 페이지" }).click();
   await expect(panel(page).getByText("이번 페이지 1건")).toBeVisible();
@@ -56,18 +67,18 @@ test("OBS-W23 좌표 단위 보류 목록: 칩·필터·2쪽 cursor·구 응답�
   await panel(page).getByLabel("보류 항목 봉 주기").selectOption("");
   // 국내 탭: OutBlock 칩 없음, 사유별 건수·구 응답 「원인 미확인」
   await panel(page).getByRole("button", { name: "국내", exact: true }).click();
-  await expect(panel(page).getByRole("button", { name: "전체 보류 6" })).toBeVisible();
+  await expect(panel(page).getByRole("button", { name: "전체 보류 7" })).toBeVisible();
   await expect(panel(page).getByRole("button", { name: /LS 응답 블록 누락/ })).toHaveCount(0);
-  await expect(panel(page).getByText("보류 항목 6건")).toBeVisible();
-  await expect(panel(page).getByRole("cell", { name: "원인 미확인" })).toHaveCount(1);
-  await panel(page).getByRole("button", { name: /한투 가격 기준 불일치 2/ }).click();
+  await expect(panel(page).getByText("보류 항목 7건")).toBeVisible();
+  await expect(panel(page).getByRole("cell", { name: "원인 미확인", exact: true })).toHaveCount(1);
+  await expect(panel(page).getByRole("cell", { name: "기타 · 공급 자료 없음" })).toHaveCount(1);
+  await panel(page).getByRole("button", { name: /한투 봉 가격 기준 불일치 2/ }).click();
   await expect(panel(page).getByText("보류 항목 2건")).toBeVisible();
   expect(requests.at(-1)!.searchParams.get("issue_kind")).toBe("kis_scale_mismatch");
   // 처리 버튼·토큰 입력 없음(패널 안)
   await expect(panel(page).getByText("지금 화면에서 처리할 수 없습니다")).toBeVisible();
   await expect(panel(page).locator("input[type=password]")).toHaveCount(0);
   await expect(panel(page).getByRole("button", { name: /다시 수집|재수집|처리$/ })).toHaveCount(0);
-  if (shotDir) { await panel(page).getByRole("button", { name: "전체 보류 6" }).click(); await expect(panel(page).getByText("보류 항목 6건")).toBeVisible(); await panel(page).screenshot({ path: `${shotDir}/${info.project.name}-light.png` }); await page.evaluate(() => document.documentElement.setAttribute("data-theme", "dark")); await panel(page).screenshot({ path: `${shotDir}/${info.project.name}-dark.png` }); }
 });
 
 test("OBS-W23 조회 실패는 오류 표시", async ({ page }) => {

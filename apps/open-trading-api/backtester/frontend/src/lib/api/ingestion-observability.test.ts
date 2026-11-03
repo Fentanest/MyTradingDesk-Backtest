@@ -388,7 +388,7 @@ test("OBS-W1 cards render held counts, safe Korean labels, owner links and unlin
   assert.match(html, /보류 35건/); assert.match(html, /범위 차단 1건/);
   assert.match(html, /owner=kr_incremental&amp;kind=ls_period_unconfirmed#coordinate-issues/);
   assert.match(html, /owner=kr_incremental&amp;kind=other#coordinate-issues/);
-  assert.match(html, /<span[^>]*>기타 5 \(나머지 사유 합계\)<\/span>/);
+  assert.match(html, /<span[^>]*>그 외 사유 합계 5<\/span>/);
   assert.ok(!html.includes("private-suffix"));
   assert.equal(issueKindLabel("future_kind"), "원인 미확인");
   assert.equal(stoppedReasonLabel("future_stop"), "상태 미확인");

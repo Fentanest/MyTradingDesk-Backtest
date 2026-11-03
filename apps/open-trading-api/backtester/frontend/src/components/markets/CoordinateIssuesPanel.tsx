@@ -3,11 +3,11 @@
 /** OBS-W23: 보류된 수집 항목을 좌표(종목·주기·구간) 단위로 본다. 보기 전용 — 처리 버튼 없음.
  * 건수는 부모가 이미 폴링하는 summary(observations)만 재사용하고 독립 폴링을 만들지 않는다. */
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
-import { issueKindLabel, issueKindNote } from "@/lib/api/coordinate-issue-labels";
 import {
-  candleMarketLabel, candlePeriodLabel, coordinateStateLabel, getIngestionPage, observationError,
+  candleMarketLabel, candlePeriodLabel, coordinateStateLabel, getIngestionPage, issueKindLabel, issueKindNote, observationError,
   type ObservationFreshness, type ObservationOwner, type ObservationPage, type ObservationView,
 } from "@/lib/api/ingestion-observability";
 import { statusTimestamp } from "@/lib/display";
@@ -28,15 +28,18 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
   const [loading, setLoading] = useState(false);
   const sequence = useRef(0);
 
-  // W1 배지 링크(?owner=&kind=#coordinate-issues)에서 초기 선택을 읽는다.
+  // W1 배지 링크(?owner=&kind=#coordinate-issues)에서 선택을 읽는다. 같은 화면에서 query 만
+  // 바뀌어도(Next soft navigation) 반영되도록 searchParams 를 따른다. 선택이 바뀌면 아래
+  // load effect 가 이전 행·cursor 를 버리고 첫 페이지부터 다시 읽는다.
+  const search = useSearchParams();
+  const queryOwner = search?.get("owner") ?? null;
+  const queryKind = search?.get("kind") ?? "";
   useEffect(() => {
-    const query = new URLSearchParams(window.location.search);
-    const initialOwner = query.get("owner");
-    if (isOwner(initialOwner)) setOwner(initialOwner);
-    setKind(query.get("kind") ?? "");
+    if (isOwner(queryOwner)) setOwner(queryOwner);
+    setKind(queryKind);
     setReady(true);
     if (window.location.hash === "#coordinate-issues") document.getElementById("coordinate-issues")?.scrollIntoView();
-  }, []);
+  }, [queryOwner, queryKind]);
 
   const load = useCallback(async (cursor?: string, signal?: AbortSignal) => {
     const mine = ++sequence.current;
@@ -99,7 +102,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
           const attempts = row.attempts as Record<string, unknown>;
           return <tr key={String(row.row_id)}>
             <td>{String(row.symbol)}</td><td>{candleMarketLabel(String(row.venue))}</td><td>{candlePeriodLabel(String(row.timeframe))}</td><td>{String(row.bucket_id)}</td><td>{String(row.origin_campaign_id)}</td>
-            <td>{issueKindLabel(row.issue_kind)}</td>
+            <td>{issueKindLabel(row.issue_kind)}{row.issue_kind === "other" && row.last_error_class != null ? ` · ${coordinateStateLabel(row.last_error_class)}` : ""}</td>
             <td>LS {String(attempts.ls)}회 / 한투 {String(attempts.kis)}회<br /><small className="ds-muted">현재 재시도 기간 기준</small></td>
             <td>{statusTimestamp(row.last_seen_at, "기록 없음")}</td>
             <td>{coordinateStateLabel(row.execution_state)} · {coordinateStateLabel(row.coverage_state)}</td>
