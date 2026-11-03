@@ -23,6 +23,8 @@ export type ObservationBlock = {
   current_store_verification: "not_performed";
   market_timezone?: string | null; degraded_reason?: string | null;
   calendar_wait?: Record<string, { since_target_date: string; open_days: number }>;
+  execution_settled?: boolean;
+  superseded_count?: number; last_superseded?: { settled_at: string } | null;
   started_at?: string | null; finished_at?: string | null;
   retry_pending?: boolean | null; stopped_reason?: string | null;
   issue_counts?: ObservationIssueCounts | null;
@@ -30,7 +32,7 @@ export type ObservationBlock = {
   [key: string]: unknown;
 };
 export type DecodedBlock = { status: "ok"; value: ObservationBlock } | { status: ObservationFailure; legacyProcessing?: number; legacyDiagnostics?: string };
-export type ObservationView = Record<ObservationOwner, DecodedBlock>;
+export type ObservationView = Record<ObservationOwner, DecodedBlock> & { servedAt?: string | null };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const nullableString = (v: unknown) => v === null || typeof v === "string";
 const nullableCount = (v: unknown) => v === null || typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -54,7 +56,10 @@ export function decodeObservationBlock(raw: unknown): DecodedBlock {
     && enumIn("evidence_level", ["request_state_reported", "checkpoint_reported"])
     && raw.target_freshness === "not_evaluated" && raw.current_store_verification === "not_performed";
   if (!valid) return { status: "protocol_error" };
-  if (["started_at", "finished_at"].some(k => k in raw && !timestamp(raw[k]))
+  if ("execution_settled" in raw && typeof raw.execution_settled !== "boolean"
+    || "superseded_count" in raw && (typeof raw.superseded_count !== "number" || !nullableCount(raw.superseded_count))
+    || "last_superseded" in raw && raw.last_superseded !== null && (!object(raw.last_superseded) || typeof raw.last_superseded.settled_at !== "string" || !timestamp(raw.last_superseded.settled_at))
+    || ["started_at", "finished_at"].some(k => k in raw && !timestamp(raw[k]))
     || "retry_pending" in raw && raw.retry_pending !== null && typeof raw.retry_pending !== "boolean"
     || "stopped_reason" in raw && !nullableString(raw.stopped_reason)
     || "issue_counts" in raw && raw.issue_counts !== null && !issueCounts(raw.issue_counts)
@@ -68,7 +73,7 @@ export function decodeObservationBlock(raw: unknown): DecodedBlock {
   return { status: "ok", value };
 }
 export function decodeIngestionObservability(payload: unknown, nested = false): ObservationView {
-  const failed = (status: ObservationFailure): ObservationView => Object.fromEntries(OBSERVATION_OWNERS.map(owner => [owner, { status }])) as ObservationView;
+  const failed = (status: ObservationFailure): ObservationView => Object.fromEntries(OBSERVATION_OWNERS.map(owner => [owner, { status }])) as Record<ObservationOwner, DecodedBlock>;
   if (!object(payload)) return failed("protocol_error");
   if (!nested && payload.schema_version === 2) {
     const view = failed("unsupported");
@@ -82,14 +87,17 @@ export function decodeIngestionObservability(payload: unknown, nested = false): 
   if (!object(raw)) return failed("protocol_error");
   if (raw.status === "unsupported_version" || raw.status === "unavailable" || raw.status === "protocol_error") return failed(raw.status);
   if (raw.schema_version !== 1) return failed(typeof raw.schema_version === "number" && raw.schema_version > 1 ? "unsupported_version" : "protocol_error");
-  return Object.fromEntries(OBSERVATION_OWNERS.map(owner => {
+  if ("served_at" in raw && !timestamp(raw.served_at)) return failed("protocol_error");
+  const view: ObservationView = Object.fromEntries(OBSERVATION_OWNERS.map(owner => {
     let decoded = decodeObservationBlock(raw[owner]);
     if (decoded.status === "ok") {
       const expected = owner === "ectl" ? ["ectl_request_ledger", "retained_request_history", "request", null] : owner === "kr_incremental" ? ["kr_update_checkpoint", "frozen_campaign", "planned_task", "Asia/Seoul"] : ["us_update_checkpoint", "frozen_run_with_retained_isolation", "planned_leg", "America/New_York"];
       if (decoded.value.authority !== expected[0] || decoded.value.scope !== expected[1] || decoded.value.unit !== expected[2] || decoded.value.market_timezone !== expected[3]) decoded = { status: "protocol_error" };
     }
     return [owner, decoded];
-  })) as ObservationView;
+  })) as Record<ObservationOwner, DecodedBlock>;
+  view.servedAt = typeof raw.served_at === "string" ? raw.served_at : null;
+  return view;
 }
 export type ObservationFreshness = { receivedAtMs: number | null; readFailed: boolean };
 export function observationPresentation(block: DecodedBlock, freshness?: ObservationFreshness, nowMs = performance.now()) {
@@ -104,6 +112,51 @@ export function observationPresentation(block: DecodedBlock, freshness?: Observa
   const waitDays = v.calendar_wait ? Math.max(0, ...Object.values(v.calendar_wait).map(wait => wait.open_days)) : 0;
   return { complete, label: failed ? "관측 갱신 실패" : v.availability !== "available" ? coordinateStateLabel(v.availability) : stale ? "관측 갱신 지연" : v.calendar_wait && Object.keys(v.calendar_wait).length > 0 ? `달력 확정 대기 ${waitDays}일` : labels[v.coverage_state], processing: v.processing_rate_percent === null ? "—" : `${v.processing_rate_percent.toFixed(1)}%`, coverage: v.coverage_rate_percent === null ? "—" : `${v.coverage_rate_percent.toFixed(1)}%`, target: typeof v.target?.target_date === "string" ? v.target.target_date : "—" };
 }
+/** Only checkpoint records are described here; this is no process heartbeat.
+ * Server UTC and monotonic receipt age remain separate clocks. */
+export function campaignHealth(block: DecodedBlock, servedAt: string | null | undefined, freshness: ObservationFreshness, nowMs = performance.now()) {
+  const unknown = { label: "상태 미확인", warning: false, ageMs: null as number | null, averagePerHour: null as number | null };
+  const elapsed = freshness.receivedAtMs === null ? NaN : nowMs - freshness.receivedAtMs;
+  if (block.status !== "ok" || freshness.readFailed || !Number.isFinite(elapsed) || elapsed < 0) return unknown;
+  const v = block.value;
+  if (v.availability !== "available" || v.projection_stale || v.projection_age_ms === null || v.projection_age_ms + elapsed > 15_000 || v.degraded_reason) return unknown;
+  const served = servedAt ? Date.parse(servedAt) : NaN;
+  const source = v.source_updated_at ? Date.parse(v.source_updated_at) : NaN;
+  if (!Number.isFinite(served) || !Number.isFinite(source) || source > served + elapsed) return unknown;
+  // Old responses must not be promoted to active collection records.
+  if (v.started_at === undefined || v.finished_at === undefined || v.stopped_reason === undefined || typeof v.execution_settled !== "boolean") return unknown;
+  const ageMs = served + elapsed - source;
+  const stopped = v.stopped_reason;
+  const finished = v.finished_at;
+  const label = stopped ? stopped === "collectors_paused" ? "기록상 일시 중지" : `기록된 중단 사유: ${stoppedReasonLabel(stopped)}`
+    : finished ? "기록상 종료" : v.execution_settled ? "상태 미확인"
+    : ageMs >= 30 * 60_000 ? "30분 이상 기록 갱신 없음" : ageMs >= 15 * 60_000 ? "15분 이상 기록 갱신 없음" : "최근 수집 기록 갱신";
+  const start = v.started_at ? Date.parse(v.started_at) : NaN;
+  const end = finished ? Date.parse(finished) : served + elapsed;
+  const averagePerHour = Number.isFinite(start) && Number.isFinite(end) && end > start && v.processed_count !== null
+    ? v.processed_count * 3_600_000 / (end - start) : null;
+  if (!stopped && !finished && (!Number.isFinite(start) || v.execution_settled)) return unknown;
+  return { label, warning: !stopped && !finished && ageMs >= 15 * 60_000, ageMs, averagePerHour };
+}
+
+const issueLabels: Record<ObservationIssueKind, string> = {
+  ls_period_unconfirmed: "LS 기간봉 확정·가격 기준 확인 필요", kis_scale_mismatch: "한투 봉 가격 기준 불일치",
+  basis_other: "그 밖의 가격 기준 불일치", generation_busy: "저장소 점유", ls_missing_outblock: "LS 응답 블록 누락",
+  target_unproven: "목표 구간 자료 확인 필요", integrity_rejected: "자료 검증 실패", kis_page_cap: "한투 조회 한도 도달", other: "기타",
+};
+export const issueKindLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(issueLabels, value) ? issueLabels[value as ObservationIssueKind] : "원인 미확인";
+const stoppedLabels: Record<string, string> = {
+  collectors_paused: "수집기 일시 중지", window_exceeded: "수집 시간 한도 도달", collection_wait_window_exceeded: "수집 대기 시간 한도 도달",
+  provider_breaker: "공급자 오류로 중단", manual_retry_budget_exhausted: "수동 재시도 한도 도달", scope_blocked: "수집 범위 확인 필요",
+  boundary_wait_calendar: "거래일 달력 확정 대기", boundary_not_due: "수집 가능 시각 대기", no_collection_targets: "수집 대상 없음",
+  settled_coverage_complete: "기록상 수집 범위 확보", settled_with_gaps: "누락을 남기고 처리 종료", runaway_guard: "수집 반복 제한 도달",
+  journal_unavailable: "수집 기록 확인 불가", bad_target_date: "목표 거래일 확인 필요", target_already_complete: "목표 구간 처리 기록 있음",
+  no_ls_credentials: "LS 연결 정보 확인 필요", collection_targets_unavailable: "수집 대상 확인 불가", superseded: "새 요청으로 대체",
+  replacement_pending: "대체 요청 대기", campaign_manifest_unavailable: "수집 대상 기록 확인 불가", listing_validity_unavailable: "종목 유효기간 확인 불가",
+  update_failed: "수집 기록상 실패", unknown: "상태 미확인",
+};
+export const stoppedReasonLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(stoppedLabels, value) ? stoppedLabels[value] : "상태 미확인";
+
 export async function getIngestionSummary(signal?: AbortSignal): Promise<ObservationView> {
   return decodeIngestionObservability(await apiGet<unknown>("/api/candles/ingestion/summary", { signal }));
 }

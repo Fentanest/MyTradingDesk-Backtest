@@ -6,7 +6,7 @@ import ts from "typescript";
 import { renderToStaticMarkup } from "react-dom/server";
 import { IngestionObservationCards } from "../../components/markets/IngestionObservationCards";
 import { ApiError } from "./client";
-import { observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
+import { campaignHealth, issueKindLabel, stoppedReasonLabel, observationError, decodeObservationBlock, coordinateStateLabel, decodeIngestionObservability, decodeObservationPage, observationPresentation } from "./ingestion-observability";
 
 const block = (extra = {}) => ({ market_timezone: "Asia/Seoul", authority: "kr_update_checkpoint", scope: "frozen_campaign", unit: "planned_task", snapshot_id: "kr-one", observed_at: "2026-09-04T01:00:00Z", source_updated_at: "2026-09-04T01:00:00Z", availability: "available", reason: null, target: { target_date: "2026-09-04" }, coverage_state: "reported_complete", coverage_complete: true, reported_coverage_complete: true, total: 2, processed_count: 2, processing_rate_percent: 100, coverage_rate_percent: 100, blocker_count: 0, projection_age_ms: 1, projection_stale: false, target_freshness: "not_evaluated", evidence_level: "checkpoint_reported", current_store_verification: "not_performed", ...extra });
 const envelope = (kr = block()) => ({ schema_version: 3, ingestion_observability: { schema_version: 1, ectl: block({ authority: "ectl_request_ledger", scope: "retained_request_history", unit: "request", market_timezone: null, evidence_level: "request_state_reported", coverage_state: "unavailable", coverage_complete: false, reported_coverage_complete: null, coverage_rate_percent: null, reason: "expected_bucket_evidence_not_projected" }), kr_incremental: kr, us_incremental: block({ authority: "us_update_checkpoint", scope: "frozen_run_with_retained_isolation", unit: "planned_leg", market_timezone: "America/New_York", reported_coverage_complete: false, coverage_complete: false, coverage_state: "reported_incomplete", retained_unresolved_count: 1 }) } });
@@ -334,4 +334,64 @@ test("E-CTL terminal error classes have Korean labels", () => {
     assert.match(coordinateStateLabel(code), /^[가-힣]/);
     assert.notEqual(coordinateStateLabel(code), "상태 미확인");
   }
+});
+
+const campaign = (extra = {}) => block({ execution_settled: false, coverage_complete: false, reported_coverage_complete: false, coverage_state: "reported_incomplete", started_at: "2026-09-04T00:00:00Z", finished_at: null, stopped_reason: null, ...extra });
+const campaignView = (extra = {}, servedAt: unknown = "2026-09-04T01:00:00Z") => {
+  const payload = envelope(campaign(extra));
+  return decodeIngestionObservability({ ...payload, served_at: "wrong-root-value", ingestion_observability: { ...payload.ingestion_observability, served_at: servedAt } });
+};
+const fresh = { receivedAtMs: 1_000, readFailed: false };
+
+test("OBS-W1 nested servedAt, record-age thresholds and monotonic elapsed use the actual decoder", () => {
+  for (const [seconds, label] of [[899, "최근 수집 기록 갱신"], [900, "15분 이상 기록 갱신 없음"], [1800, "30분 이상 기록 갱신 없음"]] as const) {
+    const view = campaignView({ source_updated_at: new Date(Date.parse("2026-09-04T01:00:00Z") - seconds * 1_000).toISOString() });
+    assert.equal(view.servedAt, "2026-09-04T01:00:00Z");
+    assert.equal(campaignHealth(view.kr_incremental, view.servedAt, fresh, 1_000).label, label);
+    if (seconds === 899) assert.equal(campaignHealth(view.kr_incremental, view.servedAt, fresh, 2_000).label, "15분 이상 기록 갱신 없음");
+  }
+  assert.equal(campaignView({}, "invalid").kr_incremental.status, "protocol_error");
+  assert.equal(campaignView({}, null).servedAt, null);
+});
+
+test("OBS-W1 ended, paused, old and failed observations describe records without claiming process liveness", () => {
+  const active = campaignView();
+  assert.equal(campaignHealth(active.kr_incremental, active.servedAt, fresh, 1_000).label, "최근 수집 기록 갱신");
+  for (const extra of [{ finished_at: "2026-09-04T01:00:00Z", execution_settled: true }, { stopped_reason: "collectors_paused" }]) {
+    const view = campaignView(extra);
+    const health = campaignHealth(view.kr_incremental, view.servedAt, fresh, 1_000);
+    assert.equal(health.label, "stopped_reason" in extra ? "기록상 일시 중지" : "기록상 종료");
+    assert.equal(health.warning, false);
+    assert.equal(campaignHealth(view.kr_incremental, view.servedAt, { ...fresh, readFailed: true }, 1_000).label, "상태 미확인");
+    assert.equal(campaignHealth(view.kr_incremental, view.servedAt, fresh, 16_001).label, "상태 미확인");
+  }
+  const old = decodeIngestionObservability(envelope());
+  assert.equal(campaignHealth(old.kr_incremental, active.servedAt, fresh, 1_000).label, "상태 미확인");
+  assert.equal(campaignHealth({ status: "protocol_error" }, active.servedAt, fresh, 1_000).label, "상태 미확인");
+  const unknown = campaignView({ stopped_reason: "campaign_manifest_unavailable:private-suffix" });
+  assert.equal(campaignHealth(unknown.kr_incremental, unknown.servedAt, fresh, 1_000).label, "기록된 중단 사유: 상태 미확인");
+});
+
+test("OBS-W1 cumulative average freezes at finished_at and omits invalid durations", () => {
+  const view = campaignView({ processed_count: 2, finished_at: "2026-09-04T00:30:00Z" });
+  assert.equal(campaignHealth(view.kr_incremental, view.servedAt, fresh, 1_000).averagePerHour, 4);
+  assert.equal(campaignHealth(view.kr_incremental, view.servedAt, fresh, 10_000).averagePerHour, 4);
+  for (const start of [null, "2026-09-04T00:30:00Z", "2026-09-04T02:00:00Z"]) {
+    const invalid = campaignView({ started_at: start, finished_at: "2026-09-04T00:30:00Z" });
+    assert.equal(campaignHealth(invalid.kr_incremental, invalid.servedAt, fresh, 1_000).averagePerHour, null);
+  }
+});
+
+test("OBS-W1 cards render held counts, safe Korean labels, owner links and unlinked combined remainder", () => {
+  const view = campaignView({ issue_counts: { ls_period_unconfirmed: 8, kis_scale_mismatch: 7, generation_busy: 6, integrity_rejected: 5, other: 4, future_kind: 3, basis_other: 2 }, blocker_count: 1, stopped_reason: "campaign_manifest_unavailable:private-suffix" });
+  const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: view, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
+  assert.match(html, /보류 35건/); assert.match(html, /범위 차단 1건/);
+  assert.match(html, /owner=kr_incremental&amp;kind=ls_period_unconfirmed#coordinate-issues/);
+  assert.match(html, /owner=kr_incremental&amp;kind=other#coordinate-issues/);
+  assert.match(html, /<span[^>]*>기타 5 \(나머지 사유 합계\)<\/span>/);
+  assert.ok(!html.includes("private-suffix"));
+  assert.equal(issueKindLabel("future_kind"), "원인 미확인");
+  assert.equal(stoppedReasonLabel("future_stop"), "상태 미확인");
+  const old = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decodeIngestionObservability(envelope()), freshness: { receivedAtMs: performance.now(), readFailed: false } }));
+  assert.ok(!old.includes("누적 평균")); assert.ok(!old.includes("보류 0건"));
 });
