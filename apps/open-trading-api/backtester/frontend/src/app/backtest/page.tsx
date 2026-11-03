@@ -17,7 +17,7 @@
  */
 
 import { providerGapMessages } from "@/types/backtest";
-import { volatilityPercent } from "@/lib/api/backtest-display";
+import { trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -1948,7 +1948,7 @@ export default function BacktestPage() {
                     },
                     {
                       label: "추적 오차",
-                      value: hasBenchmark ? formatPercent(volatilityPercent(result.metrics.benchmark.tracking_error)) : "미제공",
+                      value: hasBenchmark ? formatPercent(trackingErrorPercent(result.metrics.benchmark.tracking_error, result.run_id)) : "미제공",
                     },
                     {
                       label: "트레이너 비율",
