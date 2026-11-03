@@ -236,7 +236,10 @@ fn status_with_receipts(root: &str, id: &str, receipts: &[Reset], detail: bool) 
     if value["application_result"]["application"] == "applying" && value["applying"] == false {
         value["application_result"]["application"] = json!("interrupted");
     }
+    value["stop_requested"] = json!(dir.join("stop-request.json").try_exists()?);
+    value["stopped"] = json!(value["stop_requested"] == true && value["applying"] == false);
     if detail {
+        value["coordinates"] = json!(a.coordinates.keys().collect::<Vec<_>>());
         value["artifact_sha256"] = json!(crate::candle_csv::sha(&bytes));
         let pending = unsettled(&own);
         for key in ["unsettled", "unsettled_omitted"] { value[key] = pending[key].clone(); }
@@ -308,6 +311,11 @@ fn dispatch(
         super::super::kis_reimport::operator::valid_id(&id),
         "invalid/reserved run ID"
     );
+    if action == "stop" {
+        anyhow::ensure!(intent.coordinates.is_empty() && intent.confirmed_unreceived.is_empty(), "invalid stop intent");
+        artifact(&root, &id, &intent.artifact_sha256)?;
+        return crate::candle_store::kis_reimport::operator::request_stop(&run(&root, &id));
+    }
     let lock = crate::backfill_util::file_lock(&run(&root, &id).join("operator-lock"));
     let guard = lock.try_lock_owned().context("reset operation busy")?;
     anyhow::ensure!(action == "confirm-release" || intent.confirmed_unreceived.is_empty(), "unreceived confirmation requires confirm-release");
@@ -331,6 +339,7 @@ fn dispatch(
         "unsupported reset action"
     );
     ensure_not_cleaned(&root, &id)?;
+    crate::candle_store::kis_reimport::operator::clear_stop(&run(&root, &id))?;
     if action == "acknowledge" {
         anyhow::ensure!(
             !intent.reason.trim().is_empty() && intent.reason.len() <= 1000,
@@ -352,7 +361,7 @@ fn dispatch(
         let _guard = guard;
         let outcome = match apply(&root, &id, &intent.artifact_sha256, &state.candle_ingestion) {
             Ok(v) => v,
-            Err(e) => json!({"application":"failed","error":e.to_string()}),
+            Err(e) => json!({"application":if e.to_string()=="operator_stop_requested" {"stopped"} else {"failed"},"error":e.to_string()}),
         };
         if let Err(e) = write(&run(&root, &id).join("application-result.json"), &outcome) {
             tracing::error!(run_id=%id, "reset result persistence failed: {e}");
@@ -407,6 +416,32 @@ pub(crate) async fn get_handler(
 mod tests {
     use super::*;
     const C: &str = "candle-store/krx/W/005930.csv";
+    #[test]
+    fn btfeat_reset_stop_finishes_current_coordinate_before_next() {
+        let (root, _owner) = super::super::tests::fixture();
+        let second = "candle-store/krx/W/000660.csv";
+        fs::copy(Path::new(&root).join(C), { let p=Path::new(&root).join(second); fs::create_dir_all(p.parent().unwrap()).unwrap(); p }).unwrap();
+        let service=crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
+        let coordinates=vec![second.to_string(),C.to_string()];
+        let run_id="btfeat-stop";
+        let inspected=inspect(&root,run_id,&coordinates).unwrap();
+        let hash=inspected["artifact_sha256"].as_str().unwrap();
+        let error=reset_bound_steps_live(&root,run_id,&coordinates,None,Some(&service),|stage| {
+            if stage=="checkpoints" { crate::candle_store::kis_reimport::operator::request_stop(&run(&root,run_id))?; }
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(error.to_string(),"operator_stop_requested");
+        let state=status(&root,run_id).unwrap();
+        assert_eq!(state["stopped"],true);
+        assert_eq!(state["settled_count"],1);
+        assert_eq!(state["unreceived_count"],2);
+        assert!(Path::new(&root).join(C).exists(),"next coordinate must remain unchanged");
+        crate::candle_store::kis_reimport::operator::clear_stop(&run(&root,run_id)).unwrap();
+        apply(&root,run_id,hash,&service).unwrap();
+        assert_eq!(status(&root,run_id).unwrap()["settled_count"],2);
+        assert_eq!(status(&root,run_id).unwrap()["unreceived_count"],2,"reset is not receipt of candles");
+        super::super::tests::cleanup(&root);
+    }
     #[tokio::test]
     async fn u10_f1_alphanumeric_original_preserved_with_failure_result() {
         let (root, _owner) = super::super::tests::fixture();

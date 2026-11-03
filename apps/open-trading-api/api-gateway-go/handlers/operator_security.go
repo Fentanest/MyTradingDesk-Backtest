@@ -158,7 +158,7 @@ func validOperatorOperationClass(value string) bool {
 	switch value {
 	case "ingestion_collectors_drain", "ingestion_collectors_resume", "symbols_collect_kr", "symbols_collect_us":
 		return true
-	case "ingestion_period_reset_inspect", "ingestion_period_reset_apply", "ingestion_period_reset_acknowledge", "ingestion_period_reset_confirm_release", "ingestion_period_reset_cleanup", "ingestion_reimport_acknowledge", "ingestion_reimport_inspect", "ingestion_reimport_apply", "credential_validation", "ingestion_start", "ingestion_pause", "ingestion_resume", "ingestion_restart", "ingestion_coordinate_retry":
+	case "ingestion_period_reset_stop", "ingestion_reimport_stop", "ingestion_period_reset_inspect", "ingestion_period_reset_apply", "ingestion_period_reset_acknowledge", "ingestion_period_reset_confirm_release", "ingestion_period_reset_cleanup", "ingestion_reimport_acknowledge", "ingestion_reimport_inspect", "ingestion_reimport_apply", "credential_validation", "ingestion_start", "ingestion_pause", "ingestion_resume", "ingestion_restart", "ingestion_coordinate_retry":
 		return true
 	default:
 		return false

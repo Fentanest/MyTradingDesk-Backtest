@@ -767,10 +767,12 @@ async fn collect_inner(
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
     for i in 0..manifest.candidates.len() {
+        operator::check_stop(&run)?;
         if manifest.candidates[i].original_ref.is_none() {
             continue;
         }
         loop {
+            operator::check_stop(&run)?;
             let c = &manifest.candidates[i];
             let cursor = c.cursor.as_ref().context("missing cursor")?.clone();
             if cursor.termination == Some(Termination::RangeComplete) {

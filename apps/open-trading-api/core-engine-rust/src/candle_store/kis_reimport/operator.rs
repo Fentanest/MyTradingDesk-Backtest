@@ -39,11 +39,26 @@ pub(crate) fn valid_id(id: &str) -> bool {
                 | "acknowledge"
                 | "confirm-release"
                 | "cleanup"
+                | "stop"
         )
         && id.len() <= 128
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+// Durable cooperative stop: finish the current page/coordinate, never tear a WAL operation.
+pub(crate) fn check_stop(run: &Path) -> Result<()> {
+    ensure!(!run.join("stop-request.json").try_exists()?, "operator_stop_requested");
+    Ok(())
+}
+pub(crate) fn request_stop(run: &Path) -> Result<Value> {
+    write(&run.join("stop-request.json"), &json!({"requested":true}))?;
+    Ok(json!({"stop_requested":true}))
+}
+pub(crate) fn clear_stop(run: &Path) -> Result<()> {
+    let path = run.join("stop-request.json");
+    if path.try_exists()? { std::fs::remove_file(&path)?; crate::backfill_util::sync_parent(&path)?; }
+    Ok(())
 }
 fn digest(value: &str) -> bool {
     value.len() == 64
@@ -362,6 +377,7 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Resul
             crate::candle_wal::recover_coordinates(root_str, &coordinates)?;
             let mut results = vec![];
             for (i, c) in m.candidates.iter().enumerate() {
+                check_stop(&run)?;
                 if !c.comparison.eligible {
                     results.push(json!({"coordinate":c.coordinate,"status":"ineligible"}));
                     continue;
@@ -575,6 +591,7 @@ pub(super) fn start_apply(
     manifest(&parent.join(&id), &root, &hash)?;
     let lock = crate::backfill_util::file_lock(&parent.join(&id).join("operator-lock"));
     let guard = lock.try_lock_owned().context("reimport operation busy")?;
+    clear_stop(&parent.join(&id))?;
     write(
         &parent.join(&id).join("application-result.json"),
         &json!({"application":"applying"}),
@@ -585,7 +602,7 @@ pub(super) fn start_apply(
         let result = runtime.block_on(apply_locked(&parent, &root, &id, &hash));
         let outcome = match result {
             Ok(value) => json!({"application":"complete","outcome":value}),
-            Err(error) => json!({"application":"failed","error":error.to_string()}),
+            Err(error) => json!({"application":if error.to_string()=="operator_stop_requested" {"stopped"} else {"failed"},"error":error.to_string()}),
         };
         if let Err(error) = write(&parent.join(id).join("application-result.json"), &outcome) {
             tracing::error!("reimport report save failed: {error}");
@@ -640,25 +657,52 @@ fn application(run: &Path, i: usize) -> Result<Value> {
 pub(super) fn status(parent: &Path, id: &str) -> Result<Value> {
     status_view(parent, id, true)
 }
+// Public projection is an allowlisted explanation, never the stored free-form error.
+fn public_failure_reason(detail: Option<&str>, reasons: &[String]) -> Option<&'static str> {
+    if detail.is_none() && reasons.is_empty() { return None; }
+    let text = detail.unwrap_or_default();
+    Some(if text.contains("OhlcOutsideRange") {
+        "공급자 봉의 고가·저가 범위가 맞지 않아 후보에서 제외했습니다."
+    } else if text.contains("NonPositivePrice") || text.contains("nonpositive") {
+        "공급자가 0 이하 가격을 보내 후보에서 제외했습니다."
+    } else if text.contains("immutable evidence collision") {
+        "보관된 검사 자료와 새 자료가 달라 원본을 유지했습니다."
+    } else if text.contains("proof") {
+        "공급자 원문과 검증 자료가 일치하지 않아 원본을 유지했습니다."
+    } else if reasons.iter().any(|r| r.contains("cap_reached")) {
+        "조회 한도에 도달해 남은 이력을 확인하지 못했습니다."
+    } else if reasons.iter().any(|r| r.contains("unsupported")) {
+        "이 대상은 기존 재적재 경로에서 지원하지 않습니다."
+    } else {
+        "후보의 데이터·검증 조건을 충족하지 못해 원본을 유지했습니다."
+    })
+}
 fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
     ensure!(valid_id(id), "invalid run ID");
     let run = parent.join(id);
     // Ignore candidate/page proof fields during decoding. They are only exposed
     // through the authenticated coordinate query, never copied into polling JSON.
     #[derive(Deserialize)]
-    struct Eligibility { eligible: bool }
+    struct CandidateStatus {
+        comparison: EligibilityWithReasons, coordinate: Coordinate,
+        #[serde(default)] failure_detail: Option<String>,
+        #[serde(default)] termination: String,
+    }
     #[derive(Deserialize)]
-    struct CandidateStatus { comparison: Eligibility }
+    struct EligibilityWithReasons { eligible: bool, #[serde(default)] reasons: Vec<String> }
     #[derive(Deserialize)]
     struct Header { spec: RunSpec, calls: u64, remaining_calls: u64, candidates: Vec<CandidateStatus> }
     let bytes = if run.join("manifest.json").exists() {
         Some(std::fs::read(run.join("manifest.json"))?)
     } else { None };
-    let (spec, calls, remaining, eligible) = if let Some(bytes) = &bytes {
+    let (spec, calls, remaining, eligible, inspected, failures) = if let Some(bytes) = &bytes {
         let h: Header = serde_json::from_slice(bytes)?;
-        (h.spec, Some(h.calls), Some(h.remaining_calls), h.candidates.iter().filter(|c| c.comparison.eligible).count())
+        let failures: Vec<_> = h.candidates.iter().filter_map(|c| public_failure_reason(c.failure_detail.as_deref(), &c.comparison.reasons)
+            .map(|reason| json!({"coordinate":c.coordinate,"reason":reason}))).collect();
+        let inspected = h.candidates.iter().filter(|c| !c.termination.is_empty() && c.termination != "pending").count();
+        (h.spec, Some(h.calls), Some(h.remaining_calls), h.candidates.iter().filter(|c| c.comparison.eligible).count(), inspected, failures)
     } else {
-        (read::<RunSpec>(&parent.join(format!("{id}.intent.json")))?, None, None, 0)
+        (read::<RunSpec>(&parent.join(format!("{id}.intent.json")))?, None, None, 0, 0, vec![])
     };
     let mut applications = vec![];
     let mut pending = vec![];
@@ -679,7 +723,7 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
         if detail { applications.push(item); }
     }
     let mut value = json!({"run_id":id,"approval_file_sha256":row_exceptions::approval_hash(&spec)?,"coordinate_count":spec.coordinates.len(),
-        "eligible_count":eligible,"ineligible_count":spec.coordinates.len().saturating_sub(eligible),
+        "inspected_count":inspected,"coordinate_failures":failures,"eligible_count":eligible,"ineligible_count":spec.coordinates.len().saturating_sub(eligible),
         "applied_count":applied,"settled_count":settled,"failed_count":failed,
         "unsettled_count":unsettled,"unsettled_reason_counts":reasons,
         "unsettled":if unsettled <= MAX_UNSETTLED { pending } else { vec![] },
@@ -706,7 +750,10 @@ fn status_view(parent: &Path, id: &str, detail: bool) -> Result<Value> {
     if value["application_result"]["application"] == "applying" && value["applying"] == false {
         value["application_result"]["application"] = json!("interrupted");
     }
+    value["stop_requested"] = json!(run.join("stop-request.json").try_exists()?);
+    value["stopped"] = json!(value["stop_requested"] == true && value["inspecting"] == false && value["applying"] == false);
     if detail {
+        value["target_coordinates"] = json!(spec.coordinates);
         value["artifact_sha256"] = json!(bytes.as_ref().map(|b| sha(b)));
         value["applications"] = bounded(json!(applications), DETAIL_BYTES)?;
         value["coordinate_detail_query"] = json!("?coordinate_index=<0-based index>[&page_index=<0-based index>]");
@@ -856,6 +903,11 @@ pub(crate) async fn post_handler(
         let intent: Intent = serde_json::from_str(&request.intent_json)?;
         let root = Path::new(&state.data_root).canonicalize()?;
         let parent = parent(&root)?;
+        if action == "stop" {
+            ensure!(valid_id(&intent.run_id) && intent.coordinates.is_empty(), "invalid stop intent");
+            ensure!(parent.join(format!("{}.intent.json", intent.run_id)).try_exists()? && parent.join(&intent.run_id).join("manifest.json").try_exists()?, "run initialization pending; inspect same run");
+            return request_stop(&parent.join(&intent.run_id));
+        }
         if action == "acknowledge" {
             ensure!(
                 intent.coordinates.is_empty(),
@@ -929,6 +981,7 @@ pub(crate) async fn post_handler(
         };
         let lock = crate::backfill_util::file_lock(&parent.join(&id).join("operator-lock"));
         let guard = lock.try_lock_owned().context("reimport operation busy")?;
+        clear_stop(&parent.join(&id))?;
         let gateway = state.gateway_internal_url.clone();
         let run = parent.join(&id);
         ensure!(
@@ -949,7 +1002,7 @@ pub(crate) async fn post_handler(
             };
             let outcome = match result {
                 Ok(_) => json!({"inspection":"complete"}),
-                Err(e) => json!({"inspection":"failed","error":e.to_string()}),
+                Err(e) => json!({"inspection":if e.to_string()=="operator_stop_requested" {"stopped"} else {"failed"},"error":e.to_string()}),
             };
             if let Err(error) = write(&run.join("inspection-result.json"), &outcome) {
                 tracing::error!("reimport report save failed: {error}");
@@ -964,3 +1017,15 @@ pub(crate) async fn post_handler(
 
 #[cfg(test)]
 thread_local! { pub(super) static SETTLEMENT_FAILURE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) }; }
+
+#[cfg(test)]
+mod btfeat_tests {
+    use super::*;
+    #[test]
+    fn btfeat_public_failure_is_safe_and_stage_specific() {
+        assert!(public_failure_reason(Some("candidate integrity failed: page=0 OhlcOutsideRange date=2025-01-02 private=example"), &[]).unwrap().contains("고가·저가"));
+        let reason = public_failure_reason(Some("https://private/?secret=example"), &[]).unwrap();
+        assert!(!reason.contains("private") && !reason.contains("example"));
+        assert!(public_failure_reason(None,&[]).is_none());
+    }
+}

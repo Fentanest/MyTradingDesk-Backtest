@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
 import { searchTargetSymbols } from "@/lib/api/collection-targets";
@@ -241,8 +242,8 @@ export function ProviderBadRowsPanel() {
 
   return <div style={{ maxWidth: 1200, margin: "0 auto", padding: 24, display: "flex", flexDirection: "column", gap: 16 }}>
     <header>
-      <h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>잘못된 봉 처리</h1>
-      <p className="ds-muted" style={{ margin: "4px 0 0" }}>공급자가 보낸 비정상 봉을 확인하고 제외 확정합니다. 값은 보정하거나 대체하지 않습니다.</p>
+      <div style={{ ...row, justifyContent: "space-between" }}><h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>잘못된 봉 처리</h1><Link className="ds-btn" href="/markets/candle-reimport">이력 다시 적재</Link></div>
+      <p className="ds-muted" style={{ margin: "4px 0 0" }}>일·주·월·연봉과 분봉의 원문 오류를 확인합니다. 행을 선택해 예외 처리하거나 다시 받아볼 수 있습니다.</p>
     </header>
     <div style={{ ...row, justifyContent: "space-between" }}>
       <div role="tablist" aria-label="시장" style={row}>
@@ -285,7 +286,7 @@ export function ProviderBadRowsPanel() {
           <select className="ds-select" value={draft.status ?? ""} onChange={e => setDraft({ ...draft, status: e.target.value || undefined })}>
             <option value="">전체</option>{Object.entries(STATUS_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select></label>
-        <label className="ds-stack">물리 주기
+        <label className="ds-stack">봉 주기
           <select className="ds-select" value={draft.period ?? ""} onChange={e => setDraft({ ...draft, period: e.target.value || undefined })}>
             <option value="">전체</option>{["D", "W", "M", "Y", "1m"].map(p => <option key={p} value={p}>{candlePeriodLabel(p)}</option>)}
           </select></label>

@@ -35,6 +35,7 @@ import {
 import { formatOperatorError, issueOperatorChallenge } from "@/lib/api/system-status";
 import { collectSymbolMaster } from "@/lib/api/symbols";
 import { IngestionObservationCards } from "./IngestionObservationCards";
+import { ReimportFailureDetails } from "./ReimportFailureDetails";
 import { CoordinateIssuesPanel } from "./CoordinateIssuesPanel";
 
 export function CandleIngestionPanel() {
@@ -257,7 +258,7 @@ export function CandleIngestionPanel() {
             <h1 style={{ margin: 0 }}>수집 현황</h1>
             <p className="ds-muted" style={{ margin: "4px 0 0" }}>수집 요청의 처리 내역과 저장 기록을 확인합니다. 요청이 끝나도 저장된 데이터에 누락이 있을 수 있습니다.</p>
           </div>
-          <Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">잘못된 봉 처리</Link>
+          <Link href="/provider-bad-rows" className="ds-btn ds-btn--sm">잘못된 봉 처리</Link><Link href="/markets/candle-reimport" className="ds-btn ds-btn--sm">이력 다시 적재</Link>
         </header>
 
         {error ? <div className="ds-card ds-negative" role="alert" style={{ padding: 12, marginBottom: 14 }}>{error}</div> : null}
@@ -316,7 +317,7 @@ export function CandleIngestionPanel() {
               const terminalStale = retry && ["superseded", "expired"].includes(retry.state);
               return <tr key={row.row_id}>
                 <td><b>{nameOf(row.identity.market, row.identity.symbol) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${row.identity.symbol} · `}{candleMarketLabel(row.identity.venue)} · {candlePeriodLabel(row.identity.timeframe)} · {bucketLabel(row.identity.bucket_id)}</small></td>
-                <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{row.reported.execution_state == null ? "개별 처리 기록 없음" : coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{row.reported.coverage_state == null ? "수집 결과 기록 없음" : coordinateStateLabel(row.reported.coverage_state)}</small></td>
+                <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{row.reported.execution_state == null ? "개별 처리 기록 없음" : coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{row.reported.coverage_state == null ? "수집 결과 기록 없음" : coordinateStateLabel(row.reported.coverage_state)}</small><ReimportFailureDetails identity={row.identity} errorClass={row.reported.last_error_class} token={operatorToken} /></td>
                 <td>{row.evidence.reason === "verification_scope_too_large" ? <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 상세 검증</button> : null}<span style={{ whiteSpace: "normal" }} className={`ds-badge ${!expectedUntrusted && row.evidence.coverage_complete ? "ds-badge--up" : "ds-badge--muted"}`}>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "인증 완료" : row.evidence.coverage_state === "unavailable" ? "상세 검증 보류" : coordinateStateLabel(row.evidence.coverage_state)}</span><br /><small className="ds-muted">{expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</small></td>
                 <td>
                   {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts)}</small></div> : null}

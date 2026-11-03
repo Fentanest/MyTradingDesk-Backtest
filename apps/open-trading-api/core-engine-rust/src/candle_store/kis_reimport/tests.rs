@@ -665,6 +665,9 @@ async fn reimport_immutable_collision_records_kind_without_local_paths() {
     let summaries = operator::coordinate_summaries(&f.staging, &spec.run_id).unwrap();
     assert_eq!(response["failure_detail"], json!(detail));
     assert_eq!(summaries["coordinates"][0]["failure_detail"], json!(detail));
+    let public = operator::status(&f.staging, &spec.run_id).unwrap();
+    assert_eq!(public["coordinate_failures"][0]["coordinate"], json!(spec.coordinates[0]));
+    assert!(public["coordinate_failures"][0]["reason"].as_str().unwrap().contains("보관된 검사 자료"));
     server.abort();
 }
 
@@ -1714,4 +1717,28 @@ fn u10_f6_failure_metadata_and_summary_cost() {
     }
     assert_eq!(std::fs::read(run.join("manifest.json")).unwrap(), bytes_before);
     println!("u10_f6 manifest_bytes={} coordinates=12 full_parses_before=12 full_parses_after=1 elapsed_before_us={} elapsed_after_us={}", bytes_before.len(), before.as_micros(), after.as_micros());
+}
+
+#[tokio::test]
+async fn btfeat_stop_preserves_budget_and_same_run_resumes() {
+    let f = Fixture::new();
+    let spec = spec("D", "20260101", "20260720");
+    let rows=long_history(); f.original(&spec.coordinates[0], &rows);
+    let before=snapshot(&f.canonical);
+    let (url,calls,server)=mock(&f,rows,2).await;
+    let first=collect(&f.staging,&f.canonical,&url,&spec).await.unwrap();
+    let run=f.staging.join(&spec.run_id);
+    operator::request_stop(&run).unwrap();
+    let spent=calls.load(Ordering::SeqCst);
+    assert_eq!(collect(&f.staging,&f.canonical,&url,&spec).await.unwrap_err().to_string(),"operator_stop_requested");
+    assert_eq!(calls.load(Ordering::SeqCst),spent);
+    assert_eq!(snapshot(&f.canonical),before);
+    let stopped=operator::status(&f.staging,&spec.run_id).unwrap();
+    assert_eq!(stopped["stopped"],true);
+    assert_eq!(stopped["calls"],first.calls);
+    operator::clear_stop(&run).unwrap();
+    let resumed=collect(&f.staging,&f.canonical,&url,&spec).await.unwrap();
+    assert!(resumed.calls>=first.calls);
+    assert_eq!(snapshot(&f.canonical),before);
+    server.abort();
 }

@@ -535,3 +535,38 @@ func TestU10CollectorsRequireBoundChallengeAndReplayOnlyReads(t *testing.T) {
 		t.Fatal("unbound collector scope")
 	}
 }
+
+func TestBTFeatStopRetainsOperatorChallengeBinding(t *testing.T) {
+	for _, family := range []string{"reimport", "period-reset"} {
+		t.Run(family, func(t *testing.T) {
+			control, _ := newTestOperatorControl(t)
+			var calls atomic.Int32
+			core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != "/internal/candles/ingestion/"+family+"/stop" {
+					t.Error("wrong upstream")
+				}
+				fmt.Fprint(w, `{"stop_requested":true}`)
+			}))
+			defer core.Close()
+			app := systemOpsTestApp(control, &Deps{RustEngine: core.URL})
+			var body any
+			var binding OperatorBinding
+			if family == "reimport" {
+				b := reimportBody{Intent: reimportIntent{RunID: "fixed-run"}, IdempotencyKey: "btfeat-stop-key"}
+				binding, _ = reimportBinding(b, "stop")
+				b.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+				body = b
+			} else {
+				b := periodResetBody{Intent: periodResetIntent{RunID: "fixed-run", ArtifactSHA256: strings.Repeat("a", 64)}, IdempotencyKey: "btfeat-stop-key"}
+				binding, _ = periodResetBinding(b, "stop")
+				b.ChallengeID = issueHTTPChallenge(t, app, binding, "")
+				body = b
+			}
+			response, _ := operatorJSONRequest(t, app, http.MethodPost, "/api/system/ops/candle-ingestion/"+family+"/stop", body, "")
+			if response.StatusCode != http.StatusOK || calls.Load() != 1 {
+				t.Fatal("challenged stop was not delivered")
+			}
+		})
+	}
+}
