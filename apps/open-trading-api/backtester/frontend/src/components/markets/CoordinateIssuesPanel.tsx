@@ -3,7 +3,7 @@
 /** OBS-W23: 보류된 수집 항목을 좌표(종목·주기·구간) 단위로 본다. 보기 전용 — 처리 버튼 없음.
  * 건수는 부모가 이미 폴링하는 summary(observations)만 재사용하고 독립 폴링을 만들지 않는다. */
 import Link from "next/link";
-import { useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api/client";
 import {
@@ -32,6 +32,16 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
   // 바뀌어도(Next soft navigation) 반영되도록 searchParams 를 따른다. 선택이 바뀌면 아래
   // load effect 가 이전 행·cursor 를 버리고 첫 페이지부터 다시 읽는다.
   const search = useSearchParams();
+  const router = useRouter();
+  const pathname = usePathname();
+  // 탭·사유 칩 조작도 URL query 를 갱신해 URL 을 단일 원천으로 둔다(같은 배지 재클릭이 다시 반영됨).
+  const select = (nextOwner: CoordinateOwner, nextKind: string) => {
+    const query = new URLSearchParams(search?.toString() ?? "");
+    query.set("owner", nextOwner);
+    if (nextKind) query.set("kind", nextKind); else query.delete("kind");
+    setOwner(nextOwner); setKind(nextKind);
+    router.replace(`${pathname}?${query}#coordinate-issues`, { scroll: false });
+  };
   const queryOwner = search?.get("owner") ?? null;
   const queryKind = search?.get("kind") ?? "";
   useEffect(() => {
@@ -78,7 +88,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
       <h2 style={{ marginTop: 0 }}>보류된 수집 항목 (좌표 단위)</h2>
       <p className="ds-muted">이 목록은 종목·주기·구간 <b>수집 항목(좌표)</b> 단위입니다. 공급자가 보낸 <b>봉(행) 단위</b> 오류는 <Link href="/provider-bad-rows">공급자 오류 관리</Link>에서 보고 처리합니다. 최근 관측 스냅샷 기준이며, 미국은 과거 캠페인에서 남은 보류를 포함합니다. 새 캠페인이 시작되면 달라질 수 있습니다. 목록은 위 요약과 다른 시점의 스냅샷일 수 있습니다.</p>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-        {OWNERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm${owner === value ? " ds-btn--primary" : ""}`} aria-pressed={owner === value} onClick={() => { setOwner(value); setKind(""); }}>{label}</button>)}
+        {OWNERS.map(([value, label]) => <button key={value} className={`ds-btn ds-btn--sm${owner === value ? " ds-btn--primary" : ""}`} aria-pressed={owner === value} onClick={() => select(value, "")}>{label}</button>)}
         <select className="ds-select" aria-label="보류 항목 봉 주기" value={timeframe} onChange={event => setTimeframe(event.target.value)}>
           <option value="">모든 주기</option>{["D", "W", "M", "Y", "1m", "3m"].map(value => <option key={value} value={value}>{candlePeriodLabel(value)}</option>)}
         </select>
@@ -86,8 +96,8 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
       </div>
       <div role="group" aria-label="보류 사유" style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
         {counts ? <>
-          <button className={`ds-btn ds-btn--sm${kind === "" ? " ds-btn--primary" : ""}`} aria-pressed={kind === ""} onClick={() => setKind("")}>전체 보류 {totalHeld?.toLocaleString()}</button>
-          {chips.map(([name, n]) => <button key={name} className={`ds-btn ds-btn--sm${kind === name ? " ds-btn--primary" : ""}`} aria-pressed={kind === name} onClick={() => setKind(name)}>{issueKindLabel(name)} {n.toLocaleString()}</button>)}
+          <button className={`ds-btn ds-btn--sm${kind === "" ? " ds-btn--primary" : ""}`} aria-pressed={kind === ""} onClick={() => select(owner, "")}>전체 보류 {totalHeld?.toLocaleString()}</button>
+          {chips.map(([name, n]) => <button key={name} className={`ds-btn ds-btn--sm${kind === name ? " ds-btn--primary" : ""}`} aria-pressed={kind === name} onClick={() => select(owner, name)}>{issueKindLabel(name)} {n.toLocaleString()}</button>)}
         </> : <span className="ds-muted">사유별 건수를 확인할 수 없습니다(요약 미제공 또는 일부 대상 제외).</span>}
       </div>
       {freshness.readFailed ? <p className="ds-muted">요약 갱신에 실패해 사유별 건수가 최신이 아닐 수 있습니다.</p> : null}

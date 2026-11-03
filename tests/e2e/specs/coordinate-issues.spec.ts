@@ -65,6 +65,17 @@ test("OBS-W23 좌표 단위 보류 목록: 칩·필터·2쪽 cursor·구 응답�
   await expect(panel(page).getByText("보류 항목 0건")).toBeVisible();
   expect(requests.at(-1)!.searchParams.has("cursor")).toBe(false);
   await panel(page).getByLabel("보류 항목 봉 주기").selectOption("");
+  // 목록 탭을 국내로 바꾼 뒤(URL 도 갱신) 같은 미국 배지를 다시 클릭하면 미국 OutBlock 으로 돌아온다
+  await panel(page).getByRole("button", { name: "국내", exact: true }).click();
+  await expect(panel(page).getByText("보류 항목 7건")).toBeVisible();
+  await page.getByLabel("시세 데이터 수집 상태").getByRole("link", { name: /LS 응답 블록 누락 101/ }).click();
+  await expect(panel(page).getByRole("button", { name: "미국", exact: true })).toHaveAttribute("aria-pressed", "true");
+  await expect(panel(page).getByText("보류 항목 101건 · 이번 페이지 100건")).toBeVisible();
+  expect(requests.at(-1)!.searchParams.get("owner")).toBe("us_incremental");
+  expect(requests.at(-1)!.searchParams.get("held")).toBe("true");
+  expect(requests.at(-1)!.searchParams.get("issue_kind")).toBe("ls_missing_outblock");
+  expect(requests.at(-1)!.searchParams.has("cursor")).toBe(false);
+  await expect(panel(page).locator("tbody tr")).toHaveCount(100);
   // 국내 탭: OutBlock 칩 없음, 사유별 건수·구 응답 「원인 미확인」
   await panel(page).getByRole("button", { name: "국내", exact: true }).click();
   await expect(panel(page).getByRole("button", { name: "전체 보류 7" })).toBeVisible();
