@@ -4,7 +4,7 @@ import { issueOperatorChallenge, type OperatorScope } from "./system-status";
 
 export type Market = "kr" | "us";
 export type Targets = { version: number; mode: "all" | "list"; symbols: { code: string; exchange?: string }[]; updated_at: string };
-export type TargetView = { targets: Targets; progress?: { symbols: { code: string; state: string; requests: { market: string; timeframe: string; state: string; progress_percent: number | null }[] }[] } };
+export type TargetView = { targets: Targets; effective_symbols?: { code: string }[]; observed_at?: string; progress?: { symbols: { code: string; state: string; requests: { market: string; timeframe: string; state: string; progress_percent: number | null }[] }[] } };
 export type StoredSymbol = { market: Market; symbol: string; coordinates: { coordinate: string; timeframe: string; bytes: number; range: { from_ts: number | null; to_ts: number | null } }[]; collection_target: boolean | null; delete_allowed: boolean; delete_reason: string | null };
 export type TrashItem = { id: string; symbol: string; coordinates: string[]; status: string; state: string; remaining_seconds: number; expires_at: string };
 export type DataPage = { total: number; items: StoredSymbol[]; data_observed_at: string };

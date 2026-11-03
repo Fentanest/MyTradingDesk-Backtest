@@ -6,6 +6,7 @@ const json = (body: unknown, status = 200) => ({ status, contentType: "applicati
 const coord = { coordinate: "candle-store/krx/D/005930.csv", timeframe: "D", bytes: 200, range: { from_ts: 1727737200, to_ts: 1759273200 } };
 const saved = (symbol: string, collected: boolean | null) => ({ market: "kr", symbol, coordinates: [coord, { ...coord, coordinate: `candle-store/krx/1m/${symbol}.csv`, timeframe: "1m" }], collection_target: collected, delete_allowed: collected === false, delete_reason: collected === null ? "수집 대상 확인 불가" : collected ? "수집 대상 종목" : null });
 async function setup(page: Page) {
+  await page.route("**/api/candles/provider-bad-rows/summary?**", route => route.fulfill(json({ schema_version: 2, unhandled_count: 0, approved_count: 0, resolved_count: 0 })));
   const docs = { kr: { mode: "all", symbols: [] as { code: string }[], version: 1, updated_at: "2026-10-24T00:00:00Z" }, us: { mode: "list", symbols: [{ code: "AAPL" }], version: 1, updated_at: "2026-10-24T00:00:00Z" } };
   const writes: { path: string; body: Record<string, any> }[] = [];
   const challenges: Record<string, any>[] = [];
@@ -33,7 +34,7 @@ async function setup(page: Page) {
     if (path.endsWith("progress")) await route.fulfill(json({ targets: docs[market], progress: { symbols: docs[market].symbols.map(row => ({ ...row, state: "running", requests: [{ market, timeframe: "1m", state: "running", progress_percent: 20 }] })) } }));
     else if (path.endsWith("data")) await route.fulfill(json({ total: 0, items: [], data_observed_at: "2026-10-24T00:00:00Z" }));
     else if (path.endsWith("trash")) await route.fulfill(json({ total: 0, items: [] }));
-    else await route.fulfill(json({ targets: docs[market] }));
+    else await route.fulfill(json({ targets: docs[market], effective_symbols: docs[market].mode === "all" ? [{ code: "005930" }] : docs[market].symbols, observed_at: "2026-11-04T00:00:00Z" }));
   });
   return { docs, writes };
 }
@@ -48,6 +49,7 @@ test("수집 대상: 국장·미장, 검색 추가·빼기·분봉 진행·전�
   await page.route("**/api/symbols/overseas/search?**", route => route.fulfill(json({ items: [{ code: "MSFT", name: "마이크로소프트" }] })));
   await open(page);
   await expect(page.getByText("모드: 전체", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("수집 대상 수")).toHaveText("수집 대상 1종목");
   await page.getByRole("tab", { name: "미국 주식", exact: true }).click();
   await expect(page.getByText("미국 주식 1분봉 진행 20%", { exact: true })).toBeVisible();
   await page.getByLabel("수집 종목 검색").fill("MSFT");
@@ -56,7 +58,7 @@ test("수집 대상: 국장·미장, 검색 추가·빼기·분봉 진행·전�
   await expect(page.getByRole("row").filter({ hasText: "MSFT" })).toContainText("진행");
   await page.getByRole("row").filter({ hasText: "AAPL" }).getByRole("button", { name: "제외" }).click();
   await expect(page.getByText("수집 중단 · 저장 데이터 유지", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "전체", exact: true }).click();
+  await page.getByRole("button", { name: "전체 종목", exact: true }).click();
   await expect(page.getByText("모드: 전체", { exact: true })).toBeVisible();
   expect(writes.map(row => row.body.codes ?? row.body.mode)).toEqual([["MSFT"], ["AAPL"], "all"]);
   expect(new Set(writes.map(row => row.body.idempotency_key)).size).toBe(3);

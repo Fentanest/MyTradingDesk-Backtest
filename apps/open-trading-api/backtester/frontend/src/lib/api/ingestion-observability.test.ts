@@ -169,7 +169,7 @@ test("N7S9 page producer fields are required with owner-specific nullable errors
     if (owner === "kr_incremental") {
       for (const coverage of ["provider_gap_unhandled", "provider_gap_excluded"]) {
         assert.equal(decodeObservationPage({ ...page, rows: [{ ...row, coverage_state: coverage }] }, owner).rows.length, 1);
-        assert.match(coordinateStateLabel(coverage), /공급자 오류/);
+        assert.match(coordinateStateLabel(coverage), /증권사 데이터 오류/);
         assert.notEqual(coordinateStateLabel(coverage), coordinateStateLabel("complete_kis"));
       }
       assert.throws(() => decodeObservationPage({ ...page, rows: [{ ...row, last_error_class: "unknown-error-enum", last_error_summary: "Unknown" }] }, owner), /protocol_error/);
@@ -359,10 +359,10 @@ test("OBS-W1 ended, paused, old and failed observations describe records without
   for (const extra of [{ finished_at: "2026-09-04T01:00:00Z", execution_settled: true }, { stopped_reason: "collectors_paused" }]) {
     const view = campaignView(extra);
     const health = campaignHealth(view.kr_incremental, view.servedAt, fresh, 1_000);
-    assert.equal(health.label, "stopped_reason" in extra ? "기록상 일시 중지" : "기록상 종료");
+    assert.equal(health.label, "stopped_reason" in extra ? "수집 일시 정지 중 (마지막 기록)" : "기록상 종료");
     assert.equal(health.warning, false);
     assert.equal(campaignHealth(view.kr_incremental, view.servedAt, { ...fresh, readFailed: true }, 1_000).label, "상태 미확인");
-    assert.equal(campaignHealth(view.kr_incremental, view.servedAt, fresh, 16_001).label, "상태 미확인");
+    assert.equal(campaignHealth(view.kr_incremental, view.servedAt, fresh, 16_001).label, "stopped_reason" in extra ? "수집 일시 정지 중 (마지막 기록)" : "상태 미확인");
   }
   const old = decodeIngestionObservability(envelope());
   assert.equal(campaignHealth(old.kr_incremental, active.servedAt, fresh, 1_000).label, "상태 미확인");
@@ -393,4 +393,15 @@ test("OBS-W1 cards render held counts, safe Korean labels, owner links and unlin
   assert.equal(stoppedReasonLabel("future_stop"), "상태 미확인");
   const old = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: decodeIngestionObservability(envelope()), freshness: { receivedAtMs: performance.now(), readFailed: false } }));
   assert.ok(!old.includes("누적 평균")); assert.ok(!old.includes("보류 0"));
+});
+
+
+test("BT-FIX-QA excluded membership retains historical totals without a completion badge", () => {
+  const v = decodeIngestionObservability(envelope(block({ total: null, processed_count: null, processing_rate_percent: null, coverage_rate_percent: null, coverage_complete: false, coverage_state: "unavailable", blocker_count: null, reason: "collection_targets_filtered", recorded_totals: { total: 100, processed_count: 80, processing_rate_percent: 80 }, excluded_count: 4 })));
+  assert.equal(v.kr_incremental.status, "ok");
+  const html = renderToStaticMarkup(React.createElement(IngestionObservationCards, { observations: v, freshness: { receivedAtMs: performance.now(), readFailed: false } }));
+  assert.match(html, /80.*100.*처리/);
+  assert.match(html, /당시 전체 범위 누적 기록/);
+  assert.equal(observationPresentation(v.kr_incremental).complete, false);
+  for (const recorded_totals of [{ total: -1, processed_count: 3, processing_rate_percent: 80 }, { total: 3 }]) assert.equal(decodeObservationBlock(block({ recorded_totals })).status, "protocol_error");
 });

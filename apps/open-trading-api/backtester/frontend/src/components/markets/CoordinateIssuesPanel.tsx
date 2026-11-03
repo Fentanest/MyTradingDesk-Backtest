@@ -11,7 +11,7 @@ import {
   type ObservationFreshness, type ObservationOwner, type ObservationPage, type ObservationView,
 } from "@/lib/api/ingestion-observability";
 import { useSymbolNames } from "@/lib/use-symbol-names";
-import { attemptsText, campaignLabel, shortTime } from "@/lib/api/ingestion-display";
+import { attemptsText, campaignLabel, shortTime, bucketLabel } from "@/lib/api/ingestion-display";
 
 type CoordinateOwner = Exclude<ObservationOwner, "ectl">;
 const OWNERS: Array<[CoordinateOwner, string]> = [["kr_incremental", "국내"], ["us_incremental", "미국"], ["us_period_incremental", "미국 주·월·년봉"]];
@@ -95,7 +95,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
         <p className="ds-muted" style={{ margin: "4px 0 0" }}>종목·주기·구간 단위로 보류된 항목입니다. 보기 전용이며 이 화면에서는 처리할 수 없습니다.</p>
         <details>
           <summary className="ds-muted" style={{ cursor: "pointer" }}>안내 보기</summary>
-          <p className="ds-muted" style={{ margin: "6px 0 0" }}>공급자가 보낸 <b>봉 단위</b> 오류는 <Link href="/provider-bad-rows">잘못된 봉 처리</Link>에서 확인합니다. 최근 관측 기준이며 미국은 과거 수집에서 남은 보류를 포함합니다. 새 수집이 시작되면 달라질 수 있고, 위 요약과 다른 시점의 자료일 수 있습니다.</p>
+          <p className="ds-muted" style={{ margin: "6px 0 0" }}>증권사가 보낸 봉 단위 오류는 잘못된 봉 처리 화면에서 확인합니다. <Link className="ds-link" href="/provider-bad-rows">잘못된 봉 처리 열기</Link><br />미국 보류 항목은 과거 수집 기록도 포함합니다. 새 수집 이후 달라질 수 있으며, 요약과 목록의 조회 시각이 다를 수 있습니다.</p>
         </details>
       </div>
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -124,8 +124,8 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
         <tbody>{page?.rows.map(row => {
           const attempts = row.attempts as Record<string, unknown>;
           return <tr key={String(row.row_id)}>
-            <td><b>{nameOf(row.market, String(row.symbol)) || String(row.symbol)}</b><br /><small className="ds-muted">{nameOf(row.market, String(row.symbol)) ? `${String(row.symbol)} · ` : ""}{candleMarketLabel(String(row.venue))}</small></td>
-            <td>{candlePeriodLabel(String(row.timeframe))} · {String(row.bucket_id)}<br /><small className="ds-muted" title={String(row.origin_campaign_id)}>{campaignLabel(row.origin_campaign_id)}</small></td>
+            <td><b>{nameOf(row.market, String(row.symbol)) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${String(row.symbol)} · `}{candleMarketLabel(String(row.venue))}</small></td>
+            <td>{candlePeriodLabel(String(row.timeframe))} · {bucketLabel(row.bucket_id)}<br /><small className="ds-muted">{campaignLabel(row.origin_campaign_id)}</small></td>
             <td>{issueKindLabel(row.issue_kind)}{row.issue_kind === "other" && row.last_error_class != null ? ` · ${coordinateStateLabel(row.last_error_class)}` : ""}</td>
             <td>{attemptsText(attempts)}</td>
             <td>{shortTime(row.last_seen_at)}</td>

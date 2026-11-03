@@ -8,6 +8,6 @@ test("shared gap result survives JSON history and old results stay unmeasured", 
   const summary = { schema_version: 1, determinate: true, ...fixture.expected_a } as ProviderGaps;
   const saved = JSON.parse(JSON.stringify(summary));
   summary.unhandled_count = 0;
-  assert.deepEqual(providerGapMessages(saved), ["공급자 오류 미처리 빈칸 9개", "제외 확정 빈칸 1개", "워밍업 공급자 오류 빈칸 0개"]);
-  assert.deepEqual(providerGapMessages(), ["공급자 오류 빈칸: 과거 미측정"]);
+  assert.deepEqual(providerGapMessages(saved), ["증권사 데이터 오류 미처리 빈칸 9개", "제외 확정 빈칸 1개", "워밍업 증권사 데이터 오류 빈칸 0개"]);
+  assert.deepEqual(providerGapMessages(), ["증권사 데이터 오류 빈칸: 과거 미측정"]);
 });

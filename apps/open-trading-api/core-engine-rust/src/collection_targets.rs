@@ -1025,6 +1025,19 @@ async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|_| Err(TargetError::Unavailable("collection targets task failed".into())))
 }
 
+fn target_read_view(root: &str, market: Market) -> Result<(CollectionTargets, Value), TargetError> {
+    let _guard = lock().map_err(unavailable)?;
+    let doc = load(root, market).map_err(unavailable)?;
+    let codes = projection_targets(root, market).map_err(unavailable)?;
+    let mut visibility = crate::candle_trash::ObservationFilter::new(root);
+    let mut symbols = Vec::new();
+    for code in &codes {
+        if visibility.visible(&json!({"asset":market.equity_asset(),"symbol":code})).map_err(unavailable)? { symbols.push(json!({"code":code})); }
+    }
+    Ok((doc, json!({"effective_symbols":symbols,"observed_at":now_rfc3339()})))
+
+}
+
 async fn get_handler(
     State(state): State<RouteState>,
     UrlPath(market): UrlPath<String>,
@@ -1034,8 +1047,8 @@ async fn get_handler(
         Err(error) => return error.into_response(),
     };
     let root = state.data_root.clone();
-    match blocking(move || load(&root, market).map_err(unavailable)).await {
-        Ok(doc) => ok_body(market, &doc, json!({})),
+    match blocking(move || target_read_view(&root, market)).await {
+        Ok((doc, extra)) => ok_body(market, &doc, extra),
         Err(error) => error.into_response(),
     }
 }
@@ -1217,6 +1230,23 @@ mod tests {
             r#"[{"symbol":"AAPL","exchcd":"82","exchange":"NAS","active":false,"source":["master"]}]"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn qa_read_view_expands_all_without_changing_the_saved_list() {
+        let root = root("qa-read");
+        write_masters(&root);
+        ensure_migrated(&root).unwrap();
+        let (doc, view) = target_read_view(&root, Market::Kr).unwrap();
+        assert!(doc.symbols.is_empty());
+        assert_eq!(view["effective_symbols"], json!([{"code":"005930"}]));
+        assert_eq!(load(&root, Market::Kr).unwrap(), doc);
+        set_mode(&root, Market::Kr, Mode::List, |_| Ok(())).unwrap();
+        let (_, empty) = target_read_view(&root, Market::Kr).unwrap();
+        assert_eq!(empty["effective_symbols"], json!([]));
+        std::fs::remove_file(Path::new(&root).join("shared/catalog/kr/symbols.json")).unwrap();
+        assert!(target_read_view(&root, Market::Kr).is_err(), "missing source is not an empty roster");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// 이행은 없는 파일만 `all` 로 만들고, 있는 파일(깨진 것 포함)은 덮지 않는다.
