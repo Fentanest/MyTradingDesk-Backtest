@@ -131,3 +131,10 @@ def test_mcp_and_smoke_runner_forward_broker() -> None:
         initial_capital=10_000_000, commission_rate=None, tax_rate=None, slippage=None, broker="ls",
     )
     assert plan["backtest_smoke_runs"][0]["payload"]["broker"] == "ls"
+
+
+def test_krw_fee_statistic_keeps_actual_lean_charge() -> None:
+    from kis_backtest.lean.result_formatter import parse_lean_value
+
+    # Actual original of lean-20261103164024-2a8cdecb; the older parser lost this.
+    assert parse_lean_value("₩776462.00") == 776462.0

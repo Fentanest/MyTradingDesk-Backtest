@@ -18,7 +18,7 @@
 
 import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import { providerGapMessages } from "@/types/backtest";
-import { trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
+import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
 import { useSymbolNames } from "@/lib/use-symbol-names";
 import { apiGet } from "@/lib/api/client";
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
@@ -613,15 +613,17 @@ export default function BacktestPage() {
   }, []);
 
   useEffect(() => {
+    if (!selectedStocks.length) {
+      endDateEdited.current = false;
+      setEndDate("");
+      setEndDateHint("종목 선택 후 마지막 확정 봉 날짜를 확인합니다.");
+      return;
+    }
     if (endDateEdited.current) return;
     const controller = new AbortController();
     setEndDate("");
     if (market !== "kr" || venue !== "krx" || !isDailyBacktestInterval(interval)) {
       setEndDateHint("선택한 시장·주기의 종료일을 직접 선택하세요.");
-      return;
-    }
-    if (!selectedStocks.length) {
-      setEndDateHint("종목 선택 후 마지막 확정 봉 날짜를 확인합니다.");
       return;
     }
     setEndDateHint("마지막 확정 봉 날짜를 확인하고 있습니다.");
@@ -708,6 +710,7 @@ export default function BacktestPage() {
     const input = saved.input_settings;
     const a = saved.assumptions;
     endDateEdited.current = true;
+    setEndDateHint("저장 결과의 종료일입니다. 현재 선택 종목의 확정 여부를 뜻하지 않습니다.");
     setSelectedId(saved.strategy_id && saved.strategy_id !== "custom_yaml" ? saved.strategy_id : null);
     setImportedYaml(input?.strategy_id ? null : input?.yaml_content ?? null);
     setMarket(a?.market ?? "kr");
@@ -1054,7 +1057,7 @@ export default function BacktestPage() {
   }, [chartData, result]);
 
   const canRun = (selectedId || importedYaml) && selectedStocks.length > 0 && Boolean(startDate && endDate && startDate <= endDate);
-  const canUseRustArtifacts = Boolean(result?.run_id?.startsWith("bt-"));
+  const canUseRustArtifacts = Boolean(result && resultEngine(result) === "rust");
   const handleCompare = useCallback(async () => {
     if (!result || !compareJobId.trim()) return;
     setComparisonLoading(true);
@@ -1714,16 +1717,16 @@ export default function BacktestPage() {
                   {/* 어느 엔진으로 돌았는지 항상 보여준다. 전략에 다단계·멀티시리즈가
                       들어가면 게이트웨이가 조용히 Rust 로 라우팅하는데, 표시가 없으면
                       두 엔진 결과를 나란히 놓고 볼 때 출처를 몰라 오독한다.
-                      job id 접두사가 곧 엔진이다 — Rust "bt-", LEAN "lean-". */}
+                      새 결과의 engine을 쓰고, 필드 없는 과거 결과만 접두사로 판정한다. */}
                   <span
-                    className={`ds-badge ${result.run_id?.startsWith("bt-") ? "ds-badge--down" : ""}`}
+                    className={`ds-badge ${resultEngine(result) === "rust" ? "ds-badge--down" : ""}`}
                     title={
-                      result.run_id?.startsWith("bt-")
+                      resultEngine(result) === "rust"
                         ? "선택한 시장·거래 시간대 또는 복합 전략을 지원하는 엔진에서 실행했습니다."
                         : "국내 단일 시계열 전략용 엔진에서 실행했습니다."
                     }
                   >
-                    {result.run_id?.startsWith("bt-")
+                    {resultEngine(result) === "rust"
                       ? "시장·복합 전략 엔진"
                       : "국내 단일 전략 엔진"}
                   </span>
@@ -1952,7 +1955,7 @@ export default function BacktestPage() {
                     },
                     {
                       label: "추적 오차",
-                      value: hasBenchmark ? formatPercent(trackingErrorPercent(result.metrics.benchmark.tracking_error, result.run_id)) : "미제공",
+                      value: hasBenchmark ? formatPercent(trackingErrorPercent(result.metrics.benchmark.tracking_error, result.run_id, result.engine)) : "미제공",
                     },
                     {
                       label: "트레이너 비율",
@@ -2016,7 +2019,7 @@ export default function BacktestPage() {
                   metrics={[
                     {
                       label: "총 수수료·세금",
-                      value: formatCurrency(result.metrics.other.total_fees),
+                      value: totalFeesRecorded(result) ? formatCurrency(result.metrics.other.total_fees) : "당시 비용 미기록",
                     },
                     {
                       label: "회전율",

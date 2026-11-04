@@ -17,6 +17,7 @@ async def test_service_perform_backtest_daily_returns_metrics_payload(monkeypatc
 
     result = await service._perform_backtest("job-daily", request)
 
+    assert result["engine"] == "lean"
     assert result["strategy_name"]
     assert result["interval"] == "1d"
     assert result["final_capital"] == 112_000_000

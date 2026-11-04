@@ -83,6 +83,10 @@ fn u8_f12_risk_replay_and_refusals() {
             None,
         )
         .unwrap();
+        assert_eq!(serde_json::to_value(&result).unwrap()["engine"], "rust");
+        let jobs = super::job_manager::JobStore::new();
+        jobs.save_result("engine-field", &result);
+        assert_eq!(jobs.result("engine-field").unwrap().engine, "rust");
         let expected = case["expected_trades"].as_array().unwrap();
         assert_eq!(result.trades.len(), expected.len(), "{}", case["id"]);
         for (trade, expected) in result.trades.iter().zip(expected) {

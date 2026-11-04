@@ -86,7 +86,13 @@ export function CandleReimportPanel() {
       }
       setTick(t => t + 1);
     } catch (cause) {
-      if (revision === epoch.current) { setUnknown(action !== "drain"); setObserved(0); setError(`${formatOperatorError(cause)} 결과는 미확인입니다. 작업 목록에서 같은 작업을 조회한 뒤 계속하세요.`); setTick(t => t + 1); }
+      if (revision === epoch.current) {
+        setUnknown(action !== "drain"); setObserved(0);
+        setError(`${formatOperatorError(cause)} 결과는 미확인입니다. 작업 목록에서 같은 작업을 조회한 뒤 계속하세요.`);
+        // Polling refreshes status and clears transport errors; keep recovery advice visible.
+        if (action === "receive") setNotice("수집이 이미 허용되었을 수 있습니다. 상단에서 수집 일시 정지 → 정지 완료 확인 → 기존 작업에서 같은 작업 열기 순서로 확인하세요. 준비 확인 후 고정 범위 수신을 다시 시작하세요. 등록된 일부 대상은 그대로 남습니다.");
+        setTick(t => t + 1);
+      }
     } finally { gate.current = false; setBusy(false); }
   }
   function selectRun(id: string) {
@@ -138,7 +144,15 @@ export function CandleReimportPanel() {
         {chosenFamily === "period-reset" && <button className="ds-btn ds-btn--primary" disabled={!ready || busy || running || unknown || application !== "complete" || !plan.length || !run?.unreceived_count} onClick={() => setConfirm("receive")}>고정 범위 수신 시작…</button>}
         <button className="ds-btn" disabled={!token || !run || busy || run.stopped || !fresh} onClick={() => void perform("stop")}>재적재 중단</button>
       </div>
-      {chosenFamily === "period-reset" && <p className="ds-muted">수신 중에는 상단의 수집 일시 정지로 멈춥니다. 다른 수집도 함께 정지합니다. 수신 시작은 다른 대기 수집도 허용합니다.</p>}
+      {chosenFamily === "period-reset" && <div className="ds-caption">
+        <p>수신 시작은 먼저 수집기 정지를 풀고 대상을 차례로 등록합니다. 다른 대기 수집도 함께 시작될 수 있으며, 등록 중 실패해도 수집기는 자동으로 멈추지 않습니다.</p>
+        <strong>중단·실패 뒤 다시 시작하는 순서</strong>
+        <ol style={{ listStyle: "decimal", paddingLeft: 20 }}>
+          <li>상단의 수집 일시 정지를 누르고 수집기 정지 완료를 확인하세요. 다른 수집도 함께 멈춥니다.</li>
+          <li>기존 작업에서 같은 작업을 열어 고정한 대상·미수신 건수를 확인하세요. 이미 적용한 자료와 등록된 대상은 남아 있습니다.</li>
+          <li>실행 준비의 확인 항목을 다시 점검한 뒤 고정 범위 수신 시작을 누르세요. 미수신 0건을 확인해야 완료입니다.</li>
+        </ol>
+      </div>}
       {run?.coordinate_failures && run.coordinate_failures.length > 0 && <div style={{ overflowX: "auto" }}><table className="ds-table"><caption>검사에서 제외한 대상</caption><thead><tr><th>종목</th><th>주기</th><th>실패 이유</th></tr></thead><tbody>{run.coordinate_failures.map(f => <tr key={resetPath(f.coordinate)}><td>{f.coordinate.code}</td><td>{candlePeriodLabel(f.coordinate.period)}</td><td>{f.reason}</td></tr>)}</tbody></table></div>}
     </section>}
     {confirm && <section className="ds-card" role="alertdialog" aria-label="재적재 실행 확인" style={panel}>

@@ -1787,6 +1787,7 @@ class LeanBacktestService:
         order_events = json.loads(events_path.read_text()) if events_path.is_file() else []
         trades = self._load_trades(result, order_events)
         payload = {
+            "engine": "lean",
             "run_id": lean_run.project.run_id,
             "strategy_id": request.strategy_id or "custom_yaml",
             "input_settings": request.model_dump(exclude={"access_token", "mode"}),

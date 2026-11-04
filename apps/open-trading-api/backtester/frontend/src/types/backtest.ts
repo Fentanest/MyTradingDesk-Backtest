@@ -146,6 +146,8 @@ export interface ProviderGaps {
 }
 
 export interface BacktestResult {
+  /** Absent on older saved runs; those retain the run_id fallback. */
+  engine?: "rust" | "lean";
   provider_gaps?: ProviderGaps;
   /**
    * 데이터 품질 경고(감자·재상장 점프 등). 두 엔진이 같은 필드를 낸다 —

@@ -95,6 +95,8 @@ pub struct TradeInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BacktestResult {
+    /// Explicit origin for new results; old JSON consumers retain the ID fallback.
+    pub engine: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_settings: Option<serde_json::Value>,
     pub run_id: String,
