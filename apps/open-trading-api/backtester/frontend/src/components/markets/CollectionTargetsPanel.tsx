@@ -54,7 +54,9 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
   const searchSequence = useRef(0);
   const targetRows = targets?.targets.mode === "list" ? targets.targets.symbols : targets?.effective_symbols ?? [];
   const visibleTargets = targetRows.slice(targetOffset, targetOffset + 50);
-  const nameOf = useSymbolNames(visibleTargets.map(item => ({ market, code: item.code })));
+  const nameOf = useSymbolNames((tab === "targets" ? visibleTargets.map(item => item.code)
+    : tab === "data" ? data?.items.map(item => item.symbol) ?? []
+    : trash?.items.map(item => item.symbol) ?? []).map(code => ({ market, code })));
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   useEffect(() => {
@@ -171,7 +173,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
       <div style={{ overflowX: "auto" }}><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>선택</th><th>종목·시장</th><th>봉·기간·크기</th><th>수집 대상</th><th>삭제</th></tr></thead>
         <tbody>{data?.items.map(item => <tr key={item.symbol}>
           <td><input type="checkbox" aria-label={`${item.symbol} 선택`} checked={selected.includes(item.symbol)} disabled={blocked || !item.delete_allowed} onChange={e => setSelected(previous => e.target.checked ? [...previous, item.symbol] : previous.filter(code => code !== item.symbol))} /></td>
-          <td>{item.symbol} · {item.market === "kr" ? "국내 주식" : "미국 주식"}</td>
+          <td>{nameOf(item.market, item.symbol) || "종목명 미확인"}<br /><small className="ds-muted">{item.symbol} · {item.market === "kr" ? "국내 주식" : "미국 주식"}</small></td>
           <td>{item.coordinates.map(c => <div key={c.coordinate}>{candleMarketLabel(c.coordinate.split("/")[1])} · {candlePeriodLabel(c.timeframe)} · {dateLabel(c.range.from_ts)} ~ {dateLabel(c.range.to_ts)} · {c.bytes.toLocaleString()} B</div>)}</td>
           <td>{item.collection_target === null ? "미확인" : item.collection_target ? "대상" : "대상 아님"}</td>
           <td><button className="ds-btn" disabled={blocked || !item.delete_allowed} onClick={() => void mutate({ kind: "trash", codes: [item.symbol] })}>삭제</button>{!item.delete_allowed && <small> {item.delete_reason && /[가-힣]/.test(item.delete_reason) ? item.delete_reason : coordinateStateLabel(item.delete_reason)}</small>}</td>
@@ -182,7 +184,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
     {tab === "trash" && <>
       <h2>휴지통</h2><p>7일 경과 뒤 첫 정비 가능 시점에 영구 삭제</p>
       <div style={{ overflowX: "auto" }}><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>종목</th><th>시장·봉 주기</th><th>남은 기간</th><th>복원</th></tr></thead>
-        <tbody>{trash?.items.map(item => <tr key={item.id}><td>{item.symbol}</td><td>{item.coordinates.map(c => <div key={c}>{candleMarketLabel(c.split("/")[1])} · {candlePeriodLabel(c.split("/")[2])}</div>)}</td><td>{item.status === "permanent_delete_pending" || item.remaining_seconds <= 0 ? "영구 삭제 대기" : `${Math.ceil(item.remaining_seconds / 86400)}일`}<small> · {statusTimestamp(item.expires_at)}</small></td><td><button className="ds-btn" disabled={blocked || item.state !== "trashed" || item.remaining_seconds <= 0} onClick={() => void mutate({ kind: "restore", codes: [item.symbol] })}>복원</button></td></tr>)}</tbody>
+        <tbody>{trash?.items.map(item => <tr key={item.id}><td>{nameOf(market, item.symbol) || "종목명 미확인"}<br /><small className="ds-muted">{item.symbol}</small></td><td>{item.coordinates.map(c => <div key={c}>{candleMarketLabel(c.split("/")[1])} · {candlePeriodLabel(c.split("/")[2])}</div>)}</td><td>{item.status === "permanent_delete_pending" || item.remaining_seconds <= 0 ? "영구 삭제 대기" : `${Math.ceil(item.remaining_seconds / 86400)}일`}<small> · {statusTimestamp(item.expires_at)}</small></td><td><button className="ds-btn" disabled={blocked || item.state !== "trashed" || item.remaining_seconds <= 0} onClick={() => void mutate({ kind: "restore", codes: [item.symbol] })}>복원</button></td></tr>)}</tbody>
       </table></div>
     </>}
     {tab !== "targets" && <div style={{ ...rowStyle, marginTop: 12 }}><span>전체 {total ?? "미확인"}종목{total !== undefined && total > 0 ? ` · ${offset + 1}부터` : ""}</span><button className="ds-btn" disabled={loading || busy || offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>이전</button><button className="ds-btn" disabled={loading || busy || total === undefined || offset + 50 >= total} onClick={() => setOffset(offset + 50)}>다음</button>{!loading && total === 0 && <span>데이터 없음</span>}</div>}

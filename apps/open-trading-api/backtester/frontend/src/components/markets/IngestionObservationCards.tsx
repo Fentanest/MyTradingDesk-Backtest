@@ -44,8 +44,8 @@ export function IngestionObservationCards({ observations, freshness }: { observa
   const row = (name: string, value: string, hint?: string) => <div style={{ padding: "3px 0" }}><div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}><dt className="ds-muted">{name}</dt><dd style={{ margin: 0, textAlign: "right" }}>{value}</dd></div>{hint ? <small className="ds-muted">{hint}</small> : null}</div>;
   const tile = (name: string, value: string, tone?: string) => <div className="ds-stat" style={{ minWidth: 0 }}><div className="ds-stat-label">{name}</div><div className="ds-stat-value" style={tone ? { color: tone } : undefined}>{value}</div></div>;
   return <section aria-label="시세 데이터 수집 상태" style={{ marginTop: 14 }}>
-    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-      <span className={`ds-badge ${overall.cls}`} role={overall.text === "정상" ? undefined : "status"}>{paused && !freshness.readFailed ? "수집 일시 정지 중" : overall.text}</span>
+    <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, marginBottom: 10 }}>
+      <span className={`ds-badge ${overall.cls}`} style={{ flexShrink: 0, whiteSpace: "nowrap" }} role={overall.text === "정상" ? undefined : "status"}>{paused && !freshness.readFailed ? "수집 일시 정지 중" : overall.text}</span>
       <span className="ds-muted">{paused && !freshness.readFailed ? "마지막 수집 기록에 일시 정지가 남아 있습니다. 아래 숫자는 당시 누적 기록입니다." : overall.text === "정상" ? "수집 기록이 최신입니다" : overall.text === "갱신 지연" ? "화면 자료가 15초 넘게 갱신되지 않았습니다" : overall.text === "지연" ? "수집 기록이 15분 넘게 갱신되지 않은 항목이 있습니다 (일시 중지일 수 있음)" : "일부 자료를 확인하지 못했습니다"}</span>
     </div>
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 12 }}>

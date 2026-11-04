@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState, type PointerEvent } from "react";
 import {
   AreaChart,
   Area,
@@ -330,6 +330,7 @@ export function EquityChart({
   currency = "KRW",
 }: EquityChartProps) {
   const [windowRange, setWindowRange] = useState<[number, number] | null>(null);
+  const drag = useRef<{ pointerId: number; x: number; start: number; size: number } | null>(null);
   const start = Math.min(windowRange?.[0] ?? 0, Math.max(0, allChartData.length - 2));
   const end = Math.min(windowRange?.[1] ?? allChartData.length, allChartData.length);
   const chartData = allChartData.slice(start, Math.max(start + 2, end));
@@ -341,6 +342,12 @@ export function EquityChart({
   const pan = (direction: number) => {
     const nextStart = Math.max(0, Math.min(allChartData.length - chartData.length, start + direction * Math.max(1, Math.floor(chartData.length / 3))));
     setWindowRange([nextStart, nextStart + chartData.length]);
+  };
+  const endDrag = (event: PointerEvent<HTMLDivElement>) => {
+    drag.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
   };
   const hasBenchmark = useMemo(
     () => chartData.some((d) => d.benchmark !== null),
@@ -410,7 +417,26 @@ export function EquityChart({
       <p className="ds-caption" data-testid="backtest-chart-range">{chartData[0]?.date} ~ {chartData.at(-1)?.date} · 비교선은 초기자본으로 환산한 매수 후 보유 자산입니다.</p>
       {/* Tooltips live in a reserved strip above the plot, away from curves. */}
       {/* Main equity chart */}
-      <div className="ds-backtest-equity-chart">
+      <div
+        className="ds-backtest-equity-chart"
+        style={{ touchAction: "pan-y", userSelect: "none", cursor: chartData.length < allChartData.length ? "grab" : undefined }}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || chartData.length === allChartData.length) return;
+          drag.current = { pointerId: event.pointerId, x: event.clientX, start, size: chartData.length };
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onPointerMove={(event) => {
+          const current = drag.current;
+          if (!current || current.pointerId !== event.pointerId) return;
+          const plotWidth = Math.max(1, event.currentTarget.clientWidth - 96);
+          const offset = Math.round((current.x - event.clientX) * current.size / plotWidth);
+          const nextStart = Math.max(0, Math.min(allChartData.length - current.size, current.start + offset));
+          setWindowRange([nextStart, nextStart + current.size]);
+        }}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onLostPointerCapture={() => { drag.current = null; }}
+      >
         <ResponsiveContainer width="100%" height="100%" initialDimension={{ width: 320, height: 240 }}>
           <AreaChart
             data={chartData}

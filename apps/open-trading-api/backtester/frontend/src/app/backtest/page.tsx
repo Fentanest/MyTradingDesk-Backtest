@@ -620,7 +620,10 @@ export default function BacktestPage() {
       setEndDateHint("선택한 시장·주기의 종료일을 직접 선택하세요.");
       return;
     }
-    if (!selectedStocks.length) return;
+    if (!selectedStocks.length) {
+      setEndDateHint("종목 선택 후 마지막 확정 봉 날짜를 확인합니다.");
+      return;
+    }
     setEndDateHint("마지막 확정 봉 날짜를 확인하고 있습니다.");
     void apiGet<{ data: { end_date: string | null } }>(`/api/backtest/confirmed-end-date?${new URLSearchParams({ symbols: selectedStocks.join(","), interval })}`, { signal: controller.signal })
       .then(response => {
