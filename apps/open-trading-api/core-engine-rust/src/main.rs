@@ -85,6 +85,7 @@ mod ingestion_observability;
 // Consumers remain crate-private so the path cannot become an unaudited broker API.
 mod generated_intraday_bundle;
 mod historical_reader;
+mod minute_backing;
 mod http_error;
 mod indicator_map;
 mod indicators;

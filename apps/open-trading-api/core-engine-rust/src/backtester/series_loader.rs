@@ -141,11 +141,7 @@ pub fn required_benchmark_through_ts(
     let other_equity = source_ref.target.len() == 6 && source_ref.target.bytes().all(|b| b.is_ascii_digit());
     let source_symbol = if other_equity { source_ref.target.as_str() } else { symbol };
     let source = if source_ref.target == "self" || other_equity {
-        if is_us {
-            proven.us(data_root, source_symbol, &source_ref.timeframe, None, None)?
-        } else {
-            proven.domestic(data_root, &req.venue_label(), source_symbol, &source_ref.timeframe)?
-        }
+        proven.equity(data_root, source_symbol, &source_ref.timeframe, None, None)?
     } else {
         index_operand(&proven, &source_ref, index_series)?
     };
@@ -282,11 +278,7 @@ pub fn build_graph_series(
         let base_start_ts = start_ts.saturating_sub(warmup_span);
         let mut base = super::data_loader::filter_request_session(
             in_range(
-                if is_us {
-                    proven.us(data_root, symbol, &base_tf, None, None)?
-                } else {
-                    proven.domestic(data_root, &venue, symbol, &base_tf)?
-                },
+                proven.equity(data_root, symbol, &base_tf, Some(base_start_ts), Some(end_ts))?,
                 base_start_ts,
                 end_ts,
             ),
@@ -309,11 +301,7 @@ pub fn build_graph_series(
                 let symbol = if other_equity { &series_ref.target } else { symbol };
                 up_to(
                     super::data_loader::filter_request_session(
-                        if is_us {
-                            proven.us(data_root, symbol, &series_ref.timeframe, None, None)?
-                        } else {
-                            proven.domestic(data_root, &venue, symbol, &series_ref.timeframe)?
-                        },
+                        proven.equity(data_root, symbol, &series_ref.timeframe, None, None)?,
                         req,
                         super::CandleInterval::parse(&series_ref.timeframe)
                             .map_err(|error| error.to_string())?,
