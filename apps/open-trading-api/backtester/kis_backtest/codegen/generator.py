@@ -37,6 +37,51 @@ from .krx_ticks import TICK_SOURCE
 logger = logging.getLogger(__name__)
 
 
+# Primary subscription format inputs; auxiliary visibility remains separate below.
+EQUITY_DATA_CLASSES = {
+    "krx": ("KRXEquity", "krx"),
+    "us": ("USEquity", "usa"),
+}
+
+
+def emit_equity_data_class(class_name: str, store_market: str, daily: bool) -> str:
+    """Emit the shared primary CSV reader; stored labels are already visible."""
+    frequency, timestamp_format = (
+        ("daily", "%Y%m%d") if daily else ("minute", "%Y%m%d %H:%M")
+    )
+    source = 'f"/Data/equity/' + store_market + '/' + frequency + '/{symbol}.csv"'
+    parser = f'datetime.strptime(cols[0], "{timestamp_format}")'
+    return f'''
+class {class_name}(PythonData):
+    """주식 커스텀 데이터"""
+
+    def GetSource(self, config, date, isLive):
+        symbol = config.Symbol.Value.lower()
+        source = {source}
+        return SubscriptionDataSource(source, SubscriptionTransportMedium.LocalFile, FileFormat.Csv)
+
+    def Reader(self, config, line, date, isLive):
+        if not line.strip():
+            return None
+
+        data = {class_name}()
+        data.Symbol = config.Symbol
+
+        try:
+            cols = line.split(",")
+            data.Time = {parser}
+            data.Value = float(cols[4])
+            data["Open"] = float(cols[1])
+            data["High"] = float(cols[2])
+            data["Low"] = float(cols[3])
+            data["Close"] = float(cols[4])
+            data["Volume"] = float(cols[5])
+        except Exception:
+            return None
+
+        return data'''
+
+
 # LEAN 지표 객체가 아니라 **생성 코드 안에서 직접 계산**되는 지표들.
 # `.Update()` 루프에서 빼야 하고(정수·부동소수 카운터라 Update 가 없다),
 # 값도 `self.indicators[...]` 에 담긴 원시값을 그대로 읽는다.
@@ -1049,10 +1094,12 @@ import math{candlestick_imports}'''
     
     def _generate_data_class(self) -> str:
         """커스텀 데이터 클래스 생성"""
-        if self.config.market == "us":
-            base = self._generate_us_data_class()
-        else:
-            base = self._generate_krx_data_class()
+        class_name, store_market = EQUITY_DATA_CLASSES[
+            "us" if self.config.market == "us" else "krx"
+        ]
+        base = emit_equity_data_class(class_name, store_market, self._is_daily_interval())
+        if self.config.market != "us":
+            base = self._generate_krx_auxiliary_data_classes(base)
         return base + self._generate_auxiliary_data_classes() + self._generate_runtime_benchmark_data_class()
 
     def _generate_auxiliary_data_classes(self):
@@ -1138,15 +1185,8 @@ class RuntimeBenchmarkData(PythonData):
         """
         return self.config.currency or ("USD" if self.config.market == "us" else "KRW")
 
-    def _generate_krx_data_class(self) -> str:
-        """KRX 커스텀 데이터 클래스 (주식 + 지수)"""
-        if self._is_daily_interval():
-            source = 'f"/Data/equity/krx/daily/{symbol}.csv"'
-            parser = 'datetime.strptime(cols[0], "%Y%m%d")'
-        else:
-            source = 'f"/Data/equity/krx/minute/{symbol}.csv"'
-            parser = 'datetime.strptime(cols[0], "%Y%m%d %H:%M")'
-
+    def _generate_krx_auxiliary_data_classes(self, primary: str) -> str:
+        """Preserve the existing index and auxiliary subscription visibility."""
         # 지수는 **주 구독 주기와 무관하게 항상 일봉**이다. 분봉 지수는
         # 수집하지 않으므로 종전처럼 주기를 따라가면 분봉 전략에서
         # `/Data/index/krx/minute/kospi.csv` 라는 없는 파일을 가리켰다.
@@ -1252,35 +1292,7 @@ class KRXEquityDaily(PythonData):
         return data
 
 '''
-        return minute_series_classes + daily_series_class + '''
-class KRXEquity(PythonData):
-    """한국 주식 커스텀 데이터"""
-
-    def GetSource(self, config, date, isLive):
-        symbol = config.Symbol.Value.lower()
-        source = ''' + source + '''
-        return SubscriptionDataSource(source, SubscriptionTransportMedium.LocalFile, FileFormat.Csv)
-
-    def Reader(self, config, line, date, isLive):
-        if not line.strip():
-            return None
-
-        data = KRXEquity()
-        data.Symbol = config.Symbol
-
-        try:
-            cols = line.split(",")
-            data.Time = ''' + parser + '''
-            data.Value = float(cols[4])
-            data["Open"] = float(cols[1])
-            data["High"] = float(cols[2])
-            data["Low"] = float(cols[3])
-            data["Close"] = float(cols[4])
-            data["Volume"] = float(cols[5])
-        except Exception:
-            return None
-
-        return data
+        return minute_series_classes + daily_series_class + primary + '''
 
 
 class KRXIndex(PythonData):
@@ -1310,44 +1322,6 @@ class KRXIndex(PythonData):
         except Exception:
             return None
 
-        return data'''
-    
-    def _generate_us_data_class(self) -> str:
-        """US 커스텀 데이터 클래스"""
-        if self._is_daily_interval():
-            source = 'f"/Data/equity/usa/daily/{symbol}.csv"'
-            parser = 'datetime.strptime(cols[0], "%Y%m%d")'
-        else:
-            source = 'f"/Data/equity/usa/minute/{symbol}.csv"'
-            parser = 'datetime.strptime(cols[0], "%Y%m%d %H:%M")'
-        return '''
-class USEquity(PythonData):
-    """미국 주식 커스텀 데이터"""
-    
-    def GetSource(self, config, date, isLive):
-        symbol = config.Symbol.Value.lower()
-        source = ''' + source + '''
-        return SubscriptionDataSource(source, SubscriptionTransportMedium.LocalFile, FileFormat.Csv)
-    
-    def Reader(self, config, line, date, isLive):
-        if not line.strip():
-            return None
-        
-        data = USEquity()
-        data.Symbol = config.Symbol
-        
-        try:
-            cols = line.split(",")
-            data.Time = ''' + parser + '''
-            data.Value = float(cols[4])
-            data["Open"] = float(cols[1])
-            data["High"] = float(cols[2])
-            data["Low"] = float(cols[3])
-            data["Close"] = float(cols[4])
-            data["Volume"] = float(cols[5])
-        except Exception:
-            return None
-        
         return data'''
     
     def _tax_header(self) -> str:
@@ -1452,7 +1426,7 @@ class CustomFeeModel(FeeModel):
         capital: float,
     ) -> str:
         """Algorithm 클래스 생성"""
-        data_class = "USEquity" if self.config.market == "us" else "KRXEquity"
+        data_class = EQUITY_DATA_CLASSES["us" if self.config.market == "us" else "krx"][0]
         resolution = self._lean_resolution()
         symbols_literal = repr(symbols)
 

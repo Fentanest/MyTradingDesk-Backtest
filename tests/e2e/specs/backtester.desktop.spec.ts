@@ -146,4 +146,42 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     await expect(trades).toBeFocused();
     await expect(trades).toHaveClass(/ds-backtest-anchor-highlight/);
   });
+
+  for (const market of ["kr", "us"] as const) {
+    test(`공통 benchmark: ${market} 출처와 표시 범위`, async ({ page }, testInfo) => {
+      await mockCompletedResult(page, false);
+      await page.route("**/api/workspace/backtester/stocks", route => route.fulfill({
+        status: 200, contentType: "application/json", body: JSON.stringify({ status: "success", data: { entries: [] } }),
+      }));
+      await page.route("**/api/candles/provider-bad-rows/summary?*", route => route.fulfill({
+        status: 503, contentType: "application/json", body: JSON.stringify({ error: "fixture_provider_summary_unavailable" }),
+      }));
+      await page.route("**/api/backtest/lean-v3-zero-trades/result", route => route.fulfill({
+        status: 200, contentType: "application/json", body: JSON.stringify({ success: true, data: {
+          ...resultFixture, run_id: "lean-v3-zero-trades", trades: [], trades_count: 0,
+          assumptions: { market, session: market === "kr" ? "J" : "regular", symbols: [], slippage: 0 },
+          // This curve is known KOSPI for KR, but has no verified US source.
+          benchmark_curve: { "2026-08-31": 0, "2026-09-01": 10, "2026-09-02": 20 },
+        } }),
+      }));
+      await page.goto(`${gateway}/backtest/backtest`, { waitUntil: "domcontentloaded" });
+      await expect(page.getByTestId("backtest-result-header")).toBeVisible();
+      const chart = page.locator(".ds-backtest-equity-card");
+      await chart.scrollIntoViewIfNeeded();
+      if (market === "kr") {
+        await expect(chart.locator(".ds-backtest-chart-legend")).toContainText("KOSPI");
+        await expect(page.getByText("KOSPI 기준", { exact: true })).toHaveCount(1);
+        await expect(chart.locator(".recharts-surface").first()).toContainText("1.2억");
+      } else {
+        await expect(chart).not.toContainText("KOSPI");
+        await expect(page.getByText("비교 지수 미제공", { exact: true })).toHaveCount(1);
+        await expect(chart.locator(".recharts-surface").first()).toContainText("$");
+        await expect(chart.locator(".recharts-area")).toHaveCount(1);
+      }
+      await page.getByRole("button", { name: "확대", exact: true }).click();
+      await page.getByRole("button", { name: "전체 기간", exact: true }).click();
+      await chart.screenshot({ path: testInfo.outputPath(`benchmark-${market}-after.png`) });
+    });
+  }
+
 });

@@ -6,6 +6,7 @@ import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ApiError } from "./client";
 import { userMessage } from "./user-message";
+import { benchmarkSeriesForResult } from "./backtest-benchmark";
 import { formatKstYmd } from "../markets/shared/desk-format";
 
 // Exercise the actual page helpers without mounting Next's router.
@@ -13,7 +14,7 @@ const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.met
 const ast = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const names = new Set(["dateInput", "fixed", "buildBacktestChartData", "compareBacktestChartKeys", "parseBacktestDateKey", "buildSymbolCurveDataKey"]);
 const code = ast.statements.filter(node => ts.isFunctionDeclaration(node) ? names.has(node.name?.text ?? "") : ts.isVariableStatement(node) && node.declarationList.declarations.some(declaration => names.has(declaration.name.getText(ast)))).map(node => node.getText(ast)).join("\n");
-const helpers = new Function("formatKstYmd", ts.transpile(`${code}\nreturn { dateInput, fixed, buildBacktestChartData };`, { target: ts.ScriptTarget.ES2022 }))(formatKstYmd);
+const helpers = new Function("formatKstYmd", "benchmarkSeriesForResult", ts.transpile(`${code}\nreturn { dateInput, fixed, buildBacktestChartData };`, { target: ts.ScriptTarget.ES2022 }))(formatKstYmd, benchmarkSeriesForResult);
 
 test("QA-B result returns use stored capital and US has no invented benchmark", () => {
   const result = { initial_capital: 100000, assumptions: { market: "us" }, equity_curve: { "2026-10-01": 100500 }, benchmark_curve: { "2026-10-01": 10 } };
@@ -46,10 +47,10 @@ test("QA-B restoring 404 clears the job, transport loss retains it", async () =>
 });
 
 test("QA-B domestic trade price keeps the full won amount", () => {
-  const expression = source.match(/\{(resultIsUs \? formatCurrency\(trade.price\) : `[^`]+`)\}/)?.[1];
+  const expression = source.match(/\{(resultDisplay.currency === "USD" \? formatCurrency\(trade.price\) : `[^`]+`)\}/)?.[1];
   assert.ok(expression, "actual trade table expression");
-  const render = new Function("resultIsUs", "trade", "formatCurrency", `return (${expression});`);
-  assert.equal(render(false, { price: 100000000 }, () => { throw Error("must not compact a trade price"); }), "100,000,000원");
+  const render = new Function("resultDisplay", "trade", "formatCurrency", `return (${expression});`);
+  assert.equal(render({ currency: "KRW" }, { price: 100000000 }, () => { throw Error("must not compact a trade price"); }), "100,000,000원");
 });
 
 test("LIVE2 failed execution renders its error beside the desktop run button", async () => {
@@ -140,4 +141,19 @@ test("B03 a failed YAML replacement clears the previous strategy and blocks exec
   });
   await handleRun();
   assert.equal(runStarts, 0, "run handler also refuses the cleared input");
+});
+
+test("common benchmark selection preserves recorded KR curves and omits absent sources", () => {
+  const curve = { "2026-10-01": 10 };
+  const equity_curve = { "2026-10-01": 100500 };
+  for (const assumptions of [undefined, { market: "kr" as const }]) {
+    const result = { initial_capital: 100000, assumptions, equity_curve, benchmark_curve: curve };
+    const selected = benchmarkSeriesForResult(result as unknown as import("@/types/backtest").BacktestResult);
+    assert.equal(selected?.source, "index/krx/1d/kospi");
+    assert.equal(selected?.label, "KOSPI");
+    assert.equal(selected?.curve, curve);
+    assert.equal(helpers.buildBacktestChartData(result, 100000)[0].benchmark, 100000 * (1 + 10 / 100));
+  }
+  assert.equal(benchmarkSeriesForResult({ benchmark_curve: {} } as import("@/types/backtest").BacktestResult), null);
+  assert.equal(benchmarkSeriesForResult(null), null);
 });
