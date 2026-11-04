@@ -156,6 +156,19 @@ def test_badrow_nginx_exposes_metadata_only_and_migrates_before_collectors():
     assert 'public.Get("/:id/history", op.RequireOperator' in gateway
     assert 'api.Group("/system/ops/provider-bad-rows", op.RequireOperator)' in gateway
 
+def test_backtest_confirmed_end_date_nginx_is_exact_and_read_only():
+    nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    route = "location = /api/backtest/confirmed-end-date {"
+    block = nginx.split(route, 1)[1].split("\n        }", 1)[0]
+    assert "limit_except GET { deny all; }" in block
+    assert "proxy_pass $up_api$request_uri;" in block
+    assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
+    frontend = source("backtester/frontend/src/app/backtest/page.tsx")
+    assert "`/api/backtest/confirmed-end-date?${new URLSearchParams" in frontend
+    gateway = source("api-gateway-go/handlers/backtest.go")
+    assert 'g.Get("/confirmed-end-date"' in gateway
+
+
 def test_symbol_master_nginx_allows_only_exact_collection_posts():
     nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
     collect = "location ~ ^/api/(symbols|us-symbols)/collect$"
