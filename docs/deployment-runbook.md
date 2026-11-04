@@ -75,6 +75,20 @@ reader revision이 불변이면 쓰기 없는 검증으로 확인한다. revisio
 **W-N18S(2026-09-21, 브랜치 w-n18s 32864e35+) 배포 시 추가 게이트** — 국내 세션 계약 정본에 시행일 selector(2026-09-14 KRX 애프터마켓 16:00~20:00)가 들어가며 `candle-slot-contract.json`의 참조 SHA가 바뀐다. 따라서 그 리비전을 배포할 때는 reader revision 변경과 같게 취급해 **운영 cutover artifact를 새 계약으로 재생성·재검증**(위 명령을 배포 리비전의 스크립트·계약으로 실행, 기존 C 유지 재결속)한 뒤 NXT ready를 확인한다. 기존 artifact와의 호환은 브랜치 검수(Astra, 읽기 전용)에서 확인하지 않았으므로 배포 담당의 실측이 필요하다. 모바일 세션 라벨은 W-N15 소유로 별도 배포 단위.
 쓰기 성공 뒤 양 readiness를 새로 수집해 NXT ready·reader revision·C를 확인하고 쓰기 없는 명령을 다시 실행한다. `written=true/false`, 종료 코드, 확인한 실제 C를 기록한다. C 전진은 별도 데이터 승격 판단이며 reader 재배포만으로 승인되지 않는다.
 
+### P3 운영 이후 출고 게이트 (2026-11-04)
+
+외부 달력 import(CALIMP P3)가 운영 중이면 위의 C1 binding 재결속(`nxt-calendar-cutover.py --write`)과 W-N18S 재생성 절차는 **P3 이전 또는 P3 원복 시에만** 적용한다. P3 운영 이후 출고는 재결속 대상이 아니며, 이 도구는 P3 import current generation을 검증하는 경로가 아니다(BT-REL-FIX4 r1 실측: 읽기 검증 실패). reader 응답을 가공하거나 가짜 generation/revision을 넣고 `--write`하지 않는다. 대신 아래를 모두 확인한다.
+
+- import `state.json`의 `last_attempt.ok=true`·`error=null`이고, 시각이 새 core 기동 이후의 attempt다.
+- `state.current.bundle`·generation이 공개 manifest의 것과 같다.
+- Rust·Go의 `calendar_reader`가 healthy이고 두 reader가 같은 revision이다.
+- 실제 날짜 GET에서 NXT가 `confirmed_open`·`date_admissible=true`(proof kind `market-calendar-import-v1`)다.
+- core `/health/ready`가 ready다. 기동 복구는 시간이 걸리므로 starting/unhealthy만으로 반복 재시작하지 않는다.
+
+nxt-archiver는 P3에서 C1 scheduler를 호출하지 않으므로 core revision 변경만으로 동반 출고할 필요가 없다(BT-REL-FIX4 r2 근거). 정본 `deploy-compose.sh --verify`가 이 이미지 불일치로 멈추면 실제 결과를 기록하고 부분 대체 검증 범위를 명시한다.
+
+비차단 판정: P0 기동 복구 시험(226행 부근)은 외부 manifest 네트워크 조회 시간에 따라 5초 폴링 경계에 걸려 실패할 수 있다(r1 약 5.38초 사례, r2 재실행 통과). 제품 결함·출고 차단으로 보지 않으며 기대값·대기시간을 고쳐 통과시키지 않는다.
+
 ## BT 출고 창·기동 복구·정비 확인 (2026-10-25 Codx)
 
 현재 Compose는 7서비스/7이미지다. LS feed·Redis·체결통보 전환 명령은 삭제된 WTS 구성으로 현재 출고에 적용하지 않는다. 국장 캔들=한투·미장=LS이며 미장 자동 수집의 KST 04:00~09:00 제한은 폐기됐다. 정기 갱신 기본 ET 16:00은 KST 05:00(EDT)/06:00(EST)이고 이후 약 9시간 LS 점유 예상이며 초기 전체 시드는 약 15일이다. 고정 시각으로 출고 창을 추정하지 말고 실제 정기 갱신·시드·딥닝·기간 완성 상태와 최근 진행을 확인한다. 백필은 레그 경계에서 정기 갱신에 양보한다.
@@ -273,6 +287,18 @@ snapshot with the prior reader, including historical windows and W/M/Y, before
 resuming the prior producer. If that coherent backup is absent, retain the new
 reader and fix the candidate; do not synthesize a legacy binding. No OHLCV
 rewrite belongs to this migration.
+
+### P3 operating-state release gate (2026-11-04)
+
+After P3 is in production, releases are **not** subject to C1 re-binding
+(`nxt-calendar-cutover.py --write`); that procedure applies only before P3 or
+after a P3 rollback. See 「P3 운영 이후 출고 게이트」 under 「NXT 달력 게이트」:
+import `last_attempt.ok=true`, current generation equals the public manifest,
+calendar_reader healthy on identical Rust/Go revision, NXT `date_admissible`,
+core ready. nxt-archiver no longer runs the C1 scheduler, so a core revision
+change alone does not require releasing it with the core. The P0 startup-recovery
+test may straddle its 5-second polling bound depending on the external manifest
+fetch time (non-blocking).
 
 ### Frozen slot-contract rebinding
 
