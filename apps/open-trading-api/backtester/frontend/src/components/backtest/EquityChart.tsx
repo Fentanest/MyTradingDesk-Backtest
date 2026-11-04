@@ -368,11 +368,6 @@ export function EquityChart({
     });
   }, [tradeMarkers]);
 
-  const xInterval = useMemo(
-    () => Math.max(0, Math.floor(chartData.length / 8) - 1),
-    [chartData.length],
-  );
-
   /** Drawdown Y-axis domain (always negative) */
   const drawdownDomain = useMemo(() => {
     const minDD = Math.min(...chartData.map((d) => d.drawdown));
@@ -473,7 +468,8 @@ export function EquityChart({
               dataKey="date"
               tick={{ fontSize: 10 }}
               tickFormatter={formatXAxisLabel}
-              interval={xInterval}
+              interval="preserveStartEnd"
+              minTickGap={12}
               padding={{ left: 18, right: 24 }}
             />
             <YAxis
@@ -610,8 +606,9 @@ export function EquityChart({
                   dataKey="date"
                   tick={{ fontSize: 9 }}
                   tickFormatter={formatXAxisLabel}
-                  interval={xInterval}
-              padding={{ left: 18, right: 24 }}
+                  interval="preserveStartEnd"
+                  minTickGap={12}
+                  padding={{ left: 18, right: 24 }}
                 />
                 <YAxis
                   tick={{ fontSize: 9 }}

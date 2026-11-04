@@ -351,7 +351,7 @@ export function ProviderBadRowsPanel() {
         <span className="ds-muted"><small>{list.page}/{pages}쪽 · 미처리는 백테스트에 경고로 표시되며 예외 처리 후에도 봉을 만들지 않습니다</small></span>
       </div>
       {list.total === 0 && <p>조건에 맞는 오류 행이 없습니다.</p>}
-      {list.total > 0 && <table className="ds-table" style={{ width: "100%" }}>
+      {list.total > 0 && <div style={{ overflowX: "auto" }}><table className="ds-table" style={{ width: "100%" }}>
         <thead><tr><th style={{ width: 40 }}>선택</th><th>종목</th><th>날짜</th><th>문제</th><th>상태</th><th style={{ width: 70 }}>상세</th></tr></thead>
         <tbody>{list.items.map(item => {
           const disabled = !item.date || (first !== undefined && !selected[item.id] && !sameGroup(first, item)) || (!selected[item.id] && picked.length >= 20);
@@ -366,7 +366,7 @@ export function ProviderBadRowsPanel() {
             <td><button className="ds-btn ds-btn--sm" aria-expanded={openId === item.id} onClick={() => setOpenId(openId === item.id ? null : item.id)}>{openId === item.id ? "닫기" : "열기"}</button></td>
           </tr>;
         })}</tbody>
-      </table>}
+      </table></div>}
       <div style={{ ...row, marginTop: 12 }}>
         <button className="ds-btn" disabled={loading || list.page <= 1} onClick={() => setFilters({ ...filters, page: list.page - 1 })}>이전</button>
         <button className="ds-btn" disabled={loading || list.page >= pages} onClick={() => setFilters({ ...filters, page: list.page + 1 })}>다음</button>
