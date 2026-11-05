@@ -3393,12 +3393,12 @@
    "id": "R270",
    "form": "request",
    "path": "request",
-   "reason": "한국거래소, 넥스트레이드 또는 통합을 선택해 주세요.",
+   "reason": "지원하는 거래소를 선택해 주세요.",
    "request": {
     "venue": "tokyo"
    },
    "error_code": null,
-   "message": "한국거래소, 넥스트레이드 또는 통합을 선택해 주세요.",
+   "message": "지원하는 거래소를 선택해 주세요.",
    "sites": [
     "lean:backtester/lean_backend/schemas.py:113:BacktestRunRequest.validate_venue"
    ]

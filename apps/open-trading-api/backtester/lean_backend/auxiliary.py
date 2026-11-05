@@ -36,19 +36,19 @@ async def visible_rows(store, rows, target, timeframe, base_timeframe, start, en
 
 
 async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *, equity_market="krx", equity_reader=None):
-    from kis_backtest.codegen.generator import LeanCodeGenerator
+    from kis_backtest.codegen.generator import LeanCodeGenerator, is_equity_series_target
     for target, timeframe in sorted(set(refs)):
         timeframe = base_timeframe if timeframe == 'context' else timeframe
         if (target, timeframe) == ('self', base_timeframe):
             continue
         key = LeanCodeGenerator._series_key(target, timeframe)
         market = INDEX_MARKETS.get(target)
-        if not market and target != 'self' and not (len(target) == 6 and target.isascii() and target.isdigit()):
+        if not market and target != 'self' and not is_equity_series_target(target, equity_market):
             raise ValueError(f'SERIES_TARGET_UNSUPPORTED: series_target={target}')
         for symbol in symbols:
             source = symbol if target == 'self' else target
             reader = store.fetch_index if market else store.fetch_equity
-            source_market = market or (equity_market if target == 'self' else 'krx')
+            source_market = market or equity_market
             if not market and equity_reader is not None and timeframe.endswith('m'):
                 rows = await equity_reader(source, start, end, timeframe, source_market)
             else:

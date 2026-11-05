@@ -108,8 +108,8 @@ class BacktestRunRequest(BaseModel):
     @classmethod
     def validate_venue(cls, value: str) -> str:
         venue = value.strip().lower() or "krx"
-        if venue not in {"krx", "nxt", "unified"}:
-            raise ValueError("한국거래소, 넥스트레이드 또는 통합을 선택해 주세요.")
+        if venue not in {"krx", "nxt", "unified", "us"}:
+            raise ValueError("지원하는 거래소를 선택해 주세요.")
         return venue
 
     @field_validator("start_date", "end_date")
@@ -123,6 +123,10 @@ class BacktestRunRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_request(self) -> "BacktestRunRequest":
+        # Older US clients omit venue (default krx) or replay that stored token.
+        # Keep it as an input alias; jobs and results use the executed US axis.
+        if self.market == "us" and self.venue == "krx":
+            self.venue = "us"
         if not self.strategy_id.strip() and not self.yaml_content.strip():
             raise ValueError("전략을 선택하거나 전략 파일을 올려 주세요.")
         if date.fromisoformat(self.end_date) < date.fromisoformat(self.start_date):
