@@ -1,4 +1,4 @@
-//! U30 domestic W/M/Y reset. A synced intent precedes verified copies; canonical
+//! U30 market-common W/M/Y reset. A synced intent precedes verified copies; canonical
 //! absence after the copied stage commits deletion. Startup settles it before
 //! ordinary WAL replay. Settled receipts never touch subsequently collected rows.
 //! Operator HTTP/authorization and bundle disposal belong to U28-E.
@@ -73,21 +73,22 @@ fn hash(path: &Path) -> Result<Option<String>> {
 pub(crate) fn validate_coordinate(c: &str) -> Result<()> {
     let parts: Vec<_> = c.split('/').collect();
     let (venue, period, file) = match parts.as_slice() {
-        ["candle-store", venue @ ("krx" | "nxt" | "unified"), period, file] => {
+        ["candle-store", venue @ ("krx" | "nxt" | "unified" | "us"), period, file] => {
             (*venue, *period, *file)
         }
         ["candle-store", "index", "krx", period, file] => ("index/krx", *period, *file),
-        _ => anyhow::bail!("reset outside domestic W/M/Y: {c}"),
+        _ => anyhow::bail!("reset outside supported W/M/Y: {c}"),
     };
     let symbol = file.strip_suffix(".csv").unwrap_or_default();
     anyhow::ensure!(
         !venue.is_empty()
             && matches!(period, "W" | "M" | "Y")
             && !symbol.is_empty()
+            && (venue != "us" || crate::us_candle_store::normalize_symbol(symbol).as_deref() == Some(symbol))
             && symbol
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-        "reset outside domestic W/M/Y: {c}"
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || venue == "us" && b == b'.'),
+        "reset outside supported W/M/Y: {c}"
     );
     Ok(())
 }
@@ -429,8 +430,9 @@ fn settle(
                 crate::series_ledger_store::writer::reset_period_coordinate(root, &r.coordinate, p)?
             }
         }
-        if r.retirement && r.coordinate.starts_with("candle-store/us/") {
-            crate::us_candle_store::retire_coordinate(root, &r.coordinate)?;
+        if r.coordinate.starts_with("candle-store/us/") {
+            if r.retirement { crate::us_candle_store::retire_coordinate(root, &r.coordinate)?; }
+            else { crate::us_candle_store::reset_coordinate(root, &r.coordinate)?; }
         } else {
             reset_checkpoints(root, &r.coordinate, r.retirement)?;
         }

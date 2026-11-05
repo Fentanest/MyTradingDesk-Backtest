@@ -1486,7 +1486,7 @@ impl CandleIngestionService {
             RequestState::Queued
         };
         request.updated_at = Utc::now().to_rfc3339();
-        let completed_key = if complete && request.source.starts_with("kis:")
+        let completed_key = if complete && (request.source.starts_with("kis:") || request.key.asset == "equity_us" && request.source.starts_with("ls:"))
             && (!staged_krx_period(&request.key) || request.state == RequestState::Completed) {
             Some(request.key.clone())
         } else { None };
@@ -1499,7 +1499,7 @@ impl CandleIngestionService {
         if let Some(key) = completed_key {
             let path = if key.asset == "equity_kr" {
                 Path::new(&self.data_root).join("candle-store").join(&key.market).join(&key.timeframe).join(format!("{}.csv", key.symbol))
-            } else if key.asset == "index_kr" { store_path(&self.data_root, &key, "")? } else { return Ok(state) };
+            } else if key.asset == "equity_us" { Path::new(&self.data_root).join("candle-store/us").join(&key.timeframe).join(format!("{}.csv",key.symbol)) } else if key.asset == "index_kr" { store_path(&self.data_root, &key, "")? } else { return Ok(state) };
             let coordinate = crate::candle_wal::coordinate(&self.data_root, &path)?;
             crate::candle_store::period_reset::finish_receiving(&self.data_root, &coordinate)?;
             if staged_krx_period(&key) {
@@ -2732,16 +2732,16 @@ pub struct RegistrationBody {
 }
 
 impl RegistrationBody {
-    fn validate_required_range(&self, key: &IngestionKey, root: &str, now: chrono::DateTime<Utc>) -> Result<()> {
+    fn validate_required_range(&self, key: &IngestionKey, root: &str, now: chrono::DateTime<Utc>) -> Result<Option<i64>> {
         let (start, end) = match (self.required_start_ts, self.required_end_ts) {
-            (None, None) => return Ok(()), // Preserve legacy unbounded registration.
+            (None, None) => return Ok(None), // Preserve legacy unbounded registration.
             (Some(start), Some(end)) if start > 0 && start <= end => (start, end),
             _ => return Err(anyhow!("registration requires a valid start/end pair")),
         };
         anyhow::ensure!(
-            matches!(key.asset.as_str(), "equity_kr" | "index_kr")
+            matches!(key.asset.as_str(), "equity_kr" | "index_kr" | "equity_us")
                 && matches!(key.timeframe.as_str(), "W" | "M" | "Y"),
-            "bounded registration requires domestic W/M/Y"
+            "bounded registration requires supported W/M/Y"
         );
         let timeframe = crate::candle_expectations::Timeframe::parse(&key.timeframe)?;
         for ts in [start, end] {
@@ -2753,6 +2753,16 @@ impl RegistrationBody {
             );
         }
         let target = chrono::DateTime::from_timestamp(end, 0).unwrap().date_naive();
+        if key.asset == "equity_us" {
+            let target_end = crate::candle_ingestion_fetch::index_next_bucket(&key.timeframe,target).pred_opt().context("period end")?;
+            let engine=crate::candle_expectations::ExpectationEngine::load(Path::new(root),0)?;
+            let outcome=engine.expected_periods("regular","regular",&key.timeframe,
+                crate::candle_expectations::DateRange { start:target,end:target_end,as_of:now })?;
+            if let crate::candle_expectations::PeriodOutcome::Available { periods, .. }=outcome {
+                if let Some(p)=periods.iter().find(|p|p.state==crate::candle_expectations::PeriodState::Closed) {return Ok(Some(p.physical_ts));}
+            }
+            anyhow::bail!("registration target is not a calendar-verified closed period");
+        }
         let session = match key.market.as_str() {
             "krx" => "J",
             "nxt" => "NX",
@@ -2765,7 +2775,7 @@ impl RegistrationBody {
                 Some(crate::candle_due::Decision::Due { period, .. }) if period.physical_ts == end),
             "registration target is not a calendar-verified closed period"
         );
-        Ok(())
+        Ok(self.required_end_ts)
     }
 }
 
@@ -2809,9 +2819,9 @@ pub async fn registration_handler(
         ));
     }
     body.validate_required_range(&key, &state.data_root, Utc::now())
-        .and_then(|()| state
+        .and_then(|end| state
         .candle_ingestion
-        .register_required(key, "user_registration", body.required_start_ts, body.required_end_ts))
+        .register_required(key, "user_registration", body.required_start_ts, end))
         .and_then(|(request_id, duplicate)| {
             if !duplicate {
                 state.candle_ingestion.start(&ControlScope {
@@ -5102,6 +5112,29 @@ mod tests {
             body.required_start_ts = None;
             body.validate_required_range(&key, "/nonexistent-datepin-calendar", now).unwrap();
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reimport_us_registration_pins_closed_provider_period_labels() {
+        let (root, service)=service("us-datepin");let root_str=root.to_str().unwrap();
+        let _owner=crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root,&[],&["AAPL"]);
+        crate::candle_due::fixtures::write_ledgers(root_str,&[]);
+        let now=chrono::DateTime::parse_from_rfc3339("2026-10-14T03:00:00Z").unwrap().with_timezone(&Utc);
+        let key=IngestionKey {asset:"equity_us".into(),market:"us".into(),symbol:"AAPL".into(),timeframe:"W".into()};
+        let mut body=RegistrationBody{asset:key.asset.clone(),market:key.market.clone(),symbol:key.symbol.clone(),timeframe:"W".into(),
+            required_start_ts:Some(integrity_date_timestamp("20250106").unwrap()),required_end_ts:Some(integrity_date_timestamp("20261005").unwrap())};
+        let end=body.validate_required_range(&key,root_str,now).unwrap();
+        assert_eq!(end,Some(integrity_date_timestamp("20261009").unwrap()),"US physical label is last trading date");
+        let (id,_)=service.register_required(key.clone(),"user_registration",body.required_start_ts,end).unwrap();
+        let reopened=CandleIngestionService::open(root_str).unwrap();
+        let request=reopened.snapshot().into_iter().find(|r|r.request_id==id).unwrap();
+        assert_eq!(request.required_end_ts,end);
+        assert_eq!(crate::candle_ingestion_fetch::equity_request_dates(&request,crate::candle_ingestion_fetch::MarketClock::NewYork),("20250106".into(),"20261009".into()));
+        body.required_end_ts=Some(integrity_date_timestamp("20261012").unwrap());
+        assert!(body.validate_required_range(&key,root_str,now).is_err(),"forming period stays blocked");
+        assert!(body.validate_required_range(&key,"/missing-us-calendar",now).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

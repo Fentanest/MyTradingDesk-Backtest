@@ -570,12 +570,15 @@ pub(super) async fn run<E: Executor>(
 }
 
 pub(super) fn retire_journals(root: &str, st: &UsUpdateState, symbol: &str) -> Result<()> {
+    retire_coordinate_journals(root, st, symbol, None)
+}
+pub(super) fn retire_coordinate_journals(root: &str, st: &UsUpdateState, symbol: &str, period: Option<&str>) -> Result<()> {
     let directory = dir(root,&st.campaign_id,st.period_only);
     let entries = match std::fs::read_dir(&directory) { Ok(e)=>e,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),Err(e)=>return Err(e.into()) };
     for entry in entries {
         let p=entry?.path(); if p.extension().is_none_or(|e| e!="json") {continue;}
         let record:Record=serde_json::from_slice(&std::fs::read(&p)?)?;
-        if record.item.leg.symbol.symbol==symbol { std::fs::remove_file(&p)?; crate::backfill_util::sync_parent(&p)?; }
+        if record.item.leg.symbol.symbol==symbol && period.is_none_or(|p|record.item.leg.period==p) { std::fs::remove_file(&p)?; crate::backfill_util::sync_parent(&p)?; }
     }
     Ok(())
 }

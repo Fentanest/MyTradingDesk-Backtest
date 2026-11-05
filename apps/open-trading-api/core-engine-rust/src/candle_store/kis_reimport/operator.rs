@@ -101,7 +101,10 @@ pub(super) fn closed(c: &Coordinate, now: chrono::DateTime<chrono::Utc>) -> Resu
         "unsupported coordinate"
     );
     let target = NaiveDate::parse_from_str(&c.target, "%Y%m%d")?;
-    let today = now.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
+    let today = if c.is_us() {
+        let settled=crate::us_candle_store::full_session_settled_date(now.timestamp());
+        NaiveDate::parse_from_str(&settled,"%Y-%m-%d")?.succ_opt().context("date overflow")?
+    } else { now.with_timezone(&chrono_tz::Asia::Seoul).date_naive() };
     ensure!(
         index_next_bucket(&c.period, index_bucket_start(&c.period, target)) <= today,
         "target bucket is not closed"
@@ -266,6 +269,11 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
         }
         return Ok(());
     }
+    if c.is_us() {
+        crate::us_candle_store::reset_coordinate(root,&c.path())?;
+        crate::candle_ingestion::reset_period_requests(root,&c.path())?;
+        s.result="settled".into();return write(path,&s);
+    }
     let mut p = parallel_update::load(root)?;
     let now = chrono::Utc::now().to_rfc3339();
     let mut changed = false;
@@ -353,10 +361,10 @@ pub(super) fn settle(root: &str, path: &Path, c: &Coordinate, status: &str) -> R
 pub(super) async fn apply(parent: &Path, root: &Path, id: &str, hash: &str) -> Result<Value> {
     let lock = crate::backfill_util::file_lock(&parent.join(id).join("operator-lock"));
     let _guard = lock.try_lock().context("reimport operation busy")?;
-    apply_locked(parent, root, id, hash).await
+    apply_locked(parent, root, id, hash, None).await
 }
 
-async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Result<Value> {
+async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str, service: Option<&crate::candle_ingestion::CandleIngestionService>) -> Result<Value> {
     ensure!(valid_id(id) && digest(hash), "invalid run ID/hash");
     let root = root.canonicalize()?;
     let root_str = root.to_str().context("root encoding")?;
@@ -429,6 +437,9 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str) -> Resul
                     applied?;
                 }
                 let status = reconcile(&root, &run, &m, i, hash)?;
+                if status=="applied" && c.coordinate.is_us() {
+                    if let Some(service)=service {service.retire_period_requests(&c.coordinate.path())?;}
+                }
                 settle(root_str, &settlement, &c.coordinate, &status)?;
                 results.push(json!({"coordinate":c.coordinate,"status":status}));
             }
@@ -586,6 +597,7 @@ pub(super) fn start_apply(
     root: PathBuf,
     id: String,
     hash: String,
+    service: Option<Arc<crate::candle_ingestion::CandleIngestionService>>,
 ) -> Result<tokio::task::JoinHandle<()>> {
     ensure!(valid_id(&id) && digest(&hash), "invalid run ID/hash");
     manifest(&parent.join(&id), &root, &hash)?;
@@ -599,7 +611,7 @@ pub(super) fn start_apply(
     let runtime = tokio::runtime::Handle::current();
     Ok(tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        let result = runtime.block_on(apply_locked(&parent, &root, &id, &hash));
+        let result = runtime.block_on(apply_locked(&parent, &root, &id, &hash, service.as_deref()));
         let outcome = match result {
             Ok(value) => json!({"application":"complete","outcome":value}),
             Err(error) => json!({"application":if error.to_string()=="operator_stop_requested" {"stopped"} else {"failed"},"error":error.to_string()}),
@@ -931,7 +943,7 @@ pub(crate) async fn post_handler(
             );
             let id = intent.run_id.clone();
             tokio::task::spawn_blocking(move || {
-                start_apply(parent, root, intent.run_id, intent.artifact_sha256)
+                start_apply(parent, root, intent.run_id, intent.artifact_sha256, Some(state.candle_ingestion.clone()))
             })
             .await??;
             return Ok(json!({"run_id":id,"application":"accepted"}));

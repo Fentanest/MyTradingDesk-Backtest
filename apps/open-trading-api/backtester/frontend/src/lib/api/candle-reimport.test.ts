@@ -26,3 +26,15 @@ test("collector control includes its challenged fixed scope", async () => {
   try { await collectorAction("drain","synthetic"); assert.deepEqual(bodies[0].scope,{request_id:"collectors"}); assert.deepEqual(bodies[1].scope,bodies[0].scope); }
   finally {globalThis.fetch=original;}
 });
+
+test("US coordinates share challenge binding and accept LS daily/minute and period inputs", async () => {
+  const us={...c,venue:"us",code:"BRK.B"};
+  for (const period of ["D","1m"]) {
+    const coordinate={...us,period};validateCoordinates([coordinate]);
+    const {intent,binding}=await maintenanceBinding("reimport","inspect","","",[coordinate],"us-key");
+    assert.deepEqual(intent.coordinates,[coordinate]);
+    assert.equal(binding.scope.request_id,`reimport1:${createHash("sha256").update(JSON.stringify(intent)).digest("hex")}`);
+  }
+  validateCoordinates([{...us,period:"W",start:"20250106",target:"20250127"}]);
+  for (const change of [{code:"../AAPL"},{venue:"krx"},{period:"60m"}]) assert.throws(()=>validateCoordinates([{...us,...change}]));
+});

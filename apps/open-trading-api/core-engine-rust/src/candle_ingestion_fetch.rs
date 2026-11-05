@@ -595,7 +595,7 @@ fn request_range_date(
         timestamp=timestamp.checked_add(60)?; // LS query date is the original end label.
     }
     let instant = chrono::DateTime::from_timestamp(timestamp, 0)?;
-    if request.request_source == "integrity_recollection" || (request.request_source=="provider_bad_row_refetch" && !request.key.timeframe.ends_with('m')) {
+    if request.request_source == "integrity_recollection" || (matches!(request.request_source.as_str(),"provider_bad_row_refetch"|"user_registration") && !request.key.timeframe.ends_with('m')) {
         return Some(instant.format("%Y%m%d").to_string());
     }
     Some(match clock {

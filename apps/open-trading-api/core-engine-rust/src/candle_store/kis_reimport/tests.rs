@@ -1411,6 +1411,7 @@ async fn p5f3_f1_e4_cancelled_wait_resumes_in_detached_server_task() {
             f.canonical.clone(),
             spec.run_id.clone(),
             hash.clone(),
+            None,
         )
         .unwrap(),
     );
@@ -1741,4 +1742,91 @@ async fn btfeat_stop_preserves_budget_and_same_run_resumes() {
     assert!(resumed.calls>=first.calls);
     assert_eq!(snapshot(&f.canonical),before);
     server.abort();
+}
+
+/// The production engine against a loopback LS coordinator, never broker egress.
+#[tokio::test]
+async fn reimport_us_ls_plan_stop_resume_apply_preserves_gaps_and_minute_labels() {
+    for period in ["D","1m"] {
+        let f=Fixture::new();
+        let _owner=crate::series_ledger_store::test_owner(&f.canonical);
+        let root=f.canonical.to_str().unwrap();
+        for name in ["_update.json","_progress.json"] { std::fs::remove_file(f.canonical.join("candle-store").join(name)).unwrap(); }
+        crate::collection_targets::test_admit(&f.canonical,&["005930"],&["AAPL"]);
+        crate::candle_due::fixtures::write_ledgers(root,&["005930"]);
+        // This helper's partial listing rows are for calendar-only fixtures.
+        // Let the real WAL writer publish its complete series ledger below.
+        std::fs::remove_file(f.canonical.join("candle-ingestion/series-date-ledger.json")).unwrap();
+        crate::provider_bad_rows::tests::initialize(root);
+        let catalog=f.canonical.join("shared/catalog/us/symbols.json");
+        std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        std::fs::write(&catalog,r#"[{"symbol":"AAPL","exchcd":"82","exchange":"NAS","source":["master"],"active":true}]"#).unwrap();
+        let mut spec=spec(period,"20261027","20261030");
+        spec.coordinates[0].venue="us".into();spec.coordinates[0].code="AAPL".into();
+        spec.badrow_policy=Some(crate::provider_bad_rows::policy::current(root).unwrap());
+        let old=if period=="D" {vec![row("20261028"),row("20261030")]} else {
+            let mut r=row("20261030");r.candle.ts=crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20261030","093000");vec![r]
+        };
+        f.original(&spec.coordinates[0],&old);
+        require_daily(&spec.coordinates).unwrap();require_targets(&f.canonical,&spec.coordinates).unwrap();
+        let original=std::fs::read(f.canonical.join(spec.coordinates[0].path())).unwrap();
+        let calls=Arc::new(AtomicUsize::new(0));let seen=calls.clone();
+        let manifest=f.staging.join("fixed-run/manifest.json");let run=f.staging.join("fixed-run");
+        let app=axum::Router::new().route("/v2/execute",axum::routing::post(move |axum::Json(input):axum::Json<Value>| {
+            let (seen,manifest,run)=(seen.clone(),manifest.clone(),run.clone());
+            async move {
+                let n=seen.fetch_add(1,Ordering::SeqCst)+1;
+                let m:Manifest=serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
+                assert_eq!(m.calls,n as u64,"reservation precedes LS delivery");
+                assert_eq!(input["max_physical_attempts"],1);
+                let tr=if period=="1m" {"g3203"} else {"g3204"};
+                assert_eq!(input["tr"],tr);
+                let body=&input["body"][format!("{tr}InBlock")];
+                assert_eq!(body["symbol"],"AAPL");assert_eq!(body["exchcd"],"82");
+                let row=|date:&str, high:f64|json!({"date":date,"loctime":"093100","open":100.,"high":high,"low":90.,"close":105.,"volume":10.,"exevol":10.});
+                if period=="D" && n==3 {
+                    return axum::Json(json!({"status":200,"headers":{"tr_cont":"N"},"payload":{"rsp_cd":"IGW40011"},
+                        "sent_at":"2026-11-02T12:00:00Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}));
+                }
+                let (rows,next,header)=if period=="D" && n==1 {
+                    operator::request_stop(&run).unwrap();
+                    (vec![row("20261030",110.),row("20261029",80.)],"20261029","Y")
+                } else if period=="D" {
+                    assert_eq!(body["cts_date"],"20261029");
+                    (vec![row("20261028",110.)],"20261028","Y")
+                } else {(vec![row("20261030",110.)],"00000000","N")};
+                axum::Json(json!({"status":200,"headers":{"tr_cont":header,"tr_cont_key":"fixture-next"},
+                    "payload":{"rsp_cd":"00000",format!("{tr}OutBlock"):{"cts_date":next,"cts_info":"0","cts_time":"093100"},format!("{tr}OutBlock1"):rows},
+                    "sent_at":"2026-11-02T12:00:00Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
+            }
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let ls=crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{address}"));
+        if period=="D" {
+            let error=collect_sources(&f.staging,&f.canonical,"http://127.0.0.1:1",&spec,Some(&ls)).await.unwrap_err();
+            assert_eq!(error.to_string(),"operator_stop_requested");
+            let saved:Manifest=serde_json::from_slice(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap()).unwrap();
+            assert_eq!(saved.calls,1);assert_eq!(saved.candidates[0].pages.len(),1);
+            assert_eq!(std::fs::read(f.canonical.join(spec.coordinates[0].path())).unwrap(),original);
+            operator::clear_stop(&f.staging.join("fixed-run")).unwrap();
+        }
+        let m=collect_sources(&f.staging,&f.canonical,"http://127.0.0.1:1",&spec,Some(&ls)).await.unwrap();
+        let c=&m.candidates[0];assert!(c.comparison.eligible,"{:?} {:?}",c.comparison.reasons,c.failure_detail);
+        assert_eq!(c.provider_bad_rows.len(),if period=="D" {1}else{0});
+        assert_eq!(calls.load(Ordering::SeqCst),if period=="D" {3}else{1});
+        let rows=parse_csv(&read_fixed(&f.staging.join("fixed-run"),c.candidate_ref.as_ref().unwrap(),c.candidate_sha256.as_ref().unwrap()).unwrap()).unwrap();
+        assert_eq!(rows.len(),old.len());assert!(rows.iter().all(|r|r.source=="ls" && r.price_basis==spec.coordinates[0].basis()));
+        if period=="1m" {assert_eq!(rows[0].candle.ts,old[0].candle.ts,"LS end-label becomes interval start exactly once");}
+        let hash=sha(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap());
+        let result=operator::apply(&f.staging,&f.canonical,&spec.run_id,&hash).await.unwrap();
+        assert_eq!(result["results"][0]["status"],"applied");
+        let receipt:ApplyReceipt=serde_json::from_slice(&std::fs::read(f.staging.join("fixed-run/applications/0/receipt.json")).unwrap()).unwrap();
+        assert_eq!(receipt.backup_sha256.as_deref(),Some(sha(&original).as_str()));
+        assert_eq!(std::fs::read(f.staging.join("fixed-run/applications/0/canonical.csv")).unwrap(),original);
+        assert_eq!(operator::reconcile(&f.canonical,&f.staging.join("fixed-run"),&m,0,&hash).unwrap(),"applied");
+        if period=="D" {let gaps=crate::provider_bad_rows::ingestion::gaps(root,"us","us","AAPL",period,None).unwrap();assert_eq!(gaps.unhandled,1);}
+        println!("US {period}: calls={} backup={} WAL={:?}; stop/resume and reconciliation verified",m.calls,receipt.backup_sha256.as_deref().unwrap(),receipt.wal_tx);
+        server.abort();
+    }
 }

@@ -8864,6 +8864,59 @@ fn scrub_retired_update(root: &str, st: &mut UsUpdateState) -> Result<()> {
     }
     Ok(())
 }
+/// Reimport invalidates one physical period, preserving other symbols/periods.
+/// The caller holds maintenance admission and a durable reset receipt/backup.
+pub(crate) fn reset_coordinate(root: &str, coordinate: &str) -> Result<()> {
+    crate::candle_trash::validate_coordinate(coordinate)?;
+    anyhow::ensure!(coordinate.starts_with("candle-store/us/"),"US reset coordinate required");
+    let parts:Vec<_>=coordinate.split('/').collect();
+    let (symbol,period)=(parts[3].trim_end_matches(".csv"),parts[2]);
+    let keep=|key:&str| {
+        let p:Vec<_>=key.split(':').collect();
+        !matches!(p.as_slice(),["us",s,t] | ["us","regular",s,t,_] | [s,t] if *s==symbol && *t==period)
+    };
+    if progress_path(root).try_exists()? { let _:UsProgress=serde_json::from_slice(&std::fs::read(progress_path(root))?)?; }
+    if completion_snapshot_path(root).try_exists()? {read_completion_snapshot(&completion_snapshot_path(root))?;}
+    if completion_journal_path(root).try_exists()? {replay_completion_journal(&completion_journal_path(root),&mut CompletionSnapshot::default())?;}
+    let mut progress=load_progress(root);
+    progress.completed.retain(|k|keep(k));progress.completions.retain(|k,_|keep(k));
+    progress.truncated.retain(|k,_|keep(k));progress.resume_edate.retain(|k,_|keep(k));
+    progress.runaway_hits.retain(|k,_|keep(k));progress.transient_streak.retain(|k,_|keep(k));
+    progress.minute_oldest.retain(|k,_|keep(k));progress.deepen_bottomed.retain(|k,_|keep(k));
+    progress.deepen_partial_day.retain(|k|keep(k));progress.deepen_edate_ignored.retain(|k,_|keep(k));
+    if !keep(&progress.current) {progress.current.clear();}
+    {
+        let _io=COMPLETION_LEDGER_IO.lock().unwrap();
+        write_completion_snapshot_unlocked(root,&progress)?;
+        std::fs::copy(completion_snapshot_path(root),completion_snapshot_backup_path(root))?;
+        std::fs::File::open(completion_snapshot_backup_path(root))?.sync_all()?;
+    }
+    crate::backfill_util::write_atomic(&progress_path(root),&serde_json::to_string(&progress)?)?;
+    *PROGRESS.lock().unwrap()=None;
+    for periods in [false,true] {
+        if !native_update_path(root,periods).try_exists()? {continue;}
+        let mut st=checked_update_state(root,periods)?;
+        st.isolated.retain(|_,i|!(i.leg.symbol.symbol==symbol && i.leg.period==period));
+        if st.inflight.as_ref().is_some_and(|i|i.leg.symbol.symbol==symbol && i.leg.period==period) {st.inflight=None;}
+        st.period_exhausted.retain(|k,_|keep(k));st.journal.settled.retain(|k,_|keep(k));st.failed_legs.retain(|k|keep(k));
+        if period=="D" {st.daily_retries.retain(|r|r.symbol!=symbol);st.daily_no_trade_skips.retain(|k|!k.starts_with(&format!("{symbol}:")));}
+        if !keep(&st.current) {st.current.clear();}
+        st.execution_settled=false;st.coverage_complete=false;st.resume_pending=true;
+        if !st.frozen_work_ref.is_empty() {
+            let (plan,mut legs):(UpdatePlan,Vec<UpdateLeg>)=crate::candle_due::thaw_work(root,&st.frozen_work_ref)?;
+            // Keep the reset leg in the frozen plan: its retired journal must
+            // allow the normal collector to fetch it again after explicit resume.
+            for leg in legs.iter_mut().filter(|l|l.symbol.symbol==symbol && l.period==period) {leg.completion=None;}
+            st.frozen_work_ref=crate::candle_due::freeze_work(root,&(&plan,&legs))?;
+            if let Some(d)=&mut st.denominator {d.coordinates_count=legs.len();d.coordinates_hash=crate::calendar_contract::hash(&serde_json::to_vec(&legs)?);}
+            st.next_leg=0;parallel_update::project(&mut st,&legs);
+        }
+        parallel_update::retire_coordinate_journals(root,&st,symbol,Some(period))?;
+        crate::backfill_util::write_atomic(&native_update_path(root,periods),&serde_json::to_string(&st)?)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn retire_coordinate(root: &str, coordinate: &str) -> Result<()> {
     crate::candle_trash::validate_coordinate(coordinate)?;
     let symbol = coordinate.split('/').nth(3).unwrap().trim_end_matches(".csv");

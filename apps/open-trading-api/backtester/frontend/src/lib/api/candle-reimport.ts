@@ -70,12 +70,14 @@ export async function collectorAction(action: "drain" | "resume", token: string)
   const challenge = await issueOperatorChallenge(token, binding);
   return apiPost<Collectors>(`${root}/collectors/${action}`, { scope: binding.scope, challenge_id: challenge.challenge_id, idempotency_key: key }, auth(token));
 }
+export const reimportFamily = (period: string): ReimportFamily => period === "D" || period === "1m" ? "reimport" : "period-reset";
 export function validateCoordinates(coordinates: ReimportCoordinate[]) {
   if (!coordinates.length || coordinates.length > 100) throw new Error("대상을 1~100개 선택해 주세요.");
   const keys = new Set<string>();
   for (const c of coordinates) {
     const index = c.venue === "index/krx";
-    if (!(index ? ["001", "101", "301"].includes(c.code) : /^[A-Za-z0-9]{6}$/.test(c.code)) || !["krx", "nxt", "unified", "index/krx"].includes(c.venue) || !["D", "W", "M", "Y"].includes(c.period)) throw new Error("지원되는 국내 종목·거래소·주기를 선택해 주세요.");
+    const us = c.venue === "us";
+    if (!(us ? /^[A-Z0-9][A-Z0-9.\-]{0,15}$/.test(c.code) && !c.code.includes("..") : index ? ["001", "101", "301"].includes(c.code) : /^[A-Za-z0-9]{6}$/.test(c.code)) || !["krx", "nxt", "unified", "index/krx", "us"].includes(c.venue) || !(us ? ["1m", "D", "W", "M", "Y"] : ["D", "W", "M", "Y"]).includes(c.period)) throw new Error("지원되는 종목·시장·봉 주기를 선택해 주세요.");
     for (const date of [c.start, c.target]) {
       const iso = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
       if (!/^\d{8}$/.test(date) || !Number.isFinite(Date.parse(iso)) || new Date(iso).toISOString().slice(0, 10) !== iso) throw new Error("시작일과 마지막 기간을 확인해 주세요.");

@@ -122,7 +122,10 @@ pub(super) fn ensure_recollection_supported(root: &str, c: &str) -> Result<()> {
     validate_coordinate(c)?;
     let parts: Vec<_> = c.split('/').collect();
     let code = parts.last().unwrap().trim_end_matches(".csv");
-    let supported = if parts[1] == "index" {
+    let us = parts[1] == "us";
+    let supported = if us {
+        crate::us_candle_store::exchcd_for_symbol(root,code).is_some()
+    } else if parts[1] == "index" {
         crate::candle_ingestion_fetch::kis_index_code(code).is_ok()
     } else {
         // Alphanumeric request syntax alone does not prove recollection.
@@ -130,7 +133,7 @@ pub(super) fn ensure_recollection_supported(root: &str, c: &str) -> Result<()> {
         code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())
             && !crate::candle_store::is_ingestion_excluded(code)
     };
-    if !supported && Path::new(root).join(c).try_exists()? {
+    if !supported && (us || Path::new(root).join(c).try_exists()?) {
         let reason = format!("reset recollection unsupported or unverified; original preserved: {c}");
         tracing::warn!(coordinate = %c, reason = %reason, "period reset refused");
         anyhow::bail!(reason);
@@ -140,7 +143,7 @@ pub(super) fn ensure_recollection_supported(root: &str, c: &str) -> Result<()> {
     if supported && parts[1] != "index" {
         let admission = crate::collection_targets::equity_admission(
             root,
-            crate::collection_targets::Market::Kr,
+            if us { crate::collection_targets::Market::Us } else { crate::collection_targets::Market::Kr },
             code,
         );
         if let Some(refusal) = admission.refusal() {
@@ -829,4 +832,37 @@ mod tests {
         assert!(!Path::new(&root).join(C).exists());
         super::super::tests::cleanup(&root);
     }
+    #[test]
+    fn reimport_us_period_plan_stop_resume_and_receiving_share_reset_engine() {
+        let (root,_owner)=super::super::tests::fixture();
+        crate::collection_targets::test_admit(&root,&["005930"],&["BRK.B"]);
+        let catalog=Path::new(&root).join("shared/catalog/us/symbols.json");
+        fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        fs::write(catalog,r#"[{"symbol":"BRK.B","exchcd":"81","exchange":"NYS","source":["master"],"active":true}]"#).unwrap();
+        let coordinate="candle-store/us/W/BRK.B.csv";
+        let path=Path::new(&root).join(coordinate);fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original=b"1789084800,100,110,90,105,10\n";fs::write(&path,original).unwrap();
+        let mut progress=serde_json::to_value(crate::us_candle_store::UsProgress::default()).unwrap();
+        progress["completed"]=json!(["us:BRK.B:W","us:BRK.B:D","us:AAPL:W"]);
+        fs::write(Path::new(&root).join("candle-store/_us_progress.json"),progress.to_string()).unwrap();
+        let service=crate::candle_ingestion::CandleIngestionService::open(&root).unwrap();
+        let plan=inspect(&root,"us-week",&[coordinate.into()]).unwrap();
+        let hash=plan["artifact_sha256"].as_str().unwrap();
+        assert_eq!(plan["coordinate_count"],1);
+        crate::candle_store::kis_reimport::operator::request_stop(&run(&root,"us-week")).unwrap();
+        assert_eq!(apply(&root,"us-week",hash,&service).unwrap_err().to_string(),"operator_stop_requested");
+        assert_eq!(fs::read(&path).unwrap(),original);
+        crate::candle_store::kis_reimport::operator::clear_stop(&run(&root,"us-week")).unwrap();
+        apply(&root,"us-week",hash,&service).unwrap();
+        assert!(!path.exists());assert!(Path::new(&root).join(C).exists(),"domestic coordinate preserved");
+        let remaining=crate::us_candle_store::current_progress(&root).completed;
+        assert!(!remaining.contains("us:BRK.B:W"));assert!(remaining.contains("us:BRK.B:D"));assert!(remaining.contains("us:AAPL:W"));
+        let state=status(&root,"us-week").unwrap();assert_eq!(state["settled_count"],1);assert_eq!(state["unreceived_count"],1);
+        let backup=bundle_root(&root).unwrap().join("us-week").join(crate::candle_csv::sha(coordinate.as_bytes())).join("canonical.csv");
+        assert_eq!(fs::read(backup).unwrap(),original);
+        apply(&root,"us-week",hash,&service).unwrap(); // same identity is idempotent
+        assert_eq!(status(&root,"us-week").unwrap()["unreceived_count"],1);
+        super::super::tests::cleanup(&root);
+    }
+
 }

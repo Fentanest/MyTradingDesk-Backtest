@@ -5,6 +5,7 @@
 //! No scheduler, HTTP route or state settlement lives here.
 pub(crate) mod operator;
 mod row_exceptions;
+mod ls_pages;
 
 /// Unit 1 reuses the reviewed seed validator without changing reimport replay.
 pub(crate) fn initial_bad_row_seed() -> Result<(String, Value)> {
@@ -23,6 +24,9 @@ use std::{collections::BTreeMap, path::Path};
 
 // Whole-bucket cursor replay differs from v1; do not resume unaligned proofs.
 const FORMAT_VERSION: u32 = 2;
+fn normalization(spec: &RunSpec) -> &'static str {
+    if spec.coordinates.iter().any(Coordinate::is_us) { "reimport-ls-et-v1" } else { "kis-daily-utc-date-v1" }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Coordinate {
@@ -37,8 +41,16 @@ pub(crate) struct Coordinate {
 }
 
 impl Coordinate {
+    fn is_us(&self) -> bool { self.venue == "us" }
+    fn market(&self) -> &'static str { if self.is_us() { "us" } else { "kr" } }
+    fn source(&self) -> &'static str { if self.is_us() { "ls" } else { "kis" } }
+    fn basis(&self) -> &'static str {
+        if self.period == "1m" { "provider_intraday" } else if self.venue == "index/krx" { "provider_official" } else { "adjusted" }
+    }
     fn supported(&self) -> bool {
-        matches!(self.venue.as_str(), "krx" | "nxt" | "unified")
+        (self.is_us() && matches!(self.period.as_str(), "D" | "1m")
+            && crate::us_candle_store::normalize_symbol(&self.code).as_deref() == Some(self.code.as_str()))
+            || matches!(self.venue.as_str(), "krx" | "nxt" | "unified")
             && matches!(self.period.as_str(), "D" | "W" | "M" | "Y")
             && self.code.len() == 6
             && self.code.bytes().all(|b| b.is_ascii_alphanumeric())
@@ -61,14 +73,14 @@ impl Coordinate {
         }
     }
     fn cursor(&self) -> Result<Cursor> {
-        kis_pages::reimport_cursor(&self.task(), &self.start, &self.target)
+        if self.is_us() { ls_pages::cursor(self) } else { kis_pages::reimport_cursor(&self.task(), &self.start, &self.target) }
     }
 }
 
 const DAILY_ONLY: &str = "reimport_daily_only: W/M/Y는 U30 삭제 후 정상 수집 대상입니다";
 
 fn require_daily(coordinates: &[Coordinate]) -> Result<()> {
-    ensure!(coordinates.iter().all(|c| c.period == "D"), "{DAILY_ONLY}");
+    ensure!(coordinates.iter().all(|c| c.period == "D" || c.is_us() && c.period == "1m"), "{DAILY_ONLY}");
     ensure!(coordinates.len() <= 512, "reimport coordinate limit: 512");
     Ok(())
 }
@@ -208,7 +220,7 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
         let mut c = Candidate {
             coordinate: coordinate.clone(),
             market: if supported {
-                if coordinate.venue == "index/krx" { "U" } else { kis_market_code(&coordinate.venue) }.into()
+                if coordinate.is_us() { "LS" } else if coordinate.venue == "index/krx" { "U" } else { kis_market_code(&coordinate.venue) }.into()
             } else {
                 String::new()
             },
@@ -271,7 +283,7 @@ fn initialize(run: &Path, root: &Path, spec: &RunSpec) -> Result<Manifest> {
     }
     let manifest = Manifest {
         schema_version: FORMAT_VERSION,
-        normalization_version: "kis-daily-utc-date-v1".into(),
+        normalization_version: normalization(spec).into(),
         spec: spec.clone(),
         spec_sha256: sha(&serde_json::to_vec(spec)?),
         canonical_root: root.to_string_lossy().into_owned(),
@@ -316,6 +328,10 @@ fn public_envelope(task: &UpdateTask, cursor: &Cursor, envelope: &Value) -> Resu
 }
 
 fn bucket(row: &Row, period: &str) -> Result<(String, String)> {
+    if period == "1m" {
+        let date = crate::us_session::local_yyyymmdd_hhmmss_from_epoch(row.candle.ts).0;
+        return Ok((row.candle.ts.to_string(), NaiveDate::parse_from_str(&date, "%Y%m%d")?.to_string()));
+    }
     ensure!(
         row.candle.ts % 86400 == 0,
         "daily timestamp is not UTC midnight"
@@ -391,7 +407,7 @@ fn compare(
             .reasons
             .push("existing_dates_or_buckets_missing".into());
     }
-    if !new_map.contains_key(&target_bucket) {
+    if !(if coordinate.period == "1m" { new.iter().any(|r| bucket(r, "1m").is_ok_and(|(_, d)| d == target)) } else { new_map.contains_key(&target_bucket) }) {
         result.reasons.push("last_confirmed_bucket_missing".into());
     }
     let mut differences = Vec::new();
@@ -495,17 +511,18 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSp
             &pending.page.response_hash,
         ).context("page response read/hash validation failed")?;
         let payload: Value = serde_json::from_slice(&raw).context("page response JSON parsing failed")?;
-        let candles = if spec.badrow_policy.is_some() && c.coordinate.venue!="index/krx" {
+        if c.coordinate.is_us() { ls_pages::validate_page(&c.coordinate, pending, std::str::from_utf8(&raw)?, c.pages.get(page_no.wrapping_sub(1)))?; }
+        let candles = if c.coordinate.is_us() && payload["rsp_cd"]=="IGW40011" { vec![] } else if spec.badrow_policy.is_some() && c.coordinate.venue!="index/krx" {
             let mut proof=pending.provider.clone();
             proof.raw_response=String::from_utf8(raw.clone()).context("raw response encoding")?;
             let observed_at=chrono::DateTime::parse_from_rfc3339(&proof.response_at)?.with_timezone(&chrono::Utc);
             let page=crate::provider_bad_rows::ingestion::classify(canonical_root.to_str().context("canonical root encoding")?,
-                "kis-reimport",&crate::provider_bad_rows::ingestion::Coordinate {market:"kr",venue:&c.coordinate.venue,session:kis_market_code(&c.coordinate.venue),symbol:&c.coordinate.code,period:&c.coordinate.period},
-                &mut proof,Some((pending.page.cursor_before.window_start,pending.page.cursor_before.inner_end)),|ts|Ok(Some(ts)),
+                "kis-reimport",&crate::provider_bad_rows::ingestion::Coordinate {market:c.coordinate.market(),venue:&c.coordinate.venue,session:if c.coordinate.is_us() { "regular" } else { kis_market_code(&c.coordinate.venue) },symbol:&c.coordinate.code,period:&c.coordinate.period},
+                &mut proof,Some(if c.coordinate.is_us() {(pending.page.cursor_before.start,pending.page.cursor_before.end)} else {(pending.page.cursor_before.window_start,pending.page.cursor_before.inner_end)}),|ts|Ok(Some(if c.coordinate.period=="1m" {ts-60} else {ts})),
                 observed_at,true)?;
             ensure!(!page.unknown_date,"provider row date unknown");
             bad_labels.extend(page.labels.iter().filter(|l|l.bad_item_id.is_some()).map(|l|l.timestamp));page.rows
-        } else { kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)
+        } else if c.coordinate.is_us() { ls_pages::rows(&c.coordinate, &payload, &pending.page.cursor_before)? } else { kis_pages::parse_task_rows(&c.coordinate.task(), &payload, &pending.page.cursor_before)
             .context("page row parsing failed")? };
         let candles = if spec.badrow_policy.is_none() && exceptions.active() {
             exceptions.filter(&raw, candles, pending, page_no).context("row exception matching failed")?
@@ -547,7 +564,7 @@ fn candidate_rows(run: &Path, canonical_root: &Path, c: &Candidate, spec: &RunSp
     if spec.badrow_policy.is_some() {
         let original=parse_csv(&read_fixed(run,c.original_ref.as_deref().context("original reference missing")?,c.original_sha256.as_deref().context("original hash missing")?)?)?;
         for old in original.into_iter().filter(|old|!rows.contains_key(&old.candle.ts) && bad_labels.contains(&old.candle.ts)).collect::<Vec<_>>() {
-            ensure!(old.source=="kis" && old.price_basis=="adjusted" && !old.proof_id.is_empty(),"existing_row_protected");
+            ensure!(old.source==c.coordinate.source() && old.price_basis==c.coordinate.basis() && !old.proof_id.is_empty(),"existing_row_protected");
             crate::candle_provenance::verify(canonical_root.to_str().context("canonical root encoding")?,&c.coordinate.path(),std::slice::from_ref(&old))?;
             if c.coordinate.venue=="krx" {
                 crate::candle_wal::krx_finality::require_backtest_final(canonical_root.to_str().context("canonical root encoding")?,&c.coordinate.path(),&c.coordinate.period,std::slice::from_ref(&old)).map_err(|_|anyhow::anyhow!("existing_row_protected"))?;
@@ -590,7 +607,7 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
     if spec.badrow_policy.is_some() {
         let doc=crate::provider_bad_rows::load(canonical_root.to_str().context("root encoding")?)?;
         let responses=c.pages.iter().map(|p|p.page.response_hash.as_str()).collect::<std::collections::BTreeSet<_>>();
-        c.provider_bad_rows=doc.items.values().filter(|i|i.observation.market=="kr" && i.observation.venue==c.coordinate.venue && i.observation.symbol==c.coordinate.code && i.observation.period==c.coordinate.period && responses.contains(i.observation.response_sha256.as_str())).map(|i|i.id.clone()).collect();
+        c.provider_bad_rows=doc.items.values().filter(|i|i.observation.market==c.coordinate.market() && i.observation.venue==c.coordinate.venue && i.observation.symbol==c.coordinate.code && i.observation.period==c.coordinate.period && responses.contains(i.observation.response_sha256.as_str())).map(|i|i.id.clone()).collect();
     }
     c.row_exceptions_applied = applied;
     let complete = c
@@ -632,7 +649,7 @@ fn finish_coordinate(run: &Path, canonical_root: &Path, index: usize, c: &mut Ca
 fn provider_gap_buckets(root:&Path,c:&Candidate)->Result<std::collections::BTreeSet<String>> {
     if c.provider_bad_rows.is_empty() {return Ok(Default::default());}
     let root=root.to_str().context("root encoding")?;
-    let gaps=crate::provider_bad_rows::ingestion::gaps(root,"kr",&c.coordinate.venue,&c.coordinate.code,&c.coordinate.period,None)?;
+    let gaps=crate::provider_bad_rows::ingestion::gaps(root,c.coordinate.market(),&c.coordinate.venue,&c.coordinate.code,&c.coordinate.period,None)?;
     let doc=crate::provider_bad_rows::load(root)?;
     gaps.item_ids.iter().filter(|id|c.provider_bad_rows.contains(id)).filter_map(|id|doc.items.get(id))
         .filter_map(|i|crate::provider_bad_rows::bucket(&i.observation).transpose()).collect()
@@ -686,9 +703,10 @@ fn require_targets(canonical_root: &Path, coordinates: &[Coordinate]) -> Result<
     let root = canonical_root.to_string_lossy();
     // 지원하지 않는 좌표는 원래대로 실패로 남고(원본 보존) 호출하지 않으므로 여기서 거르지 않는다.
     for c in coordinates.iter().filter(|c| c.venue != "index/krx" && c.supported()) {
+        if c.is_us() { ls_pages::require_calendar(canonical_root,c)?; }
         let admission = crate::collection_targets::equity_admission(
             &root,
-            crate::collection_targets::Market::Kr,
+            if c.is_us() { crate::collection_targets::Market::Us } else { crate::collection_targets::Market::Kr },
             &c.code,
         );
         if let Some(refusal) = admission.refusal() {
@@ -701,7 +719,10 @@ fn require_targets(canonical_root: &Path, coordinates: &[Coordinate]) -> Result<
 pub(crate) async fn collect(staging_parent: &Path, canonical_root: &Path, gateway_url: &str, spec: &RunSpec) -> Result<Manifest> {
     require_daily(&spec.coordinates)?;
     require_targets(canonical_root, &spec.coordinates)?;
-    collect_inner(staging_parent, canonical_root, gateway_url, spec).await
+    let ls = if spec.coordinates.iter().any(Coordinate::is_us) {
+        Some(crate::ls_rest::LsAuth::from_env(reqwest::Client::new()).context("LS ingestion principal unavailable")?)
+    } else { None };
+    collect_sources(staging_parent, canonical_root, gateway_url, spec, ls.as_ref()).await
 }
 
 // Private engine retained for historical artifact/recovery regression fixtures.
@@ -711,6 +732,10 @@ async fn collect_inner(
     gateway_url: &str,
     spec: &RunSpec,
 ) -> Result<Manifest> {
+    collect_sources(staging_parent, canonical_root, gateway_url, spec, None).await
+}
+
+async fn collect_sources(staging_parent: &Path, canonical_root: &Path, gateway_url: &str, spec: &RunSpec, ls: Option<&crate::ls_rest::LsAuth>) -> Result<Manifest> {
     ensure!(
         operator::valid_id(&spec.run_id),
         "invalid run ID"
@@ -737,7 +762,7 @@ async fn collect_inner(
         let m: Manifest = serde_json::from_slice(&std::fs::read(run.join("manifest.json"))?)?;
         ensure!(
             m.schema_version == FORMAT_VERSION
-                && m.normalization_version == "kis-daily-utc-date-v1"
+                && m.normalization_version == normalization(spec)
                 && m.candidates.len() == spec.coordinates.len()
                 && m.candidates
                     .iter()
@@ -798,9 +823,12 @@ async fn collect_inner(
                 manifest.remaining_calls = EXECUTION_CAP - manifest.calls;
                 save(&run, &manifest)?; // No send before durable reservation, no refunds.
                 let task = manifest.candidates[i].coordinate.task();
-                let response = kis_pages::request_page(gateway_url, &task, &cursor, None, true).await;
+                let coordinate = &manifest.candidates[i].coordinate;
+                let response = if coordinate.is_us() {
+                    ls_pages::request(ls.context("LS ingestion principal unavailable")?, canonical_root, coordinate, &cursor, manifest.candidates[i].pages.last()).await
+                } else { kis_pages::request_page(gateway_url, &task, &cursor, None, true).await };
                 let (status, envelope) = match response {
-                    Ok((status, envelope)) => match public_envelope(&task, &cursor, &envelope) {
+                    Ok((status, envelope)) => match if coordinate.is_us() { Ok(envelope) } else { public_envelope(&task, &cursor, &envelope) } {
                         Ok(envelope) => (status, envelope),
                         Err(_) => {
                             manifest.candidates[i].termination = "request_contract_failed".into();
@@ -838,6 +866,7 @@ async fn collect_inner(
             let envelope: Value =
                 serde_json::from_slice(&read_fixed(&run, &response.path, &response.sha256)?)?;
             let pending = (|| -> Result<Pending> {
+                if c.coordinate.is_us() { return ls_pages::prepare(&run, &c.coordinate, &cursor, &envelope, c.pages.last()); }
                 let raw: Value = serde_json::from_str(
                     envelope["raw_response"].as_str().context("missing raw")?,
                 )?;
@@ -976,7 +1005,7 @@ async fn apply_coordinate_inner(
     let m: Manifest = serde_json::from_slice(&manifest_bytes)?;
     ensure!(
         m.schema_version == FORMAT_VERSION
-            && m.normalization_version == "kis-daily-utc-date-v1"
+            && m.normalization_version == normalization(spec)
             && m.spec == *spec
             && m.spec_sha256 == sha(&serde_json::to_vec(spec)?)
             && m.canonical_root == root.to_string_lossy()
@@ -1047,7 +1076,7 @@ async fn apply_coordinate_inner(
                 .as_deref()
                 .context("candidate hash missing")?,
         )?;
-        for page in &c.pages {
+        for page in c.pages.iter().filter(|_| !c.coordinate.is_us()) {
             public_envelope(
                 &c.coordinate.task(),
                 &page.page.cursor_before,
@@ -1071,7 +1100,7 @@ async fn apply_coordinate_inner(
         );
         ensure!(
             rows.iter()
-                .all(|r| r.source == "kis" && r.price_basis == if c.coordinate.venue == "index/krx" { "provider_official" } else { "adjusted" }),
+                .all(|r| r.source == c.coordinate.source() && r.price_basis == c.coordinate.basis()),
             "candidate source/basis changed"
         );
         Ok((old, old_rows, rows))
@@ -1125,7 +1154,7 @@ async fn apply_coordinate_inner(
     // Preserve the exact candidate proof IDs and page provenance in the root
     // consumed by WAL verification. No re-attribution across pages.
     copy_row_proofs(&run, &root, &c.coordinate.path(), &rows)?;
-    // Only the validated domestic reimport opts into replacement projection/recovery.
+    // Only this validated reimport opts into replacement projection/recovery.
     let mut image = crate::candle_wal::write_admission::WriteInput::from(rows);
     image.replace_image = true;
     let policy_guard=if let Some(policy)=&spec.badrow_policy {
@@ -1167,13 +1196,13 @@ async fn apply_coordinate_inner(
     }
     crate::backfill_util::write_atomic(&receipt_path, &serde_json::to_string_pretty(&receipt)?)?;
     if receipt.projection=="applied" && spec.badrow_policy.is_some() {
-        for pending in &c.pages {
+        for pending in c.pages.iter().filter(|p|p.provider.provider_code!="IGW40011") {
             let mut proof=pending.provider.clone();
             proof.raw_response=String::from_utf8(read_fixed(&run,&proof.raw_response_ref,&proof.response_hash)?).context("raw response encoding")?;
             let at=chrono::DateTime::parse_from_rfc3339(&proof.response_at)?.with_timezone(&chrono::Utc);
             let page=crate::provider_bad_rows::ingestion::classify(root_str,"kis-reimport",
-                &crate::provider_bad_rows::ingestion::Coordinate{market:"kr",venue:&c.coordinate.venue,session:kis_market_code(&c.coordinate.venue),symbol:&c.coordinate.code,period:&c.coordinate.period},
-                &mut proof,Some((pending.page.cursor_before.window_start,pending.page.cursor_before.inner_end)),|ts|Ok(Some(ts)),at,true)?;
+                &crate::provider_bad_rows::ingestion::Coordinate{market:c.coordinate.market(),venue:&c.coordinate.venue,session:if c.coordinate.is_us() { "regular" } else { kis_market_code(&c.coordinate.venue) },symbol:&c.coordinate.code,period:&c.coordinate.period},
+                &mut proof,Some(if c.coordinate.is_us() {(pending.page.cursor_before.start,pending.page.cursor_before.end)} else {(pending.page.cursor_before.window_start,pending.page.cursor_before.inner_end)}),|ts|Ok(Some(if c.coordinate.period=="1m" {ts-60} else {ts})),at,true)?;
             crate::provider_bad_rows::settlement::normal_stored(root_str,&page.labels,&spec.run_id,&c.coordinate.period,chrono::Utc::now())?;
         }
     }
