@@ -21,6 +21,9 @@ class FailingGateway:
 
 
 class MissingHistoricalStore:
+    def has_equity_period(self, *_args):
+        return False
+
     async def fetch_equity(self, **kwargs):
         raise CandleStoreRangeError(
             asset="equity_kr",

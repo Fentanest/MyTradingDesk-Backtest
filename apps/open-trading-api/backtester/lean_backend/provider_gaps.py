@@ -169,8 +169,8 @@ class GapInput:
         self.summary['warmup_count'] = sum(g['warmup'] for g in self.summary['items'])
         return set(found)
 
-    def final_bars(self, symbol, bars, interval):
-        period = {'1w': 'W', '1mo': 'M', '1y': 'Y'}.get(interval)
+    def final_bars(self, symbol, bars, interval, *, derived_daily=True):
+        period = {'1w': 'W', '1mo': 'M', '1y': 'Y'}.get(interval) if derived_daily else None
         bad = {bucket(date.fromisoformat(g['bucket']), period) for g in self.summary['items']
                if period and g['symbol'] == symbol and g['period'] == 'D'}
         self.excluded_periods[symbol] = (period, bad)
