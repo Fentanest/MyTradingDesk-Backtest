@@ -17,6 +17,7 @@
  */
 
 import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
+import { BACKTEST_INTERVAL_OPTIONS as INTERVAL_OPTIONS, backtestIntervalSupport } from "@/lib/api/backtest-intervals";
 import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import { providerGapMessages } from "@/types/backtest";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
@@ -70,22 +71,6 @@ import type {
   BacktestComparison,
   ParamDefinition,
 } from "@/types";
-
-const INTERVAL_OPTIONS = [
-  { value: "1d", label: "일봉" },
-  { value: "1m", label: "1분봉" },
-  { value: "3m", label: "3분봉" },
-  { value: "5m", label: "5분봉" },
-  { value: "10m", label: "10분봉" },
-  { value: "15m", label: "15분봉" },
-  { value: "30m", label: "30분봉" },
-  { value: "60m", label: "60분봉" },
-  { value: "120m", label: "120분봉" },
-  { value: "240m", label: "240분봉" },
-  { value: "1w", label: "주봉" },
-  { value: "1mo", label: "월봉" },
-  { value: "1y", label: "년봉" },
-] as const;
 
 const fixed = (value: number | null | undefined, digits: number) => Number.isFinite(value) ? value!.toFixed(digits) : "미제공";
 const formatPercent = (value: number, sign = true) => Number.isFinite(value) ? rawPercent(value, sign) : "미제공";
@@ -577,6 +562,15 @@ export default function BacktestPage() {
   >("regular");
   // 거래소: 과거 봉을 어느 시장 기준으로 받을지 (KRX 정규장 / NXT / 통합).
   const [venue, setVenue] = useState("krx");
+  const intervalSupport = backtestIntervalSupport(
+    market,
+    market === "us" ? usSession : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
+  );
+  useEffect(() => {
+    if (!intervalSupport.options.some(option => option.value === interval)) {
+      setSelectedInterval(intervalSupport.options.find(option => option.value === "15m")?.value ?? intervalSupport.options[0]?.value ?? "");
+    }
+  }, [intervalSupport, interval]);
   const [initialCapital, setInitialCapital] = useState(100_000_000);
 
   // 거래 비용. 증권사는 필수 — 빈 수수료 칸은 그 증권사의 공식 기본 요율, 매도세는
@@ -1425,19 +1419,14 @@ export default function BacktestPage() {
               </div>
               {startDate && endDate && startDate > endDate && <p role="alert">시작일은 종료일보다 늦을 수 없습니다.</p>}
               <div className="ds-field">
-                <label className="ds-label">시장</label>
+                <label className="ds-label" htmlFor="backtest-market">시장</label>
                 <select
+                  id="backtest-market"
                   value={market}
                   onChange={(event) => {
                     const next = event.target.value as "kr" | "us";
                     setSelectedStocks([]);
                     setMarket(next);
-                    if (
-                      next === "us" &&
-                      !["1d", "1m", "3m", "5m", "10m", "15m", "30m"].includes(interval)
-                    ) {
-                      setSelectedInterval("15m");
-                    }
                   }}
                   className="ds-select"
                 >
@@ -1446,32 +1435,27 @@ export default function BacktestPage() {
                 </select>
               </div>
               <div className="ds-field">
-                <label className="ds-label">캔들 간격</label>
+                <label className="ds-label" htmlFor="backtest-interval">캔들 간격</label>
                 <select
+                  id="backtest-interval"
                   value={interval}
                   onChange={(e) => setSelectedInterval(e.target.value)}
                   className="ds-select"
                 >
-                  {INTERVAL_OPTIONS.filter((option) =>
-                    market === "kr"
-                      ? true
-                      : ["1m", "3m", "5m", "10m", "15m", "30m"].includes(option.value) ||
-                        (usSession === "regular" && option.value === "1d"),
-                  ).map((option) => (
+                  {intervalSupport.options.map((option) => (
                     <option key={option.value} value={option.value}>
                       {option.label}
                     </option>
                   ))}
                 </select>
                 <p className="ds-hint">
-                  {market === "us"
-                    ? "미국 분봉은 선택한 거래 시간대 안에서 평가합니다. 60분 이상 간격은 지원하지 않습니다."
-                    : "분봉 백테스트에서는 KOSPI 벤치마크 비교가 자동으로 비활성화됩니다."}
+                  {intervalSupport.hint}
                 </p>
               </div>
               {market === "kr" ? <div className="ds-field">
-                <label className="ds-label">거래소</label>
+                <label className="ds-label" htmlFor="backtest-venue">거래소</label>
                 <select
+                  id="backtest-venue"
                   value={venue}
                   onChange={(e) => setVenue(e.target.value)}
                   className="ds-select"
@@ -1485,15 +1469,13 @@ export default function BacktestPage() {
                   다릅니다(넥스트레이드는 2025-03 이후).
                 </p>
               </div> : <div className="ds-field">
-                <label className="ds-label">미국 거래 시간대 (미국 동부시간)</label>
+                <label className="ds-label" htmlFor="backtest-us-session">미국 거래 시간대 (미국 동부시간)</label>
                 <select
+                  id="backtest-us-session"
                   value={usSession}
                   onChange={(event) => {
                     const next = event.target.value as typeof usSession;
                     setUsSession(next);
-                    if (next !== "regular" && interval === "1d") {
-                      setSelectedInterval("15m");
-                    }
                   }}
                   className="ds-select"
                 >
