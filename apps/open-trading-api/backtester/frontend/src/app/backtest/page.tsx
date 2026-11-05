@@ -16,6 +16,7 @@
  * immediate anchor action only when requested.
  */
 
+import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
 import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
 import { providerGapMessages } from "@/types/backtest";
 import { resultEngine, totalFeesRecorded, trackingErrorPercent, volatilityPercent } from "@/lib/api/backtest-display";
@@ -313,7 +314,7 @@ function buildBacktestChartData(
   initialCapital: number,
 ): ChartDataPoint[] {
   const equityCurve = result.equity_curve || {};
-  const benchmarkEntries = result.assumptions?.market === "us" ? {} : result.benchmark_curve || {};
+  const benchmarkEntries = benchmarkSeriesForResult(result)?.curve ?? {};
   const symbolCurves = result.symbol_curves || {};
   if (Object.keys(equityCurve).length === 0) return [];
 
@@ -996,18 +997,20 @@ export default function BacktestPage() {
     restoreResult,
   ]);
 
-  const resultIsUs = result?.assumptions?.market === "us";
-  const formatCurrency = (value: number) => !Number.isFinite(value) ? "미제공" : resultIsUs
+  const resultDisplay = resultMarketDisplay(result);
+  const resultBenchmark = benchmarkSeriesForResult(result);
+  const formatCurrency = (value: number) => !Number.isFinite(value) ? "미제공" : resultDisplay.currency === "USD"
     ? `${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USD`
     : `${compactCurrency(value)}원`;
-  const hasBenchmark = !resultIsUs && Boolean(result?.benchmark_curve && Object.keys(result.benchmark_curve).length);
+  const hasBenchmark = resultBenchmark !== null;
 
   // Y축 범위 계산 (15% 패딩)
   const yAxisDomain = useMemo((): [number, number] => {
     if (!result?.equity_curve) return [0, 100_000_000];
     const values = Object.values(result.equity_curve);
-    const benchmarkValues = result.assumptions?.market !== "us" && result.benchmark_curve
-      ? Object.values(result.benchmark_curve).map(
+    const benchmarkValues = benchmarkSeriesForResult(result)?.curve;
+    const benchmarkCapital = benchmarkValues
+      ? Object.values(benchmarkValues).map(
           (pct) => result.initial_capital * (1 + pct / 100),
         )
       : [];
@@ -1018,7 +1021,7 @@ export default function BacktestPage() {
       : [];
     const allValues = [
       ...values,
-      ...benchmarkValues,
+      ...benchmarkCapital,
       ...symbolCurveValues,
       result.initial_capital,
     ];
@@ -1039,7 +1042,7 @@ export default function BacktestPage() {
     }));
   }, [result, symbolName]);
 
-  // 차트 데이터 (KOSPI는 초기자본 기준 절대값으로 변환, drawdown 포함)
+  // 차트 데이터 (비교 지수는 초기자본 기준 절대값으로 변환, drawdown 포함)
   const chartData: ChartDataPoint[] = useMemo(() => {
     if (!result?.equity_curve) return [];
     return buildBacktestChartData(result, result.initial_capital);
@@ -1879,7 +1882,8 @@ export default function BacktestPage() {
                   chartData={chartData}
                   tradeMarkers={tradeMarkers}
                   initialCapital={result.initial_capital}
-                  currency={resultIsUs ? "USD" : "KRW"}
+                  currency={resultDisplay.currency}
+                  benchmarkLabel={resultBenchmark?.label}
                   yAxisDomain={yAxisDomain}
                   symbolSeries={symbolSeries}
                 />
@@ -1946,7 +1950,7 @@ export default function BacktestPage() {
                 <MetricsGroup
                   title="시장 대비 성과"
                   icon={Target}
-                  badge={hasBenchmark ? "KOSPI 기준" : "비교 지수 미제공"}
+                  badge={resultBenchmark ? `${resultBenchmark.label} 기준` : "비교 지수 미제공"}
                   metrics={[
                     {
                       label: "정보 비율",
@@ -2130,7 +2134,7 @@ export default function BacktestPage() {
                               {trade.quantity.toLocaleString()}주
                             </td>
                             <td className="ds-t-right ds-num">
-                              {resultIsUs ? formatCurrency(trade.price) : `${Math.round(trade.price).toLocaleString()}원`}
+                              {resultDisplay.currency === "USD" ? formatCurrency(trade.price) : `${Math.round(trade.price).toLocaleString()}원`}
                             </td>
                             <td className="ds-t-right ds-num">{trade.fee == null ? "미기록" : formatCurrency(trade.fee)}</td>
                             <td className="ds-t-right ds-num">{trade.profit == null ? "—" : formatCurrency(trade.profit)}</td>

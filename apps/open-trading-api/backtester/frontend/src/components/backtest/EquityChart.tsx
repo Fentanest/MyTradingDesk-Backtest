@@ -75,6 +75,7 @@ interface EquityChartProps {
   yAxisDomain: [number, number];
   symbolSeries?: SymbolCurveSeries[];
   currency?: "KRW" | "USD";
+  benchmarkLabel?: string;
 }
 
 /** Format axis values in Korean units (억/만) */
@@ -107,8 +108,10 @@ function EquityTooltipInner({
   tradeMarkers,
   symbolSeries,
   currency,
+  benchmarkLabel,
 }: {
   currency: "KRW" | "USD";
+  benchmarkLabel: string;
   active?: boolean;
   payload?: readonly any[];
   tradeMarkers: TradeMarker[];
@@ -147,7 +150,7 @@ function EquityTooltipInner({
             className="ds-dot"
             style={{ backgroundColor: CHART_COLORS.benchmark }}
           />
-          <span className="ds-data-md">KOSPI</span>
+          <span className="ds-data-md">{benchmarkLabel}</span>
           <span className="ds-data-md ds-num ds-backtest-push">
             {formatCurrency(data.benchmark)}
           </span>
@@ -188,7 +191,7 @@ function EquityTooltipInner({
         </div>
         {data.benchmarkPct !== null && (
           <div className="ds-backtest-metric-row">
-            <span className="ds-data-md">KOSPI</span>
+            <span className="ds-data-md">{benchmarkLabel}</span>
             <span className="ds-data-md ds-num">
               {formatPercent(data.benchmarkPct)}
             </span>
@@ -265,10 +268,12 @@ function DrawdownTooltip({
 /** Chart legend */
 function ChartLegend({
   hasBenchmark,
+  benchmarkLabel,
   hasTrades,
   symbolSeries,
 }: {
   hasBenchmark: boolean;
+  benchmarkLabel: string;
   hasTrades: boolean;
   symbolSeries: SymbolCurveSeries[];
 }) {
@@ -287,7 +292,7 @@ function ChartLegend({
             className="ds-backtest-legend-line"
             style={{ backgroundColor: CHART_COLORS.benchmark }}
           />
-          <span className="ds-data-md">KOSPI</span>
+          <span className="ds-data-md">{benchmarkLabel}</span>
         </div>
       )}
       {symbolSeries.map((series) => (
@@ -328,6 +333,7 @@ export function EquityChart({
   yAxisDomain,
   symbolSeries = [],
   currency = "KRW",
+  benchmarkLabel = "비교 지수",
 }: EquityChartProps) {
   const [windowRange, setWindowRange] = useState<[number, number] | null>(null);
   const drag = useRef<{ pointerId: number; x: number; start: number; size: number } | null>(null);
@@ -381,11 +387,12 @@ export function EquityChart({
       <EquityTooltipInner
         {...props}
         currency={currency}
+        benchmarkLabel={benchmarkLabel}
         tradeMarkers={tradeMarkers}
         symbolSeries={symbolSeries}
       />
     ),
-    [symbolSeries, tradeMarkers, currency],
+    [symbolSeries, tradeMarkers, currency, benchmarkLabel],
   );
 
   return (
@@ -397,6 +404,7 @@ export function EquityChart({
         </div>
         <ChartLegend
           hasBenchmark={hasBenchmark}
+          benchmarkLabel={benchmarkLabel}
           hasTrades={hasTrades}
           symbolSeries={symbolSeries}
         />
@@ -490,14 +498,14 @@ export function EquityChart({
                 fill: CHART_COLORS.reference,
               }}
             />
-            {/* KOSPI benchmark (behind) */}
+            {/* Benchmark (behind) */}
             {hasBenchmark && (
               <Area
                 type="monotone"
                 dataKey="benchmark"
                 stroke={CHART_COLORS.benchmark}
                 fill="url(#gradBenchmark)"
-                name="KOSPI"
+                name={benchmarkLabel}
                 connectNulls
               />
             )}
