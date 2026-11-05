@@ -104,18 +104,14 @@ def project_minutes(bars, minutes, market, expected, *, native=False):
     return result
 
 
-def project_periods(bars, interval):
-    """Keep official OHLCV; expose a closed period from the next bucket date."""
+async def project_periods(store, bars, interval, start, end, market):
+    """Primary and auxiliary bars consume the same source availability clock."""
     if interval == '1d':
         return bars
-    result = []
-    for bar in bars:
-        day = bar.time.replace(hour=0, minute=0, second=0, microsecond=0)
-        if interval == '1w':
-            visible = day + timedelta(days=7-day.weekday())
-        elif interval == '1mo':
-            visible = day.replace(year=day.year+(day.month==12), month=day.month%12+1, day=1)
-        else:
-            visible = day.replace(year=day.year+1, month=1, day=1)
-        result.append(bar.model_copy(update={'time':visible}))
-    return result
+    from .auxiliary import visible_rows
+    projected = await visible_rows(store, bars, 'self', interval, interval, start, end, market)
+    if not projected:
+        raise ValueError('SERIES_INPUT_UNAVAILABLE: no closed primary period bars')
+    # Daily-frame subscriptions and auxiliary CSVs both use UTC notation.
+    return [bar.model_copy(update={'time': datetime.fromtimestamp(stamp, UTC).replace(tzinfo=None)})
+            for bar, stamp in projected]
