@@ -7,7 +7,7 @@
 export interface Symbol {
   code: string;
   name: string;
-  exchange: "kospi" | "kosdaq";
+  exchange: "kospi" | "kosdaq" | "nasdaq" | "nyse" | "amex" | "all";
   exchange_name: string;
 }
 

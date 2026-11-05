@@ -1,4 +1,5 @@
 /** BT-C5: core owns membership and trash; the UI only projects its facts. */
+import { searchSymbols } from "./symbols";
 import { apiGet, apiMutate } from "./client";
 import { issueOperatorChallenge, type OperatorScope } from "./system-status";
 
@@ -28,9 +29,8 @@ export function getStoredData(market: Market, offset: number): Promise<DataPage>
 }
 
 export async function searchTargetSymbols(market: Market, query: string) {
-  const path = market === "kr" ? "/api/symbols/search" : "/api/symbols/overseas/search";
-  const raw = await apiGet<{ items: { code?: string; symbol?: string; name: string }[] }>(`${path}?${new URLSearchParams({ q: query, limit: "20", ...(market === "us" ? { exchange: "all" } : {}) })}`);
-  return raw.items.map(item => ({ code: item.code ?? item.symbol ?? "", name: item.name })).filter(item => item.code);
+  const response = await searchSymbols(query, 20, undefined, market);
+  return response.items.map(({ code, name }) => ({ code, name }));
 }
 
 export async function targetBinding(market: Market, action: Action, key: string) {
