@@ -16,8 +16,8 @@ import (
 //   - Stage-builder / 멀티시리즈 전략 (KOSPI 일봉 레짐 + 종목 15분 scale_in 류) →
 //     Rust core-engine, which replays the runtime plan over the persistent candle
 //     store (automatic preference; LEAN accepts the simple stage subset).
-//   - US-market requests → Rust core-engine, which owns the ET session filter.
-//   - Simple KR single-series strategies → the LEAN-backed backtester.
+//   - Requests outside LEAN's verified CSV execution capabilities → Rust.
+//   - Simple strategies within those capabilities → the LEAN-backed backtester.
 //
 // Job IDs are self-identifying — Rust emits "bt-…", LEAN emits "lean-…" — so
 // status/result/delete route by prefix with no rewriting, and /jobs merges both.
@@ -84,6 +84,7 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		Market         string         `json:"market"`
 		Session        string         `json:"session"`
 		Venue          string         `json:"venue"`
+		Interval       string         `json:"interval"`
 	}
 	_ = json.Unmarshal(body, &req)
 	// Explicit engine choice wins. LEAN owns pre-job capability rejection and
@@ -94,15 +95,7 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 	case "rust":
 		return true
 	}
-	if strings.EqualFold(strings.TrimSpace(req.Market), "us") {
-		return true
-	}
-	// LEAN's domestic loader is KRX-only. NXT/통합 requests must use the Rust
-	// venue-qualified candle store or the response would merely relabel KRX bars.
-	if strings.EqualFold(strings.TrimSpace(req.Venue), "nxt") ||
-		strings.EqualFold(strings.TrimSpace(req.Venue), "unified") ||
-		strings.EqualFold(strings.TrimSpace(req.Session), "NX") ||
-		strings.EqualFold(strings.TrimSpace(req.Session), "UN") {
+	if !leanCSVCapability(req.Market, req.Session, req.Venue, req.Interval) {
 		return true
 	}
 	if hasStageMarkers(req.YAMLContent, req.ParamOverrides) {
@@ -116,6 +109,56 @@ func backtestUsesStageRuntime(body []byte, d *Deps) bool {
 		}
 	}
 	return false
+}
+
+// Read the same input table as the LEAN pre-job guard. An unreadable table keeps
+// automatic routing on Rust; explicit engine choice still reaches its own guard.
+func leanCSVCapability(market, session, venue, interval string) bool {
+	type profile struct{ Sessions, Venues, Intervals []string }
+	var table struct {
+		SchemaVersion int                `json:"schema_version"`
+		Lean          map[string]profile `json:"lean"`
+	}
+	var raw []byte
+	for _, path := range []string{
+		"/app/contracts/backtest_engine_capabilities.json",
+		"../backtester/lean_backend/backtest_engine_capabilities.json",
+		"../../backtester/lean_backend/backtest_engine_capabilities.json",
+		"apps/open-trading-api/backtester/lean_backend/backtest_engine_capabilities.json",
+	} {
+		if data, err := os.ReadFile(path); err == nil {
+			raw = data
+			break
+		}
+	}
+	if json.Unmarshal(raw, &table) != nil || table.SchemaVersion != 1 {
+		return false
+	}
+	market = strings.ToLower(strings.TrimSpace(market))
+	if market == "" {
+		market = "kr"
+	}
+	if session == "" {
+		session = "J"
+	}
+	if venue == "" {
+		venue = "krx"
+	}
+	if interval == "" {
+		interval = "1d"
+	}
+	venue = strings.ToLower(strings.TrimSpace(venue))
+	interval = strings.ToLower(strings.TrimSpace(interval))
+	p := table.Lean[market]
+	contains := func(values []string, value string) bool {
+		for _, item := range values {
+			if item == value {
+				return true
+			}
+		}
+		return false
+	}
+	return contains(p.Sessions, session) && contains(p.Venues, venue) && contains(p.Intervals, interval)
 }
 
 // readStrategyFile best-effort reads a saved strategy's YAML from DataRoot. The id is

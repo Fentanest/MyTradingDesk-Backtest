@@ -10,7 +10,7 @@ def test_lean_generator_minute_switches_to_minute_paths_and_resolution() -> None
     assert 'datetime.strptime(cols[0], "%Y%m%d %H:%M")' in code
     assert 'self.krx_exchange_hours = SecurityExchangeHours.AlwaysOpen(TimeZones.Utc)' in code
     assert 'SymbolProperties(symbol_str, "KRW", 1, 1, 1, symbol_str)' in code
-    assert "self.AddData(KRXEquity, symbol_str, krx_properties, self.krx_exchange_hours, Resolution.Minute).Symbol" in code
+    assert "self.AddData(KRXEquity, symbol_str, equity_properties, self.krx_exchange_hours, Resolution.Minute).Symbol" in code
     # `SetWarmUp` 은 더 이상 쓰지 않는다 — 커스텀 데이터(PythonData)에서 봉을
     # 기대만큼 세지 못해 프리롤 데이터를 실어도 지표가 구간 안에서야 익었다.
     # 대신 프리롤 구간을 백테스트 구간에 포함시키고 주문만 게이트한다.

@@ -32,6 +32,7 @@ from kis_backtest.core.strategy import StrategyDefinition
 from kis_backtest.strategies.base import BaseStrategy
 
 from .candlestick_helpers import DIRECTIONAL_SOURCE, PROJECT_CLASSES, PROJECT_SOURCE
+from .execution import FILL_SOURCE, PROFILES
 from .krx_ticks import TICK_SOURCE
 
 logger = logging.getLogger(__name__)
@@ -152,13 +153,14 @@ class CodeGenConfig:
     # `${DATA_ROOT}/shared/catalog/kr/symbols.json`에서 읽어 전달하며, 없으면 추측하지 않는다.
     symbol_markets: Optional[Dict[str, str]] = None
     krx_instruments: dict[str, dict] | None = None
-    currency: str = "KRW"
+    currency: str = ""
     commission_rate: float = 0.00015  # 0.015%
     tax_rate: float = 0.002  # 0.2% (KRX 매도세) — sell_tax_schedule 에 없는 종목에만
     # 종목별 수수료·매도세 체결일 기간표(국장). 서비스가 비용 기본표
     # (lean_backend/costs.py)로 해석해 넣는다. Rust `ResolvedCosts` 와 같다.
     commission_rates: dict[str, float] | None = None
     sell_tax_schedule: dict[str, list[dict]] | None = None
+    us_sell_fees: dict | None = None
     slippage: float = 0.0  # 슬리피지 (기본 0%)
     initial_capital: float = 100_000_000  # 1억원
     # 워밍업 프리롤 시작일(YYYY-MM-DD). 지정하면 `SetStartDate` 는 이 날짜가
@@ -1183,7 +1185,7 @@ class RuntimeBenchmarkData(PythonData):
         **모든 주문이 조용히 사라졌다** — 신호 936건에 체결 0건.
         일봉은 KRW 라 정상 체결되던 것과 대조된다.
         """
-        return self.config.currency or ("USD" if self.config.market == "us" else "KRW")
+        return self.config.currency or PROFILES[self.config.market]["currency"]
 
     def _generate_krx_auxiliary_data_classes(self, primary: str) -> str:
         """Preserve the existing index and auxiliary subscription visibility."""
@@ -1325,6 +1327,8 @@ class KRXIndex(PythonData):
         return data'''
     
     def _tax_header(self) -> str:
+        if self.config.us_sell_fees is not None:
+            return "SEC·TAF 체결일 기간표(거래세 없음)"
         if self.config.sell_tax_schedule:
             return "종목별 체결일 기간표"
         return f"{self.config.tax_rate * 100:.2f}%"
@@ -1342,22 +1346,25 @@ class KRXIndex(PythonData):
         return commissions, schedule
 
     def _generate_fee_model(self) -> str:
-        if self.config.market == "us":
-            return self._generate_fee_model_us_legacy()
         """수수료 모델 생성"""
         currency = self._internal_account_currency()
         return f'''
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 
+{FILL_SOURCE}
 
 class CustomFeeModel(FeeModel):
     """수수료 모델: 종목별 수수료(매수·매도), 매도는 체결일 기간표의 증권거래세+농특세(각각 원 미만 절사)"""
     
     SLIP_RATE = {self.config.slippage}
 
-    def __init__(self, market, product, commission, tax_periods):
+    PROFILE = {PROFILES[self.config.market]!r}
+    US_SELL_FEES = {self.config.us_sell_fees!r}
+
+    def __init__(self, market, product, commission, tax_periods, symbol=""):
         self.market, self.product = market, product
         self.commission, self.tax_periods = commission, tax_periods
+        self.symbol = symbol
 
     def _sell_taxes(self, trading_date):
         for start, end, securities_tax, rural_tax in self.tax_periods:
@@ -1366,11 +1373,8 @@ class CustomFeeModel(FeeModel):
         raise ValueError("COST_HISTORY_UNAVAILABLE: " + trading_date)
 
     def _fill_price(self, price, is_buy, trading_date):
-        tick = krx_tick_size(price, trading_date, self.market, self.product)
-        raw = price * self.SLIP_RATE
-        if is_buy:
-            return math.ceil((price + raw) / tick) * tick
-        return max(math.floor((price - raw) / tick) * tick, tick)
+        return execution_fill_price(price, self.SLIP_RATE, is_buy, trading_date,
+                                    self.market, self.product, self.PROFILE)
 
     def GetOrderFee(self, parameters):
         # `Order.GetValue` 는 **견적가(Security.Price = 종가)** 기준이다 — 체결가가
@@ -1382,25 +1386,45 @@ class CustomFeeModel(FeeModel):
         quantity = abs(parameters.Order.Quantity)
         price = float(parameters.Security.Price)
         trading_date = parameters.Security.GetLastData().Time.strftime("%Y-%m-%d")
-        value = float(quantity) * self._fill_price(price, is_buy, trading_date)
+        scale = self.PROFILE["scale"]
+        gross_units = round(self._fill_price(price, is_buy, trading_date) * scale) * int(quantity)
+        value = gross_units / scale
         # 수수료·증권거래세·농특세는 **각각 원 미만 절사** — Rust `ledger_charge` 와
         # 같은 십진 곱(이진 부동소수 곱은 700,000×0.015% 를 104.999… 로 만들어 1원 갈린다).
-        fee = self._floor_charge(value, self.commission)
-        if not is_buy:
+        fee = self._floor_charge(gross_units, self.commission) / scale
+        if not is_buy and self.US_SELL_FEES is not None:
+            fee += self._regulatory_fee(value, int(quantity), trading_date)
+        elif not is_buy:
             securities_tax, rural_tax = self._sell_taxes(trading_date)
             fee += self._floor_charge(value, securities_tax) + self._floor_charge(value, rural_tax)
-        return OrderFee(CashAmount(fee, "{currency}"))
+        return OrderFee(CashAmount(round(fee * scale) / scale, "{currency}"))
+
+    def _regulatory_fee(self, gross, quantity, trading_date):
+        fees = self.US_SELL_FEES
+        if fees["status"].get(self.symbol) == "exempt":
+            return 0.0
+        def period(key):
+            for row in fees[key]:
+                if row["from"] <= trading_date <= (row["to"] or "9999-12-31"):
+                    return row
+            raise ValueError("COST_HISTORY_UNAVAILABLE: " + trading_date)
+        sec, taf = period("sec"), period("taf")
+        def cents_up(value):
+            return float((value * 100).to_integral_value(rounding=ROUND_CEILING) / 100)
+        sec_fee = cents_up(Decimal(repr(float(gross))) * Decimal(str(sec["rate"]))) if gross > 0 and sec["rate"] > 0 else 0
+        taf_fee = cents_up(min(Decimal(quantity) * Decimal(str(taf["per_share"])), Decimal(str(taf["cap"])))) if quantity > 0 else 0
+        return sec_fee + taf_fee
 
     @staticmethod
     def _floor_charge(value, rate):
         return math.floor(Decimal(repr(float(value))) * Decimal(repr(float(max(rate, 0.0)))))'''
     
     def _generate_slippage_model(self) -> str:
-        if self.config.market == "us":
-            return self._generate_slippage_model_us_legacy()
         """슬리피지 모델 생성 - KRX 호가 단위 기반 KRXSlippageModel"""
         return f'''class KRXSlippageModel:
     SLIP_RATE = {self.config.slippage}
+
+    PROFILE = {PROFILES[self.config.market]!r}
 
     def __init__(self, market, product):
         self.market, self.product = market, product
@@ -1409,12 +1433,9 @@ class CustomFeeModel(FeeModel):
         price = float(asset.Price)
         if price <= 0:
             return 0.0
-        tick = krx_tick_size(price, asset.GetLastData().Time.strftime("%Y-%m-%d"), self.market, self.product)
-        raw = price * self.SLIP_RATE
-        if int(order.Direction) == 0:
-            target = math.ceil((price + raw) / tick) * tick
-        else:
-            target = max(math.floor((price - raw) / tick) * tick, tick)
+        target = execution_fill_price(price, self.SLIP_RATE, int(order.Direction) == 0,
+                                      asset.GetLastData().Time.strftime("%Y-%m-%d"),
+                                      self.market, self.product, self.PROFILE)
         return float(abs(target - price))
 '''
 
@@ -1502,8 +1523,7 @@ class CustomFeeModel(FeeModel):
 
         # KRX 커스텀 데이터는 명시적인 심볼 속성/거래시간이 필요
         krx_security_setup = ""
-        if self.config.market == "krx":
-            krx_security_setup = """
+        krx_security_setup = """
         self.krx_exchange_hours = SecurityExchangeHours.AlwaysOpen(TimeZones.Utc)
 """
 
@@ -1533,6 +1553,9 @@ class CustomFeeModel(FeeModel):
         self.SetBenchmark(lambda _dt: 0)
 """
 
+        if not benchmark_setup:
+            benchmark_setup = "\n        self.SetBenchmark(lambda _dt: 0)\n"
+
         benchmark_target_map: Dict[str, Dict[str, str]] = {}
         for (symbol, alias), target in sorted(self._benchmark_targets.items()):
             benchmark_target_map.setdefault(symbol, {})[alias] = target
@@ -1555,18 +1578,15 @@ class CustomFeeModel(FeeModel):
                     )
             runtime_benchmark_setup = "\n" + "\n".join(runtime_lines)
 
-        if self.config.market == "krx":
-            subscription_add = f"""            krx_properties = SymbolProperties(symbol_str, "KRW", 1, 1, 1, symbol_str)
-            symbol = self.AddData({data_class}, symbol_str, krx_properties, self.krx_exchange_hours, {resolution}).Symbol"""
-        else:
-            subscription_add = f"            symbol = self.AddData({data_class}, symbol_str, {resolution}).Symbol"
+        subscription_add = f"""            equity_properties = SymbolProperties(symbol_str, "{account_currency}", 1, {1 if PROFILES[self.config.market]["scale"] == 1 else 1 / PROFILES[self.config.market]["scale"]}, 1, symbol_str)
+            symbol = self.AddData({data_class}, symbol_str, equity_properties, self.krx_exchange_hours, {resolution}).Symbol"""
 
         # 보조 계열 구독
         series_subscribe = ""
         if self._series_defs:
             lines = ["            self.series_symbols[symbol] = {}", "            self.series_px[symbol] = {}"]
             for key in sorted(self._series_defs):
-                properties = 'krx_properties, self.krx_exchange_hours, ' if self.config.market == 'krx' else ''
+                properties = 'equity_properties, self.krx_exchange_hours, ' if self.config.market == 'krx' else ''
                 lines.append(f'            self.series_symbols[symbol]["{key}"] = self.AddData('
                              f'Aux_{key}, symbol_str, {properties}Resolution.Minute).Symbol')
             series_subscribe = "\n" + "\n".join(lines)
@@ -1683,14 +1703,9 @@ class Algorithm(QCAlgorithm):
         self.commission_rates = {self._fee_tables()[0]!r}
         self.sell_tax_schedule = {self._fee_tables()[1]!r}
         for symbol in self.symbols:
-            if {self.config.market == "us"}:
-                self.Securities[symbol].SetFeeModel(CustomFeeModel())
-                if {self.config.slippage > 0}:
-                    self.Securities[symbol].SetSlippageModel(KRXSlippageModel())
-            else:
-                meta = self.krx_instruments.get(symbol.Value, {{}})
-                self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", ""), self._commission(symbol), self.sell_tax_schedule.get(symbol.Value, [("0000-01-01", "9999-12-31", {self.config.tax_rate}, 0.0)])))
-                self.Securities[symbol].SetSlippageModel(KRXSlippageModel(meta.get("market", ""), meta.get("product", "")))
+            meta = self.krx_instruments.get(symbol.Value, {{}})
+            self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", ""), self._commission(symbol), self.sell_tax_schedule.get(symbol.Value, [("0000-01-01", "9999-12-31", {self.config.tax_rate}, 0.0)]), symbol.Value))
+            self.Securities[symbol].SetSlippageModel(KRXSlippageModel(meta.get("market", ""), meta.get("product", "")))
 
 {sizing_helper}{order_event_handler}{history_helper}{benchmark_helper}{session_methods}{self._generate_priority_exit_helper()}
     def _commission(self, symbol):
@@ -3510,45 +3525,18 @@ class Algorithm(QCAlgorithm):
                 "risk_pct 진입 크기는 손절(stop_loss)이 있어야 합니다 — "
                 "손절폭이 없으면 '얼마를 잃을지'가 정의되지 않습니다."
             )
-        predict_helper = f'''    def _predict_fill(self, price):
-        """매수 체결가 예측. Rust `krx_fill_price(close, slippage, is_buy=true)` 와 같다.
-
-        수량을 정하려면 **체결가를 미리 알아야** 한다. 원종가로 나누면 슬리피지와
-        호가 올림만큼 자금이 모자라 실제로는 그 수량을 못 산다.
-
-        슬리피지를 얹은 뒤 호가 단위로 **올림** — 매수는 한 틱 위에서 체결되는
-        쪽이 보수적이다. `KRXSlippageModel` 이 실제 체결에 적용하는 규칙과 같다.
-        """
-        raw = price * {self.config.slippage}
-        tick = self._krx_tick(price)
-        return math.ceil((price + raw) / tick) * tick
-
-    @staticmethod
-    def _krx_tick(price):
-        """KRX 호가 단위. Rust `krx_tick_size` · `KRXSlippageModel._tick` 과 같은 표."""
-        if price < 1000:
-            return 1
-        if price < 5000:
-            return 5
-        if price < 10000:
-            return 10
-        if price < 50000:
-            return 50
-        if price < 100000:
-            return 100
-        if price < 500000:
-            return 500
-        return 1000
-''' if self.config.market == 'us' else f'''    def _predict_fill(self, price, symbol):
+        predict_helper = f'''    def _predict_fill(self, price, symbol):
         meta = self.krx_instruments.get(symbol.Value, {{}})
-        tick = krx_tick_size(price, self._last_bar_time.strftime("%Y-%m-%d"), meta.get("market", ""), meta.get("product", ""))
-        return math.ceil((price + price * {self.config.slippage}) / tick) * tick
+        return execution_fill_price(price, {self.config.slippage}, True,
+                                    self._last_bar_time.strftime("%Y-%m-%d"),
+                                    meta.get("market", ""), meta.get("product", ""),
+                                    {PROFILES[self.config.market]!r})
 '''
         return f'''
     def _entry_quantity(self, symbol, price):
         """전략 기본 진입 크기를 수량으로 환산한다(0 이면 진입 안 함)."""
-        fill = self._predict_fill(price{", symbol" if self.config.market != "us" else ""})
-        unit_cost = fill * (1 + {"self._commission(symbol)" if self.config.market != "us" else self.config.commission_rate})
+        fill = self._predict_fill(price, symbol)
+        unit_cost = fill * (1 + self._commission(symbol))
         if unit_cost <= 0:
             return 0
         cash = float(self.Portfolio.Cash)
@@ -3631,7 +3619,7 @@ class Algorithm(QCAlgorithm):
             if average > 0:
                 # 수수료까지 얹은 실매입단가. Rust `position_cost / qty` 와 같다.
                 if hasattr(self, "entry_prices"):
-                    self.entry_prices[symbol] = average * (1 + {"self._commission(symbol)" if self.config.market != "us" else self.config.commission_rate})
+                    self.entry_prices[symbol] = average * (1 + self._commission(symbol))
                 if hasattr(self, "high_prices"):
                     self.high_prices[symbol] = max(self.high_prices.get(symbol, 0), float(order_event.FillPrice))
         else:
@@ -3722,82 +3710,3 @@ class Algorithm(QCAlgorithm):
             output_path: 저장 경로
         """
         raise NotImplementedError("Use generate() with symbols, start_date, end_date parameters")
-
-    def _generate_fee_model_us_legacy(self) -> str:
-        """수수료 모델 생성"""
-        currency = self._internal_account_currency()
-        return f'''
-class CustomFeeModel(FeeModel):
-    """수수료 모델: 매수 {self.config.commission_rate * 100:.4f}%, 매도 {self.config.commission_rate * 100:.4f}% + 세금 {self.config.tax_rate * 100:.2f}%"""
-
-    SLIP_RATE = {self.config.slippage}
-
-    def _tick(self, price):
-        if price < 1000: return 1
-        elif price < 5000: return 5
-        elif price < 10000: return 10
-        elif price < 50000: return 50
-        elif price < 100000: return 100
-        elif price < 500000: return 500
-        else: return 1000
-
-    def _fill_price(self, price, is_buy):
-        """체결가 재현 — `KRXSlippageModel`·Rust `krx_fill_price` 와 같은 규칙."""
-        tick = self._tick(price)
-        raw = price * self.SLIP_RATE
-        if is_buy:
-            return math.ceil((price + raw) / tick) * tick
-        return max(math.floor((price - raw) / tick) * tick, tick)
-
-    def GetOrderFee(self, parameters):
-        # `Order.GetValue` 는 **견적가(Security.Price = 종가)** 기준이다 — 체결가가
-        # 아니다. 매도 체결은 틱 내림이라 종가보다 낮은데 세금을 종가로 물면
-        # 건당 ~20원 과대 청구되고, 187거래에 ~1,900원이 누적되어 다음 매수의
-        # `floor(현금 ÷ 주당비용)` 경계에서 1주가 갈렸다(실측). 체결가를
-        # 슬리피지 모델과 같은 규칙으로 재현해 그 기준으로 청구한다.
-        is_buy = parameters.Order.Direction == OrderDirection.Buy
-        quantity = abs(parameters.Order.Quantity)
-        price = int(round(float(parameters.Security.Price)))
-        value = float(quantity) * self._fill_price(price, is_buy)
-        # 수수료·거래세는 **각각 원 미만 절사** — KRX 실무이자 Rust 와 같은 규칙.
-        if is_buy:
-            fee = math.floor(value * {self.config.commission_rate})
-        else:
-            fee = math.floor(value * {self.config.commission_rate}) + math.floor(value * {self.config.tax_rate})
-        return OrderFee(CashAmount(fee, "{currency}"))'''
-
-
-    def _generate_slippage_model_us_legacy(self) -> str:
-        """슬리피지 모델 생성 - KRX 호가 단위 기반 KRXSlippageModel"""
-        if self.config.slippage <= 0:
-            return ""
-        return f'''class KRXSlippageModel:
-    """한국 주식 호가 단위 기반 슬리피지 모델
-
-    매수: (종가 + raw_slip) → 올림(ceiling) → 상위 유효 틱
-    매도: (종가 - raw_slip) → 내림(floor)  → 하위 유효 틱
-    """
-
-    SLIP_RATE = {self.config.slippage}
-
-    def _tick(self, price):
-        if price < 1000: return 1
-        elif price < 5000: return 5
-        elif price < 10000: return 10
-        elif price < 50000: return 50
-        elif price < 100000: return 100
-        elif price < 500000: return 500
-        else: return 1000
-
-    def GetSlippageApproximation(self, asset, order):
-        price = int(round(float(asset.Price)))
-        if price <= 0:
-            return 0.0
-        tick = self._tick(price)
-        raw = int(round(price * self.SLIP_RATE))
-        if int(order.Direction) == 0:  # Buy: 올림
-            target = ((price + raw + tick - 1) // tick) * tick
-        else:                           # Sell: 내림
-            target = ((price - raw) // tick) * tick
-        return float(abs(target - price))
-'''

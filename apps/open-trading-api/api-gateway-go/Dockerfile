@@ -36,6 +36,7 @@ COPY contracts/candle-slot-fixtures.json /app/contracts/
 COPY contracts/official-calendar-v1.schema.json /app/contracts/
 COPY contracts/fixtures/official-calendar/catalog.json contracts/fixtures/official-calendar/source-manifest.json /app/contracts/fixtures/official-calendar/
 COPY contracts/index-observation-v1.schema.json /app/contracts/
+COPY backtester/lean_backend/backtest_engine_capabilities.json /app/contracts/
 COPY docker/runtime-entrypoint.sh /usr/local/bin/runtime-entrypoint.sh
 COPY backtester/templates /opt/mytradingdesk/default-templates
 

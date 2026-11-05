@@ -132,17 +132,17 @@ def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
     return message + "캔들 관리에서 종목과 기간을 확인한 뒤 수집을 실행해 주세요."
 
 def validate_lean_market_context(request: BacktestRunRequest) -> None:
-    # Match the gateway's existing market/venue/session Rust-only routing set.
-    # Explicit LEAN and direct service requests must not relabel KRX/regular bars.
-    # 비용 입력 해석은 공통이지만 LEAN의 미장 체결/슬리피지·생성 모델은 아직
-    # 미지원이다. 비용표 공용화만으로 실행 capability를 승격하지 않는다.
-    if (request.market.strip().lower() == "us"
-            or request.venue.strip().lower() in {"nxt", "unified"}
-            or request.session.strip().upper() in {"NX", "UN"}
-            or detect_market(request.symbols) == "us"):
+    """Select a verified CSV execution capability; never relabel another axis."""
+    path = Path(__file__).with_name("backtest_engine_capabilities.json")
+    table = json.loads(path.read_text())
+    profile = table["lean"].get(request.market, {}) if table.get("schema_version") == 1 else {}
+    if (detect_market(request.symbols) != profile.get("data_market")
+            or request.session not in profile.get("sessions", [])
+            or request.venue not in profile.get("venues", [])
+            or request.interval not in profile.get("intervals", [])):
         raise LeanBacktestError(
             "LEAN_MARKET_CONTEXT_UNSUPPORTED: "
-            f"request.market={request.market}, venue={request.venue}, session={request.session}; "
+            f"request.market={request.market}, venue={request.venue}, session={request.session}, interval={request.interval}; "
             "실행 방식에서 캔들 재생을 선택해 주세요."
         )
 
@@ -156,14 +156,16 @@ class JobWorkspace:
 
 
 def resolve_lean_costs(
-    request: BacktestRunRequest, instruments: dict[str, dict[str, str]]
+    request: BacktestRunRequest, instruments: dict[str, dict[str, str]],
+    us_catalog: dict[str, dict[str, str]] | None = None,
 ) -> ResolvedCosts:
-    """LEAN 경로(국장 KRX 전용) 비용 해석. 거부 사유는 LeanBacktestError 로."""
+    """Both execution capabilities use the same cost resolver."""
     validate_lean_market_context(request)
     try:
         return resolve_costs(
             load_cost_table(),
-            market="kr",
+            market=request.market,
+            us_catalog=us_catalog,
             broker=request.broker,
             venue=request.venue,
             instruments=instruments,
@@ -176,6 +178,14 @@ def resolve_lean_costs(
         )
     except CostResolutionError as exc:
         raise LeanBacktestError(str(exc)) from exc
+
+
+def load_us_cost_catalog(data_root: Path) -> dict[str, dict[str, str]]:
+    try:
+        rows = json.loads((data_root / "shared/catalog/us/symbols.json").read_text())
+        return {row["symbol"]: row for row in rows}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
 
 
 def detect_market(symbols: list[str]) -> str:
@@ -218,7 +228,7 @@ def build_backtest_assumptions(
         "commission_rates": costs.commission_rates,
         "tax_rate": costs.tax_rate_input,
         "sell_tax_schedule": costs.sell_tax_schedule,
-        "us_sell_fees": None,
+        "us_sell_fees": costs.us_sell_fees,
         "slippage": costs.slippage,
         "fee_schedule": costs.fee_schedule,
         "max_volume_participation_pct": None,
@@ -755,13 +765,14 @@ class LeanBacktestService:
             validate_policy(risk_policy, request.interval)
         except ValueError as exc:
             raise LeanBacktestError(str(exc)) from exc
+        instruments = {}
         if detect_market(request.symbols) == "krx":
             try:
                 instruments = load_krx_instruments(self.data_root, request.symbols, request.start_date, request.end_date)
             except ValueError as exc:
                 raise LeanBacktestError(with_code("KRX_TICK_METADATA_UNAVAILABLE", str(exc))) from exc
-            # 비용 기본값을 정할 수 없으면 작업을 만들기 전에 거부한다.
-            resolve_lean_costs(request, instruments)
+        # 비용 기본값을 정할 수 없으면 작업을 만들기 전에 거부한다.
+        resolve_lean_costs(request, instruments, load_us_cost_catalog(self.data_root))
         # Pin the checked saved document; the background job must execute these bytes.
         request = request.model_copy(update={"yaml_content": strategy_yaml})
         strategy_name = request.strategy_id.strip() or "custom_yaml"
@@ -977,14 +988,11 @@ class LeanBacktestService:
                 signal_start=start_date,
             )
             benchmark_symbol = "kospi" if is_daily_interval(request.interval) else None
-            for warning in data_warnings:
-                await self.jobs.update(job_id, append_log=warning)
         else:
-            data_warnings = []
             await self.jobs.update(
                 job_id, progress=40, append_log="미국 주식 시세 데이터를 준비하고 있습니다."
             )
-            await self._prepare_us_data(
+            data_warnings = await self._prepare_us_data(
                 workspace=workspace,
                 symbols=request.symbols,
                 start_date=data_start_date,
@@ -993,6 +1001,8 @@ class LeanBacktestService:
                 mode=request.mode,
             )
             benchmark_symbol = None
+        for warning in data_warnings:
+            await self.jobs.update(job_id, append_log=warning)
         from .provider_gaps import current
         try:
             await current.get().require_signal(self.candle_store)
@@ -1002,11 +1012,10 @@ class LeanBacktestService:
         timings["data_prep"] = time.perf_counter() - _stage
         _stage = time.perf_counter()
 
-        # validate_lean_market_context 가 미장을 막으므로 여기는 국장 KRX 뿐이다.
-        krx_instruments = load_krx_instruments(
+        krx_instruments = (load_krx_instruments(
             self.data_root, request.symbols, request.start_date, request.end_date
-        )
-        costs = resolve_lean_costs(request, krx_instruments)
+        ) if market == "krx" else {})
+        costs = resolve_lean_costs(request, krx_instruments, load_us_cost_catalog(self.data_root))
         config = CodeGenConfig(
             market=market,
             session=request.session if has_session else ("regular" if market == "us" else "J"),
@@ -1021,6 +1030,7 @@ class LeanBacktestService:
             currency=costs.currency,
             commission_rates=costs.commission_rates,
             sell_tax_schedule=costs.sell_tax_schedule,
+            us_sell_fees=costs.us_sell_fees,
             slippage=costs.slippage,
             initial_capital=request.initial_capital,
             # 데이터는 프리롤 시작일부터 읽고, 매매는 요청 시작일부터.
@@ -1260,26 +1270,9 @@ class LeanBacktestService:
             data_warnings.extend(scan_corporate_event_jumps(window, symbol))
 
         if is_daily_interval(interval):
-            for symbol in symbols:
-                bars = await self._load_or_fetch_krx_daily(
-                    symbol, start_date, end_date, mode
-                )
-                collect_jumps(symbol, bars)
-                if normalize_interval(interval) != "1d":
-                    bars = resample_daily_bars(bars, interval)
-                from .provider_gaps import current
-                if current.get() is not None:
-                    bars = current.get().final_bars(symbol, bars, normalize_interval(interval))
-                write_equity_csv(
-                    bars,
-                    workspace.data_dir
-                    / "equity"
-                    / "krx"
-                    / "daily"
-                    / f"{symbol.lower()}.csv",
-                    daily=True,
-                    market="krx",
-                )
+            data_warnings.extend(await self._prepare_equity_daily(
+                workspace, symbols, start_date, end_date, interval, mode, "krx", signal_start
+            ))
             try:
                 benchmark = await self._load_or_fetch_krx_benchmark_daily(
                     start_date, end_date, mode
@@ -1506,39 +1499,38 @@ class LeanBacktestService:
         end_date: date,
         interval: str,
         mode: str,
-    ) -> None:
-        if not is_daily_interval(interval):
+    ) -> list[str]:
+        if interval != "1d":
             raise LeanBacktestError(
-                "선택한 실행 방식은 미국 주식의 일봉·주봉·월봉·년봉만 지원합니다. 캔들 주기를 변경해 주세요."
+                "선택한 실행 방식은 미국 주식의 정규장 일봉을 지원합니다. 다른 주기는 캔들 재생을 선택해 주세요."
             )
+        return await self._prepare_equity_daily(
+            workspace, symbols, start_date, end_date, interval, mode, "us"
+        )
+
+    async def _prepare_equity_daily(
+        self, workspace, symbols, start_date, end_date, interval, mode, market, signal_start=None
+    ) -> list[str]:
+        warnings = []
         for symbol in symbols:
             try:
-                bars = await self.candle_store.fetch_equity(
-                    market="us",
-                    symbol=symbol,
-                    timeframe="D",
-                    start_date=start_date,
-                    end_date=end_date,
-                )
+                bars = (await self._load_or_fetch_krx_daily(symbol, start_date, end_date, mode)
+                        if market == "krx" else await self.candle_store.fetch_equity(
+                            market=market, symbol=symbol, timeframe="D",
+                            start_date=start_date, end_date=end_date))
             except CandleStoreError as exc:
-                raise LeanBacktestError(
-                    candle_store_guidance(exc, symbol, "미국 주식 일봉")
-                ) from exc
+                raise LeanBacktestError(candle_store_guidance(exc, symbol, "주식 일봉")) from exc
+            window = [bar for bar in bars if signal_start is None or bar.time.date() >= signal_start]
+            warnings.extend(scan_corporate_event_jumps(window, symbol))
             if normalize_interval(interval) != "1d":
                 bars = resample_daily_bars(bars, interval)
             from .provider_gaps import current
             if current.get() is not None:
                 bars = current.get().final_bars(symbol, bars, normalize_interval(interval))
-            write_equity_csv(
-                bars,
-                workspace.data_dir
-                / "equity"
-                / "usa"
-                / "daily"
-                / f"{symbol.lower()}.csv",
-                daily=True,
-                market="us",
-            )
+            store_market = "usa" if market == "us" else "krx"
+            write_equity_csv(bars, workspace.data_dir / "equity" / store_market / "daily" / f"{symbol.lower()}.csv",
+                             daily=True, market=market)
+        return warnings
 
     async def _read_candle_store(
         self, symbol: str, period: str, start_date: date, end_date: date
@@ -1681,6 +1673,7 @@ class LeanBacktestService:
                         "initial_capital": str(int(request.initial_capital)),
                         "commission_rates": json.dumps(costs.commission_rates),
                         "sell_tax_schedule": json.dumps(costs.sell_tax_schedule),
+                        "us_sell_fees": json.dumps(costs.us_sell_fees),
                         "slippage": str(costs.slippage),
                         "interval": request.interval,
                     },

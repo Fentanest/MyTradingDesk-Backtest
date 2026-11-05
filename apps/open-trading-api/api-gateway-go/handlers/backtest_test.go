@@ -176,6 +176,24 @@ func TestBacktestRuntimeSelectionRoutesNXTAndUnifiedToRust(t *testing.T) {
 	}
 }
 
+func TestBacktestRuntimeSelectionUsesSharedCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		rust bool
+	}{
+		{`{"market":"us","session":"regular","interval":"1d"}`, false},
+		{`{"market":"us","session":"regular","interval":"daily"}`, false},
+		{`{"market":"us","session":"regular","interval":"15m"}`, true},
+		{`{"market":"us","session":"regular","interval":"1w"}`, true},
+		{`{"market":"us","session":"after","interval":"1d"}`, true},
+		{`{"market":"us","session":"regular","engine":"lean","interval":"15m"}`, false},
+	} {
+		if got := backtestUsesStageRuntime([]byte(tc.body), &Deps{}); got != tc.rust {
+			t.Fatalf("capability route=%v want=%v: %s", got, tc.rust, tc.body)
+		}
+	}
+}
+
 func TestRegisterBacktestStatusRoutesByJobPrefix(t *testing.T) {
 	t.Parallel()
 

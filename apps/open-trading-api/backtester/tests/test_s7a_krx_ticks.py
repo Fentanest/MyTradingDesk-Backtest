@@ -85,7 +85,8 @@ strategy:
   entry: {conditions: [{indicator: close, operator: greater_than, value: 0}]}
 ''')
     source = LeanCodeGenerator(schema, CodeGenConfig(market="krx", slippage=.001))._generate_slippage_model()
-    scope = {"math": math, "krx_tick_size": krx_tick_size}
+    from kis_backtest.codegen.execution import execution_fill_price
+    scope = {"math": math, "krx_tick_size": krx_tick_size, "execution_fill_price": execution_fill_price}
     exec(source, scope)
     model = scope["KRXSlippageModel"]("KOSPI", "STOCK")
     asset = SimpleNamespace(Price=100, GetLastData=lambda: SimpleNamespace(Time=datetime(2026, 9, 4)))
