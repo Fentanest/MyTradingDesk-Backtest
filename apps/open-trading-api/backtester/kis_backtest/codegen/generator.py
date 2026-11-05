@@ -13,6 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
+from kis_backtest.benchmark import RESULT_BENCHMARKS
 from kis_backtest.codegen.session import FIELDS as SESSION_FIELDS
 from kis_backtest.codegen.session import session_helper
 from kis_backtest.codegen.validator import IndicatorValidator
@@ -1107,7 +1108,32 @@ import math{candlestick_imports}'''
         base = emit_equity_data_class(class_name, store_market, self._is_daily_interval())
         if self.config.market != "us":
             base = self._generate_krx_auxiliary_data_classes(base)
-        return base + self._generate_auxiliary_data_classes() + self._generate_runtime_benchmark_data_class()
+        return (base + self._generate_result_benchmark_data_class()
+                + self._generate_auxiliary_data_classes() + self._generate_runtime_benchmark_data_class())
+
+    def _generate_result_benchmark_data_class(self) -> str:
+        if not self._is_daily_interval() or not self.config.benchmark_symbol:
+            return ""
+        market = self.config.market
+        return f'''
+class ResultBenchmarkData(PythonData):
+    """Canonical daily index for performance reporting only."""
+
+    def GetSource(self, config, date, isLive):
+        source = f"/Data/index/{market}/daily/{{config.Symbol.Value.lower()}}.csv"
+        return SubscriptionDataSource(source, SubscriptionTransportMedium.LocalFile, FileFormat.Csv)
+
+    def Reader(self, config, line, date, isLive):
+        if not line.strip():
+            return None
+        cols = line.split(',')
+        data = ResultBenchmarkData()
+        data.Symbol = config.Symbol
+        data.Time = datetime.strptime(cols[0], "%Y%m%d")
+        data.Value = float(cols[4])
+        data["Close"] = data.Value
+        return data
+'''
 
     def _generate_auxiliary_data_classes(self):
         classes = []
@@ -1534,32 +1560,17 @@ class CustomFeeModel(FeeModel):
 
         # 성과보고용 benchmark. beta/alpha 계산 계열은 아래의 LS-only
         # RuntimeBenchmarkData로 따로 구독하며 이 심볼을 재사용하지 않는다.
-        benchmark_setup = ""
-        if self.config.market == "krx" and self._is_daily_interval():
-            benchmark_setup = """
-        # 성과보고용 KOSPI benchmark (beta/alpha 계산용이 아님)
-        try:
-            kospi_properties = SymbolProperties("kospi", "KRW", 1, 1, 1, "kospi")
-            kospi = self.AddData(KRXIndex, "kospi", kospi_properties, self.krx_exchange_hours, Resolution.Daily).Symbol
-            self.SetBenchmark(kospi)
-        except Exception:
-            self.SetBenchmark(lambda _dt: 0)
-            self.Debug("성과보고용 KOSPI benchmark 설정 실패")
-"""
-        elif self.config.market == "krx":
-            # 분봉에는 KOSPI 분봉 지수를 수집하지 않아 벤치마크를 비운다.
-            # 그런데 벤치마크를 지정하지 않으면 LEAN 이 **기본값 SPY(USD)** 를
-            # 끌어오고, 계좌 통화가 KRW 라 "No conversion path found between
-            # source currency USD and destination currency KRW" 로 셋업이
-            # 죽는다. 상수 벤치마크를 주면 증권을 추가하지 않아 통화가 끼지 않는다.
-            benchmark_setup = """
-        # 분봉 구간에는 KOSPI 지수를 쓰지 않는다. 다만 벤치마크를 비워두면
-        # LEAN 이 기본 SPY(USD)를 붙여 KRW 계좌와 환산 충돌을 일으킨다.
-        self.SetBenchmark(lambda _dt: 0)
-"""
-
-        if not benchmark_setup:
-            benchmark_setup = "\n        self.SetBenchmark(lambda _dt: 0)\n"
+        benchmark_setup = "\n        self.SetBenchmark(lambda _dt: 0)\n"
+        if self._is_daily_interval() and self.config.benchmark_symbol:
+            benchmark = RESULT_BENCHMARKS[self.config.market]
+            if self.config.benchmark_symbol != benchmark["id"]:
+                raise ValueError("unsupported result benchmark")
+            benchmark_setup = f'''
+        # Performance reporting only; strategy beta/alpha uses its own inputs.
+        benchmark_properties = SymbolProperties("{benchmark['id']}", "{benchmark['currency']}", 1, 1, 1, "{benchmark['id']}")
+        result_benchmark = self.AddData(ResultBenchmarkData, "{benchmark['id']}", benchmark_properties, self.krx_exchange_hours, Resolution.Daily).Symbol
+        self.SetBenchmark(result_benchmark)
+'''
 
         benchmark_target_map: Dict[str, Dict[str, str]] = {}
         for (symbol, alias), target in sorted(self._benchmark_targets.items()):

@@ -46,6 +46,14 @@ class GatewayFixtureCandleStore:
         return bars
 
     async def fetch_index(self, **kwargs: Any) -> list[Any]:
+        # These old gateway fixtures only contain a domestic index. A US
+        # request must remain unavailable rather than reusing that KR seed.
+        if kwargs["market"] == "us":
+            raise CandleStoreRangeError(
+                asset="index_us", market="us", symbol=kwargs["symbol"],
+                timeframe=kwargs["timeframe"], start_date=kwargs["start_date"],
+                end_date=kwargs["end_date"],
+            )
         symbol = {"kospi": "0001", "kosdaq": "1001", "kospi200": "2001"}.get(
             str(kwargs["symbol"]).lower(), kwargs["symbol"]
         )

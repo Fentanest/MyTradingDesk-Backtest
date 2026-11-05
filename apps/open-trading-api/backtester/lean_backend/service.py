@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pandas as pd
 import yaml
+from kis_backtest.benchmark import RESULT_BENCHMARKS
 from kis_backtest.codegen.generator import (
     CodeGenConfig,
     LeanCodeGenerator,
@@ -989,7 +990,6 @@ class LeanBacktestService:
                 series_refs=series_refs,
                 signal_start=start_date,
             )
-            benchmark_symbol = "kospi" if is_daily_interval(request.interval) else None
         else:
             await self.jobs.update(
                 job_id, progress=40, append_log="미국 주식 시세 데이터를 준비하고 있습니다."
@@ -1004,7 +1004,9 @@ class LeanBacktestService:
                 series_refs=series_refs,
                 signal_start=start_date,
             )
-            benchmark_symbol = None
+        benchmark_symbol = await self._prepare_result_benchmark_data(
+            job_id, workspace, market, request.interval, data_start_date, end_date
+        )
         for warning in data_warnings:
             await self.jobs.update(job_id, append_log=warning)
         from .provider_gaps import current
@@ -1271,45 +1273,6 @@ class LeanBacktestService:
             data_warnings.extend(await self._prepare_equity_daily(
                 workspace, symbols, start_date, end_date, interval, mode, "krx", signal_start
             ))
-            try:
-                benchmark = await self._load_or_fetch_krx_benchmark_daily(
-                    start_date, end_date, mode
-                )
-                if normalize_interval(interval) != "1d":
-                    benchmark = [
-                        IndexBar(
-                            time=bar.time,
-                            open=bar.open,
-                            high=bar.high,
-                            low=bar.low,
-                            close=bar.close,
-                            volume=bar.volume,
-                        )
-                        for bar in resample_daily_bars(
-                            [
-                                Bar(
-                                    time=item.time,
-                                    open=item.open,
-                                    high=item.high,
-                                    low=item.low,
-                                    close=item.close,
-                                    volume=item.volume,
-                                )
-                                for item in benchmark
-                            ],
-                            interval,
-                        )
-                    ]
-            except LeanBacktestError as exc:
-                await self.jobs.update(
-                    job_id,
-                    append_log="비교 지수 데이터를 불러오지 못해 시장 대비 성과를 계산하지 않았습니다.",
-                )
-            else:
-                write_index_csv(
-                    benchmark,
-                    workspace.data_dir / "index" / "krx" / "daily" / "kospi.csv",
-                )
             return data_warnings
 
         return await self._prepare_equity_intraday(
@@ -1576,35 +1539,28 @@ class LeanBacktestService:
     ) -> list[Bar]:
         return await self._load_equity_intraday(symbol, start_date, end_date, interval, "krx")
 
-    async def _load_or_fetch_krx_benchmark_daily(
-        self,
-        start_date: date,
-        end_date: date,
-        mode: str,
-        index_name: str = "kospi",
-    ) -> list[IndexBar]:
-        """국장 지수 일봉. `index_name` 은 kospi | kosdaq | kospi200.
-
-        종전에는 코스피 코드("0001")가 다섯 군데 박혀 있어 다른 지수를 실을
-        방법이 없었다 — 코스닥 종목을 코스피 레짐으로 거르는 어긋난 전략만
-        가능했다. Rust 는 셋 다 받으므로(`domestic_index_code_for_target`)
-        LEAN 만 좁힐 이유가 없다.
-        """
-        index_code = DOMESTIC_INDEX_CODES.get(index_name)
-        if index_code is None:
-            raise LeanBacktestError(
-                "지원하지 않는 국내 지수입니다. 코스피, 코스닥 또는 코스피200을 선택해 주세요."
-            )
+    async def _prepare_result_benchmark_data(
+        self, job_id, workspace, market, interval, start_date, end_date,
+    ) -> str | None:
+        # Daily index data are not an intraday comparison feed. Never let LEAN
+        # substitute its default SPY subscription when the index is unavailable.
+        if not is_daily_interval(interval):
+            await self.jobs.update(job_id, append_log="분봉 백테스트에는 비교 지수를 제공하지 않습니다.")
+            return None
+        from .result_benchmark import load
         try:
-            return await self.candle_store.fetch_index(
-                market="krx",
-                symbol=index_code,
-                timeframe="D",
-                start_date=start_date,
-                end_date=end_date,
+            bars = await load(self.candle_store, self.data_root, market, start_date, end_date)
+            if not bars:
+                raise ValueError("empty benchmark")
+        except (CandleStoreError, OSError, ValueError) as exc:
+            logger.warning("Result benchmark unavailable (%s): %s", market, exc)
+            await self.jobs.update(
+                job_id, append_log="비교 지수 데이터를 불러오지 못해 시장 대비 성과를 계산하지 않았습니다.",
             )
-        except CandleStoreError as exc:
-            raise LeanBacktestError("국내 지수 데이터를 불러오지 못했습니다. 기간을 확인한 뒤 다시 시도해 주세요.") from exc
+            return None
+        symbol = RESULT_BENCHMARKS[market]["id"]
+        write_index_csv(bars, workspace.data_dir / "index" / market / "daily" / f"{symbol}.csv")
+        return symbol
 
     async def _ensure_lean_ready(self, job_id: str) -> None:
         await self.recover_stale_lean_containers()
@@ -1754,11 +1710,11 @@ class LeanBacktestService:
         )
         benchmark_curve = (
             self._load_benchmark_curve(
-                workspace.data_dir / "index" / "krx" / "daily" / "kospi.csv",
+                workspace.data_dir / "index" / market / "daily" / f'{RESULT_BENCHMARKS[market]["id"]}.csv',
                 request.start_date,
                 request.end_date,
             )
-            if market == "krx" and is_daily_interval(request.interval)
+            if is_daily_interval(request.interval)
             else None
         )
         # 지표 표본을 **거래일**로 맞춘다.
@@ -1871,6 +1827,7 @@ class LeanBacktestService:
             "equity_curve": equity_curve,
             "symbol_curves": symbol_curves,
             "benchmark_curve": benchmark_curve,
+            "benchmark": dict(RESULT_BENCHMARKS[market]) if benchmark_curve else None,
             "trades_count": len(trades),
             "trades": trades,
         }
