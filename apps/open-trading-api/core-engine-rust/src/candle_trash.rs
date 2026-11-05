@@ -483,20 +483,25 @@ async fn saved_handler(
 ) -> ApiResult {
     let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(|e| error(e, "candle_data/list"))?;
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
-        let (rows, observed_at) = saved_rows(&s.data_root, m)?;
-        let hidden = hidden_symbols(&s.data_root, m)?;
-        let targets = targets::projection_targets(&s.data_root, m);
-        let visible: Vec<_> = rows.iter().filter(|(symbol, _)| !hidden.contains(symbol)).collect();
-        let items: Vec<_> = visible.iter().skip(page.offset).take(page.limit.unwrap_or(100).min(500))
-            .map(|(symbol, files)| {
-                let collected = targets.as_ref().ok().map(|codes| codes.contains(symbol));
-                json!({"symbol":symbol,"market":m.as_str(),"coordinates":files,
-                    "collection_target":collected,"delete_allowed":collected==Some(false),
-                    "delete_reason":match collected { Some(true)=>Some("수집 대상 종목"),None=>Some("수집 대상 확인 불가"),_=>None }})
-            }).collect();
-        Ok(json!({"total":visible.len(),"items":items,"data_observed_at":observed_at}))
+        saved_page(&s.data_root, m, &page)
     }).await.map_err(|e| error(e.into(), "candle_data/list"))?.map_err(|e| error(e, "candle_data/list"))?;
     Ok(Json(result))
+}
+
+fn saved_page(root: &str, market: Market, page: &Page) -> Result<Value> {
+    let (rows, observed_at) = saved_rows(root, market)?;
+    let hidden = hidden_symbols(root, market)?;
+    let targets = targets::projection_targets(root, market);
+    let visible: Vec<_> = rows.iter().filter(|(symbol, _)| !hidden.contains(symbol)).collect();
+    let items: Vec<_> = visible.iter().skip(page.offset).take(page.limit.unwrap_or(100).min(500))
+        .map(|(symbol, files)| -> Result<Value> {
+            let files = saved_files(root, files)?;
+            let collected = targets.as_ref().ok().map(|codes| codes.contains(symbol));
+            Ok(json!({"symbol":symbol,"market":market.as_str(),"coordinates":files,
+                "collection_target":collected,"delete_allowed":collected==Some(false),
+                "delete_reason":match collected { Some(true)=>Some("수집 대상 종목"),None=>Some("수집 대상 확인 불가"),_=>None }}))
+        }).collect::<Result<_>>()?;
+    Ok(json!({"total":visible.len(),"items":items,"data_observed_at":observed_at}))
 }
 
 type SavedRows = Arc<Vec<(String, Vec<Value>)>>;
@@ -508,18 +513,16 @@ fn saved_rows(root: &str, market: Market) -> Result<(SavedRows, String)> {
         .filter(|(at, _, _)| at.elapsed() < std::time::Duration::from_secs(30)) {
         return Ok((rows.clone(), observed_at.clone()));
     }
-    // Expensive CSV/ledger traversal holds neither TARGETS_LOCK nor cache lock.
+    // Cache physical inventory only. CSV ranges are read after visibility and
+    // pagination, so a first page never opens every saved file in the market.
+    // Traversal holds neither TARGETS_LOCK nor cache lock.
     let mut rows = vec![];
     for (symbol, coordinates) in disk_inventory(root, market)? {
         let mut files = vec![];
         for c in coordinates {
             let path = Path::new(root).join(&c);
             match std::fs::metadata(&path) {
-                Ok(meta) if meta.len() > 0 => match file_range(&path) {
-                    Ok(range) => files.push(json!({"coordinate":c,"timeframe":c.split('/').nth(2),"bytes":meta.len(),"range":range})),
-                    Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind()==std::io::ErrorKind::NotFound) => {},
-                    Err(e) => return Err(e),
-                },
+                Ok(meta) if meta.len() > 0 => files.push(json!({"coordinate":c,"timeframe":c.split('/').nth(2),"bytes":meta.len()})),
                 Ok(_) => {},
                 Err(e) if e.kind()==std::io::ErrorKind::NotFound => {},
                 Err(e) => return Err(e.into()),
@@ -532,6 +535,23 @@ fn saved_rows(root: &str, market: Market) -> Result<(SavedRows, String)> {
     SAVED_CACHE.lock().unwrap().insert(key, (std::time::Instant::now(), rows.clone(), observed_at.clone()));
     Ok((rows, observed_at))
 }
+fn saved_files(root: &str, files: &[Value]) -> Result<Vec<Value>> {
+    let mut result = vec![];
+    for file in files {
+        let path = Path::new(root).join(file["coordinate"].as_str().context("saved coordinate missing")?);
+        match file_range(&path) {
+            Ok(range) => {
+                let mut file = file.clone();
+                file["range"] = range;
+                result.push(file);
+            }
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind()==std::io::ErrorKind::NotFound) => {},
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(result)
+}
+
 fn hidden_symbols(root: &str, market: Market) -> Result<BTreeSet<String>> {
     Ok(records(root)?.into_iter().filter(|r| r.market == market.as_str() && r.state != "restored")
         .map(|r| r.symbol).collect())
@@ -689,8 +709,57 @@ mod tests {
         let (rows, _) = saved_rows(root_str, Market::Us).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "AAPL");
-        assert_eq!(rows[0].1[0]["range"]["to_ts"], 1792713600_i64);
+        assert_eq!(saved_files(root_str, &rows[0].1).unwrap()[0]["range"]["to_ts"], 1792713600_i64);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_page_reads_ranges_only_after_visibility_and_pagination() {
+        for (market, venue, codes) in [
+            (Market::Kr, "krx", ["000001", "000002", "000003", "000004"]),
+            (Market::Us, "us", ["AAA", "BBB", "CCC", "DDD"]),
+        ] {
+            let root = std::env::temp_dir().join(format!("saved-page-{}", crate::candle_wal::tx_id()));
+            let root = root.to_str().unwrap();
+            targets::test_admit(root, &codes, &codes);
+            let dir = Path::new(root).join(format!("candle-store/{venue}/D"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let csv = "1792627200,10,12,9,11,100\n1792713600,11,13,10,12,200\n";
+            // Hidden and off-page files cannot be decoded: listing the selected
+            // page must not open either. Empty files still do not count.
+            for code in [codes[0], codes[2]] {
+                std::fs::write(dir.join(format!("{code}.csv")), [0xff]).unwrap();
+            }
+            std::fs::write(dir.join(format!("{}.csv", codes[1])), csv).unwrap();
+            std::fs::write(dir.join(format!("{}.csv", codes[3])), "").unwrap();
+            save(root, &Record {
+                id: "hidden".into(), market: market.as_str().into(), symbol: codes[0].into(),
+                coordinates: vec![], deleted_at: Utc::now(), expires_at: Utc::now() + Duration::days(7),
+                state: "trashed".into(), reason: None, retired_at: None, restored_at: None,
+            }).unwrap();
+            let page = Page { offset: 0, limit: Some(1) };
+            let response = saved_page(root, market, &page).unwrap();
+            assert_eq!(response["total"], 2);
+            assert_eq!(response["items"].as_array().unwrap().len(), 1);
+            assert_eq!(response["items"][0], json!({
+                "symbol": codes[1], "market": market.as_str(),
+                "coordinates": [{"coordinate":format!("candle-store/{venue}/D/{}.csv", codes[1]),
+                    "timeframe":"D", "bytes":csv.len(),
+                    "range":{"from_ts":1792627200_i64,"to_ts":1792713600_i64}}],
+                "collection_target":true,"delete_allowed":false,"delete_reason":"수집 대상 종목"
+            }));
+            let (rows, observed_at) = saved_rows(root, market).unwrap();
+            assert_eq!(response["data_observed_at"], observed_at);
+            let (cached, _) = saved_rows(root, market).unwrap();
+            assert!(Arc::ptr_eq(&rows, &cached));
+            // A selected unreadable CSV remains an error, never an empty range.
+            assert!(saved_page(root, market, &Page { offset: 1, limit: Some(1) }).is_err());
+            targets::set_mode(root, market, targets::Mode::List, |_| Ok(())).unwrap();
+            let next = saved_page(root, market, &page).unwrap();
+            assert_eq!(next["items"][0]["delete_allowed"], true);
+            assert_eq!(std::fs::read(dir.join(format!("{}.csv", codes[1]))).unwrap(), csv.as_bytes());
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
