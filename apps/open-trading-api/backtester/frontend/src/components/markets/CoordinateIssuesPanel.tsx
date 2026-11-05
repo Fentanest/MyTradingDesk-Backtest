@@ -119,7 +119,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
       {notice && <p role="status" style={{ margin: 0 }}>{notice}</p>}
       {error ? <p role="alert" className="ds-negative" style={{ margin: 0 }}>{error}</p> : null}
       <div role="status" className="ds-muted">조건에 맞는 보류 항목 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
-      <table className="ds-table ing-table" style={{ width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" }}>
+      <div className="ds-table-scroll"><table className="ds-table ing-table" style={{ width: "100%", tableLayout: "fixed", overflowWrap: "anywhere" }}>
         <thead><tr><th style={{ width: "20%" }}>종목</th><th style={{ width: "20%" }}>주기·구간</th><th style={{ width: "22%" }}>사유</th><th style={{ width: "16%" }}>시도</th><th style={{ width: "10%" }}>마지막 확인</th><th style={{ width: "12%" }}>상태</th></tr></thead>
         <tbody>{page?.rows.map(row => {
           const attempts = row.attempts as Record<string, unknown>;
@@ -132,7 +132,7 @@ export function CoordinateIssuesPanel({ observations, freshness }: { observation
             <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }} title={coordinateStateLabel(row.execution_state)}>{coordinateStateLabel(row.coverage_state)}</span></td>
           </tr>;
         })}</tbody>
-      </table>
+      </table></div>
       {page && page.rows.length === 0 && !loading ? <p className="ds-muted" style={{ margin: 0 }}>조건에 맞는 보류 항목이 없습니다.</p> : null}
       <div style={{ display: "flex", gap: 8 }}><button className="ds-btn" disabled={loading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void load(prev); }}>이전</button><button className="ds-btn" disabled={loading || !page?.next_cursor} onClick={() => { const from = cur.current; setTrail(t => [...t, from]); cur.current = page?.next_cursor ?? undefined; void load(page?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
     </section>

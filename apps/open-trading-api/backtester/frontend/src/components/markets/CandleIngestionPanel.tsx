@@ -310,7 +310,7 @@ export function CandleIngestionPanel() {
             {tile("조회 대상", expected?.total)}{tile("검증 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("상세 검증 전·불가", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-down)" : undefined)}
           </div>
           {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>검증 상태 미확인 · 새로고침이 필요합니다.</p> : null}
-          <table className="ds-table ing-table" style={tableStyle}>
+          <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
             <thead><tr><th style={{ width: "26%" }}>수집 항목</th><th style={{ width: "22%" }}>진행 상태</th><th style={{ width: "26%" }}>검증 결과</th><th style={{ width: "26%" }}>재수집</th></tr></thead>
             <tbody>{expected?.rows.map(row => {
               const retry = retryByCoordinate[row.coordinate_id];
@@ -326,7 +326,7 @@ export function CandleIngestionPanel() {
                 </td>
               </tr>;
             })}</tbody>
-          </table>
+          </table></div>
           <div style={{ display: "flex", gap: 8 }}><button className="ds-btn" disabled={expectedLoading || expTrail.length === 0} onClick={() => { const prev = expTrail[expTrail.length - 1]; setExpTrail(t => t.slice(0, -1)); expCur.current = prev; void loadExpected(prev); }}>이전</button><button className="ds-btn" disabled={expectedLoading || !expected?.next_cursor} onClick={() => { const from = expCur.current; setExpTrail(t => [...t, from]); expCur.current = expected?.next_cursor ?? undefined; void loadExpected(expected?.next_cursor ?? undefined); }}>다음 (20줄씩)</button></div>
         </section>
 
@@ -348,7 +348,7 @@ export function CandleIngestionPanel() {
           {detailNotice && <p role="status" style={secondary}>{detailNotice}</p>}
           {detailError ? <p role="alert" style={secondary}>{detailError}</p> : null}
           <div className="ds-muted">조건에 맞는 수집 기록 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
-          <table className="ds-table ing-table" style={tableStyle}>
+          <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
             <thead><tr><th style={{ width: "24%" }}>종목·시장·주기</th><th style={{ width: "20%" }}>상태</th><th style={{ width: "14%" }}>수집 출처</th><th style={{ width: "26%" }}>저장·검증</th><th style={{ width: "16%" }}>오류 원인</th></tr></thead>
             <tbody>{page?.rows.map(row => {
               const key = (row.key ?? row) as Record<string, unknown>;
@@ -360,7 +360,7 @@ export function CandleIngestionPanel() {
                 </details>}</td>
                 <td>{coordinateStateLabel(row.last_error_class)}</td></tr>;
             })}</tbody>
-          </table>
+          </table></div>
           <div style={{ display: "flex", gap: 8 }}>
             <button className="ds-btn" disabled={detailLoading} onClick={() => void loadPage()}>처음부터 갱신</button>
             <button className="ds-btn" disabled={detailLoading || trail.length === 0} onClick={() => { const prev = trail[trail.length - 1]; setTrail(t => t.slice(0, -1)); cur.current = prev; void loadPage(prev); }}>이전</button>

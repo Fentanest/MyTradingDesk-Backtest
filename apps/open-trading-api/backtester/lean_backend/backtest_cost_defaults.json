@@ -3,6 +3,23 @@
   "as_of": "2026-10-22",
   "policy": "공식 기본 요율·법정 세율만. 우대·이벤트·협의 요율은 사용자 입력으로만. 수수료는 선택한 증권사의 현행 기본 요율을 전 구간에 적용(과거 수수료 원문 없음). 매도세·SEC·TAF 는 체결일 기준 기간표. 표에 없는 값·기간은 실행 거부.",
   "date_basis": "기간의 from/to 는 체결일(포함). 국장 매도세는 결제일(양도 시기: 증권거래세법 제5조 「매매거래가 확정되는 때」의 세부인 시행령 제2조 1호 「양도가액이 결제되는 때」)에 걸리므로 시행일을 KRX 보통거래 T+2(유가증권시장 업무규정 제7조) + KRX 공식 휴장일로 체결일로 환산했다. 미장 SEC 는 charge date = 결제일(Rule 31(a)(3)), 결제 주기 T+3 → 2017-09-05 부터 T+2(SEC 34-80295) → 2024-05-28 부터 T+1(SEC 2023-29) + NYSE 공식 휴장일로 환산. FINRA TAF 는 체결일 기준(FINRA TAF FAQ A100.8).",
+  "market_profiles": {
+    "kr": {
+      "currency": "KRW",
+      "commission_axis": "kr_stock",
+      "commission_by_product": {
+        "ETF": "kr_etf_etn",
+        "ETN": "kr_etf_etn"
+      },
+      "sell_fees": "transaction_tax"
+    },
+    "us": {
+      "currency": "USD",
+      "commission_axis": "us",
+      "commission_by_product": {},
+      "sell_fees": "sec_taf"
+    }
+  },
   "brokers": [
     {
       "id": "kiwoom",

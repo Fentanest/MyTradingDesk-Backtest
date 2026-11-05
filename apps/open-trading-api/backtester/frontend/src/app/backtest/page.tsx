@@ -606,6 +606,10 @@ export default function BacktestPage() {
     return allStrategies.find((s) => s.id === selectedId) || null;
   }, [selectedId, allStrategies]);
 
+  // The API keeps its grid object; the form edits labelled candidate lists.
+  const parameterGridDraft: Record<string, string | Array<number | string | boolean>> =
+    parameterGridText ? JSON.parse(parameterGridText) : {};
+
   // Explicit selection clears overrides; result restoration sets its own values.
   // Keeping this in the user event avoids a late effect replacing restored inputs.
   // 파라미터 변경 핸들러
@@ -855,17 +859,19 @@ export default function BacktestPage() {
       let parameterGrid: Record<string, Array<number | string | boolean>> | undefined;
       if (parameterGridText.trim()) {
         const parsed = JSON.parse(parameterGridText) as unknown;
-        if (
-          !parsed ||
-          typeof parsed !== "object" ||
-          Array.isArray(parsed) ||
-          Object.entries(parsed as Record<string, unknown>).some(
-            ([key, values]) => !key.trim() || !Array.isArray(values) || values.length === 0,
-          )
-        ) {
-          throw new Error('설정값 탐색 범위는 {"기간":[10,20]} 형태여야 합니다.');
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("설정값 탐색 범위를 다시 입력해 주세요.");
         }
-        parameterGrid = parsed as Record<string, Array<number | string | boolean>>;
+        parameterGrid = Object.fromEntries(Object.entries(parsed).map(([key, draft]) => {
+          const values = typeof draft === "string"
+            ? draft.trim().split(/[,，\s]+/).filter(Boolean).map(Number)
+            : draft;
+          if (!key.trim() || !Array.isArray(values) || values.length === 0 ||
+              values.some(value => typeof value === "number" ? !Number.isFinite(value) : typeof value !== "string" && typeof value !== "boolean")) {
+            throw new Error("탐색할 숫자를 쉼표로 구분해 입력해 주세요.");
+          }
+          return [key, values];
+        }));
       }
 
       // The previous completed job is no longer the latest run: forget it before
@@ -1254,7 +1260,7 @@ export default function BacktestPage() {
             <span
               className={`ds-dot ${backendDown ? "ds-dot--danger" : "ds-dot--live"}`}
             />
-            {backendDown ? "서버 연결 필요" : market === "us" || venue !== "krx" ? "시장·시간대 전용 엔진" : "전략에 따라 엔진 선택"}
+            {backendDown ? "서버 연결 필요" : "백테스트 설정"}
           </span>
           <span className="ds-caption">
             작업은 새로고침 뒤에도 12시간 동안 재연결됩니다.
@@ -1296,6 +1302,7 @@ export default function BacktestPage() {
                 onChange={(e) => {
                   setSelectedId(e.target.value || null);
                   setParamOverrides({});
+                  setParameterGridText("");
                   setImportedYaml(null);
                 }}
                 className="ds-select"
@@ -1398,15 +1405,23 @@ export default function BacktestPage() {
                 />
               </div>
               <div className="ds-field" style={{ gridColumn: "1 / -1" }}>
-                <label className="ds-label">설정값 탐색 범위 (저장 전략 전용)</label>
-                <textarea
-                  value={parameterGridText}
-                  onChange={(event) => setParameterGridText(event.target.value)}
-                  placeholder={'예: {"fast_period":[10,20],"slow_period":[50,100]}'}
-                  className="ds-input ds-data-sm"
-                  rows={3}
-                  disabled={Boolean(importedYaml)}
-                />
+                <span className="ds-label">설정값 탐색 범위 (저장 전략 전용)</span>
+                {!importedYaml && Object.entries(selectedStrategy?.params ?? {}).map(([name, definition]) => {
+                  const draft = parameterGridDraft[name];
+                  const label = `${definition.label || "설정값"} 탐색 후보`;
+                  return <label className="ds-field" key={name}>
+                    <span className="ds-caption">{label}</span>
+                    <input className="ds-input" aria-label={label} placeholder="예: 10, 20, 30"
+                      value={Array.isArray(draft) ? draft.join(", ") : draft ?? ""}
+                      onChange={event => {
+                        const next = { ...parameterGridDraft };
+                        if (event.target.value.trim()) next[name] = event.target.value;
+                        else delete next[name];
+                        setParameterGridText(Object.keys(next).length ? JSON.stringify(next) : "");
+                      }} />
+                  </label>;
+                })}
+                <p className="ds-hint">{importedYaml ? "전략 파일은 설정값 탐색을 지원하지 않습니다." : selectedStrategy?.params && Object.keys(selectedStrategy.params).length ? "비교할 숫자를 쉼표로 구분하세요. 빈칸은 현재 설정을 사용합니다." : "탐색할 설정이 있는 저장 전략을 선택하세요."}</p>
               </div>
               {startDate && endDate && startDate > endDate && <p role="alert">시작일은 종료일보다 늦을 수 없습니다.</p>}
               <div className="ds-field">
@@ -1717,22 +1732,7 @@ export default function BacktestPage() {
                       {formatAppliedCosts(result.assumptions)}
                     </span>
                   ) : null}
-                  {/* 어느 엔진으로 돌았는지 항상 보여준다. 전략에 다단계·멀티시리즈가
-                      들어가면 게이트웨이가 조용히 Rust 로 라우팅하는데, 표시가 없으면
-                      두 엔진 결과를 나란히 놓고 볼 때 출처를 몰라 오독한다.
-                      새 결과의 engine을 쓰고, 필드 없는 과거 결과만 접두사로 판정한다. */}
-                  <span
-                    className={`ds-badge ${resultEngine(result) === "rust" ? "ds-badge--down" : ""}`}
-                    title={
-                      resultEngine(result) === "rust"
-                        ? "선택한 시장·거래 시간대 또는 복합 전략을 지원하는 엔진에서 실행했습니다."
-                        : "국내 단일 시계열 전략용 엔진에서 실행했습니다."
-                    }
-                  >
-                    {resultEngine(result) === "rust"
-                      ? "시장·복합 전략 엔진"
-                      : "국내 단일 전략 엔진"}
-                  </span>
+
                 </div>
               </div>
 
@@ -1741,7 +1741,7 @@ export default function BacktestPage() {
                   <div>
                     <strong>동일 조건 성과 비교·보고서</strong>
                     <p className="ds-caption">
-                      시장·복합 전략 엔진의 결과끼리 종목·기간·시장·시간대·비용·체결·상장 여부 조건이 모두 같을 때 비교합니다.
+                      종목·기간·시장·시간대·비용·체결·상장 여부 조건이 모두 같은 결과를 비교합니다.
                     </p>
                   </div>
                   <button
@@ -1909,14 +1909,14 @@ export default function BacktestPage() {
                       value: fixed(result.metrics.risk.calmar_ratio, 2),
                     },
                     {
-                      label: canUseRustArtifacts ? "확률적 샤프" : "확률적 샤프 (LEAN 원본)",
+                      label: "확률적 샤프",
                       value: `${fixed(result.metrics.risk.probabilistic_sharpe, 3)}%`,
                     },
                   ]}
                 />
                 <MetricsGroup
                   title="시장 민감도"
-                  badge={canUseRustArtifacts ? "요청 구간 기준" : "LEAN 원본 기간 기준"}
+                  badge={canUseRustArtifacts ? "요청 구간 기준" : "수익률 집계 기간 기준"}
                   icon={Activity}
                   metrics={[
                     {
