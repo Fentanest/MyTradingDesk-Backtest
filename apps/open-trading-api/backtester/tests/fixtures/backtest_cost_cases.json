@@ -429,5 +429,325 @@
    "slippage": -0.001
   },
   "error": "COST_INPUT_INVALID"
+ },
+ {
+  "market": "us",
+  "venue": "us",
+  "symbols": {
+   "AAPL": {
+    "market": "",
+    "product": ""
+   },
+   "SPY": {
+    "market": "",
+    "product": ""
+   },
+   "VXX": {
+    "market": "",
+    "product": ""
+   },
+   "ZZZZ": {
+    "market": "",
+    "product": ""
+   }
+  },
+  "us_catalog": {
+   "AAPL": {
+    "security_type": "2",
+    "classification": ""
+   },
+   "SPY": {
+    "security_type": "3",
+    "classification": "001"
+   },
+   "VXX": {
+    "security_type": "3",
+    "classification": "002"
+   }
+  },
+  "start_date": "2026-04-01",
+  "end_date": "2026-10-01",
+  "input": {
+   "broker": "toss"
+  },
+  "name": "us_common_profile_dated_fees_and_products",
+  "expect": {
+   "commission_rates": {
+    "AAPL": 0.001,
+    "SPY": 0.001,
+    "VXX": 0.001,
+    "ZZZZ": 0.001
+   },
+   "slippage": 0,
+   "tax_rate": null,
+   "fee_schedule": "official_basic_2026-10-22",
+   "sell_taxes_on": {},
+   "products": {
+    "AAPL": "STOCK",
+    "SPY": "ETF",
+    "VXX": "ETN",
+    "ZZZZ": "OTHER"
+   },
+   "status": {
+    "AAPL": "applied",
+    "SPY": "applied",
+    "VXX": "unknown",
+    "ZZZZ": "unknown"
+   },
+   "us_fee_units": [
+    {
+     "symbol": "AAPL",
+     "date": "2026-04-01",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 200
+    },
+    {
+     "symbol": "AAPL",
+     "date": "2026-04-02",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2300
+    },
+    {
+     "symbol": "SPY",
+     "date": "2026-04-02",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2300
+    },
+    {
+     "symbol": "VXX",
+     "date": "2026-04-02",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2300
+    },
+    {
+     "symbol": "ZZZZ",
+     "date": "2026-04-02",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2300
+    },
+    {
+     "symbol": "AAPL",
+     "date": "2026-10-01",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2100
+    }
+   ]
+  }
+ },
+ {
+  "market": "us",
+  "venue": "us",
+  "symbols": {
+   "AAPL": {
+    "market": "",
+    "product": ""
+   },
+   "SPY": {
+    "market": "",
+    "product": ""
+   },
+   "VXX": {
+    "market": "",
+    "product": ""
+   },
+   "ZZZZ": {
+    "market": "",
+    "product": ""
+   }
+  },
+  "us_catalog": {
+   "AAPL": {
+    "security_type": "2",
+    "classification": ""
+   },
+   "SPY": {
+    "security_type": "3",
+    "classification": "001"
+   },
+   "VXX": {
+    "security_type": "3",
+    "classification": "002"
+   }
+  },
+  "start_date": "2026-04-01",
+  "end_date": "2026-10-01",
+  "input": {
+   "broker": "toss",
+   "tax_rate": 0.002
+  },
+  "name": "us_nonzero_transaction_tax_refused",
+  "error": "COST_INPUT_INVALID"
+ },
+ {
+  "market": "us",
+  "venue": "us",
+  "symbols": {
+   "AAPL": {
+    "market": "",
+    "product": ""
+   },
+   "SPY": {
+    "market": "",
+    "product": ""
+   },
+   "VXX": {
+    "market": "",
+    "product": ""
+   },
+   "ZZZZ": {
+    "market": "",
+    "product": ""
+   }
+  },
+  "us_catalog": {
+   "AAPL": {
+    "security_type": "2",
+    "classification": ""
+   },
+   "SPY": {
+    "security_type": "3",
+    "classification": "001"
+   },
+   "VXX": {
+    "security_type": "3",
+    "classification": "002"
+   }
+  },
+  "start_date": "2010-06-01",
+  "end_date": "2026-10-01",
+  "input": {
+   "broker": "toss"
+  },
+  "name": "us_uncovered_regulatory_period_refused",
+  "error": "COST_HISTORY_UNAVAILABLE"
+ },
+ {
+  "market": "us",
+  "venue": "us",
+  "symbols": {
+   "AAPL": {
+    "market": "",
+    "product": ""
+   },
+   "SPY": {
+    "market": "",
+    "product": ""
+   },
+   "VXX": {
+    "market": "",
+    "product": ""
+   },
+   "ZZZZ": {
+    "market": "",
+    "product": ""
+   }
+  },
+  "us_catalog": {
+   "AAPL": {
+    "security_type": "2",
+    "classification": ""
+   },
+   "SPY": {
+    "security_type": "3",
+    "classification": "001"
+   },
+   "VXX": {
+    "security_type": "3",
+    "classification": "002"
+   }
+  },
+  "start_date": "2026-04-01",
+  "end_date": "2026-10-01",
+  "input": {
+   "commission_rate": 0,
+   "tax_rate": 0
+  },
+  "name": "us_explicit_zero_commission_keeps_regulatory_fees",
+  "expect": {
+   "commission_rates": {
+    "AAPL": 0,
+    "SPY": 0,
+    "VXX": 0,
+    "ZZZZ": 0
+   },
+   "slippage": 0,
+   "tax_rate": 0,
+   "fee_schedule": "official_basic_2026-10-22",
+   "sell_taxes_on": {},
+   "products": {
+    "AAPL": "STOCK",
+    "SPY": "ETF",
+    "VXX": "ETN",
+    "ZZZZ": "OTHER"
+   },
+   "status": {
+    "AAPL": "applied",
+    "SPY": "applied",
+    "VXX": "unknown",
+    "ZZZZ": "unknown"
+   },
+   "us_fee_units": [
+    {
+     "symbol": "AAPL",
+     "date": "2026-04-01",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 200
+    },
+    {
+     "symbol": "AAPL",
+     "date": "2026-04-02",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2300
+    },
+    {
+     "symbol": "SPY",
+     "date": "2026-04-02",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2300
+    },
+    {
+     "symbol": "VXX",
+     "date": "2026-04-02",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2300
+    },
+    {
+     "symbol": "ZZZZ",
+     "date": "2026-04-02",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2300
+    },
+    {
+     "symbol": "AAPL",
+     "date": "2026-10-01",
+     "gross_units": 100000000,
+     "quantity": 100,
+     "scale": 10000,
+     "fee": 2100
+    }
+   ]
+  }
  }
 ]

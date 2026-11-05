@@ -20,6 +20,7 @@ const OPEN_END: &str = "9999-12-31";
 struct Table {
     schema_version: u32,
     as_of: String,
+    market_profiles: BTreeMap<String, MarketProfile>,
     brokers: Vec<BrokerRow>,
     kr_sell_tax: Vec<TaxRow>,
     us_sell_fees: UsSellFees,
@@ -28,9 +29,22 @@ struct Table {
 #[derive(Deserialize)]
 struct BrokerRow {
     id: String,
-    kr_stock: Option<BTreeMap<String, f64>>,
-    kr_etf_etn: Option<BTreeMap<String, f64>>,
-    us: Option<f64>,
+    #[serde(flatten)]
+    rates: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct MarketProfile {
+    commission_axis: String,
+    commission_by_product: BTreeMap<String, String>,
+    sell_fees: SellFees,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum SellFees {
+    TransactionTax,
+    SecTaf,
 }
 
 #[derive(Deserialize, Clone)]
@@ -293,6 +307,10 @@ fn resolve_with(
     inputs: &CostInputs,
 ) -> Result<ResolvedCosts, String> {
     let table = load(table_json)?;
+    // 시장명은 입력 어댑터에서만 선택한다. 이하 해석은 같은 프로필·종목 루프다.
+    let market = if is_us { "us" } else { "kr" };
+    let profile = table.market_profiles.get(market)
+        .ok_or_else(|| format!("COST_TABLE_UNAVAILABLE: market_profiles {market}"))?;
     let commission_input = explicit("commission_rate", inputs.commission_rate)?;
     let tax_input = explicit("tax_rate", inputs.tax_rate)?;
     let slippage = explicit("slippage", inputs.slippage)?.unwrap_or(0.0);
@@ -307,7 +325,7 @@ fn resolve_with(
     let mut sell_tax_schedule = BTreeMap::new();
     let mut us_sell_fees = None;
 
-    if is_us {
+    if profile.sell_fees == SellFees::SecTaf {
         if tax_input.is_some_and(|rate| rate != 0.0) {
             return Err("COST_INPUT_INVALID: 미장 매도에는 거래세가 없습니다(tax_rate)".to_string());
         }
@@ -353,20 +371,17 @@ fn resolve_with(
                     return Err("COST_DEFAULT_UNAVAILABLE: commission — 증권사를 고르거나 수수료를 입력하세요".to_string());
                 };
                 used_table = true;
-                let (axis, rate) = if is_us {
-                    ("us", broker.us)
-                } else if matches!(product, "ETF" | "ETN") {
-                    ("kr_etf_etn", broker.kr_etf_etn.as_ref().and_then(|m| m.get(&venue).copied()))
-                } else {
-                    ("kr_stock", broker.kr_stock.as_ref().and_then(|m| m.get(&venue).copied()))
-                };
+                let axis = profile.commission_by_product.get(product).unwrap_or(&profile.commission_axis);
+                let rate = broker.rates.get(axis).and_then(|value| {
+                    value.as_f64().or_else(|| value.get(&venue).and_then(serde_json::Value::as_f64))
+                });
                 rate.ok_or_else(|| format!(
                     "COST_DEFAULT_UNAVAILABLE: commission {} {axis}/{venue} — 수수료를 입력하세요", broker.id
                 ))?
             }
         };
         commission_rates.insert(symbol.clone(), commission);
-        if is_us {
+        if profile.sell_fees != SellFees::TransactionTax {
             continue;
         }
         let periods = match tax_input {
@@ -453,7 +468,8 @@ mod tests {
                 tax_rate: input["tax_rate"].as_f64(),
                 slippage: input["slippage"].as_f64(),
             };
-            let got = resolve(false, case["venue"].as_str().unwrap(), &symbols, &instruments, &BTreeMap::new(),
+            let catalog = case.get("us_catalog").map(|v| serde_json::from_value(v.clone()).unwrap()).unwrap_or_default();
+            let got = resolve(case["market"] == "us", case["venue"].as_str().unwrap(), &symbols, &instruments, &catalog,
                 case["start_date"].as_str().unwrap(), case["end_date"].as_str().unwrap(), &inputs);
             match case.get("error").and_then(|e| e.as_str()) {
                 Some(code) => assert!(got.as_ref().unwrap_err().starts_with(code), "{name}: {got:?}"),
@@ -469,6 +485,17 @@ mod tests {
                         for (day, pair) in checks.as_object().unwrap() {
                             let pair = pair.as_array().unwrap();
                             assert_eq!(got.sell_taxes(symbol, day), (pair[0].as_f64().unwrap(), pair[1].as_f64().unwrap()), "{name} {symbol} {day}");
+                        }
+                    }
+                    if let Some(checks) = want.get("us_fee_units") {
+                        assert!(got.sell_tax_schedule.is_empty(), "{name}");
+                        let fees = got.us_sell_fees.as_ref().unwrap();
+                        assert_eq!(serde_json::to_value(&fees.products).unwrap(), want["products"], "{name}");
+                        assert_eq!(serde_json::to_value(&fees.status).unwrap(), want["status"], "{name}");
+                        for row in checks.as_array().unwrap() {
+                            assert_eq!(got.us_sell_fee_units(row["symbol"].as_str().unwrap(), row["date"].as_str().unwrap(),
+                                row["gross_units"].as_i64().unwrap(), row["quantity"].as_i64().unwrap(), row["scale"].as_i64().unwrap()),
+                                row["fee"].as_i64().unwrap(), "{name} {row}");
                         }
                     }
                 }

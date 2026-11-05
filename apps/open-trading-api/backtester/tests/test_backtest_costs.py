@@ -9,7 +9,7 @@ import pytest
 from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
 from kis_backtest.codegen.krx_ticks import krx_tick_size
 from kis_backtest.file.loader import StrategyFileLoader
-from lean_backend.costs import CostResolutionError, load_cost_table, resolve_kr_costs
+from lean_backend.costs import CostResolutionError, load_cost_table, resolve_costs, resolve_kr_costs
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CASES = json.loads((FIXTURES / "backtest_cost_cases.json").read_text())
@@ -18,8 +18,10 @@ TEMPLATE = Path(__file__).resolve().parents[1] / "templates" / "sma_crossover.ki
 
 
 def _resolve(case: dict):
-    return resolve_kr_costs(
+    return resolve_costs(
         load_cost_table(),
+        market=case.get("market", "kr"),
+        us_catalog=case.get("us_catalog", {}),
         broker=case["input"].get("broker"),
         venue=case["venue"],
         instruments=case["symbols"],
@@ -40,6 +42,7 @@ def test_shared_cases_match_rust_resolver(case: dict) -> None:
         return
     got = _resolve(case)
     want = case["expect"]
+    assert got.currency == ("USD" if case.get("market") == "us" else "KRW")
     assert got.commission_rates == want["commission_rates"]
     assert got.slippage == want["slippage"]
     assert got.tax_rate_input == want["tax_rate"]
@@ -47,6 +50,12 @@ def test_shared_cases_match_rust_resolver(case: dict) -> None:
     for symbol, checks in want["sell_taxes_on"].items():
         for day, pair in checks.items():
             assert got.sell_taxes(symbol, day) == tuple(pair), (symbol, day)
+    if "products" in want:
+        assert got.sell_tax_schedule == {}
+        assert got.us_sell_fees["products"] == want["products"]
+        assert got.us_sell_fees["status"] == want["status"]
+        for row in want["us_fee_units"]:
+            assert got.us_sell_fee_units(row["symbol"], row["date"], row["gross_units"], row["quantity"], row["scale"]) == row["fee"]
 
 
 def test_unreadable_table_refuses_instead_of_zero(tmp_path: Path) -> None:
@@ -56,6 +65,29 @@ def test_unreadable_table_refuses_instead_of_zero(tmp_path: Path) -> None:
         load_cost_table(broken)
     with pytest.raises(CostResolutionError, match="^COST_TABLE_UNAVAILABLE"):
         load_cost_table(tmp_path / "missing.json")
+
+
+def test_us_table_validation_matches_rust(tmp_path: Path) -> None:
+    table = load_cost_table()
+    table["us_sell_fees"]["finra_taf"][0]["to"] = "2011-06-29"
+    path = tmp_path / "gap.json"
+    path.write_text(json.dumps(table))
+    with pytest.raises(CostResolutionError, match="^COST_TABLE_INVALID"):
+        load_cost_table(path)
+    table = load_cost_table()
+    table["us_sell_fees"]["sec_rounding"]["mode"] = "down"
+    path.write_text(json.dumps(table))
+    with pytest.raises(CostResolutionError, match="^COST_TABLE_UNSUPPORTED"):
+        load_cost_table(path)
+
+
+def test_lean_cost_entry_point_retains_market_guard() -> None:
+    from lean_backend.schemas import BacktestRunRequest
+    from lean_backend.service import LeanBacktestError, resolve_lean_costs
+
+    request = BacktestRunRequest(strategy_id="sma_crossover", symbols=["AAPL"], start_date="2026-04-01", end_date="2026-04-02")
+    with pytest.raises(LeanBacktestError, match="^LEAN_MARKET_CONTEXT_UNSUPPORTED"):
+        resolve_lean_costs(request, {})
 
 
 def _generated_fee_model(config: CodeGenConfig):
