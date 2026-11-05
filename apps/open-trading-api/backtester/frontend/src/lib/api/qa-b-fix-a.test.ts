@@ -157,3 +157,15 @@ test("common benchmark selection preserves recorded KR curves and omits absent s
   assert.equal(benchmarkSeriesForResult({ benchmark_curve: {} } as import("@/types/backtest").BacktestResult), null);
   assert.equal(benchmarkSeriesForResult(null), null);
 });
+
+test("verified US benchmark reaches chart in USD; mismatched identities remain hidden", () => {
+  const benchmark = { market: "us", id: "spx", label: "S&P 500", source: "candle-store/index/us/D/SPI@SPX.csv", currency: "USD", session: "regular" };
+  const result = { initial_capital: 10000, assumptions: { market: "us" },
+    equity_curve: { "2026-10-01": 10000 }, benchmark_curve: { "2026-10-01": 5 }, benchmark };
+  const selected = benchmarkSeriesForResult(result as unknown as import("@/types/backtest").BacktestResult);
+  assert.equal(selected?.label, "S&P 500");
+  assert.equal(helpers.buildBacktestChartData(result, 10000)[0].benchmark, 10500);
+  for (const patch of [{ market: "kr" }, { id: "kospi" }, { source: "unknown" }, { currency: "KRW" }, { session: "after" }]) {
+    assert.equal(benchmarkSeriesForResult({ ...result, benchmark: { ...benchmark, ...patch } } as unknown as import("@/types/backtest").BacktestResult), null);
+  }
+});

@@ -1046,12 +1046,12 @@ async fn execute_backtest(
     let benchmark_curve = request
         .candle_interval()
         .ok()
-        .filter(|_| !request.is_us())
         .filter(|interval| interval.supports_benchmark())
         .map(|_| {
             backtester::load_benchmark_curve(
                 &state.historical_candles,
                 &state.data_root,
+                request.market_label(),
                 &request.start_date,
                 &request.end_date,
             )

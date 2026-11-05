@@ -3,7 +3,7 @@ import type { BacktestResult } from "@/types/backtest";
 /**
  * Sources verified at the result producers, not inferred from a curve's values.
  * Rust report::load_benchmark_curve and LEAN _load_benchmark_curve both read
- * the canonical krx/1d/kospi series. Neither currently emits a US benchmark.
+ * canonical index stores. US results must carry the Rust producer's identity.
  * Old KR results predate assumptions; retain their recorded KOSPI behavior.
  */
 const RESULT_MARKETS = {
@@ -11,7 +11,10 @@ const RESULT_MARKETS = {
     currency: "KRW",
     benchmark: { id: "kospi", label: "KOSPI", source: "index/krx/1d/kospi" },
   },
-  us: { currency: "USD", benchmark: null },
+  us: {
+    currency: "USD",
+    benchmark: { id: "spx", label: "S&P 500", source: "candle-store/index/us/D/SPI@SPX.csv", currency: "USD", session: "regular" },
+  },
 } as const;
 
 export function resultMarketDisplay(result: BacktestResult | null) {
@@ -24,5 +27,15 @@ export function benchmarkSeriesForResult(result: BacktestResult | null) {
   const source = resultMarketDisplay(result).benchmark;
   const curve = result?.benchmark_curve;
   if (!source || !curve || Object.keys(curve).length === 0) return null;
+  const market = result?.assumptions?.market ?? "kr";
+  const identity = result?.benchmark;
+  // KR saved runs predate identity metadata. Preserve those curves; any
+  // explicitly identified result must match its market's canonical producer.
+  if (market === "us" || identity) {
+    const expectedSource = market === "kr" ? "candle-store/index/krx/D/001.csv" : source.source;
+    if (!identity || identity.market !== market || identity.id !== source.id ||
+        identity.source !== expectedSource || identity.currency !== RESULT_MARKETS[market].currency ||
+        identity.session !== (market === "us" ? "regular" : "J")) return null;
+  }
   return { ...source, curve };
 }

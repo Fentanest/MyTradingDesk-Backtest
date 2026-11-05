@@ -94,6 +94,30 @@ pub struct TradeInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ResultBenchmark {
+    pub market: &'static str,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub source: &'static str,
+    pub currency: &'static str,
+    pub session: &'static str,
+}
+
+impl ResultBenchmark {
+    pub fn for_market(market: &str) -> Self {
+        if market == "us" {
+            Self { market: "us", id: "spx", label: "S&P 500", source: "candle-store/index/us/D/SPI@SPX.csv", currency: "USD", session: "regular" }
+        } else {
+            Self { market: "kr", id: "kospi", label: "KOSPI", source: "candle-store/index/krx/D/001.csv", currency: "KRW", session: "J" }
+        }
+    }
+
+    fn store_market(&self) -> &str {
+        if self.market == "us" { "us" } else { "krx" }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct BacktestResult {
     /// Explicit origin for new results; old JSON consumers retain the ID fallback.
     pub engine: String,
@@ -114,6 +138,8 @@ pub struct BacktestResult {
     pub equity_curve: BTreeMap<String, f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub benchmark_curve: Option<BTreeMap<String, f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub benchmark: Option<ResultBenchmark>,
     pub trades_count: usize,
     pub trades: Vec<TradeInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,6 +311,7 @@ fn factsheet_lines(result: &BacktestResult) -> Vec<String> {
 pub fn load_benchmark_curve(
     cache: &crate::historical_reader::HistoricalCandleCache,
     data_root: &str,
+    market: &str,
     start_date: &str,
     end_date: &str,
 ) -> Result<Option<BTreeMap<String, f64>>, String> {
@@ -292,7 +319,8 @@ pub fn load_benchmark_curve(
         .map_err(|error| format!("benchmark_curve: invalid start date: {error}"))?;
     let end = chrono::NaiveDate::parse_from_str(end_date, "%Y-%m-%d")
         .map_err(|error| format!("benchmark_curve: invalid end date: {error}"))?;
-    let csv_path = crate::benchmark_store::csv_path(data_root, "krx", "1d", "kospi")
+    let benchmark = ResultBenchmark::for_market(market);
+    let csv_path = crate::benchmark_store::csv_path(data_root, benchmark.store_market(), "1d", benchmark.id)
         .ok_or_else(|| "benchmark_curve: invalid canonical index coordinate".to_string())?;
     if !crate::candle_wal::readable(&csv_path) {
         return Err("benchmark_curve: recovery_conflict".into());
@@ -306,7 +334,18 @@ pub fn load_benchmark_curve(
             ))
         }
     }
-    let raw = crate::benchmark_store::read(cache, data_root, "krx", "1d", "kospi")?;
+    let raw = crate::benchmark_store::read(cache, data_root, benchmark.store_market(), "1d", benchmark.id)?;
+    // New US curves require attributed provider rows. Keep old KR history's
+    // compatibility, but never label an unattributed US seed as S&P 500.
+    if benchmark.market == "us" {
+        let rows = crate::candle_csv::read(&csv_path).map_err(|error| format!("benchmark_curve: {error}"))?;
+        if rows.iter().any(|row| row.source != "ls" || row.price_basis != "provider_official") {
+            return Ok(None);
+        }
+        if rows.iter().map(|row| row.candle).collect::<Vec<_>>() != raw {
+            return Err("benchmark_curve: canonical index changed during read".into());
+        }
+    }
     let mut prices = BTreeMap::new();
     for candle in raw {
         // Canonical daily timestamps represent a date at UTC midnight. Reject
@@ -507,13 +546,43 @@ mod n13_tests {
     }
 
     #[test]
+    fn us_benchmark_uses_only_verified_us_daily_store() {
+        let (root, kr_path) = crate::benchmark_store::n13_fixture();
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let data_root = root.to_str().unwrap();
+        std::fs::write(kr_path, "1704153600,100,100,100,100,10\n").unwrap();
+        // A KR seed must never supply a missing US benchmark.
+        assert!(load_benchmark_curve(&cache, data_root, "us", "2024-01-02", "2024-01-03").unwrap().is_none());
+        let path = crate::benchmark_store::csv_path(data_root, "us", "1d", "spx").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "1704153600,100,100,100,100,10\n").unwrap();
+        assert!(load_benchmark_curve(&cache, data_root, "us", "2024-01-02", "2024-01-03").unwrap().is_none());
+        let mut body = String::new();
+        for (ts, close) in [(1704153600, 100.0), (1704240000, 110.0)] {
+            let mut row = crate::candle_csv::Row::legacy(crate::candle::Candle::new(ts, close, close, close, close, 0.0));
+            row.source = "ls".into();
+            row.price_basis = "provider_official".into();
+            row.proof_id = crate::candle_csv::sha(b"US benchmark fixture");
+            row.seal();
+            body.push_str(&row.encode());
+        }
+        std::fs::write(&path, &body).unwrap();
+        let curve = load_benchmark_curve(&cache, data_root, "us", "2024-01-02", "2024-01-03").unwrap().unwrap();
+        assert_eq!(curve, BTreeMap::from([("2024-01-02".into(), 0.0), ("2024-01-03".into(), 10.0)]));
+        assert!(load_benchmark_curve(&cache, data_root, "us", "2024-01-02", "2024-02-01").unwrap().is_none());
+        std::fs::write(&path, body.replacen(",100,100,100,100,", ",100,100,100,99,", 1)).unwrap();
+        assert!(load_benchmark_curve(&cache, data_root, "us", "2024-01-02", "2024-01-03").unwrap_err().contains("row_hash"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn n13_f3_report_curve_rejects_invalid_day_and_conflict() {
         let (root, path) = crate::benchmark_store::n13_fixture();
         let cache = crate::historical_reader::HistoricalCandleCache::new();
         let data_root = root.to_str().unwrap();
         std::fs::write(&path, "1704153601,100,100,100,100,10\n").unwrap();
         assert!(
-            load_benchmark_curve(&cache, data_root, "2024-01-02", "2024-01-04")
+            load_benchmark_curve(&cache, data_root, "kr", "2024-01-02", "2024-01-04")
                 .unwrap_err()
                 .contains("non-midnight daily timestamp")
         );
@@ -521,7 +590,7 @@ mod n13_tests {
         let marker = path.with_extension("csv.recovery-conflict");
         std::fs::write(&marker, "conflict").unwrap();
         assert!(
-            load_benchmark_curve(&cache, data_root, "2024-01-02", "2024-01-04")
+            load_benchmark_curve(&cache, data_root, "kr", "2024-01-02", "2024-01-04")
                 .unwrap_err()
                 .contains("recovery_conflict")
         );
@@ -531,7 +600,7 @@ mod n13_tests {
             "1704153600,100,100,100,100,10\n1704240000,110,110,110,110,10\n",
         )
         .unwrap();
-        let curve = load_benchmark_curve(&cache, data_root, "2024-01-02", "2024-01-03")
+        let curve = load_benchmark_curve(&cache, data_root, "kr", "2024-01-02", "2024-01-03")
             .unwrap()
             .unwrap();
         assert_eq!(curve.get("2024-01-03"), Some(&10.0));
@@ -540,7 +609,7 @@ mod n13_tests {
             "1704153600,100,100,100,100,10\n1704240000,120,120,120,120,10\n",
         )
         .unwrap();
-        let corrected = load_benchmark_curve(&cache, data_root, "2024-01-02", "2024-01-03")
+        let corrected = load_benchmark_curve(&cache, data_root, "kr", "2024-01-02", "2024-01-03")
             .unwrap()
             .unwrap();
         assert_eq!(corrected.get("2024-01-03"), Some(&20.0));
@@ -550,7 +619,7 @@ mod n13_tests {
         )
         .unwrap();
         assert!(
-            load_benchmark_curve(&cache, data_root, "2024-01-02", "2024-01-03")
+            load_benchmark_curve(&cache, data_root, "kr", "2024-01-02", "2024-01-03")
                 .unwrap_err()
                 .contains("nonfinite return")
         );
@@ -565,7 +634,7 @@ mod n13_tests {
         row.proof_id = "invalid".into();
         std::fs::write(&path, row.encode()).unwrap();
         assert!(
-            load_benchmark_curve(&cache, data_root, "2024-01-02", "2024-01-03")
+            load_benchmark_curve(&cache, data_root, "kr", "2024-01-02", "2024-01-03")
                 .unwrap_err()
                 .contains("legacy row cannot claim provider proof")
         );

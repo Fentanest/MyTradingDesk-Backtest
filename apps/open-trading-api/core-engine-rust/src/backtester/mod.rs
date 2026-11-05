@@ -392,6 +392,37 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "explicit local snapshot and artifact directory required; no collection or service calls"]
+    fn us_benchmark_local_snapshot_result() {
+        let data_root = std::env::var("BT_US_BENCHMARK_DATA_ROOT").expect("local snapshot");
+        let output = std::env::var("BT_US_BENCHMARK_RESULT").expect("local artifact");
+        let cache = crate::historical_reader::HistoricalCandleCache::new();
+        let curve = load_benchmark_curve(&cache, &data_root, "us", "2026-10-01", "2026-10-30").unwrap().unwrap();
+        assert_eq!(curve.len(), 22);
+        let candles = curve.keys().enumerate().map(|(i, label)| {
+            let ts = chrono::NaiveDate::parse_from_str(label, "%Y-%m-%d").unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
+            let price = 200.0 + i as f64;
+            Candle::new(ts, price, price, price, price, 10000.0)
+        }).collect();
+        let req = RunRequest {
+            strategy_name: "미장 기준 곡선 로컬 검증 (종목 시세는 합성)".into(),
+            symbols: vec!["AAPL".into()], market: "us".into(), session: Some("regular".into()),
+            start_date: "2026-10-01".into(), end_date: "2026-10-30".into(), interval: "1d".into(),
+            initial_capital: 10000.0, commission_rate: 0.0, tax_rate: 0.0, slippage: 0.0,
+            ..Default::default()
+        };
+        let buy = Condition { logic: Logic::And, exprs: vec![Expr {
+            compare_scalar: None, compare_operation: None, candle_offset_bars: 0,
+            left: Operand::Var("close".into()), op: RelOp::Gt, right: Operand::Number(0.0),
+        }] };
+        let result = run(&req, &HashMap::from([("AAPL".into(), candles)]), Some(&buy), None, None, Some(&curve)).unwrap();
+        let identity = result.benchmark.as_ref().unwrap();
+        assert_eq!((identity.market, identity.id, identity.currency, identity.session), ("us", "spx", "USD", "regular"));
+        assert_eq!(result.benchmark_curve.as_ref().unwrap(), &curve);
+        std::fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    }
+
+    #[test]
     fn loads_benchmark_curve_from_csv() {
         let cache = crate::historical_reader::HistoricalCandleCache::new();
         let base = std::env::temp_dir().join(format!(
@@ -414,7 +445,7 @@ mod tests {
         .unwrap();
 
         let curve =
-            load_benchmark_curve(&cache, base.to_str().unwrap(), "2024-01-02", "2024-01-04")
+            load_benchmark_curve(&cache, base.to_str().unwrap(), "kr", "2024-01-02", "2024-01-04")
                 .expect("canonical benchmark")
                 .expect("benchmark curve");
         assert_eq!(curve.get("2024-01-02"), Some(&0.0));
@@ -422,7 +453,7 @@ mod tests {
 
         std::fs::write(&csv_path, "1704153600,100,100,100,100,10\nbad,row\n").unwrap();
         assert!(
-            load_benchmark_curve(&cache, base.to_str().unwrap(), "2024-01-02", "2024-01-04")
+            load_benchmark_curve(&cache, base.to_str().unwrap(), "kr", "2024-01-02", "2024-01-04")
                 .unwrap_err()
                 .contains("invalid candle-store row")
         );

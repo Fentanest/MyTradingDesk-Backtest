@@ -197,7 +197,16 @@ export interface BacktestResult {
   net_profit_percent: number;
   metrics: PerformanceMetrics;
   equity_curve: Record<string, number>;
-  benchmark_curve?: Record<string, number>;  // KOSPI 수익률 커브 (%)
+  benchmark_curve?: Record<string, number>;  // 기준 지수 수익률 (%)
+  /** Producer identity; US curves without a verified identity remain hidden. */
+  benchmark?: {
+    market: "kr" | "us";
+    id: string;
+    label: string;
+    source: string;
+    currency: string;
+    session: string;
+  };
   symbol_curves?: Record<string, Record<string, number>>;
   trades_count: number;
   trades?: TradeInfo[];  // 거래 내역

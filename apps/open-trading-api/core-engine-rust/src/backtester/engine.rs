@@ -11,7 +11,7 @@ use crate::{
 use super::{
     metrics::{build_performance_metrics, estimate_capacity_krw, percent_change, round2},
     portfolio::run_single_symbol,
-    report::{BacktestAssumptions, BacktestResult},
+    report::{BacktestAssumptions, BacktestResult, ResultBenchmark},
     RunRequest,
 };
 
@@ -301,6 +301,7 @@ pub fn run_with_series(
             .map(|(date, value)| (date, round2(value)))
             .collect(),
         benchmark_curve: benchmark_curve.cloned(),
+        benchmark: benchmark_curve.map(|_| ResultBenchmark::for_market(req.market_label())),
         trades_count: all_trades.len(),
         trades: all_trades,
         validation,
