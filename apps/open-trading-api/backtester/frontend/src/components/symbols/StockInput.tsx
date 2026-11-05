@@ -13,7 +13,7 @@ import {
 } from "@/lib/api/workspace-state";
 import { searchTargetSymbols } from "@/lib/api/collection-targets";
 type Symbol = { code: string; name: string; exchange_name?: string };
-const validCode = (code: string, market: "kr" | "us") => market === "kr" ? /^\d{6}$/.test(code) : /^[A-Z][A-Z0-9.-]{0,15}$/.test(code);
+const validCode = (code: string, market: "kr" | "us") => market === "kr" ? /^[A-Z0-9]{6}$/.test(code) : /^[A-Z][A-Z0-9.-]{0,15}$/.test(code);
 
 const STORAGE_KEY = "kis_backtester_stocks";
 const LEGACY_STORAGE_KEY = "kis_backtest_stocks";
