@@ -1,10 +1,11 @@
-"""백테스트 거래 비용 기본표 해석(국장). Rust `backtester/costs.rs` 와 같은 규칙.
+"""시장별 입력표를 사용하는 공통 비용 해석. Rust `backtester/costs.rs` 와 같은 규칙.
 
 정본은 같은 폴더의 `backtest_cost_defaults.json` 하나다(Rust 는 컴파일 시 포함).
 - 수수료: 사용자 입력(0 포함)이 있으면 그 값, 없으면 선택한 증권사의 공식 기본 요율
   (시장·거래소·상품별). 증권사도 입력도 없으면 거부 — 모든 증권사에 공통인 수수료는 없다.
-- 매도세: 사용자 입력이 있으면 그 값, 없으면 체결일 기간표(증권거래세+농어촌특별세).
+- 국장 매도세: 사용자 입력이 있으면 그 값, 없으면 체결일 기간표(증권거래세+농어촌특별세).
   백테스트 구간을 표가 덮지 못하면 거부.
+- 미장 매도: 거래세 없음. SEC·TAF 체결일 기간표와 마스터 상품 분류를 사용한다.
 - 슬리피지: 입력할 때만(생략 = 0).
 표를 읽지 못하거나 값을 정할 수 없으면 0 으로 계산하지 않고 실행을 거부한다.
 """
@@ -14,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +38,8 @@ class ResolvedCosts:
     # 종목별 체결일 기간표: [{"from","to","securities_tax","rural_tax"}] (구간과 겹치는 것만)
     sell_tax_schedule: dict[str, list[dict[str, Any]]]
     fee_schedule: str
+    us_sell_fees: dict[str, Any] | None = None
+    currency: str = "KRW"
 
     def sell_taxes(self, symbol: str, trading_date: str) -> tuple[float, float]:
         """이 종목·체결일의 (증권거래세, 농특세). Rust `ResolvedCosts::sell_taxes` 와 같다."""
@@ -43,6 +47,33 @@ class ResolvedCosts:
             if (row["from"] or "0000-01-01") <= trading_date <= (row["to"] or OPEN_END):
                 return row["securities_tax"], row["rural_tax"]
         raise CostResolutionError(f"COST_HISTORY_UNAVAILABLE: {symbol} {trading_date}")
+
+    def us_sell_fee_units(
+        self, symbol: str, trading_date: str, gross_units: int, quantity: int, scale: int
+    ) -> int:
+        """SEC·TAF를 통화 원장 단위로 계산한다(면제 미확인은 비용을 부과)."""
+        fees = self.us_sell_fees
+        if fees is None or fees["status"].get(symbol) == "exempt":
+            return 0
+
+        def period(key: str) -> dict[str, Any]:
+            for row in fees[key]:
+                if row["from"] <= trading_date <= (row["to"] or OPEN_END):
+                    return row
+            raise CostResolutionError(f"COST_HISTORY_UNAVAILABLE: {key} {trading_date}")
+
+        sec, taf = period("sec"), period("taf")
+
+        def cents_up(amount: Decimal) -> int:
+            return int((amount * 100).to_integral_value(rounding=ROUND_CEILING)) * (scale // 100)
+
+        sec_fee = 0
+        if gross_units > 0 and sec["rate"] > 0:
+            sec_fee = cents_up(Decimal(gross_units) / scale * Decimal(str(sec["rate"])))
+        taf_fee = 0
+        if quantity > 0 and taf["per_share"] > 0:
+            taf_fee = cents_up(min(Decimal(quantity) * Decimal(str(taf["per_share"])), Decimal(str(taf["cap"]))))
+        return sec_fee + taf_fee
 
 
 def _check_periods(rows: list[dict[str, Any]], key: str) -> None:
@@ -65,11 +96,32 @@ def load_cost_table(path: Path = COST_TABLE_PATH) -> dict[str, Any]:
         raise CostResolutionError(f"COST_TABLE_UNAVAILABLE: {exc}") from exc
     if not isinstance(table, dict) or table.get("schema_version") != 2:
         raise CostResolutionError("COST_TABLE_UNAVAILABLE: schema_version")
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for row in table.get("kr_sell_tax", []):
-        groups.setdefault((row["board"], row["product"]), []).append(row)
-    for (board, product), rows in groups.items():
-        _check_periods(rows, f"kr_sell_tax {board}/{product}")
+    try:
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in table.get("kr_sell_tax", []):
+            groups.setdefault((row["board"], row["product"]), []).append(row)
+        for (board, product), rows in groups.items():
+            _check_periods(rows, f"kr_sell_tax {board}/{product}")
+        fees = table["us_sell_fees"]
+        for key in ("sec_section31", "finra_taf"):
+            _check_periods(fees[key], key)
+        if not all(
+            v in ("applied", "exempt", "unknown")
+            for v in fees["products"]["regulatory_fee_status"].values()
+        ):
+            raise CostResolutionError("COST_TABLE_UNSUPPORTED: regulatory_fee_status")
+        cent_up = all(
+            fees[key]["mode"] == "up" and fees[key]["increment"] == 0.01
+            for key in ("sec_rounding", "taf_rounding")
+        )
+        if not cent_up or fees["sec_rounding"].get("minimum") != 0.01:
+            raise CostResolutionError("COST_TABLE_UNSUPPORTED: us rounding")
+        if any(p["sell_fees"] not in ("transaction_tax", "sec_taf") for p in table["market_profiles"].values()):
+            raise CostResolutionError("COST_TABLE_UNSUPPORTED: sell_fees")
+    except CostResolutionError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise CostResolutionError(f"COST_TABLE_UNAVAILABLE: {exc}") from exc
     return table
 
 
@@ -99,9 +151,10 @@ def _covering(rows: list[dict[str, Any]], start: str, end: str) -> list[dict[str
     return hit
 
 
-def resolve_kr_costs(
+def resolve_costs(
     table: dict[str, Any],
     *,
+    market: str,
     broker: str | None,
     venue: str,
     instruments: dict[str, dict[str, str]],
@@ -111,7 +164,11 @@ def resolve_kr_costs(
     commission_rate: float | None,
     tax_rate: float | None,
     slippage: float | None,
+    us_catalog: dict[str, dict[str, str]] | None = None,
 ) -> ResolvedCosts:
+    profile = table["market_profiles"].get(market)
+    if profile is None:
+        raise CostResolutionError(f"COST_INPUT_INVALID: market={market}")
     commission_input = _explicit_rate("commission_rate", commission_rate)
     tax_input = _explicit_rate("tax_rate", tax_rate)
     slippage_value = _explicit_rate("slippage", slippage) or 0.0
@@ -121,6 +178,32 @@ def resolve_kr_costs(
     used_table = False
     commission_rates: dict[str, float] = {}
     sell_tax_schedule: dict[str, list[dict[str, Any]]] = {}
+    us_sell_fees = None
+    if profile["sell_fees"] == "sec_taf":
+        if tax_input is not None and tax_input != 0:
+            raise CostResolutionError("COST_INPUT_INVALID: 미장 매도에는 거래세가 없습니다(tax_rate)")
+        fees = table["us_sell_fees"]
+        sec = _covering(fees["sec_section31"], start_date, end_date)
+        taf = _covering(fees["finra_taf"], start_date, end_date)
+        if sec is None or taf is None:
+            raise CostResolutionError(
+                f"COST_HISTORY_UNAVAILABLE: 미장 매도 SEC·TAF {start_date}~{end_date} — "
+                "근거 있는 요율 기간 밖입니다. 기간을 줄이세요"
+            )
+        rules = fees["products"]
+        products = {}
+        for symbol in symbols:
+            meta = (us_catalog or {}).get(symbol, {})
+            classification = meta.get("classification", "").strip()
+            fallback = "STOCK" if not classification and meta.get("security_type") == rules["stock_security_type"] else "OTHER"
+            products[symbol] = rules["master_classification"].get(classification, fallback)
+        us_sell_fees = {
+            "sec": [{k: r[k] for k in ("from", "to", "rate")} for r in sec],
+            "taf": [{k: r[k] for k in ("from", "to", "per_share", "cap")} for r in taf],
+            "products": products,
+            "status": {s: rules["regulatory_fee_status"].get(p, "unknown") for s, p in products.items()},
+        }
+        used_table = True
     for symbol in symbols:
         meta = instruments.get(symbol) or {}
         board, product = meta.get("market", ""), meta.get("product", "")
@@ -131,14 +214,18 @@ def resolve_kr_costs(
                 raise CostResolutionError(
                     "COST_DEFAULT_UNAVAILABLE: commission — 증권사를 고르거나 수수료를 입력하세요"
                 )
-            axis = "kr_etf_etn" if product in ("ETF", "ETN") else "kr_stock"
-            rate = (broker_row.get(axis) or {}).get(venue)
+            axis = profile["commission_by_product"].get(product, profile["commission_axis"])
+            rate = broker_row.get(axis)
+            if isinstance(rate, dict):
+                rate = rate.get(venue)
             if rate is None:
                 raise CostResolutionError(
                     f"COST_DEFAULT_UNAVAILABLE: commission {broker_row['id']} {axis}/{venue} — 수수료를 입력하세요"
                 )
             commission_rates[symbol] = float(rate)
             used_table = True
+        if profile["sell_fees"] != "transaction_tax":
+            continue
         if tax_input is not None:
             sell_tax_schedule[symbol] = [
                 {"from": None, "to": None, "securities_tax": tax_input, "rural_tax": 0.0}
@@ -174,4 +261,11 @@ def resolve_kr_costs(
         tax_rate_input=tax_input,
         sell_tax_schedule=sell_tax_schedule,
         fee_schedule=f"official_basic_{table['as_of']}" if used_table else "user_explicit_rates",
+        us_sell_fees=us_sell_fees,
+        currency=profile["currency"],
     )
+
+
+def resolve_kr_costs(table: dict[str, Any], **kwargs: Any) -> ResolvedCosts:
+    """기존 호출자의 국장 입력 어댑터. 계산·검증은 공통 경로만 사용한다."""
+    return resolve_costs(table, market="kr", **kwargs)

@@ -49,7 +49,7 @@ from kis_backtest.models.market_data import Bar, IndexBar
 from pydantic import ValidationError
 
 from . import shared_metrics
-from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_kr_costs
+from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_costs
 from .gateway_client import GatewayClient
 from .historical_store import (
     CandleStoreError,
@@ -134,8 +134,8 @@ def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
 def validate_lean_market_context(request: BacktestRunRequest) -> None:
     # Match the gateway's existing market/venue/session Rust-only routing set.
     # Explicit LEAN and direct service requests must not relabel KRX/regular bars.
-    # 미장 종목(기호 형식)도 같다: LEAN 미장 경로에는 미장 비용(SEC·거래세 없음)이
-    # 없어 국장 비용으로 계산하게 된다. 미장은 Rust(market=us)만 실행한다.
+    # 비용 입력 해석은 공통이지만 LEAN의 미장 체결/슬리피지·생성 모델은 아직
+    # 미지원이다. 비용표 공용화만으로 실행 capability를 승격하지 않는다.
     if (request.market.strip().lower() == "us"
             or request.venue.strip().lower() in {"nxt", "unified"}
             or request.session.strip().upper() in {"NX", "UN"}
@@ -159,9 +159,11 @@ def resolve_lean_costs(
     request: BacktestRunRequest, instruments: dict[str, dict[str, str]]
 ) -> ResolvedCosts:
     """LEAN 경로(국장 KRX 전용) 비용 해석. 거부 사유는 LeanBacktestError 로."""
+    validate_lean_market_context(request)
     try:
-        return resolve_kr_costs(
+        return resolve_costs(
             load_cost_table(),
+            market="kr",
             broker=request.broker,
             venue=request.venue,
             instruments=instruments,
@@ -1016,7 +1018,7 @@ class LeanBacktestService:
                 else None
             ),
             krx_instruments=krx_instruments,
-            currency="KRW" if market == "krx" else "USD",
+            currency=costs.currency,
             commission_rates=costs.commission_rates,
             sell_tax_schedule=costs.sell_tax_schedule,
             slippage=costs.slippage,
