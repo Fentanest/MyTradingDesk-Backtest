@@ -734,13 +734,22 @@ pub(crate) async fn backtest_compare(
     State(state): State<Arc<EngineState>>,
     Json(request): Json<BacktestCompareRequest>,
 ) -> Json<Value> {
-    let Some(left) = state.backtest_jobs.result(request.left_job_id.trim()) else {
+    if let (Some(left), Some(right)) = (
+        state.backtest_jobs.result(request.left_job_id.trim()),
+        state.backtest_jobs.result(request.right_job_id.trim()),
+    ) {
+        return match backtester::compare(&left, &right) {
+            Ok(comparison) => Json(json!({"success": true, "data": comparison})),
+            Err(_) => Json(json!({"success": false, "message": "실행 조건이 달라 비교할 수 없습니다. 같은 조건의 결과를 선택해 주세요."})),
+        };
+    }
+    let Some(left) = backtester::report::input::load(&state, request.left_job_id.trim()).await else {
         return Json(json!({"success": false, "message": "첫 번째 비교 결과를 찾을 수 없습니다. 완료된 작업을 선택해 주세요."}));
     };
-    let Some(right) = state.backtest_jobs.result(request.right_job_id.trim()) else {
+    let Some(right) = backtester::report::input::load(&state, request.right_job_id.trim()).await else {
         return Json(json!({"success": false, "message": "두 번째 비교 결과를 찾을 수 없습니다. 완료된 작업을 선택해 주세요."}));
     };
-    match backtester::compare(&left, &right) {
+    match backtester::report::input::compare(&left, &right) {
         Ok(comparison) => Json(json!({"success": true, "data": comparison})),
         Err(message) => Json(json!({"success": false, "message": message})),
     }
@@ -750,7 +759,7 @@ pub(crate) async fn backtest_factsheet(
     State(state): State<Arc<EngineState>>,
     Path(job_id): Path<String>,
 ) -> Response {
-    let Some(result) = state.backtest_jobs.result(&job_id) else {
+    let Some(result) = backtester::report::input::load(&state, &job_id).await else {
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header(header::CONTENT_TYPE, "application/json")
@@ -759,7 +768,11 @@ pub(crate) async fn backtest_factsheet(
             ))
             .unwrap();
     };
-    let body = backtester::deterministic_factsheet_pdf(&result);
+    let body = if let Some(original) = state.backtest_jobs.result(&job_id) {
+        backtester::deterministic_factsheet_pdf(&original)
+    } else {
+        backtester::report::common_factsheet_pdf(&result)
+    };
     let mut response = Response::new(Body::from(body));
     response.headers_mut().insert(
         header::CONTENT_TYPE,

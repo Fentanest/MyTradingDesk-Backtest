@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
+#[path = "report_input.rs"]
+pub(crate) mod input;
+
 use super::metrics::{round2, PerformanceMetrics};
 use super::validation::ValidationSummary;
 
@@ -222,6 +225,7 @@ fn fill_model_label(fill_model: &str) -> &str {
     match fill_model {
         "candle_close" => "캔들 종가 체결",
         "order_book" => "호가 체결",
+        "quantconnect_lean" => "주문 조건에 따른 체결",
         _ => "체결 방식 미확인",
     }
 }
@@ -231,6 +235,7 @@ fn membership_mode_label(mode: &str) -> &str {
         "warn" => "증거 부족 경고",
         "strict" => "미확정 실행 거부",
         "off" => "검증 끄기",
+        "not_requested" => "확인 안 함",
         _ => "확인 설정 미확인",
     }
 }
@@ -242,6 +247,14 @@ pub fn deterministic_factsheet_pdf(result: &BacktestResult) -> Vec<u8> {
 }
 
 fn factsheet_lines(result: &BacktestResult) -> Vec<String> {
+    common_factsheet_lines(&input::ReportInput::from_rust(result))
+}
+
+pub(crate) fn common_factsheet_pdf(result: &input::ReportInput) -> Vec<u8> {
+    pdf::render(&common_factsheet_lines(result))
+}
+
+fn common_factsheet_lines(result: &input::ReportInput) -> Vec<String> {
     let mut lines = vec![
         "MyTradingDesk 백테스트 팩트시트".to_string(),
         format!("실행: {}", result.run_id),
@@ -254,12 +267,12 @@ fn factsheet_lines(result: &BacktestResult) -> Vec<String> {
         ),
         format!(
             "시장·거래 시간대: {} · {}",
-            if result.assumptions.market == "us" {
+            if result.assumptions["market"] == "us" {
                 "미국 주식"
             } else {
                 "국내 주식"
             },
-            session_label(&result.assumptions.session)
+            session_label(result.assumption_text("session"))
         ),
     ];
     // The result screen shows these constraints above its return cards and marks
@@ -297,11 +310,11 @@ fn factsheet_lines(result: &BacktestResult) -> Vec<String> {
         format!("체결 거래: {}", result.trades_count),
         format!(
             "체결 방식: {}",
-            fill_model_label(&result.assumptions.fill_model)
+            fill_model_label(result.assumption_text("fill_model"))
         ),
         format!(
             "거래 당시 상장 여부 확인: {}",
-            membership_mode_label(&result.membership_mode)
+            membership_mode_label(result.membership_mode())
         ),
     ]);
     lines.extend(super::provider_gaps::lines(result.provider_gaps.as_ref()));
