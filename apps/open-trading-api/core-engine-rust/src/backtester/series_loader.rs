@@ -169,11 +169,8 @@ fn index_operand(
 ) -> Result<Vec<Candle>, String> {
     let raw = index_series.get(series_ref).cloned().filter(|c| !c.is_empty())
         .ok_or_else(|| format!("SERIES_INPUT_UNAVAILABLE: {}@{}", series_ref.target, series_ref.timeframe))?;
-    if crate::domestic_index_code_for_target(&series_ref.target).is_some() {
-        proven.domestic_visibility("krx", &series_ref.timeframe, raw)
-    } else {
-        Ok(raw)
-    }
+    let market = crate::series_fetch::index_target_spec(&series_ref.target).map(|spec| spec.market).unwrap_or("us");
+    proven.period_visibility(market, &series_ref.timeframe, raw)
 }
 
 /// True when a timeframe is daily-or-coarser (`1d`/`1w`/`1mo`/`1y`).
@@ -357,11 +354,7 @@ pub fn build_graph_series(
                     &resolved,
                     request.minimum_bars,
                 )?;
-                let raw = if store_market == "krx" {
-                    proven.domestic_visibility("krx", &request.timeframe, raw)?
-                } else {
-                    raw
-                };
+                let raw = proven.period_visibility(store_market, &request.timeframe, raw)?;
                 let raw = up_to(raw, end_ts);
                 let source_ref = plan.nodes.get(&request.node_id)
                     .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
@@ -509,7 +502,7 @@ pub fn domestic_auxiliary_timestamps(
     let mut result = std::collections::BTreeMap::new();
     for label in labels {
         let input = vec![Candle::new(*label, 1., 1., 1., 1., 0.)];
-        if let Some(row) = proven.domestic_visibility("krx", timeframe, input)?.first() {
+        if let Some(row) = proven.period_visibility("krx", timeframe, input)?.first() {
             result.insert(*label, row.ts);
         }
     }

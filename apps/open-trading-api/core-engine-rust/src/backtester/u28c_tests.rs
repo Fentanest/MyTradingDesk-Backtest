@@ -351,7 +351,7 @@ fn u28c_calendar_authority_forming_unknown_and_unchanged_us_week() {
     ] {
         let raw = vec![bar(ts(label), 200.)];
         let settled = at(expected);
-        let before = domestic_period_visibility(
+        let before = period_visibility(
             &e,
             settled - chrono::Duration::seconds(1),
             "krx",
@@ -362,7 +362,7 @@ fn u28c_calendar_authority_forming_unknown_and_unchanged_us_week() {
         .unwrap();
         assert!(before.is_empty());
         let after =
-            domestic_period_visibility(&e, settled, "krx", tf, raw, (i64::MIN, i64::MAX)).unwrap();
+            period_visibility(&e, settled, "krx", tf, raw, (i64::MIN, i64::MAX)).unwrap();
         assert_eq!(after[0].ts, settled.timestamp());
     }
     calendar
@@ -381,7 +381,7 @@ fn u28c_calendar_authority_forming_unknown_and_unchanged_us_week() {
     ] {
         let end = at(boundary);
         let raw = vec![bar(ts(label), 200.)];
-        assert!(domestic_period_visibility(
+        assert!(period_visibility(
             &e,
             end - chrono::Duration::seconds(1),
             "krx",
@@ -392,7 +392,7 @@ fn u28c_calendar_authority_forming_unknown_and_unchanged_us_week() {
         .unwrap()
         .is_empty());
         let visible =
-            domestic_period_visibility(&e, end, "krx", tf, raw, (i64::MIN, i64::MAX)).unwrap();
+            period_visibility(&e, end, "krx", tf, raw, (i64::MIN, i64::MAX)).unwrap();
         assert_eq!(visible[0].ts, end.timestamp());
         assert_eq!(domestic_visibility_label(tf, visible[0].ts), ts(label));
     }
@@ -406,10 +406,38 @@ fn u28c_calendar_authority_forming_unknown_and_unchanged_us_week() {
     );
     assert_eq!(
         loader
-            .domestic_visibility("krx", "1d", friday.clone())
+            .period_visibility("krx", "1d", friday.clone())
             .unwrap(),
         friday
     );
+}
+
+#[test]
+fn krus2_period_store_adapters_keep_exact_period_and_missing_proof_boundary() {
+    let f = Fixture::new();
+    let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
+    for (timeframe, period, labels) in [
+        ("1d", "D", ["20260827", "20260828"]),
+        ("1w", "W", ["20260827", "20260828"]),
+        ("1mo", "M", ["20260827", "20260828"]),
+        ("1y", "Y", ["20260827", "20260828"]),
+    ] {
+        let rows = vec![bar(ts(labels[0]), 100.), bar(ts(labels[1]), 200.)];
+        f.bars(&format!("candle-store/krx/{period}/005930.csv"), &rows);
+        f.bars(&format!("candle-store/us/{period}/AAPL.csv"), &rows);
+        let kr = crate::candle_store::read_for_timeframe(f.root(), "krx", "005930", timeframe);
+        let us = crate::us_candle_store::read_for_timeframe(f.root(), "AAPL", timeframe, None, None);
+        assert_eq!(kr, us, "{timeframe}");
+        assert_eq!(kr, if period == "D" { rows } else { vec![rows[1]] });
+        // Physical aliases preserve the US identity view, including M/Y.
+        assert_eq!(loader.us(f.root(), "AAPL", period, None, None).unwrap(), us);
+        std::fs::remove_file(f.0.join(format!("candle-store/krx/{period}/005930.csv"))).unwrap();
+        std::fs::remove_file(f.0.join(format!("candle-store/us/{period}/AAPL.csv"))).unwrap();
+        assert!(crate::candle_store::read_for_timeframe(f.root(), "krx", "005930", timeframe).is_empty());
+        assert!(crate::us_candle_store::read_for_timeframe(f.root(), "AAPL", timeframe, None, None).is_empty());
+        assert!(loader.domestic(f.root(), "krx", "005930", timeframe).is_err());
+        assert!(loader.us(f.root(), "AAPL", timeframe, None, None).is_err());
+    }
 }
 
 // Opus RVC-B1a/B1b inputs, retained as the two reported operational failures.

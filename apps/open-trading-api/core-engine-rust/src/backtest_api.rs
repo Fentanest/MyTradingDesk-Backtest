@@ -994,34 +994,43 @@ async fn load_backtest_index_series(
         .map(|d| d.format("%Y%m%d").to_string())
         .unwrap_or_else(|| to_ymd(&request.start_date));
 
+    let inputs = spec.backtest_inputs();
+    // Range-bound daily reads and store reads are input adapters. Both resolve
+    // to the same canonical proof-bearing index store; neither invokes a broker.
     let candles = if let Some(code) = spec.domestic_code.filter(|_| timeframe == "1d") {
         crate::series_fetch::load_domestic_index_series_range(state, code, timeframe, &start, &end).await
     } else {
         crate::benchmark_store::read(&state.historical_candles, &state.data_root, spec.market, timeframe, target)
-    }.map_err(|e| if spec.market == "us" && e.starts_with("YEAR_") { e }
+    }.map_err(|e| if inputs.preserved_error_prefix.is_some_and(|prefix| e.starts_with(prefix)) { e }
         else { format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {e}") })?;
-    if spec.market == "us" && timeframe == "1y" {
-        crate::index_year::require_coverage(
-            &candles,
-            chrono::NaiveDate::parse_from_str(&to_ymd(&request.start_date), "%Y%m%d").map_err(|e| e.to_string())?,
-            chrono::NaiveDate::parse_from_str(&end, "%Y%m%d").map_err(|e| e.to_string())?,
-        )?;
-    }
-    let end_ts = chrono::NaiveDate::parse_from_str(&end, "%Y%m%d").map_err(|e| e.to_string())?
-        .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-    let slack = match timeframe { "1w" => 10, "1mo" => 35, "1y" => 366, _ => 4 } * 86400;
-    let visible = |c: &crate::candle::Candle| if spec.market == "us" {
-        crate::index_year::visible_at(c.ts, timeframe)
-    } else { c.ts };
-    if candles.last().is_none_or(|c| visible(c) < end_ts - slack) {
-        let suffix = if spec.market == "us" { "coverage".into() } else { format!("coverage through {end}") };
-        return Err(format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {suffix}"));
-    }
+    validate_backtest_index_series(&candles, inputs, target, timeframe, &request.start_date, &end)?;
     info!(
         "backtest index series {target}@{timeframe}: candle-store {} bars ({start}~{end})",
         candles.len()
     );
     Ok(candles)
+}
+
+fn validate_backtest_index_series(
+    candles: &[crate::candle::Candle],
+    inputs: crate::series_fetch::BacktestIndexInputs,
+    target: &str,
+    timeframe: &str,
+    start: &str,
+    end: &str,
+) -> Result<(), String> {
+    let parse = |value: &str| chrono::NaiveDate::parse_from_str(&value.replace('-', ""), "%Y%m%d")
+        .map_err(|e| e.to_string());
+    if let Some(require_coverage) = inputs.year_coverage.filter(|_| timeframe == "1y") {
+        require_coverage(candles, parse(start)?, parse(end)?)?;
+    }
+    let end_ts = parse(end)?.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    let slack = match timeframe { "1w" => 10, "1mo" => 35, "1y" => 366, _ => 4 } * 86400;
+    if candles.last().is_none_or(|c| (inputs.visible_at)(c.ts, timeframe) < end_ts - slack) {
+        let suffix = if inputs.coverage_end_label { format!("coverage through {}", end.replace('-', "")) } else { "coverage".into() };
+        return Err(format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {suffix}"));
+    }
+    Ok(())
 }
 
 async fn execute_backtest(
@@ -1281,26 +1290,57 @@ mod tests {
 
     #[tokio::test]
     async fn krus_external_index_loader_keeps_market_coverage_errors() {
-        for target in ["kospi", "spx"] {
+        for (target, timeframe) in [("kospi", "1d"), ("spx", "1d"), ("kospi", "1w"), ("spx", "1w")] {
             let root = std::env::temp_dir().join(format!("krus-index-api-{}", crate::candle_wal::tx_id()));
             std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
             std::fs::write(root.join("shared/market-calendar/market-ledger.json"), "authority").unwrap();
             let state = std::sync::Arc::new(crate::series_fetch::tests::n7f_test_state(&root, "http://127.0.0.1:9"));
             let spec = crate::series_fetch::index_target_spec(target).unwrap();
-            let path = crate::benchmark_store::csv_path(root.to_str().unwrap(), spec.market, "1w", target).unwrap();
+            let path = crate::benchmark_store::csv_path(root.to_str().unwrap(), spec.market, timeframe, target).unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let req = crate::backtester::RunRequest { start_date: "2026-07-01".into(), end_date: "2026-07-08".into(), ..Default::default() };
             let ts = chrono::NaiveDate::from_ymd_opt(2026,7,6).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
-            std::fs::write(&path, format!("{ts},10,12,9,11,2\n")).unwrap();
-            let rows = super::load_backtest_index_series(&state, spec, target, "1w", &req).await.unwrap();
-            assert_eq!(rows, vec![crate::candle::Candle::new(ts,10.,12.,9.,11.,2.)]);
+            let timestamps = if timeframe == "1d" {
+                vec![ts - (420 + 5)*86400, ts, ts + 2*86400]
+            } else { vec![ts] };
+            let csv = timestamps.iter().map(|ts| format!("{ts},10,12,9,11,2\n")).collect::<String>();
+            std::fs::write(&path, csv).unwrap();
+            let rows = super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap();
+            assert_eq!(rows, timestamps.iter().map(|ts| crate::candle::Candle::new(*ts,10.,12.,9.,11.,2.)).collect::<Vec<_>>());
             let old = ts - 60*86400;
             std::fs::write(&path, format!("{old},10,12,9,11,2\n")).unwrap();
-            let error = super::load_backtest_index_series(&state, spec, target, "1w", &req).await.unwrap_err();
+            let error = super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap_err();
             let suffix = if spec.market == "us" { "coverage" } else { "coverage through 20260708" };
-            assert_eq!(error, format!("SERIES_INPUT_UNAVAILABLE: {target}@1w: {suffix}"));
+            let reason = if target == "kospi" && timeframe == "1d" {
+                "candle-store miss index_kr:krx:001:D"
+            } else { suffix };
+            assert_eq!(error, format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {reason}"));
+            std::fs::remove_file(&path).unwrap();
+            assert!(super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap_err()
+                .starts_with("SERIES_INPUT_UNAVAILABLE:"));
+            std::fs::write(&path, "broken,row\n").unwrap();
+            assert!(super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap_err()
+                .contains("invalid candle-store row"));
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn krus2_index_inputs_keep_visibility_and_year_coverage_boundaries() {
+        let day = |value| chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").unwrap()
+            .and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
+        let bar = |date| crate::candle::Candle::new(day(date), 10., 12., 9., 11., 2.);
+        let kr = crate::series_fetch::index_target_spec("kospi").unwrap().backtest_inputs();
+        let us = crate::series_fetch::index_target_spec("spx").unwrap().backtest_inputs();
+        // Same source label, different existing availability clocks.
+        let weekly = [bar("2026-07-06")];
+        assert!(super::validate_backtest_index_series(&weekly, kr, "kospi", "1w", "2026-07-01", "20260720").is_err());
+        assert!(super::validate_backtest_index_series(&weekly, us, "spx", "1w", "2026-07-01", "20260720").is_ok());
+        // Last-label freshness cannot stand in for every requested year.
+        let yearly = [bar("2025-01-01")];
+        assert!(super::validate_backtest_index_series(&yearly, kr, "kospi", "1y", "2024-01-01", "20251231").is_ok());
+        assert_eq!(super::validate_backtest_index_series(&yearly, us, "spx", "1y", "2024-01-01", "20251231").unwrap_err(),
+            "SERIES_INPUT_UNAVAILABLE: overseas index Y requested coverage");
     }
 
     #[test]
