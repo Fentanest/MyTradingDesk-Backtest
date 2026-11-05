@@ -621,12 +621,12 @@ export default function BacktestPage() {
     if (endDateEdited.current) return;
     const controller = new AbortController();
     setEndDate("");
-    if (market !== "kr" || venue !== "krx" || !isDailyBacktestInterval(interval)) {
+    if (!isDailyBacktestInterval(interval)) {
       setEndDateHint("선택한 시장·주기의 종료일을 직접 선택하세요.");
       return;
     }
     setEndDateHint("마지막 확정 봉 날짜를 확인하고 있습니다.");
-    void apiGet<{ data: { end_date: string | null } }>(`/api/backtest/confirmed-end-date?${new URLSearchParams({ symbols: selectedStocks.join(","), interval })}`, { signal: controller.signal })
+    void apiGet<{ data: { end_date: string | null } }>(`/api/backtest/confirmed-end-date?${new URLSearchParams({ symbols: selectedStocks.join(","), interval, market, venue: market === "us" ? "us" : venue })}`, { signal: controller.signal })
       .then(response => {
         if (controller.signal.aborted || endDateEdited.current) return;
         setEndDate(response.data.end_date ?? "");
@@ -1754,9 +1754,6 @@ export default function BacktestPage() {
                     {comparisonLoading ? "비교 중" : "동일 조건 확인 후 비교"}
                   </button>
                 </div>
-                {!canUseRustArtifacts ? (
-                  <p className="ds-caption">국내 단일 전략 엔진의 결과는 상세 비교·보고서를 지원하지 않습니다.</p>
-                ) : null}
                 {comparisonError ? <p className="ds-caption ds-down">{comparisonError}</p> : null}
                 {comparison ? (
                   <div className="ds-grid-4">

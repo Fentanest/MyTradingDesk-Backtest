@@ -11,7 +11,6 @@ import {
   listBacktesterWorkspaceStocks,
   syncBacktesterWorkspaceStocks,
 } from "@/lib/api/workspace-state";
-import { searchTargetSymbols } from "@/lib/api/collection-targets";
 type Symbol = { code: string; name: string; exchange_name?: string };
 const validCode = (code: string, market: "kr" | "us") => market === "kr" ? /^[A-Z0-9]{6}$/.test(code) : /^[A-Z][A-Z0-9.-]{0,15}$/.test(code);
 
@@ -30,14 +29,10 @@ interface StockInputProps {
 }
 
 // 빠른 선택용 코드 목록 (이름은 마스터파일에서 조회)
-const POPULAR_CODES = [
-  "005930",
-  "000660",
-  "035720",
-  "005380",
-  "051910",
-  "035420",
-];
+const POPULAR_CODES = {
+  kr: ["005930", "000660", "035720", "005380", "051910", "035420"],
+  us: ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "TSLA"],
+};
 
 function mergeStockEntries(
   primary: StockWithName[],
@@ -113,9 +108,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
   const resolveStockName = useCallback(
     async (code: string): Promise<string | null> => {
       try {
-        const symbol = market === "us"
-          ? (await searchTargetSymbols("us", code)).find(item => item.code === code)
-          : await getSymbolByCode(code);
+        const symbol = await getSymbolByCode(code, market);
         return symbol?.name ?? null;
       } catch {
         return null;
@@ -142,23 +135,25 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
 
   // 마스터파일 수집 여부 확인 (마운트 + 수집 완료 이벤트 시)
   useEffect(() => {
-    if (market === "us") return;
+    let cancelled = false;
+    setNeedsCollection(false);
     const check = () =>
-      getMasterStatus()
-        .then((s) => setNeedsCollection(s.needs_update))
+      getMasterStatus(market)
+        .then((s) => { if (!cancelled) setNeedsCollection(s.needs_update); })
         .catch(() => {});
     check();
     window.addEventListener("symbols-collected", check);
-    return () => window.removeEventListener("symbols-collected", check);
+    return () => { cancelled = true; window.removeEventListener("symbols-collected", check); };
   }, [market]);
 
   // 빠른 선택 종목 로드 (마스터파일에서 개별 조회)
   useEffect(() => {
     let cancelled = false;
+    setPopularStocks([]);
     async function loadPopular() {
       try {
         const resolved: StockWithName[] = [];
-        for (const code of market === "kr" ? POPULAR_CODES : []) {
+        for (const code of POPULAR_CODES[market]) {
           if (cancelled) return;
           const name = await resolveStockName(code);
           if (name) resolved.push({ code, name });
@@ -257,7 +252,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
     setIsLoading(true);
     const timer = setTimeout(async () => {
       try {
-        const items = market === "us" ? await searchTargetSymbols(market, query.trim()) : (await searchSymbols(query.trim(), 8)).items;
+        const items = (await searchSymbols(query.trim(), 8, undefined, market)).items;
         if (sequence !== searchSequence.current) return;
         setResults(items); setIsOpen(true); setHighlightIndex(-1);
         setSearchNotice(items.length ? "" : "검색 결과가 없습니다. 종목명이나 코드를 확인해 주세요.");
@@ -410,7 +405,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
       {needsCollection && (
         <div className="ds-backtest-alert ds-backtest-alert--warning ds-data-md">
           <AlertTriangle className="ds-icon ds-icon--sm" />
-          종목 데이터가 없습니다. 캔들 관리 화면에서 「국내 주식 종목 목록 갱신」을 실행해 주세요.
+          종목 목록이 없습니다. 캔들 관리 화면에서 종목 목록을 갱신해 주세요.
         </div>
       )}
 

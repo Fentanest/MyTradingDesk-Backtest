@@ -15,9 +15,20 @@ import (
 )
 
 // RegisterSymbols wires /api/symbols/* endpoints.
-// Symbols catalog is loaded from DataRoot/shared/catalog/kr/symbols.json.
+// Catalog input differs by market; search, detail and status share one projection.
 func RegisterSymbols(g fiber.Router, d *Deps) {
-	store := &symbolStore{root: d.DataRoot}
+	stores := map[string]*symbolStore{
+		"kr": {root: d.DataRoot},
+		"us": {root: d.DataRoot, market: "us"},
+	}
+	selectStore := func(c *fiber.Ctx) (*symbolStore, error) {
+		market := strings.ToLower(strings.TrimSpace(c.Query("market", "kr")))
+		store, ok := stores[market]
+		if !ok {
+			return nil, fmt.Errorf("unsupported market")
+		}
+		return store, nil
+	}
 	overseasStore := &lsOverseasSymbolStore{root: d.DataRoot, client: d.LS}
 
 	g.Get("/search", func(c *fiber.Ctx) error {
@@ -26,7 +37,17 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 			q = strings.TrimSpace(c.Query("query"))
 		}
 		limit := c.QueryInt("limit", 30)
+		if limit < 1 {
+			limit = 30
+		}
+		if limit > 50 {
+			limit = 50
+		}
 		exchange := strings.ToLower(strings.TrimSpace(c.Query("exchange")))
+		store, err := selectStore(c)
+		if err != nil {
+			return errJSON(c, fiber.StatusBadRequest, "시장을 확인해 주세요.")
+		}
 		all, err := store.load()
 		if err != nil {
 			return errJSON(c, fiber.StatusInternalServerError, "종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
@@ -42,10 +63,10 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 		out := make([]Symbol, 0, limit)
 		query := strings.ToLower(q)
 		for _, s := range all {
-			if exchange != "" && exchange != normalizeExchange(s.Market) {
+			if exchange != "" && exchange != "all" && exchange != normalizeExchange(s.Market) {
 				continue
 			}
-			if strings.Contains(strings.ToLower(s.Code), query) || strings.Contains(strings.ToLower(s.Name), query) {
+			if strings.Contains(strings.ToLower(s.Code), query) || strings.Contains(strings.ToLower(s.Name+" "+s.SearchName), query) {
 				out = append(out, s)
 				if len(out) >= limit {
 					break
@@ -62,6 +83,10 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 	g.Get("/overseas/search", lsOverseasSymbolSearchHandler(overseasStore))
 
 	g.Get("/status", func(c *fiber.Ctx) error {
+		store, err := selectStore(c)
+		if err != nil {
+			return errJSON(c, fiber.StatusBadRequest, "시장을 확인해 주세요.")
+		}
 		all, err := store.load()
 		if err != nil {
 			return errJSON(c, fiber.StatusInternalServerError, "종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
@@ -75,14 +100,19 @@ func RegisterSymbols(g fiber.Router, d *Deps) {
 			"kospi_count":    kospiCount,
 			"kosdaq_count":   kosdaqCount,
 			"total_count":    len(all),
+			"updated_at":     updated,
 			"kospi_updated":  updated,
 			"kosdaq_updated": updated,
-			"needs_update":   store.updatedAt == "" || store.updatedAt == "seed",
+			"needs_update":   len(all) == 0 || store.updatedAt == "" || store.updatedAt == "seed",
 		})
 	})
 
 	g.Get("/:code", func(c *fiber.Ctx) error {
-		code := c.Params("code")
+		code := strings.ToUpper(strings.TrimSpace(c.Params("code")))
+		store, err := selectStore(c)
+		if err != nil {
+			return errJSON(c, fiber.StatusBadRequest, "시장을 확인해 주세요.")
+		}
 		all, err := store.load()
 		if err != nil {
 			return errJSON(c, fiber.StatusInternalServerError, "종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.")
@@ -780,6 +810,7 @@ func lsOverseasScore(row lsOverseasSymbol, query string, upperQuery string) int 
 type Symbol struct {
 	Code          string `json:"code"`
 	Name          string `json:"name"`
+	SearchName    string `json:"-"`
 	Market        string `json:"market,omitempty"`
 	ETFGubun      string `json:"etf_gubun,omitempty"`
 	SecurityGroup string `json:"security_group,omitempty"`
@@ -787,6 +818,12 @@ type Symbol struct {
 
 func normalizeExchange(market string) string {
 	switch strings.ToLower(strings.TrimSpace(market)) {
+	case "nas", "nasd", "nasdaq":
+		return "nasdaq"
+	case "nys", "nyse":
+		return "nyse"
+	case "ams", "amex":
+		return "amex"
 	case "kosdaq":
 		return "kosdaq"
 	default:
@@ -795,10 +832,7 @@ func normalizeExchange(market string) string {
 }
 
 func exchangeName(exchange string) string {
-	if exchange == "kosdaq" {
-		return "KOSDAQ"
-	}
-	return "KOSPI"
+	return strings.ToUpper(exchange)
 }
 
 func normalizeSymbol(s Symbol) fiber.Map {
@@ -823,16 +857,18 @@ func countExchanges(list []Symbol) (int, int) {
 	kospiCount := 0
 	kosdaqCount := 0
 	for _, s := range list {
-		if normalizeExchange(s.Market) == "kosdaq" {
+		switch normalizeExchange(s.Market) {
+		case "kosdaq":
 			kosdaqCount++
-			continue
+		case "kospi":
+			kospiCount++
 		}
-		kospiCount++
 	}
 	return kospiCount, kosdaqCount
 }
 
 type symbolStore struct {
+	market      string
 	root        string
 	mu          sync.RWMutex
 	cache       []Symbol
@@ -845,7 +881,11 @@ func (s *symbolStore) path() string {
 	if root == "" {
 		root = "/app/data"
 	}
-	return filepath.Join(root, "shared", "catalog", "kr", "symbols.json")
+	market := s.market
+	if market == "" {
+		market = "kr"
+	}
+	return filepath.Join(root, "shared", "catalog", market, "symbols.json")
 }
 
 // load returns the cached symbol list, reloading from disk if the file mtime
@@ -871,8 +911,8 @@ func (s *symbolStore) load() ([]Symbol, error) {
 
 	if statErr != nil {
 		// Fallback minimal seed list — UI is usable even before collection runs.
-		if currentLen > 0 {
-			return s.cache, nil
+		if !os.IsNotExist(statErr) {
+			return nil, statErr
 		}
 		seed := []Symbol{
 			{Code: "005930", Name: "삼성전자", Market: "KOSPI"},
@@ -881,7 +921,14 @@ func (s *symbolStore) load() ([]Symbol, error) {
 			{Code: "035720", Name: "카카오", Market: "KOSPI"},
 			{Code: "207940", Name: "삼성바이오로직스", Market: "KOSPI"},
 		}
+		if s.market == "us" {
+			seed = nil
+			for _, row := range lsSearchAssistOverseasSymbols() {
+				seed = append(seed, Symbol{Code: row.Symbol, Name: firstNonEmptyString(row.KoreanName, row.EnglishName, row.Symbol), Market: row.Exchange})
+			}
+		}
 		s.cache = seed
+		s.cachedMtime = 0
 		s.updatedAt = "seed"
 		return seed, nil
 	}
@@ -890,9 +937,30 @@ func (s *symbolStore) load() ([]Symbol, error) {
 	if err != nil {
 		return nil, err
 	}
-	var list []Symbol
-	if err := json.Unmarshal(raw, &list); err != nil {
+	// The US master promotion retains provider field names. Adapt those inputs
+	// here, before the same search/detail/status handlers consume the catalog.
+	var rows []struct {
+		Symbol
+		Ticker   string `json:"symbol"`
+		Exchange string `json:"exchange"`
+		NameKO   string `json:"name_ko"`
+		NameEN   string `json:"name_en"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, err
+	}
+	list := make([]Symbol, 0, len(rows))
+	for _, row := range rows {
+		item := row.Symbol
+		if s.market == "us" {
+			item.Code = strings.ToUpper(firstNonEmptyString(row.Ticker, item.Code))
+			item.Name = firstNonEmptyString(row.NameKO, row.NameEN, item.Name, item.Code)
+			item.SearchName = row.NameEN
+			item.Market = row.Exchange
+		}
+		if item.Code != "" {
+			list = append(list, item)
+		}
 	}
 	s.cachedMtime = info.ModTime().UnixNano()
 	s.updatedAt = info.ModTime().Format("2006-01-02 15:04:05")

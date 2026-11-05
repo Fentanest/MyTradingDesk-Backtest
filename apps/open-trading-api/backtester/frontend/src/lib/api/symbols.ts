@@ -13,8 +13,9 @@ interface SymbolDetailResponse {
   message?: string;
 }
 
-function normalizeExchange(value?: string): "kospi" | "kosdaq" {
-  return value?.toLowerCase() === "kosdaq" ? "kosdaq" : "kospi";
+function normalizeExchange(value?: string): Symbol["exchange"] {
+  const key = value?.toLowerCase() ?? "";
+  return ({ kospi: "kospi", kosdaq: "kosdaq", nas: "nasdaq", nasd: "nasdaq", nasdaq: "nasdaq", nys: "nyse", nyse: "nyse", ams: "amex", amex: "amex" } as Record<string, Symbol["exchange"]>)[key] ?? "all";
 }
 
 function normalizeSymbol(raw: Record<string, unknown>): Symbol {
@@ -33,9 +34,7 @@ function normalizeSymbol(raw: Record<string, unknown>): Symbol {
     exchange_name:
       typeof raw.exchange_name === "string"
         ? raw.exchange_name
-        : exchange === "kosdaq"
-          ? "KOSDAQ"
-          : "KOSPI",
+        : exchange === "all" ? "" : exchange.toUpperCase(),
   };
 }
 
@@ -48,11 +47,13 @@ function normalizeSymbol(raw: Record<string, unknown>): Symbol {
 export async function searchSymbols(
   query: string,
   limit: number = 20,
-  exchange?: "kospi" | "kosdaq"
+  exchange?: Symbol["exchange"],
+  market: "kr" | "us" = "kr"
 ): Promise<SymbolSearchResponse> {
   const params = new URLSearchParams({
     q: query,
     limit: limit.toString(),
+    ...(market === "us" ? { market } : {}),
   });
   if (exchange) {
     params.append("exchange", exchange);
@@ -76,9 +77,9 @@ export async function searchSymbols(
 /**
  * 종목코드로 종목 상세 정보 조회 (마스터파일 기반)
  */
-export async function getSymbolByCode(code: string): Promise<Symbol | null> {
+export async function getSymbolByCode(code: string, market: "kr" | "us" = "kr"): Promise<Symbol | null> {
   try {
-    const response = await apiGet<SymbolDetailResponse | Record<string, unknown>>(`/api/symbols/${code}`);
+    const response = await apiGet<SymbolDetailResponse | Record<string, unknown>>(`/api/symbols/${encodeURIComponent(code)}${market === "us" ? "?market=us" : ""}`);
     if ("data" in response && response.data && typeof response.data === "object") {
       return normalizeSymbol(response.data as Record<string, unknown>);
     }
@@ -94,8 +95,8 @@ export async function getSymbolByCode(code: string): Promise<Symbol | null> {
 /**
  * 마스터파일 상태 조회
  */
-export async function getMasterStatus(): Promise<MasterStatus> {
-  const response = await apiGet<Record<string, unknown>>("/api/symbols/status");
+export async function getMasterStatus(market: "kr" | "us" = "kr"): Promise<MasterStatus> {
+  const response = await apiGet<Record<string, unknown>>(`/api/symbols/status${market === "us" ? "?market=us" : ""}`);
   const total =
     typeof response.total_count === "number"
       ? response.total_count

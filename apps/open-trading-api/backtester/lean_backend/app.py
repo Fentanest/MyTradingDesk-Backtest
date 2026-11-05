@@ -106,11 +106,11 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
         return BacktestResponse(success=True, job_id=job_id, status="running")
 
     @app.get("/api/backtest/confirmed-end-date")
-    async def confirmed_end_date(symbols: str = Query(max_length=256), interval: str = "1d"):
+    async def confirmed_end_date(symbols: str = Query(max_length=256), interval: str = "1d", market: str = "kr", venue: str = "krx"):
         from .historical_store import CandleStoreError, HistoricalCandleStore
         try:
             store = HistoricalCandleStore(runtime.data_root, "")
-            value = store.latest_confirmed_end_date(symbols.split(","), interval)
+            value = store.latest_confirmed_end_date(symbols.split(","), interval, market, venue)
         except (OSError, ValueError, CandleStoreError) as exc:
             raise HTTPException(status_code=503, detail="마지막 확정 봉을 확인할 수 없습니다. 종료일을 직접 선택하세요.") from exc
         return {"success": True, "data": {"end_date": value}}
