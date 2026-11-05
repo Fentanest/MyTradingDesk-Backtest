@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "lean": {
+    "kr": {
+      "data_market": "krx",
+      "sessions": ["J"],
+      "venues": ["krx"],
+      "intervals": ["1m", "3m", "5m", "10m", "15m", "30m", "60m", "120m", "240m", "1d", "1w", "1mo", "1y", "minute", "min", "intraday", "daily", "day", "weekly", "week", "monthly", "month", "yearly", "year"]
+    },
+    "us": {
+      "data_market": "us",
+      "sessions": ["regular"],
+      "venues": ["krx"],
+      "intervals": ["1d", "daily", "day"]
+    }
+  }
+}

@@ -53,8 +53,7 @@ class BacktestRunRequest(BaseModel):
     start_date: str
     end_date: str
     interval: str = "1d"
-    # Gateway routes US and NXT/통합 to Rust. These fields remain on the LEAN
-    # request so KRX results can persist the same explicit assumption schema.
+    # Execution capabilities validate the selected data axis before job creation.
     market: str = "kr"
     session: str = "J"
     venue: str = "krx"
