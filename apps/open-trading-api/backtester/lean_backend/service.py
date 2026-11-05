@@ -50,6 +50,7 @@ from pydantic import ValidationError
 
 from . import shared_metrics
 from .costs import CostResolutionError, ResolvedCosts, load_cost_table, resolve_costs
+from .equity_data import INPUTS as EQUITY_INPUTS, project_minutes, project_periods
 from .gateway_client import GatewayClient
 from .historical_store import (
     CandleStoreError,
@@ -999,6 +1000,8 @@ class LeanBacktestService:
                 end_date=end_date,
                 interval=request.interval,
                 mode=request.mode,
+                series_refs=series_refs,
+                signal_start=start_date,
             )
             benchmark_symbol = None
         for warning in data_warnings:
@@ -1263,12 +1266,6 @@ class LeanBacktestService:
         """
         data_warnings: list[str] = []
 
-        def collect_jumps(symbol: str, bars) -> None:
-            window = [
-                b for b in bars if signal_start is None or b.time.date() >= signal_start
-            ]
-            data_warnings.extend(scan_corporate_event_jumps(window, symbol))
-
         if is_daily_interval(interval):
             data_warnings.extend(await self._prepare_equity_daily(
                 workspace, symbols, start_date, end_date, interval, mode, "krx", signal_start
@@ -1314,40 +1311,35 @@ class LeanBacktestService:
                 )
             return data_warnings
 
+        return await self._prepare_equity_intraday(
+            workspace, symbols, start_date, end_date, interval, mode, "krx",
+            series_refs, signal_start,
+        )
+
+    async def _prepare_equity_intraday(
+        self, workspace, symbols, start_date, end_date, interval, mode, market,
+        series_refs=None, signal_start=None,
+    ) -> list[str]:
+        warnings = []
         for symbol in symbols:
-            bars = await self._load_or_fetch_krx_intraday(
-                symbol, start_date, end_date, interval, mode
-            )
-            collect_jumps(symbol, bars)
+            bars = await self._load_equity_intraday(symbol, start_date, end_date, interval, market)
+            window = [b for b in bars if signal_start is None or b.time.date() >= signal_start]
+            warnings.extend(scan_corporate_event_jumps(window, symbol))
             from .provider_gaps import current
             if current.get() is not None:
                 bars = current.get().final_bars(symbol, bars, normalize_interval(interval))
             write_equity_csv(
-                bars,
-                workspace.data_dir
-                / "equity"
-                / "krx"
-                / "minute"
-                / f"{symbol.lower()}.csv",
-                daily=False,
-                market="krx",
+                bars, workspace.data_dir / "equity" / EQUITY_INPUTS[market]["store"]
+                / "minute" / f"{symbol.lower()}.csv", daily=False, market=market,
             )
-
-        # 다시계열 — self **분봉** 보조 계열 (예: 5분 주 구독 + 60분 레짐).
-        #
-        # 캔들 스토어가 1분봉에서 요청 주기로 집계해 주므로 base 와 같은
-        # 로더를 쓴다. 국장 종목 self CSV 라벨은 완성된 버킷의 끝 시각이며
-        # 코드젠 Reader 와 Rust `shift_visibility` 모두 추가로 이동하지 않는다.
-        # start_date 는 `_perform_backtest` 가 보조 주기까지 반영해 앞당긴
-        # 프리롤 시작일이다 — 여기서는 그대로 쓴다.
         from .auxiliary import prepare
         try:
             await prepare(self.candle_store, workspace, symbols, series_refs or [],
-                          normalize_interval(interval), start_date - timedelta(days=AUX_DAILY_WARMUP_DAYS), end_date)
+                          normalize_interval(interval), start_date - timedelta(days=AUX_DAILY_WARMUP_DAYS),
+                          end_date, equity_market=market, equity_reader=self._load_equity_intraday)
         except (CandleStoreError, ValueError) as exc:
             raise LeanBacktestError(with_code("SERIES_INPUT_UNAVAILABLE: auxiliary", str(exc))) from exc
-
-        return data_warnings
+        return warnings
 
     async def _prepare_runtime_benchmark_data(
         self,
@@ -1491,21 +1483,16 @@ class LeanBacktestService:
         return resolved
 
     async def _prepare_us_data(
-        self,
-        *,
-        workspace: JobWorkspace,
-        symbols: list[str],
-        start_date: date,
-        end_date: date,
-        interval: str,
-        mode: str,
+        self, *, workspace, symbols, start_date, end_date, interval, mode,
+        series_refs=None, signal_start=None,
     ) -> list[str]:
-        if interval != "1d":
-            raise LeanBacktestError(
-                "선택한 실행 방식은 미국 주식의 정규장 일봉을 지원합니다. 다른 주기는 캔들 재생을 선택해 주세요."
+        if is_daily_interval(interval):
+            return await self._prepare_equity_daily(
+                workspace, symbols, start_date, end_date, interval, mode, "us", signal_start
             )
-        return await self._prepare_equity_daily(
-            workspace, symbols, start_date, end_date, interval, mode, "us"
+        return await self._prepare_equity_intraday(
+            workspace, symbols, start_date, end_date, interval, mode, "us",
+            series_refs, signal_start,
         )
 
     async def _prepare_equity_daily(
@@ -1513,24 +1500,49 @@ class LeanBacktestService:
     ) -> list[str]:
         warnings = []
         for symbol in symbols:
-            try:
-                bars = (await self._load_or_fetch_krx_daily(symbol, start_date, end_date, mode)
-                        if market == "krx" else await self.candle_store.fetch_equity(
-                            market=market, symbol=symbol, timeframe="D",
-                            start_date=start_date, end_date=end_date))
-            except CandleStoreError as exc:
-                raise LeanBacktestError(candle_store_guidance(exc, symbol, "주식 일봉")) from exc
+            bars = await self._load_equity_daily(symbol, start_date, end_date, interval, market)
             window = [bar for bar in bars if signal_start is None or bar.time.date() >= signal_start]
             warnings.extend(scan_corporate_event_jumps(window, symbol))
-            if normalize_interval(interval) != "1d":
-                bars = resample_daily_bars(bars, interval)
+            bars = project_periods(bars, normalize_interval(interval))
             from .provider_gaps import current
             if current.get() is not None:
-                bars = current.get().final_bars(symbol, bars, normalize_interval(interval))
-            store_market = "usa" if market == "us" else "krx"
-            write_equity_csv(bars, workspace.data_dir / "equity" / store_market / "daily" / f"{symbol.lower()}.csv",
-                             daily=True, market=market)
+                bars = current.get().final_bars(symbol, bars, normalize_interval(interval), derived_daily=False)
+            write_equity_csv(bars, workspace.data_dir / "equity" / EQUITY_INPUTS[market]["store"]
+                             / "daily" / f"{symbol.lower()}.csv", daily=True, market=market)
         return warnings
+
+    async def _load_equity_daily(self, symbol, start_date, end_date, interval, market):
+        # Official periods are direct inputs, never synthesized from D rows.
+        period = {"1d": "D", "1w": "W", "1mo": "M", "1y": "Y"}[normalize_interval(interval)]
+        try:
+            return await self.candle_store.fetch_equity(
+                market=market, symbol=symbol, timeframe=period,
+                start_date=start_date, end_date=end_date, execution=True,
+            )
+        except CandleStoreError as exc:
+            kind = EQUITY_INPUTS[market]["name"] + " 일봉" if period == "D" else "주식 기간봉"
+            raise LeanBacktestError(candle_store_guidance(exc, symbol, kind)) from exc
+
+    async def _load_equity_intraday(self, symbol, start_date, end_date, interval, market):
+        profile = EQUITY_INPUTS[market]
+        minutes = interval_to_minutes(interval)
+        native = minutes > 1 and self.candle_store.has_equity_period(market, symbol, f"{minutes}m")
+        divisor = profile["grid_divisor"]
+        if not native and divisor is not None and divisor % minutes:
+            raise LeanBacktestError("historical_data_unavailable: native minute backing required: " + interval)
+        try:
+            bars = await self.candle_store.fetch_equity(
+                market=market, symbol=symbol, timeframe=f"{minutes}m" if native else "1m",
+                start_date=start_date, end_date=end_date, execution=True,
+            )
+            expected = set()
+            for day in sorted({bar.time.date() for bar in bars}):
+                expected.update(await self.candle_store.equity_minute_labels(market, day))
+            return project_minutes(bars, minutes, market, expected, native=native)
+        except (CandleStoreError, ValueError) as exc:
+            if isinstance(exc, CandleStoreError):
+                raise LeanBacktestError(candle_store_guidance(exc, symbol, profile["name"] + " 분봉")) from exc
+            raise LeanBacktestError(str(exc)) from exc
 
     async def _read_candle_store(
         self, symbol: str, period: str, start_date: date, end_date: date
@@ -1551,28 +1563,12 @@ class LeanBacktestService:
         end_date: date,
         mode: str,
     ) -> list[Bar]:
-        try:
-            return await self._read_candle_store(symbol, "D", start_date, end_date)
-        except CandleStoreError as exc:
-            raise LeanBacktestError(candle_store_guidance(exc, symbol, "국내 주식 일봉")) from exc
+        return await self._load_equity_daily(symbol, start_date, end_date, "1d", "krx")
 
     async def _load_or_fetch_krx_intraday(
-        self,
-        symbol: str,
-        start_date: date,
-        end_date: date,
-        interval: str,
-        mode: str,
+        self, symbol, start_date, end_date, interval, mode,
     ) -> list[Bar]:
-        # The physical KR equity minute contract is 1m. LEAN resampling already
-        # shares the same epoch/KST session grid and is covered by parity tests.
-        try:
-            store_bars = await self._read_candle_store(
-                symbol, "1m", start_date, end_date
-            )
-        except CandleStoreError as exc:
-            raise LeanBacktestError(candle_store_guidance(exc, symbol, "국내 주식 분봉")) from exc
-        return resample_bars(store_bars, interval)
+        return await self._load_equity_intraday(symbol, start_date, end_date, interval, "krx")
 
     async def _load_or_fetch_krx_benchmark_daily(
         self,

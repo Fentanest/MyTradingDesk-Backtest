@@ -183,8 +183,8 @@ func TestBacktestRuntimeSelectionUsesSharedCapabilities(t *testing.T) {
 	}{
 		{`{"market":"us","session":"regular","interval":"1d"}`, false},
 		{`{"market":"us","session":"regular","interval":"daily"}`, false},
-		{`{"market":"us","session":"regular","interval":"15m"}`, true},
-		{`{"market":"us","session":"regular","interval":"1w"}`, true},
+		{`{"market":"us","session":"regular","interval":"15m"}`, false},
+		{`{"market":"us","session":"regular","interval":"1w"}`, false},
 		{`{"market":"us","session":"after","interval":"1d"}`, true},
 		{`{"market":"us","session":"regular","engine":"lean","interval":"15m"}`, false},
 	} {

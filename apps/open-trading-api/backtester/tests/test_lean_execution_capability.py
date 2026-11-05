@@ -50,7 +50,7 @@ def test_us_fractional_fill_and_regulatory_costs():
 def test_context_guard_keeps_unverified_axes_closed():
     req = build_us_daily_request()
     validate_lean_market_context(req)
-    for update in [{'session':'premarket'}, {'interval':'5m'}, {'interval':'1w'}, {'market':'kr'}, {'venue':'nxt'}]:
+    for update in [{'session':'premarket'}, {'interval':'2m'}, {'market':'kr'}, {'venue':'nxt'}]:
         with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED'):
             validate_lean_market_context(req.model_copy(update=update))
 

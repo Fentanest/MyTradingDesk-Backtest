@@ -208,6 +208,72 @@ class HistoricalCandleStore:
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise CandleStoreError('SERIES_INPUT_UNAVAILABLE: domestic period calendar visibility') from exc
 
+    def has_equity_period(self, market, symbol, period):
+        path = self.root / _safe_component(market) / _safe_component(period) / f"{_safe_component(symbol.upper())}.csv"
+        return path.is_file() and path.stat().st_size > 0
+
+    async def equity_minute_labels(self, market, day):
+        from .equity_data import INPUTS, minute_labels
+        profile = INPUTS[market]
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
+                response = await client.get(f'{self.core_engine_url}/api/market-calendar', params=dict(
+                    market=profile['market'], venue=profile['venue'], date=day.isoformat()))
+                response.raise_for_status()
+                return minute_labels(day, response.json(), market)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            raise CandleStoreError('historical_data_unavailable: minute calendar unavailable') from exc
+
+    def _require_us_execution_proof(self, columns, path, proofs, timeframe):
+        """New axes require retained LS evidence, not age or a file's existence."""
+        from .index_year import visible_at
+        try:
+            if len(columns) != 10 or columns[6] != 'ls' or columns[7] in {'', 'unknown'}:
+                raise ValueError('attributed LS rows required')
+            content = hashlib.sha256(','.join(columns[:8]).encode()).hexdigest()
+            proof_id = columns[8]
+            if len(proof_id) != 64 or any(c not in '0123456789abcdef' for c in proof_id):
+                raise ValueError('invalid proof id')
+            if hashlib.sha256((content + proof_id).encode()).hexdigest() != columns[9]:
+                raise ValueError('row hash mismatch')
+            if proof_id not in proofs:
+                payload = (self.row_proofs / f'{proof_id}.json').read_bytes()
+                if hashlib.sha256(payload).hexdigest() != proof_id:
+                    raise ValueError('proof hash mismatch')
+                proofs[proof_id] = json.loads(payload)
+            proof = proofs[proof_id]
+            if (proof['coordinate'] != path.relative_to(self.root.parent).as_posix()
+                    or proof['source'] != columns[6] or proof['price_basis'] != columns[7]
+                    or content not in proof['row_content_hashes']):
+                raise ValueError('proof coordinate/source/basis/row mismatch')
+            stamp = int(columns[0])
+            periodic = timeframe in {'W', 'M', 'Y'}
+            closed = (visible_at(stamp, {'W':'1w','M':'1mo','Y':'1y'}[timeframe]) if periodic
+                      else stamp + int(timeframe.removesuffix('m')) * 60)
+            # A provider page can cover thousands of rows. Verify its retained
+            # bytes once per read, while checking each row's own closure below.
+            if '_execution_confirmed_at' not in proof:
+                confirmed_at = 0
+                for page in proof['provider_proofs']:
+                    response_hash = page['response_hash']
+                    if len(response_hash) != 64 or any(c not in '0123456789abcdef' for c in response_hash):
+                        raise ValueError('invalid response hash')
+                    reference = f"candle-ingestion/provider-raw/{response_hash}.json"
+                    if (page['raw_response_ref'] != reference
+                            or hashlib.sha256((self.root.parent / reference).read_bytes()).hexdigest() != response_hash):
+                        raise ValueError('raw response hash mismatch')
+                    at = datetime.fromisoformat(page['response_at'])
+                    if (page['provider'] == 'ls' and page['endpoint_tr'] == ('g3204' if periodic else 'g3203')
+                            and page['http_status'] == 200 and page.get('rows_quarantined', 0) == 0
+                            and not page.get('partial_resume_cursor') and page.get('end_proof') is not None
+                            and at.tzinfo is not None and at.timestamp() <= datetime.now(UTC).timestamp()):
+                        confirmed_at = max(confirmed_at, at.timestamp())
+                proof['_execution_confirmed_at'] = confirmed_at
+            if proof['_execution_confirmed_at'] < closed:
+                raise ValueError('confirmed provider coverage missing')
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise CandleStoreError(f'historical_data_unavailable: US source proof unavailable: {path.name}: {exc}') from exc
+
     async def fetch_equity(
         self,
         *,
@@ -216,6 +282,7 @@ class HistoricalCandleStore:
         timeframe: str,
         start_date: date,
         end_date: date,
+        execution: bool = False,
     ) -> list[Bar]:
         market = market.strip().lower()
         physical = normalize_timeframe(timeframe)
@@ -232,6 +299,7 @@ class HistoricalCandleStore:
             start_date=start_date,
             end_date=end_date,
             index=False,
+            execution=execution,
         )
 
     async def fetch_index(
@@ -290,6 +358,7 @@ class HistoricalCandleStore:
         start_date: date,
         end_date: date,
         index: bool,
+        execution: bool = False,
     ) -> list[Bar]:
         if start_date > end_date:
             raise CandleStoreDataError("candle-store start_date is after end_date")
@@ -351,6 +420,9 @@ class HistoricalCandleStore:
                 verdict = self._krx_final(columns, path, proofs)
                 if verdict is not True:
                     raise CandleStoreFinalityError(symbol, wall.date(), verdict)
+            if (execution and not index and market == "us" and timeframe != "D"
+                    and start_date <= wall.date() <= end_date):
+                self._require_us_execution_proof(columns, path, proofs, timeframe)
             bars.append(
                 Bar(
                     time=wall,

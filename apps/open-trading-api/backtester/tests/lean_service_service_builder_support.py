@@ -16,6 +16,17 @@ class GatewayFixtureCandleStore:
     def __init__(self, gateway: Any) -> None:
         self.gateway = gateway
 
+    def has_equity_period(self, *_args):
+        return False
+
+    async def equity_minute_labels(self, market, day):
+        # Retained, deliberately small synthetic regular session for these fixtures.
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo('America/New_York' if market == 'us' else 'Asia/Seoul')
+        base = datetime.combine(day, datetime.min.time(), zone).replace(hour=9)
+        return {int((base + timedelta(minutes=n)).timestamp()) for n in range(6)}
+
     async def fetch_equity(self, **kwargs: Any) -> list[Any]:
         market = kwargs["market"]
         symbol = kwargs["symbol"]
