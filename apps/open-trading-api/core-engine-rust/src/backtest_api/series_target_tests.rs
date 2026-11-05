@@ -1,0 +1,171 @@
+//! Graph auxiliary equities use the request market, canonical evidence and clock.
+use super::*;
+use crate::candle::Candle;
+use crate::graph_runtime::model::RuntimeSeriesRef;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+struct Fixture {
+    root: PathBuf,
+    _owner: Arc<crate::series_ledger_store::StoreHandle>,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("krus4-target-{}", crate::candle_wal::tx_id()));
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let f = Self { root, _owner: owner };
+        let calendar = crate::candle_expectations::tests::period_calendar("20260701", "20260703");
+        f.write("shared/market-calendar/market-ledger.json", &json!({"schema_version":2,
+            "generated_at":"2026-07-03T22:00:00Z", "entries":calendar.0.values().collect::<Vec<_>>()}).to_string());
+        f.write("shared/provider-bad-rows/state.json", &json!({"schema_version":2,"revision":1,
+            "approval_revision":0,"seed_migration":{"version":1,"seed_sha256":"0".repeat(64),"count":0},
+            "items":{},"events":[],"recheck_progress":null}).to_string());
+        f.write("shared/catalog/kr/symbols.json", r#"[{"code":"005930","market":"KOSPI","security_group":"01","etf_gubun":"0"}]"#);
+        f
+    }
+    fn root(&self) -> &str { self.root.to_str().unwrap() }
+    fn write(&self, path: &str, text: &str) {
+        let path = self.root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    fn bars(&self, market: &str, period: &str, symbol: &str, bars: &[Candle]) {
+        self.write(&format!("candle-store/{market}/{period}/{symbol}.csv"),
+            &bars.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>());
+    }
+    fn state(&self) -> Arc<EngineState> {
+        Arc::new(crate::series_fetch::tests::n7f_test_state(&self.root, "http://127.0.0.1:9"))
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) { std::fs::remove_dir_all(&self.root).unwrap(); }
+}
+fn day(date: &str) -> i64 {
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap()
+        .and_hms_opt(0,0,0).unwrap().and_utc().timestamp()
+}
+fn bar(ts: i64, close: f64) -> Candle { Candle::new(ts, close, close, close, close, 1000.) }
+fn document(target: &str) -> parser::KisStrategy {
+    parser::parse_yaml_str(&serde_yaml::to_string(&json!({
+        "version":"1.1", "metadata":{"name":"auxiliary equity"}, "strategy":{
+            "id":"auxiliary_equity", "builder_mode":"stage_builder",
+            "entry":{"logic":"AND","conditions":[{"indicator":"close","operator":"greater_than",
+                "value":100,"series_target":target,"series_timeframe":"1d","candle_reference":"last_closed"}]},
+            "exit":{"logic":"OR","conditions":[{"indicator":"close","operator":"less_than","value":0}]}
+        }
+    })).unwrap()).unwrap()
+}
+fn prepared(target: &str, market: &str, interval: &str) -> graph_runtime::model::RuntimeGraphPlan {
+    prepare_risk_strategy(&document(target), &BTreeMap::new(), interval, &Default::default(), market)
+        .unwrap().2.unwrap()
+}
+fn request(market: &str, symbol: &str, interval: &str) -> backtester::RunRequest {
+    backtester::RunRequest { market: market.into(), symbols: vec![symbol.into()],
+        start_date:"2026-07-01".into(), end_date:"2026-07-02".into(), interval:interval.into(),
+        venue:Some(if market == "us" { "us" } else { "krx" }.into()),
+        session:Some(if market == "us" { "regular" } else { "J" }.into()),
+        initial_capital:100000., ..Default::default() }
+}
+
+#[tokio::test]
+async fn krus4_target_actual_rust_jobs_use_auxiliary_equity_in_both_markets() {
+    for (market, store, symbol, target) in [("us","us","AAPL","QQQ"),("kr","krx","005930","000660")] {
+        let f = Fixture::new();
+        let primary = [bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)];
+        let auxiliary = [bar(day("2026-07-01"), 200.), bar(day("2026-07-02"), 200.)];
+        f.bars(store, "D", symbol, &primary);
+        f.bars(store, "D", target, &auxiliary);
+        // The other market contains a contradictory operand; it must never be read.
+        f.bars(if store == "us" { "krx" } else { "us" }, "D", target, &primary);
+        let state = f.state();
+        let req: BacktestRunRequest = serde_json::from_value(json!({
+            "yaml_content":serde_yaml::to_string(&document(target)).unwrap(),"symbols":[symbol],
+            "start_date":"2026-07-01","end_date":"2026-07-02","initial_capital":100000,
+            "market":market,"session":if market == "us" {"regular"} else {"J"},
+            "venue":store,"broker":"ls","interval":"1d","membership_mode":"warn"
+        })).unwrap();
+        let response = backtest_run(State(state.clone()), Json(req)).await.0;
+        assert_eq!(response["success"], true, "{response}");
+        let job = response["job_id"].as_str().unwrap();
+        assert!(job.starts_with("bt-"), "actual Rust job: {response}");
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let status = state.backtest_jobs.status(job).unwrap();
+                if matches!(status.state.as_str(), "completed" | "failed") { break status; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(status.state, "completed", "{status:?}");
+        let result = state.backtest_jobs.result(job).unwrap();
+        assert_eq!(result.assumptions.market, market);
+        assert_eq!(result.trades.iter().filter(|t| t.direction == "Buy").count(), 1,
+            "auxiliary close=200 buys; primary close=50 cannot: {:?}", result.trades);
+        println!("{market}: Rust job {job} completed, {symbol}+{target}, buys=1");
+    }
+}
+
+#[tokio::test]
+async fn krus4_target_rejects_missing_auxiliary_store_and_evidence() {
+    let f = Fixture::new();
+    let req = request("us", "AAPL", "1d");
+    f.bars("us", "D", "AAPL", &[bar(day("2026-07-01"), 50.)]);
+    // Even a same-named file in the other market cannot satisfy the request.
+    f.bars("krx", "D", "QQQ", &[bar(day("2026-07-01"), 200.)]);
+    let plan = prepared("QQQ", "us", "1d");
+    let state = f.state();
+    let missing = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap_err();
+    assert!(missing.starts_with("historical_data_unavailable:")
+        && missing.contains("backfill request rejected"), "{missing}");
+    let mut row = crate::candle_csv::Row::legacy(bar(day("2026-07-01"), 200.));
+    row.source = "ls".into(); row.price_basis = "provider_official".into();
+    row.proof_id = "a".repeat(64); row.seal();
+    f.write("candle-store/us/D/QQQ.csv", &row.encode());
+    let unproved = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap_err();
+    assert!(unproved.contains("row proof unavailable"), "{unproved}");
+    let proof = crate::candle_provenance::Proof { schema_version:2,
+        coordinate:"candle-store/us/D/QQQ.csv".into(), source:row.source.clone(),
+        price_basis:row.price_basis.clone(), provider_proofs:vec![],
+        row_content_hashes:vec![row.content_hash()], krx_finality:None };
+    let bytes = serde_json::to_string(&proof).unwrap();
+    row.proof_id = crate::candle_csv::sha(bytes.as_bytes()); row.seal();
+    f.write(&format!("candle-ingestion/row-proofs/{}.json", row.proof_id), &bytes);
+    f.write("candle-store/us/D/QQQ.csv", &row.encode());
+    assert!(execute_backtest(&state, &req, None, None, Some(plan.clone())).await.is_ok());
+    std::fs::remove_file(f.root.join("shared/market-calendar/market-ledger.json")).unwrap();
+    let authority = execute_backtest(&state, &req, None, None, Some(plan)).await.unwrap_err();
+    assert!(authority.contains("historical_authority_unavailable"), "{authority}");
+    println!("missing operand={missing}; missing row proof={unproved}; missing authority={authority}");
+}
+
+#[test]
+fn krus4_target_market_grammar_and_closed_bar_clock_are_shared() {
+    for (market, target) in [("us","QQQ"),("us","BRK.B"),("us","BRK-B"),("us","qqq"),("kr","000660")] {
+        assert!(prepare_strategy(&document(target), &BTreeMap::new(), "15m", market).is_ok(), "{market}/{target}");
+    }
+    for (market, target) in [("us","005930"),("kr","QQQ"),("us","../QQQ"),("us","QQQ/ABC"),
+        ("us","QQQ..A"),("us","QQQ-"),("us","QQQ_A")] {
+        assert!(prepare_strategy(&document(target), &BTreeMap::new(), "15m", market).unwrap_err()
+            .starts_with("SERIES_TARGET_UNSUPPORTED:"), "{market}/{target}");
+    }
+    for (market, store, symbol, target) in [("us","us","AAPL","QQQ"),("kr","krx","005930","000660")] {
+        let f = Fixture::new();
+        let req = request(market, symbol, "15m");
+        let base_ts = if market == "us" {
+            crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260701", "154500")
+        } else { day("2026-07-01") + 6*3600 };
+        f.bars(store, "15m", symbol, &[bar(base_ts,50.)]);
+        f.bars(store, "D", target, &[bar(day("2026-07-01"),200.)]);
+        let data = backtester::build_graph_series(&f.state().historical_candles, f.root(), &req,
+            &prepared(target, market, "15m"), &HashMap::new()).unwrap();
+        let aux = &data.context_by_symbol[symbol].series[&RuntimeSeriesRef::new(target,"1d")];
+        let expected = if market == "us" {
+            crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20260701", "160000")
+        } else { day("2026-07-01") + 16*3600 };
+        assert_eq!(aux[0].ts, expected);
+        assert!(aux[0].ts > data.base_by_symbol[symbol][0].ts, "same day's close stays invisible");
+        let cross = if market == "us" { "000660" } else { "QQQ" };
+        let cross_plan = prepared(cross, if market == "us" { "kr" } else { "us" }, "15m");
+        assert!(backtester::build_graph_series(&f.state().historical_candles, f.root(), &req,
+            &cross_plan, &HashMap::new()).err().unwrap().starts_with("SERIES_TARGET_UNSUPPORTED:"));
+    }
+}

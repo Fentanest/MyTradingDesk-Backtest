@@ -124,6 +124,7 @@ pub fn required_benchmark_through_ts(
     request: &RuntimeBenchmarkRequest,
     index_series: &HashMap<RuntimeSeriesRef, Vec<Candle>>,
 ) -> Result<Option<i64>, String> {
+    super::validate_series_targets(plan, &req.interval, req.market_label())?;
     let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, req)?;
     let market = crate::series_fetch::benchmark_market_for_symbol(data_root, symbol)?;
     let is_us = market == RuntimeBenchmarkMarket::Us;
@@ -138,7 +139,7 @@ pub fn required_benchmark_through_ts(
         .get(&request.node_id)
         .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
         .unwrap_or_else(|| RuntimeSeriesRef::new("self", &base_tf));
-    let other_equity = source_ref.target.len() == 6 && source_ref.target.bytes().all(|b| b.is_ascii_digit());
+    let other_equity = super::is_equity_series_target(&source_ref.target, req.market_label());
     let source_symbol = if other_equity { source_ref.target.as_str() } else { symbol };
     let source = if source_ref.target == "self" || other_equity {
         proven.equity(data_root, source_symbol, &source_ref.timeframe, None, None)?
@@ -234,6 +235,7 @@ pub fn build_graph_series(
     plan: &RuntimeGraphPlan,
     index_series: &HashMap<RuntimeSeriesRef, Vec<Candle>>,
 ) -> Result<GraphSeriesData, String> {
+    super::validate_series_targets(plan, &req.interval, req.market_label())?;
     let proven = super::data_loader::ProvenHistoricalLoader::capture(data_root, req)?;
     let base_tf = normalize_series_timeframe(&req.interval, "1d");
     let venue = req.venue_label();
@@ -293,7 +295,7 @@ pub fn build_graph_series(
             if series_ref.target == "self" && series_ref.timeframe == base_tf {
                 continue; // the base series itself
             }
-            let other_equity = series_ref.target.len() == 6 && series_ref.target.bytes().all(|b| b.is_ascii_digit());
+            let other_equity = super::is_equity_series_target(&series_ref.target, req.market_label());
             let raw = if series_ref.target == "self" || other_equity {
                 let symbol = if other_equity { &series_ref.target } else { symbol };
                 up_to(
@@ -445,7 +447,8 @@ fn align_domestic_periods(base_tf: &str, base: &mut [Candle], context: &mut Runt
                 .series
                 .iter()
                 .filter(|(r, _)| {
-                    r.target == "self" || crate::domestic_index_code_for_target(&r.target).is_some()
+                    r.target == "self" || super::is_equity_series_target(&r.target, "kr")
+                        || crate::domestic_index_code_for_target(&r.target).is_some()
                 })
                 .map(|(r, c)| (r.timeframe.as_str(), c.as_slice())),
         )
@@ -469,7 +472,8 @@ fn align_domestic_periods(base_tf: &str, base: &mut [Candle], context: &mut Runt
                 .series
                 .iter_mut()
                 .filter(|(r, _)| {
-                    r.target == "self" || crate::domestic_index_code_for_target(&r.target).is_some()
+                    r.target == "self" || super::is_equity_series_target(&r.target, "kr")
+                        || crate::domestic_index_code_for_target(&r.target).is_some()
                 })
                 .map(|(r, c)| (r.timeframe.as_str(), c.as_mut_slice())),
         )

@@ -5,7 +5,7 @@ use crate::parser;
 
 fn assert_preflight_rejected(yaml: &str, overrides: BTreeMap<String, Value>, native: &str) {
     let doc = parser::parse_yaml_str(yaml).unwrap();
-    let error = crate::backtest_api::prepare_strategy(&doc, &overrides, "1d").unwrap_err();
+    let error = crate::backtest_api::prepare_strategy(&doc, &overrides, "1d", "kr").unwrap_err();
     assert!(error.starts_with("INDICATOR_PARAMETER_INVALID: strategy.indicators[0].params"), "{error}");
     assert!(error.contains("Parameter"), "{error}");
     assert_eq!(crate::strategy::conditions_from_strategy_staged_with_params(&doc, &overrides).unwrap_err(), error);
@@ -25,7 +25,7 @@ fn assert_preflight_rejected(yaml: &str, overrides: BTreeMap<String, Value>, nat
     graph_doc.strategy.indicators = None;
     graph_doc.strategy.entry = None;
     graph_doc.strategy.graph = Some(serde_json::from_value(graph).unwrap());
-    assert_eq!(crate::backtest_api::prepare_strategy(&graph_doc, &overrides, "1d").unwrap_err(), graph_error);
+    assert_eq!(crate::backtest_api::prepare_strategy(&graph_doc, &overrides, "1d", "kr").unwrap_err(), graph_error);
 
 }
 

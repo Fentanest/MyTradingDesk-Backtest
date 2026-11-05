@@ -28,7 +28,7 @@ fn u8_f12_risk_replay_and_refusals() {
         }
         let doc = parsed.unwrap();
         let job = serde_json::from_value(case.get("job").cloned().unwrap_or(json!({}))).unwrap();
-        let prepared = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &job);
+        let prepared = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &job, "kr");
         if let Some(error) = case["error"].as_str() {
             assert!(prepared.unwrap_err().starts_with(error), "{}", case["id"]);
             traces.push(json!({"id":case["id"], "error":error}));
@@ -179,7 +179,7 @@ fn u8_f1_wts_policy_boundary() {
 }"#;
     let doc=crate::parser::parse_yaml_str(raw).unwrap();
     let job=serde_json::from_value(json!({"auto_sell":false})).unwrap();
-    let (_,_,plan)=crate::backtest_api::prepare_risk_strategy(&doc,&BTreeMap::new(),"1m",&job).unwrap();
+    let (_,_,plan)=crate::backtest_api::prepare_risk_strategy(&doc,&BTreeMap::new(),"1m",&job, "kr").unwrap();
     let start=1782864000;
     let candles=vec![crate::candle::Candle::new(start,100.,100.,100.,100.,1000.),crate::candle::Candle::new(start+60,90.,90.,90.,90.,1000.)];
     let req=crate::backtester::RunRequest{krx_instruments: crate::backtester::krx_tick::fixture_instruments(),strategy_id:"review".into(),symbols:vec!["fixture".into()],interval:"1m".into(),market:"kr".into(),session:Some("J".into()),venue:Some("krx".into()),start_date:"2026-07-01".into(),end_date:"2026-07-01".into(),initial_capital:1000.,..Default::default()};
@@ -246,7 +246,7 @@ fn u8_f2_force_gap_uses_completed_close() {
 }"#;
     let doc = parser::parse_yaml_str(raw).unwrap();
     let job = serde_json::from_value(json!({"auto_sell": false, "force_exit_at_hhmm": "09:01", "allow_overnight": false})).unwrap();
-    let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &job).unwrap();
+    let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &job, "kr").unwrap();
     let start = 1782864000;
     let candles = vec![
         Candle::new(start, 100., 100., 100., 100., 1000.),

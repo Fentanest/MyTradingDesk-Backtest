@@ -15,7 +15,7 @@ fn u3_f08_stage_trace_and_replay_acceptance() {
     for name in ["F08-legacy-stage.kis.yaml", "F08-builder-stage.kis.yaml"] {
         let document = parser::parse_yaml_str(&fixture(name)).unwrap();
         let plan = build_plan_from_strategy(&document, &BTreeMap::new()).unwrap().unwrap();
-        assert!(historical_replay_unsupported_reason(Some(&plan), "1d").is_none());
+        assert!(historical_replay_unsupported_reason(Some(&plan), "1d", "kr").is_none());
         assert_eq!(plan.entrypoints.len(), 1);
         assert_eq!(plan.entrypoints[0].trigger, "bar_close");
         risks.push(format!("{:?}", plan.risk));
@@ -48,7 +48,7 @@ fn u3_f08_stage_trace_and_replay_acceptance() {
         for (key,value) in case["strategy"].as_object().unwrap() { doc["strategy"][key] = value.clone(); }
         let document = parser::parse_yaml_str(&serde_yaml::to_string(&doc).unwrap()).unwrap();
         let plan = build_plan_from_strategy(&document, &BTreeMap::new()).unwrap().unwrap();
-        let reason = historical_replay_unsupported_reason(Some(&plan), "1d");
+        let reason = historical_replay_unsupported_reason(Some(&plan), "1d", "kr");
         assert_eq!(reason.is_none(), accepts, "{}: {:?}", case["id"], reason);
     }
 }

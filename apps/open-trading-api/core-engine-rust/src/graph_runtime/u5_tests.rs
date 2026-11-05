@@ -170,7 +170,7 @@ fn u5_fund_rejected_even_with_caller_claimed_snapshots() {
     doc["strategy"]["entry"]["conditions"][0]["indicator"] = json!("fund.roe");
     let plan = plan(&doc);
     let reason =
-        crate::backtest_api::historical_replay_unsupported_reason(Some(&plan), "1m").unwrap();
+        crate::backtest_api::historical_replay_unsupported_reason(Some(&plan), "1m", "kr").unwrap();
     assert!(reason.starts_with(spec["fund"]["expected_error"].as_str().unwrap()));
     let rows = spec["fund"]["snapshots"]
         .as_array()
@@ -209,7 +209,7 @@ fn u5_u33_rust_preflight_rejects_unreproducible_inputs() {
         doc["strategy"]["entry"]["conditions"][0][key] = json!(value);
         let document = parser::parse_yaml_str(&serde_yaml::to_string(&doc).unwrap()).unwrap();
         assert!(
-            crate::backtest_api::prepare_strategy(&document, &BTreeMap::new(), "1m")
+            crate::backtest_api::prepare_strategy(&document, &BTreeMap::new(), "1m", "kr")
                 .unwrap_err()
                 .starts_with(code)
         );
@@ -226,7 +226,7 @@ fn u5_u33_rust_preflight_rejects_unreproducible_inputs() {
             node.data.insert(key.into(), json!(value));
         }
         assert!(
-            crate::backtest_api::historical_replay_unsupported_reason(Some(&plan), "1m")
+            crate::backtest_api::historical_replay_unsupported_reason(Some(&plan), "1m", "kr")
                 .unwrap()
                 .starts_with(code)
         );
@@ -246,7 +246,7 @@ fn u5_u33_rust_preflight_rejects_unreproducible_inputs() {
         let mut plan = plan(&spec["strategy"]);
         plan.entrypoints[0].trigger = trigger.into();
         assert!(
-            crate::backtest_api::historical_replay_unsupported_reason(Some(&plan), "1m")
+            crate::backtest_api::historical_replay_unsupported_reason(Some(&plan), "1m", "kr")
                 .unwrap()
                 .starts_with("HISTORICAL_EVENT_UNSUPPORTED")
         );

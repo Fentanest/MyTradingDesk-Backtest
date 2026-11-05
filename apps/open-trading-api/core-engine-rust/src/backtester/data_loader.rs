@@ -263,6 +263,15 @@ impl ProvenHistoricalLoader {
     fn load_historical_series(
         &self, data_root: &str, spec: HistoricalSeriesSpec<'_>,
     ) -> Result<Vec<Candle>, String> {
+        // Graph aliases are lowercase; US physical ticker coordinates are uppercase.
+        // Bind the proof key and raw adapter to the same canonical symbol.
+        let us_symbol = spec.symbol.to_ascii_uppercase();
+        let spec = HistoricalSeriesSpec {
+            symbol: if spec.asset == crate::historical_reader::AssetClass::EquityUs {
+                &us_symbol
+            } else { spec.symbol },
+            ..spec
+        };
         let inputs = equity_store_inputs(spec.market)?;
         let period = crate::store_timeframe::backing_period(
             spec.timeframe, inputs.grid_exact,
@@ -279,16 +288,26 @@ impl ProvenHistoricalLoader {
         };
         let view = format!("{view_prefix}:{}:{:?}:{:?}", spec.timeframe, spec.from_ts, spec.to_ts);
         let (raw, generation) = self.load(data_root, key.clone(), view, || {
-            if let Some(minutes) = crate::candle_store::minute_ncnt(spec.timeframe).filter(|m| *m > 1 && period == "1m") {
+            let candles = if let Some(minutes) = crate::candle_store::minute_ncnt(spec.timeframe).filter(|m| *m > 1 && period == "1m") {
                 // Read the very same canonical key proved by load(), never a
                 // second timeframe chosen independently by the raw adapter.
                 let path = key.store_path(data_root).map_err(|e| e.to_string())?;
                 let mut base: Vec<_> = crate::candle_csv::read(&path).map_err(|e| e.to_string())?
                     .into_iter().map(|row| row.candle).collect();
                 base.retain(|c| spec.from_ts.is_none_or(|ts| c.ts >= ts) && spec.to_ts.is_none_or(|ts| c.ts <= ts));
-                return self.aggregate_proven_minutes(&base, minutes, &spec);
-            }
-            (inputs.read_period)(self, data_root, &key, &spec)
+                self.aggregate_proven_minutes(&base, minutes, &spec)?
+            } else {
+                (inputs.read_period)(self, data_root, &key, &spec)?
+            };
+            // Both markets use the existing row-proof verifier. A referenced
+            // proof must exist and bind this exact coordinate/content; legacy
+            // compatibility and the KRX finality gate above remain unchanged.
+            let path = key.store_path(data_root).map_err(|e| e.to_string())?;
+            let coordinate = crate::candle_wal::coordinate(data_root, &path).map_err(|e| e.to_string())?;
+            let rows = crate::candle_csv::read(&path).map_err(|e| e.to_string())?;
+            crate::candle_provenance::verify(data_root, &coordinate, &rows)
+                .map_err(|e| format!("historical_data_unavailable: row proof unavailable: {e}"))?;
+            Ok(candles)
         })?;
         if let Some(context) = &self.request.provider_gap_context {
             context.observe(data_root, &self.request, spec.symbol, &period, &generation)

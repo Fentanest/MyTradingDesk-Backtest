@@ -32,6 +32,37 @@ pub use report::{
 };
 pub use series_loader::{build_graph_series, required_benchmark_through_ts, domestic_auxiliary_timestamps};
 
+/// Same symbol grammar as LEAN's is_equity_series_target; reserved graph aliases
+/// keep their self/index interpretation before equity storage is selected.
+pub(crate) fn is_equity_series_target(target: &str, market: &str) -> bool {
+    if target == "self" || crate::series_fetch::index_target_spec(target).is_some() {
+        return false;
+    }
+    match market {
+        "kr" | "krx" => target.len() == 6 && target.bytes().all(|b| b.is_ascii_digit()),
+        "us" => target.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && target.split(['.', '-']).all(|part| !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric())),
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_series_targets(
+    plan: &crate::graph_runtime::model::RuntimeGraphPlan,
+    base_timeframe: &str,
+    market: &str,
+) -> Result<(), String> {
+    for series in crate::graph_runtime::model::collect_indicator_series_refs(plan, base_timeframe) {
+        if series.target != "self"
+            && crate::series_fetch::index_target_spec(&series.target).is_none()
+            && !is_equity_series_target(&series.target, market)
+        {
+            return Err(format!("SERIES_TARGET_UNSUPPORTED: series_target={}", series.target));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RunRequest {
     pub provider_gap_context: Option<std::sync::Arc<provider_gaps::GapContext>>,

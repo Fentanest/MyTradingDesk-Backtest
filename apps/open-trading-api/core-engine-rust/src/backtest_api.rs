@@ -170,13 +170,11 @@ fn expand_parameter_grid(
 pub(crate) fn historical_replay_unsupported_reason(
     plan: Option<&graph_runtime::model::RuntimeGraphPlan>,
     base_timeframe: &str,
+    market: &str,
 ) -> Option<String> {
     if let Some(plan) = plan {
-        for series in graph_runtime::model::collect_indicator_series_refs(plan, base_timeframe) {
-            if !(matches!(series.target.as_str(), "self" | "kospi" | "kosdaq" | "kospi200" | "spx" | "comp" | "dji")
-                || series.target.len() == 6 && series.target.bytes().all(|b| b.is_ascii_digit())) {
-                return Some(format!("SERIES_TARGET_UNSUPPORTED: series_target={}", series.target));
-            }
+        if let Err(error) = backtester::validate_series_targets(plan, base_timeframe, market) {
+            return Some(error);
         }
         if let Err(error) = graph_runtime::model::validate_daily_moving_average_periods(plan, base_timeframe) {
             return Some(error);
@@ -483,7 +481,7 @@ pub(crate) async fn backtest_run(
             Ok(doc) => doc,
             Err(err) => return strategy_read_rejection(&err.to_string()),
         };
-        let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy) {
+        let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &req.param_overrides, &req.interval, &req.risk_policy, &market.to_ascii_lowercase()) {
             Ok(prepared) => prepared,
             Err(message) => return preflight_rejection(&message),
         };
@@ -548,7 +546,7 @@ pub(crate) async fn backtest_run(
         }
         let mut prepared = Vec::with_capacity(candidate_params.len());
         for params in candidate_params {
-            let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy) {
+            let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase()) {
                 Ok(prepared) => prepared,
                 Err(message) => return preflight_rejection(&message),
             };
@@ -595,7 +593,7 @@ pub(crate) async fn backtest_run(
         );
     }
     let params = candidate_params.into_iter().next().unwrap_or_default();
-    let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy) {
+    let (buy, sell, graph_plan) = match prepare_risk_strategy(&strategy_doc, &params, &req.interval, &req.risk_policy, &market.to_ascii_lowercase()) {
         Ok(prepared) => prepared,
         Err(message) => return preflight_rejection(&message),
     };
@@ -670,10 +668,10 @@ fn resolve_request_costs(
 
 // Shared preflight for raw YAML, saved documents and each grid candidate.
 type PreparedStrategy = (Option<dsl::Condition>, Option<dsl::Condition>, Option<graph_runtime::model::RuntimeGraphPlan>);
-pub(crate) fn prepare_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str) -> Result<PreparedStrategy, String> {
+pub(crate) fn prepare_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str, market: &str) -> Result<PreparedStrategy, String> {
     backtester::validate_historical_document(doc, overrides)?;
     let plan = graph_runtime::model::build_plan_from_strategy(doc, overrides)?;
-    if let Some(error) = historical_replay_unsupported_reason(plan.as_ref(), interval) { return Err(error); }
+    if let Some(error) = historical_replay_unsupported_reason(plan.as_ref(), interval, market) { return Err(error); }
     let (buy, sell) = if plan.is_some() { (None, None) } else {
         strategy::ensure_strategy_runtime_supported(doc)?;
         strategy::conditions_from_strategy_with_params(doc, overrides)?
@@ -1053,7 +1051,7 @@ async fn execute_backtest(
     graph_plan: Option<graph_runtime::model::RuntimeGraphPlan>,
 ) -> Result<backtester::BacktestResult, String> {
     if let Some(message) =
-        historical_replay_unsupported_reason(graph_plan.as_ref(), &request.interval)
+        historical_replay_unsupported_reason(graph_plan.as_ref(), &request.interval, request.market_label())
     {
         return Err(message);
     }
@@ -1108,7 +1106,7 @@ async fn execute_backtest(
             ));
         }
         let base_tf = graph_runtime::model::normalize_series_timeframe(&request.interval, "1d");
-        // Load each non-`self` (index) series once, keyed by its (target, timeframe) ref.
+        // Preload index operands once; equity operands use the same proved market loader as self.
         let mut index_map: std::collections::HashMap<
             graph_runtime::model::RuntimeSeriesRef,
             Vec<crate::candle::Candle>,
@@ -1123,7 +1121,7 @@ async fn execute_backtest(
                     state, spec, &series_ref.target, &series_ref.timeframe, request,
                 ).await?;
                 index_map.insert(series_ref, candles);
-            } else if !(series_ref.target.len() == 6 && series_ref.target.bytes().all(|b| b.is_ascii_digit())) {
+            } else if !backtester::is_equity_series_target(&series_ref.target, request.market_label()) {
                 return Err(format!("SERIES_TARGET_UNSUPPORTED: series_target={}", series_ref.target));
             }
         }
@@ -1531,7 +1529,7 @@ mod tests {
             let candidate = expand_parameter_grid(&overrides, &grid, 10).unwrap().remove(0);
             for (mode, source, values) in [("raw", yaml.clone(), overrides.clone()), ("saved", std::fs::read_to_string(&path).unwrap(), overrides.clone()), ("grid", yaml.clone(), candidate)] {
                 let doc = crate::parser::parse_yaml_str(&source).unwrap();
-                let (_, _, plan) = super::prepare_strategy(&doc, &values, "1d").unwrap();
+                let (_, _, plan) = super::prepare_strategy(&doc, &values, "1d", "kr").unwrap();
                 let plan = plan.unwrap();
                 for (key, expected) in &overrides { assert_eq!(&plan.params[key], expected, "{mode} {key}"); }
                 let indicator = plan.nodes.values().find(|n| n.kind == "indicator").unwrap();
@@ -1545,15 +1543,15 @@ mod tests {
                 }
                 let mut invalid = doc.clone();
                 invalid.strategy.indicators.as_mut().unwrap()[0].params.insert("period".into(), serde_yaml::Value::String("$missing".into()));
-                assert!(super::prepare_strategy(&invalid, &values, "1d").unwrap_err().starts_with("PARAM_UNDEFINED"));
+                assert!(super::prepare_strategy(&invalid, &values, "1d", "kr").unwrap_err().starts_with("PARAM_UNDEFINED"));
                 let mut wrong = values.clone(); wrong.insert("p".into(), json!("241"));
-                assert!(super::prepare_strategy(&doc, &wrong, "1d").unwrap_err().starts_with("PARAM_TYPE_MISMATCH"));
+                assert!(super::prepare_strategy(&doc, &wrong, "1d", "kr").unwrap_err().starts_with("PARAM_TYPE_MISMATCH"));
                 if name.starts_with("F06") {
                     let mut high = values.clone(); high.insert("p".into(), json!(241));
-                    assert!(super::prepare_strategy(&doc, &high, "1d").unwrap_err().starts_with("DAILY_MA_PERIOD_EXCEEDED"));
-                    for interval in ["15m", "1w", "1mo"] { assert!(super::prepare_strategy(&doc, &high, interval).is_ok()); }
+                    assert!(super::prepare_strategy(&doc, &high, "1d", "kr").unwrap_err().starts_with("DAILY_MA_PERIOD_EXCEEDED"));
+                    for interval in ["15m", "1w", "1mo"] { assert!(super::prepare_strategy(&doc, &high, interval, "kr").is_ok()); }
                     high.insert("tf".into(), json!("1d"));
-                    assert!(super::prepare_strategy(&doc, &high, "15m").unwrap_err().starts_with("DAILY_MA_PERIOD_EXCEEDED"));
+                    assert!(super::prepare_strategy(&doc, &high, "15m", "kr").unwrap_err().starts_with("DAILY_MA_PERIOD_EXCEEDED"));
                 }
             }
         }
@@ -1582,19 +1580,19 @@ mod tests {
     #[test]
     fn backtest_route_rejects_live_only_entry_trigger() {
         let quote = plan_with_triggers(&["quote_tick"]);
-        let reason = historical_replay_unsupported_reason(Some(&quote), "1m")
+        let reason = historical_replay_unsupported_reason(Some(&quote), "1m", "kr")
             .expect("quote_tick must be rejected by the route guard");
         assert!(reason.starts_with("HISTORICAL_EVENT_UNSUPPORTED:"));
 
         let mixed = plan_with_triggers(&["bar_close", "order_fill"]);
-        let reason = historical_replay_unsupported_reason(Some(&mixed), "1d")
+        let reason = historical_replay_unsupported_reason(Some(&mixed), "1d", "kr")
             .expect("a mixed graph remains live-only when any entrypoint is live-only");
         assert!(reason.starts_with("HISTORICAL_EVENT_UNSUPPORTED:"));
 
         for trigger in ["bar_close", "session_open", "session_close"] {
             let historical = plan_with_triggers(&[trigger]);
             assert_eq!(
-                historical_replay_unsupported_reason(Some(&historical), "1d"),
+                historical_replay_unsupported_reason(Some(&historical), "1d", "kr"),
                 None,
                 "{trigger} is reproducible from historical candles"
             );
@@ -1641,10 +1639,10 @@ fn reviewer_bound_indicator_alias() {
     let doc = crate::parser::parse_yaml_str(&source).unwrap();
     let overrides = BTreeMap::from([("kind".into(), json!("max."))]);
     let (resolved, effective) = crate::param_resolution::resolve(&doc, &overrides).unwrap();
-    let bound = prepare_strategy(&doc, &overrides, "15m");
+    let bound = prepare_strategy(&doc, &overrides, "15m", "kr");
     let literal_doc =
         crate::parser::parse_yaml_str(&source.replace("id: $kind", "id: max.")).unwrap();
-    let literal = prepare_strategy(&literal_doc, &BTreeMap::new(), "15m");
+    let literal = prepare_strategy(&literal_doc, &BTreeMap::new(), "15m", "kr");
     println!(
         "bound effective kind={} resolved id={} preflight={:?}",
         effective["kind"],
@@ -1664,12 +1662,12 @@ fn reviewer_bound_indicator_alias() {
 }
 
 // U8 wrapper keeps the U5 historical preflight unchanged.
-pub(crate) fn prepare_risk_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str, job: &graph_runtime::risk_policy::JobRiskPolicy) -> Result<PreparedStrategy, String> {
+pub(crate) fn prepare_risk_strategy(doc: &parser::KisStrategy, overrides: &BTreeMap<String, Value>, interval: &str, job: &graph_runtime::risk_policy::JobRiskPolicy, market: &str) -> Result<PreparedStrategy, String> {
     let effective_doc = job.apply(doc)?;
     let policy = graph_runtime::risk_policy::EffectiveRiskPolicy::resolve(doc, job);
     let intraday = backtester::CandleInterval::parse(interval).map_err(|e| e.to_string())?.is_intraday();
     policy.validate(intraday)?;
-    let (buy, sell, mut plan) = prepare_strategy(&effective_doc, overrides, interval)?;
+    let (buy, sell, mut plan) = prepare_strategy(&effective_doc, overrides, interval, market)?;
     if let Some(plan) = &mut plan { plan.risk.policy = policy; }
     Ok((buy, sell, plan))
 }
@@ -1799,3 +1797,7 @@ mod response_tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "backtest_api/series_target_tests.rs"]
+mod series_target_tests;

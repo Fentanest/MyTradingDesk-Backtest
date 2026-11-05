@@ -82,7 +82,7 @@ fn spl_harness_a_f15_f18() {
             if name.starts_with("F18") {
                 let wanted = &wanted["expected"]["rust_replay"];
                 let got = parsed.map_err(|e| e.to_string()).and_then(|doc| {
-                    prepare_risk_strategy(&doc, &BTreeMap::new(), "5m", &Default::default())
+                    prepare_risk_strategy(&doc, &BTreeMap::new(), "5m", &Default::default(), "kr")
                         .map(|_| ())
                 });
                 if wanted["result"] == "accepted" {
@@ -108,7 +108,7 @@ fn spl_harness_a_f15_f18() {
             let exec = &case["execution"];
             let interval = exec["timeframe"].as_str().unwrap();
             let (_, _, plan) =
-                prepare_risk_strategy(&doc, &BTreeMap::new(), interval, &Default::default())
+                prepare_risk_strategy(&doc, &BTreeMap::new(), interval, &Default::default(), "kr")
                     .unwrap();
             let plan = plan.expect(id);
             let mut req = RunRequest {
@@ -280,7 +280,7 @@ risk:
   trailing_stop: {enabled: true, percent: 90}
 "#).unwrap();
     let (_, _, plan) =
-        prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default()).unwrap();
+        prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
     let req = RunRequest {
             krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
         market: "us".into(),
@@ -387,7 +387,7 @@ risk: {stop_loss: {enabled: true, percent: 5}}
     )
     .unwrap();
     let (_, _, plan) =
-        prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default()).unwrap();
+        prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
     let plan = plan.unwrap();
     assert!(!plan.nodes.values().any(|node| node.kind == "risk"));
     let req = RunRequest {
@@ -443,7 +443,7 @@ risk: {{stop_loss: {{enabled: true, percent: 5}}}}
         );
         let doc = parser::parse_yaml_str(&yaml).unwrap();
         let (_, _, plan) =
-            prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default()).unwrap();
+            prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
         let bar = Candle::new(1551661260, 110.0, 110.0, 110.0, 110.0, 1000.0);
         let signal =
             crate::graph_runtime::interpreter::evaluate_graph_plan(&plan.unwrap(), &row, &[bar])
@@ -492,7 +492,7 @@ fn spl_f1_b3_unverified_calendar_settlements() {
     );
     let doc = parser::parse_yaml_str("metadata: {name: calendar probe}\nstrategy: {id: calendar-probe, entry: {conditions: [{indicator: volume, operator: equal, value: 7}]}}\nrisk: {trailing_stop: {enabled: true, percent: 5}}").unwrap();
     let (_, _, plan) =
-        prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default()).unwrap();
+        prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
     // This directory is synthetic and empty; no operational data is read.
     let empty = std::env::temp_dir().join(format!("spl-f1-calendar-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
@@ -559,7 +559,7 @@ fn spl_f1_s0_f4_full_exit_priority() {
     ] {
         let yaml = format!("metadata: {{name: priority}}\nstrategy: {{id: priority, position_sizing: {{basis: fixed_qty, value: 10}}, entry: {{conditions: [{{indicator: volume, operator: equal, value: 7}}]}}}}\nrisk:\n  break_even: {{enabled: true, percent: 5}}\n  regime_guard: {{enabled: true, bull_floor: 0, regime_lookback: 1, rsi_period: 1, trend_period: 1, bull_sell_fraction: 0.2}}\n{extra_risk}");
         let doc = parser::parse_yaml_str(&yaml).unwrap();
-        let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default()).unwrap();
+        let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
         let (_, stats) = super::portfolio::run_single_symbol("S", 1000.0, &candles, None, None, plan.as_ref(), None, &req, CandleInterval::Minute(1));
         assert_eq!(stats.trades.len(), 2, "{reason}");
         assert_eq!(stats.trades[1].reason, reason);
@@ -588,7 +588,7 @@ fn spl_s7b_f04_reference_replay() {
     }
     let doc = parser::parse_yaml_str(&serde_yaml::to_string(&raw).unwrap()).unwrap();
     let (_, _, plan) =
-        prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default()).unwrap();
+        prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
     let legacy = crate::strategy::conditions_from_strategy(&doc).unwrap().0.unwrap();
     let start = 1_782_864_000;
     let candles: Vec<Candle> = (0..120)
@@ -683,7 +683,7 @@ fn spl_s6_first_error_cross_route() {
         let got = parser::parse_yaml_str(&serde_yaml::to_string(&doc).unwrap())
             .map_err(|e| e.to_string())
             .and_then(|doc| {
-                prepare_risk_strategy(&doc, &BTreeMap::new(), "5m", &Default::default())
+                prepare_risk_strategy(&doc, &BTreeMap::new(), "5m", &Default::default(), "kr")
                     .map(|_| ())
             });
         let got = match got {
@@ -738,7 +738,7 @@ fn spl_s6_lean_candidate_variants_rust_side() {
     let doc = parser::parse_yaml_str(&serde_yaml::to_string(&case["document"]).unwrap()).unwrap();
     let run = |auto_sell: bool, slippage: f64, closes: &[f64]| {
         let job = serde_json::from_value(json!({ "auto_sell": auto_sell })).unwrap();
-        let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "5m", &job).unwrap();
+        let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "5m", &job, "kr").unwrap();
         let plan = plan.unwrap();
         let mut req = RunRequest {
             krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
@@ -805,7 +805,7 @@ fn spl_s6_rust_replay_driver() {
         let job = serde_json::from_value(case["job"].clone()).unwrap();
         let prepared = parser::parse_yaml_str(&serde_yaml::to_string(&case["document"]).unwrap())
             .map_err(|e| e.to_string())
-            .and_then(|doc| prepare_risk_strategy(&doc, &overrides, interval, &job));
+            .and_then(|doc| prepare_risk_strategy(&doc, &overrides, interval, &job, "kr"));
         let plan = match prepared {
             Ok((_, _, Some(plan))) => plan,
             Ok(_) => {
@@ -966,7 +966,7 @@ risk:
   entry_window: {enabled: true, allow_entry_after_hhmm: '15:20', allow_overnight: false}
   time_stop: {enabled: true, force_exit_at_hhmm: '15:30'}
 "#).unwrap();
-    let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default()).unwrap();
+    let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
     req.bar_settlements = super::data_loader::calendar_bar_settlements(&calendar,
         chrono::DateTime::from_timestamp(start + 86400, 0).unwrap(), &req, &candles).unwrap();
     assert_eq!(req.bar_settlements.len(), 381);

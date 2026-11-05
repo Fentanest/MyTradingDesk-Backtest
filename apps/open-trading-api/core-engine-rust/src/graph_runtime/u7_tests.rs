@@ -101,7 +101,7 @@ fn u7_preset_422_prepare_inventory() {
         let source = std::fs::read_to_string(root.join(path)).unwrap();
         let result = parser::parse_yaml_str(&source).map_err(|error| error.to_string()).and_then(|doc| {
             let interval = doc.watch_bot.as_ref().and_then(|w| w.signal_timeframe.as_deref()).unwrap_or("1d");
-            crate::backtest_api::prepare_strategy(&doc, &BTreeMap::new(), interval).map(|_| ())
+            crate::backtest_api::prepare_strategy(&doc, &BTreeMap::new(), interval, "kr").map(|_| ())
         });
         if let Err(error) = result { failures.push(json!({"path": path, "error": error})); }
     }
@@ -111,7 +111,7 @@ fn u7_preset_422_prepare_inventory() {
         let doc = parser::parse_yaml_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         let live = build_plan_from_strategy(&doc, &BTreeMap::new()).unwrap().unwrap();
         assert!(!live.nodes.is_empty());
-        crate::backtest_api::prepare_strategy(&doc, &BTreeMap::new(), "1d").unwrap();
+        crate::backtest_api::prepare_strategy(&doc, &BTreeMap::new(), "1d", "kr").unwrap();
         println!("U7_BUILDER_PREPARE=accepted (WTS and replay)");
     }
 }
