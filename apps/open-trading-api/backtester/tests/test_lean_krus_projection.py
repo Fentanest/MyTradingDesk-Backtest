@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 from lean_backend.equity_data import minute_labels, project_minutes
-from lean_backend.historical_store import CandleStoreFinalityError, CandleStoreRangeError, HistoricalCandleStore
+from lean_backend.historical_store import CandleStoreError, CandleStoreFinalityError, CandleStoreRangeError, HistoricalCandleStore
 from lean_backend.service import LeanBacktestError, validate_lean_market_context
 from lean_service_service_builder_support import build_test_service
 from lean_service_us_request_support import build_us_daily_request
@@ -161,13 +161,74 @@ async def test_common_daily_error_cause_and_finality_are_preserved(tmp_path,mark
         assert ('수집 대상으로 등록' if isinstance(error,CandleStoreRangeError) else 'KRX_FINALITY_PENDING') in str(raised.value)
 
 
-def test_official_periods_are_visible_after_bucket_without_synthesis():
+@pytest.mark.asyncio
+@pytest.mark.parametrize('interval,label,settlement', [
+    ('1w', datetime(2024,5,3), datetime(2024,5,3,11,10)),
+    ('1mo', datetime(2024,5,31), datetime(2024,5,31,11,10)),
+    ('1y', datetime(2024,12,31), datetime(2024,12,31,11,10)),
+])
+async def test_primary_period_clock_matches_auxiliary_and_emitted_reader(tmp_path, interval, label, settlement):
+    from lean_backend.auxiliary import visible_rows
+    from lean_backend.index_year import visible_at
+    from kis_backtest.codegen.generator import emit_equity_data_class
+    row = Bar(time=label, open=1, high=3, low=1, close=2, volume=99)
+    # The authority omits a period that has not closed; it must not be filled.
+    pending = row.model_copy(update={'time': datetime(2027,1,1)})
+    label_ts = int(label.replace(tzinfo=UTC).timestamp())
+    calls = []
+    def authority(request):
+        calls.append(json.loads(request.content))
+        assert request.url.path == '/internal/candles/auxiliary-visibility'
+        return httpx.Response(200, json={'timestamps': {
+            str(label_ts): int(settlement.replace(tzinfo=UTC).timestamp())}})
+    for market, symbol in [('krx', '005930'), ('us', 'AAPL')]:
+        store = HistoricalCandleStore(tmp_path / 'data', 'http://core.test',
+                                     transport=httpx.MockTransport(authority))
+        async def fetch_equity(**kwargs):
+            assert kwargs['market'] == market and kwargs['execution'] is True
+            return [row, pending] if market == 'krx' else [row]
+        store.fetch_equity = fetch_equity
+        service = build_test_service(tmp_path / market, gateway=object(), candle_store=store)
+        workspace = service._prepare_workspace('period-clock')
+        start, end = date(2024,1,1), date(2024,12,31)
+        await service._prepare_equity_daily(workspace, [symbol], start, end, interval, 'prod', market)
+        projected = await visible_rows(store, [row], 'self', interval, interval, start, end, market)
+        expected = settlement if market == 'krx' else datetime.fromtimestamp(visible_at(label_ts, interval), UTC).replace(tzinfo=None)
+        assert projected[0][1] == int(expected.replace(tzinfo=UTC).timestamp())
+        path = workspace.data_dir / 'equity' / ('krx' if market == 'krx' else 'usa') / 'daily' / f'{symbol.lower()}.csv'
+        lines = path.read_text().splitlines()
+        assert len(lines) == 1
+        assert [float(value) for value in lines[0].split(',')[1:]] == [1,3,1,2,99]
+        class Data(dict):
+            pass
+        ns = dict(PythonData=Data, datetime=datetime)
+        exec(emit_equity_data_class('Equity', 'krx' if market == 'krx' else 'usa', True), ns)
+        emitted = ns['Equity']().Reader(type('Config', (), {'Symbol':symbol})(), lines[0], None, False)
+        assert emitted.Time == emitted.EndTime == expected
+        # The post-run price curve consumes the same primary CSV.
+        from lean_backend.service import read_cached_daily_equity
+        cached = read_cached_daily_equity(path)
+        assert cached[0].time == expected and cached[0].close == row.close
+        curves = service._load_symbol_curves(workspace=workspace, market=market, symbols=[symbol],
+            interval=interval, start_date='2024-01-01', end_date='2025-12-31',
+            initial_capital=100, reference_labels=[])
+        assert curves == {symbol: {expected.strftime('%Y-%m-%d'): 100}}
+        assert emitted.Time > label  # never available at its source label/midnight
+        assert emitted['Volume'] == row.volume and emitted['Close'] == row.close
+    assert len(calls) == 2  # US uses next-bucket inputs without a domestic authority call
+    assert calls[0] == dict(timeframe=interval,
+        labels=[label_ts, int(pending.time.replace(tzinfo=UTC).timestamp())],
+        start_date='2024-01-01', end_date='2024-12-31')
+
+
+@pytest.mark.asyncio
+async def test_primary_period_calendar_failure_cannot_fall_back_to_bucket_date(tmp_path):
     from lean_backend.equity_data import project_periods
-    row=Bar(time=datetime(2024,5,3),open=1,high=3,low=1,close=2,volume=99)
-    assert project_periods([row],'1w')[0].time==datetime(2024,5,6)
-    assert project_periods([row],'1mo')[0].time==datetime(2024,6,1)
-    assert project_periods([row],'1y')[0].time==datetime(2025,1,1)
-    assert all(project_periods([row],tf)[0].volume==99 for tf in ['1w','1mo','1y'])
+    store = HistoricalCandleStore(tmp_path, 'http://core.test', transport=httpx.MockTransport(
+        lambda request: httpx.Response(409, json={'error':'calendar unavailable'})))
+    row = Bar(time=datetime(2024,5,3), open=1, high=3, low=1, close=2, volume=99)
+    with pytest.raises(CandleStoreError, match='domestic period calendar visibility'):
+        await project_periods(store, [row], '1w', date(2024,5,1), date(2024,5,31), 'krx')
 
 
 @pytest.mark.asyncio

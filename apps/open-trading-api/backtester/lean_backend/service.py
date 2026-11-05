@@ -536,12 +536,13 @@ def write_equity_csv(
     *,
     daily: bool,
     market: str,
+    periodic: bool = False,
 ) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     for bar in sorted(bars, key=lambda item: item.time):
         if daily:
-            stamp = bar.time.strftime("%Y%m%d")
+            stamp = bar.time.strftime("%Y%m%d %H:%M:%S" if periodic else "%Y%m%d")
         else:
             stamp = bar.time.strftime("%Y%m%d %H:%M")
         if market == "krx":
@@ -579,7 +580,7 @@ def read_cached_daily_equity(path: Path) -> list[Bar]:
             continue
         bars.append(
             Bar(
-                time=datetime.strptime(columns[0], "%Y%m%d"),
+                time=datetime.strptime(columns[0], "%Y%m%d %H:%M:%S" if " " in columns[0] else "%Y%m%d"),
                 open=float(columns[1]),
                 high=float(columns[2]),
                 low=float(columns[3]),
@@ -1503,12 +1504,17 @@ class LeanBacktestService:
             bars = await self._load_equity_daily(symbol, start_date, end_date, interval, market)
             window = [bar for bar in bars if signal_start is None or bar.time.date() >= signal_start]
             warnings.extend(scan_corporate_event_jumps(window, symbol))
-            bars = project_periods(bars, normalize_interval(interval))
+            try:
+                bars = await project_periods(self.candle_store, bars, normalize_interval(interval),
+                                             start_date, end_date, market)
+            except (CandleStoreError, ValueError) as exc:
+                raise LeanBacktestError(str(exc)) from exc
             from .provider_gaps import current
             if current.get() is not None:
                 bars = current.get().final_bars(symbol, bars, normalize_interval(interval), derived_daily=False)
             write_equity_csv(bars, workspace.data_dir / "equity" / EQUITY_INPUTS[market]["store"]
-                             / "daily" / f"{symbol.lower()}.csv", daily=True, market=market)
+                             / "daily" / f"{symbol.lower()}.csv", daily=True, market=market,
+                             periodic=normalize_interval(interval) != "1d")
         return warnings
 
     async def _load_equity_daily(self, symbol, start_date, end_date, interval, market):

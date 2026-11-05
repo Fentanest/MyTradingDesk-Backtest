@@ -1024,6 +1024,18 @@ fn validate_backtest_index_series(
     if let Some(require_coverage) = inputs.year_coverage.filter(|_| timeframe == "1y") {
         require_coverage(candles, parse(start)?, parse(end)?)?;
     }
+    // Every market must have each requested annual label. Monthly provenance
+    // remains a source-input policy above, never a condition for this guard.
+    if timeframe == "1y" {
+        use chrono::Datelike;
+        let years: std::collections::BTreeSet<_> = candles.iter()
+            .filter_map(|c| chrono::DateTime::from_timestamp(c.ts, 0))
+            .map(|date| date.year()).collect();
+        if let Some(year) = (parse(start)?.year()..=parse(end)?.year())
+            .find(|year| !years.contains(year)) {
+            return Err(format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: missing requested year {year}"));
+        }
+    }
     let end_ts = parse(end)?.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
     let slack = match timeframe { "1w" => 10, "1mo" => 35, "1y" => 366, _ => 4 } * 86400;
     if candles.last().is_none_or(|c| (inputs.visible_at)(c.ts, timeframe) < end_ts - slack) {
@@ -1333,7 +1345,8 @@ mod tests {
         assert!(super::validate_backtest_index_series(&weekly, us, "spx", "1w", "2026-07-01", "20260720").is_ok());
         // Last-label freshness cannot stand in for every requested year.
         let yearly = [bar("2025-01-01")];
-        assert!(super::validate_backtest_index_series(&yearly, kr, "kospi", "1y", "2024-01-01", "20251231").is_ok());
+        assert_eq!(super::validate_backtest_index_series(&yearly, kr, "kospi", "1y", "2024-01-01", "20251231").unwrap_err(),
+            "SERIES_INPUT_UNAVAILABLE: kospi@1y: missing requested year 2024");
         assert_eq!(super::validate_backtest_index_series(&yearly, us, "spx", "1y", "2024-01-01", "20251231").unwrap_err(),
             "SERIES_INPUT_UNAVAILABLE: overseas index Y requested coverage");
     }
@@ -1483,25 +1496,19 @@ mod tests {
                 }),
                 "{error}"
             );
-            write_years(&[2025]);
-            let missing_year =
-                super::load_backtest_index_series(&state, spec, target, "1y", &req).await;
-            if spec.market == "us" {
-                assert_eq!(
-                    missing_year.unwrap_err(),
-                    "SERIES_INPUT_UNAVAILABLE: overseas index Y requested coverage"
-                );
+            // Both endpoints are present; the intermediate year must not disappear.
+            write_years(&[2023, 2025]);
+            let gap_req = crate::backtester::RunRequest {
+                start_date: "2023-01-01".into(),
+                ..req.clone()
+            };
+            let missing_year = super::load_backtest_index_series(&state, spec, target, "1y", &gap_req)
+                .await.unwrap_err();
+            assert_eq!(missing_year, if spec.market == "us" {
+                "YEAR_MONTHS_INCOMPLETE: missing year in monthly coverage"
             } else {
-                // Direct KR Y retains its existing policy; no US monthly proof rule is invented.
-                assert_eq!(missing_year.unwrap().len(), 1);
-                write_years(&[2023]);
-                assert_eq!(
-                    super::load_backtest_index_series(&state, spec, target, "1y", &req)
-                        .await
-                        .unwrap_err(),
-                    "SERIES_INPUT_UNAVAILABLE: kospi@1y: coverage through 20251231"
-                );
-            }
+                "SERIES_INPUT_UNAVAILABLE: kospi@1y: missing requested year 2024"
+            });
             std::fs::remove_file(&path).unwrap();
             assert!(
                 super::load_backtest_index_series(&state, spec, target, "1y", &req)

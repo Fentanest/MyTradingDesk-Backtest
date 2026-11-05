@@ -52,6 +52,11 @@ def emit_equity_data_class(class_name: str, store_market: str, daily: bool) -> s
     )
     source = 'f"/Data/equity/' + store_market + '/' + frequency + '/{symbol}.csv"'
     parser = f'datetime.strptime(cols[0], "{timestamp_format}")'
+    # Period CSVs carry exact availability instants; D keeps its date format.
+    end_time = ""
+    if daily:
+        parser = f'datetime.strptime(cols[0], "%Y%m%d %H:%M:%S") if " " in cols[0] else {parser}'
+        end_time = '\n            if " " in cols[0]:\n                data.EndTime = data.Time'
     return f'''
 class {class_name}(PythonData):
     """주식 커스텀 데이터"""
@@ -70,7 +75,7 @@ class {class_name}(PythonData):
 
         try:
             cols = line.split(",")
-            data.Time = {parser}
+            data.Time = {parser}{end_time}
             data.Value = float(cols[4])
             data["Open"] = float(cols[1])
             data["High"] = float(cols[2])
