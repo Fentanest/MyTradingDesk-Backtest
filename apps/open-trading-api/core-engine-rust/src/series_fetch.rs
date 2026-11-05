@@ -3897,99 +3897,46 @@ pub(crate) async fn load_domestic_index_series_range(
     Ok(out)
 }
 
-/// N13-R3d: watch-bot/preview auxiliary index series. Same F3 wiring as R3a:
-/// authority capture → proof-bearing `load_required` (miss loader = the
-/// unchanged canonical reader) → yearly aggregation of the returned rows.
-/// The physical generation is returned for the shared auxiliary cache tag.
-async fn fetch_domestic_index_candles_for(
-    state: &EngineState,
-    target: &str,
-    signal_timeframe: &str,
-) -> Result<(Vec<candle::Candle>, historical_reader::HistoricalGeneration), String> {
-    let Some(code) = domestic_index_code_for_target(target) else {
-        return Err(format!("unsupported domestic index target: {target}"));
-    };
-    let normalized_timeframe = normalize_signal_timeframe(signal_timeframe);
+/// Index identity is market input; normalization, lookback, proof and yearly
+/// postprocessing are shared. Keep today's KST date as the existing lookback
+/// anchor for both markets (it is a history budget, not a settlement clock).
+#[derive(Clone, Copy)]
+pub(crate) struct IndexTargetSpec {
+    pub asset: historical_reader::AssetClass,
+    pub market: &'static str,
+    pub symbol: &'static str,
+    pub domestic_code: Option<&'static str>,
+}
 
-    let Some(upcode) = ls_upcode_for_kis_index_code(code) else {
-        return Err(format!("unsupported domestic index code: {code}"));
-    };
-    let (physical, aggregate_yearly) = if normalized_timeframe == "1y" {
-        ("M".to_string(), true)
-    } else {
-        (
-            historical_reader::normalize_timeframe(&normalized_timeframe),
-            false,
-        )
-    };
-    let start = (crate::util::today_kst_date()
-        - chrono::Duration::days(signal_timeframe_history_days(&normalized_timeframe)))
-    .and_hms_opt(0, 0, 0)
-    .map(|value| value.and_utc().timestamp());
+pub(crate) fn index_target_spec(target: &str) -> Option<IndexTargetSpec> {
+    if let Some(code) = domestic_index_code_for_target(target) {
+        return Some(IndexTargetSpec { asset: historical_reader::AssetClass::IndexKr,
+            market: "krx", symbol: ls_upcode_for_kis_index_code(code)?, domestic_code: Some(code) });
+    }
+    Some(IndexTargetSpec { asset: historical_reader::AssetClass::IndexUs,
+        market: "us", symbol: ls_overseas_benchmark_symbol(target)?, domestic_code: None })
+}
+
+/// N13-R3d: one proof-bearing auxiliary index path and physical generation.
+/// The existing auxiliary 1y -> M policy is retained; this does not authorize
+/// new period synthesis or replace the separate index_year backtest policy.
+fn fetch_proven_index_series(
+    state: &EngineState, spec: IndexTargetSpec, signal_timeframe: &str,
+    today: chrono::NaiveDate,
+) -> Result<(Vec<candle::Candle>, historical_reader::HistoricalGeneration), String> {
+    let normalized = normalize_signal_timeframe(signal_timeframe);
+    let aggregate_yearly = normalized == "1y";
+    let physical = if aggregate_yearly { "M".into() }
+        else { historical_reader::normalize_timeframe(&normalized) };
+    let start = (today - chrono::Duration::days(signal_timeframe_history_days(&normalized)))
+        .and_hms_opt(0, 0, 0).map(|value| value.and_utc().timestamp());
     let authority = historical_reader::HistoricalAuthorityProof::capture(&state.data_root)?;
     let snapshot = historical_reader::HistoricalReadSnapshot::new(authority);
     let (candles, generation) = read_historical_required_view(
-        state,
-        historical_key(
-            historical_reader::AssetClass::IndexKr,
-            "krx",
-            upcode,
-            &physical,
-        ),
-        AUXILIARY_INDEX_VIEW,
-        start,
-        None,
-        &snapshot,
+        state, historical_key(spec.asset, spec.market, spec.symbol, &physical),
+        AUXILIARY_INDEX_VIEW, start, None, &snapshot,
     )?;
-    if aggregate_yearly {
-        Ok((aggregate_calendar_candles(&candles, "1y"), generation))
-    } else {
-        Ok((candles, generation))
-    }
-}
-
-/// N13-R3d: overseas auxiliary index series; same proof wiring as the
-/// domestic index reader above.
-async fn fetch_overseas_index_candles_for(
-    state: &EngineState,
-    target: &str,
-    signal_timeframe: &str,
-) -> Result<(Vec<candle::Candle>, historical_reader::HistoricalGeneration), String> {
-    let normalized_timeframe = normalize_signal_timeframe(signal_timeframe);
-    let Some(symbol) = ls_overseas_benchmark_symbol(target) else {
-        return Err(format!("unsupported overseas index target: {target}"));
-    };
-    let (store_timeframe, aggregate_yearly) = if normalized_timeframe == "1y" {
-        ("M".to_string(), true)
-    } else {
-        (
-            historical_reader::normalize_timeframe(&normalized_timeframe),
-            false,
-        )
-    };
-    let start = (crate::util::today_kst_date()
-        - chrono::Duration::days(signal_timeframe_history_days(&normalized_timeframe)))
-    .and_hms_opt(0, 0, 0)
-    .map(|value| value.and_utc().timestamp());
-    let authority = historical_reader::HistoricalAuthorityProof::capture(&state.data_root)?;
-    let snapshot = historical_reader::HistoricalReadSnapshot::new(authority);
-    let (mut candles, generation) = read_historical_required_view(
-        state,
-        historical_key(
-            historical_reader::AssetClass::IndexUs,
-            "us",
-            symbol,
-            &store_timeframe,
-        ),
-        AUXILIARY_INDEX_VIEW,
-        start,
-        None,
-        &snapshot,
-    )?;
-    if aggregate_yearly {
-        candles = aggregate_calendar_candles(&candles, "1y");
-    }
-    Ok((candles, generation))
+    Ok((if aggregate_yearly { aggregate_calendar_candles(&candles, "1y") } else { candles }, generation))
 }
 
 /// Series-ref reader for the auxiliary context. Index rows carry the physical
@@ -4020,14 +3967,9 @@ pub(crate) async fn fetch_series_candles_for_ref(
             FetchOutcome::Loaded(candles) => Ok((candles, None)),
             FetchOutcome::SourceError(error) => Err(error),
         },
-        target if domestic_index_code_for_target(target).is_some() => {
-            fetch_domestic_index_candles_for(state, target, &series_ref.timeframe)
-                .await
-                .map(|(candles, generation)| (candles, Some(generation)))
-        }
-        target if ls_overseas_benchmark_symbol(target).is_some() => {
-            fetch_overseas_index_candles_for(state, target, &series_ref.timeframe)
-                .await
+        target if index_target_spec(target).is_some() => {
+            fetch_proven_index_series(state, index_target_spec(target).unwrap(),
+                &series_ref.timeframe, crate::util::today_kst_date())
                 .map(|(candles, generation)| (candles, Some(generation)))
         }
         other => Err(format!("unsupported series target: {other}")),
@@ -4550,6 +4492,39 @@ pub(super) mod tests {
             serde_json::Value::String(target.into()),
         );
         plan
+    }
+
+    #[test]
+    fn krus_index_inputs_share_bounds_year_policy_and_canonical_errors() {
+        // Explicit date makes the old common KST history budget deterministic,
+        // including the UTC/ET date boundary. It is not index finality proof.
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 5).unwrap();
+        for tf in ["1d", "1w", "1mo", "1y"] {
+            let mut outputs = Vec::new();
+            for target in ["kospi", "spx"] {
+                let (root, state) = n13_f3_fixture();
+                let spec = index_target_spec(target).unwrap();
+                let normalized = normalize_signal_timeframe(tf);
+                let physical = if tf == "1y" { "M".into() } else { historical_reader::normalize_timeframe(tf) };
+                let key = historical_key(spec.asset, spec.market, spec.symbol, &physical);
+                let path = key.store_path(root.to_str().unwrap()).unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let start = (today - chrono::Duration::days(signal_timeframe_history_days(&normalized)))
+                    .and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
+                let rows = format!("{start},10,12,9,11,2\n{},11,14,10,13,3\n", start+86400);
+                std::fs::write(&path, &rows).unwrap();
+                let (out, _) = fetch_proven_index_series(&state, spec, tf, today).unwrap();
+                let input = vec![candle::Candle::new(start,10.,12.,9.,11.,2.), candle::Candle::new(start+86400,11.,14.,10.,13.,3.)];
+                assert_eq!(out, if tf == "1y" { aggregate_calendar_candles(&input, tf) } else { input });
+                outputs.push(out);
+                std::fs::write(&path, format!("{rows}broken,row\n")).unwrap();
+                assert!(fetch_proven_index_series(&state, spec, tf, today).unwrap_err().contains("invalid candle-store row"));
+                std::fs::remove_file(&path).unwrap();
+                assert!(fetch_proven_index_series(&state, spec, tf, today).unwrap_err().contains("candle-store miss"));
+                std::fs::remove_dir_all(root).unwrap();
+            }
+            assert_eq!(outputs[0], outputs[1], "{tf}");
+        }
     }
 
     #[tokio::test]

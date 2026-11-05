@@ -843,20 +843,10 @@ pub fn read_for_timeframe(
     to_ts: Option<i64>,
 ) -> Vec<Candle> {
     if let Some(ncnt) = crate::candle_store::minute_ncnt(timeframe) {
-        let direct = read_range(data_root, &format!("{ncnt}m"), symbol, from_ts, to_ts);
-        if !direct.is_empty() || ncnt == 1 {
-            return direct;
-        }
-        if !minute_aggregation_grid_exact(ncnt) {
-            // 저장된 네이티브 주기가 없고 집계도 격자가 어긋난다 — 없는 봉을
-            // 지어내지 않고 빈 벡터를 돌려 LS 전 구간 경로로 보낸다.
-            return vec![];
-        }
-        let base = read_range(data_root, "1m", symbol, from_ts, to_ts);
-        if base.is_empty() {
-            return base;
-        }
-        return crate::candle_store::aggregate_minute_bars(&base, ncnt);
+        return crate::minute_backing::read_minutes(
+            ncnt, minute_aggregation_grid_exact(ncnt), crate::minute_backing::MinuteLabel::Start,
+            |period| read_range(data_root, period, symbol, from_ts, to_ts),
+        );
     }
     if let Some(period) = crate::candle_store::period_for_timeframe(timeframe) {
         return read_range(data_root, period, symbol, from_ts, to_ts);
@@ -915,14 +905,9 @@ pub fn timeframe_covers_since(data_root: &str, symbol: &str, timeframe: &str, sd
 pub fn backing_period(data_root: &str, symbol: &str, timeframe: &str) -> Option<String> {
     if let Some(ncnt) = crate::candle_store::minute_ncnt(timeframe) {
         let direct = format!("{ncnt}m");
-        if coverage(data_root, &direct, symbol).is_some() || ncnt == 1 {
-            return Some(direct);
-        }
-        // 집계 격자가 어긋나는 주기는 1m base 를 쓰지 못한다(read_for_timeframe 과 동일).
-        if !minute_aggregation_grid_exact(ncnt) {
-            return None;
-        }
-        return Some("1m".to_string());
+        return crate::minute_backing::select_minute_backing(
+            ncnt, coverage(data_root, &direct, symbol).is_some(), minute_aggregation_grid_exact(ncnt),
+        );
     }
     crate::candle_store::period_for_timeframe(timeframe).map(str::to_string)
 }

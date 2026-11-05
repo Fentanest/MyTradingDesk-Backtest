@@ -2200,35 +2200,8 @@ pub(crate) fn aggregate_stored_minutes(bars: &[Candle], minutes: u32) -> Vec<Can
 }
 
 fn aggregate_minute_labels(bars: &[Candle], minutes: u32, end_label: bool) -> Vec<Candle> {
-    if minutes <= 1 || bars.is_empty() {
-        return bars.to_vec();
-    }
-    let width = minutes as i64 * 60;
-    let mut out: Vec<Candle> = Vec::new();
-    for c in bars {
-        let bucket = if end_label {
-            (c.ts - 1).div_euclid(width) * width + width
-        } else {
-            c.ts.div_euclid(width) * width
-        };
-        match out.last_mut() {
-            Some(b) if b.ts == bucket => {
-                b.high = b.high.max(c.high);
-                b.low = b.low.min(c.low);
-                b.close = c.close;
-                b.volume += c.volume;
-            }
-            _ => out.push(Candle {
-                ts: bucket,
-                open: c.open,
-                high: c.high,
-                low: c.low,
-                close: c.close,
-                volume: c.volume,
-            }),
-        }
-    }
-    out
+    use crate::minute_backing::{aggregate_minutes, MinuteLabel};
+    aggregate_minutes(bars, minutes, if end_label { MinuteLabel::End } else { MinuteLabel::Start })
 }
 
 /// 그 축·주기의 **스토어 파일 상태**. 응답의 `empty_reason` 이 "우리가 아직 적재한
@@ -2438,15 +2411,10 @@ pub fn read_for_timeframe(
     // Minute timeframes ("15m" …) read from their own minute store. If the exact
     // minute period isn't persisted but the 1m base is, aggregate up from 1m.
     if let Some(ncnt) = minute_ncnt(timeframe) {
-        let direct = read_candles(data_root, venue, &format!("{ncnt}m"), code);
-        if !direct.is_empty() || ncnt == 1 {
-            return direct;
-        }
-        let base_1m = read_candles(data_root, venue, "1m", code);
-        if !base_1m.is_empty() {
-            return aggregate_stored_minutes(&base_1m, ncnt);
-        }
-        return direct;
+        return crate::minute_backing::read_minutes(
+            ncnt, true, crate::minute_backing::MinuteLabel::End,
+            |period| read_candles(data_root, venue, period, code),
+        );
     }
     match period_for_timeframe(timeframe) {
         Some(period) => read_candles(data_root, venue, period, code),
