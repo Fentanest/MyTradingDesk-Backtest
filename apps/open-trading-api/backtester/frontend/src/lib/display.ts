@@ -1,6 +1,9 @@
 /** Display-only translations; strategy IDs and execution payloads stay intact. */
 export function strategyText(value: string): string {
-  return value.replace(/\bfixed_cash\b/g, "고정 금액").replace(/\bfixed_qty\b/g, "고정 수량");
+  return value
+    .replace("다시계열 최소 표본. LEAN/Rust 교차검증용.", "전략입니다.")
+    .replace("stage builder 샘플", "전략")
+    .replace(/\bfixed_cash\b/g, "고정 금액").replace(/\bfixed_qty\b/g, "고정 수량");
 }
 
 /** Operational timestamps carry an explicit zone; never expose invalid/raw values. */

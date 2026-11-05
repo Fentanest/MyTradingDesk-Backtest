@@ -57,6 +57,7 @@ import { userMessage } from "@/lib/api/user-message";
 import { strategyText } from "@/lib/display";
 import { formatKstYmd } from "@/lib/markets/shared/desk-format";
 import { FileDropZone } from "@/components/file";
+import { RecentBacktests } from "@/components/backtest/RecentBacktests";
 import { StockInput } from "@/components/symbols";
 import { CHART_COLORS, EquityChart } from "@/components/backtest";
 import type {
@@ -1663,6 +1664,12 @@ export default function BacktestPage() {
             highlightedAnchor === "backtest-results" && !result && "ds-backtest-anchor-highlight",
           )}
         >
+          <RecentBacktests currentRun={result?.run_id} busy={isRunning} onOpen={jobId => {
+            const url = new URL(window.location.href);
+            url.searchParams.set("run", jobId);
+            window.history.replaceState(null, "", url);
+            void resolveBacktestJob(jobId, { restoring: true });
+          }} />
           {error && (
             <div role="alert"
               data-testid="backtest-error-card"

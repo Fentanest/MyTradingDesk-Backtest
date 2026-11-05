@@ -292,7 +292,7 @@ export function CandleIngestionPanel() {
         <section className="ds-card" style={sectionStyle}>
           <div>
             <h2 style={{ margin: 0 }}>전체 수집 항목</h2>
-            <p className="ds-muted" style={{ margin: "4px 0 0" }}>상세 검증은 한 종목씩 조회합니다. 기본 종목은 국내 삼성전자·미국 애플이며, 코드를 지우면 당시 전체 목록을 봅니다. 전체 목록의 건수는 검증 완료 수가 아닙니다.</p>
+            <p className="ds-muted" style={{ margin: "4px 0 0" }}>종목별 수집 내역과 저장된 자료를 확인합니다. 코드를 지우면 당시 전체 목록을 봅니다. 수집 기록의 건수와 현재 저장된 자료의 건수는 다를 수 있습니다.</p>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <select className="ds-select" aria-label="수집 항목 시장" value={expectedOwner} onChange={event => { setExpectedOwner(event.target.value as ExpectedCoordinatePage["owner"]); setExpectedSymbol(event.target.value === "kr_incremental" ? "005930" : "AAPL"); }}>
@@ -307,18 +307,18 @@ export function CandleIngestionPanel() {
           {expectedNotice && <p role="status" style={secondary}>{expectedNotice}</p>}
           {expectedError ? <p role="alert" className="ds-negative" style={secondary}>{expectedError}</p> : null}
           <div role="status" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))", gap: 12 }}>
-            {tile("조회 대상", expected?.total)}{tile("검증 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("상세 검증 전·불가", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-down)" : undefined)}
+            {tile("조회 대상", expected?.total)}{tile("자료 확인 완료", expected?.counts.certified)}{tile("미완료", expected?.counts.incomplete)}{tile("자료 확인 필요", expected?.counts.unavailable)}{tile("충돌", expected?.counts.conflict, expected?.counts.conflict ? "var(--ds-down)" : undefined)}
           </div>
-          {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>검증 상태 미확인 · 새로고침이 필요합니다.</p> : null}
+          {expectedUntrusted && expected ? <p className="ds-muted" style={secondary}>자료를 확인하지 못했습니다. 새로고침해 주세요.</p> : null}
           <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
-            <thead><tr><th style={{ width: "26%" }}>수집 항목</th><th style={{ width: "22%" }}>진행 상태</th><th style={{ width: "26%" }}>검증 결과</th><th style={{ width: "26%" }}>재수집</th></tr></thead>
+            <thead><tr><th style={{ width: "26%" }}>수집 항목</th><th style={{ width: "22%" }}>진행 상태</th><th style={{ width: "26%" }}>저장 자료</th><th style={{ width: "26%" }}>재수집</th></tr></thead>
             <tbody>{expected?.rows.map(row => {
               const retry = retryByCoordinate[row.coordinate_id];
               const terminalStale = retry && ["superseded", "expired"].includes(retry.state);
               return <tr key={row.row_id}>
                 <td><b>{nameOf(row.identity.market, row.identity.symbol) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${row.identity.symbol} · `}{candleMarketLabel(row.identity.venue)} · {candlePeriodLabel(row.identity.timeframe)} · {bucketLabel(row.identity.bucket_id)}</small></td>
                 <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{row.reported.execution_state == null ? "개별 처리 기록 없음" : coordinateStateLabel(row.reported.execution_state)}</span><br /><small className="ds-muted">{row.reported.coverage_state == null ? "수집 결과 기록 없음" : coordinateStateLabel(row.reported.coverage_state)}</small><ReimportFailureDetails identity={row.identity} errorClass={row.reported.last_error_class} token={operatorToken} /></td>
-                <td>{row.evidence.reason === "verification_scope_too_large" ? <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 상세 검증</button> : null}<span style={{ whiteSpace: "normal" }} className={`ds-badge ${!expectedUntrusted && row.evidence.coverage_complete ? "ds-badge--up" : "ds-badge--muted"}`}>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "인증 완료" : row.evidence.coverage_state === "unavailable" ? "상세 검증 보류" : coordinateStateLabel(row.evidence.coverage_state)}</span><br /><small className="ds-muted">{expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</small></td>
+                <td>{row.evidence.reason === "verification_scope_too_large" ? <button className="ds-btn ds-btn--secondary ds-btn--sm" onClick={() => setExpectedSymbol(row.identity.symbol)}>이 종목 자료 확인</button> : null}<span style={{ whiteSpace: "normal" }} className={`ds-badge ${!expectedUntrusted && row.evidence.coverage_complete ? "ds-badge--up" : "ds-badge--muted"}`}>{expectedUntrusted ? "미확인" : row.evidence.coverage_complete ? "자료 있음" : row.evidence.coverage_state === "unavailable" ? "자료 확인 필요" : coordinateStateLabel(row.evidence.coverage_state)}</span><br /><small className="ds-muted">{expectedUntrusted ? "목록을 새로고침해 주세요" : coordinateStateLabel(row.evidence.reason ?? row.evidence.validation)}</small></td>
                 <td>
                   {retry ? <div><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(retry.state)}</span>{retry.reason ? ` ${coordinateStateLabel(retry.reason)}` : ""}<br /><small className="ds-muted">{attemptsText(retry.attempts)}</small></div> : null}
                   {row.retry.supported && row.retry.eligible && !terminalStale ? <button className="ds-btn ds-btn--sm" disabled={expectedUntrusted || !operatorToken || retryBusy === row.coordinate_id || Boolean(retry && ["queued", "queued_for_next_window", "waiting", "running"].includes(retry.state))} onClick={() => void retryCoordinate(row)}>{retryBusy === row.coordinate_id ? "재수집 확인 중" : "다시 수집"}</button> : <small className="ds-muted">{coordinateStateLabel(row.retry.reason ?? "재시도 불가")}</small>}
@@ -349,13 +349,13 @@ export function CandleIngestionPanel() {
           {detailError ? <p role="alert" style={secondary}>{detailError}</p> : null}
           <div className="ds-muted">조건에 맞는 수집 기록 <b>{page?.total?.toLocaleString("ko-KR") ?? "—"}</b>건 · 이번 페이지 {page?.returned_count ?? "—"}건</div>
           <div className="ds-table-scroll"><table className="ds-table ing-table" style={tableStyle}>
-            <thead><tr><th style={{ width: "24%" }}>종목·시장·주기</th><th style={{ width: "20%" }}>상태</th><th style={{ width: "14%" }}>수집 출처</th><th style={{ width: "26%" }}>저장·검증</th><th style={{ width: "16%" }}>오류 원인</th></tr></thead>
+            <thead><tr><th style={{ width: "24%" }}>종목·시장·주기</th><th style={{ width: "20%" }}>상태</th><th style={{ width: "14%" }}>수집 출처</th><th style={{ width: "26%" }}>저장 내역</th><th style={{ width: "16%" }}>오류 원인</th></tr></thead>
             <tbody>{page?.rows.map(row => {
               const key = (row.key ?? row) as Record<string, unknown>;
               return <tr key={String(row.row_id)}><td><b>{nameOf(key.market, String(key.symbol)) || indexName(key.asset, String(key.symbol)) || "종목명 미확인"}</b><br /><small className="ds-muted">{`${String(key.symbol)} · `}{candleMarketLabel(String(key.venue ?? key.market))} · {candlePeriodLabel(String(key.timeframe))}</small></td>
                 <td><span className="ds-badge ds-badge--muted" style={{ whiteSpace: "normal" }}>{coordinateStateLabel(row.state ?? row.execution_state)}</span>{row.coverage_state ? <><br /><small className="ds-muted">{coordinateStateLabel(row.coverage_state)}</small></> : null}</td>
                 <td>{row.source === "ls" ? "LS 증권" : row.source === "kis" ? "한국투자증권" : "기록 없음"}</td>
-                <td>{detailOwner === "ectl" ? `저장 ${Number(row.durable_rows_written).toLocaleString("ko-KR")}행` : <details><summary>검증 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개</summary>
+                <td>{detailOwner === "ectl" ? `저장 ${Number(row.durable_rows_written).toLocaleString("ko-KR")}행` : <details><summary>수집 자료 {Array.isArray(row.proof_ids) ? row.proof_ids.length : "—"}개</summary>
                   <small className="ds-muted">{attemptsText(row.attempts)}<br />다음 시도 {shortTime(row.next_retry_at, "없음")} · 해결 {shortTime(row.resolved_at, "없음")}<br />격리 이력 {row.was_isolated === true ? "있음" : "없음"} · 저장 처리 번호 미기록</small>
                 </details>}</td>
                 <td>{coordinateStateLabel(row.last_error_class)}</td></tr>;

@@ -236,3 +236,12 @@ def test_candle_gateway_has_no_fill_endpoint_or_feed_implementation():
         if not path.name.endswith("_test.go"):
             assert "/internal/fills" not in path.read_text(), path
     assert not list((ROOT / "ls-market-feed").rglob("*.go"))
+
+
+def test_backtest_jobs_nginx_is_exact_and_read_only():
+    nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    route = "location = /api/backtest/jobs {"
+    block = nginx.split(route, 1)[1].split("\n        }", 1)[0]
+    assert "limit_except GET { deny all; }" in block
+    assert "proxy_pass $up_api$request_uri;" in block
+    assert nginx.index(route) < nginx.index("location /api/ { return 404; }")
