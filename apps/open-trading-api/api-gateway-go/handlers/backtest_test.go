@@ -288,7 +288,7 @@ func TestRegisterBacktestCompareAndFactsheetProxyToRust(t *testing.T) {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"success":true,"data":{"schema_version":1}}`))
-		case "/api/backtest/bt-7/factsheet.pdf":
+		case "/api/backtest/bt-7/factsheet.pdf", "/api/backtest/lean-fixture/factsheet.pdf":
 			if r.Method != http.MethodGet {
 				t.Fatalf("expected factsheet GET, got %s", r.Method)
 			}
@@ -316,17 +316,19 @@ func TestRegisterBacktestCompareAndFactsheetProxyToRust(t *testing.T) {
 		t.Fatalf("unexpected compare response: %s", string(compareBody))
 	}
 
-	factsheetReq := httptest.NewRequest(http.MethodGet, "/api/backtest/bt-7/factsheet.pdf", nil)
-	factsheetResp, err := app.Test(factsheetReq, -1)
-	if err != nil {
-		t.Fatalf("factsheet request failed: %v", err)
-	}
-	defer factsheetResp.Body.Close()
-	factsheetBody, _ := io.ReadAll(factsheetResp.Body)
-	if contentType := factsheetResp.Header.Get("Content-Type"); contentType != "application/pdf" {
-		t.Fatalf("expected PDF content type, got %q", contentType)
-	}
-	if !bytes.HasPrefix(factsheetBody, []byte("%PDF-1.4")) {
-		t.Fatalf("unexpected factsheet response: %q", string(factsheetBody))
+	for _, job := range []string{"bt-7", "lean-fixture"} {
+		factsheetReq := httptest.NewRequest(http.MethodGet, "/api/backtest/"+job+"/factsheet.pdf", nil)
+		factsheetResp, err := app.Test(factsheetReq, -1)
+		if err != nil {
+			t.Fatalf("factsheet request failed: %v", err)
+		}
+		defer factsheetResp.Body.Close()
+		factsheetBody, _ := io.ReadAll(factsheetResp.Body)
+		if contentType := factsheetResp.Header.Get("Content-Type"); contentType != "application/pdf" {
+			t.Fatalf("expected PDF content type, got %q", contentType)
+		}
+		if !bytes.HasPrefix(factsheetBody, []byte("%PDF-1.4")) {
+			t.Fatalf("unexpected factsheet response: %q", string(factsheetBody))
+		}
 	}
 }

@@ -26,7 +26,6 @@ func TestBacktestUserMessagesKeepFailureStatus(t *testing.T) {
 		status             int
 		code, message      string
 	}{
-		{"GET", "/api/backtest/lean-fixture/factsheet.pdf", "", 400, "invalid_request", "이 실행 결과는 성과 보고서(PDF)를 지원하지 않습니다. 다른 실행 결과를 선택해 주세요."},
 		{"GET", "/api/symbols/999999", "", 404, "not_found", "종목을 찾을 수 없습니다. 종목 코드를 확인해 주세요."},
 		{"GET", "/api/symbols/overseas/search?q=UNMATCHABLE987", "", 502, "upstream_error", "미국 주식 종목 목록을 불러오지 못했습니다. 잠시 후 다시 시도해 주세요."},
 		{"GET", "/api/files/templates/missing", "", 404, "not_found", "전략 예시 파일을 찾을 수 없습니다. 목록을 새로고침해 주세요."},

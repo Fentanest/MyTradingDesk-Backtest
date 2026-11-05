@@ -1060,7 +1060,7 @@ export default function BacktestPage() {
   }, [chartData, result]);
 
   const canRun = (selectedId || importedYaml) && selectedStocks.length > 0 && Boolean(startDate && endDate && startDate <= endDate);
-  const canUseRustArtifacts = Boolean(result && resultEngine(result) === "rust");
+  const usesRequestWindow = Boolean(result && resultEngine(result) === "rust");
   const handleCompare = useCallback(async () => {
     if (!result || !compareJobId.trim()) return;
     setComparisonLoading(true);
@@ -1718,7 +1718,7 @@ export default function BacktestPage() {
                 </div>
               </div>
 
-              {canUseRustArtifacts && <div className="ds-card ds-stack">
+              {<div className="ds-card ds-stack" data-testid="backtest-report-panel">
                 <div className="ds-card-head">
                   <div>
                     <strong>동일 조건 성과 비교·보고서</strong>
@@ -1729,7 +1729,6 @@ export default function BacktestPage() {
                   <button
                     type="button"
                     className="ds-btn ds-btn--sm ds-btn--utility"
-                    disabled={!canUseRustArtifacts}
                     onClick={() => void handleFactsheetDownload()}
                   >
                     <Download className="ds-icon ds-icon--sm" /> PDF 팩트시트
@@ -1740,15 +1739,14 @@ export default function BacktestPage() {
                     className="ds-input"
                     style={{ maxWidth: 360 }}
                     value={compareJobId}
-                    onChange={(event) => setCompareJobId(event.target.value)}
+                    onChange={(event) => { setCompareJobId(event.target.value); setComparison(null); setComparisonError(null); }}
                     aria-label="비교할 백테스트 실행 번호"
-                      placeholder="비교할 실행 번호 (bt-...)"
-                    disabled={!canUseRustArtifacts}
+                      placeholder="비교할 실행 번호"
                   />
                   <button
                     type="button"
                     className="ds-btn ds-btn--sm ds-btn--utility"
-                    disabled={!canUseRustArtifacts || !compareJobId.trim() || comparisonLoading}
+                    disabled={!compareJobId.trim() || comparisonLoading}
                     onClick={() => void handleCompare()}
                   >
                     {comparisonLoading ? "비교 중" : "동일 조건 확인 후 비교"}
@@ -1895,7 +1893,7 @@ export default function BacktestPage() {
                 />
                 <MetricsGroup
                   title="시장 민감도"
-                  badge={canUseRustArtifacts ? "요청 구간 기준" : "수익률 집계 기간 기준"}
+                  badge={usesRequestWindow ? "요청 구간 기준" : "수익률 집계 기간 기준"}
                   icon={Activity}
                   metrics={[
                     {

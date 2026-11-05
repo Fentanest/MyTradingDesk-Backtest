@@ -16,7 +16,7 @@ mod job_manager;
 pub(crate) mod krx_tick;
 mod metrics;
 mod portfolio;
-mod report;
+pub(crate) mod report;
 pub(crate) mod provider_gaps;
 mod series_loader;
 mod validation;
