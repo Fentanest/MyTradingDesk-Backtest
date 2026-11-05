@@ -68,10 +68,10 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
           );
         })}
         <div className="ds-backtester-sidebar-note">
-          <span className="ds-eyebrow">실행 방식</span>
-          <strong>시장·전략별 엔진</strong>
+          <span className="ds-eyebrow">백테스트 안내</span>
+          <strong>실행 전 확인</strong>
           <span>
-            시장·거래 시간대·전략에 맞는 엔진으로 실행합니다.
+            종목·기간·거래 비용을 확인한 후 실행하세요.
           </span>
         </div>
       </aside>

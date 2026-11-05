@@ -61,7 +61,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
 
   useEffect(() => {
     let active = true;
-    setLoading(true); setError(""); setSelected([]); setData(null); setTrash(null);
+    setLoading(true); setError(""); setSelected([]);
     // No timer refresh for the cold data scan; one user action, one read.
     void (async () => {
       try {
@@ -129,14 +129,18 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
   }
   const blocked = !targets || !token || busy || loading || Boolean(uncertain);
   const total = tab === "data" ? data?.total : trash?.total;
-  function switchTab(value: typeof tab) { setTab(value); setOffset(0); setSelected([]); }
+  function changePage(value: number) { setData(null); setTrash(null); setOffset(value); }
+  function switchTab(value: typeof tab) {
+    if (value === tab) return;
+    setData(null); setTrash(null); setTab(value); setOffset(0); setSelected([]);
+  }
 
   return <section className="ds-card" style={{ padding: 16 }} aria-busy={loading || busy}>
     <div role="tablist" aria-label="데이터 관리" style={rowStyle}>
       {(["targets", "data", "trash"] as const).map(value => <button key={value} className={`ds-btn ${tab === value ? "ds-btn--primary" : "ds-btn--secondary"}`} role="tab" aria-selected={tab === value} disabled={busy || loading} onClick={() => switchTab(value)}>{{ targets: "수집 대상", data: "저장 데이터", trash: "휴지통" }[value]}</button>)}
       <button className="ds-btn ds-btn--secondary" disabled={loading || busy} onClick={() => setRevision(value => value + 1)}>새로고침</button>
     </div>
-    {loading && <p role="status">불러오는 중…</p>}
+    {loading && !data && !trash && <p role="status">불러오는 중…</p>}
     {busy && <p role="status">처리 중…</p>}
     {error && <p role="alert" className="ds-negative">{error}</p>}
     {notice && <p role="status">{notice}</p>}
@@ -158,7 +162,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
       <form onSubmit={search} style={rowStyle}><input className="ds-input" aria-label="수집 종목 검색" placeholder="종목명·코드" value={query} onChange={e => { setQuery(e.target.value); setMatches([]); setNotice(""); searchSequence.current++; }} /><button className="ds-btn" disabled={searching || !query.trim()}>검색</button></form>
       {searching && <p role="status">검색 중…</p>}
       <ul>{matches.map(item => <li key={item.code}>{item.code} {item.name} <button className="ds-btn" disabled={blocked || targets?.targets.mode !== "list" || targets.targets.symbols.some(row => row.code === item.code)} onClick={() => void mutate({ kind: "add", codes: [item.code] })}>추가</button></li>)}</ul>
-      <div style={{ overflowX: "auto" }}><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>종목</th><th>진행</th><th>봉별 진행</th><th>수집</th></tr></thead>
+      <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>종목</th><th>진행</th><th>봉별 진행</th><th>수집</th></tr></thead>
         <tbody>{visibleTargets.map(item => { const row = progress?.symbols.find(row => row.code === item.code); return <tr key={item.code}><td>{nameOf(market, item.code) || "종목명 미확인"}<br /><small className="ds-muted">{item.code}</small></td><td>{row ? progressLabel(row.state) : "추가 요청 기록 없음"}</td><td>{row?.requests.map(leg => `${candleMarketLabel(leg.market)} ${candlePeriodLabel(leg.timeframe)} ${progressLabel(leg.state)}${leg.progress_percent === null ? "" : ` ${leg.progress_percent}%`}`).join(" · ") || "정기 수집 진행은 수집 현황에서 확인"}</td><td><button className="ds-btn ds-btn--secondary" disabled={blocked || targets?.targets.mode !== "list"} onClick={() => void mutate({ kind: "remove", codes: [item.code] })}>제외</button></td></tr>; })}</tbody>
       </table></div>
       <div style={{ ...rowStyle, marginTop: 12 }}><b>표시 목록 {targetRows.length.toLocaleString()}종목 · {targetRows.length ? `${targetOffset + 1}–${Math.min(targetOffset + 50, targetRows.length)}` : "0"}번째</b><button className="ds-btn ds-btn--secondary" disabled={targetOffset === 0} onClick={() => setTargetOffset(n => Math.max(0, n - 50))}>이전 대상</button><button className="ds-btn ds-btn--secondary" disabled={targetOffset + 50 >= targetRows.length} onClick={() => setTargetOffset(n => n + 50)}>다음 대상 (50종목씩)</button></div>
@@ -170,7 +174,7 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
       {market === "kr" && targets?.targets.mode === "all" && <p>국내 주식 전체 모드 · 상장 종목 삭제 불가 · 상장폐지 종목만 삭제 가능</p>}
       <p>삭제 후 7일 안 복원 가능</p>
       <button className="ds-btn" disabled={blocked || !selected.length} onClick={() => void mutate({ kind: "trash", codes: selected })}>선택 삭제 ({selected.length})</button>
-      <div style={{ overflowX: "auto" }}><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>선택</th><th>종목·시장</th><th>봉·기간·크기</th><th>수집 대상</th><th>삭제</th></tr></thead>
+      <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>선택</th><th>종목·시장</th><th>봉·기간·크기</th><th>수집 대상</th><th>삭제</th></tr></thead>
         <tbody>{data?.items.map(item => <tr key={item.symbol}>
           <td><input type="checkbox" aria-label={`${item.symbol} 선택`} checked={selected.includes(item.symbol)} disabled={blocked || !item.delete_allowed} onChange={e => setSelected(previous => e.target.checked ? [...previous, item.symbol] : previous.filter(code => code !== item.symbol))} /></td>
           <td>{nameOf(item.market, item.symbol) || "종목명 미확인"}<br /><small className="ds-muted">{item.symbol} · {item.market === "kr" ? "국내 주식" : "미국 주식"}</small></td>
@@ -183,10 +187,10 @@ function MarketPanel({ market, token, onBusy }: { market: Market; token: string;
     </>}
     {tab === "trash" && <>
       <h2>휴지통</h2><p>7일 경과 뒤 첫 정비 가능 시점에 영구 삭제</p>
-      <div style={{ overflowX: "auto" }}><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>종목</th><th>시장·봉 주기</th><th>남은 기간</th><th>복원</th></tr></thead>
+      <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}><thead><tr><th>종목</th><th>시장·봉 주기</th><th>남은 기간</th><th>복원</th></tr></thead>
         <tbody>{trash?.items.map(item => <tr key={item.id}><td>{nameOf(market, item.symbol) || "종목명 미확인"}<br /><small className="ds-muted">{item.symbol}</small></td><td>{item.coordinates.map(c => <div key={c}>{candleMarketLabel(c.split("/")[1])} · {candlePeriodLabel(c.split("/")[2])}</div>)}</td><td>{item.status === "permanent_delete_pending" || item.remaining_seconds <= 0 ? "영구 삭제 대기" : `${Math.ceil(item.remaining_seconds / 86400)}일`}<small> · {statusTimestamp(item.expires_at)}</small></td><td><button className="ds-btn" disabled={blocked || item.state !== "trashed" || item.remaining_seconds <= 0} onClick={() => void mutate({ kind: "restore", codes: [item.symbol] })}>복원</button></td></tr>)}</tbody>
       </table></div>
     </>}
-    {tab !== "targets" && <div style={{ ...rowStyle, marginTop: 12 }}><span>전체 {total ?? "미확인"}종목{total !== undefined && total > 0 ? ` · ${offset + 1}부터` : ""}</span><button className="ds-btn" disabled={loading || busy || offset === 0} onClick={() => setOffset(Math.max(0, offset - 50))}>이전</button><button className="ds-btn" disabled={loading || busy || total === undefined || offset + 50 >= total} onClick={() => setOffset(offset + 50)}>다음</button>{!loading && total === 0 && <span>데이터 없음</span>}</div>}
+    {tab !== "targets" && <div style={{ ...rowStyle, marginTop: 12 }}><span>전체 {total ?? "미확인"}종목{total !== undefined && total > 0 ? ` · ${offset + 1}부터` : ""}</span><button className="ds-btn" disabled={loading || busy || offset === 0} onClick={() => changePage(Math.max(0, offset - 50))}>이전</button><button className="ds-btn" disabled={loading || busy || total === undefined || offset + 50 >= total} onClick={() => changePage(offset + 50)}>다음</button>{!loading && total === 0 && <span>데이터 없음</span>}</div>}
   </section>;
 }

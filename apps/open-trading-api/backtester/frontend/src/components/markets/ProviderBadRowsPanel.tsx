@@ -351,7 +351,7 @@ export function ProviderBadRowsPanel() {
         <span className="ds-muted"><small>{list.page}/{pages}쪽 · 미처리는 백테스트에 경고로 표시되며 예외 처리 후에도 봉을 만들지 않습니다</small></span>
       </div>
       {list.total === 0 && <p>조건에 맞는 오류 행이 없습니다.</p>}
-      {list.total > 0 && <div style={{ overflowX: "auto" }}><table className="ds-table" style={{ width: "100%" }}>
+      {list.total > 0 && <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
         <thead><tr><th style={{ width: 40 }}>선택</th><th>종목</th><th>날짜</th><th>문제</th><th>상태</th><th style={{ width: 70 }}>상세</th></tr></thead>
         <tbody>{list.items.map(item => {
           const disabled = !item.date || (first !== undefined && !selected[item.id] && !sameGroup(first, item)) || (!selected[item.id] && picked.length >= 20);
@@ -410,7 +410,7 @@ function DetailPanel({ item, token, name }: { item: PublicItem; token: string; n
     <h3>앞뒤 3봉 비교 <small className="ds-muted">(참고용 · 보정 값으로 쓰지 않음)</small></h3>
     {nErr && <p role="alert" className="ds-negative">{nErr}</p>}
     {!neighbors && !nErr && <p role="status">불러오는 중…</p>}
-    {neighbors && <div style={{ overflowX: "auto" }}><table className="ds-table" style={{ width: "100%" }}>
+    {neighbors && <div className="ds-table-scroll"><table className="ds-table" style={{ width: "100%" }}>
       <thead><tr><th>위치</th><th>일시</th><th>시가</th><th>고가</th><th>저가</th><th>종가</th><th>거래량</th></tr></thead>
       <tbody>{neighbors.before.map((n, i) => line(`b${i}`, "앞", n.candle))}{line("self", "문제 봉", null)}{neighbors.after.map((n, i) => line(`a${i}`, "뒤", n.candle))}</tbody>
     </table>{neighbors.before.length + neighbors.after.length === 0 && <p>비교할 저장 봉이 없습니다.</p>}</div>}
