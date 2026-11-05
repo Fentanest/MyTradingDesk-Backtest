@@ -7,7 +7,7 @@ import { formatOperatorError } from "@/lib/api/system-status";
 import { candlePeriodLabel, candleMarketLabel } from "@/lib/api/ingestion-observability";
 import { collectorAction, getCollectors, getMaintenanceRun, getMaintenanceRuns, maintenanceAction, phaseValue, reimportFamily, resetPath, validateCoordinates, type Collectors, type MaintenanceRun, type ReimportCoordinate, type ReimportFamily } from "@/lib/api/candle-reimport";
 
-const panel = { padding: 20, display: "grid", gap: 12 } as const;
+const panel = { padding: 20, display: "grid", gap: 12, minWidth: 0, overflowWrap: "anywhere" } as const;
 const rowStyle = { display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" } as const;
 const phaseLabel: Record<string, string> = { complete: "완료", failed: "실패", stopped: "중단", interrupted: "중단 후 확인 필요", applying: "적용 중", accepted: "접수됨" };
 export function CandleReimportPanel() {
@@ -131,9 +131,9 @@ export function CandleReimportPanel() {
       {plan.length > 0 && <div className="ds-table-scroll"><table className="ds-table"><thead><tr><th>종목</th><th>거래소</th><th>주기</th><th>시작</th><th>마지막</th></tr></thead><tbody>{plan.map(c => <tr key={resetPath(c)}><td><b>{nameOf(c.venue === "us" ? "us" : "kr",c.code) || c.code}</b>{nameOf(c.venue === "us" ? "us" : "kr",c.code) && <small className="ds-muted"><br />{c.code}</small>}</td><td>{candleMarketLabel(c.venue)}</td><td>{candlePeriodLabel(c.period)}</td><td>{c.start}</td><td>{c.target}</td></tr>)}</tbody></table></div>}
     </section>
     <section className="ds-card" style={panel}><h2>2. 실행 준비</h2>
-      <details><summary>서버에서 수행할 준비 순서와 명령</summary><ol><li>위에서 수집 일시 정지를 요청하고 정지 완료를 확인합니다.</li><li>기존 운영 절차에 따라 쓰는 서비스를 정지하고 복구 스냅샷을 검증합니다.<pre style={{ overflowX: "auto" }}>docker compose stop core-engine api-gateway<br />sudo rsync -aHAX --numeric-ids &lt;자료경로&gt;/ &lt;별도스냅샷경로&gt;/</pre></li><li>자료·보관 볼륨의 여유를 확인하고 스냅샷 검증 후 서비스를 기동합니다.<pre style={{ overflowX: "auto" }}>df -B1 &lt;자료경로&gt; &lt;보관경로&gt;<br />docker compose up -d core-engine api-gateway</pre>실제 경로·서비스 목록과 스냅샷 검증은 기존 재적재 런북을 따릅니다. 서버가 이 명령을 대신 실행하지 않습니다.</li></ol></details>
-      {["복구 스냅샷과 원본 전체 범위를 검증했습니다", "스냅샷·후보·백업·저널을 보관할 디스크 공간을 확인했습니다", "날짜·기간 닫힘과 공급자 조회 가능성을 확인했습니다"].map((text, i) => <label key={text}><input type="checkbox" checked={manual[i]} disabled={busy || running} onChange={e => setManual(m => m.map((v,j) => i === j ? e.target.checked : v))} /> {text}</label>)}
-      <small className="ds-muted">위 항목은 운영자 확인입니다. 서비스 재기동 뒤에도 수집기는 정지 상태로 유지해야 합니다.</small>
+      <details><summary>다시 적재하기 전 준비 순서</summary><ol><li>수집 일시 정지를 요청하고 정지 완료를 확인합니다.</li><li>자료를 변경하는 작업을 멈춘 뒤, 전체 자료를 별도 위치에 백업하고 복구 가능한지 확인합니다.</li><li>백업과 새로 받을 자료를 보관할 여유 공간을 확인합니다.</li><li>준비가 끝나도 수집은 일시 정지 상태로 유지한 채 아래 항목을 확인합니다.</li></ol></details>
+      {["전체 자료를 백업하고 복구 가능한지 확인했습니다", "백업과 새 자료를 보관할 여유 공간을 확인했습니다", "날짜·기간 닫힘과 공급자 조회 가능성을 확인했습니다"].map((text, i) => <label key={text}><input type="checkbox" checked={manual[i]} disabled={busy || running} onChange={e => setManual(m => m.map((v,j) => i === j ? e.target.checked : v))} /> {text}</label>)}
+      <small className="ds-muted">위 준비는 직접 확인해야 합니다. 준비가 끝난 뒤에도 수집은 일시 정지 상태로 유지해 주세요.</small>
       <button className="ds-btn ds-btn--primary" disabled={!ready || busy || !!active || !plan.length || unknown || anotherRunning} onClick={() => setConfirm("inspect")}>{family === "reimport" ? "후보 수집 시작…" : "초기화 대상 검사…"}</button>
     </section>
     {active && <section className="ds-card" style={panel}><h2>3. 진행과 결과</h2>

@@ -102,7 +102,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
 
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const isInitialLoadRef = useRef(true);
+  const userEditedRef = useRef(false);
 
   // 마스터파일에서 종목명 조회 (코드 → 이름)
   const resolveStockName = useCallback(
@@ -169,7 +169,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
     };
   }, [market, resolveStockName]);
 
-  // Load saved stocks from volume-backed workspace state with legacy browser migration
+  // Read saved stocks and the legacy browser cache without writing remote state.
   useEffect(() => {
     let cancelled = false;
     async function loadSavedStocks() {
@@ -178,17 +178,11 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
       try {
         const remote = await listBacktesterWorkspaceStocks();
         mergedEntries = mergeStockEntries(remote.entries || [], cached);
-        if (
-          JSON.stringify(remote.entries || []) !== JSON.stringify(mergedEntries)
-        ) {
-          const synced = await syncBacktesterWorkspaceStocks(mergedEntries);
-          mergedEntries = mergeStockEntries(synced.entries || [], []);
-        }
       } catch {
         mergedEntries = cached;
       }
 
-      if (cancelled) return;
+      if (cancelled || userEditedRef.current) return;
 
       persistCachedStocks(mergedEntries);
       mergedEntries = mergedEntries.filter(stock => validCode(stock.code, market));
@@ -203,7 +197,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
           },
           {} as Record<string, string>,
         );
-        if (stocksRef.current.length === 0) onChange(codes);
+        if (!userEditedRef.current && stocksRef.current.length === 0) onChange(codes);
         setStockNames(names);
 
 
@@ -216,12 +210,6 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
           });
         }
       }
-
-      requestAnimationFrame(() => {
-        if (!cancelled) {
-          isInitialLoadRef.current = false;
-        }
-      });
     }
 
     loadSavedStocks();
@@ -230,19 +218,18 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
     };
   }, [market, onChange, resolveMultipleNames]);
 
-  // Save to volume-backed workspace state when stocks change (초기 로드 시 skip)
-  useEffect(() => {
-    if (isInitialLoadRef.current) return;
-    const stocksToSave: StockWithName[] = stocks.map((code) => ({
-      code,
-      name: stockNames[code] || "",
-    }));
-    const merged = mergeStockEntries(stocksToSave, readCachedStocks().filter(stock => !validCode(stock.code, market)));
+  // Only explicit user edits persist. Restored results and name lookups are reads.
+  const changeStocks = useCallback((next: string[], names = stockNames) => {
+    userEditedRef.current = true;
+    stocksRef.current = next;
+    onChange(next);
+    const entries = next.map(code => ({ code, name: names[code] || "" }));
+    const merged = mergeStockEntries(entries, readCachedStocks().filter(stock => !validCode(stock.code, market)));
     persistCachedStocks(merged);
     syncBacktesterWorkspaceStocks(merged).catch(() => {
       // Keep local cache as a fallback when the API is temporarily unavailable.
     });
-  }, [stocks, stockNames, market]);
+  }, [onChange, stockNames, market]);
 
   // Invalidate in-flight responses as soon as the query changes.
   useEffect(() => {
@@ -286,7 +273,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
   const handleSelect = useCallback(
     (symbol: Symbol) => {
       if (!stocks.includes(symbol.code)) {
-        onChange([...stocks, symbol.code]);
+        changeStocks([...stocks, symbol.code], { ...stockNames, [symbol.code]: symbol.name });
         setStockNames((prev) => ({
           ...prev,
           [symbol.code]: symbol.name,
@@ -296,7 +283,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
       setResults([]);
       setIsOpen(false);
     },
-    [stocks, onChange],
+    [stocks, changeStocks, stockNames],
   );
 
   const addStockByCode = useCallback(
@@ -306,7 +293,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
         validCode(trimmed, market) &&
         !stocks.includes(trimmed)
       ) {
-        onChange([...stocks, trimmed]);
+        changeStocks([...stocks, trimmed], { ...stockNames, [trimmed]: name || stockNames[trimmed] || "" });
         if (name) {
           setStockNames((prev) => ({
             ...prev,
@@ -325,19 +312,19 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
         setQuery("");
       }
     },
-    [stocks, onChange, resolveStockName, market],
+    [stocks, changeStocks, stockNames, resolveStockName, market],
   );
 
   const removeStock = useCallback(
     (code: string) => {
-      onChange(stocks.filter((s) => s !== code));
+      changeStocks(stocks.filter((s) => s !== code));
       setStockNames((prev) => {
         const updated = { ...prev };
         delete updated[code];
         return updated;
       });
     },
-    [stocks, onChange],
+    [stocks, changeStocks],
   );
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -381,7 +368,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
       if (newCodes.length === 0) return;
 
       const uniqueCodes = [...new Set([...stocks, ...newCodes])];
-      onChange(uniqueCodes);
+      changeStocks(uniqueCodes);
 
       // 붙여넣기한 종목 이름 조회
       resolveMultipleNames(newCodes).then((resolved) => {
@@ -390,7 +377,7 @@ export function StockInput({ stocks, onChange, market }: StockInputProps) {
         }
       });
     },
-    [stocks, onChange, resolveMultipleNames, market],
+    [stocks, changeStocks, resolveMultipleNames, market],
   );
 
   const getStockName = (code: string): string => {

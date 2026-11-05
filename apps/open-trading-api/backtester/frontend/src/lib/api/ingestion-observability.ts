@@ -83,7 +83,7 @@ export function decodeIngestionObservability(payload: unknown, nested = false): 
     const view = failed("unsupported");
     const queue = object(payload.queue) ? payload.queue : null;
     const coverage = object(payload.coverage) ? payload.coverage : null;
-    view.ectl = { status: "unsupported", ...(queue && typeof queue.processing_rate_percent === "number" && nullableRate(queue.processing_rate_percent) ? { legacyProcessing: queue.processing_rate_percent } : {}), ...(coverage ? { legacyDiagnostics: `기존 범위 진단 ${Object.keys(coverage).length}건 · 버킷 완전성 인증 아님` } : {}) };
+    view.ectl = { status: "unsupported", ...(queue && typeof queue.processing_rate_percent === "number" && nullableRate(queue.processing_rate_percent) ? { legacyProcessing: queue.processing_rate_percent } : {}), ...(coverage ? { legacyDiagnostics: "이전 수집 기록입니다. 현재 저장된 자료는 별도로 확인해 주세요." } : {}) };
     return view;
   }
   if (!nested && payload.schema_version !== 3) return failed(typeof payload.schema_version === "number" && payload.schema_version > 3 ? "unsupported_version" : "protocol_error");
@@ -146,7 +146,7 @@ export function campaignHealth(block: DecodedBlock, servedAt: string | null | un
 const issueLabels: Record<ObservationIssueKind, string> = {
   ls_period_unconfirmed: "LS 증권 기간봉 확인 필요", kis_scale_mismatch: "한국투자 가격 기준 불일치",
   basis_other: "그 밖의 가격 기준 불일치", generation_busy: "저장소 점유", ls_missing_outblock: "LS 증권 응답 누락",
-  target_unproven: "목표 구간 자료 확인 필요", integrity_rejected: "자료 검증 실패", kis_page_cap: "한국투자 조회 한도 도달", provider_transient: "증권사 일시 응답 오류", supply_unavailable: "증권사 자료 제공 불가", fallback_unsupported: "대체 조회 지원 안 됨", retry_exhausted: "재시도 횟수 소진", other: "사유 추가 확인 필요",
+  target_unproven: "목표 구간 자료 확인 필요", integrity_rejected: "자료 오류로 저장하지 못함", kis_page_cap: "한국투자 조회 한도 도달", provider_transient: "증권사 일시 응답 오류", supply_unavailable: "증권사 자료 제공 불가", fallback_unsupported: "대체 조회 지원 안 됨", retry_exhausted: "재시도 횟수 소진", other: "사유 추가 확인 필요",
 };
 export const issueKindLabel = (value: unknown) => typeof value === "string" && Object.hasOwn(issueLabels, value) ? issueLabels[value as ObservationIssueKind] : "원인 미확인";
 const issueNotes: Partial<Record<ObservationIssueKind, string>> = {
@@ -182,20 +182,20 @@ const stateLabels: Record<string, string> = {
   provider_gap_unhandled: "증권사 데이터 오류 · 미처리 빈칸", provider_gap_excluded: "증권사 데이터 오류 · 제외 확정 결손", complete_ls: "LS증권 수집 완료", complete_kis: "한국투자증권 수집 완료", no_trade_proved: "거래 없음 확인", not_expected: "수집 불필요",
   missing_retryable: "누락 · 재시도 가능", fallback_unsupported: "보충 수집 미지원", quarantined: "오류로 보류", recovery_conflict: "저장 기록 충돌", missing_terminal: "미수집 · 재시도 종료",
   target_removed: "수집 중단", not_collection_target: "수집 대상 아님", not_collected: "저장 데이터 없음", supply_unavailable: "공급 자료 없음", label_unverified: "봉 시각 미확인 보류",
-  none: "없음", basis_mismatch: "자료 기준 불일치", provider_global: "증권사 데이터 오류", provider_response_invalid: "공급 자료 형식 오류", provider_transient: "일시적 공급 오류", credential_unavailable: "증권사 연결 정보 확인 필요", generation_busy: "저장 데이터 갱신 중", nonpositive_price: "가격 오류", provider_empty: "공급 자료 없음", integrity_rejected: "자료 검증 실패", retry_exhausted: "재시도 횟수 소진",
-  unsupported_version: "지원하지 않는 자료 형식", unsupported: "이 자료는 지원하지 않습니다", protocol_error: "응답 형식 오류", unavailable: "자료 미제공", absent: "자료 없음", invalid: "자료 검증 실패", io_error: "자료 읽기 실패", legacy: "이전 형식 자료", too_large: "조회 범위 초과",
+  none: "없음", basis_mismatch: "자료 기준 불일치", provider_global: "증권사 데이터 오류", provider_response_invalid: "공급 자료 형식 오류", provider_transient: "일시적 공급 오류", credential_unavailable: "증권사 연결 정보 확인 필요", generation_busy: "저장 데이터 갱신 중", nonpositive_price: "가격 오류", provider_empty: "공급 자료 없음", integrity_rejected: "자료 오류로 저장하지 못함", retry_exhausted: "재시도 횟수 소진",
+  unsupported_version: "지원하지 않는 자료 형식", unsupported: "이 자료는 지원하지 않습니다", protocol_error: "응답 형식 오류", unavailable: "자료 미제공", absent: "자료 없음", invalid: "자료 오류로 저장하지 못함", io_error: "자료 읽기 실패", legacy: "이전 형식 자료", too_large: "조회 범위 초과",
   projection_unavailable: "수집 현황을 아직 확인할 수 없습니다. 잠시 후 새로고침해 주세요.", projection_timeout: "조회 시간이 초과되었습니다. 잠시 후 새로고침해 주세요.", projection_busy: "수집 현황을 조회 중입니다. 잠시 후 새로고침해 주세요.", snapshot_memory_limit: "상세 조회 메모리 한도 도달", detail_too_large: "조회 자료가 많습니다. 종목이나 주기를 좁혀 주세요.",
-  minute_evidence_not_supported: "분봉 저장 자료의 상세 검증은 아직 제공되지 않습니다.",
-  boundary_evidence_unavailable: "기간봉 경계의 검증 자료를 확인할 수 없습니다.",
+  minute_evidence_not_supported: "분봉 저장 자료를 아직 확인할 수 없습니다.",
+  boundary_evidence_unavailable: "기간봉의 시작과 끝을 확인할 자료가 없습니다.",
   manual_dispatch_not_supported: "이 항목은 화면에서 재수집할 수 없습니다.",
   already_complete: "수집기 완료 기록 있음", non_retryable: "현재 상태는 재수집 대상이 아닙니다.",
-  calendar_proof_unlinked: "거래일 달력의 검증 근거가 연결되지 않았습니다.",
+  calendar_proof_unlinked: "거래일 달력을 확인하지 못했습니다.",
   checkpoint_io_error: "수집 기록 읽기 실패",
   manifest_io_error: "수집 대상 기록 읽기 실패",
   summary_too_large: "조회 범위 초과",
   invalid_projection: "수집 현황 자료의 형식이 올바르지 않습니다. 잠시 후 새로고침해 주세요. 계속되면 관리자에게 문의해 주세요.",
-  expected_bucket_evidence_not_projected: "수집 기록의 상세 검증은 아직 제공되지 않습니다.", verification_scope_too_large: "상세 검증 범위를 넘었습니다. 종목이나 주기를 좁혀 주세요.", evidence_too_large: "검증 자료가 조회 한도를 넘었습니다.", storage_unavailable: "저장 자료를 확인할 수 없습니다.", calendar_unavailable: "거래일 달력을 확인할 수 없습니다.", calendar_wait_stalled: "거래일 달력 확정을 기다리고 있습니다.", campaign_scope_blocked: "수집 조건을 확인할 수 없어 보류되었습니다.", collection_targets_filtered: "이전 수집 범위에 현재 제외된 대상이 포함되어 있습니다. 건수는 당시 기록이며 현재 대상의 저장 확보율은 따로 확인해야 합니다.",
-  queued_for_next_window: "다음 수집 시간 대기", waiting: "대기", rejected: "요청 거절", superseded: "새 요청으로 대체됨", expired: "유효기간 만료", outcome_unknown: "처리 결과 미확인", incomplete: "미완료", conflict: "자료 충돌", certified: "검증 완료", not_performed: "검증 미실시", reference_only: "참고 기록", checkpoint_absent: "수집 기록 없음", manifest_absent: "수집 대상 기록 없음", malformed_checkpoint: "수집 기록 형식 오류", manifest_hash_mismatch: "수집 대상 기록 불일치", inconsistent_checkpoint: "수집 기록 불일치", required_checkpoint_field_missing: "이전 수집 기록으로 상세 조회 불가", invalid_source: "수집 자료 검증 실패",
+  expected_bucket_evidence_not_projected: "수집 기록의 상세 자료를 아직 확인할 수 없습니다.", verification_scope_too_large: "조회 범위를 넘었습니다. 종목이나 주기를 좁혀 주세요.", evidence_too_large: "자료가 조회 한도를 넘었습니다.", storage_unavailable: "저장 자료를 확인할 수 없습니다.", calendar_unavailable: "거래일 달력을 확인할 수 없습니다.", calendar_wait_stalled: "거래일 달력 확정을 기다리고 있습니다.", campaign_scope_blocked: "수집 조건을 확인할 수 없어 보류되었습니다.", collection_targets_filtered: "이전 수집 범위에 현재 제외된 대상이 포함되어 있습니다. 건수는 당시 기록이며 현재 대상의 저장 확보율은 따로 확인해야 합니다.",
+  queued_for_next_window: "다음 수집 시간 대기", waiting: "대기", rejected: "요청 거절", superseded: "새 요청으로 대체됨", expired: "유효기간 만료", outcome_unknown: "처리 결과 미확인", incomplete: "미완료", conflict: "자료 충돌", certified: "자료 확인 완료", not_performed: "자료 확인 필요", reference_only: "참고 기록", checkpoint_absent: "수집 기록 없음", manifest_absent: "수집 대상 기록 없음", malformed_checkpoint: "수집 기록 형식 오류", manifest_hash_mismatch: "수집 대상 기록 불일치", inconsistent_checkpoint: "수집 기록 불일치", required_checkpoint_field_missing: "이전 수집 기록으로 상세 조회 불가", invalid_source: "수집 자료 오류로 저장하지 못함",
 };
 export const coordinateStateLabel = (value: unknown) => value == null ? "—" : stateLabels[String(value)] ?? "상태 미확인";
 export const candlePeriodLabel = (value: string) => ({ D: "일봉", W: "주봉", M: "월봉", Y: "년봉" }[value] ?? (/^\d+m$/.test(value) ? `${value.slice(0, -1)}분봉` : "주기 미확인"));

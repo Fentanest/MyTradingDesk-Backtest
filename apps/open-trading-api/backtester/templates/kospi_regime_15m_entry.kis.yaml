@@ -2,7 +2,7 @@ version: "1.0"
 
 metadata:
   name: "코스피 일봉 레짐 + 15분봉 진입"
-  description: "코스피 일봉이 20이평 위에 있을 때만 종목 15분봉 5/20 골든크로스로 진입하고, 15분봉 데드크로스로 청산하는 다시계열 최소 표본. LEAN/Rust 교차검증용."
+  description: "코스피 일봉이 20이평 위에 있을 때만 종목 15분봉 5/20 골든크로스로 진입하고, 15분봉 데드크로스로 청산하는 전략입니다."
   author: "Claude"
   tags:
     - multi_timeframe
