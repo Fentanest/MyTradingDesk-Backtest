@@ -9,6 +9,7 @@ from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator
 from kis_backtest.codegen.krx_ticks import krx_tick_size
 from kis_backtest.file.loader import StrategyFileLoader
 from lean_backend.costs import load_cost_table, resolve_costs
+from lean_backend.schemas import BacktestRunRequest
 from lean_backend.service import LeanBacktestError, validate_lean_market_context
 from lean_service_backtest_harness_support import build_backtest_service
 from lean_service_us_request_support import build_us_daily_request
@@ -53,6 +54,17 @@ def test_context_guard_keeps_unverified_axes_closed():
     for update in [{'session':'premarket'}, {'interval':'2m'}, {'market':'kr'}, {'venue':'nxt'}]:
         with pytest.raises(LeanBacktestError, match='LEAN_MARKET_CONTEXT_UNSUPPORTED'):
             validate_lean_market_context(req.model_copy(update=update))
+
+
+@pytest.mark.parametrize('venue', [None, 'krx', 'us'])
+def test_us_venue_accepts_legacy_request_and_replayed_result(venue):
+    payload = build_us_daily_request().model_dump()
+    payload.pop('venue')
+    if venue is not None:
+        payload['venue'] = venue
+    request = BacktestRunRequest(**payload)
+    assert request.venue == 'us'
+    validate_lean_market_context(request)
 
 
 @pytest.mark.asyncio

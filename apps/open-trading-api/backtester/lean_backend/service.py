@@ -1271,7 +1271,8 @@ class LeanBacktestService:
 
         if is_daily_interval(interval):
             data_warnings.extend(await self._prepare_equity_daily(
-                workspace, symbols, start_date, end_date, interval, mode, "krx", signal_start
+                workspace, symbols, start_date, end_date, interval, mode, "krx", signal_start,
+                series_refs=series_refs,
             ))
             return data_warnings
 
@@ -1296,14 +1297,19 @@ class LeanBacktestService:
                 bars, workspace.data_dir / "equity" / EQUITY_INPUTS[market]["store"]
                 / "minute" / f"{symbol.lower()}.csv", daily=False, market=market,
             )
+        await self._prepare_auxiliary_data(workspace, symbols, series_refs, interval, start_date, end_date, market)
+        return warnings
+
+    async def _prepare_auxiliary_data(self, workspace, symbols, series_refs, interval, start_date, end_date, market):
         from .auxiliary import prepare
         try:
+            # Daily/period primary inputs already carry their requested warmup.
+            auxiliary_start = start_date if is_daily_interval(interval) else start_date - timedelta(days=AUX_DAILY_WARMUP_DAYS)
             await prepare(self.candle_store, workspace, symbols, series_refs or [],
-                          normalize_interval(interval), start_date - timedelta(days=AUX_DAILY_WARMUP_DAYS),
+                          normalize_interval(interval), auxiliary_start,
                           end_date, equity_market=market, equity_reader=self._load_equity_intraday)
         except (CandleStoreError, ValueError) as exc:
             raise LeanBacktestError(with_code("SERIES_INPUT_UNAVAILABLE: auxiliary", str(exc))) from exc
-        return warnings
 
     async def _prepare_runtime_benchmark_data(
         self,
@@ -1452,7 +1458,8 @@ class LeanBacktestService:
     ) -> list[str]:
         if is_daily_interval(interval):
             return await self._prepare_equity_daily(
-                workspace, symbols, start_date, end_date, interval, mode, "us", signal_start
+                workspace, symbols, start_date, end_date, interval, mode, "us", signal_start,
+                series_refs=series_refs,
             )
         return await self._prepare_equity_intraday(
             workspace, symbols, start_date, end_date, interval, mode, "us",
@@ -1460,7 +1467,8 @@ class LeanBacktestService:
         )
 
     async def _prepare_equity_daily(
-        self, workspace, symbols, start_date, end_date, interval, mode, market, signal_start=None
+        self, workspace, symbols, start_date, end_date, interval, mode, market, signal_start=None,
+        series_refs=None,
     ) -> list[str]:
         warnings = []
         for symbol in symbols:
@@ -1478,6 +1486,7 @@ class LeanBacktestService:
             write_equity_csv(bars, workspace.data_dir / "equity" / EQUITY_INPUTS[market]["store"]
                              / "daily" / f"{symbol.lower()}.csv", daily=True, market=market,
                              periodic=normalize_interval(interval) != "1d")
+        await self._prepare_auxiliary_data(workspace, symbols, series_refs, interval, start_date, end_date, market)
         return warnings
 
     async def _load_equity_daily(self, symbol, start_date, end_date, interval, market):

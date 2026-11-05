@@ -45,6 +45,16 @@ EQUITY_DATA_CLASSES = {
     "us": ("USEquity", "usa"),
 }
 
+EQUITY_SERIES_PATTERNS = {
+    "krx": r"[0-9]{6}",
+    "us": r"[A-Za-z][A-Za-z0-9]*(?:[.-][A-Za-z0-9]+)*",
+}
+
+
+def is_equity_series_target(target: str, market: str) -> bool:
+    pattern = EQUITY_SERIES_PATTERNS.get(market)
+    return pattern is not None and re.fullmatch(pattern, target) is not None
+
 
 def emit_equity_data_class(class_name: str, store_market: str, daily: bool) -> str:
     """Emit the shared primary CSV reader; stored labels are already visible."""
@@ -444,7 +454,7 @@ class LeanCodeGenerator:
 
         for target, timeframe in collect_series_refs(self.schema):
             tf = self._effective_tf(timeframe)
-            if target not in {'self', 'kospi', 'kosdaq', 'kospi200', 'spx', 'comp', 'dji'} and not re.fullmatch(r"[0-9]{6}", target):
+            if target not in {'self', 'kospi', 'kosdaq', 'kospi200', 'spx', 'comp', 'dji'} and not is_equity_series_target(target, self.config.market):
                 raise ValueError(f"SERIES_TARGET_UNSUPPORTED: series_target={target}")
             if (target, tf) == primary:
                 continue
