@@ -51,15 +51,10 @@ RUNTIME_SOURCE_SCAN_EXCLUSIONS = {
 # Explicit file + function + purpose + owner registry.  It is deliberately not
 # derived from the current matches: stale entries and new callers both fail.
 ALLOW = {
-    ("apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs", "domestic"): {
-        "purpose": "backtest domestic conversion inside the proven loader",
-        "owner": "backtester",
-        "required": ("self.load(",),
-    },
-    ("apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs", "us"): {
-        "purpose": "backtest US conversion inside the proven loader",
-        "owner": "backtester",
-        "required": ("self.load(",),
+    ("apps/open-trading-api/core-engine-rust/src/backtester/u28c_tests.rs", "krus2_period_store_adapters_keep_exact_period_and_missing_proof_boundary"): {
+        "purpose": "synthetic raw/proven period reader comparison, with no production inputs",
+        "owner": "BT-KRUS2-STORE regression test",
+        "required": ("Fixture::new()", "loader.domestic(", "loader.us("),
     },
     ("apps/open-trading-api/core-engine-rust/src/ls_overseas_chart.rs", "load_us_store_proven"): {
         "purpose": "desk chart conversion after authority and canonical validation",
@@ -457,7 +452,15 @@ def _check_sources(sources: dict[str, str]) -> tuple[set[tuple[str, str]], int]:
         for token in contract["required"]:
             assert token in bodies[key], f"missing boundary {token!r}: {key}"
 
-    # Both backtest conversion methods delegate to this single proof boundary.
+    # Both market inputs delegate through the shared conversion/proof boundary.
+    conversion = _function(
+        sources["apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"],
+        "load_historical_series",
+    )
+    assert "self.load(" in conversion
+    assert "(inputs.read_period)(" in conversion
+    assert "self.period_visibility(" in conversion
+
     loader = _function(
         sources["apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"],
         "load",
@@ -510,8 +513,8 @@ def _repo_sources() -> dict[str, str]:
 def test_n13_f1_repo_wide_raw_consumers_have_exact_owners_and_boundaries():
     matched, call_count = _check_sources(_repo_sources())
     print(f"selected raw owners={len(matched)} references={call_count}")
-    assert len(matched) == 7
-    assert call_count == 8
+    assert len(matched) == 6
+    assert call_count == 10
 
 
 def test_n13_f1_scanner_rejects_zero_selection_and_new_raw_consumer():
@@ -586,7 +589,7 @@ def test_n13_f1_scanner_rejects_astra_glob_import_counterexample():
     assert bypasses == ("raw module glob import",)
 
     sources = dict(_repo_sources())
-    main_path = "apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"
+    main_path = "apps/open-trading-api/core-engine-rust/src/series_fetch.rs"
     assert "crate::candle_store::read_for_timeframe(" in sources[main_path]
     sources[main_path] = (
         "use crate::candle_store::*;\n"
@@ -628,7 +631,7 @@ def test_n13_f1_scanner_rejects_astra_cross_file_reexport_counterexample():
     replacement_sources["unexpected/raw_exports.rs"] = sources[
         "unexpected/raw_exports.rs"
     ]
-    main_path = "apps/open-trading-api/core-engine-rust/src/backtester/data_loader.rs"
+    main_path = "apps/open-trading-api/core-engine-rust/src/series_fetch.rs"
     direct_reader = "crate::candle_store::read_for_timeframe("
     assert direct_reader in replacement_sources[main_path]
     replacement_sources[main_path] = replacement_sources[main_path].replace(

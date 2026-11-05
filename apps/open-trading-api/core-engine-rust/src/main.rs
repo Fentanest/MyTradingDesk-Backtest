@@ -86,6 +86,7 @@ mod ingestion_observability;
 mod generated_intraday_bundle;
 mod historical_reader;
 mod minute_backing;
+mod store_timeframe;
 mod http_error;
 mod indicator_map;
 mod indicators;

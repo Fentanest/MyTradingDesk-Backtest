@@ -2408,18 +2408,10 @@ pub fn read_for_timeframe(
     code: &str,
     timeframe: &str,
 ) -> Vec<Candle> {
-    // Minute timeframes ("15m" …) read from their own minute store. If the exact
-    // minute period isn't persisted but the 1m base is, aggregate up from 1m.
-    if let Some(ncnt) = minute_ncnt(timeframe) {
-        return crate::minute_backing::read_minutes(
-            ncnt, true, crate::minute_backing::MinuteLabel::End,
-            |period| read_candles(data_root, venue, period, code),
-        );
-    }
-    match period_for_timeframe(timeframe) {
-        Some(period) => read_candles(data_root, venue, period, code),
-        None => vec![],
-    }
+    crate::store_timeframe::read_for_timeframe(
+        timeframe, |_| true, crate::minute_backing::MinuteLabel::End,
+        |period| read_candles(data_root, venue, period, code),
+    )
 }
 
 /// [`read_for_timeframe`] 의 **꼬리 한정** 판 — 최근 `max_rows` 봉만 읽는다.

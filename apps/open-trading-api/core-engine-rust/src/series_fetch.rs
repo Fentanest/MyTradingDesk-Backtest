@@ -3908,6 +3908,32 @@ pub(crate) struct IndexTargetSpec {
     pub domestic_code: Option<&'static str>,
 }
 
+/// Backtest consumer policy supplied alongside index identity. The shared
+/// loader never infers visibility, year evidence or error handling from names.
+#[derive(Clone, Copy)]
+pub(crate) struct BacktestIndexInputs {
+    pub visible_at: fn(i64, &str) -> i64,
+    pub year_coverage: Option<fn(&[candle::Candle], chrono::NaiveDate, chrono::NaiveDate) -> Result<(), String>>,
+    pub preserved_error_prefix: Option<&'static str>,
+    pub coverage_end_label: bool,
+}
+
+impl IndexTargetSpec {
+    pub(crate) fn backtest_inputs(self) -> BacktestIndexInputs {
+        match self.asset {
+            historical_reader::AssetClass::IndexUs => BacktestIndexInputs {
+                visible_at: crate::index_year::visible_at,
+                year_coverage: Some(crate::index_year::require_coverage),
+                preserved_error_prefix: Some("YEAR_"), coverage_end_label: false,
+            },
+            _ => BacktestIndexInputs {
+                visible_at: |ts, _| ts, year_coverage: None,
+                preserved_error_prefix: None, coverage_end_label: true,
+            },
+        }
+    }
+}
+
 pub(crate) fn index_target_spec(target: &str) -> Option<IndexTargetSpec> {
     if let Some(code) = domestic_index_code_for_target(target) {
         return Some(IndexTargetSpec { asset: historical_reader::AssetClass::IndexKr,

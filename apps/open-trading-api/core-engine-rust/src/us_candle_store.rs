@@ -842,16 +842,10 @@ pub fn read_for_timeframe(
     from_ts: Option<i64>,
     to_ts: Option<i64>,
 ) -> Vec<Candle> {
-    if let Some(ncnt) = crate::candle_store::minute_ncnt(timeframe) {
-        return crate::minute_backing::read_minutes(
-            ncnt, minute_aggregation_grid_exact(ncnt), crate::minute_backing::MinuteLabel::Start,
-            |period| read_range(data_root, period, symbol, from_ts, to_ts),
-        );
-    }
-    if let Some(period) = crate::candle_store::period_for_timeframe(timeframe) {
-        return read_range(data_root, period, symbol, from_ts, to_ts);
-    }
-    vec![]
+    crate::store_timeframe::read_for_timeframe(
+        timeframe, minute_aggregation_grid_exact, crate::minute_backing::MinuteLabel::Start,
+        |period| read_range(data_root, period, symbol, from_ts, to_ts),
+    )
 }
 
 /// 스토어가 요청 하한(`sdate`, 현지 ET 날짜 YYYYMMDD)까지 **실제로 덮는가**.
@@ -903,13 +897,10 @@ pub fn timeframe_covers_since(data_root: &str, symbol: &str, timeframe: &str, sd
 /// 커버리지를 물었는데, 3m 은 저장되지 않고 1m 에서 집계되므로 항상 `None` 이었다
 /// — 스토어를 실제로 썼는데도 응답의 `store_coverage` 가 null 로 나갔다.
 pub fn backing_period(data_root: &str, symbol: &str, timeframe: &str) -> Option<String> {
-    if let Some(ncnt) = crate::candle_store::minute_ncnt(timeframe) {
-        let direct = format!("{ncnt}m");
-        return crate::minute_backing::select_minute_backing(
-            ncnt, coverage(data_root, &direct, symbol).is_some(), minute_aggregation_grid_exact(ncnt),
-        );
-    }
-    crate::candle_store::period_for_timeframe(timeframe).map(str::to_string)
+    crate::store_timeframe::backing_period(
+        timeframe, minute_aggregation_grid_exact,
+        |period| coverage(data_root, period, symbol).is_some(),
+    )
 }
 
 /// [`coverage`] 의 타임프레임 판 — [`backing_period`] 가 정한 실제 파일을 본다.
