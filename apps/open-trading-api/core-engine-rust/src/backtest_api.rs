@@ -1161,15 +1161,10 @@ async fn execute_backtest(
                     market,
                 )?;
                 if benchmark.timeframe == "1y" {
-                    let store_market = if market == graph_runtime::model::RuntimeBenchmarkMarket::Us { "us" } else { "krx" };
-                    let candles = crate::benchmark_store::read(&state.historical_candles, &state.data_root, store_market, "1y", &target).map_err(series_input_error)?;
-                    if store_market == "us" {
-                        crate::index_year::require_coverage(
-                            &candles,
-                            chrono::NaiveDate::parse_from_str(&request.start_date.replace('-', ""), "%Y%m%d").map_err(|e| e.to_string())?,
-                            chrono::NaiveDate::parse_from_str(&request.end_date.replace('-', ""), "%Y%m%d").map_err(|e| e.to_string())?,
-                        )?;
-                    }
+                    let spec = crate::series_fetch::index_target_spec(&target)
+                        .ok_or_else(|| format!("SERIES_TARGET_UNSUPPORTED: series_target={target}"))?;
+                    load_backtest_index_series(state, spec, &target, &benchmark.timeframe, request)
+                        .await?;
                     continue;
                 }
                 crate::series_fetch::load_or_fetch_runtime_benchmark(
@@ -1341,6 +1336,180 @@ mod tests {
         assert!(super::validate_backtest_index_series(&yearly, kr, "kospi", "1y", "2024-01-01", "20251231").is_ok());
         assert_eq!(super::validate_backtest_index_series(&yearly, us, "spx", "1y", "2024-01-01", "20251231").unwrap_err(),
             "SERIES_INPUT_UNAVAILABLE: overseas index Y requested coverage");
+    }
+
+    #[tokio::test]
+    async fn krus3_year_loader_keeps_canonical_source_and_market_coverage() {
+        let day = |year, month| {
+            chrono::NaiveDate::from_ymd_opt(year, month, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp()
+        };
+        for target in ["kospi", "spx"] {
+            let root = std::env::temp_dir().join(format!("krus3-year-{}", crate::candle_wal::tx_id()));
+            std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
+            std::fs::write(
+                root.join("shared/market-calendar/market-ledger.json"),
+                "authority",
+            )
+            .unwrap();
+            let state = std::sync::Arc::new(crate::series_fetch::tests::n7f_test_state(
+                &root,
+                "http://127.0.0.1:9",
+            ));
+            let spec = crate::series_fetch::index_target_spec(target).unwrap();
+            // KR reads direct Y; US must derive closed Y from proven M, never a Y file.
+            let path = crate::benchmark_store::csv_path(
+                root.to_str().unwrap(),
+                spec.market,
+                if spec.market == "us" { "1mo" } else { "1y" },
+                target,
+            )
+            .unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let write_years = |years: &[i32]| {
+                let mut rows = Vec::new();
+                for &year in years {
+                    for month in 1..=if spec.market == "us" { 12 } else { 1 } {
+                        let mut row = crate::candle_csv::Row::legacy(crate::candle::Candle::new(
+                            day(year, month),
+                            10.,
+                            12.,
+                            9.,
+                            11.,
+                            2.,
+                        ));
+                        row.source = "ls".into();
+                        row.price_basis = "adjusted".into();
+                        rows.push(row);
+                    }
+                }
+                let raw_hash = crate::candle_csv::sha(b"{}");
+                let raw_ref = format!("candle-ingestion/provider-raw/{raw_hash}.json");
+                std::fs::create_dir_all(root.join("candle-ingestion/provider-raw")).unwrap();
+                std::fs::write(root.join(&raw_ref), "{}").unwrap();
+                let proof = crate::candle_provenance::Proof {
+                    schema_version: 2,
+                    coordinate: crate::candle_wal::coordinate(root.to_str().unwrap(), &path).unwrap(),
+                    source: "ls".into(),
+                    price_basis: "adjusted".into(),
+                    krx_finality: None,
+                    provider_proofs: vec![crate::candle_ingestion::ProviderProof {
+                        provider: "ls".into(),
+                        endpoint_tr: if spec.market == "us" {
+                            "t3518"
+                        } else {
+                            "t8429"
+                        }
+                        .into(),
+                        http_status: 200,
+                        response_at: "2026-01-02T00:00:00Z".into(),
+                        response_hash: raw_hash,
+                        raw_response_ref: raw_ref,
+                        end_proof: Some(crate::candle_ingestion::EndProof::ShortPage {
+                            rows: rows.len(),
+                            requested: 100,
+                        }),
+                        ..Default::default()
+                    }],
+                    row_content_hashes: rows.iter().map(|r| r.content_hash()).collect(),
+                };
+                let bytes = serde_json::to_vec(&proof).unwrap();
+                let proof_id = crate::candle_csv::sha(&bytes);
+                let proof_path = crate::candle_provenance::path(root.to_str().unwrap(), &proof_id);
+                std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
+                std::fs::write(proof_path, bytes).unwrap();
+                let body: String = rows
+                    .iter_mut()
+                    .map(|r| {
+                        r.proof_id = proof_id.clone();
+                        r.seal();
+                        r.encode()
+                    })
+                    .collect();
+                std::fs::write(&path, body).unwrap();
+                proof_id
+            };
+            let req = crate::backtester::RunRequest {
+                start_date: "2024-01-01".into(),
+                end_date: "2025-12-31".into(),
+                ..Default::default()
+            };
+            let proof_id = write_years(&[2024, 2025]);
+            let loaded = super::load_backtest_index_series(&state, spec, target, "1y", &req)
+                .await
+                .unwrap();
+            assert_eq!(
+                loaded,
+                [2024, 2025]
+                    .iter()
+                    .map(|year| crate::candle::Candle::new(
+                        day(*year, 1),
+                        10.,
+                        12.,
+                        9.,
+                        11.,
+                        if spec.market == "us" { 24. } else { 2. }
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            if spec.market == "us" {
+                std::fs::remove_file(crate::candle_provenance::path(
+                    root.to_str().unwrap(),
+                    &proof_id,
+                ))
+                .unwrap();
+            } else {
+                // Direct KR benchmark reads retain v2 codec/hash validation;
+                // they do not adopt the US external monthly-proof policy.
+                let body = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, body.replacen(",11,", ",10,", 1)).unwrap();
+            }
+            let state = std::sync::Arc::new(crate::series_fetch::tests::n7f_test_state(
+                &root,
+                "http://127.0.0.1:9",
+            ));
+            let error = super::load_backtest_index_series(&state, spec, target, "1y", &req)
+                .await
+                .unwrap_err();
+            assert!(
+                error.starts_with(if spec.market == "us" {
+                    "YEAR_SOURCE_UNVERIFIED:"
+                } else {
+                    "SERIES_INPUT_UNAVAILABLE:"
+                }),
+                "{error}"
+            );
+            write_years(&[2025]);
+            let missing_year =
+                super::load_backtest_index_series(&state, spec, target, "1y", &req).await;
+            if spec.market == "us" {
+                assert_eq!(
+                    missing_year.unwrap_err(),
+                    "SERIES_INPUT_UNAVAILABLE: overseas index Y requested coverage"
+                );
+            } else {
+                // Direct KR Y retains its existing policy; no US monthly proof rule is invented.
+                assert_eq!(missing_year.unwrap().len(), 1);
+                write_years(&[2023]);
+                assert_eq!(
+                    super::load_backtest_index_series(&state, spec, target, "1y", &req)
+                        .await
+                        .unwrap_err(),
+                    "SERIES_INPUT_UNAVAILABLE: kospi@1y: coverage through 20251231"
+                );
+            }
+            std::fs::remove_file(&path).unwrap();
+            assert!(
+                super::load_backtest_index_series(&state, spec, target, "1y", &req)
+                    .await
+                    .is_err()
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
