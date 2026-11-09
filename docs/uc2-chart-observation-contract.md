@@ -18,9 +18,9 @@ API/소켓 분할은 **첫 페이지 요청 시각의 분 내림**이다. 페이
 
 ## 호출 예산·후속 소유
 
-코어 task-local 검증 문맥 안의 g3203/g3204 매 시도는 프로세스 공용 TR별 bucket에 진입한다. 환경 설정 `US_CHART_VALIDATION_RATE=0.2`, `US_CHART_VALIDATION_BURST=2`, `US_CHART_VALIDATION_WAIT_SECONDS=2`. egress `max_physical_attempts=1`은 기존 WF 계약을 재사용한다. 페이지·동일 커서 재시도 모두 토큰을 소비한다. 마감은 `chart_validation_budget_exhausted`; 사용 가능한 과거 봉과 별개로 검증 실패를 표시한다. 최초 조회는 interactive 예산이며 다른 소비자는 자기 기존 lane을 유지한다.
+차트는 기존 coordinator의 브로커 조회 한도를 사용한다. 별도 차트 토큰 예산·환경 설정·예산 소진 거부는 제거한다. 검증 문맥의 egress `max_physical_attempts=1`과 기존 공급자 실패·재시도 처리는 유지한다. 재접속·요청 세대·시각·선택 세션의 의미는 유지하며, 진단 실패가 이미 받은 정상 봉을 가리지 않는다.
 
-- UC-3: 최초 API 응답을 추가 호출 없이 대조에 재사용한다. 교정 intent/journal은 이 작업에 없다. 재수집은 기존 background ingestion 예산이며 UC bucket 밖이다. 저장본 전용 행은 `store_only_unresolved`로 유지한다.
+- UC-3: 최초 API 응답을 추가 호출 없이 대조에 재사용한다. 교정 intent/journal은 이 작업에 없다. 재수집은 기존 background ingestion 예산을 사용한다. 저장본 전용 행은 `store_only_unresolved`로 유지한다.
 - UC-4: 기존 60초 폴을 교체할 때 `validation=periodic`을 사용한다. 꼬리 검증 범위가 이전 prefix와 이어질 때만 경계를 전진해야 한다. 이 작업은 주기 점검·journal을 구현하지 않는다.
 - UC-5: complete인 세션의 첫 실제 체결 뒤 빈 분만 표시 추정한다. 공식 배열과 표시 배열을 분리하고 추정을 증명/저장/지표 입력으로 승격하지 않는다. N분 혼합 버킷은 실거래 OHLCV 그대로 + 추정 분 포함 표식, 전체 추정 버킷만 수평 0량이다. 해당 표시 예외 구현·제품 계약 반영은 UC-5 소유다.
 

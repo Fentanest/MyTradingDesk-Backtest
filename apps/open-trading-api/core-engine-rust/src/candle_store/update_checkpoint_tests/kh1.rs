@@ -580,3 +580,53 @@ async fn kh1_legacy_without_kis_target_is_provider_empty_and_runs_halt_classific
         handle.abort();
     }
 }
+
+#[tokio::test]
+async fn degate_weekday_daily_without_calendar_stores_received_today() {
+    let root = temp_data_root("degate-daily");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    // The shared legacy test owner seeds a calendar; remove that fixture so this
+    // scenario exercises actual absence throughout the provider/write path.
+    std::fs::remove_file(Path::new(&root).join("shared/market-calendar/market-ledger.json")).unwrap();
+    crate::provider_bad_rows::tests::initialize(&root);
+    let seen = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+    let captured = seen.clone();
+    let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:code",
+        axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String,String>>| {
+            captured.lock().unwrap().push(q.clone());
+            async move {
+                let rows: Vec<_> = ["20261109", "20261110"].into_iter()
+                    .filter(|date| *date >= q["from"].as_str() && *date <= q["to"].as_str())
+                    .map(|date| serde_json::json!({"stck_bsop_date":date,
+                        "stck_oprc":"100", "stck_hgpr":"112", "stck_lwpr":"99",
+                        "stck_clpr":"110", "acml_vol":"7"})).collect();
+                let raw = serde_json::json!({"rt_cd":"0","output2":rows}).to_string();
+                axum::Json(serde_json::json!({"request":q,
+                    "response_sha256":crate::candle_csv::sha(raw.as_bytes()), "raw_response":raw}))
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let state = fixture_engine_with_gateway(&root, None, &url);
+    let task = task("krx:005930:D");
+    let mut p = UpdateProgress { campaign_id:"degate-daily".into(),
+        target_date:"2026-11-10".into(), ..Default::default() };
+    p.coordinates.insert(coordinate_id(&p,&task), UpdateCoordinateState {
+        kis_pages:Some(Journal::new("D","20261109","20261110").unwrap()),
+        ..Default::default()
+    });
+    let now = chrono::DateTime::parse_from_rfc3339("2026-11-10T01:00:00Z").unwrap().with_timezone(&Utc);
+    assert!(!Path::new(&root).join("shared/market-calendar/market-ledger.json").exists());
+    let result = kis_pages::collect(&state,&task,"2026-11-10",now,&mut p,true).await.unwrap();
+    assert!(matches!(result,UpdateProviderSuccess::Complete{rows:2,..}));
+    let rows = crate::candle_csv::read(&csv_path(&root,"krx","D","005930")).unwrap();
+    assert_eq!(rows.iter().map(|r|r.candle).collect::<Vec<_>>(), vec![
+        Candle::new(1794182400,100.,112.,99.,110.,7.),
+        Candle::new(1794268800,100.,112.,99.,110.,7.),
+    ]);
+    assert_eq!(seen.lock().unwrap().len(),1);
+    assert!(!Path::new(&root).join("shared/market-calendar/market-ledger.json").exists());
+    server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}

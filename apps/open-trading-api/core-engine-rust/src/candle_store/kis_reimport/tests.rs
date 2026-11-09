@@ -1746,17 +1746,15 @@ async fn btfeat_stop_preserves_budget_and_same_run_resumes() {
 
 /// The production engine against a loopback LS coordinator, never broker egress.
 #[tokio::test]
-async fn reimport_us_ls_plan_stop_resume_apply_preserves_gaps_and_minute_labels() {
+async fn degate_reimport_us_without_calendar_stop_resume_apply_preserves_values() {
     for period in ["D","1m"] {
         let f=Fixture::new();
         let _owner=crate::series_ledger_store::test_owner(&f.canonical);
+        std::fs::remove_file(f.canonical.join("shared/market-calendar/market-ledger.json")).unwrap();
         let root=f.canonical.to_str().unwrap();
         for name in ["_update.json","_progress.json"] { std::fs::remove_file(f.canonical.join("candle-store").join(name)).unwrap(); }
         crate::collection_targets::test_admit(&f.canonical,&["005930"],&["AAPL"]);
-        crate::candle_due::fixtures::write_ledgers(root,&["005930"]);
-        // This helper's partial listing rows are for calendar-only fixtures.
-        // Let the real WAL writer publish its complete series ledger below.
-        std::fs::remove_file(f.canonical.join("candle-ingestion/series-date-ledger.json")).unwrap();
+        assert!(!f.canonical.join("shared/market-calendar/market-ledger.json").exists());
         crate::provider_bad_rows::tests::initialize(root);
         let catalog=f.canonical.join("shared/catalog/us/symbols.json");
         std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
@@ -1817,6 +1815,7 @@ async fn reimport_us_ls_plan_stop_resume_apply_preserves_gaps_and_minute_labels(
         assert_eq!(calls.load(Ordering::SeqCst),if period=="D" {3}else{1});
         let rows=parse_csv(&read_fixed(&f.staging.join("fixed-run"),c.candidate_ref.as_ref().unwrap(),c.candidate_sha256.as_ref().unwrap()).unwrap()).unwrap();
         assert_eq!(rows.len(),old.len());assert!(rows.iter().all(|r|r.source=="ls" && r.price_basis==spec.coordinates[0].basis()));
+        assert!(rows.iter().all(|r| (r.candle.open,r.candle.high,r.candle.low,r.candle.close,r.candle.volume)==(100.,110.,90.,105.,10.)));
         if period=="1m" {assert_eq!(rows[0].candle.ts,old[0].candle.ts,"LS end-label becomes interval start exactly once");}
         let hash=sha(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap());
         let result=operator::apply(&f.staging,&f.canonical,&spec.run_id,&hash).await.unwrap();

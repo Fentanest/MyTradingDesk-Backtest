@@ -36,7 +36,7 @@ fn u10_short_daily_suffix_preserves_prefix_and_serialized_cursor() {
         (5, "19850204", "19850203"),
     ] {
         let ts = Cursor::new("D", oldest, oldest).unwrap().start;
-        journal.cursor.advance("D", rows, Some(ts), None, false);
+        journal.cursor.advance("D", rows, Some(ts), None);
         journal.calls += 1;
         journal = serde_json::from_str(&serde_json::to_string(&journal).unwrap()).unwrap();
         assert!(!journal.cursor.finished());
@@ -50,14 +50,14 @@ fn u10_short_daily_suffix_preserves_prefix_and_serialized_cursor() {
     // Reaching the original floor completes the range; an empty prefix may
     // complete traversal too, while reimport's missing-date comparison remains.
     let mut empty = journal.cursor.clone();
-    empty.advance("D", 0, None, None, false);
+    empty.advance("D", 0, None, None);
     assert!(empty.finished());
     let floor = journal.cursor.start;
-    journal.cursor.advance("D", 3, Some(floor), None, false);
+    journal.cursor.advance("D", 3, Some(floor), None);
     assert!(journal.cursor.finished());
     for oldest in [None, Some(floor + 90 * 86400)] {
         let mut stalled = Cursor::new("D", "19850104", "19850221").unwrap();
-        stalled.advance("D", 5, oldest, None, false);
+        stalled.advance("D", 5, oldest, None);
         assert_eq!(stalled.termination, Some(Termination::NoProgress));
     }
 }
@@ -171,25 +171,24 @@ fn p5f4_minute_stored_aggregation_keeps_right_boundary() {
 #[test]
 fn kh1_all_five_termination_meanings() {
     let mut c = Cursor::new("D", "20260101", "20260101").unwrap();
-    c.advance("D", 0, None, None, false);
+    c.advance("D", 0, None, None);
     assert_eq!(c.termination, Some(Termination::RangeComplete));
     let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
     c.advance("D",
         0,
         None,
         Some((c.end + 86400, "measured fixture retention proof")),
-        false,
     );
     assert_eq!(c.termination, Some(Termination::ProviderExhausted));
     let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
-    c.advance("D", 0, None, None, false);
+    c.advance("D", 0, None, None);
     c.cap();
     assert_eq!(c.termination, Some(Termination::RangeUnverified));
     let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
     c.cap();
     assert_eq!(c.termination, Some(Termination::CapReached));
     let mut c = Cursor::new("D", "20250101", "20260101").unwrap();
-    c.advance("D", 100, Some(c.inner_end + c.unit), None, false);
+    c.advance("D", 100, Some(c.inner_end + c.unit), None);
     assert_eq!(c.termination, Some(Termination::NoProgress));
 }
 
@@ -208,7 +207,7 @@ fn kh1_full_window_inner_pages_and_restart_same_rows() {
             .copied()
             .collect();
         seen.extend(&page);
-        c.advance("1m", page.len(), page.last().copied(), None, false);
+        c.advance("1m", page.len(), page.last().copied(), None);
         assert_eq!(c.window_start, outer);
         c = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
     }
@@ -224,7 +223,7 @@ fn kh1_short_and_empty_windows_do_not_hide_older_data() {
             break;
         }
         windows.push((c.window_start, c.window_end));
-        c.advance("D", count, Some(c.window_start), None, false);
+        c.advance("D", count, Some(c.window_start), None);
     }
     assert!(c.finished());
     for pair in windows.windows(2) {

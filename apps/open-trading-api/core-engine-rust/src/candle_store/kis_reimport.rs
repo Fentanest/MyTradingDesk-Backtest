@@ -703,7 +703,6 @@ fn require_targets(canonical_root: &Path, coordinates: &[Coordinate]) -> Result<
     let root = canonical_root.to_string_lossy();
     // 지원하지 않는 좌표는 원래대로 실패로 남고(원본 보존) 호출하지 않으므로 여기서 거르지 않는다.
     for c in coordinates.iter().filter(|c| c.venue != "index/krx" && c.supported()) {
-        if c.is_us() { ls_pages::require_calendar(canonical_root,c)?; }
         let admission = crate::collection_targets::equity_admission(
             &root,
             if c.is_us() { crate::collection_targets::Market::Us } else { crate::collection_targets::Market::Kr },
