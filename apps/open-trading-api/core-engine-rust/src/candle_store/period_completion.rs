@@ -123,10 +123,17 @@ pub(super) fn plan(
     _now: DateTime<Utc>,
 ) -> Result<()> {
     for task in tasks.iter_mut().filter(|t| matches!(t.period.as_str(), "W" | "M" | "Y")) {
+        task.catch_up = None;
         let coordinate = crate::candle_wal::coordinate(root,
             &csv_path(root, &task.venue, &task.period, &task.code))?;
         // A partially received reset keeps its full original range across restarts.
-        let receiving = super::period_reset::receiving(root, &coordinate)?;
+        let receiving = match super::period_reset::receiving(root, &coordinate) {
+            Ok(receiving) => receiving,
+            Err(error) => {
+                tracing::warn!(%coordinate, %error, "period completion skipped reset coordinate");
+                continue;
+            }
+        };
         let observed = read_candles(root, &task.venue, &task.period, &task.code)
             .iter().filter_map(|c| DateTime::from_timestamp(c.ts, 0))
             .map(|at| at.date_naive()).min();
