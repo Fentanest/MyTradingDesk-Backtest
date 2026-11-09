@@ -2,12 +2,40 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestReadinessWithoutHostFirewallState(t *testing.T) {
+	for _, tc := range []struct {
+		required string
+		status   int
+	}{
+		{"false", http.StatusOK},
+		{"true", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.required, func(t *testing.T) {
+			t.Setenv("LS_EGRESS_FIREWALL_STATE_REQUIRED", tc.required)
+			t.Setenv("LS_EGRESS_FIREWALL_STATE_FILE", filepath.Join(t.TempDir(), "missing.json"))
+			egress, requests := testEgress(t, func(tw http.ResponseWriter, r *http.Request) {
+				t.Error("readiness must not contact a broker")
+			})
+			response := httptest.NewRecorder()
+			egress.handleReadiness(response, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+			if response.Code != tc.status {
+				t.Fatalf("status = %d, want %d: %s", response.Code, tc.status, response.Body.String())
+			}
+			if requests.Load() != 0 {
+				t.Fatal("readiness sent an HTTP request")
+			}
+		})
+	}
+}
 
 func testFirewallGate(t *testing.T, state firewallState) *firewallStateGate {
 	t.Helper()

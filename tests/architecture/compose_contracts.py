@@ -137,7 +137,7 @@ def test_deploy_stages_coordinator_until_current_firewall_identity_is_ready():
         assert services["api-gateway"]["depends_on"][dependency]["condition"] == "service_healthy"
 
 
-def _deploy_fixture(tmp_path, *, fail_first=False):
+def _deploy_fixture(tmp_path, *, fail_first=False, firewall_required=False):
     """Run the real deploy branch in a synthetic repository; never invoke Docker."""
     scripts = tmp_path / "scripts"
     scripts.mkdir()
@@ -150,6 +150,8 @@ def _deploy_fixture(tmp_path, *, fail_first=False):
         name: {"image": service["image"], "build": {"args": {"VCS_REF": "fixture-revision"}}}
         for name, service in _load_compose()["services"].items() if "build" in service
     }}
+    config["services"]["ls-coordinator"]["environment"] = {
+        "LS_EGRESS_FIREWALL_STATE_REQUIRED": str(firewall_required).lower()}
     (tmp_path / "config.json").write_text(json.dumps(config))
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -177,6 +179,8 @@ if args[0] == "compose":
 elif args[:2] == ["image", "inspect"]:
     print("fixture-revision")
 elif args[0] == "inspect":
+    if ".State.Health" in args[2]:
+        Path("firewall-wait-called").touch()
     print("healthy" if ".State.Health" in args[2] else
           "running" if ".State.Status" in args[2] else "fixture-revision")
 else:
@@ -213,6 +217,14 @@ def test_deploy_passes_calculated_fingerprints_to_compose(tmp_path):
     assert all(call["fingerprints"] == expected for call in calls)
     assert "--no-deps" in calls[0]["args"]
     assert "--wait" in calls[1]["args"]
+    assert not (tmp_path / "firewall-wait-called").exists()
+
+
+def test_deploy_waits_for_host_firewall_only_when_required(tmp_path):
+    _, env = _deploy_fixture(tmp_path, firewall_required=True)
+    result = _run_fixture_deploy(tmp_path, env)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "firewall-wait-called").exists()
 
 
 def test_deploy_retries_with_same_fingerprints_after_partial_failure(tmp_path):

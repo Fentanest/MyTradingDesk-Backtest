@@ -451,7 +451,7 @@ def test_ls_network_enforcement_has_narrow_ports_refresh_and_rollback():
     assert "different host boot" in gate
     assert "different coordinator container" in gate
     assert "firewall state is stale" in gate
-    assert environment["LS_EGRESS_FIREWALL_STATE_REQUIRED"] == "true"
+    assert environment["LS_EGRESS_FIREWALL_STATE_REQUIRED"] == "${LS_EGRESS_FIREWALL_STATE_REQUIRED:-false}"
     assert environment["LS_EGRESS_FIREWALL_STATE_MAX_AGE_SECONDS"] == "180"
     assert "validate_ls_egress_preflight" in nightly
     assert nightly.index("validate_ls_egress_preflight ||") < nightly.index(

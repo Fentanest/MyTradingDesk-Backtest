@@ -297,7 +297,11 @@ case "${MODE}" in
     # 않도록 coordinator를 먼저 교체한다. core도 먼저 시작하여 host refresh가
     # 필요로 하는 source identity를 콜드 기동에서도 제공한다.
     compose up -d --no-deps ls-coordinator core-engine
-    wait_for_coordinator_firewall_ready
+    # .env 도 포함한 실제 Compose 값으로 판정한다(셸 환경만 보면 누락된다).
+    firewall_state_required="$(jq -r '.services["ls-coordinator"].environment.LS_EGRESS_FIREWALL_STATE_REQUIRED' <<<"${BASE_COMPOSE_JSON}")"
+    if [[ "${firewall_state_required,,}" == "true" ]]; then
+      wait_for_coordinator_firewall_ready
+    fi
     # gateway 재생성은 Compose의 coordinator/core/lean healthy 의존을 따른다.
     compose up -d --wait --wait-timeout "${COMPOSE_WAIT_TIMEOUT:-3600}"
     verify_images

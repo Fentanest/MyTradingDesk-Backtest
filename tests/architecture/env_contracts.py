@@ -34,6 +34,14 @@ def test_retired_operator_key_fails_without_echoing_value(verifier, tmp_path, mo
     assert "KIWOOM_PROD_APP_KEY" in str(exc.value)
     assert "synthetic-hidden-value" not in str(exc.value)
 
+
+def test_optional_host_firewall_gate_allows_operator_choice(verifier, tmp_path, monkeypatch):
+    operator = tmp_path / ".env"
+    monkeypatch.setattr(verifier, "ROOT_ENV", operator)
+    for value in ("false", "true"):
+        operator.write_text(f"LS_EGRESS_FIREWALL_STATE_REQUIRED={value}\n")
+        verifier.check()
+
 def test_optional_calendar_key_materializes_only_to_gateway(verifier, tmp_path, monkeypatch, capsys):
     spec = importlib.util.spec_from_file_location("calendar_materializer", ROOT / "scripts/materialize-owner-secret-files.py")
     materializer = importlib.util.module_from_spec(spec)

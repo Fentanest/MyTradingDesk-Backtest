@@ -146,8 +146,8 @@ services:
       DATA_ROOT: /app/data
       TZ: ${TZ:-Asia/Seoul}
       LS_PROD_URL: ${LS_PROD_URL:-https://openapi.ls-sec.co.kr:8080}
-      # 호스트 nft refresh가 현 부팅에서 exact policy/set 재검증에 성공했고 3분 이내인지 확인한다.
-      LS_EGRESS_FIREWALL_STATE_REQUIRED: "true"
+      # 선택한 호스트만 nft 상태를 요구한다. 기본 설치는 호스트 refresh 없이 시작한다.
+      LS_EGRESS_FIREWALL_STATE_REQUIRED: ${LS_EGRESS_FIREWALL_STATE_REQUIRED:-false}
       LS_EGRESS_FIREWALL_STATE_FILE: /app/data/repair-ledger/mtd-backtest-ls-egress-firewall.state.json
       LS_EGRESS_FIREWALL_STATE_MAX_AGE_SECONDS: "180"
       LS_COORDINATOR_CREDENTIALS_DIR: /run/credentials/ls-coordinator

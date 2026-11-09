@@ -34,20 +34,8 @@ func main() {
 	mux.HandleFunc("GET /health/live", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "live"})
 	})
-	mux.HandleFunc("GET /health/ready", func(w http.ResponseWriter, _ *http.Request) {
-		if err := egress.Ready(); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "rate_table": len(coordinator.rates), "transport_contracts": len(egress.contracts)})
-	})
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		if err := egress.Ready(); err != nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "rate_table": len(coordinator.rates), "transport_contracts": len(egress.contracts)})
-	})
+	mux.HandleFunc("GET /health/ready", egress.handleReadiness)
+	mux.HandleFunc("GET /health", egress.handleReadiness)
 	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		_, _ = w.Write([]byte(coordinator.Metrics()))
@@ -114,6 +102,14 @@ func main() {
 			log.Printf("LS coordinator graceful shutdown: %v", err)
 		}
 	}
+}
+
+func (e *Egress) handleReadiness(w http.ResponseWriter, _ *http.Request) {
+	if err := e.Ready(); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "rate_table": len(e.coordinator.rates), "transport_contracts": len(e.contracts)})
 }
 
 func startWatchdog(stop <-chan struct{}, interval time.Duration, ready func() error) <-chan error {

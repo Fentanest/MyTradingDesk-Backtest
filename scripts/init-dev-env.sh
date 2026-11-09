@@ -74,3 +74,8 @@ PY
 )
 
 printf '%s\n' "development environment ready"
+printf '%s\n' \
+  "키를 바꾼 뒤에는 시작 시 읽은 자격증명 풀을 다시 로드해야 합니다." \
+  "이미 실행 중인 스택: docker compose up -d --no-deps --force-recreate ls-coordinator api-gateway" \
+  "확인: docker compose ps ls-coordinator api-gateway (healthy 여부 확인)" \
+  "소스 빌드 환경의 전체 반영은 bash scripts/deploy-compose.sh 를 사용합니다."
