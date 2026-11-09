@@ -49,10 +49,11 @@ def test_no_nested_instructions_runbook_or_sol_logs(public):
     assert not [p for p in public if "deployment-runbook" in p or ".sol-logs" in p]
 
 
-def test_symlink_count_is_stable(public):
-    # 심볼릭 링크가 내부 파일을 가리키지 않는지 확인(개수는 아카이브 산출물 기준으로 보고만 한다).
+def test_symlink_count_matches_tracked_non_excluded_links(public):
     _, links = _archive()
-    assert links >= 0
+    ls = subprocess.run(["git", "ls-files", "-s"], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    tracked = [l.split("\t", 1)[1] for l in ls.splitlines() if l.startswith("120000")]
+    assert links == len([p for p in tracked if p in public])
 
 
 def test_readme_has_no_personal_traces_and_public_links_resolve(public):
