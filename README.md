@@ -6,7 +6,7 @@
 
 | 서비스 | 역할 | 기본 주소·포트 |
 | --- | --- | --- |
-| `web-gateway` | 브라우저 단일 진입점 | `http://localhost:8081` |
+| `web-gateway` | 브라우저 단일 진입점 | `http://localhost:8081` (기본 127.0.0.1 바인드, 다른 기기 접속은 `.env` 의 `WEB_GATEWAY_BIND=0.0.0.0` 또는 LAN IP) |
 | `backtester-ui` | 백테스트·수집 대상·적재 관측 화면 | internal `3000`, `/backtest` |
 | `api-gateway` | 조회·백테스트 중계, 운영자 변경 인증, KIS 조회 | host loopback `3097` → `2997` |
 | `core-engine` | 캔들 단일 writer, 수집·휴지통·Rust 백테스트 | host loopback `3098` → `2998` |

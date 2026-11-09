@@ -395,7 +395,7 @@ def test_compose_keeps_quantconnect_lean_and_go_rust_boundaries():
     assert services["api-gateway"]["ports"] == ["127.0.0.1:${API_GATEWAY_PORT:-3097}:2997"]
     assert services["core-engine"]["ports"] == ["127.0.0.1:${CORE_ENGINE_PORT:-3098}:2998"]
     assert "redis" not in services
-    assert services["web-gateway"]["ports"] == ["${WEB_GATEWAY_PORT:-8081}:8080"]
+    assert services["web-gateway"]["ports"] == ["${WEB_GATEWAY_BIND:-127.0.0.1}:${WEB_GATEWAY_PORT:-8081}:8080"]
     web_deps = services["web-gateway"]["depends_on"]
     assert "workspace-ui" not in web_deps
     assert "watch-bot-live-ui" not in web_deps

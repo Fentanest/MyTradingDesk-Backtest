@@ -377,7 +377,7 @@ services:
       args:
         VCS_REF: ${IMAGE_REVISION:-unversioned}
     ports:
-      - "${WEB_GATEWAY_PORT:-8081}:8080"
+      - "${WEB_GATEWAY_BIND:-127.0.0.1}:${WEB_GATEWAY_PORT:-8081}:8080"
     depends_on:
       backtester-ui:
         condition: service_healthy
