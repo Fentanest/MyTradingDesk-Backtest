@@ -115,6 +115,7 @@ test("B03 a failed YAML replacement clears the previous strategy and blocks exec
   const bindings = {
     setImportedYaml: (value: string | null) => { importedYaml = value; },
     setSelectedId: (value: string | null) => { selectedId = value; },
+    setHandoffName: noop, setParamOverrides: noop,
   };
   const handleFile = compile(initializer(dropAst, "handleFile"), {
     onFileSelect: compile(initializer(ast, "handleImport"), bindings),
