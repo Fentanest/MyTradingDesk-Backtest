@@ -1,10 +1,11 @@
-# BT-DEGATE — 달력·완전성 사용 제한 제거 계획 초안
+# BT-DEGATE — 달력·완전성 사용 제한 제거 계획 r2
 
-- 작업 ID: `BT-DEGATE-PLAN`; 작성: Codx(Sol 배정, `sol-bt-degate-plan`).
-- 요청: `!계획!`. 요청 모드: **plan-and-implement**(사용자 결정의 전체 절차). **이번 세션의 허용 범위는 계획 초안 작성·보존 커밋뿐**이며 제품 구현 허가는 없음. 계획 상태: **초안 / Astra 기술 검토·Claude 정본화 대기**. 정본화만으로 이 세션이 구현을 시작하지 않는다.
+- 작업 ID: `BT-DEGATE-PLAN`; 작성: Codx(Sol 배정, `sol-bt-degate-plan-r2`).
+- 요청: `!계획!`. 요청 모드: **plan-and-implement**(사용자 결정의 전체 절차). **이번 세션의 허용 범위는 계획 r2 보완·보존 커밋뿐**이며 제품 구현 허가는 없음. 계획 상태: **r2 보완 / Astra 재검토·Claude 정본화 대기**. 정본화만으로 이 세션이 구현을 시작하지 않는다.
 - 기준 소스: `72d62759c628a6ea90ec6b94698c521a8c7b9419`; 브랜치 `bt-degate-plan`; worktree `/home/better0101/projects/mytradingdesk/mytradingdesk-backtest-wt/bt-degate-plan`. 시작 시 staged/unstaged/일반 untracked 변경 없음.
 - 승인 입력: `.team/briefs/BT-DEGATE-PLAN-sol.md` 전문, `.team/reviews/RULES-AUDIT-BT/REPORT.md` A~F 전문, `.team/decisions.md` 마지막 「2026-11-09 22:2x KST」 절. `.team`의 기준 절대 위치는 `/home/better0101/projects/mytradingdesk/.team/`이다. 11/10로 적힌 과거 결정·계획보다 **마지막 사용자 결정**을 우선한다.
-- 소유 산출물: 이 `PLAN.md`, `.sol-logs/BT-DEGATE-PLAN/REPORT.md`. `.team`, `.env`, 제품 코드·시험·설정은 수정하지 않는다. 운영 데이터 열람·수집 재개·이관·서비스 변경·push는 이번 작업에 없다.
+- r2 승인 입력: `.team/briefs/BT-DEGATE-PLAN-r2-sol.md`의 총괄 확정 C1~C3, `.team/reviews/RV-PLAN-BT-DEGATE/REPORT.md` C1~C3. 보완 기준 초안은 `deeda5cebd41221d5d0f80a4900c5e89953f3364`이며 새 커밋으로 보존한다.
+- 소유 산출물: 이 `PLAN.md`, `.sol-logs/BT-DEGATE-PLAN/REPORT-r2.md`. `.team`, `.env`, 제품 코드·시험·설정은 수정하지 않는다. 운영 데이터 열람·수집 재개·이관·서비스 변경·push는 이번 작업에 없다.
 
 ## 1. 완료 기준과 유지 범위
 
@@ -16,7 +17,7 @@
 | R2 | 달력 unverified/closed/held/stale·범위 밖·부재와 증명 부속 파일 부재가 정상 봉을 잠그지 않는다. W/M/Y 공급자 응답, 형성 중 공급자 봉도 보존·사용한다. |
 | R3 | E의 사용자 결정 없는 거부·보류·가림을 제거한다. 공급자 오류 행만 격리하고 정상 봉·다른 좌표는 계속한다. 입력 0개와 실제 공급자 실패를 성공으로 표시하지 않는다. |
 | R4 | 빠진 1분이 있어도 N분봉은 받은 실제 봉으로 집계한다. 차트는 개장~첫 체결 전·중간 빈 분·세션 전체 무거래·무거래 일봉 자리를 `-`로 유지한다. 국장·미장 의미가 같다. |
-| R5 | 기존 입력의 정상 OHLCV·타임스탬프·요청 세션·비용·체결 결과는 제거 조건에 걸리지 않았던 표본에서 동등하다. 바뀌어야 하는 부분은 기존 거부→실행과 무거래 표시뿐이다. |
+| R5 | 기존 입력의 정상 OHLCV·타임스탬프·요청 세션·비용·체결 결과는 제거 조건에 걸리지 않았던 표본에서 동등하다. 바뀌어야 하는 부분은 기존 거부→실행과 무거래 표시, §3.3 C1의 계산 시각 확정이다. 달력 특별 종료 시각을 기존 비달력 세션 종료 규약으로 대체해 표본이 달라지면 해당 입력·종전/변경 시각·결과 차이를 R5 예외로 기록한다. |
 | R6 | 수리를 막는 정적 경로·문자열·함수명 고정 시험은 1단계와 같이 삭제한다. F의 나머지 저품질 시험도 삭제/최소 행동 단언으로 정리하며 삭제 건수를 검증 성과로 세지 않는다. |
 | R7 | §7 문안으로 현재 계약·배포 문서를 동시에 바꾸고 이전 외부 달력 계획의 거부 유지 지침을 명시적으로 폐기한다. |
 
@@ -92,13 +93,13 @@ A42·B11 위반(+판단 필요1·허용1)·C13 위반(+판단 필요1)·E29 조�
 | A30 | `backtester/lean_backend/index_year.py:72-73` | 삭제 | LEAN 년봉의 market-ledger 필수 제거; 같은 월봉 산식 |
 | A31 | `core-engine-rust/src/backtester/data_loader.rs:335-349` | 삭제 | Rust N분봉 달력 SlotOutcome 실패 전파 제거 |
 | A32 | `core-engine-rust/src/backtester/data_loader.rs:412-426` | 삭제 | known closed 날짜에 정상 공급자 행이 있다는 이유로 실행 거부 금지 |
-| A33 | `core-engine-rust/src/backtester/data_loader.rs:1268-1314` | 조건 완화 | 달력 completion 미확인 거부 제거; 기존 세션/라벨 시계로 리스크 계산(M2) |
-| A34 | `core-engine-rust/src/backtester/series_loader.rs:495-520` | 조건 완화 | domestic_period 달력 가시성 실패 차단 제거; 실제 봉·시계 의미 유지(M2) |
+| A33 | `core-engine-rust/src/backtester/data_loader.rs:1268-1314` | 조건 완화 | 달력 completion 미확인 거부 제거; §3.3 C1 시각 표로 리스크 계산(M2) |
+| A34 | `core-engine-rust/src/backtester/series_loader.rs:495-520` | 조건 완화 | domestic_period 달력 가시성 실패 차단 제거; §3.3 C1 시각 표 적용(M2) |
 | A35 | `core-engine-rust/src/candle_wal/krx_finality.rs:97-117,152-223` | 표시 전환 | KRX 다음 거래일 달력/finality는 진단, 백테스트 잠금 제거 |
 | A36 | `backtester/lean_backend/historical_store.py:214-245` | 삭제 | LEAN domestic visibility/minute calendar 조회를 로딩 필수 전제에서 제거 |
 | A37 | `backtester/lean_backend/historical_store.py:445-455,493-530` | 삭제 | LEAN CandleStoreFinalityError/confirmed end-date 필터로 봉 거부하는 조건 제거 |
 | A38 | `backtester/lean_backend/equity_data.py:16-25` | 삭제 | LEAN minute_labels의 confirmed/rule_projected proof 필수 제거; 기존 세션 입력 사용 |
-| A39 | `backtester/lean_backend/auxiliary.py:15-35` | 조건 완화 | LEAN auxiliary의 달력 가시성 실패가 전체 실행을 막지 않음; 시각 의미 유지(M2) |
+| A39 | `backtester/lean_backend/auxiliary.py:15-35` | 조건 완화 | LEAN auxiliary의 달력 가시성 실패가 전체 실행을 막지 않음; §3.3 C1 시각 표 적용(M2) |
 | A40 | `core-engine-rust/src/series_fetch.rs:1609-1628,1820-1835` | 삭제 | series_fetch/freshness slot_grid_unavailable 오류 전파 제거 |
 | A41 | `core-engine-rust/src/store_routes.rs:866-883` | 삭제 | 국장 차트/today/intraday의 달력 unavailable로 받은 봉·레그를 가리는 조건 제거 |
 | A42 | `api-gateway-go/handlers/market_calendar_query.go:30-50` | 표시 전환 | 원장 없는 달력 GET을 미확인 진단으로 응답; 달력 소비 실패가 봉 API/LEAN을 막지 않음 |
@@ -109,10 +110,50 @@ A42·B11 위반(+판단 필요1·허용1)·C13 위반(+판단 필요1)·E29 조�
 - WAL 커밋/redo와 원장 투영은 수신 행·실제 저장 결과로 수행한다. `calendar_proof_id`는 현행 문자열 필드를 유지하고 없으면 빈 값으로 둘 수 있다. 새 가짜 proof/sentinel·calendar-less 모드·schema 판본은 만들지 않는다. 모든 writer/reader/codec에서 “빈 값이면 거부”를 제거한다. 기존 nonempty 값과 구 원장은 읽고 보존한다. 출처 미기록을 달력 proof나 성공 증거로 위장하지 않는다.
 - `Complete`는 실제 작업/저장 처리가 끝났다는 의미이며 전체 시장 이력 완전성을 뜻하지 않는다. 달력 기대 일수는 있으면 진단만 하고 없으면 미확인으로 표시한다. 미확인 기대치를 0으로 바꾸거나 저장 행을 모두 `Retry`로 만들어 다시 잠그지 않는다.
 - 주·월·년의 직접 공급자 봉은 그대로 보존·사용한다. 이 작업은 일반 주식 D→W/M/Y 저장 합성을 새로 허용하지 않는다. 기존 지수 월→년 **소비용** 집계는 받은 월봉의 첫 O·최대 H·최소 L·마지막 C·V합으로 계산하며 달력/12개월/닫힌 연도/월별 proof 조건은 없앤다. 공급자 주봉 인수와 지수 소비용 집계는 별개다.
-- Rust/LEAN 공통으로 저장 파일의 실제 행을 읽는다. 현재 장 상태·원장·row-proofs·next-trading-day finality가 없다고 거부하지 않는다. 리스크/보조계열 시각은 명시한 시장 존·기존 세션 입력·봉 라벨 규약으로 계산하며 달력 confirmed 여부를 실행 조건으로 쓰지 않는다. 수치/라벨 정의는 §1 유지 목록과 §7을 따른다.
+- Rust/LEAN 공통으로 저장 파일의 실제 행을 읽는다. 현재 장 상태·원장·row-proofs·next-trading-day finality가 없다고 거부하지 않는다. 리스크/보조계열 시각은 §3.3 C1 표의 명시한 시장 존·기존 비달력 세션 종료·봉 라벨 규약으로 계산하며 달력 confirmed 여부를 어디에도 쓰지 않는다. 수치/라벨 정의는 §1 유지 목록과 §7을 따른다.
 - 달력 GET/갱신 실패는 달력 화면/진단의 미확인으로 남기고 정상 봉 응답에 전파하지 않는다. 오늘/과거가 known closed로 표시돼도 증권사 응답 봉을 지우지 않는다. 달력 내용 검증과 이전 달력 파일 보존은 달력 자체의 진단 경로에만 남는다.
 
-### 3.3 E29 처분표 — 사용자 결정 없는 제한도 같은 1단계에 제거
+### 3.3 C1~C3 총괄 확정안 — 계산·평가·복귀
+
+#### C1 계산 시각 표
+
+저장된 공급자 날짜 라벨과 계산상 사용 가능 시각을 구분한다. 아래 시각은 공식 확정/finality 증명이 아니며 가짜 확정 시각·새 달력 자격 검사·대기 플래그를 만들지 않는다. 달력 confirmed 여부는 어디에도 쓰지 않는다.
+
+| 입력/소비자 | 라벨·버킷 해석 | 사용 가능 시각·판정 |
+|---|---|---|
+| 분봉 | 분봉은 절대 epoch; 기존 공급자 시작/종료 라벨 변환을 유지 | 봉의 절대 epoch 종료 시각에 사용 가능 |
+| 일봉 | UTC 자정 값은 거래일의 날짜 라벨이며 실제 현지 자정으로 바꾸지 않음 | 그 거래일의 **기존 비달력 세션 종료 규약**: 현행 fallback 국장 UTC 날짜+16h, 미장 ET 16:00. 달력 특별 종료 시각은 사용하지 않음 |
+| 주·월·년 공급자 봉 | 기존 라벨로 구한 기간의 마지막 날짜 라벨; `bucket_end`는 「그 기간의 마지막 날짜 라벨의 세션 종료」로 해석 | **기간 마지막 날의 일봉 사용 시각**에 사용 가능. 다음 기간 시작까지 미루는 `visible_at` 이동 제거 |
+| 현재 진행 중 기간봉 | 요청 `as_of`가 위 기간 종료 전인 버킷 | closed 값으로 쓰지 않고 forming 값으로만 노출. 과거 시점 평가 자료 선택은 C2 적용 |
+| 리스크·일일 매수 제한의 거래일 | 봉 날짜 라벨을 해당 시장 존으로 해석한 날짜 | 분봉은 절대 epoch의 시장 존 날짜, 일봉 계열은 그 시장의 날짜 라벨을 사용. UTC 자정 날짜 표현을 ET 절대 시각으로 변환해 전날로 밀지 않음. 시계형 리스크는 위 사용 가능 시각으로 계산 |
+
+특별 종료 시각을 비달력 규약으로 바꿔 종전 통과 표본과 차이가 나면 R5 예외로 입력·두 시각·판정/결과 차이를 기록한다. 리스크·일일 매수 제한이나 비용·체결 정책을 끄지 않는다.
+
+재사용/변경 함수와 직접 소비자(W3):
+
+- Rust `backtester/series_loader.rs::shift_visibility`(기준190~223행)의 시장 존/일봉 fallback 계산은 재사용하되 W/M/Y의 무이동·다음 기간 이동을 위 표로 대체한다. 분봉의 기존 라벨 정규화로 절대 종료 시각을 사용한다. Rust `index_year.rs::visible_at`도 같은 규약으로 바꾼다.
+- Rust `backtester/data_loader.rs::period_visibility`(353~425행)의 달력 Closed 필터·기존 다음 날 `bucket_end` fallback 대신 위 시각과 closed/forming 구분을 적용한다. `prepare_bar_settlements`/`calendar_bar_settlements`(1245~1314행)의 달력 proven 로드·확정 맵 요구를 위 비달력 규약으로 대체한다. `backtester/engine.rs:71~82`의 달력 정산 맵 존재 요구를 제거하고, 직접 소비하는 리스크·일일 매수 계산은 같은 시각/날짜를 받는다.
+- LEAN `auxiliary.py::availability`/`visible_rows`, `index_year.py::visible_at`과 `historical_store.py`의 domestic period 시각 소비자를 같은 표로 바꾼다. 국장 proven visibility 필수·미장 다음 기간 시작 이동을 제거한다. Rust/LEAN의 기대 시각은 동일하다.
+
+**C1 최소 검사 1건(추가 예정)**: 미장 2026-11 월봉 한 개의 종가를 120으로 고정한다. 마지막 날짜 11/30 ET 16:00 직전(15:59:59)에는 해당 월봉의 closed 값이 없고, ET 16:00(UTC 21:00)부터 closed 종가120이다. 두 엔진이 같은 값을 내야 한다. 같은 시각의 거래일은 11/30, 일일 매수 한도1·그날 기매수1건이면 추가 매수 불가이며 시계형 리스크 판정도 ET 16:00을 받는다. 진행 중 값의 노출은 C2로만 평가하고 최종 월봉120을 앞당겨 쓰지 않는다. 전 시장×주기 행렬은 만들지 않는다.
+
+#### C2 forming 참조와 실제 자료 경로
+
+「받은 공급자 잠정 봉을 실행에 사용」과 「과거 각 시점의 forming 값 재생」을 분리한다. 받은 잠정 봉은 저장·조회·사용하되 C1의 시각/참조 의미를 따른다. 과거 평가에서는 **그 시점까지 저장된 하위 주기 행이 있으면 그것으로 집계한 forming 값**을 사용한다. 같은 시장·선택 세션·해당 버킷에서 평가 시각까지 사용 가능한 실제 행만 기존 OHLCV 산식으로 집계한다. 이후 행이나 저장된 미래 최종 일봉은 포함하지 않는다. 하위 주기 행이 없으면 해당 노드를 **값 없음(None/NaN)** 으로 평가하고 결과에 **「forming 자료 없음 N회」**를 안내한다. N은 해당 자료 부재로 노드가 값 없이 평가된 횟수다. 실행 전체를 거부하거나 이전 closed 값·미래 최종값으로 대체하지 않는다.
+
+- `backtest_api.rs:1101~1119`의 `HISTORICAL_FORMING_UNSUPPORTED` 일괄 거부를 제거한다. `graph_runtime/model.rs::collect_series_visibility`(430~478행)의 혼합 참조 오류도 제거하고 같은 계열의 forming/closed 참조를 함께 허용한다.
+- `backtester/series_loader.rs`(294~323행)의 실제 저장 행 로딩 경로에서 해당 시점의 하위 주기 행을 사용하도록 연결한다. 계열당 캐시 하나를 유지하고 **참조 종류별 선택은 `graph_runtime/interpreter.rs`에서** 수행한다. `condition_cursor_index`(736~752행)의 forming/last_closed 동일 latest 선택을 바꿔 각 노드가 요청한 종류를 평가한다. closed는 C1의 사용 가능 시각을 따르고 forming 자료 없음은 그 노드의 None/NaN 및 결과 안내로 이어진다.
+- 새 intrabar 복원기·스냅샷 저장 기능은 만들지 않는다. 받은 실제 자료의 집계와 없는 값 표현만 연결한다.
+
+**C2 최소 반례 1건(추가 예정)**: 15분 주계열이 10:00에 당일 일봉 forming을 요구한다. 그 시각까지 저장된 당일 1분/15분 행이 있으면 그 행만 집계한 OHLCV를 쓴다(예: 10:00 종료 15분 행 하나가 `(100,112,99,110,7)`이면 같은 값). 이 하위 행이 없으면 forming은 None/NaN이고 1회 평가 결과는 「forming 자료 없음 1회」다. 같은 계열 last_closed 참조도 함께 허용하며 이전 일봉 종가90·당일 미래 최종 종가120으로 forming110/없음을 대체하지 않는다. 정상 기본 계열 실행은 계속된다.
+
+#### C3 첫 새 쓰기 전 스냅샷과 새 쓰기 후 복귀
+
+새 writer가 proof 없는 정상 행을 쓴 뒤에는 **구 이미지 단독 복귀는 성공이 아니다**. 통합 담당이 실제 반영 전에 복구 이미지와 자료 집합을 고정한다. 첫 새 쓰기 전에 기존 배포 런북의 일관 데이터 스냅샷 절차로 원장·CSV·row-proofs·원문·운영 승인/취소 이력을 함께 보존한다. 스냅샷 뒤 새 쓰기가 없을 때만 기존 자료와 맞는 구 이미지 복귀를 할 수 있다.
+
+새 쓰기 후 복귀는 다음 하나의 절차에서 두 경로 중 하나를 선택한다: **(a) 현재 자료 유지 + 새 자료를 읽는 호환 이미지(이번 후보 이상)** 또는 **(b) 첫 새 쓰기 전 스냅샷 복원 + 그 자료를 읽는 구 이미지**. (b)는 스냅샷 이후 받은 봉·원문·승인/취소 이력을 활성 자료에서 잃는다는 점을 명시하고, 교체 전 현재 자료도 기존 백업 절차로 별도 보존한다. 사본 보존을 활성 자료의 손실 없음으로 보고하지 않는다. proof 생성·변조·빈 seed 덮어쓰기로 구 reader를 통과시키지 않는다. 정확한 런북 개정 문안은 §7.5, 합성 복귀 검사는 §8 I2에 연결한다.
+
+### 3.4 E29 처분표 — 사용자 결정 없는 제한도 같은 1단계에 제거
 
 | E | 실제 소유 경로(짧은 이름) | 처분·대체 동작 |
 |---|---|---|
@@ -134,9 +175,9 @@ A42·B11 위반(+판단 필요1·허용1)·C13 위반(+판단 필요1)·E29 조�
 | E16 | `backtester/provider_gaps`, LEAN historical | 불량행 메타 부재·갱신/해시 불일치의 전체 실행 거절 삭제. 기존 `determinate=false` 의미로 경고 수 미확인 표시. `0개·정상`으로 꾸미지 않는다. 확인된 실제 오류 행 제외/경고는 유지. |
 | E17 | `candle_wal/krx_finality`, 두 로더, confirmed-end-date | finality/재적재 증명으로 일봉·기간봉·종료일 후보를 제외하는 조건 삭제. 실제 저장된 최신 날짜를 제시하고 받은 봉으로 실행. 정정 수신/정산 시각은 진단·수신 값 갱신에만 사용. |
 | E18 | `minute_backing`, LEAN `equity_data` | 달력 라벨 자격·한 분이라도 누락 시 전체 거부 삭제. 받은 행의 기존 집계 산식 사용(§4에서 표시까지 연결). |
-| E19 | `data_loader::prepare_bar_settlements`, `engine` | 달력 미확인 `RISK_POLICY_UNRESOLVED` 전파 삭제. 기존 리스크 정책을 유지하고 봉·시장 존/세션의 계산 시계를 사용. 이를 위해 손절/일일매수한도를 끄거나 비용을0으로 두지 않는다. |
+| E19 | `data_loader::prepare_bar_settlements`, `engine` | 달력 미확인 `RISK_POLICY_UNRESOLVED` 전파 삭제. 기존 리스크 정책을 유지하고 §3.3 C1 표의 계산 시각·거래일을 사용. engine의 달력 정산 맵 존재 요구도 제거. 이를 위해 손절/일일매수한도를 끄거나 비용을0으로 두지 않는다. |
 | E20 | `backtest_api`, `master` | `point_in_time_membership_unverified` 전면 거부 삭제. 기존 membership 경고/정보만 사용하며 새 warn 모드를 추가하지 않는다. 사용자가 선택한 종목 실행. |
-| E21 | `backtest_api`, graph visibility 소비자 | 과거 실행에 대한 실시간 세션 권위/닫힘·forming 일괄 거부 제거. 입력 시장·세션 토큰 검증은 데이터 해석에만 사용. 형성 중 공급자 입력은 그대로 쓰고 소실된 과거 intrabar 값을 새로 생성하지 않는다. M3의 기술 경계를 Astra 검토에서 닫는다. |
+| E21 | `backtest_api`, graph visibility 소비자 | 과거 실행에 대한 실시간 세션 권위/닫힘·forming 일괄 거부 제거. 입력 시장·세션 토큰 검증은 데이터 해석에만 사용. 받은 잠정 봉 사용과 과거 forming 재생을 분리한다. §3.3 C2대로 저장된 하위 행만 집계하고 없으면 해당 노드 None/NaN+「forming 자료 없음 N회」로 안내한다. 혼합 forming/closed 참조 오류도 제거하고 interpreter에서 종류별로 선택한다. 실행 전체 거부·closed/미래값 대체·새 intrabar 복원/저장은 금지. |
 | E22 | `series_loader`, `backtest_api`, LEAN benchmark 소비자 | 비교 곡선/알파·베타의 부재가 본체 실행을 막지 않게 기존 nullable 결과 사용. 전략이 실제 참조하는 보조값은 있는 실제 행만 제공, 없는 값은 없음으로 유지하며 허구 지수·0 가격을 채우지 않는다. |
 | E23 | Rust/LEAN `index_year` 및 호출자 | `YEAR_NOT_CLOSED`, 12개월·연도 연속·월별 proof·달력 필수 제거. 기존 소비용 집계는 가진 월봉만 계산. 3대지수 하드코딩에 의한 사용 제한은 기존 target/path 매핑에서 제거하고, 새 저장소·종목 지원을 발명하지 않는다. 공통화는 §5로 분리. |
 | E24 | `series_fetch`, `freshness` | 달력 그리드/`minute_gap` 거부 삭제. 실제 봉으로 지표/보조계열 계산. |
@@ -245,7 +286,7 @@ F3 재수출72와 F1 내 정규식 자기시험14의 중복을 빼 고유485라�
 
 CALIMP 절의 마지막 “공급 범위 밖/가드 유지/보호 규칙” 문단 대체 및 절 앞에 용도 명시:
 
-> **이 백테스트 저장소에서 달력은 휴장·거래시간 변경의 표시와 진단 전용이다.** 공개 번들 검증·주기 갱신·실패 진단·기존 달력 자료 보존은 달력 자체의 상태를 설명한다. 범위 밖·미발행·부재·실패·만료·철회는 달력 미확인으로 표시하되, 증권사가 반환한 정상 봉의 수집·저장·원장 반영·기간 집계·조회·백테스트를 거부하지 않는다. 달력 미확인 날짜를 공식 개장·휴장으로 추정하지 않는다. 정상 봉을 사용하기 위해 달력 원장·동결 이력·행 proof를 준비할 필요는 없다. 이전 reader로 복구할 때는 그 reader가 지원하는 자료 형식이 필요하다. 상세 달력 형식은 `apps/open-trading-api/contracts/official-calendar-v1.md`를 따른다. — Codx
+> **이 백테스트 저장소에서 달력은 휴장·거래시간 변경의 표시와 진단 전용이다.** 공개 번들 검증·주기 갱신·실패 진단·기존 달력 자료 보존은 달력 자체의 상태를 설명한다. 범위 밖·미발행·부재·실패·만료·철회는 달력 미확인으로 표시하되, 증권사가 반환한 정상 봉의 수집·저장·원장 반영·기간 집계·조회·백테스트를 거부하지 않는다. 달력 미확인 날짜를 공식 개장·휴장으로 추정하지 않는다. 정상 봉을 사용하기 위해 달력 원장·동결 이력·행 proof를 준비할 필요는 없다. 첫 proof-optional 쓰기 전 일관 데이터 스냅샷을 보존한다. 새 쓰기 후에는 현재 자료와 호환 이미지(이번 후보 이상)를 쓰거나 스냅샷과 구 이미지를 함께 복원한다. 후자는 스냅샷 이후 받은 봉·원문·승인/취소 이력을 활성 자료에서 잃는다. 구 이미지 단독 복귀는 성공이 아니며 proof를 조작하지 않는다(§7.5). 상세 달력 형식은 `apps/open-trading-api/contracts/official-calendar-v1.md`를 따른다. — Codx
 
 ### 7.2 UC2 차트 관측 계약
 
@@ -285,6 +326,16 @@ README 「빈 설치의 공식 달력 준비」의 첫 설명·미공급 연도 
 
 `docs/deployment-runbook.md`·`PROJECT_STRUCTURE_AND_SERVICES.md`·`docs/verification-guide.md`·남은 직접 계약의 현재 절에서 달력/증명 게이트를 실행 전제로 다시 지시하는 참조도 위 문안으로 맞춘다. 과거 로그·구 run의 증거는 고치지 않는다. 공통 문서는 §9의 D 소유자 한 명이 수정한다.
 
+### 7.5 `docs/deployment-runbook.md` — proof-optional 쓰기 이후 복귀
+
+기준111행의 구버전 rollback 주의, 215~219행 및 289~295행의 이전 달력 전환 복귀 설명에 다음 현행 절을 연결한다. 과거 달력 자료 전환 이력은 보존하되 BT-DEGATE 새 쓰기 이후의 복귀는 이 절을 우선한다. 실제 런북 수정은 D 소유자가 W1의 writer/reader 변경과 함께 수행한다.
+
+> **BT-DEGATE 데이터 스냅샷·복귀:** 첫 새 writer 쓰기 전에 기존의 일관 데이터 스냅샷 절차로 원장·CSV·row-proofs·원문 및 운영 승인/취소 이력을 함께 보존하고, 스냅샷 위치·시점·대응 이미지/자료 집합을 출고 기록에 고정한다. 새 저장 기능이나 proof를 만들지 않는다. 새 쓰기 전에는 해당 자료를 지원하는 구 이미지와 기존 자료로 복귀할 수 있다.
+>
+> proof 없는 정상 행을 한 번이라도 쓴 뒤에는 **구 이미지 단독 복귀를 성공으로 취급하지 않는다**. 복귀는 (a) 현재 자료를 그대로 유지하고 새 자료를 읽는 호환 이미지(이번 후보 이상)를 사용하거나, (b) 첫 새 쓰기 전의 일관 스냅샷과 그 자료를 지원하는 구 이미지를 함께 복원한다. (b)를 선택하면 **스냅샷 이후 받은 봉·원문·승인/취소 이력을 활성 자료에서 잃는다**. 복원 전에 현재 자료를 기존 백업 절차로 별도 보존하고, 그 사본 보존과 활성 자료의 손실을 구분해 보고한다. 구 reader를 통과시키려 proof를 발급·변조하거나 이력을 빈 seed로 덮어쓰지 않는다.
+>
+> 복귀 뒤 선택한 이미지로 실제 자료 읽기를 확인한다. 호환 이미지 경로는 새 proof 없는 행과 기존 이력이 함께 읽혀야 하고, 구 이미지 경로는 복원 스냅샷과 기존 이력이 읽혀야 한다. 스냅샷·호환 이미지가 없으면 구 이미지 단독 전환으로 성공 처리하지 않고 후보를 유지해 수리한다. 이 문안은 운영 복원·수집 재개 권한 자체가 아니며 실제 실행은 지정된 반영 작업 범위를 따른다. — Codx
+
 ## 8. 검사와 격리 인수 계획
 
 현재 계획 단계에서는 제품 검사·브라우저·API·운영 조회를 실행하지 않는다. 아래는 **미래 구현 시 실행할 최소 검사**다. 기존 이름은 기준 소스에서 확인했고 새 기대값 시험은 “변경/추가 예정”으로 구분한다. 삭제된 전체 거부 기대값은 새 요구에 맞춰 바꾸되 물리 숫자·세션·빈 실제 입력의 기대값을 약화하지 않는다.
@@ -295,6 +346,8 @@ README 「빈 설치의 공식 달력 준비」의 첫 설명·미공급 연도 
 | 직접 reader | `historical_reader::tests::reader_rejects_invalid_rows_and_never_emits_a_broker_request`, `missing_store_emits_typed_request_instead_of_fallback` | 정상6/10열 CSV는 달력/마커/proof 부재에도 읽고 손상 수치는 거부·표시; 실제 없는 파일/0개는 명확한 사유. |
 | 두 시장 N분 | `minute_backing::tests::complete_labels_preserve_ohlcv_and_gaps_are_not_aggregated`(변경/이름 갱신), Python `tests/test_auxiliary_market_inputs.py` | 가운데1분 없는 두 행이 §4 숫자로 집계됨. Rust/LEAN 라벨·OHLCV 동일. 전체 빈 버킷에는 계산값이 없음. |
 | KRX/LEAN | Python `tests/test_historical_store_provider.py`의 `test_krx_f1_provisional_row_cannot_pass_range_slack_or_service`, `test_audit_marker_blocks_historical_and_index_year`(거부 기대 삭제/교체), Rust `backtester::u28c_tests` | 받은 정상 잠정/기존 행이 finality·감사 marker 때문에 거부되지 않음. 정정 받은 실제 값·날짜는 유지. |
+| C1 계산 시각 | §3.3 C1의 Rust/LEAN 직접 함수·리스크 소비자에 최소 시험 1건 추가 예정 | 미장 월봉120이 ET 16:00 전 closed 없음→해당 시각120, 거래일11/30·기매수1/한도1 거부·동일 리스크 시각. 특별 종료 차이는 R5 예외 기록. |
+| C2 forming | §3.3 C2의 series_loader→graph interpreter 최소 반례 1건 추가 예정 | 10:00 일봉 forming은 저장된 하위 행의 값 또는 None/NaN+부재 횟수, 혼합 closed 참조 허용·전체 실행 계속·이전/미래 종가 대체 없음. |
 | 불량행/빈칸 | Python `test_provider_gaps.py::test_all_request_gap_with_only_warmup_fails_after_final_transform`, Rust `backtester/provider_gaps` | 정상 봉+오류 행은 정상 봉 그대로 실행·빈칸 경고, 메타 부재는 count 미확인; 요청 신호0개는 성공 금지. |
 | 오늘 차트/슬롯 | Rust `store_routes::today_tests::n15_e_today_closed_bucket_requires_complete_constituents_even_when_stale`(변경), `p5f4_store_routes_today_accepts_kis_stored_end_labels`, `us_chart_observation::tests` | 부분3m 실거래 버킷 보존·장초/중간/전체 무거래 자리와 일봉 `-`, 공급자 실패 별도 진단. JSON 실제 값 비교. |
 | 주말/호출 경계 | Go coordinator `TestN14DOutsideWindowSendsNothing`(주말 기간요청 기대 교체), `TestOfficialRateTableKeepsTRContractsSeparate`; gateway `TestOperatorChallengeExpiryReuseAndScopeReplay` | 평일 기간조회가 기존 일반 한도로 진행. 요청 서명/인증/브로커 실제 한도는 유지. 실브로커 송신 없이 로컬 수신기로 확인. |
@@ -309,7 +362,9 @@ Rust는 `cargo test --manifest-path apps/open-trading-api/core-engine-rust/Cargo
 
 **I1 새 설치**: 전용 임시 DataRoot·별도 포트/Redis/Compose 이름을 쓰고 운영 마운트·키·Docker 소켓·외부 브로커 네트워크를 연결하지 않는다. 로컬 mock 공급자가2025 KRX·US 분봉/D/W를 기존 KIS/LS 허용 서비스 경유로 준다. calendar 원장·frozen·row-proofs 사전자료 없이 요청→쪽 순회→정상 CSV/WAL/원장 반영→재시작 redo→공급자 주봉 읽기→Rust/LEAN 백테스트를 각각 성공시킨다. 공급자 오류 행1개는 격리·경고하고 다른 정상 봉은 값 그대로 남는지 확인한다. 이 인수에서 달력 확인을 위해 공개 네트워크를 열지 않는다.
 
-**I2 기존 설치 호환**: 운영 복제본을 읽지 않고, 저장소 fixture/합성 입력으로 **구 형식** 원장·6열/10열 CSV·기존 proof/부팅 marker가 있는 격리 설치를 만든다. 같은 원본 입력을 기준/후보에 각각 주고 정상 OHLCV·라벨·비용·체결/자산곡선을 비교한다. 구 잠금 조건이 걸렸던 입력은 기준 거부→후보 실행이 기대값이다. §4의 장초·중간·전체 빈 슬롯·일봉0량과 공급자 실패 구분을 실제 API→소비자 화면 전/후 사진으로 확인한다. 기존 파일은 보존되고 강제 proof 발행/전수 이관이 없어야 한다.
+**I2 기존 설치 호환**: 운영 복제본을 읽지 않고, 저장소 fixture/합성 입력으로 **구 형식** 원장·6열/10열 CSV·기존 proof/부팅 marker가 있는 격리 설치를 만든다. 같은 원본 입력을 기준/후보에 각각 주고 정상 OHLCV·라벨·비용·체결/자산곡선을 비교한다. 구 잠금 조건이 걸렸던 입력은 기준 거부→후보 실행이 기대값이다. §4의 장초·중간·전체 빈 슬롯·일봉0량과 공급자 실패 구분을 실제 API→소비자 화면 전/후 사진으로 확인한다. 기존 파일은 보존되고 강제 proof 발행/전수 이관이 없어야 한다. C1 비달력 시각 대체로 특별 종료 표본에 생기는 차이는 R5 예외로 기록한다.
+
+**I2 안의 C3 최소 복귀 검사 1건(추가 예정)**: 구 원장·정상 CSV·기존 row-proofs·승인/취소 이력이 있는 합성 표본 하나를 첫 새 쓰기 전 스냅샷으로 보존하고 후보 writer로 proof 없는 정상 행2개를 추가한다. (a) 현재 자료+이번 후보 이상의 호환 이미지에서 기존 행·새2행의 정확한 OHLCV/라벨과 기존 승인/취소 이력 읽기를 확인한다. (b) 교체 전 현재 자료를 별도 사본으로 보존한 뒤 스냅샷+구 이미지로 복원하여 구 reader가 스냅샷의 원래 행·이력을 읽는지 확인한다. 복원 뒤 활성 자료에는 스냅샷 이후 추가한2행·이력이 없고 별도 사본에만 남는 손실을 명시한다. 구 이미지 단독 복귀는 성공 판정에서 제외하며 proof를 조작하지 않는다. 새 스냅샷 저장 기능·운영 복제본 열람·실제 운영 복원은 이 검사에 없다.
 
 두 인수는 각각 한 번의 시나리오 안에서 필요한 행/시장만 포함한다. 시장×주기×환경 전조합을 반복하지 않는다. 실제 증권사 원응답2025·운영 자료 호환은 이 작업의 권한 밖이므로 실행한 것으로 쓰지 않는다. 실브로커 수집 재개·운영 이관은 별도 발주다.
 
@@ -317,14 +372,14 @@ Rust는 `cargo test --manifest-path apps/open-trading-api/core-engine-rust/Cargo
 
 ## 9. 작업 단위·파일 소유·검수 순서
 
-향후 구현자 세부 배정은 Claude가 결정한다. 아래 기본 제안은 Sol 순차 구현→별도 Sonnet 정식 검수다. 현재 Sol은 초안만 제출하며 Astra/구현자/검수자를 직접 발주하지 않는다. 최종 통합 담당도 Claude가 지정한다.
+향후 구현자 세부 배정은 Claude가 결정한다. 아래 기본 제안은 Sol 순차 구현→별도 Sonnet 정식 검수다. 현재 Sol은 계획 r2만 제출하며 Astra/구현자/검수자를 직접 발주하지 않는다. 최종 통합 담당도 Claude가 지정한다.
 
 | 단위 | 범위·소유 파일군 | 의존/닫는 기준·검수 |
 |---|---|---|
 | P | 이 계획+조사 쟁점 | Sol 보존 커밋→Astra 기술 검토(M1~M4 포함)→Claude 정본화·구현 배정. 제품 수정 전. |
-| W1 저장·원장 제거 | A07~14·19~20, E13~15; `data_integrity_ledger`, `candle_wal`, `series_ledger_store`, 양 period_completion, `historical_reader`, provenance/감사 직접 호출자 + 관련 정적 시험 | 고위험 원장/저장. 정상 봉 저장·redo·구 형식 로딩 안정화 즉시 고정 후보→Sonnet. 후속이 이 계약에 의존하므로 검수 전 쌓지 않음. |
+| W1 저장·원장 제거 | A07~14·19~20, E13~15; `data_integrity_ledger`, `candle_wal`, `series_ledger_store`, 양 period_completion, `historical_reader`, provenance/감사 직접 호출자 + 관련 정적 시험 | 고위험 원장/저장. 정상 봉 저장·redo·구 형식 로딩·C3 스냅샷/복귀 문안 안정화 즉시 고정 후보→Sonnet. 후속이 이 계약에 의존하므로 검수 전 쌓지 않음. |
 | W2 수집·운영 제한 제거 | A15~27, E10~12·26; `candle_expectations` 소비 배선, `candle_due`, 양 store/update/parallel, kis_pages/reimport, ingestion/fetch, weekend queue, coordinator, collection_targets/trash, us_chart_lane | W1 통과 후. 평일/달력 부재 수집·재조회/페이지 보존 검사→Sonnet. `candle_wal` 공용 파일 추가 필요 시 W1 소유자와 순차로 처리. |
-| W3 백테스트·조회 제거 | A28~42, E16~24·28; data_loader/series_loader/engine, backtest_api/series_fetch/freshness/index_year, LEAN4파일·provider_gaps, gateway market_calendar_query, frontend backtest 실행 상태 | W1·W2 유효 검수 후. 두 엔진·리스크·부분 입력·비교 곡선·종료일에 대한 제거 완주→Sonnet. W1과 같은 파일 변경은 새 커밋/영향 검사만 무효화. |
+| W3 백테스트·조회 제거 | A28~42, E16~24·28; data_loader/series_loader/engine, graph_runtime/model·interpreter, backtest_api/series_fetch/freshness/index_year, LEAN4파일·provider_gaps, gateway market_calendar_query, frontend backtest 실행 상태 | W1·W2 유효 검수 후. C1 시각 표·C2 forming 실제 평가와 두 엔진·리스크·부분 입력·비교 곡선·종료일에 대한 제거 완주→Sonnet. W1과 같은 파일 변경은 새 커밋/영향 검사만 무효화. |
 | D 계약·문서 | §7의 파일·README·배포/검사 문서·구 계획 | W1부터 단일 소유자(Sol 기본)가 해당 논리 변경과 동시에 갱신. 공통 문서 병렬 편집 금지. 문서가 옛 거부를 강제한 채 묶음을 닫지 않음. |
 | W4 무거래 표시 | B01~13; minute_backing/equity_data/series_fetch, store_routes/today, ls_overseas_chart, intraday_adapter/us_chart_observation, 실제 소비자 API·화면, 카드 | W3 통과·M1 확정 후. 이미 제거된 missing-minute 거부는 중복 구현하지 않음. API 실제 값·계산 경계·두 시장 화면→Sonnet. WTS 파일은 별도 WTS 담당 소유. |
 | T 시험 정리 | F2~F5 잔여·문서 메타, sync-frontend-shared 및 test 명령/선택자, 관련 validate 진입점 | F1 수리 방해 시험은 W1~W3와 함께 삭제. 잔여는 같은 worktree에서 순차 정리, 0건 선택 없이 최소 행동 검사→Sonnet. 제품 정본 검사를 끄지 않음. |
@@ -339,8 +394,9 @@ Rust는 `cargo test --manifest-path apps/open-trading-api/core-engine-rust/Cargo
 | ID | 미확인 | 닫는 담당/범위 |
 |---|---|---|
 | M1 | 보고서의 DisplaySlot 타입/봉 차트 소비자가 기준 소스와 불일치. 이 저장소 봉 API를 실제 소비하는 화면·표시 응답 최소 형식은 아직 확정 못 함. | Astra는 이 계획의 경계를 검토, 총괄이 WTS 계획/소비자 근거 연결. W4 발주 전에 실제 타입/경로/화면 인수를 확정. 새 백테스트 봉 차트 기능으로 범위 확대하지 않음. |
-| M2 | 달력 제거 후 리스크 정산 맵·D/W/M/Y 보조계열의 가시성 시각에서 사용해야 할 기존 비달력 세션/라벨 계산의 정확한 공통 호출 위치는 미확인. 시각을 과거로 당겨 미래 가격을 먼저 보게 할 수 없음. | Astra 기술 검토에서 값 정의와 기존 함수 선택 대조, W3 구현자가 해당 최소 시계 행동 시험. 정책을 끄거나 bar timestamp 하나로 모든 기간 시계를 대체하지 않음. |
-| M3 | E21의 `forming` 전략은 과거 최종 봉만으로 과거 intrabar 값을 재현할 수 없음. 수신된 forming 봉 사용 거부는 제거하되 과거 intrabar 입력을 발명하거나 closed로 몰래 바꾸는 것은 요구 충족이 아님. | Astra가 실제 graph 소비자/자료 경로를 대조해 최소 제거 가능 범위 확정. 기술적으로 자료 없는 요구는 해당 실행의 자료 없음으로 설명하고 새 기능/잠금으로 해결하지 않음. 단순 “안전 가드 유지”로 종결하지 않음. |
+| M2 / C1 | 총괄 확정안은 §3.3 C1 시각 표·Rust/LEAN 함수·최소 검사에 반영. 달력 confirmed를 사용하지 않고 진행 중 기간은 forming만 노출. | Astra 재검토 대기. W3에서 최소 검사1건과 R5 특별 종료 예외 증거를 확보하며 현재 제품 검사 실행은 없음. |
+| M3 / C2 | 총괄 확정안은 §3.3 C2·E21에 반영. 과거 forming은 저장된 하위 행 집계 또는 노드 None/NaN+부재 횟수, 혼합 참조 허용·interpreter 종류별 선택. | Astra 재검토 대기. W3 최소 반례1건으로 이전 closed/미래 최종값 대체 없음과 실행 계속을 확인. 새 intrabar 복원/스냅샷 저장은 범위 밖. |
+| C3 | 첫 새 쓰기 전 기존 스냅샷, 새 쓰기 후 호환 이미지 또는 스냅샷+구 이미지 복귀를 §3.3 C3·§7.5·I2에 반영. 구 이미지 단독 복귀는 성공 아님. | Astra 재검토 대기. D 소유자가 W1과 런북 개정을 함께 반영하고 I2 합성 표본1건의 두 복귀 경로·활성 자료 손실을 확인. |
 | M4 | F485 전 함수 목록은 입력 REPORT에 없고 일부 경로/행 인용은 부정확. 전체 처분의 정확한 파일/함수별 수, TS 원본 시험 직접 실행 경로는 아직 미확인. | T 구현에서 실제 목록/선택 로그 제출. 조사485를 새 실측이나 삭제 완료 수치로 주장하지 않음. 수리 필수 F1 정리는 이 미확인 때문에 미루지 않음. |
 | M5 | 계획 단계에서 I1/I2·제품/브라우저 검사·실브로커 수집·운영 자료 호환을 실행하지 않음. 기존 설치 인수는 격리 구 형식 fixture로 설계됨. | 구현/검수 시 격리 증거 확보. 실제 운영 데이터 검증·수집 재개/이관은 승인된 별도 작업에서만 수행. |
 
