@@ -7,7 +7,6 @@ const before = process.env.BT_US_BENCHMARK_BEFORE === "1";
 const json = (body: unknown) => ({ contentType: "application/json", body: JSON.stringify(body) });
 
 test("US benchmark local result: verified curve, legend and USD", async ({ page }, info) => {
-  test.skip(!process.env.BT_US_BENCHMARK_RESULT, "Rust 로컬 스냅샷 재생 결과(BT_US_BENCHMARK_RESULT, 코어 엔진 us_benchmark_local_snapshot_result)를 명시해야 실행하는 증거 spec");
   const result = JSON.parse(readFileSync(process.env.BT_US_BENCHMARK_RESULT!, "utf8"));
   expect(Object.keys(result.benchmark_curve)).toHaveLength(22);
   expect(result.benchmark).toMatchObject({ market: "us", id: "spx", currency: "USD", session: "regular" });
