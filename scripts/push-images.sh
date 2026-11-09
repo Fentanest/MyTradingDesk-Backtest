@@ -24,10 +24,11 @@ while [[ "$#" -gt 0 ]]; do
   esac
 done
 
+EXPECTED_COUNT="$(grep -c . "${ROOT_DIR}/scripts/source-build-images.tsv")"
 EXPECTED_REVISION="$(git -C "${ROOT_DIR}" rev-parse --verify HEAD)"
 mapfile -t images < <("${ROOT_DIR}/scripts/deploy-compose.sh" "${LIST_ARGS[@]}")
-if [[ "${#images[@]}" -ne 12 ]]; then
-  echo "push할 source image 수가 계약과 다릅니다: ${#images[@]}" >&2
+if [[ "${#images[@]}" -ne "${EXPECTED_COUNT}" ]]; then
+  echo "push할 source image 수가 계약(${EXPECTED_COUNT})과 다릅니다: ${#images[@]}" >&2
   exit 2
 fi
 
@@ -41,4 +42,4 @@ for image in "${images[@]}"; do
   docker push "${image}"
 done
 
-echo "이미지 푸시 완료: revision=${EXPECTED_REVISION} images=13"
+echo "이미지 푸시 완료: revision=${EXPECTED_REVISION} images=${#images[@]}"
