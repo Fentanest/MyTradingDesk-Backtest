@@ -5,7 +5,7 @@
  * WTS 전역 레일과 브로커 인증 설정은 이 프로젝트 화면에서 제외한다.
  */
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { Database, LayoutGrid, Moon, Play, Sun } from "@/generated/frontend-shared/ui/icons";
@@ -20,6 +20,11 @@ const NAV_ITEMS = [
   { href: "/provider-bad-rows", label: "잘못된 봉 처리", icon: Database },
 ] as const;
 
+const subscribeNever = () => () => {};
+function getWtsUrl() {
+  return process.env.NEXT_PUBLIC_WTS_URL || `${window.location.protocol}//${window.location.hostname}:8080`;
+}
+
 export function BacktesterShell({ children }: { children: ReactNode }) {
   const [theme, toggleTheme] = useDsTheme();
   const pathname = usePathname();
@@ -28,10 +33,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const targetsPage = pathname.endsWith("/collection-targets");
   const badRowsPage = pathname.endsWith("/provider-bad-rows");
   // 빌드 값(NEXT_PUBLIC_WTS_URL)이 없으면 현재 접속 호스트의 WTS 게이트웨이(8080)로 유도한다.
-  const [wtsUrl, setWtsUrl] = useState(process.env.NEXT_PUBLIC_WTS_URL || "");
-  useEffect(() => {
-    if (!wtsUrl) setWtsUrl(`${window.location.protocol}//${window.location.hostname}:8080`);
-  }, [wtsUrl]);
+  const wtsUrl = useSyncExternalStore(subscribeNever, getWtsUrl, () => process.env.NEXT_PUBLIC_WTS_URL || "");
   const [unhandled, setUnhandled] = useState<number | undefined>();
   useEffect(() => {
     let active = true; let timer: ReturnType<typeof setTimeout>;
