@@ -172,7 +172,7 @@ def test_backtest_confirmed_end_date_nginx_is_exact_and_read_only():
 def test_symbol_master_nginx_allows_only_exact_collection_posts():
     nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
     collect = "location ~ ^/api/(symbols|us-symbols)/collect$"
-    read = "location ~ ^/api/(strategies|symbols/(search|overseas/search|status|[^/]+))$"
+    read = "location ~ ^/api/(strategies(/[^/]+)?|symbols/(search|overseas/search|status|[^/]+))$"
     assert nginx.index(collect) < nginx.index(read)
     collect_block = nginx.split(collect, 1)[1].split("\n        }", 1)[0]
     read_block = nginx.split(read, 1)[1].split("\n        }", 1)[0]
@@ -183,6 +183,39 @@ def test_symbol_master_nginx_allows_only_exact_collection_posts():
     assert pattern.fullmatch("/api/symbols/collect")
     assert pattern.fullmatch("/api/us-symbols/collect")
     assert not pattern.fullmatch("/api/symbols/other")
+    assert "location /api/ { return 404; }" in nginx
+
+
+def test_strategy_editor_nginx_routes_preserve_method_and_fallback_boundaries():
+    nginx = (ROOT.parent / "web-gateway/nginx.conf").read_text()
+    routes = re.findall(r'location ~ (\S+) \{\n(.*?)\n        }', nginx, re.S)
+
+    def matching_blocks(path):
+        return [block for pattern, block in routes if re.fullmatch(pattern.strip('"'), path)]
+
+    for path, methods in (
+        ("/api/backtest/check", "POST"),
+        ("/api/strategies/build", "POST"),
+        ("/api/files/import", "POST"),
+        ("/api/strategies/saved-strategy/yaml", "GET PUT"),
+        ("/api/strategies/saved-strategy", "GET"),
+        ("/api/strategies/categories", "GET"),
+        ("/api/files/templates", "GET"),
+        ("/api/files/templates/example", "GET"),
+        ("/api/files/templates/example/download", "GET"),
+        ("/api/files/export/saved-strategy", "GET"),
+    ):
+        blocks = matching_blocks(path)
+        assert blocks, path
+        # nginx uses the first matching regex: /build must precede /:id.
+        assert f"limit_except {methods} {{ deny all; }}" in blocks[0], path
+        assert "proxy_pass $up_api$request_uri;" in blocks[0], path
+    assert matching_blocks("/backtest/strategies")
+    assert matching_blocks("/backtest/strategies/")
+    for path in ("/api/x", "/api/files/check", "/api/strategies/a/execute",
+                 "/api/files/templates/a/delete", "/backtest/api/strategies",
+                 "/backtest/strategies/private"):
+        assert not matching_blocks(path), path
     assert "location /api/ { return 404; }" in nginx
 
 def test_coordinator_startup_exposes_market_data_execute_without_order_runtime():
