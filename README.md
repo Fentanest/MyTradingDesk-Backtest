@@ -20,23 +20,23 @@
 
 전제: Docker Engine + Compose v2, 한국투자증권(KIS)·LS증권 조회용 API 키. 서비스 이미지는 Docker Hub(`fentanest/mytradingdesk-backtest-*`)에 올라 있어 소스 빌드가 필요 없습니다. 관리자 1인이 쓰는 단일 PC·서버를 전제로 합니다.
 
-1. 저장소(또는 공개 패키지)를 내려받고 `cp .env.example .env` 를 합니다.
+1. 공개 Git 저장소를 **클론**하고(압축 파일만 풀면 `scripts/deploy-compose.sh --verify` 의 HEAD 대조가 성립하지 않습니다) `cp .env.example .env` 를 합니다.
 2. `.env` 에 조회 전용 키를 입력합니다. 최소 구성은 한투 `KIS_PROD_APP_1`·`KIS_PROD_SEC_1`, LS `LS_PROD_APP_1`·`LS_PROD_SEC_1` 입니다. `_2`·`_3` 은 짝으로만 설정하고 같은 앱키를 중복 사용하지 않습니다. 계좌·주문 키는 넣지 않습니다. `.env` 와 `data/secrets` 는 Git·로그·메신저에 올리지 않습니다.
 3. `bash scripts/init-dev-env.sh` 를 실행합니다. 이름은 개발용이지만 일반 설치의 첫 단계입니다. `data/` 아래 볼륨 디렉터리와 서비스 간 내부 인증 시크릿을 만들고 `.env` 의 키를 서비스별 파일로 옮깁니다(값은 출력하지 않으며 기존 값은 보존). 이후 키를 바꾸면 이 단계를 다시 실행합니다.
-4. `docker compose pull` 로 이미지를 받고 `docker compose up -d` 로 기동합니다. (`docker compose up` 직접 실행은 새 키 파일 반영·기동 순서 보장 절차를 거치지 않습니다. 운영 순서가 필요하면 [배포 런북](docs/deployment-runbook.md) 의 `scripts/deploy-compose.sh` 를 씁니다.)
+4. `docker compose pull` 로 이미지를 받고 `docker compose up -d` 로 기동합니다. (`docker compose up` 직접 실행은 새 키 파일 반영·기동 순서 보장 절차를 거치지 않습니다. 순서 보장이 필요하면 [설치·갱신 안내](docs/public-deploy.md) 의 `scripts/deploy-compose.sh` 를 씁니다.)
 5. 브라우저에서 `http://localhost:8081/backtest` 로 접속합니다. 기본은 이 PC(127.0.0.1)에서만 열립니다. 다른 기기에서 접속하려면 `.env` 의 `WEB_GATEWAY_BIND=0.0.0.0` 으로 바꾸되, 인증이 있는 신뢰망에서만 여십시오.
 
 ### 첫 실행 전제 (빈 저장소)
 
 - **LEAN 이미지**: 국장 백테스트는 공식 QuantConnect LEAN 이미지(`.env` 의 `LEAN_ENGINE_IMAGE`, 기본 `quantconnect/lean:latest`)를 호스트 Docker 로 실행합니다. 최초 1회 pull 이 있어 시간이 걸립니다(`LEAN_IMAGE_PULL_TIMEOUT_SECONDS`, 기본 1800초). 미리 받으려면 `bash scripts/prefetch-lean-image.sh`. `lean-backtester` 가 `/var/run/docker.sock` 을 마운트하므로 그 소켓에 접근 가능한 신뢰 환경에서만 실행하십시오.
 - **자료는 직접 수집**: 캔들 데이터는 이미지에 들어 있지 않습니다. 첫 이행은 「수집 대상」에서 국장·미장 「전체」로 시작하며, 아래 수집 규모를 감안해 처음에는 「목록」으로 소수 종목만 두고 시험하기를 권합니다.
-- **시장 달력**: 국장·NXT 거래일 판정은 `data/shared/market-calendar` 의 달력 증거가 필요합니다. 서비스가 공급자(KIS·LS 등) 조회로 채우는 부분과, 외부 공개 달력 번들을 `scripts/market_calendar_import.py fetch --store <경로>` 로 받아 `shared/market-calendar/import` 에 두는 경로가 있습니다. 달력이 준비되지 않으면 국장 저장이 거부될 수 있고, 이 경우 [배포 런북](docs/deployment-runbook.md) 의 달력 절을 확인하십시오. (빈 설치의 완전 자동 부트스트랩은 이 문서로 보증하지 않습니다 — 알려진 후속입니다.)
+- **시장 달력**: 국장·NXT 거래일 판정은 `data/shared/market-calendar` 의 달력 증거가 필요합니다. 서비스가 공급자(KIS·LS 등) 조회로 채우는 부분과, 외부 공개 달력 번들을 `scripts/market_calendar_import.py fetch --store <경로>` 로 받아 `shared/market-calendar/import` 에 두는 경로가 있습니다. 달력이 준비되지 않으면 국장 저장이 거부될 수 있고, 이 경우 [설치·갱신 안내](docs/public-deploy.md) 의 「시장 달력」을 확인하십시오. (빈 설치의 완전 자동 부트스트랩은 이 문서로 보증하지 않습니다 — 알려진 후속입니다.)
 - **디스크·시간**: 미장 초기 시드는 약 15일, 전 종목 일일 갱신은 약 9시간의 LS 호출 시간을 쓰는 규모이고, 분봉까지 전 종목을 받으면 저장 용량이 큽니다. 충분한 여유 디스크(실제 필요 용량은 수집 범위에 따라 달라 이 문서로 수치를 보증하지 않음)에 `data/` 를 두고, 용량은 「저장 데이터」 화면에서 확인합니다.
 
 ## 업데이트
 
 1. `docker compose pull` 로 새 이미지를 받고 `docker compose up -d` 로 재기동합니다(`.env.example` 에 새 항목이 생겼으면 `.env` 에 추가하고 `bash scripts/init-dev-env.sh` 재실행).
-2. 데이터 호환: 저장 포맷·달력 판본이 바뀐 릴리스는 재기동 직후 국장 달력 재결속이 필요할 수 있습니다. 업데이트 전에 진행 중인 수집이 끝났는지 확인하고, 반드시 `data/` 백업을 먼저 만드십시오. 롤백이 필요하면 이전 이미지 태그와 백업한 `data/` 를 함께 되돌려야 합니다(새 형식 데이터를 옛 이미지에 두지 마십시오). 자세한 순서는 [배포 런북](docs/deployment-runbook.md).
+2. 데이터 호환: 저장 포맷·달력 판본이 바뀐 릴리스는 재기동 직후 국장 달력 재결속이 필요할 수 있습니다. 업데이트 전에 진행 중인 수집이 끝났는지 확인하고, 반드시 `data/` 백업을 먼저 만드십시오. 롤백이 필요하면 이전 이미지 태그와 백업한 `data/` 를 함께 되돌려야 합니다(새 형식 데이터를 옛 이미지에 두지 마십시오). 자세한 순서는 [설치·갱신 안내](docs/public-deploy.md).
 
 ## 백업·복원
 
@@ -51,7 +51,28 @@
 | `data/secrets/` | 서비스별 키 파일 | 비밀 — 별도 안전한 곳에만 보관 |
 | `data/diagnostics/` | 진단 로그 | 선택 |
 
-복원은 서비스를 멈추고 같은 경로에 되돌린 뒤 기동합니다. 백업 파일에는 키가 들어 있을 수 있으니 암호화·접근 제한을 하십시오.
+`data/` 안의 일부 디렉터리는 컨테이너 서비스 사용자(root 아닌 UID) 소유·제한 권한일 수 있어 일반 계정의 `tar` 는 읽기 오류로 실패하거나 백업이 불완전해질 수 있습니다. 관리자 권한(`sudo`) 또는 Docker 로 만드세요(저장소 루트, `docker compose stop` 이후).
+
+```bash
+docker compose stop
+sudo tar --numeric-owner -czpf "mtd-bt-backup-$(date +%Y%m%d).tar.gz" data .env   # 비밀이 들어 있으니 접근 권한을 제한
+echo "tar exit=$?"                                                                  # 0 이어야 합니다
+sudo tar -tzf "mtd-bt-backup-$(date +%Y%m%d).tar.gz" | grep -c 'data/candle-store/'  # 1 이상이어야 합니다
+docker compose up -d
+```
+
+`sudo` 를 쓰고 싶지 않다면 Docker 로도 같은 결과를 얻습니다.
+
+```bash
+docker run --rm -v "$PWD":/src:ro -v "$PWD":/out alpine \
+  tar --numeric-owner -czpf "/out/mtd-bt-backup-$(date +%Y%m%d).tar.gz" -C /src data .env
+```
+
+**성공 확인**: 명령의 종료 코드가 0 이고, 목록 검증(`tar -tzf ... | grep -c 'data/candle-store/'`)이 1 이상이며 `data/secrets/` 와 `.env` 가 목록에 보이는지 확인합니다(이미 수집한 데이터가 있을 때). `Permission denied` 가 한 줄이라도 나오면 백업은 불완전합니다.
+
+**`.env` 로 데이터 경로를 바꾼 경우**: 위 `data` 는 기본 경로입니다. `CANDLE_STORE_DATA_DIR`·`CORE_ENGINE_DATA_DIR`·`SHARED_DATA_DIR`·`API_GATEWAY_DATA_DIR`·`BACKTESTER_DATA_DIR`·`OPERATIONS_DATA_DIR`·`NXT_ARCHIVER_DATA_DIR`·`LS_COORDINATOR_SECRETS_DIR` 등 `*_DATA_DIR`·`*_SECRETS_DIR` 변수를 바꿨다면 바뀐 디렉터리도 `tar` 대상에 함께 넣으세요(경로 정본은 [docker-compose.yml](docker-compose.yml)과 `.env`).
+
+복원은 서비스를 멈추고 `data/`·`.env` 를 비운 뒤 같은 경로에 압축을 풀고(`tar -xzpf`, 소유자 정보 유지를 위해 필요하면 `sudo`) `docker compose up -d` 로 기동합니다. 백업 파일에는 키가 들어 있으므로 암호화·접근 제한을 하고 값을 로그에 출력하지 마세요.
 
 ## 증권사 API 이용 주의
 
@@ -85,7 +106,7 @@
 - [저장·수집 대상·휴지통 계약](docs/open-trading-api/runtime-architecture-and-storage.md)
 - [LEAN·Rust 백테스트 경계](docs/open-trading-api/lean-backtester-architecture.md)
 - [운영자 런북](docs/open-trading-api/system-status-operator-runbook.md)
-- [검증 가이드](docs/verification-guide.md), [살아 있는 후속](docs/backlog.md)
+- [검증 가이드](docs/verification-guide.md), [설치·갱신 안내](docs/public-deploy.md)
 
 문서·저장소 계약은 `bash scripts/verify-repository-contracts.sh`, 환경 예시 계약은 `python3 scripts/verify-env-contracts.py --check`로 확인합니다. 제품 전체 출고 검사는 별도 승인 후보의 `bash scripts/validate-all.sh --full`입니다.
 

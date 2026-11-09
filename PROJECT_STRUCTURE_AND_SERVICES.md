@@ -82,7 +82,7 @@ Compose가 exact mount와 RW/RO를 선언한다. `data/strategy-builder`·Tradin
 
 제품 코드는 바꾸는 작업에서만 관련 시험·설정·생성기를 함께 검토한다. 공용 프런트 사본은 `sync-frontend-shared.mjs`, 생성물은 `check-generated-drift.py` 계약을 따른다. 문서 검증은 저장소 계약의 아키텍처/백테스터 검사와 환경 예시 계약으로 수행한다. 운영 데이터·자격증명·실주문을 시험 입력으로 쓰지 않는다.
 
-현재 운영 문서 진입점은 [문서 인덱스](docs/open-trading-api/README.md)다. 과거 WTS 문서와 검수 이력은 당시 근거로 보존하며 현재 명령으로 실행하지 않는다. 완료 변경·판정·살아 있는 후속은 각각 CHANGELOG.md·docs/review-notes.md·docs/backlog.md에 남기고 원시 로그는 작업 산출물에 둔다.
+현재 운영 문서 진입점은 [문서 인덱스](docs/open-trading-api/README.md)다. 과거 WTS 문서와 검수 이력은 당시 근거로 보존하며 현재 명령으로 실행하지 않는다. 완료 변경·판정·살아 있는 후속은 내부 기록(공개 패키지 미포함)에 남기고 원시 로그는 작업 산출물에 둔다.
 
 — Codx (2026-10-25)
 

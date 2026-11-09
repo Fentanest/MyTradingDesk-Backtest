@@ -137,7 +137,7 @@ Gateway KIS runtime token은 0700 디렉터리 안의 0600 원자 파일이다. 
 
 영구 삭제는 U30 period_reset의 retirement 모드를 쓴다. 디스크 정본 경로 ∪ 원장 좌표를 대상으로 **Intent → Copied → Deleted → Settled** 순으로 정산한다. 원본 CSV/WAL·manifest 백업 번들은 정본 밖 `data/kis-reimport/period-reset/`에 보존하며 정본 삭제·publish_commit 뒤 원장 dates·영수증·WAL·완료 키·관련 checkpoint/작업을 정리한다. 재수집은 하지 않는다. **원장 정체성 항목과 불변 증거를 통째로 지우는 기능이 아니다.** append-only 관측 이력을 보존하되 승인된 영구 삭제는 날짜 집합을 비우고 세대를 게시하는 예외다. 백업 번들 자동 폐기는 이 UI의 범위가 아니다.
 
-기동 복구는 **기존 period_reset 영수증 → 휴지통 deleting 정산 → WAL 재생**이다. 정지 파일은 은퇴 정산을 보류하지만 일반 reset 복구는 수행한다. 실패 원문·미정산 영수증을 보존하고 startup write admission 성공을 확인하기 전 정상 수집으로 판정하지 않는다. 구체적인 drain·기동 소요·출고 확인은 [배포 런북](../deployment-runbook.md)을 따른다.
+기동 복구는 **기존 period_reset 영수증 → 휴지통 deleting 정산 → WAL 재생**이다. 정지 파일은 은퇴 정산을 보류하지만 일반 reset 복구는 수행한다. 실패 원문·미정산 영수증을 보존하고 startup write admission 성공을 확인하기 전 정상 수집으로 판정하지 않는다. 구체적인 drain·기동 소요·출고 확인은 [설치·갱신 안내](../public-deploy.md)(운영자는 내부 배포 런북)를 따른다.
 
 ```text
 대상 설정 → 승인된 수집 → Core writer → candle-store → Rust / LEAN / 조회 API

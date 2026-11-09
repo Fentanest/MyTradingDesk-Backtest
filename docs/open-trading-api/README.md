@@ -9,10 +9,9 @@
 | [백테스트 구조](lean-backtester-architecture.md) | 엔진 분기·YAML·비용·LEAN Docker |
 | [저장 계약](runtime-architecture-and-storage.md) | exact mount·수집 대상·재적재·휴지통·영구 삭제 |
 | [운영자 런북](system-status-operator-runbook.md) | 메뉴·API·인증·부분 처리·상태·정비 |
-| [배포 런북](../deployment-runbook.md) | drain·기동 복구·재결속·출고 인수 |
+| [설치·갱신 안내](../public-deploy.md) | 클론·설치·갱신·시장 달력 |
 | [검증 가이드](../verification-guide.md) | 관련 국소 검사와 최종 후보 검사 구분 |
 | [앱 README](../../apps/open-trading-api/backtester/README.md) | 백테스터·자체 MCP·템플릿 |
-| [변경 이력](../../CHANGELOG.md) · [검수 판정](../review-notes.md) · [후속](../backlog.md) | 의미 있는 변경·근거·미확인 |
 
 ## 보존 범위
 
