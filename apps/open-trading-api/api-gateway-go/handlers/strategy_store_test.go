@@ -96,7 +96,7 @@ func TestStrategyStorageCreateReadCASAndConcurrentConflict(t *testing.T) {
 		t.Fatalf("CAS race %+v", counts)
 	}
 	raw, err := os.ReadFile(filepath.Join(strategiesDir(d), "saved.kis.yaml"))
-	if err != nil || !strings.Contains(string(raw), "custom_note: preserved") {
+	if err != nil || (string(raw) != storageYAML("saved", "first") && string(raw) != storageYAML("saved", "second")) {
 		t.Fatalf("artifact %s %v", raw, err)
 	}
 }
