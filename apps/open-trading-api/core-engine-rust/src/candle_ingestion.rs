@@ -5464,17 +5464,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn k2_f1_queue_calendar_gap_retry_cap_survives_restart() {
+    async fn k2_f1_queue_provider_failure_retry_cap_survives_restart() {
         use std::sync::atomic::AtomicUsize;
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol", axum::routing::get(move || {
             seen.fetch_add(1, Ordering::SeqCst);
             async move {
-                let raw = json!({"rt_cd":"0", "output2":[{
-                    "stck_bsop_date":"20260918", "stck_oprc":"100", "stck_hgpr":"101",
-                    "stck_lwpr":"99", "stck_clpr":"100", "acml_vol":"2"
-                }]}).to_string();
+                let raw = json!({"rt_cd":"1", "msg1":"synthetic provider failure"}).to_string();
                 axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
             }
         }));
@@ -5500,10 +5497,10 @@ mod tests {
         }
         let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
         assert_eq!(request.attempt, 512);
-        // Missing non-exempt calendar: the last allowed page is still fetched,
-        // but cannot advance the checkpoint or claim completion.
+        // A real provider failure on the last allowed attempt cannot advance
+        // the checkpoint or refund the durable dispatch budget.
         let error = crate::candle_store::kis_pages::fetch_queue(&state, &request).await.err().unwrap();
-        assert!(error.cause.contains("boundary_wait_calendar"), "{}", error.cause);
+        assert!(error.cause.contains("KIS raw provider response is not successful"), "{}", error.cause);
         record_ingestion_failure(&state.candle_ingestion, &id, &error.into()).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(root.join("candle-ingestion/provider-raw").is_dir());
@@ -8724,10 +8721,11 @@ mod tests {
         let marker = path.with_extension("csv.recovery-conflict");
         std::fs::write(&marker, "synthetic isolation").unwrap();
         let allowed = IngestionKey { symbol:"005930".into(), ..excluded };
-        assert!(stage_page_and_commit(root_str, &id, &allowed, "005930", &first.source, &[], true)
-            .await.unwrap_err().to_string().contains("coordinate isolated"));
+        assert_eq!(stage_page_and_commit(root_str, &id, &allowed, "005930", &first.source, &[], true)
+            .await.unwrap(), 1);
+        assert_eq!(crate::candle_csv::read(&path).unwrap(), vec![chosen]);
         assert_eq!(std::fs::read(&path).unwrap(), committed);
-        std::fs::remove_file(marker).unwrap();
+        assert_eq!(std::fs::read(&marker).unwrap(), b"synthetic isolation");
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }

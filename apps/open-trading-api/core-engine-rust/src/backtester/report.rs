@@ -589,7 +589,7 @@ mod n13_tests {
     }
 
     #[test]
-    fn n13_f3_report_curve_rejects_invalid_day_and_conflict() {
+    fn n13_f3_report_curve_rejects_invalid_day_and_preserves_diagnostic_marker() {
         let (root, path) = crate::benchmark_store::n13_fixture();
         let cache = crate::historical_reader::HistoricalCandleCache::new();
         let data_root = root.to_str().unwrap();
@@ -599,15 +599,8 @@ mod n13_tests {
                 .unwrap_err()
                 .contains("non-midnight daily timestamp")
         );
-        std::fs::write(&path, "1704153600,100,100,100,100,10\n").unwrap();
         let marker = path.with_extension("csv.recovery-conflict");
         std::fs::write(&marker, "conflict").unwrap();
-        assert!(
-            load_benchmark_curve(&cache, data_root, "kr", "2024-01-02", "2024-01-04")
-                .unwrap_err()
-                .contains("recovery_conflict")
-        );
-        std::fs::remove_file(marker).unwrap();
         std::fs::write(
             &path,
             "1704153600,100,100,100,100,10\n1704240000,110,110,110,110,10\n",
@@ -616,7 +609,8 @@ mod n13_tests {
         let curve = load_benchmark_curve(&cache, data_root, "kr", "2024-01-02", "2024-01-03")
             .unwrap()
             .unwrap();
-        assert_eq!(curve.get("2024-01-03"), Some(&10.0));
+        assert_eq!(curve, BTreeMap::from([("2024-01-02".into(), 0.0), ("2024-01-03".into(), 10.0)]));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"conflict");
         std::fs::write(
             &path,
             "1704153600,100,100,100,100,10\n1704240000,120,120,120,120,10\n",

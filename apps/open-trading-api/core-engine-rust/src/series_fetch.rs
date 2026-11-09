@@ -4676,15 +4676,12 @@ pub(super) mod tests {
             }
             assert_eq!(closes, vec![10.0, 10.0, 8.5, 8.5], "{target}");
 
-            // A recovery conflict raised after a warm hit blocks instead of
-            // serving the resident value; clearing it reloads canonically.
+            // Diagnostic markers preserve normal loading and remain on disk.
             let marker = path.with_extension("csv.recovery-conflict");
             std::fs::write(&marker, "isolated").unwrap();
-            let error = build().await.unwrap_err();
-            assert!(error.contains("recovery_conflict"), "{target}: {error}");
-            std::fs::remove_file(&marker).unwrap();
-            let recovered = build().await.expect("conflict cleared");
-            assert_eq!(recovered.series[&series_ref].last().unwrap().close, 8.5);
+            let marked = build().await.expect("marker permits auxiliary loading");
+            assert_eq!(marked.series[&series_ref].last().unwrap().close, 8.5);
+            assert_eq!(std::fs::read(&marker).unwrap(), b"isolated");
 
             // A primary-writer overwrite (untagged) is never a proven hit.
             state
@@ -4730,12 +4727,10 @@ pub(super) mod tests {
         (result, historical_reader::proof_io_take())
     }
 
-    /// N13-R3d-fix R1: one cycle cache shared by consecutive symbols. A
-    /// recovery conflict raised between two symbols blocks the second
-    /// consumption; after the marker is cleared the next evaluation recovers
-    /// from the same (frozen) cycle view without a CSV read.
+    /// One cycle cache shared by consecutive symbols remains usable with a
+    /// diagnostic marker, preserving the same frozen values without a reread.
     #[tokio::test]
-    async fn n13_f3_r3d_cycle_cache_blocks_same_cycle_recovery_conflict() {
+    async fn n13_f3_r3d_cycle_cache_preserves_values_with_diagnostic_marker() {
         for (target, relative) in [
             ("kospi", "candle-store/index/krx/D/001.csv"),
             ("spx", "candle-store/index/us/D/SPI@SPX.csv"),
@@ -4765,38 +4760,19 @@ pub(super) mod tests {
 
             let marker = path.with_extension("csv.recovery-conflict");
             std::fs::write(&marker, "isolated").unwrap();
-            let (blocked, blocked_io) =
+            let (marked, marked_io) =
                 n13_r3d_evaluate(&state, &plan, "000660", "1m", &base, "J", &mut cycle).await;
-            let error = match blocked {
-                Ok(_) => panic!("{target}: same-cycle conflict must block the cached value"),
-                Err(error) => error,
-            };
-            println!(
-                "N13-R3d cycle {target} conflict error={error:?} read_bytes={} hashes={}",
-                blocked_io.0, blocked_io.1
-            );
-            assert!(error.contains("recovery_conflict"), "{target}: {error}");
-            assert_eq!(blocked_io, (0, 0), "{target}: blocked before any reread");
-
-            std::fs::remove_file(&marker).unwrap();
-            let (recovered, recovered_io) =
-                n13_r3d_evaluate(&state, &plan, "035420", "1m", &base, "J", &mut cycle).await;
-            let recovered = recovered.expect("cleared conflict recovers");
-            println!(
-                "N13-R3d cycle {target} recovered close={} read_bytes={} hashes={}",
-                recovered.series[&series_ref].last().unwrap().close,
-                recovered_io.0,
-                recovered_io.1
-            );
-            assert_eq!(recovered.series[&series_ref].last().unwrap().close, 10.0);
-            assert_eq!(recovered_io, (0, 0), "{target}: frozen cycle view reused");
+            let marked = marked.expect("marker permits same-cycle auxiliary loading");
+            assert_eq!(marked.series[&series_ref], first.series[&series_ref]);
+            assert_eq!(marked_io, (0, 0), "{target}: frozen cycle view reused");
+            assert_eq!(std::fs::read(&marker).unwrap(), b"isolated");
             std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     /// Same contract for the benchmark entry of the cycle cache.
     #[tokio::test]
-    async fn n13_f3_r3d_cycle_benchmark_cache_blocks_same_cycle_recovery_conflict() {
+    async fn n13_f3_r3d_cycle_benchmark_cache_preserves_values_with_diagnostic_marker() {
         let (root, state) = n13_f3_fixture();
         let path = root.join("candle-store/index/us/D/SPI@SPX.csv");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4843,31 +4819,13 @@ pub(super) mod tests {
 
         let marker = path.with_extension("csv.recovery-conflict");
         std::fs::write(&marker, "isolated").unwrap();
-        let (blocked, blocked_io) =
+        let (marked, marked_io) =
             n13_r3d_evaluate(&state, &plan, "MSFT", "1d", &base, "regular", &mut cycle).await;
-        let blocked = blocked.expect("benchmark errors stay per node");
-        println!(
-            "N13-R3d cycle benchmark conflict error={:?} read_bytes={} hashes={}",
-            blocked.benchmark_errors.get("beta"),
-            blocked_io.0,
-            blocked_io.1
-        );
-        assert!(!blocked.benchmarks.contains_key("beta"));
-        assert!(blocked.benchmark_errors["beta"].contains("recovery_conflict"));
-        assert_eq!(blocked_io, (0, 0));
-
-        std::fs::remove_file(&marker).unwrap();
-        let (recovered, recovered_io) =
-            n13_r3d_evaluate(&state, &plan, "NVDA", "1d", &base, "regular", &mut cycle).await;
-        let recovered = recovered.expect("benchmark errors stay per node");
-        println!(
-            "N13-R3d cycle benchmark recovered ok={} read_bytes={} hashes={}",
-            recovered.benchmarks.contains_key("beta"),
-            recovered_io.0,
-            recovered_io.1
-        );
-        assert!(recovered.benchmarks.contains_key("beta"));
-        assert_eq!(recovered_io, (0, 0));
+        let marked = marked.expect("marker permits same-cycle benchmark loading");
+        assert_eq!(marked.benchmarks["beta"].candles, first.benchmarks["beta"].candles);
+        assert!(!marked.benchmark_errors.contains_key("beta"));
+        assert_eq!(marked_io, (0, 0));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"isolated");
         std::fs::remove_dir_all(root).unwrap();
     }
 
