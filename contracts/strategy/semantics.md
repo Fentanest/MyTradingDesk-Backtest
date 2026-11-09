@@ -33,7 +33,10 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 | `COMPARE_OPERATION_INVALID` / `COMPARE_DIV_ZERO` | 네 scalar 연산 외 값 / div의 scalar=0 | U2 |
 | `INDICATOR_UNSUPPORTED` / `OUTPUT_UNSUPPORTED` | 해석할 수 없는 지표 종류/출력. NaN 계열 성공 금지 | U2/U4 |
 | `INDICATOR_PARAMETER_INVALID` | U36A/B 지표의 최종 매개변수 오류: LEAN 생성자 조건·기존 checked 요구량 위반을 입력 경로·사유와 함께 백테스트/워치봇 활성화 전에 거부; 유효 입력의 봉 부족 missing은 유지 | U36 |
-| `DAILY_MA_PERIOD_EXCEEDED` | 최종 override 뒤 유효 1d 이동평균 period>240 | U4 |
+| `DAILY_MA_PERIOD_EXCEEDED` | 백테스트 Rust/LEAN 실행 정책: 최종 override 뒤 유효 1d 이동평균 period>240(편집기 저장·내보내기 상한 아님) | U4 |
+| WTS 대상: 「기간은 1 이상의 정수여야 합니다」 / 「기간 미확인」 | WTS 최종 override 뒤 유효 1d 이동평균 기간이 양의 정수가 아니거나 해석 불가 | U26/D38 |
+| WTS 대상: 일봉 이평 실제 확보 봉 수(WTS) | 저장/활성화 시 기간 검사; 실행 시 400일 창의 적격 봉 수 검사, 부족 시 보류 | 별개 저장소, 이 U26 계약 대상 아님 | 별개 저장소, 이 U26 계약 대상 아님 | WTS accecb0e·6b27c6e1:R/graph_runtime/model.rs; main.rs; watch_bot/history.rs·decision.rs |
+| WTS 대상: 일봉 이동평균 기간·실제 확보 봉 수 검사(U26/D38) | 기간 사전 검사 유지; 실행 시 적격 봉 수로 판정, 부족 시 보류 | 별개 저장소, 이 계약 대상 아님 | 별개 저장소, 이 계약 대상 아님 | WTS accecb0e·6b27c6e1:R/graph_runtime/model.rs; watch_bot/history.rs |
 | `LEAN_TRADING_UNSUPPORTED` / `LEAN_ACTION_SIZING_UNSUPPORTED` | trading / 조건별 action·sizing 필드(Rust 전용) | U6 |
 | `STATE_SEMANTICS_UNRESOLVED` | WTS에 정의되지 않은 상태 key/모드 의미: Rust 재생 시작 전 경로 포함 거부. **1.2: `scope: strategy`(전략·변수)와 생략·`overwrite`·`stamp_once` 이외 `write_mode`는 빌더 가져오기·워치봇 저장/활성화·Rust 재생·LEAN 모두 경로 포함 거부**(live 수용 폐지) | U7 / SPL S1~S3 |
 | `RISK_LEGACY_KEY_REMOVED` | 1.2에서 삭제된 최상위 risk 키 `risk.adaptive_exit`, `risk.regime_guard.inhibit_exit_when_bull`, `risk.regime_guard.overheat_rsi`(enabled 값 무관, 자동 변환 금지). 모든 경로 | SPL S1~S3 |
@@ -117,7 +120,7 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 | builder_mode: stage_builder/algorithm_graph 의미·진입점 선택 | 지원(예정) | 지원(예정) | 지원(예정): 단순 stage만; algorithm_graph=명시 거부(LEAN_GRAPH_UNSUPPORTED) | U1/U3/U7; C:R/graph_runtime/model.rs:1962~1979; C:F/lib/builder/yamlSerializer.ts:143~162 |
 | param_groups(list id/title/description 또는 map title/description)·params의 title/label/description/runtime_input/group·options[].label: 편집 표시 | 비실행 보존 | 비실행 보존 | 비실행 보존 | U1; C/W:R/parser.rs:52; C:F/types/builder.ts:463~485 |
 | params 이름/default/type(기존 select 포함)/min/max/step·options[].value: typed 입력 정의와 선택 default/override; label 비실행 표시, 목록 밖 override 허용(기존 빌더→Rust); 타입·소비자 검증 유지 | 지원(예정) | 지원(예정) | 지원(예정) | U1/U4; C:R/graph_runtime/model.rs:526~545; C:P/kis_backtest/core/param_resolver.py:64~87; W:G/strategies.go:183~223,408~417 |
-| indicators.id/alias/params: 지표 계산과 참조; 일봉 240 문맥 검사 | 지원(예정) | 지원(예정) | 지원(예정) | U1/U2/U4; C:R/graph_runtime/model.rs:1213~1298; W:R/graph_runtime/model.rs:244~287 |
+| indicators.id/alias/params: 지표 계산과 참조; 백테스트 Rust/LEAN 실행 시 일봉 240 문맥 검사 | 지원(예정) | 지원(예정) | 지원(예정) | U1/U2/U4; C:R/graph_runtime/model.rs:1213~1298; W:R/graph_runtime/model.rs:244~287 |
 | indicators.name: 표시 이름 | 비실행 보존 | 비실행 보존 | 비실행 보존 | U1; C/W:R/parser.rs:70~79; C:P/kis_backtest/file/schema.py:30 |
 | indicators.output, condition.output/compare_output 및 indicator_output_normalization: 다중 출력 선택; 조건 override > 해당 지표 기본 output > value | 지원(예정) | 지원(예정) | 지원(예정) | U1/U2; C:F/lib/builder/yamlImporter.ts:544~577; C:R/graph_runtime/model.rs:1234~1237; C:P/kis_backtest/file/schema.py:32,45~46 |
 | indicators.benchmark_target: beta/alpha, auto 종목별 snapshot·명시 지수 | 지원(예정); ndx 명시 거부(SERIES_TARGET_UNSUPPORTED) | 동일 | 동일 | U9; C/W:R/parser.rs:79; C:R/graph_runtime/model.rs:300~316; C:P/kis_backtest/codegen/generator.py:101~150 |
@@ -191,6 +194,10 @@ U34 정책: **요청에 확정된 작업 정책이 우선**이고 YAML watch_bot
 U33: 두 백테스트는 완성봉과 그 시점에 실제로 가시인 값만 평가한다. 명시 forming 요청을 last_closed로 바꾸지 않는다. quote_tick·order_fill·position_closed/event.*는 과거 원천이 없으므로 시작 전 거부한다. fund는 당시 snapshot의 출처·가시 시각이 증명되지 않으면 시작 전 거부하며 WTS 실시간 기능은 유지한다. auxiliary 봉의 timestamp·offset·readiness를 맞추고 완성 시점 이전 값이나 최신 snapshot을 과거에 앞당겨 쓰지 않는다. 선택 세션과 시장 존·거래일 key·동일 OHLCV·비용·초기자본·정규화 params를 교차 대조 입력으로 고정한다. session 누적의 과거 교차값 복제 문제는 U5 F11에서 수리·고정하며 현 구현을 이미 동등하다고 기록하지 않는다.
 
 대상별 일봉 이동평균 정책: 종류는 `sma, ema, dema, tema, hma, kama, alma, lwma, trima, t3, zlema, wma, frama, vidya`다. **백테스트 Rust/LEAN**은 지표 유효 timeframe=1d이고 최종 resolved period>240일 때 거부한다. 15m base의 aux 1d=241은 거부, 15m 자체 241과 주/月은 수용한다. 241을 240으로 잘라 저장하지 않는다. **WTS(U26/D38)**는 잘못된 기간을 사전 거부하며 400일 창의 실제 적격 봉 수까지 계산하고 부족하면 「봉 부족(확보 N봉)」으로 보류한다. 백테스트 제한을 WTS에 적용하지 않는다. 실제 예열·결손·coverage는 실행 입력 검사다.
+
+**WTS 실행 정책 상세(U26/D38):** 지표 노드의 유효 timeframe이 `1d`이면 최종 override·기본값 해석 뒤 기간이 1 이상의 정수인지 저장/활성화·실행 전에 검사한다. 실행 전 실제 봉 수를 알 수 없는 저장 시점에는 원값을 보존하고 「실행 시 확보 봉 수로 판정」으로 안내한다. 실행 시에는 해당 계열의 400일 창이 실제로 준 적격 봉 수 N으로 판정한다. 형성 중·표시 전용 봉을 제외하고 세션·연속성 검사를 거친 수량을 사용하며, period>N이면 고정 상한 오류 대신 「봉 부족(확보 N봉)」으로 보류한다. N=0도 「봉 부족(확보 0봉)」이고 수량 좌표 미확인은 「확보 봉 수 미확인」으로 구분한다.
+
+WTS F06의 기본 기간 265는 265봉 확보 시 수량 검사를 통과하고, override 266은 265봉 확보 시 보류한다. 15m base의 aux 1d도 그 보조 계열의 실제 봉 수로 검사한다. 15m 자체·주/月에는 이 일봉 수량 제한을 전파하지 않으며, 기간을 임의로 잘라 저장하지 않는다. 실제 예열·결손·coverage 검사는 그대로 유지한다. 워치봇(W)·빌더·Rust 실행의 검사를 제거하지 않고 기준을 실제 확보 봉 수로 맞춘다.
 
 F06은 `F06-daily-ma-limit.backtest.kis.yaml`(240 수용/241 거부)과 `F06-daily-ma-limit.wts.kis.yaml`(265/266 실제 봉 수)로 구분한다. F12는 `F12-risk-policy.backtest.json`과 `F12-risk-policy.wts.json`의 대상별 표시 reason 기대값을 선택하며, 방향·수량·시점·위험 오류 단언은 유지한다. manifest는 대상과 관계없이 전체 묶음을 해시한다.
 
