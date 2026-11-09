@@ -1,13 +1,17 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { expect, test } from "../support/n13-offline";
 
 // The result is exported by the Rust local-snapshot replay. No job is submitted.
+// Default input: tracked fixture (real S&P 500 copy + 22 synthetic points, no secrets),
+// SHA256 21f8b3e1c900b9cd4fd1480cf7c0f329344530c6ffa42a9c74e6f0be407cfb95, 3658 bytes.
+const resultPath = process.env.BT_US_BENCHMARK_RESULT ?? path.resolve(__dirname, "../fixtures/bt-us-benchmark/local-result.json");
 const gateway = process.env.WEB_GATEWAY_URL!;
 const before = process.env.BT_US_BENCHMARK_BEFORE === "1";
 const json = (body: unknown) => ({ contentType: "application/json", body: JSON.stringify(body) });
 
 test("US benchmark local result: verified curve, legend and USD", async ({ page }, info) => {
-  const result = JSON.parse(readFileSync(process.env.BT_US_BENCHMARK_RESULT!, "utf8"));
+  const result = JSON.parse(readFileSync(resultPath, "utf8"));
   expect(Object.keys(result.benchmark_curve)).toHaveLength(22);
   expect(result.benchmark).toMatchObject({ market: "us", id: "spx", currency: "USD", session: "regular" });
   await page.route("**/api/candles/provider-bad-rows/summary?**", route => route.fulfill({ status: 503, ...json({ error: "local_capture_not_available" }) }));

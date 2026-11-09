@@ -1,0 +1,155 @@
+{
+  "engine": "rust",
+  "run_id": "bt-1793845776283",
+  "strategy_id": "",
+  "strategy_name": "미장 기준 곡선 로컬 검증 (종목 시세는 합성)",
+  "start_date": "2026-10-01",
+  "end_date": "2026-10-30",
+  "interval": "1d",
+  "assumptions": {
+    "effective_risk_policy": null,
+    "symbols": [
+      "AAPL"
+    ],
+    "start_date": "2026-10-01",
+    "end_date": "2026-10-30",
+    "interval": "1d",
+    "market": "us",
+    "session": "regular",
+    "venue": "us",
+    "initial_capital": 10000.0,
+    "broker": null,
+    "commission_rate": 0.0,
+    "commission_rates": {
+      "AAPL": 0.0
+    },
+    "tax_rate": 0.0,
+    "sell_tax_schedule": {},
+    "us_sell_fees": null,
+    "slippage": 0.0,
+    "fee_schedule": null,
+    "max_volume_participation_pct": null,
+    "fill_model": "candle_close",
+    "portfolio_allocation": "equal_static",
+    "rebalance_every_bars": null,
+    "membership_mode": ""
+  },
+  "initial_capital": 10000.0,
+  "final_capital": 11050.0,
+  "net_profit": 1050.0,
+  "net_profit_percent": 10.5,
+  "metrics": {
+    "basic": {
+      "total_return": 10.5,
+      "annual_return": 213.83,
+      "max_drawdown": 0.0,
+      "start_equity": 10000.0,
+      "end_equity": 11050.0
+    },
+    "risk": {
+      "sharpe_ratio": 549.9877,
+      "sortino_ratio": 0.0,
+      "calmar_ratio": 0.0,
+      "probabilistic_sharpe": 100.0
+    },
+    "greeks": {
+      "alpha": 1.2018,
+      "beta": 0.0061
+    },
+    "volatility": {
+      "annual_std_dev": 0.0022,
+      "annual_variance": 0.0
+    },
+    "benchmark": {
+      "information_ratio": 11.6384,
+      "tracking_error": 11.4336,
+      "treynor_ratio": 196.8767
+    },
+    "trading": {
+      "total_orders": 1,
+      "win_rate": 0.0,
+      "loss_rate": 0.0,
+      "avg_win": 0.0,
+      "avg_loss": 0.0,
+      "profit_loss_ratio": 0.0,
+      "profit_factor": 0.0,
+      "expectancy": 0.0
+    },
+    "other": {
+      "total_fees": 0.0,
+      "portfolio_turnover": 100.0,
+      "estimated_capacity": 210500.0,
+      "drawdown_recovery": 0.0
+    }
+  },
+  "equity_curve": {
+    "2026-10-01": 10000.0,
+    "2026-10-02": 10050.0,
+    "2026-10-05": 10100.0,
+    "2026-10-06": 10150.0,
+    "2026-10-07": 10200.0,
+    "2026-10-08": 10250.0,
+    "2026-10-09": 10300.0,
+    "2026-10-12": 10350.0,
+    "2026-10-13": 10400.0,
+    "2026-10-14": 10450.0,
+    "2026-10-15": 10500.0,
+    "2026-10-16": 10550.0,
+    "2026-10-19": 10600.0,
+    "2026-10-20": 10650.0,
+    "2026-10-21": 10700.0,
+    "2026-10-22": 10750.0,
+    "2026-10-23": 10800.0,
+    "2026-10-26": 10850.0,
+    "2026-10-27": 10900.0,
+    "2026-10-28": 10950.0,
+    "2026-10-29": 11000.0,
+    "2026-10-30": 11050.0
+  },
+  "benchmark_curve": {
+    "2026-10-01": 0.0,
+    "2026-10-02": 0.73,
+    "2026-10-05": 1.4,
+    "2026-10-06": 1.99,
+    "2026-10-07": 1.77,
+    "2026-10-08": 1.29,
+    "2026-10-09": 1.89,
+    "2026-10-12": 1.84,
+    "2026-10-13": 1.81,
+    "2026-10-14": 0.68,
+    "2026-10-15": 1.01,
+    "2026-10-16": -0.09,
+    "2026-10-19": 0.32,
+    "2026-10-20": 0.6,
+    "2026-10-21": 1.18,
+    "2026-10-22": -0.04,
+    "2026-10-23": -0.56,
+    "2026-10-26": 0.13,
+    "2026-10-27": 0.73,
+    "2026-10-28": 1.01,
+    "2026-10-29": 0.7,
+    "2026-10-30": -1.13
+  },
+  "benchmark": {
+    "market": "us",
+    "id": "spx",
+    "label": "S&P 500",
+    "source": "candle-store/index/us/D/SPI@SPX.csv",
+    "currency": "USD",
+    "session": "regular"
+  },
+  "trades_count": 1,
+  "trades": [
+    {
+      "fee": 0.0,
+      "reason": "buy condition matched",
+      "symbol": "AAPL",
+      "direction": "Buy",
+      "quantity": 50,
+      "price": 200.0,
+      "time": "2026-10-01"
+    }
+  ],
+  "membership_mode": "",
+  "membership_evidence": []
+}
