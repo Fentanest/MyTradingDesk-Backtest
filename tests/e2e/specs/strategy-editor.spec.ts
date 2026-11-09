@@ -28,7 +28,7 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
     }
     if (api === '/api/backtest/run') {
       const body = req.postDataJSON(); runs.push(body);
-      return reply({ success: true, data: { run_id: 'bt-editor-mock', strategy_id: body.strategy_id ?? 'custom_yaml', strategy_name: '편집기 시험 결과', start_date: body.start_date, end_date: body.end_date, interval: body.interval, initial_capital: body.initial_capital, net_profit: 0, net_profit_percent: 0, input_settings: body, assumptions: { market: body.market, session: body.session, venue: body.venue, symbols: body.symbols }, metrics: { basic: {}, risk: {}, greeks: {}, volatility: {}, benchmark: {}, trading: {}, other: {} }, equity_curve: {}, trades: [], trades_count: 0 } });
+      return reply({ success: true, data: { run_id: 'bt-editor-mock', strategy_id: body.strategy_id ?? 'custom_yaml', strategy_name: '편집기 시험 결과', start_date: body.start_date, end_date: body.end_date, interval: body.interval, initial_capital: body.initial_capital, net_profit: 0, net_profit_percent: 0, input_settings: body, assumptions: { market: body.market, session: body.session, venue: body.venue, symbols: body.symbols, slippage: body.slippage ?? 0 }, metrics: { basic: {}, risk: {}, greeks: {}, volatility: {}, benchmark: {}, trading: {}, other: {} }, equity_curve: {}, trades: [], trades_count: 0 } });
     }
     if (api === '/api/files/validate') {
       const body = req.postDataBuffer()!.toString();
@@ -151,6 +151,7 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
     await expect(page.getByTestId('backtest-result-header')).toContainText('편집기 시험 결과');
     const run = runs.at(-1), check = checks.findLast(c => c.market === market && c.param_overrides?.threshold === 26 && c.param_overrides?.source === 'open');
     expect(run.yaml_content).toBe(transferred); expect(run.param_overrides).toEqual({ threshold: 26, enabled: false, source: 'open' }); expect(check.param_overrides).toEqual(run.param_overrides);
+    await page.getByTestId('backtest-result-header').scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(shots, `${info.project.name}-${market}-result.png`) });
   }
   const count = runs.length;
