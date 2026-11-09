@@ -1028,7 +1028,7 @@ async fn cal0h_failed_rebase_preserves_values_across_requested_ranges() {
 }
 
 #[tokio::test]
-async fn p5b_f1_backfill_keeps_period_response_and_daily_settlement_behavior() {
+async fn p5b_f1_backfill_keeps_received_daily_and_period_values_before_settlement() {
     let root = temp_data_root("f1-backfill-closed");
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
@@ -1053,9 +1053,9 @@ async fn p5b_f1_backfill_keeps_period_response_and_daily_settlement_behavior() {
             .unwrap();
         let stored = read_candles(&root, "krx", period, "000001");
         assert!(stored.iter().any(|c| c.ts == candle("2026-09-25").ts));
-        assert_eq!(stored.iter().any(|c| c.ts == candle("2026-09-28").ts), period == "W");
+        assert!(stored.contains(&candle("2026-09-28")));
     }
-    // The same daily row is admitted after the existing calendar settlement.
+    // A later normal observation remains an upsert of the same daily row.
     update_symbol_period_kis_at(
         &provider.state,
         "krx",

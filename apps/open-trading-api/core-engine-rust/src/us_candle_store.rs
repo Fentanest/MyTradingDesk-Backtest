@@ -969,43 +969,14 @@ pub fn to_store_candles(bars: &[OverseasCandle]) -> Vec<Candle> {
         .collect()
 }
 
-/// [`to_store_candles`] + **미확정(진행 중) 일봉 계열 버킷 제거.**
-///
-/// # 왜 백필도 이 필터를 지나야 하는가 (같은 달에 봉이 둘 남는 경로)
-/// LS 는 요청 구간 안 **마지막 거래일**로 부분 버킷을 라벨한다. 실측 근거가 지금
-/// 디스크에 있다: 2026-08-09(일) 백필이 만든 `candle-store/us/M/AAPL.csv` 와
-/// `Y/AAPL.csv` 의 꼬리 행이 둘 다 `ts=1786060800`(2026-08-07) 이다 — 진행 중인
-/// 8월과 2026년을 그 시점의 마지막 거래일로 라벨한 것이다.
-///
-/// [`merge_write`] 는 ts upsert 라, 8월이 닫힌 뒤 확정 라벨(20260831)이 들어오면
-/// 20260807 을 지우지 않고 **한 행 더** 만든다. 읽기 쪽 `merge_daily_by_bucket` 은
-/// 라이브 레그와 겹치는 버킷만 걷어내므로(M 45일) 두 달 뒤에는 그 중복이 그대로
-/// 화면에 두 개의 캔들로 나간다.
-///
-/// 증분 경로는 확정 거래일만 담고(`update_symbol_period` + `update_periods`),
-/// 읽기 경로도 [`is_unsettled_daily_bar`] 로 LS 레그를 거른다. 백필만 규율 밖이었다.
-/// 진행 중 버킷을 잃지 않는다 — 읽기 시 라이브 레그(W 20일 / M 45일 / Y 400일)가
-/// 그 버킷을 항상 덮는다.
-///
-/// 분봉도 canonical 승격은 ET 20:00에 닫힌 거래일까지다. 당일 분봉은
-/// 표시/실시간 경로가 맡고, 백필의 과거 묶음에 섞어 투영하지 않는다.
+/// Retained internal name: received provider rows are stored independently of
+/// settlement diagnostics. Their timestamps, OHLCV and volume are unchanged.
 pub(crate) fn settled_store_bars(
     bars: &[OverseasCandle],
-    period: &str,
-    now_ts: i64,
+    _period: &str,
+    _now_ts: i64,
 ) -> Vec<Candle> {
-    let minute = crate::candle_store::minute_ncnt(period).is_some();
-    let settled = full_session_settled_date(now_ts);
     to_store_candles(bars)
-        .into_iter()
-        .filter(|c| {
-            if minute {
-                us_session::at(c.ts).trading_date <= settled
-            } else {
-                !is_unsettled_daily_bar(c.ts, period, now_ts)
-            }
-        })
-        .collect()
 }
 
 /// 스토어 봉 → 응답용 LS 봉 모양. 세션·거래일·현지 벽시계를 **ts 에서 다시 판정**한다
@@ -2555,7 +2526,7 @@ impl BackfillLeg {
 /// 남는다. 버킷 시작(월요일 / 1일 / 1월 1일) 하루 전으로 물리면 edate 가 **직전
 /// 버킷의 마지막 날**이라, 그 버킷은 자기 진짜 라벨로 온다.
 ///
-/// (`oldest` 가 항상 확정 버킷이라는 전제는 [`settled_store_bars`] 가 지킨다 —
+/// (`oldest` is the actual first stored provider label —
 /// 진행 중 버킷은 애초에 스토어에 들어가지 않는다.)
 pub(crate) fn backfill_resume_edate(period: &str, oldest: &str) -> String {
     if oldest.is_empty() {
@@ -2763,12 +2734,8 @@ async fn backfill_symbol_period(
         budget.spend_calls(meter.load(std::sync::atomic::Ordering::Relaxed));
         let (fetched, weekend_admission) = fetched?;
 
-        // Preserve supplier period rows, including the forming bucket.
-        let bars = if matches!(period, "W" | "M" | "Y") {
-            to_store_candles(&fetched.candles)
-        } else {
-            settled_store_bars(&fetched.candles, period, started.timestamp())
-        };
+        // Preserve all received rows, including pre-settlement D/minute rows.
+        let bars = settled_store_bars(&fetched.candles, period, started.timestamp());
         let rows = if bars.is_empty() {
             0
         } else {
@@ -3405,7 +3372,7 @@ fn incremental_minute_bounds(edate: &str, target_trading_date: &str) -> (String,
 }
 
 /// Canonical daily requests end at their frozen target. The existing optional
-/// regular-day observation may widen that request, but never its stored rows.
+/// regular-day observation may widen it; every received normal row is stored.
 fn incremental_daily_end(target: &str, observation: Option<&str>) -> String {
     observation.unwrap_or(target).replace('-', "")
 }
@@ -3500,23 +3467,19 @@ async fn update_symbol_period(
             .await;
             // 백필과 같은 규율 — 실패해도 게이트를 쓴 만큼은 예산에서 뺀다.
             budget.spend_calls(meter.load(std::sync::atomic::Ordering::Relaxed));
-            let mut fetched = fetched?;
-            fetched
-                .candles
-                .retain(|c| c.trading_date.as_str() <= target_trading_date);
+            let fetched = fetched?;
             let bars = to_store_candles(&fetched.candles);
             let badrows=crate::provider_bad_rows::ingestion::captured_ls(&state.data_root,&sym.symbol,period)?;
-            anyhow::ensure!(
-                (!bars.is_empty() || badrows.labels.iter().any(|l|l.bad_item_id.is_some()))
-                    && !fetched.truncated
-                    && fetched.end_signal.is_some()
-                    && fetched
-                        .candles
-                        .iter()
-                        .any(|c| c.trading_date == target_trading_date),
-                "ls_no_data_without_proof: target minute walk missing or incomplete"
-            );
-            let stored_rows = merge_write(&state.data_root, period, &sym.symbol, &bars).await?;
+            let complete = (!bars.is_empty() || badrows.labels.iter().any(|l|l.bad_item_id.is_some()))
+                && !fetched.truncated
+                && (fetched.end_signal.is_some() || fetched.reached_floor)
+                && fetched.candles.iter().any(|c| c.trading_date == target_trading_date);
+            let write = merge_write(&state.data_root, period, &sym.symbol, &bars);
+            let stored_rows = if complete { write.await? } else {
+                crate::candle_wal::collection_scope(String::new(), write).await?
+            };
+            anyhow::ensure!(complete,
+                "ls_no_data_without_proof: target minute walk missing or incomplete");
             return Ok(UpdatePeriodOutcome {
                 provider_gaps: update_provider_gaps(&state.data_root, &sym.symbol, period, target_trading_date, daily_back_days, completion)?,
                 stored_rows,
@@ -3588,7 +3551,7 @@ async fn update_symbol_period(
         )
         .await;
         budget.spend_calls(meter.load(std::sync::atomic::Ordering::Relaxed));
-        let (mut fetched, weekend_admission) = fetched?;
+        let (fetched, weekend_admission) = fetched?;
         let observed_target_row = observe_trading_date.is_some_and(|target| {
             fetched
                 .candles
@@ -3597,22 +3560,17 @@ async fn update_symbol_period(
         });
         let verified_target_zero_volume =
             period == "D" && verified_daily_zero(&fetched, target_trading_date);
-        fetched
-            .candles
-            .retain(|c| c.trading_date.as_str() <= target_trading_date);
         let bars = to_store_candles(&fetched.candles);
         let badrows=crate::provider_bad_rows::ingestion::captured_ls(&state.data_root,&sym.symbol,period)?;
         let target_bad=badrows.labels.iter().any(|l|l.bad_item_id.is_some() && l.source.date.as_deref()==Some(target_trading_date));
-        anyhow::ensure!(
-            fetched
-                .candles
-                .iter()
-                .filter(|c| c.trading_date == target_trading_date)
-                .count()
-                == 1 || target_bad,
-            "ls_no_data_without_proof: exact due target row missing or duplicated"
-        );
-        let stored_rows = merge_write(&state.data_root, period, &sym.symbol, &bars).await?;
+        let complete = (fetched.candles.iter()
+            .filter(|c| c.trading_date == target_trading_date).count() == 1 || target_bad)
+            && !fetched.truncated && (fetched.end_signal.is_some() || fetched.reached_floor);
+        let write = merge_write(&state.data_root, period, &sym.symbol, &bars);
+        let stored_rows = if complete { write.await? } else {
+            crate::candle_wal::collection_scope(String::new(), write).await?
+        };
+        anyhow::ensure!(complete, "ls_no_data_without_proof: exact due target row missing or duplicated");
         if let Some(admission) = &weekend_admission {
             admission.complete(Utc::now().timestamp())?;
         }
@@ -6025,23 +5983,23 @@ mod tests {
     }
 
     #[test]
-    fn restart_backfill_minutes_exclude_unsettled_day_until_full_close() {
+    fn restart_backfill_minutes_keep_rows_before_full_close() {
         let at = |day, hour| et_epoch(NaiveDate::from_ymd_opt(2026, 10, day).unwrap()
             .and_hms_opt(hour, 0, 0).unwrap());
         let closed = Candle::new(at(23, 19), 100.0, 101.0, 99.0, 100.0, 1.0);
         let forming = Candle::new(at(26, 8), 100.0, 101.0, 99.0, 100.0, 1.0);
         let rows = [from_store_candle(&closed, true), from_store_candle(&forming, true)];
         let kept = settled_store_bars(&rows, "1m", at(26, 9));
-        assert_eq!(kept.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![closed.ts]);
-        assert_eq!(settled_store_bars(&rows, "1m", at(26, 20)).len(), 2);
+        assert_eq!(kept, vec![closed, forming]);
+        assert_eq!(settled_store_bars(&rows, "1m", at(26, 20)), vec![closed, forming]);
         assert_eq!(backfill_resume_edate("1m", "20261023"), "20261023");
     }
 
     /// C2(PLAN-v0.3 §3.2): 수집 대상 추가가 즉시 등록하는 미장 W/M/Y 적재는 페치 결과를
     /// 이 필터로 거른 뒤 저장한다(`candle_ingestion_fetch::fetch_overseas_equity`) —
-    /// 형성 중인 이번 주·달·해 봉은 저장하지 않고 마감된 기간 봉만 남긴다(9/29 결정).
+    /// Received rows include the forming week/month/year; settlement is diagnostic.
     #[test]
-    fn target_period_registration_never_stores_forming_buckets() {
+    fn target_period_registration_preserves_forming_provider_rows() {
         // 2026-10-21(수) ET 21:00 — 그날은 정산됐지만 주·월·해는 진행 중.
         let now = et_epoch(NaiveDate::from_ymd_opt(2026, 10, 21).unwrap().and_hms_opt(21, 0, 0).unwrap());
         let bar = |ts: i64| OverseasCandle {
@@ -6067,7 +6025,7 @@ mod tests {
                 .iter()
                 .map(|candle| candle.ts)
                 .collect();
-            assert_eq!(kept, vec![closed], "{period}: 형성 중 기간 봉은 저장하지 않는다");
+            assert_eq!(kept, vec![closed, forming], "{period}: received rows are preserved");
         }
     }
 
@@ -7598,31 +7556,6 @@ mod tests {
     /// 증분 적재는 **진행 중 거래일 봉을 저장하지 않는다.** ET 20:05 시점엔 이미
     /// 다음 거래일 주간거래가 5분 진행 중이라, 그대로 담으면 스토어에 미확정 봉이
     /// 섞인다. 판정 기준은 봉마다 실려 있는 `trading_date`(시작 순간 기준)다.
-    #[test]
-    fn update_filter_drops_bars_of_the_next_trading_day() {
-        let bars = ls_fresh_bars(1);
-        let target = "2026-08-06";
-        let kept: Vec<_> = bars
-            .iter()
-            .filter(|c| c.trading_date.as_str() <= target)
-            .collect();
-        assert!(!kept.is_empty());
-        // 08-06 거래일 봉(ET 19:58 애프터)은 남고,
-        assert!(kept.iter().any(|c| c.local_time == "195800"));
-        // ET 20:00 이후(= 08-07 거래일) 봉은 전부 빠진다.
-        assert!(
-            kept.iter().all(|c| c.trading_date == "2026-08-06"),
-            "다음 거래일 봉이 섞였다"
-        );
-        assert!(bars.iter().any(|c| c.trading_date == "2026-08-07"));
-        // 다음 날 기준으로 걸러면 그 봉들이 들어온다(경계가 실제로 움직인다).
-        let next: Vec<_> = bars
-            .iter()
-            .filter(|c| c.trading_date.as_str() <= "2026-08-07")
-            .collect();
-        assert!(next.len() > kept.len());
-    }
-
     // ---- 집계 격자 (UTC-epoch 앵커 vs ET 자정 앵커) ------------------------
 
     /// **120·240분봉은 1m 집계로 만들면 안 된다.**
@@ -8483,7 +8416,7 @@ mod tests {
     /// 픽스처는 실측 그대로다: 2026-08-09 백필이 `M/AAPL.csv`·`Y/AAPL.csv` 꼬리에
     /// 남긴 ts=1786060800(2026-08-07)이 진행 중인 8월/2026년이었다.
     #[test]
-    fn backfill_never_stores_an_unsettled_weekly_monthly_or_yearly_bucket() {
+    fn backfill_preserves_received_period_values_independent_of_settlement() {
         let partial_aug = bar_ts(2026, 8, 7);
         let july = bar_ts(2026, 7, 31);
         let last_year = bar_ts(2025, 12, 31);
@@ -8499,17 +8432,17 @@ mod tests {
                 .and_hms_opt(12, 0, 0)
                 .unwrap(),
         );
-        // M: 진행 중인 2026-08 만 빠지고 7월·작년 12월은 남는다.
+        // M: all provider rows and values remain, including the current month.
         let kept = settled_store_bars(&bars, "M", now);
         assert_eq!(
             kept.iter().map(|c| c.ts).collect::<Vec<_>>(),
-            vec![last_year, july]
+            vec![last_year, july, partial_aug]
         );
-        // Y: 2026년 버킷은 12월 마지막 평일에야 닫히므로 7월·8월 둘 다 진행 중이다.
+        // Y: current-year rows are retained as received too.
         let kept = settled_store_bars(&bars, "Y", now);
         assert_eq!(
             kept.iter().map(|c| c.ts).collect::<Vec<_>>(),
-            vec![last_year]
+            vec![last_year, july, partial_aug]
         );
         // W: 그 주(08-03~08-07)는 금요일에 닫혔으므로 셋 다 확정이다.
         assert_eq!(settled_store_bars(&bars, "W", now).len(), 3);

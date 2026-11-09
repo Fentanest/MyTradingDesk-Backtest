@@ -1911,18 +1911,19 @@ mod tests {
     // and reach the signed transport on a weekday without a weekend window. Before the
     // fix the core refused the request before sending ("requires signed execution window").
     #[tokio::test]
-    async fn index_us_weekly_reaches_transport_on_a_weekday_without_window() {
+    async fn index_us_weekly_without_calendar_stores_normal_provider_rows() {
         let root = std::env::temp_dir().join(format!("idxus-weekly-{}", std::process::id()));
         let root = root.to_str().unwrap();
         std::fs::create_dir_all(root).unwrap();
         let _owner = crate::series_ledger_store::test_owner(root);
+        std::fs::remove_file(std::path::Path::new(root).join("shared/market-calendar/market-ledger.json")).unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let requests = seen.clone();
         let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
             let requests = requests.clone();
             async move {
                 requests.lock().unwrap().push(request.clone());
-                axum::Json(json!({"request_id":request["request_id"],"tr":"t3518","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","t3518OutBlock":{"cts_date":"","cts_time":""},"t3518OutBlock1":[]},"sent_at":"2026-10-21T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
+                axum::Json(json!({"request_id":request["request_id"],"tr":"t3518","status":200,"headers":{"tr_cont":"Y","tr_cont_key":"next"},"payload":{"rsp_cd":"00000","t3518OutBlock":{"cts_date":"20260903","cts_time":"000000"},"t3518OutBlock1":[{"date":"20260904","open":"100.0000","high":"102.0000","low":"99.0000","price":"101.5000","volume":"7"}]},"sent_at":"2026-10-21T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1945,9 +1946,16 @@ mod tests {
             gateway_internal_url: "http://127.0.0.1:1".into(),
             backtest_jobs: crate::backtester::JobStore::new(),
         };
-        let mut request = incremental_index_request();
-        request.key.timeframe = "W".into();
-        let _ = fetch(&state, &request).await;
+        let ts = NaiveDate::from_ymd_opt(2026,9,4).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
+        let key = IngestionKey { asset:"index_us".into(), market:"us".into(), symbol:"SPI@SPX".into(), timeframe:"W".into() };
+        let (id, _) = state.candle_ingestion.register_required(key.clone(), "integrity_recollection", Some(ts-3*86400), Some(ts+3*86400)).unwrap();
+        let request = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+        let result = crate::candle_ingestion::ingest_one(&state, &request).await.unwrap();
+        assert!(!result.complete && result.terminal_error.is_none());
+        assert!(!result.checkpoint.cursor.is_empty());
+        let path = crate::candle_ingestion::store_path(root, &key, "SPI@SPX").unwrap();
+        assert_eq!(crate::candle_csv::read(&path).unwrap().iter().map(|r| r.candle).collect::<Vec<_>>(),
+            [Candle::new(ts, 10000., 10200., 9900., 10150., 7.)]);
         let wire = seen.lock().unwrap().clone();
         assert_eq!(wire.len(), 1, "t3518 W must reach the coordinator: {wire:?}");
         assert_eq!(wire[0]["tr"], "t3518");

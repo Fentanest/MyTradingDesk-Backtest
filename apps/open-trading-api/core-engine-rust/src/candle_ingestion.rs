@@ -55,12 +55,9 @@
 //! finalization queue refreshes confirmed charts; LS t1511 replacement is retired.
 //! Legacy LS rows remain immutable and KIS scale disagreement holds the series.
 //! W-IDXUS advances US index D/W/M demand at the 16:25 America/New_York
-//! promotion only when the authoritative us/regular calendar confirms an open
-//! date. Wall-clock dates and minute series were rejected as advancement proof.
-//! A zero-advance promotion is logged separately from the duplicate-run marker.
-//! Missing same-day calendar evidence is a stateful wait: log entry and the
-//! first 24-hour overrun, not every poll. Malformed or unreadable calendars stay
-//! errors; weakening the calendar authority to silence the poll was rejected.
+//! promotion using the requested ET date. Calendar evidence is diagnostic and
+//! does not select a past date or delay normal provider collection. Minute
+//! series remain outside this date advancement; zero-advance is logged separately.
 //! V1a/BL-3 add a service-private t3518 evidence walk for five exact
 //! symbol/period groups covering the approved 27 logical tuples. It returns
 //! target raw JSON beside legacy-unscaled and fixed-scaled parses and cannot
@@ -1220,7 +1217,7 @@ impl CandleIngestionService {
 
     fn advance_index_us_periods_for_schedule(&self, now: chrono::DateTime<Utc>) -> Result<usize> {
         let Some((date, represented_date_ts, calendar_proof_id)) =
-            confirmed_index_us_date(&self.data_root, now)?
+            requested_index_date(&self.data_root, "us", "regular", New_York, now)
         else {
             return Ok(0);
         };
@@ -1236,59 +1233,6 @@ impl CandleIngestionService {
             &date,
             &calendar_proof_id,
         )
-    }
-
-    /// CAL-0e: the 16:25 ET schedule only looks at today's ET date, so a US
-    /// date confirmed after its own ET day ended (gateway re-query after
-    /// midnight or over the weekend) never advanced SPX/DJI. Advance index_us
-    /// consumer series to the latest ConfirmedOpen ET date strictly before
-    /// today. Only confirmed canonical entries are used; unverified dates are
-    /// never assumed open, and today stays with the scheduled path.
-    fn advance_index_us_to_latest_confirmed_past_date(
-        &self,
-        now: chrono::DateTime<Utc>,
-    ) -> Result<usize> {
-        let Some((date, represented_date_ts, calendar_proof_id)) =
-            latest_confirmed_past_index_us_date(&self.data_root, now)?
-        else {
-            return Ok(0);
-        };
-        let scope = ControlScope {
-            asset: Some("index_us".to_string()),
-            request_source: Some("consumer_store_miss".to_string()),
-            ..ControlScope::default()
-        };
-        self.advance_index_periods_for_asset_to_requested_date(
-            &scope,
-            "index_us",
-            represented_date_ts,
-            &date,
-            &calendar_proof_id,
-        )
-    }
-
-    /// Runs the past-date catch-up whenever the canonical ledger file or the
-    /// ET date changed since the last successful check (no provider calls).
-    fn catch_up_index_us_on_ledger_change(
-        &self,
-        now: chrono::DateTime<Utc>,
-        last_seen: &mut Option<(std::time::SystemTime, String)>,
-    ) -> Result<usize> {
-        let path = Path::new(&self.data_root).join("shared/market-calendar/market-ledger.json");
-        let Ok(modified) = std::fs::metadata(&path).and_then(|metadata| metadata.modified()) else {
-            return Ok(0);
-        };
-        let revision = (
-            modified,
-            now.with_timezone(&New_York).format("%Y%m%d").to_string(),
-        );
-        if last_seen.as_ref() == Some(&revision) {
-            return Ok(0);
-        }
-        // A failed check is reported once per ledger revision; the core
-        // reconcile rewrites the ledger at least every 30 minutes.
-        *last_seen = Some(revision);
-        self.advance_index_us_to_latest_confirmed_past_date(now)
     }
 
     fn advance_index_periods_for_asset_to_requested_date(
@@ -1328,7 +1272,8 @@ impl CandleIngestionService {
                 continue;
             }
             let marker = format!("{represented_date}:{calendar_proof_id}");
-            if ledger.index_date_advance_markers.get(&series) == Some(&marker) {
+            if ledger.index_date_advance_markers.get(&series)
+                .is_some_and(|old| old.split(':').next() == Some(represented_date)) {
                 continue;
             }
             let mut next = request.clone();
@@ -3826,68 +3771,15 @@ fn schedule_calendar_evidence_index_series(state: &Arc<EngineState>, now: chrono
     }
 }
 
-#[derive(Default)]
-struct IndexUsCalendarWait {
-    started_at: Option<chrono::DateTime<Utc>>,
-    started_date: Option<String>,
-    overdue_reported: bool,
-}
-
-impl IndexUsCalendarWait {
-    fn clear(&mut self) {
-        self.started_at = None;
-        self.started_date = None;
-        self.overdue_reported = false;
-    }
-
-    fn report_pending(&mut self, now: chrono::DateTime<Utc>, current_date: &str) {
-        let Some(started_at) = self.started_at else {
-            self.started_at = Some(now);
-            self.started_date = Some(current_date.to_string());
-            tracing::info!(
-                "index_us calendar evidence pending: date={current_date}, retrying promotion"
-            );
-            return;
-        };
-        if !self.overdue_reported
-            && now.signed_duration_since(started_at) >= chrono::TimeDelta::days(1)
-        {
-            self.overdue_reported = true;
-            tracing::warn!(
-                "index_us calendar evidence pending over 24h: waiting_since={}, first_date={}, current_date={current_date}",
-                started_at.to_rfc3339(),
-                self.started_date.as_deref().unwrap_or("unknown")
-            );
-        }
-    }
-}
-
-fn is_calendar_unverified(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string() == "calendar_unverified")
-}
-
-fn report_index_us_advance_error(
-    wait: &mut IndexUsCalendarWait,
-    now: chrono::DateTime<Utc>,
-    current_date: &str,
-    error: &anyhow::Error,
-) {
-    if is_calendar_unverified(error) {
-        wait.report_pending(now, current_date);
-    } else {
-        wait.clear();
-        tracing::error!("index_us confirmed date advance failed: {error:#}");
-    }
-}
-
-fn requested_index_kr_date(
+fn requested_index_date(
     data_root: &str,
+    market: &str,
+    venue: &str,
+    zone: chrono_tz::Tz,
     now: chrono::DateTime<Utc>,
 ) -> Option<(String, i64, String)> {
-    let date = now.with_timezone(&Seoul).format("%Y%m%d").to_string();
-    let proof_id = crate::data_integrity_ledger::market_date_entry(data_root, "kr", "krx", &date)
+    let date = now.with_timezone(&zone).format("%Y%m%d").to_string();
+    let proof_id = crate::data_integrity_ledger::market_date_entry(data_root, market, venue, &date)
         .map(|entry| entry.proof.proof_id).unwrap_or_default();
     let ts = NaiveDate::parse_from_str(&date, "%Y%m%d")
         .ok()?
@@ -3895,58 +3787,6 @@ fn requested_index_kr_date(
         .and_utc()
         .timestamp();
     Some((date, ts, proof_id))
-}
-
-fn confirmed_index_us_date(
-    data_root: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<Option<(String, i64, String)>> {
-    let date = now.with_timezone(&New_York).format("%Y%m%d").to_string();
-    let entry = crate::data_integrity_ledger::market_date_entry(data_root, "us", "regular", &date)?;
-    if entry.state != crate::data_integrity_ledger::CalendarState::ConfirmedOpen {
-        return Ok(None);
-    }
-    let ts = NaiveDate::parse_from_str(&date, "%Y%m%d")?
-        .and_hms_opt(0, 0, 0)
-        .context("valid US calendar date")?
-        .and_utc()
-        .timestamp();
-    Ok(Some((date, ts, entry.proof.proof_id)))
-}
-
-fn latest_confirmed_past_index_us_date(
-    data_root: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<Option<(String, i64, String)>> {
-    let today = now.with_timezone(&New_York).format("%Y%m%d").to_string();
-    let ledger = crate::data_integrity_ledger::load_market_calendar(data_root)?;
-    let Some(date) = ledger
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.market == "us"
-                && entry.venue == "regular"
-                && entry.date < today
-                && entry.state == crate::data_integrity_ledger::CalendarState::ConfirmedOpen
-                && !entry.proof.proof_id.is_empty()
-        })
-        .map(|entry| entry.date.clone())
-        .max()
-    else {
-        return Ok(None);
-    };
-    // Re-read through the canonical date reader so the same validation as the
-    // scheduled path applies to the chosen date.
-    let entry = crate::data_integrity_ledger::market_date_entry(data_root, "us", "regular", &date)?;
-    if entry.state != crate::data_integrity_ledger::CalendarState::ConfirmedOpen {
-        return Ok(None);
-    }
-    let ts = NaiveDate::parse_from_str(&date, "%Y%m%d")?
-        .and_hms_opt(0, 0, 0)
-        .context("valid US calendar date")?
-        .and_utc()
-        .timestamp();
-    Ok(Some((date, ts, entry.proof.proof_id)))
 }
 
 fn spawn_consumer_promoter(state: Arc<EngineState>) {
@@ -3974,27 +3814,14 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                 tracing::error!("candle ingestion promotion marker recovery failed: {error:#}");
             }
         }
-        let mut index_us_calendar_wait = IndexUsCalendarWait::default();
-        let mut index_us_catch_up_seen = None;
         loop {
             let now = Utc::now();
             schedule_calendar_evidence_index_series(&state, now);
-            match state
-                .candle_ingestion
-                .catch_up_index_us_on_ledger_change(now, &mut index_us_catch_up_seen)
-            {
-                Ok(advanced) if advanced > 0 => {
-                    tracing::info!("index_us past confirmed date catch-up: series={advanced}");
-                    spawn_worker(state.clone());
-                }
-                Ok(_) => {}
-                Err(error) => tracing::error!("index_us past-date catch-up failed: {error:#}"),
-            }
             // Date advance is independent from the 16:20 close finalization.
             // Use the requested Seoul date without requiring calendar authority;
             // a chart query is not required to express the demand.
             if let Some((date, represented_ts, proof_id)) =
-                requested_index_kr_date(&state.data_root, now)
+                requested_index_date(&state.data_root, "kr", "krx", Seoul, now)
             {
                 let scope = ControlScope {
                     asset: Some("index_kr".to_string()),
@@ -4035,17 +3862,9 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                         .candle_ingestion
                         .advance_index_us_periods_for_schedule(now)
                     {
-                        Ok(advanced) => {
-                            index_us_calendar_wait.clear();
-                            advanced
-                        }
+                        Ok(advanced) => advanced,
                         Err(error) => {
-                            report_index_us_advance_error(
-                                &mut index_us_calendar_wait,
-                                now,
-                                &local_date,
-                                &error,
-                            );
+                            tracing::error!("index_us request date advance failed: {error:#}");
                             continue;
                         }
                     }
@@ -4703,6 +4522,12 @@ where
                 )
                 .await?
             }
+            "index_us" | "bond_security" => {
+                // Normal non-stock rows are visible even while the provider
+                // cursor remains partial; completion stays in provider metadata.
+                merge_write(&state.data_root, &request.key, &resolved_symbol,
+                    &request.source, &rows).await?
+            }
             _ => {
                 stage_page_and_commit(
                     state.candle_ingestion.data_root(),
@@ -4991,36 +4816,6 @@ mod tests {
         drop(held);
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-    struct CapturedLogWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = CapturedLogWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            CapturedLogWriter(self.0.clone())
-        }
-    }
-
-    impl CapturedLogs {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
     }
 
     fn service(name: &str) -> (PathBuf, CandleIngestionService) {
@@ -5612,7 +5407,7 @@ mod tests {
         assert_eq!(service.dispatch_next().unwrap().unwrap().request_id, old);
         service.checkpoint(&old, Checkpoint::default(), 100, true).unwrap();
         let now = Seoul.with_ymd_and_hms(2026,9,11,16,9,59).unwrap().with_timezone(&Utc);
-        let (date, represented, proof) = requested_index_kr_date(root.to_str().unwrap(), now).unwrap();
+        let (date, represented, proof) = requested_index_date(root.to_str().unwrap(), "kr", "krx", Seoul, now).unwrap();
         assert_eq!((date.as_str(), represented, proof.as_str()), ("20260911", ts(2026,9,11), ""));
         let scope = ControlScope { asset:Some("index_kr".into()), request_source:Some("consumer_store_miss".into()), ..Default::default() };
         assert_eq!(service.advance_index_periods_to_requested_date(&scope, represented, &date, &proof).unwrap(), 1);
@@ -7412,7 +7207,7 @@ mod tests {
     }
 
     #[test]
-    fn w_idxus_confirmed_us_trading_day_advances_only_daily_periods() {
+    fn w_idxus_requested_et_date_advances_only_daily_periods() {
         let (root, service) = service("w-idxus-trading-day");
         write_us_calendar(&root, &[("20260908", "confirmed_open")]);
         let previous = Utc
@@ -7455,81 +7250,25 @@ mod tests {
     }
 
     #[test]
-    fn cal0e_index_us_d_stalls_on_unverified_calendar_and_resumes_on_new_evidence() {
-        // CAL-0e reproduction of the SPX/DJI D stall after 2026-09-23: index_us
-        // generations advance only for a ConfirmedOpen ET date
-        // (confirmed_index_us_date), while those same D rows are the SPX-DJI
-        // calendar fallback. With the 2026-09-24/25 provider evidence stuck at
-        // unverified (KIS 0 rows + LS 500, never re-queried) nothing advances.
-        let (root, service) = service("cal0e-idxus-unverified");
-        write_us_calendar(
-            &root,
-            &[
-                ("20260923", "confirmed_open"),
-                ("20260924", "unverified"),
-                ("20260925", "unverified"),
-            ],
-        );
-        let previous = Utc
-            .with_ymd_and_hms(2026, 9, 23, 0, 0, 0)
-            .unwrap()
-            .timestamp();
+    fn requested_index_us_date_ignores_unverified_evidence_and_proof_changes() {
+        let (root, service) = service("requested-index-us-date");
+        write_us_calendar(&root, &[("20260925", "unverified")]);
+        let previous = Utc.with_ymd_and_hms(2026,9,23,0,0,0).unwrap().timestamp();
         for symbol in ["SPI@SPX", "DJI@DJI"] {
             complete_consumer_series(&service, "index_us", "us", symbol, "D", previous);
         }
-        for day in [24, 25] {
-            for (hour, minute) in [(16, 25), (21, 0), (23, 59)] {
-                let now = New_York
-                    .with_ymd_and_hms(2026, 9, day, hour, minute, 0)
-                    .single()
-                    .unwrap()
-                    .with_timezone(&Utc);
-                let error = service
-                    .advance_index_us_periods_for_schedule(now)
-                    .unwrap_err();
-                assert!(is_calendar_unverified(&error), "{error:#}");
-            }
+        let now = cal0e_et(25,16,25);
+        assert_eq!(service.advance_index_us_periods_for_schedule(now).unwrap(), 2);
+        let current = Utc.with_ymd_and_hms(2026,9,25,0,0,0).unwrap().timestamp();
+        let ends = cal0e_index_us_ends(&service);
+        for symbol in ["SPI@SPX", "DJI@DJI"] {
+            assert!(ends.contains(&(symbol.into(),Some(current),RequestState::Queued)));
         }
-        assert!(service
-            .snapshot()
-            .iter()
-            .all(|request| request.restarted_from.is_none()));
-
-        // The gateway re-query turns 2026-09-25 into ConfirmedOpen (new
-        // evidence); the next schedule tick requests SPX and DJI through it.
-        write_us_calendar(
-            &root,
-            &[
-                ("20260923", "confirmed_open"),
-                ("20260924", "unverified"),
-                ("20260925", "confirmed_open"),
-            ],
-        );
-        let now = New_York
-            .with_ymd_and_hms(2026, 9, 25, 23, 0, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(
-            service.advance_index_us_periods_for_schedule(now).unwrap(),
-            2
-        );
-        let current = Utc
-            .with_ymd_and_hms(2026, 9, 25, 0, 0, 0)
-            .unwrap()
-            .timestamp();
-        let advanced = service
-            .snapshot()
-            .into_iter()
-            .filter(|request| request.restarted_from.is_some())
-            .collect::<Vec<_>>();
-        assert_eq!(advanced.len(), 2);
-        assert!(advanced.iter().all(|request| {
-            request.key.asset == "index_us"
-                && request.required_end_ts == Some(current)
-                && request.state == RequestState::Queued
-        }));
-        let _ = std::fs::remove_dir_all(root);
+        write_us_calendar(&root, &[("20260925", "confirmed_open")]);
+        assert_eq!(service.advance_index_us_periods_for_schedule(now).unwrap(), 0,
+            "a diagnostic proof change is not a new requested date");
+        assert_eq!(cal0e_index_us_ends(&service), ends);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn cal0e_write(path: &Path, body: &str) {
@@ -7637,7 +7376,7 @@ mod tests {
     }
 
     #[test]
-    fn cal0e_past_date_confirmed_after_et_midnight_advances_index_us_d() {
+    fn cal0e_midnight_requests_keep_et_date_independent_of_late_evidence() {
         // Input chain as in production: gateway pointers -> core reconcile ->
         // canonical ledger -> promoter catch-up step. No ledger hand-editing.
         let (root, service) = service("cal0e-idxus-midnight");
@@ -7647,8 +7386,8 @@ mod tests {
             .with_ymd_and_hms(2026, 9, 23, 0, 0, 0)
             .unwrap()
             .timestamp();
-        let at_0925 = Utc
-            .with_ymd_and_hms(2026, 9, 25, 0, 0, 0)
+        let at_0926 = Utc
+            .with_ymd_and_hms(2026, 9, 26, 0, 0, 0)
             .unwrap()
             .timestamp();
         for symbol in ["SPI@SPX", "DJI@DJI"] {
@@ -7659,23 +7398,22 @@ mod tests {
             cal0e_provider_pointer(&root, "ls-us", date, "5xx", "");
         }
         let root_str = root.to_string_lossy().to_string();
-        let mut seen = None;
 
-        // 9/25 23:30 ET: 9/24 and 9/25 still unverified; nothing is assumed open.
+        // Calendar diagnostics remain unverified, but do not block the request.
         crate::data_integrity_ledger::reconcile_market_calendar(&root_str, cal0e_et(25, 23, 30))
             .unwrap();
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(25, 23, 31), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(25, 23, 31))
                 .unwrap(),
-            0
+            2
         );
-        // Crossing ET midnight with no new evidence advances nothing either.
+        // ET midnight selects the new requested date without calendar evidence.
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(26, 0, 5), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(26, 0, 5))
                 .unwrap(),
-            0
+            2
         );
 
         // 9/26 00:13 ET: the gateway re-query round finds the 9/25 positive row.
@@ -7707,21 +7445,21 @@ mod tests {
         );
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(26, 0, 21), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(26, 0, 21))
                 .unwrap(),
-            2
+            0
         );
         let ends = cal0e_index_us_ends(&service);
         for symbol in ["DJI@DJI", "SPI@SPX"] {
             assert!(
-                ends.contains(&(symbol.to_string(), Some(at_0925), RequestState::Queued)),
-                "{symbol} did not advance to 2026-09-25: {ends:?}"
+                ends.contains(&(symbol.to_string(), Some(at_0926), RequestState::Queued)),
+                "{symbol} did not retain requested 2026-09-26: {ends:?}"
             );
         }
-        // Same ledger revision and ET date: no duplicate generation.
+        // Same requested ET date: no duplicate generation.
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(26, 0, 22), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(26, 0, 22))
                 .unwrap(),
             0
         );
@@ -7729,7 +7467,7 @@ mod tests {
     }
 
     #[test]
-    fn cal0e_past_dates_confirmed_on_weekend_advance_index_us_d() {
+    fn cal0e_weekend_requests_do_not_select_past_confirmed_dates() {
         let (root, service) = service("cal0e-idxus-weekend");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         cal0e_seed_index_csvs(&root);
@@ -7737,8 +7475,8 @@ mod tests {
             .with_ymd_and_hms(2026, 9, 23, 0, 0, 0)
             .unwrap()
             .timestamp();
-        let at_0925 = Utc
-            .with_ymd_and_hms(2026, 9, 25, 0, 0, 0)
+        let at_0926 = Utc
+            .with_ymd_and_hms(2026, 9, 26, 0, 0, 0)
             .unwrap()
             .timestamp();
         for symbol in ["SPI@SPX", "DJI@DJI"] {
@@ -7752,41 +7490,40 @@ mod tests {
         }
         crate::data_integrity_ledger::reconcile_market_calendar(&root_str, cal0e_et(26, 10, 5))
             .unwrap();
-        let mut seen = None;
-        // The 16:25 schedule on Saturday looks only at 9/26 and advances nothing.
+        // Saturday keeps the requested 9/26 label instead of rolling back to Friday.
         let before_schedule = cal0e_index_us_ends(&service);
         assert_eq!(
             service
                 .advance_index_us_periods_for_schedule(cal0e_et(26, 16, 25))
                 .unwrap(),
-            0
+            2
         );
-        assert_eq!(cal0e_index_us_ends(&service), before_schedule);
+        assert_ne!(cal0e_index_us_ends(&service), before_schedule);
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(26, 10, 6), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(26, 10, 6))
                 .unwrap(),
-            2
+            0
         );
         let ends = cal0e_index_us_ends(&service);
         for symbol in ["DJI@DJI", "SPI@SPX"] {
             assert!(
-                ends.contains(&(symbol.to_string(), Some(at_0925), RequestState::Queued)),
-                "{symbol} did not advance to 2026-09-25: {ends:?}"
+                ends.contains(&(symbol.to_string(), Some(at_0926), RequestState::Queued)),
+                "{symbol} did not retain requested 2026-09-26: {ends:?}"
             );
         }
-        // Sunday: the ET date changed, the check reruns and stays idempotent.
+        // Sunday is a new requested ET date; no opening/closing state is inferred.
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(27, 9, 0), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(27, 9, 0))
                 .unwrap(),
-            0
+            2
         );
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn w_idxus_weekend_and_holiday_do_not_create_advance_requests() {
+    fn w_idxus_weekend_and_holiday_keep_requested_et_dates() {
         let (root, service) = service("w-idxus-closed-days");
         write_us_calendar(
             &root,
@@ -7814,13 +7551,13 @@ mod tests {
         ] {
             assert_eq!(
                 service.advance_index_us_periods_for_schedule(now).unwrap(),
-                0
+                1
             );
         }
         let snapshot = service.snapshot();
-        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot.len(), 3);
         assert_eq!(snapshot[0].state, RequestState::Completed);
-        assert!(snapshot[0].restarted_from.is_none());
+        assert_eq!(snapshot.iter().filter(|r| r.restarted_from.is_some()).count(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7924,90 +7661,18 @@ mod tests {
     }
 
     #[test]
-    fn w_idxus_calendar_unverified_wait_does_not_log_every_poll() {
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(logs.clone())
-            .finish();
-        let mut wait = IndexUsCalendarWait::default();
-        let error = anyhow!("calendar_unverified");
-        let now = New_York
-            .with_ymd_and_hms(2026, 9, 8, 16, 25, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-
-        tracing::subscriber::with_default(subscriber, || {
-            report_index_us_advance_error(&mut wait, now, "20260908", &error);
-            report_index_us_advance_error(
-                &mut wait,
-                now + chrono::TimeDelta::minutes(1),
-                "20260908",
-                &error,
-            );
-            report_index_us_advance_error(
-                &mut wait,
-                now + chrono::TimeDelta::days(1),
-                "20260909",
-                &error,
-            );
-            report_index_us_advance_error(
-                &mut wait,
-                now + chrono::TimeDelta::days(1) + chrono::TimeDelta::minutes(1),
-                "20260909",
-                &error,
-            );
-        });
-
-        let output = logs.text();
-        assert_eq!(output.matches("calendar evidence pending:").count(), 1);
-        assert_eq!(
-            output.matches("calendar evidence pending over 24h").count(),
-            1
-        );
-        assert!(!output.contains("ERROR"), "{output}");
-        wait.clear();
-        assert!(wait.started_at.is_none());
-        assert!(!wait.overdue_reported);
-    }
-
-    #[test]
-    fn w_idxus_corrupt_calendar_remains_error() {
-        let (root, service) = service("w-idxus-corrupt-calendar");
-        let calendar_dir = root.join("shared/market-calendar");
-        std::fs::create_dir_all(&calendar_dir).unwrap();
-        std::fs::write(calendar_dir.join("market-ledger.json"), b"{broken").unwrap();
-        let now = New_York
-            .with_ymd_and_hms(2026, 9, 8, 16, 25, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-        let error = service
-            .advance_index_us_periods_for_schedule(now)
-            .unwrap_err();
-        assert!(!is_calendar_unverified(&error));
-
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(logs.clone())
-            .finish();
-        let mut wait = IndexUsCalendarWait::default();
-        tracing::subscriber::with_default(subscriber, || {
-            report_index_us_advance_error(&mut wait, now, "20260908", &error);
-        });
-
-        let output = logs.text();
-        assert!(output.contains("ERROR"), "{output}");
-        assert!(
-            output.contains("index_us confirmed date advance failed"),
-            "{output}"
-        );
-        assert!(!output.contains("calendar evidence pending:"), "{output}");
-        let _ = std::fs::remove_dir_all(root);
+    fn requested_us_date_with_corrupt_calendar_keeps_diagnostic_error_separate() {
+        let (root, service) = service("requested-us-corrupt-calendar");
+        let previous = Utc.with_ymd_and_hms(2026,9,4,0,0,0).unwrap().timestamp();
+        complete_consumer_series(&service,"index_us","us","SPI@SPX","D",previous);
+        let path = root.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{broken").unwrap();
+        let now = New_York.with_ymd_and_hms(2026,9,8,16,25,0).unwrap().with_timezone(&Utc);
+        assert_eq!(service.advance_index_us_periods_for_schedule(now).unwrap(), 1);
+        assert!(crate::data_integrity_ledger::load_market_calendar(root.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

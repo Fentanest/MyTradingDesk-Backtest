@@ -431,6 +431,13 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
         let partial_mode = partial_mode.clone();
         async move {
             requests.lock().unwrap().push(request.clone());
+            if request["tr"] == "g3203" {
+                return axum::Json(serde_json::json!({"request_id":request["request_id"],"tr":"g3203","status":200,
+                    "headers":{"tr_cont":"Y","tr_cont_key":"next"},
+                    "payload":{"rsp_cd":"00000","rsp_msg":"success","g3203OutBlock":{"cts_date":"20260924","cts_time":"193000"},
+                        "g3203OutBlock1":[{"date":"20260925","loctime":"093100","open":"50","high":"50","low":"50","close":"50","exevol":"1"}]},
+                    "sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null}));
+            }
             let mut response = serde_json::json!({"request_id":request["request_id"],"tr":"g3204","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","rsp_msg":"success","g3204OutBlock":{"cts_date":"","cts_info":""},"g3204OutBlock1":(["20260904","20260911","20260918","20260925","20260928"].map(|date|serde_json::json!({"date":date,"open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"})))},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null});
             if partial_mode.load(Ordering::Relaxed) {
                 response["headers"]["tr_cont"] = serde_json::json!("Y");
@@ -441,7 +448,7 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
         }
     }));
     let app = app.route("/v2/capabilities", axum::routing::get(|| async {
-        axum::Json(serde_json::json!({"key_pool":"v1","trs":{"g3204":{"healthy_keys":1,"unique_keys":1}}}))
+        axum::Json(serde_json::json!({"key_pool":"v1","trs":{"g3204":{"healthy_keys":1,"unique_keys":1},"g3203":{"healthy_keys":1,"unique_keys":1}}}))
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -524,6 +531,18 @@ async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_
         &incremental::Policy { deadline: None, delays: [std::time::Duration::ZERO; 2] }).await.unwrap();
     assert_eq!(budget.used, 1);
     assert!(!partial.isolated[&incremental::key(&leg)].state.coverage_state.is_complete());
+    let minute_leg = UpdateLeg { period:"1m".into(), bucket_id:"2026-09-25".into(), completion:None, ..leg.clone() };
+    let mut minute = UsUpdateState { campaign_id:"partial-minute".into(), target_date:"2026-09-25".into(), ..Default::default() };
+    let mut minute_budget = RunBudget::new(1);
+    incremental::one(&f.root, &mut minute, &minute_leg, &mut executor, &mut minute_budget,
+        &incremental::Policy { deadline:None, delays:[std::time::Duration::ZERO;2] }).await.unwrap();
+    assert_eq!(read_candles(&f.root,"1m","S00000"),
+        [Candle::new(at("2026-09-25T13:30:00Z").timestamp(),50.,50.,50.,50.,1.)], "{:?}", minute.isolated);
+    let item = &minute.isolated[&incremental::key(&minute_leg)];
+    assert!(!item.state.coverage_state.is_complete());
+    assert_eq!(minute_budget.used, 1);
+    assert!(!crate::candle_wal::collection_committed(&f.root,&csv_path(&f.root,"1m","S00000"),
+        item.state.commit_intent.as_ref().unwrap()).unwrap());
     server.abort();
 }
 
