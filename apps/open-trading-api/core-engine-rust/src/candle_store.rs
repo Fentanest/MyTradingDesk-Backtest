@@ -976,7 +976,6 @@ pub fn normalize_daily_ts(ts: i64) -> i64 {
 /// 시계열을 본다. 같은 날짜가 두 ts 로 공존하면 정상(UTC 자정) 행의 원 ts 가
 /// 더 커서 나중에 삽입되므로 정상 행이 이긴다.
 pub fn read_candles(data_root: &str, venue: &str, period: &str, code: &str) -> Vec<Candle> {
-    if crate::candle_trash::is_trashed(data_root, crate::collection_targets::Market::Kr, code).unwrap_or(true) { return vec![]; }
     let path = csv_path(data_root, venue, period, code);
     if !crate::candle_wal::readable(&path) {
         return vec![];

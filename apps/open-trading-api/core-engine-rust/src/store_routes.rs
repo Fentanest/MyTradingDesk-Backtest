@@ -1930,7 +1930,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn calperf_rs_replay_does_not_hold_async_workers() {
+    async fn calperf_rs_replay_keeps_history_independent_and_async_workers_free() {
         let root = std::env::temp_dir().join(format!(
             "calperf-rs-route-{}-{}",
             std::process::id(),
@@ -1958,6 +1958,9 @@ mod tests {
         // the write lock is held, then let both real handlers contend for it.
         let (started_rx, held) =
             crate::data_integrity_ledger::replay_cache::hold_next_replay(root.to_str().unwrap());
+        let replay_root=root.clone();
+        let replay=tokio::task::spawn_blocking(move || crate::data_integrity_ledger::replay_cache::load(replay_root.to_str().unwrap()));
+        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2))).await.unwrap().expect("cold replay started");
         let history_state = state.clone();
         let history = tokio::spawn(async move {
             historical_candles_read(
@@ -1973,10 +1976,6 @@ mod tests {
             )
             .await
         });
-        tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(2)))
-            .await
-            .unwrap()
-            .expect("cold replay started");
         let chart_state = state.clone();
         let chart = tokio::spawn(async move {
             candles_read_legacy(
@@ -2000,12 +1999,14 @@ mod tests {
         let timer_started = Instant::now();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let timer_elapsed = timer_started.elapsed();
+        let history=tokio::time::timeout(Duration::from_secs(2),history).await.unwrap().unwrap().unwrap();
+        assert_eq!(history.0["count"],1);
         assert!(
             !held.release(),
             "light async timer ran only after the held replay was released ({timer_elapsed:?})"
         );
-        let _ = history.await.unwrap();
-        let _ = chart.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2),chart).await.unwrap().unwrap().unwrap();
+        replay.await.unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2043,13 +2044,11 @@ mod tests {
         assert_eq!(first["data_as_of"], 100);
         assert_eq!(first["required_data_as_of"], 200);
         assert_eq!(read("krx").await.unwrap().0, first);
-        // A warm cache must not expose a trashed symbol, nor turn it into 500.
+        // Legacy deletion history cannot hide normal stored rows, warm or cold.
         let trash = root.join("shared/candle-trash/kr-005930.json");
         std::fs::create_dir_all(trash.parent().unwrap()).unwrap();
         std::fs::write(&trash, r#"{"market":"kr","symbol":"005930","state":"trashed"}"#).unwrap();
-        let refused = read("krx").await.unwrap_err();
-        assert_eq!(refused.0, StatusCode::CONFLICT);
-        assert_eq!(refused.1 .0, json!({"status":"not_collected", "reason":"휴지통"}));
+        assert_eq!(read("krx").await.unwrap().0, first);
         std::fs::write(&trash, r#"{"market":"kr","symbol":"005930","state":"restored"}"#).unwrap();
         assert_eq!(read("krx").await.unwrap().0, first);
 
@@ -2080,7 +2079,7 @@ mod tests {
         let missing = read("krx").await.unwrap_err();
         assert_eq!(missing.0, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(missing.1 .0["code"], "candle_store_miss");
-        // PLAN-v0.3 §3.2: 수집 대상 밖이면 결손 요청을 만들지 않고 응답에 사유를 싣는다.
+        // Explicit historical demand remains a missing-store response outside targets.
         let requests_before = state.candle_ingestion.snapshot().len();
         crate::collection_targets::set_mode(
             &root.to_string_lossy(),
@@ -2090,9 +2089,8 @@ mod tests {
         )
         .unwrap();
         let refused = read("krx").await.unwrap_err();
-        assert_eq!(refused.0, StatusCode::CONFLICT);
-        assert_eq!(refused.1 .0["status"], "not_collected");
-        assert_eq!(refused.1 .0["reason"], "수집 대상 아님");
+        assert_eq!(refused.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refused.1 .0["code"], "candle_store_miss");
         assert_eq!(state.candle_ingestion.snapshot().len(), requests_before);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -104,7 +104,7 @@ nxt-archiver는 P3에서 C1 scheduler를 호출하지 않으므로 core revision
 
 - 출고 전 LS 비밀 파일 존재·권한과 미장 `US_CANDLE_UPDATE_ENABLED`·`US_CANDLE_DEEPEN_ENABLED`의 실제 적용을 값 노출 없이 확인한다. 키 부재 시 미장 작업은 `no_ls_credentials`로 대기하고 checkpoint/시도를 소모하지 않는다. 이를 완료·재개 검증으로 대신하지 않는다.
 - 폐기된 `US_CANDLE_BACKFILL_ALL`·`US_CANDLE_UPDATE_COLD_ROTATION_DAYS`·종목 상한/관심종목 env와 호스트 `us-backfill-keepalive` cron 잔류를 출고 담당이 정리한다. 이 문서 작업은 운영 설정을 바꾸지 않는다. 키 정본은 현행 환경 계약 검사기로 확인한다.
-- U10 정비 시작 전 **paused=true, drained=true, writers=0, inflight=0, us_campaigns=0, maintenance=false**를 모두 확인한다. 현재 레그의 네트워크/정산 종료까지 기다릴 수 있다. 정지 파일은 재기동 뒤에도 유지되며 영구 삭제도 보류한다.
+- U10 정비 시작 전 **paused=true, drained=true, writers=0, inflight=0, us_campaigns=0, maintenance=false**를 모두 확인한다. 현재 레그의 네트워크/정산 종료까지 기다릴 수 있다. 정지 파일은 재기동 뒤에도 유지되어 자동 수집을 막는다. 명시 단건 수집·삭제·이미 시작된 은퇴 복구에는 적용하지 않는다. writer·inflight 정비 충돌 검사는 유지한다.
 - 기동 로그에서 **기존 period_reset 영수증 복구 → 휴지통 deleting 정산 → WAL 재생**과 startup write admission 성공을 확인한다. 정지 파일 아래에서도 일반 reset 복구는 수행돼야 한다. 실패 원문·미정산 영수증을 보존하고 정지 해제 뒤 복구·쓰기 차단 해제를 확인하기 전 정상 수집으로 판정하지 않는다.
 - C4-F1 복제본 기동은 기준선 **47.7분**, deleting 정산 포함 **45.3분**이었다(WAL 29,769개·약 108GB 읽기). 현재 healthcheck 유예 300초를 넘을 수 있다. unhealthy만으로 재시작을 반복하지 말고 실제 프로세스·최신 복구 시각·진행·readiness를 확인한다. 운영 시간 보장이나 이번 실행 실측이 아니다.
 - 출고·달력 재결속과 readiness 확인 뒤 resume 응답 및 **실제 다음 레그 진행**을 확인한다. 복제본 ② 목록 전환 뒤 실제 미장 재개는 LS 부재로 미확인이다. 복제본 ① 이행·③ 휴지통/복원/삭제·④ WAL 되살아남 방지·⑤ 결손 거부의 기존 증거와 구분한다.

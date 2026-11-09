@@ -541,7 +541,6 @@ fn parse_row(line: &str) -> Option<Candle> {
 /// 스탬프를 흘려도 읽기에서 걷힌다).
 #[cfg(test)]
 pub fn read_candles(data_root: &str, period: &str, symbol: &str) -> Vec<Candle> {
-    if crate::candle_trash::is_trashed(data_root, crate::collection_targets::Market::Us, symbol).unwrap_or(true) { return vec![]; }
     read_range(data_root, period, symbol, None, None)
 }
 
@@ -563,7 +562,6 @@ pub fn read_range(
     from_ts: Option<i64>,
     to_ts: Option<i64>,
 ) -> Vec<Candle> {
-    if crate::candle_trash::is_trashed(data_root, crate::collection_targets::Market::Us, symbol).unwrap_or(true) { return vec![]; }
     use std::io::{BufRead, BufReader};
     let Some(symbol) = normalize_symbol(symbol) else {
         return vec![];

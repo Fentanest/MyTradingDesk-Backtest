@@ -469,9 +469,6 @@ pub(crate) fn recover_all(root: &str) -> Result<()> {
         for mut r in pending {
             // The durable stop-file also protects already-started retirement.
             // Other reset receipts must still get their recovery opportunity.
-            if r.retirement && collection_gate::paused(root) {
-                continue;
-            }
             let permit = crate::series_ledger_store::runtime_write(root)?;
             let lock = crate::backfill_util::file_lock(&Path::new(root).join(&r.coordinate));
             let _guard = lock

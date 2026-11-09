@@ -578,11 +578,11 @@ fn c4_f1_startup_recovers_prior_reset_before_trash_settlement() {
     fs::write(&trash, serde_json::json!({"id":"trash-startup","market":"kr","symbol":"005930",
         "coordinates":[C],"deleted_at":"2026-10-01T00:00:00Z","expires_at":"2026-10-08T00:00:00Z",
         "state":"deleting","retired_at":"2026-10-09T00:00:00Z"}).to_string()).unwrap();
-    // Stop-file prevents trash settlement, but cannot starve prior U30 recovery.
+    // Automatic pause cannot prevent recovery of an explicit durable deletion.
     collection_gate::control(&root,"drain").unwrap();
-    assert!(crate::candle_wal::recover_all(&root).is_err());
+    crate::candle_wal::recover_all(&root).unwrap();
     assert_eq!(read_reset(&root,C).unwrap().unwrap().stage, Stage::Settled);
-    collection_gate::control(&root,"resume").unwrap();
+    assert!(collection_gate::paused(&root));
     crate::candle_wal::recover_all(&root).unwrap();
     assert_eq!(read_reset(&root,C).unwrap().unwrap().execution_id,"trash-startup");
     assert_eq!(serde_json::from_slice::<Value>(&fs::read(trash).unwrap()).unwrap()["state"],"deleted");
