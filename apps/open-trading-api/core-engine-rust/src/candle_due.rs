@@ -113,42 +113,6 @@ impl BoundaryPlan {
             .collect();
         Self { decisions }
     }
-    /// CAL-0c: D decisions for the `days` dates strictly before `before`, newest
-    /// first, against ONE ledger snapshot. The caller picks the latest Due date
-    /// as the catch-up target; this never promotes a projected/unverified date.
-    pub fn daily_lookback(
-        root: &str,
-        session: &str,
-        venue: &str,
-        before: NaiveDate,
-        days: i64,
-        now: DateTime<Utc>,
-    ) -> Vec<(NaiveDate, Decision)> {
-        let Ok(engine) = ExpectationEngine::load(Path::new(root), 0) else {
-            return Vec::new();
-        };
-        (1..=days.max(0))
-            .filter_map(|back| before.checked_sub_signed(chrono::Duration::days(back)))
-            .map(|date| {
-                let decision = match engine.expected_periods(
-                    session,
-                    venue,
-                    "D",
-                    DateRange {
-                        start: date,
-                        end: date,
-                        as_of: now,
-                    },
-                ) {
-                    Ok(outcome) => Decision::from_outcome(outcome),
-                    Err(e) => Decision::BoundaryWaitCalendar {
-                        reason: format!("{e:#}"),
-                    },
-                };
-                (date, decision)
-            })
-            .collect()
-    }
     /// CAL-0h: independent, fail-closed buckets, INCLUDING the evaluation
     /// bucket once its last venue trading day has settled. A calendar hole
     /// excludes only that bucket. Projection never establishes finality.

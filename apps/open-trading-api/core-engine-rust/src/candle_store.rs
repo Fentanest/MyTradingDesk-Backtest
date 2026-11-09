@@ -586,22 +586,14 @@ pub struct CalendarWait {
     pub open_days: u32,
 }
 
-/// CAL-0c H4 resolution of one venue's D target.
-/// `basis`: `today_due` (①), `catch_up` (②③ and forming — latest confirmed D
-/// before the evaluation date), `settled` (every requested D/minute period of
-/// that date is already covered for the current universe; no D work), `none`
-/// (no confirmed trading day in the D window).
-/// `today` records the evaluation date's own D decision: due|forming|wait|closed.
-/// `settled_periods` were skipped as covered; `retry_periods` rerun only their
-/// pending symbols (F01).
+/// Requested daily-family target for one venue.
+/// The request date and its calendar diagnostic; neither changes collection admission.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DailyTarget {
     pub date: String,
     pub basis: String,
     pub today: String,
-    pub settled_periods: Vec<String>,
-    pub retry_periods: Vec<String>,
 }
 
 /// CAL-0c F01: what a completed campaign proved for one `venue:period` target.
@@ -663,16 +655,6 @@ fn stored_target_row(data_root: &str, task: &UpdateTask, target: &str) -> bool {
     }
     false
 }
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-struct CalendarRetry {
-    date: String,
-    waiting_since: String,
-    attempts: u32,
-    last_stopped_because: String,
-}
-type CalendarRetryMarker = BTreeMap<String, CalendarRetry>;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -5728,12 +5710,6 @@ mod update_checkpoint_tests {
         server: tokio::task::JoinHandle<()>,
     }
 
-    /// CAL-0c F02: start date actually sent by the minute transport.
-    fn minute_request_sdate(request: &Value) -> String {
-        assert_eq!(request["period"], "1m");
-        request["from"].as_str().unwrap_or_default().to_string()
-    }
-
     async fn provider(root: &str, rows: Vec<crate::candle_csv::Row>) -> Provider {
         // Unit 2: KIS stock pages always read the bad-row state (boot runs ensure_migrated).
         if !crate::provider_bad_rows::path(root).exists() {
@@ -5833,23 +5809,6 @@ mod update_checkpoint_tests {
     fn use_real_writer_ledger(root: &str) {
         std::fs::remove_file(Path::new(root).join("candle-ingestion/series-date-ledger.json"))
             .unwrap();
-    }
-
-    /// Installs the CAL-0b retained production calendar/index fixture, with the
-    /// planning stub replaced by the real writer ledger (seeded by one row).
-    async fn install_cal0_fixture(root: &str) -> Vec<crate::candle_csv::Row> {
-        use crate::data_integrity_ledger::cal0_weekday_tests as fixture;
-        write_master(root, &["000001"]);
-        fixture::install(Path::new(root));
-        let rows =
-            crate::candle_csv::read(&Path::new(root).join("candle-store/index/krx/D/001.csv"))
-                .unwrap();
-        std::fs::remove_file(Path::new(root).join("candle-ingestion/series-date-ledger.json"))
-            .unwrap();
-        merge_write(root, "krx", "D", "000001", &[rows[0].candle.clone()])
-            .await
-            .unwrap();
-        rows
     }
 
     pub(super) fn fixture_engine(root: &str, ls_auth: Option<crate::ls_rest::LsAuth>) -> Arc<EngineState> {
