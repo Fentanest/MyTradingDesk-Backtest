@@ -3176,14 +3176,12 @@ pub(crate) fn apply_wal_image(
         .iter()
         .find(|series| series.store_ref == coordinate)
         .cloned();
-    let calendar = cached_market_calendar(data_root)?;
-    let projected = project_wal_image_with_calendar(
+    let projected = project_wal_image(
         data_root,
         coordinate,
         existing,
         rows,
         error,
-        &calendar,
         replace_image,
     )?;
     if let Some(series) = ledger
@@ -3233,13 +3231,10 @@ pub(crate) fn project_wal_coordinate(
     rows: &[crate::candle_csv::Row],
     error: Option<&str>,
 ) -> Result<SeriesLedgerSeries> {
-    let calendar = cached_market_calendar(data_root)?;
-    project_wal_coordinate_with_calendar(data_root, coordinate, existing, rows, error, &calendar)
+    project_wal_image(data_root, coordinate, existing, rows, error, false)
 }
 
-// Every WAL projection used to reload and replay the 7 MB calendar (~1 s per
-// coordinate, 2026-09-23 M2 measurement). A missing or unreadable calendar
-// must fail the WAL projection before it can publish an empty proof ID.
+// Cached calendar replay for schedule diagnostics and legacy migration tools.
 pub(crate) fn cached_market_calendar(data_root: &str) -> Result<Arc<MarketCalendarLedger>> {
     let path = market_ledger_path(Path::new(data_root));
     replay_cache::load(data_root).with_context(|| {
@@ -3272,12 +3267,23 @@ pub(crate) fn project_wal_image_with_calendar(
     existing: Option<SeriesLedgerSeries>,
     rows: &[crate::candle_csv::Row],
     error: Option<&str>,
-    calendar: &MarketCalendarLedger,
+    _calendar: &MarketCalendarLedger,
+    replace_image: bool,
+) -> Result<SeriesLedgerSeries> {
+    project_wal_image(data_root, coordinate, existing, rows, error, replace_image)
+}
+
+pub(crate) fn project_wal_image(
+    data_root: &str,
+    coordinate: &str,
+    existing: Option<SeriesLedgerSeries>,
+    rows: &[crate::candle_csv::Row],
+    error: Option<&str>,
     replace_image: bool,
 ) -> Result<SeriesLedgerSeries> {
     let _measurement = crate::boot_recovery_metrics::Validation::start();
     let summary = summarize_wal_rows(data_root, coordinate, &mut crate::candle_authority::Rows::Slice(rows))?;
-    project_wal_summary_with_calendar(data_root, coordinate, existing, &summary, error, calendar, replace_image)
+    project_wal_summary(data_root, coordinate, existing, &summary, error, replace_image)
 }
 
 pub(crate) fn summarize_wal_rows(data_root: &str, coordinate: &str, source: &mut crate::candle_authority::Rows<'_>) -> Result<crate::candle_authority::projection::Summary> {
@@ -3294,7 +3300,15 @@ pub(crate) fn summarize_wal_rows(data_root: &str, coordinate: &str, source: &mut
 pub(crate) fn project_wal_summary_with_calendar(
     data_root: &str, coordinate: &str, existing: Option<SeriesLedgerSeries>,
     summary: &crate::candle_authority::projection::Summary, error: Option<&str>,
-    calendar: &MarketCalendarLedger, replace_image: bool,
+    _calendar: &MarketCalendarLedger, replace_image: bool,
+) -> Result<SeriesLedgerSeries> {
+    project_wal_summary(data_root, coordinate, existing, summary, error, replace_image)
+}
+
+pub(crate) fn project_wal_summary(
+    data_root: &str, coordinate: &str, existing: Option<SeriesLedgerSeries>,
+    summary: &crate::candle_authority::projection::Summary, error: Option<&str>,
+    replace_image: bool,
 ) -> Result<SeriesLedgerSeries> {
     let root = Path::new(data_root);
     let path = root.join(coordinate);
@@ -3336,25 +3350,13 @@ pub(crate) fn project_wal_summary_with_calendar(
             date.proof_kind = error.into();
         }
     }
-    let period_authority = domestic_periods::Authority::new(
-        data_root,
-        calendar,
-        &key.asset,
-        &key.market,
-        &key.venue,
-        &key.timeframe,
-    )?;
-    let now = Utc::now();
-    if let Some(authority) = &period_authority {
+    if domestic_periods::uses_bucket(&key) {
         let mut normalized = BTreeMap::<String, SeriesDateEntry>::new();
         for mut entry in std::mem::take(&mut series.dates) {
             let date = domestic_periods::date_key(&key, &entry.trading_date)?;
-            let (closed, proof) = authority.proof(&date, now)?;
             // Old physical slots are not evidence for the new logical hash.
             // The canonical image below rebuilds observations on every replay.
             entry.trading_date = date.clone();
-            entry.expected = closed;
-            entry.calendar_proof_id = proof;
             // Remember retired observations before clearing physical-slot evidence.
             // A bucket present in the replacement image gets a fresh entry below.
             let removed = replace_image && error.is_none() && entry.observed_rows > 0;
@@ -3405,44 +3407,24 @@ pub(crate) fn project_wal_summary_with_calendar(
     }
     for (date, observed) in dates {
         let existing = series.dates.iter().find(|d| d.trading_date == *date);
-        let (period_closed, calendar_proof_id) = match &period_authority {
-            Some(authority) => authority.proof(date, now)?,
-            None => (true, calendar_proof_for(calendar, &key, date)?),
-        };
-        let complete = error.is_none()
-            && observed.attributed
-            && (period_authority.is_none()
-                || ((period_closed || calendar_proof_id == CALENDAR_BEFORE_COVERAGE) && observed.count == 1));
         let entry = SeriesDateEntry {
             provider_bad_rows:existing.map(|d|d.provider_bad_rows.clone()).unwrap_or_default(),
             trading_date: date.clone(),
             state: if error.is_some() {
                 SeriesDateState::Retry
-            } else if complete {
+            } else {
                 SeriesDateState::Complete
-            } else {
-                SeriesDateState::Partial
             },
-            expected: if period_authority.is_some() {
-                period_closed
-            } else {
-                existing.is_some_and(|d| d.expected)
-            },
+            expected: existing.is_some_and(|d| d.expected),
             attempt_count: existing.map_or(0, |d| d.attempt_count),
             next_retry_at: existing.and_then(|d| d.next_retry_at.clone()),
             last_error_class: error.map(str::to_string),
             proof_id: observed.proof.clone(),
             request_hash: existing.map_or_else(String::new, |d| d.request_hash.clone()),
-            calendar_proof_id,
+            calendar_proof_id: existing.map_or_else(String::new, |d| d.calendar_proof_id.clone()),
             observed_rows: observed.count,
             observed_rows_hash: observed.hashes.clone(),
-            proof_kind: error
-                .unwrap_or(if complete {
-                    "wal_commit_attributed"
-                } else {
-                    "legacy_unattributed"
-                })
-                .into(),
+            proof_kind: error.unwrap_or("wal_commit").into(),
         };
         if let Some(slot) = series.dates.iter_mut().find(|d| d.trading_date == *date) {
             *slot = entry;
@@ -3453,13 +3435,6 @@ pub(crate) fn project_wal_summary_with_calendar(
     series
         .dates
         .sort_by(|a, b| a.trading_date.cmp(&b.trading_date));
-    if series
-        .dates
-        .iter()
-        .any(|entry| entry.calendar_proof_id.trim().is_empty())
-    {
-        return Err(anyhow!("WAL projection contains empty calendar proof ID"));
-    }
     Ok(series)
 }
 
@@ -5082,4 +5057,38 @@ pub(crate) fn baseline_project_wal_image_with_calendar(
         return Err(anyhow!("WAL projection contains empty calendar proof ID"));
     }
     Ok(series)
+}
+
+#[cfg(test)]
+mod degate_tests {
+    use super::*;
+
+    #[test]
+    fn wal_projection_preserves_old_proof_and_adds_two_proof_optional_rows() {
+        let root = std::env::temp_dir().join(format!("degate-project-{}", crate::candle_wal::tx_id()));
+        fs::create_dir_all(&root).unwrap();
+        let coordinate = "candle-store/krx/D/005930.csv";
+        let row = |date: &str, close| {
+            let ts = NaiveDate::parse_from_str(date, "%Y%m%d").unwrap()
+                .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+            crate::candle_csv::Row::legacy(crate::candle::Candle::new(ts, 100.0, 125.0, 90.0, close, 7.0))
+        };
+        let old_rows = [row("20250102", 101.0)];
+        let mut old = project_wal_coordinate(root.to_str().unwrap(), coordinate, None, &old_rows, None).unwrap();
+        old.dates[0].calendar_proof_id = "existing-proof".into();
+        let old_bytes = serde_json::to_vec(&old).unwrap();
+        let old = serde_json::from_slice(&old_bytes).unwrap();
+        let rows = [old_rows[0].clone(), row("20250103", 112.0), row("20250104", 120.0)];
+        let projected = project_wal_coordinate(root.to_str().unwrap(), coordinate, Some(old), &rows, None).unwrap();
+        let reread: SeriesLedgerSeries = serde_json::from_slice(&serde_json::to_vec(&projected).unwrap()).unwrap();
+        assert_eq!(reread.dates.iter().map(|d| (d.trading_date.as_str(), d.calendar_proof_id.as_str(), d.state.clone(), d.observed_rows)).collect::<Vec<_>>(), vec![
+            ("20250102", "existing-proof", SeriesDateState::Complete, 1),
+            ("20250103", "", SeriesDateState::Complete, 1),
+            ("20250104", "", SeriesDateState::Complete, 1),
+        ]);
+        assert_eq!(reread.dates[1].observed_rows_hash, sha256_hex(rows[1].row_hash.as_bytes()));
+        let failed = project_wal_coordinate(root.to_str().unwrap(), coordinate, Some(reread), &rows, Some("provider_failure")).unwrap();
+        assert!(failed.dates.iter().all(|d| d.state == SeriesDateState::Retry && d.last_error_class.as_deref() == Some("provider_failure")));
+        fs::remove_dir_all(root).unwrap();
+    }
 }

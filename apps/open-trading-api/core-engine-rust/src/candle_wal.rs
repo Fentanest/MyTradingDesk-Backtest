@@ -3120,8 +3120,7 @@ fn new_projection_from_wal(
     // Evidence rows have been released. Summarize the same open inode before
     // reserving only date/payload publication work; no row-count charge.
     let summary = crate::data_integrity_ledger::summarize_wal_rows(root, c, &mut source)?;
-    let calendar = crate::data_integrity_ledger::cached_market_calendar(root)?;
-    let _projection_memory = coordinate.reserve_redo(view, &summary, &calendar)?;
+    let _projection_memory = coordinate.reserve_redo(view, &summary)?;
     #[cfg(test)]
     TEST_REDO_RESERVED_BYTES.with(|v| v.set(permit.handle().memory_usage().1));
     tracing::info!(
@@ -3137,7 +3136,6 @@ fn new_projection_from_wal(
         &tx_id,
         &new_sha,
         permit,
-        &calendar,
         replace_image,
     )?;
     if &commit.epoch != epoch {

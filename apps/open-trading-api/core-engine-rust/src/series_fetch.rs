@@ -193,12 +193,9 @@ fn cycle_cache_hit(
     let Some(entry) = series_cache.get(cache_key) else {
         return Ok(None);
     };
-    let Some(source) = entry.source.as_ref() else {
+    let Some(_source) = entry.source.as_ref() else {
         return Ok(None);
     };
-    if !crate::candle_wal::readable(source) {
-        return Err("historical_cache_proof: recovery_conflict".to_string());
-    }
     Ok(accept(&entry.candles).then(|| entry.candles.clone()))
 }
 

@@ -108,6 +108,7 @@ nxt-archiver는 P3에서 C1 scheduler를 호출하지 않으므로 core revision
 - 기동 로그에서 **기존 period_reset 영수증 복구 → 휴지통 deleting 정산 → WAL 재생**과 startup write admission 성공을 확인한다. 정지 파일 아래에서도 일반 reset 복구는 수행돼야 한다. 실패 원문·미정산 영수증을 보존하고 정지 해제 뒤 복구·쓰기 차단 해제를 확인하기 전 정상 수집으로 판정하지 않는다.
 - C4-F1 복제본 기동은 기준선 **47.7분**, deleting 정산 포함 **45.3분**이었다(WAL 29,769개·약 108GB 읽기). 현재 healthcheck 유예 300초를 넘을 수 있다. unhealthy만으로 재시작을 반복하지 말고 실제 프로세스·최신 복구 시각·진행·readiness를 확인한다. 운영 시간 보장이나 이번 실행 실측이 아니다.
 - 출고·달력 재결속과 readiness 확인 뒤 resume 응답 및 **실제 다음 레그 진행**을 확인한다. 복제본 ② 목록 전환 뒤 실제 미장 재개는 LS 부재로 미확인이다. 복제본 ① 이행·③ 휴지통/복원/삭제·④ WAL 되살아남 방지·⑤ 결손 거부의 기존 증거와 구분한다.
+- BT-DEGATE의 첫 새 쓰기 이후 복귀는 아래 「BT-DEGATE 데이터 스냅샷·복귀」를 우선한다.
 - C3-F1 이전 바이너리는 완료 journal의 `RemoveKeys`를 읽지 못하므로 모드 전환 재적재 뒤 임의 구버전 rollback을 하지 않는다. 데이터·원장 호환과 복구 후보를 먼저 확정한다.
 
 ## 장애·완료
@@ -211,6 +212,8 @@ Before removing C1 generation/rebinding in P3, the integration owner must:
    boundary_wait, minute windows and U10 target_period_closed. Defer producer
    removal to P4. Do not let the old C1 reconciler overwrite a new-proof ledger.
 
+For candle data written by BT-DEGATE, the current 「BT-DEGATE 데이터 스냅샷·복귀」 section takes precedence over this calendar transition history.
+
 Rollback **before** producer transition can restore the prior image and its
 matching legacy binding. Rollback **after** transition requires the saved legacy
 ledger/C1 raw/binding/contract set as well as the image: the previous reader does
@@ -285,6 +288,8 @@ Unknown dates/phases remain unavailable to the corresponding candle authorities;
 no WTS order route is restored. Run the final full gate and obtain
 Sonnet review (Paseo Sonnet reviewer agent)/Claude audit before any integration or deployment.
 
+For BT-DEGATE writes, follow 「BT-DEGATE 데이터 스냅샷·복귀」 below; the following records the prior calendar transition.
+
 Rollback: stop the new producer in the separately approved switch window,
 restore the saved **prior images plus legacy ledger/C1 generation/raw/binding/
 contracts** together, and remove the new `import/state.json` from the active
@@ -343,3 +348,11 @@ HTTPS allowance; do not add GitHub addresses to the LS broker allowlist.
 — Codx
 
 - CALIMP-P3-F2 비차단 이월: held 철회 뒤 해당 연도가 묶음에서 빠지면 영구 미확인으로 남으며 외부 재발행 시 복구한다(이번 구현 제외). — Codx
+
+## BT-DEGATE 데이터 스냅샷·복귀
+
+**BT-DEGATE 데이터 스냅샷·복귀:** 첫 새 writer 쓰기 전에 기존의 일관 데이터 스냅샷 절차로 원장·CSV·row-proofs·원문 및 운영 승인/취소 이력을 함께 보존하고, 스냅샷 위치·시점·대응 이미지/자료 집합을 출고 기록에 고정한다. 새 저장 기능이나 proof를 만들지 않는다. 새 쓰기 전에는 해당 자료를 지원하는 구 이미지와 기존 자료로 복귀할 수 있다.
+
+proof 없는 정상 행을 한 번이라도 쓴 뒤에는 **구 이미지 단독 복귀를 성공으로 취급하지 않는다**. 복귀는 (a) 현재 자료를 그대로 유지하고 새 자료를 읽는 호환 이미지(이번 후보 이상)를 사용하거나, (b) 첫 새 쓰기 전의 일관 스냅샷과 그 자료를 지원하는 구 이미지를 함께 복원한다. (b)를 선택하면 **스냅샷 이후 받은 봉·원문·승인/취소 이력을 활성 자료에서 잃는다**. 복원 전에 현재 자료를 기존 백업 절차로 별도 보존하고, 그 사본 보존과 활성 자료의 손실을 구분해 보고한다. 구 reader를 통과시키려 proof를 발급·변조하거나 이력을 빈 seed로 덮어쓰지 않는다.
+
+복귀 뒤 선택한 이미지로 실제 자료 읽기를 확인한다. 호환 이미지 경로는 새 proof 없는 행과 기존 이력이 함께 읽혀야 하고, 구 이미지 경로는 복원 스냅샷과 기존 이력이 읽혀야 한다. 스냅샷·호환 이미지가 없으면 구 이미지 단독 전환으로 성공 처리하지 않고 후보를 유지해 수리한다. 이 문안은 운영 복원·수집 재개 권한 자체가 아니며 실제 실행은 지정된 반영 작업 범위를 따른다. — Codx

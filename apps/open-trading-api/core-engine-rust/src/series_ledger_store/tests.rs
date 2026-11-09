@@ -1927,45 +1927,22 @@ fn m2_contract_10_error_projection_preserves_retry_fields_and_empty_identity() {
 }
 
 #[test]
-fn m2_wal_projection_rejects_missing_and_malformed_calendar_before_publication() {
+fn m2_wal_projection_publishes_without_a_calendar() {
     let t = Temp::without_calendar();
     let coordinate = "candle-store/krx/D/777777.csv";
     let rows = vec![row(1_788_307_200)];
     let handle = owner(&t);
     let permit = handle.try_legacy_write().unwrap();
-    let ledger_path = t.path().join("candle-ingestion/series-date-ledger.json");
-
-    for malformed in [false, true] {
-        if malformed {
-            write(
-                t.path().join("shared/market-calendar/market-ledger.json"),
-                b"{bad json",
-            );
-        }
-        let error = crate::data_integrity_ledger::project_wal_coordinate(
-            t.path().to_str().unwrap(),
-            coordinate,
-            None,
-            &rows,
-            None,
-        )
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("market calendar required for WAL projection"));
-        assert!(crate::data_integrity_ledger::apply_wal_rows(
-            t.path().to_str().unwrap(),
-            coordinate,
-            &rows,
-            None,
-            &permit,
-        )
-        .is_err());
-        assert!(
-            !ledger_path.exists(),
-            "failed projection must not publish empty proof IDs"
-        );
-    }
+    crate::data_integrity_ledger::apply_wal_rows(
+        t.path().to_str().unwrap(), coordinate, &rows, None, &permit,
+    ).unwrap();
+    let bytes = fs::read(t.path().join("candle-ingestion/series-date-ledger.json")).unwrap();
+    let ledger: crate::data_integrity_ledger::SeriesDateLedger = serde_json::from_slice(&bytes).unwrap();
+    let day = &ledger.series[0].dates[0];
+    assert_eq!(day.trading_date, "20260902");
+    assert_eq!(day.calendar_proof_id, "");
+    assert_eq!(day.state, crate::data_integrity_ledger::SeriesDateState::Complete);
+    assert_eq!(day.observed_rows_hash, sha(rows[0].row_hash.as_bytes()));
 }
 
 #[test]
@@ -2014,24 +1991,24 @@ fn m2_wal_projection_rejects_absent_date_proof_and_preserves_prior_ledger() {
 }
 
 #[test]
-fn m2_wal_projection_rejects_preexisting_empty_proof_without_new_rows() {
+fn m2_wal_projection_preserves_preexisting_empty_proof_without_new_rows() {
     let t = Temp::new();
     let mut previous = logical().series[1].clone();
     previous.dates[0].calendar_proof_id.clear();
     let coordinate = previous.store_ref.clone();
-    let error = crate::data_integrity_ledger::project_wal_coordinate(
+    let projected = crate::data_integrity_ledger::project_wal_coordinate(
         t.path().to_str().unwrap(),
         &coordinate,
         Some(previous),
         &[],
         None,
     )
-    .unwrap_err();
-    assert!(error.to_string().contains("empty calendar proof ID"));
+    .unwrap();
+    assert_eq!(projected.dates[0].calendar_proof_id, "");
 }
 
 #[test]
-fn m2_overseas_derivative_projection_marks_undefined_calendar_axis() {
+fn m2_overseas_derivative_projection_needs_no_calendar_axis() {
     let t = Temp::new();
     let projected = crate::data_integrity_ledger::project_wal_coordinate(
         t.path().to_str().unwrap(),
@@ -2044,7 +2021,7 @@ fn m2_overseas_derivative_projection_marks_undefined_calendar_axis() {
     assert_eq!(projected.dates.len(), 1);
     assert_eq!(
         projected.dates[0].calendar_proof_id,
-        "unavailable:derivative_overseas_calendar_axis_not_defined"
+        ""
     );
 }
 

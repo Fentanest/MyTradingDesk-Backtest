@@ -427,9 +427,6 @@ pub(crate) fn read_store_window(
 ) -> Result<Vec<Bar>, String> {
     use std::io::{BufRead, BufReader};
     let path = store_path(data_root, period, symbol).ok_or("store_symbol_invalid")?;
-    if !crate::candle_wal::readable(&path) {
-        return Err("store_read_error: recovery_conflict".into());
-    }
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),

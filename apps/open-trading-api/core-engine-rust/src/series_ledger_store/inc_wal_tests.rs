@@ -551,20 +551,21 @@ fn inc_wal_r1_parser_contention_is_transient_after_commit() {
 }
 
 #[test]
-fn inc_wal_calendar_unavailable_stays_typed_pending_until_evidence_returns() {
+fn inc_wal_redo_succeeds_without_calendar_and_preserves_candle_values() {
     let (data, handle) = pending();
     let root = data.path().to_str().unwrap();
-    omit_test_calendar_proof(data.path(), "20260903", "missing-date");
-    let before = tree_bytes(data.path());
-    candle_wal::recover_all(root).unwrap();
-    assert_eq!(
-        handle.recovery_status()["pending_reasons"]["projection_unavailable"],
-        1
-    );
-    assert_eq!(before, tree_bytes(data.path()));
-    write_test_market_calendar(data.path());
+    let expected = rows(&data, COORDINATE, DAY + 86_400);
+    fs::remove_file(data.path().join("shared/market-calendar/market-ledger.json")).unwrap();
     candle_wal::recover_all(root).unwrap();
     assert_applied(&data, &handle, COORDINATE);
+    let actual = fs::read_to_string(data.path().join(COORDINATE)).unwrap()
+        .lines().map(Row::parse).collect::<anyhow::Result<Vec<_>>>().unwrap();
+    assert_eq!(actual, expected);
+    let view = handle.try_read_view().unwrap();
+    let coordinate = view.coordinate(COORDINATE).unwrap();
+    let day = &coordinate.envelope.logical.dates[0];
+    assert_eq!(day.calendar_proof_id, "");
+    assert_eq!(day.state, crate::data_integrity_ledger::SeriesDateState::Complete);
 }
 
 #[test]

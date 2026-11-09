@@ -325,21 +325,9 @@ impl CoordinateRead {
         &self,
         view: &ReadView,
         summary: &crate::candle_authority::projection::Summary,
-        calendar: &crate::data_integrity_ledger::MarketCalendarLedger,
     ) -> Result<Ticket> {
         let caps = &view.handle().caps;
-        let proof_bytes = calendar
-            .entries
-            .iter()
-            .map(|e| e.proof.proof_id.len())
-            .max()
-            .unwrap_or(0)
-            .max(crate::data_integrity_ledger::CALENDAR_BEFORE_COVERAGE.len())
-            .max(crate::data_integrity_ledger::US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE.len());
-        let charge = proof_bytes
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(4096))
-            .and_then(|n| n.checked_mul(summary.dates.len()))
+        let charge = 4096usize.checked_mul(summary.dates.len())
             .and_then(|n| self._memory.bytes().checked_mul(3)?.checked_add(n))
             .and_then(|n| {
                 caps.max_metadata_root_bytes
