@@ -1200,16 +1200,16 @@ impl CandleIngestionService {
 
     /// Advance only the newest completed consumer generation for each physical
     /// KRX index D/W/M series. A fresh request id prevents yesterday's completed
-    /// coverage/checkpoint from authorizing today's range. The confirmed calendar
-    /// proof marker and every clone are persisted by one atomic ledger replace.
-    fn advance_index_periods_to_confirmed_date(
+    /// coverage/checkpoint from authorizing today's range. The request date and
+    /// available calendar diagnostic are persisted with every clone atomically.
+    fn advance_index_periods_to_requested_date(
         &self,
         scope: &ControlScope,
         represented_date_ts: i64,
         represented_date: &str,
         calendar_proof_id: &str,
     ) -> Result<usize> {
-        self.advance_index_periods_for_asset_to_confirmed_date(
+        self.advance_index_periods_for_asset_to_requested_date(
             scope,
             "index_kr",
             represented_date_ts,
@@ -1229,7 +1229,7 @@ impl CandleIngestionService {
             request_source: Some("consumer_store_miss".to_string()),
             ..ControlScope::default()
         };
-        self.advance_index_periods_for_asset_to_confirmed_date(
+        self.advance_index_periods_for_asset_to_requested_date(
             &scope,
             "index_us",
             represented_date_ts,
@@ -1258,7 +1258,7 @@ impl CandleIngestionService {
             request_source: Some("consumer_store_miss".to_string()),
             ..ControlScope::default()
         };
-        self.advance_index_periods_for_asset_to_confirmed_date(
+        self.advance_index_periods_for_asset_to_requested_date(
             &scope,
             "index_us",
             represented_date_ts,
@@ -1291,7 +1291,7 @@ impl CandleIngestionService {
         self.advance_index_us_to_latest_confirmed_past_date(now)
     }
 
-    fn advance_index_periods_for_asset_to_confirmed_date(
+    fn advance_index_periods_for_asset_to_requested_date(
         &self,
         scope: &ControlScope,
         asset: &str,
@@ -1302,8 +1302,8 @@ impl CandleIngestionService {
         if !matches!(asset, "index_kr" | "index_us") {
             return Err(anyhow!("unsupported index date advance asset"));
         }
-        if represented_date.len() != 8 || calendar_proof_id.is_empty() {
-            return Err(anyhow!("confirmed index date/proof unavailable"));
+        if represented_date.len() != 8 {
+            return Err(anyhow!("index request date unavailable"));
         }
         let mut ledger = self.ledger.lock().unwrap();
         let mut selected = BTreeSet::new();
@@ -3882,24 +3882,19 @@ fn report_index_us_advance_error(
     }
 }
 
-fn confirmed_index_kr_date(
+fn requested_index_kr_date(
     data_root: &str,
     now: chrono::DateTime<Utc>,
 ) -> Option<(String, i64, String)> {
     let date = now.with_timezone(&Seoul).format("%Y%m%d").to_string();
-    let entry =
-        crate::data_integrity_ledger::market_date_entry(data_root, "kr", "krx", &date).ok()?;
-    if entry.state != crate::data_integrity_ledger::CalendarState::ConfirmedOpen
-        || entry.proof.proof_id.is_empty()
-    {
-        return None;
-    }
+    let proof_id = crate::data_integrity_ledger::market_date_entry(data_root, "kr", "krx", &date)
+        .map(|entry| entry.proof.proof_id).unwrap_or_default();
     let ts = NaiveDate::parse_from_str(&date, "%Y%m%d")
         .ok()?
         .and_hms_opt(0, 0, 0)?
         .and_utc()
         .timestamp();
-    Some((date, ts, entry.proof.proof_id))
+    Some((date, ts, proof_id))
 }
 
 fn confirmed_index_us_date(
@@ -3995,11 +3990,11 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                 Ok(_) => {}
                 Err(error) => tracing::error!("index_us past-date catch-up failed: {error:#}"),
             }
-            // Date advance is independent from the 16:20 close finalization. As
-            // soon as N1 confirms today's KRX open date, create a new generation;
+            // Date advance is independent from the 16:20 close finalization.
+            // Use the requested Seoul date without requiring calendar authority;
             // a chart query is not required to express the demand.
             if let Some((date, represented_ts, proof_id)) =
-                confirmed_index_kr_date(&state.data_root, now)
+                requested_index_kr_date(&state.data_root, now)
             {
                 let scope = ControlScope {
                     asset: Some("index_kr".to_string()),
@@ -4008,7 +4003,7 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                 };
                 match state
                     .candle_ingestion
-                    .advance_index_periods_to_confirmed_date(
+                    .advance_index_periods_to_requested_date(
                         &scope,
                         represented_ts,
                         &date,
@@ -4016,7 +4011,7 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                     ) {
                     Ok(advanced) if advanced > 0 => {
                         tracing::info!(
-                            "index_kr confirmed date advanced: date={date}, series={advanced}"
+                            "index_kr request date advanced: date={date}, series={advanced}"
                         );
                         spawn_worker(state.clone());
                     }
@@ -5579,6 +5574,59 @@ mod tests {
         assert_eq!(failed.state, RequestState::Failed); assert!(failed.error.is_some());
         assert_eq!(std::fs::read(path).unwrap(), saved);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn requested_kr_index_period_advances_without_calendar_and_stores_provider_values() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-index/:symbol",
+            axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let seen = seen.clone(); async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(q["period"], "W");
+                    assert_eq!(q["from"], "20260831");
+                    assert_eq!(q["to"], "20260913");
+                    let raw = json!({"rt_cd":"0","output1":{"bstp_cls_code":"0001"},"output2":[{
+                        "stck_bsop_date":"20260911","bstp_nmix_oprc":"100","bstp_nmix_hgpr":"112",
+                        "bstp_nmix_lwpr":"99","bstp_nmix_prpr":"110","acml_vol":"7"}]}).to_string();
+                    Json(json!({"request":{"tr_id":"FHKUP03500100","query":{"FID_INPUT_ISCD":"0001"}},
+                        "response":serde_json::from_str::<Value>(&raw).unwrap(),
+                        "response_sha256":crate::candle_csv::sha(raw.as_bytes()),"raw_response":raw}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("requested-kr-index-week");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        std::fs::remove_file(root.join("shared/market-calendar/market-ledger.json")).unwrap();
+        let ts = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
+        let key = IngestionKey { asset:"index_kr".into(), market:"krx".into(), symbol:"001".into(), timeframe:"W".into() };
+        let (old, _) = service.register_required(key.clone(), "consumer_store_miss",
+            Some(ts(2026,8,31)), Some(ts(2026,9,4))).unwrap();
+        service.start(&ControlScope { request_id:Some(old.clone()), ..Default::default() }).unwrap();
+        assert_eq!(service.dispatch_next().unwrap().unwrap().request_id, old);
+        service.checkpoint(&old, Checkpoint::default(), 100, true).unwrap();
+        let now = Seoul.with_ymd_and_hms(2026,9,11,16,9,59).unwrap().with_timezone(&Utc);
+        let (date, represented, proof) = requested_index_kr_date(root.to_str().unwrap(), now).unwrap();
+        assert_eq!((date.as_str(), represented, proof.as_str()), ("20260911", ts(2026,9,11), ""));
+        let scope = ControlScope { asset:Some("index_kr".into()), request_source:Some("consumer_store_miss".into()), ..Default::default() };
+        assert_eq!(service.advance_index_periods_to_requested_date(&scope, represented, &date, &proof).unwrap(), 1);
+        assert_eq!(service.advance_index_periods_to_requested_date(&scope, represented, &date, &proof).unwrap(), 0);
+        let request = service.snapshot_scope(&scope).into_iter().find(|r| r.restarted_from.as_deref() == Some(old.as_str())).unwrap();
+        assert_eq!(request.required_end_ts, Some(represented));
+        let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{addr}")));
+        state.gateway_internal_url = format!("http://{addr}");
+        let result = ingest_one(&state, &request).await.unwrap();
+        assert!(result.complete && result.terminal_error.is_none());
+        let path = store_path(&state.data_root, &key, "001").unwrap();
+        assert_eq!(crate::candle_csv::read(&path).unwrap().iter().map(|r| r.candle).collect::<Vec<_>>(),
+            [Candle::new(ts(2026,9,11),100.,112.,99.,110.,7.)]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -7807,7 +7855,7 @@ mod tests {
         assert_eq!(service.snapshot_scope(&kr_scope).len(), 1);
         assert_eq!(
             service
-                .advance_index_periods_to_confirmed_date(
+                .advance_index_periods_to_requested_date(
                     &kr_scope,
                     current,
                     "20260908",
@@ -8152,7 +8200,7 @@ mod tests {
         };
         assert_eq!(
             service
-                .advance_index_periods_to_confirmed_date(
+                .advance_index_periods_to_requested_date(
                     &scope,
                     current,
                     "20260903",
@@ -8163,7 +8211,7 @@ mod tests {
         );
         assert_eq!(
             service
-                .advance_index_periods_to_confirmed_date(
+                .advance_index_periods_to_requested_date(
                     &scope,
                     current,
                     "20260903",

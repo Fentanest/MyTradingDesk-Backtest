@@ -28,6 +28,14 @@ pub struct LedgerCalendar {
     rules: BTreeMap<(String, String, String), MarketCalendarEntry>,
 }
 impl LedgerCalendar {
+    pub(crate) fn first_date(&self, market: &str, venue: &str) -> Option<NaiveDate> {
+        self.entries
+            .keys()
+            .filter(|(m, v, _)| m == market && v == venue)
+            .map(|(_, _, d)| *d)
+            .min()
+    }
+
     pub fn load(data_root: &Path, contract: Contract) -> Result<Self> {
         let ledger = load_market_calendar(data_root.to_str().context("data root encoding")?)?;
         Self::from_ledger(data_root, contract, &ledger)
