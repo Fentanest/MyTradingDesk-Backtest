@@ -80,6 +80,8 @@ services:
         NEXT_PUBLIC_BASE_PATH: /backtest
         # 2997 이 호스트에 안 열리므로 WS 도 같은 origin 으로 붙는다.
         NEXT_PUBLIC_SAME_ORIGIN_WS: "1"
+        # 「WTS로 돌아가기」 링크 주소. 비우면 현재 호스트의 8080 으로 유도한다.
+        NEXT_PUBLIC_WTS_URL: ${NEXT_PUBLIC_WTS_URL:-}
     environment:
       <<: *next-runtime-environment
     depends_on: *depends-on-api-gateway

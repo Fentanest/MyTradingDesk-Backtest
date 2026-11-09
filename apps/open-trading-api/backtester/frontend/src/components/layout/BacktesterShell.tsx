@@ -27,6 +27,11 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
   const candlePage = pathname.endsWith("/markets/candle-store");
   const targetsPage = pathname.endsWith("/collection-targets");
   const badRowsPage = pathname.endsWith("/provider-bad-rows");
+  // 빌드 값(NEXT_PUBLIC_WTS_URL)이 없으면 현재 접속 호스트의 WTS 게이트웨이(8080)로 유도한다.
+  const [wtsUrl, setWtsUrl] = useState(process.env.NEXT_PUBLIC_WTS_URL || "");
+  useEffect(() => {
+    if (!wtsUrl) setWtsUrl(`${window.location.protocol}//${window.location.hostname}:8080`);
+  }, [wtsUrl]);
   const [unhandled, setUnhandled] = useState<number | undefined>();
   useEffect(() => {
     let active = true; let timer: ReturnType<typeof setTimeout>;
@@ -85,7 +90,7 @@ export function BacktesterShell({ children }: { children: ReactNode }) {
           <span className="ds-topbar-title">{reimportPage ? "이력 다시 적재" : badRowsPage ? "잘못된 봉 처리" : targetsPage ? "수집 대상" : candlePage ? "수집 현황" : "백테스트 워크벤치"}</span>
           <span className="ds-badge ds-badge--muted">{targetsPage || candlePage || badRowsPage || reimportPage ? "캔들 데이터" : "백테스트"}</span>
           <div className="ds-topbar-spacer" />
-          <a href="https://10.20.10.229:8443" className="ds-btn ds-btn--secondary ds-btn--sm">WTS로 돌아가기</a>
+          <a href={wtsUrl} className="ds-btn ds-btn--secondary ds-btn--sm">WTS로 돌아가기</a>
           <button
             className="ds-icon-btn"
             onClick={toggleTheme}
