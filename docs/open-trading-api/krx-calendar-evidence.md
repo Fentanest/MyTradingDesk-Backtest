@@ -27,7 +27,7 @@ raw는 `data/nxt-archiver/calendar-raw/<SHA>.json`, 조회 manifest는 같은 �
 
 `rule_projected_open`은 공휴일 원천 지평 안에서 해당 날짜가 평일이고 관공서 공휴일·근로자의 날·KRX 공식 휴장일·검토된 휴장 공지가 아닌 경우다. 연말 대체 휴장일은 공식 목록을 사용하며 직전 평일을 추측하지 않는다. 2027 KRX raw만으로 관공서 공휴일 지평을 늘리지 않는다. 원천 walk/관측값이 확정한 뒤 투영과 다르면 기존 Rust 불일치 원장·경보를 사용한다.
 
-시간 변경 제목만으로 `boundary_overrides`나 날짜를 만들지 않는다. 본문/시각을 공식 raw로 확보하고 사람이 검토한 뒤 기존 `krx.notices`의 `boundary` 항목에 등록해야 한다. 현 제목 endpoint를 완전한 주식시장 운영공지 수집기로 간주하지 않는 후속은 `docs/backlog.md`에 남긴다.
+시간 변경 제목만으로 `boundary_overrides`나 날짜를 만들지 않는다. 본문/시각을 공식 raw로 확보하고 사람이 검토한 뒤 기존 `krx.notices`의 `boundary` 항목에 등록해야 한다. 현 제목 endpoint를 완전한 주식시장 운영공지 수집기로 간주하지 않는 후속은 내부 후속 기록에 남긴다.
 
 회귀: `python3 -m unittest discover -s scripts/tests -p test_nxt_calendar.py`; Rust `calendar_rules::tests::krx_verified_sources_open_monday_live_but_never_confirm_candles`; Go `TestN6VerifiedKrxRuleProjectionOpensMondayCapability`. `krx-rule-projection-fixture.json`은 실제 증거 catalog를 `publish_rule_projection`으로 투영한 뒤 9/6·9/7·9/24·12/31만 추려 revision을 다시 계산한 오프라인 fixture다. 기존 원문 미확보 fixture는 실패 회귀를 위해 유지한다.
 
