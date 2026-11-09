@@ -1,14 +1,13 @@
-//! N14-D durable W/M/Y carry queue.
-//!
-//! The queue freezes bucket and manifest identity, preserves `due_at` across
-//! retries, and computes the two ET weekend windows as exact 18,000-second UTC
-//! ranges. Provider dispatch remains fail-closed until the coordinator proves
-//! it understands signed `start_utc`/`end_utc`; this module performs no network
-//! I/O and offers no legacy fallback. Read-only probes receive an ephemeral
-//! admission so they cannot complete or pin a durable ingestion coordinate.
+//! Retained W/M/Y work history and UC-3 retry/terminal accounting.
+//! New collection/query requests do not reserve a weekend queue or negotiate
+//! signed execution windows. Legacy items and fields remain readable; actual
+//! physical TR/key pacing and attempt budgets belong to the coordinator.
 
 use anyhow::{bail, Context, Result};
-use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc, Weekday};
+use chrono::{Datelike, NaiveDate, Utc};
+#[cfg(test)]
+use chrono::TimeZone;
+#[cfg(test)]
 use chrono_tz::America::New_York;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +19,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 const SCHEMA_VERSION: u32 = 1;
 const MAX_QUEUE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
-const WINDOW_SECONDS: i64 = 18_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct PeriodQueueKey {
@@ -100,18 +98,7 @@ pub(crate) struct WeekendTransportCapability {
     pub signed_start_end_window: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Admission {
-    Admitted {
-        item: Box<PeriodQueueItem>,
-        window: ExecutionWindow,
-    },
-    Queued {
-        reason: &'static str,
-        eta: Option<i64>,
-    },
-    Empty,
-}
+
 
 /// Exact domestic equity axes used by the updater, N1 fetcher and DQ reader.
 /// Unified and overseas/index axes keep the original N14-D transport contract.
@@ -146,9 +133,7 @@ pub(crate) struct PeriodAdmission {
     pub window: ExecutionWindow,
 }
 
-/// Read-only probes need the same signed transport window without consuming a
-/// durable ingestion coordinate. Keeping the requested venue on this key makes
-/// K/N/U query identity auditable while leaving load completion to store writers.
+/// Retained legacy metadata type; new query admission returns None.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct QueryPeriodAdmission {
     key: PeriodQueueKey,
@@ -207,9 +192,7 @@ impl PeriodAdmission {
         self.queue.isolate_at(&self.key, isolated_at, reason)
     }
 
-    pub(crate) fn contains(&self, now_utc: i64) -> bool {
-        now_utc >= self.window.start_utc && now_utc < self.window.end_utc
-    }
+
 }
 
 impl WeekendPeriodQueue {
@@ -297,63 +280,6 @@ impl WeekendPeriodQueue {
         stable_sort(&mut items);
         persist(&self.path, &items)?;
         Ok(PeriodQueueState::Queued)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn admission(
-        &self,
-        now_utc: i64,
-        capability: WeekendTransportCapability,
-    ) -> Admission {
-        self.admission_for(None, now_utc, capability)
-    }
-
-    fn admission_for(
-        &self,
-        key: Option<&PeriodQueueKey>,
-        now_utc: i64,
-        capability: WeekendTransportCapability,
-    ) -> Admission {
-        let items = self.items.lock().expect("weekend queue mutex");
-        let candidate = items.iter().find(|item| {
-            item.state == PeriodQueueState::Queued
-                // CAL-0h: legacy domestic entries remain auditable but are no
-                // longer weekend work. Ignore them, including non-roster keys,
-                // so they cannot hold the unchanged US FIFO head hostage.
-                && !domestic_daily_period(&item.key.market, &item.key.venue, &item.key.period)
-                // UC-3 has its own durable repair worker and restart path; retain it.
-                && !(us_daily_period(&item.key.market, &item.key.venue, &item.key.period)
-                    && item.source_cursor != "uc3_reconcile")
-                && item.due_at <= now_utc
-                && item.next_attempt_at <= now_utc
-        });
-        let Some(item) = candidate else {
-            return Admission::Empty;
-        };
-        // Admission is global, not caller-local. A later symbol may not jump an
-        // earlier due item merely because its own key was requested first.
-        if key.is_some_and(|key| &item.key != key) {
-            return Admission::Queued {
-                reason: "waiting_for_earlier_due_item",
-                eta: Some(item.due_at.max(item.next_attempt_at)),
-            };
-        }
-        if !capability.signed_start_end_window {
-            return Admission::Queued {
-                reason: "blocked_transport_window_capability_unavailable",
-                eta: next_window(now_utc).map(|window| window.start_utc),
-            };
-        }
-        let Some(window) = containing_window(now_utc) else {
-            return Admission::Queued {
-                reason: "outside_weekend_window",
-                eta: next_window(now_utc).map(|window| window.start_utc),
-            };
-        };
-        Admission::Admitted {
-            item: Box::new(item.clone()),
-            window,
-        }
     }
 
     #[cfg(test)]
@@ -540,79 +466,23 @@ pub(crate) fn admit_confirmed_period(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_confirmed_period_at(
-    data_root: &str,
-    market: &str,
-    venue: &str,
-    symbol: &str,
-    period: &str,
-    bucket_id: &str,
-    exact_target: &str,
-    physical_ts: Option<i64>,
-    calendar_snapshot: &str,
-    eligibility_snapshot: &str,
-    source_cursor: &str,
-    execution_cursor: &str,
-    capability: WeekendTransportCapability,
-    now_utc: i64,
+    _data_root: &str,
+    _market: &str,
+    _venue: &str,
+    _symbol: &str,
+    _period: &str,
+    _bucket_id: &str,
+    _exact_target: &str,
+    _physical_ts: Option<i64>,
+    _calendar_snapshot: &str,
+    _eligibility_snapshot: &str,
+    _source_cursor: &str,
+    _execution_cursor: &str,
+    _capability: WeekendTransportCapability,
+    _now_utc: i64,
 ) -> Result<Option<PeriodAdmission>> {
-    if !matches!(period, "W" | "M" | "Y")
-        || domestic_daily_period(market, venue, period)
-        || us_daily_period(market, venue, period)
-    {
-        return Ok(None);
-    }
-    let queue = runtime_queue(data_root)?;
-    let key = PeriodQueueKey {
-        market: market.to_string(),
-        venue: venue.to_string(),
-        symbol: symbol.to_string(),
-        period: period.to_string(),
-        bucket_id: bucket_id.to_string(),
-    };
-    let item = PeriodQueueItem {
-        key: key.clone(),
-        plan: FrozenPeriodPlan {
-            // Manifest identity is deliberately limited to the logical bucket.
-            // Runtime dates, provider choice and cursors remain retained evidence
-            // below, but changing them on resume or LS->KIS fallback is not a new plan.
-            target_manifest_hash: digest_snapshot(&format!(
-                "target|{market}|{venue}|{symbol}|{period}|{bucket_id}"
-            )),
-            calendar_manifest_hash: digest_snapshot(&format!(
-                "calendar|{market}|{venue}|{period}|{bucket_id}"
-            )),
-            eligibility_manifest_hash: digest_snapshot(&format!(
-                "eligibility|{market}|{venue}|{symbol}|{period}|{bucket_id}"
-            )),
-        },
-        due_at: now_utc,
-        next_attempt_at: now_utc,
-        attempts: 0,
-        state: PeriodQueueState::Queued,
-        exact_target: exact_target.to_string(),
-        physical_ts,
-        calendar_snapshot: calendar_snapshot.to_string(),
-        eligibility_snapshot: eligibility_snapshot.to_string(),
-        source_cursor: source_cursor.to_string(),
-        execution_cursor: execution_cursor.to_string(),
-        failure_count: 0,
-        failed_at: None,
-        retry_count: 0,
-        isolated: false,
-        isolated_at: None,
-        committed_at: None,
-        reason: None,
-    };
-    if queue.enqueue(item)? == PeriodQueueState::ReplanNeeded {
-        bail!("weekend_period_replan_needed")
-    }
-    match queue.admission_for(Some(&key), now_utc, capability) {
-        Admission::Admitted { window, .. } => Ok(Some(PeriodAdmission { queue, key, window })),
-        Admission::Queued { reason, eta } => {
-            bail!("queued_outside_window reason={reason} eta={eta:?}")
-        }
-        Admission::Empty => bail!("weekend_period_queue_not_due"),
-    }
+    // Legacy admission fields are parsing compatibility, not execution permission.
+    Ok(None)
 }
 
 /// Admit a read-only W/M/Y query without enqueueing or completing a durable
@@ -620,40 +490,16 @@ pub(crate) fn admit_confirmed_period_at(
 /// KRX, NXT and unified queries are distinct transport coordinates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn admit_query_period_at(
-    market: &str,
-    venue: &str,
-    symbol: &str,
-    period: &str,
-    bucket_id: &str,
-    capability: WeekendTransportCapability,
-    now_utc: i64,
+    _market: &str,
+    _venue: &str,
+    _symbol: &str,
+    _period: &str,
+    _bucket_id: &str,
+    _capability: WeekendTransportCapability,
+    _now_utc: i64,
 ) -> Result<Option<QueryPeriodAdmission>> {
-    if !matches!(period, "W" | "M" | "Y")
-        || domestic_daily_period(market, venue, period)
-        || us_daily_period(market, venue, period)
-    {
-        return Ok(None);
-    }
-    if !capability.signed_start_end_window {
-        let eta = next_window(now_utc).map(|window| window.start_utc);
-        bail!(
-            "queued_outside_window reason=blocked_transport_window_capability_unavailable eta={eta:?}"
-        )
-    }
-    let Some(window) = containing_window(now_utc) else {
-        let eta = next_window(now_utc).map(|window| window.start_utc);
-        bail!("queued_outside_window reason=outside_weekend_window eta={eta:?}")
-    };
-    Ok(Some(QueryPeriodAdmission {
-        key: PeriodQueueKey {
-            market: market.to_string(),
-            venue: venue.to_string(),
-            symbol: symbol.to_string(),
-            period: period.to_string(),
-            bucket_id: bucket_id.to_string(),
-        },
-        window,
-    }))
+    // Legacy admission fields are parsing compatibility, not execution permission.
+    Ok(None)
 }
 
 fn confirmed_period_key(
@@ -828,21 +674,14 @@ pub(crate) fn upsert_merging(
 pub(crate) fn admit_existing_at(
     data_root: &str,
     key: &PeriodQueueKey,
-    capability: WeekendTransportCapability,
-    now_utc: i64,
+    _capability: WeekendTransportCapability,
+    _now_utc: i64,
 ) -> Result<Option<PeriodAdmission>> {
     let queue = runtime_queue(data_root)?;
-    match queue.admission_for(Some(key), now_utc, capability) {
-        Admission::Admitted { window, .. } => Ok(Some(PeriodAdmission {
-            queue,
-            key: key.clone(),
-            window,
-        })),
-        Admission::Queued { reason, eta } => {
-            bail!("queued_outside_window reason={reason} eta={eta:?}")
-        }
-        Admission::Empty => bail!("weekend_period_queue_not_due"),
-    }
+    if queue.items.lock().expect("weekend queue mutex").iter()
+        .any(|item| &item.key == key && item.state == PeriodQueueState::Queued) {
+        Ok(None)
+    } else { bail!("weekend_period_queue_not_due") }
 }
 
 /// UC-3: 항목 하나를 큐 잠금 안에서 바꾼다. `update` 가 참을 돌려주면 저장한다.
@@ -938,54 +777,6 @@ fn persist(path: &Path, items: &[PeriodQueueItem]) -> Result<()> {
     crate::backfill_util::write_atomic(path, &raw)
 }
 
-fn window_for_local_date(date: chrono::NaiveDate) -> Option<ExecutionWindow> {
-    if !matches!(date.weekday(), Weekday::Fri | Weekday::Sat) {
-        return None;
-    }
-    let start = New_York
-        .with_ymd_and_hms(date.year(), date.month(), date.day(), 20, 10, 0)
-        .single()?
-        .with_timezone(&Utc)
-        .timestamp();
-    Some(ExecutionWindow {
-        start_utc: start,
-        end_utc: start + WINDOW_SECONDS,
-    })
-}
-
-fn containing_window(now_utc: i64) -> Option<ExecutionWindow> {
-    let now = Utc.timestamp_opt(now_utc, 0).single()?;
-    let local_date = now.with_timezone(&New_York).date_naive();
-    for offset in [-1_i64, 0] {
-        let date = local_date.checked_add_signed(Duration::days(offset))?;
-        if let Some(window) = window_for_local_date(date) {
-            if now_utc >= window.start_utc && now_utc < window.end_utc {
-                return Some(window);
-            }
-        }
-    }
-    None
-}
-
-fn next_window(now_utc: i64) -> Option<ExecutionWindow> {
-    let now = Utc.timestamp_opt(now_utc, 0).single()?;
-    let local_date = now.with_timezone(&New_York).date_naive();
-    (0..=8)
-        .filter_map(|offset| window_for_local_date(local_date + Duration::days(offset)))
-        .find(|window| window.end_utc > now_utc)
-}
-
-/// Manual W/M/Y repair is registration for a future automatic window, never
-/// admission to a window that has already started.
-pub(crate) fn next_window_start_after(now_utc: i64) -> Option<i64> {
-    let now = Utc.timestamp_opt(now_utc, 0).single()?;
-    let local_date = now.with_timezone(&New_York).date_naive();
-    (0..=8)
-        .filter_map(|offset| window_for_local_date(local_date + Duration::days(offset)))
-        .find(|window| window.start_utc > now_utc)
-        .map(|window| window.start_utc)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,23 +828,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn n14_d_manual_retry_chooses_a_strictly_future_weekend_start() {
-        let friday = window_for_local_date(NaiveDate::from_ymd_opt(2026, 9, 4).unwrap()).unwrap();
-        assert_eq!(
-            next_window_start_after(friday.start_utc),
-            window_for_local_date(NaiveDate::from_ymd_opt(2026, 9, 5).unwrap())
-                .map(|window| window.start_utc)
-        );
-        let saturday_end = window_for_local_date(NaiveDate::from_ymd_opt(2026, 9, 5).unwrap())
-            .unwrap()
-            .end_utc;
-        assert_eq!(
-            next_window_start_after(saturday_end),
-            window_for_local_date(NaiveDate::from_ymd_opt(2026, 9, 11).unwrap())
-                .map(|window| window.start_utc)
-        );
-    }
 
     #[test]
     fn n14_d_product_queue_dedupes_replans_retries_and_recovers() {
@@ -1101,61 +875,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn n14_d_product_queue_requires_transport_capability_and_exact_window() {
-        let root = root("admission");
-        let queue = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();
-        let friday = New_York
-            .with_ymd_and_hms(2026, 3, 6, 20, 10, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc)
-            .timestamp();
-        queue.enqueue(item("AAPL", "M", friday - 1)).unwrap();
-        assert!(matches!(
-            queue.admission(friday, WeekendTransportCapability::default()),
-            Admission::Queued {
-                reason: "blocked_transport_window_capability_unavailable",
-                ..
-            }
-        ));
-        let admitted = queue.admission(
-            friday,
-            WeekendTransportCapability {
-                signed_start_end_window: true,
-            },
-        );
-        let Admission::Admitted { window, .. } = admitted else {
-            panic!("expected admission")
-        };
-        assert_eq!(window.end_utc - window.start_utc, WINDOW_SECONDS);
-        assert!(matches!(
-            queue.admission(
-                friday + WINDOW_SECONDS,
-                WeekendTransportCapability {
-                    signed_start_end_window: true,
-                }
-            ),
-            Admission::Queued {
-                reason: "outside_weekend_window",
-                ..
-            }
-        ));
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
-    #[test]
-    fn n14_d_window_boundaries_and_dst_fixtures_are_exact() {
-        for (year, month, day) in [(2026, 3, 6), (2026, 3, 7), (2026, 10, 30), (2026, 10, 31)] {
-            let date = chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
-            let window = window_for_local_date(date).unwrap();
-            assert_eq!(window.end_utc - window.start_utc, 18_000);
-            assert!(containing_window(window.start_utc - 1).is_none());
-            assert_eq!(containing_window(window.start_utc), Some(window));
-            assert!(containing_window(window.end_utc - 1).is_some());
-            assert!(containing_window(window.end_utc).is_none());
-        }
-    }
 
     #[test]
     fn n14_d_daily_and_minute_bypass_without_queue_or_capability() {
@@ -1187,89 +907,37 @@ mod tests {
     }
 
     #[test]
-    fn n14_d_runtime_dates_and_provider_switch_keep_one_logical_manifest() {
+    fn legacy_queue_keeps_manifest_and_actual_retry_journal() {
         let root = root("logical-resume");
-        let friday = New_York
-            .with_ymd_and_hms(2026, 9, 4, 20, 10, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc)
-            .timestamp();
-        let capability = WeekendTransportCapability {
-            signed_start_end_window: true,
-        };
-        let first = admit_confirmed_period_at(
-            root.to_str().unwrap(),
-            "us-index",
-            "NAS",
-            "AAPL",
-            "W",
-            "2026-W36",
-            "20260904",
-            Some(1),
-            "calendar:20260904",
-            "ls:g3204",
-            "ls-cursor",
-            "run-friday",
-            capability,
-            friday,
-        )
-        .unwrap()
-        .unwrap();
-        first.retry(friday, "provider_fetch_failed").unwrap();
-
-        let second = admit_confirmed_period_at(
-            root.to_str().unwrap(),
-            "us-index",
-            "NAS",
-            "AAPL",
-            "W",
-            "2026-W36",
-            "20260905",
-            Some(2),
-            "calendar:20260905",
-            "kis:HHDFS76240000",
-            "kis-cursor",
-            "run-saturday",
-            capability,
-            friday + 1,
-        )
-        .unwrap()
-        .unwrap();
-        let snapshot = second.queue.snapshot();
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].state, PeriodQueueState::Queued);
-        assert_eq!(snapshot[0].due_at, friday);
-        assert_eq!(snapshot[0].exact_target, "20260905");
-        assert_eq!(snapshot[0].eligibility_snapshot, "kis:HHDFS76240000");
-        assert_eq!(snapshot[0].retry_count, 1);
+        let queue = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();
+        let first = item("AAPL","W",100);
+        queue.enqueue(first.clone()).unwrap();
+        queue.retry(&first.key,150).unwrap();
+        let mut next = first;
+        next.exact_target = "20260905".into();
+        next.eligibility_snapshot = "kis:HHDFS76240000".into();
+        next.source_cursor = "kis-cursor".into();
+        queue.enqueue(next).unwrap();
+        let rows = queue.snapshot();
+        assert_eq!(rows.len(),1);
+        assert_eq!((rows[0].due_at,rows[0].next_attempt_at,rows[0].retry_count),(100,150,1));
+        assert_eq!(rows[0].exact_target,"20260905");
+        assert_eq!(rows[0].eligibility_snapshot,"kis:HHDFS76240000");
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn n14_d_requested_key_cannot_bypass_global_due_symbol_order() {
-        let root = root("global-head");
+    fn legacy_queue_does_not_authorize_new_period_requests() {
+        let root = root("legacy-not-permission");
         let queue = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();
-        let mut later = item("MSFT", "W", 100);
-        later.state = PeriodQueueState::Queued;
-        let later_key = later.key.clone();
-        let mut first = item("AAPL", "W", 100);
-        first.state = PeriodQueueState::Queued;
-        queue.enqueue(later).unwrap();
+        let first = item("AAPL","W",i64::MAX);
+        let second = item("MSFT","M",i64::MAX);
         queue.enqueue(first).unwrap();
-        assert!(matches!(
-            queue.admission_for(
-                Some(&later_key),
-                100,
-                WeekendTransportCapability {
-                    signed_start_end_window: true,
-                }
-            ),
-            Admission::Queued {
-                reason: "waiting_for_earlier_due_item",
-                ..
-            }
-        ));
+        queue.enqueue(second.clone()).unwrap();
+        let before = queue.snapshot();
+        assert!(admit_existing_at(root.to_str().unwrap(),&second.key,
+            WeekendTransportCapability::default(),1).unwrap().is_none());
+        assert_eq!(queue.snapshot(),before);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1282,84 +950,17 @@ mod tests {
     }
 
     #[test]
-    fn n14_d_confirmed_route_matrix_admits_inside_and_rejects_before_send_outside() {
-        let inside = New_York
-            .with_ymd_and_hms(2026, 9, 4, 20, 10, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc)
-            .timestamp();
-        let capability = WeekendTransportCapability {
-            signed_start_end_window: true,
-        };
-        for route in [
-            "domestic-updater",
-            "domestic-backfill",
-            "domestic-rebase",
-            "domestic-kis-fallback",
-            "overseas-index-requery",
-        ] {
-            let inside_root = root(&format!("route-inside-{route}"));
-            let admission = admit_confirmed_period_at(
-                inside_root.to_str().unwrap(),
-                if route == "overseas-index-requery" {
-                    "us-index"
-                } else {
-                    "kr"
-                },
-                "regular",
-                route,
-                "W",
-                "2026-W36",
-                "20260904",
-                Some(1),
-                "calendar",
-                route,
-                "",
-                "test",
-                capability,
-                inside,
-            )
-            .unwrap()
-            .expect("W route must carry an execution window");
-            assert!(admission.contains(inside));
-            std::fs::remove_dir_all(inside_root).unwrap();
-
-            let outside_root = root(&format!("route-outside-{route}"));
-            let mut sends = 0;
-            let result = admit_confirmed_period_at(
-                outside_root.to_str().unwrap(),
-                if route == "overseas-index-requery" {
-                    "us-index"
-                } else {
-                    "kr"
-                },
-                "regular",
-                route,
-                "W",
-                "2026-W36",
-                "20260904",
-                Some(1),
-                "calendar",
-                route,
-                "",
-                "test",
-                capability,
-                inside - 1,
-            );
-            if result.is_ok() {
-                sends += 1;
-            }
-            assert_eq!(sends, 0, "{route} must not reach transport outside window");
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("queued_outside_window"),
-                "{route} must return the queue boundary error"
-            );
-            std::fs::remove_dir_all(outside_root).unwrap();
+    fn weekday_period_requests_need_no_window_or_capability_or_queue() {
+        let root = root("weekday-unrestricted");
+        for period in ["W","M","Y"] {
+            assert!(admit_confirmed_period_at(root.to_str().unwrap(),"kr","unified","005930",period,
+                "requested","20260930",None,"","","","",WeekendTransportCapability::default(),1)
+                .unwrap().is_none());
+            assert!(admit_query_period_at("us-index","regular","SPX",period,"requested",
+                WeekendTransportCapability::default(),1).unwrap().is_none());
         }
+        assert!(!root.join("candle-store/_weekend-period-queue.json").exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1415,16 +1016,8 @@ mod tests {
         assert_eq!(reopened.next_attempt_at, friday);
         assert!(!reopened.isolated);
         assert!(reopened.isolated_at.is_none());
-        let Admission::Admitted { window, .. } = queue.admission_for(
-            Some(&carry.key),
-            friday,
-            WeekendTransportCapability {
-                signed_start_end_window: true,
-            },
-        ) else {
-            panic!("requeued item must be admitted")
-        };
-        assert_eq!(window.start_utc, friday);
+        assert!(admit_existing_at(root.to_str().unwrap(),&carry.key,
+            WeekendTransportCapability::default(),friday).unwrap().is_none());
         queue.complete_at(&carry.key, friday + 1).unwrap();
         assert_eq!(
             queue.snapshot().pop().unwrap().state,
@@ -1434,97 +1027,27 @@ mod tests {
     }
 
     #[test]
-    fn n14_d_cal0i_query_admission_exempts_only_equity_axes() {
-        let inside = window_for_local_date(NaiveDate::from_ymd_opt(2026, 9, 4).unwrap())
-            .unwrap()
-            .start_utc;
-        let capability = WeekendTransportCapability {
-            signed_start_end_window: true,
-        };
-        for venue in ["K", "N"] {
-            for at in [inside - 1, inside] {
-                assert!(admit_query_period_at(
-                    "kr", venue, "012170", "W", "2026-W36", capability, at
-                )
-                .unwrap()
-                .is_none());
-            }
+    fn query_admission_does_not_distinguish_equity_window_exceptions() {
+        for (market,venue) in [("kr","krx"),("kr","nxt"),("kr","unified"),("us","regular"),("us-index","regular")] {
+            assert!(admit_query_period_at(market,venue,"symbol","W","bucket",
+                WeekendTransportCapability::default(),1).unwrap().is_none());
         }
-        let unified =
-            admit_query_period_at("kr", "U", "012170", "W", "2026-W36", capability, inside)
-                .unwrap()
-                .unwrap();
-        assert_eq!(unified.venue(), "U");
-        assert!(admit_query_period_at(
-            "kr",
-            "U",
-            "012170",
-            "W",
-            "2026-W36",
-            capability,
-            inside - 1
-        )
-        .is_err());
-        assert!(admit_query_period_at(
-            "us",
-            "regular",
-            "AAPL",
-            "W",
-            "2026-W36",
-            capability,
-            inside - 1
-        )
-        .unwrap()
-        .is_none());
     }
 
     #[test]
-    fn n14_d_cal0h_legacy_domestic_entries_never_block_us_fifo_after_restart() {
-        let root = root("cal0h-legacy");
-        let inside = window_for_local_date(NaiveDate::from_ymd_opt(2026, 9, 4).unwrap())
-            .unwrap()
-            .start_utc;
-        let capability = WeekendTransportCapability {
-            signed_start_end_window: true,
-        };
+    fn legacy_records_keep_order_without_blocking_other_keys() {
+        let root = root("legacy-order");
         let queue = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();
-        for venue in ["krx", "nxt", "K", "N"] {
-            let mut legacy = item("not-in-roster", "W", inside - 100);
-            legacy.key.market = "kr".into();
-            legacy.key.venue = venue.into();
-            queue.enqueue(legacy).unwrap();
-        }
-        let first = item("AAPL", "W", inside - 10);
-        let second = item("MSFT", "M", inside - 5);
+        let first = item("AAPL","W",100);
+        let second = item("MSFT","M",101);
         queue.enqueue(first.clone()).unwrap();
         queue.enqueue(second.clone()).unwrap();
-        let before = queue.snapshot();
-        drop(queue);
-        let queue = WeekendPeriodQueue::open(root.to_str().unwrap()).unwrap();
-        assert!(matches!(
-            queue.admission(inside - 1, capability),
-            Admission::Queued {
-                reason: "outside_weekend_window",
-                ..
-            }
-        ));
-        assert!(matches!(
-            queue.admission_for(Some(&second.key), inside, capability),
-            Admission::Queued {
-                reason: "waiting_for_earlier_due_item",
-                ..
-            }
-        ));
-        let Admission::Admitted { item, .. } = queue.admission(inside, capability) else {
-            panic!("US head")
-        };
-        assert_eq!(item.key, first.key);
-        assert_eq!(queue.snapshot(), before); // no rewritten manifest or fabricated completion
-        queue.complete_at(&first.key, inside).unwrap();
-        let Admission::Admitted { item, .. } = queue.admission(inside, capability) else {
-            panic!("second US")
-        };
-        assert_eq!(item.key, second.key);
+        assert!(admit_existing_at(root.to_str().unwrap(),&second.key,
+            WeekendTransportCapability::default(),1).unwrap().is_none());
+        assert_eq!(queue.snapshot()[0].key,first.key);
+        queue.complete_at(&first.key,102).unwrap();
+        assert_eq!(queue.snapshot()[0].state,PeriodQueueState::Completed);
+        assert_eq!(queue.snapshot()[1].state,PeriodQueueState::Queued);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -585,7 +585,11 @@ func TestMK1IdleHealthAndCircuitSurviveAllLedgerRotations(t *testing.T) {
 func TestMK1QuarantineAfterTokenPreparationReselectsBeforePhysicalSend(t *testing.T) {
 	extraKey(t)
 	var business atomic.Int64
-	e, _ := testEgress(t, func(w http.ResponseWriter, r *http.Request) {
+	var e *Egress
+	e, _ = testEgress(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth2/token" {
+			e.coordinator.quarantine(keyFingerprint(e.appKey))
+		}
 		if mockToken(w, r) {
 			return
 		}
@@ -595,14 +599,6 @@ func TestMK1QuarantineAfterTokenPreparationReselectsBeforePhysicalSend(t *testin
 		}
 		_, _ = w.Write([]byte(`{"rsp_cd":"00000"}`))
 	})
-	checks := 0
-	e.now = func() time.Time {
-		checks++
-		if checks == 2 {
-			e.coordinator.quarantine(keyFingerprint(e.appKey))
-		}
-		return time.Now()
-	}
 	req := chartRequest("quarantine-race")
 	req.MaxPhysicalAttempts = 1
 	out, err := e.Execute(context.Background(), req)

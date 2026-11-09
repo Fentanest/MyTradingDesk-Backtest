@@ -1908,7 +1908,7 @@ fn uc3_weekend_state_merge_respects_floor_and_revision() {
 /// 창 밖 관측은 활성 항목 하나로 큐에 들어가고(공급자 호출 없음), 서명된 창 안에서만
 /// `execution_window` 를 실어 재수집·재조회 검증 뒤 완료된다. 창 없는 W 전송은 거부된다.
 #[tokio::test]
-async fn uc3_wmy_difference_is_queued_and_recollected_in_signed_weekend_window() {
+async fn uc3_wmy_difference_is_recollected_on_weekday_without_window() {
     let symbol = "UCW7A";
     let (root, state, mock, provider) = weekly_fixture("w7-basic", symbol).await;
     let report = observe_now(
@@ -1927,7 +1927,7 @@ async fn uc3_wmy_difference_is_queued_and_recollected_in_signed_weekend_window()
     assert_eq!(report.submit, Some(Submit::Submitted), "{report:#?}");
     assert_eq!(
         report.weekend.as_ref().unwrap()["state"],
-        "queued_weekend_window"
+        "queued"
     );
     let (item, st) = witem(&root, symbol);
     assert_eq!(item.state, QS::Queued);
@@ -1941,30 +1941,13 @@ async fn uc3_wmy_difference_is_queued_and_recollected_in_signed_weekend_window()
     let lines = journal(&root);
     assert_eq!(
         lines[0]["recollection"]["weekend"]["state"],
-        "queued_weekend_window"
+        "queued"
     );
-    // 창 밖 박자는 기다린다.
-    assert_eq!(
-        weekend_tick(&state, &wkey(symbol), wed() + 60).await,
-        WeekendTick::Wait(fri_window())
-    );
-    // 창 없는 W 전송은 거부(egress 가드 우회 없음).
-    let no_window = recollect(
-        &state,
-        &RecollectSpec {
-            symbol: symbol.into(),
-            exchcd: "82".into(),
-            period: "W".into(),
-            from: st.from.clone(),
-            to: st.to.clone(),
-            obligations: st.obligations.clone(),
-            store_only: vec![],
-            execution_window: None,
-        },
-        wed(),
-    )
-    .await;
-    assert_eq!(no_window.error.as_deref(), Some("weekend_window_required"));
+    crate::candle_store::collection_gate::control(&root,"drain").unwrap();
+    assert!(matches!(weekend_tick(&state,&wkey(symbol),wed()+30).await,WeekendTick::Wait(_)));
+    assert!(mock.seen.lock().unwrap().is_empty());
+    assert_eq!(witem(&root,symbol).0.attempts,0);
+    crate::candle_store::collection_gate::control(&root,"resume").unwrap();
     set_provider(
         &provider,
         &[
@@ -1974,17 +1957,13 @@ async fn uc3_wmy_difference_is_queued_and_recollected_in_signed_weekend_window()
         ],
     );
     assert_eq!(
-        weekend_tick(&state, &wkey(symbol), fri()).await,
+        weekend_tick(&state, &wkey(symbol), wed()+60).await,
         WeekendTick::Done
     );
     let seen = mock.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0]["lane"], "background-repair/backfill");
-    assert_eq!(seen[0]["execution_window"]["start_utc"], fri_window());
-    assert_eq!(
-        seen[0]["execution_window"]["end_utc"],
-        fri_window() + 18_000
-    );
+    assert!(seen[0]["execution_window"].is_null());
     assert_eq!(state_of(&root, symbol), QS::Completed);
     let rows = read_store_window(&root, "W", symbol, "20260904", "20260918").unwrap();
     assert_eq!(
@@ -1996,7 +1975,7 @@ async fn uc3_wmy_difference_is_queued_and_recollected_in_signed_weekend_window()
     );
     let run = recollections(&root).pop().unwrap();
     assert_eq!(run["report"]["outcome"], "succeeded");
-    assert_eq!(run["report"]["execution_window"][0], fri_window());
+    assert!(run["report"]["execution_window"].is_null());
     mock.server.abort();
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2248,12 +2227,9 @@ async fn uc3_wmy_restart_resumes_single_active_item() {
     )
     .await;
     for _ in 0..3 {
-        assert_eq!(resume_weekend_intents(&state), 1);
-        assert!(matches!(
-            weekend_tick(&state, &wkey(symbol), wed() + 120).await,
-            WeekendTick::Wait(_)
-        ));
+        assert_eq!(resume_weekend_intents(&state),1);
     }
+    assert!(mock.seen.lock().unwrap().is_empty());
     assert_eq!(
         crate::weekend_period_queue::queued_items_from_source(&root, "uc3_reconcile")
             .unwrap()
@@ -2280,24 +2256,11 @@ async fn uc3_wmy_restart_resumes_single_active_item() {
 }
 
 fn legacy_item(root: &str, symbol: &str, bucket: &str, snapshot: &str, now: i64) {
-    let _ = crate::weekend_period_queue::admit_confirmed_period_at(
-        root,
-        "us",
-        "uc3:82",
-        symbol,
-        "W",
-        bucket,
-        "20260922",
-        None,
-        "America/New_York:20260911:20260922",
-        snapshot,
-        "uc3_reconcile",
-        "82",
-        crate::weekend_period_queue::WeekendTransportCapability {
-            signed_start_end_window: true,
-        },
-        now,
-    );
+    let state=WeekendState {schema:WEEKEND_SCHEMA,exchcd:"82".into(),from:"20260911".into(),
+        to:"20260922".into(),floor:"20260601".into(),obligations:vec![],store_only:vec![],revision:0,comparison_id:"legacy".into()};
+    let mut item=weekend_template(&legacy_key(symbol,bucket),&state,now);
+    item.eligibility_snapshot=snapshot.into();
+    crate::weekend_period_queue::WeekendPeriodQueue::open(root).unwrap().enqueue(item).unwrap();
 }
 
 fn legacy_key(symbol: &str, bucket: &str) -> crate::weekend_period_queue::PeriodQueueKey {

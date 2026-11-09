@@ -449,13 +449,8 @@ impl LsAuth {
     pub(crate) async fn weekend_transport_capability(
         &self,
     ) -> crate::weekend_period_queue::WeekendTransportCapability {
-        let signed_start_end_window = match self.ingestion.as_ref() {
-            Some(client) => client.supports_signed_execution_window().await,
-            None => false,
-        };
-        crate::weekend_period_queue::WeekendTransportCapability {
-            signed_start_end_window,
-        }
+        // Retained compatibility API: period work no longer negotiates windows.
+        crate::weekend_period_queue::WeekendTransportCapability::default()
     }
 
     async fn send_coordinated(

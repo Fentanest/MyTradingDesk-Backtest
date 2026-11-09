@@ -127,8 +127,7 @@ mod us_ticker_identity;
 mod us_chart_observation;
 mod us_chart_reconcile;
 mod util;
-// N14-D runtime admission remains fail-closed until the LS/KIS transport
-// advertises the signed start/end-window capability.
+// Legacy period work history; transport permission uses normal broker budgets.
 mod weekend_period_queue;
 
 #[cfg(test)]

@@ -427,13 +427,6 @@ pub(crate) fn finished(
     r.completed_at = Some(time(now));
     r.next_retry_at = if status == RefetchState::Completed {
         target.next_check_at.clone()
-    } else if reason == Some(RecheckReason::WindowClosed)
-        && job.item.observation.market == "us"
-        && matches!(job.item.observation.period.as_str(), "W" | "M" | "Y")
-    {
-        crate::weekend_period_queue::next_window_start_after(now.timestamp())
-            .and_then(|ts| DateTime::from_timestamp(ts, 0))
-            .map(time)
     } else if job.reservations.is_empty() {
         Some(time(now + Duration::minutes(1)))
     } else {

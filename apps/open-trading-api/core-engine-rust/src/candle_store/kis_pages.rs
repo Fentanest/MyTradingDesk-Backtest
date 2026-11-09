@@ -455,7 +455,6 @@ pub(super) async fn request_page(
         .query(&query)
         .timeout(std::time::Duration::from_secs(30));
     if let Some(a) = admission {
-        anyhow::ensure!(a.contains(Utc::now().timestamp()), "queued_outside_window");
         request = request
             .header("X-MTD-Execution-Window-Start", a.window.start_utc)
             .header("X-MTD-Execution-Window-End", a.window.end_utc);

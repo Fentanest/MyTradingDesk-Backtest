@@ -54,67 +54,9 @@ const domesticEquityChartTR = "FHKST03010100"
 const domesticMinuteChartPath = "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice"
 const domesticMinuteChartTR = "FHKST03010230"
 
-const executionWindowStartHeader = "X-MTD-Execution-Window-Start"
-const executionWindowEndHeader = "X-MTD-Execution-Window-End"
-
-type ingestionExecutionWindow struct {
-	startUTC int64
-	endUTC   int64
-}
-
-type queuedOutsideWindowError struct{}
-
-func (*queuedOutsideWindowError) Error() string { return "queued_outside_window" }
-
-func parseIngestionExecutionWindow(period, startRaw, endRaw string) (*ingestionExecutionWindow, error) {
-	if period != "W" && period != "M" && period != "Y" {
-		return nil, nil
-	}
-	start, startErr := strconv.ParseInt(strings.TrimSpace(startRaw), 10, 64)
-	end, endErr := strconv.ParseInt(strings.TrimSpace(endRaw), 10, 64)
-	if startErr != nil || endErr != nil {
-		return nil, fmt.Errorf("execution_window_required")
-	}
-	if end-start != int64((5*time.Hour)/time.Second) {
-		return nil, fmt.Errorf("execution_window_invalid")
-	}
-	location, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		return nil, fmt.Errorf("execution_window_timezone_unavailable")
-	}
-	local := time.Unix(start, 0).UTC().In(location)
-	if (local.Weekday() != time.Friday && local.Weekday() != time.Saturday) ||
-		local.Hour() != 20 || local.Minute() != 10 || local.Second() != 0 {
-		return nil, fmt.Errorf("execution_window_invalid")
-	}
-	return &ingestionExecutionWindow{startUTC: start, endUTC: end}, nil
-}
-
-func (window *ingestionExecutionWindow) beforeSend() error {
-	return window.allowsAt(time.Now())
-}
-
-func (window *ingestionExecutionWindow) allowsAt(at time.Time) error {
-	if window == nil {
-		return nil
-	}
-	now := at.UTC().Unix()
-	if now < window.startUTC || now >= window.endUTC {
-		return &queuedOutsideWindowError{}
-	}
-	return nil
-}
-
-func ingestionWindowHook(c *fiber.Ctx, period string) (func() error, error) {
-	window, err := parseIngestionExecutionWindow(
-		period,
-		c.Get(executionWindowStartHeader),
-		c.Get(executionWindowEndHeader),
-	)
-	if err != nil || window == nil {
-		return nil, err
-	}
-	return window.beforeSend, nil
+// Legacy execution-window headers are accepted, but do not authorize a send.
+func ingestionWindowHook(_ *fiber.Ctx, _ string) (func() error, error) {
+	return nil, nil
 }
 
 type overseasIndexEvidenceTuple struct {
@@ -377,9 +319,6 @@ func privateDomesticEquityCandles(d *Deps) fiber.Handler {
 			path, tr, query, nil, nil, 1, beforeSend,
 		)
 		if err != nil {
-			if _, ok := err.(*queuedOutsideWindowError); ok {
-				return errJSON(c, fiber.StatusServiceUnavailable, "queued_outside_window")
-			}
 			if retryAfter := headers.Get("Retry-After"); retryAfter != "" {
 				c.Set("Retry-After", retryAfter)
 			}
