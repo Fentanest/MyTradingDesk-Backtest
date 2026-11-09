@@ -55,14 +55,16 @@ x-healthcheck-core: &healthcheck-core
 # 소스 빌드 이미지 이름의 유일한 정본. 서비스는 anchor로만 참조하고,
 # scripts/source-build-images.tsv는 이 맵의 key만 공유한다. 다른 namespace/tag가
 # 필요한 일회성 작업은 배포 스크립트의 명시적 CLI 인자로만 override한다.
+# 태그는 .env의 IMAGE_TAG(기본 latest)로만 고른다. 셸 환경변수 IMAGE_TAG는 배포
+# 스크립트가 거부한다(.env 값은 compose가 읽는다).
 x-source-images:
-  backtester-ui: &source-image-backtester-ui fentanest/mytradingdesk-backtest-backtester-ui:latest
-  lean-backtester: &source-image-lean-backtester fentanest/mytradingdesk-backtest-lean-backtester:latest
-  ls-coordinator: &source-image-ls-coordinator fentanest/mytradingdesk-backtest-ls-coordinator:latest
-  api-gateway: &source-image-api-gateway fentanest/mytradingdesk-backtest-api-gateway:latest
-  core-engine: &source-image-core-engine fentanest/mytradingdesk-backtest-core-engine:latest
-  nxt-archiver: &source-image-nxt-archiver fentanest/mytradingdesk-backtest-nxt-archiver:latest
-  web-gateway: &source-image-web-gateway fentanest/mytradingdesk-backtest-web-gateway:latest
+  backtester-ui: &source-image-backtester-ui fentanest/mytradingdesk-backtest-backtester-ui:${IMAGE_TAG:-latest}
+  lean-backtester: &source-image-lean-backtester fentanest/mytradingdesk-backtest-lean-backtester:${IMAGE_TAG:-latest}
+  ls-coordinator: &source-image-ls-coordinator fentanest/mytradingdesk-backtest-ls-coordinator:${IMAGE_TAG:-latest}
+  api-gateway: &source-image-api-gateway fentanest/mytradingdesk-backtest-api-gateway:${IMAGE_TAG:-latest}
+  core-engine: &source-image-core-engine fentanest/mytradingdesk-backtest-core-engine:${IMAGE_TAG:-latest}
+  nxt-archiver: &source-image-nxt-archiver fentanest/mytradingdesk-backtest-nxt-archiver:${IMAGE_TAG:-latest}
+  web-gateway: &source-image-web-gateway fentanest/mytradingdesk-backtest-web-gateway:${IMAGE_TAG:-latest}
 
 services:
   backtester-ui:

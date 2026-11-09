@@ -5,11 +5,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 declare -a LIST_ARGS=(--list-images)
+WITH_LATEST=0
+USAGE="사용법: $0 [--namespace NAME] [--tag TAG|--dev] [--with-latest]"
 
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --namespace|--tag)
-      [[ "$#" -ge 2 ]] || { echo "사용법: $0 [--namespace NAME] [--tag TAG|--dev]" >&2; exit 2; }
+      [[ "$#" -ge 2 ]] || { echo "${USAGE}" >&2; exit 2; }
       LIST_ARGS+=("$1" "$2")
       shift 2
       ;;
@@ -17,8 +19,12 @@ while [[ "$#" -gt 0 ]]; do
       LIST_ARGS+=(--dev)
       shift
       ;;
+    --with-latest)
+      WITH_LATEST=1
+      shift
+      ;;
     *)
-      echo "사용법: $0 [--namespace NAME] [--tag TAG|--dev]" >&2
+      echo "${USAGE}" >&2
       exit 2
       ;;
   esac
@@ -40,6 +46,14 @@ for image in "${images[@]}"; do
   fi
   echo "==> ${image}"
   docker push "${image}"
+  # 버전 태그 게시 때 같은 이미지를 latest로도 올린다(revision 대조는 위에서 끝남).
+  if [[ "${WITH_LATEST}" == "1" ]]; then
+    latest="${image%:*}:latest"
+    if [[ "${latest}" != "${image}" ]]; then
+      docker tag "${image}" "${latest}"
+      docker push "${latest}"
+    fi
+  fi
 done
 
 echo "이미지 푸시 완료: revision=${EXPECTED_REVISION} images=${#images[@]}"

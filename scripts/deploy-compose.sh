@@ -15,10 +15,11 @@ MODE_WAS_SET=0
 IMAGE_NAMESPACE_OVERRIDE=""
 IMAGE_TAG_OVERRIDE=""
 NO_CACHE_REQUESTED=0
+MULTI_ARCH=0
 OVERRIDE_FILE=""
 
 usage() {
-  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache]" >&2
+  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache] [--multi-arch]" >&2
 }
 
 set_mode() {
@@ -54,6 +55,7 @@ while [[ "$#" -gt 0 ]]; do
       shift
       ;;
     --no-cache) NO_CACHE_REQUESTED=1; shift ;;
+    --multi-arch) MULTI_ARCH=1; shift ;;
     *) usage; exit 2 ;;
   esac
 done
@@ -70,6 +72,11 @@ if [[ -n "${IMAGE_TAG_OVERRIDE}" && ! "${IMAGE_TAG_OVERRIDE}" =~ ^[A-Za-z0-9_][A
 fi
 if [[ "${NO_CACHE_REQUESTED}" == "1" && "${MODE}" != "build" && "${MODE}" != "deploy" ]]; then
   echo "--no-cache는 build/deploy 모드에서만 쓸 수 있습니다" >&2
+  exit 2
+fi
+
+if [[ "${MULTI_ARCH}" == "1" && "${MODE}" != "build" ]]; then
+  echo "--multi-arch는 --build-only 모드에서만 쓸 수 있습니다" >&2
   exit 2
 fi
 
@@ -214,6 +221,27 @@ for service in "${SOURCE_SERVICES[@]}"; do
   fi
 done
 
+# push 직전 빌드 입력 보호: HEAD 불변, 작업 트리 clean, Compose 해석 결과 불변.
+require_clean_build_inputs() {
+  local head status current_json
+  # 이 함수는 `|| exit 2` 문맥에서 호출돼 set -e 가 꺼지므로 검사 명령마다 종료 코드를 직접 확인한다.
+  head="$(git rev-parse --verify HEAD)" || { echo "HEAD 확인 실패. 게시하지 않습니다" >&2; return 1; }
+  if [[ "${head}" != "${EXPECTED_REVISION}" ]]; then
+    echo "빌드 중 HEAD가 바뀌었습니다: ${head} != ${EXPECTED_REVISION}" >&2
+    return 1
+  fi
+  status="$(git status --porcelain)" || { echo "git status 실패. 게시하지 않습니다" >&2; return 1; }
+  if [[ -n "${status}" ]]; then
+    echo "빌드 입력(작업 트리)이 clean이 아닙니다. 게시하지 않습니다" >&2
+    return 1
+  fi
+  current_json="$(compose --profile '*' config --format json)" || { echo "Compose 해석 실패. 게시하지 않습니다" >&2; return 1; }
+  if [[ "${current_json}" != "${COMPOSE_JSON}" ]]; then
+    echo "빌드 중 Compose 계약이 바뀌었습니다. 게시하지 않습니다" >&2
+    return 1
+  fi
+}
+
 verify_images() {
   local image label
   for image in "${!UNIQUE_IMAGES[@]}"; do
@@ -272,6 +300,23 @@ case "${MODE}" in
     printf '%s\n' "${!UNIQUE_IMAGES[@]}" | sort
     ;;
   build)
+    if [[ "${MULTI_ARCH}" == "1" ]]; then
+      # 다중 아키텍처 이미지는 로컬 docker에 적재할 수 없다. 2단계로 한다:
+      # 1) push 없이 bake(빌더 캐시에만),
+      # 2) require_clean_build_inputs(HEAD·작업 트리·Compose 재확인) 통과 뒤 같은 입력으로 bake --push(캐시 적중). 검사 전에 공개 태그를 게시하지 않는다.
+      # CLI 태그/namespace override 는 임시 .json Compose 파일이 bake 에 병합되지 않으므로
+      # (buildx 는 .json 을 Compose 로 보지 않음) 서비스별 --set tags 로 직접 전달한다.
+      bake_args=(buildx bake -f docker-compose.yml --set '*.platform=linux/amd64,linux/arm64')
+      for service in "${BUILD_SERVICES[@]}"; do
+        bake_args+=(--set "${service}.tags=${RESOLVED_IMAGES[${service}]}")
+      done
+      [[ "${NO_CACHE_REQUESTED}" == "0" ]] || bake_args+=(--no-cache)
+      docker "${bake_args[@]}" "${BUILD_SERVICES[@]}"
+      require_clean_build_inputs || exit 2
+      docker "${bake_args[@]}" --push "${BUILD_SERVICES[@]}"
+      echo "다중 아키텍처 빌드·게시 완료: revision=${EXPECTED_REVISION} images=7"
+      exit 0
+    fi
     build_args=(build)
     [[ "${NO_CACHE_REQUESTED}" == "0" ]] || build_args+=(--no-cache)
     compose "${build_args[@]}" "${BUILD_SERVICES[@]}"
