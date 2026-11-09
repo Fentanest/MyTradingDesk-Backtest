@@ -1,0 +1,23 @@
+version: '1.0'
+metadata:
+  name: Period limit
+strategy:
+  id: period_limit
+  indicators:
+    - id: sma
+      alias: average
+      params:
+        period: 241
+  entry:
+    logic: AND
+    conditions:
+      - indicator: close
+        operator: greater_than
+        compare_to: average
+  exit:
+    logic: AND
+    conditions:
+      - indicator: average
+        operator: less_than
+        compare_to: 0
+        series_timeframe: 15m

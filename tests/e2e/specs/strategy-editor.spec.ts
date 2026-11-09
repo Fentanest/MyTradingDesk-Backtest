@@ -1,0 +1,97 @@
+import { test, expect } from '../support/n13-offline';
+import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import path from 'node:path';
+const base = process.env.WEB_GATEWAY_URL ?? 'http://127.0.0.1:18445';
+const shots = path.join(process.env.N13_ARTIFACT_DIR!, 'screenshots');
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+test.use({ launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }, colorScheme: 'light' });
+test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ page, context }, info) => {
+  mkdirSync(shots, { recursive: true });
+  const documents = new Map<string, string>(); let failSave = 0; let writes = 0;
+  await page.route('**/*', async route => {
+    const req = route.request(), u = new URL(req.url()), api = u.pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (!api.startsWith('/api/')) return route.fallback();
+    const reply = (json: unknown, status = 200) => route.fulfill({ json, status });
+    if (api === '/api/candles/provider-bad-rows/summary') return reply({ unhandled_gap_count: 0 });
+    if (api === '/api/strategies') return reply({ strategies: [...documents.keys()].map(id => ({ id, name: '시험 전략' })) });
+    if (api === '/api/files/templates') return reply({ success: true, data: [] });
+    if (api === '/api/files/validate') {
+      const body = req.postDataBuffer()!.toString();
+      const yaml = body.match(/filename="[^"]+"\r\nContent-Type:[^\r]+\r\n\r\n([\s\S]*?)\r\n--/)![1];
+      const ctx = body.match(/name="context"\r\n\r\n([^\r]*)/)![1];
+      return reply({ data: { source_hash: sha(yaml), context_hash: sha(ctx), document: { valid: true }, execution: null } });
+    }
+    if (/\/api\/strategies\/[^/]+\/yaml$/.test(api)) {
+      const id = api.split('/').at(-2)!;
+      if (req.method() === 'PUT') {
+        writes++;
+        if (failSave) return reply({ error: 'offline' }, failSave);
+        const body = req.postDataJSON(); const previous = documents.get(id);
+        if (previous && body.expected_sha256 !== sha(previous)) return reply({ error: 'conflict' }, 409);
+        documents.set(id, body.yaml_content);
+      }
+      const yaml = documents.get(id)!;
+      return reply({ success: true, data: { id, storage_id: id, name: '시험 전략', yaml, source_sha256: sha(yaml), readonly: false, template: false } });
+    }
+    return route.fallback();
+  });
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto(`${base}/backtest/strategies`);
+  await expect(page.getByRole('heading', { name: '전략 편집기', exact: true })).toBeVisible();
+  expect(writes).toBe(0);
+  await page.getByLabel('저장 이름 (영문·숫자·밑줄)').fill('ui_strategy');
+  await page.getByRole('button', { name: '진입 조건', exact: true }).click();
+  await page.getByRole('button', { name: '빈 조건 직접 추가', exact: true }).click();
+  await page.getByText('캔들 기준', { exact: true }).click();
+  await page.getByLabel('조건 봉 종류', { exact: true }).selectOption('15m');
+  await page.getByRole('button', { name: '청산 조건', exact: true }).click();
+  await page.getByRole('button', { name: '빈 조건 직접 추가', exact: true }).click();
+  await page.getByRole('button', { name: '매개변수·상태', exact: true }).click();
+  await page.getByRole('button', { name: '매개변수추가', exact: true }).click();
+  await page.getByLabel('참조 이름', { exact: true }).fill('threshold');
+  await page.getByLabel('기본값 1', { exact: true }).fill('25');
+  await page.getByRole('button', { name: '위험 관리', exact: true }).click();
+  await page.getByRole('checkbox', { name: '손절 비활성화됨', exact: true }).check();
+  await page.getByRole('button', { name: '노드·연결', exact: true }).click();
+  await page.getByRole('button', { name: '노드 편집으로 전환', exact: true }).click();
+  await page.getByRole('button', { name: '노드 추가', exact: true }).click();
+  await page.getByLabel('비교·논리·수학 조건식').fill('close > $threshold and close / open > 1.01');
+  await page.getByRole('button', { name: '연결 추가', exact: true }).click();
+  await page.getByLabel('분기', { exact: true }).last().selectOption('true');
+  await page.screenshot({ path: path.join(shots, `${info.project.name}-nodes.png`) });
+  await page.getByRole('button', { name: '저장', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '저장됨' })).toBeVisible();
+  const saved = documents.get('ui_strategy')!;
+  expect(saved).toContain('threshold'); expect(saved).toContain('15m'); expect(saved).toContain('stop_loss'); expect(saved).toContain('branch:');
+  await page.reload();
+  await page.getByRole('button', { name: '시험 전략', exact: true }).click();
+  await page.getByRole('button', { name: '저장하지 않고 이동', exact: true }).click();
+  await expect(page.getByLabel('저장 이름 (영문·숫자·밑줄)')).toHaveValue('ui_strategy');
+  await page.getByText('YAML 보기·붙여넣기·내보내기', { exact: true }).click();
+  await expect(page.getByLabel('전략 YAML', { exact: true })).toHaveValue(saved);
+  await page.getByRole('button', { name: 'YAML 복사', exact: true }).click();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(saved);
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: '파일 내보내기', exact: true }).click();
+  expect((await download).suggestedFilename()).toBe('ui_strategy.kis.yaml');
+  await page.getByLabel('전략 YAML', { exact: true }).fill('version: [');
+  await page.getByRole('button', { name: 'YAML 적용', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('전략 파일 형식');
+  await page.screenshot({ path: path.join(shots, `${info.project.name}-invalid.png`) });
+  await page.getByRole('button', { name: 'YAML 수정 취소', exact: true }).click();
+  await expect(page.getByLabel('전략 YAML', { exact: true })).toHaveValue(saved);
+  await page.getByRole('button', { name: '전략 정보', exact: true }).click();
+  await page.getByLabel('저장 이름 (영문·숫자·밑줄)').fill('ui_changed');
+  failSave = 503; await page.getByRole('button', { name: '저장', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('저장하지 못했습니다');
+  await page.screenshot({ path: path.join(shots, `${info.project.name}-save-failed.png`) });
+  failSave = 409; await page.getByRole('button', { name: '저장', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('다른 곳에서 바뀌었거나');
+  await page.screenshot({ path: path.join(shots, `${info.project.name}-conflict.png`) });
+  await expect(page.getByLabel('저장 이름 (영문·숫자·밑줄)')).toHaveValue('ui_changed');
+  failSave = 0; await page.getByRole('button', { name: '저장', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: '저장됨' })).toBeVisible();
+  await page.screenshot({ path: path.join(shots, `${info.project.name}-editor.png`) });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
