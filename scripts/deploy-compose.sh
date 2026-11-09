@@ -224,17 +224,18 @@ done
 # push 직전 빌드 입력 보호: HEAD 불변, 작업 트리 clean, Compose 해석 결과 불변.
 require_clean_build_inputs() {
   local head status current_json
-  head="$(git rev-parse --verify HEAD)"
+  # 이 함수는 `|| exit 2` 문맥에서 호출돼 set -e 가 꺼지므로 검사 명령마다 종료 코드를 직접 확인한다.
+  head="$(git rev-parse --verify HEAD)" || { echo "HEAD 확인 실패. 게시하지 않습니다" >&2; return 1; }
   if [[ "${head}" != "${EXPECTED_REVISION}" ]]; then
     echo "빌드 중 HEAD가 바뀌었습니다: ${head} != ${EXPECTED_REVISION}" >&2
     return 1
   fi
-  status="$(git status --porcelain)"
+  status="$(git status --porcelain)" || { echo "git status 실패. 게시하지 않습니다" >&2; return 1; }
   if [[ -n "${status}" ]]; then
     echo "빌드 입력(작업 트리)이 clean이 아닙니다. 게시하지 않습니다" >&2
     return 1
   fi
-  current_json="$(compose --profile '*' config --format json)"
+  current_json="$(compose --profile '*' config --format json)" || { echo "Compose 해석 실패. 게시하지 않습니다" >&2; return 1; }
   if [[ "${current_json}" != "${COMPOSE_JSON}" ]]; then
     echo "빌드 중 Compose 계약이 바뀌었습니다. 게시하지 않습니다" >&2
     return 1
