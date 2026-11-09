@@ -438,7 +438,10 @@ def prepare_lean_strategy(strategy_yaml: str, request: BacktestRunRequest):
         raw = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
         fields = request.model_dump(exclude_none=True)
         policy = resolve_policy(raw, fields)
-        validate_policy(policy, request.interval)
+        try:
+            validate_policy(policy, request.interval)
+        except ValueError as exc:
+            raise LeanBacktestError(str(exc)) from exc
         schema = StrategyFileLoader.load_schema_with_params(
             yaml.safe_dump(apply_request(raw, fields), allow_unicode=True), request.param_overrides)
         schema.risk = schema.risk or RiskSchema()
@@ -774,7 +777,7 @@ class LeanBacktestService:
 
     async def submit(self, request: BacktestRunRequest) -> str:
         strategy_yaml = await self._resolve_yaml(request)
-        prepare_lean_strategy(strategy_yaml, request)
+        await asyncio.to_thread(prepare_lean_strategy, strategy_yaml, request)
         instruments = {}
         if detect_market(request.symbols) == "krx":
             try:
@@ -879,7 +882,7 @@ class LeanBacktestService:
         end_date = date.fromisoformat(request.end_date)
         market = detect_market(request.symbols)
         strategy_yaml = await self._resolve_yaml(request)
-        schema, has_session = prepare_lean_strategy(strategy_yaml, request)
+        schema, has_session = await asyncio.to_thread(prepare_lean_strategy, strategy_yaml, request)
         risk_policy = schema.risk.policy
         await self.jobs.update(job_id, progress=15, append_log="전략 파일을 확인했습니다.")
         strategy_name = (
