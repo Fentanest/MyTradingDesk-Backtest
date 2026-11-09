@@ -562,6 +562,7 @@ export default function BacktestPage() {
   });
   const [endDate, setEndDate] = useState("");
   const endDateEdited = useRef(false);
+  const restoredEndDatePending = useRef(false);
   const [endDateHint, setEndDateHint] = useState("종목 선택 후 마지막 확정 봉 날짜를 확인합니다.");
   const [interval, setSelectedInterval] = useState("1d");
   const [market, setMarket] = useState<"kr" | "us">("kr");
@@ -660,6 +661,12 @@ export default function BacktestPage() {
   }, []);
 
   useEffect(() => {
+    // Result restoration also changes these dependencies. Keep its stored date
+    // on that pass, including older results with no recorded symbols.
+    if (restoredEndDatePending.current) {
+      restoredEndDatePending.current = false;
+      return;
+    }
     if (!selectedStocks.length) {
       endDateEdited.current = false;
       setEndDate("");
@@ -763,6 +770,7 @@ export default function BacktestPage() {
   const restoreResult = useCallback((saved: BacktestResult) => {
     const input = saved.input_settings;
     const a = saved.assumptions;
+    restoredEndDatePending.current = true;
     endDateEdited.current = true;
     setEndDateHint("저장 결과의 종료일입니다. 현재 선택 종목의 확정 여부를 뜻하지 않습니다.");
     setSelectedId(saved.strategy_id && saved.strategy_id !== "custom_yaml" ? saved.strategy_id : null);
