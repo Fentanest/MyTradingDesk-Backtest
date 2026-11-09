@@ -3,12 +3,12 @@ import path from 'node:path';
 
 const gateway = process.env.WEB_GATEWAY_URL ?? 'http://127.0.0.1:18484';
 const before = process.env.BT_KRUS4_PHASE === 'before';
-const shots = process.env.BT_KRUS4_SHOTS!;
 const json = (body: unknown) => ({ contentType: 'application/json', body: JSON.stringify(body) });
 const names: Record<string, string> = { '005930': '삼성전자', '000660': 'SK하이닉스', '035720': '카카오', '005380': '현대차', '051910': 'LG화학', '035420': 'NAVER', AAPL: '애플', MSFT: '마이크로소프트', NVDA: '엔비디아', AMZN: '아마존', GOOGL: '알파벳', TSLA: '테슬라' };
 
 test.use({ serviceWorkers: 'block', colorScheme: 'light', launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } });
 test('KRUS4 시장 전환·빠른 선택·거래소별 확정 종료일', async ({ page }, info) => {
+  const shots = process.env.BT_KRUS4_SHOTS ?? info.outputDir;
   const dates: URL[] = [];
   const statuses: string[] = [];
   await page.route('**/*', route => {

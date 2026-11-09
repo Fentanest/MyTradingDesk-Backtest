@@ -76,7 +76,8 @@ test("QA-B 백테스트: 저장된 자본·달러·미제공 지수·미국 검�
   await expect(page.locator(".ds-backtest-chart-tooltip")).toContainText("+0.50%");
   const market = page.locator("select").filter({ has: page.locator('option[value="us"]') });
   await market.selectOption("us");
-  await expect(page.getByText("시장·시간대 전용 엔진", { exact: true })).toBeVisible();
+  // 엔진 출처 문구는 화면에서 제거됐다 — 시장 전환 뒤에도 옛 문구가 없어야 한다.
+  await expect(page.getByText("시장·시간대 전용 엔진", { exact: true })).toHaveCount(0);
   const input = page.getByLabel("종목 검색", { exact: true });
   await input.fill("NONE");
   await expect(page.getByText("검색 결과가 없습니다. 종목명이나 코드를 확인해 주세요.")).toBeVisible();
@@ -152,7 +153,7 @@ test("QA-B F1 한국어 진행·오류·파일 검증 사유와 상표", async (
   await expect(page.getByText(progress, { exact: true })).toBeVisible();
   await page.screenshot({ path: info.outputPath("f1-korean-progress.png"), fullPage: true });
   failed = true;
-  await expect(page.getByText(message, { exact: true })).toBeVisible();
+  await expect(page.getByTestId("backtest-error-card").getByText(message, { exact: true })).toBeVisible();
   await page.getByLabel("전략 파일 선택").setInputFiles({ name: "invalid.yaml", mimeType: "text/yaml", buffer: Buffer.from("version: 1.2") });
   await expect(page.getByText("전략 YAML: risk.stop_loss 값을 확인하세요.", { exact: true })).toBeVisible();
   await page.screenshot({ path: info.outputPath("f1-korean-errors.png"), fullPage: true });

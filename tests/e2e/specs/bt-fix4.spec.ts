@@ -73,9 +73,11 @@ test('F4-3 명시 엔진이 run_id 접두보다 우선한다',async ({page}) => 
   await page.route(`**/api/backtest/${job}/status`,r=>r.fulfill(json({success:true,data:{state:'completed'}})));
   await page.route(`**/api/backtest/${job}/result`,r=>r.fulfill(json({success:true,data:{...result,engine:'rust',metrics:{...result.metrics,benchmark:{...result.metrics.benchmark,tracking_error:5.14}}}})));
   await page.goto(`${gateway}/backtest/backtest?run=${job}`);
-  await page.getByText('국내 단일 전략 엔진',{exact:true}).or(page.getByText('시장·복합 전략 엔진',{exact:true})).scrollIntoViewIfNeeded();
+  // 엔진 출처 문구는 화면에서 제거됐다 — 명시 엔진(rust)의 지표가 표시되고 옛 문구가 없어야 한다.
+  await page.getByText('추적 오차',{exact:true}).scrollIntoViewIfNeeded();
   await photo(page,'engine');
-  await expect(page.getByText('시장·복합 전략 엔진',{exact:true})).toBeVisible();
+  await expect(page.getByText('국내 단일 전략 엔진',{exact:true})).toHaveCount(0);
+  await expect(page.getByText('시장·복합 전략 엔진',{exact:true})).toHaveCount(0);
   await expect(page.getByText('추적 오차',{exact:true}).locator('..')).toContainText('5.14%');
 });
 
