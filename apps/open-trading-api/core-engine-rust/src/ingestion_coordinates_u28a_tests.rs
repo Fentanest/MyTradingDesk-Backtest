@@ -84,7 +84,6 @@ fn u28a_holiday_label_reconcile_replay_and_coverage() {
     let legacy = read_legacy().series.remove(0);
     assert_eq!(legacy.dates.len(), 1);
     assert_eq!(legacy.dates[0].trading_date, "20260907");
-    assert!(legacy.dates[0].expected);
     assert_eq!(legacy.dates[0].state, ledger::SeriesDateState::Complete);
     assert_eq!(legacy.dates[0].observed_rows_hash, expected_hash);
     ledger::reconcile_recent_series(
@@ -104,10 +103,6 @@ fn u28a_holiday_label_reconcile_replay_and_coverage() {
     assert_eq!(reconciled.eligibility.eligibility_start_date, "20260908");
     assert_eq!(reconciled.dates.len(), 1);
     assert_eq!(reconciled.dates[0].observed_rows_hash, expected_hash);
-    assert_eq!(
-        reconciled.dates[0].calendar_proof_id,
-        legacy.dates[0].calendar_proof_id
-    );
     assert_eq!(reconciled.dates[0].state, ledger::SeriesDateState::Complete);
     // A committed legacy image must map identically when replayed into v2.
     let permit = owner.try_legacy_write().unwrap();
@@ -166,22 +161,22 @@ fn u28a_holiday_label_reconcile_replay_and_coverage() {
             )
             .unwrap(),
     ));
-    let (_, coverage) = evidence(root_s, &member, Some(&view), Some(&calendar), &mut 0);
+    let (_, coverage) = evidence(root_s, &member, Some(&view), &mut 0);
     assert_eq!(coverage["coverage_complete"], true, "{coverage}");
     let mut hole = calendar.clone();
     hole.entries.retain(|e| e.date != "20260909");
-    let (_, coverage) = evidence(root_s, &member, Some(&view), Some(&hole), &mut 0);
-    assert_eq!(coverage["coverage_complete"], false);
-    assert_eq!(coverage["reason"], "calendar_proof_unlinked");
-    // A calendar hole invalidates only this bucket, not the coordinate write.
+    let (_, coverage) = evidence(root_s, &member, Some(&view), &mut 0);
+    assert_eq!(coverage["coverage_complete"], true);
+    assert_eq!(coverage["reason"], Value::Null);
+    // Calendar holes do not change received rows or their processing state.
     let unavailable =
         ledger::project_wal_coordinate_with_calendar(root_s, store_ref, None, &rows, None, &hole)
             .unwrap();
     assert!(!unavailable.dates[0].expected);
-    assert_eq!(unavailable.dates[0].state, ledger::SeriesDateState::Partial);
+    assert_eq!(unavailable.dates[0].state, ledger::SeriesDateState::Complete);
     assert_eq!(
         unavailable.dates[0].calendar_proof_id,
-        "unavailable:domestic_period_calendar_calendar_incomplete"
+        ""
     );
     // Existing Friday Retry slots collapse into the same canonical bucket
     // under both the normal and F2 replacement projection entrance.
@@ -218,7 +213,7 @@ fn u28a_holiday_label_reconcile_replay_and_coverage() {
         &calendar,
     )
     .unwrap();
-    assert_eq!(duplicate.dates[0].state, ledger::SeriesDateState::Partial);
+    assert_eq!(duplicate.dates[0].state, ledger::SeriesDateState::Complete);
     drop(view);
     drop(owner);
     std::fs::remove_dir_all(root).unwrap();
@@ -315,11 +310,11 @@ fn u28a_f1_unavailable_bucket_does_not_block_wal_image() {
         )
         .unwrap();
         assert_eq!(result.dates.len(), 2);
-        assert_eq!(result.dates[0].state, ledger::SeriesDateState::Partial);
+        assert_eq!(result.dates[0].state, ledger::SeriesDateState::Complete);
         assert!(!result.dates[0].expected);
         assert_eq!(
             result.dates[0].calendar_proof_id,
-            "unavailable:domestic_period_calendar_calendar_incomplete"
+            ""
         );
         assert_eq!(result.dates[1], old.dates[1]);
     }
@@ -331,10 +326,10 @@ fn u28a_f1_unavailable_bucket_does_not_block_wal_image() {
     )
     .unwrap();
     assert!(!result.dates[0].expected);
-    assert_eq!(result.dates[0].state, ledger::SeriesDateState::Partial);
+    assert_eq!(result.dates[0].state, ledger::SeriesDateState::Complete);
     assert_eq!(
         result.dates[0].calendar_proof_id,
-        "unavailable:domestic_period_calendar_nxt_calendar_unready"
+        ""
     );
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -390,7 +385,7 @@ fn u28a_f1_current_bucket_does_not_block_bootstrap_or_reconcile() {
     let monday = chrono::DateTime::parse_from_rfc3339("2026-09-07T03:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
-    let check = |reason: &str| {
+    let check = || {
         let result: ledger::SeriesDateLedger = serde_json::from_slice(
             &std::fs::read(root.join("candle-ingestion/series-date-ledger.json")).unwrap(),
         )
@@ -403,7 +398,6 @@ fn u28a_f1_current_bucket_does_not_block_bootstrap_or_reconcile() {
             .iter()
             .find(|d| d.trading_date == "20260831")
             .unwrap();
-        assert!(old.expected);
         assert_eq!(old.state, ledger::SeriesDateState::Complete);
         let current = weekly
             .dates
@@ -411,23 +405,18 @@ fn u28a_f1_current_bucket_does_not_block_bootstrap_or_reconcile() {
             .find(|d| d.trading_date == "20260907")
             .unwrap();
         assert!(!current.expected);
-        assert_eq!(current.state, ledger::SeriesDateState::Partial);
-        assert_eq!(
-            current.calendar_proof_id,
-            format!("unavailable:domestic_period_calendar_{reason}")
-        );
+        assert_eq!(current.state, ledger::SeriesDateState::Complete);
         for daily in result.series.iter().filter(|s| s.timeframe == "D") {
             let date = daily
                 .dates
                 .iter()
                 .find(|d| d.trading_date == "20260904")
                 .unwrap();
-            assert!(date.expected);
             assert_eq!(date.state, ledger::SeriesDateState::Complete);
         }
     };
     ledger::bootstrap_recent_series(root_s, &calendar, &[], monday, limits()).unwrap();
-    check("period_not_started");
+    check();
     // X2b: the trading Tuesday still has only a rule-projected open entry.
     for e in calendar
         .entries
@@ -438,7 +427,7 @@ fn u28a_f1_current_bucket_does_not_block_bootstrap_or_reconcile() {
     }
     let tuesday = monday + chrono::Duration::days(1);
     ledger::reconcile_recent_series(root_s, &calendar, &[], tuesday, limits()).unwrap();
-    check("calendar_incomplete");
+    check();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -469,7 +458,6 @@ fn u28a_f1_tuesday_wal_label_maps_to_monday_bucket() {
     .unwrap();
     assert_eq!(result.dates.len(), 1);
     assert_eq!(result.dates[0].trading_date, "20260907");
-    assert!(result.dates[0].expected);
     assert_eq!(result.dates[0].state, ledger::SeriesDateState::Complete);
     assert_eq!(
         result.dates[0].observed_rows_hash,

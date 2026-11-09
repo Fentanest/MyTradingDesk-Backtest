@@ -2197,21 +2197,11 @@ fn reconcile_series_under_lease(
             &window_start_text,
             &window_end_text,
         );
-        let period_authority = domestic_periods::Authority::new(
-            data_root,
-            calendar,
-            &file.key.asset,
-            &file.key.market,
-            &file.key.venue,
-            &file.key.timeframe,
-        )?;
         let expected = expected_dates_for_series(
             &file.key,
             &open_dates,
             &eligibility,
             window_end,
-            period_authority.as_ref(),
-            now,
         )?;
         let mut dated = expected
             .into_iter()
@@ -2230,10 +2220,9 @@ fn reconcile_series_under_lease(
             )? {
                 continue;
             }
-            let (period_closed, calendar_proof_id) = match &period_authority {
-                Some(authority) => authority.proof(&date, now)?,
-                None => (true, calendar_proof_for(calendar, &file.key, &date)?),
-            };
+            let calendar_proof_id = calendar_key(&file.key).and_then(|(market, venue)| {
+                calendar.entries.iter().find(|entry| entry.market == market && entry.venue == venue && entry.date == date)
+            }).map(|entry| entry.proof.proof_id.clone()).unwrap_or_default();
             let observed = scan.observed.get(&date);
             let retained_proof = latest_request
                 .and_then(|request| request_proofs.get(&request.request_id))
@@ -2260,13 +2249,6 @@ fn reconcile_series_under_lease(
                     }
                     if !provider_bad_rows.is_empty() {state=if unhandled {SeriesDateState::Retry} else {SeriesDateState::Terminal};proof_kind=if unhandled {"provider_row_pending"} else {"provider_row_excluded"}.into();}
                 }
-            }
-            if period_authority.is_some()
-                && state == SeriesDateState::Complete
-                && ((!period_closed && calendar_proof_id != CALENDAR_BEFORE_COVERAGE)
-                    || observed.is_some_and(|value| value.rows != 1))
-            {
-                state = SeriesDateState::Partial;
             }
             let attempt_count = latest_request.map_or(0, |request| request.attempt);
             let last_error_class = latest_request
@@ -2794,38 +2776,7 @@ fn expected_dates_for_series(
     open_dates: &HashMap<(String, String), Vec<(String, String)>>,
     eligibility: &EligibilityEvidence,
     today: NaiveDate,
-    period_authority: Option<&domestic_periods::Authority>,
-    now: DateTime<Utc>,
 ) -> Result<BTreeSet<String>> {
-    if let Some(authority) = period_authority {
-        let tf = crate::candle_expectations::Timeframe::parse(&key.timeframe)?;
-        let mut date = tf
-            .bounds(NaiveDate::parse_from_str(
-                &eligibility.eligibility_start_date,
-                "%Y%m%d",
-            )?)?
-            .0;
-        let end = eligibility
-            .eligibility_end_date
-            .as_deref()
-            .map(|end| NaiveDate::parse_from_str(end, "%Y%m%d"))
-            .transpose()?
-            .unwrap_or(today)
-            .min(today);
-        let mut expected = BTreeSet::new();
-        while date <= end {
-            let label = date.format("%Y%m%d").to_string();
-            if authority.proof(&label, now)?.0 {
-                expected.insert(label);
-            }
-            date = tf
-                .bounds(date)?
-                .1
-                .succ_opt()
-                .ok_or_else(|| anyhow!("period overflow"))?;
-        }
-        return Ok(expected);
-    }
     let Some(calendar_key) = calendar_key(key) else {
         return Ok(BTreeSet::new());
     };
@@ -3014,7 +2965,7 @@ fn series_state(
     key: &SeriesKey,
     observed: Option<&ObservedDate>,
     request: Option<&IngestionRequest>,
-    proof: Option<&RetainedProviderProof>,
+    _proof: Option<&RetainedProviderProof>,
     daily_zero_proof: bool,
 ) -> (SeriesDateState, String) {
     if request.is_some_and(|request| {
@@ -3027,27 +2978,7 @@ fn series_state(
         );
     }
     if observed.is_some_and(|value| value.rows > 0) {
-        if observed.is_some_and(|value| value.attributed_rows != value.rows) {
-            return (
-                SeriesDateState::Partial,
-                "legacy_unattributed_or_uncommitted".into(),
-            );
-        }
-        if matches!(key.timeframe.as_str(), "D" | "W" | "M" | "Y") {
-            return (SeriesDateState::Complete, "canonical_period_row".into());
-        }
-        if proof.is_some()
-            && request.is_some_and(|request| request.state == RequestState::Completed)
-        {
-            return (
-                SeriesDateState::Complete,
-                "provider_end_proof_covers_date".into(),
-            );
-        }
-        return (
-            SeriesDateState::Partial,
-            "rows_without_date_covering_end_proof".into(),
-        );
+        return (SeriesDateState::Complete, "canonical_rows".into());
     }
     if key.asset == "equity_us" && key.timeframe.ends_with('m') && daily_zero_proof {
         return (SeriesDateState::NoTrade, "no_trade_proved_by_daily".into());
@@ -4109,7 +4040,7 @@ mod tests {
     }
 
     #[test]
-    fn series_reconcile_separates_complete_retry_partial_and_daily_no_trade() {
+    fn series_reconcile_separates_received_rows_retry_and_daily_no_trade() {
         let root = temp_root("series");
         // P8-ZEROVOL-ACCEPT: the store recheck uses the same V0/V1 counterexamples.
         let zero_key = series_key_from_path(
@@ -4227,7 +4158,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(state("D", "20260902").state, SeriesDateState::Complete);
-        assert_eq!(state("1m", "20260902").state, SeriesDateState::Partial);
+        assert_eq!(state("1m", "20260902").state, SeriesDateState::Complete);
         assert_eq!(state("1m", "20260903").state, SeriesDateState::NoTrade);
         assert_eq!(
             state("1m", "20260903").proof_kind,
@@ -4239,60 +4170,27 @@ mod tests {
     }
 
     #[test]
-    fn series_reconcile_rejects_absent_calendar_proof_without_replacing_ledger() {
-        for empty_id in [false, true] {
-            let root = temp_root("missing-series-calendar-proof");
-            let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-            write_catalogs(&root);
-            write(
-                &root.join("candle-store/us/D/AAPL.csv"),
-                &candle_line("20260903", 1.0),
-            );
-            let last_good = b"last-good-calendar-proof\n";
-            write(
-                &series_ledger_path(&root),
-                std::str::from_utf8(last_good).unwrap(),
-            );
-            let entries = if empty_id {
-                let mut proof = calendar_proof("fixture", vec![], vec!["20260903".into()]);
-                proof.proof_id.clear();
-                vec![MarketCalendarEntry {
-                    basis: String::new(),
-                    market: "us".into(),
-                    venue: "regular".into(),
-                    date: "20260903".into(),
-                    state: CalendarState::ConfirmedOpen,
-                    source: "fixture".into(),
-                    proof,
-                    boundary_overrides: None,
-                    holiday_observation: None,
-                }]
-            } else {
-                vec![]
-            };
-            let calendar = MarketCalendarLedger {
-                schema_version: 1,
-                writer_revision: String::new(),
-                generated_at: String::new(),
-                entries,
-            };
-            let error = reconcile_recent_series(
-                &root.to_string_lossy(),
-                &calendar,
-                &[],
-                Utc.with_ymd_and_hms(2026, 9, 4, 0, 0, 0).unwrap(),
-                ReconcileLimits {
-                    max_series: 10,
-                    max_bytes: 10_000_000,
-                    max_entries: 100,
-                    max_wall_seconds: 60,
-                },
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("market calendar proof"));
-            assert_last_good_and_no_replacement(&root, last_good);
-            let _ = fs::remove_dir_all(root);
+    fn degate_reconcile_preserves_received_period_rows_without_calendar() {
+        let root = temp_root("degate-reconcile");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        write_catalogs(&root);
+        let text = candle_line("20260903", 7.0);
+        for period in ["D", "W", "M", "Y"] {
+            write(&root.join(format!("candle-store/krx/{period}/005930.csv")), &text);
         }
+        let calendar = MarketCalendarLedger { schema_version: 2, writer_revision: String::new(),
+            generated_at: String::new(), entries: vec![] };
+        reconcile_recent_series(root.to_str().unwrap(), &calendar, &[],
+            Utc.with_ymd_and_hms(2026,9,4,0,0,0).unwrap(), ReconcileLimits { max_series: 10, max_bytes: 10_000_000, max_entries: 100, max_wall_seconds: 60 }).unwrap();
+        let ledger: SeriesDateLedger = serde_json::from_slice(&fs::read(series_ledger_path(&root)).unwrap()).unwrap();
+        assert_eq!(ledger.series.len(), 4);
+        for series in ledger.series {
+            assert_eq!(series.dates.len(), 1);
+            assert_eq!((series.dates[0].state.clone(), series.dates[0].observed_rows), (SeriesDateState::Complete, 1));
+            assert_eq!(series.dates[0].calendar_proof_id, "");
+            assert_eq!(fs::read_to_string(root.join(series.store_ref)).unwrap(), text);
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

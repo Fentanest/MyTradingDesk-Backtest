@@ -408,9 +408,6 @@ class HistoricalCandleStore:
         zone = self._wall_zone(market, timeframe)
         bars: list[Bar] = []
         previous_ts: int | None = None
-        proofs: dict[str, dict] = {}
-        if path.with_suffix(".csv.recovery-conflict").exists():
-            raise CandleStoreDataError(f"{path}: recovery_conflict")
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
@@ -442,16 +439,6 @@ class HistoricalCandleStore:
                 if timeframe in DAILY_TIMEFRAMES
                 else instant.astimezone(zone).replace(tzinfo=None)
             )
-            if (not index and market == "krx" and timeframe in DAILY_TIMEFRAMES
-                    and start_date <= wall.date() <= end_date):
-                # Never silently shorten a requested strategy range to the last
-                # final row, or let the ordinary four-day coverage slack hide it.
-                verdict = self._krx_final(columns, path, proofs)
-                if verdict is not True:
-                    raise CandleStoreFinalityError(symbol, wall.date(), verdict)
-            if (execution and not index and market == "us" and timeframe != "D"
-                    and start_date <= wall.date() <= end_date):
-                self._require_execution_proof(columns, path, proofs, timeframe)
             bars.append(
                 Bar(
                     time=wall,

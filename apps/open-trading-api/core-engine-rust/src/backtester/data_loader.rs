@@ -102,7 +102,7 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
             }.store_path(root).ok().and_then(|path| std::fs::metadata(path).ok())
                 .is_some_and(|metadata| metadata.len() > 0)
         },
-        read_period: |loader, root, key, spec| loader.domestic_raw(root, key, spec.timeframe),
+        read_period: |loader, root, key, spec| loader.domestic_raw(root, key),
         backing_error: |spec| format!("historical_data_unavailable: unsupported timeframe {}", spec.timeframe),
     })
 }
@@ -174,7 +174,6 @@ impl ProvenHistoricalLoader {
 
     fn domestic_raw(
         &self, data_root: &str, key: &crate::historical_reader::HistoricalKey,
-        timeframe: &str,
     ) -> Result<Vec<Candle>, String> {
         let venue = key.market.as_str();
         let symbol = key.symbol.as_str();
@@ -182,27 +181,7 @@ impl ProvenHistoricalLoader {
         if venue == "krx" && matches!(period, "D" | "W" | "M" | "Y") {
             let path = key.store_path(data_root).map_err(|e| e.to_string())?;
             let rows = crate::candle_csv::read(&path).map_err(|e| e.to_string())?;
-            let raw = crate::candle_store::collapse_daily_rows(rows.iter().map(|row| row.candle).collect(), period);
-            let interval = CandleInterval::parse(timeframe).map_err(|e| e.to_string())?;
-            let start = self.request_start.saturating_sub(warmup_span_secs(interval));
-            let visible = self.period_visibility(venue, timeframe, raw.clone())?;
-            let labels: std::collections::BTreeSet<_> = visible.iter().map(|c| {
-                if period == "D" { c.ts } else { domestic_visibility_label(period, c.ts) }
-            }).collect();
-            let selected: Vec<_> = rows.into_iter().filter(|row| {
-                let ts = crate::candle_store::normalize_daily_ts(row.candle.ts);
-                if period == "D" { ts >= start && ts <= self.request_end }
-                else {
-                    let date = chrono::DateTime::from_timestamp(ts, 0).unwrap().date_naive();
-                    let label = crate::candle_expectations::logical_date("kr", venue, period, date)
-                        .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-                    labels.contains(&label)
-                }
-            }).collect();
-            crate::candle_wal::krx_finality::require_backtest_final(
-                data_root, &format!("candle-store/krx/{period}/{symbol}.csv"), period, &selected,
-            ).map_err(|e| e.to_string())?;
-            return Ok(raw);
+            return Ok(crate::candle_store::collapse_daily_rows(rows.into_iter().map(|row| row.candle).collect(), period));
         }
         // The caller has already selected/proved the physical period. A raw
         // adapter must not silently select a different fallback after that.
@@ -299,14 +278,6 @@ impl ProvenHistoricalLoader {
             } else {
                 (inputs.read_period)(self, data_root, &key, &spec)?
             };
-            // Both markets use the existing row-proof verifier. A referenced
-            // proof must exist and bind this exact coordinate/content; legacy
-            // compatibility and the KRX finality gate above remain unchanged.
-            let path = key.store_path(data_root).map_err(|e| e.to_string())?;
-            let coordinate = crate::candle_wal::coordinate(data_root, &path).map_err(|e| e.to_string())?;
-            let rows = crate::candle_csv::read(&path).map_err(|e| e.to_string())?;
-            crate::candle_provenance::verify(data_root, &coordinate, &rows)
-                .map_err(|e| format!("historical_data_unavailable: row proof unavailable: {e}"))?;
             Ok(candles)
         })?;
         if let Some(context) = &self.request.provider_gap_context {
@@ -1009,7 +980,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn f2_krx_loader_rejects_pending_and_legacy_then_unlocks_with_proof() {
+    async fn degate_krx_loader_uses_rows_without_finality_proof() {
         use crate::candle_csv::{sha, Row};
         let root = std::env::temp_dir().join(format!("f2-backtest-{}", crate::candle_wal::tx_id()));
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -1022,9 +993,9 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut row = Row::legacy(Candle::new(day, 100., 101., 99., 100., 1000.));
         std::fs::write(&path, row.encode()).unwrap();
-        assert!(load_candle_map(data_root, &req).await.unwrap_err().to_string().starts_with("KRX_REIMPORT_REQUIRED:"));
+        assert_eq!(load_candle_map(data_root, &req).await.unwrap().candles_by_symbol["005930"], vec![row.candle]);
         row.source = "kis".into(); row.price_basis = "adjusted".into();
-        for (verdict, expected) in [(None, Some("KRX_REIMPORT_REQUIRED:")), (Some(false), Some("KRX_FINALITY_PENDING:")), (Some(true), None)] {
+        for verdict in [None, Some(false), Some(true)] {
             let content = row.content_hash();
             let proof = crate::candle_provenance::Proof { schema_version: 3, coordinate: coordinate.into(),
                 source: "kis".into(), price_basis: "adjusted".into(), provider_proofs: vec![],
@@ -1035,24 +1006,15 @@ mod tests {
             std::fs::write(proof_path, bytes).unwrap(); std::fs::write(&path, row.encode()).unwrap();
             let loader = ProvenHistoricalLoader::capture(data_root, &req).unwrap();
             let result = loader.domestic(data_root, "krx", "005930", "1d");
-            if let Some(code) = expected {
-                let reason = result.unwrap_err();
-                assert_eq!(reason, format!("{code} 005930: 2026-10-23"));
-                let (_, message) = crate::backtest_api::user_error(&reason, crate::backtest_api::ErrorPath::Job);
-                assert!(message.contains("005930: 2026-10-23 봉은"));
-            }
-            else { assert_eq!(result.unwrap()[0].close, 100.); }
+            assert_eq!(result.unwrap(), vec![row.candle]);
         }
-        // Referenced proof storage failure differs from an old proof with no verdict.
+        // Missing or corrupt diagnostic files do not remove normal provider rows.
         let proof_path = crate::candle_provenance::path(data_root, &row.proof_id);
         for corrupt in [false, true] {
             if corrupt { std::fs::write(&proof_path, b"broken proof").unwrap(); }
             else { std::fs::remove_file(&proof_path).unwrap(); }
-            let error = ProvenHistoricalLoader::capture(data_root, &req).unwrap()
-                .domestic(data_root, "krx", "005930", "1d").unwrap_err();
-            assert_eq!(error, "KRX_PROOF_UNAVAILABLE: 005930: 2026-10-23");
-            let (_, message) = crate::backtest_api::user_error(&error, crate::backtest_api::ErrorPath::Preflight);
-            assert!(message.contains("운영자에게 증명 저장소"));
+            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req).unwrap()
+                .domestic(data_root, "krx", "005930", "1d").unwrap(), vec![row.candle]);
         }
         // The request's older window does not inherit refusal from a later row.
         let old = Row::legacy(Candle::new(daily_ts("2015-01-02") - 9*3600, 100., 101., 99., 100., 1000.));
@@ -1071,6 +1033,30 @@ mod tests {
             std::fs::write(path, Row::legacy(row.candle).encode()).unwrap();
             assert_eq!(ProvenHistoricalLoader::capture(data_root, &req).unwrap().domestic(data_root, venue, "005930", "1d").unwrap().len(), 1);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn degate_backtest_input_preserves_csv_rows_without_proof_files() {
+        use crate::candle_csv::Row;
+        let root = std::env::temp_dir().join(format!("degate-loader-{}", crate::candle_wal::tx_id()));
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let path = root.join("candle-store/us/1m/AAPL.csv");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let first = Candle::new(daily_ts("2025-01-02") + 15*3600, 100., 125., 90., 112., 7.);
+        let second = Candle::new(first.ts + 60, 112., 130., 105., 120., 0.);
+        let mut attributed = Row::legacy(second);
+        attributed.source = "ls".into();
+        attributed.price_basis = "adjusted".into();
+        attributed.proof_id = "1".repeat(64);
+        attributed.seal();
+        std::fs::write(&path, Row::legacy(first).encode() + &attributed.encode()).unwrap();
+        let req = RunRequest { market: "us".into(), symbols: vec!["AAPL".into()],
+            start_date: "2025-01-02".into(), end_date: "2025-01-02".into(),
+            interval: "1m".into(), ..RunRequest::default() };
+        let loaded = load_candle_map(root.to_str().unwrap(), &req).await.unwrap();
+        assert_eq!(loaded.candles_by_symbol["AAPL"], vec![first, second]);
+        assert!(!root.join("candle-ingestion/row-proofs").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

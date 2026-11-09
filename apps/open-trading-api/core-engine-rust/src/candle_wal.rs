@@ -2411,7 +2411,6 @@ mod tests {
     fn crash_after_step_5_commit_ledger_redo() {
         crash(5);
     }
-    include!("candle_wal/calreplay_legacy_busy_tests.rs");
     #[test]
     fn crash_after_step_6_ledger_idempotent() {
         crash(6);
@@ -2584,7 +2583,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn legacy_is_readable_but_never_proven_complete() {
+    fn legacy_rows_are_readable_and_processing_is_complete() {
         let root = root("legacy");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
@@ -2602,8 +2601,9 @@ mod tests {
         let ledger =
             fs::read_to_string(Path::new(&root).join("candle-ingestion/series-date-ledger.json"))
                 .unwrap();
-        assert!(ledger.contains("legacy_unattributed"));
-        assert!(!ledger.contains("\"state\": \"complete\""));
+        let ledger: crate::data_integrity_ledger::SeriesDateLedger = serde_json::from_str(&ledger).unwrap();
+        assert_eq!(ledger.series[0].dates[0].state, crate::data_integrity_ledger::SeriesDateState::Complete);
+        assert_eq!(crate::candle_csv::read(&path).unwrap()[0].source, "legacy_unattributed");
         let kis = proof_rows(&root, &path, "kis", &[candle(DAY + 86400, 101.0)]);
         assert!(merge(
             &crate::series_ledger_store::legacy_write(&root).unwrap(),
