@@ -136,14 +136,19 @@ pub(super) fn build(
     bundle: Bundle,
     now: DateTime<Utc>,
 ) -> Result<ledger::MarketCalendarLedger> {
-    // No automatic history fabrication. A reviewed P2 archive is a prerequisite.
-    let frozen = load_frozen(root)?;
+    // Only an absent archive is optional. Present (including dangling) files
+    // still undergo the full frozen validation; never fabricate history.
+    let frozen = match fs::symlink_metadata(root.join(FREEZE)) {
+        Ok(_) => load_frozen(root)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(e) => return Err(e.into()),
+    };
     let mut entries = arr(&frozen["entries"])
         .iter()
         .map(|r| make_entry(r.clone(), text(&frozen["content_sha256"])))
         .collect::<Result<Vec<_>>>()?;
     // P2 freezes official history only. Preserve other historical evidence
-    // byte-for-byte instead of deleting the old US/index date coverage.
+    // before 20260101 instead of deleting the old US/index date coverage.
     let ledger_path = root.join("shared/market-calendar/market-ledger.json");
     let mut retained = BTreeMap::new();
     if ledger_path.exists() {
@@ -280,9 +285,9 @@ pub(super) fn prune(root: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn download(client: &reqwest::Client, name: &str) -> Result<Vec<u8>> {
+async fn download(client: &reqwest::Client, base: &str, name: &str) -> Result<Vec<u8>> {
     Ok(client
-        .get(format!("{BASE}{name}"))
+        .get(format!("{base}{name}"))
         .send()
         .await?
         .error_for_status()?
@@ -291,6 +296,9 @@ async fn download(client: &reqwest::Client, name: &str) -> Result<Vec<u8>> {
         .to_vec())
 }
 pub async fn refresh(root: &Path) -> Result<()> {
+    refresh_from(root, BASE).await
+}
+async fn refresh_from(root: &Path, base: &str) -> Result<()> {
     let now = Utc::now();
     let mut state = json_file(root.join(STORE).join("state.json"))
         .ok()
@@ -301,7 +309,7 @@ pub async fn refresh(root: &Path) -> Result<()> {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()?;
-        let raw = download(&client, "manifest.json").await?;
+        let raw = download(&client, base, "manifest.json").await?;
         let m = manifest(&raw)?;
         record_manifest(&mut state, &m, &raw, now);
         // Publish revocations before any potentially failing/slow year request.
@@ -310,7 +318,7 @@ pub async fn refresh(root: &Path) -> Result<()> {
         for f in arr(&m["files"]) {
             files.insert(
                 text(&f["path"]).to_string(),
-                download(&client, text(&f["path"])).await?,
+                download(&client, base, text(&f["path"])).await?,
             );
         }
         install(root, &mut state, &m, &raw, &files, now)
@@ -327,80 +335,60 @@ pub async fn refresh(root: &Path) -> Result<()> {
     }
     result
 }
-pub(super) fn next_fetch(now: DateTime<Utc>) -> DateTime<Utc> {
-    use chrono::TimeZone;
-    let kst = chrono_tz::Asia::Seoul;
-    let day = now.with_timezone(&kst).date_naive();
-    for offset in 0..=1 {
-        for (h, m) in [(6, 30), (7, 30), (12, 0), (18, 0)] {
-            let at = kst
-                .from_local_datetime(
-                    &(day + chrono::Duration::days(offset))
-                        .and_hms_opt(h, m, 0)
-                        .unwrap(),
-                )
-                .single()
-                .unwrap()
-                .with_timezone(&Utc);
-            if at > now {
-                return at;
-            }
-        }
-    }
-    unreachable!()
-}
-// The initial request is followed by at most twelve five-minute retries.
-// A success permanently ends the startup retry phase for this process.
-fn next_attempt(now: DateTime<Utc>, ok: bool, retries: &mut Option<u8>) -> DateTime<Utc> {
-    if ok {
-        *retries = None;
-    }
-    if let Some(left) = retries.as_mut() {
-        if *left > 0 {
-            *left -= 1;
-            return now + chrono::Duration::minutes(5);
-        }
-        *retries = None;
-    }
-    next_fetch(now)
+// The interval starts after each completed attempt, regardless of its result.
+pub(super) fn next_fetch(completed: DateTime<Utc>) -> DateTime<Utc> {
+    completed + chrono::Duration::minutes(5)
 }
 pub fn start(data_root: String) {
     tokio::spawn(async move {
-        let mut retries = Some(12);
         loop {
-            let result = refresh(Path::new(&data_root)).await;
-            if let Err(e) = &result {
+            if let Err(e) = refresh(Path::new(&data_root)).await {
                 tracing::error!(
                     "CALIMP refresh failed; previous bundle retained, revocations applied: {e:#}"
                 );
             }
             let now = Utc::now();
-            tokio::time::sleep(
-                (next_attempt(now, result.is_ok(), &mut retries) - now)
-                    .to_std()
-                    .unwrap(),
-            )
-            .await;
+            tokio::time::sleep((next_fetch(now) - now).to_std().unwrap()).await;
         }
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn startup_retry_limit_and_success_stop() {
-        let mut now = timestamp(&json!("2027-01-08T00:00:00Z")).unwrap();
-        let mut retries = Some(12);
-        for _ in 0..12 {
-            let next = next_attempt(now, false, &mut retries);
-            assert_eq!((next - now).num_minutes(), 5);
-            now = next;
+/// Descriptive scope freshness is for today/future, never date admission.
+/// Historical F1/F2 exceptions remain the row reader's responsibility.
+pub fn diagnostics(root: &Path, now: DateTime<Utc>) -> Value {
+    let state = json_file(root.join(STORE).join("state.json")).unwrap_or(Value::Null);
+    let bundle = Bundle::load(root);
+    let mut sources = vec![];
+    if let Ok(b) = &bundle {
+        let keys: BTreeSet<_> = arr(&b.manifest["scopes"]).iter()
+            .chain(b.state["pending_downgrades"].as_object().into_iter().flat_map(|m| m.values()))
+            .filter_map(|s| Some((s["venue"].as_str()?.to_string(), s["year"].as_i64()? as i32)))
+            .collect();
+        for (venue, year) in keys {
+            let scope = b.scope(&venue, year);
+            let checked = timestamp(&scope["last_checked_at"]).ok().zip(
+                timestamp(&state["current"]["downloaded_at"]).ok()
+            ).map(|(a, d)| a.min(d));
+            let age = checked.map(|at| (now - at).num_seconds());
+            let valid = scope["validity"] == "valid" && scope["included"] == true
+                && checked.is_some_and(|at| now >= at);
+            let freshness = if !valid { "unverified" }
+                else if age.unwrap() > EXPIRE { "expired" }
+                else if age.unwrap() > 48 * 3600 { "warning" } else { "fresh" };
+            sources.push(json!({"venue":venue,"year":year,"validity":scope["validity"],
+                "included":scope["included"],"last_valid_checked_at":state["scope_success"][format!("{venue}-{year}")]["last_valid_checked_at"],
+                "checked_at":checked,"age_seconds":age,"freshness":freshness,
+                "unpublished":scope["unpublished"],"unpublished_evidence":scope["unpublished_evidence"],
+                "reason":scope["reason"]}));
         }
-        assert_eq!(next_attempt(now, false, &mut retries), next_fetch(now));
-        let mut retries = Some(12);
-        now = next_attempt(now, false, &mut retries);
-        assert_eq!(next_attempt(now, true, &mut retries), next_fetch(now));
-        assert_eq!(next_attempt(now, false, &mut retries), next_fetch(now));
     }
+    json!({"generation_id":state["current"]["generation_id"],
+        "manifest_sha256":state["current"]["bundle"],"last_attempt":state["last_attempt"],
+        "last_success_download_at":state["last_success_download_at"],
+        "last_error":state["last_attempt"]["error"],"latest_manifest":state["latest_manifest"],
+        "bundle_status":if bundle.is_ok() {"validated"} else {"unavailable"},
+        "bundle_error":bundle.err().map(|e|e.to_string()),"sources":sources})
 }
+
+#[cfg(test)]
+mod tests;

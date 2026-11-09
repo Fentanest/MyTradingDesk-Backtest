@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -160,7 +161,102 @@ func TestCalendarImportReplayConsumers(t *testing.T) {
 				t.Fatalf("Rust/Go public replay mismatch %s/%s %s != %s", e.Venue, e.Date, e.State, original.Entries[i].State)
 			}
 		}
+		if _, err := os.Stat(filepath.Join(public.root, "frozen-history.json")); !os.IsNotExist(err) {
+			t.Fatalf("bootstrap must have no frozen: %v", err)
+		}
+		diagnostic := public.importReadiness(time.Now())
+		rustRaw, err := os.ReadFile(filepath.Join(root, "rust-readiness.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rust officialObject
+		if err = json.Unmarshal(rustRaw, &rust); err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []string{"status", "publication_status", "generation_id", "manifest_sha256", "last_attempt", "last_success_download_at", "last_error", "rows", "unverified"} {
+			if !oe(diagnostic[key], rust[key]) {
+				t.Fatalf("diagnostic mismatch %s: Go=%v Rust=%v", key, diagnostic[key], rust[key])
+			}
+		}
+		if len(oa(diagnostic["sources"])) != len(oa(rust["sources"])) {
+			t.Fatal("source count mismatch")
+		}
+		for i, rv := range oa(rust["sources"]) {
+			got, want := oo(oa(diagnostic["sources"])[i]), oo(rv)
+			for _, key := range []string{"venue", "year", "validity", "included", "freshness", "last_valid_checked_at", "unpublished", "unpublished_evidence", "reason"} {
+				if !oe(got[key], want[key]) {
+					t.Fatalf("source diagnostic mismatch %s: Go=%v Rust=%v", key, got[key], want[key])
+				}
+			}
+		}
+
+		if os.Getenv("CALIMP_TEST_PUBLIC_STORE") == "" {
+			for _, coord := range [][3]string{{"kr", "krx", "20261012"}, {"kr", "nxt", "20260102"}, {"us", "regular", "20261127"}} {
+				if _, err := public.MarketBoundaryEntry(coord[0], coord[1], coord[2]); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, err := public.MarketDateEntry("kr", "krx", "20250102"); err == nil {
+			t.Fatal("unsupported 2025 admitted")
+		}
+		t.Logf("Public diagnostics: %s", oj(diagnostic))
 		t.Logf("Public generation: %s; Rust/Go rows: %d", original.Entries[len(original.Entries)-1].Proof.Official.Generation, len(replay.Entries))
 	}
 
+}
+
+func TestCalendarImportDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DATA_ROOT", root)
+	s := NewMarketCalendarService(&Deps{DataRoot: root})
+	now := time.Date(2026, 11, 9, 0, 0, 0, 0, time.UTC)
+	state := officialObject{"schema_version": 1, "last_attempt": officialObject{"at": now.Format(time.RFC3339Nano), "ok": false, "error": "offline"}}
+	path := filepath.Join(s.root, "import/state.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, oj(state), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got := s.importReadiness(now)
+	if got["publication_status"] != "unpublished" || got["last_error"] != "offline" || oo(got["last_attempt"])["ok"] != false || got["bundle_status"] != "unavailable" {
+		t.Fatalf("missing initial failure: %s", oj(got))
+	}
+	health := calendarReaderReadiness()
+	if !reflect.DeepEqual(health["official_calendar"], officialReaderReadiness(root)) {
+		t.Fatal("legacy diagnostic changed")
+	}
+	if oo(health["import_calendar"])["last_error"] != "offline" {
+		t.Fatal("health import diagnostic not connected")
+	}
+	source := NewMarketCalendarService(&Deps{DataRoot: t.TempDir()})
+	b := importF1Bundle(t, source, [][2]string{{"krx", "20261110"}, {"nxt", "20261110"}}, now.Format(time.RFC3339Nano))
+	entries := []marketCalendarLedgerEntry{importF1Entry(t, b, "kr", "krx", "20261110", now), importF1Entry(t, b, "kr", "nxt", "20261110", now)}
+	importF1Write(t, filepath.Join(source.root, "market-ledger.json"), oj(marketCalendarLedger{SchemaVersion: 3, WriterRevision: "source-checkout", GeneratedAt: now.Format(time.RFC3339Nano), Entries: entries}))
+	for _, tc := range []struct {
+		at   time.Time
+		want string
+	}{{now, "fresh"}, {now.Add(49 * time.Hour), "warning"}, {now.Add(8 * 24 * time.Hour), "expired"}} {
+		got := source.importReadiness(tc.at)
+		if len(oa(got["sources"])) != 2 {
+			t.Fatalf("missing sources: %s", oj(got))
+		}
+		for _, v := range oa(got["sources"]) {
+			if oo(v)["freshness"] != tc.want {
+				t.Fatalf("freshness: %s", oj(got))
+			}
+		}
+	}
+	b.state["pending_downgrades"] = officialObject{"krx-2026": officialObject{"venue": "krx", "year": 2026, "validity": "held", "included": true, "reason": "revoked"}}
+	importF1Write(t, filepath.Join(source.root, "import/state.json"), oj(b.state))
+	held := source.importReadiness(now)
+	if held["status"] != "degraded" || held["unverified"] != 1 || oo(oa(held["sources"])[0])["freshness"] != "unverified" {
+		t.Fatalf("held: %s", oj(held))
+	}
+	importF1Write(t, filepath.Join(source.root, "import/bundles", osText(oo(b.state["current"])["bundle"]), "calendar-2026.json"), []byte("broken"))
+	broken := source.importReadiness(now)
+	if broken["bundle_status"] != "unavailable" || len(oa(broken["sources"])) != 0 || broken["status"] != "degraded" {
+		t.Fatalf("broken: %s", oj(broken))
+	}
 }

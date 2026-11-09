@@ -1324,24 +1324,31 @@ pub fn krx_after_close(e: &MarketCalendarEntry) -> Result<Option<i64>> {
         .transpose()
 }
 pub fn readiness(root: &Path) -> Value {
-    if let Ok(l) = ledger::load_market_calendar(root.to_str().unwrap_or("")) {
+    let loaded = ledger::load_market_calendar(root.to_str().unwrap_or(""));
+    let enrich = |mut value: Value| {
+        value["publication_status"] = json!(if loaded.is_ok() { "published" } else { "unpublished" });
+        value.as_object_mut().unwrap().extend(
+            import::producer::diagnostics(root, Utc::now()).as_object().unwrap().clone());
+        value
+    };
+    if let Ok(l) = &loaded {
         let rows: Vec<_> = l.entries.iter().collect();
         if rows.iter().any(|e| import::tagged(e)) {
             let valid = |e: &MarketCalendarEntry| if tagged(e) { admitted(e) } else { e.state.is_confirmed() && !e.proof.proof_id.is_empty() };
-            return json!({"status":if rows.iter().all(|e|valid(e)) {"ready"}else{"degraded"},
+            return enrich(json!({"status":if rows.iter().all(|e|valid(e)) {"ready"}else{"degraded"},
                 "reader":"market-calendar-import-v1","rows":rows.len(),
                 "legacy_rows":rows.iter().filter(|e| !import::tagged(e)).count(),
                 "unverified":rows.iter().filter(|e|!valid(e)).count(),
-                "warnings":rows.iter().filter(|e|import::health(e,Utc::now())["stale"]==true).count()});
+                "warnings":rows.iter().filter(|e|import::health(e,Utc::now())["stale"]==true).count()}));
         }
     }
     let b = binding(root);
-    match OfficialCalendar::load(root) {
+    enrich(match OfficialCalendar::load(root) {
         Ok(c) => {
             json!({"status":if b.as_ref().is_ok_and(|b|b["producer_revision"]==c.doc["producer_revision"]) {"ready"}else{"binding_required"},"generation_sha256":c.doc["generation_sha256"],"coverage":coverage(&c.entries.values().cloned().collect::<Vec<_>>()).unwrap_or(json!({})),"review_pending":c.doc["review_pending"],"krx":c.decision("krx",&Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string(),Utc::now()),"nxt":c.decision("nxt",&Utc::now().with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string(),Utc::now())})
         }
         Err(e) => json!({"status":"input_unavailable","reason":e.to_string()}),
-    }
+    })
 }
 
 #[cfg(test)]

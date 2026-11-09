@@ -236,7 +236,7 @@ func (b *importBundle) projection(market, venue, day string, now time.Time) (off
 		if downloaded.Before(checked) {
 			checked = downloaded
 		}
-		if e != nil || de != nil || scope["validity"] != "valid" || scope["included"] != true || now.Before(checked) || (!importPastCovered(market, day, now, checked) && now.Sub(checked) > 7*24*time.Hour) {
+		if e != nil || de != nil || scope["validity"] != "valid" || scope["included"] != true || now.Before(checked) || (!importPastCovered(market, day, now, checked) && int64(now.Sub(checked).Seconds()) > 7*24*3600) {
 			return fail()
 		}
 		if checked.Before(at) {
@@ -520,4 +520,99 @@ func officialWindows(e marketCalendarLedgerEntry) []any {
 		return out
 	}
 	return oa(p["windows"])
+}
+
+// Import diagnostics use independent bundle and row replay. Scope freshness is
+// descriptive for today/future; historical admission still uses F1/F2 per row.
+func (s *MarketCalendarService) importReadiness(now time.Time) officialObject {
+	state, _ := s.importJSON(filepath.Join(s.root, "import/state.json"))
+	current, attempt := oo(state["current"]), oo(state["last_attempt"])
+	out := officialObject{"status": "input_unavailable", "reader": calendarImport,
+		"publication_status": "unpublished", "generation_id": current["generation_id"],
+		"manifest_sha256": current["bundle"], "last_attempt": state["last_attempt"],
+		"last_success_download_at": state["last_success_download_at"],
+		"last_error":               attempt["error"], "latest_manifest": state["latest_manifest"],
+		"bundle_status": "unavailable", "bundle_error": nil}
+	sources := []any{}
+	b, err := s.importBundleWithState(state)
+	if err != nil {
+		out["bundle_error"] = err.Error()
+	} else {
+		out["bundle_status"] = "validated"
+		scopes := map[string]officialObject{}
+		for _, v := range oa(b.manifest["scopes"]) {
+			r := oo(v)
+			key := fmt.Sprintf("%s-%d", osText(r["venue"]), number(r["year"]))
+			scopes[key] = b.scope(osText(r["venue"]), number(r["year"]))
+		}
+		for key, v := range oo(state["pending_downgrades"]) {
+			r := oo(v)
+			if r["validity"] != "valid" || r["included"] != true {
+				scopes[key] = r
+			}
+		}
+		keys := []string{}
+		for key := range scopes {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			r := scopes[key]
+			checked, ce := time.Parse(time.RFC3339Nano, osText(r["last_checked_at"]))
+			downloaded, de := time.Parse(time.RFC3339Nano, osText(current["downloaded_at"]))
+			if downloaded.Before(checked) {
+				checked = downloaded
+			}
+			var at, age any
+			freshness := "unverified"
+			if ce == nil && de == nil {
+				at, age = checked.Format(time.RFC3339Nano), int64(now.Sub(checked).Seconds())
+				if r["validity"] == "valid" && r["included"] == true && !now.Before(checked) {
+					freshness = "fresh"
+					if int64(now.Sub(checked).Seconds()) > 7*24*3600 {
+						freshness = "expired"
+					} else if int64(now.Sub(checked).Seconds()) > 48*3600 {
+						freshness = "warning"
+					}
+				}
+			}
+			sources = append(sources, officialObject{"venue": r["venue"], "year": r["year"],
+				"validity": r["validity"], "included": r["included"],
+				"last_valid_checked_at": oo(oo(state["scope_success"])[key])["last_valid_checked_at"],
+				"checked_at":            at, "age_seconds": age, "freshness": freshness,
+				"unpublished": r["unpublished"], "unpublished_evidence": r["unpublished_evidence"], "reason": r["reason"]})
+		}
+	}
+	out["sources"] = sources
+	l, err := s.readMarketLedger()
+	if err != nil {
+		out["reason"] = err.Error()
+		return out
+	}
+	out["publication_status"] = "published"
+	unverified, warnings, legacy := 0, 0, 0
+	for _, e := range l.Entries {
+		valid := officialAdmittedAt(e, now)
+		if !importTagged(e) {
+			legacy++
+			if !officialTagged(e) {
+				valid = calendarConfirmed(e.State) && e.Proof.ProofID != ""
+			}
+		}
+		if !valid {
+			unverified++
+		}
+		if e.Proof.Kind == calendarImport && e.Proof.Official != nil {
+			at, err := time.Parse(time.RFC3339Nano, osText(e.Proof.Official.Entry["last_valid_checked_at"]))
+			if err == nil && !importPastCovered(e.Market, e.Date, now, at) && int64(now.Sub(at).Seconds()) > 48*3600 {
+				warnings++
+			}
+		}
+	}
+	out["status"] = "ready"
+	if unverified > 0 {
+		out["status"] = "degraded"
+	}
+	out["rows"], out["legacy_rows"], out["unverified"], out["warnings"] = len(l.Entries), legacy, unverified, warnings
+	return out
 }

@@ -566,7 +566,7 @@ fn producer_switch_failure_retention_and_legacy_reconcile_guard() {
     assert!(ledger::market_date_entry(root.to_str().unwrap(),"kr","nxt","20261012").is_ok());
     assert!(first.len()>1000);
     let base=timestamp(&json!("2026-10-18T21:29:00Z")).unwrap();
-    assert_eq!(producer::next_fetch(base),timestamp(&json!("2026-10-18T21:30:00Z")).unwrap());
+    assert_eq!(producer::next_fetch(base),base+chrono::Duration::minutes(5));
     // Optional read-only public bundle input; all writes stay in the isolated output.
     if let Ok(store)=std::env::var("CALIMP_TEST_PUBLIC_STORE") {
         let store=std::path::PathBuf::from(store);
@@ -579,7 +579,7 @@ fn producer_switch_failure_retention_and_legacy_reconcile_guard() {
         }).collect();
         let out=std::path::PathBuf::from(std::env::var("CALIMP_TEST_EXPORT").unwrap());
         assert!(!out.exists(),"isolated export must be new");
-        write(out.join(FREEZE),&frozen);
+        assert!(!out.join(FREEZE).exists());
         let mut state=json!({"schema_version":1});
         producer::record_manifest(&mut state,&manifest,&raw,now);
         producer::install(&out,&mut state,&manifest,&raw,&files,now).unwrap();
@@ -588,9 +588,11 @@ fn producer_switch_failure_retention_and_legacy_reconcile_guard() {
             "admitted":replay.entries.iter().filter(|e|super::super::admitted(e)).count(),
             "readiness":super::super::readiness(&out)});
         write(out.join("isolated-result.json"),&summary);
+        write(out.join("rust-readiness.json"),&super::super::readiness(&out));
         println!("public isolated replay: {summary}");
     }
     fs::remove_dir_all(root).unwrap();
 }
 
 mod f1;
+mod bootstrap;
