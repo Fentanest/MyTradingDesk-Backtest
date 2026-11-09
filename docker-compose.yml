@@ -45,7 +45,7 @@ x-healthcheck-engine: &healthcheck-engine
 # unhealthy 로 판정돼 의존 서비스(api-gateway·UI)가 `created` 로 남았다. api-gateway 는
 # 코어 healthy 뒤에 뜨므로 짧은 유예(healthcheck-engine)를 유지한다.
 # BT-BOOT-FAST: 40분 이상 복구 관측을 덮는 임시 3000초 유예.
-# 실측 인수 뒤 배포 wait와 함께 축소한다(docs/deployment-runbook.md).
+# 실측 인수 뒤 배포 wait와 함께 축소한다(내부 운영 기록; 공개 절차는 docs/public-deploy.md 「순서 보장 기동」).
 x-healthcheck-core: &healthcheck-core
   interval: 15s
   timeout: 5s

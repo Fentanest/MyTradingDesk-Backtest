@@ -18,11 +18,11 @@
 
 ## 설치 (받은 사람용)
 
-전제: Docker Engine + Compose v2, 한국투자증권(KIS)·LS증권 조회용 API 키. 서비스 이미지는 Docker Hub(`fentanest/mytradingdesk-backtest-*`)에 올라 있어 소스 빌드가 필요 없습니다. 관리자 1인이 쓰는 단일 PC·서버를 전제로 합니다.
+전제: Docker Engine + Compose v2, Python 3(초기화 스크립트가 사용), 한국투자증권(KIS)·LS증권 조회용 API 키. 서비스 이미지는 Docker Hub(`fentanest/mytradingdesk-backtest-*`)에 올라 있어 소스 빌드가 필요 없습니다. 관리자 1인이 쓰는 단일 PC·서버를 전제로 합니다.
 
 1. 공개 Git 저장소를 **클론**하고(압축 파일만 풀면 `scripts/deploy-compose.sh --verify` 의 HEAD 대조가 성립하지 않습니다) `cp .env.example .env` 를 합니다.
 2. `.env` 에 조회 전용 키를 입력합니다. 최소 구성은 한투 `KIS_PROD_APP_1`·`KIS_PROD_SEC_1`, LS `LS_PROD_APP_1`·`LS_PROD_SEC_1` 입니다. `_2`·`_3` 은 짝으로만 설정하고 같은 앱키를 중복 사용하지 않습니다. 계좌·주문 키는 넣지 않습니다. `.env` 와 `data/secrets` 는 Git·로그·메신저에 올리지 않습니다.
-3. `bash scripts/init-dev-env.sh` 를 실행합니다. 이름은 개발용이지만 일반 설치의 첫 단계입니다. `data/` 아래 볼륨 디렉터리와 서비스 간 내부 인증 시크릿을 만들고 `.env` 의 키를 서비스별 파일로 옮깁니다(값은 출력하지 않으며 기존 값은 보존). 이후 키를 바꾸면 이 단계를 다시 실행합니다.
+3. `bash scripts/init-dev-env.sh` 를 실행합니다. 이름은 개발용이지만 일반 설치의 첫 단계입니다. `data/` 아래 볼륨 디렉터리와 서비스 간 내부 인증 시크릿을 만들고 `.env` 의 키를 서비스별 파일로 옮깁니다(값은 출력하지 않으며 기존 값은 보존). 이후 키를 바꾸면 이 단계를 다시 실행하고 반드시 [키를 바꾼 뒤](#키를-바꾼-뒤) 절대로 두 서비스를 재생성합니다(일반 `up -d` 만으로는 실행 중인 키가 바뀌지 않습니다).
 4. `docker compose pull` 로 이미지를 받고 `docker compose up -d` 로 기동합니다. (`docker compose up` 직접 실행은 새 키 파일 반영·기동 순서 보장 절차를 거치지 않습니다. 순서 보장이 필요하면 [설치·갱신 안내](docs/public-deploy.md) 의 `scripts/deploy-compose.sh` 를 씁니다.)
 5. 브라우저에서 `http://localhost:8081/backtest` 로 접속합니다. 기본은 이 PC(127.0.0.1)에서만 열립니다. 다른 기기에서 접속하려면 `.env` 의 `WEB_GATEWAY_BIND=0.0.0.0` 으로 바꾸되, 인증이 있는 신뢰망에서만 여십시오.
 
@@ -30,12 +30,12 @@
 
 - **LEAN 이미지**: 국장 백테스트는 공식 QuantConnect LEAN 이미지(`.env` 의 `LEAN_ENGINE_IMAGE`, 기본 `quantconnect/lean:latest`)를 호스트 Docker 로 실행합니다. 최초 1회 pull 이 있어 시간이 걸립니다(`LEAN_IMAGE_PULL_TIMEOUT_SECONDS`, 기본 1800초). 미리 받으려면 `bash scripts/prefetch-lean-image.sh`. `lean-backtester` 가 `/var/run/docker.sock` 을 마운트하므로 그 소켓에 접근 가능한 신뢰 환경에서만 실행하십시오.
 - **자료는 직접 수집**: 캔들 데이터는 이미지에 들어 있지 않습니다. 첫 이행은 「수집 대상」에서 국장·미장 「전체」로 시작하며, 아래 수집 규모를 감안해 처음에는 「목록」으로 소수 종목만 두고 시험하기를 권합니다.
-- **시장 달력**: 국장·NXT 거래일 판정은 `data/shared/market-calendar` 의 달력 증거가 필요합니다. 서비스가 공급자(KIS·LS 등) 조회로 채우는 부분과, 외부 공개 달력 번들을 `scripts/market_calendar_import.py fetch --store <경로>` 로 받아 `shared/market-calendar/import` 에 두는 경로가 있습니다. 달력이 준비되지 않으면 국장 저장이 거부될 수 있고, 이 경우 [설치·갱신 안내](docs/public-deploy.md) 의 「시장 달력」을 확인하십시오. (빈 설치의 완전 자동 부트스트랩은 이 문서로 보증하지 않습니다 — 알려진 후속입니다.)
+- **시장 달력**: 국장·NXT 거래일 판정에는 `data/shared/market-calendar` 의 달력 증거가 필요합니다. 공개 달력 번들을 내려받는 명령과 **현재 한계**는 [빈 설치의 공식 달력 준비](#빈-설치의-공식-달력-준비) 절이 정본입니다. 요약: 공식 달력 발행에는 2026-01-01 이전의 검증된 동결 이력이 필요하고, 그 이력 사본이 없는 **새 설치는 현재 공식 달력 부트스트랩을 지원하지 않습니다**(알려진 한계, 후속 설계 대기). 달력이 준비되지 않으면 국장 저장이 거부됩니다.
 - **디스크·시간**: 미장 초기 시드는 약 15일, 전 종목 일일 갱신은 약 9시간의 LS 호출 시간을 쓰는 규모이고, 분봉까지 전 종목을 받으면 저장 용량이 큽니다. 충분한 여유 디스크(실제 필요 용량은 수집 범위에 따라 달라 이 문서로 수치를 보증하지 않음)에 `data/` 를 두고, 용량은 「저장 데이터」 화면에서 확인합니다.
 
 ## 업데이트
 
-1. `docker compose pull` 로 새 이미지를 받고 `docker compose up -d` 로 재기동합니다(`.env.example` 에 새 항목이 생겼으면 `.env` 에 추가하고 `bash scripts/init-dev-env.sh` 재실행).
+1. `docker compose pull` 로 새 이미지를 받고 `docker compose up -d` 로 재기동합니다(`.env.example` 에 새 항목이 생겼으면 `.env` 에 추가하고 `bash scripts/init-dev-env.sh` 재실행; 조회 키를 바꿨다면 [키를 바꾼 뒤](#키를-바꾼-뒤) 절의 재생성 명령까지).
 2. 데이터 호환: 저장 포맷·달력 판본이 바뀐 릴리스는 재기동 직후 국장 달력 재결속이 필요할 수 있습니다. 업데이트 전에 진행 중인 수집이 끝났는지 확인하고, 반드시 `data/` 백업을 먼저 만드십시오. 롤백이 필요하면 이전 이미지 태그와 백업한 `data/` 를 함께 되돌려야 합니다(새 형식 데이터를 옛 이미지에 두지 마십시오). 자세한 순서는 [설치·갱신 안내](docs/public-deploy.md).
 
 ## 백업·복원

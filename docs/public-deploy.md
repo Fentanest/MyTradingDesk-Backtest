@@ -25,13 +25,13 @@ bash scripts/deploy-compose.sh --verify      # 이미지·실행 컨테이너 re
 
 - 이 스크립트는 클론한 저장소의 Git HEAD 로 이미지를 빌드하고 OCI revision 라벨이 HEAD 와 같은지 검사합니다. 그래서 Git 클론이어야 하며, 빌드 입력을 커밋하지 않고 고치면 거부됩니다.
 - 이 순서를 `docker compose up -d --no-deps` 로 손수 대체하지 마세요.
-- `.env` 를 고친 뒤에는 `bash scripts/init-dev-env.sh` 를 다시 실행하고(키 파일 반영) 서비스를 재기동하세요.
+- `.env` 를 고친 뒤에는 `bash scripts/init-dev-env.sh` 를 다시 실행하고, 조회 키가 바뀌었으면 README 「키를 바꾼 뒤」대로 `docker compose up -d --no-deps --force-recreate ls-coordinator api-gateway` 로 두 서비스를 재생성한 뒤 healthy 를 확인하세요(일반 `up -d` 는 재생성을 보장하지 않습니다).
 
 ## 갱신
 
 1. 먼저 `data/` 를 백업합니다(README 「백업·복원」). 진행 중인 수집이 끝났는지 확인하세요.
 2. `git pull` 로 새 소스를 받습니다. `.env`·`data/` 는 추적 대상이 아니므로 그대로 남습니다.
-3. `.env.example` 에 새 항목이 생겼으면 `.env` 에 반영하고 `bash scripts/init-dev-env.sh` 를 다시 실행합니다.
+3. `.env.example` 에 새 항목이 생겼으면 `.env` 에 반영하고 `bash scripts/init-dev-env.sh` 를 다시 실행합니다. 조회 키를 바꿨다면 README 「키를 바꾼 뒤」의 재생성 명령(`docker compose up -d --no-deps --force-recreate ls-coordinator api-gateway`)까지 실행합니다.
 4. `docker compose pull` → `docker compose up -d`(또는 위 `deploy-compose.sh`).
 5. 저장 포맷·달력 판본이 바뀐 릴리스는 재기동 직후 국장 달력 재결속이 필요할 수 있습니다. 롤백은 이전 이미지 태그와 백업한 `data/` 를 함께 되돌릴 때만 지원하며, 새 형식 데이터를 옛 이미지에 두지 마세요.
 
@@ -39,7 +39,7 @@ core-engine 은 기동 때 원장 복구에 오래(데이터가 많으면 수십
 
 ## 시장 달력
 
-국장·NXT 거래일 판정에는 `data/shared/market-calendar` 의 달력 증거가 필요합니다. 서비스가 공급자 조회로 채우는 부분과, 외부 공개 달력 번들을 `python3 scripts/market_calendar_import.py fetch --store <경로>` 로 받아 `shared/market-calendar/import` 에 두는 수동 경로가 있습니다. 달력이 준비되지 않으면 국장 저장이 거부될 수 있습니다. 빈 설치의 완전 자동 부트스트랩은 이 문서로 보증하지 않습니다(알려진 후속). 첫 실행 문구는 README 「첫 실행 전제」가 정본이며 충돌하면 README 를 따릅니다.
+국장·NXT 거래일 판정에는 `data/shared/market-calendar` 의 달력 증거가 필요합니다. 정본은 README 「빈 설치의 공식 달력 준비」입니다. **현재 한계**: 공식 달력 발행에는 2026-01-01 이전의 검증된 동결 이력(`frozen-history.json`)이 필요하고, 그 이력 사본이 없는 새 설치는 공식 달력 부트스트랩을 지원하지 않습니다(공개 번들 내려받기 `python3 scripts/market_calendar_import.py fetch --store ./data/shared/market-calendar/import` 는 가능하지만 동결 이력·공식 원장을 만들지 않음). 이 상태에서는 국장 저장이 거부되며, 이를 푸는 설계는 후속 결정 대기입니다. 이 문서는 README 보다 넓게 해석하지 않습니다.
 
 ## 첫 로그인
 
