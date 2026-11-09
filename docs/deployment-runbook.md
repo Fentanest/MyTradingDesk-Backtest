@@ -35,6 +35,15 @@ bash scripts/deploy-compose.sh --verify
 
 현재 `--verify`는 전체 source 이미지·실행 컨테이너의 revision이 실행 디렉터리 HEAD와 같은지 확인한다. NXT 게이트·전체 readiness·운영 설정 무오염까지 증명하지 않는다. 부분 배포에는 그대로 적합하지 않을 수 있다. 승인된 부분 배포를 전량 배포로 조용히 넓히지 말고, 고정 지시서에 서비스별 이미지 식별·실행 revision·설정·readiness·NXT 검사로 된 대체 기준을 적는다. 전체 `--verify` 실패는 실패 그대로 기록한다.
 
+## 게시 절차 — 이미지 태그·다중 아키텍처 (IMG-TAG)
+
+공개 이미지 네임스페이스는 `fentanest/`(`fentanest/mytradingdesk-backtest-*`, 7개)로 고정한다. 사용자는 `docker compose pull`로 받는다.
+
+- **태그**: compose 는 `fentanest/<image>:${IMAGE_TAG:-latest}`. `.env`의 `IMAGE_TAG`(기본 `latest`)로 고정 버전을 고른다. 셸 환경변수 `IMAGE_TAG`는 배포 스크립트가 거부하며, 일회성 변경은 `--tag`/`--dev`/`--namespace`만 쓴다.
+- **게시(단일 아키텍처, 호스트 아키텍처)**: `bash scripts/build-images.sh --tag vX.Y.Z --with-latest` — 빌드 후 revision 라벨을 대조하고 `vX.Y.Z`와 `latest`를 둘 다 push 한다. `--with-latest` 없이 `--tag`만 주면 그 태그만 올린다.
+- **게시(다중 아키텍처)**: `bash scripts/build-images.sh --tag vX.Y.Z --with-latest --multi-arch` — `docker buildx bake --push`(linux/amd64,linux/arm64)로 빌드와 게시를 한 번에 하고 `latest`는 `buildx imagetools create`로 복사한다. 다중 아키텍처 이미지는 로컬에 적재되지 않아 로컬 revision 대조를 생략한다(라벨은 이미지에 포함). buildx 빌더와 레지스트리 로그인이 필요하다.
+- push·게시는 사용자 승인 뒤에만 실행한다.
+
 ## 운영 설정·이미지 확인
 
 실행 컨테이너의 이미지 ID/digest·revision·상태를 배포 대상과 비교한다. `docker inspect`는 필요한 필드만 조회하고 전체 환경변수나 인증값을 출력하지 않는다.

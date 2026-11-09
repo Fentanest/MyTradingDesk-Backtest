@@ -80,7 +80,7 @@ def test_source_build_allowlist_matches_compose_and_has_one_builder_per_image():
             if service["image"] == image
         ]
         assert roles.count("build") == 1, image
-    assert all("${IMAGE_" not in image for image in images)
+    assert all("${IMAGE_" not in image or image.endswith(":${IMAGE_TAG:-latest}") for image in images)
     assert {service.get("pull_policy") for service in built.values()} == {"missing"}
 
 
@@ -242,8 +242,9 @@ def test_manual_image_build_path_always_passes_the_actual_revision():
     assert 'export IMAGE_REVISION="${EXPECTED_REVISION}"' in deploy_source
     assert "source-build-images.tsv" in deploy_source
     compose_source = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    for legacy in ("IMAGE_NAMESPACE", "IMAGE_TAG", "IMAGE_PULL_POLICY", "NO_CACHE"):
+    for legacy in ("IMAGE_NAMESPACE", "IMAGE_PULL_POLICY", "NO_CACHE"):
         assert f"${{{legacy}" not in compose_source
+    assert compose_source.count("${IMAGE_TAG:-latest}") == 7
     for script_source in (source, push_source):
         assert "mytradingdesk-kis-api-gateway" not in script_source
         assert "mytradingdesk-tradingagents-web" not in script_source

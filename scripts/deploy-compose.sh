@@ -15,10 +15,11 @@ MODE_WAS_SET=0
 IMAGE_NAMESPACE_OVERRIDE=""
 IMAGE_TAG_OVERRIDE=""
 NO_CACHE_REQUESTED=0
+MULTI_ARCH=0
 OVERRIDE_FILE=""
 
 usage() {
-  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache]" >&2
+  echo "사용법: $0 [--check|--build-only|--verify|--list-images] [--namespace NAME] [--tag TAG|--dev] [--no-cache] [--multi-arch]" >&2
 }
 
 set_mode() {
@@ -54,6 +55,7 @@ while [[ "$#" -gt 0 ]]; do
       shift
       ;;
     --no-cache) NO_CACHE_REQUESTED=1; shift ;;
+    --multi-arch) MULTI_ARCH=1; shift ;;
     *) usage; exit 2 ;;
   esac
 done
@@ -70,6 +72,11 @@ if [[ -n "${IMAGE_TAG_OVERRIDE}" && ! "${IMAGE_TAG_OVERRIDE}" =~ ^[A-Za-z0-9_][A
 fi
 if [[ "${NO_CACHE_REQUESTED}" == "1" && "${MODE}" != "build" && "${MODE}" != "deploy" ]]; then
   echo "--no-cache는 build/deploy 모드에서만 쓸 수 있습니다" >&2
+  exit 2
+fi
+
+if [[ "${MULTI_ARCH}" == "1" && "${MODE}" != "build" ]]; then
+  echo "--multi-arch는 --build-only 모드에서만 쓸 수 있습니다" >&2
   exit 2
 fi
 
@@ -272,6 +279,15 @@ case "${MODE}" in
     printf '%s\n' "${!UNIQUE_IMAGES[@]}" | sort
     ;;
   build)
+    if [[ "${MULTI_ARCH}" == "1" ]]; then
+      # 다중 아키텍처 이미지는 로컬 docker에 적재할 수 없어 빌드와 동시에 게시한다.
+      # (revision 라벨은 이미지에 구워지므로 로컬 대조는 생략한다.)
+      bake_args=(buildx bake "${COMPOSE_FILES[@]}" --set '*.platform=linux/amd64,linux/arm64' --push)
+      [[ "${NO_CACHE_REQUESTED}" == "0" ]] || bake_args+=(--no-cache)
+      docker "${bake_args[@]}" "${BUILD_SERVICES[@]}"
+      echo "다중 아키텍처 빌드·게시 완료: revision=${EXPECTED_REVISION} images=7"
+      exit 0
+    fi
     build_args=(build)
     [[ "${NO_CACHE_REQUESTED}" == "0" ]] || build_args+=(--no-cache)
     compose "${build_args[@]}" "${BUILD_SERVICES[@]}"
