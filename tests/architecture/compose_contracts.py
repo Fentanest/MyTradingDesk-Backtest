@@ -442,6 +442,7 @@ def test_track_d_volume_cutover_uses_app_roots_and_exact_domain_mounts():
             "${API_GATEWAY_DATA_DIR:-./data/api-gateway}:/app/data",
             "${NXT_ARCHIVER_DATA_DIR:-./data/nxt-archiver}:/app/data/nxt-archiver:ro",
             "${CANDLE_STORE_DATA_DIR:-./data/candle-store/equity}:/app/data/candle-store:ro",
+            "${CANDLE_INDEX_DATA_DIR:-./data/candle-store/index}:/app/data/candle-store/index:ro",
             "${INVESTOR_FLOW_DATA_DIR:-./data/candle-store/investor-flow}:/app/data/investor-flow-store:ro",
             "${SHARED_DATA_DIR:-./data/shared}:/app/data/shared",
             "${DIAGNOSTICS_DATA_DIR:-./data/diagnostics}:/app/data/diagnostics",

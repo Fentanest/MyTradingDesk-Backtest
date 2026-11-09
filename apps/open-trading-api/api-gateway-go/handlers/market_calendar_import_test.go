@@ -142,66 +142,84 @@ func TestCalendarImportReplayConsumers(t *testing.T) {
 	if _, err := s.MarketDateEntry("kr", "nxt", "20251230"); err != nil {
 		t.Fatal("frozen affected", err)
 	}
-	if root := os.Getenv("CALIMP_TEST_REPLAY_ROOT"); root != "" {
-		public := NewMarketCalendarService(&Deps{DataRoot: root})
-		raw, err := os.ReadFile(filepath.Join(public.root, "market-ledger.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var original marketCalendarLedger
-		if err = json.Unmarshal(raw, &original); err != nil {
-			t.Fatal(err)
-		}
-		replay, err := public.readMarketLedger()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i, e := range replay.Entries {
-			if e.State != original.Entries[i].State {
-				t.Fatalf("Rust/Go public replay mismatch %s/%s %s != %s", e.Venue, e.Date, e.State, original.Entries[i].State)
-			}
-		}
-		if _, err := os.Stat(filepath.Join(public.root, "frozen-history.json")); !os.IsNotExist(err) {
-			t.Fatalf("bootstrap must have no frozen: %v", err)
-		}
-		diagnostic := public.importReadiness(time.Now())
-		rustRaw, err := os.ReadFile(filepath.Join(root, "rust-readiness.json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var rust officialObject
-		if err = json.Unmarshal(rustRaw, &rust); err != nil {
-			t.Fatal(err)
-		}
-		for _, key := range []string{"status", "publication_status", "generation_id", "manifest_sha256", "last_attempt", "last_success_download_at", "last_error", "rows", "unverified"} {
-			if !oe(diagnostic[key], rust[key]) {
-				t.Fatalf("diagnostic mismatch %s: Go=%v Rust=%v", key, diagnostic[key], rust[key])
-			}
-		}
-		if len(oa(diagnostic["sources"])) != len(oa(rust["sources"])) {
-			t.Fatal("source count mismatch")
-		}
-		for i, rv := range oa(rust["sources"]) {
-			got, want := oo(oa(diagnostic["sources"])[i]), oo(rv)
-			for _, key := range []string{"venue", "year", "validity", "included", "freshness", "last_valid_checked_at", "unpublished", "unpublished_evidence", "reason"} {
-				if !oe(got[key], want[key]) {
-					t.Fatalf("source diagnostic mismatch %s: Go=%v Rust=%v", key, got[key], want[key])
-				}
-			}
-		}
-
+	if exported := os.Getenv("CALIMP_TEST_REPLAY_ROOT"); exported != "" {
+		roots := []string{exported}
 		if os.Getenv("CALIMP_TEST_PUBLIC_STORE") == "" {
-			for _, coord := range [][3]string{{"kr", "krx", "20261012"}, {"kr", "nxt", "20260102"}, {"us", "regular", "20261127"}} {
-				if _, err := public.MarketBoundaryEntry(coord[0], coord[1], coord[2]); err != nil {
-					t.Fatal(err)
+			roots = append(roots, exported+".mixed")
+		}
+		for _, root := range roots {
+			mixed := root != exported
+			public := NewMarketCalendarService(&Deps{DataRoot: root})
+			raw, err := os.ReadFile(filepath.Join(public.root, "market-ledger.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var original marketCalendarLedger
+			if err = json.Unmarshal(raw, &original); err != nil {
+				t.Fatal(err)
+			}
+			replay, err := public.readMarketLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, e := range replay.Entries {
+				if e.State != original.Entries[i].State {
+					t.Fatalf("Rust/Go public replay mismatch %s/%s %s != %s", e.Venue, e.Date, e.State, original.Entries[i].State)
 				}
 			}
+			if _, err := os.Stat(filepath.Join(public.root, "frozen-history.json")); !mixed && !os.IsNotExist(err) || mixed && err != nil {
+				t.Fatalf("mixed=%t frozen archive: %v", mixed, err)
+			}
+			diagnostic := public.importReadiness(time.Now())
+			rustRaw, err := os.ReadFile(filepath.Join(root, "rust-readiness.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var rust officialObject
+			if err = json.Unmarshal(rustRaw, &rust); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"status", "publication_status", "generation_id", "manifest_sha256", "last_attempt", "last_success_download_at", "last_error", "rows", "legacy_rows", "unverified", "warnings"} {
+				if !oe(diagnostic[key], rust[key]) {
+					t.Fatalf("diagnostic mismatch %s: Go=%v Rust=%v", key, diagnostic[key], rust[key])
+				}
+			}
+			if len(oa(diagnostic["sources"])) != len(oa(rust["sources"])) {
+				t.Fatal("source count mismatch")
+			}
+			for i, rv := range oa(rust["sources"]) {
+				got, want := oo(oa(diagnostic["sources"])[i]), oo(rv)
+				for _, key := range []string{"venue", "year", "validity", "included", "freshness", "last_valid_checked_at", "unpublished", "unpublished_evidence", "reason"} {
+					if !oe(got[key], want[key]) {
+						t.Fatalf("source diagnostic mismatch %s: Go=%v Rust=%v", key, got[key], want[key])
+					}
+				}
+			}
+
+			if os.Getenv("CALIMP_TEST_PUBLIC_STORE") == "" {
+				for _, coord := range [][3]string{{"kr", "krx", "20261012"}, {"kr", "nxt", "20260102"}, {"us", "regular", "20261127"}} {
+					if _, err := public.MarketBoundaryEntry(coord[0], coord[1], coord[2]); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := public.MarketDateEntry("kr", "krx", "20250102"); err == nil {
+				t.Fatal("unsupported 2025 admitted")
+			}
+			if mixed {
+				found := false
+				for _, e := range replay.Entries {
+					if e.Market == "us" && e.Date == "20251224" && e.Proof.Kind == "calendar_with_holiday_metadata" && calendarConfirmed(e.State) {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("mixed legacy early close lost its seed evidence")
+				}
+			}
+			t.Logf("Public diagnostics: %s", oj(diagnostic))
+			t.Logf("mixed=%t; Rust/Go rows: %d", mixed, len(replay.Entries))
 		}
-		if _, err := public.MarketDateEntry("kr", "krx", "20250102"); err == nil {
-			t.Fatal("unsupported 2025 admitted")
-		}
-		t.Logf("Public diagnostics: %s", oj(diagnostic))
-		t.Logf("Public generation: %s; Rust/Go rows: %d", original.Entries[len(original.Entries)-1].Proof.Official.Generation, len(replay.Entries))
 	}
 
 }

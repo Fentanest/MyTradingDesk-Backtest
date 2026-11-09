@@ -106,8 +106,30 @@ fn existing_mixed_history_survives_and_missing_or_damaged_archive_blocks() {
         e.boundary_overrides=None;
         e
     };
+    // Keep one pre-import early close whose open evidence depends on index CSVs.
+    let parity = json_file(calendar_contract::contract_dir().join("fixtures/market-calendar/reader-parity.json")).unwrap();
+    for (path, raw) in parity["files"].as_object().unwrap() {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text(raw)).unwrap();
+    }
+    let case = arr(&parity["cases"]).iter().find(|c| c["name"] == "early_valid").unwrap();
+    let mut early: MarketCalendarEntry = serde_json::from_value(case["ledger"]["entries"][0].clone()).unwrap();
+    early.date = "20251224".into();
+    let record = json_file(root.join(&early.proof.provider_record_refs[0])).unwrap();
+    early.holiday_observation = Some(serde_json::from_value(record["holiday_observations"][&early.date].clone()).unwrap());
+    let line = format!("{},10,11,9,10,1", date(&early.date).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp());
+    for symbol in ["SPI@SPX", "DJI@DJI"] {
+        fs::write(root.join(format!("candle-store/index/us/D/{symbol}.csv")),format!("{line}\n")).unwrap();
+    }
+    early.proof.source_row_hashes = vec![hash(line.as_bytes())];
+    early.proof.proof_id.clear();
+    early.proof.proof_id = hash(&serde_json::to_vec(&early.proof).unwrap());
     let retained = b.entry(&select(&v,"krx","20260102"),now).unwrap();
-    save(&root,&ledger(vec![historical.clone(),legacy("us","regular"),legacy("kr","index"),retained]));
+    let mut initial = ledger(vec![historical.clone(),legacy("us","regular"),legacy("kr","index"),retained,early.clone()]);
+    initial.writer_revision = ledger::HOLIDAY_WRITER_REVISION.into();
+    save(&root, &initial);
+    assert!(ledger::load_market_calendar(root.to_str().unwrap()).unwrap().entries.contains(&early), "legacy early close must replay");
     let (mut m,_,mut files)=inputs(&root,&b);
     // Omit one past row from the new bundle, retaining its original proof/bundle.
     let mut rows:Vec<Value>=serde_json::from_slice(&files["calendar-2026.json"]).unwrap();
@@ -118,6 +140,7 @@ fn existing_mixed_history_survives_and_missing_or_damaged_archive_blocks() {
     let before=json_file(ledger_path(&root)).unwrap()["entries"].clone();
     let frozen_bytes=fs::read(root.join(FREEZE)).unwrap();
     let mut state=b.state.clone();
+    producer::record_manifest(&mut state,&m,&raw,now);
     producer::install(&root,&mut state,&m,&raw,&files,now).unwrap();
     let first=json_file(ledger_path(&root)).unwrap();
     for e in arr(&before) { assert!(arr(&first["entries"]).contains(e),"lost {e}"); }
@@ -138,6 +161,21 @@ fn existing_mixed_history_survives_and_missing_or_damaged_archive_blocks() {
     assert_eq!(fs::read(root.join(FREEZE)).unwrap(),frozen_bytes);
     let keys:BTreeSet<_>=arr(&first["entries"]).iter().map(|e| (e["market"].clone().to_string(),e["venue"].clone().to_string(),e["date"].clone().to_string())).collect();
     assert_eq!(keys.len(),arr(&first["entries"]).len());
+    if let Some(out) = std::env::var("CALIMP_TEST_EXPORT").ok().filter(|_| std::env::var_os("CALIMP_TEST_PUBLIC_STORE").is_none()) {
+        fn copy_fixture(source: &Path, target: &Path) {
+            fs::create_dir_all(target).unwrap();
+            for item in fs::read_dir(source).unwrap() {
+                let path = item.unwrap().path();
+                let dest = target.join(path.file_name().unwrap());
+                if path.is_dir() { copy_fixture(&path, &dest); }
+                else { fs::copy(path, dest).unwrap(); }
+            }
+        }
+        let out = std::path::PathBuf::from(format!("{out}.mixed"));
+        assert!(!out.exists());
+        copy_fixture(&root, &out);
+        write(out.join("rust-readiness.json"), &super::super::super::readiness(&root));
+    }
     println!("mixed compatibility: {} rows; frozen sha256 {}; original entries sha256 {}",keys.len(),hash(&frozen_bytes),sha(&before));
     fs::remove_dir_all(root).unwrap();
 }
