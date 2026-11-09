@@ -168,11 +168,11 @@ func TestImportStrategyReturnsStructuredMetadata(t *testing.T) {
 
 	tmp := t.TempDir()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/strategy/validate" {
+		if r.URL.Path != "/api/strategy/check" {
 			t.Fatalf("unexpected rust path: %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"success","report":{"valid":true,"errors":[],"warnings":[],"summary":{"name":"테스트 전략"}}}`))
+		_, _ = w.Write([]byte(`{"document":{"valid":true}}`))
 	}))
 	defer server.Close()
 

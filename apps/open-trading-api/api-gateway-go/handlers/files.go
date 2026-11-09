@@ -16,9 +16,7 @@ import (
 
 // RegisterFiles wires /api/files/* endpoints (.kis.yaml import/export/templates).
 func RegisterFiles(g fiber.Router, d *Deps) {
-	dir := strategiesDir(d)
-
-	g.Post("/import", importStrategyHandler(d, dir))
+	g.Post("/import", importStrategyHandler(d))
 	g.Post("/validate", validateStrategyFileHandler(d))
 
 	// Export by strategy id
@@ -152,72 +150,44 @@ type rustValidationResponse struct {
 	Message string `json:"message"`
 }
 
-func importStrategyHandler(d *Deps, dir string) fiber.Handler {
+func importStrategyHandler(d *Deps) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		filename, content, err := readUploadedStrategyFile(c)
 		if err != nil {
 			return errJSON(c, fiber.StatusBadRequest, "전략 파일을 읽을 수 없습니다. 전략 파일(.yaml, .yml)을 선택해 주세요.")
 		}
-		validation, err := validateYAMLWithRust(d, content)
+		_ = filename // Original upload name is never a storage path.
+		parsed, err := parseStrategyYAMLString(content)
 		if err != nil {
-			return errJSON(c, fiber.StatusBadGateway, "전략 파일 검사에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+			return errJSON(c, 400, "전략 파일 내용을 확인해 주세요.")
 		}
-		if validation.Status != "success" || !validation.Report.Valid {
-			errors := append([]string{}, validation.Report.Errors...)
-			if validation.Status != "success" && validation.Message != "" && len(errors) == 0 {
-				errors = append(errors, validation.Message)
+		var expected *string
+		if c.FormValue("replace_existing") == "true" {
+			value := c.FormValue("expected_sha256")
+			if value == "" {
+				return errJSON(c, 400, "전략을 다시 불러온 뒤 저장해 주세요.")
 			}
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"success": false,
-				"data": fiber.Map{
-					"valid":  false,
-					"errors": errors,
-				},
-				"message": strings.Join(errors, ", "),
-			})
+			expected = &value
+		} else if c.FormValue("expected_sha256") != "" {
+			return errJSON(c, 400, "기존 전략 교체 여부를 확인해 주세요.")
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
-		}
-
-		tmpFile, err := os.CreateTemp(dir, "import-*.kis.yaml")
+		saved, err := saveStrategy(d, parsed.Doc.Strategy.ID, content, expected)
 		if err != nil {
-			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
+			return sendStrategyStoreError(c, err)
 		}
-		tmpPath := tmpFile.Name()
-		if _, err := tmpFile.WriteString(content); err != nil {
-			tmpFile.Close()
-			_ = os.Remove(tmpPath)
-			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
-		}
-		tmpFile.Close()
-
-		parsed, err := parseStrategyFile(tmpPath)
-		if err != nil {
-			_ = os.Remove(tmpPath)
-			return errJSON(c, fiber.StatusBadRequest, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인해 주세요.")
-		}
-		targetName := parsed.StorageID + ".kis.yaml"
-		if strings.TrimSpace(parsed.StorageID) == "" {
-			targetName = strings.TrimSuffix(filename, filepath.Ext(filename)) + ".kis.yaml"
-		}
-		targetPath := filepath.Join(dir, targetName)
-		if err := os.Rename(tmpPath, targetPath); err != nil {
-			_ = os.Remove(tmpPath)
-			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.")
-		}
-		parsed.Path = filepath.Base(targetPath)
+		parsed = saved.parsed
 
 		return c.JSON(fiber.Map{
 			"success": true,
 			"data": fiber.Map{
-				"id":          parsed.ResponseID,
-				"storage_id":  parsed.StorageID,
-				"name":        parsed.Name,
-				"category":    parsed.Category,
-				"description": parsed.Description,
-				"yaml":        parsed.YAML,
-				"definition":  parsed.Raw,
+				"id":            parsed.ResponseID,
+				"storage_id":    parsed.StorageID,
+				"source_sha256": saved.hash,
+				"name":          parsed.Name,
+				"category":      parsed.Category,
+				"description":   parsed.Description,
+				"yaml":          parsed.YAML,
+				"definition":    parsed.Raw,
 			},
 			"message": "전략 파일을 불러왔습니다.",
 		})

@@ -64,6 +64,10 @@ func TestStrategyBuildHandlerSavesYamlAndNormalizesCustomID(t *testing.T) {
 	tmp := t.TempDir()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/strategy/check" {
+			_, _ = w.Write([]byte(`{"document":{"valid":true}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"status":"success","strategy_id":"custom_demo","strategy_name":"Demo","yaml":"metadata:\n  name: Demo\nstrategy:\n  id: custom_demo\n  category: custom\n  entry:\n    logic: AND\n    conditions: []\n","code":"class DemoStrategy:\n    pass\n"}`))
 	}))
 	defer server.Close()

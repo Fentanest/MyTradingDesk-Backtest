@@ -29,6 +29,8 @@ export interface ImportResult {
   success: boolean;
   data: {
     id: string;
+    storage_id?: string;
+    source_sha256?: string;
     name: string;
     category: string;
     description: string;

@@ -34,9 +34,13 @@ export async function downloadTemplate(id: string): Promise<Blob> {
 /**
  * 전략 Import (YAML 파일 업로드)
  */
-export async function importStrategy(file: File): Promise<ImportResult> {
+export async function importStrategy(file: File, replacement?: { expectedSha256: string }): Promise<ImportResult> {
   const formData = new FormData();
   formData.append("file", file);
+  if (replacement) {
+    formData.append("replace_existing", "true");
+    formData.append("expected_sha256", replacement.expectedSha256);
+  }
   return apiPostForm("/api/files/import", formData);
 }
 
