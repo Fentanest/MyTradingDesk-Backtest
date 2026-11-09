@@ -30,7 +30,7 @@
 
 - **LEAN 이미지**: 국장 백테스트는 공식 QuantConnect LEAN 이미지(`.env` 의 `LEAN_ENGINE_IMAGE`, 기본 `quantconnect/lean:latest`)를 호스트 Docker 로 실행합니다. 최초 1회 pull 이 있어 시간이 걸립니다(`LEAN_IMAGE_PULL_TIMEOUT_SECONDS`, 기본 1800초). 미리 받으려면 `bash scripts/prefetch-lean-image.sh`. `lean-backtester` 가 `/var/run/docker.sock` 을 마운트하므로 그 소켓에 접근 가능한 신뢰 환경에서만 실행하십시오.
 - **자료는 직접 수집**: 캔들 데이터는 이미지에 들어 있지 않습니다. 첫 이행은 「수집 대상」에서 국장·미장 「전체」로 시작하며, 아래 수집 규모를 감안해 처음에는 「목록」으로 소수 종목만 두고 시험하기를 권합니다.
-- **시장 달력**: 국장·NXT 거래일 판정에는 `data/shared/market-calendar` 의 달력 증거가 필요합니다. 공개 달력 번들을 내려받는 명령과 **현재 한계**는 [빈 설치의 공식 달력 준비](#빈-설치의-공식-달력-준비) 절이 정본입니다. 요약: 공식 달력 발행에는 2026-01-01 이전의 검증된 동결 이력이 필요하고, 그 이력 사본이 없는 **새 설치는 현재 공식 달력 부트스트랩을 지원하지 않습니다**(알려진 한계, 후속 설계 대기). 달력이 준비되지 않으면 국장 저장이 거부됩니다.
+- **시장 달력**: core-engine이 worklazytools market-calendar의 공개 검증 번들을 자동으로 받아 공식 달력을 준비합니다. 새 설치에 과거 원장·동결 이력 사본은 필요하지 않습니다. 현재 공개 연도와 준비 확인 방법은 [빈 설치의 공식 달력 준비](#빈-설치의-공식-달력-준비)를 따릅니다. 필요한 날짜·세션이 미확인이면 해당 저장·기간 판정은 거부됩니다.
 - **디스크·시간**: 미장 초기 시드는 약 15일, 전 종목 일일 갱신은 약 9시간의 LS 호출 시간을 쓰는 규모이고, 분봉까지 전 종목을 받으면 저장 용량이 큽니다. 충분한 여유 디스크(실제 필요 용량은 수집 범위에 따라 달라 이 문서로 수치를 보증하지 않음)에 `data/` 를 두고, 용량은 「저장 데이터」 화면에서 확인합니다.
 
 ## 업데이트
@@ -91,51 +91,19 @@ docker run --rm -v "$PWD":/src:ro -v "$PWD":/out alpine \
 
 ### 빈 설치의 공식 달력 준비
 
-현재 공식 달력 발행에는 **2026-01-01 이전의 검증된 동결 이력**이 필요합니다. 공개 manifest와 연도별 달력을 내려받는 명령은 다음과 같습니다. 기본 공유 볼륨의 정확한 호스트 경로이며, `.env`의 `SHARED_DATA_DIR`를 바꿨으면 `./data/shared`를 그 경로로 바꿉니다.
+core-engine은 시작 즉시 외부 공개 번들을 받고, 각 시도 종료 후 5분마다 다시 확인합니다. 신규 설치는 `frozen-history.json`이나 이전 C1 이력 사본 없이 공개 범위를 발행합니다. 최초 수신에 실패하면 준비 전 상태를 유지하며 다음 회차에 재시도합니다.
+
+이 문서 갱신 시 확인한 생산자 공개 대상은 2026·2027년입니다. 거래소·연도별 포함 여부와 유효성은 실제 받은 manifest가 정합니다. 미공급 연도나 미확인 날짜를 추정하지 않습니다. 외부 범위가 valid여도 개별 날짜·세션이 미확인이면 그 근거가 필요한 저장·기간 판정은 허용하지 않습니다.
+
+선택적으로 번들을 미리 내려받으려면 다음 명령을 사용합니다. `.env`의 `SHARED_DATA_DIR`를 바꿨으면 `./data/shared`를 그 경로로 바꿉니다.
 
 ```bash
 python3 scripts/market_calendar_import.py fetch --store ./data/shared/market-calendar/import
 ```
 
-이 명령은 해시가 검증된 `import/state.json`과 `import/bundles/<manifest-sha256>/`만 준비합니다. `frozen-history.json`이나 공식 원장은 만들지 않습니다. 공개 번들을 기존 원장·binding으로 가장해 동결하거나 빈 아카이브를 만드는 방법은 지원하지 않습니다. **기존 C1 이력 사본이 없는 새 사용자의 달력 부트스트랩은 현재 지원되지 않습니다.** 아래 수동 이관은 실제 C1 사본을 가진 경우에만 가능하며, 사본이 없으면 여기서 달력 준비를 중단해야 합니다. 컨테이너 기동이나 fetch 성공을 달력 준비 완료로 보지 않습니다.
+이 명령은 검증 번들과 다운로드 상태만 준비합니다. 공식 원장은 실행 중인 core-engine이 자신의 갱신 회차에서 발행합니다. fetch 성공·파일 존재·컨테이너 기동만으로 준비 완료를 판단하지 마십시오. core `/health/ready`의 `calendar_reader.official_calendar`와 gateway `/api/health`의 `calendar_reader.import_calendar`에서 발행 상태(`publication_status`)·최근 시도(`last_attempt`)·오류(`last_error`)를 확인합니다. 원장이 없는 최초 수신 실패·미발행 상태에서도 이 진단을 확인할 수 있습니다. gateway `/api/market-calendar?market=kr&venue=krx&date=YYYYMMDD`에서 실제 대상 날짜의 proof kind·허용 여부·미확인 사유를 확인합니다. NXT는 `venue=nxt`, 미국은 `market=us&venue=regular`로 확인합니다.
 
-실제 이력이 있으면 아래 동결·이관 절차(기존 설치의 운영 기록을 가진 관리자용)에 따라 읽기 전용 사본과 당시의 정확한 core 이미지 digest를 준비합니다(`--freeze-calendar-history`를 지원하는 P2 이미지 필요). 사본은 `shared/market-calendar/market-ledger.json`, `shared/market-calendar/nxt-cutover.json`, C1 generation·raw가 있는 `nxt-archiver/`, 원장이 참조하는 `shared/market-calendar/provider-cache`·`provider-raw` 등 검증 입력 전체를 원래 DATA_ROOT 상대 위치에 보존해야 합니다. 누락된 증거의 미확인 상태도 그대로 동결되므로 일부 파일만 복사하지 않습니다. 자격증명은 넣지 않습니다.
-
-다음은 **서비스를 아직 시작하지 않은 새 설치**에서의 명령입니다. `CALENDAR_SNAPSHOT`과 `CALENDAR_FREEZE_IMAGE`는 준비한 사본의 절대 경로와 그 사본의 binding/계약에 일치하는 실제 이미지 digest로 지정합니다. binding의 revision을 수동 변경하지 않습니다. 출력 부모는 입력 사본 바깥에 만들고 `frozen` 하위 디렉터리는 없어야 합니다.
-
-```bash
-export CALENDAR_SNAPSHOT=/absolute/path/to/verified-calendar-snapshot
-export CALENDAR_FREEZE_IMAGE=fentanest/mytradingdesk-backtest-core-engine@sha256:REPLACE_WITH_CAPTURED_DIGEST
-mkdir -p ./calendar-freeze-output
-docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
-  --entrypoint /app/core-engine-rust \
-  --mount "type=bind,src=${CALENDAR_SNAPSHOT},dst=/input,readonly" \
-  --mount "type=bind,src=$(pwd)/calendar-freeze-output,dst=/output" \
-  "${CALENDAR_FREEZE_IMAGE}" --freeze-calendar-history /input /output/frozen
-```
-
-도구는 서비스 시작·키 로드·수집 없이 기존 proof를 재검증하고 `frozen-history.json`과 `market-calendar-ledger.json`을 새 디렉터리에 만듭니다. 기존 설치의 운영 기록(날짜·상태·분봉 경계·종료 시각·미확인 보존)과 대조를 마친 뒤에만 설치합니다(이 대조 절차는 공개 배포본에 포함되지 않으며 기존 이력 사본을 가진 관리자만 수행할 수 있습니다). 기본 경로의 새 설치에는 다음 명령을 사용합니다. 동결 대상이 아닌 기존 US·지수 행의 재검증에 필요한 provider 증거도 함께 보존합니다. `SHARED_DATA_DIR`가 다르면 목적지를 바꾸고, 기존 원장이 있는 환경에서는 실행하지 않습니다.
-
-```bash
-(
-  set -e
-  test -s ./calendar-freeze-output/frozen/frozen-history.json
-  test -s ./calendar-freeze-output/frozen/market-calendar-ledger.json
-  test ! -e ./data/shared/market-calendar/frozen-history.json
-  test ! -e ./data/shared/market-calendar/market-ledger.json
-  mkdir -p ./data/shared/market-calendar
-  for calendar_proof_dir in provider-cache provider-raw; do
-    if test -d "${CALENDAR_SNAPSHOT}/shared/market-calendar/${calendar_proof_dir}"; then
-      test ! -e "./data/shared/market-calendar/${calendar_proof_dir}"
-      cp -a "${CALENDAR_SNAPSHOT}/shared/market-calendar/${calendar_proof_dir}" "./data/shared/market-calendar/${calendar_proof_dir}"
-    fi
-  done
-  install -m 0640 ./calendar-freeze-output/frozen/frozen-history.json ./data/shared/market-calendar/frozen-history.json
-  install -m 0640 ./calendar-freeze-output/frozen/market-calendar-ledger.json ./data/shared/market-calendar/market-ledger.json
-)
-```
-
-처음 core가 공식 원장을 발행한 뒤 `/api/market-calendar`의 대상 날짜 proof kind·미확인 사유와 core `/health/ready`의 달력 상태를 확인합니다. 다운로드 완료·파일 존재만으로 날짜·세션 사용 가능을 판정하지 않습니다. 스냅샷·이미지·동결 출력과 공개 import 번들은 함께 보관합니다.
+네트워크 실패 시 이전 `current`와 원장은 보존하고 최신 철회·시도 진단은 기록합니다. 유효 기간·scope 철회·날짜별 미확인은 계속 적용됩니다. 기존 설치의 동결 이력은 유지하십시오. 동결 파일의 파손이나 기존 공식 이력의 근거 누락은 복구가 필요한 오류이며 빈 파일로 대체하지 마십시오. C1 이력의 별도 동결 이관은 기존 설치 관리자용 절차로, 새 설치의 준비 단계가 아닙니다.
 
 ### 키를 바꾼 뒤
 

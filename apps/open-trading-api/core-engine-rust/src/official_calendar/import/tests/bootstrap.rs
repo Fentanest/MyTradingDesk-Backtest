@@ -70,6 +70,24 @@ fn bootstrap_without_history_and_repeat_publication() {
 }
 
 #[test]
+fn bootstrap_without_ledger_rejects_corrupt_archive() {
+    let (root, v, b) = fixture();
+    let now = timestamp(&v["now"]).unwrap();
+    let (m, raw, files) = inputs(&root, &b);
+    fs::remove_file(root.join(STORE).join("state.json")).unwrap();
+    assert!(!ledger_path(&root).exists());
+    fs::write(root.join(FREEZE), b"broken").unwrap();
+    let mut state = json!({"schema_version":1});
+    producer::record_manifest(&mut state, &m, &raw, now);
+
+    assert!(producer::install(&root, &mut state, &m, &raw, &files, now).is_err());
+    assert!(!ledger_path(&root).exists());
+    assert!(state.get("current").is_none());
+    assert!(!root.join(STORE).join("state.json").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn existing_mixed_history_survives_and_missing_or_damaged_archive_blocks() {
     let (root,v,b) = fixture();
     let now = timestamp(&v["now"]).unwrap();

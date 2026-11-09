@@ -1,3 +1,9 @@
+## BT-CALENDAR-EXTERNAL-W3 — Codx (구현 완료·정식 검수 대기)
+
+- W1+W2 검수 후보 9c5d432e의 계약·신규 설치 절차를 5종 문서에 반영했다. frozen 부재만 선택 사항이며 기존 공식 과거 근거 손상은 발행 거부다. 비공식 US/지수 이력 보존은 20260101 이전 범위다.
+- 원장이 없는 최초 실패에서도 미발행·최근 시도·오류를 진단하고, 실패 시 이전 current/원장을 보존하되 최신 철회·시도 진단은 기록한다. 공개 v1에 없는 judge metadata를 새 gate로 요구하지 않는다.
+- 검수 권고의 원장 없음+손상 archive 시험 1건 및 load_frozen 오류 무시 변이의 실패 증거, 문서/코드 필드·쿼리 대조는 `.sol-logs/BT-CALENDAR-EXTERNAL-W3/REPORT.md`에 보존한다. 운영 인수·전체 검사·push·반영은 수행하지 않는다.
+
 ## 2026-11-02 Codx — BT-KR-GENBUSY-RETRY (Reviewer(sonnet) 검수 대기)
 
 - pending 응답 저장에서 parser 점유가 기존 admission 재시도를 소진하면 즉시 격리되는 반례를 합성 physical-v2 root/실제 mutex/단일 mock 응답으로 재현했다. 저장 호출만 제한 재시도하고 fetch·page checkpoint·다른 오류 경계는 유지했다.

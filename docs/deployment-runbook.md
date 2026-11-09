@@ -176,6 +176,8 @@ content 검증 이관은 없다. 조건 미달은 기존 전체 복구로 내려
 
 ## CALIMP P2 → P3: reader-first and historical proof migration
 
+범위: 이 절은 **기존 C1 운영 이력의 이관 전용**이며 새 설치의 준비 단계가 아니다.
+
 2026-10-19 P2 prepares readers and an offline migration command only. **No P2
 production write, POST, restart or deployment is authorized.** U10 and periodic
 collection keep their current inputs. The previous NXT/C1 rebind procedure above
@@ -226,10 +228,8 @@ This is a deployment procedure for a separately authorized integration owner;
 CALIMP-P3-CANDLE itself performs no production writes or restarts.
 
 The **core-engine** owns both public download and ledger publication, in the
-existing integrity worker startup. It fetches immediately, then at **06:30,
-07:30, 12:00 and 18:00 Asia/Seoul**. If the startup request fails, it retries
-at five-minute intervals up to twelve times; the first success stops those
-retries, and exhaustion returns to the scheduled times. The old startup/periodic reconciler is no
+existing integrity worker. It fetches at **startup and five minutes after each
+completed attempt, including failures**. The old startup/periodic reconciler is no
 longer scheduled. Retained explicit legacy reconcile calls cannot overwrite a
 ledger containing import/frozen proofs or an import state file. Go calendar
 collectors and the Python archiver's C1 refresh/rebind/candidate generation no
@@ -237,12 +237,8 @@ longer start. The independent NXT price-list page walk remains available until
 P4 replaces that input; it neither uses C1 date authority nor writes the market
 ledger. C1 modules and their manual/offline tests are retained for P4.
 
-Before enabling this image, prepare and review the P2 frozen history archive
-under `shared/market-calendar/frozen-history.json`. Without a valid archive the
-producer retains its previous state/ledger and reports an import failure. A
-missing archive must not be replaced with an empty file to force transition.
-The candidate ledger contains frozen official records before 20260101 and external
-import records from 20260101 onward. Pre-cutover non-official US/index evidence,
+A new installation with no historical official rows publishes the validated external bundle without a frozen archive. An existing installation retains and validates its frozen history and all required original evidence. Missing or corrupt evidence for existing historical official rows still blocks replacement publication; do not force transition with an empty archive. Frozen official records remain limited to dates before 20260101, and the current import reader admits dates from 20260101 onward. Legacy P2 migration is an existing-installation procedure, not a bootstrap prerequisite for a new installation.
+Pre-cutover non-official US/index evidence,
 which P2 does not freeze, is retained unchanged with its existing proof/replay;
 it is not regenerated. An old official date missing from the archive blocks
 publication instead of silently deleting that date. Freshness (48-hour warning,
@@ -261,7 +257,9 @@ failure stops cleanup only; it never rolls back a successful publication.
 Every manifest file hash must pass before a bundle is installed. The producer
 publishes new held/stale scopes to `import/state.json` **before** downloading
 its year files; a subsequent failed year download retains those revocations.
-Failure retains the prior bundle and ledger. `last_attempt` records the failure;
+Failure retains the previous `current` and ledger while recording latest
+revocations and attempt diagnostics. Without a ledger, readiness still exposes
+`last_attempt`, `last_error` and `publication_status=unpublished`. `last_attempt` records the failure;
 `last_success_download_at` is a separate transport clock. Re-downloading the
 same manifest preserves `current.downloaded_at`, which is part of each row's
 proof. Scope expiry still follows its own valid `last_checked_at`.
@@ -296,6 +294,11 @@ snapshot with the prior reader, including historical windows and W/M/Y, before
 resuming the prior producer. If that coherent backup is absent, retain the new
 reader and fix the candidate; do not synthesize a legacy binding. No OHLCV
 rewrite belongs to this migration.
+
+A new installation rolled back to an older image that requires frozen history
+may lose publication capability again. Restore the previous image together with
+a coherent data backup supported by that image; do not delete archives or reissue
+C1 bindings as part of this procedure.
 
 ### P3 operating-state release gate (2026-11-04)
 

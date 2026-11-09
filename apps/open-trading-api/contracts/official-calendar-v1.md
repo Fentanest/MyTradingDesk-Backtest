@@ -225,7 +225,8 @@ never trust another scope's generation time or extend age on a redownload.
 Pending held/stale downgrades revoke the affected scope even when download
 failed. After P3-F1, the 48-hour warning and seven-day expiry apply only to
 **today and future dates**, using Asia/Seoul for KR and America/New_York for US.
-Past dates keep the last verified external value without an age deadline;
+Past dates within the P3-F2 horizon below keep the last verified external value
+without an age deadline;
 held/stale still revokes them. The replay cache also expires at local midnight
 so an expired today's row is reconsidered when it becomes past. This clock
 is distinct from the retained C1 24-hour warning-only rule. Readiness exposes
@@ -245,13 +246,7 @@ responsibility. Existing unavailable historical states remain unavailable.
 
 ## CALIMP P3 producer (2026-10-19)
 
-The core integrity startup owns public import at startup and 06:30/07:30/12:00/
-18:00 KST. A failed startup fetch has at most twelve five-minute retries, ending
-at the first success or returning to the regular schedule when exhausted.
-Its old C1/rule reconciliation and gateway/Python automatic collectors
-are stopped, with definitions retained until P4. An existing validated frozen
-archive is required for publication. Both Go and Rust independently replay
-external bytes and projections; import NXT authority does not need C1 binding.
+The core integrity worker owns public import and ledger publication. It fetches at startup and repeats five minutes after each completed attempt, including failures. New installations publish validated public import rows without requiring a frozen archive, a C1 ledger or a historical binding. Only an absent frozen file is optional; a present invalid archive remains an error. Existing historical official rows still require their validated frozen records, and existing non-official US/index history before 20260101 is retained with its original evidence. No empty archive or synthetic binding is created. The old C1/rule reconciliation and gateway/Python automatic collectors remain stopped. Both Go and Rust independently replay external bytes and projections; import NXT authority does not need C1 binding.
 Same-manifest re-downloads preserve the proof's `downloaded_at`. Latest scope
 revocations are published before fetching year files, even on subsequent failure.
 Each file is atomically replaced; readers withhold mismatched generations during
@@ -266,5 +261,18 @@ while applying current scope revocations; omitted future dates remain unverified
 An omitted scope does not release a previously observed held/stale signal. Cleanup
 keeps all state/ledger references (including retained history) and the newest
 three received bundles. Cleanup errors do not undo publication.
+
+— Codx
+
+P3-F2 limits past-date retention to the market-local last valid scope confirmation
+day + 7 calendar days (Asia/Seoul for KR, America/New_York for US), with original
+proof replay and current held/stale revocations still required. A published
+unknown does not become verified merely by becoming past.
+
+The upstream public format is `public/v1/manifest.json` plus the declared `calendar-YYYY.json` arrays, mechanically exported from the producer's internal JSONL publication. Public v1 does not carry judges or prompt metadata. The consumer validates the supported public envelope, exact inventory, byte hashes, generation, scope authority and recomputed row projections; internal judge metadata is not a new runtime admission requirement. Unsupported or missing dates remain unverified. The existing import cutoff is 20260101; publishing earlier years requires a separately reviewed consumer extension as well as producer evidence. Diagnostic sources and refresh results never grant date or session authority.
+
+Refresh failures preserve the previous `current` and ledger while recording latest
+revocations and attempt diagnostics. Even without a ledger, diagnostics expose
+`last_attempt`, `last_error` and `publication_status=unpublished`.
 
 — Codx
