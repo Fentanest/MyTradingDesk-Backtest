@@ -18,6 +18,7 @@
 
 import { consumeHandoff, sourceHash } from "@/lib/strategy-editor/handoff";
 import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
+import { StrategyCheckDetails } from "@/components/backtest/StrategyCheckDetails";
 import { RuntimeParamInputs } from "@/components/strategy-editor/RuntimeParamInputs";
 import { getStrategyYaml } from "@/lib/api/strategies";
 import { checkBacktest } from "@/lib/api/backtest";
@@ -1429,7 +1430,7 @@ export default function BacktestPage() {
               </div>
             )}
 
-          {activeYaml && <div className="ds-card ds-stack"><p role="status">{!support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}</p>{(support?.document?.first_error || support?.execution?.first_error) && <details><summary>오류 상세</summary><pre>{JSON.stringify(support.document?.first_error ?? support.execution?.first_error, null, 2)}</pre></details>}</div>}
+          {activeYaml && <div className="ds-card ds-stack"><p role="status">{!support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}</p><StrategyCheckDetails documentError={support?.document?.first_error} executionError={support?.execution?.first_error} /></div>}
 
           {/* 종목 선택 */}
           <div className="ds-card ds-stack">
