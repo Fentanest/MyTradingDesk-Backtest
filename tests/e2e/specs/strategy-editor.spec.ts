@@ -236,6 +236,7 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await expect(detail.locator('pre')).toBeVisible();
   await expect(detail.locator('pre')).toContainText('HISTORICAL_EVENT_UNSUPPORTED');
   await expect(detail.locator('pre')).toContainText('strategy.graph.entrypoints');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: path.join(shots, `${info.project.name}-historical-technical.png`) });
   await detail.getByText('기술 정보 보기', { exact: true }).click();
   // An unfamiliar code and English backend message stay in the technical fold too.

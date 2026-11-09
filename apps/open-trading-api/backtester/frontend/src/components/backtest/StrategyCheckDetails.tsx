@@ -47,7 +47,7 @@ export function StrategyCheckDetails({ documentError, executionError }: {
     <ul>{[documentError, executionError].map((error, index) => error && <li key={index}>{errorSummary(error, index === 0)}</li>)}</ul>
     <details>
       <summary>기술 정보 보기</summary>
-      {[documentError, executionError].map((error, index) => error && <pre key={index}>{JSON.stringify(error, null, 2)}</pre>)}
+      {[documentError, executionError].map((error, index) => error && <pre key={index} style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(error, null, 2)}</pre>)}
     </details>
   </details>;
 }
