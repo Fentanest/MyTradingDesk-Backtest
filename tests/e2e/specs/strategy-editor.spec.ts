@@ -12,7 +12,7 @@ test('전략 목록의 긴 이름은 카드 안에 표시된다', async ({ page 
   const longStrategy = { id: 'long_name_preset', name: longName };
   await page.route('**/*', async route => {
     const api = new URL(route.request().url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
-    if (api === '/api/strategies') return route.fulfill({ json: { strategies: [longStrategy, { id: 'custom_short', name: '시험 전략' }] } });
+    if (api === '/api/strategies') return route.fulfill({ json: { strategies: [longStrategy, { id: 'custom_z', name: '하락 추세 전략' }, { id: 'custom_a', name: '가나다 전략' }, { id: 'custom_short', name: '시험 전략' }] } });
     if (api === '/api/files/templates') return route.fulfill({ json: { success: true, data: [longStrategy] } });
     if (api === '/api/candles/provider-bad-rows/summary') return route.fulfill({ json: { unhandled_gap_count: 0 } });
     return route.fallback();
@@ -21,6 +21,9 @@ test('전략 목록의 긴 이름은 카드 안에 표시된다', async ({ page 
   const list = page.getByRole('complementary', { name: '전략 목록' });
   await expect(list.getByRole('button').filter({ hasText: longName }).first()).toBeVisible();
   await page.screenshot({ path: path.join(shots, `${info.project.name}-long-name-list.png`) });
+  await expect(list.locator('.se-list-item').filter({ hasText: '내 전략' }).locator('span:first-child')).toHaveText(['가나다 전략', '시험 전략', '하락 추세 전략']);
+  await expect(list.locator('.se-list-item').first()).toHaveAttribute('title', longName);
+  await expect(list.getByRole('button').filter({ hasText: longName })).toHaveCount(2);
   // Check rendered text as well as button borders: nowrap text can overflow a fitting button.
   const overflowing = await list.evaluate(card => {
     const bounds = card.getBoundingClientRect();
@@ -35,6 +38,7 @@ test('전략 목록의 긴 이름은 카드 안에 표시된다', async ({ page 
 test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ page, context }, info) => {
   test.setTimeout(90_000);
   mkdirSync(shots, { recursive: true });
+  let documentError: { code: string; path: string; message: string } | null = null;
   const documents = new Map<string, string>(); let failSave = 0; let writes = 0; const runs: any[] = [], checks: any[] = [];
   await page.route('**/*', async route => {
     const req = route.request(), u = new URL(req.url()), api = u.pathname.replace(/^\/backtest(?=\/api\/)/, '');
@@ -50,7 +54,8 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
     if (api.startsWith('/api/symbols/')) return reply({ code: api.split('/').at(-1), name: '예시 종목' });
     if (api === '/api/backtest/check') {
       const body = req.postDataJSON(); checks.push(body); const unsupported = body.yaml_content.includes("trigger: quote_tick");
-      return reply({ data: { source_hash: sha(body.yaml_content), context_hash: sha(req.postData()!), document: { valid: true }, execution: { target: 'rust', status: unsupported ? 'unsupported' : 'supported', ...(unsupported ? { first_error: { code: 'LIVE_ONLY_TRIGGER', path: 'strategy.graph', message: '실시간 시세 조건은 과거 데이터로 시험할 수 없습니다.' } } : {}) } } });
+      if (documentError) return reply({ data: { source_hash: sha(body.yaml_content), context_hash: sha(req.postData()!), document: { valid: false, first_error: documentError }, execution: null } });
+      return reply({ data: { source_hash: sha(body.yaml_content), context_hash: sha(req.postData()!), document: { valid: true }, execution: { target: 'rust', status: unsupported ? 'unsupported' : 'supported', ...(unsupported ? { first_error: { code: 'HISTORICAL_EVENT_UNSUPPORTED', path: 'strategy.graph.entrypoints', message: 'HISTORICAL_EVENT_UNSUPPORTED: trigger quote_tick cannot be replayed' } } : {}) } } });
     }
     if (api === '/api/backtest/run') {
       const body = req.postDataJSON(); runs.push(body);
@@ -220,6 +225,30 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   const alert = await page.getByTestId('backtest-input-error').boundingBox();
   const grid = await page.locator('.ds-backtest-grid').boundingBox();
   expect(grid!.y - (alert!.y + alert!.height)).toBeGreaterThanOrEqual(16);
+  await page.getByText('오류 상세', { exact: true }).click();
+  const detail = page.locator('details').filter({ has: page.getByText('오류 상세', { exact: true }) });
+  await expect(detail.locator('li')).toContainText('평가 시점 · 실시간 사건을 사용하는 조건입니다.');
+  await expect(detail.locator('li')).toContainText('봉 마감');
+  await expect(detail.locator('pre')).toBeHidden();
+  await page.getByText('오류 상세', { exact: true }).scrollIntoViewIfNeeded();
   await page.screenshot({ path: path.join(shots, `${info.project.name}-historical-refusal.png`) });
+  await detail.getByText('기술 정보 보기', { exact: true }).click();
+  await expect(detail.locator('pre')).toBeVisible();
+  await expect(detail.locator('pre')).toContainText('HISTORICAL_EVENT_UNSUPPORTED');
+  await expect(detail.locator('pre')).toContainText('strategy.graph.entrypoints');
+  await page.screenshot({ path: path.join(shots, `${info.project.name}-historical-technical.png`) });
+  await detail.getByText('기술 정보 보기', { exact: true }).click();
+  // An unfamiliar code and English backend message stay in the technical fold too.
+  documentError = { code: 'FUTURE_RULE', path: 'metadata.name', message: 'FUTURE_RULE: metadata.name: internal English detail' };
+  await page.getByRole('spinbutton', { name: 'threshold', exact: true }).fill('28');
+  await expect(detail.locator('li')).toContainText('전략 정보의 전략 이름');
+  await page.getByText('오류 상세', { exact: true }).click();
+  await expect(detail.locator('li')).toBeVisible();
+  await expect(detail.locator('li')).toContainText('편집기에서 해당 조건과 입력값을 확인해 주세요.');
+  await expect(detail.locator('li')).not.toContainText(/FUTURE_RULE|metadata.name|internal English/);
+  await expect(detail.locator('pre')).toBeHidden();
+  await detail.getByText('기술 정보 보기', { exact: true }).click();
+  await expect(detail.locator('pre')).toContainText(documentError.message);
+  expect(runs).toHaveLength(count);
 
 });
