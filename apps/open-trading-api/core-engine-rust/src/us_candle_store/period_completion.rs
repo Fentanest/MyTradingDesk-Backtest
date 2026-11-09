@@ -1,5 +1,4 @@
-//! CAL-0i: direct-provider, regular-session closed buckets. Calendar work is
-//! shared across the universe; UTC midnight labels are dates, never ET instants.
+//! Requested US period ranges; UTC midnight labels are dates, never ET instants.
 use super::*;
 use crate::candle_store::period_completion::{bucket, PeriodCompletion, PeriodExhaustion};
 use std::collections::BTreeSet;
@@ -33,160 +32,40 @@ pub(super) fn plan(
         .retain(|leg| !matches!(leg.period.as_str(), "W" | "M" | "Y"));
     // D ahead of minutes and every period leg, independent of hot/cold tier.
     st.frozen_legs.sort_by_key(|leg| leg.period != "D");
-    let engine = crate::candle_expectations::ExpectationEngine::load(Path::new(root), 0)?;
-    let today = now
-        .with_timezone(&chrono_tz::America::New_York)
-        .date_naive();
-    for tf in ["W", "M", "Y"] {
-        let outcome = engine.expected_periods(
-            "regular",
-            "regular",
-            tf,
-            crate::candle_expectations::DateRange {
-                start: today,
-                end: today,
-                as_of: now,
-            },
-        )?;
-        st.boundary_plan.decisions.insert(
-            tf.into(),
-            crate::candle_due::Decision::from_outcome(outcome),
-        );
-    }
-    let Some(calendar_start) = engine.first_date("us", "regular") else {
-        return Ok(());
+    let target = if st.target_date.is_empty() {
+        now.with_timezone(&chrono_tz::America::New_York).date_naive()
+    } else {
+        date(&st.target_date).context("invalid period request date")?
     };
-    let candidates: BTreeMap<_, _> = ["W", "M", "Y"]
-        .into_iter()
-        .map(|tf| {
-            (
-                tf,
-                crate::candle_due::BoundaryPlan::completed_periods_with_engine(
-                    &engine,
-                    "regular",
-                    "regular",
-                    tf,
-                    today,
-                    (today - calendar_start).num_days().max(0),
-                    now,
-                ),
-            )
-        })
-        .collect();
-    for (tf, periods) in &candidates {
-        if let Some(last) = periods.last() {
-            let outcome = engine.expected_periods(
-                "regular",
-                "regular",
-                tf,
-                crate::candle_expectations::DateRange {
-                    start: last.last_trading_date,
-                    end: last.last_trading_date,
-                    as_of: now,
-                },
-            )?;
-            st.boundary_plan.decisions.insert(
-                (*tf).into(),
-                crate::candle_due::Decision::from_outcome(outcome),
-            );
-        }
-    }
-    let owner = crate::series_ledger_store::StoreHandle::for_registered_root(Path::new(root))?;
-    let listing = owner.try_read_view()?.listing("us")?;
-    let listing: BTreeMap<_, _> = listing
-        .entries()
-        .iter()
-        .map(|e| (e.symbol.as_str(), &e.eligibility))
-        .collect();
     let mut reads = 0usize;
     let mut symbols = BTreeSet::new();
     for symbol in universe.hot.iter().chain(&universe.boundary_cold) {
         if !symbols.insert(symbol.symbol.clone()) {
             continue;
         }
-        let mut symbol_rows = BTreeMap::new();
         for tf in ["W", "M", "Y"] {
             reads += 1;
-            symbol_rows.insert(tf, read_range(root, tf, &symbol.symbol, None, None));
-        }
-        let stored_floor = symbol_rows
-            .values()
-            .flatten()
-            .filter_map(|c| chrono::DateTime::from_timestamp(c.ts, 0))
-            .map(|at| at.date_naive())
-            .min()
-            .or_else(|| coverage(root, "D", &symbol.symbol).and_then(|(first, _)| date(&first)));
-        let eligibility = listing.get(symbol.symbol.as_str());
-        let n1_floor = eligibility.and_then(|e| {
-            [
-                e.listing_start_date.as_deref(),
-                Some(e.eligibility_start_date.as_str()),
-            ]
-            .into_iter()
-            .flatten()
-            .filter_map(date)
-            .max()
-        });
-        for tf in ["W", "M", "Y"] {
-            let stored = &symbol_rows[tf];
-            let own_floor = stored
-                .first()
-                .and_then(|c| chrono::DateTime::from_timestamp(c.ts, 0))
-                .map(|at| at.date_naive());
-            let Some(floor) = own_floor.or(stored_floor).or(n1_floor) else {
-                continue;
-            };
-            let floor = n1_floor.map_or(floor, |n1| floor.max(n1));
+            let stored = read_range(root, tf, &symbol.symbol, None, None);
+            let floor = stored.iter()
+                .filter_map(|c| chrono::DateTime::from_timestamp(c.ts, 0))
+                .map(|at| at.date_naive()).min()
+                .unwrap_or(date(DAILY_FLOOR_DATE).expect("history floor"));
             let timeframe = crate::candle_expectations::Timeframe::parse(tf)?;
-            let ceiling = eligibility
-                .and_then(|e| e.eligibility_end_date.as_deref())
-                .and_then(date)
-                .map(|d| timeframe.label(d));
-            let periods: Vec<_> = candidates[tf]
-                .iter()
-                .filter(|p| {
-                    p.label >= timeframe.label(floor)
-                        && ceiling.as_ref().is_none_or(|end| &p.label <= end)
-                })
-                .collect();
-            let Some(last) = periods.last() else {
-                continue;
-            };
-            let present = membership(stored, tf);
-            let allowed: BTreeSet<_> = periods.iter().map(|p| p.label.clone()).collect();
-            let missing: BTreeSet<_> = allowed.difference(&present).cloned().collect();
-            let key = format!("{}:{tf}", symbol.symbol);
-            if missing.is_empty() {
-                st.period_exhausted.remove(&key);
-                continue;
-            }
-            if st.period_exhausted.get(&key).is_some_and(|old| {
-                old.allowed == allowed
-                    && old.missing == missing
-                    && old.stored_hash.as_ref().is_none_or(|h| h == &hash(stored))
-            }) {
-                continue;
-            }
-            let overlap = periods.iter().rev().find(|p| present.contains(&p.label));
-            let first = periods
-                .iter()
-                .find(|p| missing.contains(&p.label) || overlap.is_some_and(|o| o.label == p.label))
-                .unwrap_or(last);
-            let completion = PeriodCompletion {
-                calendar_start: Some(calendar_start),
-                start: timeframe.bounds(first.first_trading_date)?.0.to_string(),
-                end: timeframe.bounds(last.last_trading_date)?.1.to_string(),
-                allowed,
-                missing,
-            };
             st.frozen_legs.push(UpdateLeg {
                 symbol: symbol.clone(),
                 period: tf.into(),
                 tier: UpdateTier::BoundaryCold,
                 daily_back_days: 0,
-                target_date: last.last_trading_date.to_string(),
-                bucket_id: last.label.clone(),
-                completion: Some(completion),
+                target_date: target.to_string(),
+                bucket_id: timeframe.label(target),
+                completion: Some(PeriodCompletion {
+                    calendar_start: None,
+                    start: timeframe.bounds(floor.min(target))?.0.to_string(),
+                    end: target.to_string(),
+                    // Keep old manifest fields without inferring market-day sets.
+                    allowed: BTreeSet::new(),
+                    missing: BTreeSet::new(),
+                }),
             });
         }
     }
@@ -194,7 +73,6 @@ pub(super) fn plan(
         event = "us_period_plan",
         symbols = symbols.len(),
         csv_reads = reads,
-        calendar_loads = 1,
         elapsed_us = timer.elapsed().as_micros() as u64,
         legs = st.frozen_legs.len()
     );
@@ -263,27 +141,23 @@ pub(super) fn complete(
     plan: &PeriodCompletion,
 ) -> Result<Vec<String>> {
     let path = csv_path(root, period, symbol);
-    let gap_buckets=if crate::provider_bad_rows::path(root).try_exists()? {
-        let gaps=provider_gaps_in_range(root, symbol, period, &plan.start, &plan.end)?;
-        let doc=crate::provider_bad_rows::load(root)?;
-        gaps.item_ids.iter().filter_map(|id|doc.items.get(id)).filter_map(|i|crate::provider_bad_rows::bucket(&i.observation).transpose()).collect::<Result<BTreeSet<_>>>()?
-    } else {BTreeSet::new()};
+    let has_gaps = if crate::provider_bad_rows::path(root).try_exists()? {
+        let gaps = provider_gaps_in_range(root, symbol, period, &plan.start, &plan.end)?;
+        gaps.unhandled + gaps.excluded > 0
+    } else { false };
     let stored = crate::candle_csv::read(&path)?;
-    if stored.is_empty() && !plan.missing.is_empty() && plan.missing.is_subset(&gap_buckets) {return Ok(vec![]);}
-    let found: BTreeSet<_> = stored
-        .iter()
-        .filter_map(|r| bucket(&r.candle, period))
-        .collect();
-    anyhow::ensure!(
-        plan.missing.difference(&found).all(|b|gap_buckets.contains(b)),
-        "ls_no_data_without_proof: period buckets missing"
-    );
+    let in_range = |row: &&crate::candle_csv::Row| {
+        chrono::DateTime::from_timestamp(row.candle.ts, 0).is_some_and(|at| {
+            let date = at.date_naive().to_string();
+            date >= plan.start && date <= plan.end
+        })
+    };
+    anyhow::ensure!(stored.iter().filter(in_range).next().is_some() || has_gaps,
+        "ls_no_data_without_proof: no stored period rows in requested range");
     let proofs: BTreeSet<_> = stored
         .iter()
-        .filter(|r| {
-            bucket(&r.candle, period).is_some_and(|b| plan.missing.contains(&b))
-                && !r.proof_id.is_empty()
-        })
+        .filter(in_range)
+        .filter(|r| !r.proof_id.is_empty())
         .map(|r| r.proof_id.clone())
         .collect();
     Ok(proofs.into_iter().collect())
@@ -364,10 +238,20 @@ pub(super) async fn collect(
         );
         bars = to_store_candles(&full.candles);
     }
-    let stored_rows = write_period(&state.data_root, &sym.symbol, period, &bars, rebase).await?;
+    let write = write_period(&state.data_root, &sym.symbol, period, &bars, rebase);
+    let stored_rows = if bars.is_empty() || (!rebase && fetch.truncated) {
+        // Preserve partial rows without awarding the enclosing attempt a
+        // collection-complete receipt that recovery could misread as success.
+        crate::candle_wal::collection_scope(String::new(), write).await?
+    } else { write.await? };
+    let provider_gaps = provider_gaps_in_range(&state.data_root, &sym.symbol, period, &plan.start, &plan.end)?;
+    anyhow::ensure!(!bars.is_empty() || provider_gaps.unhandled + provider_gaps.excluded > 0,
+        "ls_no_data_without_proof: empty period response");
+    // A capped walk keeps received rows, but does not claim provider completion.
+    anyhow::ensure!(rebase || !fetch.truncated, "period_range_incomplete: provider walk truncated");
     let proof_ids = complete(&state.data_root, &sym.symbol, period, plan)?;
     Ok(UpdatePeriodOutcome {
-        provider_gaps: provider_gaps_in_range(&state.data_root, &sym.symbol, period, &plan.start, &plan.end)?,
+        provider_gaps,
         stored_rows,
         proof_ids,
         ..Default::default()
@@ -436,8 +320,7 @@ pub(super) async fn run_campaign(state: &Arc<EngineState>, max_calls: u32) -> Re
         st.regular_zero_scope_checked = true;
         st.boundary_plan = crate::candle_due::BoundaryPlan::default();
         plan(&state.data_root, &universe_plan, &mut st, now)?;
-        // Even a calendar wait or a fully stored set is a completed scan, not a
-        // runnable 36,609-coordinate placeholder denominator.
+        // Freeze the requested coordinates and their actual query ranges.
         let legs = std::mem::take(&mut st.frozen_legs);
         st.denominator = Some(crate::candle_due::Denominator {
             frozen_at: now.to_rfc3339(),

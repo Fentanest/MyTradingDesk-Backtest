@@ -174,10 +174,6 @@ pub struct ExpectationEngine<C> {
     grace_seconds: i64,
 }
 impl ExpectationEngine<LedgerCalendar> {
-    pub(crate) fn first_date(&self, market: &str, venue: &str) -> Option<NaiveDate> {
-        self.calendar.first_date(market, venue)
-    }
-
     pub fn load(data_root: &Path, grace_seconds: u32) -> Result<Self> {
         let dir = crate::calendar_contract::contract_dir();
         let contract = Contract::from_dir(&dir)?;
