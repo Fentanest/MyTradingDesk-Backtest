@@ -276,7 +276,7 @@ Held/stale and >7-day expiry must revoke the affected scope. US early-close
 daytime is unknown; premarket and the approved 13:00–17:00 after remain usable.
 Unknown dates/phases remain unavailable to the corresponding candle authorities;
 no WTS order route is restored. Run the final full gate and obtain
-Reviewer(sonnet) review/Claude audit before any integration or deployment.
+Sonnet review (Paseo Sonnet reviewer agent)/Claude audit before any integration or deployment.
 
 Rollback: stop the new producer in the separately approved switch window,
 restore the saved **prior images plus legacy ledger/C1 generation/raw/binding/

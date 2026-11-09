@@ -1,63 +1,58 @@
 # 에이전트 호출·복구 런북
 
-2026-09-22 정리. 정책은 PROJECT_RULES.md, 정확한 모델은 `docs/agent-ops-config.json`이 정본이다. 첫 호출·설치 버전/환경 변경·복구 때 읽고 확인한 같은 계약은 재사용한다. 아래 명령은 사용자 Linux 호스트에서 실행한다. 문서·파일 생성은 호스트에서의 성공 증명이 아니다.
+2026-09-22 정리. 정책은 PROJECT_RULES.md 가 정본이다. 에이전트 이름 → Paseo 실행값(provider/model·모드)은 §0 표가 정본이고, `docs/agent-ops-config.json` 은 보조 실행기(`agent_ops.py`·`codex_direct.py`·`gemini_research.py`)가 읽는 모델 설정이다 — 두 곳의 같은 모델 값은 일치시킨다. 첫 호출·설치 버전/환경 변경·복구 때 읽고 확인한 같은 계약은 재사용한다. 아래 명령은 사용자 Linux 호스트에서 실행한다. 문서·파일 생성은 호스트에서의 성공 증명이 아니다.
 
-## 0. 기본 실행 표면 — herdr (2026-10-26·10-27 사용자 지시, 2026-10-31 반영)
+## 0. 기본 실행 표면 — Paseo (2026-11-09 사용자 지시로 herdr 에서 전환)
 
-사용자가 herdr 화면에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 herdr 페인(작업공간 탭)에서 대화형 세션으로 띄운다.** 대상은 Codex(Sol, Reviewer(sol)·Reviewer(astra)), Claude 작업자(Sonnet, 임시 구현 Opus, Reviewer(sonnet)), Gemini(agy)다. 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. herdr를 쓸 수 없을 때(`HERDR_ENV` 없음, herdr 서버 장애)만 §2 companion 직접 호출(`scripts/codex_direct.py`)·§3 `agy -p` 대체 경로를 쓰고 그 이유를 기록한다. OpenCode·Muse 는 쓰지 않는다.
+사용자가 Paseo 앱에서 직접 지켜볼 수 있도록 **외부 에이전트는 모두 Paseo 에이전트(총괄의 하위 에이전트)로 띄운다.** 대상은 Codex(Sol·Astra·Terra), Claude 작업자(Sonnet, 임시 구현 Opus), Gemini(antigravity/agy)이고, Muse(OpenCode)는 사용자가 요구할 때만이다. 총괄 Claude 는 Paseo 가 주입한 MCP 도구(`create_agent`·`send_agent_prompt` 등)로 발주한다. 헤드리스 companion `--background`·`codex exec`·`agy -p`·`nohup`, 총괄 세션의 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 기본 경로가 아니다. Paseo 를 쓸 수 없을 때(Paseo MCP 도구 없음, daemon 장애)만 §2 companion 직접 호출(`scripts/codex_direct.py`)·§3 `agy -p` 대체 경로를 쓰고 그 이유를 기록한다. **Muse 는 사용자가 호출을 요구하기 전에는 부르지 않는다**(2026-11-09 사용자 지시).
 
-**권한 — 사용자 명시 승인(2026-10-26 「권한 차단당하지 말고」, 2026-10-28 「권한 빡빡할 필요 없다」).** 권한 질문·샌드박스 때문에 작업자가 멈추거나 빈 결과로 끝나지 않도록 아래 플래그로 시작한다. 모델은 항상 명시한다.
+**권한 — 사용자 명시 승인(2026-10-26 「권한 차단당하지 말고」, 2026-10-28 「권한 빡빡할 필요 없다」).** 권한 질문·샌드박스 때문에 작업자가 멈추거나 빈 결과로 끝나지 않도록 아래 모드로 시작한다. 모델은 항상 명시한다.
 
-| 역할 | Herdr World 프로필(이름·id) | `--kind` | `--` 뒤 인자 |
-|---|---|---|---|
-| 총괄 | Orchestrator(`firstmate`) — claude opus, permission auto | `claude` | (사용자가 World 에서 띄운다) |
-| 대리 총괄(총괄 사용량 소진·부재 시) | Deputy Orchestrator(`orchestrator-copy`) — codex gpt-6-astra, permission never | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
-| Sol(구현 주력) | Builder(sol)(`builder-copy-3`) — codex gpt-6.1-sol, effort high, permission never | `codex` | `-C "$WT" -m gpt-6.1-sol -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
-| Sonnet(구현자) | Builder(sonnet)(`builder-copy-2`) — claude sonnet, bypassPermissions | `claude` | `--model sonnet --dangerously-skip-permissions` |
-| Opus(3회 실패 임시 구현) | Builder(opus)(`builder-astra-copy`) — claude opus, bypassPermissions | `claude` | `--model opus --dangerously-skip-permissions` |
-| 계획 검토(`!계획!`·`!계획만!`)·같은 오류 3회 수정 실패 검수 | Reviewer(astra)(`reviewer-copy`) — codex gpt-6-astra, permission never, code-review 스킬 | `codex` | `-C "$WT" -m gpt-6-astra --dangerously-bypass-approvals-and-sandbox` |
-| 정식 검수 기본 — Sonnet·Opus 구현분 | Reviewer(sol)(`reviewer-astra-copy`) — codex gpt-6.1-sol, permission never, code-review 스킬 | `codex` | `-C "$WT" -m gpt-6.1-sol --dangerously-bypass-approvals-and-sandbox` |
-| 정식 검수 — Sol 구현분(대척점 교차) | Reviewer(sonnet)(`reviewer-astra-copy-2`) — claude sonnet, bypassPermissions, code-review 스킬 | `claude` | `--model sonnet --dangerously-skip-permissions` |
-| Gemini(조사) | Web Researcher(`new-agent`) — agy | `agy` | `--add-dir "$WT" --model gemini-4-argon-high --dangerously-skip-permissions` |
-| Terra(조사 대체 — Gemini 한도 초과 시) | Code Analyst(`web-researcher-copy`) — codex gpt-6.1-terra, permission never | `codex` | `-C "$WT" -m gpt-6.1-terra --dangerously-bypass-approvals-and-sandbox` |
-| Terra(실제 화면 재순회·버그 재현) | QA Engineer(`new-agent-3`) — codex gpt-6.1-terra, effort high, permission never | `codex` | `-C "$WT" -m gpt-6.1-terra -c model_reasoning_effort=high --dangerously-bypass-approvals-and-sandbox` |
+**에이전트 표 — 이 표가 유일한 정본이다**(2026-11-09 사용자 지시). Paseo 에이전트 프로필(`list_profiles`)은 쓰지 않는다 — 비어 있어도 정상이고, 생겨도 이 표가 우선한다. 에이전트 이름(Sol·Astra·Terra·Sonnet·Opus·Fable·Gemini·Muse)은 모든 저장소에서 같은 provider/model 을 가리키고, 역할만 저장소마다 다르다. `create_agent` 에는 `provider`=`<provider>/<model>`, `settings.modeId`, `settings.thinkingOptionId` 로 그대로 옮겨 적는다.
 
-- **프로필 우선**: 사용자가 Herdr World 에서 프로필로 띄우면 그 프로필의 harness·모델·permission·role 이 적용되고 World Board·Town 에 담당자로 연결된다(세션 연결 수동 작업 불필요). 총괄이 CLI 로 띄울 때는 위 인자로 **같은 프로필의 모델·권한을 재현**하고, 탭 라벨은 프로필 이름 기반(`sol-<작업>`, `reviewer-astra-<작업>`·`reviewer-sol-<작업>`·`reviewer-sonnet-<작업>` 등)으로 한다. Codex 프로필의 permission `never`(승인 질문 없음)는 CLI 의 `--dangerously-bypass-approvals-and-sandbox`와 같은 취지로 본다.
-- 이 프로젝트에서 쓰지 않는 프로필: Builder(opencode)(OpenCode 미사용), Builder(astra)(Astra 는 구현하지 않음), Reviewer(opus 기본 검수자 아님 — Claude 검수가 필요할 때만 총괄 판단). Advisor(fable)·Designer(opus)는 총괄이 필요할 때만 부르며 정식 검수·구현 배정을 대신하지 않는다.
+| 에이전트 | `provider`(provider/model) | `modeId` | `thinkingOptionId` | 이 프로젝트의 역할 |
+|---|---|---|---|---|
+| Sol | `codex/gpt-6.1-sol` | `full-access` | `high` | 구현 주력, 정식 검수 기본(Sonnet·Opus 구현분) |
+| Astra | `codex/gpt-6-astra` | `full-access` | `high` | 계획 검토(`!계획!`·`!계획만!`), 같은 오류 3회 수정 실패 검수, 대리 총괄. 구현하지 않음 |
+| Terra | `codex/gpt-6.1-terra` | `full-access` | `high` | Gemini 두 모델 모두 한도 초과 시 조사 대체, 실제 화면 재순회·버그 재현 |
+| Sonnet | `claude/claude-sonnet-5-5` | `bypassPermissions` | (기본) | 구현자, Sol 구현분 정식 검수(대척점 교차) |
+| Opus | `claude/claude-opus-5-5` | `bypassPermissions` | (기본) | 같은 작업 3회 이상 실패 시 임시 구현. 총괄(Fable 부재 시)은 사용자가 직접 띄운다 |
+| Fable | `claude/claude-fable-5-1` | `auto` | (기본) | 총괄 1순위(사용자가 직접 띄운다). 총괄이 부를 때는 조언만 |
+| Gemini | `antigravity/gemini-4-argon-high` | `full-access` | — | 조사·원문 수집·시각 검토. 한도 초과 확인 시 `antigravity/gemini-3.8-flash-high` 로 재호출 |
+| Muse | `opencode/opencode-go/muse-spark-1.3-contributor` | `build` | (기본) | **사용자가 호출을 요구하기 전에는 부르지 않는다.** 요구받으면 그 일만 맡기고 정식 검수·구현 기본 배정을 대신하지 않음 |
 
-**권한 범위 — 최대 허용(2026-10-31 사용자 지시 「권한은 최대한 허락하는 쪽으로 모두 맞추고」).** 위 플래그로 띄운 작업자는 작업서의 일을 끝내는 데 필요한 명령을 질문 없이 실행한다.
+- 모드 대응: Codex `full-access` 는 기존 `--dangerously-bypass-approvals-and-sandbox`, Claude `bypassPermissions` 는 `--dangerously-skip-permissions`, antigravity `full-access` 는 agy `--dangerously-skip-permissions` 와 같은 취지다.
+- 에이전트 제목은 `<에이전트>-<작업>`(예: `sol-<작업>`, `astra-plan-<작업>`, `sol-review-<작업>`, `sonnet-review-<작업>`)으로 해 구현 세션과 검수 세션을 구분한다. 같은 모델이라도 구현·검수는 별도 에이전트다.
+- 총괄 자신은 사용자가 Paseo 앱에서 Fable(없으면 실제 확인한 Opus)로 띄운다. 대리 총괄은 표의 Astra 값으로 띄우고 작업서에 대리 총괄 역할을 적는다.
+
+**권한 범위 — 최대 허용(2026-10-31 사용자 지시 「권한은 최대한 허락하는 쪽으로 모두 맞추고」).** 위 모드로 띄운 작업자는 작업서의 일을 끝내는 데 필요한 명령을 질문 없이 실행한다.
 - 허용: 자기 worktree·작업 브랜치의 파일 쓰기와 커밋(총괄 대리 커밋이 기본이 아니다), 네트워크, 작업 공간 안 패키지·도구 설치, docker·`sudo`, 운영 데이터·로그·컨테이너 상태 읽기, 시험용 일회용 서비스·컨테이너 기동과 정리, 작업서가 지정한 운영 단계(출고·재적재·스냅샷·기기 시험 등)의 실행.
-- 남기는 금지(되돌릴 수 없거나 바깥에 영향이 가는 것만): 비밀값·토큰 출력·전송, 실주문·실결제·주문 API, 사용자 승인 없는 원격 push·출고·스토어 업로드, 운영 데이터 삭제·수동 수정(작업서가 지정한 운영 단계 제외), 다른 작업의 worktree 쓰기, 전역 설정(`~/.claude`·`~/.codex`·셸 rc 등) 변경, 여러 에이전트가 함께 쓰는 공용 서비스(adb 서버·운영 Redis 등) 재시작.
+- 남기는 금지(되돌릴 수 없거나 바깥에 영향이 가는 것만): 비밀값·토큰 출력·전송, 실주문·실결제·주문 API, 사용자 승인 없는 원격 push·출고·스토어 업로드, 운영 데이터 삭제·수동 수정(작업서가 지정한 운영 단계 제외), 다른 작업의 worktree 쓰기, 전역 설정(`~/.claude`·`~/.codex`·`~/.paseo`·셸 rc 등) 변경, 여러 에이전트가 함께 쓰는 공용 서비스(adb 서버·운영 Redis·Paseo daemon 등) 재시작.
 - 지킨 여부는 작업서의 사후 검사(`git status --short`, `find <경로> -newer <marker>`, 운영 기록)로 확인한다.
 
 ### 절차
 
-총괄 Claude 자신이 herdr 페인 안에서 실행 중이어야 한다(`test "$HERDR_ENV" = 1`). 아니면 바깥에서 사용자의 herdr 세션을 조작하지 말고 herdr 안에서 다시 열어 달라고 요청한다. 명령 문법의 정본은 설치된 `herdr agent`/`herdr pane` 도움말이다.
+총괄 Claude 는 Paseo 에이전트로 실행 중이어야 한다(`PASEO_AGENT_ID` 가 있고 `mcp__paseo__*` 도구가 보임). 아니면 바깥에서 사용자의 Paseo 세션을 조작하지 말고 Paseo 안에서 다시 열어 달라고 요청한다. 도구 문법의 정본은 Paseo MCP 도구 설명과 `paseo --help` 다.
 
-```bash
-WT=/절대/경로/작업-worktree; NAME=sol-<작업>        # 이름: [a-z][a-z0-9_-]{0,31}, 살아 있는 에이전트끼리 유일
-P=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$WT" --label "$NAME" --no-focus | jq -r .result.root_pane.pane_id)
-herdr agent start "$NAME" --kind codex --pane "$P" --timeout 60000 -- -C "$WT" -m gpt-6.1-sol --dangerously-bypass-approvals-and-sandbox
-herdr agent prompt "$NAME" "작업서 <경로> 를 읽고 수행하라. 결과는 <결과경로> 에 쓰고, 끝나면 그 경로와 한 줄 요약만 답하라."
-herdr agent wait "$NAME" --timeout 3600000        # 긴 작업: Bash run_in_background 로 걸어 완료 알림을 받는다
-herdr agent read "$NAME" --source recent-unwrapped --lines 200
-```
+1. 작업 공간: 총괄이 작업 worktree 를 준비한 뒤(`git worktree add`, §1) `create_workspace(isolation="local", path=<WT 절대경로>, title=<작업>)` 로 그 디렉터리를 Paseo 작업 공간으로 등록하고 `workspaceId` 를 받는다. 이미 등록된 경로는 `list_workspaces` 로 찾아 재사용한다. Paseo 관리 worktree(`isolation="worktree"`)로 브랜치를 새로 만들지 않는다 — 브랜치·worktree 는 이 프로젝트 규칙대로 총괄이 만든다.
+2. 기동: `create_agent(title="sol-<작업>", provider="codex/gpt-6.1-sol", settings={modeId:"full-access", thinkingOptionId:"high"}, workspaceId=<id>, initialPrompt="작업서 <경로> 를 읽고 수행하라. 결과는 <결과경로> 에 쓰고, 끝나면 그 경로와 한 줄 요약만 답하라.", notifyOnFinish=true)`. 반환된 agentId 를 작업 기록·`.team/ledger.md` 에 남긴다.
+3. 대기·완료: `notifyOnFinish` 알림(완료·오류·권한 요청)을 받는다. 짧은 폴링 대신 알림을 기다리고, 필요할 때 `get_agent_status`·`get_agent_activity` 로 상태와 마지막 응답을 본다. 셸에서는 `paseo wait <agentId>`·`paseo logs <agentId>` 를 쓸 수 있다.
+4. 후속: 같은 작업의 후속은 같은 agentId 로 `send_agent_prompt` 해 세션을 잇는다. 다른 작업·다른 worktree 는 새 에이전트.
 
-- 배치: 담당자마다 탭 하나(라벨=에이전트 이름), `--no-focus`. ID 는 JSON 응답에서 읽는다.
-- 기동 확인: Codex 는 `~/.codex/sessions/<날짜>/` rollout 의 turn_context 로 model·cwd·sandbox 를 확인해 기록한다. 새로 시작한 Codex 세션은 Herdr World 에 자동 연결되지 않을 수 있다 — 그때 `pane.report_agent_session`(herdr 소켓, source `herdr:codex`, agent_session_id=thread ID)로 연결한다.
-- 대기·완료: `idle`/`done`은 입력 대기일 뿐이다. 결과 파일·diff·검사 출력으로 완료를 판정한다. `timeout`·`agent_prompt_stalled`는 미전달의 증거가 아니므로 같은 프롬프트를 바로 다시 보내지 말고 `agent get`/`agent read`부터 본다. `blocked`는 화면을 읽고 작업서 범위 안이면 `agent send-keys`, 밖이면 사용자에게 묻는다.
-- 후속: 같은 작업의 후속은 같은 이름으로 `agent prompt`해 세션을 잇는다. 다른 작업·다른 worktree는 새 탭·새 세션.
-- 정식 검수: 검수자 탭에 고정 후보·검수 worktree·정식 결과 경로를 지정해 한 번 발주하고 결과 파일을 회수한다. companion 잡 ID 기반 `dispatch-review`/`finish-review`는 herdr 를 못 쓸 때만.
-- 정리: 결과를 회수해 보고한 뒤 **자기가 만든 탭만** 닫는다. 사용자가 보는 중이면 남긴다. 다른 탭·워크스페이스·`herdr server stop`은 건드리지 않는다.
-- 검사 실행 주의: `validate-all`처럼 rustc 를 크게 돌리는 검사는 좁은 페인에서 진단 출력 ICE 가 관측됐다 — 터미널에 붙이지 않은 배경 실행(`setsid … </dev/null`)과 `COLUMNS=200 CARGO_TERM_WIDTH=200`로 돌린다.
+- 기동 확인: Codex 는 `~/.codex/sessions/<날짜>/` rollout 의 turn_context 로 model·cwd·sandbox 를 확인해 기록한다. Claude·antigravity·OpenCode 는 `get_agent_status` 의 provider·model·cwd 로 확인한다.
+- 대기 판정: idle·완료 알림은 입력 대기일 뿐이다. 결과 파일·diff·검사 출력으로 완료를 판정한다. 응답이 늦다고 같은 프롬프트를 바로 다시 보내지 말고 `get_agent_status`/`get_agent_activity` 부터 본다.
+- 질문·멈춤 감시: 권한 요청 알림이 오거나 상태가 입력 대기·질문에서 멈추면 `list_pending_permissions` 로 내용을 읽고, 작업서 범위 안이면 `respond_to_permission` 또는 `send_agent_prompt` 로 답하고, 밖이면 사용자에게 묻는다. 결과를 기다리는 동안 작업자의 질문·권한 대기를 방치하지 않는다.
+- 정식 검수: 검수자 에이전트에 고정 후보·검수 worktree(별도 작업 공간)·정식 결과 경로를 지정해 한 번 발주하고 결과 파일을 회수한다. companion 잡 ID 기반 `dispatch-review`/`finish-review`는 Paseo 를 못 쓸 때만.
+- 정리: 결과를 회수해 보고한 뒤 **자기가 만든 에이전트만** 곧바로 `archive_agent` 로 정리한다(2026-11-09 사용자 지시). 결과 회수 전 같은 작업의 후속 프롬프트는 같은 에이전트로 보낸다. 다른 에이전트·작업 공간·Paseo daemon 은 건드리지 않는다.
+- 검사 실행 주의: `validate-all`처럼 rustc 를 크게 돌리는 검사는 좁은 터미널에서 진단 출력 ICE 가 관측됐다 — 터미널에 붙이지 않은 배경 실행(`setsid … </dev/null`)과 `COLUMNS=200 CARGO_TERM_WIDTH=200`로 돌린다.
 
 ## 1. 실행 유형과 worktree
 
 | 유형 | 모델·용도 | 실제 권한 |
 |---|---|---|
-| 조사/순수 원문 대조 | Gemini, 한도 초과 조사 대체 Terra, 순수 계획 판독 Reviewer(astra) | 원문 읽기·검색·허용 조사 스크립트. 제품 수정 없음 |
-| 격리 검수 재현 | Reviewer(sol)·Reviewer(sonnet)(구현자 대척점), 3회 수정 실패 시 Reviewer(astra) | 검수 worktree의 임시 빌드·테스트·보고 쓰기. 제품 원본·커밋·push·배포 금지 |
-| 구현 | Sol | 승인된 자기 구현 worktree의 제품 수정·국소 검사·보존 커밋 |
+| 조사/순수 원문 대조 | Gemini(argon, 한도 초과 시 3.8 Flash), 둘 다 한도 초과 시 조사 대체 Terra, 순수 계획 판독 Astra | 원문 읽기·검색·허용 조사 스크립트. 제품 수정 없음 |
+| 격리 검수 재현 | Sol·Sonnet 검수(구현자 대척점), 3회 수정 실패 시 Astra | 검수 worktree의 임시 빌드·테스트·보고 쓰기. 제품 원본·커밋·push·배포 금지 |
+| 구현 | Sol·Sonnet, 3회 실패 시 Opus | 승인된 자기 구현 worktree의 제품 수정·국소 검사·보존 커밋 |
 
 쓰기 sandbox와 제품 구현 허가는 별개다. 검수에 필요한 쓰기를 막아 증거가 0개인 상태를 정상 검수로 만들지 않는다. 반대로 `--write`를 주고 ‘수정하지 마’라는 프롬프트만으로 운영·다른 worktree까지 보호됐다고 주장하지 않는다.
 
@@ -67,7 +62,7 @@ worktree를 사용할 때 실제 호스트의 trusted 프로젝트 설정, linke
 
 필요한 의존성 준비는 지정 준비 담당이 실제 lock·설치 상태를 확인한 후 수행한다. 매 호출 무조건 재설치하지 않으며, 병렬 작업이 변경 가능한 node_modules·fixture를 공유하지 않는다. 준비 미완료를 테스트 통과로 바꾸지 않는다.
 
-## 2. Codex — 공식 플러그인 companion 직접 호출(herdr 대체 경로)
+## 2. Codex — 공식 플러그인 companion 직접 호출(Paseo 대체 경로)
 
 기존 **공식 Claude용 Codex 플러그인**을 유지한다. `Agent(codex:codex-rescue)`를 거치는 LLM 포워더 대신 그 플러그인의 `scripts/codex-companion.mjs`를 직접 부른다. 별도 Codex API·`nohup codex exec`·다른 하네스로 바꾸지 않는다.
 
@@ -103,9 +98,9 @@ python3 scripts/codex_direct.py --repo "$WORKTREE" cancel "$JOB"
 
 발주 예약은 실제 호출 전 저장하고 잡 ID·실제 실행값은 직후 보존한다. 응답을 잃어 발주 여부가 불명확한 경우 자동 재시도하지 않는다. 같은 worktree의 살아 있는 잡과 미확정 예약을 먼저 확인한다. 원인이 확인된 실패도 취소·종료·diff 보존 뒤에만 재발주한다.
 
-## 3. Gemini — 단일 모델, 셸 허용, 결과 회수(herdr 대체 경로는 `agy -p`)
+## 3. Gemini — argon 우선·한도 초과 시 3.8 Flash, 셸 허용, 결과 회수(Paseo 대체 경로는 `agy -p`)
 
-모든 호출은 **`--model gemini-4-argon-high`**를 명시한다. `--mode plan`, 다른 모델 선택, 모델 생략을 쓰지 않는다(2026-10-31 사용자 지시로 3.8 Flash → argon; 이전 2026-10-03 3.1 Pro → 3.8 Flash). 기존 agy·구독 연결을 유지한다. 구 gemini CLI나 별도 API 과금으로 조용히 바꾸지 않는다.
+첫 호출은 **`--model gemini-4-argon-high`**를 명시한다. 실제 한도 초과가 로그·상태로 확인되면 **`gemini-3.8-flash-high`**로 같은 작업을 다시 호출한다(2026-11-09 사용자 지시). 3.8 Flash 도 한도 초과면 Terra 로 대체한다. `--mode plan`, 그 밖의 모델 선택, 모델 생략을 쓰지 않는다(이력: 2026-10-31 3.8 Flash → argon, 2026-10-03 3.1 Pro → 3.8 Flash). 기존 agy·구독 연결을 유지한다. 구 gemini CLI나 별도 API 과금으로 조용히 바꾸지 않는다.
 
 ```bash
 agy --add-dir "$WORKTREE" --model gemini-4-argon-high \
@@ -133,13 +128,13 @@ agy --add-dir "$WORKTREE" --model gemini-4-argon-high \
 - 수집 → 부족한 자료 재수집은 **외부의 명시적인 순차 단계**로 연결한다. 첫 agy 호출의 실제 결과를 저장하고 결과를 확인한 후, 필요 항목과 기존 증거 경로를 다음 agy 호출에 전달한다. 인쇄 모드의 가상의 ‘다음 턴’에 의존하지 않는다.
 - 결과가 완결됐는데 agy가 유휴 상태로 남는 경우는 실제 최종 산출물을 확인한 뒤 소유한 실행만 종료한다. 출력 0바이트·타임아웃·부분 출력은 미확인이다. 회수되지 않은 내부 배경 작업을 완료로 간주하지 않는다.
 
-셸·git 읽기·검색·조사 스크립트는 허용한다. 과거 ‘셸 전면 금지’·특정 allowlist 개수·일괄 짧은 인자 제한은 폐기한다. 비밀값·실주문·운영 데이터/서비스 변경·다른 작업트리 변경 금지는 유지한다. 실제 환경 거부는 stderr·현재 설정·해당 대화 로그로 진단하고, 고칠 수 있는 원인을 고친 뒤 **같은 Gemini 3.8 Flash**로 재실행한다. 한도 초과가 아닌 오류를 Terra 전환으로 처리하지 않는다.
+셸·git 읽기·검색·조사 스크립트는 허용한다. 과거 ‘셸 전면 금지’·특정 allowlist 개수·일괄 짧은 인자 제한은 폐기한다. 비밀값·실주문·운영 데이터/서비스 변경·다른 작업트리 변경 금지는 유지한다. 실제 환경 거부는 stderr·현재 설정·해당 대화 로그로 진단하고, 고칠 수 있는 원인을 고친 뒤 **같은 Gemini 모델**로 재실행한다. 한도 초과가 아닌 오류를 3.8 Flash·Terra 전환으로 처리하지 않는다.
 
 ## 4. 증거 기록과 정식 검수 발주
 
 정식 검수자가 전체 요구사항·소스·검사 증거를 직접 대조한다. 도구 입력·예외 처리는 `docs/agent-ops-guide.md`를 따른다.
 
-`check`는 로컬 원문·검사 증거 기록과 누적/보충/검수 필요를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 검수할 때만 고정 후보의 별도 review worktree를 준비하고 `dispatch-review`를 실행한다. `--dispatch --review-worktree ...`를 주면 check가 검수 필요로 판정한 경우 같은 발주기를 호출한다. `review_assignment`에 따라 기본 Reviewer(sol), `implemented_by=gpt-6.1-sol`이면 Reviewer(sonnet), Sonnet·Opus 구현분이면 Reviewer(sol)을 선택한다. `--review-kind plan` 또는 `--same-blocker-fixes 3` 이상(같은 차단이 수정 후에도 남은 회차, 기본 0)이면 Reviewer(astra)를 선택한다. 두 옵션은 `check --dispatch`에도 적용된다. 구현자와 같은 모델 검수는 거부한다. Claude 비대화형 실행 수단이 없는 현재 대체 경로는 Sonnet 배정을 companion으로 넘기지 않고 예약 전에 `herdr Reviewer(sonnet) 필요` 오류(exit 2)로 중단한다. herdr §0의 Reviewer(sonnet)으로 발주하고 companion 모델로 바꾸지 않는다. 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`도 같은 선택기를 쓰며, `request_mode` 자체로 검토 종류를 추정하지 않는다. 정식 검수 결과는 `finish-review`로 회수한다. 일반 단계에 Claude의 재승인을 끼워 넣지 않는다.
+`check`는 로컬 원문·검사 증거 기록과 누적/보충/검수 필요를 반환한다. `boundary`는 영역 전환 또는 최종 단계에서 묶음을 닫는다. 검수할 때만 고정 후보의 별도 review worktree를 준비하고 `dispatch-review`를 실행한다. `--dispatch --review-worktree ...`를 주면 check가 검수 필요로 판정한 경우 같은 발주기를 호출한다. `review_assignment`에 따라 기본 Sol, `implemented_by=gpt-6.1-sol`이면 Sonnet, Sonnet·Opus 구현분이면 Sol 검수를 선택한다. `--review-kind plan` 또는 `--same-blocker-fixes 3` 이상(같은 차단이 수정 후에도 남은 회차, 기본 0)이면 Astra 를 선택한다. 두 옵션은 `check --dispatch`에도 적용된다. 구현자와 같은 모델 검수는 거부한다. Claude 비대화형 실행 수단이 없는 현재 대체 경로는 Sonnet 배정을 companion으로 넘기지 않고 예약 전에 `Paseo Sonnet 검수 필요` 오류(exit 2)로 중단한다. §0 표의 Sonnet 값으로 검수 에이전트를 띄워 발주하고 companion 모델로 바꾸지 않는다. 직접 요청 JSON의 `review_kind`·`same_blocker_fixes`·`implemented_by`도 같은 선택기를 쓰며, `request_mode` 자체로 검토 종류를 추정하지 않는다. 정식 검수 결과는 `finish-review`로 회수한다. 일반 단계에 Claude의 재승인을 끼워 넣지 않는다.
 
 이 코드 설치는 전역 Stop hook·MCP·새 daemon을 설치하지 않는다. 구현 종료/영역 전환 단계가 해당 명령을 실제 호출해야 작동한다. 기존 플러그인의 자동 review gate가 켜져 있으면 건별 중복 검수가 발생할 수 있으므로 현재 설정을 확인해 이번 묶음 정책과 충돌하는지 기록한다. 관련 설정을 조용히 바꾸거나 CI 필수 검사와 혼동하지 않는다.
 

@@ -154,7 +154,7 @@ class ReviewAssignmentTests(RepoFixture):
         cases = [
             ({}, 'gpt-6.1-sol'),
             ({'implemented_by':'gpt-6.1-sol'}, 'claude-sonnet'),
-            ({'implemented_by':'claude-sonnet (herdr Claude worker)'}, 'gpt-6.1-sol'),
+            ({'implemented_by':'claude-sonnet (Paseo Sonnet)'}, 'gpt-6.1-sol'),
             ({'implemented_by':'claude-opus-5-5'}, 'gpt-6.1-sol'),
             ({'implemented_by':'gpt-6.1-sol','same_blocker_fixes':2}, 'claude-sonnet'),
             ({'implemented_by':'gpt-6.1-sol','same_blocker_fixes':3}, 'gpt-6-astra'),
@@ -185,13 +185,13 @@ class ReviewAssignmentTests(RepoFixture):
     def test_sonnet_route_stops_before_reservation_or_companion(self):
         review=self.prepare_review('gpt-6.1-sol')
         with patch.object(ops,'dispatch') as launch:
-            with self.assertRaisesRegex(cd.DispatchError,'herdr Reviewer\\(sonnet\\) 필요'):
+            with self.assertRaisesRegex(cd.DispatchError,'Paseo Sonnet 검수 필요'):
                 ops.dispatch_review(self.root,'B1',str(review))
         launch.assert_not_called()
         self.assertEqual(ops.load_ledger(self.root)['batches']['B1']['reviews'],{})
         request={'role':'review','execution':'research','workspace':str(review),'implemented_by':'gpt-6.1-sol'}
         with patch.object(cd,'find_plugin') as plugin:
-            with self.assertRaisesRegex(cd.DispatchError,'HERDR_REVIEWER_SONNET_REQUIRED'):
+            with self.assertRaisesRegex(cd.DispatchError,'PASEO_SONNET_REVIEWER_REQUIRED'):
                 cd.dispatch(self.root,request,self.config)
         plugin.assert_not_called()
 

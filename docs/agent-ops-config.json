@@ -1,13 +1,14 @@
 {
   "schema_version": 1,
   "project": "MyTradingDesk",
-  "policy_version": "2026-11-02",
+  "policy_version": "2026-11-09",
   "models": {
     "gemini": "gemini-4-argon-high",
+  "gemini_on_quota_exceeded": "gemini-3.8-flash-high",
     "implementation": "gpt-6.1-sol",
     "research": "gpt-6.1-terra",
-    "implementation_secondary": "claude-sonnet (herdr Claude worker)",
-    "implementation_fallback_after_3_failures": "claude-opus-5-5 (herdr Claude worker)"
+    "implementation_secondary": "claude-sonnet (Paseo Sonnet)",
+    "implementation_fallback_after_3_failures": "claude-opus-5-5 (Paseo Opus)"
   },
   "review": {
     "max_tasks": 5,
@@ -106,14 +107,14 @@
     "decided_by": "claude",
     "tiers": {
       "standard": "gpt-6.1-sol",
-      "moderate": "claude-sonnet (herdr Claude worker)",
+      "moderate": "claude-sonnet (Paseo Sonnet)",
       "hard": "gpt-6.1-sol",
-      "fallback_after_3_failures": "claude-opus-5-5 (herdr Claude worker)"
+      "fallback_after_3_failures": "claude-opus-5-5 (Paseo Opus)"
     },
     "note": "2026-10-31 사용자 지시: 구현 주력 Sol, 구현자 Sonnet, 같은 작업 3회 이상 실패 시 Opus 임시 구현. 구현 담당 배정은 Claude 가 판정한다."
   },
   "dispatch_surface": {
-    "default": "herdr tab (docs/agent-dispatch-runbook.md §0)",
+    "default": "Paseo agent (docs/agent-dispatch-runbook.md §0)",
     "fallback": "codex companion direct (scripts/codex_direct.py), agy -p"
   },
   "review_assignment": {

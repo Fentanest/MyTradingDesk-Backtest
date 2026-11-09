@@ -283,7 +283,7 @@ def review_model(request: dict, config: dict) -> str:
 
 def require_codex_reviewer(model: str) -> None:
     if model.startswith("claude-sonnet"):
-        raise DispatchError("HERDR_REVIEWER_SONNET_REQUIRED: herdr Reviewer(sonnet) 필요")
+        raise DispatchError("PASEO_SONNET_REVIEWER_REQUIRED: Paseo Sonnet 검수 필요")
 
 
 def dispatch(root: Path, request: dict, config: dict, plugin_arg: str | None = None) -> dict:
