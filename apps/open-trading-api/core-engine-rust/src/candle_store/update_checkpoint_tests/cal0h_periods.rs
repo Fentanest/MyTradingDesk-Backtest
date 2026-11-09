@@ -36,6 +36,34 @@ fn instant(raw: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
+#[tokio::test]
+async fn degate_kis_period_rows_are_stored_without_calendar_or_allowed_buckets() {
+    let root = temp_data_root("degate-period-values");
+    let _owner = crate::series_ledger_store::test_owner(&root);
+    write_master(&root, &["000001"]);
+    use_real_writer_ledger(&root);
+    std::fs::remove_file(Path::new(&root).join("shared/market-calendar/market-ledger.json")).unwrap();
+    let supplied = Candle::new(instant("2025-01-03T00:00:00Z").timestamp(), 100., 125., 90., 112., 7.);
+    let provider = provider(&root, vec![crate::candle_csv::Row::legacy(supplied)]).await;
+    for period in ["W", "M", "Y"] {
+        let timeframe = crate::candle_expectations::Timeframe::parse(period).unwrap();
+        let (start, end) = timeframe.bounds(parse_target_date("20250103").unwrap()).unwrap();
+        let task = UpdateTask {
+            catch_up: Some(PeriodCompletion {
+                calendar_start: None, start: start.to_string(), end: end.to_string(),
+                allowed: BTreeSet::new(), missing: BTreeSet::from([timeframe.label(start)]),
+            }),
+            ..task(&format!("krx:000001:{period}"))
+        };
+        let mut progress = UpdateProgress { target_date: end.to_string(), ..Default::default() };
+        progress.coordinates.insert(coordinate_id(&progress, &task), UpdateCoordinateState::default());
+        kis_pages::collect(&provider.state, &task, &end.to_string(), now(), &mut progress, false).await.unwrap();
+        assert_eq!(read_candles(&root, "krx", period, "000001"), vec![supplied]);
+    }
+    provider.server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 async fn run_period(
     root: &str,
     venues: &[&str],
@@ -413,13 +441,12 @@ async fn cal0h_corrupt_weekend_queue_cannot_stop_daily_minute_or_period_campaign
 }
 
 #[tokio::test]
-async fn cal0h_legacy_frozen_coordinate_also_bounds_its_provider_response() {
+async fn cal0h_legacy_frozen_coordinate_also_bounds_its_provider_request() {
     let root = temp_data_root("cal0h-legacy-plan");
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let provider = provider(&root, rows()).await;
-    // Old manifests deserialize with catch_up=None. Their first resumed send
-    // must still exclude the forming week and must not register a weekend key.
+    // Old manifests retain their bounded request; the mock returns only dates within it.
     collect_kis_fixture_at(
         &provider.state,
         "krx",
@@ -678,7 +705,7 @@ pub(super) fn seed_past_stored(root: &str, codes: &[&str], now: DateTime<Utc>) {
 }
 
 #[tokio::test]
-async fn cal0h_hole_excluded_and_missing_middle_bucket_is_not_success() {
+async fn cal0h_calendar_hole_preserves_rows_and_missing_middle_bucket_is_not_success() {
     let root = temp_data_root("cal0h-hole");
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
@@ -696,7 +723,7 @@ async fn cal0h_hole_excluded_and_missing_middle_bucket_is_not_success() {
     let tasks = frozen(&root, &p);
     let w = tasks.iter().find(|t| t.period == "W").unwrap();
     assert!(!w.catch_up.as_ref().unwrap().allowed.contains("2026-W38"));
-    assert!(!stored_buckets(&root, "W").contains("2026-W38"));
+    assert!(stored_buckets(&root, "W").contains("2026-W38"));
     assert!(stored_buckets(&root, "W").contains("2026-W39"));
     assert!(!stored_target_row(&root, w, task_target_date(&p, w))); // Latest alone is insufficient.
     let coordinate = &p.coordinates[&coordinate_id(&p, w)];
@@ -1075,7 +1102,7 @@ async fn cal0h_fix2_failed_rebase_exhausts_until_closure_or_storage_changes() {
 }
 
 #[tokio::test]
-async fn p5b_f1_backfill_drops_intraday_daily_and_forming_week() {
+async fn p5b_f1_backfill_keeps_period_response_and_daily_settlement_behavior() {
     let root = temp_data_root("f1-backfill-closed");
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
@@ -1100,7 +1127,7 @@ async fn p5b_f1_backfill_drops_intraday_daily_and_forming_week() {
             .unwrap();
         let stored = read_candles(&root, "krx", period, "000001");
         assert!(stored.iter().any(|c| c.ts == candle("2026-09-25").ts));
-        assert!(!stored.iter().any(|c| c.ts == candle("2026-09-28").ts));
+        assert_eq!(stored.iter().any(|c| c.ts == candle("2026-09-28").ts), period == "W");
     }
     // The same daily row is admitted after the existing calendar settlement.
     update_symbol_period_kis_at(
@@ -1119,118 +1146,6 @@ async fn p5b_f1_backfill_drops_intraday_daily_and_forming_week() {
         .any(|c| c.ts == candle("2026-09-28").ts));
     provider.server.abort();
     let _ = std::fs::remove_dir_all(root);
-}
-
-#[tokio::test]
-async fn cal0h_fix2_rebase_boundaries_are_frozen_and_legacy_is_fail_closed() {
-    for (period, old, edge, hole, closed, future, at) in [
-        (
-            "W",
-            "2025-12-26",
-            "2026-01-02",
-            "2026-01-09",
-            "2026-01-16",
-            "2026-01-23",
-            "2026-01-19T12:00:00Z",
-        ),
-        (
-            "M",
-            "2025-12-31",
-            "2026-01-30",
-            "2026-02-27",
-            "2026-03-31",
-            "2026-04-30",
-            "2026-04-01T12:00:00Z",
-        ),
-        (
-            "Y",
-            "2025-12-31",
-            "2026-12-31",
-            "2027-12-31",
-            "2028-12-29",
-            "2029-12-31",
-            "2029-01-01T12:00:00Z",
-        ),
-    ] {
-        let root = temp_data_root(&format!("cal0h-fix2-boundary-{period}"));
-        let _owner = crate::series_ledger_store::test_owner(&root);
-        write_master(&root, &["000001"]);
-        let path = Path::new(&root).join("shared/market-calendar/market-ledger.json");
-        let entries: Vec<_> =
-            crate::candle_expectations::tests::period_calendar("20260101", "20291231")
-                .0
-                .into_values()
-                .collect();
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({
-                "schema_version": 2, "generated_at": at, "entries": entries,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        use_real_writer_ledger(&root);
-        seed_closed_ls(&root, "krx", period, "000001", &[candle(old)])
-            .await
-            .unwrap();
-        // Coverage begins with unconfirmed evidence, not the first allowed bucket.
-        set_calendar_state(&root, "20260101", "rule_projected_closed");
-        set_calendar_state(&root, &hole.replace('-', ""), "rule_projected_open");
-        let at = instant(at);
-        let plan =
-            PeriodCompletion::for_coordinate(&root, "krx", "000001", period, at.date_naive(), at)
-                .unwrap()
-                .unwrap();
-        assert_eq!(plan.calendar_start, parse_target_date("20260101"));
-        assert!(!plan.allowed.contains(&update_bucket_id(edge, period)));
-        assert!(!plan.allowed.contains(&update_bucket_id(hole, period)));
-        assert!(plan.allowed.contains(&update_bucket_id(closed, period)));
-        let sample: Vec<_> = [old, edge, hole, closed, future]
-            .into_iter()
-            .map(candle)
-            .collect();
-        let mut retained = sample.clone();
-        plan.retain_rebase(period, &mut retained, &[]);
-        assert_eq!(retained, vec![candle(old), candle(closed)]);
-        // A provider's last trading date can precede coverage even if the
-        // calendar period crosses it (e.g. coverage begins on a weekend).
-        let mut crossing = plan.clone();
-        crossing.calendar_start = parse_target_date(edge).and_then(|d| d.succ_opt());
-        let mut crossing_rows = vec![candle(edge)];
-        crossing.retain_rebase(period, &mut crossing_rows, &[]);
-        assert_eq!(crossing_rows, vec![candle(edge)]);
-
-        // Ordinary LS/KIS incremental writes still require closed-bucket proof.
-        let mut incremental = sample.clone();
-        plan.retain(period, &mut incremental);
-        assert_eq!(incremental, vec![candle(closed)]);
-        let hash = crate::candle_due::freeze_work(&root, &plan).unwrap();
-        let thawed: PeriodCompletion = crate::candle_due::thaw_work(&root, &hash).unwrap();
-        // Changing the live coverage floor must not mutate the frozen exception.
-        let mut ledger: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        ledger["entries"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|e| e["date"].as_str().unwrap() >= "20280101");
-        std::fs::write(path, serde_json::to_vec(&ledger).unwrap()).unwrap();
-        let mut frozen_rows = sample.clone();
-        thawed.retain_rebase(period, &mut frozen_rows, &[]);
-        assert_eq!(frozen_rows, retained);
-        // Old manifests have no coverage floor: absence cannot authorize history.
-        let mut legacy = serde_json::to_value(&plan).unwrap();
-        legacy.as_object_mut().unwrap().remove("calendar_start");
-        let legacy: PeriodCompletion = serde_json::from_value(legacy).unwrap();
-        let mut legacy_rows = sample;
-        legacy.retain_rebase(period, &mut legacy_rows, &[]);
-        assert_eq!(legacy_rows, incremental);
-        let _ = std::fs::remove_dir_all(root);
-    }
-    let old: period_completion::PeriodExhaustion = serde_json::from_value(serde_json::json!({
-        "allowed": ["2026-W39"], "missing": ["2026-W39"],
-        "campaign_id": "legacy", "error_class": "provider_empty"
-    }))
-    .unwrap();
-    assert!(old.stored_hash.is_none());
 }
 
 #[tokio::test]
@@ -1278,7 +1193,7 @@ async fn u28b_period_completion_empty_coordinate_uses_new_range_and_retires_old_
 }
 
 #[tokio::test]
-async fn u28b_pending_period_replay_excludes_forming_bucket_without_resend() {
+async fn u28b_pending_period_replay_preserves_forming_bucket_without_resend() {
     use super::super::kis_pages::{self, Journal};
     let root = temp_data_root("u28b-pending");
     let _owner = crate::series_ledger_store::test_owner(&root);
@@ -1304,13 +1219,13 @@ async fn u28b_pending_period_replay_excludes_forming_bucket_without_resend() {
     let before_commit = p.clone();
     p = parallel_update::load(&root).unwrap();
     kis_pages::collect(&state, &task, "2026-09-27", now(), &mut p, true).await.unwrap();
-    assert_eq!(read_candles(&root, "krx", "W", "000001").iter().map(|c| c.ts).collect::<Vec<_>>(), [candle("2026-09-21").ts]);
+    assert_eq!(read_candles(&root, "krx", "W", "000001").iter().map(|c| c.ts).collect::<Vec<_>>(), [candle("2026-09-21").ts, candle("2026-09-28").ts]);
     save_update_progress(&root, &before_commit).unwrap();
     p = parallel_update::load(&root).unwrap();
     kis_pages::collect(&state, &task, "2026-09-27", now(), &mut p, true).await.unwrap();
     assert_eq!(gateway.queries.lock().unwrap().len(), 1);
     assert_eq!(p.coordinates[&id].kis_physical_calls, 1);
-    assert_eq!(read_candles(&root, "krx", "W", "000001").len(), 1);
+    assert_eq!(read_candles(&root, "krx", "W", "000001").len(), 2);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1411,7 +1326,7 @@ async fn u28b_f1_m6_unified_requires_closed_period_plan_before_admission() {
 }
 
 #[tokio::test]
-async fn k2_u30_weekly_calendar_gap_and_missing_closed_period_retry() {
+async fn k2_u30_weekly_response_survives_calendar_gap_and_missing_period() {
     use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
     let root = temp_data_root("k2-u30-weekly");
     let _owner = crate::series_ledger_store::test_owner(&root);
@@ -1443,29 +1358,20 @@ async fn k2_u30_weekly_calendar_gap_and_missing_closed_period_retry() {
         [candle("1985-01-04").ts, candle("1985-01-11").ts]);
     assert!(Path::new(&root).join("candle-ingestion/provider-raw").is_dir());
 
-    // The exemption does not turn post-cutoff unknown or missing weeks into
-    // completion. Retry the exact same checkpoint once authority is available.
+    // Calendar coverage and an absent expected week do not discard returned rows.
     let mut recent = request.clone();
     recent.required_start_ts = Some(candle("2026-09-14").ts);
     recent.required_end_ts = Some(candle("2026-09-21").ts);
     let recent_gateway = kis_gateway(vec!["20260918".into(), "20260925".into()]).await;
     let recent_state = fixture_engine_with_gateway(&root, None, &recent_gateway.url);
-    let unknown = super::super::kis_pages::fetch_queue(&recent_state, &recent).await.err().unwrap();
-    assert!(unknown.cause.contains("boundary_wait_calendar"));
+    let FetchOutcome::Complete { rows, .. } = super::super::kis_pages::fetch_queue(&recent_state, &recent).await.unwrap() else { panic!("expected returned rows") };
+    assert_eq!(rows.rows.iter().map(|c| c.ts).collect::<Vec<_>>(), [candle("2026-09-18").ts, candle("2026-09-25").ts]);
     assert_eq!(recent.checkpoint, request.checkpoint);
-
     calendar("20260914", "20260927");
     let missing = kis_gateway(vec!["20260925".into()]).await;
     let missing_state = fixture_engine_with_gateway(&root, None, &missing.url);
-    let error = super::super::kis_pages::fetch_queue(&missing_state, &recent).await.err().unwrap();
-    assert!(error.cause.contains("period_missing"));
-    let result = super::super::kis_pages::fetch_queue(&recent_state, &recent).await.unwrap();
-    let FetchOutcome::Complete { rows, .. } = result else { panic!("expected complete recent history") };
-    assert_eq!(rows.rows.len(), 2);
-    let queries = recent_gateway.queries.lock().unwrap();
-    assert_eq!(queries.len(), 2);
-    assert_eq!(queries[0], queries[1], "failed page must remain retryable");
-    drop(queries);
+    let FetchOutcome::Complete { rows, .. } = super::super::kis_pages::fetch_queue(&missing_state, &recent).await.unwrap() else { panic!("expected partial provider rows") };
+    assert_eq!(rows.rows.iter().map(|c| c.ts).collect::<Vec<_>>(), [candle("2026-09-25").ts]);
     gateway.server.abort();
     missing.server.abort();
     recent_gateway.server.abort();
@@ -1473,7 +1379,7 @@ async fn k2_u30_weekly_calendar_gap_and_missing_closed_period_retry() {
 }
 
 #[tokio::test]
-async fn u28b_f1_m7_queue_excludes_unclosed_bucket() {
+async fn u28b_f1_m7_queue_preserves_supplied_period_buckets() {
     use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
     use chrono::Datelike;
     let root = temp_data_root("u28b-f1-m7");
@@ -1504,10 +1410,7 @@ async fn u28b_f1_m7_queue_excludes_unclosed_bucket() {
     };
     let result = super::super::kis_pages::fetch_queue(&state, &request).await.unwrap();
     let FetchOutcome::Complete { rows, .. } = result else { panic!("expected completed page") };
-    let mut expected = vec![candle(&closed.to_string()).ts];
-    if crate::candle_due::BoundaryPlan::load(&root, "J", "krx", monday, Utc::now()).due("W") {
-        expected.push(candle(&monday.to_string()).ts);
-    }
+    let expected = vec![closed, monday, unclosed].iter().map(|d| candle(&d.to_string()).ts).collect::<Vec<_>>();
     assert_eq!(rows.rows.iter().map(|c| c.ts).collect::<Vec<_>>(), expected);
     assert_eq!(gateway.queries.lock().unwrap().len(), 1);
     gateway.server.abort();
@@ -1693,44 +1596,5 @@ async fn u30_archived_weekly_depth_preserves_raw_buckets_and_terminal_price_guar
     assert_eq!(std::fs::read(&path).unwrap(), before);
     server.abort();
     conflict.server.abort();
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-
-#[tokio::test]
-async fn u30_period_exemption_keeps_bucket_end_and_market_boundaries() {
-    use crate::candle_ingestion::{Checkpoint, FetchOutcome, IngestionKey, IngestionRequest, RequestState};
-    let root = temp_data_root("u30-boundaries");
-    let _owner = crate::series_ledger_store::test_owner(&root);
-    write_master(&root, &["005930"]);
-    std::fs::remove_file(Path::new(&root).join("shared/market-calendar/market-ledger.json")).unwrap();
-    // No calendar exists for any requested bucket. Only archived KRX W/M
-    // observations may pass. The 2026 Y path remains completely unchanged.
-    for (market, period, label, exempt) in [
-        ("krx", "W", "20260907", true), ("krx", "W", "20260914", false),
-        ("krx", "M", "20260801", true), ("krx", "M", "20260901", false),
-        ("krx", "Y", "20250101", false), ("krx", "Y", "20260101", false),
-        ("nxt", "W", "20260907", false),
-    ] {
-        let gateway = kis_gateway(vec![label.into()]).await;
-        let state = fixture_engine_with_gateway(&root, None, &gateway.url);
-        let ts = NaiveDate::parse_from_str(label, "%Y%m%d").unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-        let request = IngestionRequest {
-            request_id:"u30-boundary".into(),
-            key:IngestionKey { asset:"equity_kr".into(),market:market.into(),symbol:"005930".into(),timeframe:period.into() },
-            source:"kis:primary".into(),request_source:"user_registration".into(),seed_depth_days:30,
-            required_start_ts:Some(ts),required_end_ts:Some(ts),resolver:None,state:RequestState::Running,
-            attempt:1,progress_percent:0,checkpoint:Checkpoint::default(),error:None,restarted_from:None,
-            created_at:Utc::now().to_rfc3339(),updated_at:Utc::now().to_rfc3339(),
-        };
-        let result = super::super::kis_pages::fetch_queue(&state, &request).await;
-        if exempt {
-            let FetchOutcome::Complete { rows, .. } = result.unwrap() else { panic!("expected historical bucket") };
-            assert_eq!(rows.rows.len(), 1, "{market}/{period}/{label}");
-        } else {
-            assert!(result.err().unwrap().cause.contains("boundary_wait_calendar"), "{market}/{period}/{label}");
-        }
-        gateway.server.abort();
-    }
     std::fs::remove_dir_all(root).unwrap();
 }

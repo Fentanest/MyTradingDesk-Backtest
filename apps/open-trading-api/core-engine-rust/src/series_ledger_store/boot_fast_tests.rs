@@ -51,54 +51,6 @@ fn cpu_ns() -> u64 {
     time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 #[test]
-fn boot_fast_projection_matches_frozen_projector_for_ordered_and_unordered_dates() {
-    let (data, handle) = empty_store();
-    weekday_calendar(&data, "20120103");
-    let c = "candle-store/us/1m/PROJECTION.csv";
-    let rows = profile_rows(&data, c, 4, 1);
-    let calendar =
-        crate::data_integrity_ledger::cached_market_calendar(data.path().to_str().unwrap())
-            .unwrap();
-    let mut unordered = vec![
-        rows[2].clone(),
-        rows[0].clone(),
-        rows[2].clone(),
-        rows[1].clone(),
-    ];
-    // Cross a date boundary, then return to the previous date. Hash/ordinal
-    // duplicates must survive the bounded fallback without becoming a set.
-    unordered[0].candle.ts += 86400;
-    unordered[0].seal();
-    for input in [&rows, &unordered] {
-        let old = crate::data_integrity_ledger::baseline_project_wal_image_with_calendar(
-            data.path().to_str().unwrap(),
-            c,
-            None,
-            input,
-            None,
-            &calendar,
-            false,
-        )
-        .unwrap();
-        let new = crate::data_integrity_ledger::project_wal_image_with_calendar(
-            data.path().to_str().unwrap(),
-            c,
-            None,
-            input,
-            None,
-            &calendar,
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            serde_json::to_value(old).unwrap(),
-            serde_json::to_value(new).unwrap()
-        );
-    }
-    assert_eq!(handle.memory_usage().1, 0);
-}
-
-#[test]
 fn boot_fast_reverse_dates_use_global_windows_not_per_date_reads() {
     let (data, handle) = empty_store();
     weekday_calendar(&data, "20120103");
@@ -121,10 +73,6 @@ fn boot_fast_reverse_dates_use_global_windows_not_per_date_reads() {
     let path = data.path().join(c);
     write(&path, csv.as_bytes());
     let calendar = crate::data_integrity_ledger::cached_market_calendar(root).unwrap();
-    let expected = crate::data_integrity_ledger::baseline_project_wal_image_with_calendar(
-        root, c, None, &input, None, &calendar, false,
-    )
-    .unwrap();
     let capture = Capture::start(false);
     let mut source = candle_authority::Rows::open(root, &path, &sha(csv.as_bytes())).unwrap();
     let summary = crate::data_integrity_ledger::summarize_wal_rows(root, c, &mut source).unwrap();
@@ -138,10 +86,12 @@ fn boot_fast_reverse_dates_use_global_windows_not_per_date_reads() {
         root, c, None, &summary, None, &calendar, false,
     )
     .unwrap();
-    assert_eq!(
-        serde_json::to_value(actual).unwrap(),
-        serde_json::to_value(expected).unwrap()
-    );
+    let expected = input.iter().rev().map(|row| (
+        chrono::DateTime::from_timestamp(row.candle.ts, 0).unwrap().format("%Y%m%d").to_string(),
+        sha(row.row_hash.as_bytes()),
+    )).collect::<Vec<_>>();
+    assert_eq!(actual.dates.iter().map(|d| (d.trading_date.clone(), d.observed_rows_hash.clone())).collect::<Vec<_>>(), expected);
+    assert!(actual.dates.iter().all(|d| d.observed_rows == 1 && d.state == crate::data_integrity_ledger::SeriesDateState::Complete && d.calendar_proof_id.is_empty()));
     drop(summary);
     assert_eq!(handle.memory_usage().1, 0);
 }

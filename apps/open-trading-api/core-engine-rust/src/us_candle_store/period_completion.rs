@@ -345,7 +345,6 @@ pub(super) async fn collect(
     budget.spend_calls(meter.load(Ordering::Relaxed));
     let (fetch, _) = fetched?;
     let mut bars = to_store_candles(&fetch.candles);
-    plan.retain(period, &mut bars);
     let existing = read_range(&state.data_root, period, &sym.symbol, None, None);
     let rebase = mismatch(&existing, &bars, period);
     if rebase {
@@ -374,7 +373,6 @@ pub(super) async fn collect(
             "recovery_conflict: partial history"
         );
         bars = to_store_candles(&full.candles);
-        plan.retain_rebase(period, &mut bars, &existing);
     }
     let stored_rows = write_period(&state.data_root, &sym.symbol, period, &bars, rebase).await?;
     let proof_ids = complete(&state.data_root, &sym.symbol, period, plan)?;
@@ -399,42 +397,6 @@ pub(super) fn check_supplement(root: &str, leg: &UpdateLeg, incoming: &[Candle])
             "recovery_conflict: KIS price basis overlap missing or changed"
         );
     }
-    Ok(())
-}
-
-/// Initial backfill and legacy frozen work retain the same fail-closed rule.
-pub(super) fn filter_closed(
-    root: &str,
-    period: &str,
-    bars: &mut Vec<Candle>,
-    now: chrono::DateTime<Utc>,
-) -> Result<()> {
-    if !matches!(period, "W" | "M" | "Y") || bars.is_empty() {
-        return Ok(());
-    }
-    let engine = crate::candle_expectations::ExpectationEngine::load(Path::new(root), 0)?;
-    let today = now
-        .with_timezone(&chrono_tz::America::New_York)
-        .date_naive();
-    let floor = bars
-        .iter()
-        .filter_map(|c| chrono::DateTime::from_timestamp(c.ts, 0))
-        .map(|d| d.date_naive())
-        .min()
-        .unwrap_or(today);
-    let allowed: BTreeSet<_> = crate::candle_due::BoundaryPlan::completed_periods_with_engine(
-        &engine,
-        "regular",
-        "regular",
-        period,
-        today,
-        (today - floor).num_days().max(0),
-        now,
-    )
-    .into_iter()
-    .map(|p| p.label)
-    .collect();
-    bars.retain(|c| bucket(c, period).is_some_and(|b| allowed.contains(&b)));
     Ok(())
 }
 

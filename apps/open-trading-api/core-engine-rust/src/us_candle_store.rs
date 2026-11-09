@@ -2773,19 +2773,12 @@ async fn backfill_symbol_period(
         budget.spend_calls(meter.load(std::sync::atomic::Ordering::Relaxed));
         let (fetched, weekend_admission) = fetched?;
 
-        // **미확정(진행 중) 버킷은 저장하지 않는다.** LS 는 요청 구간 안 마지막 거래일로
-        // 부분 봉을 라벨하므로(실측: 2026-08-09 백필이 만든 `M/AAPL.csv`·`Y/AAPL.csv`
-        // 꼬리 행이 둘 다 ts=2026-08-07 = 진행 중인 8월/2026년), 그 봉을 그대로 쓰면
-        // 버킷이 닫혔을 때 확정 라벨(20260831)이 **추가**되어 같은 달에 봉이 둘 남는다.
-        // 증분 경로(`update_symbol_period`)는 확정 거래일만 담고, 읽기 경로도
-        // `is_unsettled_daily_bar` 로 LS 레그를 거른다 — 백필만 규율 밖이었다.
-        // 진행 중 버킷은 읽기 시 라이브 레그(W 20일 / M 45일 / Y 400일)가 덮는다.
-        let mut bars = if matches!(period, "W" | "M" | "Y") {
+        // Preserve supplier period rows, including the forming bucket.
+        let bars = if matches!(period, "W" | "M" | "Y") {
             to_store_candles(&fetched.candles)
         } else {
             settled_store_bars(&fetched.candles, period, started.timestamp())
         };
-        period_completion::filter_closed(&state.data_root, period, &mut bars, Utc::now())?;
         let rows = if bars.is_empty() {
             0
         } else {
@@ -3617,10 +3610,9 @@ async fn update_symbol_period(
         fetched
             .candles
             .retain(|c| c.trading_date.as_str() <= target_trading_date);
-        let mut bars = to_store_candles(&fetched.candles);
+        let bars = to_store_candles(&fetched.candles);
         let badrows=crate::provider_bad_rows::ingestion::captured_ls(&state.data_root,&sym.symbol,period)?;
         let target_bad=badrows.labels.iter().any(|l|l.bad_item_id.is_some() && l.source.date.as_deref()==Some(target_trading_date));
-        period_completion::filter_closed(&state.data_root, period, &mut bars, Utc::now())?;
         anyhow::ensure!(
             fetched
                 .candles

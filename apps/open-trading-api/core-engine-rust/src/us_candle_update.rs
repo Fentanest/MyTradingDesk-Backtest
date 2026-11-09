@@ -1669,8 +1669,7 @@ async fn seed_legacy_kis_fixture(
             number("tvol")?,
         ));
     }
-    if let Some(plan) = &leg.completion {
-        plan.retain(&leg.period, &mut bars);
+    if leg.completion.is_some() {
         period_completion::check_supplement(root, leg, &bars)?;
     } else {
         anyhow::ensure!(bars.len() == 1, "KIS target row missing or duplicated");

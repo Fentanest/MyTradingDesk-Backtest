@@ -184,9 +184,6 @@ fn cal0i_holes_listing_forming_and_latest_zero_calls() {
         BTreeSet::from(["2026-W37".into(), "2026-W38".into(), "2026-W39".into()])
     );
     assert!(st.frozen_legs.iter().all(|l| l.period != "M")); // September forming; August pre-listing.
-    let mut response = vec![bar("2026-09-25", 100.), bar("2026-09-28", 100.)];
-    w.completion.as_ref().unwrap().retain("W", &mut response);
-    assert_eq!(response.len(), 1);
     seed(
         &f.root,
         "W",
@@ -215,26 +212,6 @@ fn cal0i_holiday_and_unverified_are_not_guessed() {
             .target_date,
         "2026-09-24"
     );
-}
-#[test]
-fn cal0i_rebase_preserves_stored_unverified_but_not_new_buckets() {
-    let p = PeriodCompletion {
-        calendar_start: date("2026-08-01"),
-        start: "2026-09-01".into(),
-        end: "2026-09-27".into(),
-        allowed: BTreeSet::from(["2026-W39".into()]),
-        missing: BTreeSet::from(["2026-W39".into()]),
-    };
-    let old = vec![bar("2026-09-18", 100.)];
-    let mut full = vec![
-        bar("2026-09-11", 50.),
-        bar("2026-09-18", 50.),
-        bar("2026-09-25", 50.),
-        bar("2026-09-28", 50.),
-    ];
-    p.retain_rebase("W", &mut full, &old);
-    assert_eq!(full, vec![bar("2026-09-18", 50.), bar("2026-09-25", 50.)]);
-    assert!(mismatch(&old, &full, "W"));
 }
 #[test]
 fn cal0i_frozen_restart_and_y_exhaustion() {
@@ -443,24 +420,20 @@ async fn cal0i_real_wal_rebase_preserves_history_and_rejects_partial_basis() {
         before,
         std::fs::read(csv_path(&f.root, "W", "S00000")).unwrap()
     );
-    let mut full = vec![
+    let full = vec![
         bar("2026-09-04", 50.),
         bar("2026-09-11", 50.),
         bar("2026-09-18", 50.),
         bar("2026-09-25", 50.),
         bar("2026-09-28", 50.),
     ];
-    leg.completion
-        .as_ref()
-        .unwrap()
-        .retain_rebase("W", &mut full, &old);
     write_provider(&f.root, "W", &full, true).await.unwrap();
     assert_eq!(
         read_candles(&f.root, "W", "S00000")
             .iter()
             .map(|c| c.close)
             .collect::<Vec<_>>(),
-        vec![50.; 4]
+        vec![50.; 5]
     );
     assert!(
         !complete(&f.root, "S00000", "W", leg.completion.as_ref().unwrap())
@@ -472,7 +445,7 @@ async fn cal0i_real_wal_rebase_preserves_history_and_rejects_partial_basis() {
 }
 
 #[tokio::test]
-async fn cal0i_actual_ls_pipeline_rebases_and_discards_forming_response() {
+async fn cal0i_actual_ls_pipeline_rebases_and_preserves_forming_response() {
     let (f, universe) = fixture(1);
     write_provider(
         &f.root,
@@ -546,8 +519,7 @@ async fn cal0i_actual_ls_pipeline_rebases_and_discards_forming_response() {
     .unwrap();
     assert_eq!(outcome, incremental::Disposition::Settled(true));
     let stored = read_candles(&f.root, "W", "S00000");
-    assert_eq!(stored.len(), 4);
-    assert!(stored.iter().all(|c| c.close == 50.));
+    assert_eq!(stored, ["2026-09-04", "2026-09-11", "2026-09-18", "2026-09-25", "2026-09-28"].map(|date| bar(date, 50.)));
     let requests = seen.lock().unwrap();
     assert_eq!(
         requests.len(),

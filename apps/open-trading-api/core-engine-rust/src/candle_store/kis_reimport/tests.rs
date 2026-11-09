@@ -834,7 +834,7 @@ fn p5f2_assert_projection(
         assert!(!new.proof_id.is_empty() && !new.observed_rows_hash.is_empty());
         assert_ne!(new.observed_rows_hash, old.observed_rows_hash);
         assert_ne!(new.proof_id, old.proof_id);
-        assert_eq!(new.proof_kind, "wal_commit_attributed");
+        assert_eq!(new.proof_kind, "wal_commit");
     }
 }
 

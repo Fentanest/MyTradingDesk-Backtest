@@ -169,39 +169,6 @@ impl PeriodCompletion {
         self.missing.difference(&stored).cloned().collect()
     }
 
-    /// The requested end is not a sufficient guard: providers may return a
-    /// forming or unverified row outside the range. Keep original rows only
-    /// when their logical bucket was proved closed in the frozen plan.
-    pub fn retain(&self, period: &str, rows: &mut Vec<Candle>) {
-        rows.retain(|c| bucket(c, period).is_some_and(|b| self.allowed.contains(&b)));
-    }
-
-    /// Whole-history replacement must keep provider history predating the loaded
-    /// calendar axis. N1 coverage is based on the provider row's physical date,
-    /// even when its bucket crosses the floor. Rows inside coverage still need
-    /// closed-bucket proof; a hole must never expand this history exception.
-    /// Both the coverage floor and end are frozen with the campaign. Legacy plans
-    /// without a floor keep the stricter allowed-only behavior.
-    pub fn retain_rebase(&self, period: &str, rows: &mut Vec<Candle>, existing: &[Candle]) {
-        let stored: BTreeSet<_> = existing.iter().filter_map(|c| bucket(c, period)).collect();
-        let end = parse_target_date(&self.end);
-        rows.retain(|c| {
-            let Some(at) = DateTime::from_timestamp(c.ts, 0) else {
-                return false;
-            };
-            let date = at.date_naive();
-            // Existing history may have lost calendar authority since it was stored.
-            // Keep only its provider replacement, never append an unknown new bucket.
-            if bucket(c, period).is_some_and(|b| stored.contains(&b)) {
-                return true;
-            }
-            if end.is_none_or(|end| date > end) {
-                return false;
-            }
-            bucket(c, period).is_some_and(|b| self.allowed.contains(&b))
-                || self.calendar_start.is_some_and(|floor| date < floor)
-        });
-    }
 }
 
 pub(super) fn plan(

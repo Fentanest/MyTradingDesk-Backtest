@@ -919,9 +919,6 @@ async fn collect_pages(
         {
             anyhow::bail!("ls_no_data_without_proof: KIS primary target absent before merge");
         }
-        if let Some(plan) = plan {
-            plan.retain(&task.period, &mut rows);
-        }
         if task.period == "1m" {
             let held = classified.held_labels;
             if !held.is_empty() {
@@ -1123,72 +1120,7 @@ pub(crate) async fn fetch_queue(
     if venue == "krx" && matches!(task.period.as_str(), "W" | "M") {
         crate::provider_bad_rows::ingestion::stage_labels(&state.data_root,&request.request_id,&classified.labels)?;
     }
-    let observed_bad = if matches!(task.period.as_str(), "W" | "M" | "Y") {
-        let tf = crate::candle_expectations::Timeframe::parse(&task.period)?;
-        classified.labels.iter().filter_map(|l|DateTime::from_timestamp(l.timestamp,0)
-            .map(|t|tf.label(t.date_naive()))).collect::<BTreeSet<_>>()
-    } else { BTreeSet::new() };
-    let mut candles = classified.rows;
-    if matches!(task.period.as_str(), "W" | "M" | "Y") {
-        use crate::candle_due::Decision;
-        use crate::candle_expectations::{DateRange, ExpectationEngine, Timeframe};
-        let end = DateTime::from_timestamp(cursor.inner_end, 0).unwrap().date_naive();
-        let mut date = DateTime::from_timestamp(cursor.window_start, 0).unwrap().date_naive();
-        let now = Utc::now();
-        let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
-        let mut engine = None;
-        let timeframe = Timeframe::parse(&task.period)?;
-        let mut observed: BTreeSet<_> = candles.iter()
-            .filter_map(|c| period_completion::bucket(c, &task.period)).collect();
-        observed.extend(observed_bad);
-        let next = &pending.page.cursor_after;
-        // A full page leaves an older prefix (or a floor probe) for the next
-        // request. Verify only the slice this cursor advance would retire.
-        let covered_start = if !next.finished() && next.window_start == cursor.window_start {
-            next.inner_end + cursor.unit
-        } else { cursor.window_start };
-        let mut allowed = BTreeSet::new();
-        while date <= end {
-            let label = timeframe.label(date);
-            let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-            // U30: archived KRX W/M observations do not require a retained
-            // calendar. This admits supplied buckets, not inferred trading weeks.
-            if venue == "krx" && matches!(task.period.as_str(), "W" | "M")
-                && crate::candle_wal::krx_finality::archived(&task.period, ts)?
-            {
-                if observed.contains(&label) { allowed.insert(label); }
-                date = index_next_bucket(&task.period, date);
-                continue;
-            }
-            if engine.is_none() {
-                engine = Some(ExpectationEngine::load(Path::new(&state.data_root), 0)
-                    .context("boundary_wait_calendar: KIS period page")?);
-            }
-            let covered = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() >= covered_start;
-            let decision = Decision::from_outcome(engine.as_ref().unwrap().expected_periods(
-                update_session(venue), venue, &task.period,
-                DateRange { start: date, end: date, as_of: now },
-            )?);
-            match decision {
-                Decision::Due { period, .. } => {
-                    if covered && !observed.contains(&period.label) {
-                        return Err(anyhow!("period_missing: {} {}", task.key, period.label).into());
-                    }
-                    allowed.insert(period.label);
-                }
-                Decision::BoundaryWaitCalendar { reason }
-                    if date <= today && (covered || observed.contains(&label)) => {
-                        return Err(anyhow!("boundary_wait_calendar: {} {label}: {reason}", task.key).into());
-                    }
-                _ => {} // Forming/future and confirmed no-trading periods are not stored.
-            }
-            date = index_next_bucket(&task.period, date);
-        }
-        // Calendar/row gaps return before the checkpoint or completion changes;
-        // retained raw proofs survive and the same page remains retryable.
-        candles.retain(|c| period_completion::bucket(c, &task.period)
-            .is_some_and(|b| allowed.contains(&b)));
-    }
+    let candles = classified.rows;
     let rows = FetchedSeed {
         rows: candles,
         skipped_rows: vec![],
