@@ -624,6 +624,7 @@ export default function BacktestPage() {
     if (!url.searchParams.has("strategy_handoff")) return;
     handoffRequested.current = true;
     clearActiveBacktestJob();
+    setResultCollapsed(true);
     url.searchParams.delete("strategy_handoff"); url.searchParams.delete("run"); window.history.replaceState(null, "", url);
     void consumeHandoff(sessionStorage).then(value => { setImportedYaml(value.yaml); setSelectedId(null); setHandoffName(`${value.name}${value.unsaved ? " · 저장하지 않은 전략" : ""}`); setParamOverrides({}); }).catch(e => setError(e.message));
   }, []);
@@ -721,6 +722,13 @@ export default function BacktestPage() {
   const [jobStatusMessage, setJobStatusMessage] =
     useState("백테스트를 준비하는 중...");
   const [result, setResult] = useState<BacktestResult | null>(null);
+  const [resultCollapsed, setResultCollapsed] = useState(false);
+  const previousResult = useRef<BacktestResult | null>(null);
+  useEffect(() => {
+    // Keep completed results available, but separate them from edited settings.
+    if (result && result === previousResult.current) setResultCollapsed(true);
+    previousResult.current = result;
+  }, [settingsKey, result]);
   const [error, setError] = useState<string | null>(null);
   const [tradesOpen, setTradesOpen] = useState(false);
   const [compareJobId, setCompareJobId] = useState("");
@@ -782,6 +790,7 @@ export default function BacktestPage() {
       setParameterGridText(input.parameter_grid ? JSON.stringify(input.parameter_grid) : "");
     }
     setRestoredWithoutInputs(!input);
+    setResultCollapsed(false);
     setResult(saved);
     writeActiveBacktestJob(saved.run_id);
   }, []);
@@ -1178,23 +1187,27 @@ export default function BacktestPage() {
 
   const focusBacktestAnchor = useCallback(
     (anchor: string) => {
-      const target =
-        anchor === "backtest-results"
-          ? resultHeaderRef.current ?? resultSectionRef.current
-          : anchor === "backtest-trades"
-            ? tradesSectionRef.current
-            : null;
-      if (!target) return;
-      target.scrollIntoView({ behavior: "auto", block: "start" });
-      target.focus({ preventScroll: true });
-      setHighlightedAnchor(anchor);
-      if (anchorHighlightTimerRef.current !== null) {
-        window.clearTimeout(anchorHighlightTimerRef.current);
-      }
-      anchorHighlightTimerRef.current = window.setTimeout(() => {
-        setHighlightedAnchor(null);
-        anchorHighlightTimerRef.current = null;
-      }, 1200);
+      if (anchor !== "backtest-results" && anchor !== "backtest-trades") return;
+      setResultCollapsed(false);
+      window.requestAnimationFrame(() => {
+        const target =
+          anchor === "backtest-results"
+            ? resultHeaderRef.current ?? resultSectionRef.current
+            : anchor === "backtest-trades"
+              ? tradesSectionRef.current
+              : null;
+        if (!target) return;
+        target.scrollIntoView({ behavior: "auto", block: "start" });
+        target.focus({ preventScroll: true });
+        setHighlightedAnchor(anchor);
+        if (anchorHighlightTimerRef.current !== null) {
+          window.clearTimeout(anchorHighlightTimerRef.current);
+        }
+        anchorHighlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedAnchor(null);
+          anchorHighlightTimerRef.current = null;
+        }, 1200);
+      });
     },
     [],
   );
@@ -1321,7 +1334,7 @@ export default function BacktestPage() {
         </div>
       </div>
 
-      {error && <div role="alert" data-testid="backtest-input-error" className="ds-backtest-alert ds-backtest-alert--danger">{error}</div>}
+      {error && <div role="alert" data-testid="backtest-input-error" className="ds-backtest-alert ds-backtest-alert--danger ds-backtest-input-alert">{error}</div>}
 
       {/* 설정 1열 + 결과(와이드 모니터에서 더 넓게) */}
       <div className="ds-backtest-grid">
@@ -1747,7 +1760,11 @@ export default function BacktestPage() {
             </div>
           )}
 
-          {result ? (
+          {result && resultCollapsed ? (
+            <button type="button" className="ds-btn ds-btn--secondary" onClick={() => setResultCollapsed(false)}>
+              이전 실행 결과 보기 · {strategyText(result.strategy_name)}
+            </button>
+          ) : result ? (
             <>
               <div
                 ref={resultHeaderRef}
@@ -2120,6 +2137,7 @@ export default function BacktestPage() {
               명시적 empty state, 거래가 있으면 기존 접이식 표를 유지한다. */}
           <div
             ref={tradesSectionRef}
+            hidden={Boolean(result && resultCollapsed)}
             id="backtest-trades"
             tabIndex={-1}
             data-testid="backtest-trades-section"
@@ -2251,7 +2269,7 @@ export default function BacktestPage() {
           <button
             type="button"
             data-testid="backtest-mobile-result-button"
-            onClick={() => scrollToSection(resultSectionRef.current)}
+            onClick={() => { setResultCollapsed(false); scrollToSection(resultSectionRef.current); }}
             disabled={!result && !error}
             className="ds-btn ds-btn--secondary ds-btn--sm"
           >

@@ -81,7 +81,7 @@ export function MetadataEditor({ metadata, onChange }: MetadataEditorProps) {
     <div className="ds-builder-editor space-y-4">
       {/* Name */}
       <div>
-        <label htmlFor="strategy-name" className="block text-sm font-medium text-slate-700 mb-1">
+        <label htmlFor="strategy-name" className="se-name-label text-sm font-medium text-slate-700 mb-1">
           전략 이름 <span className="text-[color-mix(in_srgb,var(--ds-danger)_65%,var(--ds-ink))]" aria-label="필수">*</span>
         </label>
         <input

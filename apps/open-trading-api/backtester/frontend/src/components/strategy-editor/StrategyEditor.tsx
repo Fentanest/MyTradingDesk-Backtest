@@ -93,7 +93,7 @@ export function StrategyEditor() {
       if (!await validate() || current.current !== snapshot) { report("전략 내용을 확인한 뒤 다시 저장해 주세요."); return false; }
       const result = await saveStrategyYaml(state.metadata.id, snapshot, artifact && artifact.storage_id === state.metadata.id && !artifact.readonly ? artifact.source_sha256 : null);
       if (current.current !== snapshot) return false;
-      setArtifact(result.data); setSavedSource(snapshot); setMessage("저장했습니다."); void refresh(); return true;
+      setArtifact(result.data); setSavedSource(snapshot); setMessage(""); void refresh(); return true;
     } catch (e) { report(e instanceof ApiError && e.statusCode === 409 ? "다른 곳에서 바뀌었거나 같은 이름의 전략이 있습니다. 새 저장 이름으로 저장하거나 다시 불러오세요." : "저장하지 못했습니다. 연결을 확인한 뒤 다시 시도해 주세요."); return false; }
     finally { setBusy(false); }
   }
@@ -103,6 +103,7 @@ export function StrategyEditor() {
     if (draft !== null) return report("YAML 수정 내용을 먼저 적용해 주세요.");
     try { if (copy) await navigator.clipboard.writeText(yaml); else downloadBlob(new Blob([yaml], { type: "application/yaml" }), `${state.metadata.id || "strategy"}.kis.yaml`); setMessage(copy ? "YAML을 복사했습니다." : "YAML 파일을 내보냈습니다."); } catch { report("복사하지 못했습니다. YAML을 선택해 직접 복사해 주세요."); }
   }
+  const fileInput = useRef<HTMLInputElement>(null);
   const graphMode = state.algorithm.builderMode === "algorithm_graph";
   return <section className="se-page" aria-label="전략 편집기">
     <header className="se-header"><div><span className="ds-eyebrow">전략 작성</span><h1 className="ds-prose-h1">전략 편집기</h1><p>조건을 만들고 저장한 뒤 과거 데이터로 시험하세요.</p></div><div className="se-row"><button className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => request(fresh)}>새 전략</button><button className="ds-btn ds-btn--primary" disabled={busy} onClick={() => void save()}>{busy ? "처리 중…" : "저장"}</button><button className="ds-btn ds-btn--secondary" disabled={busy || draft !== null} onClick={async () => {
@@ -112,8 +113,8 @@ export function StrategyEditor() {
       catch { report("전략을 보내지 못했습니다. 연결과 브라우저 저장 공간을 확인해 주세요."); } finally { setBusy(false); }
     }}>이 전략으로 백테스트</button></div></header>
     <div className="se-status" role="status">{artifact?.readonly ? "프리셋 · 새 저장 이름으로 저장하세요" : yaml === savedSource && draft === null ? "저장됨" : "저장하지 않은 전략 · 수정 중"}{message && ` · ${message}`}</div>
-    <div ref={errorRef} tabIndex={-1} role={error ? "alert" : undefined}>{error && <p className="se-error">{error}</p>}</div>
-    <div className="se-layout"><aside className="se-card se-stack" aria-label="전략 목록"><h2>내 전략</h2>{loading && <p>목록을 불러오는 중…</p>}{listError && <><p role="alert">{listError}</p><button onClick={() => void refresh()}>목록 다시 불러오기</button></>}{!loading && !listError && !items.length && <p>저장한 전략이 없습니다.</p>}{items.map(item => <button className="ds-btn ds-btn--secondary" disabled={busy} key={item.id} onClick={() => request(() => void select(item.id, false))}>{item.name}</button>)}<h2>프리셋으로 시작</h2>{presets.map(item => <button disabled={busy} className="ds-btn ds-btn--secondary" key={item.id} onClick={() => request(() => void select(item.id, true))}>{item.name}</button>)}<label>YAML 파일 가져오기<input type="file" accept=".yaml,.yml" disabled={busy} onChange={e => { const file = e.target.files?.[0]; if (file) request(() => void file.text().then(source => open(source, null)).catch(() => report("파일을 읽지 못했습니다."))); e.target.value = ""; }} /></label></aside>
+    <div className={error ? "se-error-region" : undefined} ref={errorRef} tabIndex={-1} role={error ? "alert" : undefined}>{error && <p className="se-error">{error}</p>}</div>
+    <div className="se-layout"><aside className="se-card se-stack" aria-label="전략 목록"><h2>내 전략</h2>{loading && <p>목록을 불러오는 중…</p>}{listError && <><p role="alert">{listError}</p><button onClick={() => void refresh()}>목록 다시 불러오기</button></>}{!loading && !listError && !items.length && <p>저장한 전략이 없습니다.</p>}{items.map(item => <button className="ds-btn ds-btn--secondary" disabled={busy} key={item.id} onClick={() => request(() => void select(item.id, false))}>{item.name}</button>)}<h2>프리셋으로 시작</h2>{presets.map(item => <button disabled={busy} className="ds-btn ds-btn--secondary" key={item.id} onClick={() => request(() => void select(item.id, true))}>{item.name}</button>)}<button type="button" className="ds-btn ds-btn--secondary" disabled={busy} onClick={() => fileInput.current?.click()}>YAML 파일 선택</button><input ref={fileInput} className="sr-only" aria-label="YAML 파일 가져오기" type="file" accept=".yaml,.yml" disabled={busy} onChange={e => { const file = e.target.files?.[0]; if (file) request(() => void file.text().then(source => open(source, null)).catch(() => report("파일을 읽지 못했습니다."))); e.target.value = ""; }} /></aside>
     <div className="se-card se-stack"><nav className="se-tabs" aria-label="전략 편집 항목">{tabs.map(([id,label]) => <button key={id} type="button" className={`ds-btn ${id === tab ? "ds-btn--primary" : "ds-btn--secondary"}`} aria-pressed={id === tab} onClick={() => setTab(id)}>{label}</button>)}</nav>
       <fieldset disabled={busy} className="se-fields"><legend className="sr-only">전략 정의</legend>
       {tab === "metadata" && <div className="se-stack"><label>저장 이름 (영문·숫자·밑줄)<input value={state.metadata.id} onChange={e => builder.setMetadata({ id: e.target.value })} /></label><MetadataEditor metadata={state.metadata} onChange={builder.setMetadata} /></div>}

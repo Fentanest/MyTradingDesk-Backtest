@@ -501,6 +501,10 @@ body {
   background: var(--ds-surface);
 }
 
+.ds-backtest-input-alert {
+  margin-bottom: var(--ds-space-lg);
+}
+
 .ds-backtest-alert--danger {
   color: var(--ds-danger);
   border-color: color-mix(in srgb, var(--ds-danger) 35%, var(--ds-hairline));
@@ -959,6 +963,8 @@ body {
 .se-page button { min-height: 40px; cursor: pointer; }
 .se-page button:disabled { opacity: .5; cursor: wait; }
 .se-page fieldset:not(.se-fields) { padding: 12px; border: 1px solid var(--ds-hairline); border-radius: 8px; }
+.se-page .se-name-label { display: block; }
+.se-error-region { margin-bottom: var(--ds-space-md); }
 .se-error { padding: 12px; border: 1px solid var(--ds-down); border-radius: 8px; }
 .se-page summary { cursor: pointer; padding: 12px 0; }
 .se-page pre { white-space: pre-wrap; overflow-wrap: anywhere; }

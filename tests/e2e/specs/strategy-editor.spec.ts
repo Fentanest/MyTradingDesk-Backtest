@@ -54,6 +54,10 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await page.goto(`${base}/backtest/strategies`);
   await expect(page.getByRole('heading', { name: '전략 편집기', exact: true })).toBeVisible();
   expect(writes).toBe(0);
+  const chooser = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: 'YAML 파일 선택', exact: true }).click();
+  await (await chooser).setFiles([]);
+  await expect(page.getByLabel('YAML 파일 가져오기', { exact: true })).toHaveAttribute('type', 'file');
   await page.getByLabel('저장 이름 (영문·숫자·밑줄)').fill('ui_strategy');
   await page.getByRole('button', { name: '진입 조건', exact: true }).click();
   await page.getByRole('button', { name: '빈 조건 직접 추가', exact: true }).click();
@@ -125,10 +129,17 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await page.screenshot({ path: path.join(shots, `${info.project.name}-save-failed.png`) });
   failSave = 409; await page.getByRole('button', { name: '저장', exact: true }).click();
   await expect(page.locator('.se-error')).toContainText('다른 곳에서 바뀌었거나');
+  const conflict = await page.locator('.se-error').boundingBox();
+  const list = await page.getByRole('complementary', { name: '전략 목록' }).boundingBox();
+  expect(list!.y - (conflict!.y + conflict!.height)).toBeGreaterThanOrEqual(16);
   await page.screenshot({ path: path.join(shots, `${info.project.name}-conflict.png`) });
   await expect(page.getByLabel('저장 이름 (영문·숫자·밑줄)')).toHaveValue('ui_changed');
   failSave = 0; await page.getByRole('button', { name: '저장', exact: true }).click();
   await expect(page.getByRole('status').filter({ hasText: '저장됨' })).toBeVisible();
+  await expect(page.locator('.se-status')).toHaveText('저장됨');
+  const nameLabel = page.locator('label[for=strategy-name]');
+  const nameBox = await nameLabel.boundingBox(), requiredBox = await nameLabel.locator('span').boundingBox();
+  expect(requiredBox!.y - nameBox!.y).toBeLessThan(6);
   await page.screenshot({ path: path.join(shots, `${info.project.name}-editor.png`) });
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.getByRole('button', { name: '이 전략으로 백테스트', exact: true }).click();
@@ -145,7 +156,23 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
     await page.getByRole('spinbutton', { name: 'threshold', exact: true }).fill('26');
     await page.getByRole('combobox', { name: 'enabled', exact: true }).selectOption('false');
     await page.getByRole('combobox', { name: 'source', exact: true }).fill('open');
+    if (market === 'us') {
+      await expect(page.getByRole('button', { name: '이전 실행 결과 보기 · 편집기 시험 결과', exact: true })).toBeVisible();
+      await expect(page.getByTestId('backtest-result-header')).toHaveCount(0);
+      await expect(page.getByTestId('backtest-trades-section')).toBeHidden();
+    }
     await page.screenshot({ path: path.join(shots, `${info.project.name}-${market}-handoff-settings.png`) });
+    if (market === 'us') {
+      await page.getByRole('button', { name: '이전 실행 결과 보기 · 편집기 시험 결과', exact: true }).click();
+      await expect(page.getByTestId('backtest-result-header')).toContainText('국내 주식');
+      await expect(page.getByTestId('backtest-trades-section')).toBeVisible();
+      expect(runs).toHaveLength(1);
+      await page.getByRole('spinbutton', { name: 'threshold', exact: true }).fill('27');
+      await expect(page.getByRole('button', { name: '이전 실행 결과 보기 · 편집기 시험 결과', exact: true })).toBeVisible();
+      await (info.project.name === 'mobile-chromium' ? page.getByTestId('backtest-mobile-result-button') : page.getByTestId('backtest-desktop-run-feedback').getByRole('button', { name: '결과 보기', exact: true })).click();
+      await expect(page.getByTestId('backtest-result-header')).toContainText('국내 주식');
+      await page.getByRole('spinbutton', { name: 'threshold', exact: true }).fill('26');
+    }
     const runButton = page.getByTestId(info.project.name === 'mobile-chromium' ? 'backtest-mobile-run-button' : 'backtest-run-button');
     await runButton.click();
     await expect(page.getByTestId('backtest-result-header')).toContainText('편집기 시험 결과');
@@ -162,6 +189,11 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await page.getByTestId(info.project.name === 'mobile-chromium' ? 'backtest-mobile-run-button' : 'backtest-run-button').click();
   await expect(page.getByTestId('backtest-input-error')).toContainText('과거');
   expect(runs).toHaveLength(count);
+  await page.getByRole('heading', { name: '백테스트 실행', exact: true }).scrollIntoViewIfNeeded();
+  await expect(page.getByTestId('backtest-input-error')).toBeInViewport();
+  const alert = await page.getByTestId('backtest-input-error').boundingBox();
+  const grid = await page.locator('.ds-backtest-grid').boundingBox();
+  expect(grid!.y - (alert!.y + alert!.height)).toBeGreaterThanOrEqual(16);
   await page.screenshot({ path: path.join(shots, `${info.project.name}-historical-refusal.png`) });
 
 });
