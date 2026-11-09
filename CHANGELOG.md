@@ -1,5 +1,7 @@
 ## 미출고 — BT-CALENDAR-EXTERNAL-W3
 
+- Codx: BT-PY-BENCH-GUARD — Python/LEAN도 Rust와 같이 요청 구간의 마지막 비교 지수 날짜가 백테스트 종료일보다 14일 넘게 오래되면 비교 곡선·지수 식별자를 미제공하고 작업 로그에 사유를 남긴다. 국장·미장 공통이며 정확히 14일 전은 제공한다. 국소 시험 6건 통과, 정식 검수·반영 대기.
+
 - Codx: 새 설치의 외부 공식 달력 자동 발행·성공/실패 종료 후 5분 갱신과 준비 진단을 계약·공개 설치 문서·런북에 정합했다. 기존 20260101 이전 이력·철회·만료·원복 가드는 유지하며 원장 없는 손상 archive 거부 회귀 시험 1건을 추가했다. 정식 검수·반영 대기.
 
 - 2026-11-09 Claude: **BT-01 전략 편집기 반영(개인 환경).** 전략 작성·편집 화면을 백테스트로 옮겼다(사용자 11/06 결정). W1 계약 공통 묶음(대상별 fixture·동일 사본, WTS 400일 정책·백테스트 240 제한 모두 보존), W2 저장 전 「문서 적합성 / 실행 대상 지원」 분리 검사(`/api/backtest/check`, Rust `prepare_risk_strategy` 경계 공유), W3 순수 문서 모듈 `frontend-shared/src/strategy/` 이관과 안전 저장(원자 저장·SHA 충돌·build/import 동일 잠금), W4 편집 화면 `/backtest/strategies`, W5 「이 전략으로 백테스트」 handoff(typed params check/run 동일). 게이트웨이 허용 목록에 편집기 경로·API 최소 추가. 정식 검수 전부 통과(RV-BT-STRAT-W1/W2/W3A/W3B/W45/W45P/INTFIX/GATEWAY), 통합 범위 검사 통과(기존 E2E 부채 10건·계약 시험 1건은 기준선부터 실패로 이월). 인수: 편집기 저장 전략으로 삼성전자 2025 상반기 일봉 실데이터 백테스트 완료(rust). 같은 날 DEPLOY-FIX1(「WTS로 돌아가기」 주소 `NEXT_PUBLIC_WTS_URL` 설정값·push 스크립트 개수·README 문구) 반영.

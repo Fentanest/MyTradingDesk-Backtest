@@ -1544,6 +1544,13 @@ class LeanBacktestService:
                 job_id, append_log="비교 지수 데이터를 불러오지 못해 시장 대비 성과를 계산하지 않았습니다.",
             )
             return None
+        # Rust report::load_benchmark_curve uses the last in-range date and
+        # the requested end date; exactly 14 calendar days is still available.
+        if bars[-1].time.date() < end_date - timedelta(days=14):
+            await self.jobs.update(
+                job_id, append_log="비교 지수의 마지막 날짜가 백테스트 종료일보다 14일 넘게 오래되어 시장 대비 성과를 계산하지 않았습니다.",
+            )
+            return None
         symbol = RESULT_BENCHMARKS[market]["id"]
         write_index_csv(bars, workspace.data_dir / "index" / market / "daily" / f"{symbol}.csv")
         return symbol
@@ -1926,6 +1933,8 @@ class LeanBacktestService:
         req_end = date.fromisoformat(end_date)
         filtered = [item for item in prices if req_start <= item.time.date() <= req_end]
         if not filtered:
+            return None
+        if filtered[-1].time.date() < req_end - timedelta(days=14):
             return None
         base_price = filtered[0].close
         if base_price <= 0:

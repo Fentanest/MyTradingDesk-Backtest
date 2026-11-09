@@ -1,7 +1,7 @@
 """Offline canonical-store -> projection -> codegen -> result coverage."""
 import hashlib
 import json
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import httpx
 import pytest
@@ -65,6 +65,57 @@ async def test_result_benchmark_full_flow(monkeypatch, tmp_path, market, availab
         assert result["benchmark"] is None
         assert "self.SetBenchmark(lambda _dt: 0)" in code
         assert "class ResultBenchmarkData" not in code
+
+
+@pytest.mark.parametrize("market", ["krx", "us"])
+@pytest.mark.parametrize("lag_days", [14, 15])
+async def test_result_benchmark_latest_date_guard(monkeypatch, tmp_path, market, lag_days):
+    service = build_backtest_service(tmp_path)
+    path = seed_index(service, market)
+    # A newer row outside the request must not hide a stale in-range tail.
+    stamp = int(datetime(2024, 6, 1, tzinfo=UTC).timestamp())
+    line = f"{stamp},120,120,120,120,0,ls,provider_official"
+    content = hashlib.sha256(line.encode()).hexdigest()
+    proof = "1" * 64
+    with path.open("a") as stream:
+        stream.write(f"{line},{proof}," + hashlib.sha256((content + proof).encode()).hexdigest() + "\n")
+    service.candle_store.fetch_index = HistoricalCandleStore(
+        service.data_root, "http://offline.invalid",
+        transport=httpx.MockTransport(lambda _: pytest.fail("benchmark test must stay offline")),
+    ).fetch_index
+    request = build_us_daily_request() if market == "us" else build_domestic_daily_request()
+    end_date = date(2024, 5, 2) + timedelta(days=lag_days)
+    request = request.model_copy(update={"end_date": end_date.isoformat()})
+    job_id = "benchmark-latest-date"
+    await service.jobs.create(
+        job_id=job_id, strategy_name="sma", symbols=request.symbols,
+        start_date=request.start_date, end_date=request.end_date, interval=request.interval,
+    )
+    patch_successful_backtest(service, monkeypatch)
+
+    result = await service._perform_backtest(job_id, request)
+    workspace = service._prepare_workspace(job_id)
+    code = (workspace.project_dir / "main.py").read_text()
+    csv_path = workspace.data_dir / "index" / market / "daily" / f'{RESULT_BENCHMARKS[market]["id"]}.csv'
+    status = await service.jobs.get(job_id)
+    reason = "비교 지수의 마지막 날짜가 백테스트 종료일보다 14일 넘게 오래되어 시장 대비 성과를 계산하지 않았습니다."
+    if lag_days == 14:
+        assert result["benchmark_curve"] == {"2024-05-01": 0.0, "2024-05-02": 10.0}
+        assert result["benchmark"] == RESULT_BENCHMARKS[market]
+        assert "self.SetBenchmark(result_benchmark)" in code
+        assert reason not in status.logs
+    else:
+        assert result["benchmark_curve"] is None
+        assert result["benchmark"] is None
+        assert "self.SetBenchmark(lambda _dt: 0)" in code
+        assert not csv_path.exists()
+        assert reason in status.logs
+    # Independently cover result assembly from a pre-existing projection.
+    projected = workspace.data_dir / "guard-test.csv"
+    projected.write_text("20240501,100,100,100,100,0\n20240502,110,110,110,110,0\n")
+    assert service._load_benchmark_curve(
+        projected, request.start_date, request.end_date,
+    ) == result["benchmark_curve"]
 
 
 @pytest.mark.parametrize("damage", ["legacy", "hash", "recovery"])
