@@ -4783,12 +4783,6 @@ async fn run_update_admitted<E: UpdateExecutor>(
             plan.tasks
                 .retain(|t| !matches!(t.period.as_str(), "W" | "M" | "Y"));
         }
-        period_completion::skip_exhausted(
-            data_root,
-            &mut plan.tasks,
-            &mut progress,
-            &now.to_rfc3339(),
-        );
         plan.tasks.retain(|task| {
             !matches!(task.period.as_str(), "W" | "M" | "Y") || task.catch_up.is_some()
         });

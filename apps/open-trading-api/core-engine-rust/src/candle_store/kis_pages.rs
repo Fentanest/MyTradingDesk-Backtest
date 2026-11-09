@@ -660,13 +660,7 @@ pub(super) async fn collect(
         task.catch_up.as_ref()
     };
     let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
-    let receiving = super::period_reset::receiving(&state.data_root, &coordinate)?;
-    if plan.is_some_and(|p| p.missing.is_empty()) && !receiving {
-        return Ok(UpdateProviderSuccess::Complete {
-            rows: 0,
-            proof_ids: vec![],
-        });
-    }
+    super::period_reset::receiving(&state.data_root, &coordinate)?;
     let id = coordinate_id(progress, task);
     if progress.coordinates[&id].kis_pages.is_none() {
         let start = plan.map(|p| p.start.replace('-', "")).unwrap_or_else(|| {
@@ -954,6 +948,7 @@ async fn collect_pages(
     if gaps.unhandled+gaps.excluded>0 {
         return Ok(UpdateProviderSuccess::ProviderGap{rows:stored,proof_ids:gaps.item_ids,unhandled:gaps.unhandled,excluded:gaps.excluded});
     }
+    anyhow::ensure!(!require_target || plan.is_none() || stored > 0, "ls_no_data_without_proof: empty period response");
     if require_target
         && (task.period == "1m"
             && !minute_target_covered(

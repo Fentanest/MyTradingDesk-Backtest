@@ -657,7 +657,7 @@ pub(super) fn row_in_target(row: &crate::candle_csv::Row, task: &UpdateTask, tar
     };
     let bucket = update_bucket_id(&date.to_string(), &task.period);
     if let Some(plan) = &task.catch_up {
-        return plan.missing.contains(&bucket);
+        return date.to_string() >= plan.start && date.to_string() <= plan.end;
     }
     bucket == update_bucket_id(target, &task.period)
 }
