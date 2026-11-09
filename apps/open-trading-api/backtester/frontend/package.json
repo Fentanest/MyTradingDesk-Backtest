@@ -8,7 +8,7 @@
     "build": "npm run sync:shared && next build",
     "start": "next start --hostname 127.0.0.1 -p 3001",
     "lint": "eslint",
-    "test": "node --import tsx --test src/hooks/*.test.ts src/lib/api/*.test.ts"
+    "test": "node --import tsx --test src/hooks/*.test.ts src/lib/api/*.test.ts src/generated/frontend-shared/strategy/*.test.ts"
   },
   "dependencies": {
     "clsx": "^2.1.1",
@@ -17,7 +17,8 @@
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "recharts": "^3.7.0",
-    "tailwind-merge": "^3.4.0"
+    "tailwind-merge": "^3.4.0",
+    "js-yaml": "^4.1.1"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
@@ -28,6 +29,7 @@
     "eslint-config-next": "16.1.6",
     "tailwindcss": "^4",
     "tsx": "^4.23.15",
-    "typescript": "^5"
+    "typescript": "^5",
+    "@types/js-yaml": "^4.0.9"
   }
 }
