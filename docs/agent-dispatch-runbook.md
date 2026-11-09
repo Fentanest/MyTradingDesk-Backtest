@@ -34,7 +34,7 @@
 
 총괄 Claude 는 Paseo 에이전트로 실행 중이어야 한다(`PASEO_AGENT_ID` 가 있고 `mcp__paseo__*` 도구가 보임). 아니면 바깥에서 사용자의 Paseo 세션을 조작하지 말고 Paseo 안에서 다시 열어 달라고 요청한다. 도구 문법의 정본은 Paseo MCP 도구 설명과 `paseo --help` 다.
 
-1. 작업 공간: 총괄이 작업 worktree 를 준비한 뒤(`git worktree add`, §1) `create_workspace(isolation="local", path=<WT 절대경로>, title=<작업>)` 로 그 디렉터리를 Paseo 작업 공간으로 등록하고 `workspaceId` 를 받는다. 이미 등록된 경로는 `list_workspaces` 로 찾아 재사용한다. Paseo 관리 worktree(`isolation="worktree"`)로 브랜치를 새로 만들지 않는다 — 브랜치·worktree 는 이 프로젝트 규칙대로 총괄이 만든다.
+1. 작업 공간: 총괄이 작업 worktree 를 준비한 뒤(`git worktree add`, §1) `create_workspace(isolation="local", path=<WT 절대경로>, projectId=<총괄 작업 공간의 projectId>, title=<작업>)` 로 그 디렉터리를 Paseo 작업 공간으로 등록하고 `workspaceId` 를 받는다. **`projectId` 는 반드시 넘긴다** — 총괄 자신의 작업 공간 `projectId`(`list_workspaces` 에서 총괄 cwd 행)를 쓴다. 생략하면 Paseo 가 worktree 마다 새 프로젝트를 만들어 사이드바에 mytradingdesk 아래가 아닌 별도 항목으로 나타난다(2026-11-09 사용자 지적). 이미 등록된 경로는 `list_workspaces` 로 찾아 재사용한다. Paseo 관리 worktree(`isolation="worktree"`)로 브랜치를 새로 만들지 않는다 — 브랜치·worktree 는 이 프로젝트 규칙대로 총괄이 만든다.
 2. 기동: `create_agent(title="sol-<작업>", provider="codex/gpt-6.1-sol", settings={modeId:"full-access", thinkingOptionId:"high"}, workspaceId=<id>, initialPrompt="작업서 <경로> 를 읽고 수행하라. 결과는 <결과경로> 에 쓰고, 끝나면 그 경로와 한 줄 요약만 답하라.", notifyOnFinish=true)`. 반환된 agentId 를 작업 기록·`.team/ledger.md` 에 남긴다.
 3. 대기·완료: `notifyOnFinish` 알림(완료·오류·권한 요청)을 받는다. 짧은 폴링 대신 알림을 기다리고, 필요할 때 `get_agent_status`·`get_agent_activity` 로 상태와 마지막 응답을 본다. 셸에서는 `paseo wait <agentId>`·`paseo logs <agentId>` 를 쓸 수 있다.
 4. 후속: 같은 작업의 후속은 같은 agentId 로 `send_agent_prompt` 해 세션을 잇는다. 다른 작업·다른 worktree 는 새 에이전트.
