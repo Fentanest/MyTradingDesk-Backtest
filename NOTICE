@@ -4,9 +4,10 @@ Provenance
 - `apps/open-trading-api/` started from the Korea Investment & Securities
   open-trading-api repository (https://github.com/koreainvestment/open-trading-api)
   and was heavily modified: Go API gateway, Rust core engine, LS coordinator,
-  LEAN backtester integration and Docker Compose packaging. Check the upstream
-  repository's license terms for the derived portions; they are not restated or
-  verified here.
+  LEAN backtester integration and Docker Compose packaging. The upstream
+  samples are published openly by the broker for its API users, and the
+  derived portions are redistributed on that basis (maintainer decision
+  2026-11-10).
 - An earlier revision of this repository drew on TradingAgents (Apache-2.0).
   The `apps/tradingagents/` directory is no longer part of this repository, and
   no TradingAgents source is shipped in the current Compose services.
@@ -24,5 +25,5 @@ Data
   subject to the broker's terms. No market data is distributed with this
   repository.
 
-Open item for the maintainer: confirm the upstream open-trading-api license and
-add a dependency license inventory before publishing a single packaged release.
+Open item for the maintainer: add a dependency license inventory (lock files,
+base images) before publishing a single packaged release.
