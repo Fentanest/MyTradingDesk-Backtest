@@ -1533,7 +1533,7 @@ mod tests {
     #[test]
     fn param_u4_raw_saved_grid_preflight() {
         use serde_json::json;
-        for name in ["F03-param-resolution", "F06-daily-ma-limit"] {
+        for name in ["F03-param-resolution", "F06-daily-ma-limit.backtest"] {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../../contracts/strategy/fixtures/{name}.kis.yaml"));
             let yaml = std::fs::read_to_string(&path).unwrap();
             let raw: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();

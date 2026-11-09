@@ -1,0 +1,620 @@
+[
+  {
+    "id": "r5-1-string",
+    "location": "compare_to",
+    "default": "hello",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close"
+  },
+  {
+    "id": "r5-2-fund.roe-indicator",
+    "location": "indicator",
+    "default": "fund.roe",
+    "kind": "fundamental",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "r5-2-fund.roe-compare_to",
+    "location": "compare_to",
+    "default": "fund.roe",
+    "kind": "fundamental",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "r5-2-session.high-indicator",
+    "location": "indicator",
+    "default": "session.high",
+    "kind": "session",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "r5-2-session.high-compare_to",
+    "location": "compare_to",
+    "default": "session.high",
+    "kind": "session",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "r5-3-event",
+    "location": "indicator",
+    "default": "event.side",
+    "kind": "event",
+    "status": "resolved",
+    "left": "close",
+    "right": "BUY"
+  },
+  {
+    "id": "r5-4-undefined",
+    "location": "indicator",
+    "default": null,
+    "kind": "undefined",
+    "status": "unresolved",
+    "left": "close",
+    "noIndicators": true
+  },
+  {
+    "id": "r5-5-volume",
+    "location": "compare_to",
+    "default": "volume",
+    "kind": "price",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "r5-5-price",
+    "location": "compare_to",
+    "default": "price",
+    "kind": "price",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "r5-6-order-id",
+    "location": "compare_to",
+    "default": "high",
+    "kind": "string",
+    "status": "resolved",
+    "left": "event.order_id"
+  },
+  {
+    "id": "r5-7-00123",
+    "location": "compare_to",
+    "default": "00123",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close"
+  },
+  {
+    "id": "r5-7-20",
+    "location": "compare_to",
+    "default": "20",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close"
+  },
+  {
+    "id": "r5-7-period",
+    "location": "params.period",
+    "default": "20",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close"
+  },
+  {
+    "id": "r5-8-bool",
+    "location": "compare_to",
+    "default": true,
+    "kind": "boolean",
+    "status": "rejected",
+    "left": "close"
+  },
+  {
+    "id": "r5-9-max",
+    "location": "id",
+    "default": "max",
+    "kind": "indicator_id",
+    "status": "resolved",
+    "left": "close",
+    "expectedValue": "maximum"
+  },
+  {
+    "id": "r5-output",
+    "location": "compare_to",
+    "default": "bands",
+    "kind": "indicator",
+    "status": "resolved",
+    "left": "close",
+    "output": "upper"
+  },
+  {
+    "id": "r5-scope-offset",
+    "location": "candle_offset_bars",
+    "default": null,
+    "kind": "undefined",
+    "status": "unresolved",
+    "left": "close"
+  },
+  {
+    "id": "r5-scope-target",
+    "location": "series_target",
+    "default": "outside",
+    "kind": "string",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "r5-scope-reference",
+    "location": "candle_reference",
+    "default": "invalid",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close"
+  },
+  {
+    "id": "control-number",
+    "location": "compare_to",
+    "default": 20,
+    "kind": "number",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "control-period",
+    "location": "params.period",
+    "default": 20,
+    "kind": "number",
+    "status": "resolved",
+    "left": "close"
+  },
+  {
+    "id": "f10-default-right-output",
+    "f10": true,
+    "location": "compare_to",
+    "raw": "ma",
+    "kind": "indicator",
+    "status": "resolved",
+    "left": "close",
+    "omitKeys": [
+      "compare_output"
+    ]
+  },
+  {
+    "id": "f10-default-left-output",
+    "f10": true,
+    "location": "indicator",
+    "raw": "ma",
+    "kind": "indicator",
+    "status": "resolved",
+    "left": "close",
+    "omitKeys": [
+      "output"
+    ]
+  },
+  {
+    "id": "f10-default-offset",
+    "f10": true,
+    "location": "series_target",
+    "raw": "005930",
+    "kind": "string",
+    "status": "resolved",
+    "left": "close",
+    "omitKeys": [
+      "candle_offset_bars"
+    ]
+  },
+  {
+    "id": "f10-default-bands-output",
+    "f10": true,
+    "location": "compare_to",
+    "raw": "bands",
+    "kind": "indicator",
+    "status": "resolved",
+    "left": "close",
+    "omitKeys": [
+      "output"
+    ],
+    "condition": {
+      "indicator": "ma"
+    }
+  },
+  {
+    "id": "f10-side-number",
+    "f10": true,
+    "location": "compare_to",
+    "raw": 20,
+    "kind": "number",
+    "status": "resolved",
+    "left": "close",
+    "params": {},
+    "condition": {
+      "indicator": "event.side"
+    },
+    "select": {
+      "label": "오른쪽 체결 방향",
+      "value": "20",
+      "text": "20"
+    }
+  },
+  {
+    "id": "f10-side-ref-number",
+    "f10": true,
+    "location": "compare_to",
+    "raw": "$r",
+    "kind": "number",
+    "status": "resolved",
+    "left": "close",
+    "params": {
+      "r": 20
+    },
+    "condition": {
+      "indicator": "event.side"
+    },
+    "select": {
+      "label": "오른쪽 체결 방향",
+      "value": "20",
+      "text": "20"
+    }
+  },
+  {
+    "id": "f10-side-bool",
+    "f10": true,
+    "location": "compare_to",
+    "raw": true,
+    "kind": "boolean",
+    "status": "resolved",
+    "left": "close",
+    "params": {},
+    "condition": {
+      "indicator": "event.side"
+    },
+    "select": {
+      "label": "오른쪽 체결 방향",
+      "value": "true",
+      "text": "true"
+    }
+  },
+  {
+    "id": "f10-side-max",
+    "f10": true,
+    "location": "compare_to",
+    "raw": "max",
+    "kind": "string",
+    "status": "resolved",
+    "left": "close",
+    "params": {},
+    "condition": {
+      "indicator": "event.side"
+    },
+    "select": {
+      "label": "오른쪽 체결 방향",
+      "value": "max",
+      "text": "max(목록에 없음)"
+    }
+  },
+  {
+    "id": "f10-fundamental-unknown",
+    "f10": true,
+    "location": "compare_to",
+    "raw": "fund.outside",
+    "kind": "fundamental",
+    "status": "resolved",
+    "left": "close",
+    "select": {
+      "label": "오른쪽 펀더멘털 지표",
+      "value": "outside",
+      "text": "outside(목록에 없음)"
+    }
+  },
+  {
+    "id": "f10-session-unknown",
+    "f10": true,
+    "location": "compare_to",
+    "raw": "session.outside",
+    "kind": "session",
+    "status": "resolved",
+    "left": "close",
+    "select": {
+      "label": "오른쪽 당일 세션 항목",
+      "value": "outside",
+      "text": "outside(목록에 없음)"
+    }
+  },
+  {
+    "id": "f10-multi-output",
+    "f10": true,
+    "location": "compare_output",
+    "raw": "foo",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close",
+    "condition": {
+      "compare_to": "bands"
+    },
+    "params": {
+      "r": "upper"
+    },
+    "select": {
+      "label": "오른쪽 지표 및 출력값",
+      "value": "bands::foo",
+      "text": "실행 시 거부"
+    }
+  },
+  {
+    "id": "f10-single-output",
+    "f10": true,
+    "location": "compare_output",
+    "raw": "foo",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close",
+    "condition": {
+      "compare_to": "ma"
+    },
+    "params": {
+      "r": "upper"
+    },
+    "select": {
+      "label": "오른쪽 지표 및 출력값",
+      "value": "ma::foo",
+      "text": "실행 시 거부"
+    }
+  },
+  {
+    "id": "f10-output-ref",
+    "f10": true,
+    "location": "compare_output",
+    "raw": "$r",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close",
+    "condition": {
+      "compare_to": "bands"
+    },
+    "params": {
+      "r": "upper"
+    },
+    "select": {
+      "label": "오른쪽 지표 및 출력값",
+      "value": "bands::$r",
+      "text": "실행 시 거부"
+    }
+  },
+  {
+    "id": "f10-left-output",
+    "f10": true,
+    "location": "output",
+    "raw": "foo",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close",
+    "condition": {
+      "indicator": "bands"
+    },
+    "params": {
+      "r": "upper"
+    },
+    "select": {
+      "label": "왼쪽 지표 및 출력값",
+      "value": "bands::foo",
+      "text": "실행 시 거부"
+    }
+  },
+  {
+    "id": "f10-direct-offset-negative",
+    "f10": true,
+    "location": "candle_offset_bars",
+    "raw": -1,
+    "kind": "number",
+    "status": "resolved",
+    "left": "close",
+    "condition": {
+      "candle_reference": "closed_offset"
+    },
+    "expectedValue": 1,
+    "summary": "완성 봉 기준 1봉 전"
+  },
+  {
+    "id": "f10-direct-offset-string",
+    "f10": true,
+    "location": "candle_offset_bars",
+    "raw": "abc",
+    "kind": "number",
+    "status": "resolved",
+    "left": "close",
+    "condition": {
+      "candle_reference": "closed_offset"
+    },
+    "expectedValue": 1,
+    "summary": "완성 봉 기준 1봉 전"
+  },
+  {
+    "id": "f10-direct-offset-null",
+    "f10": true,
+    "location": "candle_offset_bars",
+    "raw": null,
+    "kind": "number",
+    "status": "resolved",
+    "left": "close",
+    "condition": {
+      "candle_reference": "closed_offset"
+    },
+    "expectedValue": 1,
+    "summary": "완성 봉 기준 1봉 전"
+  },
+  {
+    "id": "f10-direct-reference",
+    "f10": true,
+    "location": "candle_reference",
+    "raw": "bogus",
+    "kind": "string",
+    "status": "resolved",
+    "left": "close",
+    "expectedValue": "last_closed",
+    "summary": "가장 최근 완성된 봉"
+  },
+  {
+    "id": "f10-hidden-offset",
+    "f10": true,
+    "location": "candle_offset_bars",
+    "raw": "$r",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close",
+    "params": {
+      "r": "3"
+    },
+    "condition": {
+      "candle_reference": "last_closed"
+    },
+    "summary": "실행 시 거부"
+  },
+  {
+    "id": "f10-zero-direct",
+    "f10": true,
+    "location": "candle_offset_bars",
+    "raw": 0,
+    "kind": "number",
+    "status": "resolved",
+    "left": "close",
+    "params": {},
+    "condition": {
+      "candle_reference": "closed_offset"
+    },
+    "expectedValue": 1,
+    "summary": "완성 봉 기준 1봉 전"
+  },
+  {
+    "id": "f10-zero-ref",
+    "f10": true,
+    "location": "candle_offset_bars",
+    "raw": "$r",
+    "kind": "number",
+    "status": "resolved",
+    "left": "close",
+    "params": {
+      "r": 0
+    },
+    "condition": {
+      "candle_reference": "closed_offset"
+    },
+    "expectedValue": 1,
+    "summary": "완성 봉 기준 1봉 전"
+  },
+  {
+    "id": "f10-chain",
+    "f10": true,
+    "location": "compare_to",
+    "raw": "$r",
+    "kind": "number",
+    "status": "resolved",
+    "left": "close",
+    "params": {
+      "r": "$other",
+      "other": 20
+    },
+    "expectedValue": 20
+  },
+  {
+    "id": "f10-target-false",
+    "f10": true,
+    "location": "series_target",
+    "raw": false,
+    "kind": "boolean",
+    "status": "rejected",
+    "left": "close",
+    "summary": "실행 시 거부"
+  },
+  {
+    "id": "f10-target-zero",
+    "f10": true,
+    "location": "series_target",
+    "raw": 0,
+    "kind": "number",
+    "status": "rejected",
+    "left": "close",
+    "summary": "실행 시 거부"
+  },
+  {
+    "id": "f10-sizing-ref",
+    "f10": true,
+    "location": "sizing_value",
+    "raw": "$r",
+    "kind": "number",
+    "status": "rejected",
+    "left": "close",
+    "params": {
+      "r": 20
+    },
+    "stage": "trading",
+    "condition": {
+      "action": "scale_in",
+      "sizing_basis": "fixed_quantity"
+    },
+    "inputLabel": "트레이딩 스테이지 수량 값"
+  },
+  {
+    "id": "f10-text-input",
+    "f10": true,
+    "location": "params.source",
+    "raw": "$r",
+    "kind": "number",
+    "status": "rejected",
+    "left": "close",
+    "params": {
+      "r": 20
+    },
+    "indicator": {
+      "id": "maximum"
+    },
+    "inputPlaceholder": true
+  },
+  {
+    "id": "f10-ma-validation",
+    "f10": true,
+    "location": "params.period",
+    "raw": "$r",
+    "kind": "string",
+    "status": "rejected",
+    "left": "close",
+    "params": {
+      "r": "2000"
+    },
+    "indicator": {
+      "id": "sma"
+    },
+    "validation": true
+  },
+  {
+    "id": "f10-indicator-output",
+    "f10": true,
+    "location": "indicator_output",
+    "raw": "foo",
+    "kind": "string",
+    "status": "rejected",
+    "expand": true,
+    "select": {
+      "label": "지표 출력값",
+      "value": "foo",
+      "text": "실행 시 거부"
+    }
+  },
+  {
+    "id": "f10-price-output-ref",
+    "f10": true,
+    "location": "compare_output",
+    "raw": "$r",
+    "kind": "string",
+    "status": "rejected",
+    "condition": {
+      "compare_to": "close"
+    },
+    "params": {
+      "r": "upper"
+    }
+  }
+]

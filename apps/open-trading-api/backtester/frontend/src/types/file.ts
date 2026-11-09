@@ -29,6 +29,8 @@ export interface ImportResult {
   success: boolean;
   data: {
     id: string;
+    storage_id?: string;
+    source_sha256?: string;
     name: string;
     category: string;
     description: string;
@@ -85,4 +87,31 @@ export interface KisStrategyFile {
     take_profit?: { enabled: boolean; percent: number };
     trailing_stop?: { enabled: boolean; percent: number };
   };
+}
+
+export interface StrategyCheckError {
+  code: string;
+  path: string;
+  message: string;
+}
+export interface StrategyCheckContext {
+  params?: Record<string, unknown>;
+  interval?: string;
+  market?: string;
+  symbols?: string[];
+  session?: string;
+  venue?: string;
+  start_date?: string;
+  end_date?: string;
+  [key: string]: unknown;
+}
+export interface StrategyCheckResult {
+  source_hash: string;
+  context_hash: string;
+  document: { valid: boolean; first_error?: StrategyCheckError } | null;
+  execution: {
+    target: "rust" | "lean";
+    status: "supported" | "unsupported" | "needs_context" | "unavailable";
+    first_error?: StrategyCheckError;
+  } | null;
 }

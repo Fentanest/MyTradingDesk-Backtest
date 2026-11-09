@@ -13,6 +13,8 @@ CONTRACT = ROOT / "contracts/strategy"
 
 def test_strategy_manifest_files_exist_and_match_sha256():
     manifest = json.loads((CONTRACT / "manifest.json").read_text(encoding="utf-8"))
+    actual = {p.relative_to(CONTRACT).as_posix() for p in CONTRACT.rglob("*") if p.is_file() and p.name != "manifest.json"}
+    assert set(manifest["files"]) == actual
     for relative, expected in manifest["files"].items():
         path = CONTRACT / relative
         assert path.is_file(), relative
@@ -20,6 +22,11 @@ def test_strategy_manifest_files_exist_and_match_sha256():
     for fixture in manifest["fixtures"]:
         if fixture["path"] is not None:
             assert (CONTRACT / fixture["path"]).is_file(), fixture["id"]
+    for target in ("backtest", "wts"):
+        for fixture in ("F06", "F12"):
+            path = manifest["execution_target_fixtures"][target][fixture]
+            assert path in manifest["files"]
+            assert f".{target}." in path
 
 
 def test_graph_node_kind_tables_match_canonical_schema():

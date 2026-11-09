@@ -2,7 +2,7 @@
  * 전략 API
  */
 
-import { apiGet } from "./client";
+import { apiGet, apiMutate } from "./client";
 import { strategyText } from "../display";
 import type {
   StrategyListResponse,
@@ -121,16 +121,42 @@ export async function getCategories(): Promise<CategoryListResponse> {
 /**
  * 전략 YAML 조회
  */
-export async function getStrategyYaml(id: string): Promise<{ success: boolean; data: { id: string; name: string; yaml: string } }> {
-  const response = await apiGet<{ success?: boolean; data?: { id?: string; name?: string; yaml?: string } }>(
+export interface StrategyYamlArtifact {
+  id: string;
+  storage_id: string;
+  name: string;
+  yaml: string;
+  source_sha256: string;
+  readonly: boolean;
+  template: boolean;
+}
+export interface StrategyYamlResponse { success: boolean; data: StrategyYamlArtifact }
+
+export async function getStrategyYaml(id: string): Promise<StrategyYamlResponse> {
+  const response = await apiGet<{ success?: boolean; data?: Partial<StrategyYamlArtifact> }>(
     `/api/strategies/${encodeURIComponent(id)}/yaml`
   );
   return {
     success: response.success !== false,
     data: {
       id: response.data?.id || id,
+      storage_id: response.data?.storage_id || id,
       name: strategyText(response.data?.name || id),
       yaml: response.data?.yaml || "",
+      source_sha256: response.data?.source_sha256 || "",
+      readonly: response.data?.readonly ?? true,
+      template: response.data?.template ?? false,
     },
   };
+}
+
+export async function saveStrategyYaml(id: string, yaml: string, expectedSha256: string | null): Promise<StrategyYamlResponse> {
+  const response = await apiMutate<StrategyYamlResponse>(
+    `/api/strategies/${encodeURIComponent(id)}/yaml`, "PUT",
+    { yaml_content: yaml, expected_sha256: expectedSha256 },
+  );
+  if (!response.success || response.data?.yaml !== yaml || response.data?.storage_id !== id || !/^[a-f0-9]{64}$/.test(response.data?.source_sha256 ?? "")) {
+    throw new Error("저장한 전략을 확인하지 못했습니다. 다시 불러온 뒤 확인해 주세요.");
+  }
+  return response;
 }

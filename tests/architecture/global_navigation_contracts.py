@@ -33,10 +33,11 @@ def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
 
     assert 'className="ds-sidebar ds-backtester-sidebar"' in source
     assert 'className="ds-backtester-mobile-nav ds-m-nav"' in source
-    # BT-FEAT: 셸과 모바일은 재적재를 포함한 다섯 항목을 함께 탐색한다.
+    # BT-01: 셸과 모바일은 전략 편집기를 포함한 여섯 항목을 함께 탐색한다.
     navigation = source[source.index("const NAV_ITEMS = [") : source.index("] as const;")]
-    assert navigation.count("href:") == 5
+    assert navigation.count("href:") == 6
     assert 'href: "/backtest"' in navigation
+    assert 'href: "/strategies", label: "전략 편집기"' in navigation
     assert 'href: "/markets/candle-store"' in navigation
     assert 'href: "/collection-targets"' in navigation
     assert 'href: "/provider-bad-rows"' in navigation
@@ -45,7 +46,8 @@ def test_backtester_keeps_its_separate_sidebar_and_collection_mobile_nav():
     mobile = source[source.index('<nav className="ds-backtester-mobile-nav') : source.index("</nav>")]
     assert "NAV_ITEMS.map" in mobile
     assert "ds-backtester-mobile-nav-item ds-m-nav-item" in mobile
-    assert 'gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(0, 1fr))`' in mobile
+    assert 'gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(88px, 1fr))`' in mobile
+    assert 'overflowX: "auto"' in mobile
 
 
 def test_remaining_operator_panels_and_clients_keep_tokens_out_of_storage():

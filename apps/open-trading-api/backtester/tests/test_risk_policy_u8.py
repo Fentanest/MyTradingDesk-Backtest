@@ -20,7 +20,7 @@ from lean_backend.schemas import BacktestRunRequest
 from lean_backend.service import LeanBacktestError
 from lean_service_backtest_harness_support import build_backtest_service
 
-SPEC = json.loads((Path(__file__).resolve().parents[4] / 'contracts/strategy/fixtures/F12-risk-policy.json').read_text())
+SPEC = json.loads((Path(__file__).resolve().parents[4] / 'contracts/strategy/fixtures/F12-risk-policy.backtest.json').read_text())
 
 
 def document(case):

@@ -129,6 +129,8 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 		return c.JSON(doc)
 	})
 
+	g.Put("/:id/yaml", putStrategyYAML(d))
+
 	g.Get("/:id/yaml", func(c *fiber.Ctx) error {
 		id := c.Params("id")
 		path, err := strategyPath(d, id)
@@ -141,7 +143,7 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 			log.Printf("strategy request failed: %v", err)
 			return errJSON(c, fiber.StatusNotFound, "전략 파일을 찾을 수 없습니다. 전략 목록을 새로고침한 뒤 다시 선택해 주세요.")
 		}
-		parsed, err := parseStrategyFile(path)
+		parsed, err := parseStrategyBytes(raw, path)
 		if err != nil {
 			log.Printf("strategy request failed: %v", err)
 			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 읽을 수 없습니다. 파일 내용을 확인한 뒤 다시 시도해 주세요.")
@@ -153,6 +155,9 @@ func RegisterStrategies(g fiber.Router, d *Deps) {
 				"storage_id":           parsed.StorageID,
 				"name":                 parsed.Name,
 				"yaml":                 string(raw),
+				"source_sha256":        strategySHA(string(raw)),
+				"readonly":             strategyYAMLReadonly(d, path),
+				"template":             strategyYAMLReadonly(d, path),
 				"strategy_version":     parsed.StrategyVersion,
 				"builder_mode":         parsed.BuilderMode,
 				"param_group_count":    parsed.ParamGroupCount,
@@ -534,18 +539,22 @@ func buildStrategyHandler(d *Deps) fiber.Handler {
 			log.Print("strategy build response missing strategy artifact")
 			return errJSON(c, fiber.StatusBadGateway, "생성된 전략 파일이 없습니다. 전략 설정을 확인한 뒤 다시 생성해 주세요.")
 		}
-		if err := os.MkdirAll(strategiesDir(d), 0o755); err != nil {
-			log.Printf("strategy request failed: %v", err)
-			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 저장하지 못했습니다. 운영자 런북에 따라 저장 경로와 권한을 확인한 뒤 다시 시도해 주세요.")
+		var intent struct {
+			ReplaceExisting bool    `json:"replace_existing"`
+			Expected        *string `json:"expected_sha256"`
 		}
-
-		filePath := filepath.Join(strategiesDir(d), strategyID+".kis.yaml")
-		if err := os.WriteFile(filePath, []byte(yamlContent), 0o644); err != nil {
-			log.Printf("strategy request failed: %v", err)
-			return errJSON(c, fiber.StatusInternalServerError, "전략 파일을 저장하지 못했습니다. 운영자 런북에 따라 저장 경로와 권한을 확인한 뒤 다시 시도해 주세요.")
+		_ = json.Unmarshal(c.Body(), &intent)
+		if (intent.ReplaceExisting && intent.Expected == nil) || (!intent.ReplaceExisting && intent.Expected != nil) {
+			return errJSON(c, 400, "기존 전략 교체 여부와 현재 파일을 확인해 주세요.")
 		}
+		saved, err := saveStrategy(d, strategyID, yamlContent, intent.Expected)
+		if err != nil {
+			return sendStrategyStoreError(c, err)
+		}
+		filePath := saved.path
 
 		payload["file_path"] = filePath
+		payload["source_sha256"] = saved.hash
 		payload["strategy_id"] = strategyResponseID(strategyID)
 		return c.JSON(payload)
 	}

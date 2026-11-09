@@ -6,6 +6,7 @@ wiring. Historical data is injected only through ``HistoricalCandleStore``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -66,6 +67,11 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
     app = FastAPI(title="KIS Lean Backtester", version="0.1.0", lifespan=lifespan)
     install_error_handlers(app)
     app.state.service = runtime
+
+    @app.post("/api/strategy/check")
+    async def strategy_check(body: dict):
+        from .strategy_check import check_strategy
+        return await asyncio.to_thread(check_strategy, body)
 
     @app.exception_handler(LeanBacktestError)
     async def lean_backtest_error_handler(_, exc: LeanBacktestError) -> JSONResponse:

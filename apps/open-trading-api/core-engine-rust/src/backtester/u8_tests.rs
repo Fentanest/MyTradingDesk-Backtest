@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 #[test]
 fn u8_f12_risk_replay_and_refusals() {
     let spec: Value = serde_json::from_str(include_str!(
-        "../../../../../contracts/strategy/fixtures/F12-risk-policy.json"
+        "../../../../../contracts/strategy/fixtures/F12-risk-policy.backtest.json"
     ))
     .unwrap();
     let mut traces = Vec::new();

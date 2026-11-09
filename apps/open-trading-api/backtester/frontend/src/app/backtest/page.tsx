@@ -16,6 +16,13 @@
  * immediate anchor action only when requested.
  */
 
+import { consumeHandoff, sourceHash } from "@/lib/strategy-editor/handoff";
+import { parseYamlToBuilderState } from "@/lib/strategy-editor/document";
+import { RuntimeParamInputs } from "@/components/strategy-editor/RuntimeParamInputs";
+import { getStrategyYaml } from "@/lib/api/strategies";
+import { checkBacktest } from "@/lib/api/backtest";
+import type { BacktestRequest } from "@/types/backtest";
+import type { StrategyCheckResult } from "@/types/file";
 import { benchmarkSeriesForResult, resultMarketDisplay } from "@/lib/api/backtest-benchmark";
 import { BACKTEST_INTERVAL_OPTIONS as INTERVAL_OPTIONS, backtestIntervalSupport } from "@/lib/api/backtest-intervals";
 import { candlePeriodLabel } from "@/lib/api/ingestion-observability";
@@ -555,6 +562,7 @@ export default function BacktestPage() {
   });
   const [endDate, setEndDate] = useState("");
   const endDateEdited = useRef(false);
+  const restoredEndDatePending = useRef(false);
   const [endDateHint, setEndDateHint] = useState("종목 선택 후 마지막 확정 봉 날짜를 확인합니다.");
   const [interval, setSelectedInterval] = useState("1d");
   const [market, setMarket] = useState<"kr" | "us">("kr");
@@ -590,7 +598,7 @@ export default function BacktestPage() {
   const [rebalanceEveryBars, setRebalanceEveryBars] = useState(20);
 
   // 파라미터 오버라이드 (전략 파라미터 조정용)
-  const [paramOverrides, setParamOverrides] = useState<Record<string, number>>(
+  const [paramOverrides, setParamOverrides] = useState<Record<string, number | string | boolean>>(
     {},
   );
 
@@ -601,6 +609,46 @@ export default function BacktestPage() {
     return allStrategies.find((s) => s.id === selectedId) || null;
   }, [selectedId, allStrategies]);
 
+  const [savedYaml, setSavedYaml] = useState<string | null>(null);
+  const [handoffName, setHandoffName] = useState("");
+  const handoffRequested = useRef(false);
+  const [support, setSupport] = useState<StrategyCheckResult | null>(null);
+  const activeYaml = importedYaml ?? savedYaml;
+  const executionParams = useMemo(() => { try { return activeYaml ? parseYamlToBuilderState(activeYaml).state.algorithm.runtimeParams : []; } catch { return []; } }, [activeYaml]);
+  useEffect(() => {
+    let active = true; setSavedYaml(null);
+    if (selectedId) void getStrategyYaml(selectedId).then(r => { if (active) setSavedYaml(r.data.yaml); }).catch(() => { if (active) setError("전략 내용을 불러오지 못했습니다. 다시 선택해 주세요."); });
+    return () => { active = false; };
+  }, [selectedId]);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("strategy_handoff")) return;
+    handoffRequested.current = true;
+    clearActiveBacktestJob();
+    setResultCollapsed(true);
+    url.searchParams.delete("strategy_handoff"); url.searchParams.delete("run"); window.history.replaceState(null, "", url);
+    void consumeHandoff(sessionStorage).then(value => { setImportedYaml(value.yaml); setSelectedId(null); setHandoffName(`${value.name}${value.unsaved ? " · 저장하지 않은 전략" : ""}`); setParamOverrides({}); }).catch(e => setError(e.message));
+  }, []);
+  const checkRequest: BacktestRequest = {
+    ...(importedYaml ? { yaml_content: importedYaml } : { strategy_id: selectedId ?? undefined, ...(savedYaml ? { yaml_content: savedYaml } : {}) }),
+    symbols: selectedStocks, start_date: startDate, end_date: endDate, interval, market,
+    venue: market === "kr" ? venue : undefined,
+    session: market === "us" ? usSession : venue === "nxt" ? "NX" : venue === "unified" ? "UN" : "J",
+    initial_capital: initialCapital, param_overrides: paramOverrides,
+  };
+  const checkKey = JSON.stringify(checkRequest);
+  const settingsKey = JSON.stringify([checkKey, parameterGridText, broker, commissionRate, taxRate, slippage]);
+  const latestCheckKey = useRef(settingsKey); latestCheckKey.current = settingsKey;
+  useEffect(() => {
+    let active = true; setSupport(null);
+    if (!activeYaml || !selectedStocks.length || !startDate || !endDate) return;
+    const timer = setTimeout(() => { void checkBacktest(JSON.parse(checkKey)).then(async result => {
+      const [source, context] = await Promise.all([sourceHash(activeYaml), sourceHash(checkKey)]);
+      if (active && result.source_hash === source && result.context_hash === context) setSupport(result);
+    }).catch(() => { if (active) setSupport({ source_hash: "", context_hash: "", document: null, execution: { target: "rust", status: "unavailable" } }); }); }, 300);
+    return () => { active = false; clearTimeout(timer); };
+  }, [checkKey, settingsKey, activeYaml, selectedStocks.length, startDate, endDate]);
+
   // The API keeps its grid object; the form edits labelled candidate lists.
   const parameterGridDraft: Record<string, string | Array<number | string | boolean>> =
     parameterGridText ? JSON.parse(parameterGridText) : {};
@@ -608,11 +656,17 @@ export default function BacktestPage() {
   // Explicit selection clears overrides; result restoration sets its own values.
   // Keeping this in the user event avoids a late effect replacing restored inputs.
   // 파라미터 변경 핸들러
-  const handleParamChange = useCallback((name: string, value: number) => {
+  const handleParamChange = useCallback((name: string, value: number | string | boolean) => {
     setParamOverrides((prev) => ({ ...prev, [name]: value }));
   }, []);
 
   useEffect(() => {
+    // Result restoration also changes these dependencies. Keep its stored date
+    // on that pass, including older results with no recorded symbols.
+    if (restoredEndDatePending.current) {
+      restoredEndDatePending.current = false;
+      return;
+    }
     if (!selectedStocks.length) {
       endDateEdited.current = false;
       setEndDate("");
@@ -675,6 +729,13 @@ export default function BacktestPage() {
   const [jobStatusMessage, setJobStatusMessage] =
     useState("백테스트를 준비하는 중...");
   const [result, setResult] = useState<BacktestResult | null>(null);
+  const [resultCollapsed, setResultCollapsed] = useState(false);
+  const previousResult = useRef<BacktestResult | null>(null);
+  useEffect(() => {
+    // Keep completed results available, but separate them from edited settings.
+    if (result && result === previousResult.current) setResultCollapsed(true);
+    previousResult.current = result;
+  }, [settingsKey, result]);
   const [error, setError] = useState<string | null>(null);
   const [tradesOpen, setTradesOpen] = useState(false);
   const [compareJobId, setCompareJobId] = useState("");
@@ -709,6 +770,7 @@ export default function BacktestPage() {
   const restoreResult = useCallback((saved: BacktestResult) => {
     const input = saved.input_settings;
     const a = saved.assumptions;
+    restoredEndDatePending.current = true;
     endDateEdited.current = true;
     setEndDateHint("저장 결과의 종료일입니다. 현재 선택 종목의 확정 여부를 뜻하지 않습니다.");
     setSelectedId(saved.strategy_id && saved.strategy_id !== "custom_yaml" ? saved.strategy_id : null);
@@ -736,6 +798,7 @@ export default function BacktestPage() {
       setParameterGridText(input.parameter_grid ? JSON.stringify(input.parameter_grid) : "");
     }
     setRestoredWithoutInputs(!input);
+    setResultCollapsed(false);
     setResult(saved);
     writeActiveBacktestJob(saved.run_id);
   }, []);
@@ -814,7 +877,7 @@ export default function BacktestPage() {
   );
 
   useEffect(() => {
-    if (isLoading || resumedJobRef.current) return;
+    if (isLoading || resumedJobRef.current || handoffRequested.current) return;
     resumedJobRef.current = true;
     const jobId = new URL(window.location.href).searchParams.get("run") || readActiveBacktestJob()?.jobId;
     if (!jobId) return;
@@ -825,10 +888,12 @@ export default function BacktestPage() {
   const handleImport = useCallback((file: File, content: string) => {
     setImportedYaml(content);
     setSelectedId(null);
+    setHandoffName(""); setParamOverrides({});
   }, []);
   const handleImportReset = useCallback(() => {
     setImportedYaml(null);
     setSelectedId(null);
+    setHandoffName(""); setParamOverrides({});
   }, []);
 
   // 백테스트 실행
@@ -869,6 +934,13 @@ export default function BacktestPage() {
         }));
       }
 
+      const snapshotKey = checkKey, snapshotSettings = settingsKey;
+      if (!activeYaml) throw new Error("전략 내용을 불러오는 중입니다. 잠시 후 다시 실행해 주세요.");
+      const checked = await checkBacktest(JSON.parse(snapshotKey));
+      if (checked.context_hash !== await sourceHash(snapshotKey) || checked.source_hash !== await sourceHash(activeYaml) || latestCheckKey.current !== snapshotSettings) throw new Error("실행 설정이 바뀌었습니다. 다시 확인해 주세요.");
+      setSupport(checked);
+      if (!checked.document?.valid || checked.execution?.status !== "supported") throw new Error(checked.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다. 전략 조건을 확인해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 설정과 연결을 확인해 주세요.");
+
       // The previous completed job is no longer the latest run: forget it before
       // submitting, so a reload while this request is pending cannot reopen it.
       clearActiveBacktestJob();
@@ -895,6 +967,7 @@ export default function BacktestPage() {
                 ? "UN"
                 : "J",
           {
+            param_overrides: paramOverrides,
             oos_fraction: oosFractionPct / 100,
             bootstrap_samples: bootstrapSamples,
             validation_seed: validationSeed,
@@ -912,6 +985,7 @@ export default function BacktestPage() {
       else if (selectedId) {
         response = await runBacktest({
           strategy_id: selectedId,
+          yaml_content: savedYaml ?? undefined,
           symbols: selectedStocks,
           start_date: startDate,
           end_date: endDate,
@@ -973,6 +1047,7 @@ export default function BacktestPage() {
   }, [
     selectedId,
     importedYaml,
+    savedYaml, activeYaml, checkKey, settingsKey,
     selectedStocks,
     startDate,
     endDate,
@@ -1060,7 +1135,7 @@ export default function BacktestPage() {
     }));
   }, [chartData, result]);
 
-  const canRun = (selectedId || importedYaml) && selectedStocks.length > 0 && Boolean(startDate && endDate && startDate <= endDate);
+  const canRun = activeYaml && (selectedId || importedYaml) && selectedStocks.length > 0 && Boolean(startDate && endDate && startDate <= endDate);
   const usesRequestWindow = Boolean(result && resultEngine(result) === "rust");
   const handleCompare = useCallback(async () => {
     if (!result || !compareJobId.trim()) return;
@@ -1120,23 +1195,27 @@ export default function BacktestPage() {
 
   const focusBacktestAnchor = useCallback(
     (anchor: string) => {
-      const target =
-        anchor === "backtest-results"
-          ? resultHeaderRef.current ?? resultSectionRef.current
-          : anchor === "backtest-trades"
-            ? tradesSectionRef.current
-            : null;
-      if (!target) return;
-      target.scrollIntoView({ behavior: "auto", block: "start" });
-      target.focus({ preventScroll: true });
-      setHighlightedAnchor(anchor);
-      if (anchorHighlightTimerRef.current !== null) {
-        window.clearTimeout(anchorHighlightTimerRef.current);
-      }
-      anchorHighlightTimerRef.current = window.setTimeout(() => {
-        setHighlightedAnchor(null);
-        anchorHighlightTimerRef.current = null;
-      }, 1200);
+      if (anchor !== "backtest-results" && anchor !== "backtest-trades") return;
+      setResultCollapsed(false);
+      window.requestAnimationFrame(() => {
+        const target =
+          anchor === "backtest-results"
+            ? resultHeaderRef.current ?? resultSectionRef.current
+            : anchor === "backtest-trades"
+              ? tradesSectionRef.current
+              : null;
+        if (!target) return;
+        target.scrollIntoView({ behavior: "auto", block: "start" });
+        target.focus({ preventScroll: true });
+        setHighlightedAnchor(anchor);
+        if (anchorHighlightTimerRef.current !== null) {
+          window.clearTimeout(anchorHighlightTimerRef.current);
+        }
+        anchorHighlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedAnchor(null);
+          anchorHighlightTimerRef.current = null;
+        }, 1200);
+      });
     },
     [],
   );
@@ -1263,7 +1342,7 @@ export default function BacktestPage() {
         </div>
       </div>
 
-      {error && <div role="alert" data-testid="backtest-input-error" className="ds-backtest-alert ds-backtest-alert--danger">{error}</div>}
+      {error && <div role="alert" data-testid="backtest-input-error" className="ds-backtest-alert ds-backtest-alert--danger ds-backtest-input-alert">{error}</div>}
 
       {/* 설정 1열 + 결과(와이드 모니터에서 더 넓게) */}
       <div className="ds-backtest-grid">
@@ -1298,7 +1377,7 @@ export default function BacktestPage() {
                   setSelectedId(e.target.value || null);
                   setParamOverrides({});
                   setParameterGridText("");
-                  setImportedYaml(null);
+                  setImportedYaml(null); setHandoffName("");
                 }}
                 className="ds-select"
               >
@@ -1314,7 +1393,7 @@ export default function BacktestPage() {
             )}
             {importedYaml && (
               <div className="ds-backtest-alert ds-backtest-alert--warning ds-data-md">
-                업로드한 전략 파일을 사용합니다.
+                {handoffName || "업로드한 전략 파일을 사용합니다."}
               </div>
             )}
 
@@ -1327,7 +1406,7 @@ export default function BacktestPage() {
           <div className="ds-card ds-caption" role="status">{gapPreview} <a className="ds-link" href="/backtest/provider-bad-rows">잘못된 봉 처리</a></div>
 
           {/* 파라미터 설정 (전략 선택 시만 표시) */}
-          {selectedStrategy?.params &&
+          {executionParams.length > 0 ? <RuntimeParamInputs params={executionParams} values={paramOverrides} onChange={handleParamChange} /> : !activeYaml && selectedStrategy?.params &&
             Object.keys(selectedStrategy.params).length > 0 && (
               <div className="ds-card ds-stack">
                 <h3 className="ds-row ds-prose-title">
@@ -1341,7 +1420,7 @@ export default function BacktestPage() {
                         key={name}
                         name={name}
                         definition={def}
-                        value={paramOverrides[name] ?? def.default}
+                        value={typeof paramOverrides[name] === "number" ? paramOverrides[name] as number : def.default}
                         onChange={(value) => handleParamChange(name, value)}
                       />
                     ),
@@ -1349,6 +1428,8 @@ export default function BacktestPage() {
                 </div>
               </div>
             )}
+
+          {activeYaml && <div className="ds-card ds-stack"><p role="status">{!support ? "종목과 기간을 확인하면 실행 가능 여부를 확인합니다." : !support.document ? "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요." : !support.document.valid ? "전략 내용을 확인해 주세요." : support.execution?.status === "supported" ? "이 설정으로 백테스트할 수 있습니다." : support.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다." : support.execution?.status === "needs_context" ? "종목·기간·실행 값을 입력해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 연결을 확인해 주세요."}</p>{(support?.document?.first_error || support?.execution?.first_error) && <details><summary>오류 상세</summary><pre>{JSON.stringify(support.document?.first_error ?? support.execution?.first_error, null, 2)}</pre></details>}</div>}
 
           {/* 종목 선택 */}
           <div className="ds-card ds-stack">
@@ -1687,7 +1768,11 @@ export default function BacktestPage() {
             </div>
           )}
 
-          {result ? (
+          {result && resultCollapsed ? (
+            <button type="button" className="ds-btn ds-btn--secondary" onClick={() => setResultCollapsed(false)}>
+              이전 실행 결과 보기 · {strategyText(result.strategy_name)}
+            </button>
+          ) : result ? (
             <>
               <div
                 ref={resultHeaderRef}
@@ -2060,6 +2145,7 @@ export default function BacktestPage() {
               명시적 empty state, 거래가 있으면 기존 접이식 표를 유지한다. */}
           <div
             ref={tradesSectionRef}
+            hidden={Boolean(result && resultCollapsed)}
             id="backtest-trades"
             tabIndex={-1}
             data-testid="backtest-trades-section"
@@ -2191,7 +2277,7 @@ export default function BacktestPage() {
           <button
             type="button"
             data-testid="backtest-mobile-result-button"
-            onClick={() => scrollToSection(resultSectionRef.current)}
+            onClick={() => { setResultCollapsed(false); scrollToSection(resultSectionRef.current); }}
             disabled={!result && !error}
             className="ds-btn ds-btn--secondary ds-btn--sm"
           >

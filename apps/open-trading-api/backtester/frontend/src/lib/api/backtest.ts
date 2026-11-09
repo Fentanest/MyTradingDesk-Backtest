@@ -34,7 +34,7 @@ export async function runCustomBacktest(
   venue?: string,
   market?: BacktestRequest["market"],
   session?: BacktestRequest["session"],
-  research?: Pick<BacktestRequest, "oos_fraction" | "bootstrap_samples" | "validation_seed" | "ruin_fraction" | "max_volume_participation_pct" | "broker" | "membership_mode" | "portfolio_allocation" | "rebalance_every_bars">
+  research?: Pick<BacktestRequest, "oos_fraction" | "bootstrap_samples" | "validation_seed" | "ruin_fraction" | "max_volume_participation_pct" | "broker" | "membership_mode" | "portfolio_allocation" | "rebalance_every_bars" | "param_overrides">
 ): Promise<BacktestResponse> {
   const request: CustomBacktestRequest = {
     yaml_content: yamlContent,
@@ -134,4 +134,9 @@ export async function downloadBacktestFactsheet(jobId: string): Promise<Blob> {
   return apiGetBlob(
     `/api/backtest/${encodeURIComponent(jobId)}/factsheet.pdf`,
   );
+}
+
+export async function checkBacktest(request: BacktestRequest): Promise<import("@/types/file").StrategyCheckResult> {
+  const response = await apiPost<{ data: import("@/types/file").StrategyCheckResult }>("/api/backtest/check", request);
+  return response.data;
 }

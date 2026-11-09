@@ -67,6 +67,9 @@ test("QA-B 백테스트: 저장된 자본·달러·미제공 지수·미국 검�
   await expect(page.locator(".ds-backtest-chart-tooltip")).toContainText("+0.50%");
   await page.screenshot({ path: info.outputPath("backtest-result-us.png"), fullPage: true });
   await page.locator('input[type="number"]').first().fill("200000");
+  // BT-01 keeps the stored result separate after editing the next run's inputs.
+  await expect(page.getByTestId("backtest-result-header")).toHaveCount(0);
+  await page.getByRole("button", { name: /^이전 실행 결과 보기/ }).click();
   await chart.scrollIntoViewIfNeeded();
   const after = await chart.boundingBox();
   await page.mouse.move(after!.x + after!.width / 2, after!.y + after!.height / 2);

@@ -501,6 +501,10 @@ body {
   background: var(--ds-surface);
 }
 
+.ds-backtest-input-alert {
+  margin-bottom: var(--ds-space-lg);
+}
+
 .ds-backtest-alert--danger {
   color: var(--ds-danger);
   border-color: color-mix(in srgb, var(--ds-danger) 35%, var(--ds-hairline));
@@ -942,3 +946,29 @@ body {
 
 /* BT-QA4: keep management columns readable inside the existing scroll region. */
 .ds-backtester-main .ds-table-scroll { min-width: 0; max-width: 100%; }
+
+/* Strategy editor owns no scroll container: BacktesterShell main remains owner. */
+.se-page { max-width: 1500px; margin: 0 auto; padding: 24px; }
+.se-header, .se-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.se-header { justify-content: space-between; margin-bottom: 16px; }
+.se-status { color: var(--ds-ink-muted); padding: 8px 0 16px; }
+.se-layout { display: grid; grid-template-columns: 220px minmax(0,1fr); gap: 20px; align-items: start; }
+.se-card { padding: 20px; border: 1px solid var(--ds-hairline); border-radius: 16px; background: var(--ds-surface); min-width: 0; }
+.se-stack { display: flex; flex-direction: column; gap: 16px; }
+.se-tabs { display: flex; flex-wrap: wrap; gap: 8px; padding-bottom: 16px; border-bottom: 1px solid var(--ds-hairline); }
+.se-fields { border: 0; min-width: 0; padding: 0; }
+.se-page label { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.se-page input:not([type=checkbox]), .se-page select, .se-page textarea { border: 1px solid var(--ds-hairline-strong); border-radius: 8px; padding: 10px; background: var(--ds-surface); color: var(--ds-ink); max-width: 100%; }
+.se-page .se-yaml { width: 100%; font-family: var(--ds-font-mono); font-size: 13px; }
+.se-page button { min-height: 40px; cursor: pointer; }
+.se-page button:disabled { opacity: .5; cursor: wait; }
+.se-page fieldset:not(.se-fields) { padding: 12px; border: 1px solid var(--ds-hairline); border-radius: 8px; }
+.se-page .se-name-label { display: block; }
+.se-error-region { margin-bottom: var(--ds-space-md); }
+.se-error { padding: 12px; border: 1px solid var(--ds-down); border-radius: 8px; }
+.se-page summary { cursor: pointer; padding: 12px 0; }
+.se-page pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.se-page dialog { margin: auto; padding: 24px; max-width: calc(100vw - 32px); border: 1px solid var(--ds-hairline); border-radius: 16px; color: var(--ds-ink); background: var(--ds-surface); }
+.se-page dialog::backdrop { background: rgb(0 0 0 / .35); }
+@media (max-width: 900px) { .se-layout { grid-template-columns: minmax(0,1fr); } .se-page { padding: 16px; } }
+@media (max-width: 600px) { .se-card { padding: 12px; } .se-header { align-items: stretch; } .se-tabs .ds-btn { flex: 1 0 auto; } .se-row > label { flex: 1 1 140px; } }

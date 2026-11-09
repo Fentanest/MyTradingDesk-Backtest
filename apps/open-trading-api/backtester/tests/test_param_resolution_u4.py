@@ -20,7 +20,7 @@ from lean_backend.service import LeanBacktestService, strategy_warmup_bars
 FIXTURES = Path(__file__).resolve().parents[4] / 'contracts/strategy/fixtures'
 
 
-@pytest.mark.parametrize('name', ['F03-param-resolution', 'F06-daily-ma-limit'])
+@pytest.mark.parametrize('name', ['F03-param-resolution', 'F06-daily-ma-limit.backtest'])
 @pytest.mark.parametrize('mode', ['raw', 'saved', 'grid'])
 def test_param_request_preflight(name, mode):
     source = (FIXTURES / f'{name}.kis.yaml').read_text()
