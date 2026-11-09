@@ -1,4 +1,20 @@
-# BT-01 백테스트 전략 편집기 — 계획 초안
+# BT-01 백테스트 전략 편집기 — 계획 정본
+
+## 정본화 보정 (총괄 Claude, 2026-11-09 11:5x)
+
+- 요청 모드 **plan-and-implement**(사용자 11/06 「전략 편집기는 백테스트가 가진다 — 구현 11/07」, `.team/decisions.md:212`). 계획 상태 **정본** — Astra 기술 검토 `.team/reviews/RV-PLAN-BT-STRAT-EDITOR/REPORT.md` 조건부 승인(C1·C2·C3, 비차단 N1~N3, 추가 사용자 결정 없음)을 아래와 같이 반영한다. 아래 본문(초안 `ad7a4e0e`)과 충돌하면 이 절이 우선한다.
+- **구현 허가**: W1(백테스트 쪽)·W2·W3 즉시(Sol, worktree bt-strat-editor). W4·W5 는 W3 고정 뒤 같은 브랜치에서 이어서. W1 WTS 쪽·W6 은 W1 공통 묶음과 W3 순수 모듈이 커밋으로 고정된 뒤 별도 WTS worktree 로 발주. W7 묶음 인수는 총괄. 정식 검수는 Sol 구현분 → Sonnet(교차). 통합·push·개인 환경 반영은 별도 판정(반영은 11/05 상시 승인 범위: 검수·범위 검사 통과 시).
+- **§1.3·W1 계약 충돌 종결(검토 §2 채택)**: 「공동 문서 대상별 정책 + 동일 사본」 **한 가지 방식으로 고정**한다. W1 완료 기준의 「전체 동일 또는 총괄 예외」 문구는 폐기 — 양 저장소 `contracts/strategy` 전체 경로·해시 동일이 완료 기준이다. 공통 semantics 에 ① 교환 문서 구조·정규화·왕복 규칙은 공통 ② U26/D38(400일 창 실제 적격 봉 수)은 **WTS 실행 정책**, 백테스트에 적용하지 않음 ③ 백테스트 Rust/LEAN 의 현행 240 실행 제한은 별도 대상 정책으로 보존하되 편집기 저장·내보내기의 전역 상한이 아님(문법상 유효한 일봉 265 전략은 편집기에서 보존·내보내고 현행 백테스트 실행은 거부 가능) ④ F06 은 대상별 명시 fixture 로 나눠 같은 묶음에 싣고 소비자가 자기 대상 fixture 를 선택, F12 표시 문구는 대상별 기대값 명시(거래 의미 단언 유지), manifest 는 양쪽에서 같은 전체 묶음을 해시. 근거: WTS `semantics.md:13·:103·:121`, `review-notes.md:70`(SW-P17-F3 B1 기각 종결), `CHANGELOG.md:37`, 백테스트 `R/graph_runtime/model.rs:242·:278`.
+- **C1(W1)**: 소유 파일·검사에 fixture 직접 소비자를 추가한다 — 백테스트 `R/backtest_api.rs:1536·:1545·:1562`, `L/tests/test_param_resolution_u4.py:23·:41·:54`(F06 240 수용·241 거부), `R/backtester/u8_tests.rs:90·:105`(F12 reason 문자열); WTS 쪽은 `R/graph_runtime/u11_wts_tests.rs:20·:25·:29`(265/266). manifest 검사 + **바뀐 F06/F12 소비 사례만** 검증. 기대값 삭제·240/241 가드 완화로 같게 만들지 않는다. 종료 = 양 사본 전체 경로·해시 동일 + 각 실행 정책 보존 증명.
+- **C2(W3)**: 단일 저장 잠금의 writer 목록에 기존 `/api/strategies/build`(`G/strategies.go:80`, `:531~:543` 의 `os.WriteFile` 직접 교체)를 포함한다. 생성 응답 형식 유지, 같은 경로/엄격 문서 검사·원자 저장·저장 잠금·충돌 규칙 적용, 명시 교체 의사/현재 해시 없는 생성 요청은 기존 ID 를 덮지 않음. **기존 ID 의 build 충돌 1사례**를 저장 시험에 포함. 생성 기능 재설계·새 권한 모델 없음.
+- **C3(W6)**: 수신 조건에 명문화 — 「조회 실패/fallback 으로 얻은 부분 목록은 원격 교체에 쓰지 않음」「수용량(50개) 초과는 기존 항목을 지우지 않고 신규 가져오기 실패」「새로고침은 보존 상태 확인」. import 저장은 서버 현재 목록에 대한 단건 추가/명시 교체를 원자 처리하는 작은 helper(또는 동등한 충돌 검사), 기존 전체 동기화 writer(`WF/src/lib/builder/storage.ts:40·:101·:114·:165`, `G/workspace_state.go:62~:80·:194`)가 이를 우회하지 않게. 반례 2건(**50개+추가**, **GET 실패 후 import**)에서 기존 ID/내용 보존·저장 성공 오표시 없음 확인. 목록 정책 확장·DB·데이터 이관 없음.
+- **N1(W2)**: Rust 검사의 공유 경계는 `prepare_risk_strategy`(`R/backtest_api.rs:671`·`:1678`, raw/saved/grid 가 `:484·:549·:596` 에서 사용)로 고정. checker 전용 축약 경로 금지.
+- **N2(W3)**: 생성물은 빌드 전 포함 — 로컬 `sync-frontend-shared.mjs` 실행 후 generated 사본도 고정 후보에 포함하고 strategy 원본/생성물 동일성 확인(`docker-compose.yml:72`·`BF/Dockerfile:17` 은 앱 폴더만 build context). 컨테이너 안 sync 전제 금지. WTS 도 동일(sync target 만 WF).
+- **N3(W5)**: typed params 는 check 와 run 에 같은 값으로 전달. 자동 엔진 선택은 같은 gateway 라우팅 함수(`G/backtest.go:89~:105`)를 이용하거나 양 target 결과 중 실제 선택 결과를 사용. UI 독립 추측표 금지. 저장 ID/YAML 동일성 1쌍은 기존 계획 검사에 결합.
+- 이 보정은 제품 범위를 넓히지 않는다. 사용자 결정 4건(편집기 위치·공용·Docker 배포·자료 직접 다운로드)은 그대로이며 재질문하지 않는다.
+
+---
+
 
 작성: 2026-11-09 / Codx(Sol), 작업 ID BT-STRAT-EDITOR-PLAN.
 
