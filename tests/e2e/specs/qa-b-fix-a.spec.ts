@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { expect, test } from "../support/n13-offline";
 import type { Page } from "@playwright/test";
 const gateway = process.env.WEB_GATEWAY_URL!;
@@ -43,9 +45,12 @@ test("QA-B 백테스트: 저장된 자본·달러·미제공 지수·미국 검�
   page.on("console", msg => { if (msg.type() === "warning") warnings.push(msg.text()); });
   await symbols(page);
   await page.route("**/api/strategies", route => route.fulfill(json({ strategies: [{ id: "qa", name: "검사 전략", params: {} }] })));
-  await page.route("**/api/symbols/overseas/search?**", route => {
+  // 전략을 고르면 화면이 저장 YAML 을 읽는다: 저장소 기본 템플릿을 그대로 돌려준다.
+  const strategyYaml = readFileSync(path.join(__dirname, "../../../apps/open-trading-api/backtester/kis_backtest/file/templates/momentum.kis.yaml"), "utf8");
+  await page.route("**/api/strategies/qa/yaml", route => route.fulfill(json({ success: true, data: { id: "qa", storage_id: "qa", name: "검사 전략", yaml: strategyYaml, source_sha256: "0".repeat(64), readonly: false, template: false } })));
+  await page.route("**/api/symbols/search?**", route => {
     const q = new URL(route.request().url()).searchParams.get("q");
-    return route.fulfill(q === "ERROR" ? json({ error: "unavailable" }, 503) : json({ items: q === "AAPL" ? [{ symbol: "AAPL", name: "Apple" }] : [] }));
+    return route.fulfill(q === "ERROR" ? json({ error: "unavailable" }, 503) : json({ items: q === "AAPL" ? [{ code: "AAPL", name: "Apple" }] : [] }));
   });
   await page.addInitScript(() => sessionStorage.setItem("backtest:active-job:v1", JSON.stringify({ jobId: "bt-qa-us", savedAt: Date.now() })));
   await page.route("**/api/backtest/bt-qa-us/status", route => route.fulfill(json({ success: true, data: { state: "completed", progress: 100 } })));
@@ -89,6 +94,9 @@ test("QA-B 백테스트: 저장된 자본·달러·미제공 지수·미국 검�
   await expect(page.locator(".ds-backtest-stock-input .ds-badge").filter({ hasText: "AAPL" })).toBeVisible();
   await page.locator("select").filter({ has: page.locator('option[value="qa"]') }).selectOption("qa");
   await page.locator("select[required]").selectOption("kis_bankis");
+  // 확정 종료일 조회는 오프라인에서 실패하므로(화면이 직접 선택을 안내) 기간을 직접 채운다.
+  await page.locator('input[type="date"]').nth(0).fill("2026-10-01");
+  await page.locator('input[type="date"]').nth(1).fill("2026-10-25");
   await expect(page.getByRole("button", { name: /백테스트 실행/ }).first()).toBeEnabled();
   await page.locator('input[type="date"]').nth(0).fill("2026-10-25");
   await page.locator('input[type="date"]').nth(1).fill("2026-10-01");

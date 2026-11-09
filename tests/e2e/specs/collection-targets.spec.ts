@@ -46,7 +46,7 @@ async function open(page: Page) {
 
 test("수집 대상: 국장·미장, 검색 추가·빼기·분봉 진행·전체 전환", async ({ page }, info) => {
   const { writes } = await setup(page);
-  await page.route("**/api/symbols/overseas/search?**", route => route.fulfill(json({ items: [{ code: "MSFT", name: "마이크로소프트" }] })));
+  await page.route("**/api/symbols/search?**", route => route.fulfill(json({ items: [{ code: "MSFT", name: "마이크로소프트" }] })));
   await open(page);
   await expect(page.getByText("모드: 전체", { exact: true })).toBeVisible();
   await expect(page.getByLabel("수집 대상 수")).toHaveText("수집 대상 1종목");
@@ -108,7 +108,7 @@ test("저장 데이터: 느린 조회 1회·비활성·207 미실행 새 요청�
   await page.getByRole("button", { name: "다음", exact: true }).click();
   await expect(page.getByLabel("LAST 선택")).toBeVisible();
   await page.getByRole("tab", { name: "휴지통", exact: true }).click();
-  await expect(page.getByRole("cell", { name: "영구 삭제 대기 · 2026-10-23T00:00:00Z", exact: true })).toBeVisible();
+  await expect(page.getByRole("cell", { name: "영구 삭제 대기 · 2026-10-23 09:00:00 KST", exact: true })).toBeVisible();
   await expect(page.getByRole("row").filter({ hasText: "EXPIRED" }).getByRole("button", { name: "복원" })).toBeDisabled();
   await page.screenshot({ path: info.outputPath("trash.png"), fullPage: true });
   await page.getByRole("row").filter({ hasText: "OLD1" }).getByRole("button", { name: "복원" }).click();

@@ -69,7 +69,10 @@ test('KRUS4 시장 전환·빠른 선택·거래소별 확정 종료일', async 
     await page.getByTestId('backtest-quick-stock-MSFT').click();
     await expect(page.locator('input[type=date]').last()).toHaveValue('2024-08-15');
     await page.locator('#backtest-market').selectOption('kr');
-    await expect(page.getByTestId('backtest-quick-stock-005930')).toBeVisible();
+    // 국내 선택(005930)은 시장을 오가도 복원되고, 선택된 종목은 빠른 선택 목록에서 빠진다.
+    await expect(page.getByRole('button', { name: '삼성전자 제거' })).toBeVisible();
+    await expect(page.getByTestId('backtest-quick-stock-005930')).toHaveCount(0);
+    await expect(page.getByTestId('backtest-quick-stock-000660')).toBeVisible();
     await expect(page.getByTestId('backtest-quick-stock-AAPL')).toHaveCount(0);
   }
 });

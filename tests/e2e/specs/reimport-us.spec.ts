@@ -32,7 +32,7 @@ test("market-common reimport preview and same-run stop/resume", async ({ page },
     else response={};
     return route.fulfill({status:200,json:response});
   });
-  await page.goto(`${base}/markets/candle-reimport`);
+  await page.goto(`${base}/backtest/markets/candle-reimport`);
   await expect(page.getByRole("heading",{name:"이력 다시 적재",exact:true})).toBeVisible();
   await page.getByLabel("재적재 시작일").fill("2026-10-28");await page.getByLabel("재적재 마지막 기간").fill("2026-10-30");
   await page.getByLabel("재적재 종목 코드").fill("005930");await page.getByRole("button",{name:"대상 확인",exact:true}).click();
