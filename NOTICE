@@ -1,5 +1,8 @@
 MyTradingDesk Backtest
 
+This repository is distributed under the MIT License (see LICENSE). The
+provenance notes below describe third-party origins that keep their own terms.
+
 Provenance
 - `apps/open-trading-api/` started from the Korea Investment & Securities
   open-trading-api repository (https://github.com/koreainvestment/open-trading-api)

@@ -178,6 +178,4 @@ docker compose ps ls-coordinator api-gateway
 
 ## 라이선스
 
-이 저장소의 코드는 일부가 한국투자증권 [open-trading-api](https://github.com/koreainvestment/open-trading-api)를 출발점으로 하며, 출처·변경 고지는 [NOTICE](NOTICE), Apache-2.0 원문은 [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)에 있습니다. 국장 백테스트는 별도 이미지인 QuantConnect LEAN(Apache-2.0)을 실행하며 그 코드는 이 저장소에 포함되지 않습니다. 각 의존성(npm·Go·Cargo·Python)은 자체 라이선스를 따릅니다.
-
-— Codx (BT-P4, 2026-10-25)
+이 저장소는 [MIT License](LICENSE) 로 배포합니다(저작권자 Fentanest, 2026). 한국투자증권 [open-trading-api](https://github.com/koreainvestment/open-trading-api) 샘플에서 출발한 부분은 증권사가 API 이용자에게 공개 배포한 자료를 바탕으로 하며 출처·변경 고지는 [NOTICE](NOTICE) 에 있습니다. 별도 이미지로 실행하는 QuantConnect LEAN 은 Apache-2.0([원문](LICENSES/Apache-2.0.txt))이며 이 저장소에 포함되지 않습니다. 의존 패키지·베이스 이미지는 각자의 라이선스를 따릅니다.
