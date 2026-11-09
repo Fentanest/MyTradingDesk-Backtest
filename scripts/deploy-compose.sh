@@ -280,11 +280,18 @@ case "${MODE}" in
     ;;
   build)
     if [[ "${MULTI_ARCH}" == "1" ]]; then
-      # 다중 아키텍처 이미지는 로컬 docker에 적재할 수 없어 빌드와 동시에 게시한다.
-      # (revision 라벨은 이미지에 구워지므로 로컬 대조는 생략한다.)
-      bake_args=(buildx bake "${COMPOSE_FILES[@]}" --set '*.platform=linux/amd64,linux/arm64' --push)
+      # 다중 아키텍처 이미지는 로컬 docker에 적재할 수 없다. 2단계로 한다:
+      # 1) push 없이 bake(빌더 캐시에만) — 위의 Compose 계약·revision 검사를 이미 통과한 뒤,
+      # 2) 같은 입력으로 bake --push(캐시 적중). 검사 전에 공개 태그를 게시하지 않는다.
+      # CLI 태그/namespace override 는 임시 .json Compose 파일이 bake 에 병합되지 않으므로
+      # (buildx 는 .json 을 Compose 로 보지 않음) 서비스별 --set tags 로 직접 전달한다.
+      bake_args=(buildx bake -f docker-compose.yml --set '*.platform=linux/amd64,linux/arm64')
+      for service in "${BUILD_SERVICES[@]}"; do
+        bake_args+=(--set "${service}.tags=${RESOLVED_IMAGES[${service}]}")
+      done
       [[ "${NO_CACHE_REQUESTED}" == "0" ]] || bake_args+=(--no-cache)
       docker "${bake_args[@]}" "${BUILD_SERVICES[@]}"
+      docker "${bake_args[@]}" --push "${BUILD_SERVICES[@]}"
       echo "다중 아키텍처 빌드·게시 완료: revision=${EXPECTED_REVISION} images=7"
       exit 0
     fi

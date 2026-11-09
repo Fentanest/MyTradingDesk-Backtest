@@ -41,7 +41,7 @@ bash scripts/deploy-compose.sh --verify
 
 - **태그**: compose 는 `fentanest/<image>:${IMAGE_TAG:-latest}`. `.env`의 `IMAGE_TAG`(기본 `latest`)로 고정 버전을 고른다. 셸 환경변수 `IMAGE_TAG`는 배포 스크립트가 거부하며, 일회성 변경은 `--tag`/`--dev`/`--namespace`만 쓴다.
 - **게시(단일 아키텍처, 호스트 아키텍처)**: `bash scripts/build-images.sh --tag vX.Y.Z --with-latest` — 빌드 후 revision 라벨을 대조하고 `vX.Y.Z`와 `latest`를 둘 다 push 한다. `--with-latest` 없이 `--tag`만 주면 그 태그만 올린다.
-- **게시(다중 아키텍처)**: `bash scripts/build-images.sh --tag vX.Y.Z --with-latest --multi-arch` — `docker buildx bake --push`(linux/amd64,linux/arm64)로 빌드와 게시를 한 번에 하고 `latest`는 `buildx imagetools create`로 복사한다. 다중 아키텍처 이미지는 로컬에 적재되지 않아 로컬 revision 대조를 생략한다(라벨은 이미지에 포함). buildx 빌더와 레지스트리 로그인이 필요하다.
+- **게시(다중 아키텍처)**: `bash scripts/build-images.sh --tag vX.Y.Z --with-latest --multi-arch` — 2단계로 `docker buildx bake`(push 없음, linux/amd64,linux/arm64, 빌더 캐시에만) → Compose 계약·revision 검사 통과 뒤 `buildx bake --push`(캐시 적중)로 게시한다. 태그는 서비스별 `--set <service>.tags=`로 전달하며, `latest`는 `buildx imagetools create`로 복사한다. 다중 아키텍처 이미지는 로컬에 적재되지 않아 로컬 revision 대조를 생략한다(라벨은 이미지에 포함). buildx 빌더와 레지스트리 로그인이 필요하다.
 - push·게시는 사용자 승인 뒤에만 실행한다.
 
 ## 운영 설정·이미지 확인
