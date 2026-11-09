@@ -99,7 +99,7 @@ python3 scripts/market_calendar_import.py fetch --store ./data/shared/market-cal
 
 이 명령은 해시가 검증된 `import/state.json`과 `import/bundles/<manifest-sha256>/`만 준비합니다. `frozen-history.json`이나 공식 원장은 만들지 않습니다. 공개 번들을 기존 원장·binding으로 가장해 동결하거나 빈 아카이브를 만드는 방법은 지원하지 않습니다. **기존 C1 이력 사본이 없는 새 사용자의 달력 부트스트랩은 현재 지원되지 않습니다.** 아래 수동 이관은 실제 C1 사본을 가진 경우에만 가능하며, 사본이 없으면 여기서 달력 준비를 중단해야 합니다. 컨테이너 기동이나 fetch 성공을 달력 준비 완료로 보지 않습니다.
 
-실제 이력이 있으면 [동결·이관 절차](docs/deployment-runbook.md)에 따라 읽기 전용 사본과 당시의 정확한 core 이미지 digest를 준비합니다(`--freeze-calendar-history`를 지원하는 P2 이미지 필요). 사본은 `shared/market-calendar/market-ledger.json`, `shared/market-calendar/nxt-cutover.json`, C1 generation·raw가 있는 `nxt-archiver/`, 원장이 참조하는 `shared/market-calendar/provider-cache`·`provider-raw` 등 검증 입력 전체를 원래 DATA_ROOT 상대 위치에 보존해야 합니다. 누락된 증거의 미확인 상태도 그대로 동결되므로 일부 파일만 복사하지 않습니다. 자격증명은 넣지 않습니다.
+실제 이력이 있으면 아래 동결·이관 절차(기존 설치의 운영 기록을 가진 관리자용)에 따라 읽기 전용 사본과 당시의 정확한 core 이미지 digest를 준비합니다(`--freeze-calendar-history`를 지원하는 P2 이미지 필요). 사본은 `shared/market-calendar/market-ledger.json`, `shared/market-calendar/nxt-cutover.json`, C1 generation·raw가 있는 `nxt-archiver/`, 원장이 참조하는 `shared/market-calendar/provider-cache`·`provider-raw` 등 검증 입력 전체를 원래 DATA_ROOT 상대 위치에 보존해야 합니다. 누락된 증거의 미확인 상태도 그대로 동결되므로 일부 파일만 복사하지 않습니다. 자격증명은 넣지 않습니다.
 
 다음은 **서비스를 아직 시작하지 않은 새 설치**에서의 명령입니다. `CALENDAR_SNAPSHOT`과 `CALENDAR_FREEZE_IMAGE`는 준비한 사본의 절대 경로와 그 사본의 binding/계약에 일치하는 실제 이미지 digest로 지정합니다. binding의 revision을 수동 변경하지 않습니다. 출력 부모는 입력 사본 바깥에 만들고 `frozen` 하위 디렉터리는 없어야 합니다.
 
@@ -114,7 +114,7 @@ docker run --rm --network none --read-only --user "$(id -u):$(id -g)" \
   "${CALENDAR_FREEZE_IMAGE}" --freeze-calendar-history /input /output/frozen
 ```
 
-도구는 서비스 시작·키 로드·수집 없이 기존 proof를 재검증하고 `frozen-history.json`과 `market-calendar-ledger.json`을 새 디렉터리에 만듭니다. [런북](docs/deployment-runbook.md)의 날짜·상태·분봉 경계·종료 시각·미확인 보존 대조를 마친 뒤에만 설치합니다. 기본 경로의 새 설치에는 다음 명령을 사용합니다. 동결 대상이 아닌 기존 US·지수 행의 재검증에 필요한 provider 증거도 함께 보존합니다. `SHARED_DATA_DIR`가 다르면 목적지를 바꾸고, 기존 원장이 있는 환경에서는 실행하지 않습니다.
+도구는 서비스 시작·키 로드·수집 없이 기존 proof를 재검증하고 `frozen-history.json`과 `market-calendar-ledger.json`을 새 디렉터리에 만듭니다. 기존 설치의 운영 기록(날짜·상태·분봉 경계·종료 시각·미확인 보존)과 대조를 마친 뒤에만 설치합니다(이 대조 절차는 공개 배포본에 포함되지 않으며 기존 이력 사본을 가진 관리자만 수행할 수 있습니다). 기본 경로의 새 설치에는 다음 명령을 사용합니다. 동결 대상이 아닌 기존 US·지수 행의 재검증에 필요한 provider 증거도 함께 보존합니다. `SHARED_DATA_DIR`가 다르면 목적지를 바꾸고, 기존 원장이 있는 환경에서는 실행하지 않습니다.
 
 ```bash
 (
