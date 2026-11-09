@@ -6,11 +6,11 @@
 
 세 실행 경로는 WTS 코어 해석기(워치봇·미리보기), 캔들 Rust 재생, LEAN이다. U32에 따라 다단계 매매·임의 그래프는 Rust 재생 전용이고 LEAN은 명시 거부한다. LEAN이 받는 전략은 Rust 재생과 **신호·진입/청산 시점·수량이 같아야 한다**. U11은 이 교집합의 동일 결과와 승인된 거부를 검사한다. 이를 양 엔진 전체 범위의 동등성으로 확대하지 않는다.
 
-정본 구성: `kis-strategy.schema.json`, 이 문서, `fixtures/`, `manifest.json`. 두 사본은 같은 바이트여야 한다. 문서 YAML 왕복은 정규화 후 의미 tree 비교이며 주석·공백·키 순서의 바이트 복원이 아니다. 정본 사본 자체의 SHA-256 비교와 전략 YAML의 의미 왕복을 구분한다. manifest는 자신을 해시 목록에 넣지 않는다(자기 해시 재귀 제외). planned fixture에 아직 없는 파일 경로를 필수 파일로 기록하지 않는다.
+정본 구성: `kis-strategy.schema.json`, 이 문서, `fixtures/`, `manifest.json`. 교환 문서의 구조·정규화·왕복 규칙은 공통이며 두 저장소의 전체 사본은 같은 바이트여야 한다. 실행 대상별 정책·fixture도 같은 묶음에 포함한다. 문서 YAML 왕복은 정규화 후 의미 tree 비교이며 주석·공백·키 순서의 바이트 복원이 아니다. 정본 사본 자체의 SHA-256 비교와 전략 YAML의 의미 왕복을 구분한다. manifest는 자신을 해시 목록에 넣지 않는다(자기 해시 재귀 제외). planned fixture에 아직 없는 파일 경로를 필수 파일로 기록하지 않는다.
 
 ## 승인과 근거 표기
 
-U26은 유효 timeframe이 일봉인 이동평균류만 기간 240 이하로 제한한다. U31은 캔들스틱 66종 모두 Rust 코어·재생 및 LEAN 생성 지원(U10A~E): LEAN 17744(a2537513) 원본 57종 + U38 별칭 6종·프로젝트 규칙 3종, U32는 Rust 전용 범위·교집합 동일 결과, U33은 두 백테스트의 완성봉 제한·재현 불가 입력 시작 전 거부, U34는 확장 위험 관리에 동일 워치봇 작업 정책, U35는 해외 지수의 닫힌 연도 월봉 12개 소비 합성 예외다. 원 계획 §11의 왕복·param·지표·조건·세션·봉 의미 보존을 이 결정과 함께 적용한다.
+U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일봉 이동평균 준비 여부를 판정한다. 백테스트 Rust/LEAN은 현행 240 실행 제한을 별도로 유지한다. 이 제한은 편집기 저장·내보내기의 전역 상한이 아니며 유효한 일봉 265 문서도 보존한다. U31은 캔들스틱 66종 모두 Rust 코어·재생 및 LEAN 생성 지원(U10A~E): LEAN 17744(a2537513) 원본 57종 + U38 별칭 6종·프로젝트 규칙 3종, U32는 Rust 전용 범위·교집합 동일 결과, U33은 두 백테스트의 완성봉 제한·재현 불가 입력 시작 전 거부, U34는 확장 위험 관리에 동일 워치봇 작업 정책, U35는 해외 지수의 닫힌 연도 월봉 12개 소비 합성 예외다. 원 계획 §11의 왕복·param·지표·조건·세션·봉 의미 보존을 이 결정과 함께 적용한다.
 
 아래 파일:줄은 고정 소스의 근거 위치다. `C`=기준 `1c86a5887e6a635698ae25967dac2acd5892db73`, `W`=기준 `c0fed0905ca6d6c4548cfa14b7c77d41c5a84792`. 근거에만 소스 경로 약어를 쓴다: `R`=`apps/open-trading-api/core-engine-rust/src/`, `P`=`apps/open-trading-api/backtester/`, `F`=`apps/open-trading-api/strategy_builder/frontend/src/`, `G`=`apps/open-trading-api/api-gateway-go/handlers/`. C/W 공통 parser·interpreter 위치는 `C/W`로 적되 W model의 240 검사 뒤 위치는 C보다 48줄 뒤다.
 
@@ -100,7 +100,7 @@ U26은 유효 timeframe이 일봉인 이동평균류만 기간 240 이하로 제
 | OHLC·price/volume·session·fund/event | OHLC 지원; price/volume 불일치; session/fund/event 문법 있음 | fund snapshot 문법은 있으나 historical 원천 별도; live trigger 거부 | price/volume 읽음; session/fund는 generator alias 오류 | C:R/graph_runtime/model.rs:658,825~836; interpreter.rs:656~724; backtester/portfolio.rs:338~339,406; backtest_api.rs:168~170; C:P/kis_backtest/codegen/generator.py:709~735 |
 | candlesticks·candlestick/signal | typed 선언·공용 조건 배선, 66종 지원(원본 57·별칭 6·프로젝트 3) | 동일; graph·실제 legacy 경로 지원 | registry 66종; scope 전달, 원본·별칭 클래스 및 프로젝트 사용자 지표 생성 | U10A~D; C/W:R/candlestick.rs 및 candlestick/{two_bar,three_bar,multi_bar}.rs; C:P/kis_backtest/core/converters.py; codegen/generator.py |
 | trading/action/sizing·state/graph | stage 합성·graph 실행 있음 | graph→engine 직접 실행, live trigger/aux forming은 거부 | trading/graph/action/sizing raw 명시 거부, state 단독 typed 유실 | C:R/graph_runtime/model.rs:1014~1060,1356~1419,1962~2003; backtest_api.rs:335~352,881~886; C:P/lean_backend/service.py:340~363,783~789 |
-| 일봉 이평 240 | 유효 1d만 검사, activation/watch-bot 호출 있음 | 검사 누락 | 검사 누락 | W:R/graph_runtime/model.rs:244~287; main.rs:708; watch_bot/decision.rs:232 |
+| 일봉 이평 대상별 정책 | 400일 창 실제 적격 봉 수 | 유효 1d 240 실행 제한 | 유효 1d 240 실행 제한 | W:R/graph_runtime/model.rs:244~287; main.rs:708; watch_bot/decision.rs:232 |
 | 기본 risk·position_sizing | 네 기본 risk·fixed_cash 읽음 | 동일 | 네 risk·fixed_cash 읽음; max_position_size 선언만, 소비 미확인 | C/W:R/parser.rs:202~243; C:R/graph_runtime/model.rs:608~631,1833; C:P/kis_backtest/file/schema.py:67~128; codegen/generator.py:3324~3365 |
 | 확장 risk·watch_bot | 코어 AST 확장 risk/watch_bot 유실. job 정책은 별도 존재 | AST 유실, 워치봇 job과 연결 안 됨 | AST 유실; Go defaults 요약은 실행 증거 아님 | C/W:R/parser.rs:18~24,202~210; C:G/strategy_compat.go:282~305,379~405; W:R/watch_bot/evaluation.rs:1839~1966 |
 | 해외 지수 Y/benchmark | cache Y 명시 오류; ndx benchmark 거부 | 월→Y 보조 함수만 있음; 일반 해외 aux loader 미배선 | beta/alpha base Y는 거부; 일반 self Y 전체 거부는 아님 | W:R/history_cache/mod.rs:101~105; ls_rest.rs:2153~2163; C:R/backtest_api.rs:895~965; series_fetch.rs:4412~4451; C:P/kis_backtest/codegen/generator.py:113~120,145~150 |
@@ -190,7 +190,9 @@ U34 정책: **요청에 확정된 작업 정책이 우선**이고 YAML watch_bot
 
 U33: 두 백테스트는 완성봉과 그 시점에 실제로 가시인 값만 평가한다. 명시 forming 요청을 last_closed로 바꾸지 않는다. quote_tick·order_fill·position_closed/event.*는 과거 원천이 없으므로 시작 전 거부한다. fund는 당시 snapshot의 출처·가시 시각이 증명되지 않으면 시작 전 거부하며 WTS 실시간 기능은 유지한다. auxiliary 봉의 timestamp·offset·readiness를 맞추고 완성 시점 이전 값이나 최신 snapshot을 과거에 앞당겨 쓰지 않는다. 선택 세션과 시장 존·거래일 key·동일 OHLCV·비용·초기자본·정규화 params를 교차 대조 입력으로 고정한다. session 누적의 과거 교차값 복제 문제는 U5 F11에서 수리·고정하며 현 구현을 이미 동등하다고 기록하지 않는다.
 
-U26의 이동평균 종류는 W:R/graph_runtime/model.rs:254~271과 같은 `sma, ema, dema, tema, hma, kama, alma, lwma, trima, t3, zlema, wma, frama, vidya`. 지표 노드 유효 timeframe=1d이고 최종 resolved period>240일 때만 거부한다. 15m base라도 aux 1d=241은 거부, 15m 자체 241은 수용, 주/月 timeframe에 제한을 전파하지 않는다. 241을 240으로 잘라 저장하지 않는다. 실제 예열·결손·coverage는 별도 검사한다.
+대상별 일봉 이동평균 정책: 종류는 `sma, ema, dema, tema, hma, kama, alma, lwma, trima, t3, zlema, wma, frama, vidya`다. **백테스트 Rust/LEAN**은 지표 유효 timeframe=1d이고 최종 resolved period>240일 때 거부한다. 15m base의 aux 1d=241은 거부, 15m 자체 241과 주/月은 수용한다. 241을 240으로 잘라 저장하지 않는다. **WTS(U26/D38)**는 잘못된 기간을 사전 거부하며 400일 창의 실제 적격 봉 수까지 계산하고 부족하면 「봉 부족(확보 N봉)」으로 보류한다. 백테스트 제한을 WTS에 적용하지 않는다. 실제 예열·결손·coverage는 실행 입력 검사다.
+
+F06은 `F06-daily-ma-limit.backtest.kis.yaml`(240 수용/241 거부)과 `F06-daily-ma-limit.wts.kis.yaml`(265/266 실제 봉 수)로 구분한다. F12는 `F12-risk-policy.backtest.json`과 `F12-risk-policy.wts.json`의 대상별 표시 reason 기대값을 선택하며, 방향·수량·시점·위험 오류 단언은 유지한다. manifest는 대상과 관계없이 전체 묶음을 해시한다.
 
 U35는 Astra E-A의 좁은 **소비 계약 예외**다. 해외 지수의 확정 월봉 1~12월을 같은 공급자·좌표·조정 기준에서 확보한 **닫힌 연도**만 Y로 합성한다. **O=1월 O, H=max, L=min, C=12월 C, V=합**. 날짜는 기존 일봉 계열 날짜 표현과 연봉 라벨 규칙으로 고정하며 U9 F14에서 cache/일반 aux/benchmark 경로의 timestamp·가시 시각을 함께 확인한다. 단순 12행이 아니라 월 키 유일·연속·확정성과 coverage를 검사한다. 11개월·중복월·형성 연도·출처 불명은 위 YEAR_* 오류 또는 unavailable이며 다른 주기로 대체하지 않는다. WTS 캐시와 캔들 두 실행 경로에 같은 입력·같은 작은 집계 계약을 적용한다. **합성 Y를 저장 봉으로 쌓지 않으며 일반 D→W/M/Y 합성 금지는 유지한다.** 함수 존재만으로 실제 auxiliary 지원을 주장하지 않는다. ndx 신규 공급자는 범위 밖이며 일반 target과 benchmark 각각 `SERIES_TARGET_UNSUPPORTED`다.
 
