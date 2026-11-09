@@ -221,6 +221,26 @@ for service in "${SOURCE_SERVICES[@]}"; do
   fi
 done
 
+# push 직전 빌드 입력 보호: HEAD 불변, 작업 트리 clean, Compose 해석 결과 불변.
+require_clean_build_inputs() {
+  local head status current_json
+  head="$(git rev-parse --verify HEAD)"
+  if [[ "${head}" != "${EXPECTED_REVISION}" ]]; then
+    echo "빌드 중 HEAD가 바뀌었습니다: ${head} != ${EXPECTED_REVISION}" >&2
+    return 1
+  fi
+  status="$(git status --porcelain)"
+  if [[ -n "${status}" ]]; then
+    echo "빌드 입력(작업 트리)이 clean이 아닙니다. 게시하지 않습니다" >&2
+    return 1
+  fi
+  current_json="$(compose --profile '*' config --format json)"
+  if [[ "${current_json}" != "${COMPOSE_JSON}" ]]; then
+    echo "빌드 중 Compose 계약이 바뀌었습니다. 게시하지 않습니다" >&2
+    return 1
+  fi
+}
+
 verify_images() {
   local image label
   for image in "${!UNIQUE_IMAGES[@]}"; do
@@ -281,8 +301,8 @@ case "${MODE}" in
   build)
     if [[ "${MULTI_ARCH}" == "1" ]]; then
       # 다중 아키텍처 이미지는 로컬 docker에 적재할 수 없다. 2단계로 한다:
-      # 1) push 없이 bake(빌더 캐시에만) — 위의 Compose 계약·revision 검사를 이미 통과한 뒤,
-      # 2) 같은 입력으로 bake --push(캐시 적중). 검사 전에 공개 태그를 게시하지 않는다.
+      # 1) push 없이 bake(빌더 캐시에만),
+      # 2) require_clean_build_inputs(HEAD·작업 트리·Compose 재확인) 통과 뒤 같은 입력으로 bake --push(캐시 적중). 검사 전에 공개 태그를 게시하지 않는다.
       # CLI 태그/namespace override 는 임시 .json Compose 파일이 bake 에 병합되지 않으므로
       # (buildx 는 .json 을 Compose 로 보지 않음) 서비스별 --set tags 로 직접 전달한다.
       bake_args=(buildx bake -f docker-compose.yml --set '*.platform=linux/amd64,linux/arm64')
@@ -291,6 +311,7 @@ case "${MODE}" in
       done
       [[ "${NO_CACHE_REQUESTED}" == "0" ]] || bake_args+=(--no-cache)
       docker "${bake_args[@]}" "${BUILD_SERVICES[@]}"
+      require_clean_build_inputs || exit 2
       docker "${bake_args[@]}" --push "${BUILD_SERVICES[@]}"
       echo "다중 아키텍처 빌드·게시 완료: revision=${EXPECTED_REVISION} images=7"
       exit 0
