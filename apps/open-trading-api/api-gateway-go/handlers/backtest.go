@@ -22,6 +22,7 @@ import (
 // Job IDs are self-identifying — Rust emits "bt-…", LEAN emits "lean-…" — so
 // status/result/delete route by prefix with no rewriting, and /jobs merges both.
 func RegisterBacktest(g fiber.Router, d *Deps) {
+	g.Post("/check", backtestCheckHandler(d))
 	g.Post("/run", func(c *fiber.Ctx) error {
 		if backtestUsesStageRuntime(c.Body(), d) {
 			return proxyToRust(c, d, fiber.MethodPost, "/api/backtest/run")

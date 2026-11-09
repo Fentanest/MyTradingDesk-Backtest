@@ -26,7 +26,7 @@ export interface BacktestRequest {
   /** 비용 기본값을 고르는 증권사 id(kiwoom·toss·ls·kis_bankis·kis_branch). */
   broker?: string;
   membership_mode?: "off" | "warn" | "strict";
-  param_overrides?: Record<string, number>;
+  param_overrides?: Record<string, number | string | boolean>;
   parameter_grid?: Record<string, Array<number | string | boolean>>;
   max_grid_candidates?: number;
   max_grid_parallelism?: number;
@@ -42,6 +42,7 @@ export interface BacktestRequest {
 }
 
 export interface CustomBacktestRequest {
+  param_overrides?: Record<string, number | string | boolean>;
   strategy_id?: never;
   yaml_content: string;
   symbols: string[];
