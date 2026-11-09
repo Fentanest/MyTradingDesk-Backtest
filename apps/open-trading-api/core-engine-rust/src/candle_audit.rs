@@ -875,7 +875,7 @@ fn inspect_clock(
         if let Some(outcome) = begin.candidate {
             report.detail = begin.detail.clone();
             if record.is_some() && outcome == Outcome::GlobalTrust {
-                report.recording = first.hold_global()?;
+                report.recording = first.diagnose_global()?;
             } else if let Some(context) = record.filter(|_| outcome == Outcome::Corruption) {
                 drop(first);
                 let end = prepare(h, coordinate, release, true);
@@ -888,7 +888,7 @@ fn inspect_clock(
                 )?;
                 let last = fence(&lease, &end, coordinate, &path)?;
                 if end.candidate == Some(Outcome::GlobalTrust) {
-                    report.recording = last.hold_global()?;
+                    report.recording = last.diagnose_global()?;
                     return Ok(Outcome::GlobalTrust);
                 }
                 if marker.is_none() {
@@ -900,7 +900,7 @@ fn inspect_clock(
                     return Ok(Outcome::Changed);
                 }
                 report.recording = last.record(marker)?;
-                if report.recording == Recording::GlobalHeld {
+                if report.recording == Recording::Unconfirmed {
                     return Ok(Outcome::GlobalTrust);
                 }
             }
@@ -993,7 +993,7 @@ fn inspect_clock(
             if let Some(outcome) = end.candidate {
                 report.detail = end.detail.clone();
                 if record.is_some() && outcome == Outcome::GlobalTrust {
-                    report.recording = last.hold_global()?;
+                    report.recording = last.diagnose_global()?;
                 }
                 return Ok(outcome);
             }
@@ -1005,7 +1005,7 @@ fn inspect_clock(
             }
             if record.is_some() && outcome == Outcome::Corruption {
                 report.recording = last.record(marker)?;
-                if report.recording == Recording::GlobalHeld {
+                if report.recording == Recording::Unconfirmed {
                     return Ok(Outcome::GlobalTrust);
                 }
             }
@@ -1025,14 +1025,14 @@ fn inspect_clock(
         && report.recording == Recording::NoFinding
         && control.borrow().stop.is_none()
     {
-        report.recording = quarantine::hold_admission_failure(h);
+        report.recording = quarantine::diagnose_admission_failure(h);
     }
     if let Err(error) = cpu_pace(&mut control.borrow_mut(), true) {
         report.detail = Some(error.to_string());
     }
     if !matches!(
         report.recording,
-        Recording::Quarantined | Recording::GlobalHeld
+        Recording::Recorded | Recording::Unconfirmed
     ) {
         if let Some(reason) = control.borrow().stop {
             report.outcome = reason;

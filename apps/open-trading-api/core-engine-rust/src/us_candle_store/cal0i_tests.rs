@@ -557,3 +557,21 @@ fn cal0i_fix1_generation_busy_is_never_period_exhaustion() {
         "Busy is retryable, not provider exhaustion"
     );
 }
+
+#[test]
+fn degate_period_completion_uses_stored_values_without_proof_or_wal() {
+    let (f, _) = fixture(1);
+    let path = csv_path(&f.root, "W", "S00000");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let candle = bar("2026-09-28", 50.);
+    let row = crate::candle_csv::Row::legacy(candle);
+    std::fs::write(&path, row.encode()).unwrap();
+    let plan = PeriodCompletion {
+        calendar_start: None, start: "2026-09-28".into(), end: "2026-10-04".into(),
+        allowed: BTreeSet::new(), missing: BTreeSet::from(["2026-W40".into()]),
+    };
+    assert!(complete(&f.root, "S00000", "W", &plan).unwrap().is_empty());
+    assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle);
+    std::fs::write(&path, "invalid,candle\n").unwrap();
+    assert!(complete(&f.root, "S00000", "W", &plan).is_err());
+}

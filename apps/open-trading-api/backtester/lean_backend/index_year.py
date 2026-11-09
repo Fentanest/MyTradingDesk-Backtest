@@ -65,8 +65,6 @@ def require_coverage(timestamps, start, end):
 
 
 def read_years(path, as_of):
-    if path.with_suffix('.csv.recovery-conflict').exists():
-        raise ValueError('YEAR_SOURCE_UNVERIFIED: recovery_conflict')
     try:
         root = path.parents[4]
         if not (root / 'shared/market-calendar/market-ledger.json').is_file():

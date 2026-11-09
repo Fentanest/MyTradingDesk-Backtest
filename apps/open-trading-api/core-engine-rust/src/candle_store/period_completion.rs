@@ -395,13 +395,14 @@ mod f1_tests {
             plan(root, &mut tasks, now.with_timezone(&crate::util::kst_offset()).date_naive(), now).unwrap();
             assert_eq!(tasks[0].catch_up.as_ref().is_some_and(|p| p.missing.contains("2026-09")), refresh, "{time}");
         }
-        // One quarantined coordinate cannot cancel the healthy month's retry.
+        // A diagnostic marker cannot hide either coordinate from planning.
         let broken = csv_path(root, "krx", "M", "000001");
         std::fs::write(broken.with_extension("csv.recovery-conflict"), "fixture").unwrap();
         let mut tasks = [UpdateTask { code: "000001".into(), key: completed_key("krx", "000001", "M"), ..task() }, task()];
         let now = at("2026-10-01T11:10:00Z");
         plan(root, &mut tasks, now.date_naive(), now).unwrap();
-        assert!(tasks[0].catch_up.is_none());
+        assert!(tasks[0].catch_up.is_some());
+        assert_eq!(std::fs::read(broken.with_extension("csv.recovery-conflict")).unwrap(), b"fixture");
         assert!(tasks[1].catch_up.as_ref().unwrap().missing.contains("2026-09"));
         std::fs::remove_dir_all(root).unwrap();
     }

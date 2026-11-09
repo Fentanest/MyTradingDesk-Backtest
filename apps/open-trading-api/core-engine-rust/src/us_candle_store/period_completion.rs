@@ -263,7 +263,6 @@ pub(super) fn complete(
     plan: &PeriodCompletion,
 ) -> Result<Vec<String>> {
     let path = csv_path(root, period, symbol);
-    let coord = crate::candle_wal::coordinate(root, &path)?;
     let gap_buckets=if crate::provider_bad_rows::path(root).try_exists()? {
         let gaps=provider_gaps_in_range(root, symbol, period, &plan.start, &plan.end)?;
         let doc=crate::provider_bad_rows::load(root)?;
@@ -271,11 +270,6 @@ pub(super) fn complete(
     } else {BTreeSet::new()};
     let stored = crate::candle_csv::read(&path)?;
     if stored.is_empty() && !plan.missing.is_empty() && plan.missing.is_subset(&gap_buckets) {return Ok(vec![]);}
-    anyhow::ensure!(
-        crate::candle_wal::is_committed(root, &coord),
-        "ls_no_data_without_proof: period WAL missing"
-    );
-    crate::candle_provenance::verify(root, &coord, &stored)?;
     let found: BTreeSet<_> = stored
         .iter()
         .filter_map(|r| bucket(&r.candle, period))
@@ -292,10 +286,6 @@ pub(super) fn complete(
         })
         .map(|r| r.proof_id.clone())
         .collect();
-    anyhow::ensure!(
-        !proofs.is_empty() || !gap_buckets.is_empty(),
-        "ls_no_data_without_proof: period provenance missing"
-    );
     Ok(proofs.into_iter().collect())
 }
 

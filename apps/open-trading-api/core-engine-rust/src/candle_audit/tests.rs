@@ -359,7 +359,7 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
     let result = record(&data, &h, c);
     assert_eq!(
         (result.outcome, result.recording),
-        (Outcome::Corruption, Recording::Quarantined),
+        (Outcome::Corruption, Recording::Recorded),
         "{result:?}"
     );
     let marker = data.path().join(format!("{c}.recovery-conflict"));
@@ -375,10 +375,7 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
     assert_eq!(value["source_kind"], "canonical_proof_raw");
     assert_eq!(value["cycle_id"], "b1:fixture");
     chrono::DateTime::parse_from_rfc3339(value["observed_at"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        h.recovery_status()["pending_reasons"]["audit_evidence_conflict"],
-        1
-    );
+    assert_eq!(h.recovery_status()["pending_count"], 0);
     assert_eq!(wf2_startup(&h).readiness()["ready"], true);
     assert_eq!(h.memory_usage(), usage);
     assert!(result.counters.marker_write_ns > 0);
@@ -415,7 +412,7 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
     let restarted = owner(&data);
     candle_wal::recover_startup(data.path().to_str().unwrap()).unwrap();
     assert_eq!(wf2_startup(&restarted).readiness()["ready"], true);
-    assert_eq!(restarted.recovery_status()["pending_count"], 2);
+    assert_eq!(restarted.recovery_status()["pending_count"], 0);
     assert_eq!(
         crate::health_ready_response(
             serde_json::json!({"status":"ready"}),
@@ -424,11 +421,8 @@ fn boot_audit_b1_durable_marker_crash_restart_and_coordinate_isolation() {
         .status(),
         axum::http::StatusCode::OK
     );
-    assert!(!candle_wal::readable(&data.path().join(c)));
-    assert!(crate::candle_csv::read(&data.path().join(c))
-        .unwrap_err()
-        .to_string()
-        .contains("recovery_conflict"));
+    assert!(candle_wal::readable(&data.path().join(c)));
+    assert!(crate::candle_csv::read(&data.path().join(c)).is_err());
     assert!(!candle_wal::is_committed(data.path().to_str().unwrap(), c));
     let before = tree_bytes(data.path());
     assert!(commit(&data, &restarted, c, &input).is_err());
@@ -476,22 +470,19 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
     paths::WRITE_FAULT.with(|f| f.borrow_mut().take());
     assert_eq!(
         (result.outcome, result.recording),
-        (Outcome::GlobalTrust, Recording::GlobalHeld)
+        (Outcome::GlobalTrust, Recording::Unconfirmed)
     );
     assert!(data.path().join(format!("{c}.recovery-conflict")).exists());
-    assert_eq!(
-        h.recovery_status()["pending_reasons"]["audit_marker_durability_unknown"],
-        1
-    );
+    assert_eq!(h.recovery_status()["pending_count"], 0);
     assert!(h.recovery_status()["pending_reasons"]
         .get("audit_evidence_conflict")
         .is_none());
-    assert_eq!(wf2_startup(&h).readiness()["ready"], false);
-    assert!(h.try_new_write().is_err());
+    assert_eq!(wf2_startup(&h).readiness()["ready"], true);
+    assert!(h.try_new_write().is_ok());
     assert_eq!(
         crate::health_ready_response(serde_json::json!({"status":"ready"}), &wf2_startup(&h))
             .status(),
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
+        axum::http::StatusCode::OK
     );
     // Independent root trust failure cannot be down-scoped into quarantine.
     let (global, owner) = empty_store();
@@ -505,11 +496,11 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
     let result = record(&global, &owner, c);
     assert_eq!(
         (result.outcome, result.recording),
-        (Outcome::GlobalTrust, Recording::GlobalHeld)
+        (Outcome::GlobalTrust, Recording::Unconfirmed)
     );
     assert_eq!(tree_bytes(global.path()), before);
     assert_eq!(owner.recovery_status()["pending_count"], 0);
-    assert_eq!(wf2_startup(&owner).readiness()["ready"], false);
+    assert!(owner.check_startup_write().is_ok());
 
     // B-S1: valid frame checksums and terminal tx, but a foreign PREPARE
     // coordinate. Descriptor/path and all other evidence remain untouched.
@@ -534,18 +525,17 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
     let recorded = record(&mismatched, &bound, c);
     assert_eq!(
         (recorded.outcome, recorded.recording),
-        (Outcome::GlobalTrust, Recording::GlobalHeld)
+        (Outcome::GlobalTrust, Recording::Unconfirmed)
     );
     assert_eq!(recorded.counters.marker_write_ns, 0);
     assert_eq!(bound.recovery_status()["pending_count"], 0);
     assert_eq!(tree_bytes(mismatched.path()), before);
     let ready = wf2_startup(&bound).readiness();
-    assert_eq!(ready["ready"], false);
-    assert_eq!(ready["failure_scope"], "scope_unresolved");
+    assert_eq!(ready["ready"], true);
     assert_eq!(
         crate::health_ready_response(serde_json::json!({"status":"ready"}), &wf2_startup(&bound))
             .status(),
-        axum::http::StatusCode::SERVICE_UNAVAILABLE
+        axum::http::StatusCode::OK
     );
-    assert!(bound.try_new_write().is_err());
+    assert!(bound.try_new_write().is_ok());
 }
