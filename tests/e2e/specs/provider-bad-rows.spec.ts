@@ -12,6 +12,18 @@ const item = (n: string, status: string, market = "kr", rf: unknown = null) => (
 });
 const summary = (s: string) => ({ schema_version: 2, revision: 1, approval_revision: 1, checked_at: new Date().toISOString(), unhandled_count: s === "detected_unhandled" ? 2 : 0, approved_excluded_count: s === "approved_excluded" ? 2 : 0, resolved_count: 0, old_unhandled_count: 2, unhandled_gap_count: 2, approved_excluded_gap_count: 0, unknown_gap_count: 0, refetch: { connected: true, worker_active: true, worker_status: "running", last_tick_at: null, last_attempt_at: null, last_completed_at: null, last_failure_at: null, last_failure: null, due_count: 2, queued_count: 0, running_count: 0, delayed_count: 0, failure_count: 0 } });
 
+// 열기 시 상세·이력 조회(운영자 토큰 필요): 상세는 목록과 같은 항목 + 관측 1건, 이력은 비어 있다.
+async function detailRoutes(page: import("@playwright/test").Page, itemFor: (n: string) => ReturnType<typeof item>) {
+  await page.route(/\/api\/candles\/provider-bad-rows\/[0-9a-f]{64}$/, route => {
+    const n = new URL(route.request().url()).pathname.split("/").pop()![0];
+    route.fulfill(json({ item: itemFor(n), observation: { raw_row_sha256: h("e"), response_sha256: h("f"), raw_row: [], row_index: 0, source_evidence: { page_index: 0 } }, conflicting_observations: [], decision: null }));
+  });
+  await page.route(/\/api\/candles\/provider-bad-rows\/[0-9a-f]{64}\/history$/, route => {
+    const id = new URL(route.request().url()).pathname.split("/").slice(-2)[0];
+    route.fulfill(json({ id, events: [] }));
+  });
+}
+
 test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 자동 반영, 미국 분봉 세션·ET, 오류 상태", async ({ page }) => {
   let status = "detected_unhandled"; let fail = false; let phase = 0; let refetching = false;
   const queries: string[] = []; const posts: { action: string; body: Record<string, any> }[] = [];
@@ -26,6 +38,7 @@ test("공급자 오류: 승인→취소, 다시 받기 진행→최종 상태 �
   });
   await page.route("**/api/symbols/**search**", route => route.fulfill(json({ items: [{ code: "001930", name: "테스트전자" }, { code: "AAPL", name: "애플" }] })));
   await page.route("**/api/candles/provider-bad-rows/summary**", route => route.fulfill(json(summary(status))));
+  await detailRoutes(page, n => n === "3" ? item("3", status, "us") : item(n, status));
   await page.route("**/api/candles/provider-bad-rows/*/neighbors", route => route.fulfill(json({ id: h("1"), before: [{ candle: { ts: 1760000000, open: 1, high: 2, low: 1, close: 2, volume: 3 }, source: "kis", price_basis: "raw" }], after: [] })));
   await page.route("**/api/candles/provider-bad-rows?**", route => {
     const url = new URL(route.request().url()); queries.push(url.search);
@@ -99,6 +112,7 @@ test("공급자 오류: 열어 둔 항목이 서버 쪽 변경으로 목록에�
   await page.route("**/api/system/ops/provider-bad-rows/refetch/*", route => route.fulfill(json({ state: "running" })));
   await page.route("**/api/symbols/**search**", route => route.fulfill(json({ items: [] })));
   await page.route("**/api/candles/provider-bad-rows/summary**", route => route.fulfill(json(summary("detected_unhandled"))));
+  await detailRoutes(page, n => item(n, "detected_unhandled", "kr", refetch("queued", null)));
   await page.route("**/api/candles/provider-bad-rows/*/neighbors", route => route.fulfill(json({ id: h("1"), before: [], after: [] })));
   // A queued request keeps the 5-second silent polling path active without any button action.
   await page.route("**/api/candles/provider-bad-rows?**", route => {

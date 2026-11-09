@@ -3,12 +3,12 @@ import path from 'node:path';
 
 const gateway = process.env.WEB_GATEWAY_URL ?? 'http://127.0.0.1:18484';
 const before = process.env.BT_KRUS4_PHASE === 'before';
-const shots = process.env.BT_KRUS4_SHOTS!;
 const json = (body: unknown) => ({ contentType: 'application/json', body: JSON.stringify(body) });
 const names: Record<string, string> = { '005930': '삼성전자', '000660': 'SK하이닉스', '035720': '카카오', '005380': '현대차', '051910': 'LG화학', '035420': 'NAVER', AAPL: '애플', MSFT: '마이크로소프트', NVDA: '엔비디아', AMZN: '아마존', GOOGL: '알파벳', TSLA: '테슬라' };
 
 test.use({ serviceWorkers: 'block', colorScheme: 'light', launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } });
 test('KRUS4 시장 전환·빠른 선택·거래소별 확정 종료일', async ({ page }, info) => {
+  const shots = process.env.BT_KRUS4_SHOTS ?? info.outputDir;
   const dates: URL[] = [];
   const statuses: string[] = [];
   await page.route('**/*', route => {
@@ -69,7 +69,10 @@ test('KRUS4 시장 전환·빠른 선택·거래소별 확정 종료일', async 
     await page.getByTestId('backtest-quick-stock-MSFT').click();
     await expect(page.locator('input[type=date]').last()).toHaveValue('2024-08-15');
     await page.locator('#backtest-market').selectOption('kr');
-    await expect(page.getByTestId('backtest-quick-stock-005930')).toBeVisible();
+    // 국내 선택(005930)은 시장을 오가도 복원되고, 선택된 종목은 빠른 선택 목록에서 빠진다.
+    await expect(page.getByRole('button', { name: '삼성전자 제거' })).toBeVisible();
+    await expect(page.getByTestId('backtest-quick-stock-005930')).toHaveCount(0);
+    await expect(page.getByTestId('backtest-quick-stock-000660')).toBeVisible();
     await expect(page.getByTestId('backtest-quick-stock-AAPL')).toHaveCount(0);
   }
 });

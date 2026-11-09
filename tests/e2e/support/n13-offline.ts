@@ -39,6 +39,10 @@ function fixtureFor(method: string, url: URL) {
   if (method !== "GET") return { kind: "mutation" as const, pathname };
   if (pathname === "/api/strategies") return { kind: "fixture" as const, response: json({ strategies: [] }) };
   if (pathname === "/api/files/templates") return { kind: "fixture" as const, response: json({ success: true, data: [], templates: [], total: 0 }) };
+  // 백테스트 화면이 입력 후보마다 부르는 증권사 오류 영향 요약: 오류 없음으로 고정한다(영향 표시가 필요한 spec 은 자체 page.route 가 우선한다).
+  if (pathname === "/api/candles/provider-bad-rows/summary") return { kind: "fixture" as const, response: json({ schema_version: 2, unhandled_gap_count: 0, approved_excluded_gap_count: 0, unhandled_count: 0, approved_count: 0, resolved_count: 0 }) };
+  // 수집 현황 화면의 보류 좌표 패널: 보류 없음. 보류 목록이 필요한 spec 은 자체 page.route 가 우선한다.
+  if (pathname === "/api/candles/ingestion/coordinates") return { kind: "fixture" as const, response: json({ schema_version: 1, population: "retained_coordinate_states", owner: url.searchParams.get("owner"), snapshot_id: "n13-empty", observed_at: "2026-11-03T01:00:00Z", total: 0, returned_count: 0, next_cursor: null, rows: [] }) };
   const denied = deniedReadOwners.find(([pattern]) => pattern.test(pathname));
   if (denied) return { kind: "denied-read" as const, pathname, owner: denied[1] };
   return { kind: "unknown" as const, pathname };

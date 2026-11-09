@@ -80,11 +80,12 @@ test.describe("정식 LEAN 백테스터 워크벤치", () => {
     await expect(page.locator(".ds-topbar-title")).toHaveText(
       "백테스트 워크벤치",
     );
-    await expect(page.getByText("STRATEGY LAB · QUANTCONNECT LEAN")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "백테스트 실행", level: 1 })).toBeVisible();
     await expect(page.getByTestId("backtest-strategy-select")).toBeVisible();
     await expect(page.getByTestId("backtest-stock-search-input")).toBeVisible();
     await expect(page.getByTestId("backtest-run-button")).toBeVisible();
-    await expect(page.getByText("QuantConnect LEAN", { exact: true })).toBeVisible();
+    // 엔진 출처 문구는 화면에서 제거됐다(단일 엔진) — 옛 문구가 되살아나지 않는지만 확인한다.
+    await expect(page.getByText("QuantConnect LEAN", { exact: true })).toHaveCount(0);
   });
 
   test("무결과에서 hash active·focus·highlight와 설정 CTA가 연결된다", async ({ page }) => {
