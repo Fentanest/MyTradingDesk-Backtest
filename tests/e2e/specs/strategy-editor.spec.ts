@@ -6,6 +6,32 @@ const base = process.env.WEB_GATEWAY_URL ?? 'http://127.0.0.1:18445';
 const shots = path.join(process.env.N13_ARTIFACT_DIR!, 'screenshots');
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 test.use({ actionTimeout: 10_000, launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }, colorScheme: 'light' });
+test('전략 목록의 긴 이름은 카드 안에 표시된다', async ({ page }, info) => {
+  mkdirSync(shots, { recursive: true });
+  const longName = '코스피 일봉 20이평 + 종목 일봉 돌파/15분 추세 확인 후 분할 진입 (Consecutive Moves)';
+  const longStrategy = { id: 'long_name_preset', name: longName };
+  await page.route('**/*', async route => {
+    const api = new URL(route.request().url()).pathname.replace(/^\/backtest(?=\/api\/)/, '');
+    if (api === '/api/strategies') return route.fulfill({ json: { strategies: [longStrategy, { id: 'custom_short', name: '시험 전략' }] } });
+    if (api === '/api/files/templates') return route.fulfill({ json: { success: true, data: [longStrategy] } });
+    if (api === '/api/candles/provider-bad-rows/summary') return route.fulfill({ json: { unhandled_gap_count: 0 } });
+    return route.fallback();
+  });
+  await page.goto(`${base}/backtest/strategies`);
+  const list = page.getByRole('complementary', { name: '전략 목록' });
+  await expect(list.getByRole('button').filter({ hasText: longName }).first()).toBeVisible();
+  await page.screenshot({ path: path.join(shots, `${info.project.name}-long-name-list.png`) });
+  // Check rendered text as well as button borders: nowrap text can overflow a fitting button.
+  const overflowing = await list.evaluate(card => {
+    const bounds = card.getBoundingClientRect();
+    return [...card.querySelectorAll('button')].filter(button => {
+      const range = document.createRange(); range.selectNodeContents(button);
+      return [button.getBoundingClientRect(), ...range.getClientRects()].some(rect =>
+        rect.left < bounds.left || rect.right > bounds.right);
+    }).map(button => button.textContent);
+  });
+  expect(overflowing, '목록 버튼과 이름이 카드 경계 안에 있어야 한다').toEqual([]);
+});
 test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ page, context }, info) => {
   test.setTimeout(90_000);
   mkdirSync(shots, { recursive: true });
