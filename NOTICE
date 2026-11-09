@@ -1,17 +1,28 @@
-This repository includes code derived from TradingAgents.
+MyTradingDesk Backtest
 
-The TradingAgents-derived portion of this workspace, centered in
-`apps/tradingagents/`, is distributed under the Apache License, Version 2.0.
-The Apache-2.0 license text is available in:
-- `LICENSES/Apache-2.0.txt`
-- `apps/tradingagents/LICENSE`
+Provenance
+- `apps/open-trading-api/` started from the Korea Investment & Securities
+  open-trading-api repository (https://github.com/koreainvestment/open-trading-api)
+  and was heavily modified: Go API gateway, Rust core engine, LS coordinator,
+  LEAN backtester integration and Docker Compose packaging. Check the upstream
+  repository's license terms for the derived portions; they are not restated or
+  verified here.
+- An earlier revision of this repository drew on TradingAgents (Apache-2.0).
+  The `apps/tradingagents/` directory is no longer part of this repository, and
+  no TradingAgents source is shipped in the current Compose services.
+- The Apache License, Version 2.0 text is in `LICENSES/Apache-2.0.txt`.
 
-This distribution includes modifications for:
-- Korean market analysis and community data collection
-- report manifest persistence for entry and exit signal variables
-- TradingAgents and `open-trading-api` integration, including report proxy APIs
-- Docker Compose packaging and shared runtime configuration
+Third-party software that is run, not included
+- QuantConnect LEAN (Apache-2.0) is pulled as a separate Docker image
+  (`LEAN_ENGINE_IMAGE`) and executed by the lean-backtester service.
+- Base images and package dependencies (npm, Go modules, Cargo crates, Python
+  packages) keep their own licenses; review them before redistributing a
+  built image.
 
-Other directories in this monorepo may carry separate provenance, examples,
-or dependency-specific licensing considerations. Review component-level
-metadata before redistributing the repository as a single packaged work.
+Data
+- Market data is collected by each user with their own broker API keys and is
+  subject to the broker's terms. No market data is distributed with this
+  repository.
+
+Open item for the maintainer: confirm the upstream open-trading-api license and
+add a dependency license inventory before publishing a single packaged release.

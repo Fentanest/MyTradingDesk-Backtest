@@ -1,0 +1,30 @@
+# 공개용 패키지 제외 목록 (git archive 가 export-ignore 경로를 뺀다).
+# 점검: tests/architecture/test_public_package_excludes.py
+# 내부 에이전트 운영 규칙·지시서·개인 환경 설정·작업 기록은 공개 패키지에 넣지 않는다.
+/AGENTS.md export-ignore
+/CLAUDE.md export-ignore
+/GEMINI.md export-ignore
+/PROJECT_RULES.md export-ignore
+/CHANGELOG.md export-ignore
+/.agents export-ignore
+/.claude export-ignore
+/.codex export-ignore
+/.sol-logs export-ignore
+/.team export-ignore
+/docs/jobs export-ignore
+/docs/reviews export-ignore
+/docs/review-notes.md export-ignore
+/docs/code-work-review-20260920.md export-ignore
+/docs/agent-* export-ignore
+/docs/AGENT_OPS_MIGRATION.md export-ignore
+/docs/skill-installation.md export-ignore
+/docs/upstream-sync export-ignore
+/docs/u10-prep-runbook.md export-ignore
+/docs/boot-audit-release-runbook.md export-ignore
+/docs/implementation-plan-*.md export-ignore
+/docs/context-service-source-data-migration-manifest-*.md export-ignore
+/scripts/agent_ops.py export-ignore
+/scripts/codex_direct.py export-ignore
+/scripts/gemini_research.py export-ignore
+/tests/agent_ops export-ignore
+/apps/open-trading-api/CLAUDE.md export-ignore

@@ -16,16 +16,53 @@
 
 현재 Compose는 위 7서비스입니다. TradingAgents·context-service·시장 데스크·워치봇·전략 빌더·Redis·LS 실시간 feed는 이 저장소의 실행 구성에서 제거됐습니다. KIS 공개 원본 예제·legacy·MCP와 `strategy_builder/`도 제거됐으며 이 경로를 실행하거나 복구하지 않습니다.
 
-## 시작과 키 관리
+## 설치 (받은 사람용)
 
-1. Docker Engine과 Compose를 준비합니다. 소스 검사(선택)는 저장소의 Python 시험 환경·Go·Rust·Node 도구를 사용합니다.
-2. `.env.example`을 `.env`로 복사해 설정을 준비하고 `bash scripts/init-dev-env.sh`로 선언된 데이터 디렉터리와 내부 인증 시크릿을 초기화합니다. 기존 값은 보존합니다.
-3. 조회 전용 수집 키를 설정합니다. 한투 `KIS_PROD_APP_1`·`KIS_PROD_SEC_1`, LS `LS_PROD_APP_1`·`LS_PROD_SEC_1`이 기본이며 선택 번호 `_2`·`_3`도 짝으로 설정합니다. 같은 앱키를 중복 사용하지 않습니다. 계좌·주문 키는 넣지 않습니다.
-4. 준비가 끝나면 [배포 런북](docs/deployment-runbook.md)의 검사·빌드·drain·재결속 순서를 따릅니다. 실제 배포 진입점은 `bash scripts/deploy-compose.sh`입니다.
+전제: Docker Engine + Compose v2, 한국투자증권(KIS)·LS증권 조회용 API 키. 서비스 이미지는 Docker Hub(`fentanest/mytradingdesk-backtest-*`)에 올라 있어 소스 빌드가 필요 없습니다. 관리자 1인이 쓰는 단일 PC·서버를 전제로 합니다.
 
-배포는 키를 `data/secrets/api-gateway/kis-prod-{app,sec}-N`과 `data/secrets/ls-coordinator/credentials/ls-prod-{app,sec}-N`에 값 출력 없이 옮깁니다. 빈 설정은 기존 파일을 보존하고, 변경된 파일 지문으로 해당 서비스를 재생성합니다. `docker compose up` 직접 실행은 이 materializer를 거치지 않습니다. 비밀 파일을 로그·Git에 넣지 않습니다.
+1. 저장소(또는 공개 패키지)를 내려받고 `cp .env.example .env` 를 합니다.
+2. `.env` 에 조회 전용 키를 입력합니다. 최소 구성은 한투 `KIS_PROD_APP_1`·`KIS_PROD_SEC_1`, LS `LS_PROD_APP_1`·`LS_PROD_SEC_1` 입니다. `_2`·`_3` 은 짝으로만 설정하고 같은 앱키를 중복 사용하지 않습니다. 계좌·주문 키는 넣지 않습니다. `.env` 와 `data/secrets` 는 Git·로그·메신저에 올리지 않습니다.
+3. `bash scripts/init-dev-env.sh` 를 실행합니다. 이름은 개발용이지만 일반 설치의 첫 단계입니다. `data/` 아래 볼륨 디렉터리와 서비스 간 내부 인증 시크릿을 만들고 `.env` 의 키를 서비스별 파일로 옮깁니다(값은 출력하지 않으며 기존 값은 보존). 이후 키를 바꾸면 이 단계를 다시 실행합니다.
+4. `docker compose pull` 로 이미지를 받고 `docker compose up -d` 로 기동합니다. (`docker compose up` 직접 실행은 새 키 파일 반영·기동 순서 보장 절차를 거치지 않습니다. 운영 순서가 필요하면 [배포 런북](docs/deployment-runbook.md) 의 `scripts/deploy-compose.sh` 를 씁니다.)
+5. 브라우저에서 `http://localhost:8081/backtest` 로 접속합니다. 기본은 이 PC(127.0.0.1)에서만 열립니다. 다른 기기에서 접속하려면 `.env` 의 `WEB_GATEWAY_BIND=0.0.0.0` 으로 바꾸되, 인증이 있는 신뢰망에서만 여십시오.
 
-소스 이미지 목록은 `scripts/source-build-images.tsv`의 7서비스/7이미지가 정본입니다. `scripts/build-images.sh`는 빌드 뒤 push까지 수행하므로 실행 권한을 확인합니다. 승인된 로컬 빌드 게이트는 `bash scripts/deploy-compose.sh --build-only`입니다.
+### 첫 실행 전제 (빈 저장소)
+
+- **LEAN 이미지**: 국장 백테스트는 공식 QuantConnect LEAN 이미지(`.env` 의 `LEAN_ENGINE_IMAGE`, 기본 `quantconnect/lean:latest`)를 호스트 Docker 로 실행합니다. 최초 1회 pull 이 있어 시간이 걸립니다(`LEAN_IMAGE_PULL_TIMEOUT_SECONDS`, 기본 1800초). 미리 받으려면 `bash scripts/prefetch-lean-image.sh`. `lean-backtester` 가 `/var/run/docker.sock` 을 마운트하므로 그 소켓에 접근 가능한 신뢰 환경에서만 실행하십시오.
+- **자료는 직접 수집**: 캔들 데이터는 이미지에 들어 있지 않습니다. 첫 이행은 「수집 대상」에서 국장·미장 「전체」로 시작하며, 아래 수집 규모를 감안해 처음에는 「목록」으로 소수 종목만 두고 시험하기를 권합니다.
+- **시장 달력**: 국장·NXT 거래일 판정은 `data/shared/market-calendar` 의 달력 증거가 필요합니다. 서비스가 공급자(KIS·LS 등) 조회로 채우는 부분과, 외부 공개 달력 번들을 `scripts/market_calendar_import.py fetch --store <경로>` 로 받아 `shared/market-calendar/import` 에 두는 경로가 있습니다. 달력이 준비되지 않으면 국장 저장이 거부될 수 있고, 이 경우 [배포 런북](docs/deployment-runbook.md) 의 달력 절을 확인하십시오. (빈 설치의 완전 자동 부트스트랩은 이 문서로 보증하지 않습니다 — 알려진 후속입니다.)
+- **디스크·시간**: 미장 초기 시드는 약 15일, 전 종목 일일 갱신은 약 9시간의 LS 호출 시간을 쓰는 규모이고, 분봉까지 전 종목을 받으면 저장 용량이 큽니다. 충분한 여유 디스크(실제 필요 용량은 수집 범위에 따라 달라 이 문서로 수치를 보증하지 않음)에 `data/` 를 두고, 용량은 「저장 데이터」 화면에서 확인합니다.
+
+## 업데이트
+
+1. `docker compose pull` 로 새 이미지를 받고 `docker compose up -d` 로 재기동합니다(`.env.example` 에 새 항목이 생겼으면 `.env` 에 추가하고 `bash scripts/init-dev-env.sh` 재실행).
+2. 데이터 호환: 저장 포맷·달력 판본이 바뀐 릴리스는 재기동 직후 국장 달력 재결속이 필요할 수 있습니다. 업데이트 전에 진행 중인 수집이 끝났는지 확인하고, 반드시 `data/` 백업을 먼저 만드십시오. 롤백이 필요하면 이전 이미지 태그와 백업한 `data/` 를 함께 되돌려야 합니다(새 형식 데이터를 옛 이미지에 두지 마십시오). 자세한 순서는 [배포 런북](docs/deployment-runbook.md).
+
+## 백업·복원
+
+모든 상태는 `docker-compose.yml` 이 마운트하는 `data/` 아래 호스트 디렉터리에 있습니다. 서비스를 멈춘(`docker compose stop`) 상태에서 복사합니다.
+
+| 경로 | 내용 | 중요도 |
+| --- | --- | --- |
+| `data/candle-store/` (equity·index·derivatives·bonds·investor-flow) | 수집한 캔들 — 재수집에 매우 오래 걸림 | 필수 |
+| `data/core-engine/` | 수집 원장·증명·캠페인 상태 | 필수 |
+| `data/shared/` | 시장 달력 증거·공용 상태 | 필수 |
+| `data/api-gateway/`, `data/backtester/`, `data/operations/`, `data/nxt-archiver/` | 설정·전략·백테스트 결과·LS 직렬 원장·NXT 원본 | 권장 |
+| `data/secrets/` | 서비스별 키 파일 | 비밀 — 별도 안전한 곳에만 보관 |
+| `data/diagnostics/` | 진단 로그 | 선택 |
+
+복원은 서비스를 멈추고 같은 경로에 되돌린 뒤 기동합니다. 백업 파일에는 키가 들어 있을 수 있으니 암호화·접근 제한을 하십시오.
+
+## 증권사 API 이용 주의
+
+- 이 소프트웨어는 사용자가 본인 명의로 발급받은 한투·LS Open API 키로 **조회만** 합니다. 각 증권사의 이용약관·API 이용 약정과 호출 한도(초당·일일 제한)를 사용자가 직접 확인하고 지켜야 합니다. 과도한 호출·약관 위반은 **API 이용 제한·계정 제재**로 이어질 수 있습니다. 같은 앱키를 여러 곳에서 동시에 쓰지 마십시오.
+- 키는 `.env`·`data/secrets` 에만 두고 이미지·로그·Git·스크린샷에 노출하지 않습니다. 유출이 의심되면 증권사 포털에서 즉시 폐기·재발급합니다.
+- 이 저장소에는 주문 실행 기능이 없고 계좌·주문 키를 요구하지 않습니다. 다만 키 관리·설정 실수로 생긴 결과(제재·유출·수집 중단 등)와 백테스트 결과를 근거로 한 투자·실주문의 책임은 전적으로 사용자에게 있습니다. 백테스트는 과거 자료 기반의 모의 결과이며 미래 수익을 보장하지 않습니다.
+- 증권사 시세 자료의 재배포·상업적 이용 권한은 별도입니다. 수집 자료를 외부에 공유하기 전에 각 증권사 약관을 확인하십시오.
+
+## 운영·개발 참고
+
+소스 빌드는 `scripts/source-build-images.tsv` 의 7서비스/7이미지가 정본이고 `scripts/build-images.sh` 는 빌드 뒤 push 까지 수행하므로 push 권한이 없는 환경에서는 실행하지 마십시오. 로컬 빌드 검사는 `bash scripts/deploy-compose.sh --build-only`.
 
 ## 수집·저장 데이터 사용
 
@@ -56,6 +93,6 @@
 
 ## 라이선스
 
-출처·변경 고지는 [NOTICE](NOTICE), Apache-2.0 원문은 [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)를 확인합니다. 구성요소별 라이선스 조건도 함께 적용합니다.
+이 저장소의 코드는 일부가 한국투자증권 [open-trading-api](https://github.com/koreainvestment/open-trading-api)를 출발점으로 하며, 출처·변경 고지는 [NOTICE](NOTICE), Apache-2.0 원문은 [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)에 있습니다. 국장 백테스트는 별도 이미지인 QuantConnect LEAN(Apache-2.0)을 실행하며 그 코드는 이 저장소에 포함되지 않습니다. 각 의존성(npm·Go·Cargo·Python)은 자체 라이선스를 따릅니다.
 
 — Codx (BT-P4, 2026-10-25)
