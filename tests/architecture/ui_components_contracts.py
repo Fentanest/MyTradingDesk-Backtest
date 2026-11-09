@@ -253,15 +253,17 @@ def test_m3_mobile_satellites_and_backtester_share_responsive_contracts():
     shell = (
         backtester / "components" / "layout" / "BacktesterShell.tsx"
     ).read_text(encoding="utf-8")
-    # BT-FEAT: 재적재를 포함한 다섯 메뉴와 같은 수의 모바일 열을 유지한다.
+    # BT-01: 전략 편집기를 포함한 여섯 메뉴는 모바일에서 최소 너비와 가로 탐색을 보존한다.
     navigation = shell.split("const NAV_ITEMS = [", 1)[1].split("] as const", 1)[0]
-    assert navigation.count("href:") == 5
+    assert navigation.count("href:") == 6
     assert 'href: "/backtest"' in navigation
+    assert 'href: "/strategies", label: "전략 편집기"' in navigation
     assert 'href: "/markets/candle-store"' in navigation
     assert 'href: "/collection-targets"' in navigation
     assert 'href: "/provider-bad-rows"' in navigation
     assert 'href: "/markets/candle-reimport", label: "이력 다시 적재"' in navigation
     assert 'aria-current={active ? "page" : undefined}' in shell
-    assert 'gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(0, 1fr))`' in shell
+    assert 'gridTemplateColumns: `repeat(${NAV_ITEMS.length}, minmax(88px, 1fr))`' in shell
+    assert 'overflowX: "auto"' in shell
     assert "/trading" not in shell
     assert "GlobalNavFrame" not in shell
