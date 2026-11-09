@@ -230,6 +230,9 @@ func validateStrategyFileHandler(d *Deps) fiber.Handler {
 		if err != nil {
 			return errJSON(c, fiber.StatusBadRequest, "전략 파일을 읽을 수 없습니다. 전략 파일(.yaml, .yml)을 선택해 주세요.")
 		}
+		if mode := c.FormValue("validation_mode"); mode != "" {
+			return explicitStrategyCheck(c, d, content, mode)
+		}
 		validation, err := validateYAMLWithRust(d, content)
 		if err != nil {
 			return errJSON(c, fiber.StatusBadGateway, "전략 파일 검사에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.")

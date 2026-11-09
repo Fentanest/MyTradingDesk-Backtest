@@ -424,6 +424,33 @@ def validate_lean_strategy(strategy_yaml: str, param_overrides=None) -> None:
         raise LeanBacktestError("; ".join(unsupported))
 
 
+def prepare_lean_strategy(strategy_yaml: str, request: BacktestRunRequest):
+    """Shared, side-effect-free acceptance boundary for checks and actual jobs."""
+    from kis_backtest.core.risk_policy import apply_request, resolve_policy, validate_policy
+    from kis_backtest.core.schema import RiskSchema
+    from kis_backtest.file.loader import StrategyYamlLoader
+    try:
+        validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
+        validate_lean_market_context(request)
+        has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
+        validate_session_source(request, has_session, detect_market(request.symbols))
+        validate_lean_strategy(strategy_yaml, request.param_overrides)
+        raw = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
+        fields = request.model_dump(exclude_none=True)
+        policy = resolve_policy(raw, fields)
+        validate_policy(policy, request.interval)
+        schema = StrategyFileLoader.load_schema_with_params(
+            yaml.safe_dump(apply_request(raw, fields), allow_unicode=True), request.param_overrides)
+        schema.risk = schema.risk or RiskSchema()
+        schema.risk.policy = policy
+        # Constructor owns daily-period, indicator, alias/output and series guards.
+        LeanCodeGenerator(schema, CodeGenConfig(market=detect_market(request.symbols),
+                                               interval=request.interval, session=request.session))
+        return schema, has_session
+    except (yaml.YAMLError, ValueError) as exc:
+        raise strategy_error(exc) from exc
+
+
 def interval_to_minutes(interval: str) -> int:
     normalized = normalize_interval(interval)
     if normalized in INTRADAY_INTERVAL_MINUTES:
@@ -747,27 +774,7 @@ class LeanBacktestService:
 
     async def submit(self, request: BacktestRunRequest) -> str:
         strategy_yaml = await self._resolve_yaml(request)
-        try:
-            # 계약 1.2: 문서 오류 → LEAN_PROTECT_LEDGER_UNSUPPORTED 가 다른 LEAN 수용 검사보다 먼저.
-            validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
-        except (yaml.YAMLError, ValueError) as exc:
-            raise strategy_error(exc) from exc
-        validate_lean_market_context(request)
-        try:
-            has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
-            validate_session_source(request, has_session, detect_market(request.symbols))
-        except (yaml.YAMLError, ValueError) as exc:
-            raise strategy_error(exc) from exc
-        validate_lean_strategy(strategy_yaml, request.param_overrides)
-        from kis_backtest.core.risk_policy import resolve_policy, validate_policy
-        from kis_backtest.file.loader import StrategyYamlLoader
-        risk_document = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
-        risk_request = request.model_dump(exclude_none=True)
-        risk_policy = resolve_policy(risk_document, risk_request)
-        try:
-            validate_policy(risk_policy, request.interval)
-        except ValueError as exc:
-            raise LeanBacktestError(str(exc)) from exc
+        prepare_lean_strategy(strategy_yaml, request)
         instruments = {}
         if detect_market(request.symbols) == "krx":
             try:
@@ -872,42 +879,9 @@ class LeanBacktestService:
         end_date = date.fromisoformat(request.end_date)
         market = detect_market(request.symbols)
         strategy_yaml = await self._resolve_yaml(request)
-        try:
-            validate_lean_document(strategy_yaml, request.model_dump(exclude_none=True))
-        except (yaml.YAMLError, ValueError) as exc:
-            raise strategy_error(exc) from exc
-        try:
-            has_session = validate_historical_sources(strategy_yaml, request.param_overrides)
-            validate_session_source(request, has_session, detect_market(request.symbols))
-        except (yaml.YAMLError, ValueError) as exc:
-            raise strategy_error(exc) from exc
-        validate_lean_strategy(strategy_yaml, request.param_overrides)
-        from kis_backtest.core.risk_policy import (
-            apply_request,
-            resolve_policy,
-            validate_policy,
-        )
-        from kis_backtest.file.loader import StrategyYamlLoader
-        risk_document = yaml.load(strategy_yaml, Loader=StrategyYamlLoader) or {}
-        risk_request = request.model_dump(exclude_none=True)
-        risk_policy = resolve_policy(risk_document, risk_request)
-        try:
-            validate_policy(risk_policy, request.interval)
-        except ValueError as exc:
-            raise LeanBacktestError(str(exc)) from exc
+        schema, has_session = prepare_lean_strategy(strategy_yaml, request)
+        risk_policy = schema.risk.policy
         await self.jobs.update(job_id, progress=15, append_log="전략 파일을 확인했습니다.")
-
-        effective_yaml = yaml.safe_dump(apply_request(risk_document, risk_request), allow_unicode=True)
-        schema = await asyncio.to_thread(
-            StrategyFileLoader.load_schema_with_params,
-            effective_yaml,
-            request.param_overrides or {},
-        )
-        from kis_backtest.core.schema import RiskSchema
-        schema.risk = schema.risk or RiskSchema()
-        schema.risk.policy = risk_policy
-        from kis_backtest.codegen.generator import validate_daily_moving_average_periods
-        validate_daily_moving_average_periods(schema, request.interval)
         strategy_name = (
             getattr(schema, "name", None)
             or getattr(schema, "id", None)

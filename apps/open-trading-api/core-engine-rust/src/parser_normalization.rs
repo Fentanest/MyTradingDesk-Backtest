@@ -178,6 +178,12 @@ fn default_normalization(doc: &mut Value) {
 }
 
 pub(super) fn normalize_document(doc: &mut Value) -> Result<()> {
+    normalize_document_impl(doc, false)
+}
+pub(crate) fn normalize_document_strict(doc: &mut Value) -> Result<()> {
+    normalize_document_impl(doc, true)
+}
+fn normalize_document_impl(doc: &mut Value, strict: bool) -> Result<()> {
     legacy_normalization(doc)?;
     legacy_risk_key_rejection(doc)?;
     crate::param_resolution::validate_reference_locations(doc)?;
@@ -423,6 +429,7 @@ pub(super) fn normalize_document(doc: &mut Value) -> Result<()> {
     if let Some(value) = watch.get("signal_timeframe") {
         timeframe_normalization(value, "watch_bot.signal_timeframe")?;
     }
+    if strict { crate::strategy_check::validate_schema(doc, true)?; }
     // S0-F3 4.0 (SPL-S7b): existing number fields, before the 1.2 fields.
     for (block, field, max) in [
         ("stop_loss", "percent", f64::INFINITY),

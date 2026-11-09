@@ -31,6 +31,8 @@ tower-http = { version = "0.5", features = ["cors", "trace"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value", "float_roundtrip"] }
 serde_yaml = "0.9"
+# Strict document structure, compiled from the bundled canonical schema.
+jsonschema = { version = "0.18", default-features = false, features = ["draft202012"] }
 # Already locked transitively; native C1 HTML/annual replay uses its capture API.
 regex-automata = "=0.4.14"
 dotenvy = "0.15"

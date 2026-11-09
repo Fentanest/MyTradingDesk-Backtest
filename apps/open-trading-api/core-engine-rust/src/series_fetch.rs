@@ -3059,7 +3059,7 @@ mod u11_cache_tests {
             .unwrap();
         assert_eq!(
             retained_proof.acquired_at,
-            first.authority.unwrap().acquired_at.into()
+            std::time::SystemTime::from(first.authority.unwrap().acquired_at)
         );
         let cached_tail = fetch_today_minute_cached("999996", "krx", at_tail, true, |_, _| async {
             panic!("tail should be fresh for 20 seconds")
@@ -3103,7 +3103,7 @@ mod u11_cache_tests {
             .unwrap();
         assert_eq!(
             retained_proof.acquired_at,
-            first.authority.unwrap().acquired_at.into()
+            std::time::SystemTime::from(first.authority.unwrap().acquired_at)
         );
         test_clock.advance(std::time::Duration::from_secs(259));
         let just_before_retry = clock() + chrono::Duration::seconds(299);

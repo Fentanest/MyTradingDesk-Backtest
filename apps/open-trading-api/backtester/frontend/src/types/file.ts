@@ -86,3 +86,30 @@ export interface KisStrategyFile {
     trailing_stop?: { enabled: boolean; percent: number };
   };
 }
+
+export interface StrategyCheckError {
+  code: string;
+  path: string;
+  message: string;
+}
+export interface StrategyCheckContext {
+  params?: Record<string, unknown>;
+  interval?: string;
+  market?: string;
+  symbols?: string[];
+  session?: string;
+  venue?: string;
+  start_date?: string;
+  end_date?: string;
+  [key: string]: unknown;
+}
+export interface StrategyCheckResult {
+  source_hash: string;
+  context_hash: string;
+  document: { valid: boolean; first_error?: StrategyCheckError } | null;
+  execution: {
+    target: "rust" | "lean";
+    status: "supported" | "unsupported" | "needs_context" | "unavailable";
+    first_error?: StrategyCheckError;
+  } | null;
+}

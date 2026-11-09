@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KIS strategy YAML canonical contract 1.2",
+  "description": "전략 문서 계약 1.2 정본의 JSON 의미 tree(YAML 1.1 문법으로 읽은 결과). legacy_normalization(1.0·1.1·누락 → 1.2)과 legacy_risk_key_rejection 뒤 적용한다. 문법 수용은 실행 지원이 아니다. 경로별 목표와 미확정 오류는 semantics.md 참조.",
+  "type": "object",
+  "required": ["version", "metadata", "strategy"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {"const": "1.2"},
+    "metadata": {"$ref": "#/$defs/metadata"},
+    "strategy": {"$ref": "#/$defs/strategy"},
+    "risk": {"$ref": "#/$defs/risk"},
+    "watch_bot": {"$ref": "#/$defs/watch_bot"},
+    "ui": {"type": "object", "additionalProperties": true, "description": "비실행 원문 객체 보존; canvas.x/y/zoom/positions 포함. $param 비치환."}
+  },
+  "x-contract-version": "1.2",
+  "x-normalization": {
+    "legacy_builder_decoration_normalization": {
+      "remove_keys_by_kind": {
+        "trigger": "strategy",
+        "indicator": "display_name",
+        "condition": "stage left_indicator_output right_indicator_output",
+        "state": "scope",
+        "action": "stage",
+        "risk": "stop_loss take_profit trailing_stop time_stop entry_window adaptive_exit regime_guard"
+      },
+      "locations": [
+        "strategy.graph.nodes[].data",
+        "builder_state.algorithm.graph.nodes[].data"
+      ],
+      "order": "before per-kind key validation; all document versions",
+      "output_selector_policy": "left/right_indicator_output were not consumed by the pre-split graph runtime; remove, never rename to left/right_output",
+      "unknown_keys": "UNKNOWN_EXECUTION_KEY; only listed kind/key pairs removed"
+    },
+    "legacy_candlestick_decoration_normalization": {"name": "legacy 캔들 장식 key 제거", "locations": ["strategy.graph.nodes[].data", "builder_state.algorithm.graph.nodes[].data"], "kind": "condition", "remove_keys": ["is_candlestick", "candlestick_alias", "candlestick_signal"], "order": "before node_data kind-key validation", "meaning": "Remove only these non-consumed decorations from the previous builder; preserve all execution data and reject other unknown or wrong-kind keys."},
+    "legacy_normalization": {"source_versions": ["1.0", "1.1", "absent"], "target_version": "1.2", "unknown_version_error": "SCHEMA_VERSION_UNSUPPORTED", "rule_1_1": "1.1 문서는 version 만 1.2 로 읽고 나머지는 1.2 규칙으로 검사한다. 옛 risk 키는 legacy_risk_key_rejection; 자동 변환 없음. 저장은 1.2"},
+    "legacy_risk_key_rejection": {"paths": ["risk.adaptive_exit", "risk.regime_guard.inhibit_exit_when_bull", "risk.regime_guard.overheat_rsi"], "error": "RISK_LEGACY_KEY_REMOVED", "first_error": "paths 순서의 첫 존재 경로", "enabled_false": "enabled 값과 무관하게 키가 있으면 오류", "auto_conversion": "금지(trailing_stop·profit_protect·regime_guard 1.2 필드로 옮기지 않음)", "order": "legacy_normalization 뒤, 구조·타입·교차 검사 전", "scope": "최상위 risk 만. graph risk 노드 data 의 장식 키 제거(legacy_builder_decoration_normalization)와 별개"},
+    "indicator_output_normalization": {"locations": "strategy.{entry,trading,exit}.conditions[]", "source_key": "indicator_output", "target_key": "output", "single_key": "preserve as output", "equal_keys": "collapse to output after exact value equality", "different_keys_error": "OUTPUT_ALIAS_CONFLICT", "order": "before output defaults", "unknown_outputs": "OUTPUT_UNSUPPORTED; no invented output kinds"},
+    "timeframe_normalization": {"canonical_pattern": "^(?:context|[1-9][0-9]*m|1d|1w|1mo|1y)$", "context": "execution base timeframe", "minute_suffix": "m", "month": "1mo", "case_policy": "canonical names are case-sensitive; 1M is not accepted and must not be lowercased to 1m"},
+    "operator_normalization": {
+      "greater_than": "greater_than", ">": "greater_than", "gt": "greater_than",
+      "less_than": "less_than", "<": "less_than", "lt": "less_than",
+      "greater_equal": "greater_equal", ">=": "greater_equal", "gte": "greater_equal",
+      "less_equal": "less_equal", "<=": "less_equal", "lte": "less_equal",
+      "equal": "equal", "equals": "equal", "==": "equal",
+      "not_equal": "not_equal", "!=": "not_equal",
+      "cross_above": "cross_above", "crosses_above": "cross_above", "crossover": "cross_above", "indicator_cross_above": "cross_above",
+      "cross_below": "cross_below", "crosses_below": "cross_below", "crossunder": "cross_below", "indicator_cross_below": "cross_below",
+      "breaks": "breaks"
+    },
+    "indicator_id_normalization": {"max": "maximum", "max.": "maximum", "highest": "maximum", "min": "minimum", "min.": "minimum", "lowest": "minimum"},
+    "alias_normalization": "normalized_id_ordinal; declaration order; missing aliases only; rewrite unique legacy id references; ambiguity is REFERENCE_AMBIGUOUS",
+    "default_normalization": "Only declared defaults; strategy.version never replaced; exit logic defaults to OR; indicator output default value; empty groups false",
+    "param_resolution": {"pattern": "^\\$(?:params\\.)?([A-Za-z_][A-Za-z0-9_]*)$", "precedence": ["request_override", "definition.default"], "allowed_locations": ["strategy.indicators[].id", "strategy.indicators[].params (recursive)", "strategy.{entry,trading,exit}.conditions[].{indicator,compare_to,value,series_target,series_timeframe,candle_reference,candle_offset_bars}", "strategy.state.variables[].initial_value (recursive)", "strategy.graph.nodes[].data.{indicator_id,params,left_value,right_value,series_target,series_timeframe,candle_reference,candle_offset_bars,size_value,write_expression}"], "missing_error": "PARAM_UNDEFINED", "type_error": "PARAM_TYPE_MISMATCH", "select_definition": "type select/options value/default/override preserve typed param semantics; label is non-execution display", "select_override_policy": "기존 빌더→Rust 동작 유지: 목록 밖 override 허용; typed param 및 실제 소비자 검증 유지"}
+  },
+  "x-unresolved": {
+    "between": {"status": "미확정 — 해당 단위에서 확정 전 명시 오류", "owner": "U2", "reason_code": "OPERATOR_BETWEEN_UNRESOLVED", "detail": "두 경계 표현과 포함 여부 미확정; operator enum에 포함하지 않는다."},
+    "lean_extended_risk": {"status": "동일 결과를 증명한 규칙만 지원, 그 전 명시 거부", "owner": "U8", "reason_code": "LEAN_RISK_POLICY_UNSUPPORTED"},
+    "pattern_rule_version": {"status": "U10에서 고정 LEAN 버전·규칙·예열 증거 확정; 66종 지원 목표 유지", "owner": "U10", "reason_code": "PATTERN_RULE_VERSION_UNPINNED"}
+  },
+  "$defs": {
+    "param_ref": {"type": "string", "pattern": "^\\$(?:params\\.)?[A-Za-z_][A-Za-z0-9_]*$"},
+    "scalar": {"type": ["string", "number", "boolean", "null"]},
+    "value": {"anyOf": [{"$ref": "#/$defs/scalar"}, {"type": "array", "items": {"$ref": "#/$defs/value"}}, {"type": "object", "additionalProperties": {"$ref": "#/$defs/value"}}]},
+    "number_or_param": {"anyOf": [{"type": "number"}, {"$ref": "#/$defs/param_ref"}]},
+    "offset": {"anyOf": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/param_ref"}]},
+    "timeframe": {"anyOf": [{"type": "string", "pattern": "^(?:context|[1-9][0-9]*m|1d|1w|1mo|1y)$"}, {"$ref": "#/$defs/param_ref"}], "description": "context/1m/Nm/1d/1w/1mo/1y. context와 scope 미지정은 실행 base 주기. 분 m과 월 mo는 대소문자 변환으로 합치지 않는다. 1M은 허용하지 않는다. 과거 봉 원천·가시성은 U9 검사."},
+    "hhmm": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
+    "reference": {"anyOf": [{"enum": ["last_closed", "closed_offset", "forming"]}, {"$ref": "#/$defs/param_ref"}], "default": "last_closed", "description": "forming은 WTS live만; 두 백테스트는 HISTORICAL_FORMING_UNSUPPORTED. last_closed로 조용히 변경 금지."},
+    "operator": {"type": "string", "enum": ["greater_than", "less_than", "greater_equal", "less_equal", "equal", "not_equal", "cross_above", "cross_below", "breaks"], "description": "operator_normalization 적용 후 표준값. equal=abs(lhs-rhs)<1e-9; breaks=greater_than. between은 OPERATOR_BETWEEN_UNRESOLVED."},
+    "trigger": {"enum": ["bar_close", "quote_tick", "session_open", "session_close", "order_fill", "position_closed"], "description": "quote_tick/order_fill/position_closed는 두 백테스트 HISTORICAL_EVENT_UNSUPPORTED."},
+    "metadata": {
+      "type": "object", "required": ["name"], "additionalProperties": true,
+      "properties": {
+        "name": {"type": "string"}, "description": {"type": "string", "default": ""}, "author": {"type": "string", "default": "user"},
+        "tags": {"type": "array", "items": {"type": "string"}, "default": []},
+        "created_at": {"type": ["string", "null"], "format": "date-time"}, "updated_at": {"type": ["string", "null"], "format": "date-time"}
+      }
+    },
+    "strategy": {
+      "type": "object", "required": ["id"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+        "category": {"type": "string", "default": "custom"}, "version": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "builder_mode": {"enum": ["stage_builder", "algorithm_graph"]},
+        "position_sizing": {"$ref": "#/$defs/position_sizing"},
+        "param_groups": {"anyOf": [{"type": "array", "items": {"$ref": "#/$defs/param_group"}}, {"type": "object", "additionalProperties": {"$ref": "#/$defs/param_group_label"}}]},
+        "params": {"type": "object", "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}, "additionalProperties": {"$ref": "#/$defs/param_definition"}, "default": {}},
+        "state": {"$ref": "#/$defs/state"}, "graph": {"$ref": "#/$defs/graph"},
+        "indicators": {"type": "array", "items": {"$ref": "#/$defs/indicator"}, "default": []},
+        "candlesticks": {"type": "array", "items": {"$ref": "#/$defs/candlestick"}, "default": []},
+        "entry": {"$ref": "#/$defs/group"}, "trading": {"$ref": "#/$defs/group"},
+        "exit": {"$ref": "#/$defs/group", "description": "default_normalization: logic=OR, conditions=[]; 빈 exit=false."}
+      }
+    },
+    "param_group_label": {"type": "object", "additionalProperties": false, "properties": {"title": {"type": "string"}, "description": {"type": "string"}}},
+    "param_group": {"type": "object", "required": ["id", "title"], "additionalProperties": false, "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "description": {"type": "string"}}},
+    "param_definition": {
+      "type": "object", "required": ["default"], "additionalProperties": false,
+      "properties": {
+        "default": {"$ref": "#/$defs/value"}, "type": {"enum": ["int", "float", "number", "string", "boolean", "select"]},
+        "options": {"type": "array", "items": {"type": "object", "required": ["value"], "additionalProperties": false, "properties": {"value": {"$ref": "#/$defs/value"}, "label": {"type": "string"}}}, "description": "선택 정의 보존: value/default/override는 typed param 값, label은 비실행 표시. 목록 밖 override 정책은 U4에서 기존 동작 확인 후 결정; 이번에는 새 금지 제약 없음."},
+        "min": {"type": "number"}, "max": {"type": "number"}, "step": {"type": "number", "exclusiveMinimum": 0},
+        "title": {"type": "string"}, "label": {"type": "string"}, "description": {"type": "string"}, "runtime_input": {"type": "boolean"}, "group": {"type": "string"}
+      }, "description": "legacy scalar 정의는 {default: 원값}으로 감싸고 type을 보존/확인한다. 객체 default는 허용 위치에서 재귀 치환하되 소비자 타입 검사 필수."
+    },
+    "indicator": {
+      "type": "object", "required": ["id"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "minLength": 1}, "alias": {"type": "string"}, "name": {"type": "string"}, "note": {"type": "string", "description": "비실행 메모; U1 원문 보존"},
+        "params": {"type": "object", "additionalProperties": {"$ref": "#/$defs/value"}, "default": {}, "description": "지표별 key·type·default는 manifest 노출 목록 및 U2/U4의 실제 구현으로 검증. 미지 실행 key는 UNKNOWN_EXECUTION_KEY. 모든 period에 maximum:240을 붙이지 않는다."},
+        "output": {"type": "string", "default": "value"},
+        "benchmark_target": {"enum": ["auto", "kospi", "kosdaq", "kospi200", "spx", "comp", "dji"], "description": "beta/alpha 공유 필드. ndx=SERIES_TARGET_UNSUPPORTED; auto는 실행 종목별 해석을 snapshot에 고정."}
+      }
+    },
+    "candlestick": {"type": "object", "required": ["id"], "additionalProperties": false, "properties": {"id": {"type": "string"}, "alias": {"type": "string"}}, "description": "manifest candlestick_catalog의 66종 전부 세 경로 지원 예정(U10). 실제 규칙·예열 미확정은 지원 실적이 아니다."},
+    "group": {"type": "object", "additionalProperties": false, "properties": {"logic": {"enum": ["AND", "OR"]}, "conditions": {"type": "array", "items": {"$ref": "#/$defs/condition"}, "default": []}}, "description": "default_normalization: entry/trading=AND, exit=OR; 위치에 따른 기본값."},
+    "condition": {
+      "type": "object", "additionalProperties": false,
+      "oneOf": [{"required": ["indicator", "operator"], "not": {"required": ["candlestick"]}}, {"required": ["candlestick"], "not": {"anyOf": [{"required": ["indicator"]}, {"required": ["operator"]}, {"required": ["compare_to"]}, {"required": ["value"]}, {"required": ["compare_scalar"]}, {"required": ["compare_operation"]}]}}],
+      "not": {"required": ["compare_to", "value"]},
+      "dependentRequired": {"compare_operation": ["compare_scalar"]},
+      "properties": {
+        "indicator": {"type": "string"}, "operator": {"$ref": "#/$defs/operator"},
+        "compare_to": {"type": ["string", "number", "boolean"]}, "value": {"type": ["string", "number", "boolean"]},
+        "output": {"type": "string"}, "compare_output": {"type": "string"},
+        "compare_scalar": {"type": "number"}, "compare_operation": {"enum": ["mul", "div", "add", "sub"], "default": "mul"},
+        "candlestick": {"type": "string"}, "signal": {"enum": ["bullish", "bearish", "detected"], "default": "detected"},
+        "series_target": {"type": "string", "default": "self"}, "series_timeframe": {"$ref": "#/$defs/timeframe"},
+        "candle_reference": {"$ref": "#/$defs/reference"}, "candle_offset_bars": {"$ref": "#/$defs/offset"},
+        "action": {"enum": ["scale_in", "scale_out"]},
+        "sizing_basis": {"enum": ["strategy_default", "fixed_quantity", "available_cash_pct", "entry_quantity_pct", "holding_quantity_pct"]}, "sizing_value": {"type": "number"}
+      }, "description": "RHS 2개=RHS_AMBIGUOUS(legacy도 동일), 누락=RHS_MISSING. 미지 operator 오류. indicator_output은 알려진 legacy 출력 별칭이다. indicator_output_normalization을 기본값 적용 전에 수행: 하나면 output으로, 둘 다 같으면 output으로 축약, 다르면 OUTPUT_ALIAS_CONFLICT. 무음 삭제·새 출력 종류 창작 금지. 이 schema는 정규화 후 output만 검사한다."
+    },
+    "position_sizing": {"type": "object", "additionalProperties": false, "properties": {"basis": {"enum": ["equity_pct", "cash_pct", "fixed_cash", "fixed_qty", "risk_pct"]}, "value": {"type": "number", "exclusiveMinimum": 0}, "fixed_cash": {"type": "number", "exclusiveMinimum": 0}}, "description": "fixed_cash 최우선. 비율 basis.value는 퍼센트(30=30%); fixed_qty는 정수 수량. 조건 sizing과 다른 단위."},
+    "state": {"type": "object", "additionalProperties": false, "properties": {"scope": {"enum": ["per_symbol"], "description": "1.2: per_symbol 만. strategy 는 모든 경로 STATE_SEMANTICS_UNRESOLVED(경로 포함)"}, "variables": {"type": "array", "items": {"$ref": "#/$defs/state_variable"}, "default": []}}},
+    "state_variable": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "value_type": {"enum": ["number", "string", "boolean"]}, "initial_value": {"$ref": "#/$defs/value"}, "scope": {"enum": ["per_symbol"]}}},
+    "graph": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "entry_trigger": {"$ref": "#/$defs/trigger", "default": "bar_close"},
+        "entrypoints": {"type": "array", "items": {"type": "object", "required": ["id", "trigger"], "additionalProperties": false, "properties": {"id": {"type": "string"}, "trigger": {"$ref": "#/$defs/trigger"}}}, "default": []},
+        "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}, "default": []}, "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}, "default": []}
+      }, "description": "node/edge/state/trigger는 실행; position·표시문구만 비실행. LEAN 임의 graph=LEAN_GRAPH_UNSUPPORTED; 단순 stage의 bar_close 표식만 U3 허용." 
+    },
+    "position": {"type": "object", "additionalProperties": false, "properties": {"x": {"type": "number", "default": 0}, "y": {"type": "number", "default": 0}}},
+    "node": {"type": "object", "required": ["id", "kind"], "additionalProperties": false, "properties": {"id": {"type": "string"}, "kind": {"enum": ["trigger", "indicator", "condition", "state", "action", "risk", "flow"]}, "title": {"type": "string"}, "subtitle": {"type": "string"}, "description": {"type": "string"}, "position": {"$ref": "#/$defs/position"}, "data": {"$ref": "#/$defs/node_data"}}},
+    "edge": {"type": "object", "required": ["source", "target"], "additionalProperties": false, "properties": {"id": {"type": "string"}, "source": {"type": "string"}, "target": {"type": "string"}, "label": {"type": "string"}, "branch": {"enum": ["default", "true", "false", "loop"]}}},
+    "node_data": {
+      "x-kind-keys": {
+        "trigger": "mode trigger open close",
+        "indicator": "mode alias indicator_id params output benchmark_target series_target series_timeframe candle_reference candle_offset_bars param_group",
+        "condition": "mode expression operator compare_scalar compare_operation logic condition_count series_target series_timeframe candle_reference candle_offset_bars left_type left_value left_price_field left_indicator_alias left_output left_fundamental_field left_session_field left_event_field left_series_target left_series_timeframe right_type right_value right_price_field right_indicator_alias right_output right_fundamental_field right_session_field right_event_field right_series_target right_series_timeframe",
+        "state": "state_action variable write_expression write_mode state",
+        "action": "mode action size_mode size_value sizing_basis sizing_value",
+        "risk": "rule anchor max_bars after before",
+        "flow": "flow position_states position_state bars"
+      },
+      "type": "object", "additionalProperties": false,
+      "description": "현재 graph 모델/해석기가 읽는 key union. kind에 맞지 않는 실행 key·미지원 식은 U7이 경로 포함 오류로 검사; 자유 extra 실행 허용 아님.",
+      "properties": {
+        "param_group": {"type": "string", "description": "기존 parser.validate_graph_nodes의 지표 노드 param_groups 참조 검증. 계산 params를 덮어쓰지 않음."},
+        "trigger": {"$ref": "#/$defs/trigger"}, "open": {"$ref": "#/$defs/hhmm"}, "close": {"$ref": "#/$defs/hhmm"},
+        "alias": {"type": "string"}, "indicator_id": {"type": "string"}, "output": {"type": "string"}, "benchmark_target": {"type": "string"},
+        "params": {"type": "object", "additionalProperties": {"$ref": "#/$defs/value"}},
+        "series_target": {"type": "string"}, "series_timeframe": {"$ref": "#/$defs/timeframe"}, "candle_reference": {"$ref": "#/$defs/reference"}, "candle_offset_bars": {"$ref": "#/$defs/offset"},
+        "mode": {"type": "string"}, "expression": {"type": "string"}, "operator": {"$ref": "#/$defs/operator"}, "compare_scalar": {"type": "number"}, "compare_operation": {"enum": ["mul", "div", "add", "sub"]}, "logic": {"enum": ["AND", "OR"]}, "condition_count": {"type": "integer", "minimum": 0},
+        "left_type": {"type": "string"}, "left_value": {"$ref": "#/$defs/value"}, "left_price_field": {"type": "string"}, "left_indicator_alias": {"type": "string"}, "left_output": {"type": "string"}, "left_fundamental_field": {"type": "string"}, "left_session_field": {"type": "string"}, "left_event_field": {"type": "string"}, "left_series_target": {"type": "string"}, "left_series_timeframe": {"$ref": "#/$defs/timeframe"},
+        "right_type": {"type": "string"}, "right_value": {"$ref": "#/$defs/value"}, "right_price_field": {"type": "string"}, "right_indicator_alias": {"type": "string"}, "right_output": {"type": "string"}, "right_fundamental_field": {"type": "string"}, "right_session_field": {"type": "string"}, "right_event_field": {"type": "string"}, "right_series_target": {"type": "string"}, "right_series_timeframe": {"$ref": "#/$defs/timeframe"},
+        "flow": {"type": "string"}, "action": {"type": "string"}, "size_mode": {"enum": ["full", "fraction", "holding_fraction", "quantity"]}, "size_value": {"$ref": "#/$defs/number_or_param"}, "sizing_basis": {"type": "string"}, "sizing_value": {"type": "number"},
+        "state_action": {"enum": ["read", "write"]}, "variable": {"type": "string"}, "write_expression": {"type": "string"}, "write_mode": {"enum": ["overwrite", "stamp_once"], "description": "생략 = overwrite(매 평가 쓰기). 그 밖의 값은 모든 경로 STATE_SEMANTICS_UNRESOLVED"}, "state": {"type": "string"},
+        "rule": {"type": "string"}, "anchor": {"type": "string"}, "max_bars": {"type": "number", "minimum": 1}, "bars": {"type": "number", "minimum": 1}, "after": {"$ref": "#/$defs/hhmm"}, "before": {"$ref": "#/$defs/hhmm"}, "position_states": {"type": "array", "items": {"type": "string"}}, "position_state": {"type": "string"}
+      }
+    },
+    "risk_percent": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean", "default": false}, "percent": {"type": "number", "minimum": 0, "default": 0}, "basis": {"enum": ["entry_pct", "equity_pct"], "default": "entry_pct"}}},
+    "trailing_stop": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean", "default": false}, "percent": {"type": "number", "minimum": 0, "default": 0},
+        "basis": {"enum": ["entry_pct", "equity_pct"], "default": "entry_pct", "description": "1.1 호환 보존; 실행 효과 없음"},
+        "bull_percent": {"type": "number", "minimum": 0, "description": "강세장 봉의 추적 폭(%). regime_guard.enabled=true 일 때만 허용(아니면 RISK_FIELD_INVALID)"},
+        "activation_profit_pct": {"type": "number", "minimum": 0, "description": "protect_peak >= 평단×(1+a/100) 를 처음 만족한 봉부터 작동(trail_armed, 해제 없음). 없으면 진입 뒤 첫 완성봉 처리부터"}
+      },
+      "description": "고점 추적 청산(보호 모듈). 추적선 = protect_peak×(1−w/100), w = 강세장 봉이고 bull_percent 가 있으면 bull_percent, 아니면 percent. semantics.md SPL 1.2"
+    },
+    "profit_protect": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean", "default": false},
+        "activation_profit_pct": {"type": "number", "exclusiveMinimum": 0},
+        "protect_profit_pct": {"type": "number", "minimum": 0, "description": "activation_profit_pct 보다 작아야 함(아니면 RISK_FIELD_INVALID: risk.profit_protect.protect_profit_pct)"}
+      },
+      "if": {"required": ["enabled"], "properties": {"enabled": {"const": true}}},
+      "then": {"required": ["activation_profit_pct", "protect_profit_pct"]},
+      "description": "수익 보호(체결가 보장 아님). 활성 순간 보호선 = 그 시점 평단×(1+protect/100) 고정"
+    },
+    "regime_guard": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "enabled": {"type": "boolean", "default": false},
+        "bull_floor": {"type": "number", "minimum": 0, "maximum": 100},
+        "regime_lookback": {"type": "integer", "minimum": 1},
+        "rsi_period": {"type": "integer", "minimum": 1},
+        "trend_period": {"type": "integer", "minimum": 1},
+        "bull_sell_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "강세장 봉의 일반 매도 수량 = min(원래 일반 매도 수량, max(1, floor(f×남은))) — 원래 수량은 남은 이하(exit·take_profit 은 남은 전량, scale_out·그래프 SELL 은 자기 수량)"}
+      },
+      "if": {"required": ["enabled"], "properties": {"enabled": {"const": true}}},
+      "then": {"required": ["bull_floor", "regime_lookback", "rsi_period", "trend_period"]},
+      "description": "1.2 재정의. 강세장 = 준비 && 최근 regime_lookback 봉 RSI(rsi_period) 최저 >= bull_floor && 종가 >= EMA(trend_period). 미준비 = 강세장 아님. 기본값 없음(adaptive_guard 지표 fallback 을 기본값으로 쓰지 않음). 옛 inhibit_exit_when_bull·overheat_rsi 는 RISK_LEGACY_KEY_REMOVED"
+    },
+    "risk": {
+      "type": "object", "additionalProperties": false,
+      "x-removed-keys": {"risk.adaptive_exit": "RISK_LEGACY_KEY_REMOVED", "risk.regime_guard.inhibit_exit_when_bull": "RISK_LEGACY_KEY_REMOVED", "risk.regime_guard.overheat_rsi": "RISK_LEGACY_KEY_REMOVED"},
+      "properties": {
+        "stop_loss": {"$ref": "#/$defs/risk_percent"}, "take_profit": {"$ref": "#/$defs/risk_percent"}, "trailing_stop": {"$ref": "#/$defs/trailing_stop"}, "break_even": {"$ref": "#/$defs/risk_percent", "description": "기존 의미 유지(변환 없음, 보호 모듈 아님)"},
+        "profit_protect": {"$ref": "#/$defs/profit_protect"},
+        "regime_guard": {"$ref": "#/$defs/regime_guard"},
+        "max_daily_buys_per_symbol": {"type": "integer", "minimum": 1, "description": "전략 몫(작업·종목)별, 제출 거래일별 체결 1주 이상 매수 주문 수 한도(예약 포함 판정). 생략 = 제한 없음"},
+        "max_position_size": {"type": "number", "minimum": 0, "maximum": 1},
+        "time_stop": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean", "default": false}, "force_exit_at_hhmm": {"$ref": "#/$defs/hhmm"}}},
+        "entry_window": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean", "default": false}, "allow_entry_after_hhmm": {"$ref": "#/$defs/hhmm"}, "allow_entry_before_hhmm": {"$ref": "#/$defs/hhmm"}, "allow_overnight": {"type": "boolean"}}}
+      },
+      "if": {"required": ["trailing_stop"], "properties": {"trailing_stop": {"required": ["bull_percent"]}}},
+      "then": {"required": ["regime_guard"], "properties": {"regime_guard": {"required": ["enabled"], "properties": {"enabled": {"const": true}}}}}
+    },
+    "watch_bot": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "signal_timeframe": {"$ref": "#/$defs/timeframe"}, "note": {"type": "string"},
+        "time_window": {"type": "object", "additionalProperties": false, "properties": {"allow_entry_after_hhmm": {"$ref": "#/$defs/hhmm"}, "allow_entry_before_hhmm": {"$ref": "#/$defs/hhmm"}, "force_exit_at_hhmm": {"$ref": "#/$defs/hhmm"}, "allow_overnight": {"type": "boolean"}}},
+        "execution_costs": {"type": "object", "additionalProperties": false, "properties": {"commission_rate_pct": {"type": "number", "minimum": 0}, "tax_rate_pct": {"type": "number", "minimum": 0}, "slippage_rate_pct": {"type": "number", "minimum": 0}}}
+      }, "description": "실행 job 기본값 후보; 명시 요청 policy가 우선. note는 비실행. core AST 직접 실행과 gateway defaults 투영은 별도 소비자. U1 보존/U8 정책."
+    }
+  }
+}

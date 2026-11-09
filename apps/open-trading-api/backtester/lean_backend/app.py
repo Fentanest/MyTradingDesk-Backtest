@@ -67,6 +67,11 @@ def create_app(service: LeanBacktestService | None = None) -> FastAPI:
     install_error_handlers(app)
     app.state.service = runtime
 
+    @app.post("/api/strategy/check")
+    async def strategy_check(body: dict):
+        from .strategy_check import check_strategy
+        return check_strategy(body)
+
     @app.exception_handler(LeanBacktestError)
     async def lean_backtest_error_handler(_, exc: LeanBacktestError) -> JSONResponse:
         code, message = user_error(str(exc), exc.path)

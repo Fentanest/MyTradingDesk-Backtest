@@ -101,6 +101,7 @@ mod master;
 mod nasdaq_master;
 mod observability;
 mod parser;
+mod strategy_check;
 mod param_resolution;
 mod persistence_coverage;
 mod provider_finality;
@@ -476,6 +477,7 @@ async fn engine_main() -> i32 {
         .route("/metrics", get(metrics))
         .route("/api/strategy/parse", post(parse_strategy))
         .route("/api/strategy/validate", post(validate_strategy))
+        .route("/api/strategy/check", post(strategy_check::handler))
         .route("/api/strategy/build", post(build_strategy))
         .route("/api/strategy/preview", post(preview_strategy))
         .route("/api/backtest/run", post(backtest_run))
