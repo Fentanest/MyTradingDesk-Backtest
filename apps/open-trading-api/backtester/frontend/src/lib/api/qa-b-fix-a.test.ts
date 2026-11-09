@@ -111,7 +111,7 @@ test("B03 a failed YAML replacement clears the previous strategy and blocks exec
   let runStarts = 0;
   let valid = true;
   const noop = () => {};
-  const state = () => ({ selectedId, importedYaml, selectedStocks: ["005930"], broker: "kis_bankis", startDate: "2026-10-01", endDate: "2026-10-02" });
+  const state = () => ({ selectedId, importedYaml, activeYaml: importedYaml, selectedStocks: ["005930"], broker: "kis_bankis", startDate: "2026-10-01", endDate: "2026-10-02" });
   const bindings = {
     setImportedYaml: (value: string | null) => { importedYaml = value; },
     setSelectedId: (value: string | null) => { selectedId = value; },
