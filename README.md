@@ -18,10 +18,10 @@
 
 ## 시작과 키 관리
 
-1. Docker Engine과 Compose를 준비합니다. 개발 검사는 저장소의 Python 시험 환경·Go·Rust·Node 도구를 사용합니다.
-2. `.env.example`에서 로컬 설정을 준비하고 `bash scripts/init-dev-env.sh`로 선언된 데이터 디렉터리와 내부 인증 시크릿을 초기화합니다. 기존 값은 보존합니다.
+1. Docker Engine과 Compose를 준비합니다. 소스 검사(선택)는 저장소의 Python 시험 환경·Go·Rust·Node 도구를 사용합니다.
+2. `.env.example`을 `.env`로 복사해 설정을 준비하고 `bash scripts/init-dev-env.sh`로 선언된 데이터 디렉터리와 내부 인증 시크릿을 초기화합니다. 기존 값은 보존합니다.
 3. 조회 전용 수집 키를 설정합니다. 한투 `KIS_PROD_APP_1`·`KIS_PROD_SEC_1`, LS `LS_PROD_APP_1`·`LS_PROD_SEC_1`이 기본이며 선택 번호 `_2`·`_3`도 짝으로 설정합니다. 같은 앱키를 중복 사용하지 않습니다. 계좌·주문 키는 넣지 않습니다.
-4. 배포가 승인된 후보에서 [배포 런북](docs/deployment-runbook.md)의 검사·빌드·drain·재결속 순서를 따릅니다. 실제 배포 진입점은 `bash scripts/deploy-compose.sh`입니다.
+4. 준비가 끝나면 [배포 런북](docs/deployment-runbook.md)의 검사·빌드·drain·재결속 순서를 따릅니다. 실제 배포 진입점은 `bash scripts/deploy-compose.sh`입니다.
 
 배포는 키를 `data/secrets/api-gateway/kis-prod-{app,sec}-N`과 `data/secrets/ls-coordinator/credentials/ls-prod-{app,sec}-N`에 값 출력 없이 옮깁니다. 빈 설정은 기존 파일을 보존하고, 변경된 파일 지문으로 해당 서비스를 재생성합니다. `docker compose up` 직접 실행은 이 materializer를 거치지 않습니다. 비밀 파일을 로그·Git에 넣지 않습니다.
 
