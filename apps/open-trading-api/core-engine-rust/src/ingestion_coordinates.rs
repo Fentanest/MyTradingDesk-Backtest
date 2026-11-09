@@ -5,7 +5,7 @@
 //! pages never reopen checkpoint, M2, CSV, proof, WAL, or calendar files.
 
 use crate::{
-    series_ledger_store::{ProjectionCheck, Startup, StoreSelection},
+    series_ledger_store::{Startup, StoreSelection},
     state::EngineState,
 };
 use axum::{
@@ -683,34 +683,6 @@ fn charge_evidence_file_with_cap(path: &Path, evidence_bytes: &mut u64, cap: u64
     true
 }
 
-fn charge_verifier_proofs<'a>(
-    root: &str,
-    proof_ids: impl IntoIterator<Item = &'a str>,
-    evidence_bytes: &mut u64,
-) -> std::result::Result<(), &'static str> {
-    for proof_id in proof_ids
-        .into_iter()
-        .filter(|id| !id.is_empty())
-        .collect::<BTreeSet<_>>()
-    {
-        let proof_path = crate::candle_provenance::path(root, proof_id);
-        if !charge_evidence_file(&proof_path, evidence_bytes) {
-            return Err("evidence_too_large");
-        }
-        let proof_bytes = read_bounded(&proof_path, EVIDENCE_FILE_CAP as usize, "proof_absent")
-            .map_err(|_| "proof_unavailable")?;
-        let proof = serde_json::from_slice::<crate::candle_provenance::Proof>(&proof_bytes)
-            .map_err(|_| "evidence_conflict")?;
-        for provider in proof.provider_proofs {
-            let raw = Path::new(root).join(provider.raw_response_ref);
-            if !charge_evidence_file(&raw, evidence_bytes) {
-                return Err("evidence_too_large");
-            }
-        }
-    }
-    Ok(())
-}
-
 fn reference_evidence() -> (Value, Value) {
     (
         base_ledger("unavailable"),
@@ -719,15 +691,6 @@ fn reference_evidence() -> (Value, Value) {
             "source_mix":null,"row_proof_ids":[],"calendar_proof_ids":[],"tx_ids":[],
             "tx_scope":null,"coordinate_snapshot_id":null,"observed_at":null}),
     )
-}
-
-fn has_unproved_no_trade(entries: &[crate::data_integrity_ledger::SeriesDateEntry]) -> bool {
-    entries.iter().any(|entry| {
-        matches!(
-            entry.state,
-            crate::data_integrity_ledger::SeriesDateState::NoTrade
-        )
-    })
 }
 
 fn evidence(
@@ -813,7 +776,7 @@ fn evidence(
         .cloned()
         .collect::<Vec<_>>();
     let receipt = coordinate.envelope.projection_receipt.as_ref();
-    let mut ledger = json!({
+    let ledger = json!({
         "state": matching_dates.first().and_then(|first| {
             let value=serde_json::to_value(first.state).ok()?;
             matching_dates.iter().all(|entry| entry.state==first.state).then_some(value)
@@ -833,31 +796,11 @@ fn evidence(
             crate::series_ledger_store::reader::ReceiptBinding::MissingOrStale=>"missing_or_stale"
         }
     });
-    let coordinate_name = match crate::candle_wal::coordinate(root, &canonical) {
-        Ok(value) => value,
-        Err(_) => {
-            return (
-                ledger,
-                unavailable_evidence("storage_unavailable", "unavailable"),
-            )
-        }
-    };
-    if !charge_evidence_file(&canonical, evidence_bytes)
-        || !charge_evidence_file(
-            &Path::new(root)
-                .join("candle-ingestion/wal")
-                .join(format!("{}.wal", sha(coordinate_name.as_bytes()))),
-            evidence_bytes,
-        )
-    {
-        return (
-            ledger,
-            unavailable_evidence("evidence_too_large", "unavailable"),
-        );
+    if !charge_evidence_file(&canonical, evidence_bytes) {
+        return (ledger, unavailable_evidence("evidence_too_large", "unavailable"));
     }
-    // Discover and charge every proof/raw input before the projection verifier
-    // reads it. The verifier deliberately re-reads under the same coordinate
-    // lock; this preflight is only the L-specific cumulative 64 MiB admission.
+    // Coverage describes the received canonical rows. Proof/raw/WAL receipts
+    // remain diagnostics and are not read as prerequisites for this view.
     let (bytes, _ticket) = match view.read_authority(&canonical, 1) {
         Ok(value) => value,
         Err(_) => {
@@ -889,58 +832,6 @@ fn evidence(
                 .is_some_and(|value| value == member.bucket_id)
         })
         .collect::<Vec<_>>();
-    // `new_projection` verifies the entire canonical file, not only the bucket
-    // returned by L. Charge every proof/raw reachable from that exact verifier
-    // input so a small selected bucket cannot smuggle older evidence around the
-    // 64 MiB cumulative admission boundary.
-    if let Err(reason) = charge_verifier_proofs(
-        root,
-        all_rows.iter().map(|row| row.proof_id.as_str()),
-        evidence_bytes,
-    ) {
-        let validation = if reason == "evidence_conflict" {
-            "failed"
-        } else {
-            "unavailable"
-        };
-        return (ledger, unavailable_evidence(reason, validation));
-    }
-    let projection = match crate::candle_wal::new_projection(root, &member.store_ref, view) {
-        Ok(value) => value,
-        Err(_) => {
-            return (
-                ledger,
-                unavailable_evidence("storage_unavailable", "unavailable"),
-            )
-        }
-    };
-    if projection != ProjectionCheck::Satisfied {
-        let (state, reason, validation) = match projection {
-            ProjectionCheck::EvidenceConflict => ("conflict", "evidence_conflict", "failed"),
-            ProjectionCheck::MissingOrStaleReceipt => {
-                ("unavailable", "missing_or_stale_receipt", "unavailable")
-            }
-            ProjectionCheck::StorageUnavailable => {
-                ("unavailable", "storage_unavailable", "unavailable")
-            }
-            ProjectionCheck::Satisfied => unreachable!(),
-        };
-        let mut result = unavailable_evidence(reason, validation);
-        result["coverage_state"] = json!(state);
-        return (ledger, result);
-    }
-    if matching_dates.is_empty() {
-        return (
-            ledger,
-            unavailable_evidence("bucket_not_in_ledger_window", "unavailable"),
-        );
-    }
-    if has_unproved_no_trade(&matching_dates) {
-        return (
-            ledger,
-            unavailable_evidence("no_trade_scope_unproven", "unavailable"),
-        );
-    }
     if rows.is_empty() {
         return (
             ledger,
@@ -962,7 +853,6 @@ fn evidence(
     let mut legacy = 0u64;
     let mut unknown = 0u64;
     let mut proof_ids = BTreeSet::new();
-    let mut row_hashes = BTreeMap::<String, Vec<String>>::new();
     for row in &rows {
         match row.source.as_str() {
             "ls" => ls += 1,
@@ -973,47 +863,10 @@ fn evidence(
         if !row.proof_id.is_empty() {
             proof_ids.insert(row.proof_id.clone());
         }
-        if let Some(date) = chrono::DateTime::from_timestamp(row.candle.ts, 0) {
-            row_hashes
-                .entry(
-                    crate::candle_expectations::logical_date(
-                        &member.market,
-                        &member.venue,
-                        &member.timeframe,
-                        date.date_naive(),
-                    )
-                    .format("%Y%m%d")
-                    .to_string(),
-                )
-                .or_default()
-                .push(row.row_hash.clone());
-        }
     }
-    let mut calendar_ids = BTreeSet::new();
-    let mut chain_ok = true;
-    for entry in &matching_dates {
-        let mut hashes = row_hashes
-            .get(&entry.trading_date.replace('-', ""))
-            .cloned()
-            .unwrap_or_default();
-        hashes.sort();
-        let observed_hash = sha(hashes.join("|").as_bytes());
-        chain_ok &= matches!(
-                entry.state,
-                crate::data_integrity_ledger::SeriesDateState::Complete
-            )
-            && entry.observed_rows == hashes.len()
-            && entry.observed_rows_hash == observed_hash;
-        if !entry.calendar_proof_id.is_empty() {
-            calendar_ids.insert(entry.calendar_proof_id.clone());
-        }
-    }
-    if !chain_ok {
-        return (
-            ledger,
-            unavailable_evidence("observation_mismatch", "unavailable"),
-        );
-    }
+    let calendar_ids: BTreeSet<_> = matching_dates.iter()
+        .filter(|entry| !entry.calendar_proof_id.is_empty())
+        .map(|entry| entry.calendar_proof_id.clone()).collect();
     let coverage = if ls > 0 && kis == 0 {
         "complete_ls"
     } else if kis > 0 && ls == 0 {
@@ -1035,7 +888,6 @@ fn evidence(
             &tx_ids,
         ))
     );
-    ledger["reason"] = Value::Null;
     (
         ledger,
         json!({"coverage_state":coverage,"coverage_complete":true,"reason":null,
@@ -2237,99 +2089,7 @@ mod tests {
         assert_eq!(evidence["coverage_complete"], false);
     }
 
-    #[test]
-    fn n7s9_lrh_verifier_budget_charges_other_bucket_raw_inputs() {
-        let root = std::env::temp_dir().join(format!(
-            "n7s9-lrh-full-verifier-budget-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("raw")).unwrap();
-        let current_raw = root.join("raw/current.json");
-        std::fs::write(&current_raw, b"{}").unwrap();
-        let older_raw = root.join("raw/older.json");
-        let older = std::fs::File::create(&older_raw).unwrap();
-        older.set_len(EVIDENCE_FILE_CAP + 1).unwrap();
-        let write_proof = |id: &str, raw_ref: &str| {
-            let proof = crate::candle_provenance::Proof {
-                krx_finality: None,
-                schema_version: 1,
-                coordinate: "fixture".into(),
-                source: "ls".into(),
-                price_basis: "adjusted".into(),
-                provider_proofs: vec![crate::candle_ingestion::ProviderProof {
-                    raw_response_ref: raw_ref.into(),
-                    ..Default::default()
-                }],
-                row_content_hashes: vec![],
-            };
-            let path = crate::candle_provenance::path(root.to_str().unwrap(), id);
-            crate::backfill_util::create_parent(&path).unwrap();
-            std::fs::write(path, serde_json::to_vec(&proof).unwrap()).unwrap();
-        };
-        write_proof("selected-bucket", "raw/current.json");
-        write_proof("other-date-bucket", "raw/older.json");
-
-        let mut selected_only = 0;
-        charge_verifier_proofs(
-            root.to_str().unwrap(),
-            ["selected-bucket"],
-            &mut selected_only,
-        )
-        .unwrap();
-        let mut entire_csv = 0;
-        assert_eq!(
-            charge_verifier_proofs(
-                root.to_str().unwrap(),
-                ["selected-bucket", "other-date-bucket"],
-                &mut entire_csv,
-            ),
-            Err("evidence_too_large")
-        );
-        let _ = std::fs::remove_dir_all(root);
-    }
-
     include!("ingestion_coordinates_wf2_tests.rs");
-
-    #[test]
-    fn n7s9_2g_l_actual_lookup_charges_other_bucket_cumulative_inputs() {
-        let root = std::env::temp_dir().join(format!(
-            "n7s9-2g-cumulative-verifier-budget-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap()
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        let large = (EVIDENCE_FILE_CAP - 4096) as usize;
-        let fixtures = [
-            ("2026-09-18", 2),
-            ("2026-09-09", large),
-            ("2026-09-10", large),
-            ("2026-09-11", large),
-            ("2026-09-12", large),
-            ("2026-09-13", large),
-            ("2026-09-14", large),
-            ("2026-09-15", large),
-            ("2026-09-16", large),
-            ("2026-09-17", large),
-        ];
-        let (owner, _calendar) = n7s9_2g_seed_rows(&root, &fixtures);
-        let view = owner.try_read_view().unwrap();
-        assert_eq!(view.selection(), StoreSelection::New);
-        let member = n7s9_2g_member("2026-09-18");
-        let mut evidence_bytes = 0;
-        let (_, result) = evidence(
-            root.to_str().unwrap(),
-            &member,
-            Some(&view),
-            &mut evidence_bytes,
-        );
-        assert_eq!(result["coverage_state"], "unavailable");
-        assert_eq!(result["reason"], "evidence_too_large");
-        assert!(evidence_bytes <= EVIDENCE_TOTAL_CAP);
-        drop(view);
-        drop(owner);
-        let _ = std::fs::remove_dir_all(root);
-    }
 
     #[test]
     fn missing_storage_is_unavailable_independent_of_calendar_boundary() {
@@ -2365,7 +2125,7 @@ mod tests {
     }
 
     #[test]
-    fn n7s9_2g_l_actual_store_view_reports_bucket_not_in_ledger_window() {
+    fn degate_ledger_window_is_diagnostic_and_actual_missing_bucket_stays_incomplete() {
         let root = std::env::temp_dir().join(format!(
             "n7s9-2g-outside-view-{}-{}",
             std::process::id(),
@@ -2386,9 +2146,9 @@ mod tests {
         );
         assert_eq!(ledger["storage"], "physical_v2");
         assert_eq!(ledger["reason"], "bucket_not_in_ledger_window");
-        assert_eq!(evidence["coverage_state"], "unavailable");
-        assert_eq!(evidence["reason"], "bucket_not_in_ledger_window");
-        assert_ne!(evidence["coverage_state"], "incomplete");
+        assert_eq!(evidence["coverage_state"], "incomplete");
+        assert_eq!(evidence["reason"], "canonical_bucket_missing");
+        assert_eq!(evidence["coverage_complete"], false);
         drop(view);
         drop(owner);
         let _ = std::fs::remove_dir_all(root);
@@ -2404,6 +2164,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (owner, _calendar) = n7s9_2g_seed_rows(&root, &[("2026-09-18", 2)]);
         std::fs::remove_file(root.join("shared/market-calendar/market-ledger.json")).unwrap();
+        for directory in ["candle-ingestion/row-proofs", "candle-ingestion/provider-raw"] {
+            let path = root.join(directory);
+            if path.exists() { std::fs::remove_dir_all(path).unwrap(); }
+        }
         let member = n7s9_2g_member("2026-09-18");
         let view = owner.try_read_view().unwrap();
         let mut bytes = 0;
@@ -2428,9 +2192,10 @@ mod tests {
             Some(&view),
             &mut bytes,
         );
-        assert_eq!(exact["coverage_state"], "unavailable");
-        assert_eq!(exact["reason"], "no_trade_scope_unproven");
-        assert_ne!(exact["coverage_state"], "incomplete");
+        assert_eq!(exact["coverage_state"], "complete_ls");
+        assert_eq!(exact["coverage_complete"], true);
+        assert_eq!(exact["source_mix"]["total"], 1);
+        assert_eq!(exact["reason"], Value::Null);
         drop(view);
         drop(owner);
         let _ = std::fs::remove_dir_all(root);

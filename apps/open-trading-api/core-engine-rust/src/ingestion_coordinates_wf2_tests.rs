@@ -1,7 +1,7 @@
 // WF-2 synthetic receipt/coverage regression; included only by cfg(test).
 
 #[test]
-fn wf2_unapplied_receipt_never_certifies_ingestion_coverage() {
+fn degate_receipt_recovery_remains_separate_from_received_row_coverage() {
     let root = std::env::temp_dir().join(format!(
         "wf2-coverage-{}-{}",
         std::process::id(),
@@ -28,8 +28,8 @@ fn wf2_unapplied_receipt_never_certifies_ingestion_coverage() {
     let terminal: Value = serde_json::from_slice(&bytes[last + 40..]).unwrap();
     assert_eq!(terminal["kind"], "APPLIED");
     std::fs::write(&wal, &bytes[..last]).unwrap();
-    // Receipt is still valid. Even before startup observes it, APPLIED is required.
-    assert_eq!(lookup()["coverage_complete"], false);
+    // Pending recovery is retained; it does not erase already received CSV rows.
+    assert_eq!(lookup()["coverage_complete"], true);
     let settled = root.join("candle-ingestion/wal").join(format!(
         "{}.settled.json",
         terminal["tx_id"].as_str().unwrap()
@@ -38,8 +38,8 @@ fn wf2_unapplied_receipt_never_certifies_ingestion_coverage() {
     std::fs::create_dir(&settled).unwrap();
     crate::candle_wal::recover_all(root_str).unwrap();
     assert_eq!(owner.recovery_status()["pending_count"], 1);
-    assert_eq!(lookup()["coverage_complete"], false);
-    assert_eq!(lookup()["reason"], "missing_or_stale_receipt");
+    assert_eq!(lookup()["coverage_complete"], true);
+    assert_eq!(lookup()["reason"], Value::Null);
     std::fs::remove_dir(&settled).unwrap();
     crate::candle_wal::recover_all(root_str).unwrap();
     assert_eq!(owner.recovery_status()["pending_count"], 0);

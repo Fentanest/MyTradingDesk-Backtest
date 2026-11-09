@@ -2732,7 +2732,7 @@ pub struct RegistrationBody {
 }
 
 impl RegistrationBody {
-    fn validate_required_range(&self, key: &IngestionKey, root: &str, now: chrono::DateTime<Utc>) -> Result<Option<i64>> {
+    fn validate_required_range(&self, key: &IngestionKey) -> Result<Option<i64>> {
         let (start, end) = match (self.required_start_ts, self.required_end_ts) {
             (None, None) => return Ok(None), // Preserve legacy unbounded registration.
             (Some(start), Some(end)) if start > 0 && start <= end => (start, end),
@@ -2752,29 +2752,6 @@ impl RegistrationBody {
                 "registration range must use UTC-midnight period-first-day labels"
             );
         }
-        let target = chrono::DateTime::from_timestamp(end, 0).unwrap().date_naive();
-        if key.asset == "equity_us" {
-            let target_end = crate::candle_ingestion_fetch::index_next_bucket(&key.timeframe,target).pred_opt().context("period end")?;
-            let engine=crate::candle_expectations::ExpectationEngine::load(Path::new(root),0)?;
-            let outcome=engine.expected_periods("regular","regular",&key.timeframe,
-                crate::candle_expectations::DateRange { start:target,end:target_end,as_of:now })?;
-            if let crate::candle_expectations::PeriodOutcome::Available { periods, .. }=outcome {
-                if let Some(p)=periods.iter().find(|p|p.state==crate::candle_expectations::PeriodState::Closed) {return Ok(Some(p.physical_ts));}
-            }
-            anyhow::bail!("registration target is not a calendar-verified closed period");
-        }
-        let session = match key.market.as_str() {
-            "krx" => "J",
-            "nxt" => "NX",
-            "unified" => "UN",
-            _ => return Err(anyhow!("unsupported bounded registration market")),
-        };
-        let boundary = crate::candle_due::BoundaryPlan::load(root, session, &key.market, target, now);
-        anyhow::ensure!(
-            matches!(boundary.decisions.get(&key.timeframe),
-                Some(crate::candle_due::Decision::Due { period, .. }) if period.physical_ts == end),
-            "registration target is not a calendar-verified closed period"
-        );
         Ok(self.required_end_ts)
     }
 }
@@ -2818,7 +2795,7 @@ pub async fn registration_handler(
             })),
         ));
     }
-    body.validate_required_range(&key, &state.data_root, Utc::now())
+    body.validate_required_range(&key)
         .and_then(|end| state
         .candle_ingestion
         .register_required(key, "user_registration", body.required_start_ts, end))
@@ -5062,79 +5039,34 @@ mod tests {
         (root, service)
     }
 
-    #[tokio::test]
-    async fn datepin_registration_requires_closed_period_first_day_labels() {
-        let (root, _) = service("datepin-validation");
-        let root_str = root.to_str().unwrap();
-        crate::candle_due::fixtures::write_ledgers_for_venues(root_str, &["005930"], &["krx", "nxt"]);
-        let _owner = crate::series_ledger_store::test_owner(root_str);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-14T03:00:00Z").unwrap().with_timezone(&Utc);
-        for (asset, market, symbol, period, start, target, forming) in [
-            ("equity_kr", "krx", "005930", "W", "20250106", "20261005", "20261012"),
-            ("equity_kr", "krx", "005930", "M", "20250101", "20260901", "20261001"),
-            ("index_kr", "krx", "001", "Y", "20250101", "20250101", "20260101"),
+    #[test]
+    fn degate_registration_preserves_requested_period_labels_without_calendar() {
+        let (root, service) = service("degate-datepin");
+        crate::collection_targets::test_admit(&root, &["005930"], &["AAPL"]);
+        assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
+        for (asset, market, symbol, period, start, end) in [
+            ("equity_kr", "krx", "005930", "W", "20250106", "20261012"),
+            ("equity_kr", "nxt", "005930", "M", "20250101", "20261001"),
+            ("index_kr", "krx", "001", "Y", "20250101", "20260101"),
+            ("equity_us", "us", "AAPL", "W", "20250106", "20261012"),
         ] {
             let key = IngestionKey { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into() };
-            let mut body: RegistrationBody = serde_json::from_value(json!({
-                "asset": asset, "market": market, "symbol": symbol, "timeframe": period,
-                "required_start_ts": integrity_date_timestamp(start).unwrap(),
-                "required_end_ts": integrity_date_timestamp(target).unwrap(),
-            })).unwrap();
-            body.validate_required_range(&key, root_str, now).unwrap();
-            // The sampler's GET projection must agree with the registration gate.
-            for (date, expected) in [(target.to_string(), true), (forming.to_string(), false),
-                ((chrono::NaiveDate::parse_from_str(target, "%Y%m%d").unwrap()
-                    + chrono::Duration::days(1)).format("%Y%m%d").to_string(), false)] {
-                let response = crate::market_calendar_response(root_str, &crate::MarketCalendarQuery {
-                    market: "kr".into(), venue: Some(market.into()), date,
-                    timeframe: Some(period.into()),
-                }, now);
-                assert_eq!(response.status(), StatusCode::OK);
-                let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
-                let payload: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(payload["target_period_closed"], json!(expected), "{period}: {payload}");
-            }
-            if asset == "equity_kr" {
-                // Calendar rows alone do not replace NXT cutover authority.
-                for venue in ["nxt", "unified"] {
-                    let mut unready = key.clone();
-                    unready.market = venue.into();
-                    assert!(body.validate_required_range(&unready, root_str, now).is_err());
-                }
-            }
-            assert!(body.validate_required_range(&key, "/nonexistent-datepin-calendar", now).is_err());
-            body.required_end_ts = Some(integrity_date_timestamp(forming).unwrap());
-            assert!(body.validate_required_range(&key, root_str, now).is_err());
-            body.required_end_ts = Some(integrity_date_timestamp(target).unwrap() + 86_400);
-            assert!(body.validate_required_range(&key, root_str, now).is_err());
+            let mut body = RegistrationBody { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into(),
+                required_start_ts: Some(integrity_date_timestamp(start).unwrap()),
+                required_end_ts: Some(integrity_date_timestamp(end).unwrap()) };
+            let end = body.validate_required_range(&key).unwrap();
+            assert_eq!(end, body.required_end_ts);
+            let (id, _) = service.register_required(key.clone(), "user_registration", body.required_start_ts, end).unwrap();
+            let reopened = CandleIngestionService::open(root.to_str().unwrap()).unwrap();
+            let saved = reopened.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+            assert_eq!((saved.required_start_ts, saved.required_end_ts), (body.required_start_ts, end));
+            body.required_end_ts = end.map(|ts| ts + 1);
+            assert!(body.validate_required_range(&key).is_err());
             body.required_end_ts = None;
-            assert!(body.validate_required_range(&key, root_str, now).is_err());
+            assert!(body.validate_required_range(&key).is_err());
             body.required_start_ts = None;
-            body.validate_required_range(&key, "/nonexistent-datepin-calendar", now).unwrap();
+            assert_eq!(body.validate_required_range(&key).unwrap(), None);
         }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn reimport_us_registration_pins_closed_provider_period_labels() {
-        let (root, service)=service("us-datepin");let root_str=root.to_str().unwrap();
-        let _owner=crate::series_ledger_store::test_owner(&root);
-        crate::collection_targets::test_admit(&root,&[],&["AAPL"]);
-        crate::candle_due::fixtures::write_ledgers(root_str,&[]);
-        let now=chrono::DateTime::parse_from_rfc3339("2026-10-14T03:00:00Z").unwrap().with_timezone(&Utc);
-        let key=IngestionKey {asset:"equity_us".into(),market:"us".into(),symbol:"AAPL".into(),timeframe:"W".into()};
-        let mut body=RegistrationBody{asset:key.asset.clone(),market:key.market.clone(),symbol:key.symbol.clone(),timeframe:"W".into(),
-            required_start_ts:Some(integrity_date_timestamp("20250106").unwrap()),required_end_ts:Some(integrity_date_timestamp("20261005").unwrap())};
-        let end=body.validate_required_range(&key,root_str,now).unwrap();
-        assert_eq!(end,Some(integrity_date_timestamp("20261009").unwrap()),"US physical label is last trading date");
-        let (id,_)=service.register_required(key.clone(),"user_registration",body.required_start_ts,end).unwrap();
-        let reopened=CandleIngestionService::open(root_str).unwrap();
-        let request=reopened.snapshot().into_iter().find(|r|r.request_id==id).unwrap();
-        assert_eq!(request.required_end_ts,end);
-        assert_eq!(crate::candle_ingestion_fetch::equity_request_dates(&request,crate::candle_ingestion_fetch::MarketClock::NewYork),("20250106".into(),"20261009".into()));
-        body.required_end_ts=Some(integrity_date_timestamp("20261012").unwrap());
-        assert!(body.validate_required_range(&key,root_str,now).is_err(),"forming period stays blocked");
-        assert!(body.validate_required_range(&key,"/missing-us-calendar",now).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5593,6 +5525,60 @@ mod tests {
         assert_eq!(error.error_class, "label_unverified");
         assert!(!error.resumable);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn degate_index_today_without_calendar_stores_received_values_and_keeps_failure() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let fail = Arc::new(AtomicBool::new(false));
+        let failed = fail.clone();
+        let today = Utc::now().with_timezone(&Seoul).date_naive();
+        let date = today.format("%Y%m%d").to_string();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-index/:symbol",
+            axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let seen = seen.clone(); let failed = failed.clone(); let date = date.clone(); async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(q["from"], date); assert_eq!(q["to"], date);
+                    if failed.load(Ordering::SeqCst) { return (StatusCode::BAD_GATEWAY, Json(json!({"error":"provider unavailable"}))); }
+                    let raw = json!({"rt_cd":"0","output1":{"bstp_cls_code":"0001"},"output2":[{
+                        "stck_bsop_date":date,"bstp_nmix_oprc":"100","bstp_nmix_hgpr":"112",
+                        "bstp_nmix_lwpr":"99","bstp_nmix_prpr":"110","acml_vol":"7"}]}).to_string();
+                    (StatusCode::OK, Json(json!({"request":{"tr_id":"FHKUP03500100","query":{"FID_INPUT_ISCD":"0001"}},
+                        "response":serde_json::from_str::<Value>(&raw).unwrap(),"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"raw_response":raw})))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("degate-index-today");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let calendar = root.join("shared/market-calendar/market-ledger.json");
+        if calendar.exists() { std::fs::remove_file(&calendar).unwrap(); }
+        assert!(!calendar.exists());
+        let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{addr}")));
+        state.gateway_internal_url = format!("http://{addr}");
+        let ts = today.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let key = IngestionKey { asset: "index_kr".into(), market: "krx".into(), symbol: "001".into(), timeframe: "D".into() };
+        let (id, _) = state.candle_ingestion.register_required(key.clone(), "integrity_recollection", Some(ts), Some(ts)).unwrap();
+        let request = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+        let result = ingest_one(&state, &request).await.unwrap();
+        assert!(result.complete); assert!(result.terminal_error.is_none());
+        let path = store_path(&state.data_root, &key, "001").unwrap();
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.iter().map(|r| r.candle).collect::<Vec<_>>(), vec![Candle::new(ts, 100., 112., 99., 110., 7.)]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let saved = std::fs::read(&path).unwrap();
+        fail.store(true, Ordering::SeqCst);
+        let error = ingest_one(&state, &request).await.unwrap_err();
+        record_ingestion_failure(&state.candle_ingestion, &id, &error).unwrap();
+        let failed = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+        assert_eq!(failed.state, RequestState::Failed); assert!(failed.error.is_some());
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -9036,53 +9022,3 @@ mod tests {
 }
 
 // C2-F1 exercises the actual registration gate against native official inputs.
-#[cfg(test)]
-mod official_registration_tests {
-    use super::*;
-    #[test]
-    fn official_registration_survives_auxiliary_replace() {
-        // Match the existing U28C/CAL0H fixture process isolation.
-        let test = "candle_ingestion::official_registration_tests::official_registration_survives_auxiliary_replace";
-        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
-                .env("C2_OFFICIAL_FIXTURE", test)
-                .env("IMAGE_REVISION", "source-checkout")
-                .output().unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines().chain(String::from_utf8_lossy(&output.stderr).lines()) {
-                println!("[isolated {test}] {line}");
-            }
-            assert!(output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-                "isolated fixture failed or selected no test: {test}");
-            return;
-        }
-        let root=std::env::temp_dir().join(format!("p8-f1-registration-{}",std::process::id()));
-        assert!(!root.exists());std::fs::create_dir_all(root.join("nxt-archiver/calendar-raw")).unwrap();
-        let dir=crate::calendar_contract::contract_dir();let package=dir.join("fixtures/official-calendar");
-        let p:Value=serde_json::from_slice(&std::fs::read(package.join("parity.json")).unwrap()).unwrap();
-        std::fs::write(root.join("nxt-archiver/official-calendar.json"),serde_json::to_vec(&p["wire"]).unwrap()).unwrap();
-        let m:Value=serde_json::from_slice(&std::fs::read(package.join("source-manifest.json")).unwrap()).unwrap();
-        for a in m["assets"].as_array().unwrap(){std::fs::copy(package.join(a["path"].as_str().unwrap()),root.join(format!("nxt-archiver/calendar-raw/{}.json",a["sha256"].as_str().unwrap()))).unwrap();}
-        let shared=root.join("shared/market-calendar");std::fs::create_dir_all(&shared).unwrap();
-        let revision=p["wire"]["producer_revision"].clone();
-        let b=json!({"schema_version":4,"mode":"official","producer_revision":revision,"reader_revisions":{"go":revision,"rust":revision},"verified_at":"2026-10-14T00:00:00Z","candle_slot_contract_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("candle-slot-contract.json")).unwrap()),"schedule_contract_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("domestic-session-contract.json")).unwrap()),"official_schema_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("official-calendar-v1.schema.json")).unwrap())});
-        std::fs::write(shared.join("nxt-cutover.json"),serde_json::to_vec(&b).unwrap()).unwrap();
-        let now=chrono::DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z").unwrap().with_timezone(&Utc);
-        let rows=format!("{},1,1,1,1,1\n{},1,1,1,1,1\n",integrity_date_timestamp("20261009").unwrap(),integrity_date_timestamp("20261013").unwrap());
-        let seed=root.join("candle-store/index/krx/D");std::fs::create_dir_all(&seed).unwrap();
-        for symbol in ["001","101","301"] {std::fs::write(seed.join(format!("{symbol}.csv")),&rows).unwrap();}
-        crate::data_integrity_ledger::reconcile_market_calendar(root.to_str().unwrap(),now).unwrap();
-        let key=IngestionKey{asset:"index_kr".into(),market:"krx".into(),symbol:"001".into(),timeframe:"W".into()};
-        for raw in [Some(rows.clone()),Some(rows.replace(",1,1,1,1,1",",2,2,2,2,2")),None,Some(rows.clone())] {
-            for symbol in ["001","101","301"] {let path=seed.join(format!("{symbol}.csv"));if let Some(v)=&raw {std::fs::write(path,v).unwrap();}else{std::fs::remove_file(path).unwrap();}}
-            crate::data_integrity_ledger::reconcile_market_calendar(root.to_str().unwrap(),now).unwrap();
-            for (day,admit) in [("20261012",true),("20261005",false)] {
-                let ts=integrity_date_timestamp(day).unwrap();
-                let body:RegistrationBody=serde_json::from_value(json!({"asset":"index_kr","market":"krx","symbol":"001","timeframe":"W","required_start_ts":ts,"required_end_ts":ts})).unwrap();
-                assert_eq!(body.validate_required_range(&key,root.to_str().unwrap(),now).is_ok(),admit,"registration {day}");
-            }
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
