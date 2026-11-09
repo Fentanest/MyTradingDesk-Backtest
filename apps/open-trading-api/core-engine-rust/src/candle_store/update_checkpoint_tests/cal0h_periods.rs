@@ -194,7 +194,7 @@ async fn cal0h_holiday_tail_waits_for_confirmation_then_stores_next_day() {
     };
     let wait = run_period(&root, &["krx"], "W", &mut replay).await;
     assert_eq!(wait.total, 0);
-    assert!(wait.scope_blocks.contains_key("boundary:krx:W"));
+    assert!(!wait.scope_blocks.contains_key("boundary:krx:W"));
     for day in ["20260924", "20260925"] {
         set_calendar_state(&root, day, "confirmed_closed");
     }
@@ -659,8 +659,8 @@ async fn cal0h_weekday_three_missing_weeks_and_month_are_stored() {
         BTreeSet::from(["2026-08".into()])
     );
     assert!(!stored_buckets(&root, "W").contains("2026-W40"));
-    assert!(p.scope_blocks.contains_key("boundary:krx:W"));
-    assert!(p.scope_blocks.contains_key("boundary:krx:M"));
+    assert!(!p.scope_blocks.contains_key("boundary:krx:W"));
+    assert!(!p.scope_blocks.contains_key("boundary:krx:M"));
     let manifests = || {
         let mut names: Vec<_> =
             std::fs::read_dir(Path::new(&root).join("candle-store/update-campaigns"))
@@ -777,7 +777,7 @@ async fn cal0h_parallel_restart_recovers_committed_buckets_and_frozen_denominato
         before.denominator.as_ref().unwrap().coordinates_hash
     );
     assert_eq!((after.total, after.done), (2, 2));
-    assert!(!after.execution_settled);
+    assert!(after.execution_settled);
     assert!(after
         .coordinates
         .values()

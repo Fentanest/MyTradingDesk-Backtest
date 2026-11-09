@@ -983,12 +983,6 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                 return Ok(Disposition::Settled(complete));
             }
             Err(error) => {
-                let historical_calendar_gap = error
-                    .downcast_ref::<crate::candle_wal::CalendarProjectionPreflight>()
-                    .is_some_and(|preflight| {
-                        NaiveDate::parse_from_str(&leg.target_date, "%Y-%m-%d")
-                            .is_ok_and(|target| preflight.missing_date < target)
-                    });
                 let generation_busy = error
                     .downcast_ref::<crate::series_ledger_store::StoreError>()
                     .is_some_and(|cause| {
@@ -996,29 +990,6 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                     });
                 if generation_busy {
                     return isolate_generation_busy(root, st, leg, budget, item, error);
-                }
-                if historical_calendar_gap {
-                    // Only historical gaps may isolate. A target/future date
-                    // gap (or invalid target) retains the StoreError stop below.
-                    // Busy is coordinate-local and must not enter provider fallback.
-                    let reason = "calendar_projection_unavailable_before_prepare";
-                    update_metrics::updater_error("storage_pending", None);
-                    st.errors += 1;
-                    item.state.was_isolated = true;
-                    item.state.execution_state = Execution::Settled;
-                    item.state.coverage_state = Coverage::MissingRetryable;
-                    item.state.last_error_class = reason.into();
-                    item.state.last_error = format!("{error:#}");
-                    item.state.last_seen_at = Utc::now().to_rfc3339();
-                    item.busy_retry_count = 0;
-                    item.state.next_retry_at = Some((Utc::now() + Duration::days(7)).to_rfc3339());
-                    st.failed_legs.push(id.clone());
-                    st.inflight = Some(item.clone());
-                    isolate_weekend_queue(root, leg, &item.state.last_error_class)?;
-                    st.isolated.insert(id, item);
-                    st.inflight = None;
-                    persist(root, st, budget)?; // isolation precedes cursor progress
-                    return Ok(Disposition::Settled(false));
                 }
                 if error
                     .downcast_ref::<crate::series_ledger_store::StoreError>()
@@ -1577,12 +1548,9 @@ async fn run_inner<E: Executor>(
     st.coverage_complete = !legs.is_empty()
         && st.execution_settled
         && st.done == legs.len()
-        && st.unresolved_count == 0
-        && !st.boundary_plan.wait_calendar();
+        && st.unresolved_count == 0;
     if st.execution_settled {
-        st.stopped_because = if st.boundary_plan.wait_calendar() {
-            "boundary_wait_calendar"
-        } else if st.coverage_complete {
+        st.stopped_because = if st.coverage_complete {
             "finished"
         } else {
             "partial_failures"

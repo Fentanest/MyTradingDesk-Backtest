@@ -38,7 +38,8 @@ impl Fixture {
             at(6),
         );
         boundary.decisions.retain(|tf, _| tf == "D");
-        let legs = build_update_legs_due(&plan, &boundary, &[]);
+        let mut legs = build_requested_update_legs(&plan, NaiveDate::from_ymd_opt(2026, 10, 16).unwrap(), &[]);
+        legs.retain(|leg| leg.period == "D");
         assert_eq!(legs.len(), 1);
         let mut before = UsUpdateState {
             campaign_id: "p8-frozen".into(),

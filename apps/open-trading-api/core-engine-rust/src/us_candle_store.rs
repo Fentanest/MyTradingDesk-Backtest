@@ -982,7 +982,7 @@ pub fn to_store_candles(bars: &[OverseasCandle]) -> Vec<Candle> {
 /// 라이브 레그와 겹치는 버킷만 걷어내므로(M 45일) 두 달 뒤에는 그 중복이 그대로
 /// 화면에 두 개의 캔들로 나간다.
 ///
-/// 증분 경로는 확정 거래일만 담고(`update_symbol_period` + `periods_for_boundary`),
+/// 증분 경로는 확정 거래일만 담고(`update_symbol_period` + `update_periods`),
 /// 읽기 경로도 [`is_unsettled_daily_bar`] 로 LS 레그를 거른다. 백필만 규율 밖이었다.
 /// 진행 중 버킷을 잃지 않는다 — 읽기 시 라이브 레그(W 20일 / M 45일 / Y 400일)가
 /// 그 버킷을 항상 덮는다.
@@ -1189,19 +1189,9 @@ fn fmt_minute_of_day(m: i32) -> String {
     format!("{:02}:{:02}", m / 60, m % 60)
 }
 
-/// Hot candidates are filtered exclusively by the N2 calendar snapshot.
-fn periods_for_boundary(boundary: &crate::candle_due::BoundaryPlan) -> Vec<String> {
-    let mut out = vec![];
-    if boundary.due("D") {
-        out.push("D".into());
-        out.extend(minute_periods());
-    }
-    for tf in ["W", "M", "Y"] {
-        if boundary.due(tf) {
-            out.push(tf.into());
-        }
-    }
-    out
+/// Requested collection periods; the calendar is diagnostic only.
+fn update_periods() -> Vec<String> {
+    std::iter::once("D".into()).chain(minute_periods()).chain(["W".into(), "M".into(), "Y".into()]).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -3810,14 +3800,14 @@ fn catch_up_back_days(floor_back_days: i64, store_to: Option<&str>, edate: &str)
 /// remain in the coordinate map; exceeding this work set never drops evidence.
 const UPDATE_COLD_RETRY_MAX: usize = 64;
 
-/// Daily families supported by cold ingestion; N2 decides which are due.
+/// Daily families supported by cold ingestion.
 fn cold_tier_periods() -> Vec<String> {
     ["D", "W", "M", "Y"].into_iter().map(String::from).collect()
 }
 
 /// 레그가 속한 티어. 예산이 모자랄 때 **핫이 먼저 끝나 있어야** 분봉 5일 신선도가
 /// 지켜지므로, 실행 순서(핫 → 재시도 → 콜드)는 이 타입이 아니라
-/// [`build_update_legs_due`] 가 정한다.
+/// [`build_requested_update_legs`] 가 정한다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum UpdateTier {
     Hot,
@@ -3884,9 +3874,9 @@ pub(crate) fn test_update_manifest(
 /// 계획 → 실행 레그 목록. **핫 레그가 전부 앞에 온다** — 예산이 모자라 중간에
 /// 멈추면 잘리는 쪽은 언제나 콜드여야 한다(분봉 5일 신선도가 하드 요구이고,
 /// 콜드는 잘려도 다음 런이 같은 커서에서 이어받는다).
-fn build_update_legs_due(
+fn build_requested_update_legs(
     plan: &UpdatePlan,
-    boundary: &crate::candle_due::BoundaryPlan,
+    target_date: NaiveDate,
     minute_members: &[UsSymbol],
 ) -> Vec<UpdateLeg> {
     let mut legs = vec![];
@@ -3896,22 +3886,19 @@ fn build_update_legs_due(
         } else {
             period
         };
-        if let Some(crate::candle_due::Decision::Due { period: key, .. }) =
-            boundary.decisions.get(tf)
-        {
-            legs.push(UpdateLeg {
-                completion: None,
-                symbol: symbol.clone(),
-                period: period.into(),
-                tier,
-                daily_back_days,
-                target_date: key.last_trading_date.to_string(),
-                bucket_id: key.label.clone(),
-            });
-        }
+        let timeframe = crate::candle_expectations::Timeframe::parse(tf).expect("collection timeframe");
+        legs.push(UpdateLeg {
+            completion: None,
+            symbol: symbol.clone(),
+            period: period.into(),
+            tier,
+            daily_back_days,
+            target_date: target_date.to_string(),
+            bucket_id: timeframe.label(target_date),
+        });
     };
     for sym in &plan.hot {
-        for period in periods_for_boundary(boundary)
+        for period in update_periods()
             .into_iter()
             .filter(|period| crate::candle_store::minute_ncnt(period).is_none())
         {
@@ -3919,7 +3906,7 @@ fn build_update_legs_due(
         }
     }
     for sym in minute_members {
-        for period in periods_for_boundary(boundary)
+        for period in update_periods()
             .into_iter()
             .filter(|period| crate::candle_store::minute_ncnt(period).is_some())
         {
@@ -4582,7 +4569,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
                         .filter(|leg| crate::candle_store::minute_ncnt(&leg.period).is_some())
                         .map(|leg| leg.symbol.symbol.clone())
                         .collect();
-                    if st.boundary_plan.due("D") && actual != expected {
+                    if actual != expected {
                         st.running = false;
                         st.coverage_complete = false;
                         st.execution_settled = false;
@@ -4679,15 +4666,10 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             started,
         );
         st.boundary_plan.decisions.retain(|tf, _| tf == "D");
-        // Calendar revision can close W/M/Y on a repeated D target; compare the
-        // actual N2 snapshot before applying the old successful-target dedup.
         let Ok(previous) = checked_update_state(&state.data_root, false) else {
             return;
         };
-        let same_boundary = serde_json::to_vec(&previous.boundary_plan.decisions.get("D")).ok()
-            == serde_json::to_vec(&st.boundary_plan.decisions.get("D")).ok();
-        if same_boundary
-            && st
+        if st
                 .isolated
                 .values()
                 .all(|i| i.state.coverage_state.is_complete())
@@ -4750,7 +4732,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         };
         let minute_members = universe.clone();
         let plan = target_plan(universe.clone());
-        st.frozen_legs = build_update_legs_due(&plan, &st.boundary_plan, &minute_members);
+        st.frozen_legs = build_requested_update_legs(&plan, target_date, &minute_members);
         st.frozen_legs
             .retain(|l| !matches!(l.period.as_str(), "W" | "M" | "Y"));
         st.frozen_legs.sort_by_key(|l| l.period != "D");
@@ -4758,8 +4740,6 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         if st.frozen_legs.is_empty() {
             st.stopped_because = if universe.is_empty() {
                 "no_collection_targets"
-            } else if st.boundary_plan.wait_calendar() {
-                "boundary_wait_calendar"
             } else {
                 "boundary_not_due"
             }
@@ -4768,7 +4748,7 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
             st.denominator = None;
             st.finished_at = Some(started.to_rfc3339());
             save_update_state(&state.data_root, &st);
-            update_metrics::early_exit("boundary_not_due_or_calendar_wait");
+            update_metrics::early_exit("no_collection_tasks");
             return;
         }
         let listing_validity_hash =
@@ -4816,7 +4796,8 @@ async fn run_daily_update(state: Arc<EngineState>, max_calls: u32, started: chro
         .collect::<HashSet<_>>()
         .len();
     let rotation_days = plan.rotation_days;
-    let hot_periods = periods_for_boundary(&st.boundary_plan);
+    let hot_periods: Vec<String> = update_periods().into_iter()
+        .filter(|period| legs.iter().any(|leg| &leg.period == period)).collect();
 
     st.running = true;
     st.hot_symbols = plan.hot.len();
@@ -7306,16 +7287,7 @@ mod tests {
     }
 
     fn build_update_legs(plan: &UpdatePlan, date: NaiveDate) -> Vec<UpdateLeg> {
-        build_update_legs_due(
-            plan,
-            &crate::candle_due::fixtures::boundary(date, "regular", "regular"),
-            &plan.hot,
-        )
-    }
-    fn periods_for_trading_date(date: NaiveDate) -> Vec<String> {
-        periods_for_boundary(&crate::candle_due::fixtures::boundary(
-            date, "regular", "regular",
-        ))
+        build_requested_update_legs(plan, date, &plan.hot)
     }
 
     /// 분봉 주기를 요청했는데 `minute_days=0` 이면 **실행 목록에서 빠진다.**
@@ -7340,24 +7312,6 @@ mod tests {
         assert!(plan_backfill_periods(&req(&["1m"]), 0).0.is_empty());
     }
 
-    /// 갱신 주기 판정 — 항상 D + 분봉, 금요일 W, 월말 평일 M, 12월 말 평일 Y.
-    #[test]
-    fn period_schedule_follows_bucket_close_days() {
-        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
-        // 2026-08-06 은 목요일 — D + 1m 뿐.
-        let thu = periods_for_trading_date(d(2026, 8, 6));
-        assert_eq!(thu, vec!["D".to_string(), "1m".to_string()]);
-        // 2026-08-07 은 금요일 — W 추가.
-        assert!(periods_for_trading_date(d(2026, 8, 7)).contains(&"W".to_string()));
-        // 2026-08-31 은 월요일이자 8월 마지막 평일 — M 추가.
-        let eom = periods_for_trading_date(d(2026, 8, 31));
-        assert!(eom.contains(&"M".to_string()));
-        assert!(!eom.contains(&"Y".to_string()));
-        // 2026-12-31 은 목요일이자 그 해 마지막 평일 — M + Y.
-        let eoy = periods_for_trading_date(d(2026, 12, 31));
-        assert!(eoy.contains(&"M".to_string()) && eoy.contains(&"Y".to_string()));
-    }
-
     #[test]
     fn hot_update_orders_daily_before_minute_and_stops_at_the_target_date() {
         let plan = UpdatePlan {
@@ -7370,7 +7324,8 @@ mod tests {
         };
         let legs = build_update_legs(&plan, NaiveDate::from_ymd_opt(2026, 9, 3).unwrap());
         assert_eq!(legs[0].period, "D");
-        assert_eq!(legs[1].period, "1m");
+        assert_eq!(legs.iter().map(|leg| leg.period.as_str()).collect::<Vec<_>>(), ["D", "W", "M", "Y", "1m"]);
+        assert!(legs.iter().all(|leg| leg.target_date == "2026-09-03"));
 
         let (sdate, stop_before) = incremental_minute_bounds("20260904", "2026-09-03");
         assert_eq!(sdate, "20260829");
