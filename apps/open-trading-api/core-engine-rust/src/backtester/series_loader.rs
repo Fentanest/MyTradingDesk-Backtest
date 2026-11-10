@@ -18,8 +18,8 @@
 //! *same day's* intraday bars (that would leak the day's close). When the base is
 //! intraday, daily series bars are shifted past the KRX close so an intraday bar
 //! on day D aligns to day D-1's completed daily bar (conservative, no lookahead).
-//! Domestic W/M/Y use the existing proven settlement axis for every consumer. A daily base retains its date axis, so it sees a period only on a
-//! subsequent date; no daily evaluation or execution clock is advanced here.
+//! Period bases and operands share the non-calendar calculation clock, so the
+//! final daily bar can see a period at its last date close without a one-day delay.
 
 use std::collections::HashMap;
 
@@ -187,7 +187,7 @@ fn intraday_width_secs(tf: &str) -> Option<i64> {
         .map(|m| m * 60)
 }
 
-fn shift_visibility(
+pub(super) fn shift_visibility(
     mut candles: Vec<Candle>,
     series_tf: &str,
     base_is_intraday: bool,
@@ -195,22 +195,16 @@ fn shift_visibility(
     domestic_self: bool,
 ) -> Vec<Candle> {
     if is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
-        for candle in &mut candles { candle.ts = crate::index_year::visible_at(candle.ts, series_tf); }
+        for candle in &mut candles { candle.ts = crate::candle::period_available_at(candle.ts, series_tf, true).expect("validated series label"); }
         return candles;
     }
     if !is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
-        return candles; // proven settlement or existing calendar-end fallback
+        return candles; // already converted by period_visibility
     }
     if base_is_intraday && is_daily_or_coarser(series_tf) {
         for candle in &mut candles {
-            if is_us {
-                let date = chrono::DateTime::from_timestamp(candle.ts, 0)
-                    .map(|value| value.format("%Y%m%d").to_string())
-                    .unwrap_or_default();
-                candle.ts = crate::us_session::local_yyyymmdd_hhmmss_to_epoch(&date, "160000");
-            } else {
-                candle.ts += DAILY_VISIBILITY_SHIFT_SECS;
-            }
+            candle.ts = crate::candle::period_available_at(candle.ts, series_tf, is_us)
+                .expect("validated series label");
         }
     } else if base_is_intraday && !domestic_self {
         // Only domestic equity self minutes have proven end labels. KIS index
@@ -285,6 +279,13 @@ pub fn build_graph_series(
             req.candle_interval().map_err(|error| error.to_string())?,
         );
 
+        // Date-labelled bases evaluate at the same close clock as operands.
+        // Keep the physical store and the non-graph report axes unchanged.
+        if !base_is_intraday {
+            base = shift_visibility(base, &base_tf, true, is_us, !is_us);
+            base.retain(|c| c.ts <= end_ts);
+        }
+
         let mut context = RuntimeSeriesContext {
             base_timeframe: base_tf.clone(),
             series: HashMap::new(),
@@ -316,11 +317,11 @@ pub fn build_graph_series(
             let series = shift_visibility(
                 raw,
                 &series_ref.timeframe,
-                base_is_intraday,
+                true,
                 matches!(series_ref.target.as_str(), "spx" | "comp" | "dji") || (is_us && !domestic_period),
                 !is_us && (series_ref.target == "self" || other_equity),
             );
-            context.series.insert(series_ref.clone(), series);
+            context.series.insert(series_ref.clone(), up_to(series, end_ts));
         }
 
         if let Some(market) = market {
@@ -361,7 +362,9 @@ pub fn build_graph_series(
                 let source_ref = plan.nodes.get(&request.node_id)
                     .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
                     .unwrap_or_else(|| RuntimeSeriesRef::new("self", &base_tf));
-                let candles = if source_ref == RuntimeSeriesRef::new("self", &base_tf) {
+                let candles = if !base_is_intraday {
+                    shift_visibility(raw, &request.timeframe, true, is_us, false)
+                } else if source_ref == RuntimeSeriesRef::new("self", &base_tf) {
                     raw
                 } else {
                     shift_visibility(raw, &request.timeframe, base_is_intraday, is_us, false)
@@ -372,7 +375,7 @@ pub fn build_graph_series(
                         requested_target: request.requested_target.clone(),
                         resolved_target: resolved,
                         timeframe: request.timeframe.clone(),
-                        candles,
+                        candles: up_to(candles, end_ts),
                     },
                 );
             }
@@ -429,8 +432,7 @@ pub fn build_graph_series(
     })
 }
 
-/// Same-period operands share the latest availability in their bucket. Delaying
-/// both sides also covers a conservative calendar-end fallback on either side.
+/// Same-period operands share their calculation instant in the bucket.
 fn align_domestic_periods(base_tf: &str, base: &mut [Candle], context: &mut RuntimeSeriesContext) {
     let key = |tf: &str, ts| {
         matches!(tf, "1w" | "1mo" | "1y").then(|| {
@@ -492,7 +494,7 @@ fn align_domestic_periods(base_tf: &str, base: &mut [Candle], context: &mut Runt
     }
 }
 
-/// Read-only LEAN projection shares the proven domestic period clock with replay.
+/// Read-only LEAN projection shares the calculation clock with replay.
 pub fn domestic_auxiliary_timestamps(
     data_root: &str, timeframe: &str, labels: &[i64], start: &str, end: &str,
 ) -> Result<std::collections::BTreeMap<i64, i64>, String> {

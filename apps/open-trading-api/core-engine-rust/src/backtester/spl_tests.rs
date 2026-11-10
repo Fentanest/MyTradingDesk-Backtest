@@ -236,18 +236,9 @@ fn spl_us_ledger_and_latch_settlement() {
 
 #[test]
 fn spl_calendar_completion_and_us_integer_cost() {
-    use crate::candle_expectations::tests::{engine, ordinary, MemoryCalendar};
-    let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
-    let calendar = engine(MemoryCalendar(BTreeMap::from([(
-        ("kr".into(), "krx".into(), day),
-        ordinary("kr", "krx", day),
-    )])));
     let ts = chrono::DateTime::parse_from_rfc3339("2026-09-04T15:20:00+09:00")
         .unwrap()
         .timestamp();
-    let as_of = chrono::DateTime::parse_from_rfc3339("2026-09-05T00:00:00+09:00")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
     let req = RunRequest {
             krx_instruments: crate::backtester::krx_tick::fixture_instruments(),
         interval: "3m".into(),
@@ -264,9 +255,8 @@ fn spl_calendar_completion_and_us_integer_cost() {
     assert_eq!(stored_label, ts + 60); // 15:21 grid-end, actual session end 15:20.
     let candles = HashMap::from([("S".into(), bars)]);
     let clock =
-        super::data_loader::calendar_bar_settlements(&calendar, as_of, &req, &candles).unwrap();
-    // Existing test authority uses 60s settlement grace: actual end=15:20,
-    // settlement=15:21. A nominal 3-minute end + grace would be 15:22.
+        super::data_loader::bar_settlements(&req, &candles).unwrap();
+    // The existing right-closed stored grid owns the absolute end label.
     assert_eq!(clock[&stored_label], ts + 60);
     let doc=parser::parse_yaml_str(r#"
 version: '1.2'
@@ -458,8 +448,6 @@ risk: {{stop_loss: {{enabled: true, percent: 5}}}}
 
 #[test]
 fn spl_f1_b3_unverified_calendar_settlements() {
-    use crate::candle_expectations::tests::{engine, MemoryCalendar};
-    let calendar = engine(MemoryCalendar(BTreeMap::new()));
     let ts = 1551661200; // Review input: 2019-03-04, 1m, empty calendar.
     let req = RunRequest {
         start_date: "2019-03-04".into(), end_date: "2019-03-04".into(),
@@ -479,17 +467,8 @@ fn spl_f1_b3_unverified_calendar_settlements() {
             Candle::new(ts + 60, 90.0, 90.0, 90.0, 90.0, 0.0),
         ],
     )]);
-    let error = super::data_loader::calendar_bar_settlements(
-        &calendar,
-        chrono::DateTime::from_timestamp(ts + 86400, 0).unwrap(),
-        &req,
-        &candles,
-    )
-    .unwrap_err();
-    assert_eq!(
-        error,
-        format!("RISK_POLICY_UNRESOLVED: bar_settlements[{ts}]: calendar completion unavailable")
-    );
+    let clock = super::data_loader::bar_settlements(&req, &candles).unwrap();
+    assert_eq!(clock[&ts], ts);
     let doc = parser::parse_yaml_str("metadata: {name: calendar probe}\nstrategy: {id: calendar-probe, entry: {conditions: [{indicator: volume, operator: equal, value: 7}]}}\nrisk: {trailing_stop: {enabled: true, percent: 5}}").unwrap();
     let (_, _, plan) =
         prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
@@ -499,28 +478,20 @@ fn spl_f1_b3_unverified_calendar_settlements() {
     let execution =
         super::prepare_bar_settlements(empty.to_str().unwrap(), &req, &candles, plan.as_ref())
             .unwrap();
-    assert!(execution.bar_settlements.is_empty());
+    assert_eq!(execution.bar_settlements[&ts], ts);
     let result = super::run(&execution, &candles, None, None, plan.as_ref(), None).unwrap();
     assert_eq!(result.trades.len(), 2);
     assert_eq!(result.trades[1].reason, "PROTECT_TRAIL");
     let mut daily_plan = plan.unwrap();
     daily_plan.risk.max_daily_buys_per_symbol = Some(1);
-    assert!(super::prepare_bar_settlements(
-        empty.to_str().unwrap(),
-        &req,
-        &candles,
-        Some(&daily_plan)
-    )
-    .is_err());
-    assert!(
-        super::run(&req, &candles, None, None, Some(&daily_plan), None)
-            .unwrap_err()
-            .to_string()
-            .contains("bar_settlements")
-    );
+    let execution = super::prepare_bar_settlements(empty.to_str().unwrap(), &req, &candles, Some(&daily_plan)).unwrap();
+    let limited = super::run(&execution, &candles, None, None, Some(&daily_plan), None).unwrap();
+    assert_eq!(limited.trades.len(), 2);
+    assert_eq!(limited.trades[1].reason, "PROTECT_TRAIL");
+    assert_eq!(super::run(&req, &candles, None, None, Some(&daily_plan), None).unwrap().trades.len(), 2);
     std::fs::remove_dir(&empty).unwrap();
     println!(
-        "B3 unverified calendar: trailing replay succeeded; daily limit rejected before replay"
+        "B3 no calendar: trailing protection and daily limit replay succeeded"
     );
 }
 
@@ -860,15 +831,7 @@ fn spl_s6_rust_replay_driver() {
             .format("%Y-%m-%d")
             .to_string();
         if case["calendar_end_labels"] == true {
-            use crate::candle_expectations::tests::{ordinary, MemoryCalendar};
-            let dates = candles.iter().map(|c| chrono::DateTime::from_timestamp(c.ts, 0).unwrap()
-                .with_timezone(&chrono_tz::Asia::Seoul).date_naive()).collect::<std::collections::BTreeSet<_>>();
-            let calendar = crate::candle_expectations::ExpectationEngine::with_calendar(
-                MemoryCalendar(dates.into_iter().map(|day| (("kr".into(), "krx".into(), day),
-                    ordinary("kr", "krx", day))).collect()), &crate::calendar_contract::contract_dir(), 0).unwrap();
-            req.bar_settlements = super::data_loader::calendar_bar_settlements(&calendar,
-                chrono::DateTime::from_timestamp(candles.last().unwrap().ts + 86400, 0).unwrap(),
-                &req, &HashMap::from([("S".into(), candles.clone())])).unwrap();
+            req.bar_settlements = super::data_loader::bar_settlements(&req, &HashMap::from([("S".into(), candles.clone())])).unwrap();
             for candle in &candles { assert_eq!(req.bar_settlements[&candle.ts], candle.ts); }
         }
         // Auxiliary index series (F13): same visibility as series_loader::shift_visibility for a
@@ -942,11 +905,7 @@ fn spl_s6_rust_replay_driver() {
 
 #[test]
 fn spl_s7af2_domestic_end_labels_no_delay_or_refusal() {
-    use crate::candle_expectations::tests::{ordinary, MemoryCalendar};
     let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
-    let calendar = crate::candle_expectations::ExpectationEngine::with_calendar(
-        MemoryCalendar(BTreeMap::from([(("kr".into(), "krx".into(), day), ordinary("kr", "krx", day))])),
-        &crate::calendar_contract::contract_dir(), 0).unwrap();
     let start = chrono::DateTime::parse_from_rfc3339("2026-09-04T09:00:00+09:00").unwrap().timestamp();
     // Every stored J minute: 09:01..15:20, plus the 15:30 closing print.
     let labels: Vec<_> = (1..=380).chain(std::iter::once(390)).map(|m| start + m * 60).collect();
@@ -967,8 +926,7 @@ risk:
   time_stop: {enabled: true, force_exit_at_hhmm: '15:30'}
 "#).unwrap();
     let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "kr").unwrap();
-    req.bar_settlements = super::data_loader::calendar_bar_settlements(&calendar,
-        chrono::DateTime::from_timestamp(start + 86400, 0).unwrap(), &req, &candles).unwrap();
+    req.bar_settlements = super::data_loader::bar_settlements(&req, &candles).unwrap();
     assert_eq!(req.bar_settlements.len(), 381);
     for ts in &labels { assert_eq!(req.bar_settlements[ts], *ts); }
     let result = super::run(&req, &candles, None, None, plan.as_ref(), None).unwrap();
@@ -977,4 +935,42 @@ risk:
     assert_eq!(result.trades[0].time, "2026-09-04T06:20:00");
     assert_eq!(result.trades[1].reason, "FORCE_SELL");
     assert_eq!(result.trades[1].time, "2026-09-04T06:30:00");
+}
+
+#[test]
+fn degate_risk_clock_and_daily_limit_use_market_date_without_calendar() {
+    let label = chrono::DateTime::parse_from_rfc3339("2026-11-30T00:00:00Z").unwrap().timestamp();
+    let kr = RunRequest { interval: "1d".into(), market: "kr".into(), ..Default::default() };
+    assert_eq!(super::data_loader::bar_available_at(&kr, label).unwrap(), label + 16 * 3600);
+    assert_eq!(super::data_loader::bar_trading_date(&kr, label).unwrap(), "2026-11-30");
+    let us = RunRequest { interval: "1mo".into(), market: "us".into(), ..Default::default() };
+    let month_close = super::data_loader::bar_available_at(&us, label).unwrap();
+    assert_eq!(month_close, label + 21 * 3600);
+    assert_eq!(super::data_loader::bar_trading_date(&us, label).unwrap(), "2026-11-30");
+    let doc = parser::parse_yaml_str(r#"
+metadata: {name: clock}
+strategy:
+  id: clock
+  position_sizing: {basis: fixed_qty, value: 1}
+  entry: {conditions: [{indicator: close, operator: greater_than, value: 0}]}
+  trading: {conditions: [{indicator: close, operator: greater_than, value: 0, action: scale_in, sizing_basis: fixed_quantity, sizing_value: 1}]}
+risk: {max_daily_buys_per_symbol: 1}
+"#).unwrap();
+    let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1m", &Default::default(), "us").unwrap();
+    let mut plan = plan.unwrap();
+    let req = RunRequest { market: "us".into(), session: Some("regular".into()), interval: "1m".into(),
+        symbols: vec!["AAPL".into()], initial_capital: 1000., start_date: "2026-11-30".into(), end_date: "2026-11-30".into(), ..Default::default() };
+    let bars = vec![Candle::new(month_close - 120,100.,100.,100.,100.,1000.),
+        Candle::new(month_close - 60,100.,100.,100.,100.,1000.)];
+    assert_eq!(super::data_loader::bar_available_at(&req, bars[1].ts).unwrap(), month_close);
+    let (_, stats) = super::portfolio::run_single_symbol("AAPL",1000.,&bars,None,None,Some(&plan),None,&req,CandleInterval::Minute(1));
+    assert_eq!(stats.trace[0]["daily_buys"], 1);
+    assert_eq!(stats.trace[1]["daily_buys"], 1);
+    assert_eq!(stats.trace[1]["blocked"], "DAILY_BUY_LIMIT");
+    let definition = crate::session_evaluation::SessionContracts::load().unwrap().session("regular").unwrap().clone();
+    let minutes = definition.local_minutes(month_close).unwrap();
+    assert_eq!(minutes, 16 * 60);
+    plan.risk.policy.entry_before = Some(16 * 60);
+    assert!(plan.risk.policy.entry_open(minutes));
+    assert!(!plan.risk.policy.entry_open(minutes + 1));
 }

@@ -1,8 +1,7 @@
 //! Backtest market-data loading.
 //!
-//! N13-F1 binds every raw candle-store conversion to one proven historical
-//! snapshot.  A missing authority generation or canonical read now fails the
-//! run instead of leaking an unproved `Vec<Candle>` into the simulator.
+//! Canonical rows and file generations bind each run; calendar evidence does
+//! not authorize data use. Calculation availability follows the shared clock.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -36,15 +35,10 @@ impl crate::historical_reader::BackfillSink for BacktestBackfillUnavailable {
     }
 }
 
-/// A backtest run binds every raw store conversion to one calendar/contract
-/// generation.  The raw readers remain inside `load_required` after the
-/// canonical `read_required` validation; callers can never receive an
-/// unproved `Vec<Candle>`.
+/// Canonical file generations remain fixed for one backtest read.
 pub(super) struct ProvenHistoricalLoader {
     cache: crate::historical_reader::HistoricalCandleCache,
     snapshot: crate::historical_reader::HistoricalReadSnapshot,
-    expectations:
-        crate::candle_expectations::ExpectationEngine<crate::candle_expectations::LedgerCalendar>,
     as_of: chrono::DateTime<chrono::Utc>,
     request: RunRequest,
     request_start: i64,
@@ -63,12 +57,10 @@ struct HistoricalSeriesSpec<'a> {
 }
 
 /// Market data, not separate loader pipelines. Raw adapters retain each store's
-/// codec/finality and availability evidence. Visibility is an explicit input:
-/// KR periods use calendar settlement; US raw labels retain their current view.
+/// codec and provider labels. Visibility is an explicit input:
+/// KR W/M/Y use calculation instants; raw date labels remain the other views.
 struct EquityStoreInputs {
     label: crate::minute_backing::MinuteLabel,
-    sessions: &'static [&'static str],
-    period_session: Option<&'static str>,
     grid_exact: fn(u32) -> bool,
     direct_present: fn(&str, &str, &str, &str) -> bool,
     read_period: fn(&ProvenHistoricalLoader, &str, &crate::historical_reader::HistoricalKey, &HistoricalSeriesSpec<'_>) -> Result<Vec<Candle>, String>,
@@ -77,23 +69,19 @@ struct EquityStoreInputs {
 
 fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
     use crate::minute_backing::MinuteLabel;
-    let (sessions, period_session): (&'static [&'static str], _) = match market {
-        "krx" => (&["J"], Some("J")),
-        "nxt" => (&["NX"], Some("NX")),
-        "unified" => (&["UN"], Some("UN")),
+    match market {
+        "krx" | "nxt" | "unified" => {},
         "us" => return Ok(EquityStoreInputs {
             label: MinuteLabel::Start,
-            sessions: &["daytime", "premarket", "regular", "after"],
-            period_session: None,
             grid_exact: crate::us_candle_store::minute_aggregation_grid_exact,
             direct_present: |root, _, symbol, period| crate::us_candle_store::coverage(root, period, symbol).is_some(),
             read_period: |_, root, key, spec| Ok(crate::us_candle_store::read_range(root, &key.timeframe, &key.symbol, spec.from_ts, spec.to_ts)),
             backing_error: |spec| format!("historical_data_unavailable: no US backing period for {}/{}", spec.symbol, spec.timeframe),
         }),
         _ => return Err("historical_data_unavailable: unsupported minute axis".into()),
-    };
+    }
     Ok(EquityStoreInputs {
-        label: MinuteLabel::End, sessions, period_session,
+        label: MinuteLabel::End,
         grid_exact: |_| true,
         direct_present: |root, market, symbol, period| {
             crate::historical_reader::HistoricalKey {
@@ -102,19 +90,18 @@ fn equity_store_inputs(market: &str) -> Result<EquityStoreInputs, String> {
             }.store_path(root).ok().and_then(|path| std::fs::metadata(path).ok())
                 .is_some_and(|metadata| metadata.len() > 0)
         },
-        read_period: |loader, root, key, spec| loader.domestic_raw(root, key),
+        read_period: |loader, root, key, _spec| loader.domestic_raw(root, key),
         backing_error: |spec| format!("historical_data_unavailable: unsupported timeframe {}", spec.timeframe),
     })
 }
 
 impl ProvenHistoricalLoader {
     pub(super) fn capture(data_root: &str, req: &RunRequest) -> Result<Self, String> {
-        let (expectations, snapshot) = crate::series_fetch::freshness::load_proven(data_root)
-            .map_err(|error| format!("historical_authority_unavailable: {error}"))?;
+        let authority = crate::historical_reader::HistoricalAuthorityProof::capture(data_root)?;
+        let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(authority);
         Ok(Self {
             cache: crate::historical_reader::HistoricalCandleCache::new(),
             snapshot,
-            expectations,
             as_of: chrono::Utc::now(),
             request: req.clone(),
             request_start: request_start_bound_ts(req).map_err(|e| e.to_string())?,
@@ -189,19 +176,21 @@ impl ProvenHistoricalLoader {
     }
 
     /// Apply the selected market visibility input after the shared proven read.
-    /// Cached candles and their CSV/proof identities retain provider labels.
+    /// Cached candles retain provider labels and physical file generations.
     pub(super) fn period_visibility(
         &self,
         venue: &str,
         timeframe: &str,
         candles: Vec<Candle>,
     ) -> Result<Vec<Candle>, String> {
-        // Identity views also preserve physical aliases (M/Y) that the KR
-        // replay interval parser intentionally does not accept.
-        if equity_store_inputs(venue)?.period_session.is_none() { return Ok(candles); }
-        let interval = CandleInterval::parse(timeframe).map_err(|e| e.to_string())?;
+        equity_store_inputs(venue)?;
+        let period = crate::historical_reader::normalize_timeframe(timeframe);
+        let interval = match period.as_str() {
+            "D" => CandleInterval::Daily, "W" => CandleInterval::Weekly,
+            "M" => CandleInterval::Monthly, "Y" => CandleInterval::Yearly,
+            _ => CandleInterval::parse(timeframe).map_err(|e| e.to_string())?,
+        };
         period_visibility(
-            &self.expectations,
             self.as_of,
             venue,
             timeframe,
@@ -274,7 +263,7 @@ impl ProvenHistoricalLoader {
                 let mut base: Vec<_> = crate::candle_csv::read(&path).map_err(|e| e.to_string())?
                     .into_iter().map(|row| row.candle).collect();
                 base.retain(|c| spec.from_ts.is_none_or(|ts| c.ts >= ts) && spec.to_ts.is_none_or(|ts| c.ts <= ts));
-                self.aggregate_proven_minutes(&base, minutes, &spec)?
+                crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label)
             } else {
                 (inputs.read_period)(self, data_root, &key, &spec)?
             };
@@ -287,131 +276,33 @@ impl ProvenHistoricalLoader {
         self.period_visibility(spec.market, spec.timeframe, raw)
     }
 
-    fn aggregate_proven_minutes(
-        &self, bars: &[Candle], minutes: u32, spec: &HistoricalSeriesSpec<'_>,
-    ) -> Result<Vec<Candle>, String> {
-        use crate::candle_expectations::SlotOutcome;
-        use crate::minute_backing::MinuteLabel;
-        use std::collections::BTreeSet;
-        let inputs = equity_store_inputs(spec.market)?;
-        let label = inputs.label;
-        let sessions = inputs.sessions;
-        let mut dates = BTreeSet::new();
-        for bar in bars {
-            let utc = chrono::DateTime::from_timestamp(bar.ts, 0).ok_or("historical_data_unavailable: invalid minute timestamp")?;
-            dates.insert(crate::series_fetch::freshness::trading_date(sessions[0], utc, true)?);
-        }
-        let mut expected = BTreeSet::new();
-        for date in dates {
-            for session in sessions {
-                match self.expectations.expected_slots(session, date, "1m").map_err(|e| e.to_string())? {
-                    SlotOutcome::Available { slots, .. } => {
-                        expected.extend(slots.into_iter().filter(|slot| slot.settled_at <= self.as_of.timestamp()).map(|slot| match label {
-                            MinuteLabel::Start => slot.ts,
-                            MinuteLabel::End => label.bucket(slot.ts_end, 1),
-                        }));
-                    }
-                    SlotOutcome::KnownClosed { .. } => {}
-                    SlotOutcome::Unavailable { reason, .. } => return Err(format!("historical_data_unavailable: minute calendar unavailable: {reason}")),
-                }
-            }
-        }
-        crate::minute_backing::aggregate_proven_minutes(bars, minutes, label, &expected)
-    }
 
 }
 
-fn period_visibility<C: crate::candle_expectations::Calendar>(
-    engine: &crate::candle_expectations::ExpectationEngine<C>,
+fn period_visibility(
     as_of: chrono::DateTime<chrono::Utc>,
     venue: &str,
     timeframe: &str,
     candles: Vec<Candle>,
     window: (i64, i64),
 ) -> Result<Vec<Candle>, String> {
-    use crate::candle_expectations::{DateRange, PeriodOutcome, PeriodState};
     let period = crate::historical_reader::normalize_timeframe(timeframe);
-    let Some(session) = equity_store_inputs(venue)?.period_session else { return Ok(candles); };
-    if !crate::candle_expectations::domestic_period("kr", venue, &period) {
-        return Ok(candles);
-    }
+    if !matches!(period.as_str(), "D" | "W" | "M" | "Y") { return Ok(candles); }
     let mut visible = Vec::with_capacity(candles.len());
-    let mut conservative_buckets = 0usize;
-    let tf = crate::candle_expectations::Timeframe::parse(&period).map_err(|e| e.to_string())?;
     for mut candle in candles {
-        // Official-period labels are UTC-midnight dates, not local instants.
-        let date = chrono::DateTime::from_timestamp(candle.ts, 0)
-            .ok_or("historical_data_unavailable: invalid period label")?
-            .date_naive();
-        let (start, end) = tf.bounds(date).map_err(|e| e.to_string())?;
-        let bucket_start = crate::candle::kst_naive_to_epoch(start.and_hms_opt(0, 0, 0).unwrap());
-        let bucket_end = crate::candle::kst_naive_to_epoch(
-            end.succ_opt()
-                .ok_or("period overflow")?
-                .and_hms_opt(0, 0, 0)
-                .unwrap(),
-        );
-        // Use only calendar boundaries here, never guess a trading day. Include
-        // an overlapping boundary bucket, then check its actual visibility below.
-        if bucket_end < window.0 || bucket_start > window.1 {
-            continue;
-        }
-        let outcome = engine
-            .expected_periods(
-                session,
-                venue,
-                &period,
-                DateRange {
-                    start: date,
-                    end: date,
-                    as_of,
-                },
-            )
-            .map_err(|error| format!("historical_data_unavailable: {error}"))?;
-        match outcome {
-            PeriodOutcome::Available { periods, .. } => {
-                if let Some(key) = periods
-                    .first()
-                    .filter(|key| key.state == PeriodState::Closed)
-                {
-                    candle.ts = key.settlement_at;
-                    if candle.ts >= window.0 && candle.ts <= window.1 {
-                        visible.push(candle);
-                    }
-                }
-            }
-            PeriodOutcome::Unavailable { .. } => {
-                // D1: retain unproved historical periods at the end of their
-                // calendar bucket, without assuming any open/closed weekdays.
-                candle.ts = bucket_end;
-                if candle.ts <= as_of.timestamp() && candle.ts >= window.0 && candle.ts <= window.1
-                {
-                    conservative_buckets += 1;
-                    visible.push(candle);
-                }
-            }
-            PeriodOutcome::KnownClosed { .. } => {
-                return Err(format!(
-                    "historical_data_unavailable: {venue}/{period}/{date}: row in closed period"
-                ));
-            }
-        }
+        let available_at = crate::candle::period_available_at(candle.ts, &period, venue == "us")?;
+        // An unfinished provider period is available only to forming references.
+        if available_at > as_of.timestamp() { continue; }
+        if venue != "us" && period != "D" { candle.ts = available_at; }
+        if candle.ts >= window.0 && candle.ts <= window.1 { visible.push(candle); }
     }
-    tracing::info!(
-        venue,
-        timeframe,
-        conservative_buckets,
-        "backtest domestic period visibility: calendar-end fallback buckets"
-    );
     Ok(visible)
 }
 
-/// Recover a domestic bucket from an availability instant. Calendar-end
-/// fallback is exactly next-bucket midnight; settlement is inside the bucket.
+/// Recover the canonical domestic date label from the calculation instant.
 pub(super) fn domestic_visibility_label(timeframe: &str, ts: i64) -> i64 {
-    let date = chrono::DateTime::from_timestamp(ts - 1, 0)
+    let date = chrono::DateTime::from_timestamp(ts, 0)
         .expect("validated period instant")
-        .with_timezone(&chrono_tz::Asia::Seoul)
         .date_naive();
     crate::candle_expectations::logical_date(
         "kr",
@@ -455,7 +346,6 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
     );
     // 백테스트 base는 LS가 적재한 영속 candle store와 기존 parquet cache만
     // 소비한다. 미적재 종목을 요청 중 KIS REST로 즉시 보강하지 않는다.
-    let venue = req.venue_label();
     let store_tf = match candle_interval {
         CandleInterval::Daily => "1d".to_string(),
         CandleInterval::Weekly => "1w".to_string(),
@@ -495,8 +385,7 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
             summary.candles_by_symbol.insert(symbol.clone(), stored);
             continue;
         }
-        // Legacy parquet has label timestamps and no settlement authority.
-        // It must never reintroduce a period removed by visibility/window checks.
+        // Legacy parquet labels must not expose a period before its calculation clock.
         if !req.is_us()
             && matches!(
                 candle_interval,
@@ -531,14 +420,6 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
                 "historical_data_unavailable: {symbol} {store_tf} candle store/cache is unavailable; run the LS updater first"
             );
         };
-        if !req.is_us() && venue == "krx" && matches!(candle_interval, CandleInterval::Daily)
-        {
-            if let Some(first) = candles.iter().filter(|c|
-                !crate::candle_wal::krx_finality::archived("D", c.ts).unwrap_or(false)).min_by_key(|c| c.ts) {
-                return Err(crate::candle_wal::krx_finality::BacktestFinalityError::new(
-                    "KRX_REIMPORT_REQUIRED", symbol, first.ts).into());
-            }
-        }
         let candles = filter_request_session(candles.into_iter().filter(|c| c.ts >= win_start && c.ts <= win_end).collect(), req, candle_interval);
         summary.request_signal_count += candles.iter().filter(|c| c.ts >= proven.request_start && c.ts <= proven.request_end).count();
         if candles.is_empty() {
@@ -852,6 +733,10 @@ pub(crate) fn request_end_bound_ts(req: &RunRequest) -> Result<i64> {
 
 fn request_bound_ts(req: &RunRequest, end: bool) -> Result<i64> {
     if !req.is_us() {
+        if end && !req.candle_interval()?.is_intraday() {
+            let date = chrono::NaiveDate::parse_from_str(&normalize_date(&req.end_date), "%Y%m%d")?;
+            return Ok(date.and_hms_opt(23, 59, 59).unwrap().and_utc().timestamp());
+        }
         return if end {
             end_bound_ts(&req.end_date)
         } else {
@@ -902,79 +787,36 @@ fn parse_date_time(date: &str, time: &str) -> Result<i64> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn krus_proven_minute_backing_keeps_market_labels_and_rejects_gaps() {
-        use crate::candle_expectations::SlotOutcome;
-        use std::collections::BTreeSet;
-        for (market, venue, symbol, day_text) in [
-            ("kr", "krx", "005930", "2026-01-02"),
-            ("us", "us", "AAPL", "2026-01-02"), // EST
-            ("us", "us", "AAPL", "2026-07-01"), // EDT
+    #[tokio::test]
+    async fn degate_minute_backtest_runs_without_calendar_and_reloads_changed_rows() {
+        for (market, venue, symbol, session, start) in [
+            ("kr", "krx", "005930", "J", "2026-01-02T00:01:00Z"),
+            ("us", "us", "AAPL", "regular", "2026-01-02T14:30:00Z"),
         ] {
-            let root = std::env::temp_dir().join(format!("krus-minute-{}", crate::candle_wal::tx_id()));
-            let data_root = root.to_str().unwrap();
-            let date = chrono::NaiveDate::parse_from_str(day_text, "%Y-%m-%d").unwrap();
-            let sessions: &[&str] = if market == "us" { &["daytime", "premarket", "regular", "after"] } else { &["J"] };
-            let dir = root.join("shared/market-calendar");
-            std::fs::create_dir_all(&dir).unwrap();
-            let entries: Vec<_> = if market == "us" {
-                vec![crate::candle_expectations::tests::ordinary(market, "regular", date)]
-            } else { vec![crate::candle_expectations::tests::ordinary(market, venue, date)] };
-            std::fs::write(dir.join("market-ledger.json"), serde_json::to_vec(&serde_json::json!({
-                "schema_version": 2, "generated_at": chrono::Utc::now().to_rfc3339(), "entries": entries,
-            })).unwrap()).unwrap();
-            let req = RunRequest { market: market.into(), venue: Some(venue.into()),
-                symbols: vec![symbol.into()], start_date: day_text.into(), end_date: day_text.into(),
-                interval: "3m".into(), ..Default::default() };
-            let loader = ProvenHistoricalLoader::capture(data_root, &req).unwrap();
-            let label = if market == "us" { crate::minute_backing::MinuteLabel::Start } else { crate::minute_backing::MinuteLabel::End };
-            let mut expected = BTreeSet::new();
-            for session in sessions {
-                let SlotOutcome::Available { slots, .. } = loader.expectations.expected_slots(session, date, "1m").unwrap() else { panic!("fixture calendar unavailable: {market}/{session}"); };
-                expected.extend(slots.iter().map(|s| if market == "us" { s.ts } else { label.bucket(s.ts_end, 1) }));
-            }
-            let bars: Vec<_> = expected.iter().map(|ts| Candle::new(*ts, 100., 101., 99., 100., 1.)).collect();
-            let path = if market == "us" { root.join(format!("candle-store/us/1m/{symbol}.csv")) }
-                else { root.join(format!("candle-store/{venue}/1m/{symbol}.csv")) };
+            let root = std::env::temp_dir().join(format!("degate-minute-{}", crate::candle_wal::tx_id()));
+            let req = RunRequest { market: market.into(), venue: Some(venue.into()), session: Some(session.into()),
+                symbols: vec![symbol.into()], start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),
+                interval: "3m".into(), initial_capital: 10000.,
+                krx_instruments: crate::backtester::krx_tick::fixture_instruments(), ..Default::default() };
+            let ts = chrono::DateTime::parse_from_rfc3339(start).unwrap().timestamp();
+            let path = root.join(format!("candle-store/{venue}/1m/{symbol}.csv"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let encode = |rows: &[Candle]| rows.iter().map(|c| format!("{},100,101,99,100,1\n", c.ts)).collect::<String>();
-            std::fs::write(&path, encode(&bars)).unwrap();
-            // A base-view slice must not truncate a later full-lookback operand.
-            let first_bucket = label.bucket(bars[0].ts, 3);
-            let prefix: Vec<_> = bars.iter().copied().take_while(|c| label.bucket(c.ts, 3) == first_bucket).collect();
-            assert_eq!(loader.equity(data_root, symbol, "3m", Some(prefix[0].ts), Some(prefix.last().unwrap().ts)).unwrap(),
-                crate::minute_backing::aggregate_minutes(&prefix, 3, label));
-            assert_eq!(loader.equity(data_root, symbol, "3m", None, None).unwrap(),
-                crate::minute_backing::aggregate_minutes(&bars, 3, label));
-            for minutes in [1, 3, 60, 120, 240] {
-                let tf = format!("{minutes}m");
-                let read = || if market == "us" { loader.us(data_root, symbol, &tf, None, None) }
-                    else { loader.domestic(data_root, venue, symbol, &tf) };
-                if market == "us" && minutes > 60 {
-                    assert!(read().unwrap_err().contains("no US backing period"));
-                } else {
-                    assert_eq!(read().unwrap(), crate::minute_backing::aggregate_minutes(&bars, minutes, label));
-                }
-            }
-            // A new loader sees the changed source generation, not a cached success.
-            let mut gap = bars.clone(); gap.remove(2);
-            std::fs::write(&path, encode(&gap)).unwrap();
-            let error = ProvenHistoricalLoader::capture(data_root, &req).unwrap().equity(data_root, symbol, "3m", None, None).unwrap_err();
-            assert!(error.contains("incomplete 1m"), "{market}: {error}");
-            // Native rows keep priority even if the 1m base is incomplete.
-            let native = path.parent().unwrap().parent().unwrap().join("3m").join(format!("{symbol}.csv"));
-            std::fs::create_dir_all(native.parent().unwrap()).unwrap();
-            std::fs::write(native, encode(&bars[..1])).unwrap();
-            assert_eq!(ProvenHistoricalLoader::capture(data_root, &req).unwrap().equity(data_root, symbol, "3m", None, None).unwrap(), bars[..1]);
-            if market == "us" {
-                let last = bars.last().unwrap().ts;
-                let error = ProvenHistoricalLoader::capture(data_root, &req).unwrap()
-                    .us(data_root, symbol, "3m", Some(last), Some(last)).unwrap_err();
-                assert!(error.contains("proved store conversion is empty"), "native proof cannot authorize another 1m source: {error}");
-            }
-            std::fs::write(dir.join("market-ledger.json"), r#"{"schema_version":2,"generated_at":"2026-01-02T00:00:00Z","entries":[]}"#).unwrap();
-            let error = ProvenHistoricalLoader::capture(data_root, &req).unwrap().equity(data_root, symbol, "60m", None, None).unwrap_err();
-            assert!(error.contains("minute calendar unavailable"), "{market}: {error}");
+            let mut rows = vec![Candle::new(ts, 10., 12., 9., 11., 2.), Candle::new(ts + 120, 11., 15., 10., 14., 3.)];
+            let write = |rows: &[Candle]| std::fs::write(&path, rows.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>()).unwrap();
+            write(&rows);
+            let data_root = root.to_str().unwrap();
+            let loaded = load_candle_map(data_root, &req).await.unwrap();
+            let expected_ts = ts + if market == "us" { 0 } else { 120 };
+            assert_eq!(loaded.candles_by_symbol[symbol], vec![Candle::new(expected_ts, 10., 15., 9., 14., 5.)]);
+            let condition = crate::dsl::parse_condition("close > 0", crate::dsl::Logic::And).unwrap();
+            let result = super::super::run(&req, &loaded.candles_by_symbol, Some(&condition), None, None, None).unwrap();
+            assert_eq!(result.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
+            assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
+            rows[1].high = 18.; rows[1].close = 17.;
+            write(&rows);
+            let reloaded = load_candle_map(data_root, &req).await.unwrap();
+            assert_eq!(reloaded.candles_by_symbol[symbol][0].close, 17.);
+            assert_eq!(reloaded.candles_by_symbol[symbol][0].volume, 5.);
             std::fs::remove_dir_all(root).unwrap();
         }
     }
@@ -1026,7 +868,7 @@ mod tests {
         let label = format!("{}_{}_{}", req.market_label(), req.venue_label(), req.candle_interval().unwrap().cache_label());
         let cached = cache_file_path(data_root, "005930", &label, &req.start_date, &req.end_date);
         write_candles_parquet(&cached, &[row.candle]).unwrap();
-        assert!(load_candle_map(data_root, &req).await.unwrap_err().to_string().starts_with("KRX_REIMPORT_REQUIRED:"));
+        assert_eq!(load_candle_map(data_root, &req).await.unwrap().candles_by_symbol["005930"], vec![row.candle]);
         for venue in ["nxt", "unified"] {
             let path = root.join(format!("candle-store/{venue}/D/005930.csv"));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1061,22 +903,14 @@ mod tests {
     }
 
     #[test]
-    fn n13_f1_missing_authority_is_typed_unavailable_before_store_conversion() {
-        let root = std::env::temp_dir().join(format!(
-            "n13-f1-missing-authority-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let error = ProvenHistoricalLoader::capture(root.to_str().unwrap(), &RunRequest::default())
-            .err()
-            .expect("missing authority must fail closed");
-        assert!(
-            error.starts_with("historical_authority_unavailable:"),
-            "{error}"
-        );
+    fn n13_f1_missing_store_is_unavailable_without_requiring_calendar() {
+        let root = std::env::temp_dir().join(format!("degate-empty-{}", crate::candle_wal::tx_id()));
+        let req = RunRequest { start_date: "2026-01-02".into(), end_date: "2026-01-02".into(),
+            interval: "1d".into(), ..Default::default() };
+        let loader = ProvenHistoricalLoader::capture(root.to_str().unwrap(), &req).unwrap();
+        let error = loader.equity(root.to_str().unwrap(), "005930", "1d", None, None).unwrap_err();
+        assert!(error.starts_with("historical_data_unavailable:"), "{error}");
+        assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
     }
 
     #[test]
@@ -1226,76 +1060,44 @@ mod tests {
 #[path = "u28c_tests.rs"]
 mod u28c_tests;
 
-/// SPL replay execution clock: the existing calendar engine owns shortened bars
-/// and period settlement. Never infer completion as label + nominal duration.
+/// Replay clocks depend on received bar labels, never calendar completion.
 pub(crate) fn prepare_bar_settlements(
-    data_root: &str,
+    _data_root: &str,
     req: &RunRequest,
     candles: &HashMap<String, Vec<Candle>>,
-    plan: Option<&crate::graph_runtime::model::RuntimeGraphPlan>,
+    _plan: Option<&crate::graph_runtime::model::RuntimeGraphPlan>,
 ) -> Result<RunRequest, String> {
-    // Daily-buy accounting and wall-clock risk policy consume confirmed completion instants.
-    if plan.is_none_or(|p| p.risk.max_daily_buys_per_symbol.is_none() && !(req.is_us() && p.risk.policy.needs_clock())) {
-        return Ok(req.clone());
-    }
-    let (engine, _) = crate::series_fetch::freshness::load_proven(data_root)?;
     let mut prepared = req.clone();
-    prepared.bar_settlements = calendar_bar_settlements(&engine, chrono::Utc::now(), req, candles)?;
+    prepared.bar_settlements = bar_settlements(req, candles)?;
     Ok(prepared)
 }
 
-pub(super) fn calendar_bar_settlements<C: crate::candle_expectations::Calendar>(
-    engine: &crate::candle_expectations::ExpectationEngine<C>,
-    as_of: chrono::DateTime<chrono::Utc>,
+pub(super) fn bar_settlements(
     req: &RunRequest,
     candles: &HashMap<String, Vec<Candle>>,
 ) -> Result<std::collections::BTreeMap<i64, i64>, String> {
-    use crate::candle_expectations::{DateRange, PeriodOutcome, PeriodState, SlotOutcome};
-    let interval = req.candle_interval().map_err(|e| e.to_string())?;
-    let session = req.session.as_deref().ok_or("RISK_POLICY_UNRESOLVED: settlement requires session")?;
-    let mut result = std::collections::BTreeMap::new();
-    let labels = candles.values().flatten().map(|c| c.ts).collect::<std::collections::BTreeSet<_>>();
-    let mut by_date = std::collections::BTreeMap::<chrono::NaiveDate, Vec<i64>>::new();
-    for label in labels {
-        let utc = chrono::DateTime::from_timestamp(label, 0).ok_or("invalid bar label")?;
-        let date = if interval.is_intraday() {
-            crate::series_fetch::freshness::trading_date(session, utc, true)?
-        } else if !req.is_us() && !matches!(interval, CandleInterval::Daily) {
-            // Domestic W/M/Y replay already uses calendar settlement instants.
-            chrono::DateTime::from_timestamp(domestic_visibility_label(&req.interval, label), 0).ok_or("invalid period")?.date_naive()
-        } else { utc.date_naive() };
-        by_date.entry(date).or_default().push(label);
+    candles.values().flatten().map(|c| Ok((c.ts, bar_available_at(req, c.ts)?))).collect()
+}
+
+pub(super) fn bar_available_at(req: &RunRequest, ts: i64) -> Result<i64, String> {
+    match req.candle_interval().map_err(|e| e.to_string())? {
+        CandleInterval::Minute(minutes) => Ok(ts + if req.is_us() { i64::from(minutes) * 60 } else { 0 }),
+        interval => {
+            let tf = match interval { CandleInterval::Daily => "D", CandleInterval::Weekly => "W",
+                CandleInterval::Monthly => "M", CandleInterval::Yearly => "Y", _ => unreachable!() };
+            crate::candle::period_available_at(ts, tf, req.is_us())
+        },
     }
-    for (date, labels) in by_date {
-        let mut expected = std::collections::BTreeMap::new();
-        if interval.is_intraday() {
-            if let SlotOutcome::Available { slots, .. } = engine.expected_slots(session, date, &req.interval).map_err(|e| e.to_string())? {
-                for slot in slots.into_iter().filter(|s| s.settled_at <= as_of.timestamp()) {
-                    // LS and normalized KIS domestic minutes are interval-end labelled.
-                    let label = if req.is_us() { slot.ts } else {
-                        // Same right-closed grid as aggregate_stored_minutes, including
-                        // partial final buckets (15:19..15:20 -> 15:21 for 3m).
-                        let CandleInterval::Minute(minutes) = interval else { unreachable!() };
-                        let width = i64::from(minutes) * 60;
-                        (slot.ts_end - 1).div_euclid(width) * width + width
-                    };
-                    expected.insert(label, slot.settled_at);
-                }
-            }
-        } else {
-            let tf = match interval { CandleInterval::Daily => "D", CandleInterval::Weekly => "W", CandleInterval::Monthly => "M", CandleInterval::Yearly => "Y", _ => unreachable!() };
-            let venue = if req.is_us() { "us".to_string() } else { req.venue_label() };
-            if let PeriodOutcome::Available { periods, .. } = engine.expected_periods(session, &venue, tf, DateRange { start: date, end: date, as_of }).map_err(|e| e.to_string())? {
-                for period in periods.into_iter().filter(|p| p.state == PeriodState::Closed) {
-                    expected.insert(period.physical_ts, period.settlement_at);
-                    expected.insert(period.settlement_at, period.settlement_at);
-                }
-            }
-        }
-        for label in labels {
-            let settled = expected.get(&label).ok_or_else(|| format!("RISK_POLICY_UNRESOLVED: bar_settlements[{label}]: calendar completion unavailable"))?;
-            result.insert(label, *settled);
-        }
-    }
-    Ok(result)
+}
+
+/// Date labels do not become instants when daily-buy accounting reads them.
+pub(super) fn bar_trading_date(req: &RunRequest, ts: i64) -> Result<String, String> {
+    let at = chrono::DateTime::from_timestamp(ts, 0).ok_or("invalid bar timestamp")?;
+    let date = if req.candle_interval().map_err(|e| e.to_string())?.is_intraday() {
+        let zone = if req.is_us() { chrono_tz::America::New_York } else { chrono_tz::Asia::Seoul };
+        at.with_timezone(&zone).date_naive()
+    } else {
+        at.date_naive()
+    };
+    Ok(date.to_string())
 }

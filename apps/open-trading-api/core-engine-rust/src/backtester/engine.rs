@@ -68,13 +68,6 @@ pub fn run_with_series(
     }
     super::provider_gaps::require_signal(req, candles_by_symbol)?;
     let candle_interval = req.candle_interval()?;
-    if graph_plan.is_some_and(|p| p.risk.max_daily_buys_per_symbol.is_some() || (req.is_us() && p.risk.policy.needs_clock())) {
-        for candle in candles_by_symbol.values().flatten() {
-            if !req.bar_settlements.contains_key(&candle.ts) {
-                anyhow::bail!("RISK_POLICY_UNRESOLVED: bar_settlements[{}]: submission trading date requires calendar completion", candle.ts);
-            }
-        }
-    }
     if let Some(plan) = graph_plan {
         plan.risk.policy.validate(candle_interval.is_intraday()).map_err(anyhow::Error::msg)?;
         if plan.risk.policy.needs_clock() {

@@ -356,9 +356,9 @@ pub(crate) fn run_single_symbol(
         } else {
             sync_builtin_state_from_price(&mut row, None);
         }
-        let settled_at = req.bar_settlements.get(&candle.ts).copied().unwrap_or(candle.ts);
-        let submission_date = if req.is_us() { crate::us_session::at(settled_at).trading_date }
-            else { chrono::DateTime::from_timestamp(settled_at, 0).expect("candle timestamp").with_timezone(&chrono_tz::Asia::Seoul).format("%Y-%m-%d").to_string() };
+        let settled_at = req.bar_settlements.get(&candle.ts).copied()
+            .unwrap_or(super::data_loader::bar_available_at(req, candle.ts).expect("validated replay clock"));
+        let submission_date = super::data_loader::bar_trading_date(req, candle.ts).expect("validated bar date");
         if submission_date != daily_date { daily_date = submission_date; daily_buys = 0; }
         let regime = regimes.as_ref().map(|r| r[index]);
         let bull = regime.and_then(|r| r.bull);
@@ -376,9 +376,9 @@ pub(crate) fn run_single_symbol(
         let mut graph_size = GraphOrderSize::Full;
         let mut graph_position_adjustment = false;
         // U8: domestic stored minutes use interval-end labels; US minutes use
-        // interval-start labels and need calendar completion. Never add a bar to KR time.
+        // interval-start labels. Both clocks use the bar end, without calendar proof.
         let local_minutes = session_definition.as_ref()
-            .and_then(|definition| definition.local_minutes(if req.is_us() { settled_at } else { candle.ts }).ok());
+            .and_then(|definition| definition.local_minutes(settled_at).ok());
         let priority_exit = graph_plan.and_then(|plan|
             plan.risk.policy.priority_exit(position_qty, close, local_minutes));
         let protection_exit = protect_state.latch_reason.filter(|_| protect_state.latched && position_qty > 0).map(|r| r.as_str());
