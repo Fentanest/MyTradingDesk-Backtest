@@ -2,7 +2,7 @@
 //! core private-network boundary; public authentication/challenges live in Go.
 //! No broker call occurs in apply or recovery. Immutable intent precedes WAL.
 use super::*;
-use crate::candle_ingestion_fetch::{index_bucket_start, index_next_bucket};
+use crate::candle_ingestion_fetch::{index_bucket_start};
 use crate::candle_store::{self as store, collection_gate, parallel_update};
 use crate::state::EngineState;
 use axum::{
@@ -92,23 +92,11 @@ fn manifest(run: &Path, root: &Path, expected: &str) -> Result<Manifest> {
     );
     Ok(m)
 }
-// Conservative full calendar boundary: never certify the currently forming
-// W/M/Y bucket from a request's end label (F1 includes its calendar end).
-pub(super) fn closed(c: &Coordinate, now: chrono::DateTime<chrono::Utc>) -> Result<()> {
+// Explicit requests validate the coordinate, independently of calendar closure.
+pub(super) fn requested_coordinate(c: &Coordinate, _now: chrono::DateTime<chrono::Utc>) -> Result<()> {
     require_daily(std::slice::from_ref(c))?;
-    ensure!(
-        c.supported() && !(c.venue == "unified" && c.period != "D"),
-        "unsupported coordinate"
-    );
-    let target = NaiveDate::parse_from_str(&c.target, "%Y%m%d")?;
-    let today = if c.is_us() {
-        let settled=crate::us_candle_store::full_session_settled_date(now.timestamp());
-        NaiveDate::parse_from_str(&settled,"%Y-%m-%d")?.succ_opt().context("date overflow")?
-    } else { now.with_timezone(&chrono_tz::Asia::Seoul).date_naive() };
-    ensure!(
-        index_next_bucket(&c.period, index_bucket_start(&c.period, target)) <= today,
-        "target bucket is not closed"
-    );
+    ensure!(c.supported(), "unsupported coordinate");
+    NaiveDate::parse_from_str(&c.target, "%Y%m%d")?;
     Ok(())
 }
 
@@ -375,7 +363,7 @@ async fn apply_locked(parent: &Path, root: &Path, id: &str, hash: &str, service:
             let m = manifest(&run, &root, hash)?;
             require_daily(&m.spec.coordinates)?;
             for c in m.candidates.iter().filter(|c| c.comparison.eligible) {
-                closed(&c.coordinate, chrono::Utc::now())?;
+                requested_coordinate(&c.coordinate, chrono::Utc::now())?;
             }
             // Keep startup recovery semantics, but never rescan unrelated WALs
             // while live readers share the parser with this bounded apply.
@@ -963,7 +951,7 @@ pub(crate) async fn post_handler(
                 "invalid start options"
             );
             for c in &intent.coordinates {
-                closed(c, chrono::Utc::now())?;
+                requested_coordinate(c, chrono::Utc::now())?;
             }
             if intent_path.exists() {
                 let saved: RunSpec = read(&intent_path)?;

@@ -144,64 +144,11 @@ impl Drop for ManualUpdateGuard {
     }
 }
 
-fn manual_window(
-    descriptor: &crate::ingestion_coordinates::RetryDescriptor,
-    at: chrono::DateTime<Utc>,
-) -> Result<(Option<String>, std::time::Duration)> {
-    let target = NaiveDate::parse_from_str(&descriptor.target_date, "%Y-%m-%d")
-        .context("historical_retry_target_unsupported")?;
-    let (hh, mm) = parse_hhmm(&venue_update_time(&descriptor.venue));
-    let local = crate::util::kst_offset();
-    let start = local
-        .from_local_datetime(
-            &target
-                .and_hms_opt(hh, mm, 0)
-                .ok_or_else(|| anyhow!("safety_window_unavailable"))?,
-        )
-        .single()
-        .ok_or_else(|| anyhow!("safety_window_unavailable"))?
-        .with_timezone(&Utc);
-    let key = format!(
-        "CANDLE_UPDATE_WINDOW_MINUTES_{}",
-        normalize_venue(&descriptor.venue).to_uppercase()
-    );
-    let minutes = std::env::var(key)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(if normalize_venue(&descriptor.venue) == "nxt" {
-            450
-        } else {
-            660
-        });
-    let end = start + Duration::minutes(i64::try_from(minutes).unwrap_or(i64::MAX));
-    anyhow::ensure!(at < end, "historical_retry_target_unsupported");
-    let persisted = descriptor
-        .not_before
-        .as_deref()
-        .map(DateTime::parse_from_rfc3339)
-        .transpose()
-        .map_err(|_| anyhow!("invalid_retry_state"))?
-        .map(|value| value.with_timezone(&Utc));
-    let not_before = if at < start { Some(start) } else { None };
-    let not_before = match (not_before, persisted.filter(|value| *value > at)) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (left, right) => left.or(right),
-    };
-    anyhow::ensure!(
-        not_before.is_none_or(|value| value < end),
-        "safety_window_unavailable"
-    );
-    let remaining = (end - at)
-        .to_std()
-        .map_err(|_| anyhow!("safety_window_unavailable"))?;
-    Ok((not_before.map(|value| value.to_rfc3339()), remaining))
-}
-
 pub(crate) fn manual_retry_preflight(
     state: &EngineState,
     descriptor: &crate::ingestion_coordinates::RetryDescriptor,
 ) -> Result<Option<String>> {
-    let _maintenance_writer = collection_gate::collector(&state.data_root)?;
+    let _maintenance_writer = collection_gate::writer(&state.data_root)?;
     anyhow::ensure!(!UPDATE_RUNNING.load(Ordering::SeqCst), "already_running");
     anyhow::ensure!(
         !state.gateway_internal_url.is_empty(),
@@ -212,7 +159,7 @@ pub(crate) fn manual_retry_preflight(
     if descriptor.execution_state == "kis_queued" || descriptor.attempts_ls >= 3 {
         anyhow::ensure!(descriptor.attempts_kis < 3, "attempts_exhausted");
     }
-    manual_window(descriptor, Utc::now()).map(|value| value.0)
+    Ok(None)
 }
 
 pub(crate) async fn manual_retry_one(
@@ -221,7 +168,7 @@ pub(crate) async fn manual_retry_one(
     retry_id: &str,
 ) -> Result<crate::coordinate_retry::NativeRetryOutcome> {
     period_reset::check_ready(&state.data_root, &format!("candle-store/{}/{}/{}.csv", descriptor.venue, descriptor.timeframe, descriptor.symbol))?;
-    let _maintenance_writer = collection_gate::collector(&state.data_root)?;
+    let _maintenance_writer = collection_gate::writer(&state.data_root)?;
     UPDATE_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
@@ -235,17 +182,6 @@ pub(crate) async fn manual_retry_one(
         &descriptor.revision,
     )
     .map_err(|failure| anyhow!(failure.1))?;
-    let (not_before, remaining) = manual_window(&fresh, Utc::now())?;
-    if not_before.is_some() {
-        return Ok(crate::coordinate_retry::NativeRetryOutcome {
-            state: "waiting".into(),
-            reason: Some("retry_deadline_pending".into()),
-            not_before,
-            attempts_ls: fresh.attempts_ls,
-            attempts_kis: fresh.attempts_kis,
-            native_outcome_ref: None,
-        });
-    }
     let mut progress = parallel_update::load(&state.data_root)?;
     anyhow::ensure!(
         progress.campaign_id == fresh.campaign && progress.frozen_work_ref.len() == 64,
@@ -279,6 +215,9 @@ pub(crate) async fn manual_retry_one(
             .is_none_or(|value| value == retry_id),
         "already_running"
     );
+    if coordinate.coverage_state == UpdateCoverageState::TargetRemoved {
+        coordinate.coverage_state = UpdateCoverageState::MissingRetryable;
+    }
     if coordinate.manual_retry_id.is_none() {
         coordinate.manual_retry_id = Some(retry_id.to_string());
         // U5: preserve the existing 25-call envelope, assigned to the sole supplier.
@@ -300,7 +239,7 @@ pub(crate) async fn manual_retry_one(
         ],
         deterministic_retry: std::time::Duration::from_secs(60),
         throttle: std::time::Duration::ZERO,
-        window: Some(remaining),
+        window: None,
         manual: true,
     };
     let disposition = run_one_update_task(
@@ -3950,7 +3889,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
     }
     // PLAN-v0.3 §3.3 레그 직전 판정: 수집 대상에서 빠졌거나 휴지통이면 공급자를 부르지
     // 않고 `target_removed` 로 정산한다(분모에 남고 동결 계획·해시는 그대로).
-    if let Some(proof) = kr_leg_removed(data_root, &task.code) {
+    if let Some(proof) = (!timing.manual).then(|| kr_leg_removed(data_root, &task.code)).flatten() {
         settle_target_removed(progress, task, proof);
         return Ok(TaskDisposition::Settled);
     }

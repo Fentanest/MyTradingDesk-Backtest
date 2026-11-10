@@ -673,15 +673,14 @@ impl CandleIngestionService {
         ) {
             return Err(anyhow!("unsupported ingestion request source"));
         }
-        // PLAN-v0.3 §3.2 입구 1곳 판정: equity 새 적재 = 수집 대상 ∧ ¬휴지통. 모든 요청
-        // 출처(결손 승격·공개 등록·무결성 재수집·추가 즉시 적재·WAL Abort 재큐)가 여기를
-        // 지난다. 잠금은 요청이 원장에 들어갈 때까지 쥔다(빼기 은퇴와 엇갈리지 않게).
+        // Explicit demand is independent of automatic selection. Serialize registration
+        // with retirement until the ledger request is durable.
         let _targets_guard = match crate::collection_targets::Market::from_equity_asset(&key.asset) {
-            Some(market) => Some(crate::collection_targets::admit_equity_locked(
-                &self.data_root,
-                market,
-                &key.symbol,
-            )?),
+            Some(market) => Some(if matches!(request_source, "consumer_store_miss" | "user_registration" | "integrity_recollection") {
+                crate::collection_targets::admit_requested_equity_locked(market, &key.symbol)?
+            } else {
+                crate::collection_targets::admit_equity_locked(&self.data_root, market, &key.symbol)?
+            }),
             None => None,
         };
         let mut ledger = self.ledger.lock().unwrap();
@@ -824,7 +823,7 @@ impl CandleIngestionService {
 
     pub(crate) fn requeue_wal_abort(&self, key: IngestionKey) -> Result<()> {
         // 수집 대상 밖·휴지통 equity 좌표는 다시 큐에 넣지 않는다(입구 판정이 거부).
-        let (id, _) = match self.register(key.clone(), "consumer_store_miss") {
+        let (id, _) = match self.register(key.clone(), crate::collection_targets::TARGET_REQUEST_SOURCE) {
             Ok(registered) => registered,
             Err(error) => {
                 if let Some(reason) = crate::collection_targets::not_collected_reason(&error) {
@@ -891,15 +890,11 @@ impl CandleIngestionService {
     }
 
     pub fn restart(&self, scope: &ControlScope, mode: RestartMode) -> Result<Vec<String>> {
-        // from-scratch 복제는 equity 새 적재다 — 입구 판정을 지난다(BT-C2 검수 비차단 2:
-        // U30 정산이 `target_removed` 를 `period_reset_retired` 로 덮은 요청도 여기서 막힌다).
-        // 잠금 순서는 등록과 같다: 수집 대상 잠금 → 원장 잠금. 실효 집합은 시장마다 한 번.
+        // Explicit restart preserves history and serializes with retirement.
         let _targets = match mode {
             RestartMode::FromScratch => Some(crate::collection_targets::lock()?),
             RestartMode::Checkpoint => None,
         };
-        let mut effective: BTreeMap<&'static str, Option<crate::collection_targets::EffectiveSet>> =
-            BTreeMap::new();
         let mut ledger = self.ledger.lock().unwrap();
         let mut ids = Vec::new();
         let mut replacements = Vec::new();
@@ -926,29 +921,18 @@ impl CandleIngestionService {
                     if !matches!(
                         request.state,
                         RequestState::Completed | RequestState::Failed
-                    ) || is_target_removed(request)
+                    )
                     {
                         continue;
-                    }
-                    if let Some(market) =
-                        crate::collection_targets::Market::from_equity_asset(&request.key.asset)
-                    {
-                        let set = effective.entry(market.as_str()).or_insert_with(|| {
-                            crate::collection_targets::effective_set_locked(&self.data_root, market)
-                                .map_err(|error| {
-                                    tracing::warn!("from-scratch restart: collection targets unknown: {error:#}")
-                                })
-                                .ok()
-                        });
-                        if !set.as_ref().is_some_and(|set| set.contains(&request.key.symbol)) {
-                            continue;
-                        }
                     }
                     let now = Utc::now().to_rfc3339();
                     let mut replacement = request.clone();
                     replacement.request_id = new_request_id();
                     if replacement.key.asset == "index_kr" {
                         replacement.source = provider_for(&replacement.key)?.into();
+                    }
+                    if matches!(replacement.key.asset.as_str(), "equity_kr" | "equity_us") {
+                        replacement.request_source = "user_registration".into();
                     }
                     replacement.state = RequestState::Queued;
                     replacement.attempt = 0;
@@ -1353,13 +1337,14 @@ impl CandleIngestionService {
         self.dispatch_next_at(Utc::now())
     }
 
-    fn dispatch_next_at(&self, now: chrono::DateTime<Utc>) -> Result<Option<IngestionRequest>> {
+    fn dispatch_next_at(&self, _now: chrono::DateTime<Utc>) -> Result<Option<IngestionRequest>> {
         let mut ledger = self.ledger.lock().unwrap();
+        let jobs = ledger.badrow_jobs.clone();
         let dispatchable = |request: &IngestionRequest| {
             request.state == RequestState::Queued
                 && request_supply_veto(&self.data_root, request).is_none()
-                && (request.request_source != "integrity_recollection"
-                    || integrity_recollection_window(now))
+                && (!crate::candle_store::collection_gate::paused(&self.data_root)
+                    || explicit_request(request, &jobs))
         };
         let start = ledger
             .last_dispatched_asset
@@ -1516,10 +1501,12 @@ impl CandleIngestionService {
         keep: impl Fn(&str) -> bool,
     ) -> Result<usize> {
         let mut ledger = self.ledger.lock().unwrap();
+        let jobs = ledger.badrow_jobs.clone();
         let now = Utc::now().to_rfc3339();
         let mut count = 0;
         for request in ledger.requests.iter_mut().filter(|request| {
             request.key.asset == asset && !is_retired(request) && !keep(&request.key.symbol)
+                && !explicit_request(request, &jobs)
         }) {
             request.error = Some(error_dto(
                 request,
@@ -1554,10 +1541,11 @@ impl CandleIngestionService {
 
     fn claim_pending_wake(&self) -> Result<bool> {
         let mut ledger = self.ledger.lock().unwrap();
-        let pending = ledger.wake_pending
-            || ledger.requests.iter().any(|request| {
+        let pending = ledger.requests.iter().any(|request| {
                 request.state == RequestState::Queued
                     && request_supply_veto(&self.data_root, request).is_none()
+                    && (!crate::candle_store::collection_gate::paused(&self.data_root)
+                        || explicit_request(request, &ledger.badrow_jobs))
             });
         if pending && ledger.wake_pending {
             ledger.wake_pending = false;
@@ -1778,6 +1766,14 @@ fn provider_for(key: &IngestionKey) -> Result<&'static str> {
         "bond_yield_indicator" => return Err(anyhow!(BOND_YIELD_PROVIDER_UNAVAILABLE)),
         _ => return Err(anyhow!("unsupported candle asset")),
     })
+}
+
+fn explicit_request(request: &IngestionRequest, jobs: &BTreeMap<String, crate::provider_bad_rows::recheck::Job>) -> bool {
+    matches!(request.request_source.as_str(), "user_registration" | "integrity_recollection")
+        || (request.request_source == "consumer_store_miss"
+            && matches!(request.key.asset.as_str(), "equity_kr" | "equity_us"))
+        || (request.request_source == "provider_bad_row_refetch"
+            && jobs.get(&request.request_id).is_some_and(|job| !job.automatic))
 }
 
 /// A durable request retains its queue row, checkpoint, and expected range.
@@ -2256,8 +2252,8 @@ pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value
             "coverage_state": "unavailable",
             "coverage_rate_percent": null,
             "reason": "expected_bucket_evidence_not_projected",
-            "dispatch_window": "Asia/Seoul 04:00 <= local < 09:00",
-            "window_open": integrity_recollection_window(Utc::now()),
+            "dispatch_window": null,
+            "window_open": true,
         },
         "registered_sources": sources,
         "coverage": coverage_by_request,
@@ -2725,21 +2721,6 @@ pub async fn registration_handler(
         symbol: body.symbol.trim().to_ascii_uppercase(),
         timeframe: normalize_timeframe(&body.timeframe),
     };
-    // PLAN-v0.3 §3.2: 공개 equity 등록은 닫는다 — 종목 추가는 수집 대상 메뉴(운영자)로.
-    // 기간 지정 국장 W/M/Y 등록(U30 기간 초기화 수신, `scripts/u10-prep.py receive`)만
-    // 남기며 그것도 아래 입구 판정을 지난다.
-    if crate::collection_targets::Market::from_equity_asset(&key.asset).is_some()
-        && body.required_start_ts.is_none()
-        && body.required_end_ts.is_none()
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "equity registration is closed; add the symbol in collection targets",
-                "collection_targets": "/api/collection-targets",
-            })),
-        ));
-    }
     body.validate_required_range(&key)
         .and_then(|end| state
         .candle_ingestion
@@ -2902,7 +2883,7 @@ pub async fn integrity_recollection_handler(
             "state": "new",
             "request_source": "integrity_recollection",
             "transport_started": false,
-            "dispatch_window": "Asia/Seoul 04:00 <= local < 09:00",
+            "dispatch_window": null,
         })),
     ))
 }
@@ -3551,11 +3532,6 @@ fn seed_scope(asset: Option<String>, symbol: Option<String>) -> Result<ControlSc
     })
 }
 
-fn integrity_recollection_window(now: chrono::DateTime<Utc>) -> bool {
-    let hour = now.with_timezone(&Seoul).hour();
-    (4..9).contains(&hour)
-}
-
 fn integrity_recollection_retryable(request: &IngestionRequest) -> bool {
     request.request_source == "integrity_recollection"
         && request.state == RequestState::Failed
@@ -3566,49 +3542,46 @@ fn integrity_recollection_retryable(request: &IngestionRequest) -> bool {
 fn spawn_integrity_recollection_scheduler(state: Arc<EngineState>) {
     tokio::spawn(async move {
         loop {
-            let now = Utc::now();
-            if integrity_recollection_window(now) {
-                let scope = ControlScope {
+            let scope = ControlScope {
+                request_source: Some("integrity_recollection".to_string()),
+                ..ControlScope::default()
+            };
+            let snapshot = state.candle_ingestion.snapshot_scope(&scope);
+            for request in snapshot
+                .iter()
+                .filter(|request| integrity_recollection_retryable(request))
+            {
+                let request_scope = ControlScope {
+                    request_id: Some(request.request_id.clone()),
                     request_source: Some("integrity_recollection".to_string()),
                     ..ControlScope::default()
                 };
-                let snapshot = state.candle_ingestion.snapshot_scope(&scope);
-                for request in snapshot
-                    .iter()
-                    .filter(|request| integrity_recollection_retryable(request))
-                {
-                    let request_scope = ControlScope {
-                        request_id: Some(request.request_id.clone()),
-                        request_source: Some("integrity_recollection".to_string()),
-                        ..ControlScope::default()
-                    };
-                    if let Err(error) = state
-                        .candle_ingestion
-                        .restart(&request_scope, RestartMode::Checkpoint)
-                    {
-                        tracing::error!(
-                            "N1 integrity recollection checkpoint restart failed: {error:#}"
-                        );
-                    }
-                }
-                if snapshot
-                    .iter()
-                    .any(|request| request.state == RequestState::New)
-                {
-                    if let Err(error) = state.candle_ingestion.start(&scope) {
-                        tracing::error!(
-                            "N1 integrity recollection queue transition failed: {error:#}"
-                        );
-                    }
-                }
-                if state
+                if let Err(error) = state
                     .candle_ingestion
-                    .snapshot_scope(&scope)
-                    .iter()
-                    .any(|request| request.state == RequestState::Queued)
+                    .restart(&request_scope, RestartMode::Checkpoint)
                 {
-                    spawn_worker(state.clone());
+                    tracing::error!(
+                        "N1 integrity recollection checkpoint restart failed: {error:#}"
+                    );
                 }
+            }
+            if snapshot
+                .iter()
+                .any(|request| request.state == RequestState::New)
+            {
+                if let Err(error) = state.candle_ingestion.start(&scope) {
+                    tracing::error!(
+                        "N1 integrity recollection queue transition failed: {error:#}"
+                    );
+                }
+            }
+            if state
+                .candle_ingestion
+                .snapshot_scope(&scope)
+                .iter()
+                .any(|request| request.state == RequestState::Queued)
+            {
+                spawn_worker(state.clone());
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
@@ -4013,7 +3986,7 @@ pub(crate) fn worker_running()->bool {WORKER_RUNNING.load(Ordering::Acquire)}
 fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>) {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "ingestion_worker");
-    let Ok(collector) = crate::candle_store::collection_gate::collector(&state.data_root) else { return; };
+    let Ok(collector) = crate::candle_store::collection_gate::writer(&state.data_root) else { return; };
     let ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
         Err(error) => {
@@ -4052,7 +4025,6 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
             env_usize("CANDLE_INGESTION_RUN_WALL_SECONDS", 1_800).clamp(60, 7_200) as u64,
         );
         loop {
-            if crate::candle_store::collection_gate::paused(&state.data_root) { break; }
             if dispatched >= request_cap || started.elapsed() >= wall_cap {
                 tracing::info!(
                     "candle ingestion run cap reached: requests={dispatched}/{request_cap}, elapsed={:?}/{wall_cap:?}; durable wake continues queued work",
@@ -4174,6 +4146,8 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
         if state.candle_ingestion.snapshot().iter().any(|request| {
             request.state == RequestState::Queued
                 && request_supply_veto(&state.data_root, request).is_none()
+                && (!crate::candle_store::collection_gate::paused(&state.data_root)
+                    || explicit_request(request, &state.candle_ingestion.badrow_jobs()))
         }) {
             if let Err(error) = state.candle_ingestion.mark_pending_wake() {
                 tracing::error!("candle ingestion pending wake persistence failed: {error:#}");
@@ -5181,6 +5155,55 @@ mod tests {
             0,
             "retired t8429/t8409/t1511 must never send"
         );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn w2i_paused_explicit_outside_targets_calls_and_stores_while_auto_waits() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol", axum::routing::get(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let raw = json!({"rt_cd":"0","output2":[{"stck_bsop_date":"20260914", "stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_clpr":"100","acml_vol":"2"}]}).to_string();
+                axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let (root, service) = service("w2i-explicit");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &["000001"], &[]);
+        crate::provider_bad_rows::tests::initialize(root.to_str().unwrap());
+        let key = |symbol: &str| IngestionKey {asset:"equity_kr".into(), market:"krx".into(), symbol:symbol.into(),timeframe:"W".into()};
+        let (auto,_) = service.register(key("000001"), crate::collection_targets::TARGET_REQUEST_SOURCE).unwrap();
+        crate::candle_store::collection_gate::control(root.to_str().unwrap(), "drain").unwrap();
+        let mut engine = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        engine.gateway_internal_url = url;
+        let state = Arc::new(engine);
+        state.candle_ingestion.start(&ControlScope {request_id:Some(auto.clone()),..Default::default()}).unwrap();
+        let body: RegistrationBody = serde_json::from_value(json!({"asset":"equity_kr","market":"krx","symbol":"005930","timeframe":"W",
+            "required_start_ts":integrity_date_timestamp("20260914").unwrap(),"required_end_ts":integrity_date_timestamp("20260914").unwrap()})).unwrap();
+        let (_, Json(registered)) = registration_handler(State(state.clone()),Json(body)).await.unwrap();
+        let id = registered["request_id"].as_str().unwrap().to_string();
+        spawn_worker(state.clone());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                spawn_worker(state.clone());
+                let requests = state.candle_ingestion.snapshot();
+                let request = requests.iter().find(|r|r.request_id==id).unwrap();
+                assert_ne!(request.state, RequestState::Failed, "{request:?}");
+                if request.state == RequestState::Completed && !worker_running() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        assert_eq!(crate::candle_store::read_candles(root.to_str().unwrap(),"krx","W","005930"), [Candle::new(integrity_date_timestamp("20260914").unwrap(),100.,101.,99.,100.,2.)]);
+        assert_eq!(state.candle_ingestion.snapshot().iter().find(|r|r.request_id==auto).unwrap().state, RequestState::Queued);
+        assert!(crate::candle_store::collection_gate::paused(root.to_str().unwrap()));
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -6740,7 +6763,7 @@ mod tests {
     }
 
     #[test]
-    fn integrity_recollection_dispatches_only_inside_the_five_hour_kst_window() {
+    fn integrity_recollection_dispatches_outside_former_window() {
         let (root, service) = service("integrity-window");
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let (request_id, duplicate) = service
@@ -6768,37 +6791,7 @@ mod tests {
             .single()
             .unwrap()
             .with_timezone(&Utc);
-        assert!(service.dispatch_next_at(before_window).unwrap().is_none());
-        assert_eq!(
-            service
-                .snapshot()
-                .into_iter()
-                .find(|request| request.request_id == request_id)
-                .unwrap()
-                .state,
-            RequestState::Queued
-        );
-
-        let window_start = Seoul
-            .with_ymd_and_hms(2026, 9, 5, 4, 0, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(
-            service
-                .dispatch_next_at(window_start)
-                .unwrap()
-                .unwrap()
-                .request_id,
-            request_id
-        );
-        assert!(!integrity_recollection_window(
-            Seoul
-                .with_ymd_and_hms(2026, 9, 5, 9, 0, 0)
-                .single()
-                .unwrap()
-                .with_timezone(&Utc)
-        ));
+        assert_eq!(service.dispatch_next_at(before_window).unwrap().unwrap().request_id, request_id);
         let mut failed = service
             .snapshot_scope(&scope)
             .into_iter()
@@ -6899,28 +6892,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// PLAN-v0.3 §3.2: 기간 없는 공개 equity 등록은 닫혔고(수집 대상 메뉴로 대체),
-    /// 결손 요청 입구는 거부를 409 와 사유로 돌려준다(요청 없음).
     #[tokio::test]
-    async fn public_equity_registration_is_closed_and_store_miss_refusal_is_typed() {
-        let (root, service) = service("public-closed");
+    async fn public_equity_registration_and_store_miss_accept_outside_targets() {
+        let (root, service) = service("public-explicit");
         let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
-        for (asset, market, symbol) in [("equity_kr", "krx", "005930"), ("equity_us", "us", "AAPL")] {
-            let body: RegistrationBody = serde_json::from_value(json!({
-                "asset": asset, "market": market, "symbol": symbol, "timeframe": "D",
-            })).unwrap();
-            let (status, _) = registration_handler(State(state.clone()), Json(body)).await.unwrap_err();
-            assert_eq!(status, StatusCode::FORBIDDEN);
+        // Exercise unbounded public registration without starting a second worker.
+        assert!(WORKER_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        let _worker = WorkerRunningGuard(&WORKER_RUNNING);
+        for (asset, market, symbol) in [("equity_kr","krx","005930"),("equity_us","us","AAPL")] {
+            let body = serde_json::from_value(json!({"asset":asset,"market":market,"symbol":symbol,"timeframe":"D"})).unwrap();
+            let (status, Json(registered)) = registration_handler(State(state.clone()), Json(body)).await.unwrap();
+            assert_eq!(status, StatusCode::CREATED);
+            assert!(state.candle_ingestion.snapshot().iter().any(|r|r.request_id==registered["request_id"].as_str().unwrap() && r.state==RequestState::Queued));
         }
+        let Json(status) = status_handler(State(state.clone())).await;
+        assert!(status["integrity_recollection_cohort"]["dispatch_window"].is_null());
         let miss: StoreMissBody = serde_json::from_value(json!({
-            "key": {"asset": "equity_us", "market": "us", "symbol": "AAPL", "timeframe": "D"},
+            "key":{"asset":"equity_us","market":"us","symbol":"MSFT","timeframe":"D"},
         })).unwrap();
-        let (status, Json(body)) = store_miss_handler(State(state.clone()), Json(miss)).await.unwrap_err();
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["status"], "not_collected");
-        assert_eq!(body["reason"], "수집 대상 확인 불가", "대상 파일이 없으면 모름 — 허용이 아니다");
-        assert!(state.candle_ingestion.snapshot().is_empty());
-        let _ = std::fs::remove_dir_all(root);
+        let (status, Json(body)) = store_miss_handler(State(state.clone()),Json(miss)).await.unwrap();
+        assert_eq!(status,StatusCode::ACCEPTED);
+        assert_eq!(body["ingestion"]["state"],"new");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -8151,7 +8144,7 @@ mod tests {
     }
 
     #[test]
-    fn badrow_recheck_tick_and_register_respect_collector_pause() {
+    fn badrow_paused_tick_stops_but_manual_registration_dispatches() {
         use crate::provider_bad_rows as br;
         let (root, service) = service("recheck-pause");
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -8176,11 +8169,14 @@ mod tests {
             items: vec![br::Selection { id: item.id, revision: item.revision, raw_row_sha256: item.observation.raw_row_sha256 }],
             reason: "manual".into(), ledger_request_id: "op-pause-manual".into(),
         };
-        assert!(br::recheck::register(&state, &m, false, now).is_err());
+        assert!(br::recheck::register(&state, &m, false, now).is_ok());
+        let manual = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+        assert!(!state.candle_ingestion.badrow_jobs()[&manual.request_id].automatic);
+        br::recheck::before_fetch(&state, &manual).unwrap();
         assert_eq!(gate(root_str, "status").unwrap()["drained"], true);
         gate(root_str, "resume").unwrap();
         br::recheck::tick_once(&state, now + chrono::Duration::minutes(1)).unwrap();
-        assert_eq!(state.candle_ingestion.badrow_jobs().len(), 1, "resumed tick registers due item");
+        assert_eq!(state.candle_ingestion.badrow_jobs().len(), 2, "resumed tick registers next due item");
         std::fs::remove_dir_all(root).unwrap();
     }
 

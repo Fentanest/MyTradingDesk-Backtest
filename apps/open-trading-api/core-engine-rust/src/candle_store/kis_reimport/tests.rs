@@ -593,7 +593,7 @@ async fn u28b_reimport_period_requests_rejected_before_reservation_or_write() {
         .unwrap_err().to_string().contains("reimport_daily_only"));
     assert!(apply_coordinate(&f.staging, &f.canonical, &spec, 0).await
         .unwrap_err().to_string().contains("reimport_daily_only"));
-    assert!(operator::closed(&spec.coordinates[0], chrono::Utc::now())
+    assert!(operator::requested_coordinate(&spec.coordinates[0], chrono::Utc::now())
         .unwrap_err().to_string().contains("reimport_daily_only"));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(snapshot(&f.canonical), before);
@@ -1257,7 +1257,7 @@ async fn p5f3_reject_binding_busy_and_open_bucket() {
     let now = chrono::DateTime::parse_from_rfc3339("2026-09-18T00:00:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
-    assert!(operator::closed(&spec.coordinates[0], now).is_err());
+    assert!(operator::requested_coordinate(&spec.coordinates[0], now).is_ok());
     assert!(!f.staging.join("fixed-run/applications").exists());
 }
 
@@ -1479,7 +1479,7 @@ async fn p5f3_f1_preserves_other_coordinate_basis() {
 
 // M-b: reach the apply entry itself; a helper-only assertion misses removed wiring.
 #[tokio::test]
-async fn p5f3_f1_apply_rejects_open_bucket() {
+async fn p5f3_f1_apply_rejects_changed_request_proof() {
     let (f, _owner, _, _) = p5f3_fixture().await;
     let path = f.staging.join("fixed-run/manifest.json");
     let mut m: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1490,7 +1490,7 @@ async fn p5f3_f1_apply_rejects_open_bucket() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("target bucket is not closed"),
+        error.to_string().contains("page proof/cursor chain mismatch"),
         "{error:#}"
     );
     assert!(!f.staging.join("fixed-run/settlement-0.json").exists());
@@ -1649,7 +1649,7 @@ async fn u10_alpha_and_index_daily_replace_preserve_mixed_original_and_dates() {
         spec.coordinates[0].venue = venue.into();
         spec.coordinates[0].code = code.into();
         let c = &spec.coordinates[0];
-        operator::closed(c, chrono::Utc::now()).unwrap();
+        operator::requested_coordinate(c, chrono::Utc::now()).unwrap();
         let mut old = long_history();
         let attributed = crate::candle_provenance::attribute_with(f.canonical.to_str().unwrap(), &c.path(),
             &[old[0].candle], "D", vec![crate::candle_ingestion::ProviderProof {

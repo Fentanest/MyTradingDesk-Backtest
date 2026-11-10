@@ -44,11 +44,15 @@ func TestN14DProtectedPostToRustFixture(t *testing.T) {
 		if attempt == 1 {
 			want = http.StatusOK
 		}
-		if response.StatusCode != want || decoded["state"] != "queued_for_next_window" || decoded["reason"] != "queued_for_next_window" {
-			t.Fatalf("attempt %d Rust next-window preflight was not returned: status=%d body=%#v", attempt, response.StatusCode, decoded)
+		state, _ := decoded["state"].(string)
+		if response.StatusCode != want || (attempt == 0 && state != "queued") || state == "queued_for_next_window" {
+			t.Fatalf("attempt %d immediate Rust admission failed: status=%d body=%#v", attempt, response.StatusCode, decoded)
 		}
-		if decoded["not_before"] == nil || decoded["retry_id"] == nil {
-			t.Fatalf("durable next-window receipt is incomplete: %#v", decoded)
+		if (attempt == 0 && decoded["not_before"] != nil) || decoded["retry_id"] == nil {
+			t.Fatalf("immediate durable receipt is incomplete: %#v", decoded)
+		}
+		if attempt == 1 && decoded["deduplicated"] != true {
+			t.Fatalf("replay lost durable idempotency: %#v", decoded)
 		}
 	}
 }

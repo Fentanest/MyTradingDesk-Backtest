@@ -1216,7 +1216,7 @@ async fn u28b_f1_m5_partial_pending_is_rejected_before_replay() {
 }
 
 #[tokio::test]
-async fn u28b_f1_m6_unified_requires_closed_period_plan_before_admission() {
+async fn u28b_f1_m6_unified_collects_requested_forming_period_rows() {
     use super::super::kis_pages::{self, Journal};
     let root = temp_data_root("u28b-f1-m6");
     let _owner = crate::series_ledger_store::test_owner(&root);
@@ -1230,13 +1230,13 @@ async fn u28b_f1_m6_unified_requires_closed_period_plan_before_admission() {
     let id = coordinate_id(&p, &task);
     p.coordinates.insert(id.clone(), UpdateCoordinateState {
         kis_pages: Some(Journal::new("W", "20250101", "20250102").unwrap()), ..Default::default() });
-    // The calendar starts January 1; its first week is incomplete and forming.
-    let error = kis_pages::collect(&state, &task, "2025-01-02", instant("2025-01-02T00:00:00Z"), &mut p, false)
-        .await.err().unwrap();
-    assert!(error.to_string().contains("boundary_wait_calendar: no closed periods"), "{error:#}");
-    assert!(gateway.queries.lock().unwrap().is_empty());
-    assert_eq!(p.coordinates[&id].kis_physical_calls, 0);
-    assert!(read_candles(&root, "unified", "W", "000001").is_empty());
+    crate::provider_bad_rows::tests::initialize(&root);
+    kis_pages::collect(&state, &task, "2025-01-02", instant("2025-01-02T00:00:00Z"), &mut p, false).await.unwrap();
+    assert_eq!(gateway.queries.lock().unwrap().len(), 1);
+    assert_eq!(p.coordinates[&id].kis_physical_calls, 1);
+    let rows = read_candles(&root, "unified", "W", "000001");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0], Candle { ts:candle("2024-12-30").ts, open:10.0, high:11.0, low:9.0, close:10.0, volume:5.0 });
     gateway.server.abort();
     std::fs::remove_dir_all(root).unwrap();
 }

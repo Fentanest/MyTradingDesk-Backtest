@@ -478,8 +478,37 @@ mod tests {
         }
         let requests=seen.lock().unwrap();
         assert_eq!(requests.len(),3);
-        assert!(requests.iter().all(|q|q["execution_window"].is_null() && q["max_physical_attempts"]==1));
+        assert!(requests.iter().all(|q|q["execution_window"].is_null()));
+        assert!(requests.iter().all(|q|q["max_physical_attempts"]==1));
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_retry_attempts_clamp_to_one_and_three_on_actual_5xx() {
+        use super::*;
+        for (requested,expected) in [(0,1),(200,3)] {
+            let seen=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let calls=seen.clone();
+            let app=axum::Router::new().route("/v2/execute",axum::routing::post(move |axum::Json(q):axum::Json<Value>| {
+                let calls=calls.clone(); async move {
+                    let mut calls=calls.lock().unwrap(); calls.push(q.clone());
+                    // A broken upper clamp would reach the fourth send and succeed.
+                    if calls.len()>=4 { (axum::http::StatusCode::OK, axum::Json(json!({"request_id":q["request_id"],"tr":q["tr"],"status":200,"payload":{},"attempts":1,"result":"success"}))) }
+                    else { (axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(json!({"error":"synthetic_503"}))) }
+                }
+            }));
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client=Client::test_fixture(format!("http://{}",listener.local_addr().unwrap()));
+            let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+            let body=json!({"g3204InBlock":{"shcode":"AAPL"}});
+            let result=client.execute(ExecuteInput {tr:"g3204",lane:"background-repair/backfill",cursor:"",work_unit:"clamp",
+                body:&body,continuation:Continuation{key:"",enabled:false},execution_window:None,max_physical_attempts:Some(requested)}).await;
+            assert!(result.is_err());
+            let calls=seen.lock().unwrap();
+            assert_eq!(calls.len(),expected);
+            assert!(calls.iter().all(|q|q==&calls[0]), "transport retries retain authenticated request identity");
+            server.abort();
+        }
     }
 
     #[tokio::test]

@@ -1935,7 +1935,7 @@ mod n7s9 {
     }
 
     #[tokio::test]
-    async fn obs_s1_held_counts_match_pages_keep_blockers_and_mask_excluded_targets() {
+    async fn obs_s1_held_counts_match_pages_keep_blockers_outside_targets() {
         let root = Root::new();
         let mut kr = fixture(&root, true);
         let mut resolved = row("a", true);
@@ -2038,17 +2038,18 @@ mod n7s9 {
         .unwrap();
         let Json(filtered) = summary_handler(State(state.clone())).await.unwrap();
         let filtered = &filtered["ingestion_observability"][OWNERS[1]];
-        assert_eq!(filtered["reason"], "collection_targets_filtered");
-        assert_eq!(filtered["issue_counts"], json!({}));
-        assert_eq!(filtered["issue_counts_by_timeframe"], json!({}));
-        assert_eq!(filtered["recorded_totals"]["total"], summary["ingestion_observability"][OWNERS[1]]["total"]);
+        for field in ["reason", "issue_counts", "issue_counts_by_timeframe", "total", "blocker_count"] {
+            assert_eq!(filtered[field], obs[OWNERS[1]][field], "target changes cannot hide recorded {field}");
+        }
         let Json(page) = coordinates_handler(
             State(state),
             RawQuery(Some("owner=kr_incremental&held=true".into())),
         )
         .await
         .unwrap();
-        assert_eq!(page["total"], 0);
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["rows"][0]["symbol"], "b");
+        assert_eq!(page["rows"][0]["issue_kind"], "kis_scale_mismatch");
     }
 
     #[test]

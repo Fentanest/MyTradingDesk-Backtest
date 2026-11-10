@@ -59,9 +59,9 @@ pub(crate) fn register(
     automatic: bool,
     now: DateTime<Utc>,
 ) -> Result<Value> {
-    // Same collector guard as the ingestion worker: pause/drain refuses, and the
-    // guard is held through registration so `drained` cannot be observed mid-write.
-    let _collector = crate::candle_store::collection_gate::collector(&state.data_root)?;
+    // Automatic work honors pause; explicit work retains the same maintenance/write lease.
+    let _collector = if automatic { crate::candle_store::collection_gate::collector(&state.data_root)? }
+        else { crate::candle_store::collection_gate::writer(&state.data_root)? };
     let _permit = crate::series_ledger_store::runtime_write(&state.data_root)?;
     ensure!(
         safe(&r.ledger_request_id)
@@ -105,7 +105,8 @@ pub(crate) fn register(
         let market =
             crate::collection_targets::Market::parse(&o.market).context("invalid_coordinate")?;
         let _admission =
-            crate::collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)?;
+            if automatic { crate::collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)? }
+            else { crate::collection_targets::admit_requested_equity_locked(market, &o.symbol)? };
         for job in jobs
             .values()
             .filter(|j| coordinate_key(&j.item.observation) == coordinate_key(o))
@@ -202,11 +203,10 @@ pub(crate) fn before_fetch(state: &EngineState, request: &IngestionRequest) -> R
         .lock()
         .map_err(|_| anyhow!("badrow_lock_unavailable"))?;
     let o = &job.item.observation;
-    let _admission = crate::collection_targets::admit_equity_locked(
-        &state.data_root,
-        crate::collection_targets::Market::parse(&o.market).context("invalid_coordinate")?,
-        &o.symbol,
-    )
+    let market = crate::collection_targets::Market::parse(&o.market).context("invalid_coordinate")?;
+    let _admission = if job.automatic {
+        crate::collection_targets::admit_equity_locked(&state.data_root, market, &o.symbol)
+    } else { crate::collection_targets::admit_requested_equity_locked(market, &o.symbol) }
     .map_err(|_| anyhow!("target_removed"))?;
     let mut doc = load(&state.data_root)?;
     let mut item = doc
@@ -647,7 +647,7 @@ pub(crate) fn tick_once(state: &EngineState, now: DateTime<Utc>) -> Result<()> {
             && !jobs.values().any(|job| job.ledger_request_id == automatic_id(item))
             && crate::collection_targets::Market::parse(&item.observation.market).is_some_and(
                 |market| {
-                    crate::collection_targets::equity_admission(
+                    crate::collection_targets::automatic_admission(
                         &state.data_root,
                         market,
                         &item.observation.symbol,

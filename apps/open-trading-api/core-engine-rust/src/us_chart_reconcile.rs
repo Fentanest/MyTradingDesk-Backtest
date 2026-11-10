@@ -1263,7 +1263,7 @@ fn is_period_bucket(period: &str) -> bool {
 
 /// 수집 대상 입구 판정이 거부하면 `not_collected: <사유>`.
 fn not_collected(state: &EngineState, symbol: &str) -> Option<String> {
-    crate::collection_targets::equity_admission(
+    crate::collection_targets::automatic_admission(
         &state.data_root,
         crate::collection_targets::Market::Us,
         symbol,

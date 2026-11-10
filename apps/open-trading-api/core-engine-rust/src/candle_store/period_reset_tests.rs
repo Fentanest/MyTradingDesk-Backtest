@@ -527,10 +527,9 @@ fn u28d_f1_unsettled_reset_only_skips_its_coordinate() {
     cleanup(&root);
 }
 
-/// C3(PLAN-v0.3 §3.3): 수집 대상 밖 equity 좌표는 U30 기간 초기화가 받지 않는다 — 지운
-/// 뒤 정기 갱신이 다시 받지 않으므로 데이터만 사라진다(운영자 inspect·apply 공통 판정).
+/// Explicit reset accepts an existing coordinate independently of automatic selection.
 #[test]
-fn c3_reset_refuses_non_target_coordinate() {
+fn c3_explicit_reset_accepts_non_target_coordinate() {
     let (root, _owner) = fixture();
     operator::ensure_recollection_supported(&root, C).unwrap();
     crate::collection_targets::set_mode(
@@ -540,8 +539,7 @@ fn c3_reset_refuses_non_target_coordinate() {
         |_| Ok(()),
     )
     .unwrap();
-    let refused = operator::ensure_recollection_supported(&root, C).unwrap_err();
-    assert!(refused.to_string().contains("수집 대상 아님"), "{refused:#}");
+    operator::ensure_recollection_supported(&root, C).unwrap();
     assert!(Path::new(&root).join(C).exists(), "원본 보존");
     cleanup(&root);
 }

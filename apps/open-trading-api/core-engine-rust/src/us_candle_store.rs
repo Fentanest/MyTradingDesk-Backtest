@@ -4949,57 +4949,10 @@ impl Drop for ManualUpdateGuard {
     }
 }
 
-fn manual_retry_window(
-    descriptor: &crate::ingestion_coordinates::RetryDescriptor,
-    at: chrono::DateTime<Utc>,
-) -> Result<(Option<String>, u64)> {
-    anyhow::ensure!(
-        matches!(descriptor.timeframe.as_str(), "W" | "M" | "Y")
-            || descriptor.target_date == full_session_settled_date(at.timestamp()),
-        "historical_retry_target_unsupported"
-    );
-    let local = at.with_timezone(&chrono_tz::Asia::Seoul);
-    let mut start = chrono_tz::Asia::Seoul
-        .from_local_datetime(&local.date_naive().and_hms_opt(4, 0, 0).unwrap())
-        .single()
-        .ok_or_else(|| anyhow!("safety_window_unavailable"))?
-        .with_timezone(&Utc);
-    let mut end = chrono_tz::Asia::Seoul
-        .from_local_datetime(&local.date_naive().and_hms_opt(9, 0, 0).unwrap())
-        .single()
-        .ok_or_else(|| anyhow!("safety_window_unavailable"))?
-        .with_timezone(&Utc);
-    if at >= end && matches!(descriptor.timeframe.as_str(), "W" | "M" | "Y") {
-        start += chrono::Duration::days(1);
-        end += chrono::Duration::days(1);
-    }
-    anyhow::ensure!(at < end, "historical_retry_target_unsupported");
-    let persisted = descriptor
-        .not_before
-        .as_deref()
-        .map(chrono::DateTime::parse_from_rfc3339)
-        .transpose()
-        .map_err(|_| anyhow!("invalid_retry_state"))?
-        .map(|value| value.with_timezone(&Utc));
-    let scheduled = (at < start).then_some(start);
-    let not_before = match (scheduled, persisted.filter(|value| *value > at)) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    };
-    anyhow::ensure!(
-        not_before.is_none_or(|value| value < end),
-        "safety_window_unavailable"
-    );
-    Ok((
-        not_before.map(|value| value.to_rfc3339()),
-        u64::try_from((end - at).num_seconds()).unwrap_or(0),
-    ))
-}
-
 pub(crate) async fn manual_retry_preflight_at(
     state: &EngineState,
     descriptor: &crate::ingestion_coordinates::RetryDescriptor,
-    at: chrono::DateTime<Utc>,
+    _at: chrono::DateTime<Utc>,
 ) -> Result<crate::coordinate_retry::RetryPreflight> {
     anyhow::ensure!(!UPDATE_RUNNING.load(Ordering::SeqCst), "already_running");
     anyhow::ensure!(
@@ -5016,14 +4969,7 @@ pub(crate) async fn manual_retry_preflight_at(
             "missing_terminal" | "fallback_unsupported"
         );
     if isolated_confirmed_period {
-        let mut ready = descriptor.clone();
-        ready.not_before = None;
-        return manual_retry_window(&ready, at).map(|value| {
-            crate::coordinate_retry::RetryPreflight {
-                queued_for_next_window: value.0.is_some(),
-                not_before: value.0,
-            }
-        });
+        return Ok(crate::coordinate_retry::RetryPreflight::immediate(None));
     }
     if descriptor.execution_state == "kis_queued" {
         anyhow::ensure!(descriptor.attempts_kis < 3, "attempts_exhausted");
@@ -5038,8 +4984,7 @@ pub(crate) async fn manual_retry_preflight_at(
         );
         anyhow::ensure!(descriptor.attempts_kis < 3, "attempts_exhausted");
     }
-    manual_retry_window(descriptor, at)
-        .map(|value| crate::coordinate_retry::RetryPreflight::immediate(value.0))
+    Ok(crate::coordinate_retry::RetryPreflight::immediate(None))
 }
 
 pub(crate) async fn manual_retry_one_at(
@@ -5052,7 +4997,7 @@ pub(crate) async fn manual_retry_one_at(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
     let _guard = ManualUpdateGuard(&UPDATE_RUNNING);
-    // Manual retry is bounded (27 calls + signed window). Keep its initial and
+    // Manual retry retains the durable 27-call budget. Keep its initial and
     // final native checkpoint writes inside physical admission as well.
     let _retirement_guard = crate::series_ledger_store::runtime_write_after_contention(&state.data_root).await?;
     let _regular = regular_update_mark(&state.data_root);
@@ -5064,23 +5009,6 @@ pub(crate) async fn manual_retry_one_at(
         &descriptor.revision,
     )
     .map_err(|failure| anyhow!(failure.1))?;
-    let mut ready = fresh.clone();
-    if matches!(ready.timeframe.as_str(), "W" | "M" | "Y") {
-        ready.not_before = None;
-    }
-    let (not_before, seconds) = manual_retry_window(&ready, dispatch_now)?;
-    let waiting_reason = "retry_deadline_pending";
-    if not_before.is_some() {
-        return Ok(crate::coordinate_retry::NativeRetryOutcome {
-            state: "waiting".into(),
-            reason: Some(waiting_reason.into()),
-            not_before,
-            attempts_ls: fresh.attempts_ls,
-            attempts_kis: fresh.attempts_kis,
-            native_outcome_ref: None,
-        });
-    }
-    anyhow::ensure!(seconds > 0, "safety_window_unavailable");
     let mut st = checked_update_state(&state.data_root, fresh.owner == "us_period_incremental")?;
     anyhow::ensure!(
         st.campaign_id == fresh.campaign && st.frozen_work_ref.len() == 64,
@@ -5154,12 +5082,12 @@ pub(crate) async fn manual_retry_one_at(
         weekend_now: Some(dispatch_now.timestamp()),
     };
     let mut budget = RunBudget::new(27);
-    let policy = incremental::Policy::production(seconds);
+    let policy = incremental::Policy::unbounded();
     // N7S9 manual commands are admitted by UPDATE_RUNNING and their durable
     // per-command attempt budget, not the background collection capacity pool.
     // In particular, unavailable health telemetry must not hold the dispatcher
     // until the leg deadline. The coordinator still owns physical key/TR pacing
-    // and the signed window; intent reservation and outcome recording stay in one.
+    // with intent reservation and outcome recording in one durable command.
     let disposition = collection_gate::scope(incremental::one_with_cycle_reset(
         &state.data_root,
         &mut st,

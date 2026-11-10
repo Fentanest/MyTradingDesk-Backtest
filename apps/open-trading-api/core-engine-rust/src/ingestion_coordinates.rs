@@ -612,13 +612,12 @@ fn retry_fields(member: &Member, descriptor: Option<&RetryDescriptor>) -> Value 
                 descriptor.error_class.as_str(),
                 "provider_transient" | "credential_unavailable"
             ))
-            || descriptor.execution_state == "kis_queued");
+            || descriptor.execution_state == "kis_queued"
+            || descriptor.coverage_state == "target_removed");
     let reason = if !daily {
         Some("manual_dispatch_not_supported")
     } else if matches!(descriptor.coverage_state.as_str(),"provider_gap_unhandled"|"provider_gap_excluded") {
         Some("provider_row_recheck_owned")
-    } else if descriptor.coverage_state == "target_removed" {
-        Some("not_collection_target")
     } else if eligible {
         None
     } else if matches!(

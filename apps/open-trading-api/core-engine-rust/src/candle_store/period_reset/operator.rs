@@ -138,8 +138,7 @@ pub(super) fn ensure_recollection_supported(root: &str, c: &str) -> Result<()> {
         tracing::warn!(coordinate = %c, reason = %reason, "period reset refused");
         anyhow::bail!(reason);
     }
-    // PLAN-v0.3 §3.3: 수집 대상 밖·휴지통 equity 좌표는 초기화하지 않는다 — 지운 뒤
-    // 정기 갱신이 다시 받지 않으므로 데이터만 사라진다.
+    // Explicit reset validates identity independently of automatic selection.
     if supported && parts[1] != "index" {
         let admission = crate::collection_targets::equity_admission(
             root,

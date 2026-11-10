@@ -528,12 +528,15 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
     policy: &Policy,
     allow_cycle_reset: bool,
 ) -> Result<Disposition> {
-    if crate::candle_store::collection_gate::paused(root) {
+    let id = key(leg);
+    let manual = st.inflight.as_ref().filter(|item| key(&item.leg) == id)
+        .or_else(|| st.isolated.get(&id))
+        .is_some_and(|item| item.state.manual_retry_id.is_some());
+    if !manual && crate::candle_store::collection_gate::paused(root) {
         st.stopped_because = "collectors_paused".into();
         persist(root, st, budget)?;
         return Ok(Disposition::Deferred);
     }
-    let id = key(leg);
     // Validate before taking inflight so rejected evidence remains available
     // for diagnosis; neither its key nor its complete flag proves its identity.
     if let Some(item) = st
@@ -646,12 +649,15 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
             }
         }
     }
+    if item.state.manual_retry_id.is_some() && item.state.coverage_state == Coverage::TargetRemoved {
+        item.state.coverage_state = Coverage::MissingRetryable;
+    }
     if item.state.coverage_state.is_complete() {
         return Ok(Disposition::Settled(true));
     }
     // PLAN-v0.3 §3.3 레그 직전 판정: 수집 대상에서 빠졌거나 휴지통이면 공급자를 부르지
     // 않고 `target_removed` 로 정산한다(분모에 남고 동결 계획·해시는 그대로).
-    if let Some(proof) = super::us_leg_removed(root, &leg.symbol.symbol) {
+    if let Some(proof) = item.state.manual_retry_id.is_none().then(|| super::us_leg_removed(root, &leg.symbol.symbol)).flatten() {
         item.state.execution_state = Execution::Settled;
         item.state.coverage_state = Coverage::TargetRemoved;
         item.state.source = String::new();
@@ -728,7 +734,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
         Provider::Ls
     };
     loop {
-        if crate::candle_store::collection_gate::paused(root) {
+        if item.state.manual_retry_id.is_none() && crate::candle_store::collection_gate::paused(root) {
             st.inflight = Some(item);
             st.stopped_because = "collectors_paused".into();
             persist(root, st, budget)?;
@@ -969,7 +975,7 @@ pub(super) async fn one_with_cycle_reset<E: Executor>(
                         .push(format!("{}:{}", leg.symbol.symbol, leg.target_date));
                 }
                 let complete = item.state.coverage_state.is_complete();
-                if item.state.was_isolated || parallel_update::active() {
+                if item.state.was_isolated || item.state.manual_retry_id.is_some() || parallel_update::active() {
                     st.isolated.insert(id.clone(), item);
                 } else {
                     st.isolated.remove(&id);
@@ -2911,16 +2917,30 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn n14_d_cal0i_manual_period_uses_daily_window_not_next_weekend() {
-        let leg = weekend_leg(0, "W");
-        let mut descriptor = retry_descriptor(&leg, "missing_terminal", 2);
-        descriptor.not_before = None;
-        let at = chrono::DateTime::parse_from_rfc3339("2026-09-28T01:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let (next, _) = super::manual_retry_window(&descriptor, at).unwrap();
-        assert_eq!(next.as_deref(), Some("2026-09-28T19:00:00+00:00"));
+    #[tokio::test]
+    async fn n14_d_manual_requested_period_outside_targets_preserves_budget() {
+        let root = root("manual-outside-targets");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &[], &["AAPL"]);
+        crate::collection_targets::set_mode(&root, crate::collection_targets::Market::Us, crate::collection_targets::Mode::List, |_|Ok(())).unwrap();
+        let leg = weekend_leg(0,"W");
+        let mut st = isolated_state(&leg,Coverage::TargetRemoved,2);
+        let item = st.isolated.get_mut(&key(&leg)).unwrap();
+        item.state.next_retry_at = None;
+        item.state.proof_ids = vec![crate::collection_targets::leg_removed(&root, crate::collection_targets::Market::Us, &leg.symbol.symbol).unwrap()];
+        item.state.manual_retry_id=Some("explicit-w".into());
+        item.state.manual_retry_total_remaining=Some(27);
+        item.state.manual_retry_ls_remaining=Some(24);
+        item.state.manual_retry_kis_remaining=Some(3);
+        crate::candle_store::collection_gate::control(&root, "drain").unwrap();
+        let mut executor=Fixture::default();
+        let result=one_with_cycle_reset(&root,&mut st,&leg,&mut executor,&mut RunBudget::new(27),&policy(),true).await.unwrap();
+        assert_eq!(result,Disposition::Settled(true));
+        assert_eq!(executor.calls.len(),1);
+        assert_eq!(executor.physical_caps, [(Provider::Ls, Some(8))]);
+        assert_eq!(st.isolated[&key(&leg)].state.manual_retry_total_remaining,Some(19));
+        assert!(crate::candle_store::collection_gate::paused(&root));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
