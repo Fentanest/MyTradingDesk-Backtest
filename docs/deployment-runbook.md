@@ -50,6 +50,10 @@ bash scripts/deploy-compose.sh --verify
 `com.docker.compose.project.config_files`와 명시한 실행 설정을 대조한다. 기본 배포는 정본 Compose를 사용한다. 스크립트의 승인된 `--namespace`/`--tag`/`--dev`가 만든 이미지 선택용 override는 의도와 해석 결과를 기록한다. 이 예외를 테스트 프록시·자격증명 공란·자동 갱신/재연결 중단 설정의 운영 잔류 허용으로 확대하지 않는다.
 검증용 overlay는 별도 verify 프로젝트에서 사용한다. 운영에 남았으면 원인·현재 영향·승인된 복구 절차를 정한 뒤 정본 경로로 복구한다. 낡은 태그를 손으로 덮어써 revision 검사만 맞추지 않는다.
 
+## 무결성 재수집 (BT-DEGATE)
+
+사용자가 등록한 무결성 재수집은 04~09시 창 없이 60초 주기로 진행되며, 자동 수집이 정지된 동안에도 기존 시도 상한·예산 안에서 재시도된다. 자동 생성 경로는 없다.
+
 ## Candle 공식 전환 출고 이월 (2026-10-15 Codx)
 
 Candle의 최종 source 검사와 runtime 인수를 구분한다. [0bc266e8 source 검수](jobs/todo/split-review-candle/candle-full-repair-review-20261015/report.md)는 전체 full/image/runtime 통과 자체가 아니며, 최종 gate 결과는 `.sol-logs/P8-CANDLE-FINAL-GATE/report.md`를 확인한다. 이전 `1abc0885` image7 build-only 증거를 새 후보 이미지로 승격하지 않는다. 최종 source image7 build·main 반영·기동은 Root 최종 gate 후 별도 실행 지시에서 고정한다.

@@ -748,6 +748,36 @@ mod tests {
         }
     }
     #[test]
+    fn retired_symbol_not_revived_by_old_campaign_snapshot_after_second_delete() {
+        let root = std::env::temp_dir().join(format!("retired-{}",crate::candle_wal::tx_id()));
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let root = root.to_str().unwrap();
+        targets::test_admit(root, &[], &["AAPL"]);
+        let c = Path::new(root).join("candle-store/us/D/AAPL.csv");
+        std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+        let csv = "1788739200,1,2,1,2,3\n";
+        let old_campaign_start = (Utc::now() - Duration::days(1)).to_rfc3339();
+        std::fs::write(&c, csv).unwrap();
+        let first = trash(root, Market::Us, &["AAPL".into()]).unwrap().remove(0);
+        assert_eq!(first.state, "deleted");
+        // Explicit recollection, then a second delete cycle.
+        std::fs::write(&c, csv).unwrap();
+        let second = trash(root, Market::Us, &["AAPL".into()]).unwrap().remove(0);
+        assert_ne!(second.id, first.id);
+        assert!(retired_symbols(root, &old_campaign_start).unwrap().contains("AAPL"));
+        // After the symbol is re-added (restored record) an old campaign snapshot
+        // that started before the retirement must still not revive it, while a
+        // campaign that started after the retirement is unaffected.
+        let mut restored = load(root, Market::Us, "AAPL").unwrap().unwrap();
+        restored.state = "restored".into();
+        restored.restored_at = Some(Utc::now());
+        save(root, &restored).unwrap();
+        assert!(retired_symbols(root, &old_campaign_start).unwrap().contains("AAPL"));
+        let after = (Utc::now() + Duration::hours(1)).to_rfc3339();
+        assert!(!retired_symbols(root, &after).unwrap().contains("AAPL"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn c4_f1_batch_reports_applied_failed_and_pending() {
         let root = std::env::temp_dir().join(format!("c4-batch-{}", crate::candle_wal::tx_id()));
         let _owner = crate::series_ledger_store::test_owner(&root);
