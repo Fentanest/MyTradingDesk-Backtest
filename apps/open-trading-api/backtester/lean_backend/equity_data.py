@@ -1,5 +1,7 @@
 """Primary LEAN projection: one algorithm, market clocks/labels as inputs."""
 from collections import defaultdict
+import json
+from pathlib import Path
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -7,9 +9,9 @@ from kis_backtest.models.market_data import Bar
 
 INPUTS = {
     'krx': dict(zone='Asia/Seoul', store='krx', market='kr', venue='krx',
-                session=None, end_label=True, grid_divisor=None, name='국내 주식'),
+                session=None, session_contract=None, end_label=True, grid_divisor=None, name='국내 주식'),
     'us': dict(zone='America/New_York', store='usa', market='us', venue='regular',
-               session='regular', end_label=False, grid_divisor=60, name='주식'),
+               session='regular', session_contract='generated_us_session_contract.json', end_label=False, grid_divisor=60, name='주식'),
 }
 
 
@@ -56,7 +58,11 @@ def project_minutes(bars, minutes, market, expected, *, native=False):
         return int(bar.time.replace(tzinfo=zone).timestamp())
 
     if minutes == 1:
-        # Raw received minutes need no calendar permission or missing-grid proof.
+        # Raw rows need no calendar permission; keep the selected session scope.
+        if profile['session']:
+            contract = json.loads(Path(__file__).with_name(profile['session_contract']).read_text())
+            window = contract['projections']['evaluation_sessions'][profile['session']]
+            bars = [bar for bar in bars if window['open_min'] <= bar.time.hour * 60 + bar.time.minute < window['close_min']]
         expected = {epoch(bar) for bar in bars}
 
     def bucket(stamp):

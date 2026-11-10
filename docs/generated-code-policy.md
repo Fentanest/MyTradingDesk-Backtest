@@ -39,3 +39,7 @@
 ## N16 intraday evidence 번들
 
 `contracts/intraday-evidence-bundle.inputs.json`의 명시 입력16개와 출력6개만 `tools/codegen/gen_intraday_evidence_bundle.py`로 생성한다. schema/US contract는 원문 bytes를 복사하고 policy는 판정 소스의 content binding이다. 수기 generated 수정은 금지하며 `--check`가 누락·내용차이·예상 외 번들을 검사한다. Rust/Go 런타임과 frontend build context에 같은 schema를 공급한다.
+
+## 전략·세션 계약 미러
+
+기존 `python3 scripts/sync-strategy-schema.py`는 전략 schema의 Rust/LEAN 사본과 `apps/open-trading-api/contracts/us-session-contract.json`의 LEAN 사본을 정확한 바이트로 패키징한다. 후자는 `lean_backend/generated_us_session_contract.json`이며 1분봉의 선택 세션 시각 입력이다. 직접 수정하지 말고 원본·동기화 스크립트를 사용한다. `--check`로 세 사본의 드리프트를 확인한다. LEAN Dockerfile의 기존 `COPY lean_backend`가 이 세션 사본도 포함한다.
