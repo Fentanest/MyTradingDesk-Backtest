@@ -119,7 +119,8 @@
               "indicator": "close",
               "operator": "greater_than",
               "value": 0,
-              "candle_reference": "forming"
+              "candle_reference": "forming",
+              "series_timeframe": "1mo"
             }
           ]
         }

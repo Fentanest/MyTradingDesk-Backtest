@@ -97,6 +97,18 @@ def test_c2_rust_mixed_missing_counts_once_and_never_closed_fallback(monkeypatch
     expected = next(c for c in spec['cases'] if c['id'] == 'forming')['forming_expectation']
     assert evaluate(gen,stub,symbol,absent) == expected['without_lower_rows']
     assert f'forming 자료 없음 {len(stub._forming_missing)}회' == expected['data_warning']
+    # Run the exact shared U3 strategy/input too (daily base, monthly forming,
+    # primary close200, no auxiliary rows), matching Rust u3_tests.rs.
+    case = next(c for c in spec['cases'] if c['id'] == 'forming')
+    fixture_root = Path(__file__).resolve().parents[4] / 'contracts/strategy/fixtures'
+    document = yaml.safe_load((fixture_root/'F08-legacy-stage.kis.yaml').read_text())
+    document['strategy'].update(case['strategy'])
+    shared_gen = LeanCodeGenerator(StrategyFileLoader.load_schema_from_string(yaml.safe_dump(document)), CodeGenConfig(interval='1d'))
+    shared_stub, shared_symbol = runtime(shared_gen, monkeypatch, tmp_path)
+    shared_key = shared_gen._series_key('self','1mo')
+    shared_stub._forming_inputs[(shared_symbol,shared_key)] = {}
+    assert evaluate(shared_gen,shared_stub,shared_symbol,datetime.fromtimestamp(T1,UTC).replace(tzinfo=None),price=200) == expected['without_lower_rows']
+    assert f'forming 자료 없음 {len(shared_stub._forming_missing)}회' == expected['data_warning']
     stub._forming_inputs[(symbol,key)][at] = row(at,110)
     assert evaluate(gen,stub,symbol,at)
     # Same timestamp as final availability: forming stays the aggregate, while
@@ -120,7 +132,7 @@ def test_c2_rust_mixed_missing_counts_once_and_never_closed_fallback(monkeypatch
     primary = generator(timeframe='context')
     primary.schema.entry.value = 0
     base_stub, base_symbol = runtime(primary, monkeypatch, tmp_path)
-    assert evaluate(primary, base_stub, base_symbol, at)
+    assert evaluate(primary, base_stub, base_symbol, at, price=200)
     assert base_stub._forming_missing == set()
     # u28c period-close source input: US September daily=95, monthly final=120.
     end = int(datetime(2026,9,30,20,tzinfo=UTC).timestamp())
