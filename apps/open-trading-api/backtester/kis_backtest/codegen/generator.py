@@ -3292,7 +3292,7 @@ class Algorithm(QCAlgorithm):
         try:
 {init or '            pass'}
             current, previous = {{}}, {{}}
-            rows = [b for b in self._forming_closed.get(symbol, {{}}).get({key!r}, []) if b.Time <= row.Time]
+            rows = [b for b in self._forming_closed.get(symbol, {{}}).get({key!r}, []) if b.Time < row.Time]
             for bar in rows + [row]:
                 previous = current
                 price = float(bar.Close)

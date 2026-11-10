@@ -135,6 +135,10 @@ def test_c2_indicator_recomputes_closed_plus_one_forming(monkeypatch,tmp_path):
     stub._forming_closed[symbol] = {key:[row(datetime(2026,9,9),200,200)]}
     stub._forming_inputs[(symbol,key)] = {at:row(at,110,10)}
     assert evaluate(gen,stub,symbol,at)  # (200+10)/2=105 >100
+    # At the period close Rust replaces the same-time final with the aggregate.
+    stub._forming_closed[symbol][key].append(row(at,120,999))
+    values, _ = getattr(stub, '_forming_values_' + key)(symbol, row(at,110,10))
+    assert values['average'] == 105
     stub._forming_inputs[(symbol,key)][at] = row(at,110,0)
     assert not evaluate(gen,stub,symbol,at)  # (200+0)/2=100
     assert stub.indicators[symbol] == {}  # forming did not advance closed state
