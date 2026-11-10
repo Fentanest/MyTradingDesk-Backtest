@@ -49,18 +49,16 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
             continue
         timeframe = base_timeframe if timeframe == 'context' else timeframe
         key = LeanCodeGenerator._series_key(target, timeframe)
-        # A forming-only source may have closed history, but its absence must
-        # never require an upper final candle file.
-        if kinds == {'forming'} and (target, timeframe) != ('self', base_timeframe):
-            try:
-                await prepare(store, workspace, symbols, [(target, timeframe)], base_timeframe,
-                              start, end, equity_market=market, equity_reader=equity_reader)
-            except (CandleStoreError, ValueError):
-                for symbol in symbols:
+        for symbol in symbols:
+            # Optional history is local to this symbol, just as Rust's context.
+            if kinds == {'forming'} and (target, timeframe) != ('self', base_timeframe):
+                try:
+                    await prepare(store, workspace, [symbol], [(target, timeframe)], base_timeframe,
+                                  start, end, equity_market=market, equity_reader=equity_reader)
+                except (CandleStoreError, ValueError):
                     path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.csv'
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('')
-        for symbol in symbols:
             primary = workspace.data_dir / 'equity' / ('usa' if market == 'us' else 'krx') / ('daily' if daily else 'minute') / f'{symbol.lower()}.csv'
             base, base_rows, labels = [], [], {}
             for cols in csv.reader(primary.open()):
