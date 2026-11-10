@@ -363,7 +363,7 @@ def reject(request): raise AssertionError('unexpected network')
 store=HistoricalCandleStore(root,'http://unused',transport=httpx.MockTransport(reject))
 bars=asyncio.run(store.fetch_index(market='us',symbol='spx',timeframe='1mo',start_date=date(2025,1,1),end_date=date(2025,12,31)))
 assert len(bars)==12,len(bars)
-years=read_years(path,datetime(2026,2,1,tzinfo=UTC).timestamp()); assert len(years)==1
+years=read_years(path); assert len(years)==1
 print('R-1 LEAN historical=12 year=1 direct; network=0')
 "#;
     let backtester = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../backtester");

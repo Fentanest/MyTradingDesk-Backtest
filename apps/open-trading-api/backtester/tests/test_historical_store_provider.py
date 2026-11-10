@@ -280,7 +280,7 @@ async def test_execution_uses_mixed_csv_without_proof_files(tmp_path, market, sy
 
 
 @pytest.mark.asyncio
-async def test_audit_marker_does_not_block_historical_but_index_year_is_pending(tmp_path: Path) -> None:
+async def test_audit_marker_preserves_normal_historical_and_year_values(tmp_path: Path) -> None:
     """Preserve the marker while loading normal OHLCV without provider I/O."""
     from lean_backend.index_year import read_years
 
@@ -301,7 +301,7 @@ async def test_audit_marker_does_not_block_historical_but_index_year_is_pending(
     bars = await store.fetch_equity(market="us", symbol="AAPL", timeframe="1d",
         start_date=date(2024, 5, 2), end_date=date(2024, 5, 2))
     assert [(b.open,b.high,b.low,b.close,b.volume) for b in bars] == [(1,3,0.5,2,9)]
-    # The Y consumer checks the same marker before parsing its monthly source.
-    with pytest.raises(ValueError, match="recovery_conflict"):
-        read_years(path)
+    # The same diagnostic marker cannot become year-consumption permission.
+    assert read_years(path) == [{"ts": int(datetime(2024,1,1,tzinfo=UTC).timestamp()),
+                                 "ohlcv": [1,3,0.5,2,9]}]
     assert marker.exists()

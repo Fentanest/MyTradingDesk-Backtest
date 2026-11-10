@@ -3909,21 +3909,17 @@ pub(crate) struct IndexTargetSpec {
 /// loader never infers visibility, year evidence or error handling from names.
 #[derive(Clone, Copy)]
 pub(crate) struct BacktestIndexInputs {
-    pub visible_at: fn(i64, &str) -> i64,
     pub preserved_error_prefix: Option<&'static str>,
-    pub coverage_end_label: bool,
 }
 
 impl IndexTargetSpec {
     pub(crate) fn backtest_inputs(self) -> BacktestIndexInputs {
         match self.asset {
             historical_reader::AssetClass::IndexUs => BacktestIndexInputs {
-                visible_at: crate::index_year::visible_at,
-                preserved_error_prefix: Some("YEAR_"), coverage_end_label: false,
+                preserved_error_prefix: Some("YEAR_"),
             },
             _ => BacktestIndexInputs {
-                visible_at: |ts, _| ts,
-                preserved_error_prefix: None, coverage_end_label: true,
+                preserved_error_prefix: None,
             },
         }
     }

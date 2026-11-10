@@ -5,27 +5,6 @@ use chrono::{Datelike, TimeZone, Utc};
 
 use crate::{candle::Candle, candle_csv::Row};
 
-/// Conservative closed-period boundary in the index market; no trading-day guess.
-pub(crate) fn visible_at(ts: i64, timeframe: &str) -> i64 {
-    let date = chrono::DateTime::from_timestamp(ts, 0)
-        .unwrap()
-        .date_naive();
-    let next = match timeframe {
-        "1y" => chrono::NaiveDate::from_ymd_opt(date.year() + 1, 1, 1).unwrap(),
-        "1mo" => chrono::NaiveDate::from_ymd_opt(date.year(), date.month(), 1)
-            .unwrap()
-            .checked_add_months(chrono::Months::new(1))
-            .unwrap(),
-        "1w" => date + chrono::Duration::days(7 - i64::from(date.weekday().num_days_from_monday())),
-        _ => return ts,
-    };
-    chrono_tz::America::New_York
-        .from_local_datetime(&next.and_hms_opt(0, 0, 0).unwrap())
-        .single()
-        .unwrap()
-        .timestamp()
-}
-
 /// Y bars from received monthly rows. Only calculation meaning is checked
 /// (duplicate month keys, invalid prices); no calendar, closure, 12-month or
 /// proof condition. A year's availability clock is the shared C1 clock.
@@ -64,11 +43,28 @@ pub(crate) fn years_from_months(rows: &[Row]) -> Result<Vec<Candle>, String> {
 }
 
 pub(crate) fn read(data_root: &str, target: &str) -> Result<Vec<Candle>, String> {
-    if !matches!(target, "spx" | "comp" | "dji") {
-        return Err(format!("SERIES_TARGET_UNSUPPORTED: {target}"));
-    }
-    let path = crate::benchmark_store::csv_path(data_root, "us", "1mo", target).unwrap();
+    let path = crate::benchmark_store::csv_path(data_root, "us", "1mo", target)
+        .ok_or_else(|| format!("SERIES_TARGET_UNSUPPORTED: {target}"))?;
     let rows = crate::candle_csv::read(&path)
         .map_err(|e| format!("YEAR_SOURCE_UNVERIFIED: {target}: {e}"))?;
     years_from_months(&rows)
+}
+
+#[cfg(test)]
+mod w3c_tests {
+    use super::*;
+    #[test]
+    fn w3c_open_year_reader_and_existing_physical_alias_keep_received_values() {
+        let root=std::env::temp_dir().join(format!("w3c-year-{}",crate::candle_wal::tx_id()));
+        let path=crate::benchmark_store::csv_path(root.to_str().unwrap(),"us","1mo","SPI@SPX").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let row=Candle::new(Utc.with_ymd_and_hms(2026,1,1,0,0,0).unwrap().timestamp(),100.,125.,99.,120.,7.);
+        let original=crate::candle_csv::Row::legacy(row).encode();
+        std::fs::write(&path,&original).unwrap();
+        assert_eq!(read(root.to_str().unwrap(),"spx").unwrap(),vec![row]);
+        assert_eq!(read(root.to_str().unwrap(),"SPI@SPX").unwrap(),vec![row]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(),original);
+        assert!(!root.join("candle-store/index/us/Y").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

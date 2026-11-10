@@ -53,7 +53,7 @@ fn u9_f13_source_cursor_values_and_replay() {
                 let visible = if case["timeframe"] == "1d" {
                     ts + 16 * 3600
                 } else {
-                    crate::index_year::visible_at(ts, case["timeframe"].as_str().unwrap())
+                    crate::candle::period_available_at(ts, case["timeframe"].as_str().unwrap(), true).unwrap()
                 };
                 assert_eq!(visible, r["visible_at"].as_i64().unwrap());
                 bar(r, visible)
@@ -155,6 +155,20 @@ fn u9_f14_year_errors_benchmark_and_targets() {
         .map(|r| json!({"ts":r.ts,"ohlcv":[r.open,r.high,r.low,r.close,r.volume]}))
         .collect();
     assert_eq!(json!(actual), spec["expected"]);
+    for case in spec["received_cases"].as_array().unwrap() {
+        let mut input = rows[..case["month_count"].as_u64().unwrap() as usize].to_vec();
+        for row in &mut input {
+            if let Some(year) = case["year"].as_i64() {
+                use chrono::{Datelike, TimeZone};
+                let date=chrono::DateTime::from_timestamp(row.candle.ts,0).unwrap();
+                row.candle.ts=chrono::Utc.with_ymd_and_hms(year as i32,date.month(),1,0,0,0).unwrap().timestamp();
+            }
+            if let Some(source) = case["source"].as_str() { row.source=source.into(); }
+        }
+        let actual=crate::index_year::years_from_months(&input).unwrap();
+        let c=actual[0];
+        assert_eq!(json!({"ts":c.ts,"ohlcv":[c.open,c.high,c.low,c.close,c.volume]}),case["expected"],"{}",case["id"]);
+    }
     // Only calculation meaning is checked: a duplicate month key is an error.
     // Missing months, an open year or an unattributed source no longer reject;
     // the year is computed from the received months.

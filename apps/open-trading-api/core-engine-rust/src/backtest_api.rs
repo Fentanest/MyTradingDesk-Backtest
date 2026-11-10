@@ -1014,7 +1014,7 @@ async fn load_backtest_index_series(
         crate::benchmark_store::read(&state.historical_candles, &state.data_root, spec.market, timeframe, target)
     }.map_err(|e| if inputs.preserved_error_prefix.is_some_and(|prefix| e.starts_with(prefix)) { e }
         else { format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {e}") })?;
-    validate_backtest_index_series(&candles, inputs, target, timeframe, &request.start_date, &end)?;
+    validate_backtest_index_series(&candles, target, timeframe)?;
     info!(
         "backtest index series {target}@{timeframe}: candle-store {} bars ({start}~{end})",
         candles.len()
@@ -1023,20 +1023,10 @@ async fn load_backtest_index_series(
 }
 
 fn validate_backtest_index_series(
-    candles: &[crate::candle::Candle],
-    inputs: crate::series_fetch::BacktestIndexInputs,
-    target: &str,
-    timeframe: &str,
-    start: &str,
-    end: &str,
+    candles: &[crate::candle::Candle], target: &str, timeframe: &str,
 ) -> Result<(), String> {
-    let parse = |value: &str| chrono::NaiveDate::parse_from_str(&value.replace('-', ""), "%Y%m%d")
-        .map_err(|e| e.to_string());
-    let end_ts = parse(end)?.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-    let slack = match timeframe { "1w" => 10, "1mo" => 35, "1y" => 366, _ => 4 } * 86400;
-    if candles.last().is_none_or(|c| (inputs.visible_at)(c.ts, timeframe) < end_ts - slack) {
-        let suffix = if inputs.coverage_end_label { format!("coverage through {}", end.replace('-', "")) } else { "coverage".into() };
-        return Err(format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {suffix}"));
+    if candles.is_empty() {
+        return Err(format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: no received rows"));
     }
     Ok(())
 }
@@ -1363,20 +1353,27 @@ mod tests {
     }
 
     #[test]
-    fn krus2_index_inputs_keep_visibility_and_year_coverage_boundaries() {
+    fn krus2_received_index_rows_need_no_request_end_coverage() {
         let day = |value| chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").unwrap()
             .and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
         let bar = |date| crate::candle::Candle::new(day(date), 10., 12., 9., 11., 2.);
-        let kr = crate::series_fetch::index_target_spec("kospi").unwrap().backtest_inputs();
-        let us = crate::series_fetch::index_target_spec("spx").unwrap().backtest_inputs();
-        // Same source label, different existing availability clocks.
+        // Missing years or a request tail never discard received rows.
         let weekly = [bar("2026-07-06")];
-        assert!(super::validate_backtest_index_series(&weekly, kr, "kospi", "1w", "2026-07-01", "20260720").is_err());
-        assert!(super::validate_backtest_index_series(&weekly, us, "spx", "1w", "2026-07-01", "20260720").is_ok());
+        assert!(super::validate_backtest_index_series(&weekly, "kospi", "1w").is_ok());
+        assert!(super::validate_backtest_index_series(&weekly, "spx", "1w").is_ok());
         // Received years are used as they are: an unreceived earlier year is not a rejection.
         let yearly = [bar("2025-01-01")];
-        assert!(super::validate_backtest_index_series(&yearly, kr, "kospi", "1y", "2024-01-01", "20251231").is_ok());
-        assert!(super::validate_backtest_index_series(&yearly, us, "spx", "1y", "2024-01-01", "20251231").is_ok());
+        assert!(super::validate_backtest_index_series(&yearly, "kospi", "1y").is_ok());
+        assert!(super::validate_backtest_index_series(&yearly, "spx", "1y").is_ok());
+    }
+
+    #[test]
+    fn w3c_received_year_needs_no_request_end_coverage() {
+        let ts=chrono::NaiveDate::from_ymd_opt(2023,1,1).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
+        let rows=[crate::candle::Candle::new(ts,100.,125.,99.,120.,7.)];
+        for target in ["spx","kospi"] {
+            assert!(super::validate_backtest_index_series(&rows,target,"1y").is_ok(),"{target}");
+        }
     }
 
     #[tokio::test]

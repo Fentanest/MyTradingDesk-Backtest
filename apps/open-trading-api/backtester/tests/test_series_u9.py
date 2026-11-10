@@ -22,7 +22,7 @@ from kis_backtest.codegen.generator import (
 from kis_backtest.file.loader import StrategyFileLoader
 from lean_backend.auxiliary import availability, prepare, visible_rows
 from lean_backend.historical_store import HistoricalCandleStore
-from lean_backend.index_year import visible_at, years_from_months
+from lean_backend.index_year import years_from_months
 
 ROOT = Path(__file__).resolve().parents[4]
 F13 = json.loads((ROOT / 'contracts/strategy/fixtures/F13-series.json').read_text())
@@ -41,11 +41,6 @@ def schema(document):
 def test_u9_f13_generated_source_values_offsets_and_boundaries():
     traces = []
     for case in F13['cases']:
-        if case['id'] == 'overseas_month':
-            # The shared oracle still carries the old next-boundary visible_at; its
-            # update is the joint-contract step (D). C1 values are asserted in
-            # test_c1_period_clock_matches_rust below.
-            continue
         document = copy.deepcopy(F13['strategy'])
         for stage in ('entry', 'exit'):
             condition = document['strategy'][stage]['conditions'][0]
@@ -109,7 +104,7 @@ def test_u9_f14_year_and_benchmark_generated_formula():
     exec(textwrap.dedent(gen._generate_indicator_init()[0]), init)
     values = []
     for row, asset in zip(years, (110., 130., 150.)):
-        stamp = visible_at(row['ts'], '1y')
+        stamp = availability(SimpleNamespace(time=datetime.fromtimestamp(row['ts'], UTC)), 'spx', '1y', '1m')
         stub.benchmark_latest['spx'] = (stamp, row['ohlcv'][3])
         scope['_update_benchmark_indicator'](stub, 's', 'aux_volume', stamp, asset, False)
         value = stub.indicators['s']['aux_volume']
@@ -130,6 +125,14 @@ def test_u9_f14_year_and_benchmark_generated_formula():
 
 def test_year_from_months_checks_only_calculation_meaning():
     rows = copy.deepcopy(F14['months'][:12])
+    for case in F14['received_cases']:
+        received = copy.deepcopy(F14['months'][:case['month_count']])
+        for row in received:
+            if 'year' in case:
+                row['ts'] = int(datetime.fromtimestamp(row['ts'], UTC).replace(year=case['year']).timestamp())
+            if 'source' in case:
+                row['source'] = case['source']
+        assert years_from_months(received) == [case['expected']], case['id']
     # Received months are used as they are: a missing month, an open year or an
     # unattributed source no longer rejects the year.
     assert years_from_months(rows[:11])[0]['ohlcv'][3] == rows[10]['ohlcv'][3]

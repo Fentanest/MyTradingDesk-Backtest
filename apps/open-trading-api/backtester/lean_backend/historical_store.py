@@ -242,8 +242,6 @@ class HistoricalCandleStore:
         mapped = map_index_symbol(market, symbol)
         if market == 'us' and physical == 'Y':
             from .index_year import read_years
-            if symbol not in ('spx', 'comp', 'dji'):
-                raise CandleStoreError(f'SERIES_TARGET_UNSUPPORTED: {symbol}')
             try:
                 rows = read_years(self.root / 'index' / 'us' / 'M' / f'{mapped}.csv')
             except ValueError as exc:
