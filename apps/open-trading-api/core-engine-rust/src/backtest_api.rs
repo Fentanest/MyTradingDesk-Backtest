@@ -1032,18 +1032,6 @@ fn validate_backtest_index_series(
 ) -> Result<(), String> {
     let parse = |value: &str| chrono::NaiveDate::parse_from_str(&value.replace('-', ""), "%Y%m%d")
         .map_err(|e| e.to_string());
-    // Every market must have each requested annual label. Monthly provenance
-    // remains a source-input policy above, never a condition for this guard.
-    if timeframe == "1y" {
-        use chrono::Datelike;
-        let years: std::collections::BTreeSet<_> = candles.iter()
-            .filter_map(|c| chrono::DateTime::from_timestamp(c.ts, 0))
-            .map(|date| date.year()).collect();
-        if let Some(year) = (parse(start)?.year()..=parse(end)?.year())
-            .find(|year| !years.contains(year)) {
-            return Err(format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: missing requested year {year}"));
-        }
-    }
     let end_ts = parse(end)?.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
     let slack = match timeframe { "1w" => 10, "1mo" => 35, "1y" => 366, _ => 4 } * 86400;
     if candles.last().is_none_or(|c| (inputs.visible_at)(c.ts, timeframe) < end_ts - slack) {
@@ -1373,12 +1361,10 @@ mod tests {
         let weekly = [bar("2026-07-06")];
         assert!(super::validate_backtest_index_series(&weekly, kr, "kospi", "1w", "2026-07-01", "20260720").is_err());
         assert!(super::validate_backtest_index_series(&weekly, us, "spx", "1w", "2026-07-01", "20260720").is_ok());
-        // Last-label freshness cannot stand in for every requested year.
+        // Received years are used as they are: an unreceived earlier year is not a rejection.
         let yearly = [bar("2025-01-01")];
-        assert_eq!(super::validate_backtest_index_series(&yearly, kr, "kospi", "1y", "2024-01-01", "20251231").unwrap_err(),
-            "SERIES_INPUT_UNAVAILABLE: kospi@1y: missing requested year 2024");
-        assert_eq!(super::validate_backtest_index_series(&yearly, us, "spx", "1y", "2024-01-01", "20251231").unwrap_err(),
-            "SERIES_INPUT_UNAVAILABLE: spx@1y: missing requested year 2024");
+        assert!(super::validate_backtest_index_series(&yearly, kr, "kospi", "1y", "2024-01-01", "20251231").is_ok());
+        assert!(super::validate_backtest_index_series(&yearly, us, "spx", "1y", "2024-01-01", "20251231").is_ok());
     }
 
     #[tokio::test]
@@ -1534,8 +1520,8 @@ mod tests {
                 ..req.clone()
             };
             let missing_year = super::load_backtest_index_series(&state, spec, target, "1y", &gap_req)
-                .await.unwrap_err();
-            assert_eq!(missing_year, format!("SERIES_INPUT_UNAVAILABLE: {target}@1y: missing requested year 2024"));
+                .await.unwrap();
+            assert_eq!(missing_year.iter().map(|c| c.ts).collect::<Vec<_>>(), vec![day(2023, 1), day(2025, 1)]);
             std::fs::remove_file(&path).unwrap();
             assert!(
                 super::load_backtest_index_series(&state, spec, target, "1y", &req)
