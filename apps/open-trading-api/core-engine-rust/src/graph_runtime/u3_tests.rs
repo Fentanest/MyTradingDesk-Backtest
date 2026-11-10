@@ -50,5 +50,16 @@ fn u3_f08_stage_trace_and_replay_acceptance() {
         let plan = build_plan_from_strategy(&document, &BTreeMap::new()).unwrap().unwrap();
         let reason = historical_replay_unsupported_reason(Some(&plan), "1d", "kr");
         assert_eq!(reason.is_none(), accepts, "{}: {:?}", case["id"], reason);
+        if case["id"] == "forming" {
+            let expected = &case["forming_expectation"];
+            let node = plan.nodes.values().find(|n| n.kind == "condition" && n.data.get("candle_reference").and_then(Value::as_str) == Some("forming")).unwrap();
+            let bars = vec![Candle::new(1_788_999_900, 200., 200., 200., 200., 1.)];
+            let context = RuntimeSeriesContext { base_timeframe: "1d".into(), ..Default::default() };
+            let state = BTreeMap::from([("__historical_replay".into(), serde_json::json!(true))]);
+            let actual = evaluate_scoped_condition_node(node, &plan, &bars, &HashMap::new(), &state, Some(&context), &BTreeMap::new()).unwrap();
+            assert_eq!(actual, expected["without_lower_rows"].as_bool().unwrap());
+            assert_eq!(context.forming_missing.lock().unwrap().len(), 1);
+            assert_eq!(expected["data_warning"], "forming 자료 없음 1회");
+        }
     }
 }

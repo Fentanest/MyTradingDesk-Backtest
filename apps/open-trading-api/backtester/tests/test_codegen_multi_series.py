@@ -189,17 +189,18 @@ def test_index_minute_aux_is_rejected() -> None:
         )
 
 
-def test_forming_aux_series_is_rejected() -> None:
-    """형성 중 봉의 부분값은 저장돼 있지 않다 — 조용히 완성 봉으로 바꾸면
-    실매매와 다른 전략을 검증한 셈이 된다(Rust 와 같은 원칙).
-    """
+def test_forming_intraday_aux_is_missing_only_at_its_node(monkeypatch, tmp_path) -> None:
+    from test_forming_c2 import runtime, evaluate
+    from datetime import datetime
     yaml_text = MINUTE_AUX_YAML.replace(
         "series_timeframe: 60m",
         "series_timeframe: 60m\n        candle_reference: forming",
     )
     schema = StrategyFileLoader.load_schema_with_params(yaml_text, {})
-    with pytest.raises(ValueError, match="forming"):
-        LeanCodeGenerator(
-            schema,
-            CodeGenConfig(market="krx", interval="5m", currency="KRW", data_start_date="2026-04-20"),
-        ).generate(["005930"], "2026-05-04", "2026-06-30")
+    gen = LeanCodeGenerator(schema, CodeGenConfig(market="krx", interval="5m", currency="KRW"))
+    gen.generate(["005930"], "2026-05-04", "2026-06-30")
+    stub, symbol = runtime(gen, monkeypatch, tmp_path)
+    key = gen._series_key('self', '60m')
+    stub._forming_inputs[(symbol, key)] = {}
+    assert not evaluate(gen, stub, symbol, datetime(2026, 5, 4, 10))
+    assert len(stub._forming_missing) == 1

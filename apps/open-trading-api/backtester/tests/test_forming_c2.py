@@ -1,0 +1,150 @@
+"""Rust forming_tests/series_loader/u28c representative inputs, through LEAN codegen."""
+import ast
+from collections import deque
+from datetime import UTC, date, datetime
+import math
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+import textwrap
+
+import pytest
+import yaml
+from kis_backtest.codegen.generator import CodeGenConfig, LeanCodeGenerator, collect_series_references
+from kis_backtest.file.loader import StrategyFileLoader
+from lean_backend.forming import forming_rows, prepare_forming
+from lean_backend.historical_store import HistoricalCandleStore
+
+D10 = 1788998400
+T1 = 1788999900
+
+
+def generator(reference='forming', timeframe='1d', indicator='close'):
+    document = {'version': '1.0', 'metadata': {'name': 'C2'}, 'strategy': {
+        'id': 'c2', 'category': 'swing',
+        'indicators': ([{'id': 'volume_sma', 'alias': 'average', 'params': {'period': 2}}] if indicator == 'average' else []),
+        'entry': {'conditions': [{'indicator': indicator, 'operator': 'greater_than', 'value': 100,
+                                'series_target': 'self', 'series_timeframe': timeframe, 'candle_reference': reference}]},
+        'exit': {'conditions': []}}}
+    return LeanCodeGenerator(StrategyFileLoader.load_schema_from_string(yaml.safe_dump(document)), CodeGenConfig(interval='15m'))
+
+
+def runtime(gen, monkeypatch, tmp_path):
+    class Symbol(str):
+        Value = property(str)
+    symbol = Symbol('s')
+    stub = SimpleNamespace(_forming_inputs={}, _forming_missing=set(), _forming_closed={},
+                           indicators={symbol: {}}, prev_values={symbol: {}}, candlesticks={},
+                           series_px={symbol: {}}, value_history={symbol: {}})
+    scope = {'math': math, 'datetime': datetime, 'deque': deque}
+    for node in ast.parse(textwrap.dedent(gen._generate_forming_helpers())).body:
+        exec(compile(ast.Module(body=[node], type_ignores=[]), '<forming helper>', 'exec'), scope)
+        setattr(stub, node.name, lambda *args, fn=scope[node.name]: fn(stub, *args))
+    original = open
+    def mapped(path, *args, **kwargs):
+        path = str(path)
+        return original(tmp_path / path.removeprefix('/Data/') if path.startswith('/Data/') else path, *args, **kwargs)
+    monkeypatch.setattr('builtins.open', mapped)
+    return stub, symbol
+
+
+def row(stamp, close, volume=7):
+    return SimpleNamespace(Time=stamp, Open=100, High=112, Low=99, Close=close, Volume=volume)
+
+
+def evaluate(gen, stub, symbol, stamp, **values):
+    scope = {'self': stub, 'symbol': symbol, 'bar': row(stamp, 50), 'price': 50, 'math': math, **values}
+    exec(textwrap.dedent(gen._generate_single_condition(gen.schema.entry, 'gate')), scope)
+    return bool(scope['gate_signal'])
+
+
+@pytest.mark.parametrize('market', ['krx', 'us'])
+def test_c2_rust_aggregate_and_future_invariance(market):
+    rows = [(D10, (100,105,99,102,3)), (D10+900, (102,110,101,108,2)), (D10+86400, (200,201,199,200,4))]
+    expected = [rows[0], (D10+900, (100,110,99,108,5)), rows[2]]
+    assert forming_rows([r[0] for r in rows], rows, '1d', '15m', market) == expected
+    assert forming_rows([D10], rows + [(D10+172800, (900,999,800,999,99))], '1d', '15m', market) == expected[:1]
+    zeros = [(D10, (77,77,77,77,0)), (D10+900, (10,12,9,11,5)), (D10+1800, (50,50,50,50,0))]
+    assert forming_rows([r[0] for r in zeros], zeros, '1d', '15m', market) == [zeros[0], zeros[1], (D10+1800, (10,12,9,11,5))]
+    assert forming_rows([D10], rows, '60m', '15m', market) == []
+
+
+def test_c2_rust_week_month_boundaries():
+    mon = 1788739200
+    rows = [(mon,(10,15,9,12,100)), (mon+86400,(12,20,11,18,50)), (mon+7*86400,(30,31,29,30,10))]
+    assert forming_rows([r[0] for r in rows],rows,'1w','1d','krx') == [rows[0],(mon+86400,(10,20,9,18,150)),rows[2]]
+    assert forming_rows([r[0] for r in rows],rows,'1mo','1d','krx')[-1] == (mon+7*86400,(10,31,9,30,160))
+
+
+def test_c2_rust_mixed_missing_counts_once_and_never_closed_fallback(monkeypatch, tmp_path):
+    gen = generator()
+    stub, symbol = runtime(gen, monkeypatch, tmp_path)
+    at = datetime(2026,9,10,9,25)
+    key = gen._series_key('self','1d')
+    stub.series_px[symbol][key] = {'Close': 200}
+    stub._forming_inputs[(symbol,key)] = {at:row(at,95), datetime(2026,9,11,9,25):row(datetime(2026,9,11,9,25),120)}
+    assert not evaluate(gen,stub,symbol,at)
+    assert evaluate(generator('last_closed'),stub,symbol,at)
+    absent = datetime(2026,9,10,9,40)
+    assert not evaluate(gen,stub,symbol,absent)
+    assert not evaluate(gen,stub,symbol,absent)
+    import json
+    from pathlib import Path
+    spec = json.loads((Path(__file__).resolve().parents[4] / 'contracts/strategy/fixtures/U3-acceptance.json').read_text())
+    expected = next(c for c in spec['cases'] if c['id'] == 'forming')['forming_expectation']
+    assert evaluate(gen,stub,symbol,absent) == expected['without_lower_rows']
+    assert f'forming 자료 없음 {len(stub._forming_missing)}회' == expected['data_warning']
+    stub._forming_inputs[(symbol,key)][at] = row(at,110)
+    assert evaluate(gen,stub,symbol,at)
+    # Same timestamp as final availability: forming stays the aggregate, while
+    # the closed consumer receives the provider final. Neither switches values.
+    at_end = datetime(2026,9,11,1)
+    stub._forming_inputs[(symbol,key)][at_end] = row(at_end,95)
+    stub.series_px[symbol][key] = {'Close':120}
+    assert not evaluate(gen,stub,symbol,at_end)
+    assert evaluate(generator('last_closed'),stub,symbol,at_end)
+    gen.schema.exit = gen.schema.entry.model_copy(update={'candle_reference':'last_closed'})
+    assert collect_series_references(gen.schema)[('self','1d')] == {'forming','last_closed'}
+    ast.parse(gen.generate(['005930'],'2026-09-01','2026-09-30'))
+    # u28c period-close source input: US September daily=95, monthly final=120.
+    end = int(datetime(2026,9,30,20,tzinfo=UTC).timestamp())
+    assert forming_rows([end],[(end,(95,95,95,95,1))],'1mo','1d','us') == [(end,(95,95,95,95,1))]
+
+
+def test_c2_indicator_recomputes_closed_plus_one_forming(monkeypatch,tmp_path):
+    gen = generator(indicator='average')
+    stub,symbol = runtime(gen,monkeypatch,tmp_path)
+    key = gen._series_key('self','1d')
+    at = datetime(2026,9,10,9,25)
+    stub._forming_closed[symbol] = {key:[row(datetime(2026,9,9),200,200)]}
+    stub._forming_inputs[(symbol,key)] = {at:row(at,110,10)}
+    assert evaluate(gen,stub,symbol,at)  # (200+10)/2=105 >100
+    stub._forming_inputs[(symbol,key)][at] = row(at,110,0)
+    assert not evaluate(gen,stub,symbol,at)  # (200+0)/2=100
+    assert stub.indicators[symbol] == {}  # forming did not advance closed state
+
+
+@pytest.mark.asyncio
+async def test_c2_rust_forming_only_without_upper_and_missing_peer(monkeypatch,tmp_path):
+    gen = generator()
+    store = HistoricalCandleStore(tmp_path/'data','http://unused')
+    work = SimpleNamespace(data_dir=tmp_path/'workspace')
+    primary = work.data_dir/'equity/krx/minute/s.csv'
+    primary.parent.mkdir(parents=True)
+    primary.write_text('20260910 09:00,100,105,99,102,3\n20260910 09:15,102,110,101,108,2\n')
+    await prepare_forming(store,work,['s'],collect_series_references(gen.schema),'15m',date(2026,9,1),date(2026,9,30),'krx',AsyncMock(return_value=[]))
+    key = gen._series_key('self','1d')
+    assert (work.data_dir/'auxiliary'/key/'s.forming.csv').read_text().splitlines() == ['20260910 09:00:00,100.0,105.0,99.0,102.0,3.0','20260910 09:15:00,100.0,110.0,99.0,108.0,5.0']
+    assert (work.data_dir/'auxiliary'/key/'s.csv').read_text() == ''
+    # Read actual projected bytes via the generated runtime helper.
+    stub,symbol = runtime(gen,monkeypatch,work.data_dir)
+    assert evaluate(gen,stub,symbol,datetime(2026,9,10,9,15))
+    # A named peer indicator keeps its own 200 instead of borrowing 110.
+    cond = gen.schema.entry.model_copy(update={'value':None,'compare_to':'peer','operator':'equal'})
+    gen._alias_series['peer'] = 'series_qqq_1d'
+    gen._collect_all_indicator_outputs = lambda:[('peer','value')]
+    scope={'self':stub,'symbol':symbol,'bar':row(datetime(2026,9,10,9,15),50),'price':50,'peer':200,'math':math}
+    exec(textwrap.dedent(gen._generate_single_condition(cond,'gate')),scope)
+    assert scope['gate_signal'] is False
+    scope['peer']=math.nan
+    exec(textwrap.dedent(gen._generate_single_condition(cond,'gate')),scope)
+    assert scope['gate_signal'] is False

@@ -274,6 +274,22 @@ def collect_series_refs(schema) -> list[tuple[str, str]]:
     return sorted(refs)
 
 
+def collect_series_references(schema):
+    """Reference kinds are per condition; forming does not require an upper file."""
+    refs = {}
+    def walk(cond):
+        if isinstance(cond, CompositeConditionSchema):
+            for sub in cond.conditions:
+                walk(sub)
+        elif isinstance(cond, ConditionSchema) and not cond.is_empty:
+            ref = (cond.series_target or 'self', cond.series_timeframe or 'context')
+            refs.setdefault(ref, set()).add(cond.candle_reference or 'last_closed')
+    for root in (schema.entry, schema.exit, getattr(schema, 'trading', None)):
+        if root is not None:
+            walk(root)
+    return refs
+
+
 # 비교 지수의 사용자 이름(오류 안내용).
 COMPARE_INDEX_NAMES = {
     "kospi": "코스피", "kosdaq": "코스닥", "kospi200": "코스피200",
@@ -512,16 +528,6 @@ class LeanCodeGenerator:
         key = self._series_key(target, timeframe)
         if key not in self._series_defs:
             return None
-        reference = (getattr(cond, "candle_reference", None) or "").strip().lower()
-        if reference == "forming":
-            # 형성 중 봉의 부분값은 저장돼 있지 않다 — 재현하려면 봉 내부
-            # 경로를 지어내야 한다. 조용히 완성 봉으로 바꿔 돌리면 실매매와
-            # 다른 전략을 검증한 셈이 되므로 막는다(Rust 와 같은 원칙).
-            raise ValueError(
-                f"HISTORICAL_FORMING_UNSUPPORTED: 보조 계열 {target} {timeframe} 이(가) forming(형성 중 봉)을 "
-                f"참조합니다 — 백테스트로 검증할 수 없습니다. last_closed 로 "
-                f"바꾸거나 실행 경로에서만 사용하세요."
-            )
         return key
 
     # ------------------------------------------------------------------
@@ -538,10 +544,7 @@ class LeanCodeGenerator:
             (0 이나 누락은 1로 본다).
           * `forming` / `last_closed` / 없음 — 현재 봉.
 
-        `forming` 과 `last_closed` 가 백테스트에서 같은 이유: 저장된 것은 마감된
-        봉뿐이라 "형성 중"이라는 상태 자체가 없다. 실매매(LS 실시간 틱)에서만
-        갈리는 구분이고, 백테스트에서 굳이 흉내 내면 있지도 않은 봉 내부 경로를
-        지어내는 셈이 된다.
+        forming 값은 별도 C2 경로가 선택한다. offset은 closed에만 적용한다.
         """
         reference = (getattr(cond, "candle_reference", None) or "").strip().lower()
         if reference != "closed_offset":
@@ -574,8 +577,6 @@ class LeanCodeGenerator:
                 return
             if not isinstance(cond, ConditionSchema):
                 return
-            if cond.candle_reference == 'forming':
-                raise ValueError('HISTORICAL_FORMING_UNSUPPORTED: candle_reference=forming')
             offset = self._condition_offset(cond)
             if offset <= 0:
                 return
@@ -1641,6 +1642,7 @@ class CustomFeeModel(FeeModel):
                 self.benchmark_latest[target] = (
                     benchmark_bar.Time, float(benchmark_bar.Close)
                 )
+                self._forming_benchmarks.setdefault(target, {})[benchmark_bar.Time] = float(benchmark_bar.Close)
 '''
         order_event_handler = self._generate_order_event_handler()
         sizing_helper = self._generate_sizing_helper()
@@ -1686,6 +1688,10 @@ class Algorithm(QCAlgorithm):
         # 백여 포인트로 다운샘플해서, 그걸로 계산한 샤프·변동성이 통째로
         # 왜곡된다(5분봉 실측: 표본 156개 · sharpe −45 vs 봉 단위 −12).
         self._bar_equity = []
+        self._forming_closed = {{}}
+        self._forming_benchmarks = {{}}
+        self._forming_inputs = {{}}
+        self._forming_missing = set()
         self._last_bar_time = None
         self.indicators = {{}}
         self.candlesticks = {{}}
@@ -1733,7 +1739,7 @@ class Algorithm(QCAlgorithm):
             self.Securities[symbol].SetFeeModel(CustomFeeModel(meta.get("market", ""), meta.get("product", ""), self._commission(symbol), self.sell_tax_schedule.get(symbol.Value, [("0000-01-01", "9999-12-31", {self.config.tax_rate}, 0.0)]), symbol.Value))
             self.Securities[symbol].SetSlippageModel(KRXSlippageModel(meta.get("market", ""), meta.get("product", "")))
 
-{sizing_helper}{order_event_handler}{history_helper}{benchmark_helper}{session_methods}{self._generate_priority_exit_helper()}
+{sizing_helper}{order_event_handler}{history_helper}{benchmark_helper}{session_methods}{self._generate_priority_exit_helper()}{self._generate_forming_helpers()}
     def _commission(self, symbol):
         """종목별 수수료율(비용 기본표 해석값). Rust `RunRequest::commission_rate_for` 와 같다."""
         return getattr(self, "commission_rates", {{}}).get(getattr(symbol, "Value", symbol), {self.config.commission_rate})
@@ -1744,6 +1750,8 @@ class Algorithm(QCAlgorithm):
             import json as _json
             with open("/Results/bar_equity.json", "w") as fh:
                 _json.dump(self._bar_equity, fh)
+            with open("/Results/data_warnings.json", "w") as fh:
+                _json.dump([f"forming 자료 없음 {{len(self._forming_missing)}}회"] if self._forming_missing else [], fh)
         except Exception as exc:
             self.Debug(f"bar_equity 기록 실패: {{exc}}")
 
@@ -1803,7 +1811,7 @@ class Algorithm(QCAlgorithm):
                         self.Liquidate(symbol, tag=priority_exit_reason)
 
             # 지표 준비 확인
-            if not all(getattr(ind, 'IsReady', True) for ind in self.indicators[symbol].values()):
+            if not all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if alias not in {self._forming_aliases()!r}):
                 continue
 {series_ready_check}
 
@@ -3159,6 +3167,8 @@ class Algorithm(QCAlgorithm):
             if series_symbol is not None and data.ContainsKey(series_symbol):
                 sbar = data[series_symbol]
                 sprice = sbar.Close
+                if hasattr(self, '_forming_closed'):
+                    self._forming_closed.setdefault(symbol, {{}}).setdefault("{key}", []).append(sbar)
                 if "{key}" in self.series_px[symbol]:
 {chr(10).join('    ' + line for line in before.splitlines()) or '                    pass'}
                 self.series_px[symbol]["{key}"] = {{
@@ -3173,20 +3183,132 @@ class Algorithm(QCAlgorithm):
 {"".join(blocks)}
 '''
 
-    def _generate_series_ready_check(self) -> str:
-        """계열 봉이 아직 한 개도 안 온 구간을 막는다.
+    def _forming_scopes(self):
+        return {self._series_key(target, self._effective_tf(tf))
+                for (target, tf), kinds in collect_series_references(self.schema).items()
+                if 'forming' in kinds}
 
-        `self.series_px` 가 비어 있으면 계열 가격 조건이 KeyError 로 죽는다.
-        지표 쪽은 `IsReady` 가 막아주지만 가격 필드는 막아주는 게 없다.
-        """
-        if not self._series_defs:
+    def _forming_aliases(self):
+        scopes = self._forming_scopes()
+        return {alias for alias, key in self._alias_series.items() if key in scopes}
+
+    def _generate_forming_condition(self, cond, name):
+        key = self._series_key(cond.series_target or 'self', self._effective_tf(cond.series_timeframe or 'context'))
+        closed = cond.model_copy(update={'candle_reference': 'last_closed'})
+        if key not in self._series_defs:
+            return f"            self._forming_row(symbol, {key!r}, bar.Time, {name!r})\n            {name}_signal = False"
+        expression = self._generate_single_condition(closed, name)
+        sk = self._condition_series_key(closed)
+        # Replace only this source. Other indicator aliases retain their own
+        # closed values; no peer may borrow the left forming price.
+        for field in ('close', 'open', 'high', 'low', 'volume'):
+            old, _ = self._get_indicator_code(field, 'value', sk)
+            expression = expression.replace(old, f"forming_row.{field.title()}")
+        outputs = [(alias, output) for alias, output in self._collect_all_indicator_outputs()
+                   if self._alias_series.get(alias) == sk]
+        import ast
+        replacements = {self._get_indicator_code(a, o, sk)[0]:
+                        f"forming_values.get({self._get_indicator_code(a, o, sk)[0]!r}, float('nan'))"
+                        for a, o in outputs}
+        class ReplaceValues(ast.NodeTransformer):
+            def visit_Name(self, node):
+                if isinstance(node.ctx, ast.Load) and node.id in replacements:
+                    return ast.copy_location(ast.parse(replacements[node.id], mode='eval').body, node)
+                return node
+        expression = ast.unparse(ReplaceValues().visit(ast.parse(textwrap.dedent(expression))))
+        expression = expression.replace('self.prev_values[symbol]', 'forming_previous')
+        if cond.is_candlestick_condition():
+            alias = cond.candlestick
+            expression = expression.replace(f"self.candlesticks[symbol]['{alias}'].IsReady", f"math.isfinite(forming_values.get('{alias}_signal', float('nan')))")
+            expression = re.sub(r'\b' + re.escape(alias + '_signal') + r'\b(?= >| <| !=| is)', f"forming_values.get('{alias}_signal', float('nan'))", expression)
+        body = textwrap.indent(textwrap.dedent(expression), ' ' * 16)
+        helper = f"self._forming_values_{key}(symbol, forming_row)" if key in self._series_defs else "({}, {})"
+        return f'''            forming_row = self._forming_row(symbol, {key!r}, bar.Time, {name!r})
+            {name}_signal = False
+            if forming_row is not None:
+                forming_values, forming_previous = {helper}
+{body}'''
+
+    def _generate_forming_helpers(self):
+        if not self._forming_scopes():
+            return ''
+        helpers = ['''
+    def _forming_row(self, symbol, key, stamp, node):
+        import csv
+        from types import SimpleNamespace
+        cache_key = (symbol, key)
+        if cache_key not in self._forming_inputs:
+            rows = {}
+            path = f"/Data/auxiliary/{key}/{symbol.Value.lower()}.forming.csv"
+            with open(path) as stream:
+                for cols in csv.reader(stream):
+                    at = datetime.strptime(cols[0], "%Y%m%d %H:%M:%S")
+                    rows[at] = SimpleNamespace(Time=at, **dict(zip(
+                        ('Open', 'High', 'Low', 'Close', 'Volume'), map(float, cols[1:]))))
+            self._forming_inputs[cache_key] = rows
+        row = self._forming_inputs[cache_key].get(stamp)
+        if row is None:
+            self._forming_missing.add((symbol, node, stamp))
+        return row
+''']
+        # Reuse the existing LEAN indicator calculation on closed rows + ONE
+        # current aggregate. Rebuild local calculation state so intermediate
+        # forming samples never become additional closed indicator bars.
+        import copy
+        for key in sorted(self._forming_scopes() & self._series_defs.keys()):
+            scoped = copy.copy(self)
+            aliases = {a for a, k in self._alias_series.items() if k == key}
+            scoped.schema = self.schema.model_copy(deep=True)
+            scoped.schema.indicators = [i for i in self.schema.indicators if (i.alias or i.id) in aliases]
+            scoped.schema.candlesticks = [c for c in self.schema.candlesticks if (c.alias or c.id) in aliases]
+            scoped._unique_indicators = [i for i in self._unique_indicators if (i.alias or i.id) in aliases]
+            outputs = [(a, o) for a, o in self._collect_all_indicator_outputs() if a in aliases]
+            scoped._collect_all_indicator_outputs = lambda: outputs
+            init = scoped._generate_indicator_init()[0] + '\n' + scoped._generate_candlestick_init()[0]
+            # These legacy custom helpers must also be independent of automatic
+            # subscriptions while evaluating the temporary aggregate.
+            init = re.sub(r'self.SMA\(symbol, ([^)]+)\)', r'SimpleMovingAverage(\1)', init)
+            init = re.sub(r'self.RSI\(symbol, ([^)]+)\)', r'RelativeStrengthIndex(\1, MovingAverageType.Wilders)', init)
+            tb, dec = scoped._get_tradebar_indicator_aliases(key)
+            update = scoped._generate_indicator_update_code(tb, dec, force_tradebar=bool(scoped.schema.candlesticks))
+            patterns = '\n'.join(f"            self.candlesticks[symbol]['{c.alias or c.id}'].Update(trade_bar)" for c in scoped.schema.candlesticks)
+            values = scoped._generate_indicator_values(key)
+            entries = [f"{scoped._get_indicator_code(a, o, key)[1]!r}: {scoped._get_indicator_code(a, o, key)[0]}" for a, o in outputs]
+            entries += [f"{(c.alias or c.id) + '_signal'!r}: self.candlesticks[symbol]['{c.alias or c.id}'].Current.Value if self.candlesticks[symbol]['{c.alias or c.id}'].IsReady else float('nan')" for c in scoped.schema.candlesticks]
+            entries += [f"{v!r}: float(bar.{f})" for f, v in ((f.title(), ('price' if f == 'close' else f) + '_' + key) for f in ('close', 'open', 'high', 'low', 'volume'))]
+            ready = '\n'.join(f"            if not getattr(self.indicators[symbol].get({a!r}), 'IsReady', True):\n                {scoped._get_indicator_code(a, o, key)[0]} = float('nan')" for a, o in outputs)
+            extract = '\n'.join(part for part in (update, patterns, values, ready, '            current = {' + ', '.join(entries) + '}', "            self.prev_values[symbol]['price'] = price") if part.strip())
+            init = textwrap.indent(textwrap.dedent(init), ' ' * 12)
+            extract = textwrap.indent(textwrap.dedent(extract), ' ' * 16)
+            helpers.append(f'''
+    def _forming_values_{key}(self, symbol, row):
+        saved = (self.indicators[symbol], self.prev_values[symbol], self.candlesticks.get(symbol))
+        self.indicators[symbol], self.prev_values[symbol], self.candlesticks[symbol] = {{}}, {{}}, {{}}
+        symbol_str = symbol.Value
+        saved_benchmark = getattr(self, 'benchmark_latest', {{}})
+        try:
+{init or '            pass'}
+            current, previous = {{}}, {{}}
+            rows = [b for b in self._forming_closed.get(symbol, {{}}).get({key!r}, []) if b.Time <= row.Time]
+            for bar in rows + [row]:
+                previous = current
+                price = float(bar.Close)
+                self.benchmark_latest = {{t: (bar.Time, h[bar.Time]) for t, h in getattr(self, '_forming_benchmarks', {{}}).items() if bar.Time in h}}
+{extract}
+            return current, previous
+        finally:
+            self.indicators[symbol], self.prev_values[symbol], self.candlesticks[symbol] = saved
+            self.benchmark_latest = saved_benchmark
+''')
+        return ''.join(helpers)
+
+    def _generate_series_ready_check(self) -> str:
+        # Preserve ordinary closed readiness; a forming source is evaluated per
+        # node and may run before the first upper closed bar arrives.
+        keys = sorted(self._series_defs.keys() - self._forming_scopes())
+        if not keys:
             return ""
-        keys = ", ".join(f'"{k}"' for k in sorted(self._series_defs))
-        return f'''
-            # 보조 계열 첫 봉 도착 전에는 평가하지 않는다.
-            if any(k not in self.series_px[symbol] for k in ({keys},)):
-                continue
-'''
+        return f"\n            if any(k not in self.series_px[symbol] for k in {keys!r}):\n                continue\n"
 
     def _generate_priority_exit_helper(self) -> str:
         policy = self.schema.risk.policy if self.schema.risk else {}
@@ -3258,6 +3380,8 @@ class Algorithm(QCAlgorithm):
             # 조건이 없으면 발동하지 않는다. exit 이 비어 있으면 청산은
             # 손절·익절·트레일링(risk)만 담당한다 — Rust 와 같은 해석이다.
             return f"            {name}_signal = False  # 조건 없음"
+        if cond.candle_reference == 'forming':
+            return self._generate_forming_condition(cond, name)
         # 캔들스틱 조건 처리
         if cond.is_candlestick_condition():
             return self._generate_candlestick_condition(cond, name)
@@ -3495,6 +3619,8 @@ class Algorithm(QCAlgorithm):
             if series_key:
                 # 지표값과 같은 이름공간(prev_values)을 쓰므로 계열을 이름에 박는다.
                 var = f"{'price' if field == 'Close' else field.lower()}_{series_key}"
+                if series_key in self._forming_scopes():
+                    return f"self.series_px[symbol].get('{series_key}', {{}}).get('{field}', float('nan'))", var
                 return f"self.series_px[symbol]['{series_key}']['{field}']", var
             if alias == "close" or alias == "price":
                 return "price", "price"

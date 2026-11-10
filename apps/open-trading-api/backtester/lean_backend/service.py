@@ -912,8 +912,10 @@ class LeanBacktestService:
 
         # 전략이 참조하는 (계열 대상, 주기). 코드젠과 **같은 함수**를 써야
         # "코드는 코스피 일봉을 보는데 워크스페이스엔 그 CSV 가 없다" 가 안 된다.
+        from kis_backtest.codegen.generator import collect_series_references
+        references = collect_series_references(schema)
         series_refs = [(target, normalize_interval(request.interval) if tf == "context" else tf)
-                       for target, tf in collect_series_refs(schema)]
+                       for (target, tf), kinds in references.items() if kinds != {'forming'}]
 
         # 보조 일봉 계열이 있으면 프리롤을 **일 단위**로도 재야 한다.
         #
@@ -923,7 +925,7 @@ class LeanBacktestService:
         # MA20 이 딱 20거래일치라 **요청 구간 첫날에야 익는다.** 그러면 그날
         # 봉들이 `IsReady` 게이트에 걸려 통째로 건너뛰어진다.
         # 실측: 2026-01-20 시작에서 첫날 매매 2건이 통째로 빠졌다(L54 vs R56).
-        if any(is_daily_interval(tf) for _target, tf in series_refs):
+        if any(is_daily_interval(tf) for _target, tf in references):
             aux_daily_start = warmup_start_date(start_date, warmup_bars, "1d")
             data_start_date = min(data_start_date, aux_daily_start)
 
@@ -978,6 +980,10 @@ class LeanBacktestService:
                 series_refs=series_refs,
                 signal_start=start_date,
             )
+        from .forming import prepare_forming
+        await prepare_forming(self.candle_store, workspace, request.symbols, references,
+                              normalize_interval(request.interval), data_start_date, end_date,
+                              market, self._load_equity_intraday)
         benchmark_symbol = await self._prepare_result_benchmark_data(
             job_id, workspace, market, request.interval, data_start_date, end_date
         )
@@ -1088,6 +1094,9 @@ class LeanBacktestService:
             result["stage_timings"] = {
                 name: round(seconds, 3) for name, seconds in timings.items()
             }
+            warning_files = sorted((lean_run.project.project_dir / "backtests").rglob("data_warnings.json"))
+            if warning_files:
+                data_warnings.extend(json.loads(warning_files[-1].read_text()))
             if data_warnings:
                 # Rust `BacktestResult.data_warnings` 와 같은 형태 — 두 엔진의
                 # 결과 소비자(3001 UI·게이트웨이)가 같은 필드를 본다.

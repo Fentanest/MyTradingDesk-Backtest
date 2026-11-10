@@ -1,0 +1,88 @@
+"""C2 projection of stored lower rows, using the Rust forming_series contract."""
+import csv
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
+
+from .auxiliary import INDEX_MARKETS, availability, prepare
+from .historical_store import CandleStoreError
+
+PERIOD_SECONDS = {'1d': 86400, '1w': 604800, '1mo': 2592000, '1y': 31536000}
+
+
+def forming_rows(base, lower, timeframe, base_timeframe, market):
+    """Return (base timestamp, OHLCV); never consume a later lower timestamp."""
+    width = lambda tf: PERIOD_SECONDS.get(tf, int(tf[:-1]) * 60 if tf.endswith('m') else 0)
+    if timeframe not in PERIOD_SECONDS or width(timeframe) <= width(base_timeframe):
+        return []  # Intraday auxiliary forming is W4, just as in Rust.
+    def bucket(stamp):
+        at = datetime.fromtimestamp(stamp, ZoneInfo('America/New_York') if market == 'us'
+                                    else ZoneInfo('Asia/Seoul') if base_timeframe.endswith('m') else UTC)
+        if timeframe == '1d': return at.year, at.month, at.day
+        if timeframe == '1w': return at.isocalendar()[:2]
+        if timeframe == '1mo': return at.year, at.month
+        return (at.year,)
+    result, cursor, key, priced, last, volume = [], 0, None, None, None, 0
+    for stamp in base:
+        while cursor < len(lower) and lower[cursor][0] <= stamp:
+            at, values = lower[cursor]
+            cursor += 1
+            if key != bucket(at):
+                key, priced, volume = bucket(at), None, 0
+            o, h, low, c, v = values
+            last, volume = c, volume + v
+            if v > 0:
+                priced = (o, h, low, c) if priced is None else (priced[0], max(priced[1], h), min(priced[2], low), c)
+        if key == bucket(stamp):
+            result.append((stamp, (*priced, volume) if priced else (last, last, last, last, 0)))
+    return result
+
+
+async def prepare_forming(store, workspace, symbols, references, base_timeframe, start, end,
+                          market, equity_reader):
+    """Use the already projected primary clock and the same lower-row readers."""
+    from kis_backtest.codegen.generator import LeanCodeGenerator
+    daily = base_timeframe in PERIOD_SECONDS
+    clock = UTC if daily else ZoneInfo('America/New_York' if market == 'us' else 'Asia/Seoul')
+    for (target, timeframe), kinds in references.items():
+        if 'forming' not in kinds:
+            continue
+        timeframe = base_timeframe if timeframe == 'context' else timeframe
+        key = LeanCodeGenerator._series_key(target, timeframe)
+        # A forming-only source may have closed history, but its absence must
+        # never require an upper final candle file.
+        if kinds == {'forming'} and (target, timeframe) != ('self', base_timeframe):
+            try:
+                await prepare(store, workspace, symbols, [(target, timeframe)], base_timeframe,
+                              start, end, equity_market=market, equity_reader=equity_reader)
+            except (CandleStoreError, ValueError):
+                for symbol in symbols:
+                    path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.csv'
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text('')
+        for symbol in symbols:
+            primary = workspace.data_dir / 'equity' / ('usa' if market == 'us' else 'krx') / ('daily' if daily else 'minute') / f'{symbol.lower()}.csv'
+            base, base_rows = [], []
+            for cols in csv.reader(primary.open()):
+                fmt = '%Y%m%d' if len(cols[0]) == 8 else '%Y%m%d %H:%M:%S' if len(cols[0]) == 17 else '%Y%m%d %H:%M'
+                stamp = int(datetime.strptime(cols[0], fmt).replace(tzinfo=clock).timestamp())
+                base.append(stamp)
+                base_rows.append((stamp, tuple(map(float, cols[1:]))))
+            lower = base_rows if target == 'self' else []
+            if target != 'self':
+                source_market = INDEX_MARKETS.get(target, market)
+                try:
+                    if target in INDEX_MARKETS:
+                        rows = await store.fetch_index(market=source_market, symbol=target, timeframe=base_timeframe, start_date=start, end_date=end)
+                    elif not daily:
+                        rows = await equity_reader(target, start, end, base_timeframe, source_market)
+                    else:
+                        rows = await store.fetch_equity(market=source_market, symbol=target, timeframe=base_timeframe, start_date=start, end_date=end, execution=True)
+                    lower = [(availability(b, target, base_timeframe, base_timeframe, market),
+                              tuple(getattr(b, f) for f in ('open', 'high', 'low', 'close', 'volume'))) for b in rows]
+                except (CandleStoreError, ValueError):
+                    lower = []
+            projected = forming_rows(base, lower, timeframe, base_timeframe, market)
+            path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.forming.csv'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(''.join(datetime.fromtimestamp(at, clock).strftime('%Y%m%d %H:%M:%S') + ',' + ','.join(map(str, values)) + '\n' for at, values in projected))

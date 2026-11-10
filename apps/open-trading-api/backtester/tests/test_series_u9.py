@@ -170,8 +170,8 @@ def test_u9_target_and_forming_preflight():
         LeanCodeGenerator(schema(document), CodeGenConfig(interval='15m'))
     document = copy.deepcopy(F13['strategy'])
     document['strategy']['entry']['conditions'][0]['candle_reference'] = 'forming'
-    with pytest.raises(ValueError, match='HISTORICAL_FORMING_UNSUPPORTED'):
-        LeanCodeGenerator(schema(document), CodeGenConfig(interval='15m'))
+    gen = LeanCodeGenerator(schema(document), CodeGenConfig(interval='15m'))
+    ast.parse(gen.generate(['005930'], '2025-01-01', '2025-02-01'))
 
 
 @pytest.mark.asyncio

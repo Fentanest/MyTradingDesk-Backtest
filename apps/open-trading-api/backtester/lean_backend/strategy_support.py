@@ -81,8 +81,6 @@ def collect_lean_unsupported_strategy_features(strategy_yaml, param_overrides=No
     resolved, _ = resolve_document(raw, param_overrides)
     for section in ('entry', 'trading', 'exit', 'graph'):
         for path, mapping in _walk(resolved['strategy'].get(section), f'strategy.{section}'):
-            if mapping.get('candle_reference') == 'forming':
-                unsupported.append(f'HISTORICAL_FORMING_UNSUPPORTED: {path}.candle_reference')
             for key in ('entry_trigger', 'trigger', 'indicator', 'compare_to', 'type'):
                 value = mapping.get(key)
                 if isinstance(value, str) and ((key in ('entry_trigger', 'trigger') and value in ('quote_tick', 'order_fill', 'position_closed'))
