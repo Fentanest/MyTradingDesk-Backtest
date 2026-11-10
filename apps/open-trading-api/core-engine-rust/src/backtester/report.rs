@@ -233,7 +233,7 @@ fn fill_model_label(fill_model: &str) -> &str {
 fn membership_mode_label(mode: &str) -> &str {
     match mode {
         "warn" => "증거 부족 경고",
-        "strict" => "미확정 실행 거부",
+        "strict" => "증거 부족 경고",
         "off" => "검증 끄기",
         "not_requested" => "확인 안 함",
         _ => "확인 설정 미확인",
@@ -444,7 +444,7 @@ mod n13_tests {
         }
         for (value, label) in [
             ("warn", "증거 부족 경고"),
-            ("strict", "미확정 실행 거부"),
+            ("strict", "증거 부족 경고"),
             ("off", "검증 끄기"),
             ("unknown", "확인 설정 미확인"),
             ("WARN", "확인 설정 미확인"),

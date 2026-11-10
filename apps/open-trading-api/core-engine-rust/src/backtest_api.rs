@@ -461,12 +461,17 @@ pub(crate) async fn backtest_run(
         &req.membership_mode,
     ) {
         Ok(evidence) => evidence,
-        Err(_error) => {
-            return Json(json!({
-                "success": false,
-                "message": "실행 기간의 종목 구성을 확인할 수 없습니다. 종목 구성 자료와 확인 설정을 점검해 주세요.",
-                "error_code": "point_in_time_membership_unverified",
-            }))
+        Err(error) => {
+            warn!("backtest membership evidence unavailable: {error}");
+            req.symbols.iter().map(|symbol| crate::master::PointInTimeMembershipEvidence {
+                symbol: symbol.clone(),
+                status: "ledger_unavailable".into(),
+                reason: "membership evidence could not be read".into(),
+                generation: None,
+                requested_start: req.start_date.clone(), requested_end: req.end_date.clone(),
+                source: None, first_observed_date: None, last_observed_date: None,
+                terminal_position_policy: None,
+            }).collect()
         }
     };
 

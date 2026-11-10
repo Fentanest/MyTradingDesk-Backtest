@@ -230,3 +230,72 @@ async fn c2_fix_missing_comparison_must_emit_notice() {
         result.data_warnings
     );
 }
+
+#[tokio::test]
+async fn degate_e20_unverified_or_unreadable_membership_runs_selected_symbol_with_result_information() {
+    let mut execution = None;
+    for (case, status) in [("unverified", "unknown_or_inactive"), ("unreadable", "ledger_unavailable"), ("verified", "verified")] {
+        let f = Fixture::new();
+        f.bars("krx", "D", "005930", &[bar(day("2026-07-01"), 200.), bar(day("2026-07-02"), 201.)]);
+        if case == "unreadable" {
+            f.write("symbol-lifecycle.json", "{broken");
+        } else {
+            f.write("symbol-lifecycle.json", &json!({
+                "schema_version":1, "updated_at":"2026-07-02T00:00:00Z", "symbols": {
+                    "005930":{"code":"005930","generations":[{
+                        "generation":1,"name":"fixture","market":"KOSPI","etf_gubun":"0",
+                        "security_group":"01","is_spac":false,
+                        "first_observed_at":if case == "verified" {"2026-01-01T00:00:00Z"} else {"2026-07-02T00:00:00Z"},
+                        "last_observed_at":"2026-07-02T00:00:00Z"
+                    }]}
+                }
+            }).to_string());
+        }
+        let state = f.state();
+        let req: BacktestRunRequest = serde_json::from_value(json!({
+            "yaml_content":serde_yaml::to_string(&document("self")).unwrap(),"symbols":["005930"],
+            "start_date":"2026-07-01","end_date":"2026-07-02","initial_capital":100000,
+            "market":"kr","session":"J","venue":"krx","broker":"ls","interval":"1d",
+            "membership_mode":"strict"
+        })).unwrap();
+        let response = backtest_run(State(state.clone()), Json(req)).await.0;
+        assert_eq!(response["success"], true, "{case}: {response}");
+        let job = response["job_id"].as_str().unwrap();
+        let status_row = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let row = state.backtest_jobs.status(job).unwrap();
+                if matches!(row.state.as_str(), "completed" | "failed") { break row; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(status_row.state, "completed", "{case}: {status_row:?}");
+        let result = state.backtest_jobs.result(job).unwrap();
+        assert_eq!(result.assumptions.symbols, vec!["005930"]);
+        let buys: Vec<_> = result.trades.iter().filter(|t| t.direction == "Buy").collect();
+        assert_eq!(buys.len(), 1, "{case}: {:?}", result.trades);
+        assert_eq!(buys[0].symbol, "005930");
+        assert_eq!(result.membership_mode, "strict");
+        assert_eq!(result.membership_evidence.len(), 1);
+        let evidence = &result.membership_evidence[0];
+        assert_eq!(evidence.symbol, "005930");
+        assert_eq!(evidence.status, status);
+        assert_eq!(evidence.requested_start, "2026-07-01");
+        assert_eq!(evidence.requested_end, "2026-07-02");
+        let warnings: Vec<_> = result.data_warnings.iter().map(String::as_str).filter(|w| w.contains("실행 기간의 종목 구성")).collect();
+        if case == "verified" {
+            assert_eq!(serde_json::to_value(evidence).unwrap(), json!({
+                "symbol":"005930","status":"verified","reason":"one observed active generation covers the requested window",
+                "generation":1,"requested_start":"2026-07-01","requested_end":"2026-07-02"
+            }));
+            assert!(warnings.is_empty());
+        } else {
+            assert_eq!(warnings, vec!["005930: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다. 종목 구성 자료를 확인해 주세요."]);
+            assert!(evidence.generation.is_none());
+            assert_eq!(evidence.reason, if case == "unreadable" {"membership evidence could not be read"}
+                else {"request begins before observed membership or inside an inactive gap"});
+        }
+        let values = json!({"trades":&result.trades,"curve":&result.equity_curve,"final_capital":result.final_capital});
+        if let Some(expected) = &execution { assert_eq!(&values, expected, "membership must not change execution: {case}"); }
+        else { execution = Some(values); }
+    }
+}
