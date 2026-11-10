@@ -939,10 +939,10 @@ export default function BacktestPage() {
       if (!activeYaml) throw new Error("전략 내용을 불러오는 중입니다. 잠시 후 다시 실행해 주세요.");
       // Advisory check: the run response owns execution capability/errors.
       const checked = await checkBacktest(JSON.parse(snapshotKey)).catch(() => null);
-      if (latestCheckKey.current !== snapshotSettings || checked && (
+      if (checked && (
         checked.context_hash && checked.context_hash !== await sourceHash(snapshotKey) ||
         checked.source_hash && checked.source_hash !== await sourceHash(activeYaml)
-      )) throw new Error("실행 설정이 바뀌었습니다. 다시 확인해 주세요.");
+      ) || latestCheckKey.current !== snapshotSettings) throw new Error("실행 설정이 바뀌었습니다. 다시 확인해 주세요.");
       if (checked) {
         setSupport(checked);
         if (checked.document?.valid === false && checked.document.first_error?.message) {

@@ -15,17 +15,21 @@ visit(tree);
 assert.ok(callback);
 const compiled = ts.transpile(`return (${callback});`, { target: ts.ScriptTarget.ES2022 });
 
-for (const scenario of ["network", "unavailable", "invalid-document"] as const) {
+for (const scenario of ["network", "unavailable", "invalid-document", "hash-change"] as const) {
   test(`run check ${scenario}: actual submission and server error handling`, async () => {
     const submissions: unknown[][] = [];
     const errors: unknown[] = [];
     const noop = () => {};
+    const latestCheckKey = { current: "settings" };
     const bindings = {
       selectedId: null, importedYaml: "fixture yaml", selectedStocks: ["005930"],
       broker: "kiwoom", startDate: "2026-01-01", endDate: "2026-01-02", market: "kr", venue: "krx",
       interval: "1d", initialCapital: 100000, commissionRate: "0.1", taxRate: "0.1", slippage: "0",
       parameterGridText: "", checkKey: "{}", settingsKey: "settings", activeYaml: "fixture yaml",
-      latestCheckKey: { current: "settings" }, sourceHash: async (v: string) => v === "{}" ? "context" : "source",
+      latestCheckKey, sourceHash: async (v: string): Promise<string> => {
+        if (scenario === "hash-change") latestCheckKey.current = "changed";
+        return v === "{}" ? "context" : "source";
+      },
       costRateInput: () => 0.1, paramOverrides: {}, oosFractionPct: 20, bootstrapSamples: 10,
       validationSeed: 1, volumeParticipationPct: 10, membershipMode: "warn", portfolioAllocation: "equal",
       rebalanceEveryBars: 1, usSession: "regular",
@@ -42,8 +46,8 @@ for (const scenario of ["network", "unavailable", "invalid-document"] as const) 
     };
     const run = new Function(...Object.keys(bindings), compiled)(...Object.values(bindings));
     await run();
-    assert.equal(submissions.length, scenario === "invalid-document" ? 0 : 1);
-    assert.equal(errors.at(-1), scenario === "invalid-document" ? "기간은 1 이상이어야 합니다." : "실행 서버의 실제 오류");
+    assert.equal(submissions.length, ["invalid-document", "hash-change"].includes(scenario) ? 0 : 1);
+    assert.equal(errors.at(-1), scenario === "invalid-document" ? "기간은 1 이상이어야 합니다." : scenario === "hash-change" ? "실행 설정이 바뀌었습니다. 다시 확인해 주세요." : "실행 서버의 실제 오류");
     if (submissions.length) assert.deepEqual(submissions[0].slice(0, 4), ["fixture yaml", ["005930"], "2026-01-01", "2026-01-02"]);
   });
 }
