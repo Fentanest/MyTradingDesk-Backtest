@@ -130,6 +130,29 @@ async fn krus4_target_missing_auxiliary_store_is_reported_and_received_rows_need
     assert_eq!(buys(&no_calendar), 1, "{:?}", no_calendar.trades);
 }
 
+#[tokio::test]
+async fn degate_unreadable_comparison_benchmark_only_drops_the_curve_with_a_notice() {
+    let f = Fixture::new();
+    let req = request("us", "AAPL", "1d");
+    f.bars("us", "D", "AAPL", &[bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)]);
+    f.bars("us", "D", "QQQ", &[bar(day("2026-07-01"), 200.), bar(day("2026-07-02"), 200.)]);
+    // The S&P 500 comparison index has a malformed (non-midnight) daily row: the curve cannot be built.
+    f.bars("us", "D", "AAPL", &[bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)]);
+    let mut row = crate::candle_csv::Row::legacy(bar(day("2026-07-01") + 3600, 100.));
+    row.source = "ls".into(); row.price_basis = "provider_official".into(); row.seal();
+    f.write("candle-store/index/us/D/SPI@SPX.csv", &row.encode());
+    let state = f.state();
+    let result = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).await.unwrap();
+    assert_eq!(result.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
+    assert!(result.benchmark_curve.is_none());
+    assert!(result.data_warnings.iter().any(|w| w.contains("비교 곡선 없이 실행")), "{:?}", result.data_warnings);
+    // No benchmark file at all: also runs, without a curve.
+    std::fs::remove_file(f.root.join("candle-store/index/us/D/SPI@SPX.csv")).unwrap();
+    let none = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).await.unwrap();
+    assert_eq!(none.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
+    assert!(none.benchmark_curve.is_none());
+}
+
 #[test]
 fn krus4_target_market_grammar_and_closed_bar_clock_are_shared() {
     for (market, target) in [("us","QQQ"),("us","BRK.B"),("us","BRK-B"),("us","qqq"),("kr","000660")] {
