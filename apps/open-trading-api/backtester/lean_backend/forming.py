@@ -62,10 +62,15 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                     path.write_text('')
         for symbol in symbols:
             primary = workspace.data_dir / 'equity' / ('usa' if market == 'us' else 'krx') / ('daily' if daily else 'minute') / f'{symbol.lower()}.csv'
-            base, base_rows = [], []
+            base, base_rows, labels = [], [], {}
             for cols in csv.reader(primary.open()):
                 fmt = '%Y%m%d' if len(cols[0]) == 8 else '%Y%m%d %H:%M:%S' if len(cols[0]) == 17 else '%Y%m%d %H:%M'
-                stamp = int(datetime.strptime(cols[0], fmt).replace(tzinfo=clock).timestamp())
+                label = datetime.strptime(cols[0], fmt)
+                # Rust shifts date-labelled bases/operands to C1 before C2
+                # bucketing. Keep the LEAN CSV label separate from that clock.
+                stamp = (availability(SimpleNamespace(time=label), 'self', base_timeframe, '1m', market)
+                         if daily else int(label.replace(tzinfo=clock).timestamp()))
+                labels[stamp] = label
                 base.append(stamp)
                 base_rows.append((stamp, tuple(map(float, cols[1:]))))
             lower = base_rows if target == 'self' else []
@@ -78,11 +83,11 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                         rows = await equity_reader(target, start, end, base_timeframe, source_market)
                     else:
                         rows = await store.fetch_equity(market=source_market, symbol=target, timeframe=base_timeframe, start_date=start, end_date=end, execution=True)
-                    lower = [(availability(b, target, base_timeframe, base_timeframe, market),
+                    lower = [(availability(b, target, base_timeframe, '1m' if daily else base_timeframe, market),
                               tuple(getattr(b, f) for f in ('open', 'high', 'low', 'close', 'volume'))) for b in rows]
                 except (CandleStoreError, ValueError):
                     lower = []
             projected = forming_rows(base, lower, timeframe, base_timeframe, market)
             path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.forming.csv'
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(''.join(datetime.fromtimestamp(at, clock).strftime('%Y%m%d %H:%M:%S') + ',' + ','.join(map(str, values)) + '\n' for at, values in projected))
+            path.write_text(''.join(labels[at].strftime('%Y%m%d %H:%M:%S') + ',' + ','.join(map(str, values)) + '\n' for at, values in projected))

@@ -154,6 +154,16 @@ async def test_c2_rust_forming_only_without_upper_and_missing_peer(monkeypatch,t
     key = gen._series_key('self','1d')
     assert (work.data_dir/'auxiliary'/key/'s.forming.csv').read_text().splitlines() == ['20260910 09:00:00,100.0,105.0,99.0,102.0,3.0','20260910 09:15:00,100.0,110.0,99.0,108.0,5.0']
     assert (work.data_dir/'auxiliary'/key/'s.csv').read_text() == ''
+    # US daily date notation must enter the bucket at its C1 ET close, not
+    # UTC midnight (which would mix September 1 into August's aggregate).
+    daily = work.data_dir/'equity/usa/daily/s.csv'
+    daily.parent.mkdir(parents=True)
+    daily.write_text('20260831,100,100,100,100,1\n20260901,110,110,110,110,2\n20260930,95,95,95,95,3\n')
+    await prepare_forming(store,work,['s'],{('self','1mo'):{'forming'}},'1d',date(2026,8,1),date(2026,9,30),'us',AsyncMock(return_value=[]))
+    assert (work.data_dir/'auxiliary/self_1mo/s.forming.csv').read_text().splitlines() == [
+        '20260831 00:00:00,100.0,100.0,100.0,100.0,1.0',
+        '20260901 00:00:00,110.0,110.0,110.0,110.0,2.0',
+        '20260930 00:00:00,110.0,110.0,95.0,95.0,5.0']
     # Read actual projected bytes via the generated runtime helper.
     stub,symbol = runtime(gen,monkeypatch,work.data_dir)
     assert evaluate(gen,stub,symbol,datetime(2026,9,10,9,15))
