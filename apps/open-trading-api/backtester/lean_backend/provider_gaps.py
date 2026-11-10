@@ -46,6 +46,7 @@ class GapInput:
         self.start, self.end = date.fromisoformat(request.start_date), date.fromisoformat(request.end_date)
         self.signal_count = 0
         self.excluded_periods = {}
+        raw = b''
         try:
             raw = (root / 'shared/provider-bad-rows/state.json').read_bytes()
             self.state = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite')))
@@ -67,11 +68,15 @@ class GapInput:
                     raise ValueError('invalid event')
                 if event['sequence'] != n or event['item_id'] not in doc['items'] or event['item']['id'] != event['item_id']:
                     raise ValueError('history mismatch')
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise ValueError('provider_gap_state_unavailable: retry after state recovery') from exc
+            doc = self.state
+            determinate = True
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            # A missing/unreadable gap state never rejects the run; the summary is
+            # indeterminate and reports no gap.
+            self.state, doc, determinate = {'items': {}}, {'revision': 0, 'approval_revision': 0}, False
         self.summary = dict(schema_version=1, revision=doc['revision'], approval_revision=doc['approval_revision'],
                             checked_at=datetime.now(UTC).isoformat(), snapshot_sha256=hashlib.sha256(raw).hexdigest(),
-                            determinate=True, unhandled_count=0, approved_excluded_count=0, warmup_count=0, items=[])
+                            determinate=determinate, unhandled_count=0, approved_excluded_count=0, warmup_count=0, items=[])
 
     def _validate_item(self, identity, item):
         if (set(item) != set('id revision observation_revision observation conflicting_observations status decision first_detected_at last_seen_at seen_count last_checked_at next_check_at refetch correction resolution'.split())
@@ -127,6 +132,14 @@ class GapInput:
             raise ValueError('invalid resolution')
 
     def observe(self, market, symbol, period, bars, data_start):
+        # A proof/hash/label mismatch is a diagnostic limit, not a run failure.
+        try:
+            return self._observe(market, symbol, period, bars, data_start)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.summary['determinate'] = False
+            return set()
+
+    def _observe(self, market, symbol, period, bars, data_start):
         venue, session = ('us', 'regular') if market == 'us' else (market, {'krx': 'J', 'nxt': 'NX', 'unified': 'UN'}[market])
         if period == '1m':
             session = self.request.session or session

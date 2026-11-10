@@ -52,8 +52,9 @@ def test_selected_market_and_venue_end_date(tmp_path, venue, symbol, interval, p
         assert HistoricalCandleStore(tmp_path, '').latest_confirmed_end_date([symbol], interval, 'kr', 'krx') is None
 
 
-@pytest.mark.parametrize('damage', ['legacy', 'coordinate', 'raw', 'early', 'recovery'])
-def test_us_end_date_requires_bound_closed_provider_evidence(tmp_path, damage):
+@pytest.mark.parametrize('damage,expected', [('legacy', '2024-08-30'), ('coordinate', '2024-08-30'),
+                                              ('raw', '2024-08-30'), ('early', '2024-08-30'), ('recovery', None)])
+def test_end_date_is_the_last_received_row_without_evidence_or_closure(tmp_path, damage, expected):
     path, raw = write_row(tmp_path, 'us', 'D', 'AAPL', '2024-08-30',
                           response_at='2024-08-30T18:00:00Z' if damage == 'early' else '2024-09-02T00:00:00Z',
                           coordinate='candle-store/us/D/MSFT.csv' if damage == 'coordinate' else None)
@@ -63,7 +64,8 @@ def test_us_end_date_requires_bound_closed_provider_evidence(tmp_path, damage):
         raw.write_bytes(b'changed')
     if damage == 'recovery':
         path.with_suffix('.csv.recovery-conflict').touch()
-    assert HistoricalCandleStore(tmp_path, '').latest_confirmed_end_date(['AAPL'], '1d', 'us', 'us') is None
+    # Proof binding and provider closure are not consulted; only an unreadable axis returns no date.
+    assert HistoricalCandleStore(tmp_path, '').latest_confirmed_end_date(['AAPL'], '1d', 'us', 'us') == expected
 
 
 def test_all_symbols_and_invalid_axis_are_not_silently_accepted(tmp_path):

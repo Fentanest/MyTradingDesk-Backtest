@@ -11,8 +11,6 @@ parsing to OHLCV so provenance columns cannot hide valid history.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import math
 from calendar import monthrange
@@ -44,15 +42,6 @@ INDEX_SYMBOLS = {
 
 class CandleStoreError(RuntimeError):
     """Base error for checked historical reads."""
-
-
-class CandleStoreFinalityError(CandleStoreError):
-    """An observation is pending, or requires reimport evidence; never a store miss."""
-
-    def __init__(self, symbol: str, day: date, verdict: bool | None, *, proof_error: bool = False) -> None:
-        self.code = ("KRX_PROOF_UNAVAILABLE" if proof_error else
-                     "KRX_FINALITY_PENDING" if verdict is False else "KRX_REIMPORT_REQUIRED")
-        super().__init__(f"{self.code}: {symbol}: {day}")
 
 
 @dataclass(frozen=True)
@@ -138,14 +127,12 @@ class HistoricalCandleStore:
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.root = data_root / "candle-store"
-        # Exact RO overlay from CORE_ENGINE_DATA_DIR in docker-compose.yml.
-        self.row_proofs = data_root / "candle-ingestion/row-proofs"
         self.core_engine_url = core_engine_url.rstrip("/")
         self.timeout = timeout
         self.transport = transport
 
     def latest_confirmed_end_date(self, symbols: list[str], interval: str, market: str = "kr", venue: str = "krx") -> str | None:
-        """Read the selected physical axis only; never enqueue or infer finality by age."""
+        """Last received row date of the selected physical axis; no finality or proof is consulted."""
         if market not in {"kr", "us"} or venue not in ({"us", "krx"} if market == "us" else {"krx", "nxt", "unified"}):
             raise ValueError("시장·거래소를 확인하세요")
         physical = "us" if market == "us" else venue
@@ -165,17 +152,13 @@ class HistoricalCandleStore:
             path = self.root / physical / timeframe / f"{symbol}.csv"
             if not path.is_file() or path.with_suffix(".csv.recovery-conflict").exists():
                 return None
-            proofs: dict[str, dict] = {}
-            found = None
-            for line in reversed(path.read_text(encoding="utf-8").splitlines()):
-                columns = line.split(",")
-                if len(columns) not in (6, 10):
-                    raise CandleStoreDataError("확정 봉 자료를 확인할 수 없습니다")
-                if self._end_date_row_final(columns, path, proofs, physical):
-                    found = datetime.fromtimestamp(int(columns[0]), UTC).date().isoformat()
-                    break
-            if found is None:
+            lines = path.read_text(encoding="utf-8").splitlines()
+            if not lines:
                 return None
+            columns = lines[-1].split(",")
+            if len(columns) not in (6, 10):
+                raise CandleStoreDataError("봉 자료를 확인할 수 없습니다")
+            found = datetime.fromtimestamp(int(columns[0]), UTC).date().isoformat()
             if timeframe != "D":
                 # W/M/Y labels may be a period's first day. The date input needs
                 # an actual final trading day, not that bucket label or a guessed weekday.
@@ -193,39 +176,13 @@ class HistoricalCandleStore:
                     if len(columns) not in (6, 10):
                         raise CandleStoreDataError("확정 봉 자료를 확인할 수 없습니다")
                     day = datetime.fromtimestamp(int(columns[0]), UTC).date()
-                    if first <= day <= last and self._end_date_row_final(columns, daily_path, proofs, physical):
+                    if first <= day <= last:
                         found = day.isoformat()
                         break
                 if found is None:
                     return None
             latest.append(found)
         return min(latest)
-
-    def _end_date_row_final(self, columns, path, proofs, market):
-        if market == "krx":
-            return self._krx_final(columns, path, proofs) is True
-        try:
-            self._require_execution_proof(columns, path, proofs, path.parent.name, market=market)
-            return True
-        except CandleStoreError:
-            # No bound, closed provider evidence: keep the manual-date workflow.
-            return False
-
-    async def domestic_period_timestamps(self, timeframe, labels, start, end):
-        """Use replay's proven calendar clock; an unavailable authority fails closed."""
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
-                response = await client.post(
-                    f'{self.core_engine_url}/internal/candles/auxiliary-visibility',
-                    json=dict(timeframe=timeframe, labels=labels,
-                              start_date=start.isoformat(), end_date=end.isoformat()))
-            response.raise_for_status()
-            stamps = {int(k): int(v) for k, v in response.json()['timestamps'].items()}
-            if any(k not in labels or v < k for k, v in stamps.items()):
-                raise ValueError('invalid source visibility response')
-            return stamps
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise CandleStoreError('SERIES_INPUT_UNAVAILABLE: domestic period calendar visibility') from exc
 
     def has_equity_period(self, market, symbol, period):
         path = self.root / _safe_component(market) / _safe_component(period) / f"{_safe_component(symbol.upper())}.csv"
@@ -242,66 +199,6 @@ class HistoricalCandleStore:
                 return minute_labels(day, response.json(), market)
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise CandleStoreError('historical_data_unavailable: minute calendar unavailable') from exc
-
-    def _require_execution_proof(self, columns, path, proofs, timeframe, *, market="us"):
-        """Retained source evidence, not age or file existence, proves closure.
-
-        Daily date suggestions conservatively require a response after the whole
-        local day/period ended. This does not certify history coverage or execution.
-        """
-        try:
-            if len(columns) != 10 or columns[6] not in ({'ls'} if market == 'us' else {'ls', 'kis'}) or columns[7] in {'', 'unknown'}:
-                raise ValueError('attributed provider rows required')
-            content = hashlib.sha256(','.join(columns[:8]).encode()).hexdigest()
-            proof_id = columns[8]
-            if len(proof_id) != 64 or any(c not in '0123456789abcdef' for c in proof_id):
-                raise ValueError('invalid proof id')
-            if hashlib.sha256((content + proof_id).encode()).hexdigest() != columns[9]:
-                raise ValueError('row hash mismatch')
-            if proof_id not in proofs:
-                payload = (self.row_proofs / f'{proof_id}.json').read_bytes()
-                if hashlib.sha256(payload).hexdigest() != proof_id:
-                    raise ValueError('proof hash mismatch')
-                proofs[proof_id] = json.loads(payload)
-            proof = proofs[proof_id]
-            if (proof['coordinate'] != path.relative_to(self.root.parent).as_posix()
-                    or proof['source'] != columns[6] or proof['price_basis'] != columns[7]
-                    or content not in proof['row_content_hashes']):
-                raise ValueError('proof coordinate/source/basis/row mismatch')
-            stamp = int(columns[0])
-            if timeframe in DAILY_TIMEFRAMES:
-                label = datetime.fromtimestamp(stamp, UTC)
-                end = (label + timedelta(days=1) if timeframe == 'D' else
-                       label + timedelta(days=7-label.weekday()) if timeframe == 'W' else
-                       datetime(label.year + (label.month == 12), label.month % 12 + 1, 1, tzinfo=UTC) if timeframe == 'M' else
-                       datetime(label.year + 1, 1, 1, tzinfo=UTC))
-                closed = end.replace(tzinfo=ET if market == 'us' else KST).timestamp()
-            else:
-                closed = stamp + int(timeframe.removesuffix('m')) * 60
-            expected_tr = ('g3204' if timeframe in DAILY_TIMEFRAMES else 'g3203') if market == 'us' else ('t8451' if columns[6] == 'ls' else 'FHKST03010100')
-            # A provider page can cover thousands of rows. Verify its retained
-            # bytes once per read, while checking each row's own closure below.
-            if '_execution_confirmed_at' not in proof:
-                confirmed_at = 0
-                for page in proof['provider_proofs']:
-                    response_hash = page['response_hash']
-                    if len(response_hash) != 64 or any(c not in '0123456789abcdef' for c in response_hash):
-                        raise ValueError('invalid response hash')
-                    reference = f"candle-ingestion/provider-raw/{response_hash}.json"
-                    if (page['raw_response_ref'] != reference
-                            or hashlib.sha256((self.root.parent / reference).read_bytes()).hexdigest() != response_hash):
-                        raise ValueError('raw response hash mismatch')
-                    at = datetime.fromisoformat(page['response_at'])
-                    if (page['provider'] == columns[6] and page['endpoint_tr'] == expected_tr
-                            and page['http_status'] == 200 and page.get('rows_quarantined', 0) == 0
-                            and not page.get('partial_resume_cursor') and page.get('end_proof') is not None
-                            and at.tzinfo is not None and at.timestamp() <= datetime.now(UTC).timestamp()):
-                        confirmed_at = max(confirmed_at, at.timestamp())
-                proof['_execution_confirmed_at'] = confirmed_at
-            if proof['_execution_confirmed_at'] < closed:
-                raise ValueError('confirmed provider coverage missing')
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            raise CandleStoreError(f'historical_data_unavailable: {market.upper()} source proof unavailable: {path.name}: {exc}') from exc
 
     async def fetch_equity(
         self,
@@ -344,13 +241,11 @@ class HistoricalCandleStore:
         physical = normalize_timeframe(timeframe)
         mapped = map_index_symbol(market, symbol)
         if market == 'us' and physical == 'Y':
-            from .index_year import read_years, require_coverage
+            from .index_year import read_years
             if symbol not in ('spx', 'comp', 'dji'):
                 raise CandleStoreError(f'SERIES_TARGET_UNSUPPORTED: {symbol}')
             try:
-                rows = read_years(self.root / 'index' / 'us' / 'M' / f'{mapped}.csv',
-                                  int(datetime.now(UTC).timestamp()))
-                require_coverage((row['ts'] for row in rows), start_date, end_date)
+                rows = read_years(self.root / 'index' / 'us' / 'M' / f'{mapped}.csv')
             except ValueError as exc:
                 raise CandleStoreError(str(exc)) from exc
             return [IndexBar(time=datetime.fromtimestamp(r['ts'], UTC).replace(tzinfo=None),
@@ -476,44 +371,6 @@ class HistoricalCandleStore:
                 asset, market, symbol, timeframe, start_date, end_date
             )
         return selected
-
-    def _krx_final(self, columns: list[str], path: Path, proofs: dict[str, dict]) -> bool | None:
-        # F2 user decision: pre-aftermarket buckets retain historical finality,
-        # even with old KIS proofs or no calendar coverage. Crossing buckets do not.
-        day = datetime.fromtimestamp(int(columns[0]), UTC).date()
-        period = path.parent.name
-        bucket_end = (day + timedelta(days=6-day.weekday()) if period == "W" else
-                      date(day.year, day.month, monthrange(day.year, day.month)[1]) if period == "M" else
-                      date(day.year, 12, 31) if period == "Y" else day)
-        if bucket_end < date(2026, 9, 14):
-            return True
-        try:
-            if len(columns) != 10 or columns[6] != "kis":
-                return None
-            proof_id = columns[8]
-            if len(proof_id) != 64 or any(c not in "0123456789abcdef" for c in proof_id):
-                return None
-            if proof_id not in proofs:
-                payload = (self.row_proofs / f"{proof_id}.json").read_bytes()
-                if hashlib.sha256(payload).hexdigest() != proof_id:
-                    raise ValueError("proof_hash_mismatch")
-                proofs[proof_id] = json.loads(payload)
-            proof = proofs[proof_id]
-            content = hashlib.sha256(",".join(columns[:8]).encode()).hexdigest()
-            if (proof.get("coordinate") != path.relative_to(self.root.parent).as_posix()
-                    or proof.get("source") != "kis" or proof.get("price_basis") != columns[7]
-                    or content not in proof.get("row_content_hashes", [])
-                    or hashlib.sha256((content + proof_id).encode()).hexdigest() != columns[9]):
-                raise ValueError("proof_row_binding_mismatch")
-            verdicts = proof.get("krx_finality")
-            if verdicts is None:
-                return None
-            verdict = verdicts.get(content)
-            return verdict if type(verdict) is bool else None
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-            logger.warning("KRX proof unavailable: symbol=%s date=%s proof=%s cause=%s: %s",
-                           path.stem, day, columns[8], type(exc).__name__, exc)
-            raise CandleStoreFinalityError(path.stem, day, None, proof_error=True) from exc
 
     @staticmethod
     def _wall_zone(market: str, timeframe: str) -> ZoneInfo:

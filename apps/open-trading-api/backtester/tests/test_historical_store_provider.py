@@ -255,7 +255,6 @@ async def test_krx_rows_load_with_pending_missing_or_corrupt_proof(tmp_path: Pat
         assert [b.close for b in bars] == [100]
     proof_path.write_bytes(saved)
     write_verdict(None)
-    assert store._krx_final((data_root / coordinate).read_text().strip().split(","), data_root / coordinate, {}) is None, "old KIS proof is not post-9/14 finality"
     # Legacy six-column rows also remain usable.
     _write(data_root, "krx/D/005930.csv", [f"{ts},100,101,99,100,1000"])
     bars = await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
@@ -276,26 +275,8 @@ async def test_execution_uses_mixed_csv_without_proof_files(tmp_path, market, sy
     bars = await store.fetch_equity(market=market, symbol=symbol, timeframe=timeframe,
         start_date=date(2025, 1, 2), end_date=date(2025, 1, 2 if market == "us" else 3), execution=True)
     assert [(b.open, b.high, b.low, b.close, b.volume) for b in bars] == [(100,125,90,112,7), (112,130,105,120,0)]
-    assert not store.row_proofs.exists()
+    assert not (tmp_path / 'candle-ingestion/row-proofs').exists()
     assert not (tmp_path / "shared/market-calendar/market-ledger.json").exists()
-
-
-@pytest.mark.parametrize("period,old,crossing", [
-    ("D", date(2015, 1, 2), date(2026, 9, 14)),
-    ("W", date(2026, 9, 7), date(2026, 9, 14)),
-    ("M", date(2026, 8, 1), date(2026, 9, 1)),
-    ("Y", date(2015, 1, 1), date(2026, 1, 1)),
-])
-def test_krx_f2_archived_buckets_do_not_require_calendar_or_kis_proofs(tmp_path, period, old, crossing):
-    store = HistoricalCandleStore(tmp_path, "http://core.test")
-    path = tmp_path / "candle-store/krx" / period / "005930.csv"
-    def columns(day):
-        ts = int(datetime.combine(day, datetime.min.time(), UTC).timestamp())
-        return f"{ts},100,101,99,100,1000,kis,adjusted,{'a'*64},{'b'*64}".split(",")
-    assert store._krx_final(columns(old), path, {}) is True
-    from lean_backend.historical_store import CandleStoreFinalityError
-    with pytest.raises(CandleStoreFinalityError, match="KRX_PROOF_UNAVAILABLE"):
-        store._krx_final(columns(crossing), path, {})
 
 
 @pytest.mark.asyncio
@@ -322,5 +303,5 @@ async def test_audit_marker_does_not_block_historical_but_index_year_is_pending(
     assert [(b.open,b.high,b.low,b.close,b.volume) for b in bars] == [(1,3,0.5,2,9)]
     # The Y consumer checks the same marker before parsing its monthly source.
     with pytest.raises(ValueError, match="recovery_conflict"):
-        read_years(path, ts)
+        read_years(path)
     assert marker.exists()
