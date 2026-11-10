@@ -4255,6 +4255,21 @@ where
     let period_staging = staged_krx_period(&request.key);
     let staging = Path::new(&state.data_root).join("candle-ingestion/staging")
         .join(format!("{}.csv", request.request_id));
+    if matches!(request.key.asset.as_str(), "index_us" | "bond_security") {
+        let lock = crate::backfill_util::file_lock(&staging);
+        let _guard = lock.lock().await;
+        if staging.try_exists()? {
+            // Old paged requests retain a cursor beyond these received rows.
+            // Publish through the same validated, permitted WAL writer before fetching.
+            let rows: Vec<_> = crate::candle_csv::read(&staging)?.into_iter().map(|r| r.candle).collect();
+            let resolved = if request.checkpoint.resolved_symbol.is_empty() {
+                request.key.symbol.as_str()
+            } else { request.checkpoint.resolved_symbol.as_str() };
+            merge_write(&state.data_root, &request.key, resolved, &request.source, &rows).await?;
+            std::fs::remove_file(&staging)?;
+            crate::backfill_util::sync_parent(&staging)?;
+        }
+    }
     if period_staging {
         validate_registration_key(&request.key)?;
         anyhow::ensure!(!crate::candle_store::is_ingestion_excluded(&request.key.symbol),
@@ -8730,6 +8745,33 @@ mod tests {
         assert!(body.scope.symbol.is_none());
         assert!(validate_operator_scope(&body.scope).is_ok());
     }
+    #[tokio::test]
+    async fn w3c_merge_write_rejects_fresh_duplicates_before_wal_dedup() {
+        let (root, _) = service("w3c-duplicates");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let key = IngestionKey {asset:"index_us".into(),market:"us".into(),symbol:"SPI@SPX".into(),timeframe:"M".into()};
+        let row=Candle::new(1_767_225_600,100.,125.,99.,120.,7.);
+        let result=merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row,row]).await;
+        assert!(result.is_err(), "fresh duplicate labels must be quarantined before dedup: {result:?}");
+        assert!(!store_path(root.to_str().unwrap(),&key,"SPI@SPX").unwrap().exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn w3c_merge_write_respects_single_writer_exclusive() {
+        let (root, _) = service("w3c-permit");
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let lease=owner.try_exclusive(crate::series_ledger_store::ExclusivePurpose::ReconcileLegacy).unwrap();
+        let key = IngestionKey {asset:"index_us".into(),market:"us".into(),symbol:"SPI@SPX".into(),timeframe:"M".into()};
+        let row=Candle::new(1_767_225_600,100.,125.,99.,120.,7.);
+        assert!(merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row]).await.is_err());
+        assert!(!store_path(root.to_str().unwrap(),&key,"SPI@SPX").unwrap().exists());
+        drop(lease);
+        assert_eq!(merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row]).await.unwrap(),1);
+        assert_eq!(crate::candle_csv::read(&store_path(root.to_str().unwrap(),&key,"SPI@SPX").unwrap()).unwrap()[0].candle,row);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
 }
 
 // C2-F1 exercises the actual registration gate against native official inputs.

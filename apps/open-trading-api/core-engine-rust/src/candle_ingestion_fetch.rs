@@ -1912,7 +1912,16 @@ mod tests {
     // fix the core refused the request before sending ("requires signed execution window").
     #[tokio::test]
     async fn index_us_weekly_without_calendar_stores_normal_provider_rows() {
-        let root = std::env::temp_dir().join(format!("idxus-weekly-{}", std::process::id()));
+        w3c_index_resume(false).await;
+    }
+
+    #[tokio::test]
+    async fn w3c_old_staging_resume_preserves_all_rows() {
+        w3c_index_resume(true).await;
+    }
+
+    async fn w3c_index_resume(old_staging: bool) {
+        let root = std::env::temp_dir().join(format!("idxus-weekly-{}-{}", std::process::id(), old_staging));
         let root = root.to_str().unwrap();
         std::fs::create_dir_all(root).unwrap();
         let _owner = crate::series_ledger_store::test_owner(root);
@@ -1923,7 +1932,7 @@ mod tests {
             let requests = requests.clone();
             async move {
                 requests.lock().unwrap().push(request.clone());
-                axum::Json(json!({"request_id":request["request_id"],"tr":"t3518","status":200,"headers":{"tr_cont":"Y","tr_cont_key":"next"},"payload":{"rsp_cd":"00000","t3518OutBlock":{"cts_date":"20260903","cts_time":"000000"},"t3518OutBlock1":[{"date":"20260904","open":"100.0000","high":"102.0000","low":"99.0000","price":"101.5000","volume":"7"}]},"sent_at":"2026-10-21T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
+                axum::Json(json!({"request_id":request["request_id"],"tr":"t3518","status":200,"headers":{"tr_cont":if old_staging {"N"} else {"Y"},"tr_cont_key":"next"},"payload":{"rsp_cd":"00000","t3518OutBlock":{"cts_date":"20260903","cts_time":"000000"},"t3518OutBlock1":[{"date":"20260904","open":"100.0000","high":"102.0000","low":"99.0000","price":"101.5000","volume":"7"}]},"sent_at":"2026-10-21T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"error":null}))
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1949,19 +1958,36 @@ mod tests {
         let ts = NaiveDate::from_ymd_opt(2026,9,4).unwrap().and_hms_opt(0,0,0).unwrap().and_utc().timestamp();
         let key = IngestionKey { asset:"index_us".into(), market:"us".into(), symbol:"SPI@SPX".into(), timeframe:"W".into() };
         let (id, _) = state.candle_ingestion.register_required(key.clone(), "integrity_recollection", Some(ts-3*86400), Some(ts+3*86400)).unwrap();
+        if old_staging {
+            let old = Candle::new(ts + 7*86400, 20000., 20200., 19900., 20150., 9.);
+            let source = state.candle_ingestion.snapshot().into_iter().find(|r|r.request_id==id).unwrap().source;
+            crate::candle_ingestion::stage_page_and_commit(root,&id,&key,"SPI@SPX",&source,&[old],false).await.unwrap();
+            let scope = crate::candle_ingestion::ControlScope { request_id:Some(id.clone()), ..Default::default() };
+            state.candle_ingestion.start(&scope).unwrap();
+            state.candle_ingestion.dispatch_next().unwrap().unwrap();
+            state.candle_ingestion.checkpoint(&id,crate::candle_ingestion::Checkpoint {
+                cursor:"20260910:000000|next".into(), resolved_symbol:"SPI@SPX".into(), ..Default::default()
+            },50,false).unwrap();
+        }
         let request = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
         let result = crate::candle_ingestion::ingest_one(&state, &request).await.unwrap();
-        assert!(!result.complete && result.terminal_error.is_none());
-        assert!(!result.checkpoint.cursor.is_empty());
+        assert_eq!(result.complete, old_staging);
+        assert!(result.terminal_error.is_none());
+        if !old_staging { assert!(!result.checkpoint.cursor.is_empty()); }
         let path = crate::candle_ingestion::store_path(root, &key, "SPI@SPX").unwrap();
-        assert_eq!(crate::candle_csv::read(&path).unwrap().iter().map(|r| r.candle).collect::<Vec<_>>(),
-            [Candle::new(ts, 10000., 10200., 9900., 10150., 7.)]);
+        let mut expected=vec![Candle::new(ts, 10000., 10200., 9900., 10150., 7.)];
+        if old_staging { expected.push(Candle::new(ts+7*86400,20000.,20200.,19900.,20150.,9.)); }
+        assert_eq!(crate::candle_csv::read(&path).unwrap().iter().map(|r| r.candle).collect::<Vec<_>>(),expected);
         // The received row is canonical while the request stays partial (cursor kept),
         // written through the product commit path with no leftover staging file.
         assert!(!std::path::Path::new(root).join("candle-ingestion/staging").join(format!("{id}.csv")).exists());
         let wire = seen.lock().unwrap().clone();
         assert_eq!(wire.len(), 1, "t3518 W must reach the coordinator: {wire:?}");
         assert_eq!(wire[0]["tr"], "t3518");
+        if old_staging {
+            assert_eq!(wire[0]["body"]["t3518InBlock"]["cts_date"],"20260910");
+            assert_eq!(wire[0]["continuation_key"],"next");
+        }
         assert_eq!(wire[0]["body"]["t3518InBlock"]["jgbn"], "1");
         assert!(wire[0]["execution_window"].is_null());
         assert!(crate::weekend_period_queue::WeekendPeriodQueue::open(root)
