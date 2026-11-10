@@ -117,6 +117,11 @@ def test_c2_rust_mixed_missing_counts_once_and_never_closed_fallback(monkeypatch
     stub.Debug = lambda message: pytest.fail(message)
     namespace['OnEndOfAlgorithm'](stub)
     assert json.loads((tmp_path/'data_warnings.json').read_text()) == [expected['data_warning']]
+    primary = generator(timeframe='context')
+    primary.schema.entry.value = 0
+    base_stub, base_symbol = runtime(primary, monkeypatch, tmp_path)
+    assert evaluate(primary, base_stub, base_symbol, at)
+    assert base_stub._forming_missing == set()
     # u28c period-close source input: US September daily=95, monthly final=120.
     end = int(datetime(2026,9,30,20,tzinfo=UTC).timestamp())
     assert forming_rows([end],[(end,(95,95,95,95,1))],'1mo','1d','us') == [(end,(95,95,95,95,1))]

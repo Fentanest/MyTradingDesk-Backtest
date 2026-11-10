@@ -3188,7 +3188,7 @@ class Algorithm(QCAlgorithm):
     def _forming_scopes(self):
         return {self._series_key(target, self._effective_tf(tf))
                 for (target, tf), kinds in collect_series_references(self.schema).items()
-                if 'forming' in kinds}
+                if 'forming' in kinds and (target, self._effective_tf(tf)) != ('self', self._normalize_tf(self.config.interval))}
 
     def _forming_aliases(self):
         scopes = self._forming_scopes()
@@ -3198,7 +3198,8 @@ class Algorithm(QCAlgorithm):
         key = self._series_key(cond.series_target or 'self', self._effective_tf(cond.series_timeframe or 'context'))
         closed = cond.model_copy(update={'candle_reference': 'last_closed'})
         if key not in self._series_defs:
-            return f"            self._forming_row(symbol, {key!r}, bar.Time, {name!r})\n            {name}_signal = False"
+            # Rust keeps the primary source's current received bar for forming.
+            return self._generate_single_condition(closed, name)
         expression = self._generate_single_condition(closed, name)
         sk = self._condition_series_key(closed)
         # Replace only this source. Other indicator aliases retain their own

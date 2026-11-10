@@ -48,6 +48,8 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
         if 'forming' not in kinds:
             continue
         timeframe = base_timeframe if timeframe == 'context' else timeframe
+        if (target, timeframe) == ('self', base_timeframe):
+            continue  # Rust uses the current primary bar, not an auxiliary aggregate.
         key = LeanCodeGenerator._series_key(target, timeframe)
         for symbol in symbols:
             # Optional history is local to this symbol, just as Rust's context.
