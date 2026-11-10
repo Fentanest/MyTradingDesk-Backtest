@@ -53,7 +53,7 @@ nxt-archiver → NXT 공개 자료 → archive / roster / 달력 증거
 
 ## 4. 백테스트와 비용
 
-달력 원장·proof 준비는 정상 CSV 사용의 전제가 아니다. Rust의 C1 계산 시각·C2 하위 행 forming·값 없음 안내는 [제품 계약](docs/project-contracts.md#bt-degate-백테스트-계산-시각forming-rust-검수-완료)을 따른다. LEAN C2·무거래 표시·N분 V>0 산식의 전체 소비자 연결은 후속이며, 이 문서만으로 완료를 선언하지 않는다.
+달력 원장·proof 준비는 정상 CSV 사용의 전제가 아니다. Rust의 C1 계산 시각·C2 하위 행 forming·값 없음 안내는 [제품 계약](docs/project-contracts.md#bt-degate-백테스트-계산-시각forming-rust-검수-완료)을 따른다. LEAN C2는 구현 후 검수 대기이며, 무거래 표시·N분 V>0 산식의 전체 소비자 연결은 후속이며, 이 문서만으로 완료를 선언하지 않는다.
 
 국장 KRX/J 단순 단일 시계열은 공식 LEAN, NXT/NX·통합/UN·미장·다단계/그래프는 Rust 재생 엔진을 사용한다. Go gateway가 `/api/backtest/*`를 분기하며, NXT·통합·미장을 명시 `engine=lean` 또는 LEAN 서비스에 직접 요청하면 `LEAN_MARKET_CONTEXT_UNSUPPORTED`로 거부한다. LEAN은 공유 캔들·달력의 KRX/J 입력을 RO로 읽고 job별 CSV·생성 코드·결과는 `data/backtester`에 쓴다. Docker socket은 LEAN 자식 컨테이너 실행에만 사용한다.
 

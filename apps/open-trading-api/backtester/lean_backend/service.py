@@ -39,7 +39,6 @@ from kis_backtest.benchmark import RESULT_BENCHMARKS
 from kis_backtest.codegen.generator import (
     CodeGenConfig,
     LeanCodeGenerator,
-    collect_series_refs,
     resolve_runtime_benchmark_targets,
 )
 from kis_backtest.file.loader import StrategyFileLoader, StrategyYamlLoader
