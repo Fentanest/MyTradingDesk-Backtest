@@ -42,7 +42,11 @@ def runtime(gen, monkeypatch, tmp_path):
     original = open
     def mapped(path, *args, **kwargs):
         path = str(path)
-        return original(tmp_path / path.removeprefix('/Data/') if path.startswith('/Data/') else path, *args, **kwargs)
+        if path.startswith('/Data/'):
+            path = tmp_path / path.removeprefix('/Data/')
+        elif path.startswith('/Results/'):
+            path = tmp_path / path.removeprefix('/Results/')
+        return original(path, *args, **kwargs)
     monkeypatch.setattr('builtins.open', mapped)
     return stub, symbol
 
@@ -104,7 +108,15 @@ def test_c2_rust_mixed_missing_counts_once_and_never_closed_fallback(monkeypatch
     assert evaluate(generator('last_closed'),stub,symbol,at_end)
     gen.schema.exit = gen.schema.entry.model_copy(update={'candle_reference':'last_closed'})
     assert collect_series_references(gen.schema)[('self','1d')] == {'forming','last_closed'}
-    ast.parse(gen.generate(['005930'],'2026-09-01','2026-09-30'))
+    tree = ast.parse(gen.generate(['005930'],'2026-09-01','2026-09-30'))
+    algorithm = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Algorithm')
+    end_method = next(n for n in algorithm.body if isinstance(n, ast.FunctionDef) and n.name == 'OnEndOfAlgorithm')
+    namespace = {}
+    exec(compile(ast.Module(body=[end_method], type_ignores=[]), '<forming result>', 'exec'), namespace)
+    stub._bar_equity = []
+    stub.Debug = lambda message: pytest.fail(message)
+    namespace['OnEndOfAlgorithm'](stub)
+    assert json.loads((tmp_path/'data_warnings.json').read_text()) == [expected['data_warning']]
     # u28c period-close source input: US September daily=95, monthly final=120.
     end = int(datetime(2026,9,30,20,tzinfo=UTC).timestamp())
     assert forming_rows([end],[(end,(95,95,95,95,1))],'1mo','1d','us') == [(end,(95,95,95,95,1))]
