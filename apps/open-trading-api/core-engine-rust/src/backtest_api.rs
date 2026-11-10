@@ -1083,6 +1083,11 @@ async fn execute_backtest(
             None
         })
         .flatten();
+    if benchmark_curve.is_none() && benchmark_notice.is_none()
+        && request.candle_interval().is_ok_and(|interval| interval.supports_benchmark())
+    {
+        benchmark_notice = Some("비교 지수 자료가 없어 비교 곡선 없이 실행했습니다.".into());
+    }
     let with_notice = |result: Result<backtester::BacktestResult, String>| {
         result.map(|mut result| {
             result.data_warnings.extend(benchmark_notice.clone());
@@ -1108,14 +1113,21 @@ async fn execute_backtest(
             Vec<crate::candle::Candle>,
         > = std::collections::HashMap::new();
         let series_refs = graph_runtime::model::collect_indicator_series_refs(plan, &base_tf);
+        let forming_refs = graph_runtime::model::collect_forming_series_refs(plan, &base_tf);
+        let closed_refs = graph_runtime::model::collect_historical_closed_series_refs(plan, &base_tf);
         for series_ref in series_refs {
             if series_ref.target == "self" || index_map.contains_key(&series_ref) {
                 continue;
             }
             if let Some(spec) = crate::series_fetch::index_target_spec(&series_ref.target) {
-                let candles = load_backtest_index_series(
+                let rows = load_backtest_index_series(
                     state, spec, &series_ref.target, &series_ref.timeframe, request,
-                ).await?;
+                ).await;
+                let candles = if forming_refs.contains(&series_ref) && !closed_refs.contains(&series_ref) {
+                    rows.unwrap_or_default()
+                } else {
+                    rows?
+                };
                 index_map.insert(series_ref, candles);
             } else if !backtester::is_equity_series_target(&series_ref.target, request.market_label()) {
                 return Err(format!("SERIES_TARGET_UNSUPPORTED: series_target={}", series_ref.target));

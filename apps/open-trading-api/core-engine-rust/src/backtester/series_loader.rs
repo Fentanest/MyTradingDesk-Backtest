@@ -330,6 +330,8 @@ pub fn build_graph_series(
         .unwrap_or(false);
     let refs = collect_indicator_series_refs(plan, &base_tf);
     let benchmark_requests = collect_runtime_benchmark_requests(plan, &base_tf);
+    let forming_refs = crate::graph_runtime::model::collect_forming_series_refs(plan, &base_tf);
+    let closed_refs = crate::graph_runtime::model::collect_historical_closed_series_refs(plan, &base_tf);
 
     let mut base_by_symbol = HashMap::new();
     let mut context_by_symbol = HashMap::new();
@@ -417,12 +419,18 @@ pub fn build_graph_series(
             if series_ref.target == "self" && series_ref.timeframe == base_tf {
                 continue; // the base series itself
             }
-            context.series.insert(series_ref.clone(), load_rows(series_ref)?);
+            let rows = if forming_refs.contains(series_ref) && !closed_refs.contains(series_ref) {
+                // Final period rows are optional only when no closed consumer needs them.
+                load_rows(series_ref).unwrap_or_default()
+            } else {
+                load_rows(series_ref)?
+            };
+            context.series.insert(series_ref.clone(), rows);
         }
         // C2: an in-progress period is aggregated only from stored finer rows
         // available at each base bar (self: the base rows; others: their rows
         // at the base timeframe). No such rows -> no forming bar for that bar.
-        for series_ref in crate::graph_runtime::model::collect_forming_series_refs(plan, &base_tf) {
+        for series_ref in forming_refs.iter().cloned() {
             let sub = if series_ref.target == "self" {
                 base.clone()
             } else {

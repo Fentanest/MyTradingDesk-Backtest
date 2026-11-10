@@ -151,6 +151,7 @@ async fn degate_unreadable_comparison_benchmark_only_drops_the_curve_with_a_noti
     let none = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).await.unwrap();
     assert_eq!(none.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
     assert!(none.benchmark_curve.is_none());
+    assert_eq!(none.data_warnings.iter().filter(|w|w.contains("비교 곡선 없이 실행")).count(),1,"{:?}",none.data_warnings);
 }
 
 #[test]
@@ -184,4 +185,48 @@ fn krus4_target_market_grammar_and_closed_bar_clock_are_shared() {
         assert!(backtester::build_graph_series(&f.state().historical_candles, f.root(), &req,
             &cross_plan, &HashMap::new()).err().unwrap().starts_with("SERIES_TARGET_UNSUPPORTED:"));
     }
+}
+
+#[tokio::test]
+async fn c2_fix_missing_comparison_must_emit_notice() {
+    let f = Fixture::new();
+    let req = request("us", "AAPL", "1d");
+    f.bars(
+        "us",
+        "D",
+        "AAPL",
+        &[bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)],
+    );
+    f.bars(
+        "us",
+        "D",
+        "QQQ",
+        &[bar(day("2026-07-01"), 200.), bar(day("2026-07-02"), 200.)],
+    );
+    let result = execute_backtest(
+        &f.state(),
+        &req,
+        None,
+        None,
+        Some(prepared("QQQ", "us", "1d")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result
+            .trades
+            .iter()
+            .filter(|t| t.direction == "Buy")
+            .count(),
+        1
+    );
+    assert!(result.benchmark_curve.is_none());
+    assert!(
+        result
+            .data_warnings
+            .iter()
+            .any(|w| w.contains("비교 곡선 없이 실행")),
+        "missing benchmark notice absent: {:?}",
+        result.data_warnings
+    );
 }

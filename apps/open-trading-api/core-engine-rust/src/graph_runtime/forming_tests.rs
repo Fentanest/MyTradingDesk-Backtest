@@ -108,3 +108,83 @@ fn backtest_run_reports_forming_missing_count_and_keeps_running() {
     ).unwrap();
     assert!(result.data_warnings.iter().any(|w| w.starts_with("forming 자료 없음 1회")), "{:?}", result.data_warnings);
 }
+
+#[test]
+fn c2_fix_forming_keeps_other_operand_series_in_context() {
+    let mut p = plan("forming");
+    let gate = p.nodes.get_mut("gate").unwrap();
+    gate.data.insert("operator".into(), json!("equal"));
+    gate.data.insert("right_type".into(), json!("price"));
+    gate.data.insert("right_price_field".into(), json!("close"));
+    gate.data.insert("right_series_target".into(), json!("qqq"));
+    gate.data
+        .insert("right_series_timeframe".into(), json!("1d"));
+    let context = RuntimeSeriesContext {
+        base_timeframe: "15m".into(),
+        series: HashMap::from([
+            (
+                RuntimeSeriesRef::new("self", "1d"),
+                vec![Candle::new(T1 - 1, 90., 90., 90., 90., 1.)],
+            ),
+            (
+                RuntimeSeriesRef::new("qqq", "1d"),
+                vec![Candle::new(T1 - 1, 200., 200., 200., 200., 1.)],
+            ),
+        ]),
+        forming: HashMap::from([
+            (
+                RuntimeSeriesRef::new("self", "1d"),
+                vec![Candle::new(T1, 110., 110., 110., 110., 1.)],
+            ),
+            (
+                RuntimeSeriesRef::new("qqq", "1d"),
+                vec![Candle::new(T1, 210., 210., 210., 210., 1.)],
+            ),
+        ]),
+        ..Default::default()
+    };
+    assert!(crate::backtester::validate_series_targets(&p, "15m", "us").is_ok());
+    assert!(
+        !eval(
+            &p,
+            "self forming 110 is not other target 200/210",
+            &base(&[T1]),
+            &context
+        ),
+        "right operand was replaced with left forming value instead of its qqq series"
+    );
+    // Both the price operand and an indicator alias retain QQQ's closed 200.
+    p.nodes
+        .get_mut("gate")
+        .unwrap()
+        .data
+        .insert("operator".into(), json!("less_than"));
+    assert!(eval(&p, "110 < QQQ closed 200", &base(&[T1]), &context));
+    p.nodes.insert("qqq_close".into(),node("qqq_close","indicator",json!({
+  "alias":"qclose","indicator_id":"price_source","output":"close","series_target":"qqq","series_timeframe":"1d"})));
+    let gate = p.nodes.get_mut("gate").unwrap();
+    gate.data.insert("right_type".into(), json!("indicator"));
+    gate.data
+        .insert("right_indicator_alias".into(), json!("qclose"));
+    assert!(eval(&p, "110 < QQQ indicator 200", &base(&[T1]), &context));
+    // A separate QQQ forming condition uses its own aggregate 210.
+    let mut q = plan("forming");
+    let gate = q.nodes.get_mut("gate").unwrap();
+    for k in ["series_target", "left_series_target"] {
+        gate.data.insert(k.into(), json!("qqq"));
+    }
+    gate.data.insert("operator".into(), json!("equal"));
+    gate.data.insert("right_value".into(), json!(210));
+    assert!(eval(&q, "QQQ forming 210", &base(&[T1]), &context));
+    // A truly missing other operand cannot borrow self's candles or QQQ forming.
+    let mut missing = context.clone();
+    missing.series.remove(&RuntimeSeriesRef::new("qqq", "1d"));
+    assert!(!eval(&p, "missing QQQ indicator", &base(&[T1]), &missing));
+    p.nodes
+        .get_mut("gate")
+        .unwrap()
+        .data
+        .insert("right_type".into(), json!("price"));
+    assert!(!eval(&p, "missing QQQ price", &base(&[T1]), &missing));
+    assert_eq!(missing.forming_missing.lock().unwrap().len(), 1);
+}

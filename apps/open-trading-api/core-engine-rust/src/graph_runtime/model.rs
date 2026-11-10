@@ -446,6 +446,79 @@ pub enum SeriesVisibility {
     Forming,
 }
 
+/// Series actually consumed by one condition, including its indicator aliases.
+/// The node's primary series also supplies the condition cursor.
+pub fn condition_input_series_refs(
+    plan: &RuntimeGraphPlan,
+    node: &RuntimeGraphNode,
+    base_timeframe: &str,
+) -> Vec<RuntimeSeriesRef> {
+    let mut refs = vec![node_series_ref(node, base_timeframe)];
+    for side in ["left", "right"] {
+        if read_json_string(node.data.get(&format!("{side}_type"))).as_deref() == Some("price") {
+            refs.push(RuntimeSeriesRef::new(
+                &read_json_string(node.data.get(&format!("{side}_series_target")))
+                    .unwrap_or_else(|| "self".into()),
+                &normalize_series_timeframe(
+                    &read_json_string(node.data.get(&format!("{side}_series_timeframe")))
+                        .unwrap_or_else(|| "context".into()),
+                    base_timeframe,
+                ),
+            ));
+        }
+    }
+    for indicator in plan.nodes.values().filter(|n| n.kind == "indicator") {
+        if condition_uses_indicator(node, indicator) {
+            refs.push(node_series_ref(indicator, base_timeframe));
+        }
+    }
+    refs.sort_by(|a, b| (&a.target, &a.timeframe).cmp(&(&b.target, &b.timeframe)));
+    refs.dedup();
+    refs
+}
+
+fn condition_uses_indicator(condition: &RuntimeGraphNode, indicator: &RuntimeGraphNode) -> bool {
+    let Some(alias) = read_json_string(indicator.data.get("alias")) else {
+        return false;
+    };
+    read_json_string(condition.data.get("mode")).as_deref() == Some("expression")
+        || ["left_indicator_alias", "right_indicator_alias"]
+            .iter()
+            .any(|key| {
+                read_json_string(condition.data.get(*key)).as_deref() == Some(alias.as_str())
+            })
+}
+
+/// A forming primary series may lack final rows; any closed consumer still
+/// requires its real store. Other operands keep their own closed-series input.
+pub fn collect_historical_closed_series_refs(
+    plan: &RuntimeGraphPlan,
+    base_timeframe: &str,
+) -> HashSet<RuntimeSeriesRef> {
+    let mut refs = HashSet::new();
+    for node in plan.nodes.values().filter(|n| n.kind == "condition") {
+        let primary = node_series_ref(node, base_timeframe);
+        let forming =
+            read_json_string(node.data.get("candle_reference")).as_deref() == Some("forming");
+        refs.extend(
+            condition_input_series_refs(plan, node, base_timeframe)
+                .into_iter()
+                .filter(|r| !forming || *r != primary),
+        );
+    }
+    // Preserve the existing loading contract for unused indicator nodes too.
+    for indicator in plan.nodes.values().filter(|n| n.kind == "indicator") {
+        if !plan
+            .nodes
+            .values()
+            .any(|n| n.kind == "condition" && condition_uses_indicator(n, indicator))
+        {
+            refs.insert(node_series_ref(indicator, base_timeframe));
+        }
+    }
+    refs
+}
+
 /// Auxiliary series referenced by a condition with `candle_reference: forming`
 /// (the base series itself is evaluated on its own bars and is excluded).
 pub fn collect_forming_series_refs(
