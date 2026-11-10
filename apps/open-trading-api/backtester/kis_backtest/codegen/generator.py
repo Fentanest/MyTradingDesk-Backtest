@@ -1811,7 +1811,7 @@ class Algorithm(QCAlgorithm):
                         self.Liquidate(symbol, tag=priority_exit_reason)
 
             # 지표 준비 확인
-            if not all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if alias not in {self._forming_aliases()!r}):
+            if not all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if not any(alias == source or alias.startswith(source + '_') for source in {sorted(self._forming_aliases())!r})):
                 continue
 {series_ready_check}
 
@@ -3037,6 +3037,8 @@ class Algorithm(QCAlgorithm):
                 value_template = "{name}.Current.Value"
 
             value_code = value_template.replace("{name}", f"self.indicators[symbol]['{alias}']")
+            if alias in self._forming_aliases():
+                value_code = f"({value_code} if getattr(self.indicators[symbol]['{alias}'], 'IsReady', True) else float('nan'))"
             lines.append(f"            {var_name} = {value_code}")
         
         return "\n".join(lines)

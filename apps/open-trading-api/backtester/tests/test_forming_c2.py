@@ -121,6 +121,13 @@ def test_c2_indicator_recomputes_closed_plus_one_forming(monkeypatch,tmp_path):
     stub._forming_inputs[(symbol,key)][at] = row(at,110,0)
     assert not evaluate(gen,stub,symbol,at)  # (200+0)/2=100
     assert stub.indicators[symbol] == {}  # forming did not advance closed state
+    # A closed consumer sharing the alias must still see an unready indicator
+    # as NaN after forming has removed the source-wide readiness wait.
+    gen.schema.indicators[0].id = 'sma'
+    stub.indicators[symbol]['average'] = SimpleNamespace(IsReady=False, Current=SimpleNamespace(Value=200))
+    scope = {'self':stub, 'symbol':symbol, 'math':math}
+    exec(textwrap.dedent(gen._generate_indicator_values()), scope)
+    assert math.isnan(scope['average'])
 
 
 @pytest.mark.asyncio
