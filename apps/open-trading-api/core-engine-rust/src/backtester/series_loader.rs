@@ -457,15 +457,23 @@ pub fn build_graph_series(
                 } else {
                     "krx"
                 };
-                let raw = load_benchmark_operand(
+                // Benchmark data absence leaves only this beta/alpha node without a value.
+                let raw = match load_benchmark_operand(
                     cache,
                     data_root,
                     store_market,
                     &request.timeframe,
                     &resolved,
                     request.minimum_bars,
-                )?;
-                let raw = proven.period_visibility(store_market, &request.timeframe, raw)?;
+                )
+                .and_then(|raw| proven.period_visibility(store_market, &request.timeframe, raw))
+                {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        context.benchmark_errors.insert(request.node_id.clone(), error);
+                        continue;
+                    }
+                };
                 let raw = up_to(raw, end_ts);
                 let source_ref = plan.nodes.get(&request.node_id)
                     .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
@@ -501,7 +509,7 @@ pub fn build_graph_series(
             }
         }
         for request in &benchmark_requests {
-            let benchmark = &context.benchmarks[&request.node_id];
+            let Some(benchmark) = context.benchmarks.get(&request.node_id) else { continue };
             let source_ref = plan
                 .nodes
                 .get(&request.node_id)
@@ -517,10 +525,12 @@ pub fn build_graph_series(
                 &benchmark.candles,
             );
             if intersections < request.minimum_bars {
-                return Err(format!(
-                    "SERIES_INPUT_UNAVAILABLE: backtest benchmark {}@{} 유효 timestamp 교집합 종가가 {}/{}개라 준비되지 않았습니다",
+                let error = format!(
+                    "backtest benchmark {}@{} 유효 timestamp 교집합 종가가 {}/{}개입니다",
                     benchmark.resolved_target, request.timeframe, intersections, request.minimum_bars
-                ));
+                );
+                context.benchmarks.remove(&request.node_id);
+                context.benchmark_errors.insert(request.node_id.clone(), error);
             }
         }
 

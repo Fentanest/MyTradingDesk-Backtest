@@ -28,16 +28,28 @@ pub struct Gap {
     pub warmup: bool,
 }
 #[derive(Debug)]
-pub struct GapContext { root: String, snapshot: state::Snapshot, summary: Mutex<ProviderGaps>, signal_count: Mutex<Option<usize>> }
+pub struct GapContext { root: String, snapshot: Option<state::Snapshot>, summary: Mutex<ProviderGaps>, signal_count: Mutex<Option<usize>> }
 impl GapContext {
+    /// A missing/unreadable/changing gap state never rejects the run: the
+    /// summary is then indeterminate ("과거 미측정") and no gap is reported.
     pub fn capture(root: &str) -> Result<Self> {
-        let before = std::fs::read(state::path(root)).map_err(|_| anyhow::anyhow!("provider_gap_state_unavailable"))?;
-        let snapshot = state::load(root).map_err(|_| anyhow::anyhow!("provider_gap_state_unavailable: retry after state recovery"))?;
-        ensure!(before == std::fs::read(state::path(root))?, "provider_gap_state_unavailable: state changed during capture");
-        let summary = ProviderGaps { schema_version: 1, revision: snapshot.revision,
-            approval_revision: snapshot.approval_revision, checked_at: Utc::now().to_rfc3339(),
-            snapshot_sha256: crate::candle_csv::sha(&before),
-            determinate: true, ..Default::default() };
+        let attempt = || -> Result<(state::Snapshot, Vec<u8>)> {
+            let before = std::fs::read(state::path(root))?;
+            let snapshot = state::load(root).map_err(|e| anyhow::anyhow!("{e}"))?;
+            ensure!(before == std::fs::read(state::path(root))?, "state changed during capture");
+            Ok((snapshot, before))
+        };
+        let mut summary = ProviderGaps { schema_version: 1, checked_at: Utc::now().to_rfc3339(), ..Default::default() };
+        let snapshot = match attempt() {
+            Ok((snapshot, bytes)) => {
+                summary.revision = snapshot.revision;
+                summary.approval_revision = snapshot.approval_revision;
+                summary.snapshot_sha256 = crate::candle_csv::sha(&bytes);
+                summary.determinate = true;
+                Some(snapshot)
+            }
+            Err(_) => None,
+        };
         Ok(Self { root: root.into(), snapshot, summary: Mutex::new(summary), signal_count: Mutex::new(None) })
     }
     pub fn set_signal_count(&self, count: usize) { *self.signal_count.lock().unwrap() = Some(count); }
@@ -47,6 +59,15 @@ impl GapContext {
     /// never from derived timestamps or workflow/correction/refetch metadata.
     pub fn observe(&self, root: &str, req: &RunRequest, symbol: &str, period: &str,
         generation: &crate::historical_reader::HistoricalGeneration) -> Result<()> {
+        // A proof/hash/generation mismatch is a diagnostic limit, not a run failure.
+        if self.observe_inner(root, req, symbol, period, generation).is_err() {
+            self.summary.lock().unwrap().determinate = false;
+        }
+        Ok(())
+    }
+    fn observe_inner(&self, root: &str, req: &RunRequest, symbol: &str, period: &str,
+        generation: &crate::historical_reader::HistoricalGeneration) -> Result<()> {
+        let Some(snapshot) = &self.snapshot else { return Ok(()) };
         let venue = if req.is_us() { "us".into() } else { req.venue_label() };
         let market = if req.is_us() { "us" } else { "kr" };
         let session = if period == "1m" { req.session_label() } else if req.is_us() { "regular".into() }
@@ -67,7 +88,7 @@ impl GapContext {
         };
         let present: std::collections::BTreeSet<_> = stored.iter().map(|r| key(r.candle.ts)).collect::<Result<_>>()?;
         let mut gaps = BTreeMap::<String, Gap>::new();
-        for item in self.snapshot.items.values() {
+        for item in snapshot.items.values() {
             let o = &item.observation;
             if o.market != market || o.venue != venue || o.session != session || o.symbol != symbol || o.period != period { continue; }
             let ts = o.timestamp.ok_or_else(|| anyhow::anyhow!("provider_gap_state_unavailable: unknown label"))?;
@@ -114,9 +135,6 @@ pub fn require_signal(req: &RunRequest, candles: &std::collections::HashMap<Stri
     let start = super::data_loader::request_start_bound_ts(req)?;
     let end = super::data_loader::request_end_bound_ts(req)?;
     let count = req.symbols.iter().filter_map(|s| candles.get(s)).flatten().filter(|c| c.ts >= start && c.ts <= end).count();
-    if let Some(context) = &req.provider_gap_context {
-        ensure!(context.signal_count.lock().unwrap().is_none_or(|n| n == count), "historical_data_unavailable: signal count changed after loading");
-    }
     if count > 0 { return Ok(()); }
     let gaps = req.provider_gap_context.as_ref().map(|c| c.result());
     if let Some(gaps) = gaps {
@@ -213,14 +231,18 @@ mod tests {
         write("candle-store/krx/D/005930.next", corrected.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>().as_bytes());
         std::fs::rename(root.join("candle-store/krx/D/005930.next"), root.join("candle-store/krx/D/005930.csv")).unwrap();
         let fresh_context = GapContext::capture(root_s).unwrap();
-        let error = fresh_context.observe(root_s, &req, "005930", "D", &generation_a).unwrap_err().to_string();
-        assert!(error.contains("backing generation changed; retry"), "{error}");
+        // A changed backing generation is reported as an indeterminate summary, not a failed run.
+        fresh_context.observe(root_s, &req, "005930", "D", &generation_a).unwrap();
+        assert!(!fresh_context.result().determinate);
+        assert_eq!(lines(Some(&fresh_context.result())), vec!["공급자 오류 빈칸: 과거 미측정"]);
         assert_eq!(saved.unhandled_count,9);
         // Restore the original physical fixture for the independent warmup case.
         write("candle-store/krx/D/005930.csv", bars.iter().map(|c| crate::candle_csv::Row::legacy(*c).encode()).collect::<String>().as_bytes());
         write("shared/provider-bad-rows/state.json", b"broken");
         assert_eq!(req.provider_gap_context.as_ref().unwrap().result().unhandled_count,9);
-        assert!(GapContext::capture(root_s).unwrap_err().to_string().starts_with("provider_gap_state_unavailable"));
+        // A broken state file no longer rejects the run: the summary is indeterminate.
+        let broken = GapContext::capture(root_s).unwrap();
+        assert!(!broken.result().determinate && broken.result().items.is_empty());
         assert!(lines(Some(&saved)).contains(&"공급자 오류 미처리 빈칸 9개".into()));
         write("shared/provider-bad-rows/state.json", &serde_json::to_vec(&fixture["state"]).unwrap());
         req.end_date = "2026-08-07".into();

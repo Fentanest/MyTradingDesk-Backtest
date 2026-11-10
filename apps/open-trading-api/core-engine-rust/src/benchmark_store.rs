@@ -79,7 +79,7 @@ pub fn read(
     target: &str,
 ) -> Result<Vec<Candle>, String> {
     if market == "us" && crate::historical_reader::normalize_timeframe(timeframe) == "Y" {
-        return crate::index_year::read(data_root, target, chrono::Utc::now().timestamp());
+        return crate::index_year::read(data_root, target);
     }
     let market = safe_component(&market.trim().to_ascii_lowercase())
         .ok_or_else(|| format!("benchmark_store_unavailable: unsafe market {market:?}"))?;

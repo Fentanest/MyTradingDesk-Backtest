@@ -149,84 +149,36 @@ fn u9_f14_year_errors_benchmark_and_targets() {
             row
         })
         .collect();
-    let as_of = spec["as_of"].as_i64().unwrap();
-    let years = crate::index_year::closed_years(&rows, as_of).unwrap();
+    let years = crate::index_year::years_from_months(&rows).unwrap();
     let actual: Vec<_> = years
         .iter()
         .map(|r| json!({"ts":r.ts,"ohlcv":[r.open,r.high,r.low,r.close,r.volume]}))
         .collect();
     assert_eq!(json!(actual), spec["expected"]);
-    for case in spec["negative_cases"].as_array().unwrap() {
-        let mut bad = rows[..12].to_vec();
-        let mut now = as_of;
-        match case["id"].as_str().unwrap() {
-            "eleven_months" => {
-                bad.pop();
-            }
-            "duplicate_month" => bad.push(bad[0].clone()),
-            "forming_year" => now = bad[11].candle.ts,
-            _ => bad[0].source = "legacy_unattributed".into(),
-        }
-        assert!(crate::index_year::closed_years(&bad, now)
-            .unwrap_err()
-            .starts_with(case["error"].as_str().unwrap()));
-    }
-    // Exercise the canonical consumer with actual content-addressed row/raw proofs.
+    // Only calculation meaning is checked: a duplicate month key is an error.
+    // Missing months, an open year or an unattributed source no longer reject;
+    // the year is computed from the received months.
+    let mut duplicate = rows[..12].to_vec();
+    duplicate.push(duplicate[0].clone());
+    assert!(crate::index_year::years_from_months(&duplicate).unwrap_err().starts_with("YEAR_MONTHS_DUPLICATE"));
+    let eleven = crate::index_year::years_from_months(&rows[..11]).unwrap();
+    assert_eq!(eleven.len(), 1);
+    assert_eq!(eleven[0].close, rows[10].candle.close);
+    assert_eq!(eleven[0].volume, rows[..11].iter().map(|r| r.candle.volume).sum::<f64>());
+    let mut unattributed = rows[..12].to_vec();
+    unattributed[0].source = "legacy_unattributed".into();
+    assert_eq!(crate::index_year::years_from_months(&unattributed).unwrap().len(), 1);
+    let mut bad_price = rows[..12].to_vec();
+    bad_price[0].candle.low = -1.0;
+    assert!(crate::index_year::years_from_months(&bad_price).unwrap_err().starts_with("YEAR_PRICE_INVALID"));
+    // The canonical consumer reads the received monthly CSV without any ledger or proof.
     let root = std::env::temp_dir().join(format!("p6-u9-{}", crate::candle_wal::tx_id()));
     let root_s = root.to_str().unwrap();
     let path = crate::benchmark_store::csv_path(root_s, "us", "1mo", "spx").unwrap();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
-    std::fs::write(
-        root.join("shared/market-calendar/market-ledger.json"),
-        "authority",
-    )
-    .unwrap();
-    let raw_hash = crate::candle_csv::sha(b"{}");
-    let raw_ref = format!("candle-ingestion/provider-raw/{raw_hash}.json");
-    std::fs::create_dir_all(root.join("candle-ingestion/provider-raw")).unwrap();
-    std::fs::write(root.join(&raw_ref), "{}").unwrap();
-    let page = crate::candle_ingestion::ProviderProof {
-        provider: "ls".into(),
-        endpoint_tr: "t3518".into(),
-        http_status: 200,
-        response_at: "2025-01-02T00:00:00Z".into(),
-        response_hash: raw_hash,
-        raw_response_ref: raw_ref,
-        end_proof: Some(crate::candle_ingestion::EndProof::ShortPage {
-            rows: 36,
-            requested: 100,
-        }),
-        ..Default::default()
-    };
-    let proof = crate::candle_provenance::Proof {
-                krx_finality: None,
-        schema_version: 2,
-        coordinate: crate::candle_wal::coordinate(root_s, &path).unwrap(),
-        source: "ls".into(),
-        price_basis: "adjusted".into(),
-        provider_proofs: vec![page],
-        row_content_hashes: rows.iter().map(|r| r.content_hash()).collect(),
-    };
-    let bytes = serde_json::to_vec(&proof).unwrap();
-    let proof_id = crate::candle_csv::sha(&bytes);
-    let proof_path = crate::candle_provenance::path(root_s, &proof_id);
-    std::fs::create_dir_all(proof_path.parent().unwrap()).unwrap();
-    std::fs::write(proof_path, bytes).unwrap();
-    let body: String = rows
-        .iter()
-        .cloned()
-        .map(|mut r| {
-            r.proof_id = proof_id.clone();
-            r.seal();
-            r.encode()
-        })
-        .collect();
+    let body: String = rows.iter().map(|r| r.encode()).collect();
     std::fs::write(&path, &body).unwrap();
-    assert_eq!(
-        crate::index_year::read(root_s, "spx", as_of).unwrap(),
-        years
-    );
+    assert_eq!(crate::index_year::read(root_s, "spx").unwrap(), years);
     assert_eq!(
         crate::benchmark_store::read(
             &crate::historical_reader::HistoricalCandleCache::new(),
