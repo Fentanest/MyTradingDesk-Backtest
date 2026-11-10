@@ -1102,22 +1102,6 @@ async fn execute_backtest(
         let plan = graph_plan
             .as_ref()
             .expect("multi_series implies a graph plan");
-        // `forming` 보조 계열은 백테스트로 검증할 수 없다 — 저장된 것은 마감
-        // 봉뿐이라 형성 중 부분값을 재현하려면 봉 내부 경로를 지어내야 한다.
-        // 조용히 완성 봉으로 바꿔 돌리면 실매매와 다른 전략을 검증한 셈이
-        // 되므로 막고 알린다.
-        let base_tf_for_vis =
-            graph_runtime::model::normalize_series_timeframe(&request.interval, "1d");
-        let visibility = graph_runtime::model::collect_series_visibility(plan, &base_tf_for_vis)?;
-        if let Some((series_ref, _)) = visibility
-            .iter()
-            .find(|(_, vis)| **vis == graph_runtime::model::SeriesVisibility::Forming)
-        {
-            return Err(format!(
-                "HISTORICAL_FORMING_UNSUPPORTED: series {}@{} uses forming bars; stored bars are closed only",
-                series_ref.target, series_ref.timeframe
-            ));
-        }
         let base_tf = graph_runtime::model::normalize_series_timeframe(&request.interval, "1d");
         // Preload index operands once; equity operands use the same proved market loader as self.
         let mut index_map: std::collections::HashMap<
@@ -1136,6 +1120,22 @@ async fn execute_backtest(
                 index_map.insert(series_ref, candles);
             } else if !backtester::is_equity_series_target(&series_ref.target, request.market_label()) {
                 return Err(format!("SERIES_TARGET_UNSUPPORTED: series_target={}", series_ref.target));
+            }
+        }
+        // C2: an index series referenced as `forming` is aggregated from that index's
+        // rows at the base timeframe. A failed read only leaves that forming bar
+        // absent (counted in the result notice); it never rejects the run.
+        for series_ref in graph_runtime::model::collect_forming_series_refs(plan, &base_tf) {
+            let source_ref = graph_runtime::model::RuntimeSeriesRef::new(&series_ref.target, &base_tf);
+            if index_map.contains_key(&source_ref) {
+                continue;
+            }
+            if let Some(spec) = crate::series_fetch::index_target_spec(&series_ref.target) {
+                if let Ok(candles) = load_backtest_index_series(
+                    state, spec, &series_ref.target, &source_ref.timeframe, request,
+                ).await {
+                    index_map.insert(source_ref, candles);
+                }
             }
         }
         // beta/alpha benchmark series are a separate LS-only capability. Seed

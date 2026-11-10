@@ -4017,6 +4017,7 @@ async fn build_runtime_series_context_for_symbol_at(
         series: HashMap::new(),
         benchmarks: HashMap::new(),
         benchmark_errors: HashMap::new(),
+        ..Default::default()
     };
     // 계열별 가시성 — `candle_reference` 가 정한 사용자 선택.
     //

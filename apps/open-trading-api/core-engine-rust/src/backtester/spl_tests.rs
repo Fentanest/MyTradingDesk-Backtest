@@ -974,3 +974,35 @@ risk: {max_daily_buys_per_symbol: 1}
     assert!(plan.risk.policy.entry_open(minutes));
     assert!(!plan.risk.policy.entry_open(minutes + 1));
 }
+
+#[test]
+fn degate_domestic_daily_path_blocks_second_buy_on_the_same_market_date() {
+    // KR daily labels are UTC date labels; two rows of 2026-11-30 share one
+    // trading date, so the one-buy-per-day limit blocks the second (scale-in) buy.
+    let label = chrono::DateTime::parse_from_rfc3339("2026-11-30T00:00:00Z").unwrap().timestamp();
+    let doc = parser::parse_yaml_str(r#"
+metadata: {name: kr daily limit}
+strategy:
+  id: kr-daily-limit
+  position_sizing: {basis: fixed_qty, value: 1}
+  entry: {conditions: [{indicator: close, operator: greater_than, value: 0}]}
+  trading: {conditions: [{indicator: close, operator: greater_than, value: 0, action: scale_in, sizing_basis: fixed_quantity, sizing_value: 1}]}
+risk: {max_daily_buys_per_symbol: 1}
+"#).unwrap();
+    let (_, _, plan) = prepare_risk_strategy(&doc, &BTreeMap::new(), "1d", &Default::default(), "kr").unwrap();
+    let plan = plan.unwrap();
+    let req = RunRequest { market: "kr".into(), interval: "1d".into(), venue: Some("krx".into()),
+        symbols: vec!["S".into()], initial_capital: 100000., start_date: "2026-11-30".into(),
+        end_date: "2026-12-01".into(), krx_instruments: super::krx_tick::fixture_instruments(), ..Default::default() };
+    let bars = vec![Candle::new(label, 100., 100., 100., 100., 1000.),
+        Candle::new(label + 3600, 100., 100., 100., 100., 1000.),
+        Candle::new(label + 86400, 100., 100., 100., 100., 1000.)];
+    assert_eq!(super::data_loader::bar_trading_date(&req, bars[1].ts).unwrap(), "2026-11-30");
+    let (_, stats) = super::portfolio::run_single_symbol("S", 100000., &bars, None, None, Some(&plan), None, &req, CandleInterval::Daily);
+    assert_eq!(stats.trace[0]["daily_buys"], 1);
+    assert_eq!(stats.trace[1]["daily_buys"], 1);
+    assert_eq!(stats.trace[1]["blocked"], "DAILY_BUY_LIMIT");
+    // The next market date starts a new count and is allowed again.
+    assert_eq!(stats.trace[2]["daily_buys"], 1);
+    assert!(stats.trace[2].get("blocked").map_or(true, |b| b.is_null()), "{:?}", stats.trace[2]);
+}

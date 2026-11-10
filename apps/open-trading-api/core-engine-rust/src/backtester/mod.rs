@@ -1036,6 +1036,7 @@ mod tests {
             series: HashMap::new(),
             benchmarks: HashMap::new(),
             benchmark_errors: HashMap::new(),
+            ..Default::default()
         };
         context
             .series

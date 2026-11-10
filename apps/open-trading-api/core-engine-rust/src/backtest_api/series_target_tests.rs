@@ -105,7 +105,7 @@ async fn krus4_target_actual_rust_jobs_use_auxiliary_equity_in_both_markets() {
 }
 
 #[tokio::test]
-async fn krus4_target_rejects_missing_auxiliary_store_and_evidence() {
+async fn krus4_target_missing_auxiliary_store_is_reported_and_received_rows_need_no_proof_or_calendar() {
     let f = Fixture::new();
     let req = request("us", "AAPL", "1d");
     f.bars("us", "D", "AAPL", &[bar(day("2026-07-01"), 50.)]);
@@ -113,28 +113,21 @@ async fn krus4_target_rejects_missing_auxiliary_store_and_evidence() {
     f.bars("krx", "D", "QQQ", &[bar(day("2026-07-01"), 200.)]);
     let plan = prepared("QQQ", "us", "1d");
     let state = f.state();
+    // A genuinely absent auxiliary store is reported as such.
     let missing = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap_err();
     assert!(missing.starts_with("historical_data_unavailable:")
         && missing.contains("backfill request rejected"), "{missing}");
+    // A received row is used as it is: no row proof and no calendar ledger needed.
+    let buys = |result: &backtester::BacktestResult| result.trades.iter().filter(|t| t.direction == "Buy").count();
     let mut row = crate::candle_csv::Row::legacy(bar(day("2026-07-01"), 200.));
     row.source = "ls".into(); row.price_basis = "provider_official".into();
     row.proof_id = "a".repeat(64); row.seal();
     f.write("candle-store/us/D/QQQ.csv", &row.encode());
-    let unproved = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap_err();
-    assert!(unproved.contains("row proof unavailable"), "{unproved}");
-    let proof = crate::candle_provenance::Proof { schema_version:2,
-        coordinate:"candle-store/us/D/QQQ.csv".into(), source:row.source.clone(),
-        price_basis:row.price_basis.clone(), provider_proofs:vec![],
-        row_content_hashes:vec![row.content_hash()], krx_finality:None };
-    let bytes = serde_json::to_string(&proof).unwrap();
-    row.proof_id = crate::candle_csv::sha(bytes.as_bytes()); row.seal();
-    f.write(&format!("candle-ingestion/row-proofs/{}.json", row.proof_id), &bytes);
-    f.write("candle-store/us/D/QQQ.csv", &row.encode());
-    assert!(execute_backtest(&state, &req, None, None, Some(plan.clone())).await.is_ok());
+    let unproved = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap();
+    assert_eq!(buys(&unproved), 1, "auxiliary close=200 buys; primary close=50 cannot: {:?}", unproved.trades);
     std::fs::remove_file(f.root.join("shared/market-calendar/market-ledger.json")).unwrap();
-    let authority = execute_backtest(&state, &req, None, None, Some(plan)).await.unwrap_err();
-    assert!(authority.contains("historical_authority_unavailable"), "{authority}");
-    println!("missing operand={missing}; missing row proof={unproved}; missing authority={authority}");
+    let no_calendar = execute_backtest(&state, &req, None, None, Some(plan)).await.unwrap();
+    assert_eq!(buys(&no_calendar), 1, "{:?}", no_calendar.trades);
 }
 
 #[test]

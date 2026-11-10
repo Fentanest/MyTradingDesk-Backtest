@@ -182,6 +182,15 @@ pub fn run_with_series(
             ));
         }
     }
+    let forming_missing: usize = series_context_by_symbol
+        .values()
+        .map(|c| c.forming_missing.lock().unwrap().len())
+        .sum();
+    if forming_missing > 0 {
+        data_warnings.push(format!(
+            "forming 자료 없음 {forming_missing}회: 진행 중인 기간봉을 만들 하위 주기 저장 자료가 없어 해당 조건을 값 없이 평가했습니다."
+        ));
+    }
     data_warnings.sort();
     for evidence in &req.membership_evidence {
         if !crate::master::membership_status_verified(&evidence.status) {

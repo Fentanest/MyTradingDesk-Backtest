@@ -300,6 +300,33 @@ fn degate_period_clock_exposes_month_close_at_last_date_without_calendar() {
 }
 
 #[test]
+fn degate_period_clock_week_and_year_boundaries_and_us_labels_stay_unchanged() {
+    // Week 2026-11-02..11-08 and year 2026 become visible at their last date's
+    // close: domestic UTC 16:00, US ET 16:00 (EST, UTC 21:00); never earlier.
+    for (tf, label, kr_end, us_end) in [
+        ("1w", "20261102", "2026-11-08T16:00:00Z", "2026-11-08T21:00:00Z"),
+        ("1y", "20260101", "2026-12-31T16:00:00Z", "2026-12-31T21:00:00Z"),
+    ] {
+        let raw = vec![bar(ts(label), 120.)];
+        let kr = at(kr_end);
+        assert!(period_visibility(kr - chrono::Duration::seconds(1), "krx", tf, raw.clone(),
+            (i64::MIN, i64::MAX)).unwrap().is_empty(), "{tf}");
+        let rows = period_visibility(kr, "krx", tf, raw.clone(), (i64::MIN, i64::MAX)).unwrap();
+        assert_eq!(rows, vec![bar(kr.timestamp(), 120.)], "{tf}");
+        assert_eq!(domestic_visibility_label(tf, rows[0].ts), ts(label));
+        let us = super::super::series_loader::shift_visibility(raw, tf, true, true, false);
+        assert_eq!(us, vec![bar(at(us_end).timestamp(), 120.)], "{tf}");
+    }
+    // The physical US week row keeps its provider label; it is only a daily clock for "1d".
+    let f = Fixture::new();
+    let friday = vec![bar(ts("20260911"), 200.)];
+    f.bars("candle-store/us/W/AAPL.csv", &friday);
+    let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
+    assert_eq!(loader.us(f.root(), "AAPL", "W", None, None).unwrap(), friday);
+    assert_eq!(loader.period_visibility("krx", "1d", friday.clone()).unwrap(), friday);
+}
+
+#[test]
 fn krus2_period_store_adapters_keep_exact_period_and_missing_proof_boundary() {
     let f = Fixture::new();
     let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
@@ -396,4 +423,52 @@ fn degate_daily_graph_sees_month_on_last_date_close_without_calendar() {
     assert_eq!(result.trades.iter().filter(|t| t.direction == "Buy").count(),1);
     assert_eq!(result.trades[0].time,"2025-10-31");
     assert!(!f.0.join("shared/market-calendar/market-ledger.json").exists());
+}
+
+#[test]
+fn c2_loader_builds_day_forming_from_stored_minutes_without_calendar() {
+    let f = Fixture::new();
+    let d10 = at("2026-09-10T00:00:00Z").timestamp();
+    let m = |i: i64, o: f64, h: f64, l: f64, c: f64, v: f64| Candle::new(d10 + 60 * i, o, h, l, c, v);
+    let minutes = [m(0, 100., 105., 99., 102., 3.), m(1, 102., 110., 101., 108., 2.), m(2, 108., 109., 90., 95., 4.)];
+    f.bars("candle-store/krx/1m/005930.csv", &minutes);
+    f.confirmed_krx_daily(&[bar(ts("20260909"), 90.), bar(ts("20260910"), 120.)]);
+    let node = |id: &str, kind: &str, data: serde_json::Value| RuntimeGraphNode {
+        id: id.into(), kind: kind.into(), title: id.into(), data: data.as_object().unwrap().clone(),
+    };
+    let plan = build_plan(
+        "bar_close".into(), Default::default(), Default::default(), Default::default(),
+        vec![
+            node("trigger", "trigger", json!({"trigger":"bar_close"})),
+            node("gate", "condition", json!({"mode":"condition", "operator":"greater_than",
+                "candle_reference":"forming", "series_target":"self", "series_timeframe":"1d",
+                "left_type":"price", "left_price_field":"close", "left_series_target":"self",
+                "left_series_timeframe":"1d", "right_type":"value", "right_value":100})),
+            node("buy", "action", json!({"action":"buy"})),
+        ],
+        vec![
+            RuntimeGraphEdge { source: "trigger".into(), target: "gate".into(), branch: None },
+            RuntimeGraphEdge { source: "gate".into(), target: "buy".into(), branch: Some("true".into()) },
+        ],
+    ).unwrap();
+    let mut req = request("1m", "2026-09-10");
+    req.start_date = "2026-09-10".into();
+    let data = crate::backtester::build_graph_series(
+        &crate::historical_reader::HistoricalCandleCache::new(), f.root(), &req, &plan, &HashMap::new(),
+    ).unwrap();
+    let forming = &data.context_by_symbol["005930"].forming[&RuntimeSeriesRef::new("self", "1d")];
+    let base_ts: Vec<_> = data.base_by_symbol["005930"].iter().map(|c| c.ts).collect();
+    assert_eq!(base_ts, minutes.iter().map(|c| c.ts).collect::<Vec<_>>());
+    assert_eq!(forming, &vec![
+        m(0, 100., 105., 99., 102., 3.),
+        m(1, 100., 110., 99., 108., 5.),
+        m(2, 100., 110., 90., 95., 9.), // the 120 final daily close is never used
+    ]);
+    // 09:01 forming close 108 > 100 enters, 09:00 (102) also > 100; the run
+    // completes without any calendar ledger and without a "no data" notice.
+    let result = crate::backtester::run_with_series(
+        &req, &data.base_by_symbol, None, None, Some(&plan), None, &data.context_by_symbol,
+    ).unwrap();
+    assert!(result.trades.iter().any(|t| t.direction == "Buy"));
+    assert!(!result.data_warnings.iter().any(|w| w.contains("forming 자료 없음")));
 }

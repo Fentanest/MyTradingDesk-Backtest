@@ -103,6 +103,14 @@ pub struct RuntimeSeriesContext {
     /// Live activation performs the same checks up front and reports these
     /// messages as a capability error.
     pub benchmark_errors: HashMap<String, String>,
+    /// Historical replay only: per auxiliary series, the in-progress period bar
+    /// aggregated from stored lower-timeframe rows up to each base bar (candle
+    /// `ts` = that base bar's `ts`). A base bar without a row is absent — the
+    /// forming reference then has no value and is counted in `forming_missing`.
+    pub forming: HashMap<RuntimeSeriesRef, Vec<Candle>>,
+    /// (node id, base bar `ts`) pairs evaluated without a forming bar; a node
+    /// evaluated again on the same bar (state passes) is counted once.
+    pub forming_missing: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(String, i64)>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -433,9 +441,31 @@ pub enum SeriesVisibility {
     /// 완성 봉만(기본, `last_closed`/`closed_offset`/미지정). 형성 중 버킷의
     /// 부분값은 보이지 않는다 — 백테스트의 가시성 시프트와 같은 의미.
     ClosedOnly,
-    /// 형성 중 버킷 포함(`forming`). 실시간 전용 의미라 백테스트로는 검증
-    /// 불가하다(저장된 것은 마감 봉뿐).
+    /// 형성 중 버킷 포함(`forming`). 실시간 경로 전용 — 백테스트는 이 함수를
+    /// 쓰지 않고 `RuntimeSeriesContext::forming`(저장된 하위 행 집계)을 쓴다.
     Forming,
+}
+
+/// Auxiliary series referenced by a condition with `candle_reference: forming`
+/// (the base series itself is evaluated on its own bars and is excluded).
+pub fn collect_forming_series_refs(
+    plan: &RuntimeGraphPlan,
+    base_timeframe: &str,
+) -> Vec<RuntimeSeriesRef> {
+    let base = normalize_series_timeframe("context", base_timeframe);
+    let mut out: Vec<RuntimeSeriesRef> = plan
+        .nodes
+        .values()
+        .filter(|node| {
+            node.kind == "condition"
+                && read_json_string(node.data.get("candle_reference")).as_deref() == Some("forming")
+        })
+        .map(|node| node_series_ref(node, base_timeframe))
+        .filter(|series_ref| !(series_ref.target == "self" && series_ref.timeframe == base))
+        .collect();
+    out.sort_by(|a, b| (&a.target, &a.timeframe).cmp(&(&b.target, &b.timeframe)));
+    out.dedup();
+    out
 }
 
 /// 계열별 가시성 수집.

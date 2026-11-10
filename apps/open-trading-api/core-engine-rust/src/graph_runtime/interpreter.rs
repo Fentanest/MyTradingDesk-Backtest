@@ -1038,6 +1038,39 @@ fn evaluate_scoped_condition_node(
     let candles = source.map(|source| {
         &source[..source.partition_point(|c| c.ts <= end)]
     }).unwrap_or(candles);
+    // C2: `forming` evaluates the in-progress period aggregated from stored
+    // lower-timeframe rows up to this base bar; no row -> no value for this node.
+    let forming_store: Vec<Candle>;
+    let forming_context: RuntimeSeriesContext;
+    let (candles, series_context) = match series_context.filter(|_| {
+        historical && read_string(&node.data, "candle_reference").as_deref() == Some("forming")
+    }) {
+        Some(context) => {
+            let series_ref = node_series_ref(node, &context.base_timeframe);
+            match context.forming.get(&series_ref) {
+                Some(bars) => {
+                    let Some(bar) = bars.binary_search_by_key(&end, |c| c.ts).ok().map(|i| bars[i]) else {
+                        context.forming_missing.lock().unwrap().insert((node.id.clone(), end));
+                        return Ok(false);
+                    };
+                    let mut closed = candles.to_vec();
+                    if closed.last().is_some_and(|c| c.ts == end) {
+                        closed.pop();
+                    }
+                    closed.push(bar);
+                    forming_store = closed;
+                    forming_context = RuntimeSeriesContext {
+                        base_timeframe: context.base_timeframe.clone(),
+                        series: HashMap::from([(series_ref, forming_store.clone())]),
+                        ..Default::default()
+                    };
+                    (forming_store.as_slice(), Some(&forming_context))
+                }
+                None => (candles, series_context),
+            }
+        }
+        None => (candles, series_context),
+    };
     // Expressions refer to aliases directly, without left/right alias fields.
     let expression = read_string(&node.data, "mode").as_deref() == Some("expression");
     let aliases: Vec<_> = ["left_indicator_alias", "right_indicator_alias"].iter()
@@ -2239,6 +2272,10 @@ mod u3_tests;
 #[cfg(test)]
 #[path = "u5_tests.rs"]
 mod u5_tests;
+
+#[cfg(test)]
+#[path = "forming_tests.rs"]
+mod forming_tests;
 
 #[cfg(test)]
 #[path = "u9_tests.rs"]

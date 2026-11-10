@@ -1,7 +1,6 @@
 //! Shared minute backing selection. Market adapters supply grid compatibility
 //! and timestamp labels; neither an existing file nor a generation proves gaps.
 
-use std::collections::{BTreeMap, BTreeSet};
 use crate::candle::Candle;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,35 +55,6 @@ pub(crate) fn aggregate_minutes(bars: &[Candle], minutes: u32, label: MinuteLabe
     out
 }
 
-/// Calendar-generated 1m labels are the source completeness proof. Check every
-/// populated bucket against them, including partial session/print boundaries.
-/// A wholly absent bucket remains absent; never fill or certify it as no-trade.
-pub(crate) fn aggregate_proven_minutes(
-    bars: &[Candle], minutes: u32, label: MinuteLabel, expected: &BTreeSet<i64>,
-) -> Result<Vec<Candle>, String> {
-    if minutes == 0 { return Err("historical_data_unavailable: invalid minute width".into()); }
-    let mut actual = BTreeMap::<i64, BTreeSet<i64>>::new();
-    let mut previous = None;
-    for bar in bars {
-        if previous.is_some_and(|ts| ts >= bar.ts) || !expected.contains(&bar.ts) {
-            return Err(format!("historical_data_unavailable: unproved minute label {}", bar.ts));
-        }
-        previous = Some(bar.ts);
-        actual.entry(label.bucket(bar.ts, minutes)).or_default().insert(bar.ts);
-    }
-    let mut required = BTreeMap::<i64, BTreeSet<i64>>::new();
-    for ts in expected {
-        let bucket = label.bucket(*ts, minutes);
-        if actual.contains_key(&bucket) { required.entry(bucket).or_default().insert(*ts); }
-    }
-    for (bucket, labels) in actual {
-        if required.get(&bucket) != Some(&labels) {
-            return Err(format!("historical_data_unavailable: incomplete 1m backing for {minutes}m bucket {bucket}"));
-        }
-    }
-    Ok(aggregate_minutes(bars, minutes, label))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,17 +72,12 @@ mod tests {
     }
 
     #[test]
-    fn complete_labels_preserve_ohlcv_and_gaps_are_not_aggregated() {
+    fn minute_buckets_keep_ohlcv_for_both_label_conventions() {
         for label in [MinuteLabel::Start, MinuteLabel::End] {
             let offset = if label == MinuteLabel::End { 60 } else { 0 };
             let bars: Vec<_> = (0..3).map(|n| Candle::new(86400 + offset + n*60, 10.+n as f64, 14., 9., 11.+n as f64, 2.)).collect();
-            let expected = bars.iter().map(|c| c.ts).collect();
-            let out = aggregate_proven_minutes(&bars, 3, label, &expected).unwrap();
+            let out = aggregate_minutes(&bars, 3, label);
             assert_eq!(out, vec![Candle::new(86400 + if label == MinuteLabel::End {180} else {0}, 10.,14.,9.,13.,6.)]);
-            let gap = vec![bars[0], bars[2]];
-            assert!(aggregate_proven_minutes(&gap, 3, label, &expected).unwrap_err().contains("incomplete 1m"));
-            assert!(aggregate_proven_minutes(&bars, 3, label, &BTreeSet::new()).unwrap_err().contains("unproved minute"));
-            assert!(aggregate_proven_minutes(&[bars[0],bars[0]], 3, label, &expected).is_err());
         }
     }
 }
