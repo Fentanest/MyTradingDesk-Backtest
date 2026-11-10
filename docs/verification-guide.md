@@ -24,7 +24,7 @@
 
 ## BT-DEGATE 문서·공동 계약 확인
 
-공동 전략 문안과 manifest는 두 저장소의 같은 바이트를 확인하고 `tests/architecture/strategy_manifest_contracts.py`로 파일 목록·해시를 검사한다. `scripts/sync-strategy-schema.py --check`는 schema 미러만 검사하며 semantics/manifest 생성기가 아니다. 달력 원장·row-proof가 없다는 이유로 정상 봉 실행을 거절하는 옛 기대값은 현행 인수 근거로 사용하지 않는다. 실제 수치 손상·자료 없음·실패와 미실행은 구분한다. W4 표시·LEAN C2·I1/I2 격리 인수는 별도 후속이며 문서 검사 통과를 대신 사용할 수 없다.
+공동 전략 문안과 manifest는 두 저장소의 같은 바이트를 확인하고 `tests/architecture/strategy_manifest_contracts.py`로 파일 목록·해시를 검사한다. `scripts/sync-strategy-schema.py --check`는 전략 schema와 US 세션 계약의 생성 사본을 검사하며 semantics/manifest 생성기가 아니다. 달력 원장·row-proof가 없다는 이유로 정상 봉 실행을 거절하는 옛 기대값은 현행 인수 근거로 사용하지 않는다. 실제 수치 손상·자료 없음·실패와 미실행은 구분한다. W4 표시·I1/I2 격리 인수는 별도 후속이며 문서 검사 통과를 대신 사용할 수 없다.
 
 ## 최종 통합 후보 검증·통합 대상 반영 전
 
