@@ -18,10 +18,10 @@ D10 = 1788998400
 T1 = 1788999900
 
 
-def generator(reference='forming', timeframe='1d', indicator='close'):
+def generator(reference='forming', timeframe='1d', indicator='close', indicator_id='volume_sma'):
     document = {'version': '1.0', 'metadata': {'name': 'C2'}, 'strategy': {
         'id': 'c2', 'category': 'swing',
-        'indicators': ([{'id': 'volume_sma', 'alias': 'average', 'params': {'period': 2}}] if indicator == 'average' else []),
+        'indicators': ([{'id': indicator_id, 'alias': 'average', 'params': {'direction':'up'} if indicator_id == 'consecutive' else {'period': 2}}] if indicator == 'average' else []),
         'entry': {'conditions': [{'indicator': indicator, 'operator': 'greater_than', 'value': 100,
                                 'series_target': 'self', 'series_timeframe': timeframe, 'candle_reference': reference}]},
         'exit': {'conditions': []}}}
@@ -161,6 +161,11 @@ def test_c2_indicator_recomputes_closed_plus_one_forming(monkeypatch,tmp_path):
     scope = {'self':stub, 'symbol':symbol, 'math':math}
     exec(textwrap.dedent(gen._generate_indicator_values()), scope)
     assert math.isnan(scope['average'])
+    consecutive = generator(indicator='average', indicator_id='consecutive')
+    cstub, csymbol = runtime(consecutive, monkeypatch, tmp_path)
+    cstub._forming_closed[csymbol] = {key:[row(datetime(2026,9,9),100)]}
+    values, _ = getattr(cstub, '_forming_values_' + key)(csymbol, row(at,110))
+    assert values['average'] == 1  # one rise from the closed100 to forming110
 
 
 @pytest.mark.asyncio

@@ -3280,7 +3280,7 @@ class Algorithm(QCAlgorithm):
             entries += [f"{(c.alias or c.id) + '_signal'!r}: self.candlesticks[symbol]['{c.alias or c.id}'].Current.Value if self.candlesticks[symbol]['{c.alias or c.id}'].IsReady else float('nan')" for c in scoped.schema.candlesticks]
             entries += [f"{v!r}: float(bar.{f})" for f, v in ((f.title(), ('price' if f == 'close' else f) + '_' + key) for f in ('close', 'open', 'high', 'low', 'volume'))]
             ready = '\n'.join(f"            if not getattr(self.indicators[symbol].get({a!r}), 'IsReady', True):\n                {scoped._get_indicator_code(a, o, key)[0]} = float('nan')" for a, o in outputs)
-            extract = '\n'.join(part for part in (update, patterns, values, ready, '            current = {' + ', '.join(entries) + '}', "            self.prev_values[symbol]['price'] = price") if part.strip())
+            extract = '\n'.join(part for part in (update, patterns, values, ready, '            current = {' + ', '.join(entries) + '}', "            self.prev_values[symbol]['price'] = price", f"            self.prev_values[symbol]['__custom_price_{key}'] = price") if part.strip())
             init = textwrap.indent(textwrap.dedent(init), ' ' * 12)
             extract = textwrap.indent(textwrap.dedent(extract), ' ' * 16)
             helpers.append(f'''
