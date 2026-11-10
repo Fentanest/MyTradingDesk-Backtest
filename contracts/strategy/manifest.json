@@ -30,7 +30,7 @@
     "fixtures/F06-daily-ma-limit.backtest.kis.yaml": "dc4c0bf7a591d3aac47c42128da9ccb9cf1f34cd65b5f7a2c9a2161e99b9ceab",
     "fixtures/F03-param-resolution.kis.yaml": "d1ffb47f4cf69b709236d56296d1abb856c912fe629747d5dd2db63fd9f948c3",
     "kis-strategy.schema.json": "8b0d2bc1d650f6d6f038ce18720a7808772ec797c0ab448d0718665bb5d11772",
-    "semantics.md": "6bf2d9b037322341cc3738df9b713d419cb86efdc687ac2622690c9a95147cc2",
+    "semantics.md": "dc4cec47ede4bdbdf4c6b0eaf3523883758c1065d97c59f283d0a417f13c6ddc",
     "fixtures/F01-basic-roundtrip.kis.yaml": "5b9cd91f0dd76c964056794251f461e03ca4a3abb67f0ab7925b6c777cbdb075",
     "fixtures/F04-indicator-references.kis.yaml": "65f5aa56e4de46ba380ee2047ab2cb6e51d7bca5ab5791dbe946a35c00f19679",
     "fixtures/F08-legacy-stage.kis.yaml": "61c4ba0690156e729dbd1a5485b479e3c1a1d99a9297037e41d36a3dba10a1f5",

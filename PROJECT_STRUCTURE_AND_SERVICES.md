@@ -39,7 +39,7 @@ core-engine / api-gateway → ls-coordinator → LS 조회 (미장)
 nxt-archiver → NXT 공개 자료 → archive / roster / 달력 증거
 ```
 
-과거 봉의 정본은 candle-store다. 국장 원천은 한투, 미장 원천은 LS이며 결손을 KIS 시세로 자동 보충하지 않으며 데이터 부족·거부 사유를 반환한다. 요청 중 브로커 동기 조회로 채우지 않는다. equity 새 적재는 수집 대상이고 휴지통이 아닌 종목만 허용한다. 지수·채권·파생·투자자 수급은 수집 대상 메뉴 범위 밖이다.
+과거 봉의 정본은 candle-store다. 국장 원천은 한투, 미장 원천은 LS이며 결손을 KIS 시세로 자동 보충하지 않으며 데이터 부족·거부 사유를 반환한다. 요청 중 브로커 동기 조회로 채우지 않는다. 수집 대상·휴지통은 자동 수집 선택에 사용하며, 명시 등록·단건 재조회·재확인·기간 초기화는 대상 밖 종목에도 실행한다. 지수·채권·파생·투자자 수급은 수집 대상 메뉴 범위 밖이다.
 
 `api-gateway /health/ready`와 `/api/health`의 하드 의존은 core-engine·lean-backtester·ls-coordinator 3개다. `/api/system/status`는 같은 3서비스와 수집 inventory/summary·자격증명 상태를 읽는 5초 캐시 운영 read model이다. Docker socket이나 삭제된 WTS 서비스로 상태를 판정하지 않는다. NXT archiver freshness는 기대 최신 거래일과 실제 archive 거래일로 판정한다.
 
@@ -49,9 +49,11 @@ nxt-archiver → NXT 공개 자료 → archive / roster / 달력 증거
 
 추가는 새 적재 요청을 만들고 빼기는 요청을 `target_removed`로 은퇴시키며 저장 데이터는 유지한다. 목록→전체는 새로 포함된 종목의 백필 완료 키만 해제하고 기존 캠페인을 시작한다. 진행 중 계획은 동결하며 레그 직전 비대상/휴지통 여부를 재판정해 분모·해시를 보존한다. 미장 전체는 코어가 스스로 시작·재개하고 정기 갱신에 백필이 레그 경계 양보한다. KST 고정 수집 창·keepalive는 폐기됐다.
 
-수집 대상 종목과 대상 판정 미확인 종목은 삭제 거부한다. 삭제는 7일 휴지통으로 모든 읽기 입구에서 숨기며, 이후 정비 가능 시 영구 삭제한다. 국장 전체의 상장 종목은 삭제할 수 없다. 복원·자동 복원·만료·부분 처리 API 및 실행 조건은 [운영자 런북](docs/open-trading-api/system-status-operator-runbook.md), 원장 정산은 [저장 계약](docs/open-trading-api/runtime-architecture-and-storage.md)을 따른다.
+사용자의 명시 삭제는 수집 대상 여부·국장 전체 모드 때문에 거부하지 않는다. 기존 휴지통 이력은 보존하되 새 7일 가림·강제 휴지통 대기를 만들지 않는다. 삭제·복원 API와 원장 정산은 [운영자 런북](docs/open-trading-api/system-status-operator-runbook.md), [저장 계약](docs/open-trading-api/runtime-architecture-and-storage.md)을 따른다.
 
 ## 4. 백테스트와 비용
+
+달력 원장·proof 준비는 정상 CSV 사용의 전제가 아니다. Rust의 C1 계산 시각·C2 하위 행 forming·값 없음 안내는 [제품 계약](docs/project-contracts.md#bt-degate-백테스트-계산-시각forming-rust-검수-완료)을 따른다. LEAN C2·무거래 표시·N분 V>0 산식의 전체 소비자 연결은 후속이며, 이 문서만으로 완료를 선언하지 않는다.
 
 국장 KRX/J 단순 단일 시계열은 공식 LEAN, NXT/NX·통합/UN·미장·다단계/그래프는 Rust 재생 엔진을 사용한다. Go gateway가 `/api/backtest/*`를 분기하며, NXT·통합·미장을 명시 `engine=lean` 또는 LEAN 서비스에 직접 요청하면 `LEAN_MARKET_CONTEXT_UNSUPPORTED`로 거부한다. LEAN은 공유 캔들·달력의 KRX/J 입력을 RO로 읽고 job별 CSV·생성 코드·결과는 `data/backtester`에 쓴다. Docker socket은 LEAN 자식 컨테이너 실행에만 사용한다.
 
@@ -64,7 +66,7 @@ nxt-archiver → NXT 공개 자료 → archive / roster / 달력 증거
 | `data/api-gateway/` | gateway 감사·조회 상태·KIS runtime token |
 | `data/core-engine/` | 수집 요청·시리즈/날짜 원장·WAL·catalog·복구 상태 |
 | `data/backtester/` | 템플릿 overlay·LEAN workspace·캐시·결과 |
-| `data/candle-store/equity/{krx,nxt,us}/{period}/` | Core 단일 writer의 확정 캔들 CSV |
+| `data/candle-store/equity/{krx,nxt,us}/{period}/` | Core 단일 writer의 정상 공급자 캔들 CSV |
 | `data/candle-store/index/`, `derivatives/`, `bonds/` | 해당 자산 좌표 정본 |
 | `data/candle-store/investor-flow/` | 한투 국장 투자자 수급, 수집 대상·휴지통 제외 |
 | `data/shared/catalog/{kr,us}/` | 한투 공개 국내 마스터·미장 매니페스트 |

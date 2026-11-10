@@ -15,7 +15,9 @@ Sol에게 실제 배포 권한이 없으면 이미 승인된 배포 범위 안�
 3. 현재 운영 revision에서 목표 revision까지 추가 제품 변경이 포함되는지 확인한다. 문서 전용 HEAD 상승은 운영이 뒤처졌다는 판정 근거가 아니다. 배포 기록의 **제품 소스 revision**을 기준으로 한다.
 4. 스크립트 헤더·옵션·Compose의 현재 이미지 해석을 읽는다. 과거 `:latest`나 경로를 추정하지 않는다. 이 런북에 적힌 명령을 지시서에서는 실제 실행 경로·입력으로 확정한다.
 
-## 출고와 수집기·재결속 순서 (2026-10-20 추가)
+## 출고와 수집기·재결속 순서 (2026-10-20 전환 이력, 현행 실행 근거 아님)
+
+BT-DEGATE 출고는 실제 writer drain·필수 소스 검사·이미지/자료 호환 확인 뒤 승인된 반영과 resume을 수행한다. 달력 재결속·달력 healthy는 정상 공급자 봉 사용 허가가 아니다. 첫 새 쓰기와 복귀는 아래 「BT-DEGATE 데이터 스냅샷·복귀」를 따른다. 아래는 이전 전환 실패와 당시 순서를 보존한 기록이다.
 
 판본이 바뀌는 출고는 core 기동 직후부터 공식 달력 재결속 전까지 국장 달력 결속이 판본 불일치로 무효다. 그 사이 중단 캠페인이 자동 재개되면 국장 저장이 `market calendar proof ID empty`로 실패한다(committed=false, 부분 쓰기 없음; 2026-10-19 23:38 실측, 진단 기록 spl/p8/candle-proof-diag-20261020.md). 따라서 **출고 전 수집기 drain → 출고(core healthy 대기 포함) → 재결속 write·readiness 확인 → 수집기 resume** 순서를 지킨다. 일시정지 파일은 core 재기동 뒤에도 유지된다. resume 를 빠뜨리면 미장 ET 16:00·국장 20:10/20:30 정기 갱신이 모두 멈춘다(국장 KRX 는 2026-10-22 부터 20:10).
 
@@ -62,7 +64,9 @@ Candle의 최종 source 검사와 runtime 인수를 구분한다. [0bc266e8 sour
 
 운영 담당은 snapshot 직전 system scope host unit 원상태를 사용한다. snapshot 완료 뒤 backtest egress timer/필요 refresh를 복구하여 새 coordinator firewall-ready를 먼저 충족하고, 나머지 기동·동일 revision producer/양 reader·세 계약 SHA·raw/source 배선·손실 가드·readiness/GET 인수를 완료한다. candle-quality는 인수 후 원상태로 복구하고 WTS units는 변경하지 않는다. official 모드/schema4 binding에는 legacy C 전진 의미를 붙이지 않으며 기존 schema3/C20260905·원장·CSV·raw/proof는 검증된 snapshot으로 보존한다. 고정입력·trial은 후속 실행 지시 범위이며 본실행11D/23WMY는 별도다. 신규 기동/복구 리허설을 실행했다고 표기하지 않는다.
 
-## NXT 달력 게이트
+## NXT 달력 진단과 이전 재결속 기록
+
+BT-DEGATE에서 달력 미발행·부재·미확인·만료·철회는 일정 진단이다. 정상 봉 수집·저장·집계·조회·백테스트의 전제가 아니다. 아래 C1 재결속 명령은 이전 전환 기록으로 현행 봉 사용 근거가 아니며 별도 승인된 달력 자료 복원에서만 검토한다. 원문·해시 검증과 기존 이력 보존은 유지한다.
 
 현재 실행 중인 reader의 새 응답을 파일로 수집한다. 아래 주소는 기존 호스트 기록이므로 현재 포트 매핑도 대조한다.
 
@@ -88,7 +92,11 @@ reader revision이 불변이면 쓰기 없는 검증으로 확인한다. revisio
 **W-N18S(2026-09-21, 브랜치 w-n18s 32864e35+) 배포 시 추가 게이트** — 국내 세션 계약 정본에 시행일 selector(2026-09-14 KRX 애프터마켓 16:00~20:00)가 들어가며 `candle-slot-contract.json`의 참조 SHA가 바뀐다. 따라서 그 리비전을 배포할 때는 reader revision 변경과 같게 취급해 **운영 cutover artifact를 새 계약으로 재생성·재검증**(위 명령을 배포 리비전의 스크립트·계약으로 실행, 기존 C 유지 재결속)한 뒤 NXT ready를 확인한다. 기존 artifact와의 호환은 브랜치 검수(Astra, 읽기 전용)에서 확인하지 않았으므로 배포 담당의 실측이 필요하다. 모바일 세션 라벨은 W-N15 소유로 별도 배포 단위.
 쓰기 성공 뒤 양 readiness를 새로 수집해 NXT ready·reader revision·C를 확인하고 쓰기 없는 명령을 다시 실행한다. `written=true/false`, 종료 코드, 확인한 실제 C를 기록한다. C 전진은 별도 데이터 승격 판단이며 reader 재배포만으로 승인되지 않는다.
 
-### P3 운영 이후 출고 게이트 (2026-11-04)
+### P3 운영 이후 달력 진단 (BT-DEGATE)
+
+현재는 공개 번들 발행 상태·최근 시도·오류와 실제 날짜 GET의 미확인 사유를 기록한다. 첫 수신 실패나 `date_admissible=false`를 정상 봉 기능의 잠금으로 사용하지 않는다. core의 실제 복구 진행·서비스 상태와 달력 진단은 구분한다.
+
+**아래 2026-11-04 출고 게이트는 이전 이력이며 현행 봉 사용·출고의 달력 준비 전제로 적용하지 않는다.**
 
 외부 달력 import(CALIMP P3)가 운영 중이면 위의 C1 binding 재결속(`nxt-calendar-cutover.py --write`)과 W-N18S 재생성 절차는 **P3 이전 또는 P3 원복 시에만** 적용한다. P3 운영 이후 출고는 재결속 대상이 아니며, 이 도구는 P3 import current generation을 검증하는 경로가 아니다(BT-REL-FIX4 r1 실측: 읽기 검증 실패). reader 응답을 가공하거나 가짜 generation/revision을 넣고 `--write`하지 않는다. 대신 아래를 모두 확인한다.
 
@@ -179,7 +187,9 @@ content 검증 이관은 없다. 조건 미달은 기존 전체 복구로 내려
 3000/3600을 유지하고, 대량 미종결 복구는 정상 부팅 통계와 분리한다.
 — Codx
 
-## CALIMP P2 → P3: reader-first and historical proof migration
+## CALIMP P2 → P3: reader-first and historical proof migration (보관 이력)
+
+이 절은 이전 달력 전환 기록이며 현행 구현·봉 사용 허가의 근거가 아니다. BT-DEGATE의 달력은 표시·진단 전용이고 복귀는 「BT-DEGATE 데이터 스냅샷·복귀」가 우선한다.
 
 범위: 이 절은 **기존 C1 운영 이력의 이관 전용**이며 새 설치의 준비 단계가 아니다.
 
@@ -229,7 +239,9 @@ and retain the new reader; do not synthesize historical proof or refresh its age
 
 — Codx
 
-## CALIMP P3 producer switch and rollback (2026-10-19)
+## CALIMP P3 producer switch and rollback (2026-10-19, 보관 이력)
+
+이 절은 이전 달력 전환 기록이며 현행 구현·봉 사용 허가의 근거가 아니다. BT-DEGATE의 달력은 표시·진단 전용이고 복귀는 「BT-DEGATE 데이터 스냅샷·복귀」가 우선한다.
 
 This is a deployment procedure for a separately authorized integration owner;
 CALIMP-P3-CANDLE itself performs no production writes or restarts.
@@ -288,7 +300,7 @@ Deployment verification: compare `state.current.bundle` and each imported
 expectations, collection boundary_wait and U10 `target_period_closed` for W/M/Y.
 Held/stale and >7-day expiry must revoke the affected scope. US early-close
 daytime is unknown; premarket and the approved 13:00–17:00 after remain usable.
-Unknown dates/phases remain unavailable to the corresponding candle authorities;
+Unknown dates/phases remain unavailable as official schedule facts, without blocking received candles;
 no WTS order route is restored. Run the final full gate and obtain
 Sonnet review (Paseo Sonnet reviewer agent)/Claude audit before any integration or deployment.
 
@@ -309,7 +321,9 @@ may lose publication capability again. Restore the previous image together with
 a coherent data backup supported by that image; do not delete archives or reissue
 C1 bindings as part of this procedure.
 
-### P3 operating-state release gate (2026-11-04)
+### P3 operating-state release gate (2026-11-04, 보관 이력)
+
+이 절은 이전 달력 전환 기록이며 현행 구현·봉 사용 허가의 근거가 아니다. BT-DEGATE의 달력은 표시·진단 전용이고 복귀는 「BT-DEGATE 데이터 스냅샷·복귀」가 우선한다.
 
 After P3 is in production, releases are **not** subject to C1 re-binding
 (`nxt-calendar-cutover.py --write`); that procedure applies only before P3 or

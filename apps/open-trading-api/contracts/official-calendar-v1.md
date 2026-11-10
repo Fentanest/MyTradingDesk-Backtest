@@ -4,7 +4,7 @@ In this backtesting repository, calendar evidence is for schedule display and di
 
 Scope: KRX/NXT **published schedules**, not observed trading, candle completeness,
 settlement, symbol eligibility or permission to submit orders. US and physical
-candle labels/CSV are unchanged. C2 owns Go/Rust admission and official cutover;
+candle labels/CSV are unchanged. C2 records Go/Rust schedule authority and official cutover;
 this producer does not change global `is_confirmed`, legacy projection or C.
 
 ## Files and canonical bytes

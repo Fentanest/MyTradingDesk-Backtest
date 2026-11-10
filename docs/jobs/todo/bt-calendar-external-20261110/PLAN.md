@@ -96,7 +96,7 @@ WTS 참고 경로(루트 `/home/better0101/projects/mytradingdesk/mytradingdesk/
 
 ### 3.2 수신·검증·원장·직접 소비자
 
-`외부 public/v1 → core producer::refresh/install → import/bundles/<manifest-sha256> + state.json → build → market-ledger.json → Go/Rust 독립 replay → 날짜/세션/period/저장 gate → 기존 화면` 순서를 유지한다.
+`외부 public/v1 → core producer::refresh/install → import/bundles/<manifest-sha256> + state.json → build → market-ledger.json → Go/Rust 독립 replay → 날짜/세션 일정 진단 → 기존 화면` 순서를 유지한다.
 
 - BASE URL은 `https://raw.githubusercontent.com/Fentanest/WorklazyTools/market-calendar-data/public/v1/`를 유지한다. 로컬 생산자 디렉터리, broker, WTS runtime을 읽는 fallback은 추가하지 않는다.
 - schema·generation 일치·정확한 파일 inventory·manifest/연도 파일 sha256·scope 포함/valid·원본 행 hash·내부 projection 재계산을 유지한다. 미국 양 거래소 불일치·미공표 예외·NXT after 정규화·KR 특별일·slot/시간대 규칙을 바꾸지 않는다.
@@ -122,7 +122,7 @@ WTS 참고 경로(루트 `/home/better0101/projects/mytradingdesk/mytradingdesk/
 
 ### 3.5 미공급 날짜와 봉 계약
 
-이번 실제 지원 범위는 공개 파일에 있는 2026/2027 좌표다. 2025 이전 신규 달력 행은 만들지 않고 absence/미확인을 API에 남긴다. 주말·평일 계산, 공급자 거래 유무, KRX→NXT 복제 등으로 공백을 메우지 않는다. W/M/Y는 필요한 거래일 구성·마지막 거래일 종료 시각이 확보되어야 확정한다.
+이번 실제 지원 범위는 공개 파일에 있는 2026/2027 좌표다. 2025 이전 신규 달력 행은 만들지 않고 absence/미확인을 API에 남긴다. 주말·평일 계산, 공급자 거래 유무, KRX→NXT 복제 등으로 공백을 메우지 않는다. W/M/Y 공급자 행은 달력 마감·거래일 구성 증명과 무관하게 저장·사용하며, 계산상 closed 가시성은 BT-DEGATE C1 시각표를 따른다.
 
 `docs/project-contracts.md`의 **2026-09-14 이전 확정 KRX 봉을 달력 보존 범위와 무관하게 사용하는 기존 허용**은 유지한다. 따라서 “2025 데이터는 전부 무조건 차단”도 잘못된 확장이다. 새 설치에서 달력 부재는 저장·기간봉 사용 거부 사유가 아니며, 기존 적격 확정 봉·동결 이력으로 이미 허용되는 실행을 이 작업이 새로 막지 않는다. LS/KIS 원천·정산 시각·오염 봉·재적재·정식 봉 입력 보호는 변경하지 않는다.
 

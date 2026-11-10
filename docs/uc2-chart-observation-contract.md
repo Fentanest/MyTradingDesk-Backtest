@@ -4,6 +4,8 @@
 
 ## 응답
 
+`completion`·달력 증거·API 권한 구간은 관측 진단이다. 아래의 이전 complete/가림 조건은 정상 봉 사용 허가의 현행 근거가 아니며, 표시 소비자 개정은 W4 예정이다. 정상 0행과 공급자·파싱 실패를 구분하고 실패를 완주로 표시하지 않는다.
+
 - D opt-in: `forming=uc2_v1`, 실제 `listing_exchange=NAS|NYS|AMS`. `session_forming.contract=uc2_session_forming_v1`; Go가 같은 `gateway_contract`와 서버 `served_at`을 확인·추가한다. 이전 N15 후보 토큰은 비활성이다. identity·활성 세션·거래일·nullable forming_bar·상태/사유·가격 기준·창·개수·API 세대·데이터 기준시각·관측 시각·만료를 한 객체로 교체한다.
 - 프리/주간 `completion`은 네 조건과 `reached_start/end`, `first_trade_ts`, `window_start/end`, `api_authority_before`, `request_generation`, `completed_at`을 담는다. `pagination_complete`는 공급자 종료 신호가 필요하다. 종료된 명시 범위 조회의 요청 하한은 거래 행이 없어도 관측 범위의 하한이며 완전성 보증이 아니다. 파싱 탈락·비정상 OHLCV·상충 중복은 관측 집계를 거부한다.
 - `data_as_of`/`provider_as_of=null`, 사유 `provider_asof_unknown`. `observed_at`/`completed_at`은 조회 완료·취득 시각이며 거래 시각이 아니다. `verified_no_trade_count=0`.
@@ -22,6 +24,6 @@ API/소켓 분할은 **첫 페이지 요청 시각의 분 내림**이다. 페이
 
 - UC-3: 최초 API 응답을 추가 호출 없이 대조에 재사용한다. 교정 intent/journal은 이 작업에 없다. 재수집은 기존 background ingestion 예산을 사용한다. 저장본 전용 행은 `store_only_unresolved`로 유지한다.
 - UC-4: 기존 60초 폴을 교체할 때 `validation=periodic`을 사용한다. 꼬리 검증 범위가 이전 prefix와 이어질 때만 경계를 전진해야 한다. 이 작업은 주기 점검·journal을 구현하지 않는다.
-- UC-5: complete인 세션의 첫 실제 체결 뒤 빈 분만 표시 추정한다. 공식 배열과 표시 배열을 분리하고 추정을 증명/저장/지표 입력으로 승격하지 않는다. N분 혼합 버킷은 실거래 OHLCV 그대로 + 추정 분 포함 표식, 전체 추정 버킷만 수평 0량이다. 해당 표시 예외 구현·제품 계약 반영은 UC-5 소유다.
+- UC-5 **예정(W4)**: 국장·미장 분봉·일봉에서 세션/요청 범위의 무거래 자리를 `-`로 표시한다. 첫 체결 전과 세션 전체 무거래도 포함하며 달력 확정·API 완주를 요구하지 않는다. 빈 자리는 표시 전용이고 추정 OHLCV·저장·공식 지표·전략·백테스트 입력을 만들지 않는다. N분봉은 실제 행만 집계하며 전체 빈 버킷에는 값이 없다. 이 문서 개정은 화면 구현·검증 완료를 뜻하지 않는다.
 
 실제 LS 호출/운영 표본 측정은 수행하지 않는다. g3203 비압축 500행 상한의 실측과 g3204 확장세션 포함 여부는 기존 미확인으로 남는다.
