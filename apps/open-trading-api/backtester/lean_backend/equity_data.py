@@ -55,6 +55,10 @@ def project_minutes(bars, minutes, market, expected, *, native=False):
     def epoch(bar):
         return int(bar.time.replace(tzinfo=zone).timestamp())
 
+    if minutes == 1:
+        # Raw received minutes need no calendar permission or missing-grid proof.
+        expected = {epoch(bar) for bar in bars}
+
     def bucket(stamp):
         if profile['end_label']:
             return (stamp - 1) // width * width + width

@@ -140,8 +140,8 @@ def test_generated_helper_matches_the_shared_python_rust_fixture() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lean_projection_requires_exact_in_range_timestamp_intersections(
-    tmp_path: Path,
+async def test_lean_projection_keeps_exact_intersections_and_missing_values_local(
+    tmp_path: Path, caplog,
 ) -> None:
     service = build_test_service(
         tmp_path,
@@ -179,16 +179,16 @@ async def test_lean_projection_requires_exact_in_range_timestamp_intersections(
         "20260103,12,12,12,12,0\n",
         encoding="utf-8",
     )
-    with pytest.raises(LeanBacktestError, match="같은 시각 유효 종가가 3개로 부족합니다. 4개 이상 필요합니다"):
-        await service._prepare_runtime_benchmark_data(
-            workspace,
-            schema,
-            config,
-            ["005930"],
-            date(2026, 1, 1),
-            date(2026, 1, 4),
-        )
+    await service._prepare_runtime_benchmark_data(
+        workspace,
+        schema,
+        config,
+        ["005930"],
+        date(2026, 1, 1),
+        date(2026, 1, 4),
+    )
 
+    assert "값 없음으로 실행" in caplog.text
     primary.write_text(
         primary.read_text(encoding="utf-8") + "20260104,13,13,13,13,0\n",
         encoding="utf-8",
@@ -204,3 +204,31 @@ async def test_lean_projection_requires_exact_in_range_timestamp_intersections(
     assert snapshot[("005930", "beta_1")] == "kospi"
     projected = workspace.data_dir / "index" / "krx" / "1d" / "kospi.csv"
     assert "20260105" not in projected.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available_count", [None, 1])
+async def test_w3c_missing_or_short_benchmark_keeps_only_indicators_unready(tmp_path, available_count):
+    from types import SimpleNamespace
+    from lean_backend.historical_store import CandleStoreError
+    class Store:
+        async def fetch_index(self, **_):
+            if available_count is None:
+                raise CandleStoreError("fixture benchmark absent")
+            return [SimpleNamespace(time=datetime(2026,1,1), open=100., high=101., low=99., close=100., volume=7.)]
+    service=build_test_service(tmp_path,gateway=object(),candle_store=Store())
+    workspace=service._prepare_workspace("missing-benchmark")
+    primary=workspace.data_dir/'equity/krx/daily/005930.csv'
+    primary.parent.mkdir(parents=True, exist_ok=True)
+    original="20260101,100,101,99,100,7\n"
+    primary.write_text(original)
+    warnings=[]
+    bindings=await service._prepare_runtime_benchmark_data(workspace,
+        StrategyFileLoader.load_schema_with_params(_yaml(),{}),
+        CodeGenConfig(market="krx",interval="1d",symbol_markets={"005930":"KOSPI"}),
+        ["005930"],date(2026,1,1),date(2026,1,1),warnings=warnings)
+    assert bindings == {("005930","beta_1"):"kospi",("005930","alpha_1"):"kospi"}
+    lines=(workspace.data_dir/'index/krx/1d/kospi.csv').read_text().strip().splitlines()
+    assert len(lines)==(available_count or 0)
+    assert primary.read_text()==original
+    assert warnings and all("값 없음으로 실행" in w for w in warnings)
