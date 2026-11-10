@@ -937,10 +937,18 @@ export default function BacktestPage() {
 
       const snapshotKey = checkKey, snapshotSettings = settingsKey;
       if (!activeYaml) throw new Error("전략 내용을 불러오는 중입니다. 잠시 후 다시 실행해 주세요.");
-      const checked = await checkBacktest(JSON.parse(snapshotKey));
-      if (checked.context_hash !== await sourceHash(snapshotKey) || checked.source_hash !== await sourceHash(activeYaml) || latestCheckKey.current !== snapshotSettings) throw new Error("실행 설정이 바뀌었습니다. 다시 확인해 주세요.");
-      setSupport(checked);
-      if (!checked.document?.valid || checked.execution?.status !== "supported") throw new Error(checked.execution?.status === "unsupported" ? "이 조건은 과거 데이터로 시험할 수 없습니다. 전략 조건을 확인해 주세요." : "실행 가능 여부를 확인하지 못했습니다. 설정과 연결을 확인해 주세요.");
+      // Advisory check: the run response owns execution capability/errors.
+      const checked = await checkBacktest(JSON.parse(snapshotKey)).catch(() => null);
+      if (latestCheckKey.current !== snapshotSettings || checked && (
+        checked.context_hash && checked.context_hash !== await sourceHash(snapshotKey) ||
+        checked.source_hash && checked.source_hash !== await sourceHash(activeYaml)
+      )) throw new Error("실행 설정이 바뀌었습니다. 다시 확인해 주세요.");
+      if (checked) {
+        setSupport(checked);
+        if (checked.document?.valid === false && checked.document.first_error?.message) {
+          throw new Error(checked.document.first_error.message);
+        }
+      }
 
       // The previous completed job is no longer the latest run: forget it before
       // submitting, so a reload while this request is pending cannot reopen it.
