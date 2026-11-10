@@ -1956,6 +1956,9 @@ mod tests {
         let path = crate::candle_ingestion::store_path(root, &key, "SPI@SPX").unwrap();
         assert_eq!(crate::candle_csv::read(&path).unwrap().iter().map(|r| r.candle).collect::<Vec<_>>(),
             [Candle::new(ts, 10000., 10200., 9900., 10150., 7.)]);
+        // The received row is canonical while the request stays partial (cursor kept),
+        // written through the product commit path with no leftover staging file.
+        assert!(!std::path::Path::new(root).join("candle-ingestion/staging").join(format!("{id}.csv")).exists());
         let wire = seen.lock().unwrap().clone();
         assert_eq!(wire.len(), 1, "t3518 W must reach the coordinator: {wire:?}");
         assert_eq!(wire[0]["tr"], "t3518");

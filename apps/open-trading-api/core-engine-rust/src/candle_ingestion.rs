@@ -1835,7 +1835,9 @@ fn request_supply_veto(
 /// Shared non-equity writer. The file lock covers read/merge/validate/atomic
 /// rename, so a monthly roll can only expose the old complete series or both
 /// complete series; an alias is never overwritten by the new contract.
-#[cfg(test)]
+/// Writes through the single-writer permit, provenance attribution and the
+/// atomic WAL merge (the same commit step as `stage_page_and_commit`), but
+/// without cursor staging: received rows become canonical immediately.
 pub async fn merge_write(
     data_root: &str,
     key: &IngestionKey,
