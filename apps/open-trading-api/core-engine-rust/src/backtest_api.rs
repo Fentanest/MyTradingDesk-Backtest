@@ -1316,7 +1316,7 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn krus_external_index_loader_keeps_market_coverage_errors() {
+    async fn krus_external_index_loader_keeps_received_rows_and_actual_errors() {
         for (target, timeframe) in [("kospi", "1d"), ("spx", "1d"), ("kospi", "1w"), ("spx", "1w")] {
             let root = std::env::temp_dir().join(format!("krus-index-api-{}", crate::candle_wal::tx_id()));
             std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
@@ -1336,12 +1336,13 @@ mod tests {
             assert_eq!(rows, timestamps.iter().map(|ts| crate::candle::Candle::new(*ts,10.,12.,9.,11.,2.)).collect::<Vec<_>>());
             let old = ts - 60*86400;
             std::fs::write(&path, format!("{old},10,12,9,11,2\n")).unwrap();
-            let error = super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap_err();
-            let suffix = if spec.market == "us" { "coverage" } else { "coverage through 20260708" };
-            let reason = if target == "kospi" && timeframe == "1d" {
-                "candle-store miss index_kr:krx:001:D"
-            } else { suffix };
-            assert_eq!(error, format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: {reason}"));
+            let loaded = super::load_backtest_index_series(&state, spec, target, timeframe, &req).await;
+            if target == "kospi" && timeframe == "1d" {
+                // This range reader has no row inside its actual requested range.
+                assert_eq!(loaded.unwrap_err(), format!("SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: candle-store miss index_kr:krx:001:D"));
+            } else {
+                assert_eq!(loaded.unwrap(), vec![crate::candle::Candle::new(old,10.,12.,9.,11.,2.)]);
+            }
             std::fs::remove_file(&path).unwrap();
             assert!(super::load_backtest_index_series(&state, spec, target, timeframe, &req).await.unwrap_err()
                 .starts_with("SERIES_INPUT_UNAVAILABLE:"));
