@@ -228,6 +228,20 @@ impl ProvenHistoricalLoader {
         })
     }
 
+    /// Native candle timestamps define their own buckets. Read only their
+    /// labels through the same historical snapshot, including the current label;
+    /// final OHLCV is never used to construct a forming value.
+    pub(super) fn native_minute_labels(&self, root: &str, symbol: &str, timeframe: &str) -> Result<Vec<i64>, String> {
+        let market = if self.request.is_us() { "us".into() } else { self.request.venue_label() };
+        let inputs = equity_store_inputs(&market)?;
+        if !(inputs.direct_present)(root,&market,symbol,timeframe) { return Ok(vec![]); }
+        let spec = HistoricalSeriesSpec {asset:if self.request.is_us() {crate::historical_reader::AssetClass::EquityUs} else {crate::historical_reader::AssetClass::EquityKr},
+            market:&market,symbol,timeframe,from_ts:None,to_ts:None};
+        let key = crate::historical_reader::HistoricalKey {asset:spec.asset,market:market.clone(),symbol:symbol.to_ascii_uppercase(),timeframe:timeframe.into()};
+        let (rows,_) = self.load(root,key.clone(),format!("backtest:native-labels:{timeframe}"),|| (inputs.read_period)(self,root,&key,&spec))?;
+        Ok(filter_request_session(rows,&self.request,CandleInterval::Minute(1)).iter().map(|row|row.ts).collect())
+    }
+
     fn load_historical_series(
         &self, data_root: &str, spec: HistoricalSeriesSpec<'_>,
     ) -> Result<Vec<Candle>, String> {
@@ -263,9 +277,13 @@ impl ProvenHistoricalLoader {
                 let mut base: Vec<_> = crate::candle_csv::read(&path).map_err(|e| e.to_string())?
                     .into_iter().map(|row| row.candle).collect();
                 base.retain(|c| spec.from_ts.is_none_or(|ts| c.ts >= ts) && spec.to_ts.is_none_or(|ts| c.ts <= ts));
+                let base = filter_request_session(base,&self.request,CandleInterval::Minute(1));
                 crate::minute_backing::aggregate_minutes(&base, minutes, inputs.label)
             } else {
-                (inputs.read_period)(self, data_root, &key, &spec)?
+                let rows = (inputs.read_period)(self, data_root, &key, &spec)?;
+                if crate::candle_store::minute_ncnt(spec.timeframe).is_some() {
+                    filter_request_session(rows,&self.request,CandleInterval::Minute(1))
+                } else { rows }
             };
             Ok(candles)
         })?;
@@ -287,6 +305,9 @@ fn period_visibility(
     window: (i64, i64),
 ) -> Result<Vec<Candle>, String> {
     let period = crate::historical_reader::normalize_timeframe(timeframe);
+    if let Some(minutes) = crate::candle_store::minute_ncnt(timeframe) {
+        return Ok(candles.into_iter().filter(|c| c.ts + if venue == "us" {i64::from(minutes)*60} else {0} <= as_of.timestamp()).collect());
+    }
     if !matches!(period.as_str(), "D" | "W" | "M" | "Y") { return Ok(candles); }
     let mut visible = Vec::with_capacity(candles.len());
     for mut candle in candles {
@@ -372,13 +393,8 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
     for symbol in &req.symbols {
         let raw = proven.equity(data_root, symbol, &store_tf, Some(win_start), Some(win_end))
             .map_err(anyhow::Error::msg)?;
-        let stored: Vec<Candle> = filter_request_session(
-            raw.into_iter()
-                .filter(|c| c.ts >= win_start && c.ts <= win_end)
-                .collect(),
-            req,
-            candle_interval,
-        );
+        // The provider rows were session-filtered before minute aggregation.
+        let stored: Vec<Candle> = raw.into_iter().filter(|c| c.ts >= win_start && c.ts <= win_end).collect();
         summary.request_signal_count += stored.iter().filter(|c| c.ts >= proven.request_start && c.ts <= proven.request_end).count();
         if !stored.is_empty() {
             summary.cache_hits += 1;
@@ -421,6 +437,8 @@ pub async fn load_candle_map(data_root: &str, req: &RunRequest) -> Result<Candle
             );
         };
         let candles = filter_request_session(candles.into_iter().filter(|c| c.ts >= win_start && c.ts <= win_end).collect(), req, candle_interval);
+        let market = if req.is_us() {"us".to_string()} else {req.venue_label()};
+        let candles = proven.period_visibility(&market,&store_tf,candles).map_err(anyhow::Error::msg)?;
         summary.request_signal_count += candles.iter().filter(|c| c.ts >= proven.request_start && c.ts <= proven.request_end).count();
         if candles.is_empty() {
             anyhow::bail!(
@@ -817,6 +835,25 @@ mod tests {
             let reloaded = load_candle_map(data_root, &req).await.unwrap();
             assert_eq!(reloaded.candles_by_symbol[symbol][0].close, 17.);
             assert_eq!(reloaded.candles_by_symbol[symbol][0].volume, 5.);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn w4c_closed_minutes_exclude_only_the_bucket_after_as_of() {
+        for (market,venue,symbol,start) in [("kr","krx","005930","2026-11-11T00:01:00Z"),("us","us","AAPL","2026-11-11T14:30:00Z")] {
+            let root = std::env::temp_dir().join(format!("w4c-asof-{}",crate::candle_wal::tx_id()));
+            let ts=chrono::DateTime::parse_from_rfc3339(start).unwrap().timestamp();
+            let req=RunRequest {market:market.into(),venue:Some(venue.into()),symbols:vec![symbol.into()],interval:"3m".into(),start_date:"2026-11-11".into(),end_date:"2026-11-11".into(),..Default::default()};
+            let path=root.join(format!("candle-store/{venue}/1m/{symbol}.csv"));std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let rows=[Candle::new(ts,10.,12.,9.,11.,2.),Candle::new(ts+120,11.,15.,10.,14.,3.),Candle::new(ts+180,20.,21.,19.,20.,4.)];
+            std::fs::write(&path,rows.iter().map(|c|crate::candle_csv::Row::legacy(*c).encode()).collect::<String>()).unwrap();
+            let mut loader=ProvenHistoricalLoader::capture(root.to_str().unwrap(),&req).unwrap();
+            let bucket=if market=="us" {ts} else {ts+120};
+            loader.as_of=chrono::DateTime::from_timestamp(bucket+if market=="us" {240} else {60},0).unwrap();
+            assert_eq!(loader.equity(root.to_str().unwrap(),symbol,"3m",None,None).unwrap(),vec![Candle::new(bucket,10.,15.,9.,14.,5.)]);
+            // Finer closed rows remain available for a current forming reference.
+            assert_eq!(loader.equity(root.to_str().unwrap(),symbol,"1m",None,None).unwrap().len(),rows.len());
             std::fs::remove_dir_all(root).unwrap();
         }
     }

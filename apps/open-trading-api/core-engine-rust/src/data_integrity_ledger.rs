@@ -24,7 +24,7 @@
 //! is advanced by WAL projection; rescanning all series on every restart was
 //! rejected for the P0 O(WAL) recovery contract. `expected` is derived from a confirmed-open calendar date
 //! and bounded listing/eligibility evidence; closed dates are not multiplied by
-//! every symbol. A verified zero-volume US daily row may prove a missing minute
+//! every symbol. A verified zero-volume equity daily row on either market may prove a missing minute
 //! series as `no_trade`, while an unexplained open-date absence remains `retry`.
 //! Store rows alone do not prove an intraday provider walk ended, so legacy
 //! minute rows remain `partial` unless a retained provider proof covers them.
@@ -4088,6 +4088,41 @@ mod tests {
         assert!(summary.scan_complete);
         assert!(ledger.scan_complete);
         let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn w4c_today_zero_daily_then_received_minute_changes_no_trade_to_complete() {
+        for (market,venue,symbol) in [("kr","krx","005930"),("us","regular","AAPL")] {
+            let root=temp_root(&format!("w4c-today-{market}"));
+            let _owner=crate::series_ledger_store::test_owner(&root);write_catalogs(&root);
+            let axis=if market=="us" {"us"} else {"krx"};
+            let day="20260903";
+            let calendar=MarketCalendarLedger {schema_version:1,writer_revision:String::new(),generated_at:String::new(),entries:vec![MarketCalendarEntry {
+                basis:String::new(),market:market.into(),venue:venue.into(),date:day.into(),state:CalendarState::ConfirmedOpen,source:"fixture".into(),
+                proof:calendar_proof("fixture",vec![],vec![day.into()]),boundary_overrides:None,holiday_observation:None }]};
+            write_json_durable(&market_ledger_path(&root),&calendar).unwrap();
+            let coordinate=format!("candle-store/{axis}/D/{symbol}.csv");let daily_path=root.join(&coordinate);
+            let daily=vec![crate::candle::Candle::new(day_ts(day),10.,10.,10.,10.,0.)];
+            let attributed=crate::candle_provenance::attribute_with(root.to_str().unwrap(),&coordinate,&daily,"D",vec![crate::candle_ingestion::ProviderProof {
+                provider:"ls".into(),endpoint_tr:if market=="us" {"g3204"} else {"t8451"}.into(),raw_response:"{}".into(),response_hash:sha256_hex(b"{}"),
+                end_proof:Some(crate::candle_ingestion::EndProof::TrContN),..Default::default() }]).unwrap();
+            crate::candle_wal::merge(&crate::series_ledger_store::legacy_write(root.to_str().unwrap()).unwrap(),root.to_str().unwrap(),&daily_path,attributed,"D",crate::candle_wal::MergeMode::Upsert).unwrap();
+            let minute_path=root.join(format!("candle-store/{axis}/1m/{symbol}.csv"));write(&minute_path,"");
+            let zone=if market=="us" {New_York} else {chrono_tz::Asia::Seoul};
+            let now=zone.with_ymd_and_hms(2026,9,3,10,0,0).unwrap().with_timezone(&Utc);
+            let state=|at| {
+                reconcile_recent_series(root.to_str().unwrap(),&calendar,&[],at,ReconcileLimits {max_series:10,max_bytes:10_000_000,max_entries:100,max_wall_seconds:60}).unwrap();
+                let ledger:SeriesDateLedger=serde_json::from_slice(&fs::read(series_ledger_path(&root)).unwrap()).unwrap();
+                ledger.series.iter().find(|series|series.timeframe=="1m").unwrap().dates.iter().find(|entry|entry.trading_date==day).unwrap().clone()
+            };
+            let empty=state(now);assert_eq!(empty.state,SeriesDateState::NoTrade);assert_eq!(empty.observed_rows,0);
+            let received=crate::candle::Candle::new(now.timestamp()-60,10.,15.,9.,14.,3.);
+            crate::candle_wal::merge(&crate::series_ledger_store::legacy_write(root.to_str().unwrap()).unwrap(),root.to_str().unwrap(),&minute_path,vec![crate::candle_csv::Row::legacy(received)],"1m",crate::candle_wal::MergeMode::Upsert).unwrap();
+            let actual=state(now+chrono::Duration::minutes(1));assert_eq!(actual.state,SeriesDateState::Complete);assert_eq!(actual.observed_rows,1);
+            assert_eq!(crate::candle_csv::read(&minute_path).unwrap().iter().map(|row|row.candle).collect::<Vec<_>>(),vec![received]);
+            assert_eq!(crate::candle_csv::read(&daily_path).unwrap()[0].candle.volume,0.);
+            let _=fs::remove_dir_all(root);
         }
     }
 

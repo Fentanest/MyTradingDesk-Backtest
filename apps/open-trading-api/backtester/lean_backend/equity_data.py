@@ -48,10 +48,11 @@ def minute_labels(day, calendar, market):
     return labels
 
 
-def project_minutes(bars, minutes, market, *, native=False):
+def project_minutes(bars, minutes, market, *, native=False, as_of=None):
     """Aggregate received rows in the existing market grid; never fill gaps."""
     profile = INPUTS[market]
     zone = ZoneInfo(profile['zone'])
+    as_of = datetime.now(UTC) if as_of is None else as_of
     width = minutes * 60
 
     def epoch(bar):
@@ -92,6 +93,8 @@ def project_minutes(bars, minutes, market, *, native=False):
     for key, rows in sorted(grouped.items()):
         # LS start labels become the bucket end, independently of missing rows.
         visible = key if profile['end_label'] else key + width
+        if visible > as_of.timestamp():
+            continue  # C1: skip the open bucket, preserving every closed bucket.
         result.append(Bar(time=datetime.fromtimestamp(visible, zone).replace(tzinfo=None),
                           open=rows[0].open, high=max(r.high for r in rows),
                           low=min(r.low for r in rows), close=rows[-1].close,

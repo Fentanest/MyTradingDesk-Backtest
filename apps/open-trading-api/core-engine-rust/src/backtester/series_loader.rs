@@ -230,6 +230,7 @@ fn forming_series(
     base_tf: &str,
     is_us: bool,
     kr_intraday: bool,
+    native_labels: &[i64],
 ) -> Vec<Candle> {
     let coarser = matches!((timeframe_secs(series_tf), timeframe_secs(base_tf)), (Some(s), Some(b)) if s > b);
     if !coarser { return Vec::new(); }
@@ -237,7 +238,12 @@ fn forming_series(
         if let Some(width) = intraday_width_secs(series_tf) {
             let label = if kr_intraday { crate::minute_backing::MinuteLabel::End }
                         else { crate::minute_backing::MinuteLabel::Start };
-            Some((label.bucket(ts, (width / 60) as u32), 0, 0))
+            let native = if label == crate::minute_backing::MinuteLabel::Start {
+                native_labels.iter().rev().find(|&&at| at <= ts && ts < at + width)
+            } else {
+                native_labels.iter().find(|&&at| at - width < ts && ts <= at)
+            };
+            Some((native.copied().unwrap_or_else(|| label.bucket(ts, (width / 60) as u32)), 0, 0))
         } else {
             period_bucket(ts, series_tf, is_us, kr_intraday).map(|(y, m, d)| (i64::from(y), m, d))
         }
@@ -369,14 +375,9 @@ pub fn build_graph_series(
         };
         let (start_ts, end_ts) = request_time_bounds(req, is_us, base_is_intraday);
         let base_start_ts = start_ts.saturating_sub(warmup_span);
-        let mut base = super::data_loader::filter_request_session(
-            in_range(
-                proven.equity(data_root, symbol, &base_tf, Some(base_start_ts), Some(end_ts))?,
-                base_start_ts,
-                end_ts,
-            ),
-            req,
-            req.candle_interval().map_err(|error| error.to_string())?,
+        let mut base = in_range(
+            proven.equity(data_root, symbol, &base_tf, Some(base_start_ts), Some(end_ts))?,
+            base_start_ts,end_ts,
         );
 
         // Date-labelled bases evaluate at the same close clock as operands.
@@ -398,15 +399,7 @@ pub fn build_graph_series(
             let other_equity = super::is_equity_series_target(&series_ref.target, req.market_label());
             let raw = if series_ref.target == "self" || other_equity {
                 let symbol = if other_equity { &series_ref.target } else { symbol };
-                up_to(
-                    super::data_loader::filter_request_session(
-                        proven.equity(data_root, symbol, &series_ref.timeframe, None, None)?,
-                        req,
-                        super::CandleInterval::parse(&series_ref.timeframe)
-                            .map_err(|error| error.to_string())?,
-                    ),
-                    end_ts,
-                )
+                up_to(proven.equity(data_root, symbol, &series_ref.timeframe, None, None)?,end_ts)
             } else {
                 up_to(index_operand(&proven, series_ref, index_series)?, end_ts)
             };
@@ -443,7 +436,10 @@ pub fn build_graph_series(
             } else {
                 load_rows(&RuntimeSeriesRef::new(&series_ref.target, &base_tf), intraday_width_secs(&series_ref.timeframe).is_some()).unwrap_or_default()
             };
-            let forming = forming_series(&base, &sub, &series_ref.timeframe, &base_tf, is_us, !is_us && base_is_intraday);
+            let native_labels = if intraday_width_secs(&series_ref.timeframe).is_some_and(|width| timeframe_secs(&base_tf).is_some_and(|base| width > base)) && (series_ref.target == "self" || super::is_equity_series_target(&series_ref.target,req.market_label())) {
+                proven.native_minute_labels(data_root,if series_ref.target == "self" {symbol} else {&series_ref.target},&series_ref.timeframe).unwrap_or_default()
+            } else { vec![] };
+            let forming = forming_series(&base, &sub, &series_ref.timeframe, &base_tf, is_us, !is_us && base_is_intraday, &native_labels);
             context.forming.insert(series_ref, forming);
         }
 
@@ -663,7 +659,7 @@ mod tests {
             c(D10 + 900, 102., 110., 101., 108., 2.),
             c(D10 + 86_400, 200., 201., 199., 200., 4.),
         ];
-        let out = forming_series(&base, &base, "1d", "15m", false, true);
+        let out = forming_series(&base, &base, "1d", "15m", false, true, &[]);
         assert_eq!(out, vec![
             c(D10, 100., 105., 99., 102., 3.),
             c(D10 + 900, 100., 110., 99., 108., 5.), // later rows never leak into earlier bars
@@ -678,14 +674,14 @@ mod tests {
             c(D10 + 900, 10., 12., 9., 11., 5.),
             c(D10 + 1800, 50., 50., 50., 50., 0.), // zero-volume row does not move O/H/L/C
         ];
-        let out = forming_series(&base, &base, "1d", "15m", false, true);
+        let out = forming_series(&base, &base, "1d", "15m", false, true, &[]);
         assert_eq!(out, vec![
             c(D10, 77., 77., 77., 77., 0.),
             c(D10 + 900, 10., 12., 9., 11., 5.),
             c(D10 + 1800, 10., 12., 9., 11., 5.),
         ]);
-        assert!(forming_series(&base, &base, "15m", "15m", false, true).is_empty());
-        assert!(forming_series(&base, &base, "1m", "15m", false, true).is_empty());
+        assert!(forming_series(&base, &base, "15m", "15m", false, true, &[]).is_empty());
+        assert!(forming_series(&base, &base, "1m", "15m", false, true, &[]).is_empty());
     }
 
     #[test]
@@ -701,9 +697,9 @@ mod tests {
             let expected = vec![c(start,78.,78.,78.,78.,0.), rows[1],
                 c(start+180,10.,15.,9.,14.,5.), c(start+240,10.,15.,9.,14.,5.),
                 c(rows[4].ts,10.,16.,9.,15.,6.), rows[5]];
-            assert_eq!(forming_series(&base,&rows,"60m","1m",us,!us),expected);
-            assert_eq!(forming_series(&base[2..3],&rows,"60m","1m",us,!us),expected[2..3]);
-            assert!(forming_series(&base,&[],"60m","1m",us,!us).is_empty());
+            assert_eq!(forming_series(&base,&rows,"60m","1m",us,!us,&[]),expected);
+            assert_eq!(forming_series(&base[2..3],&rows,"60m","1m",us,!us,&[]),expected[2..3]);
+            assert!(forming_series(&base,&[],"60m","1m",us,!us,&[]).is_empty());
         }
     }
 
@@ -718,14 +714,14 @@ mod tests {
         ];
         let weekday = chrono::DateTime::from_timestamp(mon, 0).unwrap().date_naive();
         assert_eq!(chrono::Datelike::weekday(&weekday), chrono::Weekday::Mon);
-        let out = forming_series(&base, &base, "1w", "1d", false, false);
+        let out = forming_series(&base, &base, "1w", "1d", false, false, &[]);
         assert_eq!(out, vec![
             c(mon, 10., 15., 9., 12., 100.),
             c(mon + 86_400, 10., 20., 9., 18., 150.),
             c(mon + 7 * 86_400, 30., 31., 29., 30., 10.),
         ]);
         // Year/month use the same rule: a monthly bar on a daily base.
-        let month = forming_series(&base, &base, "1mo", "1d", false, false);
+        let month = forming_series(&base, &base, "1mo", "1d", false, false, &[]);
         assert_eq!(month[2], c(mon + 7 * 86_400, 10., 31., 9., 30., 160.));
     }
     use super::*;

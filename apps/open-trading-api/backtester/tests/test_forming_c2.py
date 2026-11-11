@@ -257,3 +257,48 @@ async def test_w4_intraday_forming_preparation_without_upper(market,monkeypatch,
     stub,symbol = runtime(gen,monkeypatch,work.data_dir)
     assert not evaluate(gen,stub,symbol,datetime(2026,9,10,9,31))
     assert evaluate(gen,stub,symbol,datetime(2026,9,10,9,33))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('day', [date(2024,3,6),date(2024,7,1)])
+@pytest.mark.parametrize('minutes,native', [(60,True),(120,True),(60,False)])
+async def test_w4c_native_and_aggregated_closed_grid_matches_forming(tmp_path,day,minutes,native):
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    from test_lean_krus_projection import store_rows,service_for
+    zone=ZoneInfo('America/New_York')
+    start=datetime.combine(day,datetime.min.time(),zone).replace(hour=9,minute=30)
+    checkpoint=start+timedelta(minutes=30 if minutes==60 else 90)
+    root=tmp_path/'data';service=service_for(root)
+    stamps=[int(at.timestamp()) for at in [start,checkpoint]]
+    path,_=store_rows(root,'us','1m','AAPL',stamps)
+    path.write_text(f'{stamps[0]-900},777,777,777,777,70\n{stamps[0]},10,12,9,11,2\n{stamps[1]},11,15,10,14,3\n')
+    if native: store_rows(root,'us',f'{minutes}m','AAPL',[stamps[0],stamps[0]+minutes*60])
+    closed=await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
+    expected_start=start if native else start.replace(minute=0)
+    assert closed[0].time==(expected_start+timedelta(minutes=minutes)).replace(tzinfo=None)
+    primary=await service._load_equity_intraday('AAPL',day,day,'1m','us')
+    work=service._prepare_workspace('w4c-grid')
+    target=work.data_dir/'equity/usa/minute/aapl.csv';target.parent.mkdir(parents=True,exist_ok=True)
+    target.write_text(''.join(b.time.strftime('%Y%m%d %H:%M:%S')+','+','.join(str(getattr(b,f)) for f in ('open','high','low','close','volume'))+'\n' for b in primary))
+    await prepare_forming(service.candle_store,work,['AAPL'],{('self',f'{minutes}m'):{'forming'}},'1m',day,day,'us',service._load_equity_intraday)
+    actual=(work.data_dir/f'auxiliary/self_{minutes}m/aapl.forming.csv').read_text().splitlines()[-1].split(',')
+    assert tuple(map(float,actual[1:]))==((10,15,9,14,5) if native else (11,15,10,14,3))
+
+
+@pytest.mark.asyncio
+async def test_w4c_mixed_closed_and_forming_requires_the_missing_upper_file(tmp_path):
+    from test_lean_krus_projection import service_for
+    from lean_backend.service import LeanBacktestError
+    gen=generator()
+    gen.schema.exit=gen.schema.entry.model_copy(update={'candle_reference':'last_closed'})
+    references=collect_series_references(gen.schema)
+    assert references[('self','1d')]=={'forming','last_closed'}
+    service=service_for(tmp_path/'data')
+    workspace=service._prepare_workspace('mixed-missing')
+    closed_refs=[ref for ref,kinds in references.items() if kinds!={'forming'}]
+    with pytest.raises(LeanBacktestError,match='SERIES_INPUT_UNAVAILABLE') as raised:
+        await service._prepare_auxiliary_data(workspace,['005930'],closed_refs,'1m',date(2026,9,10),date(2026,9,10),'krx')
+    assert raised.value.__cause__ is not None
+    assert 'forming' not in str(raised.value).lower()
+    assert not (workspace.data_dir/'auxiliary/self_1d/005930.csv').exists()

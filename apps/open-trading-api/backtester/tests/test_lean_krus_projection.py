@@ -248,3 +248,14 @@ def test_w4_sparse_three_minute_values_and_empty_bucket(market,zone,clock):
     result = project_minutes(bars,3,market)
     assert [(b.open,b.high,b.low,b.close,b.volume) for b in result] == [(10,15,9,14,5),(77,79,70,78,0)]
     assert [b.time for b in result] == [datetime(2024,7,1,9,3 if market=='krx' else 33),datetime(2024,7,1,9,9 if market=='krx' else 39)]
+
+
+@pytest.mark.parametrize('market,zone,clock', [('krx','Asia/Seoul',(9,1)),('us','America/New_York',(9,30))])
+def test_w4c_closed_minutes_skip_only_the_last_open_bucket(market,zone,clock):
+    start=datetime(2026,11,11,*clock,tzinfo=ZoneInfo(zone))
+    bars=[Bar(time=(start+timedelta(minutes=n)).replace(tzinfo=None),open=o,high=h,low=lo,close=c,volume=v)
+          for n,o,h,lo,c,v in [(0,10,12,9,11,2),(2,11,15,10,14,3),(3,20,21,19,20,4)]]
+    as_of=start+timedelta(minutes=3 if market=='krx' else 4)
+    result=project_minutes(bars,3,market,as_of=as_of)
+    assert [(b.open,b.high,b.low,b.close,b.volume) for b in result]==[(10,15,9,14,5)]
+    assert result[0].time==datetime(2026,11,11,9,3 if market=='krx' else 33)

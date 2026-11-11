@@ -1679,7 +1679,7 @@ export default function BacktestPage() {
                 <label className="ds-label">거래 당시 상장 여부 확인</label>
                 <select value={membershipMode} onChange={(e) => setMembershipMode(e.target.value as "off" | "warn" | "strict")} className="ds-select">
                   <option value="warn">증거 부족 경고</option>
-                  <option value="strict">증거 부족 경고 (기존 설정)</option>
+                  <option value="strict">기존 설정 호환 (경고)</option>
                   <option value="off">검증 끄기</option>
                 </select>
               </div>

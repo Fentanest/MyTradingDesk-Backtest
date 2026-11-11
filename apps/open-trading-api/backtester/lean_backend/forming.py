@@ -10,7 +10,7 @@ from .historical_store import CandleStoreError
 PERIOD_SECONDS = {'1d': 86400, '1w': 604800, '1mo': 2592000, '1y': 31536000}
 
 
-def forming_rows(base, lower, timeframe, base_timeframe, market):
+def forming_rows(base, lower, timeframe, base_timeframe, market, native_labels=()):
     """Return (base timestamp, OHLCV); never consume a later lower timestamp."""
     width = lambda tf: PERIOD_SECONDS.get(tf, int(tf[:-1]) * 60 if tf.endswith('m') else 0)
     if width(timeframe) <= width(base_timeframe):
@@ -19,8 +19,10 @@ def forming_rows(base, lower, timeframe, base_timeframe, market):
         if timeframe.endswith('m'):
             seconds = width(timeframe)
             # Primary CSVs use availability labels; Rust US rows use starts.
-            source = stamp - width(base_timeframe) if market == 'us' else stamp - 1
-            return source // seconds
+            source = stamp - width(base_timeframe) if market == 'us' else stamp
+            native = (next((at for at in reversed(native_labels) if at <= source < at + seconds), None) if market == 'us'
+                      else next((at for at in native_labels if at - seconds < source <= at), None))
+            return native if native is not None else (source if market == 'us' else source - 1) // seconds * seconds
         at = datetime.fromtimestamp(stamp, ZoneInfo('America/New_York') if market == 'us'
                                     else ZoneInfo('Asia/Seoul') if base_timeframe.endswith('m') else UTC)
         if timeframe == '1d': return at.year, at.month, at.day
@@ -92,7 +94,15 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                               tuple(getattr(b, f) for f in ('open', 'high', 'low', 'close', 'volume'))) for b in rows]
                 except (CandleStoreError, ValueError):
                     lower = []
-            projected = forming_rows(base, lower, timeframe, base_timeframe, market)
+            native_labels = []
+            source = symbol if target == 'self' else target
+            if timeframe.endswith('m') and target not in INDEX_MARKETS and getattr(store, 'has_equity_period', lambda *args: False)(market, source, timeframe):
+                try:
+                    native = await store.fetch_equity(market=market,symbol=source,timeframe=timeframe,start_date=start,end_date=end,execution=True)
+                    native_labels = [int(row.time.replace(tzinfo=clock).timestamp()) for row in native]
+                except (CandleStoreError, ValueError):
+                    pass  # Upper data is optional for a forming-only reference.
+            projected = forming_rows(base, lower, timeframe, base_timeframe, market, native_labels)
             path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.forming.csv'
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(''.join(labels[at].strftime('%Y%m%d %H:%M:%S') + ',' + ','.join(map(str, values)) + '\n' for at, values in projected))
