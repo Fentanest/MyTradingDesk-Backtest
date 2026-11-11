@@ -2137,12 +2137,11 @@ fn reconcile_series_under_lease(
     let mut entry_count = 0usize;
     let mut daily_zero = HashMap::<String, String>::new();
 
-    // g3204 daily zero proof is needed before classifying any g3203 minute
-    // absence. Scan only that small daily subset first; retaining every series'
+    // An attributed daily zero row can classify minute absence on either market. Scan only that small daily subset first; retaining every series'
     // parsed month in memory was rejected because the production tree is large.
     for file in files
         .iter()
-        .filter(|file| file.key.asset == "equity_us" && file.key.timeframe == "D")
+        .filter(|file| matches!(file.key.asset.as_str(), "equity_kr" | "equity_us") && file.key.timeframe == "D")
     {
         enforce_reconcile_runtime(started, &limits, total_bytes, entry_count)?;
         let scan = scan_series_file(file, window_start, &mut total_bytes, lease)?;
@@ -2898,7 +2897,7 @@ fn series_state(
     if observed.is_some_and(|value| value.rows > 0) {
         return (SeriesDateState::Complete, "canonical_rows".into());
     }
-    if key.asset == "equity_us" && key.timeframe.ends_with('m') && daily_zero_proof {
+    if key.timeframe.ends_with('m') && daily_zero_proof {
         return (SeriesDateState::NoTrade, "no_trade_proved_by_daily".into());
     }
     (
@@ -3959,7 +3958,11 @@ mod tests {
 
     #[test]
     fn series_reconcile_separates_received_rows_retry_and_daily_no_trade() {
-        let root = temp_root("series");
+        for (market,venue,symbol) in [("us","regular","AAPL"),("kr","krx","005930")] {
+        let axis = if market == "us" { "us" } else { "krx" };
+        let coordinate = format!("candle-store/{axis}/D/{symbol}.csv");
+        let minute_coordinate = format!("candle-store/{axis}/1m/{symbol}.csv");
+        let root = temp_root(&format!("series-{market}"));
         // P8-ZEROVOL-ACCEPT: the store recheck uses the same V0/V1 counterexamples.
         let zero_key = series_key_from_path(
             &root,
@@ -3988,8 +3991,8 @@ mod tests {
                 .into_iter()
                 .map(|date| MarketCalendarEntry {
                     basis: String::new(),
-                    market: "us".into(),
-                    venue: "regular".into(),
+                    market: market.into(),
+                    venue: venue.into(),
                     date: date.into(),
                     state: CalendarState::ConfirmedOpen,
                     source: "fixture".into(),
@@ -4002,7 +4005,7 @@ mod tests {
         write_json_durable(&market_ledger_path(&root), &calendar).unwrap();
         fs::create_dir_all(root.join("candle-store")).unwrap();
         write(
-            &root.join("candle-store/us/D/AAPL.csv"),
+            &root.join(&coordinate),
             &format!(
                 "{}{}",
                 candle_line("20260902", 10.0),
@@ -4010,7 +4013,7 @@ mod tests {
             ),
         );
         // N7-D: only directly attributed, WAL-committed daily zero is proof.
-        let daily_path = root.join("candle-store/us/D/AAPL.csv");
+        let daily_path = root.join(&coordinate);
         let daily = crate::candle_csv::read(&daily_path)
             .unwrap()
             .iter()
@@ -4019,12 +4022,12 @@ mod tests {
         let raw = "{}";
         let attributed = crate::candle_provenance::attribute_with(
             &root.to_string_lossy(),
-            "candle-store/us/D/AAPL.csv",
+            &coordinate,
             &daily,
             "D",
             vec![crate::candle_ingestion::ProviderProof {
                 provider: "ls".into(),
-                endpoint_tr: "g3204".into(),
+                endpoint_tr: if market == "us" {"g3204"} else {"t8451"}.into(),
                 raw_response: raw.into(),
                 response_hash: sha256_hex(raw.as_bytes()),
                 end_proof: Some(crate::candle_ingestion::EndProof::TrContN),
@@ -4048,7 +4051,7 @@ mod tests {
                 .unwrap()
                 .timestamp()
         );
-        write(&root.join("candle-store/us/1m/AAPL.csv"), &minute);
+        write(&root.join(&minute_coordinate), &minute);
         let summary = reconcile_recent_series(
             &root.to_string_lossy(),
             &calendar,
@@ -4085,6 +4088,7 @@ mod tests {
         assert!(summary.scan_complete);
         assert!(ledger.scan_complete);
         let _ = fs::remove_dir_all(root);
+        }
     }
 
     #[test]

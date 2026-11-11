@@ -127,12 +127,20 @@ fn n160a_production_p04_actual_kr_and_changed() {
         "{:?}",
         v["intraday_evidence_result"]
     );
+    assert_eq!(v["candles"],original);
+    assert_eq!(v["intraday_evidence"]["slots"],json!([]));
+    assert_eq!(v["intraday_evidence"]["status"],"unavailable");
     let generation = v["intraday_evidence"]["generation"].clone();
     assert!(!generation["source"].is_null());
     kr_today(&mut v, false);
     assert_eq!(v["candles"], original);
     assert!(v.get("intraday_evidence").is_none());
     assert_eq!(v["intraday_evidence_result"]["error"], "generation_changed");
+    v["calendar_state"] = json!("Unknown");
+    v["calendar_proof"] = Value::Null;
+    kr_today(&mut v,true);
+    assert_eq!(v["candles"],original);
+    assert_eq!(v["intraday_evidence_result"]["error"],"generation_unavailable:calendar");
 }
 #[test]
 fn n160a_production_p05_us_range() {

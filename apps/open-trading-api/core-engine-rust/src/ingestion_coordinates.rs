@@ -832,10 +832,11 @@ fn evidence(
         })
         .collect::<Vec<_>>();
     if rows.is_empty() {
+        let no_trade = !matching_dates.is_empty() && matching_dates.iter().all(|entry| entry.state == crate::data_integrity_ledger::SeriesDateState::NoTrade);
         return (
             ledger,
-            json!({"coverage_state":"incomplete","coverage_complete":false,
-                "reason":"canonical_bucket_missing","validation":"verified",
+            json!({"coverage_state":if no_trade {"no_trade_proved"} else {"incomplete"},"coverage_complete":no_trade,
+                "reason":if no_trade {Value::Null} else {json!("canonical_bucket_missing")},"validation":"verified",
                 "source_mix":null,"row_proof_ids":[],"calendar_proof_ids":[],
                 "tx_ids":receipt.map(|r|vec![r.tx_id.clone()]).unwrap_or_default(),
                 "tx_scope":"canonical_file_image","coordinate_snapshot_id":null,
@@ -2198,6 +2199,33 @@ mod tests {
         drop(view);
         drop(owner);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn no_trade_empty_coordinate_is_complete_without_retry_or_synthetic_rows() {
+        let root = std::env::temp_dir().join(format!("w4-no-trade-{}",crate::candle_wal::tx_id()));
+        let (owner,_) = n7s9_2g_seed_rows(&root,&[("2026-09-18",2)]);
+        // Fixture: the recorded NoTrade coordinate has no provider price row.
+        std::fs::write(root.join("candle-store/krx/D/005930.csv"),"").unwrap();
+        n7s9_2g_mark_no_trade(&root,&owner);
+        let mut member = n7s9_2g_member("2026-09-18");
+        member.reported = Some(json!({"execution_state":"settled","coverage_state":"no_trade_proved",
+            "source":"none","ls_attempts":1,"kis_attempts":0,"last_error_class":"","next_retry_at":null}));
+        for _ in 0..2 {
+            let view = owner.try_read_view().unwrap();
+            let (ledger,result) = evidence(root.to_str().unwrap(),&member,Some(&view),&mut 0);
+            assert_eq!(ledger["state"],"no_trade");
+            assert_eq!(result["coverage_state"],"no_trade_proved");
+            assert_eq!(result["coverage_complete"],true);
+            assert_eq!(result["reason"],Value::Null);
+            let (reported,descriptor) = reported_fields(&member);
+            assert_eq!(reported["attempts"],json!({"ls":1,"kis":0}));
+            assert_eq!(retry_fields(&member,descriptor.as_ref())["eligible"],false);
+            assert_eq!(retry_fields(&member,descriptor.as_ref())["reason"],"already_complete");
+        }
+        assert_eq!(std::fs::read(root.join("candle-store/krx/D/005930.csv")).unwrap(),b"");
+        drop(owner);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn n7s9_2f_tree_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {

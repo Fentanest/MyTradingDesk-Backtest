@@ -75,7 +75,7 @@ fn packet(m: &str, at: DateTime<Utc>) -> Value {
 }
 
 #[test]
-fn n15_e_today_closed_bucket_requires_complete_constituents_even_when_stale() {
+fn today_closed_bucket_preserves_partial_and_conflict_free_values() {
     let (grid, source_grid) = grid("J");
     let bucket = grid
         .slots
@@ -95,8 +95,8 @@ fn n15_e_today_closed_bucket_requires_complete_constituents_even_when_stale() {
     for (case, missing, conflict, expected_bar, expected_stale) in [
         ("complete_fresh", false, false, true, false),
         ("complete_one_stale", false, false, true, true),
-        ("missing_one_stale", true, false, false, false),
-        ("conflict_one_stale", false, true, false, false),
+        ("missing_one_stale", true, false, true, true),
+        ("conflict_one_stale", false, true, true, true),
     ] {
         let mut inputs: Vec<_> = constituents
             .iter()
@@ -139,7 +139,8 @@ fn n15_e_today_closed_bucket_requires_complete_constituents_even_when_stale() {
             .find(|bar| bar["ts"] == bucket.ts);
         assert_eq!(bar.is_some(), expected_bar, "{case}");
         if let Some(bar) = bar {
-            assert_eq!(bar["volume"], 60.0, "{case}");
+            assert_eq!(bar["volume"], if missing || conflict { 40.0 } else { 60.0 }, "{case}");
+            assert_eq!((bar["open"].as_f64(),bar["high"].as_f64(),bar["low"].as_f64(),bar["close"].as_f64()),(Some(100.),Some(103.),Some(99.),Some(102.)));
             assert_eq!(bar["stale"], expected_stale, "{case}");
             assert_eq!(
                 bar["finality"],
@@ -161,7 +162,7 @@ fn n15_e_today_closed_bucket_requires_complete_constituents_even_when_stale() {
             if case == "complete_fresh" { 1 } else { 0 },
             "{case}"
         );
-        if !expected_bar {
+        if missing || conflict {
             assert!(
                 result["coverage"]["missing_slots"]
                     .as_array()
@@ -185,10 +186,26 @@ fn n15_e_today_closed_bucket_requires_complete_constituents_even_when_stale() {
     }
 }
 
+#[test]
+fn today_preserves_provider_zero_volume_prices_without_relaxing_bad_positive_volume() {
+    let (g,s) = grid("J");
+    let mut row = input(&s.slots[0]);
+    row.candle = Candle::new(row.candle.ts,102235.,102235.,102235.,102250.,0.);
+    let packet = |row| project("005930","krx",clock("09:04:00"),&g,&s,Sources {inputs:vec![row],generation:json!({}),failed:false,incomplete:false});
+    let accepted = packet(row.clone());
+    assert_eq!(accepted["candles"].as_array().unwrap().len(),1);
+    assert_eq!(accepted["candles"][0]["close"],102250.);
+    assert_eq!(accepted["candles"][0]["volume"],0.);
+    row.candle.volume = 1.;
+    let rejected = packet(row);
+    assert_eq!(rejected["candles"],json!([]));
+    assert_eq!(rejected["coverage"]["rejected_rows"][0]["reason"],"invalid_ohlcv");
+}
+
 #[tokio::test(start_paused = true)]
 async fn n13_u11_repair_actual_provider_conflicts_reach_projection() {
     let (g, s) = grid("J");
-    for (scenario, expected_rows, expected_bars) in [("equal", 3, 1), ("conflict", 4, 0)] {
+    for (scenario, expected_rows, expected_bars) in [("equal", 3, 1), ("conflict", 4, 1)] {
         let walk = crate::ls_rest::n13_u11_repair_walk_fixture(0, Default::default(), scenario)
             .await
             .unwrap();
@@ -222,6 +239,11 @@ async fn n13_u11_repair_actual_provider_conflicts_reach_projection() {
         );
         assert_eq!(p["candles"].as_array().unwrap().len(), expected_bars);
         if scenario == "conflict" {
+            let bar = &p["candles"][0];
+            // The conflicting 09:01 end-labelled pair is isolated. Only the
+            // 09:02 and 09:03 provider rows contribute (10 + 10).
+            assert_eq!(bar["volume"],20.);
+            assert_eq!((bar["open"].as_f64(),bar["high"].as_f64(),bar["low"].as_f64(),bar["close"].as_f64()),(Some(100.),Some(103.),Some(99.),Some(102.)));
             assert!(p["coverage"]["rejected_rows"]
                 .as_array()
                 .unwrap()
@@ -412,7 +434,12 @@ fn n13_u11_normalizes_end_labels_before_aggregation() {
             incomplete: false,
         },
     );
-    assert_eq!(result_missing["candles"].as_array().unwrap().len(), 127);
+    assert_eq!(result_missing["candles"].as_array().unwrap().len(), 128);
+    let partial = &result_missing["candles"][0];
+    assert_eq!(partial["ts"],clock("09:00:00").timestamp());
+    assert_eq!(partial["volume"].as_f64().unwrap(),source[0].volume+source[2].volume);
+    assert_eq!(partial["open"].as_f64().unwrap(),source[0].open);
+    assert_eq!(partial["close"].as_f64().unwrap(),source[2].close);
     assert_eq!(result_missing["coverage_status"], "partial");
     let mut corrupt = inputs;
     corrupt[2].candle.close += 1.;

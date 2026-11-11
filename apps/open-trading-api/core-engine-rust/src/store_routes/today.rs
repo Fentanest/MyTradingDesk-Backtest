@@ -1,5 +1,5 @@
 //! U11 today is a fixed-clock raw 1m projection, not a filter over old 3m bars.
-//! Only known labels/axes and complete constituent coverage may form final bars.
+//! Received source rows form bars; constituent coverage remains diagnostic.
 //! No quote seed, K+N synthesis, fabricated observation clock or writer fallback.
 //! Source rows/generation/failure facts travel together; grouping arguments must
 //! preserve rejection precedence and the distinction between failed/incomplete.
@@ -66,15 +66,7 @@ fn rfc(ts: i64) -> Option<String> {
         .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 fn valid(c: Candle) -> bool {
-    [c.open, c.high, c.low, c.close, c.volume]
-        .iter()
-        .all(|v| v.is_finite())
-        && c.open > 0.0
-        && c.low > 0.0
-        && c.high >= c.open.max(c.close)
-        && c.low <= c.open.min(c.close)
-        && c.high >= c.low
-        && c.volume >= 0.0
+    crate::candle_integrity::violations(&[c]).is_empty()
 }
 fn start(slot: &Slot, grid: &LiveSlots) -> i64 {
     if matches!(slot.kind, SlotKind::SinglePrint { .. }) {
@@ -219,8 +211,7 @@ pub fn project(
         if !complete {
             missing.push(json!({"ts":slot.ts,"reason":if settled {"missing_required_source_slot"} else {"forming_capture_incomplete"}}));
         }
-        // A closed bucket may retain stale prices only when every source slot is verified.
-        if available.is_empty() || settled && !constituents_complete {
+        if available.is_empty() {
             continue;
         }
         let first = available[0].candle;
