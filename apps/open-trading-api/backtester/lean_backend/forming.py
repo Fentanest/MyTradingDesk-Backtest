@@ -1,5 +1,6 @@
 """C2 projection of stored lower rows, using the Rust forming_series contract."""
 import csv
+from bisect import bisect_left, bisect_right
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -15,14 +16,13 @@ def forming_rows(base, lower, timeframe, base_timeframe, market, native_labels=(
     width = lambda tf: PERIOD_SECONDS.get(tf, int(tf[:-1]) * 60 if tf.endswith('m') else 0)
     if width(timeframe) <= width(base_timeframe):
         return []
+    seconds = width(timeframe) if timeframe.endswith('m') else None
+    anchor = None
     def bucket(stamp):
-        if timeframe.endswith('m'):
-            seconds = width(timeframe)
-            # Primary CSVs use availability labels; Rust US rows use starts.
+        if seconds:
             source = stamp - width(base_timeframe) if market == 'us' else stamp
-            native = (next((at for at in reversed(native_labels) if at <= source < at + seconds), None) if market == 'us'
-                      else next((at for at in native_labels if at - seconds < source <= at), None))
-            return native if native is not None else (source if market == 'us' else source - 1) // seconds * seconds
+            origin = 0 if anchor is None else anchor
+            return origin + (source - origin if market == 'us' else source - origin - 1) // seconds * seconds
         at = datetime.fromtimestamp(stamp, ZoneInfo('America/New_York') if market == 'us'
                                     else ZoneInfo('Asia/Seoul') if base_timeframe.endswith('m') else UTC)
         if timeframe == '1d': return at.year, at.month, at.day
@@ -30,7 +30,16 @@ def forming_rows(base, lower, timeframe, base_timeframe, market, native_labels=(
         if timeframe == '1mo': return at.year, at.month
         return (at.year,)
     result, cursor, key, priced, last, volume = [], 0, None, None, None, 0
+    lower_stamps = [row[0] for row in lower] if seconds else []
     for stamp in base:
+        if seconds:
+            count = bisect_right(native_labels, stamp - seconds if market == 'us' else stamp)
+            anchor = native_labels[count - 1] if count else None
+            expected = bucket(stamp)
+            if key != expected:
+                key, priced, last, volume = None, None, None, 0
+                cursor = (bisect_left(lower_stamps, expected + width(base_timeframe)) if market == 'us'
+                          else bisect_right(lower_stamps, expected))
         while cursor < len(lower) and lower[cursor][0] <= stamp:
             at, values = lower[cursor]
             cursor += 1
@@ -98,8 +107,11 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
             source = symbol if target == 'self' else target
             if timeframe.endswith('m') and target not in INDEX_MARKETS and getattr(store, 'has_equity_period', lambda *args: False)(market, source, timeframe):
                 try:
-                    native = await store.fetch_equity(market=market,symbol=source,timeframe=timeframe,start_date=start,end_date=end,execution=True)
-                    native_labels = [int(row.time.replace(tzinfo=clock).timestamp()) for row in native]
+                    native_labels = await store.native_minute_labels(market, source, timeframe)
+                    from .equity_data import minute_session_window
+                    window = minute_session_window(market)
+                    if window:
+                        native_labels = [at for at in native_labels if window['open_min'] <= datetime.fromtimestamp(at,clock).hour * 60 + datetime.fromtimestamp(at,clock).minute < window['close_min']]
                 except (CandleStoreError, ValueError):
                     pass  # Upper data is optional for a forming-only reference.
             projected = forming_rows(base, lower, timeframe, base_timeframe, market, native_labels)

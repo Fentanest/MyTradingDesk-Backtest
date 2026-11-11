@@ -259,3 +259,29 @@ def test_w4c_closed_minutes_skip_only_the_last_open_bucket(market,zone,clock):
     result=project_minutes(bars,3,market,as_of=as_of)
     assert [(b.open,b.high,b.low,b.close,b.volume) for b in result]==[(10,15,9,14,5)]
     assert result[0].time==datetime(2026,11,11,9,3 if market=='krx' else 33)
+
+
+@pytest.mark.asyncio
+async def test_one_execution_captures_as_of_once_for_all_minute_reads(tmp_path,monkeypatch):
+    from lean_backend import service as service_module, equity_data
+    from types import SimpleNamespace
+    clock=[datetime(2024,7,1,13,34,tzinfo=UTC)]
+    class Clock(datetime):
+        @classmethod
+        def now(cls,zone=None): return clock[0]
+    monkeypatch.setattr(service_module,'datetime',Clock)
+    monkeypatch.setattr(equity_data,'datetime',Clock)
+    service=service_for(tmp_path/'data')
+    bars=[Bar(time=datetime(2024,7,1,9,30),open=10,high=12,low=9,close=11,volume=2),
+          Bar(time=datetime(2024,7,1,9,33),open=20,high=22,low=19,close=21,volume=3)]
+    async def execute(job,request):
+        first=project_minutes(bars,3,'us')
+        clock[0]=datetime(2024,7,1,13,40,tzinfo=UTC)
+        second=project_minutes(bars,3,'us')
+        assert [(b.time,b.close,b.volume) for b in first]==[(datetime(2024,7,1,9,33),11,2)]
+        assert first == second
+        return {}
+    monkeypatch.setattr(service,'_perform_backtest_with_input',execute)
+    request=build_us_daily_request().model_copy(update={'interval':'3m','start_date':'2024-07-01','end_date':'2024-07-01'})
+    await service._perform_backtest('one-asof',request)
+    assert equity_data.execution_as_of.get() is None

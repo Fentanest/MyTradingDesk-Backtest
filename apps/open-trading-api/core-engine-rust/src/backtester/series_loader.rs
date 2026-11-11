@@ -234,20 +234,6 @@ fn forming_series(
 ) -> Vec<Candle> {
     let coarser = matches!((timeframe_secs(series_tf), timeframe_secs(base_tf)), (Some(s), Some(b)) if s > b);
     if !coarser { return Vec::new(); }
-    let bucket = |ts| {
-        if let Some(width) = intraday_width_secs(series_tf) {
-            let label = if kr_intraday { crate::minute_backing::MinuteLabel::End }
-                        else { crate::minute_backing::MinuteLabel::Start };
-            let native = if label == crate::minute_backing::MinuteLabel::Start {
-                native_labels.iter().rev().find(|&&at| at <= ts && ts < at + width)
-            } else {
-                native_labels.iter().find(|&&at| at - width < ts && ts <= at)
-            };
-            Some((native.copied().unwrap_or_else(|| label.bucket(ts, (width / 60) as u32)), 0, 0))
-        } else {
-            period_bucket(ts, series_tf, is_us, kr_intraday).map(|(y, m, d)| (i64::from(y), m, d))
-        }
-    };
     struct Acc {
         key: (i64, u32, u32),
         priced: Option<Candle>,
@@ -258,6 +244,32 @@ fn forming_series(
     let mut next = 0usize;
     let mut out = Vec::new();
     for bar in base {
+        let width = intraday_width_secs(series_tf);
+        let label = if kr_intraday { crate::minute_backing::MinuteLabel::End } else { crate::minute_backing::MinuteLabel::Start };
+        // The evaluation instant is the base candle's C1 availability. Only
+        // already closed native labels can establish a phase at this instant.
+        let available = bar.ts + if is_us { intraday_width_secs(base_tf).unwrap_or(0) } else { 0 };
+        let anchor = width.and_then(|w| {
+            let count = native_labels.partition_point(|&at| at + if is_us { w } else { 0 } <= available);
+            count.checked_sub(1).map(|i| native_labels[i])
+        });
+        let bucket = |ts| {
+            if let Some(w) = width {
+                let origin = anchor.unwrap_or(0);
+                Some((origin + label.bucket(ts - origin, (w / 60) as u32), 0, 0))
+            } else { period_bucket(ts, series_tf, is_us, kr_intraday).map(|(y,m,d)|(i64::from(y),m,d)) }
+        };
+        let expected = bucket(bar.ts);
+        if let Some(w) = width {
+            if acc.as_ref().map(|a| a.key) != expected {
+                acc = None;
+                let key = expected.expect("minute bucket").0;
+                next = match label {
+                    crate::minute_backing::MinuteLabel::Start => sub.partition_point(|row| row.ts < key),
+                    crate::minute_backing::MinuteLabel::End => sub.partition_point(|row| row.ts <= key - w),
+                };
+            }
+        }
         while next < sub.len() && sub[next].ts <= bar.ts {
             let row = sub[next];
             next += 1;
@@ -701,6 +713,30 @@ mod tests {
             assert_eq!(forming_series(&base[2..3],&rows,"60m","1m",us,!us,&[]),expected[2..3]);
             assert!(forming_series(&base,&[],"60m","1m",us,!us,&[]).is_empty());
         }
+    }
+
+    #[test]
+    fn forming_phase_uses_only_closed_native_labels_and_ignores_future_pairs() {
+        let at = |hour,minute| chrono::TimeZone::with_ymd_and_hms(&chrono_tz::America::New_York,2024,7,1,hour,minute,0).unwrap().timestamp();
+        let lower = vec![c(at(10,9),5.,6.,4.,5.,3.),c(at(10,34),5.,5.,5.,5.,0.)];
+        let mut future = lower.clone(); future.push(c(at(10,49),500.,600.,400.,500.,99.));
+        for (labels,expected) in [(vec![],c(at(10,34),5.,6.,4.,5.,3.)),(vec![at(9,30)],c(at(10,34),5.,5.,5.,5.,0.))] {
+            let normal = forming_series(&lower,&lower,"60m","1m",true,false,&labels);
+            let mut future_labels=labels.clone();future_labels.push(at(10,30));
+            let changed = forming_series(&lower,&future,"60m","1m",true,false,&future_labels);
+            assert_eq!(normal.last(),Some(&expected));
+            assert_eq!(normal,changed);
+        }
+    }
+
+    #[test]
+    fn domestic_native_forming_extends_the_last_closed_end_label() {
+        let rows=vec![c(D10+600,10.,12.,9.,11.,2.),c(D10+1800,11.,15.,10.,14.,3.)];
+        let last_end=D10-1800; // 08:30 closed end => current native interval ends 09:30
+        let normal=forming_series(&rows,&rows,"60m","1m",false,true,&[last_end]);
+        let with_future=forming_series(&rows,&rows,"60m","1m",false,true,&[last_end,D10+1800,D10+5400]);
+        assert_eq!(normal,vec![rows[0],c(D10+1800,10.,15.,9.,14.,5.)]);
+        assert_eq!(normal,with_future);
     }
 
     #[test]

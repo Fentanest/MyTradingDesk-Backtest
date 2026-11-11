@@ -858,6 +858,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn closed_first_partial_bucket_contains_only_the_selected_session_values() {
+        let root=std::env::temp_dir().join(format!("f2-session-{}",crate::candle_wal::tx_id()));
+        let start=crate::us_session::local_yyyymmdd_hhmmss_to_epoch("20240701","090000");
+        let input=[Candle::new(start+900,777.,778.,776.,777.,1.),Candle::new(start+1800,10.,12.,9.,11.,2.)];
+        let file=root.join("candle-store/us/1m/AAPL.csv");std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file,input.iter().map(|row|crate::candle_csv::Row::legacy(*row).encode()).collect::<String>()).unwrap();
+        for (session,expected) in [("regular",Candle::new(start,10.,12.,9.,11.,2.)),("premarket",Candle::new(start,777.,778.,776.,777.,1.))] {
+            let req=RunRequest {market:"us".into(),session:Some(session.into()),symbols:vec!["AAPL".into()],interval:"60m".into(),start_date:"2024-07-01".into(),end_date:"2024-07-01".into(),..Default::default()};
+            let loader=ProvenHistoricalLoader::capture(root.to_str().unwrap(),&req).unwrap();
+            assert_eq!(loader.equity(root.to_str().unwrap(),"AAPL","60m",None,None).unwrap(),vec![expected]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn degate_krx_loader_uses_rows_without_finality_proof() {
         use crate::candle_csv::{sha, Row};

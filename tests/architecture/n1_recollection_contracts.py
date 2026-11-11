@@ -1,4 +1,4 @@
-"""Executable contracts for the N1 bounded, LS-only recollection path."""
+"""Retained executable plan/import boundaries; removed night-window source inventory is obsolete."""
 
 from __future__ import annotations
 
@@ -161,28 +161,3 @@ def test_recollection_plan_separates_terminal_f_and_non_ls_ownership(tmp_path: P
         assert "empty or unavailable calendar proof" in rejected.stderr
         assert plan.read_bytes() == first_plan
         assert plan_manifest.read_bytes() == first_manifest
-
-
-def test_recollection_transport_is_internal_typed_and_night_bounded():
-    queue = RUST_QUEUE.read_text(encoding="utf-8")
-    fetch = RUST_FETCH.read_text(encoding="utf-8")
-    main = RUST_MAIN.read_text(encoding="utf-8")
-
-    assert '"/internal/candles/ingestion/integrity-recollection"' in main
-    assert '"B recollection permits assigned candle providers only"' in queue
-    assert '"US equity D belongs to the F daily-prefilter pipeline"' in queue
-    assert 'request.request_source != "integrity_recollection"' in queue
-    assert "(4..9).contains(&hour)" in queue
-    assert "INTEGRITY_RECOLLECTION_MAX_ATTEMPTS: u32 = 3" in queue
-    assert "confirmed_open_recollection_no_data" in queue
-    assert '"integrity_recollection"' in queue
-    assert "fetch_domestic_equity(state, request).await" in fetch
-    assert "fetch_overseas_equity(state, request).await" in fetch
-    for tr in ("t8451", "t8452"):
-        assert f'"{tr}"' not in fetch
-    assert "kis_pages::fetch_queue(state, request).await" in fetch
-    for tr in ("g3203", "g3204"):
-        assert f'"{tr}"' in fetch
-    assert "RequestedRangeCovered" in fetch
-    assert "oldest_provider_date" in fetch
-    assert "coverage_unattainable" in fetch

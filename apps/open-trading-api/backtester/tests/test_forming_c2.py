@@ -273,7 +273,9 @@ async def test_w4c_native_and_aggregated_closed_grid_matches_forming(tmp_path,da
     stamps=[int(at.timestamp()) for at in [start,checkpoint]]
     path,_=store_rows(root,'us','1m','AAPL',stamps)
     path.write_text(f'{stamps[0]-900},777,777,777,777,70\n{stamps[0]},10,12,9,11,2\n{stamps[1]},11,15,10,14,3\n')
-    if native: store_rows(root,'us',f'{minutes}m','AAPL',[stamps[0],stamps[0]+minutes*60])
+    if native:
+        prior=start-timedelta(days=1 if day.month==3 else 3)
+        store_rows(root,'us',f'{minutes}m','AAPL',[int(prior.timestamp()),stamps[0],stamps[0]+minutes*60])
     closed=await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
     expected_start=start if native else start.replace(minute=0)
     assert closed[0].time==(expected_start+timedelta(minutes=minutes)).replace(tzinfo=None)
@@ -302,3 +304,29 @@ async def test_w4c_mixed_closed_and_forming_requires_the_missing_upper_file(tmp_
     assert raised.value.__cause__ is not None
     assert 'forming' not in str(raised.value).lower()
     assert not (workspace.data_dir/'auxiliary/self_1d/005930.csv').exists()
+
+
+@pytest.mark.parametrize('market', ['us','krx'])
+def test_closed_native_phase_is_independent_of_future_rows_and_labels(market):
+    from zoneinfo import ZoneInfo
+    zone=ZoneInfo('America/New_York' if market=='us' else 'Asia/Seoul')
+    def at(h,m): return int(datetime(2024,7,1,h,m,tzinfo=zone).timestamp())
+    rows=[(at(10,10),(5,6,4,5,3)),(at(10,35),(5,5,5,5,0))]
+    future=rows+[(at(10,50),(500,600,400,500,99))]
+    # US labels are starts; KR labels are ends. Both future candidates are unclosed at t.
+    future_label=at(10,30) if market=='us' else at(11,30)
+    closed_label=at(9,30) if market=='us' else at(10,30)
+    for labels,expected in [([], (5,6,4,5,3)),([closed_label], (5,5,5,5,0))]:
+        normal=forming_rows([r[0] for r in rows],rows,'60m','1m',market,labels)
+        changed=forming_rows([r[0] for r in rows],future,'60m','1m',market,labels+[future_label])
+        assert normal[-1] == (at(10,35),expected)
+        assert normal == changed
+
+
+def test_domestic_native_end_phase_preserves_value():
+    from zoneinfo import ZoneInfo
+    def at(h,m): return int(datetime(2024,7,1,h,m,tzinfo=ZoneInfo('Asia/Seoul')).timestamp())
+    rows=[(at(9,10),(10,12,9,11,2)),(at(9,30),(11,15,10,14,3))]
+    expected=[rows[0],(at(9,30),(10,15,9,14,5))]
+    assert forming_rows([r[0] for r in rows],rows,'60m','1m','krx',[at(8,30)]) == expected
+    assert forming_rows([r[0] for r in rows],rows,'60m','1m','krx',[at(8,30),at(9,30),at(10,30)]) == expected

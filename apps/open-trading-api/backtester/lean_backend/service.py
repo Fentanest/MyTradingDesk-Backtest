@@ -859,11 +859,14 @@ class LeanBacktestService:
         except ValueError as exc:
             raise LeanBacktestError(str(exc)) from exc
         token = current.set(gaps)
+        from .equity_data import execution_as_of
+        as_of_token = execution_as_of.set(datetime.now(UTC))
         try:
             result = await self._perform_backtest_with_input(job_id, request)
             result['provider_gaps'] = gaps.result()
             return result
         finally:
+            execution_as_of.reset(as_of_token)
             current.reset(token)
 
     async def _perform_backtest_with_input(self, job_id, request):

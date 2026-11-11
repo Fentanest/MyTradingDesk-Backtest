@@ -188,6 +188,16 @@ class HistoricalCandleStore:
         path = self.root / _safe_component(market) / _safe_component(period) / f"{_safe_component(symbol.upper())}.csv"
         return path.is_file() and path.stat().st_size > 0
 
+    async def native_minute_labels(self, market, symbol, timeframe):
+        """Canonical native label history; no range padding/ingestion for metadata."""
+        market = market.strip().lower()
+        symbol = _safe_component(symbol.upper().removeprefix('A') if market == 'krx' else symbol.upper())
+        rows = await self._fetch(asset='equity_us' if market == 'us' else 'equity_kr', market=market,
+                                 symbol=symbol,timeframe=normalize_timeframe(timeframe),start_date=date.min,end_date=date.max,
+                                 index=False,execution=True,label_history=True)
+        zone = self._wall_zone(market,normalize_timeframe(timeframe))
+        return [int(row.time.replace(tzinfo=zone).timestamp()) for row in rows]
+
     async def equity_minute_labels(self, market, day):
         from .equity_data import INPUTS, minute_labels
         profile = INPUTS[market]
@@ -281,6 +291,7 @@ class HistoricalCandleStore:
         end_date: date,
         index: bool,
         execution: bool = False,
+        label_history: bool = False,
     ) -> list[Bar]:
         if start_date > end_date:
             raise CandleStoreDataError("candle-store start_date is after end_date")
@@ -294,6 +305,8 @@ class HistoricalCandleStore:
             path = path / "index"
         path = path / market / timeframe / f"{symbol}.csv"
         if not path.is_file() or path.stat().st_size == 0:
+            if label_history:
+                return []
             await self._raise_range(
                 asset, market, symbol, timeframe, start_date, end_date
             )
@@ -304,6 +317,8 @@ class HistoricalCandleStore:
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except OSError:
+            if label_history:
+                return []
             await self._raise_range(
                 asset, market, symbol, timeframe, start_date, end_date
             )
@@ -343,6 +358,8 @@ class HistoricalCandleStore:
                 )
             )
 
+        if label_history:
+            return bars  # Full parsed label history; future labels are gated by each base C1 instant.
         from .provider_gaps import current
         gap_input = None if index else current.get()
         if gap_input is not None:

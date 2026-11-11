@@ -1,5 +1,6 @@
 """Primary LEAN projection: one algorithm, market clocks/labels as inputs."""
 from collections import defaultdict
+from contextvars import ContextVar
 import json
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,17 @@ INPUTS = {
     'us': dict(zone='America/New_York', store='usa', market='us', venue='regular',
                session='regular', session_contract='generated_us_session_contract.json', end_label=False, grid_divisor=60, name='주식'),
 }
+
+
+execution_as_of = ContextVar('equity_execution_as_of', default=None)
+
+
+def minute_session_window(market):
+    profile = INPUTS[market]
+    if not profile['session']:
+        return None
+    contract = json.loads(Path(__file__).with_name(profile['session_contract']).read_text())
+    return contract['projections']['evaluation_sessions'][profile['session']]
 
 
 def minute_labels(day, calendar, market):
@@ -52,16 +64,13 @@ def project_minutes(bars, minutes, market, *, native=False, as_of=None):
     """Aggregate received rows in the existing market grid; never fill gaps."""
     profile = INPUTS[market]
     zone = ZoneInfo(profile['zone'])
-    as_of = datetime.now(UTC) if as_of is None else as_of
+    as_of = as_of or execution_as_of.get() or datetime.now(UTC)
     width = minutes * 60
 
     def epoch(bar):
         return int(bar.time.replace(tzinfo=zone).timestamp())
 
-    window = None
-    if profile['session']:
-        contract = json.loads(Path(__file__).with_name(profile['session_contract']).read_text())
-        window = contract['projections']['evaluation_sessions'][profile['session']]
+    window = minute_session_window(market)
 
     def bucket(stamp):
         if profile['end_label']:

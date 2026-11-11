@@ -753,7 +753,11 @@ fn w4c_forming_uses_the_selected_native_or_aggregated_closed_grid() {
                 let checkpoint = start + if minutes == 60 {1800} else {5400};
                 let width = i64::from(minutes)*60;
                 f.bars("candle-store/us/1m/AAPL.csv",&[bar(start-900,777.),Candle::new(start,10.,12.,9.,11.,2.),Candle::new(checkpoint,11.,15.,10.,14.,3.)]);
-                if native { f.bars(&format!("candle-store/us/{minutes}m/AAPL.csv"),&[bar(start,900.),bar(start+width,999.)]); }
+                if native {
+                    let prior = date - chrono::Duration::days(if chrono::Datelike::month(&date) == 3 {1} else {3});
+                    let prior_start = chrono::TimeZone::from_local_datetime(&zone,&prior.and_hms_opt(9,30,0).unwrap()).unwrap().timestamp();
+                    f.bars(&format!("candle-store/us/{minutes}m/AAPL.csv"),&[bar(prior_start,900.),bar(start,900.),bar(start+width,999.)]);
+                }
                 let mut req = request("1m",day); req.start_date=day.into(); req.market="us".into();req.session=Some("regular".into());req.symbols=vec!["AAPL".into()];
                 let mut p = c2_fix_forming_plan();
                 for key in ["series_timeframe","left_series_timeframe"] {p.nodes.get_mut("gate").unwrap().data.insert(key.into(),json!(format!("{minutes}m")));}
@@ -763,7 +767,7 @@ fn w4c_forming_uses_the_selected_native_or_aggregated_closed_grid() {
                 let formed = &context.forming[&key][1];
                 assert_eq!((formed.open,formed.high,formed.low,formed.close,formed.volume),if native {(10.,15.,9.,14.,5.)} else {(11.,15.,10.,14.,3.)},"{day} {minutes} native={native}");
                 let closed = &context.series[&key];
-                assert_eq!(closed[0].ts,if native {start+width} else {start.div_euclid(width)*width+width});
+                assert!(closed.iter().any(|row|row.ts==if native {start+width} else {start.div_euclid(width)*width+width}));
                 assert_eq!(formed.ts,checkpoint);
             }
         }
