@@ -3076,7 +3076,12 @@ strategy:
                 }
             }
         });
-        assert!(build_plan_from_builder_state(&builder_state, &BTreeMap::new()).is_ok());
+        let plan = build_plan_from_builder_state(&builder_state, &BTreeMap::new()).unwrap().unwrap();
+        assert_eq!(plan.nodes.len(), 4); // Three indicators plus implicit bar_close trigger.
+        assert_eq!(plan.nodes["a"].data["params"]["period"], serde_json::json!(20));
+        assert_eq!(plan.nodes["b"].data["output"], serde_json::json!("upper"));
+        assert_eq!(plan.nodes["b"].data["params"]["std"], serde_json::json!(2));
+        assert_eq!(plan.nodes["c"].data["output"], serde_json::json!("close"));
     }
 
     /// 풀 수 없는 `$지표종류` 는 조용한 NaN 이 아니라 오류로 드러나야 한다.

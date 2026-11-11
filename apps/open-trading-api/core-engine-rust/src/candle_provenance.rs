@@ -509,6 +509,11 @@ mod tests {
             crate::candle_wal::MergeMode::Upsert,
         )
         .unwrap();
+        let stored = crate::candle_csv::read(&Path::new(root.as_ref()).join(c)).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].candle, Candle::new(1788220800, 100.0, 101.0, 99.0, 100.0, 1.0));
+        assert_eq!(stored[0].source, "ls");
+        verify(&root, c, &stored).unwrap();
         println!("fsync fixture root={root}");
         std::fs::remove_dir_all(root.as_ref()).unwrap();
     }

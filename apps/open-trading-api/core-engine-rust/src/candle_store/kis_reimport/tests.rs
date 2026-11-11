@@ -469,6 +469,8 @@ async fn p5f1_multiple_pages_preserve_all_canonical_bytes() {
     .unwrap();
     crate::candle_provenance::verify(run.to_str().unwrap(), &c.coordinate.path(), &candidate)
         .unwrap();
+    assert_eq!(candidate.iter().map(|r| r.candle).collect::<Vec<_>>(),
+        long_history().iter().map(|r| r.candle).collect::<Vec<_>>());
     assert!(candidate.iter().all(|r| r.price_basis == "adjusted"));
     assert!(std::fs::read_to_string(run.join("comparison.tsv"))
         .unwrap()
