@@ -803,3 +803,22 @@ async fn p5f4_store_routes_minute_live_merge_keeps_right_closed_volume() {
     assert_eq!(live[0]["ts"], clock().timestamp());
     assert_eq!(live[0]["volume"], 30.0); // 09:01, 09:02, 09:03 all belong to 09:03
 }
+
+#[tokio::test]
+async fn today_without_calendar_keeps_provider_rows() {
+    let r = Root::new(); // deliberately no calendar or stored rows
+    let at = at("2026-11-02T09:04:00+09:00");
+    let _clock = today_authority::TestClock::at(at);
+    let first = at.timestamp() - 180;
+    let m = mock(0,false,vec![candle::Candle::new(first,10.,12.,9.,11.,2.),candle::Candle::new(first+120,11.,15.,10.,14.,3.)]);
+    let calls = m.calls.clone();
+    let _guard = install(m);
+    let body = crate::store_routes::today::read_sources(r.root(),None,"005930","krx",at).await;
+    assert_eq!(calls.load(Ordering::SeqCst),1);
+    assert_eq!(body["candles"].as_array().unwrap().len(),1,"{body}");
+    let bar = &body["candles"][0];
+    assert_eq!(bar["ts"],first-60);
+    assert_eq!(["open","high","low","close","volume"].map(|key|bar[key].as_f64().unwrap()),[10.,15.,9.,14.,5.]);
+    assert_eq!(body["calendar_state"],"Unknown");
+    assert_eq!(body["expected_slots"],json!([]));
+}

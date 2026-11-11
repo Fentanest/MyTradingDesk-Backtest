@@ -2286,6 +2286,7 @@ mod tests {
             assert_eq!(body["persistence_coverage"]["reason"], expected);
         }
 
+        assert_eq!(broker_calls.load(std::sync::atomic::Ordering::SeqCst),0);
         let today = n7s9_2f_response_json(
             candles_read(
                 State(engine.clone()),
@@ -2318,7 +2319,8 @@ mod tests {
             .candle_ingestion
             .coordinate_retries
             .test_worker_active());
-        assert_eq!(broker_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(broker_calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(today["source_diagnostics"]["provider_termination"],"provider_error");
         server.abort();
         drop(engine);
         let _ = std::fs::remove_dir_all(root);

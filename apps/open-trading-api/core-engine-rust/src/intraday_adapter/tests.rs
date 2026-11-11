@@ -162,9 +162,14 @@ fn n160a_production_p06_bundle_missing() {
 #[tokio::test]
 async fn n160a_production_r01_actual_today_read() {
     let dir = Temporary::new();
-    let at = chrono::DateTime::parse_from_rfc3339("2026-09-09T00:00:00Z")
+    let at = chrono::DateTime::parse_from_rfc3339("2026-09-09T00:04:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
+    let csv = dir.path().join("candle-store/krx/1m/005930.csv");
+    fs::create_dir_all(csv.parent().unwrap()).unwrap();
+    let mut row = crate::candle_csv::Row {candle:crate::candle::Candle::new(at.timestamp()-180,10.,15.,9.,14.,5.),source:"ls".into(),price_basis:"adjusted".into(),proof_id:"a".repeat(64),row_hash:String::new()};
+    row.seal();
+    fs::write(csv,row.encode()).unwrap();
     let v = crate::store_routes::today::read_sources(
         dir.path().to_str().unwrap(),
         None,
@@ -178,7 +183,11 @@ async fn n160a_production_r01_actual_today_read() {
         v["intraday_evidence_result"]["error"],
         "generation_unavailable:calendar"
     );
-    assert_eq!(v["candles"], json!([]));
+    assert_eq!(v["candles"].as_array().unwrap().len(),1,"{v}");
+    assert_eq!(v["candles"][0]["ts"],at.timestamp()-240);
+    assert_eq!(["open","high","low","close","volume"].map(|key|v["candles"][0][key].as_f64().unwrap()),[10.,15.,9.,14.,5.]);
+    assert_eq!(v["calendar_proof"],Value::Null);
+    assert_eq!(v["expected_slots"],json!([]));
 }
 #[test]
 fn n160a_production_r02_legacy_preserved() {

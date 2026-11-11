@@ -731,3 +731,82 @@ async fn p5f4_store_routes_today_accepts_kis_stored_end_labels() {
     assert_eq!(bars[0]["volume"], 30.0);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn today_calendar_diagnostics_preserve_received_rows_and_labels() {
+    let date = NaiveDate::from_ymd_opt(2026,11,2).unwrap();
+    let at = |time: &str| DateTime::parse_from_rfc3339(&format!("2026-11-02T{time}+09:00")).unwrap().with_timezone(&Utc);
+    let as_of = at("15:31:00");
+    let rows = [
+        Candle::new(at("09:01:00").timestamp(),10.,12.,9.,11.,2.),
+        Candle::new(at("09:03:00").timestamp(),11.,15.,10.,14.,3.),
+        Candle::new(at("09:06:00").timestamp(),102235.,102235.,102235.,102250.,0.),
+        Candle::new(at("12:01:00").timestamp(),100.,103.,99.,102.,1.),
+        Candle::new(at("12:01:00").timestamp(),100.,103.,99.,101.,1.), // conflicting pair
+        Candle::new(at("13:01:00").timestamp(),100.,100.,100.,101.,1.), // damaged V>0
+        Candle::new(at("15:19:00").timestamp(),20.,22.,19.,21.,4.), // partial boundary
+        Candle::new(at("15:30:00").timestamp(),30.,35.,29.,34.,7.), // SinglePrint
+        Candle::new(at("16:01:00").timestamp(),999.,999.,999.,999.,99.), // future
+    ];
+    let values = |body: &Value| body["candles"].as_array().unwrap().iter().map(|c|
+        (c["ts"].as_i64().unwrap(),["open","high","low","close","volume"].map(|key| c[key].as_f64().unwrap()))).collect::<Vec<_>>();
+    let expected = vec![(at("09:00:00").timestamp(),[10.,15.,9.,14.,5.]),
+        (at("09:03:00").timestamp(),[102235.,102235.,102235.,102250.,0.]),
+        (at("15:18:00").timestamp(),[20.,22.,19.,21.,4.]),
+        (at("15:30:00").timestamp(),[30.,35.,29.,34.,7.])];
+    let mut baseline = None;
+    for case in ["open","missing","unknown","closed"] {
+        let root = temp();
+        let csv = root.join("candle-store/krx/1m/005930.csv");
+        fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        let bytes: String = rows.iter().map(|c| {
+            let mut row = crate::candle_csv::Row {candle:*c,source:"ls".into(),price_basis:"adjusted".into(),proof_id:"a".repeat(64),row_hash:String::new()};
+            row.seal(); row.encode()
+        }).collect();
+        fs::write(&csv,&bytes).unwrap();
+        if case != "missing" {
+            let state = if case == "closed" { CalendarState::ConfirmedClosed } else { CalendarState::Unverified };
+            let entry = if case == "open" {ordinary("kr","krx",date)} else {crate::candle_expectations::tests::entry("kr","krx",date,state)};
+            let path = root.join("shared/market-calendar/market-ledger.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path,serde_json::to_vec(&json!({"schema_version":2,"generated_at":"fixture","entries":[entry]})).unwrap()).unwrap();
+        }
+        let result = read_sources(root.to_str().unwrap(),None,"005930","krx",as_of).await;
+        assert_eq!(values(&result),expected,"{case}: {result}");
+        if let Some(ref baseline) = baseline { assert_eq!(&values(&result),baseline,"{case}"); } else { baseline = Some(values(&result)); }
+        let rejections = result["coverage"]["rejected_rows"].as_array().unwrap();
+        for reason in ["source_conflict","invalid_ohlcv"] {
+            assert!(rejections.iter().any(|row|row["reason"]==reason),"{case}: {result}");
+        }
+        assert_eq!(result["calendar_state"],if case=="open" {"KnownOpen"} else if case=="closed" {"KnownClosed"} else {"Unknown"});
+        if case != "open" {
+            assert_eq!(result["expected_slots"],json!([]));
+            assert_eq!(result["source_slots"],json!([]));
+            assert_eq!(result["coverage"]["required_count"],0);
+            assert_eq!(result["day_final"],false);
+            if case != "closed" { assert_eq!(result["calendar_proof"],Value::Null); }
+        }
+        let early = read_sources(root.to_str().unwrap(),None,"005930","krx",at("09:02:00")).await;
+        assert_eq!(values(&early),vec![(at("09:00:00").timestamp(),[10.,12.,9.,11.,2.])],"future {case}");
+        assert!(early["coverage"]["rejected_rows"].as_array().unwrap().iter().any(|row|row["reason"]=="future_observation"));
+        assert_eq!(fs::read_to_string(&csv).unwrap(),bytes);
+        fs::remove_file(&csv).unwrap();
+        let empty = read_sources(root.to_str().unwrap(),None,"005930","krx",as_of).await;
+        assert_eq!(empty["candles"],json!([]),"empty {case}");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+
+#[test]
+fn today_before_calendar_open_does_not_hide_received_contract_rows() {
+    let (mut g,s) = grid("J");
+    g.start_ts = Some(clock("10:00:00").timestamp());
+    let result = project("005930","krx",clock("09:04:00"),&g,&s,Sources {
+        inputs:vec![input(&s.slots[0])],generation:json!({}),failed:false,incomplete:false });
+    assert_eq!(result["window_status"],"before_open");
+    assert_eq!(result["candles"][0]["ts"],clock("09:00:00").timestamp());
+    assert_eq!(result["candles"][0]["close"],102.);
+    assert_eq!(result["candles"][0]["volume"],10.);
+    assert_eq!(result["coverage"]["required_count"],0);
+}

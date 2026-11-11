@@ -161,3 +161,33 @@ impl Calendar for std::sync::Arc<crate::data_integrity_ledger::live_snapshot::Li
             .entry(market, venue, &date.format("%Y%m%d").to_string())
     }
 }
+
+
+impl<C> ExpectationEngine<C> {
+    /// Existing session boundaries for projecting received rows. These internal
+    /// slots are not calendar expectations or proof and must not be published as such.
+    pub(crate) fn session_live_slots(&self, market_session: &str, date: NaiveDate, interval: &str) -> Result<LiveSlots> {
+        let session = MarketSession::parse(market_session)?;
+        let venues: &[&str] = match session {
+            MarketSession::J => &["krx"], MarketSession::Nx => &["nxt"], MarketSession::Un => &["krx","nxt"],
+            _ => bail!("live display requires KR axis"),
+        };
+        let windows = venues.iter().map(|venue| Ok(((*venue).to_string(),self.contract.date_windows(venue,&date.format("%Y%m%d").to_string())?)))
+            .collect::<Result<Vec<_>>>()?;
+        let slots = self.assemble_windows(session,date,minute_step(interval)?,&windows)?;
+        let mut execution_windows = Vec::new();
+        for (venue, windows) in &windows {
+            for window in windows.iter().filter(|w| w.emission != "None") {
+                let start_ts = local_epoch(date,window.start,Seoul)?;
+                execution_windows.push(ExecutionWindow { venue:venue.clone(),window_ref:window.code.clone(),start_ts,
+                    end_ts:if window.emission == "SinglePrintAtBoundary" {start_ts} else {local_epoch(date,window.end,Seoul)?},emission:window.emission.clone() });
+            }
+        }
+        Ok(LiveSlots {
+            calendar_state:"Unknown".into(),calendar_basis:None,
+            calendar_proof:CalendarEvidence {candle_slot_contract_sha256:String::new(),provider_fixture_sha256:String::new(),proof_id:String::new(),dates:vec![]},
+            calendar_axes:venues.iter().map(|venue|LiveAxis {venue:(*venue).into(),state:"Unknown".into(),basis:None,proof_id:None,boundary_proof_id:None}).collect(),
+            start_ts:None,end_ts:None,slots,execution_windows,reason:Some("calendar_unavailable".into()),
+        })
+    }
+}
