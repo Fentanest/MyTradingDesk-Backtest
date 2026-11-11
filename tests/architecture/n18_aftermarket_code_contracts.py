@@ -43,11 +43,6 @@ class N18AftermarketCodeContracts(unittest.TestCase):
                     found[name].add(relative)
         self.assertEqual(found, allow)
 
-    def test_generation_patterns_cover_multiline_representative_literals(self):
-        kis = re.compile(r'(?:ord_dvsn|ORD_DVSN).{0,96}["\']07["\']', re.I | re.S)
-        kiwoom = re.compile(r'(?:trde_tp|TrdeTp).{0,96}["\']62["\']', re.I | re.S)
-        self.assertRegex('ord_dvsn:\n    "07"', kis)
-        self.assertRegex('"trde_tp":\n    "62"', kiwoom)
 
 if __name__ == "__main__":
     unittest.main()

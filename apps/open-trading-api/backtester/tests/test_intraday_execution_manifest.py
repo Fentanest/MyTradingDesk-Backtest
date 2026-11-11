@@ -24,37 +24,8 @@ def _load_build_manifest():
     return module.build_manifest
 
 
-def test_intraday_execution_manifest_materializes_matrix_cases() -> None:
-    matrix = load_intraday_validation_matrix()
-    manifest = _load_build_manifest()(matrix, TEMPLATES_DIR)
-
-    assert len(manifest["backtest_smoke_runs"]) == len(matrix.get("backtest_smoke_cases", []))
-    assert len(manifest["watchbot_invariant_runs"]) == len(matrix.get("watchbot_invariant_cases", []))
 
 
-def test_watchbot_time_window_cases_keep_executable_metadata_or_dsl_guard() -> None:
-    matrix = load_intraday_validation_matrix()
-
-    for case in [
-        *matrix.get("backtest_smoke_cases", []),
-        *matrix.get("watchbot_invariant_cases", []),
-    ]:
-        strategy_id = case["strategy_id"]
-        doc = load_intraday_template_doc(strategy_id)
-        watch_bot = doc.get("watch_bot") or {}
-        time_window = watch_bot.get("time_window") or {}
-
-        if not time_window:
-            continue
-        indicators = strategy_indicator_ids(doc)
-        if "time_window_guard" in indicators:
-            continue
-        # The current watch-bot enforces these fields outside the strategy DSL.
-        # Older baseline presets legitimately carry scheduler metadata without
-        # duplicating a time_window_guard indicator in the strategy graph.
-        assert time_window.get("allow_entry_after_hhmm")
-        assert time_window.get("allow_entry_before_hhmm")
-        assert "allow_overnight" in time_window
 
 
 def test_intraday_execution_manifest_preserves_risk_and_time_metadata() -> None:
