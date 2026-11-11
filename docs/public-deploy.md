@@ -33,7 +33,7 @@ bash scripts/deploy-compose.sh --verify      # 이미지·실행 컨테이너 re
 2. `git pull` 로 새 소스를 받습니다. `.env`·`data/` 는 추적 대상이 아니므로 그대로 남습니다.
 3. `.env.example` 에 새 항목이 생겼으면 `.env` 에 반영하고 `bash scripts/init-dev-env.sh` 를 다시 실행합니다. 조회 키를 바꿨다면 README 「키를 바꾼 뒤」의 재생성 명령(`docker compose up -d --no-deps --force-recreate ls-coordinator api-gateway`)까지 실행합니다.
 4. `docker compose pull` → `docker compose up -d`(또는 위 `deploy-compose.sh`).
-5. 데이터 호환을 확인합니다. BT-DEGATE 첫 새 쓰기 전에 일관 스냅샷을 보존합니다. 새 쓰기 뒤에는 현재 자료+호환 이미지 또는 쓰기 전 스냅샷+구 이미지로 복귀합니다. 후자는 이후 받은 봉·원문·승인/취소 이력을 활성 자료에서 잃으므로 복원 전 현재 자료도 별도로 보존합니다. 구 이미지 단독 복귀를 성공으로 취급하지 않습니다. [스냅샷·복귀 런북](deployment-runbook.md#bt-degate-데이터-스냅샷복귀)을 따릅니다.
+5. 데이터 호환을 확인합니다. BT-DEGATE 첫 새 쓰기 전에 일관 스냅샷을 보존합니다. 새 쓰기 뒤에는 현재 자료+호환 이미지 또는 쓰기 전 스냅샷+구 이미지로 복귀합니다. 후자는 이후 받은 봉·원문·승인/취소 이력을 활성 자료에서 잃으므로 복원 전 현재 자료도 별도로 보존합니다. 구 이미지 단독 복귀를 성공으로 취급하지 않습니다. [공개 백업·복원 안내](../README.md#백업복원)을 따릅니다.
 
 core-engine 은 기동 때 원장 복구에 오래(데이터가 많으면 수십 분) 걸릴 수 있습니다. unhealthy 로 보인다고 재시작을 반복하지 말고 로그의 복구 진행을 확인하세요.
 
