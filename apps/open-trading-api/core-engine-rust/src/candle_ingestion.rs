@@ -1338,13 +1338,16 @@ impl CandleIngestionService {
     }
 
     fn dispatch_next_at(&self, _now: chrono::DateTime<Utc>) -> Result<Option<IngestionRequest>> {
+        self.dispatch_for_requests(None)
+    }
+
+    fn dispatch_for_requests(&self, manual: Option<&BTreeSet<String>>) -> Result<Option<IngestionRequest>> {
         let mut ledger = self.ledger.lock().unwrap();
-        let jobs = ledger.badrow_jobs.clone();
+        let paused = crate::candle_store::collection_gate::paused(&self.data_root);
         let dispatchable = |request: &IngestionRequest| {
             request.state == RequestState::Queued
                 && request_supply_veto(&self.data_root, request).is_none()
-                && (!crate::candle_store::collection_gate::paused(&self.data_root)
-                    || explicit_request(request, &jobs))
+                && (!paused || manual.is_some_and(|ids| ids.contains(&request.request_id)))
         };
         let start = ledger
             .last_dispatched_asset
@@ -1360,7 +1363,7 @@ impl CandleIngestionService {
                     .any(|request| dispatchable(request) && request.key.asset == *asset)
             });
         let Some(selected_asset) = selected_asset else {
-            if ledger.wake_pending {
+            if ledger.wake_pending && !ledger.requests.iter().any(|r| r.state == RequestState::Queued) {
                 ledger.wake_pending = false;
                 persist_locked(&self.path, &ledger)?;
             }
@@ -1540,12 +1543,16 @@ impl CandleIngestionService {
     }
 
     fn claim_pending_wake(&self) -> Result<bool> {
+        self.claim_wake_for_requests(None)
+    }
+
+    fn claim_wake_for_requests(&self, manual: Option<&BTreeSet<String>>) -> Result<bool> {
         let mut ledger = self.ledger.lock().unwrap();
+        let paused = crate::candle_store::collection_gate::paused(&self.data_root);
         let pending = ledger.requests.iter().any(|request| {
                 request.state == RequestState::Queued
                     && request_supply_veto(&self.data_root, request).is_none()
-                    && (!crate::candle_store::collection_gate::paused(&self.data_root)
-                        || explicit_request(request, &ledger.badrow_jobs))
+                    && (!paused || manual.is_some_and(|ids| ids.contains(&request.request_id)))
             });
         if pending && ledger.wake_pending {
             ledger.wake_pending = false;
@@ -1768,6 +1775,8 @@ fn provider_for(key: &IngestionKey) -> Result<&'static str> {
     })
 }
 
+// Request provenance protects retained demand from target retirement only.
+// It never authorizes a paused execution.
 fn explicit_request(request: &IngestionRequest, jobs: &BTreeMap<String, crate::provider_bad_rows::recheck::Job>) -> bool {
     matches!(request.request_source.as_str(), "user_registration" | "integrity_recollection")
         || (request.request_source == "consumer_store_miss"
@@ -2360,8 +2369,12 @@ pub async fn control_handler(
 
     transition
         .map(|(affected, request_ids, wake_worker)| {
-            if wake_worker && affected > 0 {
-                spawn_worker(state);
+            if wake_worker || matches!(action.as_str(), "start" | "resume" | "restart") {
+                let ids = if request_ids.is_empty() {
+                    state.candle_ingestion.snapshot_scope(&body.scope).into_iter()
+                        .filter(|r| r.state == RequestState::Queued).map(|r| r.request_id).collect()
+                } else { request_ids.clone() };
+                spawn_worker_for_requests(state, ids);
             }
             (
                 StatusCode::OK,
@@ -2733,8 +2746,8 @@ pub async fn registration_handler(
                     request_id: Some(request_id.clone()),
                     ..ControlScope::default()
                 })?;
-                spawn_worker(state.clone());
             }
+            spawn_worker_for_requests(state.clone(), vec![request_id.clone()]);
             Ok((request_id, duplicate))
         })
         .map(|(request_id, duplicate)| {
@@ -3985,10 +3998,29 @@ pub(crate) fn spawn_worker(state: Arc<EngineState>) {
 }
 pub(crate) fn worker_running()->bool {WORKER_RUNNING.load(Ordering::Acquire)}
 
+/// Only the current explicit HTTP operation grants this runtime-only scope.
+/// Persisted request_source is provenance, not permission to bypass a later pause.
+pub(crate) fn spawn_worker_for_requests(state: Arc<EngineState>, request_ids: Vec<String>) {
+    if request_ids.is_empty() { return; }
+    spawn_worker_for_requests_with_clock(state, Utc::now, Some(Arc::new(request_ids.into_iter().collect())));
+}
+
 fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>) {
+    spawn_worker_for_requests_with_clock(state, clock, None);
+}
+
+fn spawn_worker_for_requests_with_clock(
+    state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>, manual: Option<Arc<BTreeSet<String>>>,
+) {
+    if manual.is_none() && crate::candle_store::collection_gate::paused(&state.data_root) { return; }
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "ingestion_worker");
-    let Ok(collector) = crate::candle_store::collection_gate::writer(&state.data_root) else { return; };
+    let collector = if manual.is_some() {
+        crate::candle_store::collection_gate::writer(&state.data_root)
+    } else {
+        crate::candle_store::collection_gate::collector(&state.data_root)
+    };
+    let Ok(collector) = collector else { return; };
     let ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
         Err(error) => {
@@ -4001,9 +4033,19 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        // Keep a second explicit HTTP operation's scope until the single writer
+        // is free. Automatic wakes need no waiting task.
+        if manual.is_some() {
+            tokio::spawn(async move {
+                while WORKER_RUNNING.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                spawn_worker_for_requests_with_clock(state, clock, manual);
+            });
+        }
         return;
     }
-    match state.candle_ingestion.claim_pending_wake() {
+    match state.candle_ingestion.claim_wake_for_requests(manual.as_deref()) {
         Ok(true) => {}
         Ok(false) => {
             WORKER_RUNNING.store(false, Ordering::Release);
@@ -4034,7 +4076,7 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
                 );
                 break;
             }
-            let request = match state.candle_ingestion.dispatch_next() {
+            let request = match state.candle_ingestion.dispatch_for_requests(manual.as_deref()) {
                 Ok(Some(request)) => request,
                 Ok(None) => break,
                 Err(error) => {
@@ -4145,24 +4187,22 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
                 }
             }
         }
-        if state.candle_ingestion.snapshot().iter().any(|request| {
-            request.state == RequestState::Queued
-                && request_supply_veto(&state.data_root, request).is_none()
-                && (!crate::candle_store::collection_gate::paused(&state.data_root)
-                    || explicit_request(request, &state.candle_ingestion.badrow_jobs()))
-        }) {
+        let queued = state.candle_ingestion.snapshot();
+        if queued.iter().any(|r| r.state == RequestState::Queued) {
             if let Err(error) = state.candle_ingestion.mark_pending_wake() {
                 tracing::error!("candle ingestion pending wake persistence failed: {error:#}");
             }
         }
-        // A dispatch/checkpoint error can leave queued work and the durable
-        // wake intact. Bound repeated invocations even when no provider awaits.
-        if state.candle_ingestion.wake_pending() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        let paused = crate::candle_store::collection_gate::paused(&state.data_root);
+        let continue_run = queued.iter().any(|request| {
+            request.state == RequestState::Queued
+                && request_supply_veto(&state.data_root, request).is_none()
+                && (!paused || manual.as_ref().is_some_and(|ids| ids.contains(&request.request_id)))
+        });
+        if continue_run { tokio::time::sleep(Duration::from_secs(1)).await; }
         drop(running_guard);
-        if state.candle_ingestion.wake_pending() {
-            spawn_worker_with_clock(state, clock);
+        if continue_run {
+            spawn_worker_for_requests_with_clock(state, clock, manual);
         }
     });
 }
@@ -4807,6 +4847,92 @@ mod tests {
         drop(held);
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn paused_boot_miss_manual_scope_and_resume_preserve_values() {
+        use std::sync::Mutex;
+        async fn idle() {
+            tokio::task::yield_now().await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while worker_running() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap();
+        }
+        async fn completed(state: &Arc<EngineState>, id: &str) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let request = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id==id).unwrap();
+                    assert_ne!(request.state, RequestState::Failed, "{request:?}");
+                    if request.state==RequestState::Completed { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            idle().await;
+        }
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let counted = calls.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol",
+            axum::routing::get(move |AxumPath(symbol): AxumPath<String>| {
+                counted.lock().unwrap().push(symbol);
+                async move {
+                    let raw=json!({"rt_cd":"0","output2":[{"stck_bsop_date":"20260914","stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"2"}]}).to_string();
+                    Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
+                }
+            }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let (root, service)=service("paused-scope");
+        let _owner=crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(root.to_str().unwrap());
+        let ts=integrity_date_timestamp("20260914").unwrap();
+        let key=|symbol: &str| IngestionKey {asset:"equity_kr".into(),market:"krx".into(),symbol:symbol.into(),timeframe:"W".into()};
+        let scope=|id: &str| ControlScope {request_id:Some(id.into()),..Default::default()};
+        // Even a formerly manual request must not gain a new startup grant.
+        let (old, _)=service.register_required(key("005930"),"user_registration",Some(ts),Some(ts)).unwrap();
+        service.start(&scope(&old)).unwrap();
+        drop(service);
+        crate::candle_store::collection_gate::control(root.to_str().unwrap(),"drain").unwrap();
+        let reopened=CandleIngestionService::open(root.to_str().unwrap()).unwrap();
+        let mut engine=offline_engine(&root,reopened,crate::ls_rest::LsAuth::test_fixture_at(&url));
+        engine.gateway_internal_url=url;
+        let state=Arc::new(engine);
+        bootstrap(state.clone());
+        idle().await;
+        assert!(calls.lock().unwrap().is_empty());
+        let retained=state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id==old).unwrap();
+        assert_eq!((retained.state,retained.attempt),(RequestState::Queued,0));
+        let body: StoreMissBody=serde_json::from_value(json!({"key":{"asset":"equity_kr","market":"krx","symbol":"000660","timeframe":"W"},"required_start_ts":ts,"required_end_ts":ts})).unwrap();
+        let (_,Json(miss))=store_miss_handler(State(state.clone()),Json(body)).await.unwrap();
+        let automatic=miss["ingestion"]["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(miss["ingestion"]["state"],"new");
+        state.candle_ingestion.start(&scope(&automatic)).unwrap(); // automatic queue promotion, no HTTP grant
+        spawn_worker(state.clone());idle().await;
+        assert!(calls.lock().unwrap().is_empty());
+        let body: RegistrationBody=serde_json::from_value(json!({"asset":"equity_kr","market":"krx","symbol":"035420","timeframe":"W","required_start_ts":ts,"required_end_ts":ts})).unwrap();
+        let (_,Json(registered))=registration_handler(State(state.clone()),Json(body)).await.unwrap();
+        completed(&state,registered["request_id"].as_str().unwrap()).await;
+        assert_eq!(*calls.lock().unwrap(),vec!["035420"]);
+        for id in [&old,&automatic] {
+            let r=state.candle_ingestion.snapshot().into_iter().find(|r| &r.request_id==id).unwrap();
+            assert_eq!((r.state,r.attempt),(RequestState::Queued,0));
+        }
+        assert_eq!(crate::candle_store::read_candles(root.to_str().unwrap(),"krx","W","035420"),vec![Candle::new(ts,100.,110.,90.,105.,2.)]);
+        // A fresh manual checkpoint retry keeps its consumer provenance, but its
+        // exact request ID is authorized. The other queued ID stays untouched.
+        state.candle_ingestion.fail(&automatic,"fixture","retry","retry",true).unwrap();
+        let body: ControlBody=serde_json::from_value(json!({"scope":{"request_id":automatic},"idempotency_key":"manual-scope-retry","restart_mode":"checkpoint"})).unwrap();
+        control_handler(State(state.clone()),AxumPath("restart".into()),Json(body)).await.unwrap();
+        completed(&state,&automatic).await;
+        assert_eq!(*calls.lock().unwrap(),vec!["035420","000660"]);
+        let r=state.candle_ingestion.snapshot().into_iter().find(|r|r.request_id==old).unwrap();
+        assert_eq!((r.state,r.attempt),(RequestState::Queued,0));
+        assert_eq!(state.candle_ingestion.snapshot().into_iter().find(|r|r.request_id==automatic).unwrap().request_source,"consumer_store_miss");
+        crate::candle_store::collection_gate::post_handler(State(state.clone()),AxumPath("resume".into())).await.unwrap();
+        completed(&state,&old).await;
+        assert_eq!(*calls.lock().unwrap(),vec!["035420","000660","005930"]);
+        assert!(!crate::candle_store::collection_gate::paused(root.to_str().unwrap()));
+        server.abort();std::fs::remove_dir_all(root).unwrap();
     }
 
     fn service(name: &str) -> (PathBuf, CandleIngestionService) {
@@ -8249,8 +8375,13 @@ mod tests {
             items: vec![br::Selection { id: item.id, revision: item.revision, raw_row_sha256: item.observation.raw_row_sha256 }],
             reason: "manual".into(), ledger_request_id: "op-pause-manual".into(),
         };
-        assert!(br::recheck::register(&state, &m, false, now).is_ok());
-        let manual = state.candle_ingestion.dispatch_next().unwrap().unwrap();
+        let registered = br::recheck::register(&state, &m, false, now).unwrap();
+        let id = registered["items"][0]["request_id"].as_str().unwrap().to_owned();
+        // Stored provenance alone cannot bypass pause; the current manual call
+        // carries only the request ID returned by its registration.
+        assert!(state.candle_ingestion.dispatch_next().unwrap().is_none());
+        let ids = [id].into_iter().collect();
+        let manual = state.candle_ingestion.dispatch_for_requests(Some(&ids)).unwrap().unwrap();
         assert!(!state.candle_ingestion.badrow_jobs()[&manual.request_id].automatic);
         br::recheck::before_fetch(&state, &manual).unwrap();
         assert_eq!(gate(root_str, "status").unwrap()["drained"], true);

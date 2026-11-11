@@ -880,7 +880,7 @@ fn keys_for(
 /// 요청은 중복 판정에서 빠지므로 다시 추가하면 새 요청이 생긴다.
 fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes: &[String]) -> Value {
     let mut rows = Vec::new();
-    let mut started = 0usize;
+    let mut manual_ids = Vec::new();
     for code in codes {
         let (keys, nxt_note) = target_keys(&state.data_root, market, code);
         for key in keys {
@@ -890,7 +890,7 @@ fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes:
                 .register(key, TARGET_REQUEST_SOURCE)
                 .and_then(|(request_id, duplicate)| {
                     if !duplicate {
-                        started += state.candle_ingestion.start(&crate::candle_ingestion::ControlScope {
+                        state.candle_ingestion.start(&crate::candle_ingestion::ControlScope {
                             request_id: Some(request_id.clone()),
                             ..Default::default()
                         })?;
@@ -898,6 +898,7 @@ fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes:
                     Ok((request_id, duplicate))
                 }) {
                 Ok((request_id, duplicate)) => {
+                    manual_ids.push(request_id.clone());
                     row["request_id"] = json!(request_id);
                     row["duplicate"] = json!(duplicate);
                 }
@@ -913,9 +914,7 @@ fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes:
             rows.push(json!({"code": code, "market": "nxt", "skipped": note}));
         }
     }
-    if started > 0 {
-        crate::candle_ingestion::spawn_worker(state.clone());
-    }
+    crate::candle_ingestion::spawn_worker_for_requests(state.clone(), manual_ids);
     Value::Array(rows)
 }
 
