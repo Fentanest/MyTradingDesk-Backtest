@@ -1528,7 +1528,9 @@ async fn verify_after(
     let proven = match forced {
         Some(error) => Err(error),
         None => tokio::task::spawn_blocking(move || {
-            let (_, snapshot) = crate::series_fetch::freshness::load_proven(&state2.data_root)?;
+            let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(
+                crate::historical_reader::HistoricalAuthorityProof::capture(&state2.data_root)?,
+            );
             crate::ls_overseas_chart::load_us_store_proven(
                 &state2,
                 &snapshot,

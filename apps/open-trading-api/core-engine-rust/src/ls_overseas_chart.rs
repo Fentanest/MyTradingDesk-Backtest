@@ -1607,7 +1607,8 @@ async fn build_chart(
         );
     };
     let intraday = crate::intraday_adapter::begin_us(&state.data_root, edate, days_arg, ncnt, now);
-    let (_, history_snapshot) = crate::series_fetch::freshness::load_proven(&state.data_root)
+    let history_snapshot = crate::historical_reader::HistoricalAuthorityProof::capture(&state.data_root)
+        .map(crate::historical_reader::HistoricalReadSnapshot::new)
         .map_err(|error| format!("historical_authority_unavailable: {error}"))?;
 
     match ncnt {

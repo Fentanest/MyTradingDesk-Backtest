@@ -153,10 +153,9 @@ impl FileGeneration {
     }
 }
 
-/// Stable identity of every file consumed by the N2 expectation loader.
-/// The actual calendar/contract contents are validated by that loader; this
-/// generation proof binds its result to later historical-cache reuse without
-/// rereading the contents for every cache lookup.
+/// Cache identity of the shipped session/format contracts. Calendar ledgers,
+/// frozen history and row proofs are not prerequisites for stored candle reads.
+/// Directory/file generations below still invalidate changed canonical data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HistoricalAuthorityProof {
     contract_dir: PathBuf,

@@ -863,6 +863,7 @@ fn dedup_calendar_buckets(
 
 // U28: every bucket needs authority, including historical/future buckets.
 // Load once per API request; missing/closed-with-no-bar calendars cannot certify OHLCV.
+#[cfg(test)]
 fn domestic_period_closed<C: crate::candle_expectations::Calendar>(
     engine: &crate::candle_expectations::ExpectationEngine<C>,
     ts: i64,
@@ -1075,8 +1076,9 @@ async fn candles_read_legacy(
     let from_ts = parse_bound(&query.from, false);
     let to_ts = parse_bound(&query.to, true);
     let data_root = state.data_root.clone();
-    let (_, history_snapshot) = tokio::task::spawn_blocking(move || {
-        crate::series_fetch::freshness::load_proven(&data_root)
+    let history_snapshot = tokio::task::spawn_blocking(move || {
+        crate::historical_reader::HistoricalAuthorityProof::capture(&data_root)
+            .map(crate::historical_reader::HistoricalReadSnapshot::new)
     })
     .await
     .map_err(|error| error.to_string())
@@ -1213,18 +1215,9 @@ async fn candles_read_legacy(
     // 출처가 아니라 정산 시각뿐이다.
     // 일봉 계열(D/W/M/Y)일 때만 이 규약이 적용된다. 필터와 아래 표식이 **같은 값**을
     // 쓰도록 여기서 한 번만 해석한다 — 둘이 갈리면 "걸러졌는데 표식은 확정"이 가능해진다.
-    let period_engine = matches!(store_period, Some("W" | "M" | "Y"))
-        .then(|| crate::candle_expectations::ExpectationEngine::load(
-            std::path::Path::new(&state.data_root), 0,
-        ).ok()).flatten();
-    let unsettled = |ts, p| {
-        if matches!(p, "W" | "M" | "Y") {
-            !period_engine.as_ref().is_some_and(|engine|
-                domestic_period_closed(engine, ts, p, venue, judged_at))
-        } else {
-            candle_store::is_unsettled_daily_bar(ts, p, venue, now_kst)
-        }
-    };
+    // Stored provider rows do not need a calendar's permission. The existing
+    // bucket clock still distinguishes a forming period from past history.
+    let unsettled = |ts, p| candle_store::is_unsettled_daily_bar(ts, p, venue, now_kst);
     let mut live_ts: Option<i64> = None;
     let mut minute_live_timestamps = std::collections::HashSet::<i64>::new();
     let mut minute_live_acquired = std::collections::HashMap::<i64, DateTime<chrono::Utc>>::new();
@@ -1921,6 +1914,57 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
+    #[tokio::test]
+    async fn degate_i_stored_values_without_calendar_match_calendar_control() {
+        let root = std::env::temp_dir().join(format!("degate-i-read-{}", crate::candle_wal::tx_id()));
+        let ts = 1740960060_i64; // 2025-03-03 09:01 KST
+        for (period, rows) in [
+            ("1m", format!("{ts},10,12,9,11,2\n{},11,15,10,14,3\n", ts + 120)),
+            ("D", "1740960000,10,12,9,11,0\n".into()),
+        ] {
+            let path = root.join(format!("candle-store/krx/{period}/005930.csv"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, rows).unwrap();
+        }
+        let state = n7s9_2f_engine(&root, None);
+        let read = |state: Arc<EngineState>, period: &str, day: Option<&str>| {
+            let query = CandlesReadQuery { _window: None, period: Some(period.into()),
+                venue: Some("krx".into()), from: day.map(str::to_owned), to: day.map(str::to_owned),
+                limit: Some(10), include_today: Some("0".into()) };
+            async move { candles_read_legacy(State(state), Path("005930".into()), Query(query)).await.unwrap().0 }
+        };
+        let mut before = Vec::new();
+        for day in [None, Some("20250303")] {
+            for (period, expected) in [
+                ("1m", vec![(ts,10.,12.,9.,11.,2.), (ts+120,11.,15.,10.,14.,3.)]),
+                ("3m", vec![(ts+120,10.,15.,9.,14.,5.)]),
+                ("D", vec![(1740960000,10.,12.,9.,11.,0.)]),
+            ] {
+                let value = read(state.clone(), period, day).await;
+                let actual: Vec<_> = value["candles"].as_array().unwrap().iter().map(|c|
+                    (c["ts"].as_i64().unwrap(), c["open"].as_f64().unwrap(), c["high"].as_f64().unwrap(),
+                    c["low"].as_f64().unwrap(), c["close"].as_f64().unwrap(), c["volume"].as_f64().unwrap())).collect();
+                assert_eq!(actual, expected, "{period}/{day:?}");
+                before.push((period, day, serde_json::to_vec(&value["candles"]).unwrap()));
+            }
+        }
+        let empty = read(state.clone(), "3m", Some("20250304")).await;
+        assert_eq!(empty["count"], 0);
+        assert!(empty["candles"].as_array().unwrap().is_empty());
+        assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
+        assert!(!root.join("shared/market-calendar/frozen").exists());
+        assert!(!root.join("candle-ingestion/row-proofs").exists());
+        let calendar = root.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(calendar.parent().unwrap()).unwrap();
+        let entries = crate::candle_expectations::tests::period_calendar("20250303", "20250304");
+        std::fs::write(calendar, serde_json::to_vec(&json!({"schema_version":2,
+            "generated_at":"2026-11-11T00:00:00Z", "entries":entries.0.values().collect::<Vec<_>>()})).unwrap()).unwrap();
+        for (period, day, bytes) in before {
+            assert_eq!(serde_json::to_vec(&read(state.clone(), period, day).await["candles"]).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn live2_f1_us_backfill_accepts_timeframe_aliases_and_preserves_minutes() {
         assert_eq!(us_backfill_periods(" 1d,weekly,1mo,yearly,1m,15M,invalid "),
@@ -2268,17 +2312,10 @@ mod tests {
                 body["persistence_coverage"]["identity"]["timeframe"],
                 period
             );
-            // U28: this fixture proves one day only, so W/M/Y have no
-            // complete calendar authority and must leave the default response.
-            let unverified_period = matches!(period, "W" | "M" | "Y");
-            assert_eq!(body["persistence_coverage"]["status"],
-                if unverified_period { "empty" } else { "unavailable" });
-            if unverified_period {
-                assert!(body["candles"].as_array().unwrap().is_empty());
-            }
-            let expected = if unverified_period {
-                "not_applicable"
-            } else if period == "1m" {
+            // Calendar coverage is diagnostic; all stored provider rows survive.
+            assert_eq!(body["candles"][0]["close"], 105.0);
+            assert_eq!(body["persistence_coverage"]["status"], "unavailable");
+            let expected = if period == "1m" {
                 "minute_evidence_not_supported"
             } else {
                 "history_binding_unavailable"
