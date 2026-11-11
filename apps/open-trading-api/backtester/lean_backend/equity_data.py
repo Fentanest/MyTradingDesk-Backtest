@@ -48,8 +48,8 @@ def minute_labels(day, calendar, market):
     return labels
 
 
-def project_minutes(bars, minutes, market, expected, *, native=False):
-    """Check populated buckets before aggregation; never fill absent minutes."""
+def project_minutes(bars, minutes, market, *, native=False):
+    """Aggregate received rows in the existing market grid; never fill gaps."""
     profile = INPUTS[market]
     zone = ZoneInfo(profile['zone'])
     width = minutes * 60
@@ -57,13 +57,10 @@ def project_minutes(bars, minutes, market, expected, *, native=False):
     def epoch(bar):
         return int(bar.time.replace(tzinfo=zone).timestamp())
 
-    if minutes == 1:
-        # Raw rows need no calendar permission; keep the selected session scope.
-        if profile['session']:
-            contract = json.loads(Path(__file__).with_name(profile['session_contract']).read_text())
-            window = contract['projections']['evaluation_sessions'][profile['session']]
-            bars = [bar for bar in bars if window['open_min'] <= bar.time.hour * 60 + bar.time.minute < window['close_min']]
-        expected = {epoch(bar) for bar in bars}
+    window = None
+    if profile['session']:
+        contract = json.loads(Path(__file__).with_name(profile['session_contract']).read_text())
+        window = contract['projections']['evaluation_sessions'][profile['session']]
 
     def bucket(stamp):
         if profile['end_label']:
@@ -74,9 +71,6 @@ def project_minutes(bars, minutes, market, expected, *, native=False):
         midnight = wall.replace(hour=0, minute=0, second=0, microsecond=0)
         return int(midnight.timestamp()) + (wall.hour * 3600 + wall.minute * 60) // width * width
 
-    required = defaultdict(set)
-    for stamp in expected:
-        required[bucket(stamp)].add(stamp)
     grouped = defaultdict(list)
     previous = None
     for bar in bars:
@@ -85,26 +79,19 @@ def project_minutes(bars, minutes, market, expected, *, native=False):
             raise ValueError('historical_data_unavailable: minute labels not increasing')
         previous = stamp
         key = stamp if native else bucket(stamp)
-        if native:
-            if key not in required:
-                continue  # other sessions in the same canonical store
-        elif stamp not in expected:
-            if min(expected) <= stamp <= max(expected):
-                raise ValueError('historical_data_unavailable: unproved minute label')
-            continue
+        if window:
+            wall_minute = bar.time.hour * 60 + bar.time.minute
+            if native and (wall_minute < window['open_min'] or wall_minute + minutes > window['close_min']):
+                raise ValueError('historical_data_unavailable: native minute bar crosses selected session boundary')
+            if not window['open_min'] <= wall_minute < window['close_min']:
+                continue
+        if minutes > 1 and stamp % 60:
+            raise ValueError('historical_data_unavailable: unproved minute label')
         grouped[key].append(bar)
     result = []
     for key, rows in sorted(grouped.items()):
-        labels = {epoch(bar) for bar in rows}
-        if native and not profile['end_label'] and len(required[key]) != minutes:
-            raise ValueError('historical_data_unavailable: native minute bar crosses selected session boundary')
-        if not native and labels != required[key]:
-            raise ValueError(f'historical_data_unavailable: incomplete 1m backing for {minutes}m bucket {key}')
-        # All primary readers use availability labels. LS start labels move
-        # to the actual final source-minute end, including early closes.
-        visible = key if profile['end_label'] else max(required[key]) + 60
-        if visible > datetime.now(UTC).timestamp():
-            raise ValueError('historical_data_unavailable: minute not closed')
+        # LS start labels become the bucket end, independently of missing rows.
+        visible = key if profile['end_label'] else key + width
         result.append(Bar(time=datetime.fromtimestamp(visible, zone).replace(tzinfo=None),
                           open=rows[0].open, high=max(r.high for r in rows),
                           low=min(r.low for r in rows), close=rows[-1].close,

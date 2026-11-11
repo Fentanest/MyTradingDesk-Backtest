@@ -232,11 +232,18 @@ fn forming_series(
     kr_intraday: bool,
 ) -> Vec<Candle> {
     let coarser = matches!((timeframe_secs(series_tf), timeframe_secs(base_tf)), (Some(s), Some(b)) if s > b);
-    if !coarser || period_bucket(0, series_tf, is_us, kr_intraday).is_none() {
-        return Vec::new();
-    }
+    if !coarser { return Vec::new(); }
+    let bucket = |ts| {
+        if let Some(width) = intraday_width_secs(series_tf) {
+            let label = if kr_intraday { crate::minute_backing::MinuteLabel::End }
+                        else { crate::minute_backing::MinuteLabel::Start };
+            Some((label.bucket(ts, (width / 60) as u32), 0, 0))
+        } else {
+            period_bucket(ts, series_tf, is_us, kr_intraday).map(|(y, m, d)| (i64::from(y), m, d))
+        }
+    };
     struct Acc {
-        key: (i32, u32, u32),
+        key: (i64, u32, u32),
         priced: Option<Candle>,
         last_close: f64,
         volume: f64,
@@ -248,7 +255,7 @@ fn forming_series(
         while next < sub.len() && sub[next].ts <= bar.ts {
             let row = sub[next];
             next += 1;
-            let Some(key) = period_bucket(row.ts, series_tf, is_us, kr_intraday) else { continue };
+            let Some(key) = bucket(row.ts) else { continue };
             if acc.as_ref().map_or(true, |a| a.key != key) {
                 acc = Some(Acc { key, priced: None, last_close: row.close, volume: 0.0 });
             }
@@ -267,7 +274,7 @@ fn forming_series(
             }
         }
         let Some(a) = acc.as_ref() else { continue };
-        if period_bucket(bar.ts, series_tf, is_us, kr_intraday) != Some(a.key) {
+        if bucket(bar.ts) != Some(a.key) {
             continue;
         }
         out.push(match a.priced {
@@ -387,7 +394,7 @@ pub fn build_graph_series(
             ..Default::default()
         };
         // One auxiliary-series read: raw rows -> end bound -> calculation clock.
-        let load_rows = |series_ref: &RuntimeSeriesRef| -> Result<Vec<Candle>, String> {
+        let load_rows = |series_ref: &RuntimeSeriesRef, lower: bool| -> Result<Vec<Candle>, String> {
             let other_equity = super::is_equity_series_target(&series_ref.target, req.market_label());
             let raw = if series_ref.target == "self" || other_equity {
                 let symbol = if other_equity { &series_ref.target } else { symbol };
@@ -406,13 +413,13 @@ pub fn build_graph_series(
             let domestic_period = crate::domestic_index_code_for_target(&series_ref.target)
                 .is_some()
                 && matches!(series_ref.timeframe.as_str(), "1w" | "1mo" | "1y");
-            let series = shift_visibility(
+            let series = if lower && base_is_intraday && (series_ref.target == "self" || other_equity) { raw } else { shift_visibility(
                 raw,
                 &series_ref.timeframe,
                 true,
                 matches!(series_ref.target.as_str(), "spx" | "comp" | "dji") || (is_us && !domestic_period),
                 !is_us && (series_ref.target == "self" || other_equity),
-            );
+            ) };
             Ok(up_to(series, end_ts))
         };
         for series_ref in &refs {
@@ -421,9 +428,9 @@ pub fn build_graph_series(
             }
             let rows = if forming_refs.contains(series_ref) && !closed_refs.contains(series_ref) {
                 // Final period rows are optional only when no closed consumer needs them.
-                load_rows(series_ref).unwrap_or_default()
+                load_rows(series_ref, false).unwrap_or_default()
             } else {
-                load_rows(series_ref)?
+                load_rows(series_ref, false)?
             };
             context.series.insert(series_ref.clone(), rows);
         }
@@ -434,7 +441,7 @@ pub fn build_graph_series(
             let sub = if series_ref.target == "self" {
                 base.clone()
             } else {
-                load_rows(&RuntimeSeriesRef::new(&series_ref.target, &base_tf)).unwrap_or_default()
+                load_rows(&RuntimeSeriesRef::new(&series_ref.target, &base_tf), intraday_width_secs(&series_ref.timeframe).is_some()).unwrap_or_default()
             };
             let forming = forming_series(&base, &sub, &series_ref.timeframe, &base_tf, is_us, !is_us && base_is_intraday);
             context.forming.insert(series_ref, forming);
@@ -679,6 +686,25 @@ mod tests {
         ]);
         assert!(forming_series(&base, &base, "15m", "15m", false, true).is_empty());
         assert!(forming_series(&base, &base, "1m", "15m", false, true).is_empty());
+    }
+
+    #[test]
+    fn w4_intraday_forming_values_boundaries_and_missing() {
+        for us in [false, true] {
+            let start = D10 + if us { 0 } else { 60 };
+            let rows = vec![c(start,77.,79.,70.,78.,0.), c(start+120,10.,12.,9.,11.,2.),
+                c(start+180,11.,15.,10.,14.,3.), c(start+240,500.,500.,500.,500.,0.),
+                c(D10+if us {3540} else {3600},14.,16.,12.,15.,1.),
+                c(D10+if us {3600} else {3660},20.,22.,19.,21.,4.)];
+            let mut base = rows.clone();
+            base.push(c(D10+7260,99.,99.,99.,99.,1.));
+            let expected = vec![c(start,78.,78.,78.,78.,0.), rows[1],
+                c(start+180,10.,15.,9.,14.,5.), c(start+240,10.,15.,9.,14.,5.),
+                c(rows[4].ts,10.,16.,9.,15.,6.), rows[5]];
+            assert_eq!(forming_series(&base,&rows,"60m","1m",us,!us),expected);
+            assert_eq!(forming_series(&base[2..3],&rows,"60m","1m",us,!us),expected[2..3]);
+            assert!(forming_series(&base,&[],"60m","1m",us,!us).is_empty());
+        }
     }
 
     #[test]

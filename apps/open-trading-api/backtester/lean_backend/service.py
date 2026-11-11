@@ -1493,11 +1493,7 @@ class LeanBacktestService:
                 market=market, symbol=symbol, timeframe=f"{minutes}m" if native else "1m",
                 start_date=start_date, end_date=end_date, execution=True,
             )
-            expected = set()
-            if minutes > 1:
-                for day in sorted({bar.time.date() for bar in bars}):
-                    expected.update(await self.candle_store.equity_minute_labels(market, day))
-            return project_minutes(bars, minutes, market, expected, native=native)
+            return project_minutes(bars, minutes, market, native=native)
         except (CandleStoreError, ValueError) as exc:
             if isinstance(exc, CandleStoreError):
                 raise LeanBacktestError(candle_store_guidance(exc, symbol, profile["name"] + " 분봉")) from exc

@@ -69,7 +69,7 @@ def test_c2_rust_aggregate_and_future_invariance(market):
     assert forming_rows([D10], rows + [(D10+172800, (900,999,800,999,99))], '1d', '15m', market) == expected[:1]
     zeros = [(D10, (77,77,77,77,0)), (D10+900, (10,12,9,11,5)), (D10+1800, (50,50,50,50,0))]
     assert forming_rows([r[0] for r in zeros], zeros, '1d', '15m', market) == [zeros[0], zeros[1], (D10+1800, (10,12,9,11,5))]
-    assert forming_rows([D10], rows, '60m', '15m', market) == []
+    assert forming_rows([D10], rows, '15m', '15m', market) == []
 
 
 def test_c2_rust_week_month_boundaries():
@@ -211,3 +211,49 @@ async def test_c2_rust_forming_only_without_upper_and_missing_peer(monkeypatch,t
     scope['peer']=math.nan
     exec(textwrap.dedent(gen._generate_single_condition(cond,'gate')),scope)
     assert scope['gate_signal'] is False
+
+
+@pytest.mark.parametrize('market', ['krx','us'])
+def test_w4_intraday_forming_values_boundaries_and_missing_notice(market,monkeypatch,tmp_path):
+    # CSV availability labels: KRX 09:01 end, US 09:01 end of stored 09:00 start.
+    start = D10 + 60
+    rows = [(start,(77,79,70,78,0)),(start+120,(10,12,9,11,2)),
+            (start+180,(11,15,10,14,3)),(start+240,(500,500,500,500,0)),
+            (D10+3600,(14,16,12,15,1)),(D10+3660,(20,22,19,21,4))]
+    base = [r[0] for r in rows] + [D10+7260]
+    expected = [(start,(78,78,78,78,0)), rows[1],
+                (start+180,(10,15,9,14,5)),(start+240,(10,15,9,14,5)),
+                (D10+3600,(10,16,9,15,6)),rows[-1]]
+    projected = forming_rows(base,rows,'60m','1m',market)
+    assert projected == expected
+    assert forming_rows([base[2]],rows,'60m','1m',market) == expected[2:3]
+    gen = generator(timeframe='60m')
+    stub,symbol = runtime(gen,monkeypatch,tmp_path)
+    key = gen._series_key('self','60m')
+    stub._forming_inputs[(symbol,key)] = {datetime.fromtimestamp(at,UTC).replace(tzinfo=None):row(datetime.fromtimestamp(at,UTC).replace(tzinfo=None),v[3],v[4]) for at,v in projected}
+    at = datetime.fromtimestamp(base[-1],UTC).replace(tzinfo=None)
+    stub.series_px[symbol][key] = {'Close':200}
+    assert not evaluate(gen,stub,symbol,at)
+    assert f'forming 자료 없음 {len(stub._forming_missing)}회' == 'forming 자료 없음 1회'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('market', ['krx','us'])
+async def test_w4_intraday_forming_preparation_without_upper(market,monkeypatch,tmp_path):
+    gen = generator(timeframe='60m')
+    gen = LeanCodeGenerator(gen.schema, CodeGenConfig(interval='1m',market='us' if market=='us' else 'kr'))
+    work = SimpleNamespace(data_dir=tmp_path/'workspace')
+    primary = work.data_dir/'equity'/('usa' if market=='us' else 'krx')/'minute/s.csv'
+    primary.parent.mkdir(parents=True)
+    primary.write_text('20260910 09:31,90,90,90,90,10000\n20260910 09:33,150,150,150,150,10000\n')
+    store = SimpleNamespace(fetch_equity=AsyncMock(side_effect=AssertionError("equity_reader must be used")))
+    await prepare_forming(store,work,['s'],collect_series_references(gen.schema),'1m',date(2026,9,10),date(2026,9,10),market,AsyncMock(return_value=[]))
+    key = gen._series_key('self','60m')
+    assert (work.data_dir/'auxiliary'/key/'s.csv').read_text() == ''
+    projected = [line.split(',') for line in (work.data_dir/'auxiliary'/key/'s.forming.csv').read_text().splitlines()]
+    assert [(cols[0],tuple(map(float,cols[1:]))) for cols in projected] == [
+        ('20260910 09:31:00',(90,90,90,90,10000)),
+        ('20260910 09:33:00',(90,150,90,150,20000))]
+    stub,symbol = runtime(gen,monkeypatch,work.data_dir)
+    assert not evaluate(gen,stub,symbol,datetime(2026,9,10,9,31))
+    assert evaluate(gen,stub,symbol,datetime(2026,9,10,9,33))

@@ -25,8 +25,7 @@ pub(crate) fn select_minute_backing(minutes: u32, direct: bool, grid_exact: bool
     else { None }
 }
 
-/// Legacy raw-store views share selection and arithmetic. These views alone
-/// are not admissibility proof for backtests; the proven loader checks slots.
+/// Store and backtest views share selection and received-row arithmetic.
 pub(crate) fn read_minutes(
     minutes: u32, grid_exact: bool, label: MinuteLabel,
     mut read: impl FnMut(&str) -> Vec<Candle>,
@@ -80,4 +79,18 @@ mod tests {
             assert_eq!(out, vec![Candle::new(86400 + if label == MinuteLabel::End {180} else {0}, 10.,14.,9.,13.,6.)]);
         }
     }
+    #[test]
+    fn w4_sparse_three_minute_values_and_empty_bucket() {
+        for label in [MinuteLabel::Start, MinuteLabel::End] {
+            let offset = if label == MinuteLabel::End { 60 } else { 0 };
+            let start = 86400 + offset;
+            let bars = [Candle::new(start,10.,12.,9.,11.,2.), Candle::new(start+120,11.,15.,10.,14.,3.),
+                        Candle::new(start+360,77.,79.,70.,78.,0.)];
+            let first = if label == MinuteLabel::End { 86580 } else { 86400 };
+            assert_eq!(aggregate_minutes(&bars,3,label), vec![Candle::new(first,10.,15.,9.,14.,5.),
+                Candle::new(first+360,77.,79.,70.,78.,0.)]);
+            assert!(aggregate_minutes(&[],3,label).is_empty());
+        }
+    }
+
 }

@@ -702,3 +702,39 @@ fn c2_fix_forming_at_period_close_keeps_lower_aggregate_instead_of_final() {
         1
     );
 }
+
+
+#[test]
+fn w4_intraday_forming_peer_uses_stored_clock_and_missing_only_warns() {
+    for (market, venue, symbol, peer, start) in [
+        ("kr", "krx", "005930", "000660", "2026-09-10T00:01:00Z"),
+        ("us", "us", "AAPL", "MSFT", "2026-09-10T13:30:00Z"),
+    ] {
+        let f = Fixture::new();
+        let t = at(start).timestamp();
+        f.bars(&format!("candle-store/{venue}/1m/{symbol}.csv"), &[bar(t,110.),bar(t+120,111.)]);
+        let lower = format!("candle-store/{venue}/1m/{peer}.csv");
+        f.bars(&lower,&[bar(t,90.),bar(t+120,150.),bar(t+180,999.)]);
+        let mut p = c2_fix_forming_plan();
+        let n = p.nodes.get_mut("gate").unwrap();
+        for k in ["series_timeframe","left_series_timeframe"] { n.data.insert(k.into(),json!("60m")); }
+        for k in ["series_target","left_series_target"] { n.data.insert(k.into(),json!(peer)); }
+        let req = RunRequest { market:market.into(), venue:Some(venue.into()), session:Some("regular".into()),
+            symbols:vec![symbol.into()],start_date:"2026-09-10".into(),end_date:"2026-09-10".into(),interval:"1m".into(),
+            krx_instruments:crate::backtester::krx_tick::fixture_instruments(),initial_capital:100000.,..Default::default() };
+        let load = || build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),f.root(),&req,&p,&HashMap::new()).unwrap();
+        let data = load();
+        let forming = &data.context_by_symbol[symbol].forming[&RuntimeSeriesRef::new(peer,"60m")];
+        assert_eq!(forming,&vec![bar(t,90.),Candle::new(t+120,90.,150.,90.,150.,20000.)]);
+        let run = |data: &crate::backtester::series_loader::GraphSeriesData| run_with_series(&req,&data.base_by_symbol,None,None,Some(&p),None,&data.context_by_symbol).unwrap();
+        let result = run(&data);
+        assert_eq!(result.trades.iter().filter(|t|t.direction == "Buy").count(),1);
+        assert!(result.data_warnings.iter().all(|w|!w.contains("forming 자료 없음")));
+        std::fs::remove_file(f.0.join(lower)).unwrap();
+        let absent = load();
+        assert!(absent.context_by_symbol[symbol].forming[&RuntimeSeriesRef::new(peer,"60m")].is_empty());
+        let result = run(&absent);
+        assert!(result.trades.is_empty());
+        assert!(result.data_warnings.iter().any(|w|w == "forming 자료 없음 2회: 진행 중인 기간봉을 만들 하위 주기 저장 자료가 없어 해당 조건을 값 없이 평가했습니다."));
+    }
+}

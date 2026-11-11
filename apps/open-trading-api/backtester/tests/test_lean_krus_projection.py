@@ -51,7 +51,7 @@ def store_rows(root, market, period, symbol, stamps):
 
 def service_for(root):
     store = HistoricalCandleStore(root, 'http://core.test', transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, json=calendar()) if request.url.path == '/api/market-calendar'
+        lambda request: httpx.Response(503, json={}) if request.url.path == '/api/market-calendar'
         else httpx.Response(409, json=dict(status='not_collected', reason='수집 대상 아님'))))
     return build_test_service(root.parent, gateway=object(), candle_store=store)
 
@@ -68,7 +68,7 @@ def test_same_capability_intervals_and_regular_session_only():
 
 
 @pytest.mark.asyncio
-async def test_us_minute_csv_reader_keeps_regular_edges_and_refuses_gap(tmp_path):
+async def test_us_minute_csv_reader_keeps_regular_edges_and_sparse_bucket(tmp_path):
     from kis_backtest.codegen.generator import emit_equity_data_class
     root = tmp_path/'data'
     zone = ZoneInfo('America/New_York')
@@ -88,10 +88,10 @@ async def test_us_minute_csv_reader_keeps_regular_edges_and_refuses_gap(tmp_path
     exec(emit_equity_data_class('USEquity','usa',False),ns)
     row = ns['USEquity']().Reader(type('Config',(),{'Symbol':'AAPL'})(),lines[0],None,False)
     assert row.Time == datetime(2024,7,1,9,35) and row['Close'] == 100.5678
-    # A missing interior minute cannot become a four-minute 5m candle.
+    # Received rows remain usable when an interior minute is absent.
     _,proof = store_rows(root,'us','1m','AAPL',stamps[:3]+stamps[4:])
-    with pytest.raises(LeanBacktestError,match='incomplete 1m backing'):
-        await service._load_equity_intraday('AAPL',day,day,'5m','us')
+    sparse = await service._load_equity_intraday('AAPL',day,day,'5m','us')
+    assert [(b.time, b.volume) for b in sparse] == [(datetime(2024,7,1,9,35),40), (datetime(2024,7,1,16),50)]
     # Received rows need no retained proof: deleting it changes nothing.
     proof.unlink()
     bars = await service._load_equity_intraday('AAPL',day,day,'1m','us')
@@ -105,11 +105,11 @@ def test_common_minute_projection_grid_dst_and_partial_close(market,zone,clock):
         bars = [Bar(time=(start+timedelta(minutes=n)).replace(tzinfo=None),open=100+n,high=105+n,
                     low=99+n,close=101+n,volume=10) for n in range(3)]
         expected = {int((start+timedelta(minutes=n)).timestamp()) for n in range(3)}
-        result = project_minutes(bars,3,market,expected)
+        result = project_minutes(bars,3,market)
         assert len(result)==1 and result[0].volume==30 and result[0].close==103
         assert result[0].time.minute == (3 if market=='krx' else 33)
-        with pytest.raises(ValueError,match='incomplete 1m backing'):
-            project_minutes([bars[0],bars[2]],3,market,expected)
+        sparse = project_minutes([bars[0],bars[2]],3,market)
+        assert [(b.time,b.open,b.high,b.low,b.close,b.volume) for b in sparse] == [(result[0].time,100,107,99,103,20)]
     day=date(2024,7,3)
     labels=minute_labels(day,calendar(end=13*3600),'us')
     assert max(labels)==int(datetime(2024,7,3,12,59,tzinfo=ZoneInfo('America/New_York')).timestamp())
@@ -219,7 +219,7 @@ async def test_us_native_interior_bars_and_full_service_consumer(tmp_path,monkey
         bars=await service._load_equity_intraday('AAPL',day,day,f'{minutes}m','us')
         assert bars[0].time.hour==12+minutes//60 and bars[0].volume==10
     starts=[datetime(2024,3,1,9,30,tzinfo=zone),datetime(2024,7,1,9,30,tzinfo=zone)]
-    stamps=[int((start+timedelta(minutes=n)).timestamp()) for start in starts for n in range(5)]
+    stamps=[int((start+timedelta(minutes=n)).timestamp()) for start in starts for n in [0,2,4]]
     store_rows(root,'us','1m','AAPL',stamps)
     request=build_us_daily_request().model_copy(update=dict(interval='5m',start_date='2024-07-01',end_date='2024-07-01',
         yaml_content=(Path(__file__).parents[1]/'templates/sma_crossover.kis.yaml').read_text()))
@@ -236,4 +236,15 @@ def test_unproved_in_session_label_is_not_silently_dropped():
     expected={int((start+timedelta(minutes=n)).timestamp()) for n in range(3)}
     row=Bar(time=start.replace(tzinfo=None)+timedelta(seconds=30),open=1,high=1,low=1,close=1,volume=0)
     with pytest.raises(ValueError,match='unproved minute label'):
-        project_minutes([row],3,'us',expected)
+        project_minutes([row],3,'us')
+
+
+@pytest.mark.parametrize('market,zone,clock', [('krx','Asia/Seoul',(9,1)),('us','America/New_York',(9,30))])
+def test_w4_sparse_three_minute_values_and_empty_bucket(market,zone,clock):
+    start = datetime(2024,7,1,*clock,tzinfo=ZoneInfo(zone))
+    bars = [Bar(time=start.replace(tzinfo=None),open=10,high=12,low=9,close=11,volume=2),
+            Bar(time=(start+timedelta(minutes=2)).replace(tzinfo=None),open=11,high=15,low=10,close=14,volume=3),
+            Bar(time=(start+timedelta(minutes=6)).replace(tzinfo=None),open=77,high=79,low=70,close=78,volume=0)]
+    result = project_minutes(bars,3,market)
+    assert [(b.open,b.high,b.low,b.close,b.volume) for b in result] == [(10,15,9,14,5),(77,79,70,78,0)]
+    assert [b.time for b in result] == [datetime(2024,7,1,9,3 if market=='krx' else 33),datetime(2024,7,1,9,9 if market=='krx' else 39)]

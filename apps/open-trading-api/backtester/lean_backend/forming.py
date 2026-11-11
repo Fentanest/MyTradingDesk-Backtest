@@ -13,9 +13,14 @@ PERIOD_SECONDS = {'1d': 86400, '1w': 604800, '1mo': 2592000, '1y': 31536000}
 def forming_rows(base, lower, timeframe, base_timeframe, market):
     """Return (base timestamp, OHLCV); never consume a later lower timestamp."""
     width = lambda tf: PERIOD_SECONDS.get(tf, int(tf[:-1]) * 60 if tf.endswith('m') else 0)
-    if timeframe not in PERIOD_SECONDS or width(timeframe) <= width(base_timeframe):
-        return []  # Intraday auxiliary forming is W4, just as in Rust.
+    if width(timeframe) <= width(base_timeframe):
+        return []
     def bucket(stamp):
+        if timeframe.endswith('m'):
+            seconds = width(timeframe)
+            # Primary CSVs use availability labels; Rust US rows use starts.
+            source = stamp - width(base_timeframe) if market == 'us' else stamp - 1
+            return source // seconds
         at = datetime.fromtimestamp(stamp, ZoneInfo('America/New_York') if market == 'us'
                                     else ZoneInfo('Asia/Seoul') if base_timeframe.endswith('m') else UTC)
         if timeframe == '1d': return at.year, at.month, at.day
