@@ -59,6 +59,8 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
     }
     if (api === '/api/backtest/run') {
       const body = req.postDataJSON(); runs.push(body);
+      // E28: advisory preflight does not block submission; the run endpoint rejects unsupported history.
+      if (body.yaml_content?.includes('trigger: quote_tick')) return reply({ success: false, error_code: 'HISTORICAL_EVENT_UNSUPPORTED', message: '과거 캔들로 재현할 수 없는 실시간 조건입니다. 전략의 실행 조건을 확인해 주세요.' });
       return reply({ success: true, data: { run_id: 'bt-editor-mock', strategy_id: body.strategy_id ?? 'custom_yaml', strategy_name: '편집기 시험 결과', start_date: body.start_date, end_date: body.end_date, interval: body.interval, initial_capital: body.initial_capital, net_profit: 0, net_profit_percent: 0, input_settings: body, assumptions: { market: body.market, session: body.session, venue: body.venue, symbols: body.symbols, slippage: body.slippage ?? 0 }, metrics: { basic: {}, risk: {}, greeks: {}, volatility: {}, benchmark: {}, trading: {}, other: {} }, equity_curve: {}, trades: [], trades_count: 0 } });
     }
     if (api === '/api/files/validate') {
@@ -219,7 +221,8 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await page.getByRole('spinbutton', { name: 'threshold', exact: true }).fill('27');
   await page.getByTestId(info.project.name === 'mobile-chromium' ? 'backtest-mobile-run-button' : 'backtest-run-button').click();
   await expect(page.getByTestId('backtest-input-error')).toContainText('과거');
-  expect(runs).toHaveLength(count);
+  expect(runs).toHaveLength(count + 1);
+  expect(runs.at(-1).yaml_content).toBe(live);
   await page.getByRole('heading', { name: '백테스트 실행', exact: true }).scrollIntoViewIfNeeded();
   await expect(page.getByTestId('backtest-input-error')).toBeInViewport();
   const alert = await page.getByTestId('backtest-input-error').boundingBox();
@@ -250,6 +253,7 @@ test('전략 작성·연결·저장·재열기·오류·내보내기', async ({ 
   await expect(detail.locator('pre')).toBeHidden();
   await detail.getByText('기술 정보 보기', { exact: true }).click();
   await expect(detail.locator('pre')).toContainText(documentError.message);
-  expect(runs).toHaveLength(count);
+  expect(runs).toHaveLength(count + 1);
+  expect(runs.at(-1).yaml_content).toBe(live);
 
 });

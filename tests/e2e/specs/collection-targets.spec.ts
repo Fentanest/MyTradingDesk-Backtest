@@ -4,7 +4,7 @@ import type { Page } from "@playwright/test";
 const gateway = process.env.WEB_GATEWAY_URL ?? "http://127.0.0.1:18080";
 const json = (body: unknown, status = 200) => ({ status, contentType: "application/json", body: JSON.stringify(body) });
 const coord = { coordinate: "candle-store/krx/D/005930.csv", timeframe: "D", bytes: 200, range: { from_ts: 1727737200, to_ts: 1759273200 } };
-const saved = (symbol: string, collected: boolean | null) => ({ market: "kr", symbol, coordinates: [coord, { ...coord, coordinate: `candle-store/krx/1m/${symbol}.csv`, timeframe: "1m" }], collection_target: collected, delete_allowed: collected === false, delete_reason: collected === null ? "수집 대상 확인 불가" : collected ? "수집 대상 종목" : null });
+const saved = (symbol: string, collected: boolean | null) => ({ market: "kr", symbol, coordinates: [coord, { ...coord, coordinate: `candle-store/krx/1m/${symbol}.csv`, timeframe: "1m" }], collection_target: collected, delete_allowed: true, delete_reason: null });
 async function setup(page: Page) {
   await page.route("**/api/candles/provider-bad-rows/summary?**", route => route.fulfill(json({ schema_version: 2, unhandled_count: 0, approved_count: 0, resolved_count: 0 })));
   const docs = { kr: { mode: "all", symbols: [] as { code: string }[], version: 1, updated_at: "2026-10-24T00:00:00Z" }, us: { mode: "list", symbols: [{ code: "AAPL" }], version: 1, updated_at: "2026-10-24T00:00:00Z" } };
@@ -93,9 +93,12 @@ test("저장 데이터: 느린 조회 1회·비활성·207 미실행 새 요청�
   await expect(page.getByRole("button", { name: "새로고침", exact: true })).toBeDisabled();
   await expect(page.getByRole("button", { name: "다음", exact: true })).toBeDisabled();
   expect(dataReads).toBe(1); release();
-  await expect(page.getByLabel("005930 선택")).toBeDisabled();
-  await expect(page.getByLabel("UNKNOWN 선택")).toBeDisabled();
-  await expect(page.getByText("국내 주식 전체 모드 · 상장 종목 삭제 불가 · 상장폐지 종목만 삭제 가능")).toBeVisible();
+  // E12: target membership and a missing target verdict no longer lock deletion.
+  await expect(page.getByLabel("005930 선택")).toBeEnabled();
+  await expect(page.getByLabel("UNKNOWN 선택")).toBeEnabled();
+  await page.getByLabel("005930 선택").check();
+  await expect(page.getByRole("button", { name: "선택 삭제 (1)", exact: true })).toBeEnabled();
+  await page.getByLabel("005930 선택").uncheck();
   await page.screenshot({ path: info.outputPath("stored-data.png"), fullPage: true });
   for (const code of ["OLD1", "OLD2", "OLD3"]) await page.getByLabel(`${code} 선택`).check();
   await page.getByRole("button", { name: "선택 삭제 (3)", exact: true }).click();
