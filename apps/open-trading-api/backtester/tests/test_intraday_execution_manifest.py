@@ -7,7 +7,6 @@ from intraday_validation_test_support import (
     enabled_risk_rules,
     load_intraday_template_doc,
     load_intraday_validation_matrix,
-    strategy_indicator_ids,
 )
 
 

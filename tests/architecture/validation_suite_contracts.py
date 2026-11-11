@@ -8,7 +8,6 @@ regressions together, the live shell-test boundary is exactly two files.
 
 from __future__ import annotations
 
-from collections import Counter
 import json
 import os
 import subprocess
