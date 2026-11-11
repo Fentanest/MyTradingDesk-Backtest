@@ -800,10 +800,15 @@ async fn today_calendar_diagnostics_preserve_received_rows_and_labels() {
 
 #[test]
 fn today_before_calendar_open_does_not_hide_received_contract_rows() {
-    let (mut g,s) = grid("J");
-    g.start_ts = Some(clock("10:00:00").timestamp());
+    let (mut g,mut s) = grid("J");
+    let received = input(&s.slots[0]);
+    let opening = clock("10:00:00").timestamp();
+    for calendar_grid in [&mut g,&mut s] {
+        calendar_grid.start_ts = Some(opening);
+        calendar_grid.slots.retain(|slot| slot.ts >= opening);
+    }
     let result = project("005930","krx",clock("09:04:00"),&g,&s,Sources {
-        inputs:vec![input(&s.slots[0])],generation:json!({}),failed:false,incomplete:false });
+        inputs:vec![received],generation:json!({}),failed:false,incomplete:false });
     assert_eq!(result["window_status"],"before_open");
     assert_eq!(result["candles"][0]["ts"],clock("09:00:00").timestamp());
     assert_eq!(result["candles"][0]["close"],102.);
