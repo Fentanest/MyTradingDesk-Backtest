@@ -130,7 +130,7 @@ async fn cal0h_requested_periods_run_before_and_after_settlement() {
             state: &provider.state,
             now: instant(at) - Duration::minutes(1),
             parallel: true,
-            interrupt_after_merge: false,
+            interrupt_after_merge: None,
         };
         let pending = run_period(&root, &["krx"], period, &mut replay).await;
         assert_eq!((pending.total, pending.done, pending.errors), (1, 1, 0), "{period} before settlement");
@@ -188,7 +188,7 @@ async fn cal0h_requested_period_ignores_holiday_confirmation() {
         state: &provider.state,
         now: instant("2026-09-23T12:00:00Z"),
         parallel: false,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     let wait = run_period(&root, &["krx"], "W", &mut replay).await;
     assert_eq!((wait.total, wait.done, wait.errors), (1, 1, 0));
@@ -236,7 +236,7 @@ async fn cal0h_requested_range_uses_stored_floor_and_full_empty_history() {
         state: &provider.state,
         now: now(),
         parallel: false,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     assert_eq!(
         run_period(&root, &["krx"], "W", &mut replay).await.errors,
@@ -386,7 +386,7 @@ async fn cal0h_venue_settlement_and_nxt_watermark_are_independent() {
         state: &provider.state,
         now: instant("2026-09-11T11:10:30Z"),
         parallel: true,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     let krx = run_period(&root, &["krx", "nxt"], "W", &mut replay).await;
     assert_eq!((krx.total, krx.done, krx.errors), (2, 2, 0));
@@ -539,7 +539,7 @@ struct Replay<'a> {
     state: &'a EngineState,
     now: DateTime<Utc>,
     parallel: bool,
-    interrupt_after_merge: bool,
+    interrupt_after_merge: Option<std::sync::Arc<tokio::sync::Barrier>>,
 }
 impl UpdateExecutor for Replay<'_> {
     fn fork(&self) -> Option<Self> {
@@ -573,7 +573,8 @@ impl UpdateExecutor for Replay<'_> {
             )
             .await
             .map_err(|e| classify_attempt_error(provider, e))?;
-            if self.interrupt_after_merge {
+            if let Some(after_merge) = &self.interrupt_after_merge {
+                after_merge.wait().await;
                 std::future::pending::<()>().await;
             }
             Ok(outcome)
@@ -595,7 +596,8 @@ impl UpdateExecutor for Replay<'_> {
             let outcome = kis_pages::collect(self.state, task, target, self.now, progress, true)
                 .await
                 .map_err(|e| classify_attempt_error(UpdateProvider::Kis, e))?;
-            if self.interrupt_after_merge {
+            if let Some(after_merge) = &self.interrupt_after_merge {
+                after_merge.wait().await;
                 std::future::pending::<()>().await;
             }
             Ok(outcome)
@@ -644,7 +646,7 @@ async fn cal0h_weekday_three_missing_weeks_and_month_are_stored() {
         state: &provider.state,
         now: now(),
         parallel: false,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     let p = run_replay(&root, &mut replay).await;
     assert_eq!((p.total, p.done, p.errors), (2, 2, 0));
@@ -701,7 +703,7 @@ async fn cal0h_calendar_hole_and_absent_week_do_not_reject_received_period_rows(
         state: &provider.state,
         now: now(),
         parallel: false,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     let p = run_replay(&root, &mut replay).await;
     let tasks = frozen(&root, &p);
@@ -731,18 +733,25 @@ async fn cal0h_parallel_restart_recovers_committed_buckets_and_frozen_denominato
     let _owner = crate::series_ledger_store::test_owner(&root);
     setup(&root).await;
     let provider = provider(&root, rows()).await;
+    let after_merge = std::sync::Arc::new(tokio::sync::Barrier::new(3));
     let mut replay = Replay {
         state: &provider.state,
         now: now(),
         parallel: true,
-        interrupt_after_merge: true,
+        interrupt_after_merge: Some(after_merge.clone()),
     };
-    let interrupted = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        run_replay(&root, &mut replay),
-    )
-    .await;
-    assert!(interrupted.is_err());
+    {
+        let running = run_replay(&root, &mut replay);
+        tokio::pin!(running);
+        // Interrupt only after BOTH period workers have completed all pages/merges.
+        // The deadline guards a hung fixture; it does not choose the crash point.
+        tokio::select! {
+            _ = &mut running => panic!("replay returned before the after-merge interruption"),
+            reached = tokio::time::timeout(
+                std::time::Duration::from_secs(60), after_merge.wait()
+            ) => { reached.expect("both period workers must reach the after-merge barrier"); }
+        }
+    }
     let before = current_update_progress(&root);
     assert!(before.running);
     let tasks = frozen(&root, &before);
@@ -754,7 +763,7 @@ async fn cal0h_parallel_restart_recovers_committed_buckets_and_frozen_denominato
     // No replanning on restart even when calendar authority changes across midnight.
     set_calendar_state(&root, "20260911", "unverified");
     replay.now = now() + Duration::days(1);
-    replay.interrupt_after_merge = false;
+    replay.interrupt_after_merge = None;
     let after = run_replay(&root, &mut replay).await;
     assert_eq!(after.target_date, before.target_date);
     assert_eq!(after.frozen_work_ref, before.frozen_work_ref);
@@ -783,7 +792,7 @@ async fn requested_period_with_missing_calendar_and_absent_week_keeps_received_v
     let mut supplied = rows();
     supplied.retain(|r| r.candle.ts != candle("2026-09-11").ts);
     let provider = provider(&root, supplied).await;
-    let mut replay = Replay { state: &provider.state, now: now(), parallel: false, interrupt_after_merge: false };
+    let mut replay = Replay { state: &provider.state, now: now(), parallel: false, interrupt_after_merge: None };
     let p = run_period(&root, &["krx"], "W", &mut replay).await;
     assert_eq!((p.total, p.done, p.errors), (1, 1, 0));
     assert!(p.coverage_complete && p.execution_settled && !p.retry_pending);
@@ -818,7 +827,7 @@ async fn cal0h_legacy_coordinate_fetches_requested_range_again() {
         state: &provider.state,
         now: now(),
         parallel: false,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     run_replay(&root, &mut replay).await;
     let before = provider.requests.lock().unwrap().len();
@@ -882,7 +891,7 @@ async fn cal0h_fix1_split_adjusted_history_is_rebased() {
         state: &provider.state,
         now: now(),
         parallel: false,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     let p = run_period(&root, &["krx"], "W", &mut replay).await;
     assert_scale_hold(&root, &p, &before);
@@ -981,7 +990,7 @@ async fn cal0h_fix2_rebase_preserves_history_before_calendar_coverage() {
         state: &provider.state,
         now: now(),
         parallel: true,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     let p = run_period(&root, &["krx"], "W", &mut replay).await;
     assert_scale_hold(&root, &p, &before);
@@ -1004,7 +1013,7 @@ async fn cal0h_failed_rebase_preserves_values_across_requested_ranges() {
         state: &provider.state,
         now: now(),
         parallel: false,
-        interrupt_after_merge: false,
+        interrupt_after_merge: None,
     };
     let first = run_period(&root, &["krx"], "W", &mut replay).await;
     assert_scale_hold(&root, &first, &before);
