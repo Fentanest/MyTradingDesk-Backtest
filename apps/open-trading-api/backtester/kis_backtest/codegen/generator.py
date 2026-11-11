@@ -1998,8 +1998,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id in {"lower_high_count", "higher_low_count"}:
                 alias = indicator.alias or indicator.id
-                lookback_bars = max(int(indicator.params.get("lookback_bars", 5)), 2)
-                offset = max(int(indicator.params.get("offset_bars", 1)), 1)
+                lookback_bars = max(int(indicator.params['lookback_bars']), 2)
+                offset = max(int(indicator.params['offset_bars']), 1)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__highs'] = []")
                 lines.append(f"            self.indicators[symbol]['{alias}__lows'] = []")
@@ -2326,7 +2326,7 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "consecutive" and series_key is not None:
-                op = '>' if ind.params.get('direction', 'up') == 'up' else '<'
+                op = '>' if ind.params['direction'] == 'up' else '<'
                 lines.append(f"            if '__custom_price_{series_key}' not in self.prev_values[symbol]:")
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append("            else:")
