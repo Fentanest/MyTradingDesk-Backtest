@@ -6779,6 +6779,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    async fn assert_recollection_rejected_without_transport(
+        key: IngestionKey,
+        expected_status: StatusCode,
+        expected_error: &str,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        // These are valid ingestion coordinates with an assigned provider;
+        // only the recollection-specific input guards must reject them.
+        validate_registration_key(&key).unwrap();
+        assert!(provider_for(&key).is_ok());
+        let sends = Arc::new(AtomicUsize::new(0));
+        let seen = sends.clone();
+        let app = axum::Router::new().fallback(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { StatusCode::NO_CONTENT }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("recollection-input-guard");
+        let mut engine = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        engine.gateway_internal_url = url;
+        let state = Arc::new(engine);
+        let body = serde_json::from_value(json!({
+            "asset": key.asset, "market": key.market, "symbol": key.symbol,
+            "timeframe": key.timeframe, "required_start_date": "20260904",
+            "required_end_date": "20260904", "missing_map_sha256": "a".repeat(64),
+        })).unwrap();
+        let response = integrity_recollection_handler(State(state.clone()), Json(body)).await;
+        let requests = state.candle_ingestion.snapshot();
+        let dispatch = state.candle_ingestion.dispatch_next().unwrap();
+        let sent = sends.load(Ordering::SeqCst);
+        server.abort();
+        if root.exists() { std::fs::remove_dir_all(root).unwrap(); }
+
+        let (status, Json(body)) = response.expect_err("recollection input must be rejected");
+        assert_eq!(status, expected_status);
+        assert_eq!(body["error"], expected_error);
+        assert!(requests.is_empty(), "rejected input must not enter the durable queue");
+        assert!(dispatch.is_none(), "rejected input must not be dispatchable");
+        assert_eq!(sent, 0, "rejected input must send neither LS nor gateway transport");
+    }
+
+    #[tokio::test]
+    async fn integrity_recollection_rejects_unassigned_provider_without_transport() {
+        assert_recollection_rejected_without_transport(
+            IngestionKey { asset: "bond_security".into(), market: "krx".into(),
+                symbol: "KR103502GA34".into(), timeframe: "D".into() },
+            StatusCode::BAD_REQUEST,
+            "B recollection permits assigned candle providers only",
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn integrity_recollection_rejects_us_daily_without_transport() {
+        assert_recollection_rejected_without_transport(
+            IngestionKey { asset: "equity_us".into(), market: "nas".into(),
+                symbol: "AAPL".into(), timeframe: "D".into() },
+            StatusCode::CONFLICT,
+            "US equity D belongs to the F daily-prefilter pipeline",
+        ).await;
+    }
+
     #[test]
     fn integrity_recollection_dispatches_outside_former_window() {
         let (root, service) = service("integrity-window");
