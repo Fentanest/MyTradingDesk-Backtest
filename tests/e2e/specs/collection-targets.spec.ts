@@ -110,7 +110,7 @@ test("저장 데이터: 느린 조회 1회·비활성·207 미실행 새 요청�
   expect(batchKeys[1]).not.toBe(batchKeys[0]);
   await page.getByRole("button", { name: "다음", exact: true }).click();
   await expect(page.getByLabel("LAST 선택")).toBeVisible();
-  await page.getByRole("tab", { name: "휴지통", exact: true }).click();
+  await page.getByRole("tab", { name: "삭제 이력", exact: true }).click();
   await expect(page.getByRole("cell", { name: "영구 삭제 대기 · 2026-10-23 09:00:00 KST", exact: true })).toBeVisible();
   await expect(page.getByRole("row").filter({ hasText: "EXPIRED" }).getByRole("button", { name: "복원" })).toBeDisabled();
   await page.screenshot({ path: info.outputPath("trash.png"), fullPage: true });
