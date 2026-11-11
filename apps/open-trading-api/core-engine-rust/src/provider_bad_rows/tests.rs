@@ -909,3 +909,50 @@ fn wmy_bad_rows_classify_view_approve_revoke_and_queue_without_send() {
         assert!(service.badrow_jobs()[request_id].reservations.is_empty());
     }
 }
+
+#[test]
+fn degate_i_fresh_install_initializes_empty_then_quarantines_observed_bad_row() {
+    let root = std::env::temp_dir().join(format!("badrow-fresh-{}", crate::candle_wal::tx_id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let r = root.to_str().unwrap();
+    ensure_migrated(r).unwrap();
+    let doc = load(r).unwrap();
+    assert!(doc.items.is_empty() && doc.events.is_empty());
+    let (hash, _) = crate::candle_store::kis_reimport::initial_bad_row_seed().unwrap();
+    assert_eq!(doc.seed_migration.count, 0);
+    assert_eq!(doc.seed_migration.seed_sha256, hash);
+    let before = (std::fs::read(path(r)).unwrap(), std::fs::read(marker(r)).unwrap());
+    ensure_migrated(r).unwrap();
+    assert_eq!(before, (std::fs::read(path(r)).unwrap(), std::fs::read(marker(r)).unwrap()));
+    let raw = json!({"rt_cd":"0", "output2":[
+        {"stck_bsop_date":"20250303", "stck_oprc":"100", "stck_hgpr":"110", "stck_lwpr":"90", "stck_clpr":"105", "acml_vol":"2"},
+        {"stck_bsop_date":"20250305", "stck_oprc":"100", "stck_hgpr":"80", "stck_lwpr":"90", "stck_clpr":"103", "acml_vol":"3"}
+    ]}).to_string();
+    let now = Utc::now();
+    let mut proof = crate::candle_ingestion::ProviderProof { provider:"kis".into(), endpoint_tr:"FHKST03010100".into(),
+        response_hash:crate::candle_csv::sha(raw.as_bytes()), raw_response:raw.clone(), response_at:time(now), http_status:200, ..Default::default() };
+    let coordinate = ingestion::Coordinate { market:"kr",venue:"krx",session:"J",symbol:"005930",period:"D" };
+    let page = ingestion::classify(r,"fresh-install",&coordinate,&mut proof,None,|ts|Ok(Some(ts)),now,false).unwrap();
+    assert_eq!((page.rows.len(),page.labels.len()), (1,2));
+    assert_eq!(page.rows[0].close,105.);
+    let doc = load(r).unwrap();
+    assert_eq!(doc.items.len(),1);
+    assert_eq!(doc.items.values().next().unwrap().status,Status::DetectedUnhandled);
+    assert_eq!(std::fs::read_to_string(root.join(proof.raw_response_ref)).unwrap(),raw);
+    let before = (std::fs::read(path(r)).unwrap(),std::fs::read(marker(r)).unwrap());
+    ensure_migrated(r).unwrap();
+    assert_eq!(before,(std::fs::read(path(r)).unwrap(),std::fs::read(marker(r)).unwrap()));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn degate_i_existing_source_directory_missing_seed_file_fails() {
+    let base = std::env::temp_dir().join(format!("badrow-missing-{}", crate::candle_wal::tx_id()));
+    let root = base.join("core");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(base.join("core-kis-reimport")).unwrap();
+    let r = root.to_str().unwrap();
+    assert!(ensure_migrated(r).unwrap_err().to_string().contains("seed_raw_unavailable"));
+    assert!(!path(r).exists() && !marker(r).exists());
+    std::fs::remove_dir_all(base).unwrap();
+}
