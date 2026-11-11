@@ -680,14 +680,18 @@ async fn n17_rust_cache_absent_leg_store_final_and_calendar_guards() {
     let r = Root::new();
     let m = mock(46, false, rows());
     let calls = m.calls.clone();
-    let _guard = install(m);
-    let unknown =
-        crate::store_routes::today::read_sources(r.root(), None, "005930", "krx", clock()).await;
+    let unknown = {
+        let _clock = today_authority::TestClock::at(clock());
+        let _guard = install(m);
+        crate::store_routes::today::read_sources(r.root(), None, "005930", "krx", clock()).await
+    };
     assert_eq!(unknown["calendar_state"], "Unknown");
-    assert_ne!(
-        unknown["intraday_evidence_result"]["error"],
-        "cache_authority_expired"
-    );
+    assert_eq!(unknown["candles"].as_array().unwrap().len(),1);
+    let value = &unknown["candles"][0];
+    assert_eq!(value["ts"],clock().timestamp()-180);
+    assert_eq!(["open","high","low","close","volume"].map(|key|value[key].as_f64().unwrap()),[100.,103.,99.,102.,30.]);
+    assert_eq!(unknown["intraday_evidence_result"]["error"],"cache_authority_expired");
+    assert_eq!(calls.load(Ordering::SeqCst),1);
     r.calendar();
     let before = crate::store_routes::today::read_sources(
         r.root(),
@@ -737,7 +741,7 @@ async fn n17_rust_cache_absent_leg_store_final_and_calendar_guards() {
         final_day["intraday_evidence_result"]["error"],
         "cache_authority_expired"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

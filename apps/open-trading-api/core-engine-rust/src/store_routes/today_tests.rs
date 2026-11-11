@@ -815,3 +815,19 @@ fn today_before_calendar_open_does_not_hide_received_contract_rows() {
     assert_eq!(result["candles"][0]["volume"],10.);
     assert_eq!(result["coverage"]["required_count"],0);
 }
+
+
+#[test]
+fn today_rejects_future_raw_end_inside_the_current_bucket_without_observation_clock() {
+    let (g,s) = grid("J");
+    let past = input(&s.slots[0]);
+    let mut future = input(&s.slots[1]);
+    future.observed_until = None; // isolate raw_ts from the observation-clock guard
+    future.candle = Candle::new(future.candle.ts,200.,205.,195.,204.,99.);
+    let result = project("005930","krx",clock("09:01:30"),&g,&s,Sources {
+        inputs:vec![past,future],generation:json!({}),failed:false,incomplete:false });
+    assert_eq!(result["candles"].as_array().unwrap().len(),1);
+    let bar = &result["candles"][0];
+    assert_eq!(["open","high","low","close","volume"].map(|key|bar[key].as_f64().unwrap()),[100.,103.,99.,102.,10.]);
+    assert_eq!(result["coverage"]["rejected_rows"][0]["reason"],"future_observation");
+}
