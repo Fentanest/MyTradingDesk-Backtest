@@ -8,9 +8,23 @@
 
 정본 구성: `kis-strategy.schema.json`, 이 문서, `fixtures/`, `manifest.json`. 교환 문서의 구조·정규화·왕복 규칙은 공통이며 두 저장소의 전체 사본은 같은 바이트여야 한다. 실행 대상별 정책·fixture도 같은 묶음에 포함한다. 문서 YAML 왕복은 정규화 후 의미 tree 비교이며 주석·공백·키 순서의 바이트 복원이 아니다. 정본 사본 자체의 SHA-256 비교와 전략 YAML의 의미 왕복을 구분한다. manifest는 자신을 해시 목록에 넣지 않는다(자기 해시 재귀 제외). planned fixture에 아직 없는 파일 경로를 필수 파일로 기록하지 않는다.
 
+## 원문 봉·계산 시각 (2026-11-09 공동 결정)
+
+**원문 봉과 표시 추정값:** 거래량 0을 포함하는 정상 공급자 봉은 원문 값과 출처를 유지하고 확보한 시계열로 사용한다. 달력 미확인, 완전성·proof·내부 receipt 부족만으로 시계열 평가를 중단하지 않는다. partial/failed/expired에서도 이미 받은 정상 행은 저장·공식 `bars`·계산에 사용하며 실패/진행 사실을 함께 전달한다. 실패를 완주나 verified로 꾸미지 않는다. 실제 자료 개수가 부족한 계산은 확보 N봉으로 미준비를 표시한다. 표시 전용 `-` 추정값·자체 오늘 표시 객체는 공식 계산이나 저장에 넣지 않는다. 실제 조회 실패, 필요한 가격 부재, 주문 안전·자금/보유 원장 불일치는 별도의 사실로 다룬다.
+
+**계산 시각과 거래일:** 원문 봉의 날짜 라벨은 보존하고 아래 표의 사용 가능 시각과 구분한다. 분봉은 절대 epoch 종료 시각, 일봉은 그 거래일의 기존 비달력 세션 종료 규약(국장 UTC 날짜+16h, 미장 ET 16:00), 주·월·년 공급자 봉은 기간 마지막 날의 일봉 사용 시각에 사용 가능하다. 다음 기간 시작까지 미루는 이동은 제거한다. 현재 진행 중 기간봉은 closed로 쓰지 않고 forming으로만 노출한다. 거래일은 시장 존 날짜 라벨이며 UTC 자정 날짜 표현을 현지 절대 시각으로 변환해 전날로 밀지 않는다. 달력 confirmed·다음 공식 거래일·20:10 수신 대기는 자료 사용 허가 조건이 아니다. 시계형 리스크는 같은 사용 가능 시각을 받고 기존 일일 매수/리스크 정책은 유지한다.
+
+| 입력/소비자 | 라벨·버킷 해석 | 사용 가능 시각·판정 |
+|---|---|---|
+| 분봉 | 분봉은 절대 epoch; 기존 공급자 시작/종료 라벨 변환을 유지 | 봉의 절대 epoch 종료 시각에 사용 가능 |
+| 일봉 | UTC 자정 값은 거래일의 날짜 라벨이며 실제 현지 자정으로 바꾸지 않음 | 그 거래일의 **기존 비달력 세션 종료 규약**: 현행 fallback 국장 UTC 날짜+16h, 미장 ET 16:00. 달력 특별 종료 시각은 사용하지 않음 |
+| 주·월·년 공급자 봉 | 기존 라벨로 구한 기간의 마지막 날짜 라벨; `bucket_end`는 「그 기간의 마지막 날짜 라벨의 세션 종료」로 해석 | **기간 마지막 날의 일봉 사용 시각**에 사용 가능. 다음 기간 시작까지 미루는 `visible_at` 이동 제거 |
+| 현재 진행 중 기간봉 | 요청 `as_of`가 위 기간 종료 전인 버킷 | closed 값으로 쓰지 않고 forming 값으로만 노출. 과거 시점 평가 자료 선택은 C2 적용 |
+| 리스크·일일 매수 제한의 거래일 | 봉 날짜 라벨을 해당 시장 존으로 해석한 날짜 | 분봉은 절대 epoch의 시장 존 날짜, 일봉 계열은 그 시장의 날짜 라벨을 사용. UTC 자정 날짜 표현을 ET 절대 시각으로 변환해 전날로 밀지 않음. 시계형 리스크는 위 사용 가능 시각으로 계산 |
+
 ## 승인과 근거 표기
 
-U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일봉 이동평균 준비 여부를 판정한다. 백테스트 Rust/LEAN은 현행 240 실행 제한을 별도로 유지한다. 이 제한은 편집기 저장·내보내기의 전역 상한이 아니며 유효한 일봉 265 문서도 보존한다. U31은 캔들스틱 66종 모두 Rust 코어·재생 및 LEAN 생성 지원(U10A~E): LEAN 17744(a2537513) 원본 57종 + U38 별칭 6종·프로젝트 규칙 3종, U32는 Rust 전용 범위·교집합 동일 결과, U33은 두 백테스트의 완성봉 제한·재현 불가 입력 시작 전 거부, U34는 확장 위험 관리에 동일 워치봇 작업 정책, U35는 해외 지수의 닫힌 연도 월봉 12개 소비 합성 예외다. 원 계획 §11의 왕복·param·지표·조건·세션·봉 의미 보존을 이 결정과 함께 적용한다.
+U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일봉 이동평균 준비 여부를 판정한다. 백테스트 Rust/LEAN은 현행 240 실행 제한을 별도로 유지한다. 이 제한은 편집기 저장·내보내기의 전역 상한이 아니며 유효한 일봉 265 문서도 보존한다. U31은 캔들스틱 66종 모두 Rust 코어·재생 및 LEAN 생성 지원(U10A~E): LEAN 17744(a2537513) 원본 57종 + U38 별칭 6종·프로젝트 규칙 3종, U32는 Rust 전용 범위·교집합 동일 결과, U33은 두 백테스트의 저장 하위 행 기반 forming 평가·부재 안내와 재현 불가 실시간 사건/PIT 입력 시작 전 거부, U34는 확장 위험 관리에 동일 워치봇 작업 정책, U35는 해외 지수 월봉→Y의 소비 합성 예외다. 원 계획 §11의 왕복·param·지표·조건·세션·봉 의미 보존을 이 결정과 함께 적용한다.
 
 아래 파일:줄은 고정 소스의 근거 위치다. `C`=기준 `1c86a5887e6a635698ae25967dac2acd5892db73`, `W`=기준 `c0fed0905ca6d6c4548cfa14b7c77d41c5a84792`. 근거에만 소스 경로 약어를 쓴다: `R`=`apps/open-trading-api/core-engine-rust/src/`, `P`=`apps/open-trading-api/backtester/`, `F`=`apps/open-trading-api/strategy_builder/frontend/src/`, `G`=`apps/open-trading-api/api-gateway-go/handlers/`. C/W 공통 parser·interpreter 위치는 `C/W`로 적되 W model의 240 검사 뒤 위치는 C보다 48줄 뒤다.
 
@@ -44,13 +58,12 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 | `LEAN_PROTECT_LEDGER_UNSUPPORTED` | 1.2 신규 의미(`trailing_stop.activation_profit_pct`/`bull_percent`, 켜진 `profit_protect`·`regime_guard`, `max_daily_buys_per_symbol`)를 쓰는 전략의 LEAN 실행. LEAN 수용 검사 중 가장 먼저, Rust 재생 안내 | SPL S2 |
 | `LEAN_GRAPH_UNSUPPORTED` / `LEAN_STATE_UNSUPPORTED` | 임의 graph / 실행 state(Rust 전용). U3 단순 표식만 예외 | U3/U7 |
 | `LEAN_MARKET_CONTEXT_UNSUPPORTED` | 요청 market=us 또는 venue=nxt/unified 또는 session=NX/UN(공백·대소문자 정규화): 기존 gateway 자동 Rust 보호 집합; 명시 LEAN·직접 LEAN 진입 모두 작업 생성 전 거부, Rust 재생 안내 | U3 |
-| `HISTORICAL_FORMING_UNSUPPORTED` | forming 봉을 요구하는 두 백테스트 입력 | U9 |
 | `HISTORICAL_EVENT_UNSUPPORTED` | quote_tick/order_fill/position_closed 또는 event 피연산자 | U7 |
 | `HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE` | 펀더멘털 조건에 검증된 당시 시점 snapshot 없음 | U5 |
 | `LEAN_RISK_POLICY_UNSUPPORTED` | 동일 결과를 증명하지 못한 활성 확장 리스크/작업 정책 | U8 |
 | `RISK_POLICY_UNRESOLVED` | 작업 정책 충돌·값/우선순위가 아직 고정되지 않은 조합 | U8 |
 | `SERIES_TARGET_UNSUPPORTED` / `SERIES_INPUT_UNAVAILABLE` | ndx 등 미지원 target / 계열 원천·coverage 미확보 | U9 |
-| `YEAR_MONTHS_INCOMPLETE` / `YEAR_MONTHS_DUPLICATE` / `YEAR_NOT_CLOSED` / `YEAR_SOURCE_UNVERIFIED` | 해외 지수 Y 월 키 결손/중복/형성 연도/공급자·좌표·조정·확정·coverage 증거 부족 | U9 |
+| `YEAR_MONTHS_DUPLICATE` / `YEAR_PRICE_INVALID` | 해외 지수 Y의 실제 중복 키/가격 파싱 같은 계산 의미 검증 | U9 |
 | `PATTERN_RULE_VERSION_UNPINNED` | 원본이 있는 57종은 LEAN 17744(a2537513) 기본 CandleSettings·규칙·예열·신호로 고정하여 해소. U38 별칭 6종·프로젝트 규칙 3종도 아래 고정 규칙으로 해소 | U10A~E / U38 |
 
 오류는 입력 경로와 사유 코드·설명을 함께 내보낸다. 미지원·불명 입력을 조용히 버리거나 false/0/NaN/0거래 성공으로 바꾸지 않는다. missing·미준비는 별도 상태로 유지한다. 실행 전에 확인할 수 있는 지원 능력·입력 오류를 봉 루프 안으로 미루지 않는다.
@@ -102,7 +115,7 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 | compare_scalar/operation | 필드 유실 | 필드 유실 | 일반 비교만 네 연산; 교차는 scalar 누락 | C/W:R/parser.rs:173~198; C:P/kis_backtest/codegen/generator.py:3071~3085,3120~3129,3233~3246 |
 | OHLC·price/volume·session·fund/event | OHLC 지원; price/volume 불일치; session/fund/event 문법 있음 | fund snapshot 문법은 있으나 historical 원천 별도; live trigger 거부 | price/volume 읽음; session/fund는 generator alias 오류 | C:R/graph_runtime/model.rs:658,825~836; interpreter.rs:656~724; backtester/portfolio.rs:338~339,406; backtest_api.rs:168~170; C:P/kis_backtest/codegen/generator.py:709~735 |
 | candlesticks·candlestick/signal | typed 선언·공용 조건 배선, 66종 지원(원본 57·별칭 6·프로젝트 3) | 동일; graph·실제 legacy 경로 지원 | registry 66종; scope 전달, 원본·별칭 클래스 및 프로젝트 사용자 지표 생성 | U10A~D; C/W:R/candlestick.rs 및 candlestick/{two_bar,three_bar,multi_bar}.rs; C:P/kis_backtest/core/converters.py; codegen/generator.py |
-| trading/action/sizing·state/graph | stage 합성·graph 실행 있음 | graph→engine 직접 실행, live trigger/aux forming은 거부 | trading/graph/action/sizing raw 명시 거부, state 단독 typed 유실 | C:R/graph_runtime/model.rs:1014~1060,1356~1419,1962~2003; backtest_api.rs:335~352,881~886; C:P/lean_backend/service.py:340~363,783~789 |
+| trading/action/sizing·state/graph | stage 합성·graph 실행 있음 | graph→engine 직접 실행, live trigger는 거부; forming은 저장된 하위 행 집계 또는 노드 값 없음 | trading/graph/action/sizing raw 명시 거부, state 단독 typed 유실 | C:R/graph_runtime/model.rs:1014~1060,1356~1419,1962~2003; backtest_api.rs:335~352,881~886; C:P/lean_backend/service.py:340~363,783~789 |
 | 일봉 이평 대상별 정책 | 400일 창 실제 적격 봉 수 | 유효 1d 240 실행 제한 | 유효 1d 240 실행 제한 | W:R/graph_runtime/model.rs:244~287; main.rs:708; watch_bot/decision.rs:232 |
 | 기본 risk·position_sizing | 네 기본 risk·fixed_cash 읽음 | 동일 | 네 risk·fixed_cash 읽음; max_position_size 선언만, 소비 미확인 | C/W:R/parser.rs:202~243; C:R/graph_runtime/model.rs:608~631,1833; C:P/kis_backtest/file/schema.py:67~128; codegen/generator.py:3324~3365 |
 | 확장 risk·watch_bot | 코어 AST 확장 risk/watch_bot 유실. job 정책은 별도 존재 | AST 유실, 워치봇 job과 연결 안 됨 | AST 유실; Go defaults 요약은 실행 증거 아님 | C/W:R/parser.rs:18~24,202~210; C:G/strategy_compat.go:282~305,379~405; W:R/watch_bot/evaluation.rs:1839~1966 |
@@ -131,7 +144,7 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 | 조건 compare_scalar/compare_operation: 단일 RHS(value 또는 compare_to)에 mul/div/add/sub, 일반·교차 동일; scalar만으로 RHS를 대신하지 않음; operation 단독·잘못된 연산 및 div=0 오류 | 지원(예정) | 지원(예정) | 지원(예정) | U2; C:P/kis_backtest/codegen/generator.py:3071~3085,3120~3129 |
 | candlesticks[].id/alias, 조건 candlestick/signal: bullish>0/bearish<0/detected!=0; 기본 detected | **66종 지원** | **66종 지원** | **66종 생성 지원** | U10A~E/U31/U38; LEAN 17744(a2537513) 기본 설정. rising_three_methods·falling_three_methods는 모두 RiseFallThreeMethods의 ±1을 반환하며 조건 signal로 방향 선택. F07 fixture에서 신호·첫 준비 봉 및 묶음별 YAML 생성식 bool 대조; 실제 LEAN 엔진 실행은 별도 U11 |
 | 조건 series_target/series_timeframe: self·타 종목·국내/해외 지수와 base/aux; context=실행 base, 월=1mo; 지표 scope 조건에서 역수집 | 지원(예정), 미지원 target/미확보 계열 명시 거부 | 동일 | 지원(예정): **완성봉 보조 계열의 등록 custom 지표도 계산하는 U9 구현 의무**. 구현·확정 전만 임시 명시 오류(INDICATOR_UNSUPPORTED); 아래 종결 조건 충족 뒤 수용 | U9; C:R/graph_runtime/model.rs:936~964,1288~1298; C:P/kis_backtest/codegen/generator.py:344~384 |
-| candle_reference/candle_offset_bars: last_closed=최신 가시 확정봉, closed_offset=N개 이전 확정봉(N>=1); 형성봉은 별도 | 지원(예정): 실시간 forming 포함 | 지원(예정): 완성봉만; forming 명시 거부(HISTORICAL_FORMING_UNSUPPORTED) | 동일 | U9/U33; C:R/graph_runtime/interpreter.rs:727~744; backtest_api.rs:881~886; C:F/lib/builder/yamlSerializer.ts:332~334 |
+| candle_reference/candle_offset_bars: last_closed=최신 가시 확정봉, closed_offset=N개 이전 확정봉(N>=1); 형성봉은 별도 | 지원(예정): 실시간 forming 포함 | 저장된 하위 행으로 과거 forming 집계; 부재는 노드 값 없음+안내; closed 혼합 참조 허용 | 동일 | U9/U33; C:R/graph_runtime/interpreter.rs:727~744; backtest_api.rs:881~886; C:F/lib/builder/yamlSerializer.ts:332~334 |
 | session.open/high/low/close/volume/value/turnover/change_pct: 선택 세션의 현재까지 누적, value/turnover=Σclose×volume 근사, change_pct=첫 시가 대비 | 지원(예정): 실시간 유지 | 지원(예정): 완성봉 누적만 | 지원(예정): 완성봉 누적만 | U5; C:R/graph_runtime/expression.rs:1051~1080; interpreter.rs:670~674; C:F/components/board/builder/editors/ConditionBuilder.tsx:110~116 |
 | fund.*: 당시 가시성이 검증된 시점 snapshot만, 최신 fund를 과거로 복제 금지 | 지원(예정): 실시간 유지 | 명시 거부(HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE): 당시 snapshot 없으면; 완성봉 시점 증거 있을 때만 지원(예정) | 동일 | U5/U33; C:R/backtester/portfolio.rs:338~339,406; graph_runtime/interpreter.rs:659~669 |
 | event.*·quote_tick/order_fill/position_closed: 실시간 원인·체결/종료 사건 | 지원(예정): 기존 실시간 유지 | 명시 거부(HISTORICAL_EVENT_UNSUPPORTED) | 동일 | U7/U33; C:R/graph_runtime/model.rs:18~38,841~861; backtest_api.rs:168~170 |
@@ -151,7 +164,7 @@ U26/D38은 WTS 실행 정책으로, 400일 창의 실제 적격 봉 수로 일�
 | risk.regime_guard.enabled/bull_floor/regime_lookback/rsi_period/trend_period/bull_sell_fraction: 1.2 재정의 강세장 판정·일반 매도 비율(「SPL 1.2」); 옛 inhibit_exit_when_bull/overheat_rsi는 RISK_LEGACY_KEY_REMOVED | 지원(예정) | 지원(예정) | 명시 거부(LEAN_PROTECT_LEDGER_UNSUPPORTED) | SPL S1/S3/S4a; 1.1 근거 C:F/lib/builder/yamlSerializer.ts:286~292 |
 | watch_bot.signal_timeframe/time_window의 네 시각·overnight 키/execution_costs의 commission_rate_pct/tax_rate_pct/slippage_rate_pct: job 기본 후보 | 지원(예정): 요청 job에 적용된 값 사용 | 지원(예정): 같은 effective policy 입력 | 지원(예정): 교집합; 미구현 활성 정책 명시 거부(LEAN_RISK_POLICY_UNSUPPORTED) | U1/U8; C:G/strategy_compat.go:87~104,282~305,379~405; W:R/watch_bot/model.rs:398~420 |
 | watch_bot.note | 비실행 보존 | 비실행 보존 | 비실행 보존 | U1; C:G/strategy_compat.go:92,297 |
-| 해외 지수 Y: 같은 확정 월봉 12개로 닫힌 연도만 소비 합성 | 지원(예정): 캐시 | 지원(예정): 일반 aux와 benchmark 둘 다 | 지원(예정): 일반 aux와 benchmark 둘 다 | U9/U35; W:R/history_cache/mod.rs:101~105; C:R/series_fetch.rs:4412~4451; C:P/kis_backtest/codegen/generator.py:113~120 |
+| 해외 지수 Y: 받은 월봉의 소비 합성(저장 승격 없음) | 지원(예정): 캐시 | 지원(예정): 일반 aux와 benchmark 둘 다 | 지원(예정): 일반 aux와 benchmark 둘 다 | U9/U35; W:R/history_cache/mod.rs:101~105; C:R/series_fetch.rs:4412~4451; C:P/kis_backtest/codegen/generator.py:113~120 |
 
 ## 그래프 data와 실행 정책의 세부 의미
 
@@ -191,7 +204,7 @@ U34 정책: **요청에 확정된 작업 정책이 우선**이고 YAML watch_bot
 
 ## 봉·계열·해외 지수 Y
 
-U33: 두 백테스트는 완성봉과 그 시점에 실제로 가시인 값만 평가한다. 명시 forming 요청을 last_closed로 바꾸지 않는다. quote_tick·order_fill·position_closed/event.*는 과거 원천이 없으므로 시작 전 거부한다. fund는 당시 snapshot의 출처·가시 시각이 증명되지 않으면 시작 전 거부하며 WTS 실시간 기능은 유지한다. auxiliary 봉의 timestamp·offset·readiness를 맞추고 완성 시점 이전 값이나 최신 snapshot을 과거에 앞당겨 쓰지 않는다. 선택 세션과 시장 존·거래일 key·동일 OHLCV·비용·초기자본·정규화 params를 교차 대조 입력으로 고정한다. session 누적의 과거 교차값 복제 문제는 U5 F11에서 수리·고정하며 현 구현을 이미 동등하다고 기록하지 않는다.
+U33: **현재 forming과 과거 평가:** 현재 수신한 공급자 forming 값의 사용과 과거 각 시점의 forming 재생을 구별한다. 과거 forming은 그 시점까지 저장된 하위 주기 행이 있으면 그것으로 집계하고, 없으면 해당 노드만 값 없음(None/NaN)으로 두고 부재 횟수를 안내한다. 이전 closed 값이나 미래 최종값으로 대체하지 않고 실행 전체를 거부하지 않는다. 같은 계열의 forming/closed 참조를 함께 허용하며 참조 종류에 따라 값을 선택한다. 새 intrabar 복원기·스냅샷 저장 기능은 만들지 않는다. 표의 C2는 이 과거 forming 선택 규칙을 뜻한다. quote_tick·order_fill·position_closed/event.*는 과거 원천이 없으므로 시작 전 거부한다. fund는 당시 snapshot의 출처·가시 시각이 증명되지 않으면 시작 전 거부하며 WTS 실시간 기능은 유지한다. auxiliary 봉의 timestamp·offset·readiness를 맞추고 완성 시점 이전 값이나 최신 snapshot을 과거에 앞당겨 쓰지 않는다. 선택 세션과 시장 존·거래일 key·동일 OHLCV·비용·초기자본·정규화 params를 교차 대조 입력으로 고정한다. session 누적의 과거 교차값 복제 문제는 U5 F11에서 수리·고정하며 현 구현을 이미 동등하다고 기록하지 않는다.
 
 대상별 일봉 이동평균 정책: 종류는 `sma, ema, dema, tema, hma, kama, alma, lwma, trima, t3, zlema, wma, frama, vidya`다. **백테스트 Rust/LEAN**은 지표 유효 timeframe=1d이고 최종 resolved period>240일 때 거부한다. 15m base의 aux 1d=241은 거부, 15m 자체 241과 주/月은 수용한다. 241을 240으로 잘라 저장하지 않는다. **WTS(U26/D38)**는 잘못된 기간을 사전 거부하며 400일 창의 실제 적격 봉 수까지 계산하고 부족하면 「봉 부족(확보 N봉)」으로 보류한다. 백테스트 제한을 WTS에 적용하지 않는다. 실제 예열·결손·coverage는 실행 입력 검사다.
 
@@ -201,7 +214,7 @@ WTS F06의 기본 기간 265는 265봉 확보 시 수량 검사를 통과하고,
 
 F06은 `F06-daily-ma-limit.backtest.kis.yaml`(240 수용/241 거부)과 `F06-daily-ma-limit.wts.kis.yaml`(265/266 실제 봉 수)로 구분한다. F12는 `F12-risk-policy.backtest.json`과 `F12-risk-policy.wts.json`의 대상별 표시 reason 기대값을 선택하며, 방향·수량·시점·위험 오류 단언은 유지한다. manifest는 대상과 관계없이 전체 묶음을 해시한다.
 
-U35는 Astra E-A의 좁은 **소비 계약 예외**다. 해외 지수의 확정 월봉 1~12월을 같은 공급자·좌표·조정 기준에서 확보한 **닫힌 연도**만 Y로 합성한다. **O=1월 O, H=max, L=min, C=12월 C, V=합**. 날짜는 기존 일봉 계열 날짜 표현과 연봉 라벨 규칙으로 고정하며 U9 F14에서 cache/일반 aux/benchmark 경로의 timestamp·가시 시각을 함께 확인한다. 단순 12행이 아니라 월 키 유일·연속·확정성과 coverage를 검사한다. 11개월·중복월·형성 연도·출처 불명은 위 YEAR_* 오류 또는 unavailable이며 다른 주기로 대체하지 않는다. WTS 캐시와 캔들 두 실행 경로에 같은 입력·같은 작은 집계 계약을 적용한다. **합성 Y를 저장 봉으로 쌓지 않으며 일반 D→W/M/Y 합성 금지는 유지한다.** 함수 존재만으로 실제 auxiliary 지원을 주장하지 않는다. ndx 신규 공급자는 범위 밖이며 일반 target과 benchmark 각각 `SERIES_TARGET_UNSUPPORTED`다.
+`YEAR_SOURCE_UNVERIFIED`·`YEAR_MONTHS_INCOMPLETE` 등은 달력/coverage 전면 거부를 삭제하고, 공급자 Y 원문이 있으면 그대로 사용한다. 기존 허용된 해외 지수 월봉→Y 계산이 남는 경우 실제 중복 키/가격 파싱 같은 계산 의미 검증만 남기며 다른 정상 원문 봉 전체를 폐기하지 않는다. **합성 Y를 저장 봉으로 쌓지 않으며 일반 D→W/M/Y 합성 금지는 유지한다.** 함수 존재만으로 실제 auxiliary 지원을 주장하지 않는다. ndx 신규 공급자는 범위 밖이며 일반 target과 benchmark 각각 `SERIES_TARGET_UNSUPPORTED`다.
 
 ## 고정 비교 허용오차 — Astra §7.4
 
@@ -229,7 +242,7 @@ U35는 Astra E-A의 좁은 **소비 계약 예외**다. 해외 지수의 확정 
 | session의 직전 누적값·펀더멘털 당시 snapshot 가시성 | U5/F11 | 과거 원천 없으면 HISTORICAL_FUNDAMENTAL_PIT_UNAVAILABLE; live 보존 |
 | 확장 위험 관리 effective policy·겹친 청산 우선순위·LEAN 동등성 | U8/F12; 고정 W job 원문 대조. 1.2 보호 청산·강세장·하루 매수의 우선순위·의미는 「SPL 1.2」에서 고정(F15~F18) | RISK_POLICY_UNRESOLVED / LEAN_RISK_POLICY_UNSUPPORTED; 1.2 신규 의미의 LEAN은 LEAN_PROTECT_LEDGER_UNSUPPORTED |
 | LEAN 완성봉 보조 계열 custom 지표 계산 | U9/F13 및 U11; 등록 지표를 해당 계열 확정봉으로 계산하고 timestamp·offset·readiness·출력/신호의 Rust 동일성을 증명한 뒤 임시 오류 종결 | 구현·확정 전 INDICATOR_UNSUPPORTED; 현재 generator 가드를 영구 지원 제외로 고정하지 않음 |
-| 해외 Y 라벨·coverage 증거·실제 두 계열 로더 연결 | U9/F13/F14; E-A 의미 그대로 | YEAR_* / SERIES_INPUT_UNAVAILABLE |
+| 해외 Y 라벨·실제 두 계열 로더 연결 | U9/F13/F14; E-A 의미 그대로 | YEAR_MONTHS_DUPLICATE / YEAR_PRICE_INVALID / SERIES_INPUT_UNAVAILABLE |
 | 캔들스틱 66종 고정 규칙·lookback | U10A~E/F07: 원본 57종·별칭 6종·프로젝트 3종 지원 | PATTERN_RULE_VERSION_UNPINNED 해소. U10E 구현 검증과 정식 검수는 구분; 실제 LEAN 엔진 검증은 U11 |
 
 ## SPL 1.2 — 보호 청산·종목별 하루 매수·전략 몫 장부 (SPL-S0, 2026-10-10)
@@ -289,12 +302,8 @@ WTS 작업 설정 `max_daily_entry_orders`(W:R/watch_bot/portfolio_risk.rs:360~4
 
 ### 평가 봉·완성 판정·보호 커서
 
-- 평가 봉 = 전략 신호 주기의 **완성봉**. 완성 = 기존 달력 기반 기대 봉의 실제 확정 시각 `settled_at` ≤ 현재 시각(W:R/history_cache/mod.rs:313~323 `expected_slots` → `PeriodState::Closed`; 세션 경계 단축봉 포함 — 예: 15:18 시작 3분봉은 15:20 확정). 「마지막 봉 제외」(W:R/watch_bot/helpers.rs:86~93)나 「라벨+주기」 공식은 쓰지 않는다. quote_tick 전략도 보호 모듈은 완성봉 기준.
-- 봉 라벨 = 봉 시작 시각. 사건 시각 = `settled_at`.
-- 전략 몫에 `protect_cursor_ts`(마지막으로 처리한 완성봉 라벨)를 영속한다. 처리한 봉은 다시 처리하지 않는다(같은 봉 반복 쓰기 없음). 재시작 뒤 커서 다음 봉부터.
-- 보호 경로의 봉 조회는 커서 다음 봉부터 요청한다. 응답이 커서 다음 봉을 포함하지 못하거나(공급원 상한 2,048봉 등, W:R/history_cache/mod.rs:764) 조회가 실패하면 **커서를 보존하고 보호 처리를 보류**한다: `protect_gap = {from_ts, to_ts|null, reason: range_unavailable|fetch_failed, since}`(화면·로그 표시). 보류 중에도 기존 실시간 보호·`stop_loss` 등은 그대로 동작한다. 자동으로 건너뛰지 않는다.
-- **거래 없음 칸**(SPL-S0-F6, 총괄 판정 2026-10-10, S4a 검수 B2): 달력·기대 봉 판정(expectation engine)이 연속성 `NoTrade`(거래 없음, W:R/history_cache/mod.rs:176~183 `Health`, 거래량 0 봉 — W:R/history_cache/provider.rs:149·292)로 확정한 기대 칸은 **처리할 봉이 없는 칸**이다. 커서를 그 칸 너머로 넘기고 보호 상태(고점·활성·선·L·래치)는 바꾸지 않는다. 위 누락 보류는 확정되지 않은 칸 — 연속성 `Gap`·`ProviderNotProvided`·`QueryFailed`·`Unverified`, 응답이 기대 칸을 포함하지 못함, 조회 실패 — 에만 적용한다.
-- **진입 커서**(SPL-S0-F6, S4a 검수 N2): 수량 0 → 양수인 진입 체결의 커서는 응답의 마지막 봉이 아니라 **달력 기대 칸**으로 정한다. 체결 시각이 속한 기대 칸(사건 순서 규칙대로 체결 시각 = 칸 확정 시각이면 다음 칸)이 다음에 처리할 봉이 되도록, 커서를 그 직전 기대 칸 라벨에 둔다. 진입 전 봉은 보유 상태로 처리하지 않는다. 체결 칸을 정할 수 없거나 그 이전 기대 칸이 확정되지 않은 누락이면, 커서를 정하지 않고 누락 보류한다(응답 마지막 봉으로 대신하지 않음).
+**완성봉·보호 커서:** `Bar.state/settlement_at/current_bar`와 기본/보조계열·벤치마크 가시성은 위 표를 따른다. `Closed` 일괄 변경, 달력 미확인 오류·`i64::MAX` 대기로 자료를 막지 않는다. 보호 원장은 달력 expected 목록 대신 실제 수신 봉의 (라벨, 종료 시각)을 사용해 `apply_history`·`entry_cursor`·readiness를 구성한다. 마지막 수신 봉 종료 ≤ through로 readiness를 판단하고, 영속 커서는 마지막 처리 봉 라벨이라 재시작 뒤 다음 실제 봉부터 처리한다. 보유 변경 뒤 초기화도 같은 실제 봉 목록과 변경 시각을 사용하고 진입 전 봉을 보유 중 봉으로 처리하지 않는다. 수신한 거래량 0 봉을 「처리 봉 없음」으로 삭제하거나 건너뛰지 않는다. 미확보 구간이나 표시 추정값을 가격이 관측된 봉으로 보호 상태에 반영하지 않는다. 필요한 기준 가격 부재·실제 조회 실패 때는 커서를 보존하고 사실을 남긴다. 체결과 봉 종료가 같은 시각이면 봉 처리 뒤 체결 반영이며, 기존 사건 순서·중복 처리 방지·고점/래치·수량/손익 산식·실손실 방지는 유지한다.
+
 - **운영자 보호 추적 재기준**(S4b, 작업 화면): 공급원이 끝내 줄 수 없는 구간만 운영자가 사유와 함께 커서를 확보 가능한 첫 봉 직전으로 옮긴다. 장부에 `{from_cursor_ts, to_cursor_ts, reason, operator, at}`을 남긴다. 고점·활성·L·래치는 그대로 두고 건너뛴 구간 봉은 처리하지 않는다.
 
 ### 사건 순서
@@ -393,7 +402,7 @@ WTS 작업 설정 `max_daily_entry_orders`(W:R/watch_bot/portfolio_risk.rs:360~4
 
 ### 종목별 하루 매수 횟수
 
-- 뜻: (작업, 종목)의 **제출 거래일**에 귀속되는, 체결이 1주 이상 난 매수 주문 수(진입·scale_in 모두). 제출 거래일 = 국장 KST 날짜(NXT 오전 포함), 미장 `us_session` 거래일. 일봉 이상 주기도 봉 라벨이 아니라 주문 제출 시각의 거래일. Rust 재생·하네스 A 의 제출 시각 = 그 봉 `settled_at`.
+- 뜻: (작업, 종목)의 **거래일**에 귀속되는, 체결이 1주 이상 난 매수 주문 수(진입·scale_in 모두). 거래일은 시장 존 날짜 라벨이며 UTC 자정 날짜 표현을 현지 절대 시각으로 변환해 전날로 밀지 않는다. 시계형 리스크는 같은 사용 가능 시각을 받고 기존 일일 매수/리스크 정책은 유지한다. Rust 재생·하네스 A의 제출 시각 = 그 봉 `settled_at`.
 - 판정: 그 (작업, 종목, 오늘)의 confirmed + reserved < 한도일 때만 매수 제출. 아니면 주문 없음(`DAILY_BUY_LIMIT`). 보호 청산 래치가 켜진 전략 몫은 한도와 무관하게 매수를 제출하지 않으며(위 「래치 중 매수 금지」) 이 미제출은 예약·확정 어느 쪽에도 세지 않는다.
 - 저장(S4a): 영속 intent 에 `buy_slot {date, state: reserved|confirmed|released}`, 종목 런타임에 당일 집계 칸 `daily_buys {date, confirmed_ids, reserved_ids}`(당일 + 미해결 예약만; 날이 바뀌면 확정분 비우고 이전 날 미해결 예약은 해결까지 유지). 이력 압축(완료 300건, W:R/watch_bot/ownership.rs:2067)과 무관.
 - 전이: 증권사 **접수 성공** = reserved(전송 실패·접수 거절 응답 = 즉시 released). **첫 체결 증가**(체결 통보·폴링 대사, 기존 누적 수량 증분 경로) = confirmed — intent 단위라 분할 체결·중복 통보·재생·재시작에서 다시 세지 않음. 첫 체결 뒤 취소돼도 confirmed. 접수 뒤 released 는 아래 표의 「0체결 종료」증거가 있을 때만. 결과 불명·확인 경로 없음·게이트웨이 `stale: true` 응답 = 반환 안 함. 가상 실행 = 즉시 confirmed. Rust 재생·하네스 A = 매수 주문 = 즉시 전량 체결 = confirmed.

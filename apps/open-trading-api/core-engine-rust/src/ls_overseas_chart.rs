@@ -1607,7 +1607,8 @@ async fn build_chart(
         );
     };
     let intraday = crate::intraday_adapter::begin_us(&state.data_root, edate, days_arg, ncnt, now);
-    let (_, history_snapshot) = crate::series_fetch::freshness::load_proven(&state.data_root)
+    let history_snapshot = crate::historical_reader::HistoricalAuthorityProof::capture(&state.data_root)
+        .map(crate::historical_reader::HistoricalReadSnapshot::new)
         .map_err(|error| format!("historical_authority_unavailable: {error}"))?;
 
     match ncnt {
@@ -4166,6 +4167,34 @@ mod tests {
             3,
             "경계 증거용 과거 봉은 응답에서 제외"
         );
+    }
+
+    #[test]
+    fn w4_empty_and_partial_chart_json_preserves_rows_without_evidence_permission() {
+        let now = us_session::local_yyyymmdd_hhmmss_to_epoch("20260908","103000");
+        let plan = minute_range_plan("20260908",1,true,now,&std::collections::HashSet::new()).unwrap();
+        let assessment = assess_minute_provider_fetch(&plan,vec![],false,false,3,1);
+        assert!(assessment.issue.is_none());
+        assert!(!assessment.truncated);
+        assert_eq!(assessment.received_rows,0);
+        let mut empty = fetch_with(vec![]);
+        empty.fetch.genuine_empty = true;
+        empty.prov.live_leg_outcome = "no_row".into();
+        let body = render("AAPL","82","1m",Some(1),None,100,&Arc::new(empty),false,None);
+        assert_eq!(body["candles"],json!([]));
+        assert_eq!(body["count"],0);
+        assert_eq!(body["empty_kind"],"axis_empty");
+        let input = bar("20260908","093200");
+        let mut partial = fetch_with(vec![input.clone()]);
+        partial.fetch.truncated = true;
+        partial.fetch.parse_errors = 1;
+        partial.prov.intraday = Some(json!({"error":"generation_unavailable:calendar"}));
+        let body = render("AAPL","82","1m",Some(1),None,100,&Arc::new(partial),false,None);
+        assert_eq!(body["count"],1);
+        assert_eq!(body["candles"][0]["ts"],input.ts);
+        assert_eq!((body["candles"][0]["open"].as_f64(),body["candles"][0]["high"].as_f64(),body["candles"][0]["low"].as_f64(),body["candles"][0]["close"].as_f64(),body["candles"][0]["volume"].as_f64()),(Some(1.),Some(2.),Some(0.5),Some(1.5),Some(10.)));
+        assert_eq!(body["intraday_evidence_result"]["error"],"generation_unavailable:calendar");
+        assert_eq!(body["truncated"],true);
     }
 
     #[test]

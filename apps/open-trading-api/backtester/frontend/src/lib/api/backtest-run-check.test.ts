@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import fs from "node:fs";
+import ts from "typescript";
+
+// Execute the real callback with the existing page-helper test approach.
+const source = fs.readFileSync(new URL("../../app/backtest/page.tsx", import.meta.url), "utf8");
+const tree = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+let callback = "";
+function visit(node: ts.Node) {
+  if (ts.isVariableDeclaration(node) && node.name.getText(tree) === "handleRun" && node.initializer && ts.isCallExpression(node.initializer)) callback = node.initializer.arguments[0].getText(tree);
+  ts.forEachChild(node, visit);
+}
+visit(tree);
+assert.ok(callback);
+const compiled = ts.transpile(`return (${callback});`, { target: ts.ScriptTarget.ES2022 });
+
+for (const scenario of ["network", "unavailable", "invalid-document", "hash-change"] as const) {
+  test(`run check ${scenario}: actual submission and server error handling`, async () => {
+    const submissions: unknown[][] = [];
+    const errors: unknown[] = [];
+    const noop = () => {};
+    const latestCheckKey = { current: "settings" };
+    const bindings = {
+      selectedId: null, importedYaml: "fixture yaml", selectedStocks: ["005930"],
+      broker: "kiwoom", startDate: "2026-01-01", endDate: "2026-01-02", market: "kr", venue: "krx",
+      interval: "1d", initialCapital: 100000, commissionRate: "0.1", taxRate: "0.1", slippage: "0",
+      parameterGridText: "", checkKey: "{}", settingsKey: "settings", activeYaml: "fixture yaml",
+      latestCheckKey, sourceHash: async (v: string): Promise<string> => {
+        if (scenario === "hash-change") latestCheckKey.current = "changed";
+        return v === "{}" ? "context" : "source";
+      },
+      costRateInput: () => 0.1, paramOverrides: {}, oosFractionPct: 20, bootstrapSamples: 10,
+      validationSeed: 1, volumeParticipationPct: 10, membershipMode: "warn", portfolioAllocation: "equal",
+      rebalanceEveryBars: 1, usSession: "regular",
+      setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: (e: unknown) => errors.push(e),
+      setResult: noop, setComparison: noop, setComparisonError: noop, setSupport: noop, clearActiveBacktestJob: noop,
+      checkBacktest: async () => {
+        if (scenario === "network") throw new Error("offline");
+        return { context_hash: "context", source_hash: "source",
+          document: scenario === "invalid-document" ? { valid: false, first_error: { code: "INPUT", path: "period", message: "기간은 1 이상이어야 합니다." } } : { valid: true },
+          execution: { status: "unavailable" } };
+      },
+      runCustomBacktest: async (...args: unknown[]) => { submissions.push(args); return { success: false, error: "실행 서버의 실제 오류" }; },
+      userMessage: (e: { error?: string; message?: string }, fallback: string) => e.error ?? e.message ?? fallback,
+    };
+    const run = new Function(...Object.keys(bindings), compiled)(...Object.values(bindings));
+    await run();
+    assert.equal(submissions.length, ["invalid-document", "hash-change"].includes(scenario) ? 0 : 1);
+    assert.equal(errors.at(-1), scenario === "invalid-document" ? "기간은 1 이상이어야 합니다." : scenario === "hash-change" ? "실행 설정이 바뀌었습니다. 다시 확인해 주세요." : "실행 서버의 실제 오류");
+    if (submissions.length) assert.deepEqual(submissions[0].slice(0, 4), ["fixture yaml", ["005930"], "2026-01-01", "2026-01-02"]);
+  });
+}

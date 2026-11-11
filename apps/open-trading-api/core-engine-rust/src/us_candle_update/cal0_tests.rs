@@ -160,7 +160,8 @@ async fn cal0_settlement_allows_next_target_and_direct_daily_catchup() {
     .unwrap();
     assert!(st.execution_settled && !st.resume_pending);
     assert_eq!(st.unresolved_count, 1);
-    assert_eq!(st.stopped_because, "boundary_wait_calendar");
+    assert_eq!(st.stopped_because, "partial_failures");
+    assert!(st.boundary_plan.wait_calendar());
     // This is the exact run_update resume/target predicate; unresolved/calendar
     // coverage does not hold a completed campaign's target back.
     let resume_requested = st.running || st.resume_pending || !st.regular_zero_rechecks.is_empty();
@@ -380,130 +381,25 @@ async fn cal0_seed_old_coordinate(root: &str, leg: &UpdateLeg) {
 }
 
 #[tokio::test]
-async fn cal0_missing_historical_calendar_isolates_before_prepare_and_resumes_next() {
-    for before_coverage in [false, true] {
-        let (_data, owner, root) = crate::series_ledger_store::test_empty_physical_store();
-        let legs = [leg(0), leg(1)];
-        cal0_seed_old_coordinate(&root, &legs[0]).await;
-        let path = csv_path(&root, "D", &legs[0].symbol.symbol);
-        let before = std::fs::read(&path).unwrap();
-        let calendar_path = Path::new(&root).join("shared/market-calendar/market-ledger.json");
-        let mut calendar: Value =
-            serde_json::from_slice(&std::fs::read(&calendar_path).unwrap()).unwrap();
-        calendar["entries"].as_array_mut().unwrap().retain(|e| {
-            e["date"] != "20120116"
-                && (!before_coverage || e["date"].as_str().unwrap() >= "20260101")
-        });
-        if !before_coverage {
-            // A sparse axis starting before 2012: missing proof is NOT before coverage.
-            let mut start = calendar["entries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|e| e["market"] == "us")
-                .unwrap()
-                .clone();
-            start["date"] = "20120103".into();
-            start["proof"]["proof_id"] = "fixture-coverage-start".into();
-            calendar["entries"].as_array_mut().unwrap().push(start);
-        }
-        std::fs::write(&calendar_path, serde_json::to_vec(&calendar).unwrap()).unwrap();
-        let mut st = state();
-        st.frozen_legs = legs.to_vec();
-        st.frozen_work_ref = crate::candle_due::freeze_work(&root, &st.frozen_legs).unwrap();
-        let mut executor = Cal0ProjectionExecutor {
-            root: root.clone(),
-            calls: vec![],
-            fail_publication: false,
-        };
-        run(
-            &root,
-            &mut st,
-            &legs,
-            &mut executor,
-            &mut RunBudget::new(20),
-            &policy(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(executor.calls, ["C00", "C01"]);
-        assert_eq!(st.next_leg, 2);
-        assert_eq!(st.done, if before_coverage { 2 } else { 1 });
-        assert_eq!(st.unresolved_count, usize::from(!before_coverage));
-        assert!(st.execution_settled && !st.resume_pending);
-        let rows = crate::candle_csv::read(&path).unwrap();
-        assert_eq!(
-            rows[0].candle.ts,
-            NaiveDate::from_ymd_opt(2012, 1, 16)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap()
-                .and_utc()
-                .timestamp()
-        );
-        if before_coverage {
-            assert_eq!(rows.len(), 2);
-            let view = owner.try_read_view().unwrap();
-            let coordinate = view.coordinate("candle-store/us/D/C00.csv").unwrap();
-            assert_eq!(
-                coordinate.envelope.logical.dates[0].calendar_proof_id,
-                crate::data_integrity_ledger::CALENDAR_BEFORE_COVERAGE
-            );
-        } else {
-            assert_eq!(std::fs::read(&path).unwrap(), before);
-            let item = st.isolated.get(&key(&legs[0])).unwrap();
-            assert_eq!(item.state.coverage_state, Coverage::MissingRetryable);
-            assert_eq!(
-                item.state.last_error_class,
-                "calendar_projection_unavailable_before_prepare"
-            );
-            assert!(item.state.last_error.contains("20120116"));
-            assert!(item.state.last_error.contains("committed=false"));
-            assert!(item.state.next_retry_at.is_some());
-        }
-        // Reopen owner and persisted campaign; no replay/send at the blocked coordinate.
-        drop(owner);
-        let _owner = crate::series_ledger_store::test_recover_physical_store(&root);
-        let mut restored: UsUpdateState =
-            serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
-        // These fields deliberately live in the immutable manifest, not status JSON.
-        restored.frozen_legs =
-            crate::candle_due::thaw_work(&root, &restored.frozen_work_ref).unwrap();
-        assert_eq!(restored.frozen_work_ref, st.frozen_work_ref);
-        executor.calls.clear();
-        run(
-            &root,
-            &mut restored,
-            &legs,
-            &mut executor,
-            &mut RunBudget::new(20),
-            &policy(),
-        )
-        .await
-        .unwrap();
-        assert!(executor.calls.is_empty());
-        assert_eq!(restored.next_leg, 2);
-        assert_eq!(restored.frozen_legs.len(), 2);
-        if !before_coverage {
-            // Crash after isolation checkpoint but before cursor advancement.
-            // Restore that prefix: the isolated leg must not send or count done.
-            restored.next_leg = 0;
-            restored.done = 0;
-            restored.resume_pending = true;
-            run(
-                &root,
-                &mut restored,
-                &legs,
-                &mut executor,
-                &mut RunBudget::new(20),
-                &policy(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(executor.calls, ["C01"]);
-            assert_eq!((restored.next_leg, restored.done), (2, 1));
-        }
-    }
+async fn missing_historical_calendar_preserves_old_rows_and_advances_both_coordinates() {
+    let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
+    let legs = [leg(0), leg(1)];
+    cal0_seed_old_coordinate(&root, &legs[0]).await;
+    let path = csv_path(&root, "D", &legs[0].symbol.symbol);
+    let old = crate::candle_csv::read(&path).unwrap()[0].candle;
+    let calendar = Path::new(&root).join("shared/market-calendar/market-ledger.json");
+    std::fs::remove_file(&calendar).unwrap();
+    let mut st = state();
+    let mut executor = Cal0ProjectionExecutor { root:root.clone(), calls:vec![], fail_publication:false };
+    run(&root,&mut st,&legs,&mut executor,&mut RunBudget::new(20),&policy()).await.unwrap();
+    assert_eq!(executor.calls, ["C00","C01"]);
+    assert_eq!((st.next_leg,st.done,st.unresolved_count),(2,2,0));
+    assert!(st.execution_settled && st.coverage_complete && !st.resume_pending);
+    let rows = crate::candle_csv::read(&path).unwrap();
+    assert_eq!(rows.len(),2);
+    assert_eq!(rows[0].candle,old);
+    assert_eq!(rows[1].candle.close,112.);
+    assert!(!calendar.exists());
 }
 
 #[tokio::test]
@@ -554,37 +450,22 @@ async fn cal0_committed_projection_failure_stops_with_reason_and_limited_redo() 
 }
 
 #[tokio::test]
-async fn cal0_missing_calendar_axis_remains_safety_stop() {
+async fn missing_calendar_axis_stores_actual_values_for_both_coordinates() {
     let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
-    let calendar_path = Path::new(&root).join("shared/market-calendar/market-ledger.json");
-    let mut calendar: Value =
-        serde_json::from_slice(&std::fs::read(&calendar_path).unwrap()).unwrap();
-    calendar["entries"] = serde_json::json!([]);
-    std::fs::write(calendar_path, serde_json::to_vec(&calendar).unwrap()).unwrap();
+    let calendar = Path::new(&root).join("shared/market-calendar/market-ledger.json");
+    std::fs::remove_file(&calendar).unwrap();
     let mut st = state();
-    let mut executor = Cal0ProjectionExecutor {
-        root: root.clone(),
-        calls: vec![],
-        fail_publication: false,
-    };
-    let error = run(
-        &root,
-        &mut st,
-        &[leg(0), leg(1)],
-        &mut executor,
-        &mut RunBudget::new(20),
-        &policy(),
-    )
-    .await
-    .unwrap_err();
-    assert!(format!("{error:#}").contains("market calendar proof axis absent"));
-    assert_eq!(executor.calls, ["C00"]);
-    assert_eq!(st.next_leg, 0);
-    assert!(st.isolated.is_empty());
-    assert!(st.inflight.is_some());
-    assert!(st
-        .stopped_because
-        .contains("market calendar proof axis absent"));
+    let mut executor = Cal0ProjectionExecutor { root:root.clone(), calls:vec![], fail_publication:false };
+    run(&root,&mut st,&[leg(0),leg(1)],&mut executor,&mut RunBudget::new(20),&policy()).await.unwrap();
+    assert_eq!(executor.calls,["C00","C01"]);
+    assert_eq!((st.next_leg,st.done,st.unresolved_count),(2,2,0));
+    assert!(st.execution_settled && st.coverage_complete && !st.resume_pending);
+    for symbol in ["C00","C01"] {
+        let rows = crate::candle_csv::read(&csv_path(&root,"D",symbol)).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].candle.close,112.);
+    }
+    assert!(!calendar.exists());
 }
 
 #[tokio::test]
@@ -619,7 +500,6 @@ async fn cal0_fix2_failure_preserves_boot_resume() {
 
 struct Cal0QueueFailureExecutor {
     root: String,
-    projection_error: Option<anyhow::Error>,
     durable_intent: Option<Value>,
     calls: usize,
 }
@@ -638,142 +518,71 @@ impl Executor for Cal0QueueFailureExecutor {
         // Real non-StoreError read failure after the provider intent was saved.
         std::fs::create_dir(Path::new(&self.root).join("candle-store/_weekend-period-queue.json"))
             .unwrap();
-        let error = self.projection_error.take();
         Box::pin(async move {
-            match error {
-                Some(error) => Err(error),
-                None => Ok(UpdatePeriodOutcome {
-                    stored_rows: 1,
-                    proof_ids: vec!["fixture-committed-target".into()],
-                    ..Default::default()
-                }),
-            }
+            Ok(UpdatePeriodOutcome {
+                stored_rows: 1,
+                proof_ids: vec!["fixture-committed-target".into()],
+                ..Default::default()
+            })
         })
     }
 }
 
 #[tokio::test]
 async fn cal0_fix2_queue_io_preserves_durable_intent_and_only_stop_fields_change() {
-    for isolation_path in [false, true] {
-        let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
-        let projection_error = if isolation_path {
-            cal0_seed_old_coordinate(&root, &leg(0)).await;
-            let path = Path::new(&root).join("shared/market-calendar/market-ledger.json");
-            let mut calendar: Value =
-                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            // Keep axis start before the historical gap.
-            let entry = calendar["entries"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|e| e["date"] == "20120116")
-                .unwrap();
-            entry["date"] = "20120103".into();
-            std::fs::write(path, serde_json::to_vec(&calendar).unwrap()).unwrap();
-            Some(
-                crate::candle_provenance::scope(seed_legacy_kis_fixture(
-                    &root,
-                    &leg(0),
-                    &envelope(&leg(0), "112"),
-                ))
-                .await
-                .unwrap_err(),
-            )
-        } else {
-            None
-        };
-        let mut st = state();
-        let mut first = weekend_leg(0, "W");
-        first.symbol.exchange = "other-period-consumer".into();
-        let mut item = fresh(&st, &first);
-        item.state.manual_retry_id = Some("fixture-reservation".into());
-        item.state.manual_retry_total_remaining = Some(27);
-        item.state.manual_retry_ls_remaining = Some(24);
-        item.state.manual_retry_kis_remaining = Some(3);
-        st.inflight = Some(item);
-        let mut executor = Cal0QueueFailureExecutor {
-            root: root.clone(),
-            projection_error,
-            durable_intent: None,
-            calls: 0,
-        };
-        let error = run(
-            &root,
-            &mut st,
-            &[first, leg(1)],
-            &mut executor,
-            &mut RunBudget::new(20),
-            &policy(),
-        )
-        .await
-        .unwrap_err();
-        assert!(error
-            .downcast_ref::<crate::series_ledger_store::StoreError>()
-            .is_none());
-        assert!(format!("{error:#}").contains("read weekend period queue"));
-        let mut saved: Value =
-            serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
-        let mut intent = executor.durable_intent.unwrap();
-        assert_eq!(
-            saved["inflight"], intent["inflight"],
-            "isolation_path={isolation_path}"
-        );
-        assert_eq!(
-            saved["inflight"]["state"]["manual_retry_total_remaining"],
-            19
-        );
-        assert!(saved["stopped_because"]
-            .as_str()
-            .unwrap()
-            .contains("read weekend period queue"));
-        assert!(saved["finished_at"].is_string());
-        assert_eq!(saved["resume_pending"], true);
-        for field in ["stopped_because", "finished_at", "resume_pending"] {
-            saved.as_object_mut().unwrap().remove(field);
-            intent.as_object_mut().unwrap().remove(field);
-        }
-        assert_eq!(
-            saved, intent,
-            "failure must update only the three stop fields"
-        );
-        assert_eq!(executor.calls, 1);
-    }
-}
-
-#[tokio::test]
-async fn cal0_fix2_missing_target_calendar_stops_first_coordinate() {
     let (_data, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
-    let path = Path::new(&root).join("shared/market-calendar/market-ledger.json");
-    let mut calendar: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    calendar["entries"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|e| !(e["market"] == "us" && e["date"] == "20260904"));
-    std::fs::write(path, serde_json::to_vec(&calendar).unwrap()).unwrap();
     let mut st = state();
-    let mut executor = Cal0ProjectionExecutor {
+    let mut first = weekend_leg(0, "W");
+    first.symbol.exchange = "other-period-consumer".into();
+    let mut item = fresh(&st, &first);
+    item.state.manual_retry_id = Some("fixture-reservation".into());
+    item.state.manual_retry_total_remaining = Some(27);
+    item.state.manual_retry_ls_remaining = Some(24);
+    item.state.manual_retry_kis_remaining = Some(3);
+    st.inflight = Some(item);
+    let mut executor = Cal0QueueFailureExecutor {
         root: root.clone(),
-        calls: vec![],
-        fail_publication: false,
+        durable_intent: None,
+        calls: 0,
     };
     let error = run(
         &root,
         &mut st,
-        &[leg(0), leg(1)],
+        &[first, leg(1)],
         &mut executor,
         &mut RunBudget::new(20),
         &policy(),
     )
     .await
     .unwrap_err();
-    assert!(format!("{error:#}").contains("market calendar proof absent"));
-    assert_eq!(executor.calls, ["C00"]);
-    assert_eq!((st.next_leg, st.done), (0, 0));
-    let saved = current_update_state(&root);
-    assert!(saved.isolated.is_empty());
-    assert!(saved.stopped_because.contains("20260904"));
-    assert!(saved.inflight.is_some());
-    assert!(!csv_path(&root, "D", "C00").exists());
+    assert!(error
+        .downcast_ref::<crate::series_ledger_store::StoreError>()
+        .is_none());
+    assert!(format!("{error:#}").contains("read weekend period queue"));
+    let mut saved: Value =
+        serde_json::from_slice(&std::fs::read(update_state_path(&root)).unwrap()).unwrap();
+    let mut intent = executor.durable_intent.unwrap();
+    assert_eq!(saved["inflight"], intent["inflight"]);
+    assert_eq!(
+        saved["inflight"]["state"]["manual_retry_total_remaining"],
+        19
+    );
+    assert!(saved["stopped_because"]
+        .as_str()
+        .unwrap()
+        .contains("read weekend period queue"));
+    assert!(saved["finished_at"].is_string());
+    assert_eq!(saved["resume_pending"], true);
+    for field in ["stopped_because", "finished_at", "resume_pending"] {
+        saved.as_object_mut().unwrap().remove(field);
+        intent.as_object_mut().unwrap().remove(field);
+    }
+    assert_eq!(
+        saved, intent,
+        "failure must update only the three stop fields"
+    );
+    assert_eq!(executor.calls, 1);
+
 }
 
 #[tokio::test]

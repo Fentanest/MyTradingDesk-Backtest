@@ -260,3 +260,5 @@ existing durable deletion-evidence contract; it cannot infer permission from a
 filename or mtime. Sidecar-free historical unpublished transactions remain pending
 and require explicit inspection. WF-2 coverage/PREPARE exclusion and readiness
 semantics continue to apply. — Codx
+
+`calendar_proof_id`는 기존 문자열 필드로 보존하며 빈 문자열을 허용한다. 이 필드와 행 proof 부속 파일은 정상 공급자 봉의 저장·원장 투영·읽기·백테스트 실행 허가가 아니다. 기존 nonempty 값은 보존하며 새 가짜 proof를 발급하지 않는다. `Complete`는 실제 작업/저장 처리 종료를 뜻하며 전체 시장 이력 완전성을 증명하지 않는다.

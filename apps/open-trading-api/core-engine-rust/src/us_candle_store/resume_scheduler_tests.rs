@@ -1,6 +1,7 @@
 //! Offline daily admission regressions. Run with --test-threads=1: the production
 //! UPDATE_RUNNING / pending flags deliberately remain process-wide.
 use super::*;
+use std::collections::BTreeSet;
 static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct Fixture {
@@ -38,7 +39,8 @@ impl Fixture {
             at(6),
         );
         boundary.decisions.retain(|tf, _| tf == "D");
-        let legs = build_update_legs_due(&plan, &boundary, &[]);
+        let mut legs = build_requested_update_legs(&plan, NaiveDate::from_ymd_opt(2026, 10, 16).unwrap(), &[]);
+        legs.retain(|leg| leg.period == "D");
         assert_eq!(legs.len(), 1);
         let mut before = UsUpdateState {
             campaign_id: "p8-frozen".into(),
@@ -135,6 +137,43 @@ fn at(hour: u32) -> chrono::DateTime<Utc> {
         .with_ymd_and_hms(2026, 10, 18, hour, 0, 0)
         .unwrap()
         .with_timezone(&Utc)
+}
+
+#[tokio::test]
+async fn requested_daily_run_freezes_date_and_minute_legs_without_due_calendar() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new(false);
+    let root = &f.state.data_root;
+    crate::collection_targets::test_admit(root, &[], &["AAPL"]);
+    // This admission test needs a real readable listing snapshot, unlike the
+    // resume-only fixture whose frozen denominator needs no listing read.
+    let listing = Path::new(root).join("candle-ingestion/series-date-ledger.json");
+    std::fs::create_dir_all(listing.parent().unwrap()).unwrap();
+    std::fs::write(&listing, serde_json::json!({"series":[{
+        "asset":"equity", "market":"us", "venue":"regular", "symbol":"AAPL", "timeframe":"D",
+        "eligibility":{"listing_start_date":"20260101", "listing_start_proof":"fixture",
+            "eligibility_start_date":"20260101", "eligibility_start_proof":"fixture",
+            "listing_end_date":null, "listing_end_proof":"",
+            "eligibility_end_date":null, "eligibility_end_proof":""}
+    }]}).to_string()).unwrap();
+    std::fs::remove_file(update_state_path(root)).unwrap();
+    std::fs::remove_file(Path::new(root).join("shared/market-calendar/market-ledger.json")).unwrap();
+    // Only admission/assembly is under test. The loopback transport has no broker.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2),
+        run_daily_update(f.state.clone(), 1, at(6))).await;
+    let st = checked_update_state(root, false).unwrap();
+    assert!(!st.frozen_work_ref.is_empty(), "assembly did not run: {st:#?}");
+    let (_, legs): (UpdatePlan, Vec<UpdateLeg>) =
+        crate::candle_due::thaw_work(root, &st.frozen_work_ref).unwrap();
+    assert!(st.boundary_plan.wait_calendar());
+    assert!(!st.boundary_plan.due("D"));
+    assert!(!legs.is_empty());
+    assert!(legs.iter().all(|leg| leg.target_date == "2026-10-16"
+        && leg.bucket_id == "2026-10-16"));
+    assert_eq!(legs.iter().map(|leg| leg.period.clone()).collect::<BTreeSet<_>>(),
+        update_periods().into_iter().filter(|tf| !matches!(tf.as_str(), "W" | "M" | "Y"))
+            .collect::<BTreeSet<_>>());
+    assert_eq!(st.denominator.unwrap().coordinates_count, legs.len());
 }
 async fn finished() {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {

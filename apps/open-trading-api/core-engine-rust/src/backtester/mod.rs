@@ -67,7 +67,7 @@ pub(crate) fn validate_series_targets(
 pub struct RunRequest {
     pub provider_gap_context: Option<std::sync::Arc<provider_gaps::GapContext>>,
     pub krx_instruments: BTreeMap<String, krx_tick::KrxInstrument>,
-    /// Calendar-confirmed bar label → settlement instant; populated before replay.
+    /// Bar label → calculation instant from the non-calendar replay clock.
     pub bar_settlements: BTreeMap<i64, i64>,
     pub strategy_id: String,
     pub strategy_name: String,
@@ -1036,6 +1036,7 @@ mod tests {
             series: HashMap::new(),
             benchmarks: HashMap::new(),
             benchmark_errors: HashMap::new(),
+            ..Default::default()
         };
         context
             .series

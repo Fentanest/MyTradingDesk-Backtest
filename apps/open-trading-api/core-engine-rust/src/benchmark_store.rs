@@ -79,7 +79,7 @@ pub fn read(
     target: &str,
 ) -> Result<Vec<Candle>, String> {
     if market == "us" && crate::historical_reader::normalize_timeframe(timeframe) == "Y" {
-        return crate::index_year::read(data_root, target, chrono::Utc::now().timestamp());
+        return crate::index_year::read(data_root, target);
     }
     let market = safe_component(&market.trim().to_ascii_lowercase())
         .ok_or_else(|| format!("benchmark_store_unavailable: unsafe market {market:?}"))?;
@@ -267,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn n13_f3_benchmark_proof_warm_change_corruption_and_conflict() {
+    fn n13_f3_benchmark_warm_change_corruption_and_diagnostic_marker() {
         let (root, path) = n13_fixture();
         let cache = crate::historical_reader::HistoricalCandleCache::new();
         let data_root = root.to_str().unwrap();
@@ -304,13 +304,15 @@ mod tests {
 
         let marker = path.with_extension("csv.recovery-conflict");
         std::fs::write(&marker, "conflict").unwrap();
-        let error = read(&cache, data_root, "krx", "1d", "kospi").unwrap_err();
-        assert!(error.contains("recovery_conflict"), "{error}");
-        std::fs::remove_file(marker).unwrap();
-        assert_eq!(
-            read(&cache, data_root, "krx", "1d", "kospi").unwrap().len(),
-            2
-        );
+        let expected = vec![
+            Candle::new(1704153600, 101.0, 101.0, 101.0, 101.0, 10.0),
+            Candle::new(1704240000, 110.0, 110.0, 110.0, 110.0, 10.0),
+        ];
+        let (marked, _) = measure();
+        assert_eq!(marked.unwrap(), expected);
+        let cold_cache = crate::historical_reader::HistoricalCandleCache::new();
+        assert_eq!(read(&cold_cache, data_root, "krx", "1d", "kospi").unwrap(), expected);
+        assert_eq!(std::fs::read(&marker).unwrap(), b"conflict");
         std::fs::remove_dir_all(root).unwrap();
     }
 

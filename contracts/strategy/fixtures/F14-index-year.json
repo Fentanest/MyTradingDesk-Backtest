@@ -504,20 +504,8 @@
   ],
   "negative_cases": [
     {
-      "id": "eleven_months",
-      "error": "YEAR_MONTHS_INCOMPLETE"
-    },
-    {
       "id": "duplicate_month",
       "error": "YEAR_MONTHS_DUPLICATE"
-    },
-    {
-      "id": "forming_year",
-      "error": "YEAR_NOT_CLOSED"
-    },
-    {
-      "id": "unverified_source",
-      "error": "YEAR_SOURCE_UNVERIFIED"
     }
   ],
   "unsupported_target": "ndx",
@@ -540,5 +528,51 @@
     null,
     null,
     3.887832167832235
+  ],
+  "received_cases": [
+    {
+      "id": "eleven_months",
+      "month_count": 11,
+      "expected": {
+        "ts": 1640995200,
+        "ohlcv": [
+          101.0,
+          115.0,
+          99.0,
+          112.0,
+          660.0
+        ]
+      }
+    },
+    {
+      "id": "forming_year",
+      "month_count": 1,
+      "year": 2026,
+      "expected": {
+        "ts": 1767225600,
+        "ohlcv": [
+          101.0,
+          105.0,
+          99.0,
+          102.0,
+          10.0
+        ]
+      }
+    },
+    {
+      "id": "unverified_source",
+      "month_count": 12,
+      "source": "legacy_unattributed",
+      "expected": {
+        "ts": 1640995200,
+        "ohlcv": [
+          101.0,
+          116.0,
+          99.0,
+          113.0,
+          780.0
+        ]
+      }
+    }
   ]
 }

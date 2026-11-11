@@ -1,8 +1,10 @@
 # Official calendar v1 — C1 producer contract
 
+In this backtesting repository, calendar evidence is for schedule display and diagnostics only. Missing, unverified, closed, expired or revoked calendar dates do not reject provider candles, WAL projection, period aggregation, historical reads or backtests. Calendar closure and minute-grid evidence do not certify candle completeness. Received valid provider candles remain usable; no price or official calendar fact is inferred from an empty display slot.
+
 Scope: KRX/NXT **published schedules**, not observed trading, candle completeness,
 settlement, symbol eligibility or permission to submit orders. US and physical
-candle labels/CSV are unchanged. C2 owns Go/Rust admission and official cutover;
+candle labels/CSV are unchanged. C2 records Go/Rust schedule authority and official cutover;
 this producer does not change global `is_confirmed`, legacy projection or C.
 
 ## Files and canonical bytes
@@ -72,10 +74,7 @@ in the generation so a consumer never joins files from different generations.
    sources, conflicts and integrity failures still withhold affected evidence.
    A clock window is usable only if the date is admissible and the window exists.
    Closed dates require no clock. Date-only opens cannot authorize a minute grid
-   or session. W/M/Y closure needs the period's trading-date composition and the
-   verified end of the actual final trading date's selected session; it does not
-   require every earlier date's minute windows. Settlement delay, physical candle
-   labels, missing candles and symbol-specific guards remain separate requirements.
+   or session. These are schedule diagnostics, not candle admission requirements.
 
 Dates are YYYYMMDD, time zone Asia/Seoul; clock windows are half-open wall-clock
 HH:MM:SS intervals. NXT windows describe the existing continuous candle axis:
@@ -231,8 +230,8 @@ held/stale still revokes them. The replay cache also expires at local midnight
 so an expired today's row is reconsidered when it becomes past. This clock
 is distinct from the retained C1 24-hour warning-only rule. Readiness exposes
 new-proof row counts, unverified counts and warnings; date API health retains
-proof kind and failure reason. W/M/Y uses verified composition and the final
-trading date's verified close, with the existing settlement lag.
+proof kind and failure reason. W/M/Y provider candles are stored and used
+without calendar closure or final-trading-date proof.
 
 The offline migration command is:
 `core-engine-rust --freeze-calendar-history INPUT_DATA_ROOT NEW_OUTPUT_DIRECTORY`.

@@ -55,12 +55,9 @@
 //! finalization queue refreshes confirmed charts; LS t1511 replacement is retired.
 //! Legacy LS rows remain immutable and KIS scale disagreement holds the series.
 //! W-IDXUS advances US index D/W/M demand at the 16:25 America/New_York
-//! promotion only when the authoritative us/regular calendar confirms an open
-//! date. Wall-clock dates and minute series were rejected as advancement proof.
-//! A zero-advance promotion is logged separately from the duplicate-run marker.
-//! Missing same-day calendar evidence is a stateful wait: log entry and the
-//! first 24-hour overrun, not every poll. Malformed or unreadable calendars stay
-//! errors; weakening the calendar authority to silence the poll was rejected.
+//! promotion using the requested ET date. Calendar evidence is diagnostic and
+//! does not select a past date or delay normal provider collection. Minute
+//! series remain outside this date advancement; zero-advance is logged separately.
 //! V1a/BL-3 add a service-private t3518 evidence walk for five exact
 //! symbol/period groups covering the approved 27 logical tuples. It returns
 //! target raw JSON beside legacy-unscaled and fixed-scaled parses and cannot
@@ -676,15 +673,14 @@ impl CandleIngestionService {
         ) {
             return Err(anyhow!("unsupported ingestion request source"));
         }
-        // PLAN-v0.3 §3.2 입구 1곳 판정: equity 새 적재 = 수집 대상 ∧ ¬휴지통. 모든 요청
-        // 출처(결손 승격·공개 등록·무결성 재수집·추가 즉시 적재·WAL Abort 재큐)가 여기를
-        // 지난다. 잠금은 요청이 원장에 들어갈 때까지 쥔다(빼기 은퇴와 엇갈리지 않게).
+        // Explicit demand is independent of automatic selection. Serialize registration
+        // with retirement until the ledger request is durable.
         let _targets_guard = match crate::collection_targets::Market::from_equity_asset(&key.asset) {
-            Some(market) => Some(crate::collection_targets::admit_equity_locked(
-                &self.data_root,
-                market,
-                &key.symbol,
-            )?),
+            Some(market) => Some(if matches!(request_source, "consumer_store_miss" | "user_registration" | "integrity_recollection") {
+                crate::collection_targets::admit_requested_equity_locked(market, &key.symbol)?
+            } else {
+                crate::collection_targets::admit_equity_locked(&self.data_root, market, &key.symbol)?
+            }),
             None => None,
         };
         let mut ledger = self.ledger.lock().unwrap();
@@ -827,7 +823,7 @@ impl CandleIngestionService {
 
     pub(crate) fn requeue_wal_abort(&self, key: IngestionKey) -> Result<()> {
         // 수집 대상 밖·휴지통 equity 좌표는 다시 큐에 넣지 않는다(입구 판정이 거부).
-        let (id, _) = match self.register(key.clone(), "consumer_store_miss") {
+        let (id, _) = match self.register(key.clone(), crate::collection_targets::TARGET_REQUEST_SOURCE) {
             Ok(registered) => registered,
             Err(error) => {
                 if let Some(reason) = crate::collection_targets::not_collected_reason(&error) {
@@ -894,15 +890,11 @@ impl CandleIngestionService {
     }
 
     pub fn restart(&self, scope: &ControlScope, mode: RestartMode) -> Result<Vec<String>> {
-        // from-scratch 복제는 equity 새 적재다 — 입구 판정을 지난다(BT-C2 검수 비차단 2:
-        // U30 정산이 `target_removed` 를 `period_reset_retired` 로 덮은 요청도 여기서 막힌다).
-        // 잠금 순서는 등록과 같다: 수집 대상 잠금 → 원장 잠금. 실효 집합은 시장마다 한 번.
+        // Explicit restart preserves history and serializes with retirement.
         let _targets = match mode {
             RestartMode::FromScratch => Some(crate::collection_targets::lock()?),
             RestartMode::Checkpoint => None,
         };
-        let mut effective: BTreeMap<&'static str, Option<crate::collection_targets::EffectiveSet>> =
-            BTreeMap::new();
         let mut ledger = self.ledger.lock().unwrap();
         let mut ids = Vec::new();
         let mut replacements = Vec::new();
@@ -929,29 +921,18 @@ impl CandleIngestionService {
                     if !matches!(
                         request.state,
                         RequestState::Completed | RequestState::Failed
-                    ) || is_target_removed(request)
+                    )
                     {
                         continue;
-                    }
-                    if let Some(market) =
-                        crate::collection_targets::Market::from_equity_asset(&request.key.asset)
-                    {
-                        let set = effective.entry(market.as_str()).or_insert_with(|| {
-                            crate::collection_targets::effective_set_locked(&self.data_root, market)
-                                .map_err(|error| {
-                                    tracing::warn!("from-scratch restart: collection targets unknown: {error:#}")
-                                })
-                                .ok()
-                        });
-                        if !set.as_ref().is_some_and(|set| set.contains(&request.key.symbol)) {
-                            continue;
-                        }
                     }
                     let now = Utc::now().to_rfc3339();
                     let mut replacement = request.clone();
                     replacement.request_id = new_request_id();
                     if replacement.key.asset == "index_kr" {
                         replacement.source = provider_for(&replacement.key)?.into();
+                    }
+                    if matches!(replacement.key.asset.as_str(), "equity_kr" | "equity_us") {
+                        replacement.request_source = "user_registration".into();
                     }
                     replacement.state = RequestState::Queued;
                     replacement.attempt = 0;
@@ -1200,16 +1181,16 @@ impl CandleIngestionService {
 
     /// Advance only the newest completed consumer generation for each physical
     /// KRX index D/W/M series. A fresh request id prevents yesterday's completed
-    /// coverage/checkpoint from authorizing today's range. The confirmed calendar
-    /// proof marker and every clone are persisted by one atomic ledger replace.
-    fn advance_index_periods_to_confirmed_date(
+    /// coverage/checkpoint from authorizing today's range. The request date and
+    /// available calendar diagnostic are persisted with every clone atomically.
+    fn advance_index_periods_to_requested_date(
         &self,
         scope: &ControlScope,
         represented_date_ts: i64,
         represented_date: &str,
         calendar_proof_id: &str,
     ) -> Result<usize> {
-        self.advance_index_periods_for_asset_to_confirmed_date(
+        self.advance_index_periods_for_asset_to_requested_date(
             scope,
             "index_kr",
             represented_date_ts,
@@ -1220,7 +1201,7 @@ impl CandleIngestionService {
 
     fn advance_index_us_periods_for_schedule(&self, now: chrono::DateTime<Utc>) -> Result<usize> {
         let Some((date, represented_date_ts, calendar_proof_id)) =
-            confirmed_index_us_date(&self.data_root, now)?
+            requested_index_date(&self.data_root, "us", "regular", New_York, now)
         else {
             return Ok(0);
         };
@@ -1229,7 +1210,7 @@ impl CandleIngestionService {
             request_source: Some("consumer_store_miss".to_string()),
             ..ControlScope::default()
         };
-        self.advance_index_periods_for_asset_to_confirmed_date(
+        self.advance_index_periods_for_asset_to_requested_date(
             &scope,
             "index_us",
             represented_date_ts,
@@ -1238,60 +1219,7 @@ impl CandleIngestionService {
         )
     }
 
-    /// CAL-0e: the 16:25 ET schedule only looks at today's ET date, so a US
-    /// date confirmed after its own ET day ended (gateway re-query after
-    /// midnight or over the weekend) never advanced SPX/DJI. Advance index_us
-    /// consumer series to the latest ConfirmedOpen ET date strictly before
-    /// today. Only confirmed canonical entries are used; unverified dates are
-    /// never assumed open, and today stays with the scheduled path.
-    fn advance_index_us_to_latest_confirmed_past_date(
-        &self,
-        now: chrono::DateTime<Utc>,
-    ) -> Result<usize> {
-        let Some((date, represented_date_ts, calendar_proof_id)) =
-            latest_confirmed_past_index_us_date(&self.data_root, now)?
-        else {
-            return Ok(0);
-        };
-        let scope = ControlScope {
-            asset: Some("index_us".to_string()),
-            request_source: Some("consumer_store_miss".to_string()),
-            ..ControlScope::default()
-        };
-        self.advance_index_periods_for_asset_to_confirmed_date(
-            &scope,
-            "index_us",
-            represented_date_ts,
-            &date,
-            &calendar_proof_id,
-        )
-    }
-
-    /// Runs the past-date catch-up whenever the canonical ledger file or the
-    /// ET date changed since the last successful check (no provider calls).
-    fn catch_up_index_us_on_ledger_change(
-        &self,
-        now: chrono::DateTime<Utc>,
-        last_seen: &mut Option<(std::time::SystemTime, String)>,
-    ) -> Result<usize> {
-        let path = Path::new(&self.data_root).join("shared/market-calendar/market-ledger.json");
-        let Ok(modified) = std::fs::metadata(&path).and_then(|metadata| metadata.modified()) else {
-            return Ok(0);
-        };
-        let revision = (
-            modified,
-            now.with_timezone(&New_York).format("%Y%m%d").to_string(),
-        );
-        if last_seen.as_ref() == Some(&revision) {
-            return Ok(0);
-        }
-        // A failed check is reported once per ledger revision; the core
-        // reconcile rewrites the ledger at least every 30 minutes.
-        *last_seen = Some(revision);
-        self.advance_index_us_to_latest_confirmed_past_date(now)
-    }
-
-    fn advance_index_periods_for_asset_to_confirmed_date(
+    fn advance_index_periods_for_asset_to_requested_date(
         &self,
         scope: &ControlScope,
         asset: &str,
@@ -1302,8 +1230,8 @@ impl CandleIngestionService {
         if !matches!(asset, "index_kr" | "index_us") {
             return Err(anyhow!("unsupported index date advance asset"));
         }
-        if represented_date.len() != 8 || calendar_proof_id.is_empty() {
-            return Err(anyhow!("confirmed index date/proof unavailable"));
+        if represented_date.len() != 8 {
+            return Err(anyhow!("index request date unavailable"));
         }
         let mut ledger = self.ledger.lock().unwrap();
         let mut selected = BTreeSet::new();
@@ -1328,7 +1256,8 @@ impl CandleIngestionService {
                 continue;
             }
             let marker = format!("{represented_date}:{calendar_proof_id}");
-            if ledger.index_date_advance_markers.get(&series) == Some(&marker) {
+            if ledger.index_date_advance_markers.get(&series)
+                .is_some_and(|old| old.split(':').next() == Some(represented_date)) {
                 continue;
             }
             let mut next = request.clone();
@@ -1408,13 +1337,17 @@ impl CandleIngestionService {
         self.dispatch_next_at(Utc::now())
     }
 
-    fn dispatch_next_at(&self, now: chrono::DateTime<Utc>) -> Result<Option<IngestionRequest>> {
+    fn dispatch_next_at(&self, _now: chrono::DateTime<Utc>) -> Result<Option<IngestionRequest>> {
+        self.dispatch_for_requests(None)
+    }
+
+    fn dispatch_for_requests(&self, manual: Option<&BTreeSet<String>>) -> Result<Option<IngestionRequest>> {
         let mut ledger = self.ledger.lock().unwrap();
+        let paused = crate::candle_store::collection_gate::paused(&self.data_root);
         let dispatchable = |request: &IngestionRequest| {
             request.state == RequestState::Queued
                 && request_supply_veto(&self.data_root, request).is_none()
-                && (request.request_source != "integrity_recollection"
-                    || integrity_recollection_window(now))
+                && (!paused || manual.is_some_and(|ids| ids.contains(&request.request_id)))
         };
         let start = ledger
             .last_dispatched_asset
@@ -1430,7 +1363,7 @@ impl CandleIngestionService {
                     .any(|request| dispatchable(request) && request.key.asset == *asset)
             });
         let Some(selected_asset) = selected_asset else {
-            if ledger.wake_pending {
+            if ledger.wake_pending && !ledger.requests.iter().any(|r| r.state == RequestState::Queued) {
                 ledger.wake_pending = false;
                 persist_locked(&self.path, &ledger)?;
             }
@@ -1571,10 +1504,12 @@ impl CandleIngestionService {
         keep: impl Fn(&str) -> bool,
     ) -> Result<usize> {
         let mut ledger = self.ledger.lock().unwrap();
+        let jobs = ledger.badrow_jobs.clone();
         let now = Utc::now().to_rfc3339();
         let mut count = 0;
         for request in ledger.requests.iter_mut().filter(|request| {
             request.key.asset == asset && !is_retired(request) && !keep(&request.key.symbol)
+                && !explicit_request(request, &jobs)
         }) {
             request.error = Some(error_dto(
                 request,
@@ -1608,11 +1543,16 @@ impl CandleIngestionService {
     }
 
     fn claim_pending_wake(&self) -> Result<bool> {
+        self.claim_wake_for_requests(None)
+    }
+
+    fn claim_wake_for_requests(&self, manual: Option<&BTreeSet<String>>) -> Result<bool> {
         let mut ledger = self.ledger.lock().unwrap();
-        let pending = ledger.wake_pending
-            || ledger.requests.iter().any(|request| {
+        let paused = crate::candle_store::collection_gate::paused(&self.data_root);
+        let pending = ledger.requests.iter().any(|request| {
                 request.state == RequestState::Queued
                     && request_supply_veto(&self.data_root, request).is_none()
+                    && (!paused || manual.is_some_and(|ids| ids.contains(&request.request_id)))
             });
         if pending && ledger.wake_pending {
             ledger.wake_pending = false;
@@ -1835,6 +1775,16 @@ fn provider_for(key: &IngestionKey) -> Result<&'static str> {
     })
 }
 
+// Request provenance protects retained demand from target retirement only.
+// It never authorizes a paused execution.
+fn explicit_request(request: &IngestionRequest, jobs: &BTreeMap<String, crate::provider_bad_rows::recheck::Job>) -> bool {
+    matches!(request.request_source.as_str(), "user_registration" | "integrity_recollection")
+        || (request.request_source == "consumer_store_miss"
+            && matches!(request.key.asset.as_str(), "equity_kr" | "equity_us"))
+        || (request.request_source == "provider_bad_row_refetch"
+            && jobs.get(&request.request_id).is_some_and(|job| !job.automatic))
+}
+
 /// A durable request retains its queue row, checkpoint, and expected range.
 /// Only an exact g3203 one-minute request wholly inside a sampled window is
 /// withheld. The next dispatch evaluates the current policy revision again.
@@ -1894,7 +1844,9 @@ fn request_supply_veto(
 /// Shared non-equity writer. The file lock covers read/merge/validate/atomic
 /// rename, so a monthly roll can only expose the old complete series or both
 /// complete series; an alias is never overwritten by the new contract.
-#[cfg(test)]
+/// Writes through the single-writer permit, provenance attribution and the
+/// atomic WAL merge (the same commit step as `stage_page_and_commit`), but
+/// without cursor staging: received rows become canonical immediately.
 pub async fn merge_write(
     data_root: &str,
     key: &IngestionKey,
@@ -2311,8 +2263,8 @@ pub async fn status_handler(State(state): State<Arc<EngineState>>) -> Json<Value
             "coverage_state": "unavailable",
             "coverage_rate_percent": null,
             "reason": "expected_bucket_evidence_not_projected",
-            "dispatch_window": "Asia/Seoul 04:00 <= local < 09:00",
-            "window_open": integrity_recollection_window(Utc::now()),
+            "dispatch_window": null,
+            "window_open": true,
         },
         "registered_sources": sources,
         "coverage": coverage_by_request,
@@ -2417,8 +2369,12 @@ pub async fn control_handler(
 
     transition
         .map(|(affected, request_ids, wake_worker)| {
-            if wake_worker && affected > 0 {
-                spawn_worker(state);
+            if wake_worker || matches!(action.as_str(), "start" | "resume" | "restart") {
+                let ids = if request_ids.is_empty() {
+                    state.candle_ingestion.snapshot_scope(&body.scope).into_iter()
+                        .filter(|r| r.state == RequestState::Queued).map(|r| r.request_id).collect()
+                } else { request_ids.clone() };
+                spawn_worker_for_requests(state, ids);
             }
             (
                 StatusCode::OK,
@@ -2732,7 +2688,7 @@ pub struct RegistrationBody {
 }
 
 impl RegistrationBody {
-    fn validate_required_range(&self, key: &IngestionKey, root: &str, now: chrono::DateTime<Utc>) -> Result<Option<i64>> {
+    fn validate_required_range(&self, key: &IngestionKey) -> Result<Option<i64>> {
         let (start, end) = match (self.required_start_ts, self.required_end_ts) {
             (None, None) => return Ok(None), // Preserve legacy unbounded registration.
             (Some(start), Some(end)) if start > 0 && start <= end => (start, end),
@@ -2752,29 +2708,6 @@ impl RegistrationBody {
                 "registration range must use UTC-midnight period-first-day labels"
             );
         }
-        let target = chrono::DateTime::from_timestamp(end, 0).unwrap().date_naive();
-        if key.asset == "equity_us" {
-            let target_end = crate::candle_ingestion_fetch::index_next_bucket(&key.timeframe,target).pred_opt().context("period end")?;
-            let engine=crate::candle_expectations::ExpectationEngine::load(Path::new(root),0)?;
-            let outcome=engine.expected_periods("regular","regular",&key.timeframe,
-                crate::candle_expectations::DateRange { start:target,end:target_end,as_of:now })?;
-            if let crate::candle_expectations::PeriodOutcome::Available { periods, .. }=outcome {
-                if let Some(p)=periods.iter().find(|p|p.state==crate::candle_expectations::PeriodState::Closed) {return Ok(Some(p.physical_ts));}
-            }
-            anyhow::bail!("registration target is not a calendar-verified closed period");
-        }
-        let session = match key.market.as_str() {
-            "krx" => "J",
-            "nxt" => "NX",
-            "unified" => "UN",
-            _ => return Err(anyhow!("unsupported bounded registration market")),
-        };
-        let boundary = crate::candle_due::BoundaryPlan::load(root, session, &key.market, target, now);
-        anyhow::ensure!(
-            matches!(boundary.decisions.get(&key.timeframe),
-                Some(crate::candle_due::Decision::Due { period, .. }) if period.physical_ts == end),
-            "registration target is not a calendar-verified closed period"
-        );
         Ok(self.required_end_ts)
     }
 }
@@ -2803,22 +2736,7 @@ pub async fn registration_handler(
         symbol: body.symbol.trim().to_ascii_uppercase(),
         timeframe: normalize_timeframe(&body.timeframe),
     };
-    // PLAN-v0.3 §3.2: 공개 equity 등록은 닫는다 — 종목 추가는 수집 대상 메뉴(운영자)로.
-    // 기간 지정 국장 W/M/Y 등록(U30 기간 초기화 수신, `scripts/u10-prep.py receive`)만
-    // 남기며 그것도 아래 입구 판정을 지난다.
-    if crate::collection_targets::Market::from_equity_asset(&key.asset).is_some()
-        && body.required_start_ts.is_none()
-        && body.required_end_ts.is_none()
-    {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "equity registration is closed; add the symbol in collection targets",
-                "collection_targets": "/api/collection-targets",
-            })),
-        ));
-    }
-    body.validate_required_range(&key, &state.data_root, Utc::now())
+    body.validate_required_range(&key)
         .and_then(|end| state
         .candle_ingestion
         .register_required(key, "user_registration", body.required_start_ts, end))
@@ -2828,8 +2746,8 @@ pub async fn registration_handler(
                     request_id: Some(request_id.clone()),
                     ..ControlScope::default()
                 })?;
-                spawn_worker(state.clone());
             }
+            spawn_worker_for_requests(state.clone(), vec![request_id.clone()]);
             Ok((request_id, duplicate))
         })
         .map(|(request_id, duplicate)| {
@@ -2980,7 +2898,7 @@ pub async fn integrity_recollection_handler(
             "state": "new",
             "request_source": "integrity_recollection",
             "transport_started": false,
-            "dispatch_window": "Asia/Seoul 04:00 <= local < 09:00",
+            "dispatch_window": null,
         })),
     ))
 }
@@ -3629,11 +3547,6 @@ fn seed_scope(asset: Option<String>, symbol: Option<String>) -> Result<ControlSc
     })
 }
 
-fn integrity_recollection_window(now: chrono::DateTime<Utc>) -> bool {
-    let hour = now.with_timezone(&Seoul).hour();
-    (4..9).contains(&hour)
-}
-
 fn integrity_recollection_retryable(request: &IngestionRequest) -> bool {
     request.request_source == "integrity_recollection"
         && request.state == RequestState::Failed
@@ -3644,49 +3557,46 @@ fn integrity_recollection_retryable(request: &IngestionRequest) -> bool {
 fn spawn_integrity_recollection_scheduler(state: Arc<EngineState>) {
     tokio::spawn(async move {
         loop {
-            let now = Utc::now();
-            if integrity_recollection_window(now) {
-                let scope = ControlScope {
+            let scope = ControlScope {
+                request_source: Some("integrity_recollection".to_string()),
+                ..ControlScope::default()
+            };
+            let snapshot = state.candle_ingestion.snapshot_scope(&scope);
+            for request in snapshot
+                .iter()
+                .filter(|request| integrity_recollection_retryable(request))
+            {
+                let request_scope = ControlScope {
+                    request_id: Some(request.request_id.clone()),
                     request_source: Some("integrity_recollection".to_string()),
                     ..ControlScope::default()
                 };
-                let snapshot = state.candle_ingestion.snapshot_scope(&scope);
-                for request in snapshot
-                    .iter()
-                    .filter(|request| integrity_recollection_retryable(request))
-                {
-                    let request_scope = ControlScope {
-                        request_id: Some(request.request_id.clone()),
-                        request_source: Some("integrity_recollection".to_string()),
-                        ..ControlScope::default()
-                    };
-                    if let Err(error) = state
-                        .candle_ingestion
-                        .restart(&request_scope, RestartMode::Checkpoint)
-                    {
-                        tracing::error!(
-                            "N1 integrity recollection checkpoint restart failed: {error:#}"
-                        );
-                    }
-                }
-                if snapshot
-                    .iter()
-                    .any(|request| request.state == RequestState::New)
-                {
-                    if let Err(error) = state.candle_ingestion.start(&scope) {
-                        tracing::error!(
-                            "N1 integrity recollection queue transition failed: {error:#}"
-                        );
-                    }
-                }
-                if state
+                if let Err(error) = state
                     .candle_ingestion
-                    .snapshot_scope(&scope)
-                    .iter()
-                    .any(|request| request.state == RequestState::Queued)
+                    .restart(&request_scope, RestartMode::Checkpoint)
                 {
-                    spawn_worker(state.clone());
+                    tracing::error!(
+                        "N1 integrity recollection checkpoint restart failed: {error:#}"
+                    );
                 }
+            }
+            if snapshot
+                .iter()
+                .any(|request| request.state == RequestState::New)
+            {
+                if let Err(error) = state.candle_ingestion.start(&scope) {
+                    tracing::error!(
+                        "N1 integrity recollection queue transition failed: {error:#}"
+                    );
+                }
+            }
+            if state
+                .candle_ingestion
+                .snapshot_scope(&scope)
+                .iter()
+                .any(|request| request.state == RequestState::Queued)
+            {
+                spawn_worker(state.clone());
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
@@ -3849,132 +3759,22 @@ fn schedule_calendar_evidence_index_series(state: &Arc<EngineState>, now: chrono
     }
 }
 
-#[derive(Default)]
-struct IndexUsCalendarWait {
-    started_at: Option<chrono::DateTime<Utc>>,
-    started_date: Option<String>,
-    overdue_reported: bool,
-}
-
-impl IndexUsCalendarWait {
-    fn clear(&mut self) {
-        self.started_at = None;
-        self.started_date = None;
-        self.overdue_reported = false;
-    }
-
-    fn report_pending(&mut self, now: chrono::DateTime<Utc>, current_date: &str) {
-        let Some(started_at) = self.started_at else {
-            self.started_at = Some(now);
-            self.started_date = Some(current_date.to_string());
-            tracing::info!(
-                "index_us calendar evidence pending: date={current_date}, retrying promotion"
-            );
-            return;
-        };
-        if !self.overdue_reported
-            && now.signed_duration_since(started_at) >= chrono::TimeDelta::days(1)
-        {
-            self.overdue_reported = true;
-            tracing::warn!(
-                "index_us calendar evidence pending over 24h: waiting_since={}, first_date={}, current_date={current_date}",
-                started_at.to_rfc3339(),
-                self.started_date.as_deref().unwrap_or("unknown")
-            );
-        }
-    }
-}
-
-fn is_calendar_unverified(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string() == "calendar_unverified")
-}
-
-fn report_index_us_advance_error(
-    wait: &mut IndexUsCalendarWait,
-    now: chrono::DateTime<Utc>,
-    current_date: &str,
-    error: &anyhow::Error,
-) {
-    if is_calendar_unverified(error) {
-        wait.report_pending(now, current_date);
-    } else {
-        wait.clear();
-        tracing::error!("index_us confirmed date advance failed: {error:#}");
-    }
-}
-
-fn confirmed_index_kr_date(
+fn requested_index_date(
     data_root: &str,
+    market: &str,
+    venue: &str,
+    zone: chrono_tz::Tz,
     now: chrono::DateTime<Utc>,
 ) -> Option<(String, i64, String)> {
-    let date = now.with_timezone(&Seoul).format("%Y%m%d").to_string();
-    let entry =
-        crate::data_integrity_ledger::market_date_entry(data_root, "kr", "krx", &date).ok()?;
-    if entry.state != crate::data_integrity_ledger::CalendarState::ConfirmedOpen
-        || entry.proof.proof_id.is_empty()
-    {
-        return None;
-    }
+    let date = now.with_timezone(&zone).format("%Y%m%d").to_string();
+    let proof_id = crate::data_integrity_ledger::market_date_entry(data_root, market, venue, &date)
+        .map(|entry| entry.proof.proof_id).unwrap_or_default();
     let ts = NaiveDate::parse_from_str(&date, "%Y%m%d")
         .ok()?
         .and_hms_opt(0, 0, 0)?
         .and_utc()
         .timestamp();
-    Some((date, ts, entry.proof.proof_id))
-}
-
-fn confirmed_index_us_date(
-    data_root: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<Option<(String, i64, String)>> {
-    let date = now.with_timezone(&New_York).format("%Y%m%d").to_string();
-    let entry = crate::data_integrity_ledger::market_date_entry(data_root, "us", "regular", &date)?;
-    if entry.state != crate::data_integrity_ledger::CalendarState::ConfirmedOpen {
-        return Ok(None);
-    }
-    let ts = NaiveDate::parse_from_str(&date, "%Y%m%d")?
-        .and_hms_opt(0, 0, 0)
-        .context("valid US calendar date")?
-        .and_utc()
-        .timestamp();
-    Ok(Some((date, ts, entry.proof.proof_id)))
-}
-
-fn latest_confirmed_past_index_us_date(
-    data_root: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<Option<(String, i64, String)>> {
-    let today = now.with_timezone(&New_York).format("%Y%m%d").to_string();
-    let ledger = crate::data_integrity_ledger::load_market_calendar(data_root)?;
-    let Some(date) = ledger
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.market == "us"
-                && entry.venue == "regular"
-                && entry.date < today
-                && entry.state == crate::data_integrity_ledger::CalendarState::ConfirmedOpen
-                && !entry.proof.proof_id.is_empty()
-        })
-        .map(|entry| entry.date.clone())
-        .max()
-    else {
-        return Ok(None);
-    };
-    // Re-read through the canonical date reader so the same validation as the
-    // scheduled path applies to the chosen date.
-    let entry = crate::data_integrity_ledger::market_date_entry(data_root, "us", "regular", &date)?;
-    if entry.state != crate::data_integrity_ledger::CalendarState::ConfirmedOpen {
-        return Ok(None);
-    }
-    let ts = NaiveDate::parse_from_str(&date, "%Y%m%d")?
-        .and_hms_opt(0, 0, 0)
-        .context("valid US calendar date")?
-        .and_utc()
-        .timestamp();
-    Ok(Some((date, ts, entry.proof.proof_id)))
+    Some((date, ts, proof_id))
 }
 
 fn spawn_consumer_promoter(state: Arc<EngineState>) {
@@ -4002,27 +3802,14 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                 tracing::error!("candle ingestion promotion marker recovery failed: {error:#}");
             }
         }
-        let mut index_us_calendar_wait = IndexUsCalendarWait::default();
-        let mut index_us_catch_up_seen = None;
         loop {
             let now = Utc::now();
             schedule_calendar_evidence_index_series(&state, now);
-            match state
-                .candle_ingestion
-                .catch_up_index_us_on_ledger_change(now, &mut index_us_catch_up_seen)
-            {
-                Ok(advanced) if advanced > 0 => {
-                    tracing::info!("index_us past confirmed date catch-up: series={advanced}");
-                    spawn_worker(state.clone());
-                }
-                Ok(_) => {}
-                Err(error) => tracing::error!("index_us past-date catch-up failed: {error:#}"),
-            }
-            // Date advance is independent from the 16:20 close finalization. As
-            // soon as N1 confirms today's KRX open date, create a new generation;
+            // Date advance is independent from the 16:20 close finalization.
+            // Use the requested Seoul date without requiring calendar authority;
             // a chart query is not required to express the demand.
             if let Some((date, represented_ts, proof_id)) =
-                confirmed_index_kr_date(&state.data_root, now)
+                requested_index_date(&state.data_root, "kr", "krx", Seoul, now)
             {
                 let scope = ControlScope {
                     asset: Some("index_kr".to_string()),
@@ -4031,7 +3818,7 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                 };
                 match state
                     .candle_ingestion
-                    .advance_index_periods_to_confirmed_date(
+                    .advance_index_periods_to_requested_date(
                         &scope,
                         represented_ts,
                         &date,
@@ -4039,7 +3826,7 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                     ) {
                     Ok(advanced) if advanced > 0 => {
                         tracing::info!(
-                            "index_kr confirmed date advanced: date={date}, series={advanced}"
+                            "index_kr request date advanced: date={date}, series={advanced}"
                         );
                         spawn_worker(state.clone());
                     }
@@ -4063,17 +3850,9 @@ fn spawn_consumer_promoter(state: Arc<EngineState>) {
                         .candle_ingestion
                         .advance_index_us_periods_for_schedule(now)
                     {
-                        Ok(advanced) => {
-                            index_us_calendar_wait.clear();
-                            advanced
-                        }
+                        Ok(advanced) => advanced,
                         Err(error) => {
-                            report_index_us_advance_error(
-                                &mut index_us_calendar_wait,
-                                now,
-                                &local_date,
-                                &error,
-                            );
+                            tracing::error!("index_us request date advance failed: {error:#}");
                             continue;
                         }
                     }
@@ -4219,10 +3998,29 @@ pub(crate) fn spawn_worker(state: Arc<EngineState>) {
 }
 pub(crate) fn worker_running()->bool {WORKER_RUNNING.load(Ordering::Acquire)}
 
+/// Only the current explicit HTTP operation grants this runtime-only scope.
+/// Persisted request_source is provenance, not permission to bypass a later pause.
+pub(crate) fn spawn_worker_for_requests(state: Arc<EngineState>, request_ids: Vec<String>) {
+    if request_ids.is_empty() { return; }
+    spawn_worker_for_requests_with_clock(state, Utc::now, Some(Arc::new(request_ids.into_iter().collect())));
+}
+
 fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>) {
+    spawn_worker_for_requests_with_clock(state, clock, None);
+}
+
+fn spawn_worker_for_requests_with_clock(
+    state: Arc<EngineState>, clock: fn() -> chrono::DateTime<Utc>, manual: Option<Arc<BTreeSet<String>>>,
+) {
+    if manual.is_none() && crate::candle_store::collection_gate::paused(&state.data_root) { return; }
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "ingestion_worker");
-    let Ok(collector) = crate::candle_store::collection_gate::collector(&state.data_root) else { return; };
+    let collector = if manual.is_some() {
+        crate::candle_store::collection_gate::writer(&state.data_root)
+    } else {
+        crate::candle_store::collection_gate::collector(&state.data_root)
+    };
+    let Ok(collector) = collector else { return; };
     let ledger_permit = match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit) => permit,
         Err(error) => {
@@ -4235,9 +4033,19 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        // Keep a second explicit HTTP operation's scope until the single writer
+        // is free. Automatic wakes need no waiting task.
+        if manual.is_some() {
+            tokio::spawn(async move {
+                while WORKER_RUNNING.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                spawn_worker_for_requests_with_clock(state, clock, manual);
+            });
+        }
         return;
     }
-    match state.candle_ingestion.claim_pending_wake() {
+    match state.candle_ingestion.claim_wake_for_requests(manual.as_deref()) {
         Ok(true) => {}
         Ok(false) => {
             WORKER_RUNNING.store(false, Ordering::Release);
@@ -4261,7 +4069,6 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
             env_usize("CANDLE_INGESTION_RUN_WALL_SECONDS", 1_800).clamp(60, 7_200) as u64,
         );
         loop {
-            if crate::candle_store::collection_gate::paused(&state.data_root) { break; }
             if dispatched >= request_cap || started.elapsed() >= wall_cap {
                 tracing::info!(
                     "candle ingestion run cap reached: requests={dispatched}/{request_cap}, elapsed={:?}/{wall_cap:?}; durable wake continues queued work",
@@ -4269,7 +4076,7 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
                 );
                 break;
             }
-            let request = match state.candle_ingestion.dispatch_next() {
+            let request = match state.candle_ingestion.dispatch_for_requests(manual.as_deref()) {
                 Ok(Some(request)) => request,
                 Ok(None) => break,
                 Err(error) => {
@@ -4380,22 +4187,22 @@ fn spawn_worker_with_clock(state: Arc<EngineState>, clock: fn() -> chrono::DateT
                 }
             }
         }
-        if state.candle_ingestion.snapshot().iter().any(|request| {
-            request.state == RequestState::Queued
-                && request_supply_veto(&state.data_root, request).is_none()
-        }) {
+        let queued = state.candle_ingestion.snapshot();
+        if queued.iter().any(|r| r.state == RequestState::Queued) {
             if let Err(error) = state.candle_ingestion.mark_pending_wake() {
                 tracing::error!("candle ingestion pending wake persistence failed: {error:#}");
             }
         }
-        // A dispatch/checkpoint error can leave queued work and the durable
-        // wake intact. Bound repeated invocations even when no provider awaits.
-        if state.candle_ingestion.wake_pending() {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        let paused = crate::candle_store::collection_gate::paused(&state.data_root);
+        let continue_run = queued.iter().any(|request| {
+            request.state == RequestState::Queued
+                && request_supply_veto(&state.data_root, request).is_none()
+                && (!paused || manual.as_ref().is_some_and(|ids| ids.contains(&request.request_id)))
+        });
+        if continue_run { tokio::time::sleep(Duration::from_secs(1)).await; }
         drop(running_guard);
-        if state.candle_ingestion.wake_pending() {
-            spawn_worker_with_clock(state, clock);
+        if continue_run {
+            spawn_worker_for_requests_with_clock(state, clock, manual);
         }
     });
 }
@@ -4488,6 +4295,21 @@ where
     let period_staging = staged_krx_period(&request.key);
     let staging = Path::new(&state.data_root).join("candle-ingestion/staging")
         .join(format!("{}.csv", request.request_id));
+    if matches!(request.key.asset.as_str(), "index_us" | "bond_security") {
+        let lock = crate::backfill_util::file_lock(&staging);
+        let _guard = lock.lock().await;
+        if staging.try_exists()? {
+            // Old paged requests retain a cursor beyond these received rows.
+            // Publish through the same validated, permitted WAL writer before fetching.
+            let rows: Vec<_> = crate::candle_csv::read(&staging)?.into_iter().map(|r| r.candle).collect();
+            let resolved = if request.checkpoint.resolved_symbol.is_empty() {
+                request.key.symbol.as_str()
+            } else { request.checkpoint.resolved_symbol.as_str() };
+            merge_write(&state.data_root, &request.key, resolved, &request.source, &rows).await?;
+            std::fs::remove_file(&staging)?;
+            crate::backfill_util::sync_parent(&staging)?;
+        }
+    }
     if period_staging {
         validate_registration_key(&request.key)?;
         anyhow::ensure!(!crate::candle_store::is_ingestion_excluded(&request.key.symbol),
@@ -4730,6 +4552,12 @@ where
                     &rows,
                 )
                 .await?
+            }
+            "index_us" | "bond_security" => {
+                // Normal non-stock rows are visible even while the provider
+                // cursor remains partial; completion stays in provider metadata.
+                merge_write(&state.data_root, &request.key, &resolved_symbol,
+                    &request.source, &rows).await?
             }
             _ => {
                 stage_page_and_commit(
@@ -5021,34 +4849,90 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
-
-    struct CapturedLogWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedLogWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
+    #[tokio::test]
+    async fn paused_boot_miss_manual_scope_and_resume_preserve_values() {
+        use std::sync::Mutex;
+        async fn idle() {
+            tokio::task::yield_now().await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while worker_running() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            }).await.unwrap();
         }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        async fn completed(state: &Arc<EngineState>, id: &str) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let request = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id==id).unwrap();
+                    assert_ne!(request.state, RequestState::Failed, "{request:?}");
+                    if request.state==RequestState::Completed { break; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            idle().await;
         }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = CapturedLogWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            CapturedLogWriter(self.0.clone())
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let counted = calls.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol",
+            axum::routing::get(move |AxumPath(symbol): AxumPath<String>| {
+                counted.lock().unwrap().push(symbol);
+                async move {
+                    let raw=json!({"rt_cd":"0","output2":[{"stck_bsop_date":"20260914","stck_oprc":"100","stck_hgpr":"110","stck_lwpr":"90","stck_clpr":"105","acml_vol":"2"}]}).to_string();
+                    Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
+                }
+            }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url=format!("http://{}",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let (root, service)=service("paused-scope");
+        let _owner=crate::series_ledger_store::test_owner(&root);
+        crate::provider_bad_rows::tests::initialize(root.to_str().unwrap());
+        let ts=integrity_date_timestamp("20260914").unwrap();
+        let key=|symbol: &str| IngestionKey {asset:"equity_kr".into(),market:"krx".into(),symbol:symbol.into(),timeframe:"W".into()};
+        let scope=|id: &str| ControlScope {request_id:Some(id.into()),..Default::default()};
+        // Even a formerly manual request must not gain a new startup grant.
+        let (old, _)=service.register_required(key("005930"),"user_registration",Some(ts),Some(ts)).unwrap();
+        service.start(&scope(&old)).unwrap();
+        drop(service);
+        crate::candle_store::collection_gate::control(root.to_str().unwrap(),"drain").unwrap();
+        let reopened=CandleIngestionService::open(root.to_str().unwrap()).unwrap();
+        let mut engine=offline_engine(&root,reopened,crate::ls_rest::LsAuth::test_fixture_at(&url));
+        engine.gateway_internal_url=url;
+        let state=Arc::new(engine);
+        bootstrap(state.clone());
+        idle().await;
+        assert!(calls.lock().unwrap().is_empty());
+        let retained=state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id==old).unwrap();
+        assert_eq!((retained.state,retained.attempt),(RequestState::Queued,0));
+        let body: StoreMissBody=serde_json::from_value(json!({"key":{"asset":"equity_kr","market":"krx","symbol":"000660","timeframe":"W"},"required_start_ts":ts,"required_end_ts":ts})).unwrap();
+        let (_,Json(miss))=store_miss_handler(State(state.clone()),Json(body)).await.unwrap();
+        let automatic=miss["ingestion"]["request_id"].as_str().unwrap().to_owned();
+        assert_eq!(miss["ingestion"]["state"],"new");
+        state.candle_ingestion.start(&scope(&automatic)).unwrap(); // automatic queue promotion, no HTTP grant
+        spawn_worker(state.clone());idle().await;
+        assert!(calls.lock().unwrap().is_empty());
+        let body: RegistrationBody=serde_json::from_value(json!({"asset":"equity_kr","market":"krx","symbol":"035420","timeframe":"W","required_start_ts":ts,"required_end_ts":ts})).unwrap();
+        let (_,Json(registered))=registration_handler(State(state.clone()),Json(body)).await.unwrap();
+        completed(&state,registered["request_id"].as_str().unwrap()).await;
+        assert_eq!(*calls.lock().unwrap(),vec!["035420"]);
+        for id in [&old,&automatic] {
+            let r=state.candle_ingestion.snapshot().into_iter().find(|r| &r.request_id==id).unwrap();
+            assert_eq!((r.state,r.attempt),(RequestState::Queued,0));
         }
-    }
-
-    impl CapturedLogs {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
+        assert_eq!(crate::candle_store::read_candles(root.to_str().unwrap(),"krx","W","035420"),vec![Candle::new(ts,100.,110.,90.,105.,2.)]);
+        // A fresh manual checkpoint retry keeps its consumer provenance, but its
+        // exact request ID is authorized. The other queued ID stays untouched.
+        state.candle_ingestion.fail(&automatic,"fixture","retry","retry",true).unwrap();
+        let body: ControlBody=serde_json::from_value(json!({"scope":{"request_id":automatic},"idempotency_key":"manual-scope-retry","restart_mode":"checkpoint"})).unwrap();
+        control_handler(State(state.clone()),AxumPath("restart".into()),Json(body)).await.unwrap();
+        completed(&state,&automatic).await;
+        assert_eq!(*calls.lock().unwrap(),vec!["035420","000660"]);
+        let r=state.candle_ingestion.snapshot().into_iter().find(|r|r.request_id==old).unwrap();
+        assert_eq!((r.state,r.attempt),(RequestState::Queued,0));
+        assert_eq!(state.candle_ingestion.snapshot().into_iter().find(|r|r.request_id==automatic).unwrap().request_source,"consumer_store_miss");
+        crate::candle_store::collection_gate::post_handler(State(state.clone()),AxumPath("resume".into())).await.unwrap();
+        completed(&state,&old).await;
+        assert_eq!(*calls.lock().unwrap(),vec!["035420","000660","005930"]);
+        assert!(!crate::candle_store::collection_gate::paused(root.to_str().unwrap()));
+        server.abort();std::fs::remove_dir_all(root).unwrap();
     }
 
     fn service(name: &str) -> (PathBuf, CandleIngestionService) {
@@ -5062,79 +4946,34 @@ mod tests {
         (root, service)
     }
 
-    #[tokio::test]
-    async fn datepin_registration_requires_closed_period_first_day_labels() {
-        let (root, _) = service("datepin-validation");
-        let root_str = root.to_str().unwrap();
-        crate::candle_due::fixtures::write_ledgers_for_venues(root_str, &["005930"], &["krx", "nxt"]);
-        let _owner = crate::series_ledger_store::test_owner(root_str);
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-14T03:00:00Z").unwrap().with_timezone(&Utc);
-        for (asset, market, symbol, period, start, target, forming) in [
-            ("equity_kr", "krx", "005930", "W", "20250106", "20261005", "20261012"),
-            ("equity_kr", "krx", "005930", "M", "20250101", "20260901", "20261001"),
-            ("index_kr", "krx", "001", "Y", "20250101", "20250101", "20260101"),
+    #[test]
+    fn degate_registration_preserves_requested_period_labels_without_calendar() {
+        let (root, service) = service("degate-datepin");
+        crate::collection_targets::test_admit(&root, &["005930"], &["AAPL"]);
+        assert!(!root.join("shared/market-calendar/market-ledger.json").exists());
+        for (asset, market, symbol, period, start, end) in [
+            ("equity_kr", "krx", "005930", "W", "20250106", "20261012"),
+            ("equity_kr", "nxt", "005930", "M", "20250101", "20261001"),
+            ("index_kr", "krx", "001", "Y", "20250101", "20260101"),
+            ("equity_us", "us", "AAPL", "W", "20250106", "20261012"),
         ] {
             let key = IngestionKey { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into() };
-            let mut body: RegistrationBody = serde_json::from_value(json!({
-                "asset": asset, "market": market, "symbol": symbol, "timeframe": period,
-                "required_start_ts": integrity_date_timestamp(start).unwrap(),
-                "required_end_ts": integrity_date_timestamp(target).unwrap(),
-            })).unwrap();
-            body.validate_required_range(&key, root_str, now).unwrap();
-            // The sampler's GET projection must agree with the registration gate.
-            for (date, expected) in [(target.to_string(), true), (forming.to_string(), false),
-                ((chrono::NaiveDate::parse_from_str(target, "%Y%m%d").unwrap()
-                    + chrono::Duration::days(1)).format("%Y%m%d").to_string(), false)] {
-                let response = crate::market_calendar_response(root_str, &crate::MarketCalendarQuery {
-                    market: "kr".into(), venue: Some(market.into()), date,
-                    timeframe: Some(period.into()),
-                }, now);
-                assert_eq!(response.status(), StatusCode::OK);
-                let bytes = axum::body::to_bytes(response.into_body(), 1_000_000).await.unwrap();
-                let payload: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(payload["target_period_closed"], json!(expected), "{period}: {payload}");
-            }
-            if asset == "equity_kr" {
-                // Calendar rows alone do not replace NXT cutover authority.
-                for venue in ["nxt", "unified"] {
-                    let mut unready = key.clone();
-                    unready.market = venue.into();
-                    assert!(body.validate_required_range(&unready, root_str, now).is_err());
-                }
-            }
-            assert!(body.validate_required_range(&key, "/nonexistent-datepin-calendar", now).is_err());
-            body.required_end_ts = Some(integrity_date_timestamp(forming).unwrap());
-            assert!(body.validate_required_range(&key, root_str, now).is_err());
-            body.required_end_ts = Some(integrity_date_timestamp(target).unwrap() + 86_400);
-            assert!(body.validate_required_range(&key, root_str, now).is_err());
+            let mut body = RegistrationBody { asset: asset.into(), market: market.into(), symbol: symbol.into(), timeframe: period.into(),
+                required_start_ts: Some(integrity_date_timestamp(start).unwrap()),
+                required_end_ts: Some(integrity_date_timestamp(end).unwrap()) };
+            let end = body.validate_required_range(&key).unwrap();
+            assert_eq!(end, body.required_end_ts);
+            let (id, _) = service.register_required(key.clone(), "user_registration", body.required_start_ts, end).unwrap();
+            let reopened = CandleIngestionService::open(root.to_str().unwrap()).unwrap();
+            let saved = reopened.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+            assert_eq!((saved.required_start_ts, saved.required_end_ts), (body.required_start_ts, end));
+            body.required_end_ts = end.map(|ts| ts + 1);
+            assert!(body.validate_required_range(&key).is_err());
             body.required_end_ts = None;
-            assert!(body.validate_required_range(&key, root_str, now).is_err());
+            assert!(body.validate_required_range(&key).is_err());
             body.required_start_ts = None;
-            body.validate_required_range(&key, "/nonexistent-datepin-calendar", now).unwrap();
+            assert_eq!(body.validate_required_range(&key).unwrap(), None);
         }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn reimport_us_registration_pins_closed_provider_period_labels() {
-        let (root, service)=service("us-datepin");let root_str=root.to_str().unwrap();
-        let _owner=crate::series_ledger_store::test_owner(&root);
-        crate::collection_targets::test_admit(&root,&[],&["AAPL"]);
-        crate::candle_due::fixtures::write_ledgers(root_str,&[]);
-        let now=chrono::DateTime::parse_from_rfc3339("2026-10-14T03:00:00Z").unwrap().with_timezone(&Utc);
-        let key=IngestionKey {asset:"equity_us".into(),market:"us".into(),symbol:"AAPL".into(),timeframe:"W".into()};
-        let mut body=RegistrationBody{asset:key.asset.clone(),market:key.market.clone(),symbol:key.symbol.clone(),timeframe:"W".into(),
-            required_start_ts:Some(integrity_date_timestamp("20250106").unwrap()),required_end_ts:Some(integrity_date_timestamp("20261005").unwrap())};
-        let end=body.validate_required_range(&key,root_str,now).unwrap();
-        assert_eq!(end,Some(integrity_date_timestamp("20261009").unwrap()),"US physical label is last trading date");
-        let (id,_)=service.register_required(key.clone(),"user_registration",body.required_start_ts,end).unwrap();
-        let reopened=CandleIngestionService::open(root_str).unwrap();
-        let request=reopened.snapshot().into_iter().find(|r|r.request_id==id).unwrap();
-        assert_eq!(request.required_end_ts,end);
-        assert_eq!(crate::candle_ingestion_fetch::equity_request_dates(&request,crate::candle_ingestion_fetch::MarketClock::NewYork),("20250106".into(),"20261009".into()));
-        body.required_end_ts=Some(integrity_date_timestamp("20261012").unwrap());
-        assert!(body.validate_required_range(&key,root_str,now).is_err(),"forming period stays blocked");
-        assert!(body.validate_required_range(&key,"/missing-us-calendar",now).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5464,17 +5303,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn k2_f1_queue_calendar_gap_retry_cap_survives_restart() {
+    async fn w2i_paused_explicit_outside_targets_calls_and_stores_while_auto_waits() {
         use std::sync::atomic::AtomicUsize;
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
         let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol", axum::routing::get(move || {
             seen.fetch_add(1, Ordering::SeqCst);
             async move {
-                let raw = json!({"rt_cd":"0", "output2":[{
-                    "stck_bsop_date":"20260918", "stck_oprc":"100", "stck_hgpr":"101",
-                    "stck_lwpr":"99", "stck_clpr":"100", "acml_vol":"2"
-                }]}).to_string();
+                let raw = json!({"rt_cd":"0","output2":[{"stck_bsop_date":"20260914", "stck_oprc":"100","stck_hgpr":"101","stck_lwpr":"99","stck_clpr":"100","acml_vol":"2"}]}).to_string();
+                axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        let (root, service) = service("w2i-explicit");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        crate::collection_targets::test_admit(&root, &["000001"], &[]);
+        crate::provider_bad_rows::tests::initialize(root.to_str().unwrap());
+        let key = |symbol: &str| IngestionKey {asset:"equity_kr".into(), market:"krx".into(), symbol:symbol.into(),timeframe:"W".into()};
+        let (auto,_) = service.register(key("000001"), crate::collection_targets::TARGET_REQUEST_SOURCE).unwrap();
+        crate::candle_store::collection_gate::control(root.to_str().unwrap(), "drain").unwrap();
+        let mut engine = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        engine.gateway_internal_url = url;
+        let state = Arc::new(engine);
+        state.candle_ingestion.start(&ControlScope {request_id:Some(auto.clone()),..Default::default()}).unwrap();
+        let body: RegistrationBody = serde_json::from_value(json!({"asset":"equity_kr","market":"krx","symbol":"005930","timeframe":"W",
+            "required_start_ts":integrity_date_timestamp("20260914").unwrap(),"required_end_ts":integrity_date_timestamp("20260914").unwrap()})).unwrap();
+        let (_, Json(registered)) = registration_handler(State(state.clone()),Json(body)).await.unwrap();
+        let id = registered["request_id"].as_str().unwrap().to_string();
+        spawn_worker(state.clone());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                spawn_worker(state.clone());
+                let requests = state.candle_ingestion.snapshot();
+                let request = requests.iter().find(|r|r.request_id==id).unwrap();
+                assert_ne!(request.state, RequestState::Failed, "{request:?}");
+                if request.state == RequestState::Completed && !worker_running() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst),1);
+        assert_eq!(crate::candle_store::read_candles(root.to_str().unwrap(),"krx","W","005930"), [Candle::new(integrity_date_timestamp("20260914").unwrap(),100.,101.,99.,100.,2.)]);
+        assert_eq!(state.candle_ingestion.snapshot().iter().find(|r|r.request_id==auto).unwrap().state, RequestState::Queued);
+        assert!(crate::candle_store::collection_gate::paused(root.to_str().unwrap()));
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn k2_f1_queue_provider_failure_retry_cap_survives_restart() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-equity/:symbol", axum::routing::get(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let raw = json!({"rt_cd":"1", "msg1":"synthetic provider failure"}).to_string();
                 axum::Json(json!({"raw_response":raw,"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"request":{}}))
             }
         }));
@@ -5500,10 +5385,10 @@ mod tests {
         }
         let request = state.candle_ingestion.dispatch_next().unwrap().unwrap();
         assert_eq!(request.attempt, 512);
-        // Missing non-exempt calendar: the last allowed page is still fetched,
-        // but cannot advance the checkpoint or claim completion.
+        // A real provider failure on the last allowed attempt cannot advance
+        // the checkpoint or refund the durable dispatch budget.
         let error = crate::candle_store::kis_pages::fetch_queue(&state, &request).await.err().unwrap();
-        assert!(error.cause.contains("boundary_wait_calendar"), "{}", error.cause);
+        assert!(error.cause.contains("KIS raw provider response is not successful"), "{}", error.cause);
         record_ingestion_failure(&state.candle_ingestion, &id, &error.into()).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(root.join("candle-ingestion/provider-raw").is_dir());
@@ -5595,6 +5480,113 @@ mod tests {
         let error = request.error.unwrap();
         assert_eq!(error.error_class, "label_unverified");
         assert!(!error.resumable);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn degate_index_today_without_calendar_stores_received_values_and_keeps_failure() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let fail = Arc::new(AtomicBool::new(false));
+        let failed = fail.clone();
+        let today = Utc::now().with_timezone(&Seoul).date_naive();
+        let date = today.format("%Y%m%d").to_string();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-index/:symbol",
+            axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let seen = seen.clone(); let failed = failed.clone(); let date = date.clone(); async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(q["from"], date); assert_eq!(q["to"], date);
+                    if failed.load(Ordering::SeqCst) { return (StatusCode::BAD_GATEWAY, Json(json!({"error":"provider unavailable"}))); }
+                    let raw = json!({"rt_cd":"0","output1":{"bstp_cls_code":"0001"},"output2":[{
+                        "stck_bsop_date":date,"bstp_nmix_oprc":"100","bstp_nmix_hgpr":"112",
+                        "bstp_nmix_lwpr":"99","bstp_nmix_prpr":"110","acml_vol":"7"}]}).to_string();
+                    (StatusCode::OK, Json(json!({"request":{"tr_id":"FHKUP03500100","query":{"FID_INPUT_ISCD":"0001"}},
+                        "response":serde_json::from_str::<Value>(&raw).unwrap(),"response_sha256":crate::candle_csv::sha(raw.as_bytes()),"raw_response":raw})))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("degate-index-today");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let calendar = root.join("shared/market-calendar/market-ledger.json");
+        if calendar.exists() { std::fs::remove_file(&calendar).unwrap(); }
+        assert!(!calendar.exists());
+        let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{addr}")));
+        state.gateway_internal_url = format!("http://{addr}");
+        let ts = today.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        let key = IngestionKey { asset: "index_kr".into(), market: "krx".into(), symbol: "001".into(), timeframe: "D".into() };
+        let (id, _) = state.candle_ingestion.register_required(key.clone(), "integrity_recollection", Some(ts), Some(ts)).unwrap();
+        let request = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+        let result = ingest_one(&state, &request).await.unwrap();
+        assert!(result.complete); assert!(result.terminal_error.is_none());
+        let path = store_path(&state.data_root, &key, "001").unwrap();
+        let rows = crate::candle_csv::read(&path).unwrap();
+        assert_eq!(rows.iter().map(|r| r.candle).collect::<Vec<_>>(), vec![Candle::new(ts, 100., 112., 99., 110., 7.)]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let saved = std::fs::read(&path).unwrap();
+        fail.store(true, Ordering::SeqCst);
+        let error = ingest_one(&state, &request).await.unwrap_err();
+        record_ingestion_failure(&state.candle_ingestion, &id, &error).unwrap();
+        let failed = state.candle_ingestion.snapshot().into_iter().find(|r| r.request_id == id).unwrap();
+        assert_eq!(failed.state, RequestState::Failed); assert!(failed.error.is_some());
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn requested_kr_index_period_advances_without_calendar_and_stores_provider_values() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route("/internal/candle-ingestion/domestic-index/:symbol",
+            axum::routing::get(move |axum::extract::Query(q): axum::extract::Query<BTreeMap<String, String>>| {
+                let seen = seen.clone(); async move {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(q["period"], "W");
+                    assert_eq!(q["from"], "20260831");
+                    assert_eq!(q["to"], "20260913");
+                    let raw = json!({"rt_cd":"0","output1":{"bstp_cls_code":"0001"},"output2":[{
+                        "stck_bsop_date":"20260911","bstp_nmix_oprc":"100","bstp_nmix_hgpr":"112",
+                        "bstp_nmix_lwpr":"99","bstp_nmix_prpr":"110","acml_vol":"7"}]}).to_string();
+                    Json(json!({"request":{"tr_id":"FHKUP03500100","query":{"FID_INPUT_ISCD":"0001"}},
+                        "response":serde_json::from_str::<Value>(&raw).unwrap(),
+                        "response_sha256":crate::candle_csv::sha(raw.as_bytes()),"raw_response":raw}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("requested-kr-index-week");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        std::fs::remove_file(root.join("shared/market-calendar/market-ledger.json")).unwrap();
+        let ts = |y, m, d| Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
+        let key = IngestionKey { asset:"index_kr".into(), market:"krx".into(), symbol:"001".into(), timeframe:"W".into() };
+        let (old, _) = service.register_required(key.clone(), "consumer_store_miss",
+            Some(ts(2026,8,31)), Some(ts(2026,9,4))).unwrap();
+        service.start(&ControlScope { request_id:Some(old.clone()), ..Default::default() }).unwrap();
+        assert_eq!(service.dispatch_next().unwrap().unwrap().request_id, old);
+        service.checkpoint(&old, Checkpoint::default(), 100, true).unwrap();
+        let now = Seoul.with_ymd_and_hms(2026,9,11,16,9,59).unwrap().with_timezone(&Utc);
+        let (date, represented, proof) = requested_index_date(root.to_str().unwrap(), "kr", "krx", Seoul, now).unwrap();
+        assert_eq!((date.as_str(), represented, proof.as_str()), ("20260911", ts(2026,9,11), ""));
+        let scope = ControlScope { asset:Some("index_kr".into()), request_source:Some("consumer_store_miss".into()), ..Default::default() };
+        assert_eq!(service.advance_index_periods_to_requested_date(&scope, represented, &date, &proof).unwrap(), 1);
+        assert_eq!(service.advance_index_periods_to_requested_date(&scope, represented, &date, &proof).unwrap(), 0);
+        let request = service.snapshot_scope(&scope).into_iter().find(|r| r.restarted_from.as_deref() == Some(old.as_str())).unwrap();
+        assert_eq!(request.required_end_ts, Some(represented));
+        let mut state = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&format!("http://{addr}")));
+        state.gateway_internal_url = format!("http://{addr}");
+        let result = ingest_one(&state, &request).await.unwrap();
+        assert!(result.complete && result.terminal_error.is_none());
+        let path = store_path(&state.data_root, &key, "001").unwrap();
+        assert_eq!(crate::candle_csv::read(&path).unwrap().iter().map(|r| r.candle).collect::<Vec<_>>(),
+            [Candle::new(ts(2026,9,11),100.,112.,99.,110.,7.)]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
@@ -6913,8 +6905,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    async fn assert_recollection_rejected_without_transport(
+        key: IngestionKey,
+        expected_status: StatusCode,
+        expected_error: &str,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        // These are valid ingestion coordinates with an assigned provider;
+        // only the recollection-specific input guards must reject them.
+        validate_registration_key(&key).unwrap();
+        assert!(provider_for(&key).is_ok());
+        let sends = Arc::new(AtomicUsize::new(0));
+        let seen = sends.clone();
+        let app = axum::Router::new().fallback(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { StatusCode::NO_CONTENT }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (root, service) = service("recollection-input-guard");
+        let mut engine = offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at(&url));
+        engine.gateway_internal_url = url;
+        let state = Arc::new(engine);
+        let body = serde_json::from_value(json!({
+            "asset": key.asset, "market": key.market, "symbol": key.symbol,
+            "timeframe": key.timeframe, "required_start_date": "20260904",
+            "required_end_date": "20260904", "missing_map_sha256": "a".repeat(64),
+        })).unwrap();
+        let response = integrity_recollection_handler(State(state.clone()), Json(body)).await;
+        let requests = state.candle_ingestion.snapshot();
+        let dispatch = state.candle_ingestion.dispatch_next().unwrap();
+        let sent = sends.load(Ordering::SeqCst);
+        server.abort();
+        if root.exists() { std::fs::remove_dir_all(root).unwrap(); }
+
+        let (status, Json(body)) = response.expect_err("recollection input must be rejected");
+        assert_eq!(status, expected_status);
+        assert_eq!(body["error"], expected_error);
+        assert!(requests.is_empty(), "rejected input must not enter the durable queue");
+        assert!(dispatch.is_none(), "rejected input must not be dispatchable");
+        assert_eq!(sent, 0, "rejected input must send neither LS nor gateway transport");
+    }
+
+    #[tokio::test]
+    async fn integrity_recollection_rejects_unassigned_provider_without_transport() {
+        assert_recollection_rejected_without_transport(
+            IngestionKey { asset: "bond_security".into(), market: "krx".into(),
+                symbol: "KR103502GA34".into(), timeframe: "D".into() },
+            StatusCode::BAD_REQUEST,
+            "B recollection permits assigned candle providers only",
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn integrity_recollection_rejects_us_daily_without_transport() {
+        assert_recollection_rejected_without_transport(
+            IngestionKey { asset: "equity_us".into(), market: "nas".into(),
+                symbol: "AAPL".into(), timeframe: "D".into() },
+            StatusCode::CONFLICT,
+            "US equity D belongs to the F daily-prefilter pipeline",
+        ).await;
+    }
+
     #[test]
-    fn integrity_recollection_dispatches_only_inside_the_five_hour_kst_window() {
+    fn integrity_recollection_dispatches_outside_former_window() {
         let (root, service) = service("integrity-window");
         crate::collection_targets::test_admit(&root, &["005930"], &[]);
         let (request_id, duplicate) = service
@@ -6942,37 +6997,7 @@ mod tests {
             .single()
             .unwrap()
             .with_timezone(&Utc);
-        assert!(service.dispatch_next_at(before_window).unwrap().is_none());
-        assert_eq!(
-            service
-                .snapshot()
-                .into_iter()
-                .find(|request| request.request_id == request_id)
-                .unwrap()
-                .state,
-            RequestState::Queued
-        );
-
-        let window_start = Seoul
-            .with_ymd_and_hms(2026, 9, 5, 4, 0, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(
-            service
-                .dispatch_next_at(window_start)
-                .unwrap()
-                .unwrap()
-                .request_id,
-            request_id
-        );
-        assert!(!integrity_recollection_window(
-            Seoul
-                .with_ymd_and_hms(2026, 9, 5, 9, 0, 0)
-                .single()
-                .unwrap()
-                .with_timezone(&Utc)
-        ));
+        assert_eq!(service.dispatch_next_at(before_window).unwrap().unwrap().request_id, request_id);
         let mut failed = service
             .snapshot_scope(&scope)
             .into_iter()
@@ -7073,28 +7098,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// PLAN-v0.3 §3.2: 기간 없는 공개 equity 등록은 닫혔고(수집 대상 메뉴로 대체),
-    /// 결손 요청 입구는 거부를 409 와 사유로 돌려준다(요청 없음).
     #[tokio::test]
-    async fn public_equity_registration_is_closed_and_store_miss_refusal_is_typed() {
-        let (root, service) = service("public-closed");
+    async fn public_equity_registration_and_store_miss_accept_outside_targets() {
+        let (root, service) = service("public-explicit");
         let state = Arc::new(offline_engine(&root, service, crate::ls_rest::LsAuth::test_fixture_at("http://127.0.0.1:1")));
-        for (asset, market, symbol) in [("equity_kr", "krx", "005930"), ("equity_us", "us", "AAPL")] {
-            let body: RegistrationBody = serde_json::from_value(json!({
-                "asset": asset, "market": market, "symbol": symbol, "timeframe": "D",
-            })).unwrap();
-            let (status, _) = registration_handler(State(state.clone()), Json(body)).await.unwrap_err();
-            assert_eq!(status, StatusCode::FORBIDDEN);
+        // Exercise unbounded public registration without starting a second worker.
+        assert!(WORKER_RUNNING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        let _worker = WorkerRunningGuard(&WORKER_RUNNING);
+        for (asset, market, symbol) in [("equity_kr","krx","005930"),("equity_us","us","AAPL")] {
+            let body = serde_json::from_value(json!({"asset":asset,"market":market,"symbol":symbol,"timeframe":"D"})).unwrap();
+            let (status, Json(registered)) = registration_handler(State(state.clone()), Json(body)).await.unwrap();
+            assert_eq!(status, StatusCode::CREATED);
+            assert!(state.candle_ingestion.snapshot().iter().any(|r|r.request_id==registered["request_id"].as_str().unwrap() && r.state==RequestState::Queued));
         }
+        let Json(status) = status_handler(State(state.clone())).await;
+        assert!(status["integrity_recollection_cohort"]["dispatch_window"].is_null());
         let miss: StoreMissBody = serde_json::from_value(json!({
-            "key": {"asset": "equity_us", "market": "us", "symbol": "AAPL", "timeframe": "D"},
+            "key":{"asset":"equity_us","market":"us","symbol":"MSFT","timeframe":"D"},
         })).unwrap();
-        let (status, Json(body)) = store_miss_handler(State(state.clone()), Json(miss)).await.unwrap_err();
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["status"], "not_collected");
-        assert_eq!(body["reason"], "수집 대상 확인 불가", "대상 파일이 없으면 모름 — 허용이 아니다");
-        assert!(state.candle_ingestion.snapshot().is_empty());
-        let _ = std::fs::remove_dir_all(root);
+        let (status, Json(body)) = store_miss_handler(State(state.clone()),Json(miss)).await.unwrap();
+        assert_eq!(status,StatusCode::ACCEPTED);
+        assert_eq!(body["ingestion"]["state"],"new");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -7381,7 +7406,7 @@ mod tests {
     }
 
     #[test]
-    fn w_idxus_confirmed_us_trading_day_advances_only_daily_periods() {
+    fn w_idxus_requested_et_date_advances_only_daily_periods() {
         let (root, service) = service("w-idxus-trading-day");
         write_us_calendar(&root, &[("20260908", "confirmed_open")]);
         let previous = Utc
@@ -7424,81 +7449,25 @@ mod tests {
     }
 
     #[test]
-    fn cal0e_index_us_d_stalls_on_unverified_calendar_and_resumes_on_new_evidence() {
-        // CAL-0e reproduction of the SPX/DJI D stall after 2026-09-23: index_us
-        // generations advance only for a ConfirmedOpen ET date
-        // (confirmed_index_us_date), while those same D rows are the SPX-DJI
-        // calendar fallback. With the 2026-09-24/25 provider evidence stuck at
-        // unverified (KIS 0 rows + LS 500, never re-queried) nothing advances.
-        let (root, service) = service("cal0e-idxus-unverified");
-        write_us_calendar(
-            &root,
-            &[
-                ("20260923", "confirmed_open"),
-                ("20260924", "unverified"),
-                ("20260925", "unverified"),
-            ],
-        );
-        let previous = Utc
-            .with_ymd_and_hms(2026, 9, 23, 0, 0, 0)
-            .unwrap()
-            .timestamp();
+    fn requested_index_us_date_ignores_unverified_evidence_and_proof_changes() {
+        let (root, service) = service("requested-index-us-date");
+        write_us_calendar(&root, &[("20260925", "unverified")]);
+        let previous = Utc.with_ymd_and_hms(2026,9,23,0,0,0).unwrap().timestamp();
         for symbol in ["SPI@SPX", "DJI@DJI"] {
             complete_consumer_series(&service, "index_us", "us", symbol, "D", previous);
         }
-        for day in [24, 25] {
-            for (hour, minute) in [(16, 25), (21, 0), (23, 59)] {
-                let now = New_York
-                    .with_ymd_and_hms(2026, 9, day, hour, minute, 0)
-                    .single()
-                    .unwrap()
-                    .with_timezone(&Utc);
-                let error = service
-                    .advance_index_us_periods_for_schedule(now)
-                    .unwrap_err();
-                assert!(is_calendar_unverified(&error), "{error:#}");
-            }
+        let now = cal0e_et(25,16,25);
+        assert_eq!(service.advance_index_us_periods_for_schedule(now).unwrap(), 2);
+        let current = Utc.with_ymd_and_hms(2026,9,25,0,0,0).unwrap().timestamp();
+        let ends = cal0e_index_us_ends(&service);
+        for symbol in ["SPI@SPX", "DJI@DJI"] {
+            assert!(ends.contains(&(symbol.into(),Some(current),RequestState::Queued)));
         }
-        assert!(service
-            .snapshot()
-            .iter()
-            .all(|request| request.restarted_from.is_none()));
-
-        // The gateway re-query turns 2026-09-25 into ConfirmedOpen (new
-        // evidence); the next schedule tick requests SPX and DJI through it.
-        write_us_calendar(
-            &root,
-            &[
-                ("20260923", "confirmed_open"),
-                ("20260924", "unverified"),
-                ("20260925", "confirmed_open"),
-            ],
-        );
-        let now = New_York
-            .with_ymd_and_hms(2026, 9, 25, 23, 0, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(
-            service.advance_index_us_periods_for_schedule(now).unwrap(),
-            2
-        );
-        let current = Utc
-            .with_ymd_and_hms(2026, 9, 25, 0, 0, 0)
-            .unwrap()
-            .timestamp();
-        let advanced = service
-            .snapshot()
-            .into_iter()
-            .filter(|request| request.restarted_from.is_some())
-            .collect::<Vec<_>>();
-        assert_eq!(advanced.len(), 2);
-        assert!(advanced.iter().all(|request| {
-            request.key.asset == "index_us"
-                && request.required_end_ts == Some(current)
-                && request.state == RequestState::Queued
-        }));
-        let _ = std::fs::remove_dir_all(root);
+        write_us_calendar(&root, &[("20260925", "confirmed_open")]);
+        assert_eq!(service.advance_index_us_periods_for_schedule(now).unwrap(), 0,
+            "a diagnostic proof change is not a new requested date");
+        assert_eq!(cal0e_index_us_ends(&service), ends);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn cal0e_write(path: &Path, body: &str) {
@@ -7606,7 +7575,7 @@ mod tests {
     }
 
     #[test]
-    fn cal0e_past_date_confirmed_after_et_midnight_advances_index_us_d() {
+    fn cal0e_midnight_requests_keep_et_date_independent_of_late_evidence() {
         // Input chain as in production: gateway pointers -> core reconcile ->
         // canonical ledger -> promoter catch-up step. No ledger hand-editing.
         let (root, service) = service("cal0e-idxus-midnight");
@@ -7616,8 +7585,8 @@ mod tests {
             .with_ymd_and_hms(2026, 9, 23, 0, 0, 0)
             .unwrap()
             .timestamp();
-        let at_0925 = Utc
-            .with_ymd_and_hms(2026, 9, 25, 0, 0, 0)
+        let at_0926 = Utc
+            .with_ymd_and_hms(2026, 9, 26, 0, 0, 0)
             .unwrap()
             .timestamp();
         for symbol in ["SPI@SPX", "DJI@DJI"] {
@@ -7628,23 +7597,22 @@ mod tests {
             cal0e_provider_pointer(&root, "ls-us", date, "5xx", "");
         }
         let root_str = root.to_string_lossy().to_string();
-        let mut seen = None;
 
-        // 9/25 23:30 ET: 9/24 and 9/25 still unverified; nothing is assumed open.
+        // Calendar diagnostics remain unverified, but do not block the request.
         crate::data_integrity_ledger::reconcile_market_calendar(&root_str, cal0e_et(25, 23, 30))
             .unwrap();
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(25, 23, 31), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(25, 23, 31))
                 .unwrap(),
-            0
+            2
         );
-        // Crossing ET midnight with no new evidence advances nothing either.
+        // ET midnight selects the new requested date without calendar evidence.
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(26, 0, 5), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(26, 0, 5))
                 .unwrap(),
-            0
+            2
         );
 
         // 9/26 00:13 ET: the gateway re-query round finds the 9/25 positive row.
@@ -7676,21 +7644,21 @@ mod tests {
         );
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(26, 0, 21), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(26, 0, 21))
                 .unwrap(),
-            2
+            0
         );
         let ends = cal0e_index_us_ends(&service);
         for symbol in ["DJI@DJI", "SPI@SPX"] {
             assert!(
-                ends.contains(&(symbol.to_string(), Some(at_0925), RequestState::Queued)),
-                "{symbol} did not advance to 2026-09-25: {ends:?}"
+                ends.contains(&(symbol.to_string(), Some(at_0926), RequestState::Queued)),
+                "{symbol} did not retain requested 2026-09-26: {ends:?}"
             );
         }
-        // Same ledger revision and ET date: no duplicate generation.
+        // Same requested ET date: no duplicate generation.
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(26, 0, 22), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(26, 0, 22))
                 .unwrap(),
             0
         );
@@ -7698,7 +7666,7 @@ mod tests {
     }
 
     #[test]
-    fn cal0e_past_dates_confirmed_on_weekend_advance_index_us_d() {
+    fn cal0e_weekend_requests_do_not_select_past_confirmed_dates() {
         let (root, service) = service("cal0e-idxus-weekend");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         cal0e_seed_index_csvs(&root);
@@ -7706,8 +7674,8 @@ mod tests {
             .with_ymd_and_hms(2026, 9, 23, 0, 0, 0)
             .unwrap()
             .timestamp();
-        let at_0925 = Utc
-            .with_ymd_and_hms(2026, 9, 25, 0, 0, 0)
+        let at_0926 = Utc
+            .with_ymd_and_hms(2026, 9, 26, 0, 0, 0)
             .unwrap()
             .timestamp();
         for symbol in ["SPI@SPX", "DJI@DJI"] {
@@ -7721,41 +7689,40 @@ mod tests {
         }
         crate::data_integrity_ledger::reconcile_market_calendar(&root_str, cal0e_et(26, 10, 5))
             .unwrap();
-        let mut seen = None;
-        // The 16:25 schedule on Saturday looks only at 9/26 and advances nothing.
+        // Saturday keeps the requested 9/26 label instead of rolling back to Friday.
         let before_schedule = cal0e_index_us_ends(&service);
         assert_eq!(
             service
                 .advance_index_us_periods_for_schedule(cal0e_et(26, 16, 25))
                 .unwrap(),
-            0
+            2
         );
-        assert_eq!(cal0e_index_us_ends(&service), before_schedule);
+        assert_ne!(cal0e_index_us_ends(&service), before_schedule);
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(26, 10, 6), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(26, 10, 6))
                 .unwrap(),
-            2
+            0
         );
         let ends = cal0e_index_us_ends(&service);
         for symbol in ["DJI@DJI", "SPI@SPX"] {
             assert!(
-                ends.contains(&(symbol.to_string(), Some(at_0925), RequestState::Queued)),
-                "{symbol} did not advance to 2026-09-25: {ends:?}"
+                ends.contains(&(symbol.to_string(), Some(at_0926), RequestState::Queued)),
+                "{symbol} did not retain requested 2026-09-26: {ends:?}"
             );
         }
-        // Sunday: the ET date changed, the check reruns and stays idempotent.
+        // Sunday is a new requested ET date; no opening/closing state is inferred.
         assert_eq!(
             service
-                .catch_up_index_us_on_ledger_change(cal0e_et(27, 9, 0), &mut seen)
+                .advance_index_us_periods_for_schedule(cal0e_et(27, 9, 0))
                 .unwrap(),
-            0
+            2
         );
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn w_idxus_weekend_and_holiday_do_not_create_advance_requests() {
+    fn w_idxus_weekend_and_holiday_keep_requested_et_dates() {
         let (root, service) = service("w-idxus-closed-days");
         write_us_calendar(
             &root,
@@ -7783,13 +7750,13 @@ mod tests {
         ] {
             assert_eq!(
                 service.advance_index_us_periods_for_schedule(now).unwrap(),
-                0
+                1
             );
         }
         let snapshot = service.snapshot();
-        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot.len(), 3);
         assert_eq!(snapshot[0].state, RequestState::Completed);
-        assert!(snapshot[0].restarted_from.is_none());
+        assert_eq!(snapshot.iter().filter(|r| r.restarted_from.is_some()).count(), 2);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -7824,7 +7791,7 @@ mod tests {
         assert_eq!(service.snapshot_scope(&kr_scope).len(), 1);
         assert_eq!(
             service
-                .advance_index_periods_to_confirmed_date(
+                .advance_index_periods_to_requested_date(
                     &kr_scope,
                     current,
                     "20260908",
@@ -7893,90 +7860,18 @@ mod tests {
     }
 
     #[test]
-    fn w_idxus_calendar_unverified_wait_does_not_log_every_poll() {
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(logs.clone())
-            .finish();
-        let mut wait = IndexUsCalendarWait::default();
-        let error = anyhow!("calendar_unverified");
-        let now = New_York
-            .with_ymd_and_hms(2026, 9, 8, 16, 25, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-
-        tracing::subscriber::with_default(subscriber, || {
-            report_index_us_advance_error(&mut wait, now, "20260908", &error);
-            report_index_us_advance_error(
-                &mut wait,
-                now + chrono::TimeDelta::minutes(1),
-                "20260908",
-                &error,
-            );
-            report_index_us_advance_error(
-                &mut wait,
-                now + chrono::TimeDelta::days(1),
-                "20260909",
-                &error,
-            );
-            report_index_us_advance_error(
-                &mut wait,
-                now + chrono::TimeDelta::days(1) + chrono::TimeDelta::minutes(1),
-                "20260909",
-                &error,
-            );
-        });
-
-        let output = logs.text();
-        assert_eq!(output.matches("calendar evidence pending:").count(), 1);
-        assert_eq!(
-            output.matches("calendar evidence pending over 24h").count(),
-            1
-        );
-        assert!(!output.contains("ERROR"), "{output}");
-        wait.clear();
-        assert!(wait.started_at.is_none());
-        assert!(!wait.overdue_reported);
-    }
-
-    #[test]
-    fn w_idxus_corrupt_calendar_remains_error() {
-        let (root, service) = service("w-idxus-corrupt-calendar");
-        let calendar_dir = root.join("shared/market-calendar");
-        std::fs::create_dir_all(&calendar_dir).unwrap();
-        std::fs::write(calendar_dir.join("market-ledger.json"), b"{broken").unwrap();
-        let now = New_York
-            .with_ymd_and_hms(2026, 9, 8, 16, 25, 0)
-            .single()
-            .unwrap()
-            .with_timezone(&Utc);
-        let error = service
-            .advance_index_us_periods_for_schedule(now)
-            .unwrap_err();
-        assert!(!is_calendar_unverified(&error));
-
-        let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_writer(logs.clone())
-            .finish();
-        let mut wait = IndexUsCalendarWait::default();
-        tracing::subscriber::with_default(subscriber, || {
-            report_index_us_advance_error(&mut wait, now, "20260908", &error);
-        });
-
-        let output = logs.text();
-        assert!(output.contains("ERROR"), "{output}");
-        assert!(
-            output.contains("index_us confirmed date advance failed"),
-            "{output}"
-        );
-        assert!(!output.contains("calendar evidence pending:"), "{output}");
-        let _ = std::fs::remove_dir_all(root);
+    fn requested_us_date_with_corrupt_calendar_keeps_diagnostic_error_separate() {
+        let (root, service) = service("requested-us-corrupt-calendar");
+        let previous = Utc.with_ymd_and_hms(2026,9,4,0,0,0).unwrap().timestamp();
+        complete_consumer_series(&service,"index_us","us","SPI@SPX","D",previous);
+        let path = root.join("shared/market-calendar/market-ledger.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{broken").unwrap();
+        let now = New_York.with_ymd_and_hms(2026,9,8,16,25,0).unwrap().with_timezone(&Utc);
+        assert_eq!(service.advance_index_us_periods_for_schedule(now).unwrap(), 1);
+        assert!(crate::data_integrity_ledger::load_market_calendar(root.to_str().unwrap()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -8169,7 +8064,7 @@ mod tests {
         };
         assert_eq!(
             service
-                .advance_index_periods_to_confirmed_date(
+                .advance_index_periods_to_requested_date(
                     &scope,
                     current,
                     "20260903",
@@ -8180,7 +8075,7 @@ mod tests {
         );
         assert_eq!(
             service
-                .advance_index_periods_to_confirmed_date(
+                .advance_index_periods_to_requested_date(
                     &scope,
                     current,
                     "20260903",
@@ -8455,7 +8350,7 @@ mod tests {
     }
 
     #[test]
-    fn badrow_recheck_tick_and_register_respect_collector_pause() {
+    fn badrow_paused_tick_stops_but_manual_registration_dispatches() {
         use crate::provider_bad_rows as br;
         let (root, service) = service("recheck-pause");
         let _owner = crate::series_ledger_store::test_owner(&root);
@@ -8480,11 +8375,19 @@ mod tests {
             items: vec![br::Selection { id: item.id, revision: item.revision, raw_row_sha256: item.observation.raw_row_sha256 }],
             reason: "manual".into(), ledger_request_id: "op-pause-manual".into(),
         };
-        assert!(br::recheck::register(&state, &m, false, now).is_err());
+        let registered = br::recheck::register(&state, &m, false, now).unwrap();
+        let id = registered["items"][0]["request_id"].as_str().unwrap().to_owned();
+        // Stored provenance alone cannot bypass pause; the current manual call
+        // carries only the request ID returned by its registration.
+        assert!(state.candle_ingestion.dispatch_next().unwrap().is_none());
+        let ids = [id].into_iter().collect();
+        let manual = state.candle_ingestion.dispatch_for_requests(Some(&ids)).unwrap().unwrap();
+        assert!(!state.candle_ingestion.badrow_jobs()[&manual.request_id].automatic);
+        br::recheck::before_fetch(&state, &manual).unwrap();
         assert_eq!(gate(root_str, "status").unwrap()["drained"], true);
         gate(root_str, "resume").unwrap();
         br::recheck::tick_once(&state, now + chrono::Duration::minutes(1)).unwrap();
-        assert_eq!(state.candle_ingestion.badrow_jobs().len(), 1, "resumed tick registers due item");
+        assert_eq!(state.candle_ingestion.badrow_jobs().len(), 2, "resumed tick registers next due item");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8724,10 +8627,11 @@ mod tests {
         let marker = path.with_extension("csv.recovery-conflict");
         std::fs::write(&marker, "synthetic isolation").unwrap();
         let allowed = IngestionKey { symbol:"005930".into(), ..excluded };
-        assert!(stage_page_and_commit(root_str, &id, &allowed, "005930", &first.source, &[], true)
-            .await.unwrap_err().to_string().contains("coordinate isolated"));
+        assert_eq!(stage_page_and_commit(root_str, &id, &allowed, "005930", &first.source, &[], true)
+            .await.unwrap(), 1);
+        assert_eq!(crate::candle_csv::read(&path).unwrap(), vec![chosen]);
         assert_eq!(std::fs::read(&path).unwrap(), committed);
-        std::fs::remove_file(marker).unwrap();
+        assert_eq!(std::fs::read(&marker).unwrap(), b"synthetic isolation");
         server.abort();
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -9035,56 +8939,33 @@ mod tests {
         assert!(body.scope.symbol.is_none());
         assert!(validate_operator_scope(&body.scope).is_ok());
     }
+    #[tokio::test]
+    async fn w3c_merge_write_rejects_fresh_duplicates_before_wal_dedup() {
+        let (root, _) = service("w3c-duplicates");
+        let _owner = crate::series_ledger_store::test_owner(&root);
+        let key = IngestionKey {asset:"index_us".into(),market:"us".into(),symbol:"SPI@SPX".into(),timeframe:"M".into()};
+        let row=Candle::new(1_767_225_600,100.,125.,99.,120.,7.);
+        let result=merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row,row]).await;
+        assert!(result.is_err(), "fresh duplicate labels must be quarantined before dedup: {result:?}");
+        assert!(!store_path(root.to_str().unwrap(),&key,"SPI@SPX").unwrap().exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn w3c_merge_write_respects_single_writer_exclusive() {
+        let (root, _) = service("w3c-permit");
+        let owner = crate::series_ledger_store::test_owner(&root);
+        let lease=owner.try_exclusive(crate::series_ledger_store::ExclusivePurpose::ReconcileLegacy).unwrap();
+        let key = IngestionKey {asset:"index_us".into(),market:"us".into(),symbol:"SPI@SPX".into(),timeframe:"M".into()};
+        let row=Candle::new(1_767_225_600,100.,125.,99.,120.,7.);
+        assert!(merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row]).await.is_err());
+        assert!(!store_path(root.to_str().unwrap(),&key,"SPI@SPX").unwrap().exists());
+        drop(lease);
+        assert_eq!(merge_write(root.to_str().unwrap(),&key,"SPI@SPX","ls:t3518",&[row]).await.unwrap(),1);
+        assert_eq!(crate::candle_csv::read(&store_path(root.to_str().unwrap(),&key,"SPI@SPX").unwrap()).unwrap()[0].candle,row);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
 }
 
 // C2-F1 exercises the actual registration gate against native official inputs.
-#[cfg(test)]
-mod official_registration_tests {
-    use super::*;
-    #[test]
-    fn official_registration_survives_auxiliary_replace() {
-        // Match the existing U28C/CAL0H fixture process isolation.
-        let test = "candle_ingestion::official_registration_tests::official_registration_survives_auxiliary_replace";
-        if std::env::var("C2_OFFICIAL_FIXTURE").ok().as_deref() != Some(test) {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
-                .env("C2_OFFICIAL_FIXTURE", test)
-                .env("IMAGE_REVISION", "source-checkout")
-                .output().unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for line in stdout.lines().chain(String::from_utf8_lossy(&output.stderr).lines()) {
-                println!("[isolated {test}] {line}");
-            }
-            assert!(output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-                "isolated fixture failed or selected no test: {test}");
-            return;
-        }
-        let root=std::env::temp_dir().join(format!("p8-f1-registration-{}",std::process::id()));
-        assert!(!root.exists());std::fs::create_dir_all(root.join("nxt-archiver/calendar-raw")).unwrap();
-        let dir=crate::calendar_contract::contract_dir();let package=dir.join("fixtures/official-calendar");
-        let p:Value=serde_json::from_slice(&std::fs::read(package.join("parity.json")).unwrap()).unwrap();
-        std::fs::write(root.join("nxt-archiver/official-calendar.json"),serde_json::to_vec(&p["wire"]).unwrap()).unwrap();
-        let m:Value=serde_json::from_slice(&std::fs::read(package.join("source-manifest.json")).unwrap()).unwrap();
-        for a in m["assets"].as_array().unwrap(){std::fs::copy(package.join(a["path"].as_str().unwrap()),root.join(format!("nxt-archiver/calendar-raw/{}.json",a["sha256"].as_str().unwrap()))).unwrap();}
-        let shared=root.join("shared/market-calendar");std::fs::create_dir_all(&shared).unwrap();
-        let revision=p["wire"]["producer_revision"].clone();
-        let b=json!({"schema_version":4,"mode":"official","producer_revision":revision,"reader_revisions":{"go":revision,"rust":revision},"verified_at":"2026-10-14T00:00:00Z","candle_slot_contract_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("candle-slot-contract.json")).unwrap()),"schedule_contract_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("domestic-session-contract.json")).unwrap()),"official_schema_sha256":crate::candle_csv::sha(&std::fs::read(dir.join("official-calendar-v1.schema.json")).unwrap())});
-        std::fs::write(shared.join("nxt-cutover.json"),serde_json::to_vec(&b).unwrap()).unwrap();
-        let now=chrono::DateTime::parse_from_rfc3339("2026-10-18T00:00:00Z").unwrap().with_timezone(&Utc);
-        let rows=format!("{},1,1,1,1,1\n{},1,1,1,1,1\n",integrity_date_timestamp("20261009").unwrap(),integrity_date_timestamp("20261013").unwrap());
-        let seed=root.join("candle-store/index/krx/D");std::fs::create_dir_all(&seed).unwrap();
-        for symbol in ["001","101","301"] {std::fs::write(seed.join(format!("{symbol}.csv")),&rows).unwrap();}
-        crate::data_integrity_ledger::reconcile_market_calendar(root.to_str().unwrap(),now).unwrap();
-        let key=IngestionKey{asset:"index_kr".into(),market:"krx".into(),symbol:"001".into(),timeframe:"W".into()};
-        for raw in [Some(rows.clone()),Some(rows.replace(",1,1,1,1,1",",2,2,2,2,2")),None,Some(rows.clone())] {
-            for symbol in ["001","101","301"] {let path=seed.join(format!("{symbol}.csv"));if let Some(v)=&raw {std::fs::write(path,v).unwrap();}else{std::fs::remove_file(path).unwrap();}}
-            crate::data_integrity_ledger::reconcile_market_calendar(root.to_str().unwrap(),now).unwrap();
-            for (day,admit) in [("20261012",true),("20261005",false)] {
-                let ts=integrity_date_timestamp(day).unwrap();
-                let body:RegistrationBody=serde_json::from_value(json!({"asset":"index_kr","market":"krx","symbol":"001","timeframe":"W","required_start_ts":ts,"required_end_ts":ts})).unwrap();
-                assert_eq!(body.validate_required_range(&key,root.to_str().unwrap(),now).is_ok(),admit,"registration {day}");
-            }
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}

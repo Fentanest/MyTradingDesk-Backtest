@@ -412,19 +412,6 @@ pub fn point_in_time_membership_evidence(
             terminal_position_policy,
         });
     }
-    if mode.eq_ignore_ascii_case("strict")
-        && evidence
-            .iter()
-            .any(|row| !membership_status_verified(&row.status))
-    {
-        let blocked = evidence
-            .iter()
-            .filter(|row| !membership_status_verified(&row.status))
-            .map(|row| format!("{}:{}", row.symbol, row.status))
-            .collect::<Vec<_>>()
-            .join(", ");
-        anyhow::bail!("point-in-time membership is not verified: {blocked}");
-    }
     Ok(evidence)
 }
 
@@ -1092,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn point_in_time_membership_warns_or_blocks_without_proof() {
+    fn point_in_time_membership_is_advisory_without_proof() {
         let dir = std::env::temp_dir().join(format!("symbol_lifecycle_pit_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1121,14 +1108,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(warning[0].status, "unknown_or_inactive");
-        assert!(point_in_time_membership_evidence(
+        let strict = point_in_time_membership_evidence(
             root,
             &["000001".to_string()],
             "2025-12-01",
             "2026-01-31",
             "strict",
-        )
-        .is_err());
+        ).unwrap();
+        assert_eq!(serde_json::to_value(&strict).unwrap(), serde_json::to_value(&warning).unwrap());
+        assert_eq!(serde_json::to_value(&verified).unwrap(), serde_json::json!([{
+            "symbol":"000001", "status":"verified",
+            "reason":"one observed active generation covers the requested window",
+            "generation":1, "requested_start":"2026-01-02", "requested_end":"2026-01-31"
+        }]));
         let _ = std::fs::remove_dir_all(dir);
     }
 

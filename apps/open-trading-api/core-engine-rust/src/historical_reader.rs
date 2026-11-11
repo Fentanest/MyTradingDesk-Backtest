@@ -14,8 +14,7 @@
 //! deriving paths with permissive fallback probing (can cross asset/session axes).
 //! N7-F performance fix: confirmed history may be reused only with an exact
 //! physical-axis/view proof, a covering requested range, an unchanged canonical
-//! directory commit generation, a readable WAL state, and unchanged
-//! calendar/contract file generations. The directory generation is frozen once
+//! directory commit generation and unchanged session/format contracts. The directory generation is frozen once
 //! per evaluation snapshot: canonical CSV replacement and recovery-marker
 //! creation both use entries in that directory, while per-symbol `stat` would
 //! recreate the regression. TTL/non-empty/latest-label caches were rejected.
@@ -154,15 +153,11 @@ impl FileGeneration {
     }
 }
 
-/// Stable identity of every file consumed by the N2 expectation loader.
-/// The actual calendar/contract contents are validated by that loader; this
-/// generation proof binds its result to later historical-cache reuse without
-/// rereading the contents for every cache lookup.
+/// Cache identity of the shipped session/format contracts. Calendar ledgers,
+/// frozen history and row proofs are not prerequisites for stored candle reads.
+/// Directory/file generations below still invalidate changed canonical data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HistoricalAuthorityProof {
-    market_ledger: FileGeneration,
-    replay_generation: Option<u64>,
-    nxt_cutover: Option<FileGeneration>,
     contract_dir: PathBuf,
     candle_slot_contract: FileGeneration,
     domestic_session_contract: FileGeneration,
@@ -171,22 +166,9 @@ pub(crate) struct HistoricalAuthorityProof {
 }
 
 impl HistoricalAuthorityProof {
-    pub(crate) fn capture(data_root: &str) -> Result<Self, String> {
-        let root = Path::new(data_root);
+    pub(crate) fn capture(_data_root: &str) -> Result<Self, String> {
         let contract_dir = crate::calendar_contract::contract_dir();
         Ok(Self {
-            market_ledger: FileGeneration::required(
-                &root.join("shared/market-calendar/market-ledger.json"),
-                "market ledger",
-            )?,
-            // Failure remains an untrusted generation. A repaired raw input
-            // obtains a new replay identity even if the ledger inode is intact.
-            replay_generation: crate::data_integrity_ledger::replay_cache::generation(data_root)
-                .ok(),
-            nxt_cutover: FileGeneration::optional(
-                &root.join("shared/market-calendar/nxt-cutover.json"),
-                "NXT cutover",
-            )?,
             candle_slot_contract: FileGeneration::required(
                 &contract_dir.join("candle-slot-contract.json"),
                 "candle-slot contract",
@@ -321,17 +303,12 @@ impl HistoricalGeneration {
     }
 
     pub(crate) fn is_current(&self) -> bool {
-        let Ok(path) = self.physical.store_path(&self.data_root) else {
-            return false;
-        };
         let Ok(authority) = HistoricalAuthorityProof::capture(&self.data_root) else {
             return false;
         };
         let snapshot = HistoricalReadSnapshot::new(authority);
-        crate::candle_wal::readable(&path)
-            && HistoricalStoreProof::capture(&self.data_root, &self.physical, &snapshot)
-                .is_ok_and(|current| current == self.proof)
-            && crate::candle_wal::readable(&path)
+        HistoricalStoreProof::capture(&self.data_root, &self.physical, &snapshot)
+            .is_ok_and(|current| current == self.proof)
     }
 }
 
@@ -455,19 +432,13 @@ impl HistoricalCandleCache {
                 .cloned();
             if let Some(cached) = cached {
                 debug_assert_eq!(cached.content_sha256.len(), 64);
-                if crate::candle_wal::readable(&path) {
-                    if let Some(candles) = self.budget.pin(&cached.candles) {
-                        let generation = HistoricalGeneration {
-                            data_root: data_root.to_string(),
-                            physical,
-                            proof: cached.proof,
-                        };
-                        return Ok((candles, generation));
-                    }
-                } else {
-                    return Err(HistoricalCacheLoadError::Source(
-                        "historical_cache_proof: recovery_conflict".into(),
-                    ));
+                if let Some(candles) = self.budget.pin(&cached.candles) {
+                    let generation = HistoricalGeneration {
+                        data_root: data_root.to_string(),
+                        physical,
+                        proof: cached.proof,
+                    };
+                    return Ok((candles, generation));
                 }
             }
         }
@@ -484,17 +455,7 @@ impl HistoricalCandleCache {
         if let Some(stale) = stale {
             self.budget.remove(&stale.candles);
         }
-        if !crate::candle_wal::readable(&path) {
-            return Err(HistoricalCacheLoadError::Source(
-                "historical_cache_proof: recovery_conflict".into(),
-            ));
-        }
         let candles = loader().map_err(HistoricalCacheLoadError::Source)?;
-        if !crate::candle_wal::readable(&path) {
-            return Err(HistoricalCacheLoadError::Source(
-                "historical_cache_proof: recovery_conflict".into(),
-            ));
-        }
         // `read_to_string`/`read_range` hold one inode while parsing, so an
         // atomic rename cannot mix generations. This cycle deliberately keeps
         // its frozen directory snapshot; the next cycle sees the new commit.
@@ -744,13 +705,6 @@ fn read_required_inner(
     let path = key.store_path(data_root)?;
     crate::candle_trash::require_visible(data_root, key.asset.as_str(), &key.symbol)
         .map_err(|reason| HistoricalReadError::InvalidStore { path:path.clone(), line:0, reason })?;
-    if !crate::candle_wal::readable(&path) {
-        return Err(HistoricalReadError::InvalidStore {
-            path,
-            line: 0,
-            reason: "recovery_conflict".into(),
-        });
-    }
     let text = match std::fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
             #[cfg(test)]
@@ -1137,11 +1091,6 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::create_dir_all(root.join("shared/market-calendar")).unwrap();
         std::fs::write(&path, "100,9,10,8,9,0\n200,10,11,9,10,1\n").unwrap();
-        std::fs::write(
-            root.join("shared/market-calendar/market-ledger.json"),
-            "authority-generation-1",
-        )
-        .unwrap();
 
         let cache = HistoricalCandleCache::new();
         let calls = AtomicUsize::new(0);
@@ -1239,12 +1188,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            4,
-            "calendar generation invalidates proof"
+            3,
+            "calendar diagnostics do not invalidate candle values"
         );
 
         std::fs::write(path.with_extension("csv.recovery-conflict"), "isolated").unwrap();
-        let error = cache
+        let after_marker = cache
             .load_required(
                 &data_root,
                 key(),
@@ -1254,12 +1203,12 @@ mod tests {
                 &changed_snapshot,
                 load,
             )
-            .unwrap_err();
-        assert!(error.to_string().contains("recovery_conflict"));
+            .unwrap();
+        assert_eq!(after_marker[0], candle);
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            4,
-            "WAL isolation cannot consume cache"
+            3,
+            "a recovery marker cannot hide unchanged valid candles"
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1403,8 +1352,8 @@ mod tests {
         }
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            2,
-            "F2 cutover generation must invalidate the F1/F3 proof-bearing cache"
+            1,
+            "calendar cutover diagnostics do not change stored candle values"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

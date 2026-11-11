@@ -800,11 +800,10 @@ mod tests {
         // Construct prices where MA(2) crosses above MA(3)
         let prices = [1.0, 2.0, 1.0, 2.0, 5.0, 6.0];
         let candles: Vec<Candle> = prices.iter().map(|v| c(*v)).collect();
-        let r = eval_condition(&cond, &candles);
-        // last bar: MA(2) of [5,6]=5.5, MA(3) of [1,2,5]=2.67 → 5.5 > 2.67
-        // previous bar: MA(2) of [2,5]=3.5, MA(3) of [1,2,5]... wait need to check.
-        // Just sanity-check we get *some* boolean (not None) — full numeric assertion in indicator tests.
-        assert!(r.is_some());
+        // At bar 4 MA2=3.5 crosses MA3=8/3 after MA2=1.5 < MA3=5/3.
+        assert_eq!(eval_condition(&cond, &candles[..5]), Some(true));
+        // At bar 5 both current and previous MA2 are above MA3: no new cross.
+        assert_eq!(eval_condition(&cond, &candles), Some(false));
     }
 
     #[test]

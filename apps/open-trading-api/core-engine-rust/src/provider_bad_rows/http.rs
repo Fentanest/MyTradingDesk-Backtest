@@ -158,7 +158,11 @@ async fn refetch_handler(
 ) -> Reply {
     let state=s.clone();
     let result=blocking(move||recheck::register(&s,&r,false,Utc::now())).await;
-    if result.0.is_success() {crate::candle_ingestion::spawn_worker(state);}
+    if result.0.is_success() {
+        let ids = result.1.0["items"].as_array().into_iter().flatten()
+            .filter_map(|item| item["request_id"].as_str().map(str::to_owned)).collect();
+        crate::candle_ingestion::spawn_worker_for_requests(state, ids);
+    }
     result
 }
 async fn refetch_status_handler(

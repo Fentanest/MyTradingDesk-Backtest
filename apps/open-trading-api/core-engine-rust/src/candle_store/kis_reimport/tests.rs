@@ -469,6 +469,8 @@ async fn p5f1_multiple_pages_preserve_all_canonical_bytes() {
     .unwrap();
     crate::candle_provenance::verify(run.to_str().unwrap(), &c.coordinate.path(), &candidate)
         .unwrap();
+    assert_eq!(candidate.iter().map(|r| r.candle).collect::<Vec<_>>(),
+        long_history().iter().map(|r| r.candle).collect::<Vec<_>>());
     assert!(candidate.iter().all(|r| r.price_basis == "adjusted"));
     assert!(std::fs::read_to_string(run.join("comparison.tsv"))
         .unwrap()
@@ -593,7 +595,7 @@ async fn u28b_reimport_period_requests_rejected_before_reservation_or_write() {
         .unwrap_err().to_string().contains("reimport_daily_only"));
     assert!(apply_coordinate(&f.staging, &f.canonical, &spec, 0).await
         .unwrap_err().to_string().contains("reimport_daily_only"));
-    assert!(operator::closed(&spec.coordinates[0], chrono::Utc::now())
+    assert!(operator::requested_coordinate(&spec.coordinates[0], chrono::Utc::now())
         .unwrap_err().to_string().contains("reimport_daily_only"));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(snapshot(&f.canonical), before);
@@ -834,7 +836,7 @@ fn p5f2_assert_projection(
         assert!(!new.proof_id.is_empty() && !new.observed_rows_hash.is_empty());
         assert_ne!(new.observed_rows_hash, old.observed_rows_hash);
         assert_ne!(new.proof_id, old.proof_id);
-        assert_eq!(new.proof_kind, "wal_commit_attributed");
+        assert_eq!(new.proof_kind, "wal_commit");
     }
 }
 
@@ -1257,7 +1259,7 @@ async fn p5f3_reject_binding_busy_and_open_bucket() {
     let now = chrono::DateTime::parse_from_rfc3339("2026-09-18T00:00:00Z")
         .unwrap()
         .with_timezone(&chrono::Utc);
-    assert!(operator::closed(&spec.coordinates[0], now).is_err());
+    assert!(operator::requested_coordinate(&spec.coordinates[0], now).is_ok());
     assert!(!f.staging.join("fixed-run/applications").exists());
 }
 
@@ -1479,7 +1481,7 @@ async fn p5f3_f1_preserves_other_coordinate_basis() {
 
 // M-b: reach the apply entry itself; a helper-only assertion misses removed wiring.
 #[tokio::test]
-async fn p5f3_f1_apply_rejects_open_bucket() {
+async fn p5f3_f1_apply_rejects_changed_request_proof() {
     let (f, _owner, _, _) = p5f3_fixture().await;
     let path = f.staging.join("fixed-run/manifest.json");
     let mut m: Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -1490,7 +1492,7 @@ async fn p5f3_f1_apply_rejects_open_bucket() {
         .await
         .unwrap_err();
     assert!(
-        error.to_string().contains("target bucket is not closed"),
+        error.to_string().contains("page proof/cursor chain mismatch"),
         "{error:#}"
     );
     assert!(!f.staging.join("fixed-run/settlement-0.json").exists());
@@ -1649,7 +1651,7 @@ async fn u10_alpha_and_index_daily_replace_preserve_mixed_original_and_dates() {
         spec.coordinates[0].venue = venue.into();
         spec.coordinates[0].code = code.into();
         let c = &spec.coordinates[0];
-        operator::closed(c, chrono::Utc::now()).unwrap();
+        operator::requested_coordinate(c, chrono::Utc::now()).unwrap();
         let mut old = long_history();
         let attributed = crate::candle_provenance::attribute_with(f.canonical.to_str().unwrap(), &c.path(),
             &[old[0].candle], "D", vec![crate::candle_ingestion::ProviderProof {
@@ -1746,17 +1748,15 @@ async fn btfeat_stop_preserves_budget_and_same_run_resumes() {
 
 /// The production engine against a loopback LS coordinator, never broker egress.
 #[tokio::test]
-async fn reimport_us_ls_plan_stop_resume_apply_preserves_gaps_and_minute_labels() {
+async fn degate_reimport_us_without_calendar_stop_resume_apply_preserves_values() {
     for period in ["D","1m"] {
         let f=Fixture::new();
         let _owner=crate::series_ledger_store::test_owner(&f.canonical);
+        std::fs::remove_file(f.canonical.join("shared/market-calendar/market-ledger.json")).unwrap();
         let root=f.canonical.to_str().unwrap();
         for name in ["_update.json","_progress.json"] { std::fs::remove_file(f.canonical.join("candle-store").join(name)).unwrap(); }
         crate::collection_targets::test_admit(&f.canonical,&["005930"],&["AAPL"]);
-        crate::candle_due::fixtures::write_ledgers(root,&["005930"]);
-        // This helper's partial listing rows are for calendar-only fixtures.
-        // Let the real WAL writer publish its complete series ledger below.
-        std::fs::remove_file(f.canonical.join("candle-ingestion/series-date-ledger.json")).unwrap();
+        assert!(!f.canonical.join("shared/market-calendar/market-ledger.json").exists());
         crate::provider_bad_rows::tests::initialize(root);
         let catalog=f.canonical.join("shared/catalog/us/symbols.json");
         std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
@@ -1817,6 +1817,7 @@ async fn reimport_us_ls_plan_stop_resume_apply_preserves_gaps_and_minute_labels(
         assert_eq!(calls.load(Ordering::SeqCst),if period=="D" {3}else{1});
         let rows=parse_csv(&read_fixed(&f.staging.join("fixed-run"),c.candidate_ref.as_ref().unwrap(),c.candidate_sha256.as_ref().unwrap()).unwrap()).unwrap();
         assert_eq!(rows.len(),old.len());assert!(rows.iter().all(|r|r.source=="ls" && r.price_basis==spec.coordinates[0].basis()));
+        assert!(rows.iter().all(|r| (r.candle.open,r.candle.high,r.candle.low,r.candle.close,r.candle.volume)==(100.,110.,90.,105.,10.)));
         if period=="1m" {assert_eq!(rows[0].candle.ts,old[0].candle.ts,"LS end-label becomes interval start exactly once");}
         let hash=sha(&std::fs::read(f.staging.join("fixed-run/manifest.json")).unwrap());
         let result=operator::apply(&f.staging,&f.canonical,&spec.run_id,&hash).await.unwrap();

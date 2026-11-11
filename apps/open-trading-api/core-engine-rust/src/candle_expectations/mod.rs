@@ -2,7 +2,7 @@
 //! Casting projected dates to confirmed was rejected; only admission differs.
 //! N2 §11: public, read-only expected slots and official-period keys for N10/N9.
 //! The N1 contract loader owns emission/merge/overlap validation; clock tables
-//! are consumed, never copied. Unknown calendars cannot manufacture a grid.
+//! are consumed, never copied. Contract-only projection does not confer calendar proof.
 //!
 //! Retained LS fixtures prove interval-end labels, the 120-second closing 3m
 //! bar, and 15m/30m closing-auction merges. Blind nominal subtraction was
@@ -174,10 +174,6 @@ pub struct ExpectationEngine<C> {
     grace_seconds: i64,
 }
 impl ExpectationEngine<LedgerCalendar> {
-    pub(crate) fn first_date(&self, market: &str, venue: &str) -> Option<NaiveDate> {
-        self.calendar.first_date(market, venue)
-    }
-
     pub fn load(data_root: &Path, grace_seconds: u32) -> Result<Self> {
         let dir = crate::calendar_contract::contract_dir();
         let contract = Contract::from_dir(&dir)?;
@@ -185,7 +181,7 @@ impl ExpectationEngine<LedgerCalendar> {
         Self::with_calendar(calendar, &dir, grace_seconds)
     }
 }
-impl<C: Calendar> ExpectationEngine<C> {
+impl<C> ExpectationEngine<C> {
     pub fn with_calendar(calendar: C, dir: &Path, grace_seconds: u32) -> Result<Self> {
         Self::with_loaded_calendar(calendar, dir, Contract::from_dir(dir)?, grace_seconds)
     }
@@ -237,6 +233,8 @@ impl<C: Calendar> ExpectationEngine<C> {
         CalendarEvidence::new(&self.contract.sha256, &self.fixture_sha256, dates)
     }
 
+}
+impl<C: Calendar> ExpectationEngine<C> {
     pub fn expected_slots(
         &self,
         market_session: &str,
@@ -271,20 +269,26 @@ impl<C: Calendar> ExpectationEngine<C> {
     }
 
     fn assemble_slots(
-        &self,
-        session: MarketSession,
-        trading_date: NaiveDate,
-        step: i64,
+        &self, session: MarketSession, trading_date: NaiveDate, step: i64,
         entries: &[MarketCalendarEntry],
     ) -> Result<Vec<Slot>> {
+        let windows = entries.iter().filter(|e| e.state.is_open())
+            .map(|entry| Ok((entry.venue.clone(), self.effective_windows(entry)?)))
+            .collect::<Result<Vec<_>>>()?;
+        self.assemble_windows(session, trading_date, step, &windows)
+    }
+
+}
+
+impl<C> ExpectationEngine<C> {
+    // Shared arithmetic for calendar windows and contract-only received-row projection.
+    fn assemble_windows(
+        &self, session: MarketSession, trading_date: NaiveDate, step: i64,
+        windows_by_venue: &[(String, Vec<Window>)],
+    ) -> Result<Vec<Slot>> {
         let mut labels: BTreeMap<i64, Accumulator> = BTreeMap::new();
-        for entry in entries.iter().filter(|e| e.state.is_open()) {
-            let axis = if session.market() == "us" {
-                "us"
-            } else {
-                &entry.venue
-            };
-            let windows = self.effective_windows(entry)?;
+        for (venue, windows) in windows_by_venue {
+            let axis = if session.market() == "us" { "us" } else { venue.as_str() };
             let mut axis_labels = BTreeMap::new();
             for w in windows
                 .iter()
@@ -300,7 +304,7 @@ impl<C: Calendar> ExpectationEngine<C> {
                 let start = local_epoch(trading_date, w.start, session.zone())?;
                 let end = local_epoch(trading_date, w.end, session.zone())?;
                 let provenance = SlotProvenance {
-                    venue: entry.venue.clone(),
+                    venue: venue.clone(),
                     window_ref: d
                         .source_window_ref
                         .clone()
@@ -318,7 +322,7 @@ impl<C: Calendar> ExpectationEngine<C> {
                         acc.coverage.push((a, b));
                         if b == end && b - a < step {
                             for rule in self.partial_rules.iter().filter(|r| {
-                                r.venue == entry.venue
+                                r.venue == *venue
                                     && r.window_ref == w.code
                                     && i64::from(r.interval_minutes) * 60 == step
                             }) {
@@ -362,7 +366,7 @@ impl<C: Calendar> ExpectationEngine<C> {
                     local_epoch(trading_date, print.start, session.zone())?.div_euclid(step) * step;
                 if let Some(acc) = axis_labels.get_mut(&ts) {
                     acc.provenance.push(SlotProvenance {
-                        venue: entry.venue.clone(),
+                        venue: venue.clone(),
                         window_ref: d.source_window_ref.clone().context("auction source")?,
                         emission: "SinglePrintAtBoundary".into(),
                         provider: None,
@@ -385,7 +389,7 @@ impl<C: Calendar> ExpectationEngine<C> {
             for (provider, mut provenance) in tails {
                 for rule in self.partial_rules.iter().filter(|r| {
                     r.provider == provider
-                        && r.venue == entry.venue
+                        && r.venue == *venue
                         && r.window_ref == provenance.window_ref
                         && i64::from(r.interval_minutes) * 60 == step
                 }) {
@@ -418,6 +422,9 @@ impl<C: Calendar> ExpectationEngine<C> {
         Ok(slots)
     }
 
+}
+
+impl<C: Calendar> ExpectationEngine<C> {
     fn effective_windows(&self, entry: &MarketCalendarEntry) -> Result<Vec<Window>> {
         if crate::official_calendar::tagged(entry) {
             return crate::official_calendar::windows(entry, &self.contract);

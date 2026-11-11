@@ -924,47 +924,12 @@ fn execute(args: &Args, changed: &Cell<bool>) -> Result<()> {
         let proof_count = actual.files.iter().filter(|f| f.kind == "proof").count();
         let raw_count = actual.files.iter().filter(|f| f.kind == "raw").count();
         let details = json!({"verification_complete":true,"rows_verified":n,"actual_canonical_sha256":report.canonical_sha256,"expected_canonical_sha256":cap.manifest.marker.expected_sha,"files":actual.files,"proof_count":proof_count,"raw_count":raw_count,"marker_preserved":true});
-        receipt.append(
-            if args.mode == Mode::Apply {
-                "verified_before_unlink"
-            } else {
-                "verified_dry_run"
-            },
-            details,
-        )?;
+        receipt.append("verified_diagnostic", details)?;
         release_hook();
         cap.check_controls()?;
         cap.transaction()?;
         actual.stable()?;
-        if args.mode == Mode::Apply {
-            let path = marker_path(cap.coordinate());
-            let (parent, name) = h.root.parent(&path)?;
-            let parent_id = Identity::dir(&parent)?;
-            cap.check_controls()?;
-            binding(
-                Identity::dir(&h.root.parent(&path)?.0)? == parent_id,
-                "marker parent changed",
-            )?;
-            let name = CString::new(name)?;
-            changed.set(true);
-            let rc = unsafe { libc::unlinkat(parent.0.as_raw_fd(), name.as_ptr(), 0) };
-            ensure!(
-                rc == 0,
-                "marker unlink: {}",
-                std::io::Error::last_os_error()
-            );
-            receipt.append("unlinked", json!({"unlink":true,"parent_sync":false}))?;
-            fault("delete_parent_sync")?;
-            parent.sync()?;
-            ensure!(
-                hashed(h.root.regular(PAUSE, h.uid, false)?)? == cap.pause,
-                "pause changed after unlink"
-            );
-            h.audit_admission()?;
-            ensure!(!h.root.exists(&path)?, "marker still present after unlink");
-            receipt.append("parent_synced", json!({"unlink":true,"parent_sync":true}))?;
-        }
-        receipt.append("final",json!({"exit":0,"marker_retained":args.mode==Mode::Dry,"verification_complete":true,"resolved":false}))?;
+        receipt.append("final",json!({"exit":0,"marker_retained":true,"verification_complete":true,"resolved":false}))?;
         Ok(())
     })();
     if let Err(error) = &operation {

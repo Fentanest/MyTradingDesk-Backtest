@@ -11,9 +11,7 @@ fn value_reason(value: &Value, path: &str) -> Option<String> {
                     let operand = matches!(key.as_str(), "type" | "left_type" | "right_type");
                     let source = matches!(key.as_str(), "indicator" | "compare_to");
                     let expression = matches!(key.as_str(), "expression" | "write_expression");
-                    let code = if key == "candle_reference" && text == "forming" {
-                        Some("HISTORICAL_FORMING_UNSUPPORTED")
-                    } else if (operand && text == "fundamental")
+                    let code = if (operand && text == "fundamental")
                         || (source && text.starts_with("fund."))
                         || (expression
                             && crate::graph_runtime::expression::references_namespace(

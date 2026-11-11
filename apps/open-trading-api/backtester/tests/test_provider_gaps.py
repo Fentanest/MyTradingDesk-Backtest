@@ -56,8 +56,9 @@ async def test_edges_only_allow_exact_explanation_and_result_is_frozen(tmp_path)
         await jobs.create(job_id='gap-job', strategy_name='offline', symbols=['005930'], start_date='2026-08-03', end_date='2026-08-21', interval='1d')
         await jobs.update('gap-job', state='completed', result={'provider_gaps': saved})
         assert (await JobStore(tmp_path/'jobs').get('gap-job')).result['provider_gaps'] == saved
-        with pytest.raises(ValueError, match='provider_gap_state_unavailable'):
-            GapInput(tmp_path, gaps.request)
+        # A broken gap state no longer rejects the run: the summary is indeterminate and empty.
+        broken = GapInput(tmp_path, gaps.request).result()
+        assert broken['determinate'] is False and broken['items'] == [] and broken['unhandled_count'] == 0
         gaps.state['items'] = {}
         gaps.summary['items'] = []
         with pytest.raises(CandleStoreRangeError):
@@ -102,14 +103,14 @@ def refetch_fixture(item, *, completed=False):
 
 
 @pytest.mark.parametrize('invalid', [dict(request_id='', queued_at=None), dict(request_id=''), dict(queued_at=None)])
-def test_u4_b2_malformed_refetch_is_unavailable_before_loading_bars(tmp_path, invalid):
+def test_u4_b2_malformed_refetch_makes_the_summary_indeterminate_without_failing(tmp_path, invalid):
     gaps, _ = setup(tmp_path, FIXTURE['request_a'])
     state = json.loads(json.dumps(FIXTURE['state']))
     item = next(i for i in state['items'].values() if i['status']=='detected_unhandled')
     item['refetch'] = refetch_fixture(item) | invalid
     (tmp_path/'shared/provider-bad-rows/state.json').write_text(json.dumps(state))
-    with pytest.raises(ValueError, match='provider_gap_state_unavailable'):
-        GapInput(tmp_path, gaps.request)
+    summary = GapInput(tmp_path, gaps.request).result()
+    assert summary['determinate'] is False and summary['items'] == []
 
 
 @pytest.mark.asyncio

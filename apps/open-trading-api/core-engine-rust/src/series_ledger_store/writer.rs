@@ -208,7 +208,6 @@ struct ExistingWrite<'a> {
     error: Option<&'a str>,
     tx_id: &'a str,
     new_sha: &'a str,
-    calendar: Option<&'a crate::data_integrity_ledger::MarketCalendarLedger>,
     replace_image: bool,
 }
 
@@ -227,7 +226,6 @@ fn prepare_existing(
         error,
         tx_id,
         new_sha,
-        calendar,
         replace_image,
     } = request;
     validate_entry(
@@ -254,21 +252,12 @@ fn prepare_existing(
             "payload identity/eligibility binding",
         ));
     }
-    let loaded;
-    let calendar = match calendar {
-        Some(calendar) => calendar,
-        None => {
-            loaded = crate::data_integrity_ledger::cached_market_calendar(data_root)
-                .map_err(map_projection)?;
-            &loaded
-        }
-    };
     let projected = match rows {
-        ProjectionInput::Rows(rows) => crate::data_integrity_ledger::project_wal_image_with_calendar(
-            data_root, coordinate, Some(current.logical), rows, error, calendar, replace_image,
+        ProjectionInput::Rows(rows) => crate::data_integrity_ledger::project_wal_image(
+            data_root, coordinate, Some(current.logical), rows, error, replace_image,
         ),
-        ProjectionInput::Summary(summary) => crate::data_integrity_ledger::project_wal_summary_with_calendar(
-            data_root, coordinate, Some(current.logical), summary, error, calendar, replace_image,
+        ProjectionInput::Summary(summary) => crate::data_integrity_ledger::project_wal_summary(
+            data_root, coordinate, Some(current.logical), summary, error, replace_image,
         ),
     }.map_err(map_projection)?;
     // A hot update may never mutate eligibility; reconcile owns that metadata.
@@ -595,9 +584,8 @@ pub fn apply_wal_rows(
     )
 }
 
-/// Recovery may only replace a validated existing coordinate. Pin the calendar
-/// used for workspace accounting through projection; do not reopen a changed
-/// calendar or enter the new-coordinate metadata scan on this path.
+/// Recovery only replaces an existing coordinate. Date-summary input cannot
+/// enter the new-coordinate metadata scan on this path.
 pub(crate) fn redo_wal_summary(
     data_root: &str,
     coordinate: &str,
@@ -605,7 +593,6 @@ pub(crate) fn redo_wal_summary(
     tx_id: &str,
     new_sha: &str,
     permit: &NewWritePermit,
-    calendar: &crate::data_integrity_ledger::MarketCalendarLedger,
     replace_image: bool,
 ) -> Result<HotCommit> {
     with_projection_input(
@@ -617,7 +604,7 @@ pub(crate) fn redo_wal_summary(
         tx_id,
         new_sha,
         permit,
-        Some(calendar),
+        None,
         || Ok(()),
     )
     .map_err(map_projection)
@@ -751,7 +738,6 @@ fn with_projection_input(
                 error,
                 tx_id,
                 new_sha,
-                calendar,
                 replace_image,
             },
             &mut metrics,

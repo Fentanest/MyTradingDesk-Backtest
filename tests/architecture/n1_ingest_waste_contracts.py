@@ -1,13 +1,5 @@
-"""N1 E ingestion-call elimination boundaries.
-
-Conclusion: scheduled work is limited by closed period buckets, current roster,
-canonical calendar state, exact store boundaries, and verified daily no-trade
-proof. Reusing historical membership/cursors or inferring no-trade from an
-unfinished walk was rejected because each can hide a real missing series.
-N7-G replaces weekday scheduling with N2 due states and frozen worksets.
-N7-C strengthens the roster gate: unavailable/stale NXT evidence becomes an
-explicit NXT-only scope block while KRX tasks remain runnable. Looking only for
-the removed Option-returning helper was rejected because it missed that proof.
+"""Retained ingestion observations. Removed calendar/roster source inventories
+are not executable boundaries; received-row behavior is verified by Rust tests.
 """
 
 from pathlib import Path
@@ -23,27 +15,6 @@ FETCH = ROOT / "apps/open-trading-api/core-engine-rust/src/candle_ingestion_fetc
 def _function(source: str, name: str, next_marker: str = "\nfn ") -> str:
     tail = source.split(f"fn {name}", 1)[1]
     return tail.split(next_marker, 1)[0]
-
-
-def test_domestic_period_and_nxt_worksets_are_bounded_before_transport():
-    source = KR_STORE.read_text(encoding="utf-8")
-    due = (KR_STORE.parent / "candle_due.rs").read_text(encoding="utf-8")
-    # KR-FIRE-LOSS moved the admitted update body behind the executor wrapper.
-    update = _function(source, "run_update_admitted", "\nasync fn ")
-    tasks = _function(source, "update_tasks_at")
-
-    assert "engine.expected_periods" in due
-    assert "RemainingDatesUnverified" in due
-    assert "BoundaryWaitCalendar" in due
-    assert "BoundaryPlan::load" in update
-    assert "b.due(&task.period)" in update
-    assert "periods_for_date" not in source
-    assert "current_nxt_roster_for_update(data_root, today)" in tasks
-    assert 'scope: "venue:nxt".to_string()' in tasks
-    assert 'reason: "roster_unavailable".to_string()' in tasks
-    assert 'if normalized == "nxt" && nxt_current.is_none()' in tasks
-    assert "codes.contains(&symbol.code)" in tasks
-    assert "series_file_state" not in tasks
 
 
 def test_us_duplicate_minute_and_zero_volume_guards_are_fail_closed():

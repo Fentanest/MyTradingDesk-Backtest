@@ -197,14 +197,7 @@ fn u5_fund_rejected_even_with_caller_claimed_snapshots() {
 fn u5_u33_rust_preflight_rejects_unreproducible_inputs() {
     let spec = spec();
     // Each is a distinct required U33 source/trigger, not a combinatorial matrix.
-    for (key, value, code) in [
-        (
-            "candle_reference",
-            "forming",
-            "HISTORICAL_FORMING_UNSUPPORTED",
-        ),
-        ("indicator", "event.price", "HISTORICAL_EVENT_UNSUPPORTED"),
-    ] {
+    for (key, value, code) in [("indicator", "event.price", "HISTORICAL_EVENT_UNSUPPORTED")] {
         let mut doc = spec["strategy"].clone();
         doc["strategy"]["entry"]["conditions"][0][key] = json!(value);
         let document = parser::parse_yaml_str(&serde_yaml::to_string(&doc).unwrap()).unwrap();
@@ -242,6 +235,12 @@ fn u5_u33_rust_preflight_rejects_unreproducible_inputs() {
         .to_string()
         .starts_with(code));
     }
+    // `forming` is admitted: it is evaluated from stored lower-timeframe rows (C2).
+    let mut doc = spec["strategy"].clone();
+    doc["strategy"]["entry"]["conditions"][0]["candle_reference"] = json!("forming");
+    let document = parser::parse_yaml_str(&serde_yaml::to_string(&doc).unwrap()).unwrap();
+    assert!(crate::backtest_api::prepare_strategy(&document, &BTreeMap::new(), "1m", "kr").is_ok());
+    assert!(crate::backtest_api::historical_replay_unsupported_reason(Some(&plan(&doc)), "1m", "kr").is_none());
     for trigger in ["quote_tick", "order_fill", "position_closed"] {
         let mut plan = plan(&spec["strategy"]);
         plan.entrypoints[0].trigger = trigger.into();

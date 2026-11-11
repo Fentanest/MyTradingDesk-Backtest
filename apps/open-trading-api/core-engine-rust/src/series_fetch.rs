@@ -18,12 +18,10 @@
 //! N7-F review fix: auxiliary caches are accepted only after the same live-end
 //! freshness check as evaluation. A stale cache retries the canonical provider,
 //! and an auxiliary self minute series merges the server-authoritative 1m feed
-//! before its final check. Treating non-empty as fresh and history-only intraday
-//! auxiliaries were rejected because both make recovery impossible.
+//! before its final check. Source failures remain distinct from missing rows.
 //! N7-F review round 2: that auxiliary feed is filtered through N2's selected
-//! session 1m grid and may be aggregated only when the grid proves every source
-//! label present. Raw row-count checks were rejected because Partial and
-//! SinglePrint boundary slots do not have a universal `N rows` shape.
+//! session 1m grid. Received rows are aggregated without requiring every source
+//! label; duplicates, invalid labels and future rows remain excluded.
 //! N7-F review round 3: a forming auxiliary aggregate is cacheable for display,
 //! but it is never completion proof. Intraday self-series therefore revalidate
 //! the selected session/trading-date feed range on every context build while a
@@ -193,12 +191,9 @@ fn cycle_cache_hit(
     let Some(entry) = series_cache.get(cache_key) else {
         return Ok(None);
     };
-    let Some(source) = entry.source.as_ref() else {
+    let Some(_source) = entry.source.as_ref() else {
         return Ok(None);
     };
-    if !crate::candle_wal::readable(source) {
-        return Err("historical_cache_proof: recovery_conflict".to_string());
-    }
     Ok(accept(&entry.candles).then(|| entry.candles.clone()))
 }
 
@@ -1665,7 +1660,7 @@ pub(crate) fn validate_auxiliary_feed_minutes_with_grid(
     signal_timeframe: &str,
     now_ts: i64,
 ) -> Result<Vec<candle::Candle>, String> {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
 
     let outcome_error = |reason: String| {
         auxiliary_minute_error(
@@ -1691,6 +1686,7 @@ pub(crate) fn validate_auxiliary_feed_minutes_with_grid(
 
     let mut selected = BTreeMap::new();
     for bar in feed_1m {
+        if bar.ts > now_ts { continue; }
         if source_labels.contains(&bar.ts) {
             if selected.insert(bar.ts, *bar).is_some() {
                 return Err(auxiliary_minute_error(
@@ -1724,30 +1720,8 @@ pub(crate) fn validate_auxiliary_feed_minutes_with_grid(
         return Ok(Vec::new());
     }
 
-    let selected_labels: BTreeSet<i64> = selected.keys().copied().collect();
-    let first = *selected_labels.first().expect("selected is non-empty");
-    let last = *selected_labels.last().expect("selected is non-empty");
-    if let Some(missing) = source_slots
-        .iter()
-        .filter(|slot| slot.ts >= first && slot.ts <= last)
-        .find(|slot| !selected_labels.contains(&slot.ts))
-    {
-        return Err(auxiliary_minute_error(
-            symbol,
-            market_session,
-            trading_date,
-            signal_timeframe,
-            "minute_gap",
-            format_args!(
-                "missing_ts={} observed_start={} observed_end={}",
-                missing.ts, first, last
-            ),
-        ));
-    }
-
     let width = i64::from(candle_store::minute_ncnt(signal_timeframe).unwrap_or(1)) * 60;
-    let mut observed_buckets: BTreeMap<i64, i64> = BTreeMap::new();
-    for ts in selected_labels.iter().copied() {
+    for ts in selected.keys().copied() {
         let bucket_ts = ts.div_euclid(width) * width;
         if !target_by_ts.contains_key(&bucket_ts) {
             return Err(auxiliary_minute_error(
@@ -1757,32 +1731,6 @@ pub(crate) fn validate_auxiliary_feed_minutes_with_grid(
                 signal_timeframe,
                 "unexpected_target_label",
                 format_args!("source_ts={ts} target_ts={bucket_ts}"),
-            ));
-        }
-        observed_buckets
-            .entry(bucket_ts)
-            .and_modify(|end| *end = (*end).max(ts))
-            .or_insert(ts);
-    }
-    for (bucket_ts, observed_end) in observed_buckets {
-        let target = &target_by_ts[&bucket_ts];
-        let completed = target.settled_at <= now_ts;
-        if let Some(missing) = source_slots
-            .iter()
-            .filter(|slot| slot.ts.div_euclid(width) * width == bucket_ts)
-            .filter(|slot| completed || slot.ts <= observed_end)
-            .find(|slot| !selected_labels.contains(&slot.ts))
-        {
-            return Err(auxiliary_minute_error(
-                symbol,
-                market_session,
-                trading_date,
-                signal_timeframe,
-                "minute_gap",
-                format_args!(
-                    "target_ts={bucket_ts} target_kind={:?} missing_ts={} observed_end={observed_end}",
-                    target.kind, missing.ts
-                ),
             ));
         }
     }
@@ -3912,23 +3860,17 @@ pub(crate) struct IndexTargetSpec {
 /// loader never infers visibility, year evidence or error handling from names.
 #[derive(Clone, Copy)]
 pub(crate) struct BacktestIndexInputs {
-    pub visible_at: fn(i64, &str) -> i64,
-    pub year_coverage: Option<fn(&[candle::Candle], chrono::NaiveDate, chrono::NaiveDate) -> Result<(), String>>,
     pub preserved_error_prefix: Option<&'static str>,
-    pub coverage_end_label: bool,
 }
 
 impl IndexTargetSpec {
     pub(crate) fn backtest_inputs(self) -> BacktestIndexInputs {
         match self.asset {
             historical_reader::AssetClass::IndexUs => BacktestIndexInputs {
-                visible_at: crate::index_year::visible_at,
-                year_coverage: Some(crate::index_year::require_coverage),
-                preserved_error_prefix: Some("YEAR_"), coverage_end_label: false,
+                preserved_error_prefix: Some("YEAR_"),
             },
             _ => BacktestIndexInputs {
-                visible_at: |ts, _| ts, year_coverage: None,
-                preserved_error_prefix: None, coverage_end_label: true,
+                preserved_error_prefix: None,
             },
         }
     }
@@ -4020,6 +3962,7 @@ async fn build_runtime_series_context_for_symbol_at(
         series: HashMap::new(),
         benchmarks: HashMap::new(),
         benchmark_errors: HashMap::new(),
+        ..Default::default()
     };
     // 계열별 가시성 — `candle_reference` 가 정한 사용자 선택.
     //
@@ -4679,15 +4622,12 @@ pub(super) mod tests {
             }
             assert_eq!(closes, vec![10.0, 10.0, 8.5, 8.5], "{target}");
 
-            // A recovery conflict raised after a warm hit blocks instead of
-            // serving the resident value; clearing it reloads canonically.
+            // Diagnostic markers preserve normal loading and remain on disk.
             let marker = path.with_extension("csv.recovery-conflict");
             std::fs::write(&marker, "isolated").unwrap();
-            let error = build().await.unwrap_err();
-            assert!(error.contains("recovery_conflict"), "{target}: {error}");
-            std::fs::remove_file(&marker).unwrap();
-            let recovered = build().await.expect("conflict cleared");
-            assert_eq!(recovered.series[&series_ref].last().unwrap().close, 8.5);
+            let marked = build().await.expect("marker permits auxiliary loading");
+            assert_eq!(marked.series[&series_ref].last().unwrap().close, 8.5);
+            assert_eq!(std::fs::read(&marker).unwrap(), b"isolated");
 
             // A primary-writer overwrite (untagged) is never a proven hit.
             state
@@ -4733,12 +4673,10 @@ pub(super) mod tests {
         (result, historical_reader::proof_io_take())
     }
 
-    /// N13-R3d-fix R1: one cycle cache shared by consecutive symbols. A
-    /// recovery conflict raised between two symbols blocks the second
-    /// consumption; after the marker is cleared the next evaluation recovers
-    /// from the same (frozen) cycle view without a CSV read.
+    /// One cycle cache shared by consecutive symbols remains usable with a
+    /// diagnostic marker, preserving the same frozen values without a reread.
     #[tokio::test]
-    async fn n13_f3_r3d_cycle_cache_blocks_same_cycle_recovery_conflict() {
+    async fn n13_f3_r3d_cycle_cache_preserves_values_with_diagnostic_marker() {
         for (target, relative) in [
             ("kospi", "candle-store/index/krx/D/001.csv"),
             ("spx", "candle-store/index/us/D/SPI@SPX.csv"),
@@ -4768,38 +4706,19 @@ pub(super) mod tests {
 
             let marker = path.with_extension("csv.recovery-conflict");
             std::fs::write(&marker, "isolated").unwrap();
-            let (blocked, blocked_io) =
+            let (marked, marked_io) =
                 n13_r3d_evaluate(&state, &plan, "000660", "1m", &base, "J", &mut cycle).await;
-            let error = match blocked {
-                Ok(_) => panic!("{target}: same-cycle conflict must block the cached value"),
-                Err(error) => error,
-            };
-            println!(
-                "N13-R3d cycle {target} conflict error={error:?} read_bytes={} hashes={}",
-                blocked_io.0, blocked_io.1
-            );
-            assert!(error.contains("recovery_conflict"), "{target}: {error}");
-            assert_eq!(blocked_io, (0, 0), "{target}: blocked before any reread");
-
-            std::fs::remove_file(&marker).unwrap();
-            let (recovered, recovered_io) =
-                n13_r3d_evaluate(&state, &plan, "035420", "1m", &base, "J", &mut cycle).await;
-            let recovered = recovered.expect("cleared conflict recovers");
-            println!(
-                "N13-R3d cycle {target} recovered close={} read_bytes={} hashes={}",
-                recovered.series[&series_ref].last().unwrap().close,
-                recovered_io.0,
-                recovered_io.1
-            );
-            assert_eq!(recovered.series[&series_ref].last().unwrap().close, 10.0);
-            assert_eq!(recovered_io, (0, 0), "{target}: frozen cycle view reused");
+            let marked = marked.expect("marker permits same-cycle auxiliary loading");
+            assert_eq!(marked.series[&series_ref], first.series[&series_ref]);
+            assert_eq!(marked_io, (0, 0), "{target}: frozen cycle view reused");
+            assert_eq!(std::fs::read(&marker).unwrap(), b"isolated");
             std::fs::remove_dir_all(root).unwrap();
         }
     }
 
     /// Same contract for the benchmark entry of the cycle cache.
     #[tokio::test]
-    async fn n13_f3_r3d_cycle_benchmark_cache_blocks_same_cycle_recovery_conflict() {
+    async fn n13_f3_r3d_cycle_benchmark_cache_preserves_values_with_diagnostic_marker() {
         let (root, state) = n13_f3_fixture();
         let path = root.join("candle-store/index/us/D/SPI@SPX.csv");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -4846,31 +4765,13 @@ pub(super) mod tests {
 
         let marker = path.with_extension("csv.recovery-conflict");
         std::fs::write(&marker, "isolated").unwrap();
-        let (blocked, blocked_io) =
+        let (marked, marked_io) =
             n13_r3d_evaluate(&state, &plan, "MSFT", "1d", &base, "regular", &mut cycle).await;
-        let blocked = blocked.expect("benchmark errors stay per node");
-        println!(
-            "N13-R3d cycle benchmark conflict error={:?} read_bytes={} hashes={}",
-            blocked.benchmark_errors.get("beta"),
-            blocked_io.0,
-            blocked_io.1
-        );
-        assert!(!blocked.benchmarks.contains_key("beta"));
-        assert!(blocked.benchmark_errors["beta"].contains("recovery_conflict"));
-        assert_eq!(blocked_io, (0, 0));
-
-        std::fs::remove_file(&marker).unwrap();
-        let (recovered, recovered_io) =
-            n13_r3d_evaluate(&state, &plan, "NVDA", "1d", &base, "regular", &mut cycle).await;
-        let recovered = recovered.expect("benchmark errors stay per node");
-        println!(
-            "N13-R3d cycle benchmark recovered ok={} read_bytes={} hashes={}",
-            recovered.benchmarks.contains_key("beta"),
-            recovered_io.0,
-            recovered_io.1
-        );
-        assert!(recovered.benchmarks.contains_key("beta"));
-        assert_eq!(recovered_io, (0, 0));
+        let marked = marked.expect("marker permits same-cycle benchmark loading");
+        assert_eq!(marked.benchmarks["beta"].candles, first.benchmarks["beta"].candles);
+        assert!(!marked.benchmark_errors.contains_key("beta"));
+        assert_eq!(marked_io, (0, 0));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"isolated");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -5390,15 +5291,14 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn astra_auxiliary_rejects_internal_minute_gap() {
+    async fn auxiliary_internal_minute_gap_preserves_received_values() {
         let (result, requests, published) = run_n7f_auxiliary_minute_fixture("gap").await;
         assert_eq!(requests, 1);
-        assert!(!published, "결손 집계는 어떤 캐시에도 게시하면 안 된다");
-        let error = result.expect_err("10:02 결손을 완성된 10:00 5분봉으로 승인하면 안 된다");
-        assert!(
-            error.contains("minute_gap"),
-            "결손 좌표와 사유를 보존해야 한다: {error}"
-        );
+        assert!(published);
+        let context = result.unwrap();
+        let bars = &context.series[&RuntimeSeriesRef::new("self", "5m")];
+        let last = bars.last().unwrap();
+        assert_eq!((last.open,last.high,last.low,last.close,last.volume),(123.,123.,123.,123.,4.));
     }
 
     #[tokio::test]
@@ -5517,60 +5417,17 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn astra_auxiliary_rejects_zero_to_four_source_rows_for_completed_five_minute_bar() {
+    fn auxiliary_sparse_completed_five_minute_bar_uses_only_received_rows() {
         let trading_date = chrono::NaiveDate::from_ymd_opt(2026, 9, 4).unwrap();
         let engine = auxiliary_grid_engine(trading_date);
         let target_ts = epoch("2026-09-04T10:00:00+09:00");
-        let source: Vec<_> = auxiliary_slots(&engine, "J", trading_date, "1m")
-            .into_iter()
-            .filter(|slot| slot.ts.div_euclid(300) * 300 == target_ts)
-            .map(|slot| auxiliary_bar(slot.ts, 123.0))
-            .collect();
-        assert_eq!(source.len(), 5);
-        assert!(
-            validate_auxiliary_feed_minutes(
-                &engine,
-                "005930",
-                "J",
-                trading_date,
-                &[],
-                "5m",
-                target_ts + 300,
-            )
-            .unwrap()
-            .is_empty(),
-            "0행은 상위 freshness가 stale로 분류하도록 빈 선택 결과여야 한다"
-        );
-        for count in 1..5 {
-            let error = validate_auxiliary_feed_minutes(
-                &engine,
-                "005930",
-                "J",
-                trading_date,
-                &source[..count],
-                "5m",
-                target_ts + 300,
-            )
-            .expect_err("완성 버킷의 1~4행은 결손이어야 한다");
-            assert!(
-                error.contains("reason=minute_gap"),
-                "count={count}: {error}"
-            );
-            assert!(error.contains("symbol=005930 session=J"), "{error}");
-        }
-        assert_eq!(
-            validate_auxiliary_feed_minutes(
-                &engine,
-                "005930",
-                "J",
-                trading_date,
-                &source,
-                "5m",
-                target_ts + 300,
-            )
-            .unwrap(),
-            source
-        );
+        let source = [candle::Candle::new(target_ts,10.,12.,9.,11.,2.),
+            candle::Candle::new(target_ts+120,11.,15.,10.,14.,3.),
+            candle::Candle::new(target_ts+360,999.,999.,999.,999.,99.)];
+        let selected = validate_auxiliary_feed_minutes(&engine,"005930","J",trading_date,&source,"5m",target_ts+300).unwrap();
+        assert_eq!(selected,source[..2]); // a later row never joins the evaluation
+        assert_eq!(aggregate_intraday_candles(&selected,5),vec![candle::Candle::new(target_ts,10.,15.,9.,14.,5.)]);
+        assert!(validate_auxiliary_feed_minutes(&engine,"005930","J",trading_date,&[],"5m",target_ts+300).unwrap().is_empty());
     }
 
     #[test]
@@ -6368,31 +6225,28 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn round3_cold_incomplete_control() {
+    async fn round3_cold_sparse_control() {
         let (result, requests) = run_round3_cached_minute_fixture("cold").await;
-        println!("cold 10:05 requests={requests} result={result:?}");
-        assert!(result.as_ref().unwrap_err().contains("minute_gap"));
-        assert_eq!(requests, 1);
+        let context = result.unwrap();
+        assert_eq!(requests,1);
+        let last = context.series[&RuntimeSeriesRef::new("self","5m")].last().unwrap();
+        assert_eq!((last.ts,last.close,last.volume),(epoch("2026-09-03T10:00:00+09:00"),123.,2.));
     }
     #[tokio::test]
-    async fn round3_shared_cache_cannot_promote_forming_prefix() {
+    async fn round3_shared_cache_reloads_received_sparse_rows() {
         let (result, requests) = run_round3_cached_minute_fixture("shared").await;
-        println!("warm shared 10:05 requests={requests} result={result:?}");
-        assert!(
-            result.is_err(),
-            "10:02-10:04 missing source must stay blocked after a cached forming prefix"
-        );
-        assert_eq!(requests, 2, "시간 전진 뒤 원천을 다시 검증해야 한다");
+        let context = result.unwrap();
+        assert_eq!(requests,2);
+        let last = context.series[&RuntimeSeriesRef::new("self","5m")].last().unwrap();
+        assert_eq!((last.ts,last.close,last.volume),(epoch("2026-09-03T10:00:00+09:00"),123.,2.));
     }
     #[tokio::test]
-    async fn round3_cycle_cache_cannot_promote_forming_prefix() {
+    async fn round3_cycle_cache_reloads_received_sparse_rows() {
         let (result, requests) = run_round3_cached_minute_fixture("cycle").await;
-        println!("warm cycle 10:05 requests={requests} result={result:?}");
-        assert!(
-            result.is_err(),
-            "cycle cache must not promote a two-row prefix into a completed five-minute candle"
-        );
-        assert_eq!(requests, 2, "회차 캐시도 원천 재검증을 면제하지 않는다");
+        let context = result.unwrap();
+        assert_eq!(requests,2);
+        let last = context.series[&RuntimeSeriesRef::new("self","5m")].last().unwrap();
+        assert_eq!((last.ts,last.close,last.volume),(epoch("2026-09-03T10:00:00+09:00"),123.,2.));
     }
     #[tokio::test]
     async fn round3_recovered_feed_replaces_forming_prefix() {

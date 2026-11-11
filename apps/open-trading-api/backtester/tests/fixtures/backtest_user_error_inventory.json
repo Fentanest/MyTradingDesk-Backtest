@@ -336,33 +336,6 @@
    ]
   },
   {
-   "id": "R028",
-   "form": "code",
-   "path": "job",
-   "reason": "HISTORICAL_FORMING_UNSUPPORTED: 보조 계열 x x 이(가) forming(형성 중 봉)을 참조합니다 — 백테스트로 검증할 수 없습니다. last_closed 로 바꾸거나 실행 경로에서만 사용하세요.",
-   "error_code": "HISTORICAL_FORMING_UNSUPPORTED",
-   "message": "백테스트 실행 중 실패했습니다. 진행 중인 캔들은 백테스트에 사용할 수 없습니다. 완성된 캔들로 설정해 주세요.",
-   "sites": [
-    "lean:backtester/kis_backtest/codegen/generator.py:457:LeanCodeGenerator._condition_series_key",
-    "lean:backtester/kis_backtest/codegen/generator.py:515:LeanCodeGenerator._collect_offset_history.walk",
-    "rust:core-engine-rust/src/backtest_api.rs:1037:execute_backtest",
-    "rust:core-engine-rust/src/backtester/historical.rs:39:value_reason"
-   ]
-  },
-  {
-   "id": "R029",
-   "form": "code",
-   "path": "preflight",
-   "reason": "HISTORICAL_FORMING_UNSUPPORTED: 보조 계열 x x 이(가) forming(형성 중 봉)을 참조합니다 — 백테스트로 검증할 수 없습니다. last_closed 로 바꾸거나 실행 경로에서만 사용하세요.",
-   "error_code": "HISTORICAL_FORMING_UNSUPPORTED",
-   "message": "진행 중인 캔들은 백테스트에 사용할 수 없습니다. 완성된 캔들로 설정해 주세요.",
-   "sites": [
-    "lean:backtester/kis_backtest/codegen/generator.py:457:LeanCodeGenerator._condition_series_key",
-    "lean:backtester/kis_backtest/codegen/generator.py:515:LeanCodeGenerator._collect_offset_history.walk",
-    "rust:core-engine-rust/src/backtester/historical.rs:39:value_reason"
-   ]
-  },
-  {
    "id": "R030",
    "form": "code",
    "path": "job",
@@ -1129,58 +1102,6 @@
    "message": "해외 지수 년봉의 근거 월봉이 중복됩니다. 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
    "sites": [
     "rust:core-engine-rust/src/index_year.rs:40:closed_years"
-   ]
-  },
-  {
-   "id": "R085",
-   "form": "code",
-   "path": "job",
-   "reason": "YEAR_MONTHS_INCOMPLETE: empty monthly input",
-   "error_code": "YEAR_MONTHS_INCOMPLETE",
-   "message": "백테스트 실행 중 실패했습니다. 해외 지수 년봉을 만들 월봉이 부족합니다. 기간을 확인하고, 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
-   "sites": [
-    "lean:backtester/lean_backend/index_year.py:33:closed_years",
-    "lean:backtester/lean_backend/index_year.py:36:closed_years",
-    "lean:backtester/lean_backend/index_year.py:42:closed_years",
-    "rust:core-engine-rust/src/index_year.rs:48:closed_years",
-    "rust:core-engine-rust/src/index_year.rs:51:closed_years",
-    "rust:core-engine-rust/src/index_year.rs:64:closed_years"
-   ]
-  },
-  {
-   "id": "R086",
-   "form": "code",
-   "path": "preflight",
-   "reason": "YEAR_MONTHS_INCOMPLETE: empty monthly input",
-   "error_code": "YEAR_MONTHS_INCOMPLETE",
-   "message": "해외 지수 년봉을 만들 월봉이 부족합니다. 기간을 확인하고, 계속 실패하면 운영자 런북에 따라 지수 캔들 수집 상태를 점검해 주세요.",
-   "sites": [
-    "rust:core-engine-rust/src/index_year.rs:48:closed_years",
-    "rust:core-engine-rust/src/index_year.rs:51:closed_years",
-    "rust:core-engine-rust/src/index_year.rs:64:closed_years"
-   ]
-  },
-  {
-   "id": "R087",
-   "form": "code",
-   "path": "job",
-   "reason": "YEAR_NOT_CLOSED: x",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "백테스트 실행 중 실패했습니다. 아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
-   "sites": [
-    "lean:backtester/lean_backend/index_year.py:40:closed_years",
-    "rust:core-engine-rust/src/index_year.rs:61:closed_years"
-   ]
-  },
-  {
-   "id": "R088",
-   "form": "code",
-   "path": "preflight",
-   "reason": "YEAR_NOT_CLOSED: x",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
-   "sites": [
-    "rust:core-engine-rust/src/index_year.rs:61:closed_years"
    ]
   },
   {
@@ -2831,40 +2752,12 @@
    ]
   },
   {
-   "id": "R234",
-   "form": "passthrough:identity",
-   "path": "job",
-   "reason": "YEAR_NOT_CLOSED: 2026",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "백테스트 실행 중 실패했습니다. 아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
-   "sites": [
-    "lean:backtester/lean_backend/historical_store.py:192:HistoricalCandleStore.fetch_index",
-    "lean:backtester/lean_backend/historical_store.py:234:HistoricalCandleStore._fetch",
-    "lean:backtester/lean_backend/historical_store.py:360:HistoricalCandleStore._raise_range",
-    "lean:backtester/lean_backend/historical_store.py:89:is_trashed",
-    "lean:backtester/lean_backend/service.py:157:resolve_lean_costs",
-    "lean:backtester/lean_backend/service.py:848:LeanBacktestService._perform_backtest"
-   ]
-  },
-  {
    "id": "R235",
    "form": "passthrough:identity",
    "path": "preflight",
    "reason": "No such file or directory (os error 2)",
    "error_code": null,
    "message": "실행 조건을 적용할 수 없습니다. 전략, 비용과 검증 설정을 확인해 주세요.",
-   "sites": [
-    "lean:backtester/lean_backend/service.py:157:resolve_lean_costs",
-    "lean:backtester/lean_backend/service.py:736:LeanBacktestService.submit"
-   ]
-  },
-  {
-   "id": "R236",
-   "form": "passthrough:identity",
-   "path": "preflight",
-   "reason": "YEAR_NOT_CLOSED: 2026",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
    "sites": [
     "lean:backtester/lean_backend/service.py:157:resolve_lean_costs",
     "lean:backtester/lean_backend/service.py:736:LeanBacktestService.submit"
@@ -2982,18 +2875,6 @@
    ]
   },
   {
-   "id": "R246",
-   "form": "passthrough:wrap:KRX_TICK_METADATA_UNAVAILABLE",
-   "path": "preflight",
-   "reason": "YEAR_NOT_CLOSED: 2026",
-   "wrap": "KRX_TICK_METADATA_UNAVAILABLE",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
-   "sites": [
-    "lean:backtester/lean_backend/service.py:741:LeanBacktestService.submit"
-   ]
-  },
-  {
    "id": "R247",
    "form": "passthrough:wrap:KRX_TICK_METADATA_UNAVAILABLE",
    "path": "preflight",
@@ -3027,18 +2908,6 @@
    "message": "국내 종목 정보를 확인할 수 없습니다. 수집 대상에서 종목을 확인하고, 계속 실패하면 운영자 런북에 따라 종목 마스터 읽기 상태를 점검해 주세요.",
    "sites": [
     "lean:backtester/lean_backend/service.py:741:LeanBacktestService.submit"
-   ]
-  },
-  {
-   "id": "R250",
-   "form": "passthrough:wrap:SERIES_INPUT_UNAVAILABLE: auxiliary",
-   "path": "job",
-   "reason": "YEAR_NOT_CLOSED: 2026",
-   "wrap": "SERIES_INPUT_UNAVAILABLE: auxiliary",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "백테스트 실행 중 실패했습니다. 아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
-   "sites": [
-    "lean:backtester/lean_backend/service.py:1309:LeanBacktestService._prepare_krx_data"
    ]
   },
   {
@@ -3144,50 +3013,6 @@
    ]
   },
   {
-   "id": "R257",
-   "form": "passthrough:identity",
-   "path": "job",
-   "reason": "YEAR_NOT_CLOSED: 2026",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "백테스트 실행 중 실패했습니다. 아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
-   "sites": [
-    "rust:core-engine-rust/src/backtest_api.rs:1071:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1072:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1076:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1138:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1139:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1203:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1208:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1227:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:969:load_backtest_index_series",
-    "rust:core-engine-rust/src/backtest_api.rs:996:execute_backtest",
-    "rust:core-engine-rust/src/backtester/data_loader.rs:1001:calendar_bar_settlements",
-    "rust:core-engine-rust/src/backtester/data_loader.rs:1017:calendar_bar_settlements",
-    "rust:core-engine-rust/src/backtester/data_loader.rs:134:domestic_visibility",
-    "rust:core-engine-rust/src/backtester/data_loader.rs:203:domestic_period_visibility",
-    "rust:core-engine-rust/src/backtester/data_loader.rs:209:domestic_period_visibility",
-    "rust:core-engine-rust/src/backtester/data_loader.rs:62:capture",
-    "rust:core-engine-rust/src/backtester/data_loader.rs:63:capture",
-    "rust:core-engine-rust/src/backtester/data_loader.rs:983:calendar_bar_settlements",
-    "rust:core-engine-rust/src/backtester/series_loader.rs:294:build_graph_series",
-    "rust:core-engine-rust/src/backtester/series_loader.rs:319:build_graph_series",
-    "rust:core-engine-rust/src/benchmark_store.rs:115:read",
-    "rust:core-engine-rust/src/candle_ingestion.rs:3330:submit",
-    "rust:core-engine-rust/src/graph_runtime/risk_policy.rs:75:apply",
-    "rust:core-engine-rust/src/graph_runtime/risk_policy.rs:93:apply",
-    "rust:core-engine-rust/src/graph_runtime/risk_policy.rs:94:apply",
-    "rust:core-engine-rust/src/historical_reader.rs:280:capture",
-    "rust:core-engine-rust/src/param_resolution.rs:127:walk",
-    "rust:core-engine-rust/src/series_fetch.rs:102:read_historical_required",
-    "rust:core-engine-rust/src/series_fetch.rs:128:read_historical_required_view",
-    "rust:core-engine-rust/src/series_fetch.rs:3782:load_or_fetch_runtime_benchmark_tagged",
-    "rust:core-engine-rust/src/series_fetch.rs:3801:yyyymmdd_start_ts",
-    "rust:core-engine-rust/src/series_fetch/freshness.rs:23:load",
-    "rust:core-engine-rust/src/series_fetch/freshness.rs:62:trading_date",
-    "rust:core-engine-rust/src/session_evaluation.rs:577:local_minutes"
-   ]
-  },
-  {
    "id": "R258",
    "form": "passthrough:identity",
    "path": "preflight",
@@ -3213,49 +3038,6 @@
     "rust:core-engine-rust/src/series_fetch/freshness.rs:62:trading_date",
     "rust:core-engine-rust/src/session_evaluation.rs:577:local_minutes",
     "rust:core-engine-rust/src/strategy.rs:203:conditions_from_stage_dsl"
-   ]
-  },
-  {
-   "id": "R259",
-   "form": "passthrough:identity",
-   "path": "preflight",
-   "reason": "YEAR_NOT_CLOSED: 2026",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
-   "sites": [
-    "rust:core-engine-rust/src/backtest_api.rs:1408:prepare_risk_strategy",
-    "rust:core-engine-rust/src/backtest_api.rs:321:backtest_run",
-    "rust:core-engine-rust/src/backtest_api.rs:619:resolve_request_costs",
-    "rust:core-engine-rust/src/backtester/historical.rs:97:validate_document",
-    "rust:core-engine-rust/src/benchmark_store.rs:115:read",
-    "rust:core-engine-rust/src/graph_runtime/model.rs:2093:build_plan_from_strategy",
-    "rust:core-engine-rust/src/graph_runtime/risk_policy.rs:75:apply",
-    "rust:core-engine-rust/src/graph_runtime/risk_policy.rs:93:apply",
-    "rust:core-engine-rust/src/graph_runtime/risk_policy.rs:94:apply",
-    "rust:core-engine-rust/src/historical_reader.rs:280:capture",
-    "rust:core-engine-rust/src/param_resolution.rs:127:walk",
-    "rust:core-engine-rust/src/param_resolution.rs:153:resolve",
-    "rust:core-engine-rust/src/param_resolution.rs:165:resolve",
-    "rust:core-engine-rust/src/param_resolution.rs:54:effective_params",
-    "rust:core-engine-rust/src/series_fetch/freshness.rs:23:load",
-    "rust:core-engine-rust/src/series_fetch/freshness.rs:62:trading_date",
-    "rust:core-engine-rust/src/session_evaluation.rs:577:local_minutes",
-    "rust:core-engine-rust/src/strategy.rs:203:conditions_from_stage_dsl"
-   ]
-  },
-  {
-   "id": "R260",
-   "form": "passthrough:wrap:SERIES_INPUT_UNAVAILABLE",
-   "path": "job",
-   "reason": "YEAR_NOT_CLOSED: 2026",
-   "wrap": "SERIES_INPUT_UNAVAILABLE",
-   "error_code": "YEAR_NOT_CLOSED",
-   "message": "백테스트 실행 중 실패했습니다. 아직 끝나지 않은 연도는 해외 지수 년봉으로 사용할 수 없습니다. 종료일을 지난 연도까지로 줄여 주세요.",
-   "sites": [
-    "rust:core-engine-rust/src/backtest_api.rs:1099:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1122:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1134:execute_backtest",
-    "rust:core-engine-rust/src/backtest_api.rs:1161:execute_backtest"
    ]
   },
   {

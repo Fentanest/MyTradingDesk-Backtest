@@ -22,7 +22,7 @@ from kis_backtest.codegen.generator import (
 from kis_backtest.file.loader import StrategyFileLoader
 from lean_backend.auxiliary import availability, prepare, visible_rows
 from lean_backend.historical_store import HistoricalCandleStore
-from lean_backend.index_year import closed_years, visible_at
+from lean_backend.index_year import years_from_months
 
 ROOT = Path(__file__).resolve().parents[4]
 F13 = json.loads((ROOT / 'contracts/strategy/fixtures/F13-series.json').read_text())
@@ -87,7 +87,7 @@ def test_u9_f13_generated_source_values_offsets_and_boundaries():
 
 
 def test_u9_f14_year_and_benchmark_generated_formula():
-    years = closed_years(F14['months'], F14['as_of'])
+    years = years_from_months(F14['months'])
     assert years == F14['expected']
     document = copy.deepcopy(F13['strategy'])
     document['strategy']['indicators'] = [{'id': 'beta', 'alias': 'aux_volume', 'params': {'period': 2}}]
@@ -104,7 +104,7 @@ def test_u9_f14_year_and_benchmark_generated_formula():
     exec(textwrap.dedent(gen._generate_indicator_init()[0]), init)
     values = []
     for row, asset in zip(years, (110., 130., 150.)):
-        stamp = visible_at(row['ts'], '1y')
+        stamp = availability(SimpleNamespace(time=datetime.fromtimestamp(row['ts'], UTC)), 'spx', '1y', '1m')
         stub.benchmark_latest['spx'] = (stamp, row['ohlcv'][3])
         scope['_update_benchmark_indicator'](stub, 's', 'aux_volume', stamp, asset, False)
         value = stub.indicators['s']['aux_volume']
@@ -123,14 +123,44 @@ def test_u9_f14_year_and_benchmark_generated_formula():
     ast.parse(scoped_code)
 
 
-@pytest.mark.parametrize('case', F14['negative_cases'], ids=lambda c: c['id'])
-def test_u9_year_rejections(case):
-    rows, as_of = copy.deepcopy(F14['months'][:12]), F14['as_of']
-    if case['id'] == 'eleven_months': rows.pop()
-    elif case['id'] == 'duplicate_month': rows.append(rows[0])
-    elif case['id'] == 'forming_year': as_of = rows[-1]['ts']
-    else: rows[0]['source'] = 'legacy_unattributed'
-    with pytest.raises(ValueError, match=case['error']): closed_years(rows, as_of)
+def test_year_from_months_checks_only_calculation_meaning():
+    rows = copy.deepcopy(F14['months'][:12])
+    for case in F14['received_cases']:
+        received = copy.deepcopy(F14['months'][:case['month_count']])
+        for row in received:
+            if 'year' in case:
+                row['ts'] = int(datetime.fromtimestamp(row['ts'], UTC).replace(year=case['year']).timestamp())
+            if 'source' in case:
+                row['source'] = case['source']
+        assert years_from_months(received) == [case['expected']], case['id']
+    # Received months are used as they are: a missing month, an open year or an
+    # unattributed source no longer rejects the year.
+    assert years_from_months(rows[:11])[0]['ohlcv'][3] == rows[10]['ohlcv'][3]
+    unattributed = copy.deepcopy(rows)
+    unattributed[0]['source'] = 'legacy_unattributed'
+    assert len(years_from_months(unattributed)) == 1
+    with pytest.raises(ValueError, match='YEAR_MONTHS_DUPLICATE'):
+        years_from_months(rows + [rows[0]])
+    bad = copy.deepcopy(rows)
+    bad[0]['ohlcv'][2] = -1
+    with pytest.raises(ValueError, match='YEAR_PRICE_INVALID'):
+        years_from_months(bad)
+
+
+def test_c1_period_clock_matches_rust(tmp_path):
+    from lean_backend.auxiliary import availability
+    ts = lambda y, m, d: int(datetime(y, m, d, tzinfo=UTC).timestamp())
+    bar = lambda y, m, d: SimpleNamespace(time=datetime(y, m, d))
+    # US month 2026-11 (EST): nothing closed before ET 16:00 on 11-30, then the value.
+    et_close = ts(2026, 11, 30) + 21 * 3600
+    assert availability(bar(2026, 11, 1), 'spx', '1mo', '15m') == et_close
+    # Domestic 11-30 daily on an intraday base: UTC 16:00 of the date; same for a week/month end.
+    assert availability(bar(2026, 11, 30), 'self', '1d', '15m', 'krx') == ts(2026, 11, 30) + 16 * 3600
+    assert availability(bar(2026, 9, 7), 'kospi', '1w', '1m') == ts(2026, 9, 13) + 16 * 3600  # Rust u28c settlement
+    assert availability(bar(2026, 11, 1), 'kospi', '1mo', '1m') == ts(2026, 11, 30) + 16 * 3600
+    # On a daily base the period is visible at its last date's own bar (no next-day delay).
+    assert availability(bar(2026, 11, 1), 'spx', '1mo', '1d') == ts(2026, 11, 30)
+    assert availability(bar(2026, 1, 1), 'spx', '1y', '1d') == ts(2026, 12, 31)
 
 
 def test_u9_target_and_forming_preflight():
@@ -140,35 +170,16 @@ def test_u9_target_and_forming_preflight():
         LeanCodeGenerator(schema(document), CodeGenConfig(interval='15m'))
     document = copy.deepcopy(F13['strategy'])
     document['strategy']['entry']['conditions'][0]['candle_reference'] = 'forming'
-    with pytest.raises(ValueError, match='HISTORICAL_FORMING_UNSUPPORTED'):
-        LeanCodeGenerator(schema(document), CodeGenConfig(interval='15m'))
+    gen = LeanCodeGenerator(schema(document), CodeGenConfig(interval='15m'))
+    ast.parse(gen.generate(['005930'], '2025-01-01', '2025-02-01'))
 
 
 @pytest.mark.asyncio
 async def test_u9_canonical_year_reader_consumption_only(tmp_path):
     path = tmp_path / 'candle-store/index/us/M/SPI@SPX.csv'
     path.parent.mkdir(parents=True)
-    root = tmp_path
-    (root / 'shared/market-calendar').mkdir(parents=True)
-    (root / 'shared/market-calendar/market-ledger.json').write_text('authority')
-    content = [','.join(map(str, [r['ts'], *r['ohlcv'], r['source'], r['price_basis']])) for r in F14['months']]
-    raw = b'{}'
-    raw_hash = hashlib.sha256(raw).hexdigest()
-    raw_ref = f'candle-ingestion/provider-raw/{raw_hash}.json'
-    (root / raw_ref).parent.mkdir(parents=True)
-    (root / raw_ref).write_bytes(raw)
-    proof = {'coordinate': path.relative_to(root).as_posix(), 'source': 'ls', 'price_basis': 'adjusted',
-             'row_content_hashes': [hashlib.sha256(c.encode()).hexdigest() for c in content],
-             'provider_proofs': [{'provider': 'ls', 'endpoint_tr': 't3518', 'http_status': 200,
-                                  'response_at': '2025-01-02T00:00:00Z', 'end_proof': {'kind': 'short_page', 'rows':36, 'requested':100},
-                                  'raw_response_ref': raw_ref, 'response_hash': raw_hash}]}
-    payload = json.dumps(proof, sort_keys=True, separators=(',', ':')).encode()
-    proof_id = hashlib.sha256(payload).hexdigest()
-    proof_path = root / 'candle-ingestion/row-proofs' / f'{proof_id}.json'
-    proof_path.parent.mkdir(parents=True)
-    proof_path.write_bytes(payload)
-    lines = [c + ',' + proof_id + ',' + hashlib.sha256((hashlib.sha256(c.encode()).hexdigest() + proof_id).encode()).hexdigest() for c in content]
-    path.write_text('\n'.join(lines))
+    # Received monthly rows only: no ledger, row proof or provider raw page exists.
+    path.write_text('\n'.join(','.join(map(str, [r['ts'], *r['ohlcv'], r['source'], r['price_basis']])) for r in F14['months']))
     before = path.read_bytes()
     store = HistoricalCandleStore(tmp_path, 'http://unused')
     bars = await store.fetch_index(market='us', symbol='spx', timeframe='1y',
@@ -179,18 +190,6 @@ async def test_u9_canonical_year_reader_consumption_only(tmp_path):
                   [('spx', '1y')], '1d', datetime(2022,1,1).date(), datetime(2024,12,31).date())
     projected = (tmp_path / 'workspace/auxiliary' / LeanCodeGenerator._series_key('spx', '1y') / '005930.csv').read_text().splitlines()
     assert [line.split(',')[0] for line in projected] == [
-        datetime.fromtimestamp(visible_at(row['ts'], '1y'), UTC).strftime('%Y%m%d %H:%M:%S') for row in F14['expected']]
+        datetime.fromtimestamp(row['ts'], UTC).strftime('%Y') + '1231 00:00:00' for row in F14['expected']]
     assert path.read_bytes() == before
     assert not (tmp_path / 'candle-store/index/us/Y').exists()
-
-    # Existing u28c Rust settlement regression: 2026-09-07 week, Friday 20:10 KST (after the KRX after-market).
-    label, settled = 1788739200, 1789125000
-    def clock_response(request):
-        assert request.url.path == '/internal/candles/auxiliary-visibility'
-        assert json.loads(request.content)['labels'] == [label]
-        return httpx.Response(200, json={'timestamps': {str(label): settled}})
-    clock_store = HistoricalCandleStore(tmp_path, 'http://calendar', transport=httpx.MockTransport(clock_response))
-    row = SimpleNamespace(time=datetime.fromtimestamp(label, UTC).replace(tzinfo=None))
-    projected = await visible_rows(clock_store, [row], 'kospi', '1w', '1m',
-                                   datetime(2026,9,7).date(), datetime(2026,9,11).date())
-    assert projected == [(row, settled)]

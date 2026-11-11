@@ -105,7 +105,7 @@ async fn krus4_target_actual_rust_jobs_use_auxiliary_equity_in_both_markets() {
 }
 
 #[tokio::test]
-async fn krus4_target_rejects_missing_auxiliary_store_and_evidence() {
+async fn krus4_target_missing_auxiliary_store_is_reported_and_received_rows_need_no_proof_or_calendar() {
     let f = Fixture::new();
     let req = request("us", "AAPL", "1d");
     f.bars("us", "D", "AAPL", &[bar(day("2026-07-01"), 50.)]);
@@ -113,28 +113,45 @@ async fn krus4_target_rejects_missing_auxiliary_store_and_evidence() {
     f.bars("krx", "D", "QQQ", &[bar(day("2026-07-01"), 200.)]);
     let plan = prepared("QQQ", "us", "1d");
     let state = f.state();
+    // A genuinely absent auxiliary store is reported as such.
     let missing = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap_err();
     assert!(missing.starts_with("historical_data_unavailable:")
         && missing.contains("backfill request rejected"), "{missing}");
+    // A received row is used as it is: no row proof and no calendar ledger needed.
+    let buys = |result: &backtester::BacktestResult| result.trades.iter().filter(|t| t.direction == "Buy").count();
     let mut row = crate::candle_csv::Row::legacy(bar(day("2026-07-01"), 200.));
     row.source = "ls".into(); row.price_basis = "provider_official".into();
     row.proof_id = "a".repeat(64); row.seal();
     f.write("candle-store/us/D/QQQ.csv", &row.encode());
-    let unproved = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap_err();
-    assert!(unproved.contains("row proof unavailable"), "{unproved}");
-    let proof = crate::candle_provenance::Proof { schema_version:2,
-        coordinate:"candle-store/us/D/QQQ.csv".into(), source:row.source.clone(),
-        price_basis:row.price_basis.clone(), provider_proofs:vec![],
-        row_content_hashes:vec![row.content_hash()], krx_finality:None };
-    let bytes = serde_json::to_string(&proof).unwrap();
-    row.proof_id = crate::candle_csv::sha(bytes.as_bytes()); row.seal();
-    f.write(&format!("candle-ingestion/row-proofs/{}.json", row.proof_id), &bytes);
-    f.write("candle-store/us/D/QQQ.csv", &row.encode());
-    assert!(execute_backtest(&state, &req, None, None, Some(plan.clone())).await.is_ok());
+    let unproved = execute_backtest(&state, &req, None, None, Some(plan.clone())).await.unwrap();
+    assert_eq!(buys(&unproved), 1, "auxiliary close=200 buys; primary close=50 cannot: {:?}", unproved.trades);
     std::fs::remove_file(f.root.join("shared/market-calendar/market-ledger.json")).unwrap();
-    let authority = execute_backtest(&state, &req, None, None, Some(plan)).await.unwrap_err();
-    assert!(authority.contains("historical_authority_unavailable"), "{authority}");
-    println!("missing operand={missing}; missing row proof={unproved}; missing authority={authority}");
+    let no_calendar = execute_backtest(&state, &req, None, None, Some(plan)).await.unwrap();
+    assert_eq!(buys(&no_calendar), 1, "{:?}", no_calendar.trades);
+}
+
+#[tokio::test]
+async fn degate_unreadable_comparison_benchmark_only_drops_the_curve_with_a_notice() {
+    let f = Fixture::new();
+    let req = request("us", "AAPL", "1d");
+    f.bars("us", "D", "AAPL", &[bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)]);
+    f.bars("us", "D", "QQQ", &[bar(day("2026-07-01"), 200.), bar(day("2026-07-02"), 200.)]);
+    // The S&P 500 comparison index has a malformed (non-midnight) daily row: the curve cannot be built.
+    f.bars("us", "D", "AAPL", &[bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)]);
+    let mut row = crate::candle_csv::Row::legacy(bar(day("2026-07-01") + 3600, 100.));
+    row.source = "ls".into(); row.price_basis = "provider_official".into(); row.seal();
+    f.write("candle-store/index/us/D/SPI@SPX.csv", &row.encode());
+    let state = f.state();
+    let result = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).await.unwrap();
+    assert_eq!(result.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
+    assert!(result.benchmark_curve.is_none());
+    assert!(result.data_warnings.iter().any(|w| w.contains("비교 곡선 없이 실행")), "{:?}", result.data_warnings);
+    // No benchmark file at all: also runs, without a curve.
+    std::fs::remove_file(f.root.join("candle-store/index/us/D/SPI@SPX.csv")).unwrap();
+    let none = execute_backtest(&state, &req, None, None, Some(prepared("QQQ", "us", "1d"))).await.unwrap();
+    assert_eq!(none.trades.iter().filter(|t| t.direction == "Buy").count(), 1);
+    assert!(none.benchmark_curve.is_none());
+    assert_eq!(none.data_warnings.iter().filter(|w|w.contains("비교 곡선 없이 실행")).count(),1,"{:?}",none.data_warnings);
 }
 
 #[test]
@@ -167,5 +184,118 @@ fn krus4_target_market_grammar_and_closed_bar_clock_are_shared() {
         let cross_plan = prepared(cross, if market == "us" { "kr" } else { "us" }, "15m");
         assert!(backtester::build_graph_series(&f.state().historical_candles, f.root(), &req,
             &cross_plan, &HashMap::new()).err().unwrap().starts_with("SERIES_TARGET_UNSUPPORTED:"));
+    }
+}
+
+#[tokio::test]
+async fn c2_fix_missing_comparison_must_emit_notice() {
+    let f = Fixture::new();
+    let req = request("us", "AAPL", "1d");
+    f.bars(
+        "us",
+        "D",
+        "AAPL",
+        &[bar(day("2026-07-01"), 50.), bar(day("2026-07-02"), 50.)],
+    );
+    f.bars(
+        "us",
+        "D",
+        "QQQ",
+        &[bar(day("2026-07-01"), 200.), bar(day("2026-07-02"), 200.)],
+    );
+    let result = execute_backtest(
+        &f.state(),
+        &req,
+        None,
+        None,
+        Some(prepared("QQQ", "us", "1d")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result
+            .trades
+            .iter()
+            .filter(|t| t.direction == "Buy")
+            .count(),
+        1
+    );
+    assert!(result.benchmark_curve.is_none());
+    assert!(
+        result
+            .data_warnings
+            .iter()
+            .any(|w| w.contains("비교 곡선 없이 실행")),
+        "missing benchmark notice absent: {:?}",
+        result.data_warnings
+    );
+}
+
+#[tokio::test]
+async fn degate_e20_unverified_or_unreadable_membership_runs_selected_symbol_with_result_information() {
+    let mut execution = None;
+    for (case, status) in [("unverified", "unknown_or_inactive"), ("unreadable", "ledger_unavailable"), ("verified", "verified")] {
+        let f = Fixture::new();
+        f.bars("krx", "D", "005930", &[bar(day("2026-07-01"), 200.), bar(day("2026-07-02"), 201.)]);
+        if case == "unreadable" {
+            f.write("symbol-lifecycle.json", "{broken");
+        } else {
+            f.write("symbol-lifecycle.json", &json!({
+                "schema_version":1, "updated_at":"2026-07-02T00:00:00Z", "symbols": {
+                    "005930":{"code":"005930","generations":[{
+                        "generation":1,"name":"fixture","market":"KOSPI","etf_gubun":"0",
+                        "security_group":"01","is_spac":false,
+                        "first_observed_at":if case == "verified" {"2026-01-01T00:00:00Z"} else {"2026-07-02T00:00:00Z"},
+                        "last_observed_at":"2026-07-02T00:00:00Z"
+                    }]}
+                }
+            }).to_string());
+        }
+        let state = f.state();
+        let req: BacktestRunRequest = serde_json::from_value(json!({
+            "yaml_content":serde_yaml::to_string(&document("self")).unwrap(),"symbols":["005930"],
+            "start_date":"2026-07-01","end_date":"2026-07-02","initial_capital":100000,
+            "market":"kr","session":"J","venue":"krx","broker":"ls","interval":"1d",
+            "membership_mode":"strict"
+        })).unwrap();
+        let response = backtest_run(State(state.clone()), Json(req)).await.0;
+        assert_eq!(response["success"], true, "{case}: {response}");
+        let job = response["job_id"].as_str().unwrap();
+        let status_row = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let row = state.backtest_jobs.status(job).unwrap();
+                if matches!(row.state.as_str(), "completed" | "failed") { break row; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(status_row.state, "completed", "{case}: {status_row:?}");
+        let result = state.backtest_jobs.result(job).unwrap();
+        assert_eq!(result.assumptions.symbols, vec!["005930"]);
+        let buys: Vec<_> = result.trades.iter().filter(|t| t.direction == "Buy").collect();
+        assert_eq!(buys.len(), 1, "{case}: {:?}", result.trades);
+        assert_eq!(buys[0].symbol, "005930");
+        assert_eq!(result.membership_mode, "strict");
+        assert_eq!(result.membership_evidence.len(), 1);
+        let evidence = &result.membership_evidence[0];
+        assert_eq!(evidence.symbol, "005930");
+        assert_eq!(evidence.status, status);
+        assert_eq!(evidence.requested_start, "2026-07-01");
+        assert_eq!(evidence.requested_end, "2026-07-02");
+        let warnings: Vec<_> = result.data_warnings.iter().map(String::as_str).filter(|w| w.contains("실행 기간의 종목 구성")).collect();
+        if case == "verified" {
+            assert_eq!(serde_json::to_value(evidence).unwrap(), json!({
+                "symbol":"005930","status":"verified","reason":"one observed active generation covers the requested window",
+                "generation":1,"requested_start":"2026-07-01","requested_end":"2026-07-02"
+            }));
+            assert!(warnings.is_empty());
+        } else {
+            assert_eq!(warnings, vec!["005930: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다. 종목 구성 자료를 확인해 주세요."]);
+            assert!(evidence.generation.is_none());
+            assert_eq!(evidence.reason, if case == "unreadable" {"membership evidence could not be read"}
+                else {"request begins before observed membership or inside an inactive gap"});
+        }
+        let values = json!({"trades":&result.trades,"curve":&result.equity_curve,"final_capital":result.final_capital});
+        if let Some(expected) = &execution { assert_eq!(&values, expected, "membership must not change execution: {case}"); }
+        else { execution = Some(values); }
     }
 }

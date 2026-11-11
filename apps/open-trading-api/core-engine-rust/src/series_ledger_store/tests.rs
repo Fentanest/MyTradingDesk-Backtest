@@ -1927,111 +1927,78 @@ fn m2_contract_10_error_projection_preserves_retry_fields_and_empty_identity() {
 }
 
 #[test]
-fn m2_wal_projection_rejects_missing_and_malformed_calendar_before_publication() {
+fn m2_wal_projection_publishes_without_a_calendar() {
     let t = Temp::without_calendar();
     let coordinate = "candle-store/krx/D/777777.csv";
     let rows = vec![row(1_788_307_200)];
     let handle = owner(&t);
     let permit = handle.try_legacy_write().unwrap();
-    let ledger_path = t.path().join("candle-ingestion/series-date-ledger.json");
-
-    for malformed in [false, true] {
-        if malformed {
-            write(
-                t.path().join("shared/market-calendar/market-ledger.json"),
-                b"{bad json",
-            );
-        }
-        let error = crate::data_integrity_ledger::project_wal_coordinate(
-            t.path().to_str().unwrap(),
-            coordinate,
-            None,
-            &rows,
-            None,
-        )
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("market calendar required for WAL projection"));
-        assert!(crate::data_integrity_ledger::apply_wal_rows(
-            t.path().to_str().unwrap(),
-            coordinate,
-            &rows,
-            None,
-            &permit,
-        )
-        .is_err());
-        assert!(
-            !ledger_path.exists(),
-            "failed projection must not publish empty proof IDs"
-        );
-    }
+    crate::data_integrity_ledger::apply_wal_rows(
+        t.path().to_str().unwrap(), coordinate, &rows, None, &permit,
+    ).unwrap();
+    let bytes = fs::read(t.path().join("candle-ingestion/series-date-ledger.json")).unwrap();
+    let ledger: crate::data_integrity_ledger::SeriesDateLedger = serde_json::from_slice(&bytes).unwrap();
+    let day = &ledger.series[0].dates[0];
+    assert_eq!(day.trading_date, "20260902");
+    assert_eq!(day.calendar_proof_id, "");
+    assert_eq!(day.state, crate::data_integrity_ledger::SeriesDateState::Complete);
+    assert_eq!(day.observed_rows_hash, sha(rows[0].row_hash.as_bytes()));
 }
 
 #[test]
-fn m2_wal_projection_rejects_absent_date_proof_and_preserves_prior_ledger() {
+fn degate_physical_reader_preserves_old_proof_and_two_new_rows() {
+    let data = Temp::without_calendar();
+    let handle = owner(&data);
+    let root = data.path().to_str().unwrap();
     let coordinate = "candle-store/krx/D/005930.csv";
-    let rows = vec![row(1_788_307_200)];
-    for mode in ["empty-calendar", "missing-date", "empty-id"] {
-        let t = Temp::new();
-        omit_test_calendar_proof(t.path(), "20260902", mode);
-        let ledger_path = t.path().join("candle-ingestion/series-date-ledger.json");
-        let before = serde_json::to_vec(&logical()).unwrap();
-        write(&ledger_path, &before);
-        let previous = logical()
-            .series
-            .into_iter()
-            .find(|series| series.store_ref == coordinate)
-            .unwrap();
-        assert!(previous
-            .dates
-            .iter()
-            .any(|entry| entry.trading_date == "20260902" && !entry.calendar_proof_id.is_empty()));
-        let error = crate::data_integrity_ledger::project_wal_coordinate(
-            t.path().to_str().unwrap(),
-            coordinate,
-            Some(previous),
-            &rows,
-            None,
-        )
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("market calendar proof"),
-            "{mode}: {error:#}"
-        );
-        let handle = owner(&t);
-        let permit = handle.try_legacy_write().unwrap();
-        assert!(crate::data_integrity_ledger::apply_wal_rows(
-            t.path().to_str().unwrap(),
-            coordinate,
-            &rows,
-            None,
-            &permit,
-        )
-        .is_err());
-        assert_eq!(fs::read(&ledger_path).unwrap(), before, "{mode}");
-    }
+    let old = row(1_736_035_200); // 2025-01-05, outside the old calendar fixture.
+    let rows = [old.clone(), row(old.candle.ts + 86400), row(old.candle.ts + 172800)];
+    let mut series = crate::data_integrity_ledger::project_wal_coordinate(
+        root, coordinate, None, std::slice::from_ref(&old), None,
+    ).unwrap();
+    series.dates[0].calendar_proof_id = "retained-old-proof".into();
+    let mut ledger = logical();
+    ledger.series = vec![series];
+    materialize(&data, 1, &ledger);
+    // Real physical writer/codec extends the old nonempty proof with two empty ones.
+    let permit = handle.try_new_write().unwrap();
+    writer::apply_wal_rows(root, coordinate, &rows, None, "degate-mixed", &new_sha('e'), &permit).unwrap();
+    drop(permit);
+    let view = handle.try_read_view().unwrap();
+    let read = view.coordinate(coordinate).unwrap();
+    assert_eq!(read.envelope.logical.dates.iter().map(|d| (d.calendar_proof_id.as_str(), d.observed_rows, d.state)).collect::<Vec<_>>(), vec![
+        ("retained-old-proof", 1, crate::data_integrity_ledger::SeriesDateState::Complete),
+        ("", 1, crate::data_integrity_ledger::SeriesDateState::Complete),
+        ("", 1, crate::data_integrity_ledger::SeriesDateState::Complete),
+    ]);
+    // Existing six-column history and new ten-column rows share the same CSV.
+    let c = old.candle;
+    write(data.path().join(coordinate), format!("{},{},{},{},{},{}\n{}{}", c.ts, c.open, c.high, c.low, c.close, c.volume, rows[1].encode(), rows[2].encode()).as_bytes());
+    let (bytes, _ticket) = view.read_authority(&data.path().join(coordinate), 1).unwrap();
+    let parsed = std::str::from_utf8(&bytes).unwrap().lines().map(crate::candle_csv::Row::parse).collect::<anyhow::Result<Vec<_>>>().unwrap();
+    assert_eq!(parsed, rows);
+    assert_eq!(read.envelope.logical.dates[2].observed_rows_hash, sha(rows[2].row_hash.as_bytes()));
 }
 
 #[test]
-fn m2_wal_projection_rejects_preexisting_empty_proof_without_new_rows() {
+fn m2_wal_projection_preserves_preexisting_empty_proof_without_new_rows() {
     let t = Temp::new();
     let mut previous = logical().series[1].clone();
     previous.dates[0].calendar_proof_id.clear();
     let coordinate = previous.store_ref.clone();
-    let error = crate::data_integrity_ledger::project_wal_coordinate(
+    let projected = crate::data_integrity_ledger::project_wal_coordinate(
         t.path().to_str().unwrap(),
         &coordinate,
         Some(previous),
         &[],
         None,
     )
-    .unwrap_err();
-    assert!(error.to_string().contains("empty calendar proof ID"));
+    .unwrap();
+    assert_eq!(projected.dates[0].calendar_proof_id, "");
 }
 
 #[test]
-fn m2_overseas_derivative_projection_marks_undefined_calendar_axis() {
+fn m2_overseas_derivative_projection_needs_no_calendar_axis() {
     let t = Temp::new();
     let projected = crate::data_integrity_ledger::project_wal_coordinate(
         t.path().to_str().unwrap(),
@@ -2044,64 +2011,8 @@ fn m2_overseas_derivative_projection_marks_undefined_calendar_axis() {
     assert_eq!(projected.dates.len(), 1);
     assert_eq!(
         projected.dates[0].calendar_proof_id,
-        "unavailable:derivative_overseas_calendar_axis_not_defined"
+        ""
     );
-}
-
-#[test]
-fn m2_private_redo_and_verify_reject_absent_date_proof() {
-    let coordinate = "candle-store/krx/D/005930.csv";
-    for mode in ["empty-calendar", "missing-date", "empty-id"] {
-        let data = Temp::new();
-        let work = Temp::new();
-        let source = data.path().join(paths::LEGACY);
-        let source_bytes = fixture("logical-full-canonical.json").as_bytes();
-        write(&source, source_bytes);
-        let source_sha = sha(source_bytes);
-        let handle = owner(&data);
-        let rows = attributed_gate_rows(
-            data.path().to_str().unwrap(),
-            coordinate,
-            1_788_307_200,
-            mode,
-        );
-        let permit = handle.try_legacy_write().unwrap();
-        crate::candle_wal::test_committed_unapplied(
-            &permit,
-            data.path().to_str().unwrap(),
-            &data.path().join(coordinate),
-            &rows,
-        )
-        .unwrap();
-        drop(permit);
-        drop(handle);
-        omit_test_calendar_proof(data.path(), "20260902", mode);
-        let migration_id = format!("redo-no-proof-{mode}");
-        let import_args =
-            migration_tool_args("import", &data, &work, &source, &source_sha, &migration_id);
-        assert_eq!(tool::run(import_args), 3, "{mode} import must fail closed");
-        assert_eq!(fs::read(&source).unwrap(), source_bytes);
-        assert!(!data
-            .path()
-            .join(paths::NAMESPACE)
-            .join("ACTIVE.json")
-            .exists());
-
-        if mode == "empty-calendar" {
-            write_test_market_calendar(data.path());
-            let resume_args =
-                migration_tool_args("resume", &data, &work, &source, &source_sha, &migration_id);
-            assert_eq!(tool::run(resume_args), 0);
-            omit_test_calendar_proof(data.path(), "20260902", "missing-date");
-            let verify_args =
-                migration_tool_args("verify", &data, &work, &source, &source_sha, &migration_id);
-            assert_eq!(tool::run(verify_args), 3, "verify must reject absent proof");
-            assert!(!work
-                .path()
-                .join(format!("candidates/{migration_id}/verified.json"))
-                .exists());
-        }
-    }
 }
 
 #[test]
@@ -2154,76 +2065,6 @@ fn m2_contract_13_private_import_interruption_resumes_without_publication() {
         .join(paths::NAMESPACE)
         .join("ACTIVE.json")
         .exists());
-}
-
-#[test]
-fn m2_contract_13_private_redo_without_market_calendar_fails_closed() {
-    contract("13");
-    let data = Temp::without_calendar();
-    let work = Temp::new();
-    let source = data.path().join(paths::LEGACY);
-    write(&source, fixture("logical-full-canonical.json").as_bytes());
-    let source_sha = sha(&fs::read(&source).unwrap());
-    let handle = owner(&data);
-    for (coordinate, timestamp) in [
-        ("candle-store/krx/D/005930.csv", 1_788_307_200),
-        ("candle-store/index/krx/D/001.csv", 1_788_393_600),
-    ] {
-        let rows = attributed_gate_rows(
-            data.path().to_str().unwrap(),
-            coordinate,
-            timestamp,
-            "redo-no-calendar",
-        );
-        let permit = handle.try_legacy_write().unwrap();
-        crate::candle_wal::test_committed_unapplied(
-            &permit,
-            data.path().to_str().unwrap(),
-            &data.path().join(coordinate),
-            &rows,
-        )
-        .unwrap();
-    }
-    drop(handle);
-    let failed = migration::import_or_resume(&migration::ImportRequest {
-        data_root: data.path(),
-        work_dir: work.path(),
-        source: &source,
-        source_sha256: &source_sha,
-        migration_id: "redo-no-calendar-case",
-        expected_head: &"d".repeat(40),
-        caps: &Caps::default(),
-        deadline: std::time::Duration::from_secs(30),
-        resume: false,
-    })
-    .unwrap_err();
-    assert_eq!(failed.kind, ErrorKind::StorageUnavailable);
-    assert!(failed
-        .to_string()
-        .contains("market calendar required for WAL projection"));
-    assert!(!data
-        .path()
-        .join(paths::NAMESPACE)
-        .join("ACTIVE.json")
-        .exists());
-    let import_exit = tool::run(migration_tool_args(
-        "import",
-        &data,
-        &work,
-        &source,
-        &source_sha,
-        "redo-no-calendar-cli-import",
-    ));
-    assert_eq!(import_exit, 3, "import must surface missing calendar");
-    let resume_exit = tool::run(migration_tool_args(
-        "resume",
-        &data,
-        &work,
-        &source,
-        &source_sha,
-        "redo-no-calendar-case",
-    ));
-    assert_eq!(resume_exit, 3, "resume must surface missing calendar");
 }
 
 #[test]

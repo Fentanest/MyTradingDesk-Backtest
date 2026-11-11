@@ -95,6 +95,10 @@ class Allowance:
 # Exact handwritten runtime callers. These are the only executable paths that
 # may reach a historical price transport (or the approved today-only LS leg).
 TRANSPORT_ALLOWLIST = {
+    "apps/open-trading-api/core-engine-rust/src/candle_store/kis_reimport/ls_pages.rs": Allowance(
+        "BT-DEGATE W2 shared reimport adapter owner (Codx)",
+        "existing bounded LS reimport pages call ls_rest::single_send_scope/call_ingestion_page through ls-coordinator; no direct broker egress",
+    ),
     "apps/open-trading-api/core-engine-rust/src/provider_bad_rows/ingestion.rs": Allowance(
         "BADROW Unit 2 classification owner (Codx)",
         "classifies retained KIS/LS raw pages and persists metadata/proofs; no provider transport",
@@ -102,10 +106,6 @@ TRANSPORT_ALLOWLIST = {
     "apps/open-trading-api/core-engine-rust/src/candle_store/kis_reimport.rs": Allowance(
         "SPLIT-P5F1/F2 inspection and apply owner (Codx)",
         "bounded inspection transport writes staging only; maintenance apply uses fixed proofs and WAL without transport",
-    ),
-    "apps/open-trading-api/core-engine-rust/src/us_chart_lane.rs": Allowance(
-        "UC-2 validation budget owner (Codx)",
-        "process-wide g3203/g3204 token accounting; no direct broker transport",
     ),
     "apps/open-trading-api/core-engine-rust/src/us_chart_observation.rs": Allowance(
         "UC-2 observation contract owner (Codx)",
@@ -185,6 +185,10 @@ TRANSPORT_ALLOWLIST = {
 
 # Registries contain the same identifiers but cannot initiate a request alone.
 REGISTRY_ALLOWLIST = {
+    "apps/open-trading-api/core-engine-rust/src/backtest_api.rs": Allowance(
+        "BT-DEGATE W3 offline backtest fixture owner (Codx)",
+        "history TR literals occur only in cfg(test) synthetic retained provider proofs; production backtests read the canonical store",
+    ),
     "apps/open-trading-api/core-engine-rust/src/ingestion_observability.rs": Allowance(
         "OBS-S1 held-coordinate diagnostics owner (Codx)",
         "exact LS TR names classify persisted error messages into public issue codes; no historical candle or broker transport access",
@@ -254,14 +258,6 @@ REGISTRY_ALLOWLIST = {
     "apps/open-trading-api/core-engine-rust/src/candle_provenance.rs": Allowance(
         "N7-D immutable evidence owner (Codx)",
         "TR identifiers classify already received responses and price basis; no transport client or request is created",
-    ),
-    "apps/open-trading-api/core-engine-rust/src/index_year.rs": Allowance(
-        "SPLIT-P6-U9 saved monthly proof reader (Codx)",
-        "TR identifiers validate immutable monthly provider proofs for consumer-only yearly aggregation; no transport or canonical writer",
-    ),
-    "apps/open-trading-api/backtester/lean_backend/index_year.py": Allowance(
-        "SPLIT-P6-U9 saved monthly proof reader (Codx)",
-        "TR identifiers validate immutable monthly provider proofs for consumer-only yearly aggregation; no transport or canonical writer",
     ),
     "apps/open-trading-api/core-engine-rust/src/candle_wal.rs": Allowance(
         "N7-D coordinate WAL owner (Codx)",

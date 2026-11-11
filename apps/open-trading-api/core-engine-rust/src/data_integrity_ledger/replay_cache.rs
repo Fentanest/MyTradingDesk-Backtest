@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(missing.entries[0].state, CalendarState::Unverified);
         let historical_after =
             crate::historical_reader::HistoricalAuthorityProof::capture(name).unwrap();
-        assert_ne!(historical_before, historical_after);
+        assert_eq!(historical_before, historical_after, "calendar diagnostics do not invalidate candle values");
         super::super::tests::write(
             &raw_path,
             files[&entry.proof.raw_response_refs[0]].as_str().unwrap(),

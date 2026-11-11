@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { expect, test } from "../support/n13-offline";
 import type { Page } from "@playwright/test";
@@ -48,6 +49,13 @@ test("QA-B 백테스트: 저장된 자본·달러·미제공 지수·미국 검�
   // 전략을 고르면 화면이 저장 YAML 을 읽는다: 저장소 기본 템플릿을 그대로 돌려준다.
   const strategyYaml = readFileSync(path.join(__dirname, "../../../apps/open-trading-api/backtester/kis_backtest/file/templates/momentum.kis.yaml"), "utf8");
   await page.route("**/api/strategies/qa/yaml", route => route.fulfill(json({ success: true, data: { id: "qa", storage_id: "qa", name: "검사 전략", yaml: strategyYaml, source_sha256: "0".repeat(64), readonly: false, template: false } })));
+  // The form's 300ms advisory check may arrive during the final screenshot.
+  await page.route("**/api/backtest/check", route => {
+    const request = route.request(), body = request.postDataJSON();
+    const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+    return route.fulfill(json({ data: { source_hash: sha(body.yaml_content), context_hash: sha(request.postData()!),
+      document: { valid: true }, execution: { target: "rust", status: "supported" } } }));
+  });
   await page.route("**/api/symbols/search?**", route => {
     const q = new URL(route.request().url()).searchParams.get("q");
     return route.fulfill(q === "ERROR" ? json({ error: "unavailable" }, 503) : json({ items: q === "AAPL" ? [{ code: "AAPL", name: "Apple" }] : [] }));

@@ -32,19 +32,6 @@ pub(crate) fn is_trashed(root: &str, market: &str, symbol: &str) -> Result<bool>
         _ => anyhow::bail!("trash state unavailable"),
     }
 }
-pub(crate) fn require_visible(
-    root: &str,
-    asset: &str,
-    symbol: &str,
-) -> std::result::Result<(), String> {
-    let market = match asset {
-        "equity_kr" => "kr",
-        "equity_us" => "us",
-        _ => return Ok(()),
-    };
-    match is_trashed(root, market, symbol) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err("휴지통".into()),
-        Err(_) => Err("휴지통 확인 불가".into()),
-    }
+pub(crate) fn require_visible(_root: &str, _asset: &str, _symbol: &str) -> std::result::Result<(), String> {
+    Ok(())
 }

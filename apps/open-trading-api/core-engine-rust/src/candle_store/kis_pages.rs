@@ -1,5 +1,5 @@
 //! KH-1: core-owned request windows and inner pages. A short daily suffix must
-//! walk its remaining prefix unless calendar authority proves it closed;
+//! walk its remaining prefix using the provider response and cursor;
 //! no short page proves provider exhaustion. Raw responses are saved
 //! before merge; pending commits replay without buying the page again.
 use super::*;
@@ -138,7 +138,6 @@ impl Cursor {
         raw_count: usize,
         oldest: Option<i64>,
         retention: Option<(i64, &str)>,
-        prefix_closed: bool,
     ) -> &'static str {
         if let Some((floor, evidence)) = retention {
             if !evidence.is_empty() && self.inner_end < floor {
@@ -154,7 +153,7 @@ impl Cursor {
                 self.termination = Some(Termination::NoProgress);
                 return "no_progress: short daily page has no in-window rows";
             };
-            if oldest > self.window_start && !prefix_closed {
+            if oldest > self.window_start {
                 self.inner_end = oldest - self.unit;
                 return "inner_page: short daily suffix; prefix remains unverified";
             }
@@ -456,7 +455,6 @@ pub(super) async fn request_page(
         .query(&query)
         .timeout(std::time::Duration::from_secs(30));
     if let Some(a) = admission {
-        anyhow::ensure!(a.contains(Utc::now().timestamp()), "queued_outside_window");
         request = request
             .header("X-MTD-Execution-Window-Start", a.window.start_utc)
             .header("X-MTD-Execution-Window-End", a.window.end_utc);
@@ -561,26 +559,6 @@ pub(super) fn prepare_page_inner(
     anyhow::ensure!(!classified.as_ref().is_some_and(|p| p.unknown_date),
         "provider_row_date_unknown: original cursor range unverified");
     let oldest = classified.as_ref().and_then(|p| p.oldest()).or_else(|| rows.first().map(|r|r.ts));
-    // A short suffix alone cannot prove exhaustion (U10). Only the existing
-    // selected-venue calendar may retire its unreturned prefix without a probe.
-    // N1 listing_start_date is the first stored row, NOT a proven listing date.
-    let prefix_calendar = if task.period == "D" && count < cursor.page_size {
-        oldest.filter(|ts| *ts > cursor.window_start).and_then(|oldest| {
-            use crate::candle_expectations::{DateRange, ExpectationEngine, PeriodOutcome};
-            let engine = ExpectationEngine::load(Path::new(proof_root), 0).ok()?;
-            match engine.expected_periods(
-                update_session(&task.venue), &task.venue, "D",
-                DateRange {
-                    start: DateTime::from_timestamp(cursor.window_start, 0)?.date_naive(),
-                    end: DateTime::from_timestamp(oldest - cursor.unit, 0)?.date_naive(),
-                    as_of: Utc::now(),
-                },
-            ).ok()? {
-                PeriodOutcome::KnownClosed { calendar_proof } => Some(calendar_proof),
-                _ => None, // Open, missing or unverified dates retain U10's probe.
-            }
-        })
-    } else { None };
     let mut next = cursor.clone();
     // KH-0 measured roughly one year, not an exact per-symbol boundary. No
     // production retention proof is asserted from that approximate observation.
@@ -596,7 +574,6 @@ pub(super) fn prepare_page_inner(
         if previous_date { 0 } else { count },
         oldest,
         None,
-        prefix_calendar.is_some(),
     );
     let held = if task.period == "1m" && classified.is_none() {
         normalize_minute_storage(&mut rows, &task.venue)?
@@ -605,8 +582,6 @@ pub(super) fn prepare_page_inner(
     let reason = if !held.is_empty() {
         format!("{reason}; label_unverified: 라벨 미확인 보류 {}/{}/{} date={} raw_ts={held:?}; P8 원문 대조 필요",
             task.venue, task.code, task.period, cursor.date(cursor.window_start))
-    } else if let Some(calendar) = prefix_calendar {
-        format!("{reason}; prefix verified closed: {}", serde_json::to_string(&calendar)?)
     } else { reason.to_string() };
     proof.cursor_after = serde_json::to_string(&next)?;
     proof.provider_message = reason.clone();
@@ -679,22 +654,12 @@ pub(super) async fn collect(
             parse_target_date(target).context("invalid target")?,
             now,
         )?;
-        Some(
-            recovered
-                .as_ref()
-                .context("boundary_wait_calendar: no closed periods")?,
-        )
+        recovered.as_ref()
     } else {
         task.catch_up.as_ref()
     };
     let coordinate = crate::candle_wal::coordinate(&state.data_root, &csv_path(&state.data_root, &task.venue, &task.period, &task.code))?;
-    let receiving = super::period_reset::receiving(&state.data_root, &coordinate)?;
-    if plan.is_some_and(|p| p.missing.is_empty()) && !receiving {
-        return Ok(UpdateProviderSuccess::Complete {
-            rows: 0,
-            proof_ids: vec![],
-        });
-    }
+    super::period_reset::receiving(&state.data_root, &coordinate)?;
     let id = coordinate_id(progress, task);
     if progress.coordinates[&id].kis_pages.is_none() {
         let start = plan.map(|p| p.start.replace('-', "")).unwrap_or_else(|| {
@@ -798,26 +763,6 @@ async fn collect_pages(
 ) -> Result<UpdateProviderSuccess> {
     let id = coordinate_id(progress, task);
     let mut stored = 0;
-    // Backfill and resumed journals may request through today. Only the
-    // existing calendar/settlement decision may admit today's daily candle.
-    let daily_end = if task.period == "D" {
-        let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
-        let boundary = crate::candle_due::BoundaryPlan::load(
-            &state.data_root,
-            update_session(&task.venue),
-            &task.venue,
-            today,
-            now,
-        );
-        let end = if boundary.decisions.get("D").is_some_and(|d| d.is_due()) {
-            today
-        } else {
-            today.pred_opt().context("invalid daily boundary")?
-        };
-        Some(end.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp())
-    } else {
-        None
-    };
     loop {
         let journal = progress.coordinates[&id].kis_pages.as_ref().unwrap();
         journal.cursor.check_period_bounds(&task.period)?;
@@ -901,9 +846,6 @@ async fn collect_pages(
         let bad_target = parse_target_date(target).is_some_and(|d| classified.labels.iter().any(|l|
             l.bad_item_id.is_some() && DateTime::from_timestamp(l.raw_timestamp,0).is_some_and(|t|t.date_naive()==d)));
         let mut rows = classified.rows;
-        if let Some(end) = daily_end {
-            rows.retain(|row| row.ts <= end);
-        }
         // HALT-1: absence in the target request must reach check_empty before
         // historical/legacy rows can fail the ordinary basis guard. Keep the
         // durable pending response and its cursors for replay without a send.
@@ -918,9 +860,6 @@ async fn collect_pages(
             && !bad_target
         {
             anyhow::bail!("ls_no_data_without_proof: KIS primary target absent before merge");
-        }
-        if let Some(plan) = plan {
-            plan.retain(&task.period, &mut rows);
         }
         if task.period == "1m" {
             let held = classified.held_labels;
@@ -1008,6 +947,7 @@ async fn collect_pages(
     if gaps.unhandled+gaps.excluded>0 {
         return Ok(UpdateProviderSuccess::ProviderGap{rows:stored,proof_ids:gaps.item_ids,unhandled:gaps.unhandled,excluded:gaps.excluded});
     }
+    anyhow::ensure!(!require_target || plan.is_none() || stored > 0, "ls_no_data_without_proof: empty period response");
     if require_target
         && (task.period == "1m"
             && !minute_target_covered(
@@ -1123,72 +1063,7 @@ pub(crate) async fn fetch_queue(
     if venue == "krx" && matches!(task.period.as_str(), "W" | "M") {
         crate::provider_bad_rows::ingestion::stage_labels(&state.data_root,&request.request_id,&classified.labels)?;
     }
-    let observed_bad = if matches!(task.period.as_str(), "W" | "M" | "Y") {
-        let tf = crate::candle_expectations::Timeframe::parse(&task.period)?;
-        classified.labels.iter().filter_map(|l|DateTime::from_timestamp(l.timestamp,0)
-            .map(|t|tf.label(t.date_naive()))).collect::<BTreeSet<_>>()
-    } else { BTreeSet::new() };
-    let mut candles = classified.rows;
-    if matches!(task.period.as_str(), "W" | "M" | "Y") {
-        use crate::candle_due::Decision;
-        use crate::candle_expectations::{DateRange, ExpectationEngine, Timeframe};
-        let end = DateTime::from_timestamp(cursor.inner_end, 0).unwrap().date_naive();
-        let mut date = DateTime::from_timestamp(cursor.window_start, 0).unwrap().date_naive();
-        let now = Utc::now();
-        let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
-        let mut engine = None;
-        let timeframe = Timeframe::parse(&task.period)?;
-        let mut observed: BTreeSet<_> = candles.iter()
-            .filter_map(|c| period_completion::bucket(c, &task.period)).collect();
-        observed.extend(observed_bad);
-        let next = &pending.page.cursor_after;
-        // A full page leaves an older prefix (or a floor probe) for the next
-        // request. Verify only the slice this cursor advance would retire.
-        let covered_start = if !next.finished() && next.window_start == cursor.window_start {
-            next.inner_end + cursor.unit
-        } else { cursor.window_start };
-        let mut allowed = BTreeSet::new();
-        while date <= end {
-            let label = timeframe.label(date);
-            let ts = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
-            // U30: archived KRX W/M observations do not require a retained
-            // calendar. This admits supplied buckets, not inferred trading weeks.
-            if venue == "krx" && matches!(task.period.as_str(), "W" | "M")
-                && crate::candle_wal::krx_finality::archived(&task.period, ts)?
-            {
-                if observed.contains(&label) { allowed.insert(label); }
-                date = index_next_bucket(&task.period, date);
-                continue;
-            }
-            if engine.is_none() {
-                engine = Some(ExpectationEngine::load(Path::new(&state.data_root), 0)
-                    .context("boundary_wait_calendar: KIS period page")?);
-            }
-            let covered = date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() >= covered_start;
-            let decision = Decision::from_outcome(engine.as_ref().unwrap().expected_periods(
-                update_session(venue), venue, &task.period,
-                DateRange { start: date, end: date, as_of: now },
-            )?);
-            match decision {
-                Decision::Due { period, .. } => {
-                    if covered && !observed.contains(&period.label) {
-                        return Err(anyhow!("period_missing: {} {}", task.key, period.label).into());
-                    }
-                    allowed.insert(period.label);
-                }
-                Decision::BoundaryWaitCalendar { reason }
-                    if date <= today && (covered || observed.contains(&label)) => {
-                        return Err(anyhow!("boundary_wait_calendar: {} {label}: {reason}", task.key).into());
-                    }
-                _ => {} // Forming/future and confirmed no-trading periods are not stored.
-            }
-            date = index_next_bucket(&task.period, date);
-        }
-        // Calendar/row gaps return before the checkpoint or completion changes;
-        // retained raw proofs survive and the same page remains retryable.
-        candles.retain(|c| period_completion::bucket(c, &task.period)
-            .is_some_and(|b| allowed.contains(&b)));
-    }
+    let candles = classified.rows;
     let rows = FetchedSeed {
         rows: candles,
         skipped_rows: vec![],

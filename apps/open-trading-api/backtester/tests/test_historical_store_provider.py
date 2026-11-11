@@ -193,14 +193,11 @@ async def test_v2_us_minute_keeps_the_true_epoch_and_et_label(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_path: Path, caplog) -> None:
+async def test_krx_rows_load_with_pending_missing_or_corrupt_proof(tmp_path: Path) -> None:
     import hashlib
     import re
 
     import yaml
-    from lean_backend.historical_store import CandleStoreFinalityError
-    from lean_backend.http_errors import user_error
-    from lean_backend.service import candle_store_guidance
 
     # Materialize the checked-in deployment layout (no Docker or operational I/O).
     compose = yaml.safe_load((Path(__file__).resolve().parents[4] / "docker-compose.yml").read_text())
@@ -241,15 +238,8 @@ async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_pat
 
     store = HistoricalCandleStore(data_root, "http://core.test")
     write_verdict(False)
-    with pytest.raises(CandleStoreFinalityError, match="KRX_FINALITY_PENDING") as pending:
-        await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
-    assert "005930: 2026-10-23 봉은 다음 거래일 20:10 확정 대기" in user_error(candle_store_guidance(pending.value, "005930", "일봉"), "preflight")[1]
-    # Service uses this exact reader; a later wall clock cannot promote the proof.
-    from types import SimpleNamespace
-
-    from lean_backend.service import LeanBacktestService
-    with pytest.raises(CandleStoreFinalityError, match="KRX_FINALITY_PENDING") as pending:
-        await LeanBacktestService._read_candle_store(SimpleNamespace(candle_store=store), "005930", "D", day, day)
+    bars = await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
+    assert [(b.open,b.high,b.low,b.close,b.volume) for b in bars] == [(100,101,99,100,1000)]
     write_verdict(True)
     bars = await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
     assert len(bars) == 1 and bars[0].close == 100
@@ -261,43 +251,37 @@ async def test_krx_f1_provisional_row_cannot_pass_range_slack_or_service(tmp_pat
             proof_path.write_bytes(b"broken proof")
         else:
             proof_path.unlink()
-        with pytest.raises(CandleStoreFinalityError, match="KRX_PROOF_UNAVAILABLE") as unavailable:
-            await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
-        message = user_error(candle_store_guidance(unavailable.value, "005930", "일봉"), "job")[1]
-        assert "005930: 2026-10-23 봉은" in message and "운영자에게 증명 저장소" in message
-    assert "FileNotFoundError" in caplog.text and "proof_hash_mismatch" in caplog.text
+        bars = await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
+        assert [b.close for b in bars] == [100]
     proof_path.write_bytes(saved)
     write_verdict(None)
-    assert store._krx_final((data_root / coordinate).read_text().strip().split(","), data_root / coordinate, {}) is None, "old KIS proof is not post-9/14 finality"
-    # Old protected/unknown post-aftermarket rows need the explicit reimport.
+    # Legacy six-column rows also remain usable.
     _write(data_root, "krx/D/005930.csv", [f"{ts},100,101,99,100,1000"])
-    with pytest.raises(CandleStoreFinalityError, match="KRX_REIMPORT_REQUIRED") as reimport:
-        await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
-    assert "005930: 2026-10-23 봉은 재적재 전이라 이 기간은 확정 근거가 없습니다" in user_error(candle_store_guidance(reimport.value, "005930", "일봉"), "preflight")[1]
-
-
-@pytest.mark.parametrize("period,old,crossing", [
-    ("D", date(2015, 1, 2), date(2026, 9, 14)),
-    ("W", date(2026, 9, 7), date(2026, 9, 14)),
-    ("M", date(2026, 8, 1), date(2026, 9, 1)),
-    ("Y", date(2015, 1, 1), date(2026, 1, 1)),
-])
-def test_krx_f2_archived_buckets_do_not_require_calendar_or_kis_proofs(tmp_path, period, old, crossing):
-    store = HistoricalCandleStore(tmp_path, "http://core.test")
-    path = tmp_path / "candle-store/krx" / period / "005930.csv"
-    def columns(day):
-        ts = int(datetime.combine(day, datetime.min.time(), UTC).timestamp())
-        return f"{ts},100,101,99,100,1000,kis,adjusted,{'a'*64},{'b'*64}".split(",")
-    assert store._krx_final(columns(old), path, {}) is True
-    from lean_backend.historical_store import CandleStoreFinalityError
-    with pytest.raises(CandleStoreFinalityError, match="KRX_PROOF_UNAVAILABLE"):
-        store._krx_final(columns(crossing), path, {})
+    bars = await store.fetch_equity(market="krx", symbol="005930", timeframe="D", start_date=day, end_date=day)
+    assert [b.close for b in bars] == [100]
 
 
 @pytest.mark.asyncio
-async def test_audit_marker_blocks_historical_and_index_year(tmp_path: Path) -> None:
-    """B's marker is a presence gate; no provider request or R release here."""
-    from lean_backend.historical_store import CandleStoreDataError
+@pytest.mark.parametrize(("market", "symbol", "timeframe"), [("us", "AAPL", "1m"), ("krx", "005930", "D")])
+async def test_execution_uses_mixed_csv_without_proof_files(tmp_path, market, symbol, timeframe):
+    def no_transport(request):
+        raise AssertionError(f"unexpected transport: {request.method}")
+
+    ts = int(datetime(2025, 1, 2, 15 if market == "us" else 0, tzinfo=UTC).timestamp())
+    step = 60 if timeframe == "1m" else 86400
+    lines = [f"{ts},100,125,90,112,7", _v2(f"{ts+step},112,130,105,120,0")]
+    _write(tmp_path, f"{market}/{timeframe}/{symbol}.csv", lines)
+    store = HistoricalCandleStore(tmp_path, "http://core.test", transport=httpx.MockTransport(no_transport))
+    bars = await store.fetch_equity(market=market, symbol=symbol, timeframe=timeframe,
+        start_date=date(2025, 1, 2), end_date=date(2025, 1, 2 if market == "us" else 3), execution=True)
+    assert [(b.open, b.high, b.low, b.close, b.volume) for b in bars] == [(100,125,90,112,7), (112,130,105,120,0)]
+    assert not (tmp_path / 'candle-ingestion/row-proofs').exists()
+    assert not (tmp_path / "shared/market-calendar/market-ledger.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_audit_marker_preserves_normal_historical_and_year_values(tmp_path: Path) -> None:
+    """Preserve the marker while loading normal OHLCV without provider I/O."""
     from lean_backend.index_year import read_years
 
     ts = int(datetime(2024, 5, 2, tzinfo=UTC).timestamp())
@@ -314,10 +298,10 @@ async def test_audit_marker_blocks_historical_and_index_year(tmp_path: Path) -> 
         raise AssertionError(f"unexpected transport: {request.method}")
 
     store = HistoricalCandleStore(tmp_path, "http://core.test", transport=httpx.MockTransport(no_transport))
-    with pytest.raises(CandleStoreDataError, match="recovery_conflict"):
-        await store.fetch_equity(market="us", symbol="AAPL", timeframe="1d",
-            start_date=date(2024, 5, 2), end_date=date(2024, 5, 2))
-    # The Y consumer checks the same marker before parsing its monthly source.
-    with pytest.raises(ValueError, match="recovery_conflict"):
-        read_years(path, ts)
+    bars = await store.fetch_equity(market="us", symbol="AAPL", timeframe="1d",
+        start_date=date(2024, 5, 2), end_date=date(2024, 5, 2))
+    assert [(b.open,b.high,b.low,b.close,b.volume) for b in bars] == [(1,3,0.5,2,9)]
+    # The same diagnostic marker cannot become year-consumption permission.
+    assert read_years(path) == [{"ts": int(datetime(2024,1,1,tzinfo=UTC).timestamp()),
+                                 "ohlcv": [1,3,0.5,2,9]}]
     assert marker.exists()

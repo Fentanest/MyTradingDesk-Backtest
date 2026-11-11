@@ -1,5 +1,5 @@
 //! U11 today is a fixed-clock raw 1m projection, not a filter over old 3m bars.
-//! Only known labels/axes and complete constituent coverage may form final bars.
+//! Received source rows form bars; constituent coverage remains diagnostic.
 //! No quote seed, K+N synthesis, fabricated observation clock or writer fallback.
 //! Source rows/generation/failure facts travel together; grouping arguments must
 //! preserve rejection precedence and the distinction between failed/incomplete.
@@ -66,15 +66,7 @@ fn rfc(ts: i64) -> Option<String> {
         .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 fn valid(c: Candle) -> bool {
-    [c.open, c.high, c.low, c.close, c.volume]
-        .iter()
-        .all(|v| v.is_finite())
-        && c.open > 0.0
-        && c.low > 0.0
-        && c.high >= c.open.max(c.close)
-        && c.low <= c.open.min(c.close)
-        && c.high >= c.low
-        && c.volume >= 0.0
+    crate::candle_integrity::violations(&[c]).is_empty()
 }
 fn start(slot: &Slot, grid: &LiveSlots) -> i64 {
     if matches!(slot.kind, SlotKind::SinglePrint { .. }) {
@@ -95,6 +87,11 @@ pub struct Sources {
     pub incomplete: bool,
 }
 
+fn session_slots(venue: &str, date: chrono::NaiveDate) -> anyhow::Result<(LiveSlots, LiveSlots)> {
+    let engine = ExpectationEngine::with_calendar((), &crate::calendar_contract::contract_dir(), 0)?;
+    Ok((engine.session_live_slots(market(venue),date,"3m")?,engine.session_live_slots(market(venue),date,"1m")?))
+}
+
 pub fn project(
     symbol: &str,
     venue: &str,
@@ -110,12 +107,16 @@ pub fn project(
         incomplete: source_incomplete,
     } = sources;
     let now = as_of.timestamp();
+    let projection = if grid.slots.is_empty() || grid.start_ts.is_some_and(|start| now < start) {
+        session_slots(venue,as_of.with_timezone(&chrono_tz::Asia::Seoul).date_naive()).ok()
+    } else { None };
+    let (bar_grid, bar_source_grid) = projection.as_ref().map(|(g,s)|(g,s)).unwrap_or((grid,source_grid));
     let mut rejected = vec![];
     let mut rows: BTreeMap<i64, Input> = BTreeMap::new();
     let mut conflicts = BTreeSet::new();
     for mut input in inputs {
         let raw_ts = input.candle.ts;
-        let slot = source_grid.slots.iter().find(|s| {
+        let slot = bar_source_grid.slots.iter().find(|s| {
             if input.end_label {
                 s.ts_end == raw_ts
             } else {
@@ -130,9 +131,9 @@ pub fn project(
         {
             Some("source_unverified")
         } else if let Some(slot) = slot {
-            if input.observed_until.is_some_and(|t| t > now) {
+            if raw_ts > now || input.observed_until.is_some_and(|t| t > now) {
                 Some("future_observation")
-            } else if start(slot, source_grid) > now {
+            } else if start(slot, bar_source_grid) > now {
                 Some("future_slot")
             } else {
                 None
@@ -151,7 +152,7 @@ pub fn project(
             && crate::candle_expectations::boundary_fixed_start(
                 raw_ts,
                 "1m",
-                start(slot, source_grid),
+                start(slot, bar_source_grid),
                 None,
             )
             .is_err()
@@ -179,15 +180,15 @@ pub fn project(
     let mut observed_count = 0;
     let mut data_as_of = None;
     let mut unknown_observation = false;
-    for slot in &grid.slots {
-        if start(slot, grid) > now {
+    for slot in &bar_grid.slots {
+        if start(slot, bar_grid) > now {
             continue;
         }
         let settled = slot.settled_at <= now;
         if settled {
             required_count += 1;
         }
-        let constituents: Vec<_> = source_grid
+        let constituents: Vec<_> = bar_source_grid
             .slots
             .iter()
             .filter(|s| {
@@ -199,7 +200,7 @@ pub fn project(
                         && s.ts < slot.ts_end
                 }
             })
-            .filter(|s| settled || start(s, source_grid) <= now)
+            .filter(|s| settled || start(s, bar_source_grid) <= now)
             .collect();
         let constituents_complete = !constituents.is_empty()
             && constituents.iter().all(|s| {
@@ -219,8 +220,7 @@ pub fn project(
         if !complete {
             missing.push(json!({"ts":slot.ts,"reason":if settled {"missing_required_source_slot"} else {"forming_capture_incomplete"}}));
         }
-        // A closed bucket may retain stale prices only when every source slot is verified.
-        if available.is_empty() || settled && !constituents_complete {
+        if available.is_empty() {
             continue;
         }
         let first = available[0].candle;
@@ -290,7 +290,7 @@ pub fn project(
         .iter()
         .find(|s| start(s, grid) <= now && now < s.ts_end);
     let current_row = current.and_then(|s| candles.iter().find(|c| c["ts"] == s.ts));
-    json!({"schema_version":1,"mode":"today","symbol":symbol,"market_session":market(venue),
+    let mut result = json!({"schema_version":1,"mode":"today","symbol":symbol,"market_session":market(venue),
         "venue":venue,"period":"3m","trading_date":as_of.with_timezone(&chrono_tz::Asia::Seoul).date_naive().to_string(),
         "timezone":"Asia/Seoul","as_of":as_of.to_rfc3339_opts(chrono::SecondsFormat::Secs,true),
         "data_as_of":if unknown_observation {None} else {data_as_of.and_then(rfc)},
@@ -305,7 +305,23 @@ pub fn project(
         "empty_reason":if status=="available" {""} else {status},"error":if source_failed {"today_source_failed"} else {""},
         "current_bar_state":if current.is_none() {"not_expected"} else if current_row.is_some() {"present"} else {"missing_retryable"},
         "current_bar_ts":current_row.map(|c| c["ts"].clone()),"expected_bucket":current.map(|s| s.ts),
-        "latest_bar_date":data_as_of.and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)).map(|at| at.with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string()),"realtime_asof":as_of.to_rfc3339()})
+        "latest_bar_date":data_as_of.and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0)).map(|at| at.with_timezone(&chrono_tz::Asia::Seoul).format("%Y%m%d").to_string()),"realtime_asof":as_of.to_rfc3339()});
+    if grid.calendar_state != "KnownOpen" || projection.is_some() {
+        // Session-contract boundaries above only group received rows. Do not
+        // turn them into calendar expectations, completeness counts or proof.
+        for key in ["expected_slots","source_slots","execution_windows"] { result[key] = json!([]); }
+        result["coverage"]["required_count"] = json!(0);
+        result["coverage"]["observed_count"] = json!(0);
+        result["coverage"]["missing_slots"] = json!([]);
+        result["day_final"] = json!(false);
+        result["expected_bucket"] = Value::Null;
+        if grid.calendar_state == "Unknown" {
+            result["calendar_proof"] = Value::Null;
+            result["candle_slot_contract_sha256"] = Value::Null;
+            if !source_failed { result["error"] = json!("calendar_unavailable"); }
+        }
+    }
+    result
 }
 
 pub async fn read(state: &EngineState, symbol: &str, venue: &str, as_of: DateTime<Utc>) -> Value {
@@ -344,6 +360,9 @@ pub async fn read_sources(
             snapshot,
         ))
     })();
+    let date = as_of.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
+    let loaded = loaded.map(|(grid,source_grid,snapshot)|(grid,source_grid,Some(snapshot)))
+        .or_else(|_| session_slots(venue,date).map(|(grid,source_grid)|(grid,source_grid,None)));
     let (grid, source_grid, snapshot) = match loaded {
         Ok(g) => g,
         Err(_) => {
@@ -362,35 +381,6 @@ pub async fn read_sources(
             return value;
         }
     };
-    if grid.calendar_state != "KnownOpen" || grid.start_ts.is_none_or(|t| as_of.timestamp() < t) {
-        let mut value = project(
-            symbol,
-            venue,
-            as_of,
-            &grid,
-            &source_grid,
-            Sources {
-                inputs: vec![],
-                generation: json!({"store":[],"provider":[],"feed":[]}),
-                failed: false,
-                incomplete: false,
-            },
-        );
-        crate::intraday_adapter::finish_kr_read(
-            &mut value,
-            crate::intraday_adapter::KrRead {
-                data_root,
-                symbol,
-                venue,
-                as_of,
-                grid: &grid,
-                source_grid: &source_grid,
-                snapshot,
-                raw: None,
-            },
-        );
-        return value;
-    }
     let date = as_of.with_timezone(&chrono_tz::Asia::Seoul).date_naive();
     let from = crate::candle::kst_naive_to_epoch(date.and_hms_opt(0, 0, 0).unwrap());
     crate::intraday_adapter::kr_phase(data_root, "raw_read");
@@ -443,6 +433,7 @@ pub async fn read_sources(
     if base["day_final"] == true {
         base["source_diagnostics"] = json!({"store_termination":raw.termination,"csv_bytes_read":raw.bytes_read,
             "csv_rows_parsed":raw.rows_parsed,"provider_termination":"skipped_by_guard","provider_pages":0});
+        if let Some(snapshot) = snapshot {
         crate::intraday_adapter::finish_kr_read(
             &mut base,
             crate::intraday_adapter::KrRead {
@@ -456,6 +447,7 @@ pub async fn read_sources(
                 raw: Some(&raw),
             },
         );
+        } else { crate::intraday_adapter::unavailable(&mut base,"generation_unavailable:calendar"); }
         return base;
     }
     crate::intraday_adapter::kr_phase(data_root, "provider_fetch");
@@ -515,6 +507,7 @@ pub async fn read_sources(
     if let Some(retry) = provider.retry_after {
         result["retry_at"] = json!(DateTime::<Utc>::from(retry).to_rfc3339());
     }
+    if let Some(snapshot) = snapshot {
     crate::intraday_adapter::finish_kr_read(
         &mut result,
         crate::intraday_adapter::KrRead {
@@ -528,6 +521,7 @@ pub async fn read_sources(
             raw: Some(&raw),
         },
     );
+    } else { crate::intraday_adapter::unavailable(&mut result,"generation_unavailable:calendar"); }
     if let Some(authority) = provider.authority {
         authority.finish(&mut result);
     }

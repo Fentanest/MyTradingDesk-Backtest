@@ -696,14 +696,13 @@ fn comparison_table(manifest: &Manifest) -> String {
 }
 
 /// Start explicitly or resume exactly this run; never auto-create a replacement ID.
-/// Caller must serialize different processes and supply an approved closed target.
+/// Caller must serialize different processes and supply the requested target.
 /// The existing process-local file lock serializes calls within the core process.
-/// PLAN-v0.3 §3.3: U10 재적재도 수집 대상 밖·휴지통 equity 좌표는 받지 않는다.
+/// Explicit reimport validates identity independently of automatic selection.
 fn require_targets(canonical_root: &Path, coordinates: &[Coordinate]) -> Result<()> {
     let root = canonical_root.to_string_lossy();
     // 지원하지 않는 좌표는 원래대로 실패로 남고(원본 보존) 호출하지 않으므로 여기서 거르지 않는다.
     for c in coordinates.iter().filter(|c| c.venue != "index/krx" && c.supported()) {
-        if c.is_us() { ls_pages::require_calendar(canonical_root,c)?; }
         let admission = crate::collection_targets::equity_admission(
             &root,
             if c.is_us() { crate::collection_targets::Market::Us } else { crate::collection_targets::Market::Kr },

@@ -13,8 +13,6 @@ function errorSummary(error: StrategyCheckError, document: boolean): string {
     case "LIVE_ONLY_TRIGGER":
     case "HISTORICAL_EVENT_UNSUPPORTED":
       return "평가 시점 · 실시간 사건을 사용하는 조건입니다. 봉 마감 등 과거 봉으로 확인할 수 있는 시점으로 바꿔 주세요.";
-    case "HISTORICAL_FORMING_UNSUPPORTED":
-      return "조건의 기준 봉 · 진행 중인 봉을 사용하고 있습니다. 마감된 봉을 사용하도록 바꿔 주세요.";
     case "DAILY_MA_PERIOD_EXCEEDED":
       return "지표의 계산 기간 · 백테스트에서 지원하는 봉 수를 넘었습니다. 계산 기간을 240봉 이하로 줄여 주세요.";
     case "CHECK_UNAVAILABLE":

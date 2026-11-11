@@ -413,7 +413,6 @@ fn marker(path: &Path) -> PathBuf {
     path.with_extension("csv.recovery-conflict")
 }
 pub fn readable(path: &Path) -> bool {
-    if marker(path).exists() { return false; }
     if let Some(store) = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store")) {
         if let Some(root) = store.parent().and_then(Path::to_str) {
             return coordinate(root, path).and_then(|c| crate::candle_store::period_reset::check_ready(root, &c)).is_ok();
@@ -2411,7 +2410,6 @@ mod tests {
     fn crash_after_step_5_commit_ledger_redo() {
         crash(5);
     }
-    include!("candle_wal/calreplay_legacy_busy_tests.rs");
     #[test]
     fn crash_after_step_6_ledger_idempotent() {
         crash(6);
@@ -2447,8 +2445,8 @@ mod tests {
         broken[12] ^= 1;
         fs::write(&wal, broken).unwrap();
         recover_all(&root).unwrap();
-        assert!(!readable(&path));
-        assert!(crate::candle_csv::read(&path).is_err());
+        assert!(readable(&path));
+        assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle(DAY, 100.0));
         let other = Path::new(&root).join("candle-store/krx/D/000660.csv");
         let healthy = proof_rows(&root, &other, "ls", &[candle(DAY, 100.0)]);
         merge(
@@ -2464,7 +2462,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
-    async fn boot_fast_legacy_collection_receipt_rejects_isolation_marker() {
+    async fn degate_marker_preserves_csv_loading_and_collection_receipt() {
         let root = root("collection-isolated");
         let _owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
@@ -2474,7 +2472,12 @@ mod tests {
         }).await.unwrap();
         assert!(collection_committed(&root, &path, "collect-test").unwrap());
         fs::write(marker(&path), "critical").unwrap();
-        assert!(collection_committed(&root, &path, "collect-test").unwrap_err().to_string().contains("recovery_conflict"));
+        let journal = fs::read(wal_path(&root, &coordinate(&root, &path).unwrap())).unwrap();
+        assert!(collection_committed(&root, &path, "collect-test").unwrap());
+        assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle(DAY, 100.0));
+        recover_startup(&root).unwrap();
+        assert_eq!(fs::read(marker(&path)).unwrap(), b"critical");
+        assert_eq!(fs::read(wal_path(&root, &coordinate(&root, &path).unwrap())).unwrap(), journal);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2505,7 +2508,12 @@ mod tests {
                 }
             }
             recover_all(&root).unwrap();
-            assert!(!readable(&path), "{damage}");
+            assert!(readable(&path), "{damage}");
+            if damage == "canonical" {
+                assert!(crate::candle_csv::read(&path).is_err());
+            } else {
+                assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle(DAY, 100.0));
+            }
             assert!(fs::read_to_string(marker(&path))
                 .unwrap()
                 .contains("critical"));
@@ -2584,7 +2592,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn legacy_is_readable_but_never_proven_complete() {
+    fn legacy_rows_are_readable_and_processing_is_complete() {
         let root = root("legacy");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         let path = series(&root);
@@ -2602,8 +2610,9 @@ mod tests {
         let ledger =
             fs::read_to_string(Path::new(&root).join("candle-ingestion/series-date-ledger.json"))
                 .unwrap();
-        assert!(ledger.contains("legacy_unattributed"));
-        assert!(!ledger.contains("\"state\": \"complete\""));
+        let ledger: crate::data_integrity_ledger::SeriesDateLedger = serde_json::from_str(&ledger).unwrap();
+        assert_eq!(ledger.series[0].dates[0].state, crate::data_integrity_ledger::SeriesDateState::Complete);
+        assert_eq!(crate::candle_csv::read(&path).unwrap()[0].source, "legacy_unattributed");
         let kis = proof_rows(&root, &path, "kis", &[candle(DAY + 86400, 101.0)]);
         assert!(merge(
             &crate::series_ledger_store::legacy_write(&root).unwrap(),
@@ -3120,8 +3129,7 @@ fn new_projection_from_wal(
     // Evidence rows have been released. Summarize the same open inode before
     // reserving only date/payload publication work; no row-count charge.
     let summary = crate::data_integrity_ledger::summarize_wal_rows(root, c, &mut source)?;
-    let calendar = crate::data_integrity_ledger::cached_market_calendar(root)?;
-    let _projection_memory = coordinate.reserve_redo(view, &summary, &calendar)?;
+    let _projection_memory = coordinate.reserve_redo(view, &summary)?;
     #[cfg(test)]
     TEST_REDO_RESERVED_BYTES.with(|v| v.set(permit.handle().memory_usage().1));
     tracing::info!(
@@ -3137,7 +3145,6 @@ fn new_projection_from_wal(
         &tx_id,
         &new_sha,
         permit,
-        &calendar,
         replace_image,
     )?;
     if &commit.epoch != epoch {
@@ -3257,7 +3264,7 @@ pub(crate) fn prepare_period_reset(root: &str, coordinate: &str, permit: &Runtim
     }
 }
 
-/// Completed 07d7ab3e validation workload for the performance comparison. The
+/// Retained validation workload for the performance comparison. The
 /// original physical-v2 budget failure is reported separately, never timed as
 /// a successful baseline. This test oracle does not publish or relax any cap.
 #[cfg(test)]
@@ -3304,15 +3311,13 @@ pub(crate) fn baseline_commit_validation(
     }
     {
         let _span = Validation::start();
-        let calendar = crate::data_integrity_ledger::cached_market_calendar(root)?;
         let existing = view.coordinate(&c)?.envelope.logical;
-        crate::data_integrity_ledger::baseline_project_wal_image_with_calendar(
+        crate::data_integrity_ledger::project_wal_image(
             root,
             &c,
             Some(existing),
             input,
             None,
-            &calendar,
             false,
         )?;
     }

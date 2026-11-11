@@ -193,6 +193,35 @@ mod tests {
         assert!(completion("AAPL", &w, &bad).complete);
     }
     #[test]
+    fn w4_completion_diagnostics_do_not_remove_observations_or_empty_windows() {
+        let (w,mut f) = fixture();
+        f.end_signal = None;
+        f.truncated = true;
+        f.requested_start_date.clear();
+        f.parse_errors = 1;
+        let meta = minute_metadata("AAPL",&[w.clone()],&f);
+        assert_eq!(meta["sessions"][0]["complete"],false);
+        assert_eq!(meta["sessions"][0]["reason"],"parsing_failed");
+        assert_eq!(meta["sessions"][0]["first_trade_ts"],w.session_start_ts+60);
+        assert_eq!(meta["sessions"][0]["observed_one_minute_count"],1);
+        assert_eq!(meta["sessions"][0]["window_start"],w.session_start_ts);
+        assert_eq!(meta["sessions"][0]["window_end"],w.session_start_ts+120);
+        f.candles.clear();
+        f.parse_errors = 0;
+        f.truncated = false;
+        f.end_signal = Some(EndSignal::NoData);
+        f.requested_start_date = "20260806".into();
+        f.first_page_requested_at = Some(w.end_ts+60);
+        let meta = minute_metadata("AAPL",&[w.clone()],&f);
+        assert_eq!(meta["sessions"][0]["window_start"],w.session_start_ts);
+        assert_eq!(meta["sessions"][0]["window_end"],w.end_ts);
+        assert_eq!(meta["sessions"][0]["observed_one_minute_count"],0);
+        assert_eq!(meta["sessions"][0]["first_trade_ts"],serde_json::Value::Null);
+        assert_eq!(meta["sessions"][0]["verified_no_trade_count"],0);
+        assert_eq!(meta["sessions"][0]["reason"],"no_trades_or_not_provided");
+    }
+
+    #[test]
     fn uc2_generation_survives_restart_epoch_and_is_monotonic() {
         let before = chrono::Utc::now().timestamp_micros() as u64;
         let first = next_generation();

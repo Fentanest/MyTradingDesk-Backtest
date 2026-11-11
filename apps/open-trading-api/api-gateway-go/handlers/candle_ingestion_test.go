@@ -1,13 +1,10 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -136,85 +133,17 @@ func TestPrivateDomesticEquityFallbackFixesApprovedTuple(t *testing.T) {
 	}
 }
 
-func TestN14DIngestionWindowContractAndBoundary(t *testing.T) {
-	location, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Date(2026, time.March, 6, 20, 10, 0, 0, location).UTC()
-	window, err := parseIngestionExecutionWindow("W", strconv.FormatInt(start.Unix(), 10), strconv.FormatInt(start.Add(5*time.Hour).Unix(), 10))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := window.allowsAt(start); err != nil {
-		t.Fatalf("window start rejected: %v", err)
-	}
-	if err := window.allowsAt(start.Add(5 * time.Hour)); err == nil {
-		t.Fatal("half-open window end was admitted")
-	}
-	if _, err := parseIngestionExecutionWindow("M", "", ""); err == nil {
-		t.Fatal("confirmed period without execution headers was admitted")
-	}
-	if daily, err := parseIngestionExecutionWindow("D", "", ""); err != nil || daily != nil {
-		t.Fatalf("daily path unexpectedly required a weekend window: window=%v err=%v", daily, err)
-	}
-}
-
-func TestN14DParsedKISWindowExpiresDuringTokenWaitBeforeBusinessSend(t *testing.T) {
-	location, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Date(2026, time.March, 6, 20, 10, 0, 0, location).UTC()
-	window, err := parseIngestionExecutionWindow(
-		"W",
-		strconv.FormatInt(start.Unix(), 10),
-		strconv.FormatInt(start.Add(5*time.Hour).Unix(), 10),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var clock atomic.Int64
-	clock.Store(start.Unix())
-	var tokenRequests, businessRequests atomic.Int32
+func TestUnifiedKISPeriodWithoutWindowUsesOnePhysicalRequest(t *testing.T) {
+	var requests atomic.Int64
 	expiresAt := time.Now().In(time.FixedZone("KST", 9*60*60)).Add(2 * time.Hour).Format("2006-01-02 15:04:05")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/oauth2/tokenP":
-			tokenRequests.Add(1)
-			clock.Store(start.Add(5 * time.Hour).Unix())
+		requests.Add(1)
+		if r.URL.Path == "/oauth2/tokenP" {
 			_, _ = w.Write([]byte(`{"access_token":"TOK","access_token_token_expired":"` + expiresAt + `"}`))
-		case "/uapi/overseas-price/v1/quotations/dailyprice":
-			businessRequests.Add(1)
-			_, _ = w.Write([]byte(`{"rt_cd":"0","output2":[]}`))
-		default:
-			t.Fatalf("unexpected path: %s", r.URL.Path)
+			return
 		}
+		_, _ = w.Write([]byte(`{"rt_cd":"0","output2":[]}`))
 	}))
-	defer server.Close()
-
-	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
-	client := kis.NewClient(manager)
-	_, _, err = client.CallWithHeadersLimitBeforeSend(
-		auth.WithKISOrigin(context.Background(), "ingestion"),
-		"alice", "prod", http.MethodGet,
-		"/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice", "FHKST03010100",
-		map[string]string{"FID_PERIOD_DIV_CODE": "W"},
-		nil, nil, 1,
-		func() error { return window.allowsAt(time.Unix(clock.Load(), 0)) },
-	)
-	var expired *queuedOutsideWindowError
-	if !errors.As(err, &expired) {
-		t.Fatalf("final boundary error=%T %v, want typed queued_outside_window", err, err)
-	}
-	if tokenRequests.Load() != 1 || businessRequests.Load() != 0 {
-		t.Fatalf("token=%d business=%d, want parser -> token wait -> clock expiry -> zero business sends", tokenRequests.Load(), businessRequests.Load())
-	}
-}
-
-func TestN14DUnifiedKISFallbackWithoutWindowSendsNothing(t *testing.T) {
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requests++ }))
 	defer server.Close()
 	manager := auth.NewManager(&config.Config{MyApp: "app", MySec: "secret", ProdUrl: server.URL})
 	app := fiber.New()
@@ -228,8 +157,8 @@ func TestN14DUnifiedKISFallbackWithoutWindowSendsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusServiceUnavailable || requests != 0 {
-		t.Fatalf("status=%d network_requests=%d", response.StatusCode, requests)
+	if response.StatusCode != http.StatusOK || requests.Load() != 2 {
+		t.Fatalf("status=%d network_requests=%d", response.StatusCode, requests.Load())
 	}
 }
 

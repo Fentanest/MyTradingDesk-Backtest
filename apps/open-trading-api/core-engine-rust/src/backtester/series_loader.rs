@@ -18,8 +18,8 @@
 //! *same day's* intraday bars (that would leak the day's close). When the base is
 //! intraday, daily series bars are shifted past the KRX close so an intraday bar
 //! on day D aligns to day D-1's completed daily bar (conservative, no lookahead).
-//! Domestic W/M/Y use the existing proven settlement axis for every consumer. A daily base retains its date axis, so it sees a period only on a
-//! subsequent date; no daily evaluation or execution clock is advanced here.
+//! Period bases and operands share the non-calendar calculation clock, so the
+//! final daily bar can see a period at its last date close without a one-day delay.
 
 use std::collections::HashMap;
 
@@ -187,7 +187,123 @@ fn intraday_width_secs(tf: &str) -> Option<i64> {
         .map(|m| m * 60)
 }
 
-fn shift_visibility(
+fn timeframe_secs(tf: &str) -> Option<i64> {
+    match tf {
+        "1d" => Some(86_400),
+        "1w" => Some(7 * 86_400),
+        "1mo" => Some(31 * 86_400),
+        "1y" => Some(366 * 86_400),
+        _ => intraday_width_secs(tf),
+    }
+}
+
+/// Calendar bucket of a row for a daily-or-coarser period series. The date is
+/// the row's market-zone date (US: ET; domestic intraday: KST; date-labelled
+/// rows: UTC date label).
+fn period_bucket(ts: i64, series_tf: &str, is_us: bool, kr_intraday: bool) -> Option<(i32, u32, u32)> {
+    use chrono::{Datelike, TimeZone};
+    let at = chrono::DateTime::from_timestamp(ts, 0)?;
+    let date = if is_us {
+        chrono_tz::America::New_York.from_utc_datetime(&at.naive_utc()).date_naive()
+    } else if kr_intraday {
+        (at + chrono::Duration::hours(9)).date_naive()
+    } else {
+        at.date_naive()
+    };
+    match series_tf {
+        "1d" => Some((date.year(), date.month(), date.day())),
+        "1w" => Some((date.iso_week().year(), date.iso_week().week(), 0)),
+        "1mo" => Some((date.year(), date.month(), 0)),
+        "1y" => Some((date.year(), 0, 0)),
+        _ => None,
+    }
+}
+
+/// Forming bar of `series_tf` at every base bar: the rows of `sub` with
+/// `ts <= base.ts` that fall in the base bar's period. O/H/L/C come from rows
+/// with volume > 0 (all-zero -> last close, V = 0); V is the sum. The bar takes
+/// the base bar's `ts`. Series not coarser than the base have no sub rows.
+fn forming_series(
+    base: &[Candle],
+    sub: &[Candle],
+    series_tf: &str,
+    base_tf: &str,
+    is_us: bool,
+    kr_intraday: bool,
+    native_labels: &[i64],
+) -> Vec<Candle> {
+    let coarser = matches!((timeframe_secs(series_tf), timeframe_secs(base_tf)), (Some(s), Some(b)) if s > b);
+    if !coarser { return Vec::new(); }
+    struct Acc {
+        key: (i64, u32, u32),
+        priced: Option<Candle>,
+        last_close: f64,
+        volume: f64,
+    }
+    let mut acc: Option<Acc> = None;
+    let mut next = 0usize;
+    let mut out = Vec::new();
+    for bar in base {
+        let width = intraday_width_secs(series_tf);
+        let label = if kr_intraday { crate::minute_backing::MinuteLabel::End } else { crate::minute_backing::MinuteLabel::Start };
+        // The evaluation instant is the base candle's C1 availability. Only
+        // already closed native labels can establish a phase at this instant.
+        let available = bar.ts + if is_us { intraday_width_secs(base_tf).unwrap_or(0) } else { 0 };
+        let anchor = width.and_then(|w| {
+            let count = native_labels.partition_point(|&at| at + if is_us { w } else { 0 } <= available);
+            count.checked_sub(1).map(|i| native_labels[i])
+        });
+        let bucket = |ts| {
+            if let Some(w) = width {
+                let origin = anchor.unwrap_or(0);
+                Some((origin + label.bucket(ts - origin, (w / 60) as u32), 0, 0))
+            } else { period_bucket(ts, series_tf, is_us, kr_intraday).map(|(y,m,d)|(i64::from(y),m,d)) }
+        };
+        let expected = bucket(bar.ts);
+        if let Some(w) = width {
+            if acc.as_ref().map(|a| a.key) != expected {
+                acc = None;
+                let key = expected.expect("minute bucket").0;
+                next = match label {
+                    crate::minute_backing::MinuteLabel::Start => sub.partition_point(|row| row.ts < key),
+                    crate::minute_backing::MinuteLabel::End => sub.partition_point(|row| row.ts <= key - w),
+                };
+            }
+        }
+        while next < sub.len() && sub[next].ts <= bar.ts {
+            let row = sub[next];
+            next += 1;
+            let Some(key) = bucket(row.ts) else { continue };
+            if acc.as_ref().map_or(true, |a| a.key != key) {
+                acc = Some(Acc { key, priced: None, last_close: row.close, volume: 0.0 });
+            }
+            let a = acc.as_mut().unwrap();
+            a.last_close = row.close;
+            a.volume += row.volume;
+            if row.volume > 0.0 {
+                match &mut a.priced {
+                    Some(p) => {
+                        p.high = p.high.max(row.high);
+                        p.low = p.low.min(row.low);
+                        p.close = row.close;
+                    }
+                    None => a.priced = Some(row),
+                }
+            }
+        }
+        let Some(a) = acc.as_ref() else { continue };
+        if bucket(bar.ts) != Some(a.key) {
+            continue;
+        }
+        out.push(match a.priced {
+            Some(p) => Candle::new(bar.ts, p.open, p.high, p.low, p.close, a.volume),
+            None => Candle::new(bar.ts, a.last_close, a.last_close, a.last_close, a.last_close, 0.0),
+        });
+    }
+    out
+}
+
+pub(super) fn shift_visibility(
     mut candles: Vec<Candle>,
     series_tf: &str,
     base_is_intraday: bool,
@@ -195,22 +311,16 @@ fn shift_visibility(
     domestic_self: bool,
 ) -> Vec<Candle> {
     if is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
-        for candle in &mut candles { candle.ts = crate::index_year::visible_at(candle.ts, series_tf); }
+        for candle in &mut candles { candle.ts = crate::candle::period_available_at(candle.ts, series_tf, true).expect("validated series label"); }
         return candles;
     }
     if !is_us && matches!(series_tf, "1w" | "1mo" | "1y") {
-        return candles; // proven settlement or existing calendar-end fallback
+        return candles; // already converted by period_visibility
     }
     if base_is_intraday && is_daily_or_coarser(series_tf) {
         for candle in &mut candles {
-            if is_us {
-                let date = chrono::DateTime::from_timestamp(candle.ts, 0)
-                    .map(|value| value.format("%Y%m%d").to_string())
-                    .unwrap_or_default();
-                candle.ts = crate::us_session::local_yyyymmdd_hhmmss_to_epoch(&date, "160000");
-            } else {
-                candle.ts += DAILY_VISIBILITY_SHIFT_SECS;
-            }
+            candle.ts = crate::candle::period_available_at(candle.ts, series_tf, is_us)
+                .expect("validated series label");
         }
     } else if base_is_intraday && !domestic_self {
         // Only domestic equity self minutes have proven end labels. KIS index
@@ -245,6 +355,8 @@ pub fn build_graph_series(
         .unwrap_or(false);
     let refs = collect_indicator_series_refs(plan, &base_tf);
     let benchmark_requests = collect_runtime_benchmark_requests(plan, &base_tf);
+    let forming_refs = crate::graph_runtime::model::collect_forming_series_refs(plan, &base_tf);
+    let closed_refs = crate::graph_runtime::model::collect_historical_closed_series_refs(plan, &base_tf);
 
     let mut base_by_symbol = HashMap::new();
     let mut context_by_symbol = HashMap::new();
@@ -275,52 +387,72 @@ pub fn build_graph_series(
         };
         let (start_ts, end_ts) = request_time_bounds(req, is_us, base_is_intraday);
         let base_start_ts = start_ts.saturating_sub(warmup_span);
-        let mut base = super::data_loader::filter_request_session(
-            in_range(
-                proven.equity(data_root, symbol, &base_tf, Some(base_start_ts), Some(end_ts))?,
-                base_start_ts,
-                end_ts,
-            ),
-            req,
-            req.candle_interval().map_err(|error| error.to_string())?,
+        let mut base = in_range(
+            proven.equity(data_root, symbol, &base_tf, Some(base_start_ts), Some(end_ts))?,
+            base_start_ts,end_ts,
         );
+
+        // Date-labelled bases evaluate at the same close clock as operands.
+        // Keep the physical store and the non-graph report axes unchanged.
+        if !base_is_intraday {
+            base = shift_visibility(base, &base_tf, true, is_us, !is_us);
+            base.retain(|c| c.ts <= end_ts);
+        }
 
         let mut context = RuntimeSeriesContext {
             base_timeframe: base_tf.clone(),
             series: HashMap::new(),
             benchmarks: HashMap::new(),
             benchmark_errors: HashMap::new(),
+            ..Default::default()
         };
-        for series_ref in &refs {
-            if series_ref.target == "self" && series_ref.timeframe == base_tf {
-                continue; // the base series itself
-            }
+        // One auxiliary-series read: raw rows -> end bound -> calculation clock.
+        let load_rows = |series_ref: &RuntimeSeriesRef, lower: bool| -> Result<Vec<Candle>, String> {
             let other_equity = super::is_equity_series_target(&series_ref.target, req.market_label());
             let raw = if series_ref.target == "self" || other_equity {
                 let symbol = if other_equity { &series_ref.target } else { symbol };
-                up_to(
-                    super::data_loader::filter_request_session(
-                        proven.equity(data_root, symbol, &series_ref.timeframe, None, None)?,
-                        req,
-                        super::CandleInterval::parse(&series_ref.timeframe)
-                            .map_err(|error| error.to_string())?,
-                    ),
-                    end_ts,
-                )
+                up_to(proven.equity(data_root, symbol, &series_ref.timeframe, None, None)?,end_ts)
             } else {
                 up_to(index_operand(&proven, series_ref, index_series)?, end_ts)
             };
             let domestic_period = crate::domestic_index_code_for_target(&series_ref.target)
                 .is_some()
                 && matches!(series_ref.timeframe.as_str(), "1w" | "1mo" | "1y");
-            let series = shift_visibility(
+            let series = if lower && base_is_intraday && (series_ref.target == "self" || other_equity) { raw } else { shift_visibility(
                 raw,
                 &series_ref.timeframe,
-                base_is_intraday,
+                true,
                 matches!(series_ref.target.as_str(), "spx" | "comp" | "dji") || (is_us && !domestic_period),
                 !is_us && (series_ref.target == "self" || other_equity),
-            );
-            context.series.insert(series_ref.clone(), series);
+            ) };
+            Ok(up_to(series, end_ts))
+        };
+        for series_ref in &refs {
+            if series_ref.target == "self" && series_ref.timeframe == base_tf {
+                continue; // the base series itself
+            }
+            let rows = if forming_refs.contains(series_ref) && !closed_refs.contains(series_ref) {
+                // Final period rows are optional only when no closed consumer needs them.
+                load_rows(series_ref, false).unwrap_or_default()
+            } else {
+                load_rows(series_ref, false)?
+            };
+            context.series.insert(series_ref.clone(), rows);
+        }
+        // C2: an in-progress period is aggregated only from stored finer rows
+        // available at each base bar (self: the base rows; others: their rows
+        // at the base timeframe). No such rows -> no forming bar for that bar.
+        for series_ref in forming_refs.iter().cloned() {
+            let sub = if series_ref.target == "self" {
+                base.clone()
+            } else {
+                load_rows(&RuntimeSeriesRef::new(&series_ref.target, &base_tf), intraday_width_secs(&series_ref.timeframe).is_some()).unwrap_or_default()
+            };
+            let native_labels = if intraday_width_secs(&series_ref.timeframe).is_some_and(|width| timeframe_secs(&base_tf).is_some_and(|base| width > base)) && (series_ref.target == "self" || super::is_equity_series_target(&series_ref.target,req.market_label())) {
+                proven.native_minute_labels(data_root,if series_ref.target == "self" {symbol} else {&series_ref.target},&series_ref.timeframe).unwrap_or_default()
+            } else { vec![] };
+            let forming = forming_series(&base, &sub, &series_ref.timeframe, &base_tf, is_us, !is_us && base_is_intraday, &native_labels);
+            context.forming.insert(series_ref, forming);
         }
 
         if let Some(market) = market {
@@ -348,20 +480,30 @@ pub fn build_graph_series(
                 } else {
                     "krx"
                 };
-                let raw = load_benchmark_operand(
+                // Benchmark data absence leaves only this beta/alpha node without a value.
+                let raw = match load_benchmark_operand(
                     cache,
                     data_root,
                     store_market,
                     &request.timeframe,
                     &resolved,
                     request.minimum_bars,
-                )?;
-                let raw = proven.period_visibility(store_market, &request.timeframe, raw)?;
+                )
+                .and_then(|raw| proven.period_visibility(store_market, &request.timeframe, raw))
+                {
+                    Ok(raw) => raw,
+                    Err(error) => {
+                        context.benchmark_errors.insert(request.node_id.clone(), error);
+                        continue;
+                    }
+                };
                 let raw = up_to(raw, end_ts);
                 let source_ref = plan.nodes.get(&request.node_id)
                     .map(|node| crate::graph_runtime::model::node_series_ref(node, &base_tf))
                     .unwrap_or_else(|| RuntimeSeriesRef::new("self", &base_tf));
-                let candles = if source_ref == RuntimeSeriesRef::new("self", &base_tf) {
+                let candles = if !base_is_intraday {
+                    shift_visibility(raw, &request.timeframe, true, is_us, false)
+                } else if source_ref == RuntimeSeriesRef::new("self", &base_tf) {
                     raw
                 } else {
                     shift_visibility(raw, &request.timeframe, base_is_intraday, is_us, false)
@@ -372,7 +514,7 @@ pub fn build_graph_series(
                         requested_target: request.requested_target.clone(),
                         resolved_target: resolved,
                         timeframe: request.timeframe.clone(),
-                        candles,
+                        candles: up_to(candles, end_ts),
                     },
                 );
             }
@@ -390,7 +532,7 @@ pub fn build_graph_series(
             }
         }
         for request in &benchmark_requests {
-            let benchmark = &context.benchmarks[&request.node_id];
+            let Some(benchmark) = context.benchmarks.get(&request.node_id) else { continue };
             let source_ref = plan
                 .nodes
                 .get(&request.node_id)
@@ -406,10 +548,12 @@ pub fn build_graph_series(
                 &benchmark.candles,
             );
             if intersections < request.minimum_bars {
-                return Err(format!(
-                    "SERIES_INPUT_UNAVAILABLE: backtest benchmark {}@{} 유효 timestamp 교집합 종가가 {}/{}개라 준비되지 않았습니다",
+                let error = format!(
+                    "backtest benchmark {}@{} 유효 timestamp 교집합 종가가 {}/{}개입니다",
                     benchmark.resolved_target, request.timeframe, intersections, request.minimum_bars
-                ));
+                );
+                context.benchmarks.remove(&request.node_id);
+                context.benchmark_errors.insert(request.node_id.clone(), error);
             }
         }
 
@@ -429,8 +573,7 @@ pub fn build_graph_series(
     })
 }
 
-/// Same-period operands share the latest availability in their bucket. Delaying
-/// both sides also covers a conservative calendar-end fallback on either side.
+/// Same-period operands share their calculation instant in the bucket.
 fn align_domestic_periods(base_tf: &str, base: &mut [Candle], context: &mut RuntimeSeriesContext) {
     let key = |tf: &str, ts| {
         matches!(tf, "1w" | "1mo" | "1y").then(|| {
@@ -492,7 +635,7 @@ fn align_domestic_periods(base_tf: &str, base: &mut [Candle], context: &mut Runt
     }
 }
 
-/// Read-only LEAN projection shares the proven domestic period clock with replay.
+/// Read-only LEAN projection shares the calculation clock with replay.
 pub fn domestic_auxiliary_timestamps(
     data_root: &str, timeframe: &str, labels: &[i64], start: &str, end: &str,
 ) -> Result<std::collections::BTreeMap<i64, i64>, String> {
@@ -515,6 +658,108 @@ pub fn domestic_auxiliary_timestamps(
 
 #[cfg(test)]
 mod tests {
+
+    fn c(ts: i64, o: f64, h: f64, l: f64, cl: f64, v: f64) -> Candle {
+        Candle::new(ts, o, h, l, cl, v)
+    }
+    const D10: i64 = 1_788_998_400; // 2026-09-10T00:00:00Z (KST 09:00)
+
+    #[test]
+    fn forming_day_aggregates_only_rows_up_to_each_base_bar() {
+        let base = vec![
+            c(D10, 100., 105., 99., 102., 3.),
+            c(D10 + 900, 102., 110., 101., 108., 2.),
+            c(D10 + 86_400, 200., 201., 199., 200., 4.),
+        ];
+        let out = forming_series(&base, &base, "1d", "15m", false, true, &[]);
+        assert_eq!(out, vec![
+            c(D10, 100., 105., 99., 102., 3.),
+            c(D10 + 900, 100., 110., 99., 108., 5.), // later rows never leak into earlier bars
+            c(D10 + 86_400, 200., 201., 199., 200., 4.), // next day starts a new period
+        ]);
+    }
+
+    #[test]
+    fn forming_ignores_zero_volume_prices_and_not_coarser_series_have_none() {
+        let base = vec![
+            c(D10, 77., 77., 77., 77., 0.), // only a zero-volume row: flat at its close, V=0
+            c(D10 + 900, 10., 12., 9., 11., 5.),
+            c(D10 + 1800, 50., 50., 50., 50., 0.), // zero-volume row does not move O/H/L/C
+        ];
+        let out = forming_series(&base, &base, "1d", "15m", false, true, &[]);
+        assert_eq!(out, vec![
+            c(D10, 77., 77., 77., 77., 0.),
+            c(D10 + 900, 10., 12., 9., 11., 5.),
+            c(D10 + 1800, 10., 12., 9., 11., 5.),
+        ]);
+        assert!(forming_series(&base, &base, "15m", "15m", false, true, &[]).is_empty());
+        assert!(forming_series(&base, &base, "1m", "15m", false, true, &[]).is_empty());
+    }
+
+    #[test]
+    fn w4_intraday_forming_values_boundaries_and_missing() {
+        for us in [false, true] {
+            let start = D10 + if us { 0 } else { 60 };
+            let rows = vec![c(start,77.,79.,70.,78.,0.), c(start+120,10.,12.,9.,11.,2.),
+                c(start+180,11.,15.,10.,14.,3.), c(start+240,500.,500.,500.,500.,0.),
+                c(D10+if us {3540} else {3600},14.,16.,12.,15.,1.),
+                c(D10+if us {3600} else {3660},20.,22.,19.,21.,4.)];
+            let mut base = rows.clone();
+            base.push(c(D10+7260,99.,99.,99.,99.,1.));
+            let expected = vec![c(start,78.,78.,78.,78.,0.), rows[1],
+                c(start+180,10.,15.,9.,14.,5.), c(start+240,10.,15.,9.,14.,5.),
+                c(rows[4].ts,10.,16.,9.,15.,6.), rows[5]];
+            assert_eq!(forming_series(&base,&rows,"60m","1m",us,!us,&[]),expected);
+            assert_eq!(forming_series(&base[2..3],&rows,"60m","1m",us,!us,&[]),expected[2..3]);
+            assert!(forming_series(&base,&[],"60m","1m",us,!us,&[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn forming_phase_uses_only_closed_native_labels_and_ignores_future_pairs() {
+        let at = |hour,minute| chrono::TimeZone::with_ymd_and_hms(&chrono_tz::America::New_York,2024,7,1,hour,minute,0).unwrap().timestamp();
+        let lower = vec![c(at(10,9),5.,6.,4.,5.,3.),c(at(10,34),5.,5.,5.,5.,0.)];
+        let mut future = lower.clone(); future.push(c(at(10,49),500.,600.,400.,500.,99.));
+        for (labels,expected) in [(vec![],c(at(10,34),5.,6.,4.,5.,3.)),(vec![at(9,30)],c(at(10,34),5.,5.,5.,5.,0.))] {
+            let normal = forming_series(&lower,&lower,"60m","1m",true,false,&labels);
+            let mut future_labels=labels.clone();future_labels.push(at(10,30));
+            let changed = forming_series(&lower,&future,"60m","1m",true,false,&future_labels);
+            assert_eq!(normal.last(),Some(&expected));
+            assert_eq!(normal,changed);
+        }
+    }
+
+    #[test]
+    fn domestic_native_forming_extends_the_last_closed_end_label() {
+        let rows=vec![c(D10+600,10.,12.,9.,11.,2.),c(D10+1800,11.,15.,10.,14.,3.)];
+        let last_end=D10-1800; // 08:30 closed end => current native interval ends 09:30
+        let normal=forming_series(&rows,&rows,"60m","1m",false,true,&[last_end]);
+        let with_future=forming_series(&rows,&rows,"60m","1m",false,true,&[last_end,D10+1800,D10+5400]);
+        assert_eq!(normal,vec![rows[0],c(D10+1800,10.,15.,9.,14.,5.)]);
+        assert_eq!(normal,with_future);
+    }
+
+    #[test]
+    fn forming_week_spans_days_and_resets_at_the_week_boundary() {
+        // Date-labelled daily rows (UTC date label): Mon, Tue, then next Monday.
+        let mon = 1_788_739_200; // 2026-09-07 (Monday)
+        let base = vec![
+            c(mon, 10., 15., 9., 12., 100.),
+            c(mon + 86_400, 12., 20., 11., 18., 50.),
+            c(mon + 7 * 86_400, 30., 31., 29., 30., 10.),
+        ];
+        let weekday = chrono::DateTime::from_timestamp(mon, 0).unwrap().date_naive();
+        assert_eq!(chrono::Datelike::weekday(&weekday), chrono::Weekday::Mon);
+        let out = forming_series(&base, &base, "1w", "1d", false, false, &[]);
+        assert_eq!(out, vec![
+            c(mon, 10., 15., 9., 12., 100.),
+            c(mon + 86_400, 10., 20., 9., 18., 150.),
+            c(mon + 7 * 86_400, 30., 31., 29., 30., 10.),
+        ]);
+        // Year/month use the same rule: a monthly bar on a daily base.
+        let month = forming_series(&base, &base, "1mo", "1d", false, false, &[]);
+        assert_eq!(month[2], c(mon + 7 * 86_400, 10., 31., 9., 30., 160.));
+    }
     use super::*;
     use crate::graph_runtime::model::RuntimeSeriesRef;
 

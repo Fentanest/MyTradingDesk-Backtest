@@ -139,7 +139,7 @@ fn mutate_calendar(f: &Fixture, day: &str, state: CalendarState) {
     std::fs::write(p, serde_json::to_vec(&c).unwrap()).unwrap();
 }
 #[test]
-fn cal0i_regular_friday_month_and_year_close_utc_labels() {
+fn cal0i_requested_period_labels_do_not_wait_for_close() {
     for (tf, before, after, label) in [
         (
             "W",
@@ -156,10 +156,8 @@ fn cal0i_regular_friday_month_and_year_close_utc_labels() {
         ("Y", "2026-12-31T20:59:59Z", "2026-12-31T21:00:01Z", "2026"),
     ] {
         let (f, u) = fixture(1);
-        assert!(planned(&f, &u, before)
-            .frozen_legs
-            .iter()
-            .all(|l| l.period != tf || l.bucket_id != label));
+        assert!(planned(&f, &u, before).frozen_legs.iter()
+            .any(|l| l.period == tf && l.bucket_id == label));
         let st = planned(&f, &u, after);
         let l = st
             .frozen_legs
@@ -170,41 +168,37 @@ fn cal0i_regular_friday_month_and_year_close_utc_labels() {
             bucket(&bar(&l.target_date, 100.), tf).as_deref(),
             Some(label)
         );
-        assert!(l.completion.as_ref().unwrap().allowed.contains(label));
+        assert_eq!(l.completion.as_ref().unwrap().end, l.target_date);
     }
 }
 #[test]
-fn cal0i_holes_listing_forming_and_latest_zero_calls() {
+fn cal0i_requested_ranges_use_actual_rows_without_listing_or_forming_gate() {
     let (f, u) = fixture(1);
     seed(&f.root, "W", &["2026-09-04"], 100.);
     let st = planned(&f, &u, "2026-09-28T21:00:00Z");
     let w = st.frozen_legs.iter().find(|l| l.period == "W").unwrap();
     assert_eq!(
-        w.completion.as_ref().unwrap().missing,
-        BTreeSet::from(["2026-W37".into(), "2026-W38".into(), "2026-W39".into()])
+        (&w.completion.as_ref().unwrap().start, &w.completion.as_ref().unwrap().end),
+        (&"2026-08-31".to_string(), &"2026-09-28".to_string())
     );
-    assert!(st.frozen_legs.iter().all(|l| l.period != "M")); // September forming; August pre-listing.
-    let mut response = vec![bar("2026-09-25", 100.), bar("2026-09-28", 100.)];
-    w.completion.as_ref().unwrap().retain("W", &mut response);
-    assert_eq!(response.len(), 1);
+    let month = st.frozen_legs.iter().find(|l| l.period == "M").unwrap();
+    assert_eq!(month.completion.as_ref().unwrap().start, "1985-01-01");
     seed(
         &f.root,
         "W",
         &["2026-09-04", "2026-09-11", "2026-09-18", "2026-09-25"],
         100.,
     );
-    assert!(planned(&f, &u, "2026-09-28T21:00:00Z")
-        .frozen_legs
-        .is_empty());
+    assert_eq!(planned(&f, &u, "2026-09-28T21:00:00Z").frozen_legs.len(), 3);
 }
 #[test]
-fn cal0i_holiday_and_unverified_are_not_guessed() {
+fn cal0i_requested_date_survives_holiday_and_unverified_diagnostics() {
     let (f, u) = fixture(1);
     mutate_calendar(&f, "20260925", CalendarState::Unverified);
     assert!(planned(&f, &u, "2026-09-25T21:00:00Z")
         .frozen_legs
         .iter()
-        .all(|l| l.bucket_id != "2026-W39"));
+        .any(|l| l.period == "W" && l.target_date == "2026-09-25"));
     mutate_calendar(&f, "20260925", CalendarState::ConfirmedClosed);
     let st = planned(&f, &u, "2026-09-25T21:00:00Z");
     assert_eq!(
@@ -213,31 +207,11 @@ fn cal0i_holiday_and_unverified_are_not_guessed() {
             .find(|l| l.bucket_id == "2026-W39")
             .unwrap()
             .target_date,
-        "2026-09-24"
+        "2026-09-25"
     );
 }
 #[test]
-fn cal0i_rebase_preserves_stored_unverified_but_not_new_buckets() {
-    let p = PeriodCompletion {
-        calendar_start: date("2026-08-01"),
-        start: "2026-09-01".into(),
-        end: "2026-09-27".into(),
-        allowed: BTreeSet::from(["2026-W39".into()]),
-        missing: BTreeSet::from(["2026-W39".into()]),
-    };
-    let old = vec![bar("2026-09-18", 100.)];
-    let mut full = vec![
-        bar("2026-09-11", 50.),
-        bar("2026-09-18", 50.),
-        bar("2026-09-25", 50.),
-        bar("2026-09-28", 50.),
-    ];
-    p.retain_rebase("W", &mut full, &old);
-    assert_eq!(full, vec![bar("2026-09-18", 50.), bar("2026-09-25", 50.)]);
-    assert!(mismatch(&old, &full, "W"));
-}
-#[test]
-fn cal0i_frozen_restart_and_y_exhaustion() {
+fn cal0i_frozen_restart_preserves_manifest_and_failed_attempt_diagnostics() {
     let (f, u) = fixture(1);
     let mut st = planned(&f, &u, "2026-12-31T21:00:01Z");
     st.campaign_id = "cal0i-test".into();
@@ -260,9 +234,16 @@ fn cal0i_frozen_restart_and_y_exhaustion() {
     item.state.ls_attempts = 2;
     st.isolated.insert(incremental::key(&y), item);
     record_exhausted(&f.root, &mut st);
-    assert!(st.period_exhausted.contains_key("S00000:Y"));
+    let failed = &st.isolated[&incremental::key(&y)];
+    assert_eq!(failed.state.ls_attempts, 2);
+    assert_eq!(failed.state.coverage_state, crate::candle_store::UpdateCoverageState::FallbackUnsupported);
+    st.period_exhausted.insert("S00000:Y".into(), PeriodExhaustion {
+        stored_hash: None, allowed: BTreeSet::from(["2026".into()]),
+        missing: BTreeSet::from(["2026".into()]), campaign_id: "old-calendar".into(), error_class: "old-gap".into(),
+    });
     plan(&f.root, &u, &mut st, at("2027-01-01T22:00:00Z")).unwrap();
-    assert!(st.frozen_legs.iter().all(|l| l.period != "Y"));
+    assert!(st.frozen_legs.iter().any(|l| l.period == "Y" && l.target_date == "2027-01-01"));
+    assert!(st.period_exhausted.contains_key("S00000:Y"));
 }
 struct DailyMeasurement {
     calls: usize,
@@ -336,57 +317,9 @@ async fn cal0i_12203_plan_is_after_daily_checkpoint_and_measured() {
     let st = planned(&f, &u, "2026-09-25T20:00:01Z");
     let micros = timer.elapsed().as_micros();
     assert_eq!(before, std::fs::read(update_state_path(&f.root)).unwrap());
-    assert_eq!(st.frozen_legs.len(), 12203);
+    assert_eq!(st.frozen_legs.len(), 12203 * 3);
     assert_eq!(executor.calls, 12203);
-    println!("CAL0I_PLAN symbols=12203 csv_reads=36609 calendar_loads=1 plan_us={micros} daily_executor_us={daily_us} daily_calls=12203 daily_done_before_plan=12203 daily_checkpoint_unchanged=true offline_executor=true");
-}
-
-#[test]
-fn cal0i_early_close_uses_regular_override_not_after_session() {
-    let (f, u) = fixture(1);
-    let p = Path::new(&f.root).join("shared/market-calendar/market-ledger.json");
-    let mut c: MarketCalendarLedger = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-    let entry = c.entries.iter_mut().find(|e| e.date == "20260925").unwrap();
-    entry.boundary_overrides = Some(crate::calendar_contract::BoundaryOverrides {
-        timezone: "America/New_York".into(),
-        suppressed_windows: vec![],
-        windows: vec![crate::calendar_contract::BoundaryWindow {
-            window_code: "regular".into(),
-            start: "09:30:00".into(),
-            end: "13:00:00".into(),
-        }],
-        candle_slot_contract_sha256: crate::calendar_contract::Contract::from_dir(
-            &crate::calendar_contract::contract_dir(),
-        )
-        .unwrap()
-        .sha256,
-        boundary_proof_id: "cal0i-early".into(),
-    });
-    entry.proof.source_refs = vec!["cal0i-offline".into()];
-    entry.proof.source_row_hashes = vec!["a".repeat(64)];
-    let b = entry.boundary_overrides.as_mut().unwrap();
-    b.boundary_proof_id = crate::calendar_contract::boundary_proof_id(
-        &entry.market,
-        &entry.venue,
-        &entry.date,
-        b,
-        &entry
-            .proof
-            .source_refs
-            .iter()
-            .cloned()
-            .zip(entry.proof.source_row_hashes.iter().cloned())
-            .collect::<Vec<_>>(),
-    );
-    std::fs::write(p, serde_json::to_vec(&c).unwrap()).unwrap();
-    assert!(planned(&f, &u, "2026-09-25T16:59:59Z")
-        .frozen_legs
-        .iter()
-        .all(|l| l.bucket_id != "2026-W39"));
-    assert!(planned(&f, &u, "2026-09-25T17:00:01Z")
-        .frozen_legs
-        .iter()
-        .any(|l| l.bucket_id == "2026-W39"));
+    println!("CAL0I_PLAN symbols=12203 csv_reads=36609 calendar_loads=0 plan_us={micros} daily_executor_us={daily_us} daily_calls=12203 daily_done_before_plan=12203 daily_checkpoint_unchanged=true offline_executor=true");
 }
 
 async fn write_provider(root: &str, tf: &str, bars: &[Candle], replace: bool) -> Result<usize> {
@@ -443,24 +376,20 @@ async fn cal0i_real_wal_rebase_preserves_history_and_rejects_partial_basis() {
         before,
         std::fs::read(csv_path(&f.root, "W", "S00000")).unwrap()
     );
-    let mut full = vec![
+    let full = vec![
         bar("2026-09-04", 50.),
         bar("2026-09-11", 50.),
         bar("2026-09-18", 50.),
         bar("2026-09-25", 50.),
         bar("2026-09-28", 50.),
     ];
-    leg.completion
-        .as_ref()
-        .unwrap()
-        .retain_rebase("W", &mut full, &old);
     write_provider(&f.root, "W", &full, true).await.unwrap();
     assert_eq!(
         read_candles(&f.root, "W", "S00000")
             .iter()
             .map(|c| c.close)
             .collect::<Vec<_>>(),
-        vec![50.; 4]
+        vec![50.; 5]
     );
     assert!(
         !complete(&f.root, "S00000", "W", leg.completion.as_ref().unwrap())
@@ -472,7 +401,7 @@ async fn cal0i_real_wal_rebase_preserves_history_and_rejects_partial_basis() {
 }
 
 #[tokio::test]
-async fn cal0i_actual_ls_pipeline_rebases_and_discards_forming_response() {
+async fn requested_us_period_without_calendar_stores_rows_and_preserves_partial_receipt() {
     let (f, universe) = fixture(1);
     write_provider(
         &f.root,
@@ -482,24 +411,44 @@ async fn cal0i_actual_ls_pipeline_rebases_and_discards_forming_response() {
     )
     .await
     .unwrap();
-    let mut st = planned(&f, &universe, "2026-09-25T20:00:01Z");
+    std::fs::remove_file(Path::new(&f.root).join("shared/market-calendar/market-ledger.json")).unwrap();
+    let mut st = UsUpdateState { target_date: "2026-09-25".into(), ..Default::default() };
+    plan(&f.root, &universe, &mut st, at("2026-09-26T20:00:01Z")).unwrap();
+    assert_eq!(st.frozen_legs.len(), 3);
+    assert!(st.frozen_legs.iter().all(|l| l.target_date == "2026-09-25"));
     let leg = st
         .frozen_legs
         .iter()
         .find(|l| l.period == "W")
         .unwrap()
         .clone();
+    let partial_response = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let partial_mode = partial_response.clone();
     let seen = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let requests = seen.clone();
     let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
         let requests = requests.clone();
+        let partial_mode = partial_mode.clone();
         async move {
             requests.lock().unwrap().push(request.clone());
-            axum::Json(serde_json::json!({"request_id":request["request_id"],"tr":"g3204","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","rsp_msg":"success","g3204OutBlock":{"cts_date":"","cts_info":""},"g3204OutBlock1":(["20260904","20260911","20260918","20260925","20260928"].map(|date|serde_json::json!({"date":date,"open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"})))},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null}))
+            if request["tr"] == "g3203" {
+                return axum::Json(serde_json::json!({"request_id":request["request_id"],"tr":"g3203","status":200,
+                    "headers":{"tr_cont":"Y","tr_cont_key":"next"},
+                    "payload":{"rsp_cd":"00000","rsp_msg":"success","g3203OutBlock":{"cts_date":"20260924","cts_time":"193000"},
+                        "g3203OutBlock1":[{"date":"20260925","loctime":"093100","open":"50","high":"50","low":"50","close":"50","exevol":"1"}]},
+                    "sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null}));
+            }
+            let mut response = serde_json::json!({"request_id":request["request_id"],"tr":"g3204","status":200,"headers":{"tr_cont":"N","tr_cont_key":""},"payload":{"rsp_cd":"00000","rsp_msg":"success","g3204OutBlock":{"cts_date":"","cts_info":""},"g3204OutBlock1":(["20260904","20260911","20260918","20260925","20260928"].map(|date|serde_json::json!({"date":date,"open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"})))},"sent_at":"2026-09-25T20:00:01Z","attempts":1,"result":"success","outcome_unknown":false,"retryable":false,"error":null});
+            if partial_mode.load(Ordering::Relaxed) {
+                response["headers"]["tr_cont"] = serde_json::json!("Y");
+                response["payload"]["g3204OutBlock"]["cts_date"] = serde_json::json!("20260928");
+                response["payload"]["g3204OutBlock1"] = serde_json::json!([{"date":"20260929","open":"50","high":"50","low":"50","close":"50","volume":"1","amount":"50"}]);
+            }
+            axum::Json(response)
         }
     }));
     let app = app.route("/v2/capabilities", axum::routing::get(|| async {
-        axum::Json(serde_json::json!({"key_pool":"v1","trs":{"g3204":{"healthy_keys":1,"unique_keys":1}}}))
+        axum::Json(serde_json::json!({"key_pool":"v1","trs":{"g3204":{"healthy_keys":1,"unique_keys":1},"g3203":{"healthy_keys":1,"unique_keys":1}}}))
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -546,8 +495,7 @@ async fn cal0i_actual_ls_pipeline_rebases_and_discards_forming_response() {
     .unwrap();
     assert_eq!(outcome, incremental::Disposition::Settled(true));
     let stored = read_candles(&f.root, "W", "S00000");
-    assert_eq!(stored.len(), 4);
-    assert!(stored.iter().all(|c| c.close == 50.));
+    assert_eq!(stored, ["2026-09-04", "2026-09-11", "2026-09-18", "2026-09-25", "2026-09-28"].map(|date| bar(date, 50.)));
     let requests = seen.lock().unwrap();
     assert_eq!(
         requests.len(),
@@ -558,9 +506,43 @@ async fn cal0i_actual_ls_pipeline_rebases_and_discards_forming_response() {
         assert_eq!(request["confirmed_us_equity_period"], true);
     }
     assert!(!update_state_path(&f.root).exists());
-    assert!(planned(&f, &universe, "2026-09-25T20:00:01Z")
-        .frozen_legs
-        .is_empty());
+    assert_eq!(planned(&f, &universe, "2026-09-25T20:00:01Z").frozen_legs.len(), 3);
+    assert_eq!(requests[0]["body"]["g3204InBlock"]["sdate"], "20260831");
+    assert_eq!(requests[0]["body"]["g3204InBlock"]["edate"], "20260925");
+    drop(requests);
+    partial_response.store(true, Ordering::Relaxed);
+    let mut partial = planned(&f, &universe, "2026-09-25T20:00:01Z");
+    partial.period_only = true;
+    partial.campaign_id = "cal0i-partial".into();
+    let mut budget = RunBudget::new(1);
+    incremental::one(&f.root, &mut partial, &leg, &mut executor, &mut budget,
+        &incremental::Policy { deadline: None, delays: [std::time::Duration::ZERO; 2] }).await.unwrap();
+    assert_eq!(budget.used, 1);
+    assert!(read_candles(&f.root, "W", "S00000").contains(&bar("2026-09-29", 50.)));
+    let item = partial.isolated.get(&incremental::key(&leg)).unwrap();
+    assert!(!item.state.coverage_state.is_complete());
+    let intent = item.state.commit_intent.clone().unwrap();
+    assert!(!crate::candle_wal::collection_committed(&f.root, &csv_path(&f.root,"W","S00000"), &intent).unwrap());
+    // The same receipt check is used after a crash between WAL commit and checkpoint.
+    let mut inflight = item.clone();
+    inflight.state.execution_state = crate::candle_store::UpdateExecutionState::LsInflight;
+    partial.inflight = Some(inflight);
+    incremental::one(&f.root, &mut partial, &leg, &mut executor, &mut budget,
+        &incremental::Policy { deadline: None, delays: [std::time::Duration::ZERO; 2] }).await.unwrap();
+    assert_eq!(budget.used, 1);
+    assert!(!partial.isolated[&incremental::key(&leg)].state.coverage_state.is_complete());
+    let minute_leg = UpdateLeg { period:"1m".into(), bucket_id:"2026-09-25".into(), completion:None, ..leg.clone() };
+    let mut minute = UsUpdateState { campaign_id:"partial-minute".into(), target_date:"2026-09-25".into(), ..Default::default() };
+    let mut minute_budget = RunBudget::new(1);
+    incremental::one(&f.root, &mut minute, &minute_leg, &mut executor, &mut minute_budget,
+        &incremental::Policy { deadline:None, delays:[std::time::Duration::ZERO;2] }).await.unwrap();
+    assert_eq!(read_candles(&f.root,"1m","S00000"),
+        [Candle::new(at("2026-09-25T13:30:00Z").timestamp(),50.,50.,50.,50.,1.)], "{:?}", minute.isolated);
+    let item = &minute.isolated[&incremental::key(&minute_leg)];
+    assert!(!item.state.coverage_state.is_complete());
+    assert_eq!(minute_budget.used, 1);
+    assert!(!crate::candle_wal::collection_committed(&f.root,&csv_path(&f.root,"1m","S00000"),
+        item.state.commit_intent.as_ref().unwrap()).unwrap());
     server.abort();
 }
 
@@ -584,4 +566,22 @@ fn cal0i_fix1_generation_busy_is_never_period_exhaustion() {
         st.period_exhausted.is_empty(),
         "Busy is retryable, not provider exhaustion"
     );
+}
+
+#[test]
+fn degate_period_completion_uses_stored_values_without_proof_or_wal() {
+    let (f, _) = fixture(1);
+    let path = csv_path(&f.root, "W", "S00000");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let candle = bar("2026-09-28", 50.);
+    let row = crate::candle_csv::Row::legacy(candle);
+    std::fs::write(&path, row.encode()).unwrap();
+    let plan = PeriodCompletion {
+        calendar_start: None, start: "2026-09-28".into(), end: "2026-10-04".into(),
+        allowed: BTreeSet::new(), missing: BTreeSet::from(["2026-W40".into()]),
+    };
+    assert!(complete(&f.root, "S00000", "W", &plan).unwrap().is_empty());
+    assert_eq!(crate::candle_csv::read(&path).unwrap()[0].candle, candle);
+    std::fs::write(&path, "invalid,candle\n").unwrap();
+    assert!(complete(&f.root, "S00000", "W", &plan).is_err());
 }

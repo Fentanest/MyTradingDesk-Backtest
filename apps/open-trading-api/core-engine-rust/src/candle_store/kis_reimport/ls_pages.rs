@@ -128,14 +128,3 @@ pub(super) fn validate_page(c:&Coordinate,p:&Pending,raw:&str,previous:Option<&P
     ensure!(serde_json::to_value(&rebuilt.provider)?==serde_json::to_value(&p.provider)?,"LS provider proof changed");
     Ok(())
 }
-
-pub(super) fn require_calendar(root:&Path,c:&Coordinate)->Result<()> {
-    let target=NaiveDate::parse_from_str(&c.target,"%Y%m%d")?;
-    operator::closed(c,chrono::Utc::now())?;
-    let engine=crate::candle_expectations::ExpectationEngine::load(root,0)?;
-    ensure!(matches!(engine.expected_periods("regular","regular","D",crate::candle_expectations::DateRange{
-        start:target,end:target,as_of:chrono::Utc::now() })?,
-        crate::candle_expectations::PeriodOutcome::Available{periods,..} if periods.iter().any(|p|p.state==crate::candle_expectations::PeriodState::Closed)),
-        "US target is not a calendar-verified closed trading day");
-    Ok(())
-}

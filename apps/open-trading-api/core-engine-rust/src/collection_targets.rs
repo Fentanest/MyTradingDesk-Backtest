@@ -8,7 +8,7 @@
 //!   (사용자 결정 2026-10-22 9번). 첫 미장 캠페인보다 먼저 불린다(`main.rs`).
 //! - 파일이 없거나 깨졌으면 **모름**이다. 빈 목록으로 읽지 않는다(모름≠0).
 //!
-//! C2(§3.2): equity 새 적재의 **입구 판정** [`equity_admission`](수집 대상 ∧ ¬휴지통)을
+//! Automatic equity selection uses target membership and deletion history; explicit requests validate identity.
 //! 여기 한 곳에 둔다. 추가 → 새 요청 즉시 시작, 빼기(목록 모드에서 대상 밖이 됨) →
 //! 그 종목 equity 요청을 `target_removed` 로 은퇴, 종목별 진행 읽기 API.
 //! 정기 작업 연결(C3), 휴지통 기록·필터(C4)는 이 판정을 쓰는 쪽에서 붙인다.
@@ -256,21 +256,22 @@ pub(crate) fn admission_locked(data_root: &str, market: Market, raw: &str) -> Ad
     judge(data_root, market, &doc, &known, &code)
 }
 
-/// Deletion eligibility ignores trash, and checks collection membership itself.
-pub(crate) fn target_locked(root: &str, market: Market, code: &str) -> Result<bool> {
-    let doc=load(root,market)?;
-    let known=known_symbols(root,market).map_err(|e| anyhow!("{e:?}"))?;
-    Ok(listed_or_all(&doc,code) && known.contains_key(code)
-        && !(market==Market::Kr && crate::candle_store::is_ingestion_excluded(code)))
-}
-
-/// 잠금을 잡고 판정만 돌려준다(요청을 만들지 않는 입구 — U10 재적재·U30 기간 초기화·
-/// 좌표 재시도). 잠금 실패는 모름이다.
-pub(crate) fn equity_admission(data_root: &str, market: Market, code: &str) -> Admission {
+/// Automatic selection fails closed when membership cannot be read.
+pub(crate) fn automatic_admission(data_root: &str, market: Market, code: &str) -> Admission {
     match lock() {
         Ok(_guard) => admission_locked(data_root, market, code),
         Err(error) => Admission::Unknown(format!("{error:#}")),
     }
+}
+
+/// Explicit requests validate identity, independently of automatic membership.
+pub(crate) fn equity_admission(_root: &str, market: Market, code: &str) -> Admission {
+    if normalize_code(market, code).is_some() { Admission::Admitted }
+    else { Admission::Unknown("invalid_symbol".into()) }
+}
+pub(crate) fn admit_requested_equity_locked(market: Market, code: &str) -> Result<MutexGuard<'static, ()>> {
+    anyhow::ensure!(normalize_code(market, code).is_some(), "invalid_symbol");
+    lock()
 }
 
 /// 수집 대상 실효 집합(C3, PLAN-v0.3 §3.3) — 정기 갱신·백필·딥닝·기간 완성·분봉
@@ -879,7 +880,7 @@ fn keys_for(
 /// 요청은 중복 판정에서 빠지므로 다시 추가하면 새 요청이 생긴다.
 fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes: &[String]) -> Value {
     let mut rows = Vec::new();
-    let mut started = 0usize;
+    let mut manual_ids = Vec::new();
     for code in codes {
         let (keys, nxt_note) = target_keys(&state.data_root, market, code);
         for key in keys {
@@ -889,7 +890,7 @@ fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes:
                 .register(key, TARGET_REQUEST_SOURCE)
                 .and_then(|(request_id, duplicate)| {
                     if !duplicate {
-                        started += state.candle_ingestion.start(&crate::candle_ingestion::ControlScope {
+                        state.candle_ingestion.start(&crate::candle_ingestion::ControlScope {
                             request_id: Some(request_id.clone()),
                             ..Default::default()
                         })?;
@@ -897,6 +898,7 @@ fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes:
                     Ok((request_id, duplicate))
                 }) {
                 Ok((request_id, duplicate)) => {
+                    manual_ids.push(request_id.clone());
                     row["request_id"] = json!(request_id);
                     row["duplicate"] = json!(duplicate);
                 }
@@ -912,9 +914,7 @@ fn register_added(state: &Arc<crate::state::EngineState>, market: Market, codes:
             rows.push(json!({"code": code, "market": "nxt", "skipped": note}));
         }
     }
-    if started > 0 {
-        crate::candle_ingestion::spawn_worker(state.clone());
-    }
+    crate::candle_ingestion::spawn_worker_for_requests(state.clone(), manual_ids);
     Value::Array(rows)
 }
 
@@ -1434,14 +1434,14 @@ mod tests {
         };
 
         // 전체 모드: 매니페스트·마스터 안은 허용, 밖·수집 제외는 거부. 지수는 판정 밖.
-        let (miss, _) = service.register(key("equity_us", "us", "AAPL"), "consumer_store_miss").unwrap();
+        let (miss, _) = service.register(key("equity_us", "us", "AAPL"), TARGET_REQUEST_SOURCE).unwrap();
         for (asset, market, symbol) in [("equity_us", "us", "MSFT"), ("equity_kr", "krx", "008500")] {
             assert_eq!(
-                refusal(service.register(key(asset, market, symbol), "consumer_store_miss")).as_deref(),
+                refusal(service.register(key(asset, market, symbol), TARGET_REQUEST_SOURCE)).as_deref(),
                 Some("수집 대상 아님")
             );
         }
-        service.register(key("index_kr", "krx", "001"), "consumer_store_miss").unwrap();
+        service.register(key("index_kr", "krx", "001"), TARGET_REQUEST_SOURCE).unwrap();
 
         // 목록 모드로 바꾸면 목록 밖 AAPL 요청은 은퇴, 어느 입구로도 새 요청이 안 생긴다.
         set_mode(&root, Market::Us, Mode::List, retire).unwrap();
@@ -1465,9 +1465,9 @@ mod tests {
         assert_eq!(state_of(&first).state, RequestState::Completed);
         remove_symbol(&root, Market::Us, "AAPL", retire).unwrap();
         assert_eq!(state_of(&first).state, RequestState::Failed);
-        assert!(service.restart(&ControlScope { all: true, ..Default::default() }, RestartMode::FromScratch)
-            .unwrap()
-            .is_empty(), "은퇴 요청은 from-scratch 재시작으로 되살아나지 않는다");
+        let explicit = service.restart(&ControlScope { request_id:Some(first.clone()), ..Default::default() }, RestartMode::FromScratch).unwrap();
+        assert_eq!(explicit.len(),1, "explicit restart is independent of automatic membership");
+        service.pause(&ControlScope {request_id:Some(explicit[0].clone()),..Default::default()}).unwrap();
         add_symbols(&root, Market::Us, &["AAPL".into()]).unwrap();
         let (second, duplicate) = service.register(key("equity_us", "us", "AAPL"), TARGET_REQUEST_SOURCE).unwrap();
         assert!(!duplicate && second != first, "다시 추가는 새 요청");

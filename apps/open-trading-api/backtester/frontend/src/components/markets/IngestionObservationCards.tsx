@@ -66,10 +66,10 @@ export function IngestionObservationCards({ observations, freshness }: { observa
         </div>
         {block.status !== "ok" && block.legacyDiagnostics ? <p className="ds-muted" style={{ margin: 0 }}>{block.legacyDiagnostics}</p> : null}
         {owner === "ectl" ? <>
-          {pct === null ? <p style={{ margin: 0 }}>자료 없음</p> : tile("처리율", pct === null ? "—" : `${pct.toFixed(1)}%`)}
+          {pct === null ? <p style={{ margin: 0 }}>— · 처리율 자료를 확인할 수 없습니다.</p> : tile("처리율", pct === null ? "—" : `${pct.toFixed(1)}%`)}
           <p className="ds-muted" style={{ margin: 0 }}>요청이 끝나도 누락된 데이터가 있을 수 있습니다.</p>
         </> : <>
-          {!hasProgress && pct === null ? <p style={{ margin: 0 }}>자료 없음</p> : <>
+          {!hasProgress && pct === null ? <p style={{ margin: 0 }}>— · 수집 건수와 처리율을 확인할 수 없습니다.</p> : <>
           <div>
             {hasProgress ? <div className="ds-stat-value" style={{ fontSize: 22 }}>{totals!.processed_count!.toLocaleString("ko-KR")}<span className="ds-muted" style={{ fontSize: 14, fontWeight: 400 }}> / {totals!.total!.toLocaleString("ko-KR")} 처리</span></div> : <div className="ds-stat-value" style={{ fontSize: 22 }}>—</div>}
             <div className="ds-progress" style={{ marginTop: 6 }} role="progressbar" aria-label="처리율" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct ?? undefined}><span style={{ width: `${pct ?? 0}%` }} /></div>

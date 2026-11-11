@@ -66,7 +66,7 @@
     "offset": {"anyOf": [{"type": "integer", "minimum": 0}, {"$ref": "#/$defs/param_ref"}]},
     "timeframe": {"anyOf": [{"type": "string", "pattern": "^(?:context|[1-9][0-9]*m|1d|1w|1mo|1y)$"}, {"$ref": "#/$defs/param_ref"}], "description": "context/1m/Nm/1d/1w/1mo/1y. context와 scope 미지정은 실행 base 주기. 분 m과 월 mo는 대소문자 변환으로 합치지 않는다. 1M은 허용하지 않는다. 과거 봉 원천·가시성은 U9 검사."},
     "hhmm": {"type": "string", "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
-    "reference": {"anyOf": [{"enum": ["last_closed", "closed_offset", "forming"]}, {"$ref": "#/$defs/param_ref"}], "default": "last_closed", "description": "forming은 WTS live만; 두 백테스트는 HISTORICAL_FORMING_UNSUPPORTED. last_closed로 조용히 변경 금지."},
+    "reference": {"anyOf": [{"enum": ["last_closed", "closed_offset", "forming"]}, {"$ref": "#/$defs/param_ref"}], "default": "last_closed", "description": "과거 forming은 저장된 하위 행 집계; 부재는 해당 노드 값 없음+안내. closed/미래 값으로 대체 금지."},
     "operator": {"type": "string", "enum": ["greater_than", "less_than", "greater_equal", "less_equal", "equal", "not_equal", "cross_above", "cross_below", "breaks"], "description": "operator_normalization 적용 후 표준값. equal=abs(lhs-rhs)<1e-9; breaks=greater_than. between은 OPERATOR_BETWEEN_UNRESOLVED."},
     "trigger": {"enum": ["bar_close", "quote_tick", "session_open", "session_close", "order_fill", "position_closed"], "description": "quote_tick/order_fill/position_closed는 두 백테스트 HISTORICAL_EVENT_UNSUPPORTED."},
     "metadata": {

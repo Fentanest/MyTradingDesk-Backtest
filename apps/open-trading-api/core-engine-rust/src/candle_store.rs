@@ -1,7 +1,7 @@
 //! M2: runtime-selected ledger admission precedes quarantine/proof/staging and CSV locks.
 //! Passing a fresh lease from inside a CSV critical section was rejected.
-//! N7-G: scheduled due decisions come only from N2; calendar-closed D no longer
-//! suppresses W/M/Y. Frozen campaign tasks and N1 eligibility hashes survive
+//! Collection uses requested dates; N2 calendar decisions remain diagnostic.
+//! Frozen campaign tasks and N1 eligibility hashes survive
 //! restart; rebuilding their denominator from a refreshed master was rejected.
 //! N7-D retains row provenance through locked WAL merges and immutable proofs.
 //! Pre-merging old Candle values into a fresh batch was rejected because that
@@ -144,64 +144,11 @@ impl Drop for ManualUpdateGuard {
     }
 }
 
-fn manual_window(
-    descriptor: &crate::ingestion_coordinates::RetryDescriptor,
-    at: chrono::DateTime<Utc>,
-) -> Result<(Option<String>, std::time::Duration)> {
-    let target = NaiveDate::parse_from_str(&descriptor.target_date, "%Y-%m-%d")
-        .context("historical_retry_target_unsupported")?;
-    let (hh, mm) = parse_hhmm(&venue_update_time(&descriptor.venue));
-    let local = crate::util::kst_offset();
-    let start = local
-        .from_local_datetime(
-            &target
-                .and_hms_opt(hh, mm, 0)
-                .ok_or_else(|| anyhow!("safety_window_unavailable"))?,
-        )
-        .single()
-        .ok_or_else(|| anyhow!("safety_window_unavailable"))?
-        .with_timezone(&Utc);
-    let key = format!(
-        "CANDLE_UPDATE_WINDOW_MINUTES_{}",
-        normalize_venue(&descriptor.venue).to_uppercase()
-    );
-    let minutes = std::env::var(key)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(if normalize_venue(&descriptor.venue) == "nxt" {
-            450
-        } else {
-            660
-        });
-    let end = start + Duration::minutes(i64::try_from(minutes).unwrap_or(i64::MAX));
-    anyhow::ensure!(at < end, "historical_retry_target_unsupported");
-    let persisted = descriptor
-        .not_before
-        .as_deref()
-        .map(DateTime::parse_from_rfc3339)
-        .transpose()
-        .map_err(|_| anyhow!("invalid_retry_state"))?
-        .map(|value| value.with_timezone(&Utc));
-    let not_before = if at < start { Some(start) } else { None };
-    let not_before = match (not_before, persisted.filter(|value| *value > at)) {
-        (Some(left), Some(right)) => Some(left.max(right)),
-        (left, right) => left.or(right),
-    };
-    anyhow::ensure!(
-        not_before.is_none_or(|value| value < end),
-        "safety_window_unavailable"
-    );
-    let remaining = (end - at)
-        .to_std()
-        .map_err(|_| anyhow!("safety_window_unavailable"))?;
-    Ok((not_before.map(|value| value.to_rfc3339()), remaining))
-}
-
 pub(crate) fn manual_retry_preflight(
     state: &EngineState,
     descriptor: &crate::ingestion_coordinates::RetryDescriptor,
 ) -> Result<Option<String>> {
-    let _maintenance_writer = collection_gate::collector(&state.data_root)?;
+    let _maintenance_writer = collection_gate::writer(&state.data_root)?;
     anyhow::ensure!(!UPDATE_RUNNING.load(Ordering::SeqCst), "already_running");
     anyhow::ensure!(
         !state.gateway_internal_url.is_empty(),
@@ -212,7 +159,7 @@ pub(crate) fn manual_retry_preflight(
     if descriptor.execution_state == "kis_queued" || descriptor.attempts_ls >= 3 {
         anyhow::ensure!(descriptor.attempts_kis < 3, "attempts_exhausted");
     }
-    manual_window(descriptor, Utc::now()).map(|value| value.0)
+    Ok(None)
 }
 
 pub(crate) async fn manual_retry_one(
@@ -221,7 +168,7 @@ pub(crate) async fn manual_retry_one(
     retry_id: &str,
 ) -> Result<crate::coordinate_retry::NativeRetryOutcome> {
     period_reset::check_ready(&state.data_root, &format!("candle-store/{}/{}/{}.csv", descriptor.venue, descriptor.timeframe, descriptor.symbol))?;
-    let _maintenance_writer = collection_gate::collector(&state.data_root)?;
+    let _maintenance_writer = collection_gate::writer(&state.data_root)?;
     UPDATE_RUNNING
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .map_err(|_| anyhow!("already_running"))?;
@@ -235,17 +182,6 @@ pub(crate) async fn manual_retry_one(
         &descriptor.revision,
     )
     .map_err(|failure| anyhow!(failure.1))?;
-    let (not_before, remaining) = manual_window(&fresh, Utc::now())?;
-    if not_before.is_some() {
-        return Ok(crate::coordinate_retry::NativeRetryOutcome {
-            state: "waiting".into(),
-            reason: Some("retry_deadline_pending".into()),
-            not_before,
-            attempts_ls: fresh.attempts_ls,
-            attempts_kis: fresh.attempts_kis,
-            native_outcome_ref: None,
-        });
-    }
     let mut progress = parallel_update::load(&state.data_root)?;
     anyhow::ensure!(
         progress.campaign_id == fresh.campaign && progress.frozen_work_ref.len() == 64,
@@ -279,6 +215,9 @@ pub(crate) async fn manual_retry_one(
             .is_none_or(|value| value == retry_id),
         "already_running"
     );
+    if coordinate.coverage_state == UpdateCoverageState::TargetRemoved {
+        coordinate.coverage_state = UpdateCoverageState::MissingRetryable;
+    }
     if coordinate.manual_retry_id.is_none() {
         coordinate.manual_retry_id = Some(retry_id.to_string());
         // U5: preserve the existing 25-call envelope, assigned to the sole supplier.
@@ -300,7 +239,7 @@ pub(crate) async fn manual_retry_one(
         ],
         deterministic_retry: std::time::Duration::from_secs(60),
         throttle: std::time::Duration::ZERO,
-        window: Some(remaining),
+        window: None,
         manual: true,
     };
     let disposition = run_one_update_task(
@@ -586,22 +525,14 @@ pub struct CalendarWait {
     pub open_days: u32,
 }
 
-/// CAL-0c H4 resolution of one venue's D target.
-/// `basis`: `today_due` (①), `catch_up` (②③ and forming — latest confirmed D
-/// before the evaluation date), `settled` (every requested D/minute period of
-/// that date is already covered for the current universe; no D work), `none`
-/// (no confirmed trading day in the D window).
-/// `today` records the evaluation date's own D decision: due|forming|wait|closed.
-/// `settled_periods` were skipped as covered; `retry_periods` rerun only their
-/// pending symbols (F01).
+/// Requested daily-family target for one venue.
+/// The request date and its calendar diagnostic; neither changes collection admission.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DailyTarget {
     pub date: String,
     pub basis: String,
     pub today: String,
-    pub settled_periods: Vec<String>,
-    pub retry_periods: Vec<String>,
 }
 
 /// CAL-0c F01: what a completed campaign proved for one `venue:period` target.
@@ -663,16 +594,6 @@ fn stored_target_row(data_root: &str, task: &UpdateTask, target: &str) -> bool {
     }
     false
 }
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-struct CalendarRetry {
-    date: String,
-    waiting_since: String,
-    attempts: u32,
-    last_stopped_because: String,
-}
-type CalendarRetryMarker = BTreeMap<String, CalendarRetry>;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -994,7 +915,6 @@ pub fn normalize_daily_ts(ts: i64) -> i64 {
 /// 시계열을 본다. 같은 날짜가 두 ts 로 공존하면 정상(UTC 자정) 행의 원 ts 가
 /// 더 커서 나중에 삽입되므로 정상 행이 이긴다.
 pub fn read_candles(data_root: &str, venue: &str, period: &str, code: &str) -> Vec<Candle> {
-    if crate::candle_trash::is_trashed(data_root, crate::collection_targets::Market::Kr, code).unwrap_or(true) { return vec![]; }
     let path = csv_path(data_root, venue, period, code);
     if !crate::candle_wal::readable(&path) {
         return vec![];
@@ -1418,7 +1338,7 @@ fn load_symbols_checked(data_root: &str) -> Result<LoadedSymbols> {
 
 /// 정기 갱신·백필의 작업 집합(C3, PLAN-v0.3 §3.3) = 수집 대상 실효 집합(전체 = 마스터,
 /// 목록 = 목록 ∩ 마스터, 수집 제외·휴지통 제외). `proof_id` 는 실효 집합 해시라 목록을
-/// 바꾸면 따라잡기 생략 판정(`catch_up_pending`)이 같은 증명으로 보지 않는다.
+/// 바꾸면 실제 수집 대상과 진행 기록의 해시도 함께 바뀐다.
 /// 대상 파일·마스터를 못 읽으면 오류(모름 — 빈 작업 집합이 아니다).
 fn load_target_symbols(data_root: &str) -> Result<LoadedSymbols> {
     let effective = crate::collection_targets::effective_set(
@@ -1660,113 +1580,6 @@ fn save_update_progress(data_root: &str, progress: &UpdateProgress) -> Result<()
     Ok(())
 }
 
-fn calendar_retry_path(data_root: &str) -> PathBuf {
-    store_dir(data_root).join("_calendar-retry.json")
-}
-
-fn load_calendar_retry(data_root: &str) -> Result<CalendarRetryMarker> {
-    match std::fs::read(calendar_retry_path(data_root)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("decode calendar retry marker"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(error).context("read calendar retry marker"),
-    }
-}
-
-fn save_calendar_retry(data_root: &str, marker: &CalendarRetryMarker) -> Result<()> {
-    crate::backfill_util::write_atomic(
-        &calendar_retry_path(data_root),
-        &serde_json::to_string(marker)?,
-    )
-}
-
-fn record_calendar_wait(
-    data_root: &str,
-    venue: &str,
-    date: &str,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    let mut marker = load_calendar_retry(data_root)?;
-    let entry = marker.entry(venue.to_string()).or_default();
-    if entry.date != date || entry.waiting_since.is_empty() {
-        entry.date = date.to_string();
-        entry.waiting_since = now.to_rfc3339();
-        entry.attempts = 0;
-        tracing::warn!(
-            "calendar wait: venue={venue} target={date} since={}",
-            entry.waiting_since
-        );
-    }
-    entry.last_stopped_because = "boundary_wait_calendar".into();
-    save_calendar_retry(data_root, &marker)
-}
-
-fn clear_calendar_wait(data_root: &str, venue: &str, date: &str) -> Result<()> {
-    let mut marker = load_calendar_retry(data_root)?;
-    if let Some(entry) = marker.get_mut(venue) {
-        if entry.date == date && !entry.waiting_since.is_empty() {
-            entry.waiting_since.clear();
-            entry.last_stopped_because.clear();
-            save_calendar_retry(data_root, &marker)?;
-        }
-    }
-    Ok(())
-}
-
-/// CAL-0c: an executed D target settles every wait marker dated on or before it
-/// (the D request window covers those dates). A later marker — today's wait
-/// while a past catch-up runs (H4 ②) — is never cleared by it.
-fn clear_calendar_wait_through(data_root: &str, venue: &str, through: &str) -> Result<()> {
-    let mut marker = load_calendar_retry(data_root)?;
-    if let Some(entry) = marker.get_mut(venue) {
-        if !entry.waiting_since.is_empty() && entry.date.as_str() <= through {
-            entry.waiting_since.clear();
-            entry.last_stopped_because.clear();
-            save_calendar_retry(data_root, &marker)?;
-        }
-    }
-    Ok(())
-}
-
-/// CAL-0c: a wait (up to the evaluation date) whose date is now a confirmed
-/// closed day — e.g. the legacy Saturday target written before weekend rules —
-/// no longer awaits anything. Unconfirmed waits are kept.
-fn clear_moot_calendar_wait(
-    data_root: &str,
-    venue: &str,
-    session: &str,
-    today: NaiveDate,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    let marker = load_calendar_retry(data_root)?;
-    let Some(entry) = marker.get(venue) else {
-        return Ok(());
-    };
-    let Ok(date) = NaiveDate::parse_from_str(&entry.date, "%Y-%m-%d") else {
-        return Ok(());
-    };
-    if entry.waiting_since.is_empty() || date > today {
-        return Ok(());
-    }
-    let plan = crate::candle_due::BoundaryPlan::load(
-        data_root,
-        session,
-        normalize_venue(venue),
-        date,
-        now,
-    );
-    if matches!(
-        plan.decisions.get("D"),
-        Some(crate::candle_due::Decision::NotExpected { .. })
-    ) {
-        tracing::info!(
-            "calendar wait cleared: venue={venue} target={} is a confirmed closed day",
-            entry.date
-        );
-        clear_calendar_wait(data_root, venue, &entry.date)?;
-    }
-    Ok(())
-}
-
 fn update_session(venue: &str) -> &'static str {
     match normalize_venue(venue) {
         "nxt" => "NX",
@@ -1785,137 +1598,6 @@ fn decision_kind(decision: &crate::candle_due::Decision) -> &'static str {
         crate::candle_due::Decision::Forming { .. } => "forming",
         crate::candle_due::Decision::BoundaryWaitCalendar { .. } => "wait",
         crate::candle_due::Decision::NotExpected { .. } => "closed",
-    }
-}
-
-/// CAL-0c H4 table for one venue. Pure: `lookback` yields D decisions newest
-/// first for the dates before `today`. Returns the resolution and, when a D
-/// target exists, the D decision that makes it due. Per-period coverage skips
-/// are applied by the caller (F01).
-fn resolve_daily_target(
-    today: NaiveDate,
-    today_decision: &crate::candle_due::Decision,
-    lookback: impl FnOnce() -> Vec<(NaiveDate, crate::candle_due::Decision)>,
-) -> (DailyTarget, Option<crate::candle_due::Decision>) {
-    let today_kind = decision_kind(today_decision).to_string();
-    // ① today confirmed open and settled: exactly the pre-CAL-0c target.
-    if today_decision.is_due() {
-        return (
-            DailyTarget {
-                date: today.format("%Y-%m-%d").to_string(),
-                basis: "today_due".into(),
-                today: today_kind,
-                ..DailyTarget::default()
-            },
-            Some(today_decision.clone()),
-        );
-    }
-    // ②③/forming: the latest confirmed D before today. Unconfirmed and closed
-    // dates are skipped, never promoted; today's own wait stays separate.
-    let Some((date, decision)) = lookback().into_iter().find(|(_, d)| d.is_due()) else {
-        return (
-            DailyTarget {
-                basis: "none".into(),
-                today: today_kind,
-                ..DailyTarget::default()
-            },
-            None,
-        );
-    };
-    (
-        DailyTarget {
-            date: date.format("%Y-%m-%d").to_string(),
-            basis: "catch_up".into(),
-            today: today_kind,
-            ..DailyTarget::default()
-        },
-        Some(decision),
-    )
-}
-
-/// CAL-0c F01: which symbols of one catch-up `venue:period` still need work.
-/// `None` = all planned symbols (no matching record). `Some(empty)` = covered.
-fn catch_up_pending(
-    coverage: Option<&DailyCoverage>,
-    target: &str,
-    universe_proof_id: &str,
-    roster_proof_id: &str,
-) -> Option<BTreeSet<String>> {
-    let entry = coverage?;
-    (entry.date.as_str() >= target
-        && entry.universe_proof_id == universe_proof_id
-        && entry.roster_proof_id == roster_proof_id)
-        .then(|| entry.pending.clone())
-}
-
-#[derive(Clone, Copy)]
-struct CalendarRetryWindow<'a> {
-    venue: &'a str,
-    start: (u32, u32),
-    until: (u32, u32),
-    max_attempts: u32,
-    gate_free: bool,
-}
-
-fn calendar_retry_due(
-    marker: &CalendarRetryMarker,
-    plan: &crate::candle_due::BoundaryPlan,
-    today_kst: NaiveDate,
-    now_kst: chrono::NaiveDateTime,
-    window: CalendarRetryWindow<'_>,
-) -> bool {
-    let Some(entry) = marker.get(window.venue) else {
-        return false;
-    };
-    let time = (now_kst.hour(), now_kst.minute());
-    entry.date == today_kst.format("%Y-%m-%d").to_string()
-        && !entry.waiting_since.is_empty()
-        && entry.last_stopped_because == "boundary_wait_calendar"
-        && entry.attempts < window.max_attempts
-        && window.gate_free
-        && time >= window.start
-        && time <= window.until
-        && plan.due("D")
-}
-
-fn calendar_wait_open_days(data_root: &str, since: &str, today: NaiveDate, venue: &str) -> u32 {
-    let Ok(mut date) = NaiveDate::parse_from_str(since, "%Y-%m-%d") else {
-        return 0;
-    };
-    let ledger = crate::data_integrity_ledger::load_market_calendar(data_root).ok();
-    let mut count = 0u32;
-    while date < today {
-        date += Duration::days(1);
-        if matches!(date.weekday(), Weekday::Sat | Weekday::Sun) {
-            continue;
-        }
-        let key = date.format("%Y%m%d").to_string();
-        let closed = ledger.as_ref().is_some_and(|ledger| {
-            ledger.entries.iter().any(|entry| {
-                entry.market == "kr"
-                    && entry.venue == venue
-                    && entry.date == key
-                    && matches!(
-                        entry.state,
-                        crate::data_integrity_ledger::CalendarState::RuleProjectedClosed
-                            | crate::data_integrity_ledger::CalendarState::ConfirmedClosed
-                    )
-            })
-        });
-        if !closed {
-            count = count.saturating_add(1);
-        }
-    }
-    count
-}
-
-fn calendar_wait_severity(open_days: u32, critical_days: u32) -> &'static str {
-    if open_days >= critical_days {
-        "critical"
-    } else if open_days > 0 {
-        "error"
-    } else {
-        "warning"
     }
 }
 
@@ -4207,7 +3889,7 @@ async fn run_one_update_task<E: UpdateExecutor>(
     }
     // PLAN-v0.3 §3.3 레그 직전 판정: 수집 대상에서 빠졌거나 휴지통이면 공급자를 부르지
     // 않고 `target_removed` 로 정산한다(분모에 남고 동결 계획·해시는 그대로).
-    if let Some(proof) = kr_leg_removed(data_root, &task.code) {
+    if let Some(proof) = (!timing.manual).then(|| kr_leg_removed(data_root, &task.code)).flatten() {
         settle_target_removed(progress, task, proof);
         return Ok(TaskDisposition::Settled);
     }
@@ -4679,7 +4361,7 @@ fn record_daily_coverage(progress: &mut UpdateProgress, tasks: &[UpdateTask]) {
         let Some(target) = progress
             .daily_targets
             .get(venue)
-            .filter(|t| matches!(t.basis.as_str(), "today_due" | "catch_up") && !t.date.is_empty())
+            .filter(|t| !t.date.is_empty())
             .cloned()
         else {
             continue;
@@ -4807,119 +4489,6 @@ fn record_daily_coverage(progress: &mut UpdateProgress, tasks: &[UpdateTask]) {
     }
 }
 
-/// CAL-0c 수리 2: keep `progress.calendar_wait[venue]` in step with the durable
-/// marker when no D task runs to clear it. For a venue whose evaluation date
-/// is not itself waiting, a marker dated on/before its recorded D coverage is
-/// settled, and a streak without a waiting marker (moot-cleared, e.g. a
-/// now-confirmed closed day) is dropped. A still-waiting unconfirmed past
-/// marker keeps both; today's own wait is recorded afterwards; other venues are
-/// untouched.
-fn reconcile_resolved_calendar_waits(
-    data_root: &str,
-    progress: &mut UpdateProgress,
-    venues: &[String],
-) -> Result<()> {
-    for venue in venues {
-        if progress
-            .scope_blocks
-            .contains_key(&format!("boundary:{venue}:D"))
-        {
-            continue;
-        }
-        if let Some(covered) = progress
-            .daily_coverage
-            .get(&format!("{}:D", normalize_venue(venue)))
-            .map(|entry| entry.date.clone())
-        {
-            clear_calendar_wait_through(data_root, venue, &covered)?;
-        }
-        let waiting = load_calendar_retry(data_root)?
-            .get(venue)
-            .is_some_and(|entry| !entry.waiting_since.is_empty());
-        if !waiting && progress.calendar_wait.remove(venue).is_some() {
-            tracing::info!("calendar wait streak cleared: venue={venue} (no pending wait)");
-        }
-    }
-    Ok(())
-}
-
-/// Record today's (the evaluation date's) D calendar wait for every venue whose
-/// D decision waits. CAL-0c H4 ②: this runs whether or not a past catch-up is
-/// planned in the same campaign, so a catch-up can never erase today's marker.
-fn record_venue_calendar_waits(
-    data_root: &str,
-    progress: &mut UpdateProgress,
-    venues: &[String],
-    periods: &[String],
-    previous_wait: &BTreeMap<String, CalendarWait>,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
-    for venue in venues {
-        if !periods.iter().any(|p| p == "D")
-            || !progress
-                .scope_blocks
-                .contains_key(&format!("boundary:{venue}:D"))
-        {
-            continue;
-        }
-        record_calendar_wait(data_root, venue, &progress.target_date, now)?;
-        let since = progress
-            .calendar_wait
-            .get(venue)
-            .map(|wait| wait.since_target_date.clone())
-            .filter(|date| !date.is_empty())
-            .unwrap_or_else(|| progress.target_date.clone());
-        let open_days = calendar_wait_open_days(data_root, &since, today, venue);
-        let old_days = previous_wait.get(venue).map_or(0, |w| w.open_days);
-        progress.calendar_wait.insert(
-            venue.clone(),
-            CalendarWait {
-                since_target_date: since,
-                open_days,
-            },
-        );
-        let critical = std::env::var("CANDLE_UPDATE_CALENDAR_WAIT_CRITICAL_DAYS")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(2);
-        let severity = calendar_wait_severity(open_days, critical);
-        let alert_date = progress.target_date.clone();
-        record_alert(
-            progress,
-            &format!("boundary:{venue}:D"),
-            &alert_date,
-            "calendar_wait_stalled",
-            severity,
-            None,
-            &[],
-            &now.to_rfc3339(),
-        );
-        let old_rank = if old_days >= critical {
-            3
-        } else if old_days > 0 {
-            2
-        } else {
-            0
-        };
-        if alert_rank(severity) > old_rank {
-            if severity == "critical" {
-                tracing::error!(
-                    "calendar wait stalled: venue={venue} target={} open_days={open_days}",
-                    progress.target_date
-                );
-            } else if severity == "error" {
-                tracing::warn!(
-                    "calendar wait stalled: venue={venue} target={} open_days={open_days}",
-                    progress.target_date
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 async fn run_update_with_executor<E: UpdateExecutor>(
     data_root: &str,
@@ -4969,7 +4538,6 @@ async fn run_update_admitted<E: UpdateExecutor>(
     };
     *admitted = true;
     let previous = parallel_update::load(data_root)?;
-    let previous_wait = previous.calendar_wait.clone();
     let previous_daily_coverage = previous.daily_coverage.clone();
     let previous_period_exhausted = previous.period_exhausted.clone();
     let kst = crate::util::kst_offset();
@@ -5015,7 +4583,6 @@ async fn run_update_admitted<E: UpdateExecutor>(
         UpdateProgress::default()
     };
     if !resuming {
-        progress.calendar_wait = previous_wait.clone();
         progress.daily_coverage = previous_daily_coverage;
         progress.period_exhausted = previous_period_exhausted;
         progress.campaign_id = format!("kr-equity-{}-{}", target_date, now.timestamp_millis());
@@ -5027,6 +4594,8 @@ async fn run_update_admitted<E: UpdateExecutor>(
     progress.coverage_complete = false;
     progress.retry_pending = false;
     progress.stopped_because.clear();
+    progress.calendar_wait.clear();
+    progress.scope_blocks.retain(|_, block| !block.reason.starts_with("boundary_wait_calendar"));
     progress.target_date = target_date;
     progress.current.clear();
     progress.periods = periods.clone();
@@ -5117,135 +4686,20 @@ async fn run_update_admitted<E: UpdateExecutor>(
         progress.boundary_plans.clear();
         progress.daily_targets.clear();
         let date = NaiveDate::parse_from_str(&progress.target_date, "%Y-%m-%d")?;
-        let lookback_days =
-            daily_update_window_days(std::env::var("CANDLE_UPDATE_WINDOW_DAYS_D").ok().as_deref())
-                .0;
-        let mut catch_up_filters: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for venue in &venues {
-            let session = update_session(venue);
-            // W/M/Y keep the evaluation date (closed days included, H4 ③).
             let mut boundary = crate::candle_due::BoundaryPlan::load(
-                data_root,
-                session,
-                normalize_venue(venue),
-                date,
-                now,
+                data_root, update_session(venue), normalize_venue(venue), date, now,
             );
             boundary.decisions.retain(|tf, _| {
-                periods
-                    .iter()
-                    .any(|p| p == tf || (tf == "D" && minute_ncnt(p).is_some()))
+                periods.iter().any(|p| p == tf || (tf == "D" && minute_ncnt(p).is_some()))
             });
-            for (tf, decision) in &boundary.decisions {
-                if let crate::candle_due::Decision::BoundaryWaitCalendar { reason } = decision {
-                    apply_scope_block(
-                        &mut progress,
-                        PlannedScopeBlock {
-                            scope: format!("boundary:{venue}:{tf}"),
-                            reason: format!("boundary_wait_calendar:{reason}"),
-                            proof_ids: vec![],
-                        },
-                        "warning",
-                        &now.to_rfc3339(),
-                    );
-                }
-            }
-            // CAL-0c H4: D (and minute) target the latest confirmed trading day.
-            // Today's own wait stays recorded above; a catch-up for an earlier
-            // confirmed day is separate work with its own bucket (H4 ②③).
-            if let Some(today_daily) = boundary.decisions.get("D").cloned() {
-                let (mut target, mut planned) = resolve_daily_target(date, &today_daily, || {
-                    crate::candle_due::BoundaryPlan::daily_lookback(
-                        data_root,
-                        session,
-                        normalize_venue(venue),
-                        date,
-                        lookback_days,
-                        now,
-                    )
-                });
-                // F01: a catch-up is skipped only per period, per symbol, for the
-                // same target and the same frozen universe/roster proofs.
-                if target.basis == "catch_up" {
-                    let roster = progress
-                        .roster_proof_ids
-                        .get(normalize_venue(venue))
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut open_periods = 0usize;
-                    let mut abandoned = Vec::new();
-                    for period in periods.iter().filter(|p| is_daily_family(p)) {
-                        let key = format!("{}:{period}", normalize_venue(venue));
-                        // 수리 3: symbols given up for this very target stay a
-                        // visible gap in every campaign that skips them.
-                        if let Some(entry) = progress.daily_coverage.get(&key).filter(|entry| {
-                            catch_up_pending(
-                                Some(entry),
-                                &target.date,
-                                &progress.universe_proof_id,
-                                &roster,
-                            )
-                            .is_some()
-                                && !entry.exhausted.is_empty()
-                        }) {
-                            abandoned.push(PlannedScopeBlock {
-                                scope: format!("daily_target:{key}"),
-                                reason: format!(
-                                    "target_exhausted:date={},count={}",
-                                    target.date,
-                                    entry.exhausted.len()
-                                ),
-                                proof_ids: entry.exhausted.iter().cloned().collect(),
-                            });
-                        }
-                        match catch_up_pending(
-                            progress.daily_coverage.get(&key),
-                            &target.date,
-                            &progress.universe_proof_id,
-                            &roster,
-                        ) {
-                            None => open_periods += 1,
-                            Some(pending) if pending.is_empty() => {
-                                target.settled_periods.push(period.clone());
-                            }
-                            Some(pending) => {
-                                open_periods += 1;
-                                target.retry_periods.push(period.clone());
-                                catch_up_filters.insert(
-                                    (normalize_venue(venue).to_string(), period.clone()),
-                                    pending,
-                                );
-                            }
-                        }
-                    }
-                    if open_periods == 0 {
-                        target.basis = "settled".into();
-                        planned = None;
-                    }
-                    for block in abandoned {
-                        apply_scope_block(&mut progress, block, "error", &now.to_rfc3339());
-                    }
-                }
-                tracing::info!(
-                    "candle daily update target: venue={venue} evaluation={} today={} daily_target={} basis={}",
-                    progress.target_date,
-                    target.today,
-                    target.date,
-                    target.basis
-                );
-                if let Some(decision) = planned {
-                    boundary.decisions.insert("D".into(), decision);
-                }
-                progress
-                    .daily_targets
-                    .insert(normalize_venue(venue).into(), target);
-            }
-            clear_moot_calendar_wait(data_root, venue, session, date, now)?;
-            progress
-                .boundary_plans
-                .insert(normalize_venue(venue).into(), boundary);
+            progress.daily_targets.insert(normalize_venue(venue).into(), DailyTarget {
+                date: progress.target_date.clone(),
+                today: boundary.decisions.get("D").map(decision_kind).unwrap_or_default().into(),
+                ..Default::default()
+            });
+            progress.boundary_plans.insert(normalize_venue(venue).into(), boundary);
         }
-        reconcile_resolved_calendar_waits(data_root, &mut progress, &venues)?;
         if let Err(error) = period_completion::plan(data_root, &mut plan.tasks, date, now) {
             for venue in &venues {
                 for period in periods
@@ -5267,25 +4721,8 @@ async fn run_update_admitted<E: UpdateExecutor>(
             plan.tasks
                 .retain(|t| !matches!(t.period.as_str(), "W" | "M" | "Y"));
         }
-        period_completion::skip_exhausted(
-            data_root,
-            &mut plan.tasks,
-            &mut progress,
-            &now.to_rfc3339(),
-        );
         plan.tasks.retain(|task| {
-            (if matches!(task.period.as_str(), "W" | "M" | "Y") {
-                task.catch_up.is_some()
-            } else {
-                progress
-                    .boundary_plans
-                    .get(&task.venue)
-                    .is_some_and(|b| b.due(&task.period))
-            }) && !progress.daily_targets.get(&task.venue).is_some_and(|t| {
-                is_daily_family(&task.period) && t.settled_periods.contains(&task.period)
-            }) && catch_up_filters
-                .get(&(task.venue.clone(), task.period.clone()))
-                .is_none_or(|pending| pending.contains(&task.code))
+            !matches!(task.period.as_str(), "W" | "M" | "Y") || task.catch_up.is_some()
         });
         if !plan.tasks.is_empty() {
             match crate::candle_due::listing_validity_hash(data_root, "kr") {
@@ -5317,14 +4754,6 @@ async fn run_update_admitted<E: UpdateExecutor>(
             }
         }
         progress.frozen_tasks = plan.tasks;
-        record_venue_calendar_waits(
-            data_root,
-            &mut progress,
-            &venues,
-            &periods,
-            &previous_wait,
-            now,
-        )?;
         if progress.frozen_tasks.is_empty() {
             if progress
                 .boundary_plans
@@ -5347,18 +4776,11 @@ async fn run_update_admitted<E: UpdateExecutor>(
             progress.running = false;
             progress.total = 0;
             progress.done = 0;
-            progress.stopped_because = if progress
-                .scope_blocks
-                .values()
-                .any(|b| b.reason.starts_with("boundary_wait_calendar"))
-            {
-                "boundary_wait_calendar"
-            } else if !progress.scope_blocks.is_empty() {
+            progress.stopped_because = if !progress.scope_blocks.is_empty() {
                 "scope_blocked"
             } else {
                 "boundary_not_due"
-            }
-            .into();
+            }.into();
             progress.retry_pending = true;
             recompute_update_totals(&mut progress);
             record_summary_alert(&mut progress, &now.to_rfc3339());
@@ -5380,23 +4802,6 @@ async fn run_update_admitted<E: UpdateExecutor>(
             .any(|t| t.venue == "krx" && matches!(t.period.as_str(), "D" | "1m"))
     {
         halt::refresh_selection(data_root, &mut progress, executor).await?;
-    }
-    for venue in &venues {
-        // H4 ②: today's own D wait survives any catch-up executed beside it.
-        if progress
-            .scope_blocks
-            .contains_key(&format!("boundary:{venue}:D"))
-        {
-            continue;
-        }
-        if let Some(task) = tasks
-            .iter()
-            .find(|task| task.venue == *venue && task.period == "D")
-        {
-            let through = task_target_date(&progress, task).to_string();
-            clear_calendar_wait_through(data_root, venue, &through)?;
-            progress.calendar_wait.remove(venue);
-        }
     }
     let start_index = if resuming {
         if progress.next_key.is_empty() {
@@ -5657,71 +5062,13 @@ pub fn spawn_update(
 ) -> bool {
     #[cfg(test)]
     crate::backfill_util::test_record_worker_start(&state.data_root, "kr_update");
-    spawn_update_internal(state, venues, periods, throttle_ms, None)
-}
-
-fn spawn_calendar_retry_update(
-    state: Arc<EngineState>,
-    venue: String,
-    date: String,
-    throttle_ms: u64,
-) -> bool {
-    spawn_update_internal(
-        state,
-        vec![venue.clone()],
-        scheduled_periods(),
-        throttle_ms,
-        Some((venue, date)),
-    )
-}
-
-fn spawn_update_internal(
-    state: Arc<EngineState>,
-    venues: Vec<String>,
-    periods: Vec<String>,
-    throttle_ms: u64,
-    calendar_retry: Option<(String, String)>,
-) -> bool {
-    let Some((marker_venue, date)) = calendar_retry else {
-        let started = crate::backfill_util::spawn_exclusive(
-            &UPDATE_RUNNING,
-            run_update(state, venues, periods, throttle_ms),
-        );
-        if !started {
-            tracing::warn!("candle daily update: previous incremental run is still active");
-        }
-        return started;
-    };
-    let (sender, receiver) = tokio::sync::oneshot::channel::<bool>();
-    let data_root = state.data_root.clone();
-    let started = crate::backfill_util::spawn_exclusive(&UPDATE_RUNNING, async move {
-        if receiver.await == Ok(true) {
-            run_update(state, venues, periods, throttle_ms).await;
-        }
-    });
+    let started = crate::backfill_util::spawn_exclusive(
+        &UPDATE_RUNNING, run_update(state, venues, periods, throttle_ms),
+    );
     if !started {
-        return false;
+        tracing::warn!("candle daily update: previous incremental run is still active");
     }
-    let accepted = (|| -> Result<()> {
-        let mut marker = load_calendar_retry(&data_root)?;
-        let Some(entry) = marker.get_mut(&marker_venue) else {
-            return Err(anyhow!("calendar wait missing"));
-        };
-        if entry.date != date || entry.waiting_since.is_empty() {
-            return Err(anyhow!("calendar wait changed"));
-        }
-        entry.attempts = entry.attempts.saturating_add(1);
-        save_calendar_retry(&data_root, &marker)
-    })();
-    if let Err(error) = &accepted {
-        tracing::error!("calendar retry marker could not be saved: {error:#}");
-    } else {
-        tracing::info!(
-            "calendar retry start: venue={marker_venue} target={date} attempt persisted"
-        );
-    }
-    let _ = sender.send(accepted.is_ok());
-    accepted.is_ok()
+    started
 }
 
 pub fn update_is_running() -> bool {
@@ -5904,8 +5251,6 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(250);
-    let retry_venues =
-        std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_VENUES").unwrap_or_else(|_| "krx".into());
     for venue in default_update_venues() {
         let configured = configured_venue_update_time(&venue);
         let effective = venue_update_time(&venue);
@@ -5916,74 +5261,6 @@ pub fn spawn_daily_updater(state: Arc<EngineState>) {
             );
         }
         let (hh, mm) = parse_hhmm(&effective);
-        if retry_venues.split(',').any(|item| item.trim() == venue) {
-            let retry_state = state.clone();
-            let retry_venue = venue.clone();
-            let poll_secs = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_POLL_SECS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-                .unwrap_or(300);
-            let until = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_UNTIL")
-                .ok()
-                .map(|s| crate::backfill_util::parse_hhmm_or(&s, (23, 30)))
-                .unwrap_or((23, 30));
-            let max_attempts = std::env::var("CANDLE_UPDATE_CALENDAR_RETRY_MAX")
-                .ok()
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or(12);
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(poll_secs)).await;
-                    let now = Utc::now();
-                    let now_kst = now.with_timezone(&crate::util::kst_offset()).naive_local();
-                    let today = now_kst.date();
-                    let marker = match load_calendar_retry(&retry_state.data_root) {
-                        Ok(marker) => marker,
-                        Err(error) => {
-                            tracing::error!("calendar retry marker read failed: {error:#}");
-                            continue;
-                        }
-                    };
-                    if !marker.contains_key(&retry_venue) {
-                        continue;
-                    }
-                    let session = match normalize_venue(&retry_venue) {
-                        "nxt" => "NX",
-                        "unified" => "UN",
-                        _ => "J",
-                    };
-                    let plan = crate::candle_due::BoundaryPlan::load(
-                        &retry_state.data_root,
-                        session,
-                        &retry_venue,
-                        today,
-                        now,
-                    );
-                    if calendar_retry_due(
-                        &marker,
-                        &plan,
-                        today,
-                        now_kst,
-                        CalendarRetryWindow {
-                            venue: &retry_venue,
-                            start: (hh, mm),
-                            until,
-                            max_attempts,
-                            gate_free: !update_is_running(),
-                        },
-                    ) {
-                        let date = today.format("%Y-%m-%d").to_string();
-                        spawn_calendar_retry_update(
-                            retry_state.clone(),
-                            retry_venue.clone(),
-                            date,
-                            throttle_ms,
-                        );
-                    }
-                }
-            });
-        }
         let state = state.clone();
         tokio::spawn(async move {
             let now_kst = || Utc::now().with_timezone(&crate::util::kst_offset()).naive_local();
@@ -6163,39 +5440,7 @@ mod update_checkpoint_tests {
         seed_daily_settled(&root, "krx", "2026-09-04");
         // The KRX D update runs after the 20:10 KST settlement (KRX after-market).
         let now = fixture::now() + chrono::Duration::hours(4);
-        let today = now.with_timezone(&crate::util::kst_offset()).date_naive();
-        let mut blocked = FixtureExecutor::default();
-        let first = run_update_with_executor(
-            &root,
-            vec!["krx".into()],
-            vec!["D".into()],
-            0,
-            now,
-            fixture_timing(),
-            &mut blocked,
-        )
-        .await
-        .unwrap();
-        assert_eq!(first.stopped_because, "boundary_wait_calendar");
-        assert!(blocked.calls.is_empty());
-        let marker = load_calendar_retry(&root).unwrap();
         let calendar = crate::data_integrity_ledger::reconcile_market_calendar(&root, now).unwrap();
-        let plan = crate::candle_due::BoundaryPlan::load(&root, "J", "krx", today, now);
-        assert!(plan.due("D"));
-        assert!(calendar_retry_due(
-            &marker,
-            &plan,
-            today,
-            now.with_timezone(&crate::util::kst_offset()).naive_local(),
-            CalendarRetryWindow {
-                venue: "krx",
-                start: KR_DAILY_SETTLE_FLOOR,
-                until: (23, 30),
-                max_attempts: 12,
-                gate_free: true
-            }
-        ));
-
         let fixture_rows =
             crate::candle_csv::read(&Path::new(&root).join("candle-store/index/krx/D/001.csv"))
                 .unwrap();
@@ -6313,9 +5558,6 @@ mod update_checkpoint_tests {
         let absent: Vec<_> = expected.difference(&actual).copied().collect();
         assert_eq!(absent, if omit_day { vec![missing] } else { vec![] });
         assert_eq!(actual.difference(&expected).count(), 0);
-        assert!(load_calendar_retry(&root).unwrap()["krx"]
-            .waiting_since
-            .is_empty());
         println!(
             "CAL-0b BoundaryPlan -> KR-2 -> t8451 -> merge: expected={} actual={} missing={}",
             expected.len(),
@@ -6398,12 +5640,6 @@ mod update_checkpoint_tests {
         minute_dates: Arc<Mutex<Vec<String>>>,
         state: Arc<EngineState>,
         server: tokio::task::JoinHandle<()>,
-    }
-
-    /// CAL-0c F02: start date actually sent by the minute transport.
-    fn minute_request_sdate(request: &Value) -> String {
-        assert_eq!(request["period"], "1m");
-        request["from"].as_str().unwrap_or_default().to_string()
     }
 
     async fn provider(root: &str, rows: Vec<crate::candle_csv::Row>) -> Provider {
@@ -6505,23 +5741,6 @@ mod update_checkpoint_tests {
     fn use_real_writer_ledger(root: &str) {
         std::fs::remove_file(Path::new(root).join("candle-ingestion/series-date-ledger.json"))
             .unwrap();
-    }
-
-    /// Installs the CAL-0b retained production calendar/index fixture, with the
-    /// planning stub replaced by the real writer ledger (seeded by one row).
-    async fn install_cal0_fixture(root: &str) -> Vec<crate::candle_csv::Row> {
-        use crate::data_integrity_ledger::cal0_weekday_tests as fixture;
-        write_master(root, &["000001"]);
-        fixture::install(Path::new(root));
-        let rows =
-            crate::candle_csv::read(&Path::new(root).join("candle-store/index/krx/D/001.csv"))
-                .unwrap();
-        std::fs::remove_file(Path::new(root).join("candle-ingestion/series-date-ledger.json"))
-            .unwrap();
-        merge_write(root, "krx", "D", "000001", &[rows[0].candle.clone()])
-            .await
-            .unwrap();
-        rows
     }
 
     pub(super) fn fixture_engine(root: &str, ls_auth: Option<crate::ls_rest::LsAuth>) -> Arc<EngineState> {
@@ -6837,182 +6056,9 @@ mod update_checkpoint_tests {
         assert_eq!(update_window_days("Y", Some("bad")), (4000, false));
     }
 
-    #[tokio::test]
-    async fn boundary_wait_campaign_retries_same_day_after_calendar_confirms() {
-        let root = temp_data_root("calendar-retry-cycle");
-        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-        write_master(&root, &["000001"]);
-        set_calendar_state(&root, "20260904", "unverified");
-        seed_daily_settled(&root, "krx", "2026-09-03");
-        let mut executor = FixtureExecutor::default();
-        let first = run_update_with_executor(
-            &root,
-            vec!["krx".into()],
-            vec!["D".into()],
-            0,
-            fixture_now(),
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(first.stopped_because, "boundary_wait_calendar");
-        assert!(
-            executor.calls.is_empty(),
-            "unconfirmed day must not reach provider"
-        );
-        let marker = load_calendar_retry(&root).unwrap();
-        assert_eq!(marker["krx"].attempts, 0);
-        assert!(!marker["krx"].waiting_since.is_empty());
-        set_calendar_state(&root, "20260904", "confirmed_open");
-        let today = fixture_now()
-            .with_timezone(&crate::util::kst_offset())
-            .date_naive();
-        let plan = crate::candle_due::BoundaryPlan::load(&root, "J", "krx", today, fixture_now());
-        assert!(calendar_retry_due(
-            &marker,
-            &plan,
-            today,
-            fixture_now()
-                .with_timezone(&crate::util::kst_offset())
-                .naive_local(),
-            CalendarRetryWindow {
-                venue: "krx",
-                start: KR_DAILY_SETTLE_FLOOR,
-                until: (23, 30),
-                max_attempts: 12,
-                gate_free: true
-            }
-        ));
-        let second = run_update_with_executor(
-            &root,
-            vec!["krx".into()],
-            vec!["D".into()],
-            0,
-            fixture_now(),
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        assert!(second.total > 0);
-        assert_eq!(executor.calls, ["krx:000001:D:kis"]);
-        assert!(load_calendar_retry(&root).unwrap()["krx"]
-            .waiting_since
-            .is_empty());
-        assert!(!second.calendar_wait.contains_key("krx"));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn calendar_retry_due_respects_window_and_state() {
-        let root = temp_data_root("calendar-retry-due");
-        write_master(&root, &["000001"]);
-        let now = fixture_now();
-        let local = now.with_timezone(&crate::util::kst_offset()).naive_local();
-        let today = local.date();
-        let plan = crate::candle_due::BoundaryPlan::load(&root, "J", "krx", today, now);
-        record_calendar_wait(&root, "krx", "2026-09-04", now).unwrap();
-        let mut marker = load_calendar_retry(&root).unwrap();
-        let window = CalendarRetryWindow {
-            venue: "krx",
-            start: KR_DAILY_SETTLE_FLOOR,
-            until: (23, 30),
-            max_attempts: 12,
-            gate_free: true,
-        };
-        assert!(calendar_retry_due(&marker, &plan, today, local, window));
-        assert!(!calendar_retry_due(
-            &marker,
-            &plan,
-            today,
-            local,
-            CalendarRetryWindow {
-                gate_free: false,
-                ..window
-            }
-        ));
-        assert_eq!(load_calendar_retry(&root).unwrap()["krx"].attempts, 0);
-        assert!(!calendar_retry_due(
-            &marker,
-            &plan,
-            today,
-            today.and_hms_opt(23, 31, 0).unwrap(),
-            window
-        ));
-        marker.get_mut("krx").unwrap().attempts = 12;
-        save_calendar_retry(&root, &marker).unwrap();
-        let restarted = load_calendar_retry(&root).unwrap();
-        assert_eq!(restarted["krx"].attempts, 12);
-        assert!(!calendar_retry_due(&restarted, &plan, today, local, window));
-        clear_calendar_wait(&root, "krx", "2026-09-04").unwrap();
-        assert!(!calendar_retry_due(
-            &load_calendar_retry(&root).unwrap(),
-            &plan,
-            today,
-            local,
-            CalendarRetryWindow {
-                max_attempts: 13,
-                ..window
-            }
-        ));
-        let _ = std::fs::remove_dir_all(root);
-    }
 
     #[tokio::test]
-    async fn calendar_retry_spawn_gate_persists_only_accepted_attempt() {
-        let _serial = UPDATE_GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let root = temp_data_root("retry-spawn-gate");
-        let state = fixture_engine(&root, None);
-        let date = "2026-09-04";
-        record_calendar_wait(&root, "krx", date, fixture_now()).unwrap();
-        let (release, held) = tokio::sync::oneshot::channel::<()>();
-        assert!(crate::backfill_util::spawn_exclusive(
-            &UPDATE_RUNNING,
-            async move {
-                let _ = held.await;
-            }
-        ));
-        assert!(!spawn_calendar_retry_update(
-            state.clone(),
-            "krx".into(),
-            date.into(),
-            0
-        ));
-        assert!(!spawn_update(
-            state.clone(),
-            vec!["nxt".into()],
-            vec!["D".into()],
-            0
-        ));
-        assert_eq!(load_calendar_retry(&root).unwrap()["krx"].attempts, 0);
-        release.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while update_is_running() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(spawn_calendar_retry_update(
-            state,
-            "krx".into(),
-            date.into(),
-            0
-        ));
-        assert_eq!(load_calendar_retry(&root).unwrap()["krx"].attempts, 1);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while update_is_running() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[tokio::test]
-    async fn p8_a2_daily_30_day_window_closed_prefix_uses_one_call() {
+    async fn daily_window_walks_empty_prefix_even_when_calendar_calls_it_closed() {
         let root = temp_data_root("p8-a2-closed-prefix");
         let _owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001"]);
@@ -7048,8 +6094,8 @@ mod update_checkpoint_tests {
         collect_kis_fixture_at(&provider.state, "krx", "000001", "D",
             "2026-09-15", false, None, now, None).await.unwrap();
         let sent = provider.requests.lock().unwrap();
-        assert_eq!(sent.len(), 1);
-        assert_daily_chart_request(&sent[0], "20260816", "20260915");
+        assert_eq!(sent.len(), 2);
+        assert_daily_suffix_then_empty_prefix(&sent, "20260816", "20260915", "20260818");
         assert_eq!(sent[0]["returned_dates"][0], "20260818");
         assert_eq!(read_candles(&root, "krx", "D", "000001").len(), expected);
         drop(sent);
@@ -7153,118 +6199,9 @@ mod update_checkpoint_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[tokio::test]
-    async fn calendar_wait_streak_carries_over_and_clears_on_execution() {
-        let root = temp_data_root("calendar-wait-streak");
-        let _ledger_owner = crate::series_ledger_store::test_owner(&root);
-        write_master(&root, &["000001"]);
-        set_calendar_state(&root, "20260904", "unverified");
-        set_calendar_state(&root, "20260907", "unverified");
-        let mut executor = FixtureExecutor::default();
-        let first = run_update_with_executor(
-            &root,
-            vec!["krx".into()],
-            vec!["D".into()],
-            0,
-            fixture_now(),
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(first.calendar_wait["krx"].open_days, 0);
-        let same_day = run_update_with_executor(
-            &root,
-            vec!["krx".into()],
-            vec!["D".into()],
-            0,
-            fixture_now(),
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(same_day.calendar_wait["krx"], first.calendar_wait["krx"]);
-        let middle = run_update_with_executor(
-            &root,
-            vec!["nxt".into()],
-            vec!["D".into()],
-            0,
-            fixture_now(),
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(middle.calendar_wait["krx"], first.calendar_wait["krx"]);
-        let monday = chrono::DateTime::parse_from_rfc3339("2026-09-07T12:10:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let next = run_update_with_executor(
-            &root,
-            vec!["krx".into()],
-            vec!["D".into()],
-            0,
-            monday,
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        assert_eq!(next.calendar_wait["krx"].since_target_date, "2026-09-04");
-        assert_eq!(next.calendar_wait["krx"].open_days, 1);
-        assert_eq!(
-            next.alerts
-                .values()
-                .find(|a| a.error_class == "calendar_wait_stalled")
-                .unwrap()
-                .severity,
-            "error"
-        );
-        set_calendar_state(&root, "20260907", "confirmed_open");
-        let done = run_update_with_executor(
-            &root,
-            vec!["krx".into()],
-            vec!["D".into()],
-            0,
-            monday,
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        assert!(!done.calendar_wait.contains_key("krx"));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn calendar_wait_does_not_count_rule_projected_closed_days() {
-        let root = temp_data_root("calendar-wait-closed");
-        write_master(&root, &["000001"]);
-        let monday = NaiveDate::from_ymd_opt(2026, 9, 7).unwrap();
-        set_calendar_state(&root, "20260907", "rule_projected_closed");
-        assert_eq!(
-            calendar_wait_open_days(&root, "2026-09-04", monday, "krx"),
-            0
-        );
-        set_calendar_state(&root, "20260907", "confirmed_closed");
-        assert_eq!(
-            calendar_wait_open_days(&root, "2026-09-04", monday, "krx"),
-            0
-        );
-        set_calendar_state(&root, "20260907", "unverified");
-        assert_eq!(
-            calendar_wait_open_days(&root, "2026-09-04", monday, "krx"),
-            1
-        );
-        assert_eq!(calendar_wait_severity(0, 2), "warning");
-        assert_eq!(calendar_wait_severity(1, 2), "error");
-        assert_eq!(calendar_wait_severity(2, 2), "critical");
-        let _ = std::fs::remove_dir_all(root);
-    }
 
     #[tokio::test]
-    async fn holiday_closed_daily_still_executes_weekly_and_unknown_makes_no_calls() {
+    async fn closed_calendar_does_not_suppress_requested_daily_tasks() {
         let root = temp_data_root("n7g-holiday");
         let _ledger_owner = crate::series_ledger_store::test_owner(&root);
         write_master(&root, &["000001", "000002"]);
@@ -7291,37 +6228,13 @@ mod update_checkpoint_tests {
         )
         .await
         .unwrap();
-        assert_eq!(executor.calls, ["krx:000001:W:kis", "krx:000002:W:kis"]);
+        assert_eq!(executor.calls, ["krx:000001:D:kis", "krx:000001:W:kis", "krx:000002:D:kis", "krx:000002:W:kis"]);
         assert!(p.coverage_complete);
-        assert_eq!(p.denominator.as_ref().unwrap().coordinates_count, 2);
+        assert_eq!(p.denominator.as_ref().unwrap().coordinates_count, 4);
         assert_eq!(
             p.denominator.as_ref().unwrap().listing_validity_hash.len(),
             64
         );
-        for entry in calendar["entries"].as_array_mut().unwrap() {
-            if entry["venue"] == "krx" && entry["date"] == "20260904" {
-                entry["state"] = serde_json::json!("unverified");
-            }
-        }
-        std::fs::write(&path, serde_json::to_vec(&calendar).unwrap()).unwrap();
-        executor.calls.clear();
-        let now = chrono::DateTime::parse_from_rfc3339("2026-09-03T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let p = run_update_with_executor(
-            &root,
-            vec!["krx".into()],
-            vec!["W".into()],
-            0,
-            now,
-            fixture_timing(),
-            &mut executor,
-        )
-        .await
-        .unwrap();
-        assert!(executor.calls.is_empty());
-        assert_eq!(p.stopped_because, "boundary_wait_calendar");
-        assert!(!p.coverage_complete);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -7350,6 +6263,10 @@ mod update_checkpoint_tests {
         checkpoint.coverage_counts.clear();
         checkpoint.coverage_counts.insert("complete_kis".into(), 1);
         checkpoint.coordinates.retain(|_, c| c.symbol == "000001");
+        apply_scope_block(&mut checkpoint, PlannedScopeBlock {
+            scope: "boundary:krx:D".into(), reason: "boundary_wait_calendar:legacy".into(), proof_ids: vec![],
+        }, "warning", &fixture_now().to_rfc3339());
+        checkpoint.calendar_wait.insert("krx".into(), CalendarWait { since_target_date:"2026-09-04".into(), open_days:3 });
         save_update_progress(&root, &checkpoint).unwrap();
         // This changes both the current catalog and N1 eligibility snapshot.
         write_master(&root, &["000001", "999999"]);
@@ -7369,6 +6286,7 @@ mod update_checkpoint_tests {
         assert_eq!(serde_json::to_value(&p.denominator).unwrap(), frozen);
         assert_eq!(p.total, 2);
         assert!(p.coverage_complete);
+        assert!(p.calendar_wait.is_empty() && p.scope_blocks.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -7624,8 +6542,8 @@ mod update_checkpoint_tests {
         )
         .await
         .unwrap();
-        assert_eq!(executor.calls, ["krx:000002:D:kis"]);
-        assert_eq!(second.total, 1);
+        assert_eq!(executor.calls, ["krx:000001:D:kis", "krx:000002:D:kis", "krx:000003:D:kis"]);
+        assert_eq!(second.total, 3);
         assert!(second.daily_coverage["krx:D"].pending.is_empty());
         assert!(second.coverage_complete);
         let _ = std::fs::remove_dir_all(root);
@@ -7668,11 +6586,7 @@ mod update_checkpoint_tests {
             assert_eq!(busy.last_error_class, "generation_busy");
             assert_eq!(busy.source, "");
             assert_eq!(busy.ls_attempts, 0);
-            if round == 1 {
-                assert_eq!(executor.calls, ["krx:000001:D:kis"]);
-            } else {
-                assert!(executor.calls.is_empty(), "round {round}");
-            }
+            assert_eq!(executor.calls, ["krx:000001:D:kis"], "round {round}");
         }
 
         executor.calls.clear();
@@ -7687,8 +6601,8 @@ mod update_checkpoint_tests {
         )
         .await
         .unwrap();
-        assert_eq!(executor.calls, ["krx:000002:D:kis"]);
-        assert_eq!(recovered.total, 1);
+        assert_eq!(executor.calls, ["krx:000001:D:kis", "krx:000002:D:kis"]);
+        assert_eq!(recovered.total, 2);
         assert!(recovered.daily_coverage["krx:D"].pending.is_empty());
         assert!(recovered.daily_coverage["krx:D"].exhausted.is_empty());
         assert!(recovered.coverage_complete);

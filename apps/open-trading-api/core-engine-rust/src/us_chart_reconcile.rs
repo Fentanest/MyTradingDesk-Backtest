@@ -38,12 +38,10 @@
 //! intent 는 진행 중이면 창을 합치거나 억제하고, 끝난 뒤에는 재시도 대기(cooldown)로
 //! 폭주를 막는다. 결과는 `merge_write`(원장·proof·WAL) 로만 쓰고, 쓰고 나면 차트 캐시를
 //! 비운 뒤 proven reader 로 다시 읽어 수리 좌표의 일치를 journal 에 남긴다.
-//! W/M/Y 는 background g3204 가 coordinator 의 서명된 주말 창을 요구하므로 즉시 재수집하지
-//! 않고, N14-D 주말 창 큐(`candle-store/_weekend-period-queue.json`)에 **종목·주기당 활성
-//! 항목 하나**로 넣는다(`weekend_upsert`: 새 관측·합류는 큐 잠금 안에서 창·의무를 병합하고
-//! `revision` 을 올리며, 완료·격리된 항목은 다시 연다). 구동기(`weekend_tick`)는 서명된 창
-//! 안에서만 `execution_window` 를 실어 재수집하고, 남은 의무·넓어진 창이 있으면 같은 항목을
-//! 다시 대기시키며, 3회 미해결이면 격리한다. 형식은 `docs/uc3-reconcile-journal-contract.md`.
+//! W/M/Y work keeps one active history item per symbol/period. New observations
+//! merge obligations under the queue lock; the driver uses ordinary transport
+//! on every weekday. Actual unresolved attempts retain their existing bounded
+//! retry/isolation accounting; user-stopped automatic work waits without sending.
 //! (UC-4 주기 점검의 API 간 차이도 같은 journal 에 `event:"periodic_correction"` 으로
 //! 남는다 — `us_chart_periodic`.)
 //!
@@ -427,9 +425,6 @@ pub(crate) fn read_store_window(
 ) -> Result<Vec<Bar>, String> {
     use std::io::{BufRead, BufReader};
     let path = store_path(data_root, period, symbol).ok_or("store_symbol_invalid")?;
-    if !crate::candle_wal::readable(&path) {
-        return Err("store_read_error: recovery_conflict".into());
-    }
     let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -1237,7 +1232,7 @@ pub(crate) struct RecollectSpec {
     pub obligations: Vec<Obligation>,
     /// (키, 거래일) — 재수집이 지우지 않았는지 확인한다(G4).
     pub store_only: Vec<(i64, String)>,
-    /// W/M/Y 는 N14-D 주말 창 큐가 준 서명된 창 안에서만 보낸다.
+    /// Legacy signed-window input is retained as transport metadata only.
     pub execution_window: Option<crate::ls_coordinator::ExecutionWindow>,
 }
 
@@ -1268,7 +1263,7 @@ fn is_period_bucket(period: &str) -> bool {
 
 /// 수집 대상 입구 판정이 거부하면 `not_collected: <사유>`.
 fn not_collected(state: &EngineState, symbol: &str) -> Option<String> {
-    crate::collection_targets::equity_admission(
+    crate::collection_targets::automatic_admission(
         &state.data_root,
         crate::collection_targets::Market::Us,
         symbol,
@@ -1302,11 +1297,6 @@ pub(crate) async fn recollect(
         return report;
     }
     let period = spec.period.as_str();
-    if is_period_bucket(period) && spec.execution_window.is_none() {
-        // coordinator 가 background W/M/Y 에 서명된 주말 창을 요구한다 — 우회하지 않는다.
-        report.error = Some("weekend_window_required".into());
-        return report;
-    }
     let (sdate, edate, stop_before) = fetch_bounds(period, &spec.from, &spec.to);
     let _permit=match crate::series_ledger_store::runtime_write(&state.data_root) {
         Ok(permit)=>permit,Err(_)=>{report.error=Some("storage_unavailable".into());return report;}
@@ -1538,7 +1528,9 @@ async fn verify_after(
     let proven = match forced {
         Some(error) => Err(error),
         None => tokio::task::spawn_blocking(move || {
-            let (_, snapshot) = crate::series_fetch::freshness::load_proven(&state2.data_root)?;
+            let snapshot = crate::historical_reader::HistoricalReadSnapshot::new(
+                crate::historical_reader::HistoricalAuthorityProof::capture(&state2.data_root)?,
+            );
             crate::ls_overseas_chart::load_us_store_proven(
                 &state2,
                 &snapshot,
@@ -1726,7 +1718,6 @@ const WEEKEND_SCHEMA: u32 = 2;
 /// 실패(미해결)로 끝난 창 수가 이 값에 이르면 격리해 큐 머리를 막지 않는다.
 const WEEKEND_MAX_ATTEMPTS: u32 = 3;
 /// 앞선 항목 때문에 차례를 못 받은 채 이 기간을 넘기면 격리한다.
-const WEEKEND_MAX_WAIT_SECS: i64 = 21 * 86_400;
 
 /// 활성 항목의 `eligibility_snapshot`(스키마 2). 모든 쓰기는 큐 잠금 안에서 한다.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -1892,11 +1883,10 @@ pub(crate) async fn weekend_upsert(
             let item = crate::weekend_period_queue::item_copy(&state.data_root, &key)
                 .ok()
                 .flatten();
-            let next_window = crate::weekend_period_queue::next_window_start_after(now);
             (
                 upsert_submit(outcome),
                 json!({
-                    "state": "queued_weekend_window",
+                    "state": "queued",
                     "upsert": format!("{outcome:?}").to_ascii_lowercase(),
                     "bucket_id": key.bucket_id,
                     "venue": key.venue,
@@ -1904,7 +1894,6 @@ pub(crate) async fn weekend_upsert(
                         .as_ref()
                         .and_then(|item| WeekendState::parse(&item.eligibility_snapshot))
                         .map(|s| json!({"from": s.from, "to": s.to, "obligations": s.obligations.len(), "revision": s.revision})),
-                    "next_window_start": next_window,
                 }),
             )
         }
@@ -1962,7 +1951,7 @@ pub(crate) enum Finalized {
     Completed,
     /// 성공했지만 실행 중 병합이 남았다 — 같은 항목을 곧바로 다시 Queued.
     Requeued,
-    /// 미해결 — 다음 창 재시도.
+    /// Unresolved: retry under the existing attempt budget and broker pacing.
     Retry,
     Isolated,
 }
@@ -2083,9 +2072,7 @@ pub(crate) fn finalize_weekend(
                 item.retry_count = item.retry_count.saturating_add(1);
                 item.failure_count = item.failure_count.saturating_add(1);
                 item.failed_at = Some(now);
-                item.next_attempt_at = crate::weekend_period_queue::next_window_start_after(now)
-                    .unwrap_or(now + 86_400)
-                    .max(item.next_attempt_at);
+                item.next_attempt_at = now;
                 item.reason = Some("uc3_reconcile_unresolved".into());
             }
             Finalized::Isolated => {
@@ -2129,6 +2116,9 @@ pub(crate) async fn weekend_tick(
         isolate_weekend(state, key, now, &format!("uc3_reconcile_{reason}"));
         return WeekendTick::Done;
     }
+    if crate::candle_store::collection_gate::paused(&state.data_root) {
+        return WeekendTick::Wait(now + 30);
+    }
     let capability = ls.weekend_transport_capability().await;
     let admission = match crate::weekend_period_queue::admit_existing_at(
         &state.data_root,
@@ -2136,30 +2126,9 @@ pub(crate) async fn weekend_tick(
         capability,
         now,
     ) {
-        Ok(Some(admission)) => admission,
-        Ok(None) => {
-            isolate_weekend(state, key, now, "uc3_reconcile_gave_up: not_weekend_period");
-            return WeekendTick::Done;
-        }
+        Ok(admission) => admission,
         Err(error) => {
             let text = error.to_string();
-            if let Some(rest) = text.strip_prefix("queued_outside_window reason=") {
-                if now - item.due_at > WEEKEND_MAX_WAIT_SECS {
-                    isolate_weekend(state, key, now, "uc3_reconcile_wait_exhausted");
-                    return WeekendTick::Done;
-                }
-                let (reason, eta) = rest.split_once(" eta=").unwrap_or((rest, ""));
-                let eta: Option<i64> = eta
-                    .trim_start_matches("Some(")
-                    .trim_end_matches(')')
-                    .parse()
-                    .ok();
-                return WeekendTick::Wait(match (reason, eta) {
-                    ("waiting_for_earlier_due_item", _) => now + 60,
-                    (_, Some(eta)) if eta > now => eta,
-                    _ => now + 3_600,
-                });
-            }
             if text.contains("weekend_period_queue_not_due") {
                 return WeekendTick::Wait(item.next_attempt_at.max(now + 30));
             }
@@ -2175,7 +2144,7 @@ pub(crate) async fn weekend_tick(
         to: ran.to.clone(),
         obligations: ran.obligations.clone(),
         store_only: ran.store_only.clone(),
-        execution_window: Some(admission.transport_window()),
+        execution_window: admission.as_ref().map(|a| a.transport_window()),
     };
     let report = recollect(state, &spec, now).await;
     let _ = append_journal(

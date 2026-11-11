@@ -1,4 +1,4 @@
-//! BT-C4: one equity visibility predicate and durable seven-day retirement.
+//! Explicit deletion through durable retirement; legacy history remains readable.
 //! A deterministic market/symbol filename avoids scanning the trash for each leg.
 use crate::{
     collection_targets::{self as targets, CollectionTargets, Market},
@@ -240,15 +240,15 @@ struct BatchFailure {
     cause: anyhow::Error,
 }
 fn trash(root: &str, market: Market, codes: &[String]) -> Result<Vec<Record>> {
+    delete_saved(root, market, codes, None)
+}
+fn delete_saved(root: &str, market: Market, codes: &[String], service: Option<&crate::candle_ingestion::CandleIngestionService>) -> Result<Vec<Record>> {
     let _targets = targets::lock()?;
     if codes.is_empty() { return Err(invalid("empty_symbols")); }
     let inventory = inventory(root, market)?;
     let mut selected = BTreeSet::new();
     for raw in codes {
         let code = targets::normalize_code(market, raw).ok_or_else(|| invalid("invalid_symbol"))?;
-        if targets::target_locked(root, market, &code)? {
-            return Err(conflict("수집 대상 종목 삭제 불가"));
-        }
         if !inventory.contains_key(&code) { return Err(conflict("saved_coordinate_missing")); }
         selected.insert(code);
     }
@@ -257,8 +257,9 @@ fn trash(root: &str, market: Market, codes: &[String]) -> Result<Vec<Record>> {
     for (index, code) in selected.iter().enumerate() {
         let item = (|| -> Result<Record> {
         let previous = load(root, market, code)?;
-        if let Some(r) = previous.as_ref().filter(|r| r.state != "restored") {
-            return Ok(r.clone());
+        if let Some(mut r) = previous.as_ref().filter(|r| r.state == "deleting").cloned() {
+            retire_record(root, &mut r, service)?;
+            return Ok(r);
         }
         let now = Utc::now();
         let r = Record {
@@ -267,15 +268,16 @@ fn trash(root: &str, market: Market, codes: &[String]) -> Result<Vec<Record>> {
             symbol: code.clone(),
             coordinates: vec![],
             deleted_at: now,
-            expires_at: now + Duration::days(7),
-            state: "trashed".into(),
+            expires_at: now,
+            state: "deleting".into(),
             reason: None,
-            retired_at: previous.and_then(|r| r.retired_at),
+            retired_at: Some(now),
             restored_at: None,
         };
         let mut r = r;
         r.coordinates = inventory[&r.symbol].iter().cloned().collect();
         save(root, &r)?;
+        retire_record(root, &mut r, service)?;
         for c in &r.coordinates {
             crate::candle_wal::publish_commit(&Path::new(root).join(c));
         }
@@ -303,17 +305,12 @@ fn projected(r: &Record) -> Value {
     v["remaining_seconds"] = json!((r.expires_at - Utc::now()).num_seconds().max(0));
     v
 }
-/// Single tick is also used by restart/scenario tests. Stop-file is always a
-/// deployment boundary, including a previously started retirement.
+/// Resume durable deletion intents, including requests made during automatic pause.
 pub(crate) fn maintain(
     root: &str,
     service: Option<&crate::candle_ingestion::CandleIngestionService>,
 ) -> Result<()> {
     let _targets = targets::lock()?;
-    if crate::candle_store::collection_gate::paused(root) {
-        crate::candle_store::collection_gate::cancel_retirement_request(root);
-        return Ok(());
-    }
     if !records(root)?
         .iter()
         .any(|r| r.state == "deleting" || r.state == "trashed" && Utc::now() >= r.expires_at)
@@ -325,31 +322,27 @@ pub(crate) fn maintain(
         .into_iter()
         .filter(|r| r.state == "deleting" || r.state == "trashed" && Utc::now() >= r.expires_at)
     {
-        let m = Market::parse(&r.market).unwrap();
-        let maintenance = match crate::candle_store::collection_gate::retirement_maintenance(
-            root, m, &r.symbol,
-        ) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        maintenance.sync_scope(|| {
-            checkpoint_scope(|| -> Result<()> {
-                if r.state == "trashed" {
-                    let all = inventory(root, m)?;
-                    let mut cs: BTreeSet<_> = r.coordinates.iter().cloned().collect();
-                    cs.extend(all.get(&r.symbol).into_iter().flatten().cloned());
-                    r.coordinates = cs.into_iter().collect();
-                    r.state = "deleting".into();
-                    r.retired_at = Some(Utc::now());
-                    save(root, &r)?;
-                }
-                crate::candle_store::period_reset::retire(root, &r.id, &r.coordinates, service)?;
-                r.state = "deleted".into();
-                save(root, &r)
-            })
-        })?;
+        if let Err(error) = retire_record(root, &mut r, service) {
+            if !error.to_string().starts_with("retirement_") { return Err(error); }
+        }
     }
     Ok(())
+}
+fn retire_record(root: &str, r: &mut Record, service: Option<&crate::candle_ingestion::CandleIngestionService>) -> Result<()> {
+    let m = Market::parse(&r.market).context("invalid retirement market")?;
+    let maintenance = crate::candle_store::collection_gate::retirement_maintenance(root, m, &r.symbol)?;
+    maintenance.sync_scope(|| checkpoint_scope(|| -> Result<()> {
+        let all = inventory(root, m)?;
+        let mut coordinates: BTreeSet<_> = r.coordinates.iter().cloned().collect();
+        coordinates.extend(all.get(&r.symbol).into_iter().flatten().cloned());
+        r.coordinates = coordinates.into_iter().collect();
+        r.state = "deleting".into();
+        r.retired_at = r.retired_at.or(Some(Utc::now()));
+        save(root, r)?;
+        crate::candle_store::period_reset::retire(root, &r.id, &r.coordinates, service)?;
+        r.state = "deleted".into();
+        save(root, r)
+    }))
 }
 pub(crate) fn spawn_maintenance(state: Arc<EngineState>) {
     tokio::spawn(async move {
@@ -441,7 +434,7 @@ async fn delete_handler(
     Json(body): Json<Codes>,
 ) -> ApiResult {
     let m = Market::parse(&m).ok_or_else(|| invalid("unknown_market")).map_err(|e| error(e, "candle_trash/delete"))?;
-    let r = tokio::task::spawn_blocking(move || trash(&s.data_root, m, &body.codes))
+    let r = tokio::task::spawn_blocking(move || delete_saved(&s.data_root, m, &body.codes, Some(&s.candle_ingestion)))
         .await
         .map_err(|e| error(e.into(), "candle_trash/delete"))?
         .map_err(|e| error(e, "candle_trash/delete"))?;
@@ -490,16 +483,14 @@ async fn saved_handler(
 
 fn saved_page(root: &str, market: Market, page: &Page) -> Result<Value> {
     let (rows, observed_at) = saved_rows(root, market)?;
-    let hidden = hidden_symbols(root, market)?;
     let targets = targets::projection_targets(root, market);
-    let visible: Vec<_> = rows.iter().filter(|(symbol, _)| !hidden.contains(symbol)).collect();
+    let visible: Vec<_> = rows.iter().collect();
     let items: Vec<_> = visible.iter().skip(page.offset).take(page.limit.unwrap_or(100).min(500))
         .map(|(symbol, files)| -> Result<Value> {
             let files = saved_files(root, files)?;
             let collected = targets.as_ref().ok().map(|codes| codes.contains(symbol));
             Ok(json!({"symbol":symbol,"market":market.as_str(),"coordinates":files,
-                "collection_target":collected,"delete_allowed":collected==Some(false),
-                "delete_reason":match collected { Some(true)=>Some("수집 대상 종목"),None=>Some("수집 대상 확인 불가"),_=>None }}))
+                "collection_target":collected,"delete_allowed":true,"delete_reason":null}))
         }).collect::<Result<_>>()?;
     Ok(json!({"total":visible.len(),"items":items,"data_observed_at":observed_at}))
 }
@@ -552,11 +543,6 @@ fn saved_files(root: &str, files: &[Value]) -> Result<Vec<Value>> {
     Ok(result)
 }
 
-fn hidden_symbols(root: &str, market: Market) -> Result<BTreeSet<String>> {
-    Ok(records(root)?.into_iter().filter(|r| r.market == market.as_str() && r.state != "restored")
-        .map(|r| r.symbol).collect())
-}
-
 /// Include restored tombstones only for snapshots originating before retirement.
 /// This prevents a disjoint old campaign's next save from resurrecting retired
 /// completion keys, including when the user has already re-added the symbol.
@@ -596,39 +582,11 @@ pub(crate) fn checkpoint_scope<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Projection entrance: excluded equity is omitted, unknown propagates as
-/// unavailable. Other assets (especially investor flows) are outside this policy.
-pub(crate) struct ObservationFilter<'a> {
-    root: &'a str,
-    markets: BTreeMap<&'static str, BTreeSet<String>>,
-}
+/// Stored observations remain visible independently of automatic selection/history.
+pub(crate) struct ObservationFilter<'a>(std::marker::PhantomData<&'a str>);
 impl<'a> ObservationFilter<'a> {
-    pub(crate) fn new(root: &'a str) -> Self { Self { root, markets: BTreeMap::new() } }
-    pub(crate) fn visible(&mut self, row: &Value) -> Result<bool> {
-    let identity = row
-        .get("identity")
-        .or_else(|| row.get("key"))
-        .unwrap_or(row);
-    let asset = identity["asset"].as_str().unwrap_or("");
-    let market = Market::from_equity_asset(asset).or_else(|| {
-        (asset == "equity")
-            .then(|| Market::parse(identity["market"].as_str().unwrap_or("")))
-            .flatten()
-    });
-    let Some(market) = market else {
-        return Ok(true);
-    };
-    let code = identity["symbol"]
-        .as_str()
-        .context("equity projection symbol missing")?;
-        if !self.markets.contains_key(market.as_str()) {
-            let mut allowed = targets::projection_targets(self.root, market)?;
-            let hidden = hidden_symbols(self.root, market)?;
-            allowed.retain(|symbol| !hidden.contains(symbol));
-            self.markets.insert(market.as_str(), allowed);
-        }
-        Ok(targets::normalize_code(market, code).is_some_and(|code| self.markets[market.as_str()].contains(&code)))
-    }
+    pub(crate) fn new(_root: &'a str) -> Self { Self(std::marker::PhantomData) }
+    pub(crate) fn visible(&mut self, _row: &Value) -> Result<bool> { Ok(true) }
 }
 #[cfg(test)]
 pub(crate) fn observation_visible(root: &str, row: &Value) -> Result<bool> {
@@ -638,10 +596,6 @@ pub(crate) fn observation_visible(root: &str, row: &Value) -> Result<bool> {
 pub(crate) fn recover_started(root: &str) -> Result<()> {
     let deleting = records(root)?.iter().any(|r| r.state == "deleting");
     if deleting {
-        anyhow::ensure!(
-            !crate::candle_store::collection_gate::paused(root),
-            "trash settlement pending behind collector stop-file"
-        );
         maintain(root, None)?;
         anyhow::ensure!(
             !records(root)?.iter().any(|r| r.state == "deleting"),
@@ -654,7 +608,6 @@ pub(crate) fn recover_started(root: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use targets::Admission;
 
     #[test]
     fn live2_f1_internal_error_logs_categories_without_raw_data() {
@@ -727,9 +680,10 @@ mod tests {
             let csv = "1792627200,10,12,9,11,100\n1792713600,11,13,10,12,200\n";
             // Hidden and off-page files cannot be decoded: listing the selected
             // page must not open either. Empty files still do not count.
-            for code in [codes[0], codes[2]] {
+            for code in [codes[2]] {
                 std::fs::write(dir.join(format!("{code}.csv")), [0xff]).unwrap();
             }
+            std::fs::write(dir.join(format!("{}.csv", codes[0])), csv).unwrap();
             std::fs::write(dir.join(format!("{}.csv", codes[1])), csv).unwrap();
             std::fs::write(dir.join(format!("{}.csv", codes[3])), "").unwrap();
             save(root, &Record {
@@ -739,21 +693,21 @@ mod tests {
             }).unwrap();
             let page = Page { offset: 0, limit: Some(1) };
             let response = saved_page(root, market, &page).unwrap();
-            assert_eq!(response["total"], 2);
+            assert_eq!(response["total"], 3);
             assert_eq!(response["items"].as_array().unwrap().len(), 1);
             assert_eq!(response["items"][0], json!({
-                "symbol": codes[1], "market": market.as_str(),
-                "coordinates": [{"coordinate":format!("candle-store/{venue}/D/{}.csv", codes[1]),
+                "symbol": codes[0], "market": market.as_str(),
+                "coordinates": [{"coordinate":format!("candle-store/{venue}/D/{}.csv", codes[0]),
                     "timeframe":"D", "bytes":csv.len(),
                     "range":{"from_ts":1792627200_i64,"to_ts":1792713600_i64}}],
-                "collection_target":true,"delete_allowed":false,"delete_reason":"수집 대상 종목"
+                "collection_target":true,"delete_allowed":true,"delete_reason":null
             }));
             let (rows, observed_at) = saved_rows(root, market).unwrap();
             assert_eq!(response["data_observed_at"], observed_at);
             let (cached, _) = saved_rows(root, market).unwrap();
             assert!(Arc::ptr_eq(&rows, &cached));
             // A selected unreadable CSV remains an error, never an empty range.
-            assert!(saved_page(root, market, &Page { offset: 1, limit: Some(1) }).is_err());
+            assert!(saved_page(root, market, &Page { offset: 2, limit: Some(1) }).is_err());
             targets::set_mode(root, market, targets::Mode::List, |_| Ok(())).unwrap();
             let next = saved_page(root, market, &page).unwrap();
             assert_eq!(next["items"][0]["delete_allowed"], true);
@@ -763,84 +717,64 @@ mod tests {
     }
 
     #[test]
-    fn trash_filter_restore_and_target_refusal() {
-        let root = std::env::temp_dir().join(format!("trash-{}", crate::candle_wal::tx_id()));
+    fn w2i_all_mode_deletes_immediately_while_paused_and_history_never_hides_new_rows() {
+        for (market, venue, code) in [(Market::Kr,"krx","005930"),(Market::Us,"us","AAPL")] {
+            let root = std::env::temp_dir().join(format!("w2i-delete-{}",crate::candle_wal::tx_id()));
+            let _owner = crate::series_ledger_store::test_owner(&root);
+            let root = root.to_str().unwrap();
+            targets::test_admit(root, &["005930"], &["AAPL"]);
+            let c = Path::new(root).join(format!("candle-store/{venue}/D/{code}.csv"));
+            std::fs::create_dir_all(c.parent().unwrap()).unwrap();
+            let csv = "1788739200,1,2,1,2,3\n";
+            std::fs::write(&c,csv).unwrap();
+            crate::candle_store::collection_gate::control(root,"drain").unwrap();
+            let deleted = trash(root,market,&[code.into()]).unwrap().remove(0);
+            assert_eq!(deleted.state,"deleted");
+            assert_eq!(deleted.expires_at,deleted.deleted_at);
+            assert!(!c.exists(), "requested file is physically retired before return");
+            assert!(load(root,market,code).unwrap().is_some(), "deletion history retained");
+            // Explicit recollection can write a new normal file despite old history.
+            std::fs::write(&c,csv).unwrap();
+            assert!(require_visible(root,market.equity_asset(),code).is_ok());
+            let rows = if market==Market::Kr {crate::candle_store::read_candles(root,venue,"D",code)}
+                else {crate::us_candle_store::read_candles(root,"D",code)};
+            assert_eq!(rows.len(),1);
+            assert!(observation_visible(root,&json!({"asset":market.equity_asset(),"symbol":code})).unwrap());
+            let again = trash(root,market,&[code.into()]).unwrap().remove(0);
+            assert_ne!(again.id,deleted.id, "new data requires a fresh retirement receipt");
+            assert!(!c.exists());
+            assert!(crate::candle_store::collection_gate::paused(root));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    #[test]
+    fn retired_symbol_not_revived_by_old_campaign_snapshot_after_second_delete() {
+        let root = std::env::temp_dir().join(format!("retired-{}",crate::candle_wal::tx_id()));
         let _owner = crate::series_ledger_store::test_owner(&root);
         let root = root.to_str().unwrap();
-        targets::test_admit(root, &["005930"], &["AAPL"]);
-        let c = Path::new(root).join("candle-store/krx/D/005930.csv");
+        targets::test_admit(root, &[], &["AAPL"]);
+        let c = Path::new(root).join("candle-store/us/D/AAPL.csv");
         std::fs::create_dir_all(c.parent().unwrap()).unwrap();
-        std::fs::write(&c, "1788739200,1,2,1,2,3\n").unwrap();
-        let (rows, _) = saved_rows(root, Market::Kr).unwrap();
-        let (cached, _) = saved_rows(root, Market::Kr).unwrap();
-        assert!(Arc::ptr_eq(&rows, &cached), "repeated request reuses physical inventory");
-        let mut filter = ObservationFilter::new(root);
-        let row = json!({"asset":"equity_kr","symbol":"005930"});
-        assert!(filter.visible(&row).unwrap());
-        assert!(trash(root, Market::Kr, &["005930".into()])
-            .unwrap_err()
-            .to_string()
-            .contains("수집 대상"));
-        targets::set_mode(root, Market::Kr, targets::Mode::List, |_| Ok(())).unwrap();
-        assert!(filter.visible(&row).unwrap(), "same response reuses its snapshot");
-        assert!(!ObservationFilter::new(root).visible(&row).unwrap(), "next response sees target changes");
-        let r = trash(root, Market::Kr, &["005930".into()]).unwrap();
-        assert_eq!((r[0].expires_at - r[0].deleted_at).num_days(), 7);
-        assert!(is_trashed(root, Market::Kr, "005930").unwrap());
-        assert!(crate::candle_store::read_candles(root, "krx", "D", "005930").is_empty());
-        assert_eq!(
-            targets::equity_admission(root, Market::Kr, "005930"),
-            Admission::Trashed
-        );
-        assert!(!observation_visible(
-            root,
-            &json!({"asset":"equity","market":"kr","symbol":"005930"})
-        )
-        .unwrap());
-        let hash = targets::leg_removed(root, Market::Kr, "005930").unwrap();
-        {
-            let _guard = targets::lock().unwrap();
-            restore_locked(root, Market::Kr, "005930", "user_restore", false).unwrap();
-        }
-        assert!(!is_trashed(root, Market::Kr, "005930").unwrap());
-        assert_ne!(
-            targets::leg_removed(root, Market::Kr, "005930").unwrap(),
-            hash
-        );
-        assert_eq!(
-            crate::candle_store::read_candles(root, "krx", "D", "005930").len(),
-            1
-        );
-        trash(root, Market::Kr, &["005930".into()]).unwrap();
-        targets::add_symbols(root, Market::Kr, &["005930".into()]).unwrap();
-        assert_eq!(
-            load(root, Market::Kr, "005930")
-                .unwrap()
-                .unwrap()
-                .reason
-                .as_deref(),
-            Some("target_added")
-        );
-        // A second trash cycle must still reject an old disjoint campaign's
-        // snapshot from before the first permanent retirement.
-        let us_csv = Path::new(root).join("candle-store/us/D/AAPL.csv");
-        std::fs::create_dir_all(us_csv.parent().unwrap()).unwrap();
-        std::fs::write(&us_csv, "1788739200,1,2,1,2,3\n").unwrap();
-        targets::set_mode(root, Market::Us, targets::Mode::List, |_| Ok(())).unwrap();
-        let mut retired = trash(root, Market::Us, &["AAPL".into()]).unwrap().remove(0);
-        retired.state = "deleted".into();
-        retired.retired_at = Some(Utc::now() - Duration::seconds(2));
-        save(root, &retired).unwrap();
-        targets::add_symbols(root, Market::Us, &["AAPL".into()]).unwrap();
-        targets::remove_symbol(root, Market::Us, "AAPL", |_| Ok(())).unwrap();
-        trash(root, Market::Us, &["AAPL".into()]).unwrap();
-        assert!(
-            retired_symbols(root, &(Utc::now() - Duration::days(1)).to_rfc3339())
-                .unwrap()
-                .contains("AAPL")
-        );
-        std::fs::write(path(root, Market::Kr, "005930").unwrap(), "{").unwrap();
-        assert!(require_visible(root, "equity_kr", "005930").is_err());
+        let csv = "1788739200,1,2,1,2,3\n";
+        let old_campaign_start = (Utc::now() - Duration::days(1)).to_rfc3339();
+        std::fs::write(&c, csv).unwrap();
+        let first = trash(root, Market::Us, &["AAPL".into()]).unwrap().remove(0);
+        assert_eq!(first.state, "deleted");
+        // Explicit recollection, then a second delete cycle.
+        std::fs::write(&c, csv).unwrap();
+        let second = trash(root, Market::Us, &["AAPL".into()]).unwrap().remove(0);
+        assert_ne!(second.id, first.id);
+        assert!(retired_symbols(root, &old_campaign_start).unwrap().contains("AAPL"));
+        // After the symbol is re-added (restored record) an old campaign snapshot
+        // that started before the retirement must still not revive it, while a
+        // campaign that started after the retirement is unaffected.
+        let mut restored = load(root, Market::Us, "AAPL").unwrap().unwrap();
+        restored.state = "restored".into();
+        restored.restored_at = Some(Utc::now());
+        save(root, &restored).unwrap();
+        assert!(retired_symbols(root, &old_campaign_start).unwrap().contains("AAPL"));
+        let after = (Utc::now() + Duration::hours(1)).to_rfc3339();
+        assert!(!retired_symbols(root, &after).unwrap().contains("AAPL"));
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -856,7 +790,9 @@ mod tests {
             std::fs::write(csv, "1788739200,1,2,1,2,3\n").unwrap();
         }
         std::fs::create_dir_all(directory(root)).unwrap();
-        std::fs::write(path(root, Market::Us, "MSFT").unwrap(), "{").unwrap();
+        let broken = Path::new(root).join("candle-ingestion/period-reset/coordinates").join(format!("{}.json",crate::candle_csv::sha(b"candle-store/us/D/MSFT.csv")));
+        std::fs::create_dir_all(broken.parent().unwrap()).unwrap();
+        std::fs::write(broken,"{").unwrap();
         let codes = vec!["AAPL".into(), "MSFT".into(), "NVDA".into()];
         let (status, Json(body)) = error(trash(root, Market::Us, &codes).unwrap_err(), "candle_trash/delete");
         assert_eq!(status, StatusCode::MULTI_STATUS);
@@ -864,6 +800,9 @@ mod tests {
         assert_eq!(body["failed"]["reason"], "storage_unavailable");
         assert_eq!(body["failed"]["outcome"], "unknown");
         assert_eq!(body["pending"], json!(["NVDA"]));
+        let mut old = load(root,Market::Us,"AAPL").unwrap().unwrap();
+        old.state="trashed".into(); old.expires_at=Utc::now()+Duration::days(7);
+        save(root,&old).unwrap();
         let mut expired = load(root, Market::Us, "AAPL").unwrap().unwrap();
         expired.symbol = "MSFT".into(); expired.expires_at = Utc::now() - Duration::days(1);
         save(root, &expired).unwrap();
@@ -898,7 +837,7 @@ mod tests {
         let stop = Path::new(root).join("candle-ingestion/collectors-paused.json");
         std::fs::create_dir_all(stop.parent().unwrap()).unwrap();
         std::fs::write(stop, "{}").unwrap();
-        assert!(gate::retirement_maintenance(root, Market::Us, "MSFT").is_err());
+        assert!(gate::retirement_maintenance(root, Market::Us, "MSFT").is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -66,10 +66,9 @@ def test_generated_code_is_valid_python() -> None:
 
 
 def test_last_closed_emits_no_history_machinery() -> None:
-    """`forming`/`last_closed` 는 백테스트에서 현재 봉이다 — Rust 와 같다.
+    """forming과 last_closed의 offset은 0이며 값 선택은 C2 경로가 맡는다.
 
-    저장된 것은 마감된 봉뿐이라 "형성 중"이라는 상태가 없다. 여기에 기계장치를
-    붙이면 있지도 않은 봉 내부 경로를 지어내는 셈이 된다.
+    last_closed는 기존 이력을 사용하며 forming의 저장 하위 행 선택과 독립이다.
     """
     code = _generate(LAST_CLOSED_SCOPE, LAST_CLOSED_SCOPE)
     assert "_bar_ago" not in code

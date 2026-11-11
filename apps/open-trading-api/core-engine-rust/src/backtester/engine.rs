@@ -68,13 +68,6 @@ pub fn run_with_series(
     }
     super::provider_gaps::require_signal(req, candles_by_symbol)?;
     let candle_interval = req.candle_interval()?;
-    if graph_plan.is_some_and(|p| p.risk.max_daily_buys_per_symbol.is_some() || (req.is_us() && p.risk.policy.needs_clock())) {
-        for candle in candles_by_symbol.values().flatten() {
-            if !req.bar_settlements.contains_key(&candle.ts) {
-                anyhow::bail!("RISK_POLICY_UNRESOLVED: bar_settlements[{}]: submission trading date requires calendar completion", candle.ts);
-            }
-        }
-    }
     if let Some(plan) = graph_plan {
         plan.risk.policy.validate(candle_interval.is_intraday()).map_err(anyhow::Error::msg)?;
         if plan.risk.policy.needs_clock() {
@@ -188,6 +181,15 @@ pub fn run_with_series(
                 "{symbol} {day}: 직전 캔들 대비 종가가 {ratio:.2}배로 변했습니다. 이 구간을 포함한 수익률은 신뢰할 수 없습니다. 가격 변동 원인과 데이터를 확인해 주세요."
             ));
         }
+    }
+    let forming_missing: usize = series_context_by_symbol
+        .values()
+        .map(|c| c.forming_missing.lock().unwrap().len())
+        .sum();
+    if forming_missing > 0 {
+        data_warnings.push(format!(
+            "forming 자료 없음 {forming_missing}회: 진행 중인 기간봉을 만들 하위 주기 저장 자료가 없어 해당 조건을 값 없이 평가했습니다."
+        ));
     }
     data_warnings.sort();
     for evidence in &req.membership_evidence {

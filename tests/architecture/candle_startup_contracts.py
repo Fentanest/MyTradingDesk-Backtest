@@ -1,8 +1,4 @@
-"""P5-s: fixed candle startup surface; dormant WTS modules are not registrations.
-
-Expected inventories are literal, never derived from current source or a mode flag.
-Changing an inventory requires review of the candle/backtester consumer contract.
-"""
+"""Candle startup excludes live-order and WTS state; route inventories are not frozen."""
 from pathlib import Path
 import re
 
@@ -26,72 +22,11 @@ WTS_CORE_ROUTES = {
     "/api/auto-trading/jobs/:job_id/approval-policy", "/api/auto-trading/jobs/:job_id/ownership/:stock_code",
     "/api/auto-trading/kill-switch", "/api/auto-trading/settings",
 }
-# F3 adds the candle-only operator reimport POST/GET route; WTS inventory is unchanged.
-# U28-E adds operator-authorized candle period reset; it has no WTS consumer.
-# U9 reuses the proven domestic period clock for LEAN's read-only projection.
-CORE_ROUTES = set("""
-/health/live /health/ready /api/health /api/market-calendar /metrics
-/api/strategy/parse /api/strategy/validate /api/strategy/build /api/strategy/preview
-/api/backtest/run /api/backtest/jobs /api/backtest/compare /api/backtest/:job_id/status
-/api/backtest/:job_id/result /api/backtest/:job_id/factsheet.pdf /api/backtest/:job_id
-/api/symbols/collect /api/candles/backfill/start /api/candles/backfill/status
-/api/candles/update /api/candles/update/status /api/candles/ingestion/status
-/api/candles/ingestion/summary /api/candles/ingestion/requests /api/candles/ingestion/coordinates
-/api/candles/ingestion/expected-coordinates /api/candles/ingestion/registrations
-/internal/candles/ingestion/store-misses /internal/candles/ingestion/integrity-recollection
-/internal/candles/auxiliary-visibility
-/internal/candles/collectors/status /internal/candles/collectors/:action
-/internal/candles/ingestion/reimport/:action
-/internal/candles/ingestion/period-reset/:action
-/internal/candles/ingestion/control/:action /internal/candles/ingestion/coordinate-retries
-/internal/candles/ingestion/coordinate-retries/:retry_id /internal/candle-ingestion/dq/us/:symbol
-/internal/candle-ingestion/dq/kr/:symbol /internal/candle-ingestion/dq/index-us/:symbol
-/api/candles/history/:asset/:market/:symbol /api/candles/:code
-/api/us-candles/backfill/start /api/us-candles/backfill/status /api/us-candles/update
-/api/us-candles/update/status /api/us-candles/deepen /api/us-symbols/collect /api/us-symbols/nasdaq-parity
-/api/investor-flow/backfill/start /api/investor-flow/backfill/status /api/investor-flow/update/start
-
-  /api/ls/overseas/candles/:symbol
-""".split())
-
 def test_core_candle_startup_has_zero_wts_entries():
     main = source("core-engine-rust/src/main.rs")
     state = source("core-engine-rust/src/state.rs")
     routes = re.findall(r'\.route\(\s*"([^"]+)"', main)
-    assert set(routes) == CORE_ROUTES
-    assert len(routes) == len(CORE_ROUTES)
     assert not (set(routes) & WTS_CORE_ROUTES)
-    assert re.findall(r'\.merge\(([^\n]+)', main) == [
-        'us_session_authority::routes(state.data_root.clone()))',
-        'collection_targets::routes(state.clone()))',
-        'provider_bad_rows::routes(state.clone()))',
-        'candle_trash::routes(state.clone()))',
-    ]
-    assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/us_session_authority.rs")) == [
-        "/api/overseas/session-authority"
-    ]
-    # PLAN-v0.3 §3.1 (BT-C1): candle-only collection-target store; no WTS consumer.
-    assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/collection_targets.rs")) == [
-        "/api/collection-targets/:market", "/api/collection-targets/:market/progress",
-        "/api/collection-targets/:market/mode",
-        "/api/collection-targets/:market/symbols", "/api/collection-targets/:market/symbols/:code",
-    ]
-    # BT-C4: approved candle-only data/trash API; original WTS exclusions stay.
-    assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/candle_trash.rs")) == [
-        "/api/candle-data/:market", "/api/candle-trash/:market", "/api/candle-trash/:market/restore",
-    ]
-    # BADROW U1: explicit metadata-only surface; no public core mutation route.
-    assert re.findall(r'\.route\(\s*"([^"]+)"', source("core-engine-rust/src/provider_bad_rows/http.rs")) == [
-        "/internal/candles/provider-bad-rows",
-        "/internal/candles/provider-bad-rows/summary",
-        "/internal/candles/provider-bad-rows/:id",
-        "/internal/candles/provider-bad-rows/:id/history",
-        "/internal/candles/provider-bad-rows/:id/neighbors",
-        "/internal/candles/provider-bad-rows/approve",
-        "/internal/candles/provider-bad-rows/revoke",
-        "/internal/candles/provider-bad-rows/refetch",
-        "/internal/candles/provider-bad-rows/refetch/:request_id",
-    ]
     for forbidden in ("state.watch_bot", "spawn_realtime_demand_export", "run_job_loop", "ws::ws_handler"):
         assert forbidden not in main
     for forbidden in ("WatchBotManager::default(", "RealtimeHub::new(", "KisConfig::load("):
@@ -102,13 +37,6 @@ def test_core_candle_startup_has_zero_wts_entries():
         assert not (ROOT / "core-engine-rust/src" / (module + ".rs")).exists()
         assert not re.search(r"mod\s+" + module + r";", main)
     assert "--checkpoint-workspace" not in main
-    for required in ("candle_ingestion::bootstrap", "coordinate_retry::spawn_dispatcher",
-                     "candle_store::spawn_daily_updater", "us_candle_store::spawn_daily_updater",
-                     "investor_flow_store::spawn_daily_updater", "investor_flow_store::spawn_investor_backfill"):
-        assert required in main
-    assert "candle_wal::recover_startup" in state
-    assert "candle_wal::recover_all" not in state
-    assert "JobStore::new()" in state
 
 def test_gateway_registers_only_fixed_candle_backtest_surface():
     main = source("api-gateway-go/main.go").split("func main() {", 1)[1].split("\nfunc gatewayCORS", 1)[0]

@@ -39,7 +39,6 @@ from kis_backtest.benchmark import RESULT_BENCHMARKS
 from kis_backtest.codegen.generator import (
     CodeGenConfig,
     LeanCodeGenerator,
-    collect_series_refs,
     resolve_runtime_benchmark_targets,
 )
 from kis_backtest.file.loader import StrategyFileLoader, StrategyYamlLoader
@@ -55,7 +54,6 @@ from .equity_data import INPUTS as EQUITY_INPUTS, project_minutes, project_perio
 from .gateway_client import GatewayClient
 from .historical_store import (
     CandleStoreError,
-    CandleStoreFinalityError,
     CandleStoreRangeError,
     HistoricalCandleStore,
 )
@@ -107,8 +105,6 @@ def strategy_error(exc: Exception) -> LeanBacktestError:
 
 def candle_store_guidance(exc: CandleStoreError, symbol: str, kind: str) -> str:
     logger.warning("Historical candle read failed: %s", exc, exc_info=True)
-    if isinstance(exc, CandleStoreFinalityError):
-        return str(exc)
     message = f"{symbol}: {kind}을 불러오지 못했습니다. "
     if isinstance(exc, CandleStoreRangeError):
         if exc.not_collected:
@@ -863,11 +859,14 @@ class LeanBacktestService:
         except ValueError as exc:
             raise LeanBacktestError(str(exc)) from exc
         token = current.set(gaps)
+        from .equity_data import execution_as_of
+        as_of_token = execution_as_of.set(datetime.now(UTC))
         try:
             result = await self._perform_backtest_with_input(job_id, request)
             result['provider_gaps'] = gaps.result()
             return result
         finally:
+            execution_as_of.reset(as_of_token)
             current.reset(token)
 
     async def _perform_backtest_with_input(self, job_id, request):
@@ -915,8 +914,10 @@ class LeanBacktestService:
 
         # 전략이 참조하는 (계열 대상, 주기). 코드젠과 **같은 함수**를 써야
         # "코드는 코스피 일봉을 보는데 워크스페이스엔 그 CSV 가 없다" 가 안 된다.
+        from kis_backtest.codegen.generator import collect_series_references
+        references = collect_series_references(schema)
         series_refs = [(target, normalize_interval(request.interval) if tf == "context" else tf)
-                       for target, tf in collect_series_refs(schema)]
+                       for (target, tf), kinds in references.items() if kinds != {'forming'}]
 
         # 보조 일봉 계열이 있으면 프리롤을 **일 단위**로도 재야 한다.
         #
@@ -926,7 +927,7 @@ class LeanBacktestService:
         # MA20 이 딱 20거래일치라 **요청 구간 첫날에야 익는다.** 그러면 그날
         # 봉들이 `IsReady` 게이트에 걸려 통째로 건너뛰어진다.
         # 실측: 2026-01-20 시작에서 첫날 매매 2건이 통째로 빠졌다(L54 vs R56).
-        if any(is_daily_interval(tf) for _target, tf in series_refs):
+        if any(is_daily_interval(tf) for _target, tf in references):
             aux_daily_start = warmup_start_date(start_date, warmup_bars, "1d")
             data_start_date = min(data_start_date, aux_daily_start)
 
@@ -981,6 +982,10 @@ class LeanBacktestService:
                 series_refs=series_refs,
                 signal_start=start_date,
             )
+        from .forming import prepare_forming
+        await prepare_forming(self.candle_store, workspace, request.symbols, references,
+                              normalize_interval(request.interval), data_start_date, end_date,
+                              market, self._load_equity_intraday)
         benchmark_symbol = await self._prepare_result_benchmark_data(
             job_id, workspace, market, request.interval, data_start_date, end_date
         )
@@ -1019,6 +1024,7 @@ class LeanBacktestService:
             # 데이터는 프리롤 시작일부터 읽고, 매매는 요청 시작일부터.
             data_start_date=data_start_date.isoformat(),
         )
+        benchmark_warnings: list[str] = []
         benchmark_snapshot = await self._prepare_runtime_benchmark_data(
             workspace,
             schema,
@@ -1026,7 +1032,11 @@ class LeanBacktestService:
             request.symbols,
             data_start_date,
             end_date,
+            warnings=benchmark_warnings,
         )
+        data_warnings.extend(benchmark_warnings)
+        for warning in benchmark_warnings:
+            await self.jobs.update(job_id, append_log=warning)
         if benchmark_snapshot:
             await self.jobs.update(
                 job_id,
@@ -1086,6 +1096,9 @@ class LeanBacktestService:
             result["stage_timings"] = {
                 name: round(seconds, 3) for name, seconds in timings.items()
             }
+            warning_files = sorted((lean_run.project.project_dir / "backtests").rglob("data_warnings.json"))
+            if warning_files:
+                data_warnings.extend(json.loads(warning_files[-1].read_text()))
             if data_warnings:
                 # Rust `BacktestResult.data_warnings` 와 같은 형태 — 두 엔진의
                 # 결과 소비자(3001 UI·게이트웨이)가 같은 필드를 본다.
@@ -1296,13 +1309,16 @@ class LeanBacktestService:
         symbols: list[str],
         start_date: date,
         end_date: date,
+        *,
+        warnings: list[str] | None = None,
     ) -> dict[tuple[str, str], str]:
-        """중앙 candle store를 LEAN workspace 형식으로 투영한다.
+        """Project available benchmark rows; missing values leave only their nodes unready."""
+        def notice(message):
+            message = f"{message} 해당 비교 지표는 값 없음으로 실행합니다."
+            logger.warning(message)
+            if warnings is not None:
+                warnings.append(message)
 
-        이 경로는 broker/DB fallback을 하지 않는다. 중앙 store가 아직
-        준비되지 않았으면 더미 지표로 계속 돌리지 않고 백테스트 시작 전에
-        구체적인 capability 오류를 낸다.
-        """
         resolved = resolve_runtime_benchmark_targets(schema, config, symbols)
         if not resolved:
             return {}
@@ -1347,10 +1363,8 @@ class LeanBacktestService:
                     end_date=end_date,
                 )
             except CandleStoreError as exc:
-                raise LeanBacktestError(
-                    str(exc) if reason_code(str(exc))[0]
-                    else f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 캔들이 없어 시장 대비 민감도와 초과 수익률을 계산할 수 없습니다. 캔들 관리에서 지수 캔들을 확인해 주세요."
-                ) from exc
+                notice(f"비교 지수 {target} 자료 없음: {exc}")
+                stored = []
 
             projected = (await visible_rows(self.candle_store, stored, target, timeframe,
                          base_timeframe, start_date, end_date) if auxiliary_scope_enabled
@@ -1371,10 +1385,7 @@ class LeanBacktestService:
                     stamp = datetime.fromtimestamp(ts, clock).strftime('%Y%m%d %H:%M:%S')
                 converted.append(stamp + "," + ",".join(str(value) for value in values))
             if len(converted) < required:
-                raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: 비교 지수 {target}의 유효 캔들이 {len(converted)}개로 부족합니다. "
-                    f"{required}개 이상 필요합니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
-                )
+                notice(f"비교 지수 {target}의 유효 캔들이 {len(converted)}/{required}개입니다.")
 
             destination = (
                 workspace.data_dir / "index" / market / timeframe / (f"{target}.aux.csv" if auxiliary_scope_enabled else f"{target}.csv")
@@ -1403,10 +1414,8 @@ class LeanBacktestService:
                 source = workspace.data_dir / 'auxiliary' / LeanCodeGenerator._series_key(source_target, timeframe) / f'{symbol.lower()}.csv'
             try:
                 asset_lines = source.read_text(encoding="utf-8").splitlines()
-            except OSError as exc:
-                raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: {symbol}의 캔들이 없어 비교 지수와 같은 시각의 종가를 확인할 수 없습니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
-                ) from exc
+            except OSError:
+                asset_lines = []
             asset_stamps: set[str] = set()
             for line in asset_lines:
                 columns = line.split(",")
@@ -1423,10 +1432,7 @@ class LeanBacktestService:
                 asset_stamps.intersection(benchmark_stamps_by_target.get((target, timeframe, auxiliary_scope(alias)), set()))
             )
             if intersections < required:
-                raise LeanBacktestError(
-                    f"SERIES_INPUT_UNAVAILABLE: {symbol}과 비교 지수 {target}의 같은 시각 유효 종가가 {intersections}개로 부족합니다. "
-                    f"{required}개 이상 필요합니다. 캔들 관리에서 종목과 기간을 확인해 주세요."
-                )
+                notice(f"{symbol}/{alias}와 비교 지수 {target}의 같은 시각 유효 종가가 {intersections}/{required}개입니다.")
         return resolved
 
     async def _prepare_us_data(
@@ -1490,10 +1496,7 @@ class LeanBacktestService:
                 market=market, symbol=symbol, timeframe=f"{minutes}m" if native else "1m",
                 start_date=start_date, end_date=end_date, execution=True,
             )
-            expected = set()
-            for day in sorted({bar.time.date() for bar in bars}):
-                expected.update(await self.candle_store.equity_minute_labels(market, day))
-            return project_minutes(bars, minutes, market, expected, native=native)
+            return project_minutes(bars, minutes, market, native=native)
         except (CandleStoreError, ValueError) as exc:
             if isinstance(exc, CandleStoreError):
                 raise LeanBacktestError(candle_store_guidance(exc, symbol, profile["name"] + " 분봉")) from exc

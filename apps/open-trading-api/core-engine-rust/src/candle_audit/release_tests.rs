@@ -99,7 +99,7 @@ impl Case {
         );
         assert_eq!(
             result.recording,
-            audit::Recording::Quarantined,
+            audit::Recording::Recorded,
             "{result:?}"
         );
         fs::write(
@@ -283,7 +283,7 @@ fn boot_audit_r1_restore_release_restart_and_consumers() {
     let receipt = case.receipt("dry");
     let measured = &receipt
         .iter()
-        .find(|r| r["stage"] == "verified_dry_run")
+        .find(|r| r["stage"] == "verified_diagnostic")
         .unwrap()["details"];
     assert_eq!(measured["rows_verified"], 12);
     assert_eq!(measured["proof_count"], 1);
@@ -295,20 +295,19 @@ fn boot_audit_r1_restore_release_restart_and_consumers() {
         assert_eq!(file["bytes"], bytes.len());
     }
     case.cli("apply", &["--apply"], 0, "");
-    restored_tree.remove(&PathBuf::from(format!("{}.recovery-conflict", case.c)));
     assert_eq!(
         tree_bytes(case.data.path()),
         restored_tree,
-        "apply touched only the approved marker"
+        "diagnostic apply preserves every root file"
     );
-    assert!(!case
+    assert!(case
         .data
         .path()
         .join(format!("{}.recovery-conflict", case.c))
         .exists());
     let apply = case.receipt("apply");
-    assert!(apply.iter().any(|r| r["stage"] == "verified_before_unlink"));
-    assert!(apply.iter().any(|r| r["stage"] == "parent_synced"));
+    assert!(apply.iter().any(|r| r["stage"] == "verified_diagnostic"));
+    assert_eq!(apply.last().unwrap()["details"]["marker_retained"], true);
     assert_eq!(apply.last().unwrap()["stage"], "final");
     // Every release child has exited; no pre-restart Arc/lease/view survives.
     let h = owner(&case.data);
@@ -364,7 +363,7 @@ def reject(request): raise AssertionError('unexpected network')
 store=HistoricalCandleStore(root,'http://unused',transport=httpx.MockTransport(reject))
 bars=asyncio.run(store.fetch_index(market='us',symbol='spx',timeframe='1mo',start_date=date(2025,1,1),end_date=date(2025,12,31)))
 assert len(bars)==12,len(bars)
-years=read_years(path,datetime(2026,2,1,tzinfo=UTC).timestamp()); assert len(years)==1
+years=read_years(path); assert len(years)==1
 print('R-1 LEAN historical=12 year=1 direct; network=0')
 "#;
     let backtester = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../backtester");
@@ -408,10 +407,10 @@ print('R-1 LEAN historical=12 year=1 direct; network=0')
     assert_eq!(fs::read(case.data.path().join(OTHER)).unwrap(), other);
     assert_eq!(fs::read(wal(&case.data, OTHER)).unwrap(), other_wal);
     assert!(candle_wal::is_committed(root, OTHER));
-    println!("R-1 release interval root writes: restore=[canonical,sibling temp]; dry=[]; apply=[marker unlink]; recovery/commit separate; other bytes/WAL unchanged");
+    println!("R-1 release interval root writes: restore=[canonical,sibling temp]; dry=[]; apply=[]; recovery/commit separate; other bytes/WAL unchanged");
 }
 #[test]
-fn boot_audit_r2_refusals_and_uncertain_delete() {
+fn boot_audit_r2_refusals_and_marker_preservation() {
     let mut case = Case::new(false);
     let before = tree_bytes(case.data.path());
     case.cli("corrupt", &["--apply"], 11, "");
@@ -446,72 +445,11 @@ fn boot_audit_r2_refusals_and_uncertain_delete() {
         .join(format!("{}.recovery-conflict", case.c))
         .exists());
     fs::write(pause, b"{}").unwrap();
-    case.cli("output-before", &["--apply"], 11, "verified_before_unlink");
+    case.cli("output-before", &["--apply"], 11, "verified_diagnostic");
     assert_eq!(tree_bytes(case.data.path()), restored);
-    case.cli("sync-after", &["--apply"], 13, "delete_parent_sync");
-    assert!(!case
-        .data
-        .path()
-        .join(format!("{}.recovery-conflict", case.c))
-        .exists());
-    assert!(case
-        .data
-        .path()
-        .join("candle-ingestion/collectors-paused.json")
-        .is_file());
-    let records = case.receipt("sync-after");
-    assert_eq!(records.last().unwrap()["details"]["resolved"], false);
-    assert!(records
-        .iter()
-        .any(|r| r["stage"] == "verified_before_unlink"));
-    assert_eq!(records.last().unwrap()["details"]["exit"], 13);
-    // Same fixture reprotected explicitly for the second post-unlink output
-    // injection. This is test setup, never automatic release rollback.
-    fs::write(
-        case.data
-            .path()
-            .join(format!("{}.recovery-conflict", case.c)),
-        serde_json::to_vec(&case.manifest["marker"]).unwrap(),
-    )
-    .unwrap();
-    case.manifest["marker_identity"] = identity(
-        &case
-            .data
-            .path()
-            .join(format!("{}.recovery-conflict", case.c)),
-    );
-    case.manifest["marker_sha256"] = serde_json::json!(sha(&fs::read(
-        case.data
-            .path()
-            .join(format!("{}.recovery-conflict", case.c))
-    )
-    .unwrap()));
-    // The preserved original must match the explicitly recreated marker bytes.
-    let old_marker = case.manifest["preservation"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|p| p["original_path"] == format!("{}.recovery-conflict", case.c))
-        .unwrap();
-    let bytes = fs::read(
-        case.data
-            .path()
-            .join(format!("{}.recovery-conflict", case.c)),
-    )
-    .unwrap();
-    fs::write(
-        case.case.path().join(old_marker["path"].as_str().unwrap()),
-        &bytes,
-    )
-    .unwrap();
-    old_marker["sha256"] = serde_json::json!(sha(&bytes));
-    old_marker["bytes"] = serde_json::json!(bytes.len());
-    case.cli("output-after", &["--apply"], 13, "final");
-    assert!(!case
-        .data
-        .path()
-        .join(format!("{}.recovery-conflict", case.c))
-        .exists());
+    case.cli("diagnostic", &["--apply"], 0, "delete_parent_sync");
+    assert_eq!(tree_bytes(case.data.path()), restored);
+    assert_eq!(case.receipt("diagnostic").last().unwrap()["details"]["marker_retained"], true);
     // An actual, otherwise valid empty WAL/Bound/canonical goes through Rows
     // and returns 0; the release must reject it, rather than generic Verified.
     let empty = Case::fixture(false, true);

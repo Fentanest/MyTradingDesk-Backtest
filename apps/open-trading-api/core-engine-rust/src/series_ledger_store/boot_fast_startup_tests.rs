@@ -175,8 +175,8 @@ fn boot_fast_startup_incomplete_conditions_fall_back_without_marker_repair() {
             _ => unreachable!(),
         }
         let counts = startup_counts(&data);
-        assert_eq!(counts.skipped_settled, 0, "{damage}");
-        assert_eq!(counts.full_attempted, 1, "{damage}");
+        assert_eq!(counts.skipped_settled, u64::from(damage == "marker"), "{damage}");
+        assert_eq!(counts.full_attempted, u64::from(damage != "marker"), "{damage}");
         if damage == "missing-settled" {
             assert!(!settled.exists());
         }
@@ -227,11 +227,10 @@ fn boot_fast_startup_scope_and_lock_guards_remain_fail_closed() {
 }
 
 #[test]
-fn boot_fast_startup_does_not_bypass_pending_period_reset() {
+fn boot_fast_startup_settles_explicit_retirement_while_collectors_paused() {
     let (data, handle) = empty_store();
     commit(&data, &handle, COORDINATE, &rows(&data, COORDINATE, DAY)).unwrap();
-    // A paused retirement receipt is deliberately not settled by the preceding
-    // reset recovery. The WAL loop must still enforce check_ready for it.
+    // Automatic pause does not prevent an explicit durable retirement from settling.
     write(
         data.path().join("candle-ingestion/collectors-paused.json"),
         b"{}",
@@ -248,17 +247,24 @@ fn boot_fast_startup_does_not_bypass_pending_period_reset() {
         }))
         .unwrap(),
     );
-    let before = tree_bytes(data.path());
+    let before_csv = fs::read(data.path().join(COORDINATE)).unwrap();
+    let before_wal = fs::read(wal(&data, COORDINATE)).unwrap();
     let count = startup_counts(&data);
     assert_eq!(
         (count.skipped_settled, count.full_attempted, count.pending),
-        (0, 0, 1)
+        (0, 0, 0)
     );
-    assert_eq!(
-        handle.recovery_status()["pending_reasons"]["period_reset_incomplete"],
-        1
-    );
-    assert_eq!(before, tree_bytes(data.path()));
+    assert_eq!(handle.recovery_status()["pending_count"], 0);
+    let reset: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(reset["stage"], "Settled");
+    assert!(!data.path().join(COORDINATE).exists());
+    assert!(!wal(&data, COORDINATE).exists());
+    assert!(data.path().join("candle-ingestion/collectors-paused.json").exists());
+    let bundle = data.path().with_file_name(format!("{}-kis-reimport", data.path().file_name().unwrap().to_str().unwrap()));
+    let images = bundle.join("period-reset/boot-fast-reset").join(sha(COORDINATE.as_bytes()));
+    assert_eq!(fs::read(images.join("canonical.csv")).unwrap(), before_csv);
+    assert_eq!(fs::read(images.join("retired.wal")).unwrap(), before_wal);
+    fs::remove_dir_all(bundle).unwrap();
 }
 
 #[test]

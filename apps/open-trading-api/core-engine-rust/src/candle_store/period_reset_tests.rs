@@ -527,10 +527,9 @@ fn u28d_f1_unsettled_reset_only_skips_its_coordinate() {
     cleanup(&root);
 }
 
-/// C3(PLAN-v0.3 §3.3): 수집 대상 밖 equity 좌표는 U30 기간 초기화가 받지 않는다 — 지운
-/// 뒤 정기 갱신이 다시 받지 않으므로 데이터만 사라진다(운영자 inspect·apply 공통 판정).
+/// Explicit reset accepts an existing coordinate independently of automatic selection.
 #[test]
-fn c3_reset_refuses_non_target_coordinate() {
+fn c3_explicit_reset_accepts_non_target_coordinate() {
     let (root, _owner) = fixture();
     operator::ensure_recollection_supported(&root, C).unwrap();
     crate::collection_targets::set_mode(
@@ -540,8 +539,7 @@ fn c3_reset_refuses_non_target_coordinate() {
         |_| Ok(()),
     )
     .unwrap();
-    let refused = operator::ensure_recollection_supported(&root, C).unwrap_err();
-    assert!(refused.to_string().contains("수집 대상 아님"), "{refused:#}");
+    operator::ensure_recollection_supported(&root, C).unwrap();
     assert!(Path::new(&root).join(C).exists(), "원본 보존");
     cleanup(&root);
 }
@@ -578,11 +576,11 @@ fn c4_f1_startup_recovers_prior_reset_before_trash_settlement() {
     fs::write(&trash, serde_json::json!({"id":"trash-startup","market":"kr","symbol":"005930",
         "coordinates":[C],"deleted_at":"2026-10-01T00:00:00Z","expires_at":"2026-10-08T00:00:00Z",
         "state":"deleting","retired_at":"2026-10-09T00:00:00Z"}).to_string()).unwrap();
-    // Stop-file prevents trash settlement, but cannot starve prior U30 recovery.
+    // Automatic pause cannot prevent recovery of an explicit durable deletion.
     collection_gate::control(&root,"drain").unwrap();
-    assert!(crate::candle_wal::recover_all(&root).is_err());
+    crate::candle_wal::recover_all(&root).unwrap();
     assert_eq!(read_reset(&root,C).unwrap().unwrap().stage, Stage::Settled);
-    collection_gate::control(&root,"resume").unwrap();
+    assert!(collection_gate::paused(&root));
     crate::candle_wal::recover_all(&root).unwrap();
     assert_eq!(read_reset(&root,C).unwrap().unwrap().execution_id,"trash-startup");
     assert_eq!(serde_json::from_slice::<Value>(&fs::read(trash).unwrap()).unwrap()["state"],"deleted");

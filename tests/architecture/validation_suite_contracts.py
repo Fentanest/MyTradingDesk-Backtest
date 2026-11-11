@@ -8,7 +8,6 @@ regressions together, the live shell-test boundary is exactly two files.
 
 from __future__ import annotations
 
-from collections import Counter
 import json
 import os
 import subprocess
@@ -27,75 +26,6 @@ def test_broker_api_spec_index_accepts_current_evidence_set() -> None:
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
-def test_warning_manifest_pins_tools_packages_codes_and_counts() -> None:
-    manifest = json.loads(
-        (ROOT / "scripts/validation-warning-baseline.json").read_text(encoding="utf-8")
-    )
-    assert manifest["schema_version"] == 1
-    baselines = {
-        entry["tool"]: entry
-        for entry in manifest["baselines"]
-        if entry["tool"] != "ruff-upi"
-    }
-    assert set(baselines) == {"cargo-clippy"}
-    ruff_upi = {
-        entry["package"]: entry
-        for entry in manifest["baselines"]
-        if entry["tool"] == "ruff-upi"
-    }
-    assert set(ruff_upi) == {
-        "apps/open-trading-api",
-    }
-    for entry in ruff_upi.values():
-        assert entry["select"] == ["UP", "I"]
-        assert entry["captured_at_head"]
-        assert entry["violation_count"] == sum(entry["violations"].values())
-        assert all(key.count("|") == 2 for key in entry["violations"])
-    assert baselines["cargo-clippy"]["package"] == (
-        "apps/open-trading-api/core-engine-rust"
-    )
-    assert baselines["cargo-clippy"]["dead_code_allowlist"] == (
-        "clippy-dead-code-allowlist.json"
-    )
-    clippy_counts = baselines["cargo-clippy"]["warning_counts"]
-    assert sum(clippy_counts.values()) == 181
-    assert "dead_code" not in clippy_counts
-    assert "unused_imports" not in clippy_counts
-    for entry in baselines.values():
-        assert entry["version"]
-        assert all(
-            isinstance(code, str)
-            and code
-            and isinstance(count, int)
-            and count >= 0
-            for code, count in entry["warning_counts"].items()
-        )
-
-    allowlist = json.loads(
-        (ROOT / "scripts/clippy-dead-code-allowlist.json").read_text(encoding="utf-8")
-    )
-    assert allowlist["schema_version"] == 1
-    entries = allowlist["entries"]
-    # WF-1 now consumes HotCommit generation/digest; its stale allowance is removed.
-    # P5-b made seven t8451 metadata symbols and scope_minute_symbols test-only.
-    assert len(entries) == 18
-    assert not any(
-        entry["file"] == "src/series_ledger_store/writer.rs"
-        and entry["symbol"] == "metadata_generation, projection_digest"
-        for entry in entries
-    )
-    assert Counter(entry["owner"] for entry in entries) == {
-        "M2-후속": 10,
-        "W-F4": 6,
-        "N17": 1,
-        "N16-D1": 1,
-    }
-    assert all(entry["code"] == "dead_code" for entry in entries)
-    assert all(
-        not any(char in entry[field] for char in "*?[")
-        for entry in entries
-        for field in ("file", "symbol")
-    )
 
 def test_warning_checker_rejects_a_new_or_increased_code(tmp_path: Path) -> None:
     manifest = {

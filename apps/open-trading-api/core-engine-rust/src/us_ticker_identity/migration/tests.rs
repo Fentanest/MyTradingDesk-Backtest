@@ -288,26 +288,22 @@ async fn tr1_fix1_sckt_review_reproduction_and_real_rows_preserved() {
 async fn tr1_fix1_bad_coordinate_does_not_abort_or_enter_apply() {
     let (_temp, _owner, root) = crate::series_ledger_store::test_empty_physical_store();
     let root = Path::new(&root);
-    crate::series_ledger_store::test_add_calendar_dates(root, &["20250801"]);
-    let bad = fixture(
-        root,
-        "D",
-        "INMD",
-        &format!("{OLD}{}", dated("20250817", 100)),
-    );
+    // No calendar ledger rows at all: a received row without calendar proof is
+    // planned normally. Only the unparseable coordinate is excluded.
+    let bad = fixture(root, "D", "INMD", "bad csv\n");
     let good = fixture(root, "D", "GPRO", &format!("{OLD}{NOW}"));
-    let p = plan(root).expect("one missing calendar proof must only exclude its coordinate");
+    let p = plan(root).expect("one unparseable coordinate must only exclude itself");
     assert_eq!(p.files.len(), 1);
     assert!(p.files[0].coordinate.ends_with("GPRO.csv"));
+    assert_eq!((p.files[0].moved_rows, p.files[0].retained_rows), (1, 1));
     let json = serde_json::to_value(&p).unwrap();
+    assert_eq!(json["excluded"].as_array().unwrap().len(), 1);
     assert_eq!(
         json["excluded"][0]["coordinate"],
         "candle-store/us/D/INMD.csv"
     );
-    assert!(json["excluded"][0]["reason"]
-        .as_str()
-        .unwrap()
-        .contains("20250817"));
+    assert!(json["excluded"][0]["candidate"].is_null());
+    assert!(!json["excluded"][0]["reason"].as_str().unwrap().is_empty());
     fs::write(&bad, "changed after plan\n").unwrap();
     apply(root, &p, |_| Ok(())).await.unwrap();
     assert_eq!(fs::read_to_string(bad).unwrap(), "changed after plan\n");
@@ -375,6 +371,7 @@ fn tr1_fix1_all_excluded_and_parse_failure_are_reported() {
     let temp = super::super::tests::TempRoot::new();
     let _owner = crate::series_ledger_store::test_owner(&temp.0);
     fixture(&temp.0, "D", "INMD", "bad csv\n");
+    // Received row with no calendar entry: planned, not excluded.
     fixture(
         &temp.0,
         "D",
@@ -382,13 +379,12 @@ fn tr1_fix1_all_excluded_and_parse_failure_are_reported() {
         &format!("{OLD}{}", dated("20250817", 100)),
     );
     let p = plan(&temp.0).unwrap();
-    assert!(p.files.is_empty());
-    assert_eq!(p.excluded.len(), 2);
-    assert!(p.excluded.iter().any(|e| e.candidate.is_none()));
-    assert!(p.excluded.iter().any(|e| e
-        .candidate
-        .as_ref()
-        .is_some_and(|c| c.moved_rows == 1 && c.retained_rows == 1)));
+    assert_eq!(p.files.len(), 1);
+    assert!(p.files[0].coordinate.ends_with("GPRO.csv"));
+    assert_eq!((p.files[0].moved_rows, p.files[0].retained_rows), (1, 1));
+    assert_eq!(p.excluded.len(), 1);
+    assert!(p.excluded[0].coordinate.ends_with("INMD.csv"));
+    assert!(p.excluded[0].candidate.is_none());
 }
 
 // Explicit read-only evidence entrypoint. The ordinary test matrix never opens

@@ -119,15 +119,20 @@
               "indicator": "close",
               "operator": "greater_than",
               "value": 0,
-              "candle_reference": "forming"
+              "candle_reference": "forming",
+              "series_timeframe": "1mo"
             }
           ]
         }
       },
-      "lean_codes": [
-        "HISTORICAL_FORMING_UNSUPPORTED"
-      ],
-      "auto_rust": true
+      "lean_codes": [],
+      "auto_rust": true,
+      "rust_accepts": true,
+      "forming_expectation": {
+        "without_lower_rows": false,
+        "data_warning": "forming 자료 없음 1회",
+        "closed_fallback": false
+      }
     }
   ],
   "trace": {

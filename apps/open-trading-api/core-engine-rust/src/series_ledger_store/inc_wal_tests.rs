@@ -87,144 +87,6 @@ fn pending() -> (Temp, Arc<StoreHandle>) {
     (data, handle)
 }
 
-fn churn_calendar_during_replay<T: Send + 'static>(
-    data: &Temp,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    let path = data
-        .path()
-        .join("shared/market-calendar/market-ledger.json");
-    let mut ledger: crate::data_integrity_ledger::MarketCalendarLedger =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    ledger.generated_at = "invalidate-cache".into();
-    let replacement = path.with_extension("invalidate");
-    fs::write(&replacement, serde_json::to_vec(&ledger).unwrap()).unwrap();
-    fs::rename(&replacement, &path).unwrap();
-    let mut steps = Vec::new();
-    for _ in 0..4 {
-        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
-        let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
-        crate::data_integrity_ledger::replay_cache::pause_next_record(
-            &path, reached_tx, proceed_rx,
-        );
-        steps.push((reached_rx, proceed_tx));
-    }
-    let worker = std::thread::spawn(work);
-    for (attempt, (reached, proceed)) in steps.into_iter().enumerate() {
-        reached
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("calendar replay attempt reached");
-        ledger.generated_at = format!("replacement-{attempt}");
-        let replacement = path.with_extension("replacement");
-        fs::write(&replacement, serde_json::to_vec(&ledger).unwrap()).unwrap();
-        fs::rename(&replacement, &path).unwrap();
-        proceed.send(()).unwrap();
-    }
-    worker.join().unwrap()
-}
-
-#[test]
-fn calreplay_access_recovery_preserves_busy_for_kr_classifier() {
-    let (data, handle) = pending();
-    let root = data.path().to_str().unwrap().to_owned();
-    let next = rows(&data, COORDINATE, DAY + 2 * 86_400);
-    let path = data.path().join(COORDINATE);
-    let error = churn_calendar_during_replay(&data, move || {
-        let permit = handle.try_new_write().unwrap();
-        candle_wal::commit_new(&permit, &root, &path, &next).unwrap_err()
-    });
-    assert_eq!(
-        error.downcast_ref::<StoreError>().unwrap().kind,
-        ErrorKind::GenerationBusy
-    );
-    let classified =
-        crate::candle_store::classify_attempt_error(crate::candle_store::UpdateProvider::Ls, error);
-    assert_eq!(classified.error_class, "generation_busy");
-    assert_eq!(
-        classified.kind,
-        crate::candle_store::UpdateErrorKind::GenerationBusy
-    );
-}
-
-#[test]
-fn calreplay_projection_warning_limits_unknown_variant_value() {
-    // A scoped tracing subscriber can race with callsite registration in the
-    // parallel suite. Run this warning capture in an isolated test process.
-    if std::env::var_os("CALREPLAY_WARNING_CHILD").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "series_ledger_store::tests::inc_wal::calreplay_projection_warning_limits_unknown_variant_value",
-                "--nocapture",
-            ])
-            .env("CALREPLAY_WARNING_CHILD", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "isolated warning capture failed: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-    struct Capture(std::sync::Arc<std::sync::Mutex<String>>);
-    struct Fields<'a>(&'a mut String);
-    impl tracing::field::Visit for Fields<'_> {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            use std::fmt::Write as _;
-            write!(self.0, "{}={value:?};", field.name()).unwrap();
-        }
-    }
-    impl tracing::Subscriber for Capture {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn register_callsite(
-            &self,
-            _: &'static tracing::Metadata<'static>,
-        ) -> tracing::subscriber::Interest {
-            tracing::subscriber::Interest::always()
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut fields = self.0.lock().unwrap();
-            event.record(&mut Fields(&mut fields));
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-    let (data, handle) = empty_store();
-    let next = rows(&data, COORDINATE, DAY);
-    let path = data
-        .path()
-        .join("shared/market-calendar/market-ledger.json");
-    let mut calendar: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    calendar["entries"][0]["state"] =
-        Value::String(format!("{}TAIL_VALUE", "x".repeat(1024 * 1024)));
-    fs::write(&path, serde_json::to_vec(&calendar).unwrap()).unwrap();
-    let output = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-    let _guard = tracing::subscriber::set_default(Capture(output.clone()));
-    tracing::callsite::rebuild_interest_cache();
-    let error = commit(&data, &handle, COORDINATE, &next).unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<StoreError>().unwrap().kind,
-        ErrorKind::InvalidFormat
-    );
-    let log = output.lock().unwrap().clone();
-    assert!(
-        log.contains("WAL projection failed"),
-        "log={log:?}; error={error:#}"
-    );
-    assert!(log.contains("InvalidFormat"));
-    assert!(log.contains("unknown variant"));
-    assert!(!log.contains("TAIL_VALUE"));
-    assert!(log.len() < 2048, "warning length: {}", log.len());
-}
 fn assert_applied(data: &Temp, handle: &Arc<StoreHandle>, c: &str) {
     let root = data.path().to_str().unwrap();
     let (tx, new_sha) = candle_wal::test_committed_receipt(root, c);
@@ -551,20 +413,21 @@ fn inc_wal_r1_parser_contention_is_transient_after_commit() {
 }
 
 #[test]
-fn inc_wal_calendar_unavailable_stays_typed_pending_until_evidence_returns() {
+fn inc_wal_redo_succeeds_without_calendar_and_preserves_candle_values() {
     let (data, handle) = pending();
     let root = data.path().to_str().unwrap();
-    omit_test_calendar_proof(data.path(), "20260903", "missing-date");
-    let before = tree_bytes(data.path());
-    candle_wal::recover_all(root).unwrap();
-    assert_eq!(
-        handle.recovery_status()["pending_reasons"]["projection_unavailable"],
-        1
-    );
-    assert_eq!(before, tree_bytes(data.path()));
-    write_test_market_calendar(data.path());
+    let expected = rows(&data, COORDINATE, DAY + 86_400);
+    fs::remove_file(data.path().join("shared/market-calendar/market-ledger.json")).unwrap();
     candle_wal::recover_all(root).unwrap();
     assert_applied(&data, &handle, COORDINATE);
+    let actual = fs::read_to_string(data.path().join(COORDINATE)).unwrap()
+        .lines().map(Row::parse).collect::<anyhow::Result<Vec<_>>>().unwrap();
+    assert_eq!(actual, expected);
+    let view = handle.try_read_view().unwrap();
+    let coordinate = view.coordinate(COORDINATE).unwrap();
+    let day = &coordinate.envelope.logical.dates[0];
+    assert_eq!(day.calendar_proof_id, "");
+    assert_eq!(day.state, crate::data_integrity_ledger::SeriesDateState::Complete);
 }
 
 #[test]
@@ -726,7 +589,7 @@ fn inc_wal_r7_calendar_boundaries_and_preflight_fail_closed() {
     use crate::data_integrity_ledger::{
         CALENDAR_BEFORE_COVERAGE, US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE,
     };
-    for (tf, timestamp, start, expected) in [
+    for (tf, timestamp, start, _expected) in [
         (
             "D",
             "2011-01-03T00:00:00Z",
@@ -769,26 +632,11 @@ fn inc_wal_r7_calendar_boundaries_and_preflight_fail_closed() {
         weekday_calendar(&data, start);
         let c = format!("candle-store/us/{tf}/BOUND.csv");
         let input = rows(&data, &c, utc(timestamp));
-        let before = tree_bytes(data.path());
         let result = commit(&data, &handle, &c, &input);
-        if let Some(expected) = expected {
-            result.unwrap();
-            let view = handle.try_read_view().unwrap();
-            let coordinate = view.coordinate(&c).unwrap();
-            assert_eq!(
-                coordinate.envelope.logical.dates[0].calendar_proof_id, expected,
-                "{timestamp}"
-            );
-            // Evidence remains a parseable opaque string through physical JSON.
-            let logical = &coordinate.envelope.logical;
-            let decoded: crate::data_integrity_ledger::SeriesLedgerSeries =
-                serde_json::from_slice(&serde_json::to_vec(logical).unwrap()).unwrap();
-            assert_eq!(decoded.dates[0].calendar_proof_id, expected);
-            assert!(candle_wal::is_committed(data.path().to_str().unwrap(), &c));
-        } else {
-            assert!(result.is_err(), "{tf}/{timestamp}/{start}");
-            assert_eq!(before, tree_bytes(data.path()));
-        }
+        result.unwrap();
+        assert_applied(&data, &handle, &c);
+        let view = handle.try_read_view().unwrap();
+        assert_eq!(view.coordinate(&c).unwrap().envelope.logical.dates[0].calendar_proof_id, "");
     }
     for mode in [
         "missing-date",
@@ -825,9 +673,8 @@ fn inc_wal_r7_calendar_boundaries_and_preflight_fail_closed() {
             "empty-proof" => omit_test_calendar_proof(data.path(), "20260903", "empty-id"),
             _ => omit_test_calendar_proof(data.path(), "20260903", mode),
         }
-        let before = tree_bytes(data.path());
-        assert!(commit(&data, &handle, c, &input).is_err(), "{mode}");
-        assert_eq!(before, tree_bytes(data.path()), "{mode}");
+        commit(&data, &handle, c, &input).unwrap();
+        assert_applied(&data, &handle, c);
     }
 }
 
@@ -872,7 +719,6 @@ fn mixed_weekend_calendar(data: &Temp) {
 
 #[test]
 fn inc_wal_r10_weekend_uses_only_same_date_confirmed_proof() {
-    use crate::data_integrity_ledger::US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE as MARKER;
     for state in [
         "unverified",
         "rule_projected_open",
@@ -888,22 +734,7 @@ fn inc_wal_r10_weekend_uses_only_same_date_confirmed_proof() {
             calendar_entry(&data, "20260719", state, proof);
             let c = "candle-store/us/1m/CONFIRMED.csv";
             let input = rows(&data, c, utc("2026-07-20T00:30:00Z"));
-            let before = tree_bytes(data.path());
-            let result = commit(&data, &handle, c, &input);
-            let confirmed = matches!(state, "confirmed_open" | "confirmed_closed");
-            if confirmed && proof.is_empty() {
-                let err = result.unwrap_err();
-                assert_eq!(
-                    err.downcast_ref::<StoreError>().unwrap().kind,
-                    ErrorKind::StorageUnavailable
-                );
-                assert_eq!(
-                    before,
-                    tree_bytes(data.path()),
-                    "{state}: reject before PREPARE"
-                );
-            } else {
-                result.unwrap();
+            commit(&data, &handle, c, &input).unwrap();
                 assert_applied(&data, &handle, c);
                 let view = handle.try_read_view().unwrap();
                 let coordinate = view.coordinate(c).unwrap();
@@ -916,17 +747,15 @@ fn inc_wal_r10_weekend_uses_only_same_date_confirmed_proof() {
                     .unwrap();
                 assert_eq!(
                     day.calendar_proof_id,
-                    if confirmed { proof } else { MARKER },
+                    "",
                     "{state}/{proof}"
                 );
             }
-        }
     }
 }
 
 #[test]
 fn inc_wal_r11_mixed_weekend_calendar_four_coordinates_redo_ready_and_write() {
-    use crate::data_integrity_ledger::US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE as MARKER;
     // Each reported coordinate contains its July Sunday (entry absent), plus
     // September Sundays with an empty/nonempty unverified ID on that date.
     for recovery in ["startup", "access"] {
@@ -1011,7 +840,7 @@ fn inc_wal_r11_mixed_weekend_calendar_four_coordinates_redo_ready_and_write() {
                         .iter()
                         .find(|d| d.trading_date == date)
                         .unwrap();
-                    assert_eq!(day.calendar_proof_id, MARKER, "{recovery}/{c}/{date}");
+                    assert_eq!(day.calendar_proof_id, "", "{recovery}/{c}/{date}");
                 }
             }
             // Startup path also proves subsequent normal writes pass preflight.
@@ -1049,7 +878,7 @@ fn inc_wal_r11_new_coordinate_weekend_writes_pass_preflight() {
         let view = handle.try_read_view().unwrap();
         assert_eq!(
             view.coordinate(&c).unwrap().envelope.logical.dates[0].calendar_proof_id,
-            crate::data_integrity_ledger::US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE
+            ""
         );
     }
 }
@@ -1139,7 +968,7 @@ fn inc_wal_r8_five_operational_shapes_redo_and_ready() {
                 .find(|d| d.trading_date == *date)
                 .unwrap()
                 .calendar_proof_id,
-            *marker
+            ""
         );
     }
     let before = tree_bytes(data.path());
@@ -2426,7 +2255,7 @@ fn cal0a_wal_legacy_weekend_replay_then_new_composite_proof() {
         let view = handle.try_read_view().unwrap();
         assert_eq!(
             view.coordinate(c).unwrap().envelope.logical.dates[0].calendar_proof_id,
-            calendar::US_MINUTE_WEEKEND_CALENDAR_UNAVAILABLE
+            ""
         );
     }
     // A pre-upgrade COMMIT without APPLIED must redo after the calendar gains
@@ -2469,7 +2298,7 @@ fn cal0a_wal_legacy_weekend_replay_then_new_composite_proof() {
     let day = &view.coordinate(c).unwrap().envelope.logical.dates[0];
     assert_eq!(day.trading_date, "20260906");
     assert_eq!(day.observed_rows, input.len());
-    assert_eq!(day.calendar_proof_id, resolved.proof.proof_id);
+    assert_eq!(day.calendar_proof_id, "");
 }
 
 #[path = "boot_fast_tests.rs"]

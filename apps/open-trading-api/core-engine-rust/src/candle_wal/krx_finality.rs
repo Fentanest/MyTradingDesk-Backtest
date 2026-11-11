@@ -261,27 +261,6 @@ fn read_witness_range(path: &Path, start: i64, end: i64) -> Result<Vec<Row>> {
     Ok(rows)
 }
 
-/// Stored provisional periods need a fresh observation once their next trading
-/// day refresh is due. Presence alone must not retire W/M/Y from later campaigns.
-pub(crate) fn refreshable_provisional(
-    root: &str, coordinate: &str, period: &str, now: DateTime<Utc>,
-) -> Result<std::collections::BTreeSet<i64>> {
-    let mut result = std::collections::BTreeSet::new();
-    if !applies(coordinate, period) { return Ok(result); }
-    let Ok(engine) = ExpectationEngine::load(Path::new(root), 0) else { return Ok(result) };
-    for row in crate::candle_csv::read(&Path::new(root).join(coordinate))? {
-        if archived(period, row.candle.ts)? { continue; }
-        if row.source != "kis" || row.proof_id.is_empty() { continue; }
-        let proof: crate::candle_provenance::Proof = serde_json::from_slice(&fs::read(
-            crate::candle_provenance::path(root, &row.proof_id))?)?;
-        if proof.krx_finality.as_ref().is_some_and(|v| v.get(&row.content_hash()) == Some(&false)) {
-            let date = DateTime::from_timestamp(row.candle.ts, 0).context("KRX period date")?.date_naive();
-            if confirmation(&engine, period, date, now)?.is_some() { result.insert(row.candle.ts); }
-        }
-    }
-    Ok(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

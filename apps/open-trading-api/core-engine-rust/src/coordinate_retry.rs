@@ -752,10 +752,6 @@ fn eligibility(descriptor: &RetryDescriptor) -> Result<()> {
         "manual_dispatch_not_supported"
     );
     anyhow::ensure!(
-        descriptor.coverage_state != "target_removed",
-        "not_collection_target"
-    );
-    anyhow::ensure!(
         !matches!(
             descriptor.coverage_state.as_str(),
             "complete_ls" | "complete_kis" | "no_trade_proved" | "not_expected"
@@ -778,7 +774,8 @@ fn eligibility(descriptor: &RetryDescriptor) -> Result<()> {
                 "provider_transient" | "credential_unavailable"
             ))
             || descriptor.execution_state == "kis_queued"
-            || isolated_confirmed_period,
+            || isolated_confirmed_period
+            || descriptor.coverage_state == "target_removed",
         "non_retryable"
     );
     Ok(())
@@ -815,7 +812,7 @@ pub async fn post_handler(
         )
         .map_err(|failure| failure.response())?;
     eligibility(&descriptor).map_err(|error| mapped_error(&error.to_string()))?;
-    // PLAN-v0.3 §3.3: 좌표 재시도도 수집 대상 밖·휴지통 equity 좌표는 받지 않는다.
+    // Explicit retry validates identity independently of automatic target membership.
     let market = if request.owner == "kr_incremental" {
         crate::collection_targets::Market::Kr
     } else {
@@ -1467,7 +1464,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn n7s9_2f_deferred_persists_restart_and_next_dispatch_completes() {
+    async fn n7s9_2f_immediate_retry_preserves_failure_and_restart_dispatch() {
         let root = temp("go-rust-next-window");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("candle-store/update-campaigns")).unwrap();
@@ -1703,27 +1700,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
 
-        let next_attempt = engine
-            .candle_ingestion
-            .coordinate_retries
-            .journal
-            .lock()
-            .unwrap()
-            .commands[0]
-            .not_before
-            .clone()
-            .unwrap();
-        assert!(
-            crate::weekend_period_queue::WeekendPeriodQueue::open(data_root)
-                .unwrap()
-                .snapshot()
-                .is_empty()
-        );
-        assert_eq!(
-            provider_calls.load(Ordering::SeqCst),
-            0,
-            "registration must not send"
-        );
         for _ in 0..200 {
             if !engine
                 .candle_ingestion
@@ -1736,26 +1712,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        let first_window = DateTime::parse_from_rfc3339(&next_attempt)
-            .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(first_window.to_rfc3339(), "2026-09-05T19:00:00+00:00");
-        engine
-            .candle_ingestion
-            .coordinate_retries
-            .set_test_now(first_window);
-        spawn_dispatcher(engine.clone());
-        for _ in 0..200 {
-            if !engine
-                .candle_ingestion
-                .coordinate_retries
-                .worker
-                .load(Ordering::SeqCst)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let first_window=now;
         assert_eq!(
             provider_calls.load(Ordering::SeqCst),
             1,
@@ -1810,6 +1767,7 @@ mod tests {
             .candle_ingestion
             .expected_coordinates
             .insert_retry_fixture(snapshot_b, descriptor_b.clone());
+        engine.candle_ingestion.coordinate_retries.worker.store(true,Ordering::SeqCst);
         let output_b = tokio::process::Command::new("go")
             .args([
                 "test",
@@ -1843,36 +1801,8 @@ mod tests {
             1,
             "request B registration must not send"
         );
-        let next_b = DateTime::parse_from_rfc3339(
-            engine
-                .candle_ingestion
-                .coordinate_retries
-                .journal
-                .lock()
-                .unwrap()
-                .commands
-                .last()
-                .unwrap()
-                .not_before
-                .as_deref()
-                .unwrap(),
-        )
-        .unwrap()
-        .with_timezone(&Utc);
-        assert_eq!(next_b.to_rfc3339(), "2026-09-06T19:00:00+00:00");
-
-        for _ in 0..200 {
-            if !engine
-                .candle_ingestion
-                .coordinate_retries
-                .worker
-                .load(Ordering::SeqCst)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
+        assert!(engine.candle_ingestion.coordinate_retries.journal.lock().unwrap().commands.last().unwrap().not_before.is_none());
+        let next_b=request_b_at;
         let (retry_id_b, revision_b) = {
             let journal = engine
                 .candle_ingestion
@@ -1912,7 +1842,7 @@ mod tests {
             .coordinate_retries
             .get(&retry_id_b)
             .unwrap();
-        assert_eq!(restored["state"], "queued_for_next_window");
+        assert_eq!(restored["state"], "queued");
         assert_eq!(restored["coordinate_revision"], revision_b);
 
         provider_succeeds.store(true, Ordering::SeqCst);

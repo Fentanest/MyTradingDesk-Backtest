@@ -21,7 +21,10 @@ for (const targetDir of targets) {
     rmSync(targetDir, { recursive: true, force: true });
   }
   mkdirSync(path.dirname(targetDir), { recursive: true });
-  cpSync(sourceDir, targetDir, { recursive: true });
+  cpSync(sourceDir, targetDir, {
+    recursive: true,
+    filter: (source) => !source.endsWith(".test.ts"),
+  });
 }
 
 console.log(`Synced frontend shared sources from ${sourceDir}`);

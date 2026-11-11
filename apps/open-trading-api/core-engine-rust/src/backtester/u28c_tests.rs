@@ -1,9 +1,6 @@
 //! U28-C synthetic loader → graph/portfolio counterexamples. No provider I/O.
 use super::*;
-use crate::candle_expectations::{
-    tests::{engine, period_calendar},
-    CalendarState,
-};
+use crate::backtester::{build_graph_series, run_with_series};
 use crate::graph_runtime::model::{
     build_plan, RuntimeGraphEdge, RuntimeGraphNode, RuntimeGraphPlan, RuntimeSeriesRef,
 };
@@ -28,18 +25,10 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let root = std::env::temp_dir().join(format!("u28c-{}", crate::candle_wal::tx_id()));
-        let calendar = period_calendar("20260824", "20260914");
-        let f = Self(root);
-        f.write(
-            "shared/market-calendar/market-ledger.json",
-            &serde_json::to_string(&json!({
-                "schema_version": 2, "generated_at": "2026-09-14T12:00:00Z",
-                "entries": calendar.0.values().collect::<Vec<_>>()
-            }))
-            .unwrap(),
-        );
-        f
+        std::fs::create_dir_all(&root).unwrap();
+        Self(root)
     }
+
     fn root(&self) -> &str {
         self.0.to_str().unwrap()
     }
@@ -57,24 +46,10 @@ impl Fixture {
                 .collect::<String>(),
         );
     }
-    // F2: these graph fixtures exercise already-final input, including 9/14.
-    // Supply the immutable reader evidence instead of bypassing its new gate.
     fn confirmed_krx_daily(&self, bars: &[Candle]) {
-        use crate::candle_csv::{sha, Row};
-        let coordinate = "candle-store/krx/D/005930.csv";
-        let mut rows: Vec<_> = bars.iter().map(|c| {
-            let mut row = Row::legacy(*c); row.source = "kis".into(); row.price_basis = "adjusted".into(); row
-        }).collect();
-        let hashes: Vec<_> = rows.iter().map(Row::content_hash).collect();
-        let proof = crate::candle_provenance::Proof { schema_version: 3, coordinate: coordinate.into(),
-            source: "kis".into(), price_basis: "adjusted".into(), provider_proofs: vec![],
-            krx_finality: Some(hashes.iter().map(|h| (h.clone(), true)).collect()), row_content_hashes: hashes };
-        let bytes = serde_json::to_string(&proof).unwrap();
-        let id = sha(bytes.as_bytes());
-        self.write(&format!("candle-ingestion/row-proofs/{id}.json"), &bytes);
-        for row in &mut rows { row.proof_id = id.clone(); row.seal(); }
-        self.write(coordinate, &rows.iter().map(Row::encode).collect::<String>());
+        self.bars("candle-store/krx/D/005930.csv", bars);
     }
+
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -159,10 +134,10 @@ async fn u28c_weekly_loader_filters_before_end_and_rejects_old_parquet() {
         err.contains("domestic period parquet is not admissible"),
         "{err}"
     );
-    req.end_date = "2026-09-11".into();
+    req.end_date = "2026-09-13".into();
     let loaded = load_candle_map(f.root(), &req).await.unwrap();
     let candles = &loaded.candles_by_symbol["005930"];
-    assert_eq!(candles[0].ts, at("2026-09-11T20:10:00+09:00").timestamp());
+    assert_eq!(candles[0].ts, at("2026-09-13T16:00:00Z").timestamp());
     assert_eq!(candles[0].close, 200.);
     let result = crate::backtester::run(
         &req,
@@ -174,37 +149,15 @@ async fn u28c_weekly_loader_filters_before_end_and_rejects_old_parquet() {
     )
     .unwrap();
     let buy = result.trades.iter().find(|t| t.direction == "Buy").unwrap();
-    assert!(buy.time.starts_with("2026-09-11"), "{}", buy.time);
+    assert!(buy.time.starts_with("2026-09-13"), "{}", buy.time);
     assert_eq!(std::fs::read(f.0.join(path)).unwrap(), original);
     assert_eq!(read_candles_parquet(&cache).unwrap(), raw);
 }
 
 #[test]
 fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
-    // Isolate the required NXT reader revision from other concurrent tests.
-    if std::env::var("U28C_NXT_FIXTURE").is_err() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "backtester::data_loader::u28c_tests::u28c_aux_index_benchmark_graph_waits_for_settlement", "--nocapture"])
-            .env("U28C_NXT_FIXTURE", "1")
-            .env("IMAGE_REVISION", "u28c-fixture")
-            .output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        println!("{}", String::from_utf8_lossy(&output.stdout));
-        return;
-    }
     let f = Fixture::new();
-    f.write("shared/market-calendar/nxt-cutover.json", &json!({
-        "watermark":"20260914", "verified_at":"2026-09-14T12:00:00Z",
-        "walk_ids":["u28c-fixture"], "schema_version":3,
-        "candle_slot_contract_sha256":crate::calendar_contract::Contract::load().unwrap().sha256,
-        "reader_revisions":{"rust":"u28c-fixture","go":"u28c-fixture"}
-    }).to_string());
-    let settlement = at("2026-09-11T20:10:00+09:00").timestamp();
+    let settlement = at("2026-09-13T16:00:00Z").timestamp();
     let raw = vec![
         bar(ts("20260824"), 50.),
         bar(ts("20260831"), 50.),
@@ -227,7 +180,7 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
     let indices = HashMap::from([(RuntimeSeriesRef::new("kospi", "1w"), raw.clone())]);
     for target in ["self", "kospi"] {
         let plan = plan(target);
-        let req = request("1m", "2026-09-11");
+        let req = request("1m", "2026-09-14");
         let data =
             crate::backtester::build_graph_series(&cache, f.root(), &req, &plan, &indices).unwrap();
         let aux = &data.context_by_symbol["005930"].series[&RuntimeSeriesRef::new(target, "1w")];
@@ -252,7 +205,7 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
             .filter(|t| t.direction == "Buy")
             .collect();
         assert_eq!(buys.len(), 1);
-        assert_eq!(buys[0].time, "2026-09-11T11:10:00");
+        assert_eq!(buys[0].time, "2026-09-13T16:00:00");
         let daily_req = request("1d", "2026-09-14");
         let daily =
             crate::backtester::build_graph_series(&cache, f.root(), &daily_req, &plan, &indices)
@@ -282,7 +235,7 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
     });
     for venue in ["krx", "nxt", "unified"] {
         f.bars(&format!("candle-store/{venue}/W/005930.csv"), &raw);
-        let mut req = request("1w", "2026-09-11");
+        let mut req = request("1w", "2026-09-13");
         req.venue = Some(venue.into());
         let data = crate::backtester::build_graph_series(
             &cache,
@@ -295,11 +248,7 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
         let stock = &data.base_by_symbol["005930"];
         let context = &data.context_by_symbol["005930"];
         let benchmark = &context.benchmarks["beta"].candles;
-        let expected = if venue == "krx" {
-            settlement
-        } else {
-            at("2026-09-11T20:30:00+09:00").timestamp()
-        };
+        let expected = settlement;
         assert_eq!(
             crate::graph_runtime::model::valid_benchmark_intersection_count(stock, benchmark),
             3,
@@ -334,82 +283,52 @@ fn u28c_aux_index_benchmark_graph_waits_for_settlement() {
 }
 
 #[test]
-fn u28c_calendar_authority_forming_unknown_and_unchanged_us_week() {
-    let mut calendar = period_calendar("20260101", "20261231");
-    for s in ["20260911", "20261231"] {
-        calendar
-            .0
-            .get_mut(&("kr".into(), "krx".into(), date(s)))
-            .unwrap()
-            .state = CalendarState::ConfirmedClosed;
-    }
-    let e = engine(calendar.clone());
-    for (tf, label, expected) in [
-        ("1w", "20260907", "2026-09-10T20:10:00+09:00"),
-        ("1mo", "20261201", "2026-12-30T20:10:00+09:00"),
-        ("1y", "20260101", "2026-12-30T20:10:00+09:00"),
+fn degate_period_clock_exposes_month_close_at_last_date_without_calendar() {
+    let raw = vec![bar(ts("20261101"), 120.)];
+    let end = at("2026-11-30T21:00:00Z");
+    assert!(period_visibility(end - chrono::Duration::seconds(1), "us", "1mo",
+        raw.clone(), (i64::MIN, i64::MAX)).unwrap().is_empty());
+    let rows = period_visibility(end, "us", "1mo", raw, (i64::MIN, i64::MAX)).unwrap();
+    let shifted = super::super::series_loader::shift_visibility(rows, "1mo", true, true, false);
+    assert_eq!(shifted, vec![bar(end.timestamp(), 120.)]);
+    let kr = at("2026-11-30T16:00:00Z");
+    assert!(period_visibility(kr - chrono::Duration::seconds(1), "krx", "1mo",
+        vec![bar(ts("20261101"), 120.)], (i64::MIN, i64::MAX)).unwrap().is_empty());
+    let rows = period_visibility(kr, "krx", "1mo", vec![bar(ts("20261101"), 120.)],
+        (i64::MIN, i64::MAX)).unwrap();
+    assert_eq!(rows, vec![bar(kr.timestamp(), 120.)]);
+    assert_eq!(domestic_visibility_label("1mo", rows[0].ts), ts("20261101"));
+}
+
+#[test]
+fn degate_period_clock_week_and_year_boundaries_and_us_labels_stay_unchanged() {
+    // Week 2026-11-02..11-08 and year 2026 become visible at their last date's
+    // close: domestic UTC 16:00, US ET 16:00 (EST, UTC 21:00); never earlier.
+    for (tf, label, kr_end, us_end) in [
+        ("1w", "20261102", "2026-11-08T16:00:00Z", "2026-11-08T21:00:00Z"),
+        ("1y", "20260101", "2026-12-31T16:00:00Z", "2026-12-31T21:00:00Z"),
     ] {
-        let raw = vec![bar(ts(label), 200.)];
-        let settled = at(expected);
-        let before = period_visibility(
-            &e,
-            settled - chrono::Duration::seconds(1),
-            "krx",
-            tf,
-            raw.clone(),
-            (i64::MIN, i64::MAX),
-        )
-        .unwrap();
-        assert!(before.is_empty());
-        let after =
-            period_visibility(&e, settled, "krx", tf, raw, (i64::MIN, i64::MAX)).unwrap();
-        assert_eq!(after[0].ts, settled.timestamp());
+        let raw = vec![bar(ts(label), 120.)];
+        let kr = at(kr_end);
+        assert!(period_visibility(kr - chrono::Duration::seconds(1), "krx", tf, raw.clone(),
+            (i64::MIN, i64::MAX)).unwrap().is_empty(), "{tf}");
+        let rows = period_visibility(kr, "krx", tf, raw.clone(), (i64::MIN, i64::MAX)).unwrap();
+        assert_eq!(rows, vec![bar(kr.timestamp(), 120.)], "{tf}");
+        assert_eq!(domestic_visibility_label(tf, rows[0].ts), ts(label));
+        let us = super::super::series_loader::shift_visibility(raw, tf, true, true, false);
+        assert_eq!(us, vec![bar(at(us_end).timestamp(), 120.)], "{tf}");
     }
-    calendar
-        .0
-        .remove(&("kr".into(), "krx".into(), date("20260909")));
-    // The unknown-calendar input still exists; D1 replaces run failure with a
-    // calendar-end availability bound, while the no-lookahead check remains.
-    calendar
-        .0
-        .remove(&("kr".into(), "krx".into(), date("20261230")));
-    let e = engine(calendar);
-    for (tf, label, boundary) in [
-        ("1w", "20260907", "2026-09-14T00:00:00+09:00"),
-        ("1mo", "20261201", "2027-01-01T00:00:00+09:00"),
-        ("1y", "20260101", "2027-01-01T00:00:00+09:00"),
-    ] {
-        let end = at(boundary);
-        let raw = vec![bar(ts(label), 200.)];
-        assert!(period_visibility(
-            &e,
-            end - chrono::Duration::seconds(1),
-            "krx",
-            tf,
-            raw.clone(),
-            (i64::MIN, i64::MAX)
-        )
-        .unwrap()
-        .is_empty());
-        let visible =
-            period_visibility(&e, end, "krx", tf, raw, (i64::MIN, i64::MAX)).unwrap();
-        assert_eq!(visible[0].ts, end.timestamp());
-        assert_eq!(domestic_visibility_label(tf, visible[0].ts), ts(label));
-    }
+    // The physical US week row keeps its provider label; it is only a daily clock for "1d".
     let f = Fixture::new();
     let friday = vec![bar(ts("20260911"), 200.)];
     f.bars("candle-store/us/W/AAPL.csv", &friday);
     let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
-    assert_eq!(
-        loader.us(f.root(), "AAPL", "W", None, None).unwrap(),
-        friday
-    );
-    assert_eq!(
-        loader
-            .period_visibility("krx", "1d", friday.clone())
-            .unwrap(),
-        friday
-    );
+    assert_eq!(loader.us(f.root(), "AAPL", "W", None, None).unwrap(), friday);
+    let daily = vec![bar(ts("20260910"), 110.)];
+    f.bars("candle-store/us/D/AAPL.csv", &daily);
+    assert_eq!(loader.us(f.root(), "AAPL", "D", None, None).unwrap(), daily);
+    assert_eq!(loader.period_visibility("us", "1d", daily.clone()).unwrap(), daily);
+    assert_eq!(loader.period_visibility("krx", "1d", friday.clone()).unwrap(), friday);
 }
 
 #[test]
@@ -417,10 +336,10 @@ fn krus2_period_store_adapters_keep_exact_period_and_missing_proof_boundary() {
     let f = Fixture::new();
     let loader = ProvenHistoricalLoader::capture(f.root(), &request("1w", "2026-09-14")).unwrap();
     for (timeframe, period, labels) in [
-        ("1d", "D", ["20260827", "20260828"]),
-        ("1w", "W", ["20260827", "20260828"]),
-        ("1mo", "M", ["20260827", "20260828"]),
-        ("1y", "Y", ["20260827", "20260828"]),
+        ("1d", "D", ["20250827", "20250828"]),
+        ("1w", "W", ["20250827", "20250828"]),
+        ("1mo", "M", ["20250827", "20250828"]),
+        ("1y", "Y", ["20250827", "20250828"]),
     ] {
         let rows = vec![bar(ts(labels[0]), 100.), bar(ts(labels[1]), 200.)];
         f.bars(&format!("candle-store/krx/{period}/005930.csv"), &rows);
@@ -449,24 +368,10 @@ async fn u28c_f1_old_row_outside_warmup_and_unverified_weekday_succeed() {
         "candle-store/krx/W/005930.csv",
         &[bar(ts("20100104"), 100.), bar(ts("20260907"), 200.)],
     );
-    let req = request("1w", "2026-09-11");
+    let req = request("1w", "2026-09-13");
     let loaded = load_candle_map(f.root(), &req).await.unwrap();
     assert_eq!(loaded.candles_by_symbol["005930"].len(), 1);
     println!("RVC-B1a: success, rows=1 (2010 row outside warmup)");
-    let mut calendar = period_calendar("20260824", "20260914");
-    calendar
-        .0
-        .get_mut(&("kr".into(), "krx".into(), date("20260826")))
-        .unwrap()
-        .state = CalendarState::Unverified;
-    f.write(
-        "shared/market-calendar/market-ledger.json",
-        &serde_json::to_string(&json!({
-            "schema_version": 2, "generated_at": "2026-09-14T12:00:00Z",
-            "entries": calendar.0.values().collect::<Vec<_>>()
-        }))
-        .unwrap(),
-    );
     f.bars(
         "candle-store/krx/W/005930.csv",
         &[
@@ -478,7 +383,7 @@ async fn u28c_f1_old_row_outside_warmup_and_unverified_weekday_succeed() {
     let loaded = load_candle_map(f.root(), &req).await.unwrap();
     let candles = &loaded.candles_by_symbol["005930"];
     assert_eq!(candles.len(), 3);
-    assert_eq!(candles[0].ts, at("2026-08-31T00:00:00+09:00").timestamp());
+    assert_eq!(candles[0].ts, at("2026-08-30T16:00:00Z").timestamp());
     f.confirmed_krx_daily(
         &[
             bar(ts("20260910"), 50.),
@@ -501,4 +406,370 @@ async fn u28c_f1_old_row_outside_warmup_and_unverified_weekday_succeed() {
         *candles
     );
     println!("RVC-B1b: success, base rows=3, daily+weekly auxiliary rows=3");
+}
+
+#[test]
+fn degate_daily_graph_sees_month_on_last_date_close_without_calendar() {
+    let f = Fixture::new();
+    f.bars("candle-store/us/D/AAPL.csv", &[bar(ts("20251031"), 50.)]);
+    f.bars("candle-store/us/M/AAPL.csv", &[bar(ts("20251001"),120.), bar(ts("20251101"),999.)]);
+    let mut p = plan("self");
+    p.nodes.get_mut("gate").unwrap().data.insert("left_series_timeframe".into(), json!("1mo"));
+    let req = RunRequest { market:"us".into(), session:Some("regular".into()), symbols:vec!["AAPL".into()],
+        start_date:"2025-10-31".into(), end_date:"2025-10-31".into(), interval:"1d".into(),
+        initial_capital:10000., ..Default::default() };
+    let data = crate::backtester::build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),
+        f.root(), &req, &p, &HashMap::new()).unwrap();
+    let close = at("2025-10-31T20:00:00Z").timestamp();
+    assert_eq!(data.base_by_symbol["AAPL"][0].ts, close);
+    let operand = &data.context_by_symbol["AAPL"].series[&RuntimeSeriesRef::new("self","1mo")];
+    assert_eq!(operand, &vec![bar(close,120.)]);
+    let result = crate::backtester::run_with_series(&req,&data.base_by_symbol,None,None,Some(&p),None,&data.context_by_symbol).unwrap();
+    assert_eq!(result.trades.iter().filter(|t| t.direction == "Buy").count(),1);
+    assert_eq!(result.trades[0].time,"2025-10-31");
+    assert!(!f.0.join("shared/market-calendar/market-ledger.json").exists());
+}
+
+#[test]
+fn c2_loader_builds_day_forming_from_stored_minutes_without_calendar() {
+    let f = Fixture::new();
+    let d10 = at("2026-09-10T00:00:00Z").timestamp();
+    let m = |i: i64, o: f64, h: f64, l: f64, c: f64, v: f64| Candle::new(d10 + 60 * i, o, h, l, c, v);
+    let minutes = [m(0, 100., 105., 99., 102., 3.), m(1, 102., 110., 101., 108., 2.), m(2, 108., 109., 90., 95., 4.)];
+    f.bars("candle-store/krx/1m/005930.csv", &minutes);
+    f.confirmed_krx_daily(&[bar(ts("20260909"), 90.), bar(ts("20260910"), 120.)]);
+    let node = |id: &str, kind: &str, data: serde_json::Value| RuntimeGraphNode {
+        id: id.into(), kind: kind.into(), title: id.into(), data: data.as_object().unwrap().clone(),
+    };
+    let plan = build_plan(
+        "bar_close".into(), Default::default(), Default::default(), Default::default(),
+        vec![
+            node("trigger", "trigger", json!({"trigger":"bar_close"})),
+            node("gate", "condition", json!({"mode":"condition", "operator":"greater_than",
+                "candle_reference":"forming", "series_target":"self", "series_timeframe":"1d",
+                "left_type":"price", "left_price_field":"close", "left_series_target":"self",
+                "left_series_timeframe":"1d", "right_type":"value", "right_value":100})),
+            node("buy", "action", json!({"action":"buy"})),
+        ],
+        vec![
+            RuntimeGraphEdge { source: "trigger".into(), target: "gate".into(), branch: None },
+            RuntimeGraphEdge { source: "gate".into(), target: "buy".into(), branch: Some("true".into()) },
+        ],
+    ).unwrap();
+    let mut req = request("1m", "2026-09-10");
+    req.start_date = "2026-09-10".into();
+    let data = crate::backtester::build_graph_series(
+        &crate::historical_reader::HistoricalCandleCache::new(), f.root(), &req, &plan, &HashMap::new(),
+    ).unwrap();
+    let forming = &data.context_by_symbol["005930"].forming[&RuntimeSeriesRef::new("self", "1d")];
+    let base_ts: Vec<_> = data.base_by_symbol["005930"].iter().map(|c| c.ts).collect();
+    assert_eq!(base_ts, minutes.iter().map(|c| c.ts).collect::<Vec<_>>());
+    assert_eq!(forming, &vec![
+        m(0, 100., 105., 99., 102., 3.),
+        m(1, 100., 110., 99., 108., 5.),
+        m(2, 100., 110., 90., 95., 9.), // the 120 final daily close is never used
+    ]);
+    // 09:01 forming close 108 > 100 enters, 09:00 (102) also > 100; the run
+    // completes without any calendar ledger and without a "no data" notice.
+    let result = crate::backtester::run_with_series(
+        &req, &data.base_by_symbol, None, None, Some(&plan), None, &data.context_by_symbol,
+    ).unwrap();
+    assert!(result.trades.iter().any(|t| t.direction == "Buy"));
+    assert!(!result.data_warnings.iter().any(|w| w.contains("forming 자료 없음")));
+}
+
+fn c2_fix_forming_plan() -> RuntimeGraphPlan {
+    let mut p = plan("self");
+    let n = p.nodes.get_mut("gate").unwrap();
+    for k in ["series_timeframe", "left_series_timeframe"] {
+        n.data.insert(k.into(), json!("1d"));
+    }
+    n.data.insert("series_target".into(), json!("self"));
+    n.data.insert("candle_reference".into(), json!("forming"));
+    p
+}
+#[test]
+fn c2_fix_forming_missing_upper_store_must_not_abort() {
+    let f = Fixture::new();
+    let t = at("2026-09-10T00:01:00Z").timestamp();
+    f.bars("candle-store/krx/1m/005930.csv", &[bar(t, 110.)]);
+    let mut req = request("1m", "2026-09-10");
+    req.start_date = "2026-09-10".into();
+    let data = crate::backtester::build_graph_series(
+        &crate::historical_reader::HistoricalCandleCache::new(),
+        f.root(),
+        &req,
+        &c2_fix_forming_plan(),
+        &HashMap::new(),
+    );
+    let data = data.unwrap_or_else(|e| panic!("stored lower row suffices for forming: {e}"));
+    assert_eq!(
+        data.context_by_symbol["005930"].forming[&RuntimeSeriesRef::new("self", "1d")],
+        vec![bar(t, 110.)]
+    );
+    let result = run_with_series(
+        &req,
+        &data.base_by_symbol,
+        None,
+        None,
+        Some(&c2_fix_forming_plan()),
+        None,
+        &data.context_by_symbol,
+    )
+    .unwrap();
+    assert_eq!(
+        result
+            .trades
+            .iter()
+            .filter(|t| t.direction == "Buy")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn c2_fix_closed_consumer_still_requires_upper_store() {
+    let f = Fixture::new();
+    f.bars(
+        "candle-store/krx/1m/005930.csv",
+        &[bar(at("2026-09-10T00:01:00Z").timestamp(), 110.)],
+    );
+    let mut p = c2_fix_forming_plan();
+    let mut closed = p.nodes["gate"].clone();
+    closed.id = "closed".into();
+    closed
+        .data
+        .insert("candle_reference".into(), json!("last_closed"));
+    p.nodes.insert(closed.id.clone(), closed);
+    let req = request("1m", "2026-09-10");
+    let error = build_graph_series(
+        &crate::historical_reader::HistoricalCandleCache::new(),
+        f.root(),
+        &req,
+        &p,
+        &HashMap::new(),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        error.starts_with("historical_data_unavailable:")
+            && error.contains("backfill request rejected"),
+        "{error}"
+    );
+}
+
+#[test]
+fn c2_fix_missing_lower_rows_compare_false_and_emit_notice() {
+    let f = Fixture::new();
+    f.bars(
+        "candle-store/krx/1m/005930.csv",
+        &[bar(at("2026-09-10T00:01:00Z").timestamp(), 110.)],
+    );
+    let mut p = c2_fix_forming_plan();
+    let n = p.nodes.get_mut("gate").unwrap();
+    for k in ["series_target", "left_series_target"] {
+        n.data.insert(k.into(), json!("000660"));
+    }
+    // Missing is false even for != 100; it is never the self close 110.
+    n.data.insert("operator".into(), json!("not_equal"));
+    let req = request("1m", "2026-09-10");
+    let data = build_graph_series(
+        &crate::historical_reader::HistoricalCandleCache::new(),
+        f.root(),
+        &req,
+        &p,
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert!(
+        data.context_by_symbol["005930"].forming[&RuntimeSeriesRef::new("000660", "1d")].is_empty()
+    );
+    let result = run_with_series(
+        &req,
+        &data.base_by_symbol,
+        None,
+        None,
+        Some(&p),
+        None,
+        &data.context_by_symbol,
+    )
+    .unwrap();
+    assert_eq!(
+        result
+            .trades
+            .iter()
+            .filter(|t| t.direction == "Buy")
+            .count(),
+        0
+    );
+    assert_eq!(
+        result
+            .data_warnings
+            .iter()
+            .filter(|w| w.starts_with("forming 자료 없음 1회"))
+            .count(),
+        1,
+        "{:?}",
+        result.data_warnings
+    );
+}
+
+#[test]
+fn c2_fix_forming_at_period_close_keeps_lower_aggregate_instead_of_final() {
+    let f = Fixture::new();
+    f.bars("candle-store/us/D/AAPL.csv", &[bar(ts("20260930"), 95.)]);
+    f.bars("candle-store/us/M/AAPL.csv", &[bar(ts("20260901"), 120.)]);
+    let req = RunRequest {
+        market: "us".into(),
+        session: Some("regular".into()),
+        symbols: vec!["AAPL".into()],
+        start_date: "2026-09-30".into(),
+        end_date: "2026-09-30".into(),
+        interval: "1d".into(),
+        initial_capital: 100000.,
+        ..Default::default()
+    };
+    let mut p = c2_fix_forming_plan();
+    for k in ["series_timeframe", "left_series_timeframe"] {
+        p.nodes
+            .get_mut("gate")
+            .unwrap()
+            .data
+            .insert(k.into(), json!("1mo"));
+    }
+    let data = build_graph_series(
+        &crate::historical_reader::HistoricalCandleCache::new(),
+        f.root(),
+        &req,
+        &p,
+        &HashMap::new(),
+    )
+    .unwrap();
+    let end = at("2026-09-30T20:00:00Z").timestamp();
+    let ctx = &data.context_by_symbol["AAPL"];
+    assert_eq!(data.base_by_symbol["AAPL"], vec![bar(end, 95.)]);
+    assert_eq!(
+        ctx.forming[&RuntimeSeriesRef::new("self", "1mo")],
+        vec![bar(end, 95.)]
+    );
+    assert_eq!(
+        ctx.series[&RuntimeSeriesRef::new("self", "1mo")],
+        vec![bar(end, 120.)]
+    );
+    let forming = run_with_series(
+        &req,
+        &data.base_by_symbol,
+        None,
+        None,
+        Some(&p),
+        None,
+        &data.context_by_symbol,
+    )
+    .unwrap();
+    assert_eq!(
+        forming
+            .trades
+            .iter()
+            .filter(|t| t.direction == "Buy")
+            .count(),
+        0
+    );
+    assert!(!forming
+        .data_warnings
+        .iter()
+        .any(|w| w.contains("forming 자료 없음")));
+    p.nodes
+        .get_mut("gate")
+        .unwrap()
+        .data
+        .insert("candle_reference".into(), json!("last_closed"));
+    let closed = run_with_series(
+        &req,
+        &data.base_by_symbol,
+        None,
+        None,
+        Some(&p),
+        None,
+        &data.context_by_symbol,
+    )
+    .unwrap();
+    assert_eq!(
+        closed
+            .trades
+            .iter()
+            .filter(|t| t.direction == "Buy")
+            .count(),
+        1
+    );
+}
+
+
+#[test]
+fn w4_intraday_forming_peer_uses_stored_clock_and_missing_only_warns() {
+    for (market, venue, symbol, peer, start) in [
+        ("kr", "krx", "005930", "000660", "2026-09-10T00:01:00Z"),
+        ("us", "us", "AAPL", "MSFT", "2026-09-10T13:30:00Z"),
+    ] {
+        let f = Fixture::new();
+        let t = at(start).timestamp();
+        f.bars(&format!("candle-store/{venue}/1m/{symbol}.csv"), &[bar(t,110.),bar(t+120,111.)]);
+        let lower = format!("candle-store/{venue}/1m/{peer}.csv");
+        f.bars(&lower,&[bar(t,90.),bar(t+120,150.),bar(t+180,999.)]);
+        let mut p = c2_fix_forming_plan();
+        let n = p.nodes.get_mut("gate").unwrap();
+        for k in ["series_timeframe","left_series_timeframe"] { n.data.insert(k.into(),json!("60m")); }
+        for k in ["series_target","left_series_target"] { n.data.insert(k.into(),json!(peer)); }
+        let req = RunRequest { market:market.into(), venue:Some(venue.into()), session:Some("regular".into()),
+            symbols:vec![symbol.into()],start_date:"2026-09-10".into(),end_date:"2026-09-10".into(),interval:"1m".into(),
+            krx_instruments:crate::backtester::krx_tick::fixture_instruments(),initial_capital:100000.,..Default::default() };
+        let load = || build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),f.root(),&req,&p,&HashMap::new()).unwrap();
+        let data = load();
+        let forming = &data.context_by_symbol[symbol].forming[&RuntimeSeriesRef::new(peer,"60m")];
+        assert_eq!(forming,&vec![bar(t,90.),Candle::new(t+120,90.,150.,90.,150.,20000.)]);
+        let run = |data: &crate::backtester::series_loader::GraphSeriesData| run_with_series(&req,&data.base_by_symbol,None,None,Some(&p),None,&data.context_by_symbol).unwrap();
+        let result = run(&data);
+        assert_eq!(result.trades.iter().filter(|t|t.direction == "Buy").count(),1);
+        assert!(result.data_warnings.iter().all(|w|!w.contains("forming 자료 없음")));
+        std::fs::remove_file(f.0.join(lower)).unwrap();
+        let absent = load();
+        assert!(absent.context_by_symbol[symbol].forming[&RuntimeSeriesRef::new(peer,"60m")].is_empty());
+        let result = run(&absent);
+        assert!(result.trades.is_empty());
+        assert!(result.data_warnings.iter().any(|w|w == "forming 자료 없음 2회: 진행 중인 기간봉을 만들 하위 주기 저장 자료가 없어 해당 조건을 값 없이 평가했습니다."));
+    }
+}
+
+
+#[test]
+fn w4c_forming_uses_the_selected_native_or_aggregated_closed_grid() {
+    for day in ["2024-03-06","2024-07-01"] { // EST, EDT
+        for minutes in [60,120] {
+            for native in [true,false] {
+                if minutes == 120 && !native { continue; } // existing backing policy: native required
+                let f = Fixture::new();
+                let zone = chrono_tz::America::New_York;
+                let date = chrono::NaiveDate::parse_from_str(day,"%Y-%m-%d").unwrap();
+                let start = chrono::TimeZone::from_local_datetime(&zone,&date.and_hms_opt(9,30,0).unwrap()).unwrap().timestamp();
+                let checkpoint = start + if minutes == 60 {1800} else {5400};
+                let width = i64::from(minutes)*60;
+                f.bars("candle-store/us/1m/AAPL.csv",&[bar(start-900,777.),Candle::new(start,10.,12.,9.,11.,2.),Candle::new(checkpoint,11.,15.,10.,14.,3.)]);
+                if native {
+                    let prior = date - chrono::Duration::days(if chrono::Datelike::month(&date) == 3 {1} else {3});
+                    let prior_start = chrono::TimeZone::from_local_datetime(&zone,&prior.and_hms_opt(9,30,0).unwrap()).unwrap().timestamp();
+                    f.bars(&format!("candle-store/us/{minutes}m/AAPL.csv"),&[bar(prior_start,900.),bar(start,900.),bar(start+width,999.)]);
+                }
+                let mut req = request("1m",day); req.start_date=day.into(); req.market="us".into();req.session=Some("regular".into());req.symbols=vec!["AAPL".into()];
+                let mut p = c2_fix_forming_plan();
+                for key in ["series_timeframe","left_series_timeframe"] {p.nodes.get_mut("gate").unwrap().data.insert(key.into(),json!(format!("{minutes}m")));}
+                let data = build_graph_series(&crate::historical_reader::HistoricalCandleCache::new(),f.root(),&req,&p,&HashMap::new()).unwrap();
+                let key = RuntimeSeriesRef::new("self",format!("{minutes}m"));
+                let context = &data.context_by_symbol["AAPL"];
+                let formed = &context.forming[&key][1];
+                assert_eq!((formed.open,formed.high,formed.low,formed.close,formed.volume),if native {(10.,15.,9.,14.,5.)} else {(11.,15.,10.,14.,3.)},"{day} {minutes} native={native}");
+                let closed = &context.series[&key];
+                assert!(closed.iter().any(|row|row.ts==if native {start+width} else {start.div_euclid(width)*width+width}));
+                assert_eq!(formed.ts,checkpoint);
+            }
+        }
+    }
 }

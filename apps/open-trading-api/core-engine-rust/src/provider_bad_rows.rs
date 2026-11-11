@@ -511,7 +511,15 @@ pub(crate) fn ensure_migrated(root: &str) -> Result<()> {
         !marker(root).try_exists()?,
         "badrow_state_missing_after_migration"
     );
-    let (hash, seed) = crate::candle_store::kis_reimport::initial_bad_row_seed()?;
+    let (hash, mut seed) = crate::candle_store::kis_reimport::initial_bad_row_seed()?;
+    let root_path = Path::new(root).canonicalize()?;
+    let name = root_path.file_name().and_then(|s| s.to_str()).context("seed_root_invalid")?;
+    // The embedded approvals describe an old reimport, not every installation.
+    // Missing source directory means a fresh install. If it exists, migration
+    // must still verify every raw file and fail on missing/corrupt evidence.
+    if !root_path.with_file_name(format!("{name}-kis-reimport")).try_exists()? {
+        seed["entries"] = json!([]);
+    }
     migrate(root, &hash, &seed, Utc::now())
 }
 

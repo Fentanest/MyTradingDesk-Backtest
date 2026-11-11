@@ -1,8 +1,7 @@
 """Canonical auxiliary projection. Independent of broker clients and LEAN runtime."""
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from .index_year import require_coverage, visible_at
 
 INDEX_MARKETS = dict.fromkeys(('kospi', 'kosdaq', 'kospi200'), 'krx') | dict.fromkeys(('spx', 'comp', 'dji'), 'us')
 
@@ -13,10 +12,14 @@ def availability(bar, target, timeframe, base_timeframe, equity_market="krx"):
     zone = ZoneInfo('America/New_York' if overseas else 'Asia/Seoul')
     stamp = int(bar.time.replace(tzinfo=UTC if daily else zone).timestamp())
     if timeframe in ('1w', '1mo', '1y'):
-        if not overseas:
-            raise ValueError('SERIES_INPUT_UNAVAILABLE: domestic period requires proven calendar visibility')
-        end = datetime.fromtimestamp(visible_at(stamp, timeframe), ZoneInfo('America/New_York'))
-        return int(end.replace(tzinfo=zone).timestamp())
+        # C1: a period is visible at its last date's daily clock (no calendar).
+        day = bar.time.date()
+        last = (day + timedelta(days=6 - day.weekday()) if timeframe == '1w' else
+                (date(day.year + (day.month == 12), day.month % 12 + 1, 1) - timedelta(days=1)) if timeframe == '1mo' else
+                date(day.year, 12, 31))
+        if base_timeframe in ('1d', '1w', '1mo', '1y'):
+            return int(datetime.combine(last, time.min, UTC).timestamp())
+        return int(datetime.combine(last, time(16), zone if overseas else UTC).timestamp())
     if timeframe == '1d' and base_timeframe not in ('1d', '1w', '1mo', '1y'):
         if overseas:
             return int(bar.time.replace(hour=16, tzinfo=zone).timestamp())
@@ -28,10 +31,6 @@ def availability(bar, target, timeframe, base_timeframe, equity_market="krx"):
 
 
 async def visible_rows(store, rows, target, timeframe, base_timeframe, start, end, equity_market="krx"):
-    if timeframe in ('1w', '1mo', '1y') and INDEX_MARKETS.get(target, equity_market) != 'us':
-        labels = [int(row.time.replace(tzinfo=UTC).timestamp()) for row in rows]
-        stamps = await store.domestic_period_timestamps(timeframe, labels, start, end)
-        return [(row, stamps[label]) for row, label in zip(rows, labels) if label in stamps]
     return [(row, availability(row, target, timeframe, base_timeframe, equity_market)) for row in rows]
 
 
@@ -57,8 +56,6 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
                                     start_date=start, end_date=end, **kwargs)
             if not rows:
                 raise ValueError(f'SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}')
-            if market == 'us' and timeframe == '1y':
-                require_coverage((int(row.time.replace(tzinfo=UTC).timestamp()) for row in rows), start, end)
             lines = []
             projected = await visible_rows(store, rows, target, timeframe, base_timeframe, start, end, equity_market)
             if not projected:

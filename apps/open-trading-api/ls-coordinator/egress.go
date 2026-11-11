@@ -4,8 +4,7 @@
 // wildcard future/option paths and inferred investor TRs remain rejected.
 // Phase-3 also records token and business outcomes here, the sole LS REST send
 // owner; gateway-side inference and raw URL/error recording remain rejected.
-// N14-D keeps confirmed background W/M/Y sends inside signed ET weekend bounds;
-// the final check occurs after permit wait and immediately before client.Do.
+// Period sends use the same authenticated TR/key budgets on every weekday.
 package main
 
 import (
@@ -344,49 +343,7 @@ func validateExecuteRequest(req ExecuteRequest, contract trContract) error {
 	if lane == LaneExecution {
 		return errors.New("market-data TR cannot claim execution lane")
 	}
-	if requiresWeekendWindow(req, lane) && req.ExecutionWindow == nil {
-		return errors.New("confirmed W/M/Y transport requires execution_window")
-	}
-	if req.ExecutionWindow != nil {
-		if err := validateWeekendWindowShape(*req.ExecutionWindow); err != nil {
-			return err
-		}
-	}
 	return authorizeCaller(req.Caller, req.TR, lane)
-}
-
-func requiresWeekendWindow(req ExecuteRequest, lane Lane) bool {
-	if lane != LaneBackground {
-		return false
-	}
-	var object map[string]map[string]any
-	if json.Unmarshal(req.Body, &object) != nil {
-		return false
-	}
-	field := ""
-	switch req.TR {
-	case "t8451":
-		// CAL-0h: only the separate domestic KRX/NXT equity series leave
-		// N14-D. Unified, missing and unknown venue codes keep the old gate.
-		venue, _ := object["t8451InBlock"]["exchgubun"].(string)
-		field, _ = object["t8451InBlock"]["gubun"].(string)
-		return (field == "3" || field == "4" || field == "5") && venue != "K" && venue != "N"
-	case "g3204":
-		block := object["g3204InBlock"]
-		field, _ = block["gubun"].(string)
-		venue, _ := block["exchcd"].(string)
-		symbol, _ := block["symbol"].(string)
-		key, _ := block["keysymbol"].(string)
-		// CAL-0i: exact US equity query axes; indices and other TRs retain admission.
-		equity := req.ConfirmedUSEquityPeriod && req.Caller == "core-engine" && (venue == "81" || venue == "82") && symbol != "" && key == venue+symbol
-		for _, ch := range symbol {
-			equity = equity && ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '-')
-		}
-		return (field == "3" || field == "4" || field == "5") && !equity
-	default:
-		// t3518 (US index) weeks left N14-D on 2026-10-22, like US equities.
-		return false
-	}
 }
 
 func (e *Egress) nowUTC() time.Time {
@@ -396,45 +353,11 @@ func (e *Egress) nowUTC() time.Time {
 	return e.now().UTC()
 }
 
-func validateWeekendWindowShape(window ExecutionWindow) error {
-	if window.EndUTC-window.StartUTC != int64((5*time.Hour)/time.Second) {
-		return errors.New("execution_window must span exactly 18000 seconds")
-	}
-	location, err := time.LoadLocation("America/New_York")
-	if err != nil {
-		return fmt.Errorf("load execution-window timezone: %w", err)
-	}
-	start := time.Unix(window.StartUTC, 0).UTC().In(location)
-	if (start.Weekday() != time.Friday && start.Weekday() != time.Saturday) || start.Hour() != 20 || start.Minute() != 10 || start.Second() != 0 {
-		return errors.New("execution_window must start Friday or Saturday at 20:10 America/New_York")
-	}
-	return nil
-}
-
-func executionWindowAllows(req ExecuteRequest, now time.Time) error {
-	if req.ExecutionWindow == nil {
-		return nil
-	}
-	unix := now.UTC().Unix()
-	if unix < req.ExecutionWindow.StartUTC || unix >= req.ExecutionWindow.EndUTC {
-		return errors.New("queued_outside_window")
-	}
-	return nil
-}
-
 func sameExecutionWindow(left, right *ExecutionWindow) bool {
 	if left == nil || right == nil {
 		return left == nil && right == nil
 	}
 	return *left == *right
-}
-
-func queuedOutsideWindow(req ExecuteRequest, attempts int) ExecuteResponse {
-	return ExecuteResponse{
-		RequestID: req.RequestID, TR: req.TR, Result: "queued_outside_window",
-		Headers: map[string]string{}, Retryable: true, Attempts: attempts,
-		Error: "execution window closed before physical send",
-	}
 }
 
 var repairTRAllowlist = map[string]map[string]struct{}{
@@ -720,6 +643,7 @@ func (e *Egress) issueToken(ctx context.Context, profile, appKey, appSecret, log
 }
 
 func (e *Egress) Execute(ctx context.Context, req ExecuteRequest) (ExecuteResponse, error) {
+	// Legacy windows remain signed journal metadata, never timing permission.
 	// Own the exact bytes through queue waits and final classification.
 	req.Body = append(json.RawMessage(nil), req.Body...)
 	contract, ok := e.contracts[req.TR]
@@ -780,9 +704,6 @@ func (e *Egress) Execute(ctx context.Context, req ExecuteRequest) (ExecuteRespon
 }
 
 func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract trContract) (ExecuteResponse, error) {
-	if err := executionWindowAllows(req, e.nowUTC()); err != nil {
-		return queuedOutsideWindow(req, 0), nil
-	}
 	e.recoverCredentials(ctx, req.TR, req.Lane)
 	maxAttempts := 3
 	if req.MaxPhysicalAttempts > 0 && req.MaxPhysicalAttempts < maxAttempts {
@@ -826,12 +747,7 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 		if !sameExecutionWindow(req.ExecutionWindow, permit.ExecutionWindow) {
 			return ExecuteResponse{}, errors.New("coordinator permit lost execution_window")
 		}
-		if err := executionWindowAllows(req, e.nowUTC()); err != nil {
-			out := queuedOutsideWindow(req, attempt-1)
-			e.coordinator.Report(Report{KeyID: permit.KeyID, ID: permit.ID, Caller: req.Caller, TR: req.TR, Lane: permit.Lane, WorkUnit: req.LogicalWorkID, Sent: false, Result: out.Result, Done: true})
-			_ = e.coordinator.AppendTransportTerminal(permit, time.Now().UTC(), req.RequestID, req.Caller, out)
-			return out, nil
-		}
+
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, e.baseURL+contract.Path, bytes.NewReader(req.Body))
 		if err != nil {
 			return ExecuteResponse{}, err
@@ -864,15 +780,7 @@ func (e *Egress) executeOwned(ctx context.Context, req ExecuteRequest, contract 
 			}
 			return ExecuteResponse{}, err
 		}
-		// Ledger work and final policy checks can consume the last instant of an
-		// admitted window. This is the last branch before client.Do: a closed
-		// W/M/Y window is returned to the durable queue with zero broker sends.
-		if err := executionWindowAllows(req, e.nowUTC()); err != nil {
-			out := queuedOutsideWindow(req, attempt-1)
-			e.coordinator.Report(Report{KeyID: permit.KeyID, ID: permit.ID, Caller: req.Caller, TR: req.TR, Lane: permit.Lane, WorkUnit: req.LogicalWorkID, Sent: false, Result: out.Result, Done: true})
-			_ = e.coordinator.AppendTransportTerminal(permit, time.Now().UTC(), req.RequestID, req.Caller, out)
-			return out, nil
-		}
+
 		brokerStarted := time.Now()
 		response, transportErr := client.Do(httpReq)
 		brokerWait := time.Since(brokerStarted)

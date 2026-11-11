@@ -103,6 +103,14 @@ pub struct RuntimeSeriesContext {
     /// Live activation performs the same checks up front and reports these
     /// messages as a capability error.
     pub benchmark_errors: HashMap<String, String>,
+    /// Historical replay only: per auxiliary series, the in-progress period bar
+    /// aggregated from stored lower-timeframe rows up to each base bar (candle
+    /// `ts` = that base bar's `ts`). A base bar without a row is absent — the
+    /// forming reference then has no value and is counted in `forming_missing`.
+    pub forming: HashMap<RuntimeSeriesRef, Vec<Candle>>,
+    /// (node id, base bar `ts`) pairs evaluated without a forming bar; a node
+    /// evaluated again on the same bar (state passes) is counted once.
+    pub forming_missing: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<(String, i64)>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -433,9 +441,104 @@ pub enum SeriesVisibility {
     /// 완성 봉만(기본, `last_closed`/`closed_offset`/미지정). 형성 중 버킷의
     /// 부분값은 보이지 않는다 — 백테스트의 가시성 시프트와 같은 의미.
     ClosedOnly,
-    /// 형성 중 버킷 포함(`forming`). 실시간 전용 의미라 백테스트로는 검증
-    /// 불가하다(저장된 것은 마감 봉뿐).
+    /// 형성 중 버킷 포함(`forming`). 실시간 경로 전용 — 백테스트는 이 함수를
+    /// 쓰지 않고 `RuntimeSeriesContext::forming`(저장된 하위 행 집계)을 쓴다.
     Forming,
+}
+
+/// Series actually consumed by one condition, including its indicator aliases.
+/// The node's primary series also supplies the condition cursor.
+pub fn condition_input_series_refs(
+    plan: &RuntimeGraphPlan,
+    node: &RuntimeGraphNode,
+    base_timeframe: &str,
+) -> Vec<RuntimeSeriesRef> {
+    let mut refs = vec![node_series_ref(node, base_timeframe)];
+    for side in ["left", "right"] {
+        if read_json_string(node.data.get(&format!("{side}_type"))).as_deref() == Some("price") {
+            refs.push(RuntimeSeriesRef::new(
+                &read_json_string(node.data.get(&format!("{side}_series_target")))
+                    .unwrap_or_else(|| "self".into()),
+                &normalize_series_timeframe(
+                    &read_json_string(node.data.get(&format!("{side}_series_timeframe")))
+                        .unwrap_or_else(|| "context".into()),
+                    base_timeframe,
+                ),
+            ));
+        }
+    }
+    for indicator in plan.nodes.values().filter(|n| n.kind == "indicator") {
+        if condition_uses_indicator(node, indicator) {
+            refs.push(node_series_ref(indicator, base_timeframe));
+        }
+    }
+    refs.sort_by(|a, b| (&a.target, &a.timeframe).cmp(&(&b.target, &b.timeframe)));
+    refs.dedup();
+    refs
+}
+
+fn condition_uses_indicator(condition: &RuntimeGraphNode, indicator: &RuntimeGraphNode) -> bool {
+    let Some(alias) = read_json_string(indicator.data.get("alias")) else {
+        return false;
+    };
+    read_json_string(condition.data.get("mode")).as_deref() == Some("expression")
+        || ["left_indicator_alias", "right_indicator_alias"]
+            .iter()
+            .any(|key| {
+                read_json_string(condition.data.get(*key)).as_deref() == Some(alias.as_str())
+            })
+}
+
+/// A forming primary series may lack final rows; any closed consumer still
+/// requires its real store. Other operands keep their own closed-series input.
+pub fn collect_historical_closed_series_refs(
+    plan: &RuntimeGraphPlan,
+    base_timeframe: &str,
+) -> HashSet<RuntimeSeriesRef> {
+    let mut refs = HashSet::new();
+    for node in plan.nodes.values().filter(|n| n.kind == "condition") {
+        let primary = node_series_ref(node, base_timeframe);
+        let forming =
+            read_json_string(node.data.get("candle_reference")).as_deref() == Some("forming");
+        refs.extend(
+            condition_input_series_refs(plan, node, base_timeframe)
+                .into_iter()
+                .filter(|r| !forming || *r != primary),
+        );
+    }
+    // Preserve the existing loading contract for unused indicator nodes too.
+    for indicator in plan.nodes.values().filter(|n| n.kind == "indicator") {
+        if !plan
+            .nodes
+            .values()
+            .any(|n| n.kind == "condition" && condition_uses_indicator(n, indicator))
+        {
+            refs.insert(node_series_ref(indicator, base_timeframe));
+        }
+    }
+    refs
+}
+
+/// Auxiliary series referenced by a condition with `candle_reference: forming`
+/// (the base series itself is evaluated on its own bars and is excluded).
+pub fn collect_forming_series_refs(
+    plan: &RuntimeGraphPlan,
+    base_timeframe: &str,
+) -> Vec<RuntimeSeriesRef> {
+    let base = normalize_series_timeframe("context", base_timeframe);
+    let mut out: Vec<RuntimeSeriesRef> = plan
+        .nodes
+        .values()
+        .filter(|node| {
+            node.kind == "condition"
+                && read_json_string(node.data.get("candle_reference")).as_deref() == Some("forming")
+        })
+        .map(|node| node_series_ref(node, base_timeframe))
+        .filter(|series_ref| !(series_ref.target == "self" && series_ref.timeframe == base))
+        .collect();
+    out.sort_by(|a, b| (&a.target, &a.timeframe).cmp(&(&b.target, &b.timeframe)));
+    out.dedup();
+    out
 }
 
 /// 계열별 가시성 수집.
@@ -2973,7 +3076,12 @@ strategy:
                 }
             }
         });
-        assert!(build_plan_from_builder_state(&builder_state, &BTreeMap::new()).is_ok());
+        let plan = build_plan_from_builder_state(&builder_state, &BTreeMap::new()).unwrap().unwrap();
+        assert_eq!(plan.nodes.len(), 4); // Three indicators plus implicit bar_close trigger.
+        assert_eq!(plan.nodes["a"].data["params"]["period"], serde_json::json!(20));
+        assert_eq!(plan.nodes["b"].data["output"], serde_json::json!("upper"));
+        assert_eq!(plan.nodes["b"].data["params"]["std"], serde_json::json!(2));
+        assert_eq!(plan.nodes["c"].data["output"], serde_json::json!("close"));
     }
 
     /// 풀 수 없는 `$지표종류` 는 조용한 NaN 이 아니라 오류로 드러나야 한다.

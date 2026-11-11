@@ -27,8 +27,7 @@ pub(crate) enum Recording {
     NotRequested,
     NoFinding,
     Unconfirmed,
-    Quarantined,
-    GlobalHeld,
+    Recorded,
 }
 #[derive(Serialize)]
 struct Marker<'a> {
@@ -92,20 +91,19 @@ pub(super) fn prepare_marker(
     }))
 }
 impl AuditFenceGuard<'_> {
-    pub(super) fn hold_global(self) -> Result<Recording> {
+    pub(super) fn diagnose_global(self) -> Result<Recording> {
         checked(&mut self.control.borrow_mut())?;
         let scope = if self.observation.scope_unresolved {
             "recovery_scope_unresolved: audit scope failure"
         } else {
             "audit global_trust failure"
         };
-        self.lease.shared.handle.block_startup_writes(scope.into());
         tracing::error!(
-            event = "candle_audit_global_hold",
+            event = "candle_audit_diagnostic",
             coordinate = self.coordinate,
             failure_scope = scope
         );
-        Ok(Recording::GlobalHeld)
+        Ok(Recording::Unconfirmed)
     }
     pub(super) fn record(self, marker: Option<PreparedMarker>) -> Result<Recording> {
         let Some(marker) = marker else {
@@ -131,32 +129,27 @@ impl AuditFenceGuard<'_> {
                 .atomic_write(&path, &marker.bytes, h.uid, AtomicMode::CreateOnly, false);
         self.control.borrow_mut().counters.marker_write_ns += start.elapsed().as_nanos() as u64;
         if result.is_err() {
-            h.set_projection_pending(self.coordinate, Some("audit_marker_durability_unknown"));
-            h.block_startup_writes("audit marker durability unknown".into());
             tracing::error!(
                 event = "candle_audit_marker_failed",
                 coordinate = self.coordinate,
                 error_class = "audit_marker_durability_unknown"
             );
-            return Ok(Recording::GlobalHeld);
+            return Ok(Recording::Unconfirmed);
         }
-        // A crash here leaves the durable marker. Startup sees it before skip.
+        // A crash leaves the diagnostic marker; it never gates candle use.
         #[cfg(test)]
         super::test_hook(4);
-        h.set_projection_pending(self.coordinate, Some("audit_evidence_conflict"));
-        tracing::error!(event="candle_audit_quarantined", coordinate=self.coordinate, epoch=%marker.epoch, tx_id=%marker.tx,
+        tracing::error!(event="candle_audit_recorded", coordinate=self.coordinate, epoch=%marker.epoch, tx_id=%marker.tx,
             error_class="audit_evidence_conflict");
-        Ok(Recording::Quarantined)
+        Ok(Recording::Recorded)
     }
 }
 
-// Admission may fail before a CSV capability can be minted. Revoking this
-// registered handle is safe; this path cannot publish a marker or pending.
-pub(super) fn hold_admission_failure(h: &StoreHandle) -> Recording {
-    h.block_startup_writes("audit global_trust admission failure".into());
+// Admission failures are diagnostics; normal WAL recovery owns write readiness.
+pub(super) fn diagnose_admission_failure(_h: &StoreHandle) -> Recording {
     tracing::error!(
-        event = "candle_audit_global_hold",
+        event = "candle_audit_diagnostic",
         failure_scope = "global_trust"
     );
-    Recording::GlobalHeld
+    Recording::Unconfirmed
 }

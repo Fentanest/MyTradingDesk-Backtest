@@ -113,9 +113,6 @@ func leanUnsupportedStrategy(s map[string]any, overrides ...map[string]any) bool
 					return true
 				}
 			}
-			if bound(m["candle_reference"]) == "forming" {
-				return true
-			}
 			for _, key := range []string{"entry_trigger", "trigger", "indicator", "compare_to", "type"} {
 				v, _ := bound(m[key]).(string)
 				if (key == "trigger" || key == "entry_trigger") && (v == "quote_tick" || v == "order_fill" || v == "position_closed") ||

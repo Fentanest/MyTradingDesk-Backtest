@@ -1028,6 +1028,7 @@ fn evaluate_scoped_condition_node(
     }
     // U9: source timestamps are completion times supplied by the replay loader.
     let end = candles.last().map(|c| c.ts).unwrap_or(i64::MIN);
+    let base_candles = candles;
     let source = series_context.and_then(|context| {
         context.series.get(&node_series_ref(node, &context.base_timeframe))
     });
@@ -1038,6 +1039,63 @@ fn evaluate_scoped_condition_node(
     let candles = source.map(|source| {
         &source[..source.partition_point(|c| c.ts <= end)]
     }).unwrap_or(candles);
+    // C2: `forming` evaluates the in-progress period aggregated from stored
+    // lower-timeframe rows up to this base bar; no row -> no value for this node.
+    let forming_store: Vec<Candle>;
+    let forming_context: RuntimeSeriesContext;
+    let (candles, series_context) = match series_context.filter(|_| {
+        historical && read_string(&node.data, "candle_reference").as_deref() == Some("forming")
+    }) {
+        Some(context) => {
+            let series_ref = node_series_ref(node, &context.base_timeframe);
+            match context.forming.get(&series_ref) {
+                Some(bars) => {
+                    let Some(bar) = bars.binary_search_by_key(&end, |c| c.ts).ok().map(|i| bars[i]) else {
+                        context.forming_missing.lock().unwrap().insert((node.id.clone(), end));
+                        return Ok(false);
+                    };
+                    let mut closed = candles.to_vec();
+                    if closed.last().is_some_and(|c| c.ts == end) {
+                        closed.pop();
+                    }
+                    closed.push(bar);
+                    forming_store = closed;
+                    let inputs = super::model::condition_input_series_refs(plan, node, &context.base_timeframe);
+                    forming_context = {
+                        // Keep other operands, indicators and benchmark bindings intact.
+                        // The forming map is only read above, never by the scoped consumers.
+                        let mut scoped = RuntimeSeriesContext {
+                            base_timeframe: context.base_timeframe.clone(),
+                            series: context.series.clone(),
+                            benchmarks: context.benchmarks.clone(),
+                            benchmark_errors: context.benchmark_errors.clone(),
+                            forming_missing: context.forming_missing.clone(),
+                            ..Default::default()
+                        };
+                        let base_ref = RuntimeSeriesRef::new("self", &context.base_timeframe);
+                        if inputs.contains(&base_ref) {
+                            scoped.series.entry(base_ref).or_insert_with(|| base_candles.to_vec());
+                        }
+                        scoped.series.insert(series_ref, forming_store.clone());
+                        scoped
+                    };
+                    if inputs.iter().any(|r| !forming_context.series.get(r)
+                            .is_some_and(|rows| rows.first().is_some_and(|c| c.ts <= end)))
+                    {
+                        context.forming_missing.lock().unwrap().insert((node.id.clone(), end));
+                        return Ok(false);
+                    }
+                    (forming_store.as_slice(), Some(&forming_context))
+                }
+                None if series_ref == RuntimeSeriesRef::new("self", &context.base_timeframe) => (candles, series_context),
+                None => {
+                    context.forming_missing.lock().unwrap().insert((node.id.clone(), end));
+                    return Ok(false);
+                }
+            }
+        }
+        None => (candles, series_context),
+    };
     // Expressions refer to aliases directly, without left/right alias fields.
     let expression = read_string(&node.data, "mode").as_deref() == Some("expression");
     let aliases: Vec<_> = ["left_indicator_alias", "right_indicator_alias"].iter()
@@ -2239,6 +2297,10 @@ mod u3_tests;
 #[cfg(test)]
 #[path = "u5_tests.rs"]
 mod u5_tests;
+
+#[cfg(test)]
+#[path = "forming_tests.rs"]
+mod forming_tests;
 
 #[cfg(test)]
 #[path = "u9_tests.rs"]

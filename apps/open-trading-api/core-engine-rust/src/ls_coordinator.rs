@@ -329,11 +329,6 @@ impl Client {
             execution_window,
             max_physical_attempts,
         } = input;
-        if requires_weekend_window(tr, lane, body) && execution_window.is_none() {
-            return Err(anyhow!(
-                "confirmed W/M/Y transport requires signed execution window"
-            ));
-        }
         let request_id = format!(
             "{}-{}-{}",
             self.caller,
@@ -437,41 +432,6 @@ impl Client {
 
 }
 
-fn requires_weekend_window(tr: &str, lane: &str, body: &Value) -> bool {
-    if tr == "g3204"
-        && us_equity_period()
-        && matches!(
-            body.pointer("/g3204InBlock/exchcd").and_then(Value::as_str),
-            Some("81" | "82")
-        )
-    {
-        return false;
-    }
-    if lane != "background-repair/backfill" {
-        return false;
-    }
-    // CAL-0h: match the coordinator's exact domestic equity exception.
-    // Non-equity g3204, unified and unknown t8451 venues retain N14-D. US index
-    // t3518 W left the weekend window on 2026-10-22 (same as equities, 9/28 decision).
-    if tr == "t8451"
-        && matches!(
-            body.pointer("/t8451InBlock/exchgubun")
-                .and_then(Value::as_str),
-            Some("K" | "N")
-        )
-    {
-        return false;
-    }
-    let field = match tr {
-        "t8451" => body.pointer("/t8451InBlock/gubun"),
-        "g3204" => body.pointer("/g3204InBlock/gubun"),
-        _ => None,
-    }
-    .and_then(Value::as_str)
-    .unwrap_or_default();
-    matches!(field, "3" | "4" | "5")
-}
-
 /// Bounded exponential retry with per-process/time jitter. This only retries
 /// coordinator admission; it never resends an already-issued broker request.
 fn coordinator_retry_delay(attempt: u32) -> std::time::Duration {
@@ -488,10 +448,68 @@ fn coordinator_retry_delay(attempt: u32) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::{
-        coordinator_retry_delay, requires_weekend_window, ExecuteRequest, ExecuteResponse,
+        coordinator_retry_delay, ExecuteRequest, ExecuteResponse,
         ExecuteResponseWire,
     };
     use serde_json::json;
+
+    #[tokio::test]
+    async fn weekday_period_rpc_uses_normal_transport_without_window() {
+        use super::*;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let requests = seen.clone();
+        let app = axum::Router::new().route("/v2/execute", axum::routing::post(move |axum::Json(q):axum::Json<Value>| {
+            let requests=requests.clone(); async move {
+                requests.lock().unwrap().push(q.clone());
+                axum::Json(json!({"request_id":q["request_id"],"tr":q["tr"],"status":200,
+                    "headers":{},"payload":{"rsp_cd":"00000"},"attempts":1,"result":"success",
+                    "retryable":false,"outcome_unknown":false}))
+            }
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client=Client::test_fixture(format!("http://{}",listener.local_addr().unwrap()));
+        let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+        for period in ["3","4","5"] {
+            let body=json!({"t8451InBlock":{"shcode":"005930","exchgubun":"U","gubun":period}});
+            let result=client.execute(ExecuteInput {tr:"t8451",lane:"background-repair/backfill",
+                cursor:"",work_unit:"requested-period",body:&body,
+                continuation:Continuation {key:"",enabled:false},execution_window:None,max_physical_attempts:Some(1)}).await.unwrap();
+            assert_eq!((result.status,result.attempts),(200,1));
+        }
+        let requests=seen.lock().unwrap();
+        assert_eq!(requests.len(),3);
+        assert!(requests.iter().all(|q|q["execution_window"].is_null()));
+        assert!(requests.iter().all(|q|q["max_physical_attempts"]==1));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rpc_retry_attempts_clamp_to_one_and_three_on_actual_5xx() {
+        use super::*;
+        for (requested,expected) in [(0,1),(200,3)] {
+            let seen=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let calls=seen.clone();
+            let app=axum::Router::new().route("/v2/execute",axum::routing::post(move |axum::Json(q):axum::Json<Value>| {
+                let calls=calls.clone(); async move {
+                    let mut calls=calls.lock().unwrap(); calls.push(q.clone());
+                    // A broken upper clamp would reach the fourth send and succeed.
+                    if calls.len()>=4 { (axum::http::StatusCode::OK, axum::Json(json!({"request_id":q["request_id"],"tr":q["tr"],"status":200,"payload":{},"attempts":1,"result":"success"}))) }
+                    else { (axum::http::StatusCode::SERVICE_UNAVAILABLE,axum::Json(json!({"error":"synthetic_503"}))) }
+                }
+            }));
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client=Client::test_fixture(format!("http://{}",listener.local_addr().unwrap()));
+            let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+            let body=json!({"g3204InBlock":{"shcode":"AAPL"}});
+            let result=client.execute(ExecuteInput {tr:"g3204",lane:"background-repair/backfill",cursor:"",work_unit:"clamp",
+                body:&body,continuation:Continuation{key:"",enabled:false},execution_window:None,max_physical_attempts:Some(requested)}).await;
+            assert!(result.is_err());
+            let calls=seen.lock().unwrap();
+            assert_eq!(calls.len(),expected);
+            assert!(calls.iter().all(|q|q==&calls[0]), "transport retries retain authenticated request identity");
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     async fn mk1_credential_wire_survives_rpc_and_context() {
@@ -585,32 +603,6 @@ mod tests {
         assert_eq!(encoded["continuation"], true);
     }
 
-    #[test]
-    fn n14_d_missing_window_is_detected_only_for_confirmed_background_periods() {
-        assert!(requires_weekend_window(
-            "g3204",
-            "background-repair/backfill",
-            &json!({"g3204InBlock":{"gubun":"3"}}),
-        ));
-        // 2026-10-22: US index weeks (t3518 jgbn=1) are collected on weekdays too.
-        for jgbn in ["0", "1", "2"] {
-            assert!(!requires_weekend_window(
-                "t3518",
-                "background-repair/backfill",
-                &json!({"t3518InBlock":{"jgbn":jgbn}}),
-            ));
-        }
-        assert!(!requires_weekend_window(
-            "g3204",
-            "background-repair/backfill",
-            &json!({"g3204InBlock":{"gubun":"2"}}),
-        ));
-        assert!(!requires_weekend_window(
-            "g3204",
-            "interactive-market-data",
-            &json!({"g3204InBlock":{"gubun":"3"}}),
-        ));
-    }
 
     #[test]
     fn execute_response_preserves_the_exact_payload_token() {

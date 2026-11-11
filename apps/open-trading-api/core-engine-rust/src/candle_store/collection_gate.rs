@@ -58,7 +58,7 @@ pub(crate) fn try_enter(root: &str, period: &str, healthy: usize, ceiling: usize
     let mut all = ACTIVE.lock().unwrap();
     let active = all.entry(root.clone()).or_default();
     let used = active.trs.get(tr).copied().unwrap_or(0);
-    if active.maintenance || paused(&root)
+    if active.maintenance
         || !active.waiters.is_empty()
         || active.total >= healthy.min(ceiling)
         || used >= healthy.min(ceiling)
@@ -104,7 +104,7 @@ impl Waiter {
     pub(crate) fn try_enter(&self, healthy: usize, ceiling: usize) -> Option<Slot> {
         let mut all = ACTIVE.lock().unwrap();
         let active = all.get_mut(&self.root).expect("queued store");
-        if active.maintenance || paused(&self.root)
+        if active.maintenance
             || active.waiters.front() != Some(&self.ticket)
             || active.total >= healthy.min(ceiling)
         {
@@ -139,7 +139,6 @@ pub(crate) async fn enter(
         let notified = waiter.changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if paused(&state.data_root) { return None; }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
         }
@@ -321,6 +320,7 @@ mod u10_tests {
         assert!(writer(root).is_ok());
         drop(slot);
         drop(collector);
+        assert!(try_enter(root, "D", 1, 1).is_some(), "manual slots remain usable while automatic collector is paused");
         assert_eq!(control(root, "status").unwrap()["drained"], true);
         // Latch survives loss of process memory, but maintenance is still usable.
         ACTIVE.lock().unwrap().remove(&root_key(root));
@@ -352,7 +352,7 @@ impl UsCampaign {
 impl Drop for UsCampaign { fn drop(&mut self) { ACTIVE.lock().unwrap().get_mut(&self.root).unwrap().us_campaigns.remove(&self.id); } }
 pub(crate) fn retirement_maintenance(root: &str, market: crate::collection_targets::Market, symbol: &str) -> Result<Maintenance> {
     let root = root_key(root); let mut all = ACTIVE.lock().unwrap(); let a = all.entry(root.clone()).or_default();
-    anyhow::ensure!(!paused(&root) && !a.maintenance && a.collectors == 0, "retirement_writer_busy");
+    anyhow::ensure!(!a.maintenance && a.collectors == 0, "retirement_writer_busy");
     anyhow::ensure!(market == crate::collection_targets::Market::Kr || a.us_campaigns.values().all(|s| s.as_ref().is_some_and(|s| !s.contains(symbol))), "retirement_frozen_plan_contains_symbol");
     // Reserve the next gap: physical transactions drain before the next tick.
     a.retirement_pending = true;

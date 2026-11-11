@@ -48,7 +48,8 @@ fn old_campaign(root: &str) -> UsUpdateState {
         "regular",
     );
     boundary.decisions.retain(|tf, _| tf == "D");
-    let legs = build_update_legs_due(&plan, &boundary, &[]);
+    let mut legs = build_requested_update_legs(&plan, NaiveDate::from_ymd_opt(2026, 9, 4).unwrap(), &[]);
+    legs.retain(|leg| leg.period == "D");
     assert_eq!(legs.len(), 1);
     let mut st = UsUpdateState {
         campaign_id: "us-equity-old".into(),
@@ -149,7 +150,8 @@ async fn cal0j_stale_frozen_is_superseded_and_new_target_keeps_saved_results() {
     boundary.decisions.retain(|tf, _| tf == "D");
     let (plan, _): (UpdatePlan, Vec<UpdateLeg>) =
         crate::candle_due::thaw_work(&f.root, &manifest).unwrap();
-    let legs = build_update_legs_due(&plan, &boundary, &[]);
+    let mut legs = build_requested_update_legs(&plan, NaiveDate::parse_from_str(&st.target_date, "%Y-%m-%d").unwrap(), &[]);
+    legs.retain(|leg| leg.period == "D");
     assert_eq!(
         catch_up_back_days(
             7,
@@ -400,7 +402,7 @@ impl incremental::Executor for StoredDailyRequest {
                 .push(incremental_daily_end(&leg.target_date, None));
             budget.spend_calls(1);
             let ts = NaiveDate::parse_from_str(&leg.target_date, "%Y-%m-%d")?
-                .and_hms_opt(0, 0, 0)
+                .and_hms_opt(if leg.period == "1m" { 14 } else { 0 }, if leg.period == "1m" { 31 } else { 0 }, 0)
                 .unwrap()
                 .and_utc()
                 .timestamp();
@@ -416,7 +418,7 @@ impl incremental::Executor for StoredDailyRequest {
                 });
                 merge_write(
                     &self.root,
-                    "D",
+                    &leg.period,
                     &leg.symbol.symbol,
                     &[Candle::new(ts, 101.0, 102.0, 100.0, 101.0, 20.0)],
                 )
@@ -428,7 +430,7 @@ impl incremental::Executor for StoredDailyRequest {
                 stored_rows,
                 proof_ids: committed_target_proofs(
                     &self.root,
-                    "D",
+                    &leg.period,
                     &leg.symbol.symbol,
                     &leg.target_date,
                 )?,
@@ -437,4 +439,38 @@ impl incremental::Executor for StoredDailyRequest {
             })
         })
     }
+}
+
+#[tokio::test]
+async fn degate_weekday_minute_plan_without_calendar_stores_response_and_finishes() {
+    let f = Fixture::new();
+    crate::collection_targets::test_admit(&f.root, &[], &["AAPL"]);
+    let plan = target_plan(vec![UsSymbol { symbol:"AAPL".into(), exchcd:"82".into(),
+        exchange:"NAS".into(), active:true, source:vec![], extra:BTreeMap::new() }]);
+    let calendar = Path::new(&f.root).join("shared/market-calendar/market-ledger.json");
+    std::fs::remove_file(&calendar).unwrap();
+    let date = NaiveDate::from_ymd_opt(2026, 9, 4).unwrap(); // Friday.
+    let mut legs = build_requested_update_legs(&plan, date, &plan.hot);
+    legs.retain(|leg| leg.period == "1m");
+    assert_eq!(legs.len(), 1);
+    assert_eq!(legs[0].target_date, "2026-09-04");
+    let mut st = UsUpdateState { campaign_id:"degate-minute".into(),
+        target_date:date.to_string(), started_at:"2026-09-05T01:00:00Z".into(),
+        boundary_plan:crate::candle_due::BoundaryPlan::load(&f.root,"regular","regular",date,
+            at("2026-09-05T01:00:00Z")), ..Default::default() };
+    assert!(st.boundary_plan.wait_calendar());
+    assert!(!Path::new(&f.root).join("shared/market-calendar/market-ledger.json").exists());
+    let mut executor = StoredDailyRequest { root:f.root.clone(), ends:vec![] };
+    let mut budget = RunBudget::new(2);
+    incremental::run(&f.root,&mut st,&legs,&mut executor,&mut budget,
+        &incremental::Policy { deadline:None, delays:[std::time::Duration::ZERO;2] }).await.unwrap();
+    assert_eq!(executor.ends, ["20260904"]);
+    assert_eq!(budget.used, 1);
+    assert_eq!(read_candles(&f.root,"1m","AAPL"), [
+        Candle::new(at("2026-09-04T14:31:00Z").timestamp(),101.,102.,100.,101.,20.)
+    ]);
+    assert!(st.execution_settled && st.coverage_complete && !st.resume_pending);
+    assert_eq!(st.stopped_because,"finished");
+    assert_eq!(st.unresolved_count,0);
+    assert!(st.boundary_plan.wait_calendar()); // Still a truthful diagnostic, no success fabrication.
 }
