@@ -818,6 +818,8 @@ class LeanCodeGenerator:
             if not result.is_valid:
                 result.raise_if_invalid()
 
+            indicator.params = IndicatorValidator.resolve_params(indicator.id, indicator.params)
+
             for warning in result.warnings:
                 logger.warning(f"[{indicator.id}] {warning}")
 
@@ -1875,14 +1877,14 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "disparity":
                 alias = indicator.alias or indicator.id
-                period = indicator.params.get("period", 20)
+                period = indicator.params['period']
                 lines.append(f"            self.indicators[symbol]['{alias}_sma'] = self.SMA(symbol, {period})")
                 max_warmup = max(max_warmup, period + 5)
                 continue
 
             if indicator.id == "volatility_ind":
                 alias = indicator.alias or indicator.id
-                period = indicator.params.get("period", 10)
+                period = indicator.params['period']
                 lines.append(f"            self.indicators[symbol]['{alias}_returns'] = []  # daily returns buffer")
                 lines.append(f"            self.indicators[symbol]['{alias}_period'] = {period}")
                 max_warmup = max(max_warmup, period + 5)
@@ -1903,8 +1905,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "highest_high":
                 alias = indicator.alias or indicator.id
-                lookback = indicator.params.get("lookback_bars", 20)
-                offset = indicator.params.get("offset_bars", 1)
+                lookback = indicator.params['lookback_bars']
+                offset = indicator.params['offset_bars']
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__highs'] = []")
                 max_warmup = max(max_warmup, lookback + offset + 2)
@@ -1912,8 +1914,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "lowest_low":
                 alias = indicator.alias or indicator.id
-                lookback = indicator.params.get("lookback_bars", 20)
-                offset = indicator.params.get("offset_bars", 1)
+                lookback = indicator.params['lookback_bars']
+                offset = indicator.params['offset_bars']
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__lows'] = []")
                 max_warmup = max(max_warmup, lookback + offset + 2)
@@ -1921,8 +1923,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "high_pullback_level":
                 alias = indicator.alias or indicator.id
-                lookback = indicator.params.get("lookback_bars", 20)
-                offset = indicator.params.get("offset_bars", 1)
+                lookback = indicator.params['lookback_bars']
+                offset = indicator.params['offset_bars']
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__highs'] = []")
                 max_warmup = max(max_warmup, lookback + offset + 2)
@@ -1930,8 +1932,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "low_rebound_level":
                 alias = indicator.alias or indicator.id
-                lookback = indicator.params.get("lookback_bars", 20)
-                offset = indicator.params.get("offset_bars", 1)
+                lookback = indicator.params['lookback_bars']
+                offset = indicator.params['offset_bars']
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__lows'] = []")
                 max_warmup = max(max_warmup, lookback + offset + 2)
@@ -1939,8 +1941,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "recent_extrema_band":
                 alias = indicator.alias or indicator.id
-                lookback = indicator.params.get("lookback_bars", 20)
-                offset = indicator.params.get("offset_bars", 1)
+                lookback = indicator.params['lookback_bars']
+                offset = indicator.params['offset_bars']
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'high_ref': float('nan'), 'low_ref': float('nan'), 'high_trigger': float('nan'), 'low_trigger': float('nan')}"
@@ -1952,7 +1954,7 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "volume_sma":
                 alias = indicator.alias or indicator.id
-                period = indicator.params.get("period", 20)
+                period = indicator.params['period']
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__volumes'] = []")
                 max_warmup = max(max_warmup, period + 2)
@@ -1960,8 +1962,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "volume_ratio":
                 alias = indicator.alias or indicator.id
-                period = indicator.params.get("period", 5)
-                offset = max(indicator.params.get("offset_bars", 1), 1)
+                period = indicator.params['period']
+                offset = max(indicator.params['offset_bars'], 1)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__volumes'] = []")
                 max_warmup = max(max_warmup, period + offset + 2)
@@ -1969,7 +1971,7 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "volume_spike":
                 alias = indicator.alias or indicator.id
-                period = max(int(indicator.params.get("period", 5)), 1)
+                period = max(int(indicator.params['period']), 1)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__volumes'] = []")
                 max_warmup = max(max_warmup, period + 2)
@@ -1977,7 +1979,7 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "ema_distance_pct":
                 alias = indicator.alias or indicator.id
-                period = max(int(indicator.params.get("period", 20)), 1)
+                period = max(int(indicator.params['period']), 1)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__prices'] = []")
                 max_warmup = max(max_warmup, period + 2)
@@ -1985,9 +1987,9 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "range_compression":
                 alias = indicator.alias or indicator.id
-                window_bars = max(int(indicator.params.get("window_bars", 4)), 1)
-                baseline_window_bars = max(int(indicator.params.get("baseline_window_bars", 12)), 1)
-                offset = max(int(indicator.params.get("offset_bars", 1)), 1)
+                window_bars = max(int(indicator.params['window_bars']), 1)
+                baseline_window_bars = max(int(indicator.params['baseline_window_bars']), 1)
+                offset = max(int(indicator.params['offset_bars']), 1)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__highs'] = []")
                 lines.append(f"            self.indicators[symbol]['{alias}__lows'] = []")
@@ -2006,7 +2008,7 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "opening_range":
                 alias = indicator.alias or indicator.id
-                opening_bars = max(int(indicator.params.get("opening_bars", 1)), 1)
+                opening_bars = max(int(indicator.params['opening_bars']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'high': float('nan'), 'low': float('nan'), 'mid': float('nan'), 'range_pct': float('nan')}"
@@ -2029,8 +2031,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "rsi_regime":
                 alias = indicator.alias or indicator.id
-                period = max(int(indicator.params.get("period", 14)), 1)
-                lookback = max(int(indicator.params.get("lookback_bars", 10)), 1)
+                period = max(int(indicator.params['period']), 1)
+                lookback = max(int(indicator.params['lookback_bars']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'bull': float('nan'), 'bear': float('nan')}"
@@ -2042,11 +2044,11 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "macd_divergence":
                 alias = indicator.alias or indicator.id
-                fast = max(int(indicator.params.get("fast", 12)), 1)
-                slow = max(int(indicator.params.get("slow", 26)), fast + 1)
-                signal = max(int(indicator.params.get("signal", 9)), 1)
-                lookback = max(int(indicator.params.get("lookback_bars", 20)), 4)
-                pivot_span = max(int(indicator.params.get("pivot_span", 3)), 1)
+                fast = max(int(indicator.params['fast']), 1)
+                slow = max(int(indicator.params['slow']), fast + 1)
+                signal = max(int(indicator.params['signal']), 1)
+                lookback = max(int(indicator.params['lookback_bars']), 4)
+                pivot_span = max(int(indicator.params['pivot_span']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'bull': float('nan'), 'bear': float('nan')}"
@@ -2059,9 +2061,9 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "rsi_divergence":
                 alias = indicator.alias or indicator.id
-                period = max(int(indicator.params.get("period", 14)), 1)
-                lookback = max(int(indicator.params.get("lookback_bars", 20)), 4)
-                pivot_span = max(int(indicator.params.get("pivot_span", 3)), 1)
+                period = max(int(indicator.params['period']), 1)
+                lookback = max(int(indicator.params['lookback_bars']), 4)
+                pivot_span = max(int(indicator.params['pivot_span']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'bull': float('nan'), 'bear': float('nan')}"
@@ -2074,10 +2076,10 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "stochastic_divergence":
                 alias = indicator.alias or indicator.id
-                k_period = max(int(indicator.params.get("k_period", 14)), 1)
-                d_period = max(int(indicator.params.get("d_period", 3)), 1)
-                lookback = max(int(indicator.params.get("lookback_bars", 20)), 4)
-                pivot_span = max(int(indicator.params.get("pivot_span", 3)), 1)
+                k_period = max(int(indicator.params['k_period']), 1)
+                d_period = max(int(indicator.params['d_period']), 1)
+                lookback = max(int(indicator.params['lookback_bars']), 4)
+                pivot_span = max(int(indicator.params['pivot_span']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'bull': float('nan'), 'bear': float('nan')}"
@@ -2092,9 +2094,9 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "atr_trailing_stop":
                 alias = indicator.alias or indicator.id
-                atr_period = max(int(indicator.params.get("atr_period", 14)), 1)
-                lookback = max(int(indicator.params.get("lookback_bars", 20)), 1)
-                offset = max(int(indicator.params.get("offset_bars", 1)), 1)
+                atr_period = max(int(indicator.params['atr_period']), 1)
+                lookback = max(int(indicator.params['lookback_bars']), 1)
+                offset = max(int(indicator.params['offset_bars']), 1)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__atr'] = self.ATR(symbol, {atr_period})")
                 lines.append(f"            self.indicators[symbol]['{alias}__highs'] = []")
@@ -2130,13 +2132,13 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "supercycle_regime":
                 alias = indicator.alias or indicator.id
-                trend_period = max(int(indicator.params.get("trend_period", 20)), 1)
-                rsi_period = max(int(indicator.params.get("rsi_period", 14)), 1)
-                regime_lookback = max(int(indicator.params.get("regime_lookback", 10)), 1)
-                atr_period = max(int(indicator.params.get("atr_period", 14)), 1)
-                atr_long_period = max(int(indicator.params.get("atr_long_period", 28)), atr_period + 1)
-                volume_period = max(int(indicator.params.get("volume_period", 5)), 1)
-                slope_lookback = max(int(indicator.params.get("slope_lookback", 3)), 1)
+                trend_period = max(int(indicator.params['trend_period']), 1)
+                rsi_period = max(int(indicator.params['rsi_period']), 1)
+                regime_lookback = max(int(indicator.params['regime_lookback']), 1)
+                atr_period = max(int(indicator.params['atr_period']), 1)
+                atr_long_period = max(int(indicator.params['atr_long_period']), atr_period + 1)
+                volume_period = max(int(indicator.params['volume_period']), 1)
+                slope_lookback = max(int(indicator.params['slope_lookback']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'active': float('nan'), 'score': float('nan')}"
@@ -2159,8 +2161,8 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "higher_tf_ema":
                 alias = indicator.alias or indicator.id
-                group_bars = max(int(indicator.params.get("group_bars", 5)), 1)
-                period = max(int(indicator.params.get("period", 20)), 1)
+                group_bars = max(int(indicator.params['group_bars']), 1)
+                period = max(int(indicator.params['period']), 1)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__session'] = None")
                 lines.append(f"            self.indicators[symbol]['{alias}__count'] = 0")
@@ -2170,9 +2172,9 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "higher_tf_rsi_regime":
                 alias = indicator.alias or indicator.id
-                group_bars = max(int(indicator.params.get("group_bars", 5)), 1)
-                period = max(int(indicator.params.get("period", 14)), 1)
-                lookback = max(int(indicator.params.get("lookback_bars", 10)), 1)
+                group_bars = max(int(indicator.params['group_bars']), 1)
+                period = max(int(indicator.params['period']), 1)
+                lookback = max(int(indicator.params['lookback_bars']), 1)
                 lines.append(
                     f"            self.indicators[symbol]['{alias}'] = "
                     "{'bull': float('nan'), 'bear': float('nan')}"
@@ -2186,7 +2188,7 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "beta":
                 alias = indicator.alias or indicator.id
-                period = max(int(indicator.params.get("period", 252)), 2)
+                period = max(int(indicator.params['period']), 2)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__previous_pair'] = None")
                 lines.append(f"            self.indicators[symbol]['{alias}__returns'] = deque(maxlen={period})")
@@ -2197,7 +2199,7 @@ class Algorithm(QCAlgorithm):
 
             if indicator.id == "alpha":
                 alias = indicator.alias or indicator.id
-                period = max(int(indicator.params.get("period", 252)), 2)
+                period = max(int(indicator.params['period']), 2)
                 lines.append(f"            self.indicators[symbol]['{alias}'] = float('nan')")
                 lines.append(f"            self.indicators[symbol]['{alias}__previous_pair'] = None")
                 lines.append(f"            self.indicators[symbol]['{alias}__returns'] = deque(maxlen={period})")
@@ -2333,7 +2335,7 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = count + 1 if price {op} prev_price else 0")
             elif ind.id == "consecutive":
                 lines.append(f"            # consecutive 카운터 업데이트")
-                direction = ind.params.get("direction", "up")
+                direction = ind.params['direction']
                 if direction == "up":
                     lines.append(f"            if price > prev_price:")
                     lines.append(f"                self.indicators[symbol]['{alias}'] += 1")
@@ -2351,7 +2353,7 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"            self.indicators[symbol]['{alias}'] = (price / {alias}_sma_val * 100) if {alias}_sma_val > 0 else 100")
 
             elif ind.id == "volatility_ind":
-                period = ind.params.get("period", 10)
+                period = ind.params['period']
                 lines.append(f"            # volatility_ind 변동성 계산")
                 lines.append(f"            if prev_price > 0:")
                 lines.append(f"                daily_ret = (price - prev_price) / prev_price")
@@ -2371,7 +2373,7 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"            self.indicators[symbol]['{alias}'] = ((price - prev_price) / prev_price * 100) if prev_price > 0 else 0")
 
             elif ind.id == "volume_sma":
-                period = ind.params.get("period", 20)
+                period = ind.params['period']
                 lines.append(f"            # volume_sma 최근 거래량 평균 계산")
                 lines.append(f"            volumes_buf = self.indicators[symbol]['{alias}__volumes']")
                 lines.append(f"            volumes_buf.append(float(bar.Volume))")
@@ -2382,8 +2384,8 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "volume_ratio":
-                period = ind.params.get("period", 5)
-                offset = max(ind.params.get("offset_bars", 1), 1)
+                period = ind.params['period']
+                offset = max(ind.params['offset_bars'], 1)
                 window = period + offset
                 lines.append(f"            # volume_ratio 기준 봉 거래량 / 직전 평균 거래량 계산")
                 lines.append(f"            volumes_buf = self.indicators[symbol]['{alias}__volumes']")
@@ -2399,8 +2401,8 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "volume_spike":
-                period = max(int(ind.params.get("period", 5)), 1)
-                threshold_ratio = float(ind.params.get("threshold_ratio", 2.0))
+                period = max(int(ind.params['period']), 1)
+                threshold_ratio = float(ind.params['threshold_ratio'])
                 lines.append(f"            # volume_spike 현재 봉 거래량이 직전 평균 거래량 대비 임계 배수를 넘는지 계산")
                 lines.append(f"            volumes_buf = self.indicators[symbol]['{alias}__volumes']")
                 lines.append(f"            volumes_buf.append(float(bar.Volume))")
@@ -2415,7 +2417,7 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "ema_distance_pct":
-                period = max(int(ind.params.get("period", 20)), 1)
+                period = max(int(ind.params['period']), 1)
                 lines.append(f"            # ema_distance_pct 현재 종가가 기준 EMA에서 몇 % 위/아래에 있는지 계산")
                 lines.append(f"            prices_buf = self.indicators[symbol]['{alias}__prices']")
                 lines.append(f"            prices_buf.append(price)")
@@ -2430,9 +2432,9 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "range_compression":
-                window_bars = max(int(ind.params.get("window_bars", 4)), 1)
-                baseline_window_bars = max(int(ind.params.get("baseline_window_bars", 12)), 1)
-                offset = max(int(ind.params.get("offset_bars", 1)), 1)
+                window_bars = max(int(ind.params['window_bars']), 1)
+                baseline_window_bars = max(int(ind.params['baseline_window_bars']), 1)
+                offset = max(int(ind.params['offset_bars']), 1)
                 history = window_bars + baseline_window_bars + offset
                 lines.append(f"            # range_compression 최근 짧은 박스 폭이 직전 더 긴 박스 폭 대비 얼마나 줄었는지 계산")
                 lines.append(f"            highs_buf = self.indicators[symbol]['{alias}__highs']")
@@ -2457,8 +2459,8 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "lower_high_count":
-                lookback_bars = max(int(ind.params.get("lookback_bars", 5)), 2)
-                offset = max(int(ind.params.get("offset_bars", 1)), 1)
+                lookback_bars = max(int(ind.params['lookback_bars']), 2)
+                offset = max(int(ind.params['offset_bars']), 1)
                 history = lookback_bars + offset
                 lines.append(f"            # lower_high_count 최근 N봉에서 고점이 낮아진 횟수를 계산")
                 lines.append(f"            highs_buf = self.indicators[symbol]['{alias}__highs']")
@@ -2475,8 +2477,8 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "higher_low_count":
-                lookback_bars = max(int(ind.params.get("lookback_bars", 5)), 2)
-                offset = max(int(ind.params.get("offset_bars", 1)), 1)
+                lookback_bars = max(int(ind.params['lookback_bars']), 2)
+                offset = max(int(ind.params['offset_bars']), 1)
                 history = lookback_bars + offset
                 lines.append(f"            # higher_low_count 최근 N봉에서 저점이 높아진 횟수를 계산")
                 lines.append(f"            lows_buf = self.indicators[symbol]['{alias}__lows']")
@@ -2493,7 +2495,7 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "opening_range":
-                opening_bars = max(int(ind.params.get("opening_bars", 1)), 1)
+                opening_bars = max(int(ind.params['opening_bars']), 1)
                 lines.append(f"            # opening_range 세션 첫 N개 봉 기준 범위 계산")
                 lines.append(f"            session_key = bar.Time.strftime('%Y-%m-%d')")
                 lines.append(f"            if self.indicators[symbol]['{alias}__session'] != session_key:")
@@ -2559,9 +2561,9 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"            }}")
 
             elif ind.id == "rsi_regime":
-                lookback = max(int(ind.params.get("lookback_bars", 10)), 1)
-                bull_floor = float(ind.params.get("bull_floor", 40.0))
-                bear_ceiling = float(ind.params.get("bear_ceiling", 60.0))
+                lookback = max(int(ind.params['lookback_bars']), 1)
+                bull_floor = float(ind.params['bull_floor'])
+                bear_ceiling = float(ind.params['bear_ceiling'])
                 lines.append(f"            # rsi_regime 최근 RSI 구간의 bull/bear regime 계산")
                 lines.append(f"            rsi_indicator = self.indicators[symbol]['{alias}__rsi']")
                 lines.append(f"            rsi_buf = self.indicators[symbol]['{alias}__rsi_values']")
@@ -2582,8 +2584,8 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "macd_divergence":
-                lookback = max(int(ind.params.get("lookback_bars", 20)), 4)
-                pivot_span = max(int(ind.params.get("pivot_span", 3)), 1)
+                lookback = max(int(ind.params['lookback_bars']), 4)
+                pivot_span = max(int(ind.params['pivot_span']), 1)
                 window = lookback + pivot_span * 2 + 4
                 lines.append(f"            # macd_divergence 최근 price pivot과 MACD divergence 계산")
                 lines.append(f"            macd_indicator = self.indicators[symbol]['{alias}__macd_indicator']")
@@ -2627,8 +2629,8 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "rsi_divergence":
-                lookback = max(int(ind.params.get("lookback_bars", 20)), 4)
-                pivot_span = max(int(ind.params.get("pivot_span", 3)), 1)
+                lookback = max(int(ind.params['lookback_bars']), 4)
+                pivot_span = max(int(ind.params['pivot_span']), 1)
                 window = lookback + pivot_span * 2 + 4
                 lines.append(f"            # rsi_divergence 최근 price pivot과 RSI divergence 계산")
                 lines.append(f"            rsi_indicator = self.indicators[symbol]['{alias}__rsi_indicator']")
@@ -2672,10 +2674,10 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "stochastic_divergence":
-                k_period = max(int(ind.params.get("k_period", 14)), 1)
-                d_period = max(int(ind.params.get("d_period", 3)), 1)
-                lookback = max(int(ind.params.get("lookback_bars", 20)), 4)
-                pivot_span = max(int(ind.params.get("pivot_span", 3)), 1)
+                k_period = max(int(ind.params['k_period']), 1)
+                d_period = max(int(ind.params['d_period']), 1)
+                lookback = max(int(ind.params['lookback_bars']), 4)
+                pivot_span = max(int(ind.params['pivot_span']), 1)
                 window = max(lookback + pivot_span * 2 + 4, k_period + d_period + pivot_span * 2 + 4)
                 lines.append(f"            # stochastic_divergence 최근 price pivot과 Stochastic %D divergence 계산")
                 lines.append(f"            highs_buf = self.indicators[symbol]['{alias}__highs']")
@@ -2737,9 +2739,9 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "atr_trailing_stop":
-                lookback = max(int(ind.params.get("lookback_bars", 20)), 1)
-                offset = max(int(ind.params.get("offset_bars", 1)), 1)
-                multiplier = float(ind.params.get("multiplier", 2.5))
+                lookback = max(int(ind.params['lookback_bars']), 1)
+                offset = max(int(ind.params['offset_bars']), 1)
+                multiplier = float(ind.params['multiplier'])
                 window = lookback + offset
                 lines.append(f"            # atr_trailing_stop 최근 고점과 ATR 배수를 이용한 trailing level 계산")
                 lines.append(f"            atr_indicator = self.indicators[symbol]['{alias}__atr']")
@@ -2795,13 +2797,13 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "supercycle_regime":
-                slope_lookback = max(int(ind.params.get("slope_lookback", 3)), 1)
-                regime_lookback = max(int(ind.params.get("regime_lookback", 10)), 1)
-                bull_floor = float(ind.params.get("bull_floor", 40.0))
-                min_atr_ratio = float(ind.params.get("min_atr_ratio", 1.05))
-                min_volume_ratio = float(ind.params.get("min_volume_ratio", 1.2))
-                min_score = float(ind.params.get("min_score", 3.0))
-                volume_period = max(int(ind.params.get("volume_period", 5)), 1)
+                slope_lookback = max(int(ind.params['slope_lookback']), 1)
+                regime_lookback = max(int(ind.params['regime_lookback']), 1)
+                bull_floor = float(ind.params['bull_floor'])
+                min_atr_ratio = float(ind.params['min_atr_ratio'])
+                min_volume_ratio = float(ind.params['min_volume_ratio'])
+                min_score = float(ind.params['min_score'])
+                volume_period = max(int(ind.params['volume_period']), 1)
                 lines.append(f"            # supercycle_regime 강추세 점수 계산")
                 lines.append(f"            trend_indicator = self.indicators[symbol]['{alias}__ema']")
                 lines.append(f"            rsi_indicator = self.indicators[symbol]['{alias}__rsi']")
@@ -2842,7 +2844,7 @@ class Algorithm(QCAlgorithm):
                 )
 
             elif ind.id == "higher_tf_ema":
-                group_bars = max(int(ind.params.get("group_bars", 5)), 1)
+                group_bars = max(int(ind.params['group_bars']), 1)
                 lines.append(f"            # higher_tf_ema 상위 봉 종가 기준 EMA 계산")
                 lines.append(f"            session_key = bar.EndTime.date()")
                 lines.append(f"            if self.indicators[symbol]['{alias}__session'] != session_key:")
@@ -2856,10 +2858,10 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}__count'] = 0")
 
             elif ind.id == "higher_tf_rsi_regime":
-                group_bars = max(int(ind.params.get("group_bars", 5)), 1)
-                lookback = max(int(ind.params.get("lookback_bars", 10)), 1)
-                bull_floor = float(ind.params.get("bull_floor", 40.0))
-                bear_ceiling = float(ind.params.get("bear_ceiling", 60.0))
+                group_bars = max(int(ind.params['group_bars']), 1)
+                lookback = max(int(ind.params['lookback_bars']), 1)
+                bull_floor = float(ind.params['bull_floor'])
+                bear_ceiling = float(ind.params['bear_ceiling'])
                 lines.append(f"            # higher_tf_rsi_regime 상위 봉 RSI bull/bear regime 계산")
                 lines.append(f"            session_key = bar.EndTime.date()")
                 lines.append(f"            if self.indicators[symbol]['{alias}__session'] != session_key:")
@@ -2891,8 +2893,8 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"            self.indicators[symbol]['{alias}'] = {alias}_roc_val * 100")
 
             elif ind.id == "highest_high":
-                lookback = ind.params.get("lookback_bars", 20)
-                offset = max(ind.params.get("offset_bars", 1), 1)
+                lookback = ind.params['lookback_bars']
+                offset = max(ind.params['offset_bars'], 1)
                 window = lookback + offset
                 lines.append(f"            # highest_high 최근 완료 봉 최고가 계산")
                 lines.append(f"            highs_buf = self.indicators[symbol]['{alias}__highs']")
@@ -2905,8 +2907,8 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "lowest_low":
-                lookback = ind.params.get("lookback_bars", 20)
-                offset = max(ind.params.get("offset_bars", 1), 1)
+                lookback = ind.params['lookback_bars']
+                offset = max(ind.params['offset_bars'], 1)
                 window = lookback + offset
                 lines.append(f"            # lowest_low 최근 완료 봉 최저가 계산")
                 lines.append(f"            lows_buf = self.indicators[symbol]['{alias}__lows']")
@@ -2919,9 +2921,9 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "high_pullback_level":
-                lookback = ind.params.get("lookback_bars", 20)
-                offset = max(ind.params.get("offset_bars", 1), 1)
-                pullback_pct = ind.params.get("pullback_pct", 10.0)
+                lookback = ind.params['lookback_bars']
+                offset = max(ind.params['offset_bars'], 1)
+                pullback_pct = ind.params['pullback_pct']
                 window = lookback + offset
                 lines.append(f"            # high_pullback_level 최근 최고가 하락 트리거 계산")
                 lines.append(f"            highs_buf = self.indicators[symbol]['{alias}__highs']")
@@ -2935,9 +2937,9 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "low_rebound_level":
-                lookback = ind.params.get("lookback_bars", 20)
-                offset = max(ind.params.get("offset_bars", 1), 1)
-                rebound_pct = ind.params.get("rebound_pct", 10.0)
+                lookback = ind.params['lookback_bars']
+                offset = max(ind.params['offset_bars'], 1)
+                rebound_pct = ind.params['rebound_pct']
                 window = lookback + offset
                 lines.append(f"            # low_rebound_level 최근 최저가 상승 트리거 계산")
                 lines.append(f"            lows_buf = self.indicators[symbol]['{alias}__lows']")
@@ -2951,13 +2953,13 @@ class Algorithm(QCAlgorithm):
                 lines.append(f"                self.indicators[symbol]['{alias}'] = float('nan')")
 
             elif ind.id == "recent_extrema_band":
-                lookback = ind.params.get("lookback_bars", 20)
-                offset = max(ind.params.get("offset_bars", 1), 1)
-                anchor_side = ind.params.get("anchor_side", "high")
-                anchor_percent = float(ind.params.get("anchor_percent", 10.0))
-                other_side_mode = ind.params.get("other_side_mode", "ratio")
-                other_side_percent = float(ind.params.get("other_side_percent", 5.0))
-                other_side_ratio = float(ind.params.get("other_side_ratio", 0.5))
+                lookback = ind.params['lookback_bars']
+                offset = max(ind.params['offset_bars'], 1)
+                anchor_side = ind.params['anchor_side']
+                anchor_percent = float(ind.params['anchor_percent'])
+                other_side_mode = ind.params['other_side_mode']
+                other_side_percent = float(ind.params['other_side_percent'])
+                other_side_ratio = float(ind.params['other_side_ratio'])
                 derived_other_pct = anchor_percent * other_side_ratio if other_side_mode == "ratio" else other_side_percent
                 high_trigger_pct = anchor_percent if anchor_side == "high" else derived_other_pct
                 low_trigger_pct = anchor_percent if anchor_side == "low" else derived_other_pct

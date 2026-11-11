@@ -469,6 +469,166 @@ class IndicatorValidator:
     }
     
     @classmethod
+    def resolve_params(cls, indicator_id: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Reuse existing custom-generator defaults verified against Rust.
+
+        General templates and differing defaults still require explicit values.
+        """
+        if indicator_id == 'beta':
+            return {**params,
+                    'period': params.get('period', 252),
+                    }
+        if indicator_id == 'alpha':
+            return {**params,
+                    'period': params.get('period', 252),
+                    }
+        if indicator_id == 'highest_high':
+            return {**params,
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'offset_bars': params.get('offset_bars', 1),
+                    }
+        if indicator_id == 'volume_sma':
+            return {**params,
+                    'period': params.get('period', 20),
+                    }
+        if indicator_id == 'volume_ratio':
+            return {**params,
+                    'period': params.get('period', 5),
+                    'offset_bars': params.get('offset_bars', 1),
+                    }
+        if indicator_id == 'volume_spike':
+            return {**params,
+                    'period': params.get('period', 5),
+                    'threshold_ratio': params.get('threshold_ratio', 2.0),
+                    }
+        if indicator_id == 'ema_distance_pct':
+            return {**params,
+                    'period': params.get('period', 20),
+                    }
+        if indicator_id == 'range_compression':
+            return {**params,
+                    'window_bars': params.get('window_bars', 4),
+                    'baseline_window_bars': params.get('baseline_window_bars', 12),
+                    'offset_bars': params.get('offset_bars', 1),
+                    }
+        if indicator_id == 'lower_high_count':
+            return {**params,
+                    'lookback_bars': params.get('lookback_bars', 5),
+                    'offset_bars': params.get('offset_bars', 1),
+                    }
+        if indicator_id == 'higher_low_count':
+            return {**params,
+                    'lookback_bars': params.get('lookback_bars', 5),
+                    'offset_bars': params.get('offset_bars', 1),
+                    }
+        if indicator_id == 'opening_range':
+            return {**params,
+                    'opening_bars': params.get('opening_bars', 1),
+                    }
+        if indicator_id == 'rsi_regime':
+            return {**params,
+                    'period': params.get('period', 14),
+                    'lookback_bars': params.get('lookback_bars', 10),
+                    'bull_floor': params.get('bull_floor', 40.0),
+                    'bear_ceiling': params.get('bear_ceiling', 60.0),
+                    }
+        if indicator_id == 'macd_divergence':
+            return {**params,
+                    'fast': params.get('fast', 12),
+                    'slow': params.get('slow', 26),
+                    'signal': params.get('signal', 9),
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'pivot_span': params.get('pivot_span', 3),
+                    }
+        if indicator_id == 'rsi_divergence':
+            return {**params,
+                    'period': params.get('period', 14),
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'pivot_span': params.get('pivot_span', 3),
+                    }
+        if indicator_id == 'stochastic_divergence':
+            return {**params,
+                    'k_period': params.get('k_period', 14),
+                    'd_period': params.get('d_period', 3),
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'pivot_span': params.get('pivot_span', 3),
+                    }
+        if indicator_id == 'atr_trailing_stop':
+            return {**params,
+                    'atr_period': params.get('atr_period', 14),
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'offset_bars': params.get('offset_bars', 1),
+                    'multiplier': params.get('multiplier', 2.5),
+                    }
+        if indicator_id == 'supercycle_regime':
+            return {**params,
+                    'trend_period': params.get('trend_period', 20),
+                    'rsi_period': params.get('rsi_period', 14),
+                    'regime_lookback': params.get('regime_lookback', 10),
+                    'atr_period': params.get('atr_period', 14),
+                    'atr_long_period': params.get('atr_long_period', 28),
+                    'volume_period': params.get('volume_period', 5),
+                    'slope_lookback': params.get('slope_lookback', 3),
+                    'bull_floor': params.get('bull_floor', 40.0),
+                    'min_atr_ratio': params.get('min_atr_ratio', 1.05),
+                    'min_volume_ratio': params.get('min_volume_ratio', 1.2),
+                    'min_score': params.get('min_score', 3.0),
+                    }
+        if indicator_id == 'higher_tf_ema':
+            return {**params,
+                    'group_bars': params.get('group_bars', 5),
+                    'period': params.get('period', 20),
+                    }
+        if indicator_id == 'higher_tf_rsi_regime':
+            return {**params,
+                    'group_bars': params.get('group_bars', 5),
+                    'period': params.get('period', 14),
+                    'lookback_bars': params.get('lookback_bars', 10),
+                    'bull_floor': params.get('bull_floor', 40.0),
+                    'bear_ceiling': params.get('bear_ceiling', 60.0),
+                    }
+        if indicator_id == 'lowest_low':
+            return {**params,
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'offset_bars': params.get('offset_bars', 1),
+                    }
+        if indicator_id == 'high_pullback_level':
+            return {**params,
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'offset_bars': params.get('offset_bars', 1),
+                    'pullback_pct': params.get('pullback_pct', 10.0),
+                    }
+        if indicator_id == 'low_rebound_level':
+            return {**params,
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'offset_bars': params.get('offset_bars', 1),
+                    'rebound_pct': params.get('rebound_pct', 10.0),
+                    }
+        if indicator_id == 'recent_extrema_band':
+            return {**params,
+                    'lookback_bars': params.get('lookback_bars', 20),
+                    'offset_bars': params.get('offset_bars', 1),
+                    'anchor_side': params.get('anchor_side', 'high'),
+                    'anchor_percent': params.get('anchor_percent', 10.0),
+                    'other_side_mode': params.get('other_side_mode', 'ratio'),
+                    'other_side_percent': params.get('other_side_percent', 5.0),
+                    'other_side_ratio': params.get('other_side_ratio', 0.5),
+                    }
+        if indicator_id == 'consecutive':
+            return {**params,
+                    'direction': params.get('direction', 'up'),
+                    }
+        if indicator_id == 'disparity':
+            return {**params,
+                    'period': params.get('period', 20),
+                    }
+        if indicator_id == 'volatility_ind':
+            return {**params,
+                    'period': params.get('period', 10),
+                    }
+        return dict(params)
+
+    @classmethod
     def validate(
         cls,
         indicator_id: str,
@@ -503,7 +663,9 @@ class IndicatorValidator:
         if is_candlestick:
             return ValidationResult(is_valid=True, errors=[], warnings=[])
         
-        # 2. 필수 파라미터 확인
+        params = cls.resolve_params(indicator_id, params)
+
+        # 2. Defaults absent from the verified generator still require a value.
         required_params = indicator_info.params
         for param_name in required_params:
             if param_name not in params:
@@ -602,6 +764,7 @@ class IndicatorValidator:
         Returns:
             (초기화 코드, warmup 기간)
         """
+        params = cls.resolve_params(indicator_id, params)
         # 검증
         result = cls.validate(indicator_id, params)
         result.raise_if_invalid()
@@ -624,6 +787,7 @@ class IndicatorValidator:
     @classmethod
     def _calculate_warmup(cls, indicator_id: str, params: Dict[str, Any]) -> int:
         """Warmup 기간 계산"""
+        params = cls.resolve_params(indicator_id, params)
         if indicator_id in ["sma", "ema", "rsi", "atr", "cci", "momentum", "roc", "williams_r", "maximum", "minimum", "donchian"]:
             return params.get("period", 14) + 1
         elif indicator_id == "macd":
@@ -633,13 +797,13 @@ class IndicatorValidator:
         elif indicator_id == "stochastic":
             return params.get("k_period", 14) + params.get("d_period", 3)
         elif indicator_id == "volume_sma":
-            return params.get("period", 20) + 2
+            return params['period'] + 2
         elif indicator_id == "volume_ratio":
-            return params.get("period", 5) + params.get("offset_bars", 1) + 2
+            return params['period'] + params['offset_bars'] + 2
         elif indicator_id == "volume_spike":
-            return params.get("period", 5) + 2
+            return params['period'] + 2
         elif indicator_id == "ema_distance_pct":
-            return params.get("period", 20) + 2
+            return params['period'] + 2
         elif indicator_id == "adx":
             return params.get("period", 14) * 2
         elif indicator_id == "supertrend":
@@ -653,32 +817,32 @@ class IndicatorValidator:
         elif indicator_id == "consecutive":
             return 2  # 연속 카운터는 최소 2일 필요
         elif indicator_id == "opening_range":
-            return params.get("opening_bars", 1) + 2
+            return params['opening_bars'] + 2
         elif indicator_id == "time_window_guard":
             return 2
         elif indicator_id == "rsi_regime":
-            return params.get("period", 14) + params.get("lookback_bars", 10) + 2
+            return params['period'] + params['lookback_bars'] + 2
         elif indicator_id == "macd_divergence":
             return (
-                params.get("slow", 26)
-                + params.get("signal", 9)
-                + params.get("lookback_bars", 20)
-                + params.get("pivot_span", 3) * 2
+                params['slow']
+                + params['signal']
+                + params['lookback_bars']
+                + params['pivot_span'] * 2
                 + 2
             )
         elif indicator_id == "rsi_divergence":
             return (
-                params.get("period", 14)
-                + params.get("lookback_bars", 20)
-                + params.get("pivot_span", 3) * 2
+                params['period']
+                + params['lookback_bars']
+                + params['pivot_span'] * 2
                 + 2
             )
         elif indicator_id == "stochastic_divergence":
             return (
-                params.get("k_period", 14)
-                + params.get("d_period", 3)
-                + params.get("lookback_bars", 20)
-                + params.get("pivot_span", 3) * 2
+                params['k_period']
+                + params['d_period']
+                + params['lookback_bars']
+                + params['pivot_span'] * 2
                 + 2
             )
         elif indicator_id == "adaptive_exit":
@@ -689,29 +853,29 @@ class IndicatorValidator:
             )
         elif indicator_id == "atr_trailing_stop":
             return max(
-                params.get("atr_period", 14) + 2,
-                params.get("lookback_bars", 20) + params.get("offset_bars", 1) + 2,
+                params['atr_period'] + 2,
+                params['lookback_bars'] + params['offset_bars'] + 2,
             )
         elif indicator_id == "supercycle_regime":
             return max(
-                params.get("trend_period", 20) + params.get("slope_lookback", 3) + 2,
-                params.get("rsi_period", 14) + params.get("regime_lookback", 10) + 2,
-                params.get("atr_long_period", 28) + 2,
-                params.get("volume_period", 5) + 3,
+                params['trend_period'] + params['slope_lookback'] + 2,
+                params['rsi_period'] + params['regime_lookback'] + 2,
+                params['atr_long_period'] + 2,
+                params['volume_period'] + 3,
             )
         elif indicator_id == "higher_tf_ema":
-            return params.get("group_bars", 5) * params.get("period", 20) + 2
+            return params['group_bars'] * params['period'] + 2
         elif indicator_id == "higher_tf_rsi_regime":
             return (
-                params.get("group_bars", 5)
-                * (params.get("period", 14) + params.get("lookback_bars", 10))
+                params['group_bars']
+                * (params['period'] + params['lookback_bars'])
                 + 2
             )
         elif indicator_id == "range_compression":
             return (
-                params.get("window_bars", 4)
-                + params.get("baseline_window_bars", 12)
-                + params.get("offset_bars", 1)
+                params['window_bars']
+                + params['baseline_window_bars']
+                + params['offset_bars']
                 + 2
             )
         elif indicator_id in {"lower_high_count", "higher_low_count"}:
