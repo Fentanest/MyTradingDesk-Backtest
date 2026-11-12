@@ -2,7 +2,20 @@
 from datetime import UTC, datetime, time
 from zoneinfo import ZoneInfo
 
-from .historical_store import label_in_requested_window, period_label_bounds
+from .historical_store import CandleStoreRangeError, label_in_requested_window, period_label_bounds
+
+
+class SeriesInputUnavailable(ValueError):
+    """No rows for a requested series; never represents a read/parse error."""
+
+
+def missing_series_input(error):
+    # Service adapters preserve the typed cause when adding user guidance.
+    while error is not None:
+        if isinstance(error, (CandleStoreRangeError, SeriesInputUnavailable)):
+            return True
+        error = error.__cause__
+    return False
 
 
 INDEX_MARKETS = dict.fromkeys(('kospi', 'kosdaq', 'kospi200'), 'krx') | dict.fromkeys(('spx', 'comp', 'dji'), 'us')
@@ -58,11 +71,11 @@ async def prepare(store, workspace, symbols, refs, base_timeframe, start, end, *
                 rows = await reader(market=source_market, symbol=source, timeframe=timeframe,
                                     start_date=start, end_date=end, **kwargs)
             if not rows:
-                raise ValueError(f'SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}')
+                raise SeriesInputUnavailable(f'SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}')
             lines = []
             projected = await visible_rows(store, rows, target, timeframe, base_timeframe, start, end, equity_market)
             if not projected:
-                raise ValueError(f'SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: no closed bars')
+                raise SeriesInputUnavailable(f'SERIES_INPUT_UNAVAILABLE: {target}@{timeframe}: no closed bars')
             for bar, stamp in projected:
                 # The existing primary CSV clock is market-local for minutes,
                 # and UTC date notation for daily frames.

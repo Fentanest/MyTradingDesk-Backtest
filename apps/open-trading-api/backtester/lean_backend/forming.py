@@ -5,8 +5,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from .auxiliary import INDEX_MARKETS, availability, prepare
-from .historical_store import CandleStoreError
+from .auxiliary import INDEX_MARKETS, availability, prepare, missing_series_input
 
 PERIOD_SECONDS = {'1d': 86400, '1w': 604800, '1mo': 2592000, '1y': 31536000}
 
@@ -73,7 +72,9 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                 try:
                     await prepare(store, workspace, [symbol], [(target, timeframe)], base_timeframe,
                                   start, end, equity_market=market, equity_reader=equity_reader)
-                except (CandleStoreError, ValueError):
+                except (RuntimeError, ValueError) as error:
+                    if not missing_series_input(error):
+                        raise
                     path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.csv'
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text('')
@@ -101,7 +102,9 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                         rows = await store.fetch_equity(market=source_market, symbol=target, timeframe=base_timeframe, start_date=start, end_date=end, execution=True)
                     lower = [(availability(b, target, base_timeframe, '1m' if daily else base_timeframe, market),
                               tuple(getattr(b, f) for f in ('open', 'high', 'low', 'close', 'volume'))) for b in rows]
-                except (CandleStoreError, ValueError):
+                except (RuntimeError, ValueError) as error:
+                    if not missing_series_input(error):
+                        raise
                     lower = []
             native_labels = []
             source = symbol if target == 'self' else target
@@ -112,8 +115,10 @@ async def prepare_forming(store, workspace, symbols, references, base_timeframe,
                     window = minute_session_window(market)
                     if window:
                         native_labels = [at for at in native_labels if window['open_min'] <= datetime.fromtimestamp(at,clock).hour * 60 + datetime.fromtimestamp(at,clock).minute < window['close_min']]
-                except (CandleStoreError, ValueError):
-                    pass  # Upper data is optional for a forming-only reference.
+                except (RuntimeError, ValueError) as error:
+                    if not missing_series_input(error):
+                        raise
+                    pass  # Only an absent upper input is optional.
             projected = forming_rows(base, lower, timeframe, base_timeframe, market, native_labels)
             path = workspace.data_dir / 'auxiliary' / key / f'{symbol.lower()}.forming.csv'
             path.parent.mkdir(parents=True, exist_ok=True)
