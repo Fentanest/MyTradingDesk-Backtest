@@ -11,7 +11,7 @@ import (
 )
 
 func TestPerTRSpacingAndInteractivePriority(t *testing.T) {
-	c := NewCoordinator("", map[string]time.Duration{"t8451": 40 * time.Millisecond})
+	c := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"t8451": 40 * time.Millisecond})
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -112,7 +112,7 @@ func TestSustainedBackgroundYieldsToExecutionAndInteractiveThenResumes(t *testin
 }
 
 func TestUnknownTRAndLaneFailClosed(t *testing.T) {
-	c := NewCoordinator("", map[string]time.Duration{"t8451": time.Millisecond})
+	c := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"t8451": time.Millisecond})
 	defer c.Close()
 	if _, err := c.Acquire(context.Background(), AcquireRequest{Caller: "x", TR: "missing", Lane: "interactive"}); err == nil {
 		t.Fatal("unknown TR must fail closed")
@@ -164,7 +164,7 @@ func TestBackgroundAgingAndFailureCircuitAreBounded(t *testing.T) {
 		t.Fatalf("background did not age to the front: %v", got)
 	}
 
-	c := NewCoordinator("", map[string]time.Duration{"t8452": time.Millisecond})
+	c := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"t8452": time.Millisecond})
 	states := map[string]*trState{"t8452": {}}
 	for range 12 {
 		c.applyReport(states, Report{TR: "t8452", Sent: true, Result: "throttle"})
@@ -209,7 +209,7 @@ func TestOfficialRateTableKeepsTRContractsSeparate(t *testing.T) {
 }
 
 func TestRepeatedCursorUsesProgressAsRunawayCircuitNotQuota(t *testing.T) {
-	c := NewCoordinator("", map[string]time.Duration{"t8452": time.Millisecond})
+	c := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"t8452": time.Millisecond})
 	defer c.Close()
 	states := map[string]*trState{"t8452": {}}
 	for index := 0; index < runawayRepeatedCursor+1; index++ {
@@ -239,7 +239,7 @@ func TestRepeatedCursorUsesProgressAsRunawayCircuitNotQuota(t *testing.T) {
 }
 
 func TestExpectedDurationRebasesOnProgress(t *testing.T) {
-	c := NewCoordinator("", map[string]time.Duration{"t8452": time.Millisecond})
+	c := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"t8452": time.Millisecond})
 	defer c.Close()
 	states := map[string]*trState{"t8452": {}}
 	key := progressKey(Report{Caller: "repair-w2", TR: "t8452", WorkUnit: "005930:20260825"})
@@ -258,7 +258,7 @@ func TestExpectedDurationRebasesOnProgress(t *testing.T) {
 }
 
 func TestExpectedDurationStillOpensWithoutProgress(t *testing.T) {
-	c := NewCoordinator("", map[string]time.Duration{"t8452": time.Millisecond})
+	c := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"t8452": time.Millisecond})
 	defer c.Close()
 	states := map[string]*trState{"t8452": {}}
 	key := progressKey(Report{Caller: "repair-w2", TR: "t8452", WorkUnit: "005930:20260825"})
@@ -277,7 +277,7 @@ func TestExpectedDurationStillOpensWithoutProgress(t *testing.T) {
 }
 
 func TestCompletedWorkUnitRemovesProgressEntry(t *testing.T) {
-	c := NewCoordinator("", map[string]time.Duration{"t8452": time.Millisecond})
+	c := NewCoordinator(filepath.Join(t.TempDir(), "ledger.jsonl"), map[string]time.Duration{"t8452": time.Millisecond})
 	defer c.Close()
 	states := map[string]*trState{"t8452": {}}
 	report := Report{Caller: "repair-w2", TR: "t8452", WorkUnit: "005930:20260825"}

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -346,30 +345,16 @@ func TestMK1SlowTokenPreparationDoesNotBurst(t *testing.T) {
 			mockToken(w, r)
 			return
 		}
+		mu.Lock()
+		events = append(events, map[string]any{"kind": "broker_send", "timestamp": time.Now().UTC().Format(time.RFC3339Nano)})
+		mu.Unlock()
 		business.Add(1)
 		_, _ = w.Write([]byte(`{"rsp_cd":"00000"}`))
 	}, func(event map[string]any) error {
 		if event["tr"] == "t8451" {
-			if event["kind"] == "rate_state" {
-				// rate_state has no permit ID or cause. Observe only BeginSend's
-				// synchronous append, never an interleaved completion/Release.
-				var pcs [16]uintptr
-				frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
-				reservation := false
-				for {
-					frame, more := frames.Next()
-					if strings.HasSuffix(frame.Function, "(*Coordinator).BeginSend.func1") {
-						reservation = true
-						break
-					}
-					if !more {
-						break
-					}
-				}
-				if !reservation {
-					return nil
-				}
-			}
+			// The single writer owns this hook now. Observe durable-boundary
+			// data and actual mock sends, never another goroutine's call stack.
+
 			mu.Lock()
 			events = append(events, event)
 			mu.Unlock()
@@ -411,7 +396,7 @@ func TestMK1SlowTokenPreparationDoesNotBurst(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	var due, sendStarted time.Time
-	grants, reservations := 0, 0
+	grants, reservations, sends := 0, 0, 0
 	awaitingReservation := false
 	for _, event := range events {
 		at, err := time.Parse(time.RFC3339Nano, event["timestamp"].(string))
@@ -434,24 +419,33 @@ func TestMK1SlowTokenPreparationDoesNotBurst(t *testing.T) {
 			sendStarted = at
 			awaitingReservation = true
 		case "rate_state":
-			// Only BeginSend records reach here. Held ownership prevents another
-			// grant/send until this reservation has been persisted.
-			if !awaitingReservation {
-				t.Fatal("reservation without a pending send")
-			}
-			awaitingReservation = false
-			due, err = time.Parse(time.RFC3339Nano, event["next_allowed"].(string))
+			next, err := time.Parse(time.RFC3339Nano, event["next_allowed"].(string))
 			if err != nil {
 				t.Fatal(err)
 			}
+			if !awaitingReservation {
+				if next.Before(due) {
+					t.Fatal("completion weakened the durable reservation")
+				}
+				continue
+			}
+			// Interleaved completion/Release snapshots can carry an earlier
+			// reservation. A new send requires its own full interval first.
+			if next.Before(sendStarted.Add(interval)) {
+				continue
+			}
+			awaitingReservation = false
+			due = next
 			reservations++
-			if sendStarted.IsZero() || due.Before(sendStarted.Add(interval)) {
-				t.Fatalf("send did not reserve the full interval: send=%v due=%v", sendStarted, due)
+		case "broker_send":
+			sends++
+			if awaitingReservation || sendStarted.IsZero() {
+				t.Fatal("broker send before durable send reservation")
 			}
 		}
 	}
-	if grants != 3 || reservations != 3 || awaitingReservation {
-		t.Fatalf("grants=%d send reservations=%d", grants, reservations)
+	if grants != 3 || reservations != 3 || sends != 3 || awaitingReservation {
+		t.Fatalf("grants=%d send reservations=%d actual sends=%d", grants, reservations, sends)
 	}
 }
 func TestMK1DuplicateSlotsShareOAuthFlight(t *testing.T) {
