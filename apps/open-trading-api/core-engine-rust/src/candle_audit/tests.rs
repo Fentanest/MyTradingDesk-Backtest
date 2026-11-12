@@ -80,6 +80,14 @@ fn boot_audit_a1_content_and_normal_writer_fences() {
         serde_json::Error::io(std::io::Error::from_raw_os_error(libc::EIO)).into();
     assert!(io.downcast_ref::<std::io::Error>().is_none());
     assert_eq!(audit::test_classify(&io), Outcome::Unavailable);
+    for kind in [std::io::ErrorKind::Other, std::io::ErrorKind::WouldBlock,
+                 std::io::ErrorKind::Interrupted, std::io::ErrorKind::TimedOut] {
+        let error: anyhow::Error = std::io::Error::from(kind).into();
+        assert_eq!(audit::test_classify_scope(&error), Outcome::Unavailable);
+    }
+    let missing: anyhow::Error = std::io::Error::from(std::io::ErrorKind::NotFound).into();
+    assert_eq!(audit::test_classify_scope(&missing), Outcome::GlobalTrust);
+    assert_eq!(audit::test_classify(&missing), Outcome::Unavailable);
     let syntax: anyhow::Error = serde_json::from_slice::<Value>(br#"{"x": ]}"#)
         .unwrap_err()
         .into();
@@ -535,6 +543,7 @@ fn boot_audit_b1_sync_failure_global_hold_and_nonfindings() {
     );
     assert_eq!(recorded.counters.marker_write_ns, 0);
     assert_eq!(bound.recovery_status()["pending_count"], 1);
+    assert_eq!(bound.recovery_status()["pending_reasons"]["audit_scope_conflict"], 1);
     assert!(!candle_wal::readable(&mismatched.path().join(c)));
     assert_eq!(crate::candle_csv::read(&mismatched.path().join(other)).unwrap()[0].candle, rows(&mismatched, other, DAY)[0].candle);
     assert_eq!(tree_bytes(mismatched.path()), before);
