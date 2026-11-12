@@ -81,7 +81,7 @@ func main() {
 	go func() {
 		serverErrors <- server.ListenAndServe()
 	}()
-	watchdogErrors := startWatchdog(coordinator.stop, 2*time.Second, coordinator.Ready)
+	watchdogErrors := startWatchdog(coordinator.stop, 2*time.Second, coordinator.watchdogReady)
 	signalContext, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 	select {
@@ -95,7 +95,7 @@ func main() {
 	case <-signalContext.Done():
 		// Resolve queued permits first so active HTTP handlers can return a
 		// controlled error while Server.Shutdown drains them.
-		coordinator.Close()
+		coordinator.stopScheduling()
 		shutdownContext, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := server.Shutdown(shutdownContext); err != nil {
@@ -106,10 +106,10 @@ func main() {
 
 func (e *Egress) handleReadiness(w http.ResponseWriter, _ *http.Request) {
 	if err := e.Ready(); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready", "error": err.Error()})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ledger": e.coordinator.LedgerStatus(), "status": "not_ready", "error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "rate_table": len(e.coordinator.rates), "transport_contracts": len(e.contracts)})
+	writeJSON(w, http.StatusOK, map[string]any{"ledger": e.coordinator.LedgerStatus(), "status": "ready", "rate_table": len(e.coordinator.rates), "transport_contracts": len(e.contracts)})
 }
 
 func startWatchdog(stop <-chan struct{}, interval time.Duration, ready func() error) <-chan error {
