@@ -180,3 +180,38 @@ def test_custom_observed_price_is_separate_from_first_ready_cross_history():
     assert trace('current') == ([[],[],[(False,2,None)]],[None,None,101.],[98.,99.,101.])
     assert trace('legacy_public') == ([[],[],[(True,2,99.)]],[98.,99.,101.],[98.,99.,101.])
     assert trace('strategy_history_input') == ([[],[],[(False,0,None)]],[None,None,101.],[None,None,None])
+
+
+@pytest.mark.parametrize('mutation', [None,'drop_pair','finite_count','nonfinite','unequal','empty','seen','exit','indicator'])
+def test_required_gate_checks_numeric_evidence_contents(tmp_path, mutation):
+    """Shape-only validator fixture; it is never real LEAN execution evidence."""
+    import copy
+    import subprocess
+    import sys
+    repo = Path(__file__).resolve().parents[4]
+    script = (repo/'scripts/verify-bt-uncover-final.sh').read_text()
+    checker = script.split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0]
+    multi = {
+        'opening_range': dict(high=1.,low=1.,mid=1.,range_pct=0.),
+        'rsi_regime': dict(bull=0.,bear=0.), 'macd_divergence': dict(bull=0.,bear=0.),
+        'rsi_divergence': dict(bull=0.,bear=0.), 'stochastic_divergence': dict(bull=0.,bear=0.),
+        'supercycle_regime': dict(active=0.,score=0.), 'higher_tf_rsi_regime': dict(bull=0.,bear=0.),
+        'recent_extrema_band': dict(high_ref=1.,low_ref=1.,high_trigger=1.,low_trigger=1.),
+    }
+    pairs = {key:[copy.deepcopy(multi.get(key,1.)),copy.deepcopy(multi.get(key,1.))] for key in DEFAULTS}
+    finite = {key:len(pair[0]) if isinstance(pair[0],dict) else 1 for key,pair in pairs.items()}
+    assert len(pairs)==26 and sum(finite.values())==38
+    evidence = dict(pairs=pairs,finite_fields=finite,seen=780,exit_code=0)
+    if mutation=='drop_pair': pairs.pop('beta')
+    elif mutation=='finite_count': finite['beta']+=1
+    elif mutation=='nonfinite': pairs['beta'][0]=float('nan')
+    elif mutation=='unequal': pairs['beta'][1]=2.
+    elif mutation=='empty': pairs['beta']=[{},{}];finite['beta']=0
+    elif mutation=='seen': evidence['seen']=0
+    elif mutation=='exit': evidence['exit_code']=1
+    elif mutation=='indicator': pairs['unknown']=pairs.pop('beta')
+    for stage in ('python','lean'):
+        (tmp_path/f'{stage}.xml').write_text('<testsuite tests="1"><testcase name="validator-shape-input"/></testsuite>')
+    (tmp_path/'lean-defaults.json').write_text(json.dumps(evidence))
+    result = subprocess.run([sys.executable,'-c',checker,str(tmp_path)],cwd=repo,capture_output=True,text=True)
+    assert result.returncode == (0 if mutation is None else 1), result.stdout+result.stderr
