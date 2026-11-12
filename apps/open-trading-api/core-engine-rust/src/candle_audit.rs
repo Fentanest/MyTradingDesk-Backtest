@@ -467,8 +467,13 @@ fn classify(error: &anyhow::Error, scope: bool) -> Outcome {
     {
         return Outcome::Unavailable;
     }
-    if error.downcast_ref::<io::Error>().is_some() && !scope {
-        return Outcome::Unavailable;
+    if let Some(e) = error.downcast_ref::<io::Error>() {
+        // Transient/local IO cannot revoke trust in every coordinate. Missing
+        // required scope evidence remains a trust failure; optional absence
+        // is classified outside scope.
+        if e.kind() != io::ErrorKind::NotFound || !scope {
+            return Outcome::Unavailable;
+        }
     }
     if scope {
         Outcome::GlobalTrust
@@ -1077,6 +1082,11 @@ pub(crate) fn inspect_test_clock(
 #[cfg(test)]
 pub(crate) fn test_classify(error: &anyhow::Error) -> Outcome {
     classify(error, false)
+}
+
+#[cfg(test)]
+pub(crate) fn test_classify_scope(error: &anyhow::Error) -> Outcome {
+    classify(error, true)
 }
 
 #[cfg(test)]
