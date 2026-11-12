@@ -207,7 +207,7 @@ async def test_lean_projection_keeps_exact_intersections_and_missing_values_loca
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("available_count", [None, 1])
+@pytest.mark.parametrize("available_count", [None, 0, 1])
 async def test_w3c_missing_or_short_benchmark_keeps_only_indicators_unready(tmp_path, available_count):
     from types import SimpleNamespace
     from lean_backend.historical_store import CandleStoreError
@@ -215,7 +215,7 @@ async def test_w3c_missing_or_short_benchmark_keeps_only_indicators_unready(tmp_
         async def fetch_index(self, **_):
             if available_count is None:
                 raise CandleStoreError("fixture benchmark absent")
-            return [SimpleNamespace(time=datetime(2026,1,1), open=100., high=101., low=99., close=100., volume=7.)]
+            return [SimpleNamespace(time=datetime(2026,1,1), open=100., high=101., low=99., close=100., volume=7.)][:available_count]
     service=build_test_service(tmp_path,gateway=object(),candle_store=Store())
     workspace=service._prepare_workspace("missing-benchmark")
     primary=workspace.data_dir/'equity/krx/daily/005930.csv'
@@ -232,3 +232,8 @@ async def test_w3c_missing_or_short_benchmark_keeps_only_indicators_unready(tmp_
     assert len(lines)==(available_count or 0)
     assert primary.read_text()==original
     assert warnings and all("값 없음으로 실행" in w for w in warnings)
+
+    if available_count == 0:
+        assert (workspace.data_dir/'index/krx/1d/kospi.csv').read_text() == "\n"
+        assert any("유효 캔들이 0/" in warning for warning in warnings)
+        assert any("같은 시각 유효 종가가 0/" in warning for warning in warnings)

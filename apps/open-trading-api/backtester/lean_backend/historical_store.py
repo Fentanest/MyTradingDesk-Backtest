@@ -46,7 +46,7 @@ class CandleStoreError(RuntimeError):
     """Base error for checked historical reads."""
 
 
-@dataclass(frozen=True)
+@dataclass
 class CandleStoreRangeError(CandleStoreError):
     asset: str
     market: str

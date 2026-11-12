@@ -124,6 +124,7 @@ def test_u9_f14_year_and_benchmark_generated_formula():
 
 
 def test_year_from_months_checks_only_calculation_meaning():
+    assert years_from_months([]) == []  # Actual absence; never invent an annual zero candle.
     rows = copy.deepcopy(F14['months'][:12])
     for case in F14['received_cases']:
         received = copy.deepcopy(F14['months'][:case['month_count']])
@@ -193,3 +194,34 @@ async def test_u9_canonical_year_reader_consumption_only(tmp_path):
         datetime.fromtimestamp(row['ts'], UTC).strftime('%Y') + '1231 00:00:00' for row in F14['expected']]
     assert path.read_bytes() == before
     assert not (tmp_path / 'candle-store/index/us/Y').exists()
+
+
+@pytest.mark.asyncio
+async def test_c_empty_monthly_year_is_absent_but_partial_year_retains_real_value(tmp_path):
+    from datetime import date
+    def reject(request):
+        raise AssertionError(f'unexpected transport: {request.url}')
+    path = tmp_path/'data/candle-store/index/us/M/SPI@SPX.csv'
+    path.parent.mkdir(parents=True)
+    path.write_text('')
+    store = HistoricalCandleStore(tmp_path/'data','http://unused',transport=httpx.MockTransport(reject))
+    kwargs = dict(market='us',symbol='spx',timeframe='1y',start_date=date(2025,1,1),end_date=date(2025,12,31))
+    assert await store.fetch_index(**kwargs) == []
+    workspace = SimpleNamespace(data_dir=tmp_path/'output')
+    with pytest.raises(ValueError,match='SERIES_INPUT_UNAVAILABLE: spx@1y') as failure:
+        await prepare(store,workspace,['AAPL'],[('spx','1y')],'1y',kwargs['start_date'],kwargs['end_date'],equity_market='us')
+    from lean_backend.http_errors import user_error
+    for error_path in ('preflight','job'):
+        code, message = user_error(str(failure.value), error_path)
+        assert code == 'SERIES_INPUT_UNAVAILABLE'
+        assert '비교에 필요한 캔들이 부족합니다' in message
+    assert not workspace.data_dir.exists()  # No fabricated auxiliary row.
+    stamp = int(datetime(2025,3,1,tzinfo=UTC).timestamp())
+    path.write_text(f'{stamp},10,12,9,11,7\n')
+    bars = await store.fetch_index(**kwargs)
+    assert [(b.time,b.open,b.high,b.low,b.close,b.volume) for b in bars] == [(datetime(2025,1,1),10,12,9,11,7)]
+    await prepare(store,workspace,['AAPL'],[('spx','1y')],'1y',kwargs['start_date'],kwargs['end_date'],equity_market='us')
+    output = workspace.data_dir/'auxiliary'/LeanCodeGenerator._series_key('spx','1y')/'aapl.csv'
+    columns = output.read_text().strip().split(',')
+    assert columns[0] == '20251231 00:00:00'
+    assert tuple(map(float,columns[1:])) == (10.,12.,9.,11.,7.)
