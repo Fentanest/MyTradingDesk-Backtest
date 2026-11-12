@@ -383,3 +383,28 @@ func TestLedgerWriterShutdownDrainsAndRejectsUndeliveredGrant(t *testing.T) {
 		t.Fatalf("restart failed: %+v %v", p, e)
 	}
 }
+
+func TestLedgerWriterEmptyPathRejectsReadinessAndAcquireWithOriginalCause(t *testing.T) {
+	c := NewCoordinator("", map[string]time.Duration{"read": time.Millisecond})
+	defer c.Close()
+	if c.Ready() == nil {
+		t.Fatal("empty ledger path became ready")
+	}
+	before := c.LedgerStatus()
+	if before.Durable || !strings.Contains(before.Failure, "ledger path is empty") {
+		t.Fatalf("missing original empty-path cause: %+v", before)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	permit, err := c.Acquire(ctx, AcquireRequest{Caller: "fixture", TR: "read", Lane: "interactive"})
+	if err == nil || permit.ID != "" || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("empty-path admission was not rejected: %+v %v", permit, err)
+	}
+	after := c.LedgerStatus()
+	if after.Durable || after.Failure != before.Failure {
+		t.Fatalf("original cause changed: before=%+v after=%+v", before, after)
+	}
+	if err := c.watchdogReady(); err == nil || !strings.Contains(err.Error(), before.Failure) {
+		t.Fatalf("watchdog lost original cause: %v", err)
+	}
+}
