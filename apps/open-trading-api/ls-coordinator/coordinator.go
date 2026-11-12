@@ -99,10 +99,11 @@ type permitResult struct {
 }
 
 type trState struct {
-	owner       string
-	nextAllowed time.Time
-	failures    int
-	circuitOpen time.Time
+	pendingGrant string
+	owner        string
+	nextAllowed  time.Time
+	failures     int
+	circuitOpen  time.Time
 }
 
 type workProgress struct {
@@ -115,16 +116,21 @@ type workProgress struct {
 }
 
 type Coordinator struct {
-	durableStates map[string]json.RawMessage // ledgerMu; retain idle circuits/health across rotation
-	pool          *credentialPool            // scheduler goroutine owns installation
-	stateOps      chan func(map[string]*trState)
-	ledgerMu      sync.Mutex
-	requests      chan *pending
-	reports       chan Report
-	stop          chan struct{}
-	done          chan struct{}
-	rates         map[string]time.Duration
-	ledger        string
+	writer          *ledgerWriter
+	ledgerCompleted chan *ledgerWrite
+	stopOnce        sync.Once
+	ledgerWarned    atomic.Bool
+	ledgerSync      func(*os.File) error
+	durableStates   map[string]json.RawMessage // ledgerMu; retain idle circuits/health across rotation
+	pool            *credentialPool            // scheduler goroutine owns installation
+	stateOps        chan func(map[string]*trState)
+	ledgerMu        sync.Mutex
+	requests        chan *pending
+	reports         chan Report
+	stop            chan struct{}
+	done            chan struct{}
+	rates           map[string]time.Duration
+	ledger          string
 	// appendFailure is an immutable test-only fault injector. Keeping it on the
 	// constructor path avoids racing a live scheduler by mutating ledger.
 	appendFailure func(map[string]any) error
@@ -223,11 +229,16 @@ func NewCoordinator(ledger string, rates map[string]time.Duration) *Coordinator 
 }
 
 func newCoordinator(ledger string, rates map[string]time.Duration, appendFailure func(map[string]any) error) *Coordinator {
+	return newCoordinatorWithSync(ledger, rates, appendFailure, nil)
+}
+
+func newCoordinatorWithSync(ledger string, rates map[string]time.Duration, appendFailure func(map[string]any) error, syncFile func(*os.File) error) *Coordinator {
 	if rates == nil {
 		rates = officialRateTable()
 	}
 	migrations := migrateLedgerModes(ledger, defaultLedgerKeep)
 	c := &Coordinator{
+		writer: &ledgerWriter{wake: make(chan struct{}, 1), done: make(chan struct{})}, ledgerCompleted: make(chan *ledgerWrite, maxPendingLedgerRecords), ledgerSync: syncFile,
 		durableStates: map[string]json.RawMessage{}, stateOps: make(chan func(map[string]*trState)), requests: make(chan *pending), reports: make(chan Report, 1024),
 		stop: make(chan struct{}), done: make(chan struct{}), rates: rates,
 		ledger: ledger, appendFailure: appendFailure,
@@ -237,6 +248,7 @@ func newCoordinator(ledger string, rates map[string]time.Duration, appendFailure
 		modeMigrations: migrations,
 		ledgerMaxBytes: defaultLedgerMaxBytes, ledgerKeep: defaultLedgerKeep,
 	}
+	go c.runLedgerWriter()
 	c.healthy.Store(true)
 	c.heartbeat.Store(time.Now().UnixNano())
 	if err := c.appendEntry(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "kind": "coordinator_start"}); err != nil {
@@ -250,20 +262,19 @@ func (c *Coordinator) Ready() error {
 	if !c.healthy.Load() {
 		return errors.New("LS coordinator ledger is not durable")
 	}
-	age := time.Since(time.Unix(0, c.heartbeat.Load()))
-	if age > 5*time.Second {
-		return fmt.Errorf("LS coordinator scheduler heartbeat stale: %s", age.Round(time.Millisecond))
+	if err := c.schedulerReady(); err != nil {
+		return err
+	}
+	status := c.LedgerStatus()
+	if status.Stalled {
+		return fmt.Errorf("LS coordinator ledger delayed: pending_records=%d oldest_pending_ms=%d", status.Pending, status.OldestMS)
 	}
 	return nil
 }
 
 func (c *Coordinator) Close() {
-	select {
-	case <-c.stop:
-	default:
-		close(c.stop)
-	}
-	<-c.done
+	c.stopScheduling()
+	c.closeLedgerWriter()
 }
 
 func (c *Coordinator) Acquire(ctx context.Context, req AcquireRequest) (Permit, error) {
@@ -340,6 +351,9 @@ func choose(queue []*pending, states map[string]*trState, now time.Time) (int, t
 		default:
 		}
 		state := states[p.request.TR]
+		if state.pendingGrant != "" || state.owner != "" {
+			continue
+		}
 		due := state.nextAllowed
 		if state.circuitOpen.After(due) {
 			due = state.circuitOpen
@@ -379,10 +393,12 @@ func (c *Coordinator) run() {
 	}
 	c.restoreRateState(states)
 	queue := []*pending{}
+	waiting := map[string]*pending{}
 	timer := time.NewTimer(time.Hour)
 	if !timer.Stop() {
 		<-timer.C
 	}
+	defer timer.Stop()
 	for {
 		c.heartbeat.Store(time.Now().UnixNano())
 		now := time.Now()
@@ -399,6 +415,21 @@ func (c *Coordinator) run() {
 			queue = live
 		}
 		for {
+			// Failed durability closes admission. Slow durability pauses new grants,
+			// while this loop continues processing completions, reports and shutdown.
+			if !c.healthy.Load() {
+				for _, p := range queue {
+					p.response <- permitResult{err: errors.New("LS coordinator ledger is not durable")}
+				}
+				queue = nil
+				break
+			}
+			if c.LedgerStatus().Stalled {
+				break
+			}
+			if stopped(c.stop) {
+				break
+			}
 			index, key, _ := c.choosePool(queue, states, now)
 			if index < 0 {
 				break
@@ -406,35 +437,70 @@ func (c *Coordinator) run() {
 			p := queue[index]
 			queue = append(queue[:index], queue[index+1:]...)
 			state := poolState(states, key, p.request.TR)
-			if p.request.hold {
-				state.owner = p.id
-			}
+			state.pendingGrant = p.id
 			state.nextAllowed = now.Add(c.rates[p.request.TR])
 			permit := Permit{KeyID: key, held: p.request.hold, ID: p.id, TR: p.request.TR, Lane: p.lane.String(), WaitMS: now.Sub(p.enqueued).Milliseconds(), ExpectedMS: p.request.ExpectedMS, GrantedAt: now.UTC().Format(time.RFC3339Nano), ExecutionWindow: p.request.ExecutionWindow}
-			c.mu.Lock()
-			grantKey := rateKey(key, p.request.TR) + "|" + p.lane.String()
-			c.granted[grantKey]++
-			c.waitMS[grantKey] += uint64(max(permit.WaitMS, 0))
-			c.waitSamples[grantKey] = boundedSample(c.waitSamples[grantKey], uint64(max(permit.WaitMS, 0)))
-			c.queued = len(queue)
-			c.mu.Unlock()
-			c.appendGrant(p, permit)
-			p.response <- permitResult{permit: permit}
+			waiting[p.id] = p
+			complete := func(err error) {
+				delete(waiting, p.id)
+				c.mu.Lock()
+				c.queued = len(queue) + len(waiting)
+				c.mu.Unlock()
+				state.pendingGrant = ""
+				if stopped(c.stop) {
+					c.mu.Lock()
+					c.shutdownReject[p.request.TR+"|"+p.lane.String()]++
+					c.mu.Unlock()
+					if err == nil {
+						err = errors.New("LS coordinator stopped")
+					}
+					_, _ = c.queueLedger(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "kind": "shutdown_reject", "id": p.id, "caller": p.request.Caller, "tr": p.request.TR, "lane": p.lane.String(), "detail": "stopped before durable permit delivery"}, nil)
+				}
+				if err == nil && !c.healthy.Load() {
+					err = errors.New("LS coordinator ledger is not durable")
+				}
+				if err == nil {
+					err = p.ctx.Err()
+				}
+				if err != nil {
+					p.response <- permitResult{err: err}
+					return
+				}
+				if p.request.hold {
+					state.owner = p.id
+				}
+				if next := time.Now().Add(c.rates[p.request.TR]); next.After(state.nextAllowed) {
+					state.nextAllowed = next
+				}
+				c.mu.Lock()
+				grantKey := rateKey(key, p.request.TR) + "|" + p.lane.String()
+				c.granted[grantKey]++
+				c.waitMS[grantKey] += uint64(max(permit.WaitMS, 0))
+				c.waitSamples[grantKey] = boundedSample(c.waitSamples[grantKey], uint64(max(permit.WaitMS, 0)))
+				c.mu.Unlock()
+				// The only permit-delivery boundary is this fsync completion event.
+				p.response <- permitResult{permit: permit}
+			}
+			if err := c.appendGrant(p, permit, complete); err != nil {
+				complete(err)
+			}
 			now = time.Now()
 		}
+		c.mu.Lock()
+		c.queued = len(queue) + len(waiting)
+		c.mu.Unlock()
 		_, _, wake := c.choosePool(queue, states, time.Now())
 		var timerC <-chan time.Time
 		if !wake.IsZero() {
-			delay := time.Until(wake)
-			if delay < time.Millisecond {
-				delay = time.Millisecond
-			}
+			delay := max(time.Until(wake), time.Millisecond)
 			timer.Reset(delay)
 			timerC = timer.C
 		}
 		select {
 		case fn := <-c.stateOps:
 			fn(states)
+		case job := <-c.ledgerCompleted:
+			job.complete(job.err)
 		case p := <-c.requests:
 			if c.pool != nil && p.request.targetKey == "" && c.pool.allUnavailable(p.request.TR, p.request.Lane) {
 				p.response <- permitResult{err: errCredentialUnavailable}
@@ -442,39 +508,32 @@ func (c *Coordinator) run() {
 			}
 			c.registerExpectedWork(p.request, p.enqueued)
 			queue = append(queue, p)
-			c.mu.Lock()
-			c.queued = len(queue)
-			c.mu.Unlock()
-			if timerC != nil && !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
 		case report := <-c.reports:
 			c.applyReport(states, report)
 		case <-timerC:
 		case <-time.After(time.Second):
 		case <-c.stop:
+			for _, p := range waiting {
+				queue = append(queue, p)
+			}
 			for _, p := range queue {
 				key := p.request.TR + "|" + p.lane.String()
 				c.mu.Lock()
 				c.shutdownReject[key]++
 				c.mu.Unlock()
-				c.appendEntry(map[string]any{
-					"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
-					"kind":      "shutdown_reject", "id": p.id,
-					"caller": p.request.Caller, "tr": p.request.TR,
-					"lane": p.lane.String(), "cursor": p.request.Cursor,
-					"work_unit": p.request.WorkUnit,
-					"detail":    "coordinator stopped before permit grant",
-				})
+				_, _ = c.queueLedger(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "kind": "shutdown_reject", "id": p.id, "caller": p.request.Caller, "tr": p.request.TR, "lane": p.lane.String(), "cursor": p.request.Cursor, "work_unit": p.request.WorkUnit, "detail": "coordinator stopped before durable permit delivery"}, nil)
 				p.response <- permitResult{err: errors.New("LS coordinator stopped")}
 			}
 			c.mu.Lock()
 			c.queued = 0
 			c.mu.Unlock()
 			return
+		}
+		if timerC != nil && !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
 		}
 	}
 }
@@ -611,16 +670,17 @@ func (c *Coordinator) reportIsRunaway(report Report) bool {
 }
 
 func (c *Coordinator) appendLedger(report Report) {
-	c.appendEntry(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "kind": "report", "report": report})
+	_, _ = c.queueLedger(map[string]any{"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "kind": "report", "report": report}, nil)
 }
 
-func (c *Coordinator) appendGrant(p *pending, permit Permit) {
-	c.appendEntry(map[string]any{
+func (c *Coordinator) appendGrant(p *pending, permit Permit, complete func(error)) error {
+	_, err := c.queueLedger(map[string]any{
 		"timestamp": time.Now().UTC().Format(time.RFC3339Nano), "kind": "grant",
 		"id": permit.ID, "key_id": permit.KeyID, "caller": p.request.Caller, "tr": p.request.TR,
 		"lane": permit.Lane, "cursor": p.request.Cursor, "work_unit": p.request.WorkUnit,
 		"wait_ms": permit.WaitMS, "expected_ms": permit.ExpectedMS,
-	})
+	}, complete)
+	return err
 }
 
 // restoreRateState keeps a coordinator restart from creating a burst window.
@@ -757,51 +817,47 @@ func (c *Coordinator) retainState(raw []byte) {
 	c.durableStates[id] = append(json.RawMessage(nil), raw...)
 }
 
-func (c *Coordinator) appendEntry(entry map[string]any) error {
+func (c *Coordinator) writeEntry(body []byte) error {
 	c.ledgerMu.Lock()
 	defer c.ledgerMu.Unlock()
 	if c.appendFailure != nil {
+		var entry map[string]any
+		if err := json.Unmarshal(body, &entry); err != nil {
+			return c.failLedger(err)
+		}
 		if err := c.appendFailure(entry); err != nil {
-			c.healthy.Store(false)
-			return err
+			return c.failLedger(err)
 		}
 	}
 	if strings.TrimSpace(c.ledger) == "" {
-		c.healthy.Store(false)
-		return errors.New("ledger path is empty")
-	}
-	body, err := json.Marshal(entry)
-	if err != nil {
-		c.healthy.Store(false)
-		return err
+		return c.failLedger(errors.New("ledger path is empty"))
 	}
 	if err := os.MkdirAll(filepath.Dir(c.ledger), 0o750); err != nil {
-		c.healthy.Store(false)
-		return err
+		return c.failLedger(err)
 	}
 	c.retainState(body)
 	rotated := c.rotateLedgerIfNeeded(int64(len(body) + 1))
 	file, err := os.OpenFile(c.ledger, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
 	if err != nil {
-		c.healthy.Store(false)
-		return err
+		return c.failLedger(err)
 	}
 	defer file.Close()
 	if rotated {
 		for _, state := range c.durableStates {
 			if _, err := file.Write(append(append([]byte(nil), state...), '\n')); err != nil {
-				c.healthy.Store(false)
-				return err
+				return c.failLedger(err)
 			}
 		}
 	}
 	if _, err := file.Write(append(body, '\n')); err != nil {
-		c.healthy.Store(false)
-		return err
+		return c.failLedger(err)
 	}
-	if err := file.Sync(); err != nil {
-		c.healthy.Store(false)
-		return err
+	syncFile := c.ledgerSync
+	if syncFile == nil {
+		syncFile = (*os.File).Sync
+	}
+	if err := syncFile(file); err != nil {
+		return c.failLedger(err)
 	}
 	return nil
 }
