@@ -39,6 +39,7 @@ struct ProofSeed<'a> {
     storage: &'a RefCell<Option<anyhow::Error>>,
     allowance: Rc<authority::ScalarMemory>,
     evidence: Option<&'a RefCell<authority::Evidence>>,
+    allow_missing: bool,
 }
 impl<'de> DeserializeSeed<'de> for ProofSeed<'_> {
     type Value = ();
@@ -96,6 +97,7 @@ impl<'de> Visitor<'de> for ProofSeed<'_> {
                     storage: self.storage,
                     allowance: self.allowance.clone(),
                     evidence: self.evidence,
+                    allow_missing: self.allow_missing,
                 })?,
                 "row_content_hashes" => map.next_value_seed(Hashes {
                     slots: &mut *self.slots,
@@ -166,6 +168,7 @@ struct Pages<'a> {
     storage: &'a RefCell<Option<anyhow::Error>>,
     allowance: Rc<authority::ScalarMemory>,
     evidence: Option<&'a RefCell<authority::Evidence>>,
+    allow_missing: bool,
 }
 impl<'de> DeserializeSeed<'de> for Pages<'_> {
     type Value = ();
@@ -196,6 +199,7 @@ impl<'de> Visitor<'de> for Pages<'_> {
             let hash =
                 match authority::hash_observed(self.root, &expected, Source::Raw, self.evidence) {
                     Ok(hash) => hash,
+                    Err(error) if self.allow_missing && authority::is_not_found(&error) => continue,
                     Err(error) => {
                         *self.storage.borrow_mut() = Some(error);
                         continue;
@@ -246,9 +250,14 @@ pub(crate) fn verify_proof(
     basis: &str,
     slots: &mut [Slot],
     evidence: Option<&RefCell<authority::Evidence>>,
+    allow_missing: bool,
 ) -> Result<()> {
     let path = format!("candle-ingestion/row-proofs/{id}.json");
-    let mut file = authority::observed_open(root, &path, evidence)?;
+    let mut file = match authority::observed_open(root, &path, evidence) {
+        Ok(file) => file,
+        Err(error) if allow_missing && authority::is_not_found(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let before = evidence
         .map(|_| authority::evidence_stamp(&file))
         .transpose()?;
@@ -280,6 +289,7 @@ pub(crate) fn verify_proof(
             storage: &storage,
             allowance: allowance.clone(),
             evidence,
+            allow_missing,
         }
         .deserialize(&mut decoder)
         .and_then(|()| {

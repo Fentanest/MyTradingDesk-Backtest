@@ -167,7 +167,7 @@ fn settled_inner(root: &str, c: &str, permit: &NewWritePermit, observed: &Path) 
     permit.handle().check_startup_write()?;
     if observed != wal_path(root, c)
         || permit.handle().projection_pending(c)
-        || !readable(&canonical(root, c)?)
+        || marker(&canonical(root, c)?).try_exists()?
     {
         return Ok(false);
     }

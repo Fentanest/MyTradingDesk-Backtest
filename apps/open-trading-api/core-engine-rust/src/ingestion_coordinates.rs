@@ -798,8 +798,11 @@ fn evidence(
     if !charge_evidence_file(&canonical, evidence_bytes) {
         return (ledger, unavailable_evidence("evidence_too_large", "unavailable"));
     }
-    // Coverage describes the received canonical rows. Proof/raw/WAL receipts
-    // remain diagnostics and are not read as prerequisites for this view.
+    // Missing proof/receipts do not gate received rows. Existing transaction
+    // damage or unfinished recovery must not be certified as complete.
+    if crate::candle_wal::check_readable(&canonical).is_err() {
+        return (ledger, unavailable_evidence("recovery_pending", "failed"));
+    }
     let (bytes, _ticket) = match view.read_authority(&canonical, 1) {
         Ok(value) => value,
         Err(_) => {
@@ -2204,9 +2207,12 @@ mod tests {
     #[test]
     fn no_trade_empty_coordinate_is_complete_without_retry_or_synthetic_rows() {
         let root = std::env::temp_dir().join(format!("w4-no-trade-{}",crate::candle_wal::tx_id()));
-        let (owner,_) = n7s9_2g_seed_rows(&root,&[("2026-09-18",2)]);
-        // Fixture: the recorded NoTrade coordinate has no provider price row.
-        std::fs::write(root.join("candle-store/krx/D/005930.csv"),"").unwrap();
+        let owner = n7s9_2g_activate_physical_store(&root, &["2026-09-18"]);
+        let canonical = root.join("candle-store/krx/D/005930.csv");
+        // A valid empty coordinate has an empty committed image, rather than
+        // truncating a previous price image behind its still-valid WAL.
+        crate::candle_wal::commit_new(&owner.try_new_write().unwrap(), root.to_str().unwrap(),
+            &canonical, Vec::<crate::candle_csv::Row>::new()).unwrap();
         n7s9_2g_mark_no_trade(&root,&owner);
         let mut member = n7s9_2g_member("2026-09-18");
         member.reported = Some(json!({"execution_state":"settled","coverage_state":"no_trade_proved",
@@ -2223,7 +2229,14 @@ mod tests {
             assert_eq!(retry_fields(&member,descriptor.as_ref())["eligible"],false);
             assert_eq!(retry_fields(&member,descriptor.as_ref())["reason"],"already_complete");
         }
-        assert_eq!(std::fs::read(root.join("candle-store/krx/D/005930.csv")).unwrap(),b"");
+        assert_eq!(std::fs::read(&canonical).unwrap(), b"");
+        // NoTrade cannot hide an actual WAL/CSV mismatch.
+        std::fs::write(&canonical, "1789689600,100,110,90,105,1000\n").unwrap();
+        let view = owner.try_read_view().unwrap();
+        let (_, damaged) = evidence(root.to_str().unwrap(), &member, Some(&view), &mut 0);
+        assert_eq!(damaged["coverage_complete"], false);
+        assert_eq!(damaged["reason"], "recovery_pending");
+        drop(view);
         drop(owner);
         std::fs::remove_dir_all(root).unwrap();
     }

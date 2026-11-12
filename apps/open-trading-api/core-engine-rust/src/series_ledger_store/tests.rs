@@ -262,7 +262,14 @@ fn materialize(t: &Temp, generation: u64, logical: &SeriesDateLedger) -> ActiveV
             logical: s.clone(),
             projection_receipt: Some(ProjectionReceiptV2 {
                 tx_id: format!("synthetic:{}", s.store_ref),
-                new_sha: "b".repeat(64),
+                // Metadata-only format fixtures have no canonical image.
+                // Real CSV fixtures must bind their actual bytes, never a
+                // placeholder checksum that masks a contradictory receipt.
+                new_sha: match fs::read(t.path().join(&s.store_ref)) {
+                    Ok(bytes) => crate::candle_csv::sha(&bytes),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => "b".repeat(64),
+                    Err(e) => panic!("fixture canonical read: {e}"),
+                },
                 projection_digest: digest,
                 ledger_epoch: epoch.clone(),
             }),
@@ -3207,6 +3214,12 @@ fn u28d_active_v2_reset_retires_receipt_and_keeps_later_kis_rows() {
     logical.series.push(weekly);
     let handle = owner(&data);
     materialize(&data, 1, &logical);
+    // No image has been committed for this coordinate yet. A synthetic
+    // metadata template must not claim an existing canonical receipt.
+    let payload = data.path().join(paths::NAMESPACE).join(paths::payload_ref(&epoch(), &coordinate));
+    let mut initial: CoordinateEnvelopeV2 = serde_json::from_slice(&fs::read(&payload).unwrap()).unwrap();
+    initial.projection_receipt = None;
+    write(payload, &encode(&initial).unwrap());
     let rows = crate::candle_provenance::attribute_with(root, &coordinate,
         &[crate::candle::Candle::new(1788739200, 100., 101., 99., 100., 10.)], "W",
         vec![crate::candle_ingestion::ProviderProof {
@@ -3246,6 +3259,12 @@ fn u28d_f1_active_v2_restart_after_delete_settles_and_keeps_later_kis_rows() {
     logical.series.push(weekly);
     let handle = owner(&data);
     materialize(&data, 1, &logical);
+    // No image has been committed for this coordinate yet. A synthetic
+    // metadata template must not claim an existing canonical receipt.
+    let payload = data.path().join(paths::NAMESPACE).join(paths::payload_ref(&epoch(), &coordinate));
+    let mut initial: CoordinateEnvelopeV2 = serde_json::from_slice(&fs::read(&payload).unwrap()).unwrap();
+    initial.projection_receipt = None;
+    write(payload, &encode(&initial).unwrap());
     let rows = crate::candle_provenance::attribute_with(root, &coordinate,
         &[crate::candle::Candle::new(1788739200, 100., 101., 99., 100., 10.)], "W",
         vec![crate::candle_ingestion::ProviderProof {

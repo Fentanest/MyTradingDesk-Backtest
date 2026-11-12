@@ -22,6 +22,8 @@ from zoneinfo import ZoneInfo
 import httpx
 from kis_backtest.models.market_data import Bar, IndexBar
 
+from .canonical_read import read_canonical_text
+
 logger = logging.getLogger(__name__)
 
 DAILY_TIMEFRAMES = {"D", "W", "M", "Y"}
@@ -150,9 +152,9 @@ class HistoricalCandleStore:
             if is_trashed(self.root.parent, market, symbol):
                 return None
             path = self.root / physical / timeframe / f"{symbol}.csv"
-            if not path.is_file() or path.with_suffix(".csv.recovery-conflict").exists():
+            if not path.is_file():
                 return None
-            lines = path.read_text(encoding="utf-8").splitlines()
+            lines = read_canonical_text(path).splitlines()
             if not lines:
                 return None
             columns = lines[-1].split(",")
@@ -168,10 +170,10 @@ class HistoricalCandleStore:
                 last = (first + timedelta(days=6) if timeframe == "W" else
                         date(bucket.year, bucket.month, monthrange(bucket.year, bucket.month)[1]) if timeframe == "M" else date(bucket.year, 12, 31))
                 daily_path = self.root / physical / "D" / f"{symbol}.csv"
-                if not daily_path.is_file() or daily_path.with_suffix(".csv.recovery-conflict").exists():
+                if not daily_path.is_file():
                     return None
                 found = None
-                for line in reversed(daily_path.read_text(encoding="utf-8").splitlines()):
+                for line in reversed(read_canonical_text(daily_path).splitlines()):
                     columns = line.split(",")
                     if len(columns) not in (6, 10):
                         raise CandleStoreDataError("확정 봉 자료를 확인할 수 없습니다")
@@ -315,14 +317,9 @@ class HistoricalCandleStore:
         bars: list[Bar] = []
         previous_ts: int | None = None
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
-        except OSError:
-            if label_history:
-                return []
-            await self._raise_range(
-                asset, market, symbol, timeframe, start_date, end_date
-            )
-            raise AssertionError("unreachable")
+            lines = read_canonical_text(path).splitlines()
+        except (OSError, ValueError) as exc:
+            raise CandleStoreDataError(f"canonical read failed: {path}: {exc}") from exc
         for line_number, line in enumerate(lines, start=1):
             columns = line.split(",")
             if len(columns) not in (6, 10):

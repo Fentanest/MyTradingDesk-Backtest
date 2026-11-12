@@ -131,8 +131,16 @@ async def test_us_benchmark_rejects_unverified_source(tmp_path, damage):
     workspace = service._prepare_workspace("unverified")
     symbol = await service._prepare_result_benchmark_data(
         "unverified", workspace, "us", "1d", date(2024, 5, 1), date(2024, 5, 2))
-    assert symbol is None
-    assert not (workspace.data_dir / "index/us/daily/spx.csv").exists()
+    projected = workspace.data_dir / "index/us/daily/spx.csv"
+    if damage == "recovery":
+        # Marker-only is explicitly permitted; actual seal damage above is not.
+        assert symbol == "spx"
+        assert service._load_benchmark_curve(projected, "2024-05-01", "2024-05-02") == {
+            "2024-05-01": 0.0, "2024-05-02": 10.0,
+        }
+    else:
+        assert symbol is None
+        assert not projected.exists()
 
 
 @pytest.mark.parametrize("market", ["krx", "us"])

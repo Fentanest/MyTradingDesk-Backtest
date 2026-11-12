@@ -97,9 +97,8 @@ pub fn is_hash(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 pub fn read(path: &std::path::Path) -> Result<Vec<Row>> {
-    if !crate::candle_wal::readable(path) {
-        bail!("recovery_conflict: isolated CSV");
-    }
+    crate::candle_wal::check_readable(path)
+        .map_err(|e| e.context("recovery_conflict: isolated CSV"))?;
     let body = match std::fs::read_to_string(path) {
         Ok(body) => body,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),

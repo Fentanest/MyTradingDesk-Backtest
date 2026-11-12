@@ -24,7 +24,7 @@ func TestCandleStartupHasNoOrderRuntimeOrContracts(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, field := range []string{"orderGuard", "n18Book", "orderJournal"} {
-		if _, exists := reflect.TypeOf(*egress).FieldByName(field); exists {
+		if _, exists := reflect.TypeOf(egress).Elem().FieldByName(field); exists {
 			t.Fatalf("WTS runtime field remains: %s", field)
 		}
 	}

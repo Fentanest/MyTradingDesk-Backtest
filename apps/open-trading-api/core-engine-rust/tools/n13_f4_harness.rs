@@ -40,8 +40,32 @@ mod candle_wal {
         0
     }
 
+    pub(crate) fn coordinate(root: &str, path: &std::path::Path) -> anyhow::Result<String> {
+        let relative = path.strip_prefix(root)?;
+        anyhow::ensure!(relative.starts_with("candle-store") && relative.components()
+            .all(|p| matches!(p, std::path::Component::Normal(_))), "invalid fixture coordinate");
+        Ok(relative.to_string_lossy().into_owned())
+    }
+
+    pub(crate) fn check_recovery_state(root: &str, _coordinate: &str) -> anyhow::Result<()> {
+        // Only generated, nontransactional six-column fixtures belong here.
+        // Refuse a real transaction namespace rather than emulate WAL success.
+        anyhow::ensure!(!std::path::Path::new(root).join("candle-ingestion").try_exists()?,
+            "N13 fixed-fixture harness cannot validate transactional storage");
+        Ok(())
+    }
+
+    pub(crate) fn check_readable(path: &std::path::Path) -> anyhow::Result<()> {
+        let store = path.ancestors().find(|p| p.file_name().is_some_and(|n| n == "candle-store"))
+            .ok_or_else(|| anyhow::anyhow!("fixture candle-store path missing"))?;
+        let root = store.parent().and_then(std::path::Path::to_str)
+            .ok_or_else(|| anyhow::anyhow!("fixture root missing"))?;
+        check_recovery_state(root, &coordinate(root, path)?)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn readable(path: &std::path::Path) -> bool {
-        !path.with_extension("csv.recovery-conflict").exists()
+        check_readable(path).is_ok()
     }
 }
 // This fixture's ledger is intentionally not a replayable calendar. Keep the

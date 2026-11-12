@@ -226,7 +226,10 @@ fn inc_wal_redo_refuses_conflicts_without_mutation() {
             }
             "provenance" => {
                 let path = data.path().join(COORDINATE);
-                let mut rows = crate::candle_csv::read(&path).unwrap();
+                // Fixture construction deliberately inspects an unapplied
+                // transaction; public readers must reject that state.
+                let mut rows = fs::read_to_string(&path).unwrap().lines()
+                    .map(Row::parse).collect::<anyhow::Result<Vec<_>>>().unwrap();
                 rows[0].candle.close = 100.6;
                 rows[0].seal(); // CSV/hash valid; original provider evidence is not.
                 let bytes = rows.iter().map(Row::encode).collect::<String>();
@@ -397,7 +400,11 @@ fn inc_wal_redo_respects_transient_budget_then_recovers() {
 fn inc_wal_r1_parser_contention_is_transient_after_commit() {
     let (data, handle) = pending();
     let root = data.path().to_str().unwrap();
-    let rows = crate::candle_csv::read(&data.path().join(COORDINATE)).unwrap();
+    let path = data.path().join(COORDINATE);
+    assert!(crate::candle_csv::read(&path).is_err());
+    // Synthetic writer setup inspects retained bytes, not a consuming reader.
+    let rows = fs::read_to_string(&path).unwrap().lines()
+        .map(Row::parse).collect::<anyhow::Result<Vec<_>>>().unwrap();
     let (tx, new_sha) = candle_wal::test_committed_receipt(root, COORDINATE);
     let permit = handle.try_new_write().unwrap();
     let before = tree_bytes(data.path());
@@ -1336,6 +1343,19 @@ fn wf2_unresolved_descriptor_page_and_global_trust_fail_closed() {
         drop(view);
         let before = tree_bytes(data.path());
         let mut startup = wf2_startup(&handle);
+        if mode == "descriptor_record" {
+            candle_wal::recover_all(root).unwrap();
+            assert_eq!(startup.readiness()["ready"], true);
+            assert_eq!(startup.readiness()["pending_count"], 1);
+            assert!(!candle_wal::readable(&data.path().join(COORDINATE)));
+            assert!(commit(&data, &handle, COORDINATE, &rows(&data, COORDINATE, DAY)).is_err());
+            assert_eq!(before, tree_bytes(data.path()));
+            let healthy = "candle-store/us/D/HEALTHY.csv";
+            let input = rows(&data, healthy, DAY);
+            commit(&data, &handle, healthy, &input).unwrap();
+            assert_eq!(crate::candle_csv::read(&data.path().join(healthy)).unwrap(), input);
+            continue;
+        }
         let error = candle_wal::recover_all(root).unwrap_err();
         // Actual EngineState also records failures that occur before the new-WAL scan.
         handle.block_startup_writes(format!("{error:#}"));
@@ -2312,3 +2332,35 @@ mod audit_tests;
 
 #[path = "../candle_audit/release_tests.rs"]
 mod audit_release_tests;
+
+#[test]
+fn uncover_optional_proof_absence_and_marker_preserve_applied_values() {
+    let (data, handle) = empty_store();
+    let root = data.path().to_str().unwrap();
+    let input = rows(&data, COORDINATE, DAY);
+    commit(&data, &handle, COORDINATE, &input).unwrap();
+    fs::remove_file(crate::candle_provenance::path(root, &input[0].proof_id)).unwrap();
+    write(data.path().join(format!("{COORDINATE}.recovery-conflict")), b"diagnostic-only");
+    candle_wal::recover_startup(root).unwrap();
+    assert_eq!(handle.recovery_status()["pending_count"], 0);
+    assert_eq!(crate::candle_csv::read(&data.path().join(COORDINATE)).unwrap(), input);
+    let next = rows(&data, COORDINATE, DAY + 86400);
+    let permit = crate::series_ledger_store::RuntimeWritePermit::New(handle.try_new_write().unwrap());
+    candle_wal::merge_runtime(&permit, root, &data.path().join(COORDINATE), next.clone(), "D", candle_wal::MergeMode::Upsert).unwrap();
+    let expected = [input, next].concat();
+    let path = data.path().join(COORDINATE);
+    assert_eq!(crate::candle_csv::read(&path).unwrap(), expected);
+    fs::remove_file(wal(&data, COORDINATE)).unwrap();
+    assert!(candle_wal::readable(&path));
+    assert_eq!(crate::candle_csv::read(&path).unwrap(), expected, "WAL absence alone preserves values");
+    let mut damaged = expected;
+    damaged[0].candle.close += 0.125;
+    damaged[0].seal();
+    fs::write(&path, damaged.iter().map(Row::encode).collect::<String>()).unwrap();
+    let before = tree_bytes(data.path());
+    assert!(!candle_wal::readable(&path));
+    assert!(crate::candle_csv::read(&path).is_err());
+    assert!(candle_wal::commit_new(match &permit { crate::series_ledger_store::RuntimeWritePermit::New(p) => p, _ => unreachable!() },
+        root, &path, &damaged).is_err());
+    assert_eq!(tree_bytes(data.path()), before, "actual receipt/CSV contradiction cannot be overwritten");
+}

@@ -631,12 +631,13 @@ async fn cal0_fix2_commit_append_failure_after_rename_stops() {
     assert!(saved.stopped_because.contains("committed=false"));
     assert_eq!(saved.inflight.as_ref().unwrap().state.ls_attempts, 1);
     // Canonical rename happened, but COMMIT and projection publication did not.
-    assert_eq!(
-        crate::candle_csv::read(&csv_path(&root, "D", "C00"))
-            .unwrap()
-            .len(),
-        1
-    );
+    let canonical = csv_path(&root, "D", "C00");
+    assert!(crate::candle_csv::read(&canonical).unwrap_err().to_string().contains("recovery_"));
+    let retained = std::fs::read_to_string(&canonical).unwrap().lines()
+        .map(crate::candle_csv::Row::parse).collect::<anyhow::Result<Vec<_>>>().unwrap();
+    assert_eq!(retained.len(), 1);
+    let c = retained[0].candle;
+    assert_eq!((c.open, c.high, c.low, c.close, c.volume), (100., 120., 90., 112., 123.));
     assert!(!crate::candle_wal::is_committed(
         &root,
         "candle-store/us/D/C00.csv"

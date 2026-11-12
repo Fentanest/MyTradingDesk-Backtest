@@ -93,6 +93,14 @@ pub(super) fn prepare_marker(
 impl AuditFenceGuard<'_> {
     pub(super) fn diagnose_global(self) -> Result<Recording> {
         checked(&mut self.control.borrow_mut())?;
+        let h = &self.lease.shared.handle;
+        if self.observation.coordinate_mismatch {
+            // The descriptor names the damaged coordinate; a foreign PREPARE
+            // does not authorize revoking unrelated coordinates.
+            h.set_projection_pending(self.coordinate, Some("audit_scope_conflict"));
+        } else {
+            h.block_startup_writes("audit global_trust failure".into());
+        }
         let scope = if self.observation.scope_unresolved {
             "recovery_scope_unresolved: audit scope failure"
         } else {
@@ -129,6 +137,7 @@ impl AuditFenceGuard<'_> {
                 .atomic_write(&path, &marker.bytes, h.uid, AtomicMode::CreateOnly, false);
         self.control.borrow_mut().counters.marker_write_ns += start.elapsed().as_nanos() as u64;
         if result.is_err() {
+            h.set_projection_pending(self.coordinate, Some("audit_evidence_conflict"));
             tracing::error!(
                 event = "candle_audit_marker_failed",
                 coordinate = self.coordinate,
@@ -136,17 +145,18 @@ impl AuditFenceGuard<'_> {
             );
             return Ok(Recording::Unconfirmed);
         }
-        // A crash leaves the diagnostic marker; it never gates candle use.
+        // Restart rechecks the actual bytes; the marker alone cannot gate use.
         #[cfg(test)]
         super::test_hook(4);
+        h.set_projection_pending(self.coordinate, Some("audit_evidence_conflict"));
         tracing::error!(event="candle_audit_recorded", coordinate=self.coordinate, epoch=%marker.epoch, tx_id=%marker.tx,
             error_class="audit_evidence_conflict");
         Ok(Recording::Recorded)
     }
 }
 
-// Admission failures are diagnostics; normal WAL recovery owns write readiness.
-pub(super) fn diagnose_admission_failure(_h: &StoreHandle) -> Recording {
+pub(super) fn diagnose_admission_failure(h: &StoreHandle) -> Recording {
+    h.block_startup_writes("audit admission failure".into());
     tracing::error!(
         event = "candle_audit_diagnostic",
         failure_scope = "global_trust"
