@@ -1027,6 +1027,15 @@ async fn load_backtest_index_series(
     Ok(candles)
 }
 
+async fn load_optional_backtest_index_series(
+    state: &Arc<EngineState>, spec: crate::series_fetch::IndexTargetSpec,
+    target: &str, timeframe: &str,
+) -> Result<Vec<crate::candle::Candle>, String> {
+    // Forming inputs apply their own source bucket and request end in the
+    // synchronous loader; older rows cannot be substituted for a missing bucket.
+    crate::benchmark_store::read_optional(&state.historical_candles,&state.data_root,spec.market,timeframe,target)
+}
+
 fn validate_backtest_index_series(
     candles: &[crate::candle::Candle], target: &str, timeframe: &str,
 ) -> Result<(), String> {
@@ -1115,13 +1124,10 @@ async fn execute_backtest(
                 continue;
             }
             if let Some(spec) = crate::series_fetch::index_target_spec(&series_ref.target) {
-                let rows = load_backtest_index_series(
-                    state, spec, &series_ref.target, &series_ref.timeframe, request,
-                ).await;
-                let candles = if forming_refs.contains(&series_ref) && !closed_refs.contains(&series_ref) {
-                    rows.unwrap_or_default()
+                let candles=if forming_refs.contains(&series_ref) && !closed_refs.contains(&series_ref) {
+                    load_optional_backtest_index_series(state,spec,&series_ref.target,&series_ref.timeframe).await?
                 } else {
-                    rows?
+                    load_backtest_index_series(state,spec,&series_ref.target,&series_ref.timeframe,request).await?
                 };
                 index_map.insert(series_ref, candles);
             } else if !backtester::is_equity_series_target(&series_ref.target, request.market_label()) {
@@ -1129,19 +1135,16 @@ async fn execute_backtest(
             }
         }
         // C2: an index series referenced as `forming` is aggregated from that index's
-        // rows at the base timeframe. A failed read only leaves that forming bar
-        // absent (counted in the result notice); it never rejects the run.
+        // rows at the base timeframe. Only absent input leaves the forming bar
+        // unavailable; a present source's read/parse failure is returned.
         for series_ref in graph_runtime::model::collect_forming_series_refs(plan, &base_tf) {
             let source_ref = graph_runtime::model::RuntimeSeriesRef::new(&series_ref.target, &base_tf);
             if index_map.contains_key(&source_ref) {
                 continue;
             }
             if let Some(spec) = crate::series_fetch::index_target_spec(&series_ref.target) {
-                if let Ok(candles) = load_backtest_index_series(
-                    state, spec, &series_ref.target, &source_ref.timeframe, request,
-                ).await {
-                    index_map.insert(source_ref, candles);
-                }
+                let candles=load_optional_backtest_index_series(state,spec,&series_ref.target,&source_ref.timeframe).await?;
+                index_map.insert(source_ref,candles);
             }
         }
         // beta/alpha benchmark series are a separate LS-only capability. Seed
