@@ -16,7 +16,7 @@ assert.ok(callback);
 const compiled = ts.transpile(`return (${callback});`, { target: ts.ScriptTarget.ES2022 });
 
 for (const scenario of ["network", "unavailable", "invalid-document", "hash-change"] as const) {
-  test(`run check ${scenario}: actual submission and server error handling`, async () => {
+  test(`run check ${scenario}: preflight errors stay visible and only supported results submit`, async () => {
     const submissions: unknown[][] = [];
     const errors: unknown[] = [];
     const noop = () => {};
@@ -36,10 +36,10 @@ for (const scenario of ["network", "unavailable", "invalid-document", "hash-chan
       setIsRunning: noop, setJobProgress: noop, setJobStatusMessage: noop, setError: (e: unknown) => errors.push(e),
       setResult: noop, setComparison: noop, setComparisonError: noop, setSupport: noop, clearActiveBacktestJob: noop,
       checkBacktest: async () => {
-        if (scenario === "network") throw new Error("offline");
+        if (scenario === "network") throw new Error("사전 확인 서버에 연결하지 못했습니다.");
         return { context_hash: "context", source_hash: "source",
           document: scenario === "invalid-document" ? { valid: false, first_error: { code: "INPUT", path: "period", message: "기간은 1 이상이어야 합니다." } } : { valid: true },
-          execution: { status: "unavailable" } };
+          execution: { status: scenario === "supported" ? "supported" : scenario === "unsupported" ? "unsupported" : "unavailable", first_error: { message: "실행 조건 검사 실패 사유" } } };
       },
       runCustomBacktest: async (...args: unknown[]) => { submissions.push(args); return { success: false, error: "실행 서버의 실제 오류" }; },
       userMessage: (e: { error?: string; message?: string }, fallback: string) => e.error ?? e.message ?? fallback,

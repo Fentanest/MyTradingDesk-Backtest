@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,6 +37,34 @@ type strategyCheckResult struct {
 	ContextHash string                  `json:"context_hash"`
 }
 
+type strategyCheckFailure struct {
+	kind   string
+	status int
+	cause  error
+}
+
+func (e *strategyCheckFailure) Error() string {
+	return fmt.Sprintf("strategy checker %s (HTTP %d): %v", e.kind, e.status, e.cause)
+}
+func (e *strategyCheckFailure) Unwrap() error { return e.cause }
+func unavailableStrategyCheck(err error) *strategyCheckError {
+	message := "검사에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요."
+	var failure *strategyCheckFailure
+	if errors.As(err, &failure) {
+		switch failure.kind {
+		case "configuration":
+			message = "실행 조건 검사 서비스 주소가 올바르게 설정되지 않았습니다. 운영 설정을 확인해 주세요."
+		case "transport":
+			message = "실행 조건 검사 서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요."
+		case "http":
+			message = fmt.Sprintf("실행 조건 검사 서버가 HTTP %d를 반환했습니다. 서버 상태를 확인해 주세요.", failure.status)
+		case "response":
+			message = "실행 조건 검사 응답 형식을 확인하지 못했습니다. 서버 상태를 확인해 주세요."
+		}
+	}
+	return &strategyCheckError{Code: "CHECK_UNAVAILABLE", Path: "", Message: message}
+}
+
 func strategySHA(content string) string {
 	sum := sha256.Sum256([]byte(content))
 	return hex.EncodeToString(sum[:])
@@ -48,42 +77,42 @@ func checkStrategy(d *Deps, source, mode, target string, input map[string]any) (
 		upstream = d.LeanBacktest
 	}
 	if upstream == "" {
-		return strategyCheckResult{}, fmt.Errorf("checker not configured")
+		return strategyCheckResult{}, &strategyCheckFailure{kind: "configuration"}
 	}
 	payload, err := json.Marshal(fiber.Map{"yaml": source, "validation_mode": mode, "context": input})
 	if err != nil {
-		return strategyCheckResult{}, err
+		return strategyCheckResult{}, &strategyCheckFailure{kind: "configuration", cause: err}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(upstream, "/")+"/api/strategy/check", bytes.NewReader(payload))
 	if err != nil {
-		return strategyCheckResult{}, err
+		return strategyCheckResult{}, &strategyCheckFailure{kind: "configuration", cause: err}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return strategyCheckResult{}, err
+		return strategyCheckResult{}, &strategyCheckFailure{kind: "transport", cause: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return strategyCheckResult{}, fmt.Errorf("checker HTTP %d", resp.StatusCode)
+		return strategyCheckResult{}, &strategyCheckFailure{kind: "http", status: resp.StatusCode}
 	}
 	var result strategyCheckResult
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
-		return result, err
+		return result, &strategyCheckFailure{kind: "response", cause: err}
 	}
 	if result.Document == nil || (!result.Document.Valid && result.Document.FirstError == nil) {
-		return result, fmt.Errorf("incomplete document check")
+		return result, &strategyCheckFailure{kind: "response", cause: fmt.Errorf("incomplete document check")}
 	}
 	if mode == "execution" && result.Document.Valid {
 		if result.Execution == nil {
-			return result, fmt.Errorf("missing support check")
+			return result, &strategyCheckFailure{kind: "response", cause: fmt.Errorf("missing support check")}
 		}
 		switch result.Execution.Status {
 		case "supported", "unsupported", "needs_context":
 		default:
-			return result, fmt.Errorf("invalid support status")
+			return result, &strategyCheckFailure{kind: "response", cause: fmt.Errorf("invalid support status")}
 		}
 	}
 	return result, nil
@@ -107,7 +136,7 @@ func explicitStrategyCheck(c *fiber.Ctx, d *Deps, source, mode string) error {
 		result, err = checkStrategy(d, source, mode, target, input)
 	}
 	if err != nil {
-		result = strategyCheckResult{Document: document, Execution: &strategyExecutionCheck{Target: target, Status: "unavailable", FirstError: &strategyCheckError{Code: "CHECK_UNAVAILABLE", Path: "", Message: "검사에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요."}}}
+		result = strategyCheckResult{Document: document, Execution: &strategyExecutionCheck{Target: target, Status: "unavailable", FirstError: unavailableStrategyCheck(err)}}
 	}
 	result.SourceHash = strategySHA(source)
 	result.ContextHash = strategySHA(rawContext)

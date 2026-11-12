@@ -38,7 +38,7 @@ func backtestCheckHandler(d *Deps) fiber.Handler {
 			result, err = checkStrategy(d, source, "execution", target, context)
 		}
 		if err != nil {
-			result = strategyCheckResult{Document: document, Execution: &strategyExecutionCheck{Target: target, Status: "unavailable"}}
+			result = strategyCheckResult{Document: document, Execution: &strategyExecutionCheck{Target: target, Status: "unavailable", FirstError: unavailableStrategyCheck(err)}}
 		}
 		result.SourceHash = strategySHA(source)
 		result.ContextHash = strategySHA(string(c.Body()))
