@@ -122,6 +122,7 @@ CUSTOM_INDICATOR_IDS = {
     "macd_divergence",
     "rsi_divergence",
     "stochastic_divergence",
+    "atr_trailing_stop",
     "adaptive_exit",
     "supercycle_regime",
     "higher_tf_ema",
@@ -1506,7 +1507,9 @@ class CustomFeeModel(FeeModel):
         warmup_days = int(warmup * 1.6) + 14
 
         # 지표값 가져오기 코드 생성
-        indicator_values = self._generate_indicator_values()
+        custom_indicator_updates = self._generate_indicator_values(updates_only=True)
+        custom_warmup_price = "                self.prev_values[symbol]['price'] = price\n" if custom_indicator_updates else ""
+        indicator_values = self._generate_indicator_values(include_updates=False)
 
         # 캔들스틱값 가져오기 코드 생성
         candlestick_values = self._generate_candlestick_values()
@@ -1602,9 +1605,10 @@ class CustomFeeModel(FeeModel):
                         f'        self.benchmark_symbols["{target}"] = self.AddData(RuntimeBenchmarkData, "{target}", benchmark_properties, self.krx_exchange_hours, {resolution}).Symbol',
                     ])
                 else:
-                    runtime_lines.append(
-                        f'        self.benchmark_symbols["{target}"] = self.AddData(RuntimeBenchmarkData, "{target}", {resolution}).Symbol'
-                    )
+                    runtime_lines.extend([
+                        f'        benchmark_properties = SymbolProperties("{target}", "{account_currency}", 1, {1 / PROFILES[self.config.market]["scale"]}, 1, "{target}")',
+                        f'        self.benchmark_symbols["{target}"] = self.AddData(RuntimeBenchmarkData, "{target}", benchmark_properties, self.krx_exchange_hours, {resolution}).Symbol',
+                    ])
             runtime_benchmark_setup = "\n" + "\n".join(runtime_lines)
 
         subscription_add = f"""            equity_properties = SymbolProperties(symbol_str, "{account_currency}", 1, {1 if PROFILES[self.config.market]["scale"] == 1 else 1 / PROFILES[self.config.market]["scale"]}, 1, symbol_str)
@@ -1812,9 +1816,11 @@ class Algorithm(QCAlgorithm):
                         priority_exit_reason = "PROTECT_TRAIL"
                         self.Liquidate(symbol, tag=priority_exit_reason)
 
+            # Manually driven custom helpers must consume this bar before readiness.
+{custom_indicator_updates}
             # 지표 준비 확인
             if not all(getattr(ind, 'IsReady', True) for alias, ind in self.indicators[symbol].items() if not any(alias == source or alias.startswith(source + '_') for source in {sorted(self._forming_aliases())!r})):
-                continue
+{custom_warmup_price}                continue
 {series_ready_check}
 
             # 지표값 가져오기
@@ -2300,7 +2306,7 @@ class Algorithm(QCAlgorithm):
         # 코드 diff 로 회귀를 잡을 수 없게 된다.
         return sorted(outputs)
     
-    def _generate_indicator_values(self, series_key=None, updates_only=False) -> str:
+    def _generate_indicator_values(self, series_key=None, updates_only=False, include_updates=True) -> str:
         """지표값 가져오기 코드 생성
         
         조건에서 사용되는 모든 지표+output 조합을 생성합니다.
@@ -2993,6 +2999,8 @@ class Algorithm(QCAlgorithm):
         
         if updates_only:
             return "\n".join(lines)
+        if not include_updates:
+            lines = []
 
         # 조건에서 사용되는 모든 지표+output 조합 수집
         all_outputs = self._collect_all_indicator_outputs()

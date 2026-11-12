@@ -1,0 +1,128 @@
+{
+  "beta": {
+    "period": 252
+  },
+  "alpha": {
+    "period": 252
+  },
+  "highest_high": {
+    "lookback_bars": 20,
+    "offset_bars": 1
+  },
+  "volume_sma": {
+    "period": 20
+  },
+  "volume_ratio": {
+    "period": 5,
+    "offset_bars": 1
+  },
+  "volume_spike": {
+    "period": 5,
+    "threshold_ratio": 2.0
+  },
+  "ema_distance_pct": {
+    "period": 20
+  },
+  "range_compression": {
+    "window_bars": 4,
+    "baseline_window_bars": 12,
+    "offset_bars": 1
+  },
+  "lower_high_count": {
+    "lookback_bars": 5,
+    "offset_bars": 1
+  },
+  "higher_low_count": {
+    "lookback_bars": 5,
+    "offset_bars": 1
+  },
+  "opening_range": {
+    "opening_bars": 1
+  },
+  "rsi_regime": {
+    "period": 14,
+    "lookback_bars": 10,
+    "bull_floor": 40.0,
+    "bear_ceiling": 60.0
+  },
+  "macd_divergence": {
+    "fast": 12,
+    "slow": 26,
+    "signal": 9,
+    "lookback_bars": 20,
+    "pivot_span": 3
+  },
+  "rsi_divergence": {
+    "period": 14,
+    "lookback_bars": 20,
+    "pivot_span": 3
+  },
+  "stochastic_divergence": {
+    "k_period": 14,
+    "d_period": 3,
+    "lookback_bars": 20,
+    "pivot_span": 3
+  },
+  "atr_trailing_stop": {
+    "atr_period": 14,
+    "lookback_bars": 20,
+    "offset_bars": 1,
+    "multiplier": 2.5
+  },
+  "supercycle_regime": {
+    "trend_period": 20,
+    "rsi_period": 14,
+    "regime_lookback": 10,
+    "atr_period": 14,
+    "atr_long_period": 28,
+    "volume_period": 5,
+    "slope_lookback": 3,
+    "bull_floor": 40.0,
+    "min_atr_ratio": 1.05,
+    "min_volume_ratio": 1.2,
+    "min_score": 3.0
+  },
+  "higher_tf_ema": {
+    "group_bars": 5,
+    "period": 20
+  },
+  "higher_tf_rsi_regime": {
+    "group_bars": 5,
+    "period": 14,
+    "lookback_bars": 10,
+    "bull_floor": 40.0,
+    "bear_ceiling": 60.0
+  },
+  "lowest_low": {
+    "lookback_bars": 20,
+    "offset_bars": 1
+  },
+  "high_pullback_level": {
+    "lookback_bars": 20,
+    "offset_bars": 1,
+    "pullback_pct": 10.0
+  },
+  "low_rebound_level": {
+    "lookback_bars": 20,
+    "offset_bars": 1,
+    "rebound_pct": 10.0
+  },
+  "recent_extrema_band": {
+    "lookback_bars": 20,
+    "offset_bars": 1,
+    "anchor_side": "high",
+    "anchor_percent": 10.0,
+    "other_side_mode": "ratio",
+    "other_side_percent": 5.0,
+    "other_side_ratio": 0.5
+  },
+  "consecutive": {
+    "direction": "up"
+  },
+  "disparity": {
+    "period": 20
+  },
+  "volatility_ind": {
+    "period": 10
+  }
+}
