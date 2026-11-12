@@ -466,7 +466,7 @@ pub(crate) async fn backtest_run(
             req.symbols.iter().map(|symbol| crate::master::PointInTimeMembershipEvidence {
                 symbol: symbol.clone(),
                 status: "ledger_unavailable".into(),
-                reason: "membership evidence could not be read".into(),
+                reason: format!("{error:#}"),
                 generation: None,
                 requested_start: req.start_date.clone(), requested_end: req.end_date.clone(),
                 source: None, first_observed_date: None, last_observed_date: None,

@@ -206,7 +206,9 @@ pub fn run_with_series(
     }
     data_warnings.sort();
     for evidence in &req.membership_evidence {
-        if !crate::master::membership_status_verified(&evidence.status) {
+        if evidence.status == "ledger_unavailable" {
+            data_warnings.push(format!("{}: 구성 이력 읽기 실패: {}. 이 결과는 구성 이력을 읽지 못한 채 계산됐습니다.",evidence.symbol,evidence.reason));
+        } else if !crate::master::membership_status_verified(&evidence.status) {
             data_warnings.push(format!(
                 "{}: 실행 기간의 종목 구성에 포함되었는지 확인할 수 없습니다. 종목 구성 자료를 확인해 주세요.",
                 evidence.symbol
@@ -458,6 +460,23 @@ mod tests {
             if available {assert!(!result.trades.is_empty());assert!(result.data_warnings.is_empty());}
             else {assert!(result.trades.is_empty());assert_eq!(result.final_capital,1000.);assert!(result.data_warnings.iter().any(|w|w.contains("spx@1d") && w.contains("값 없이")));}
         }
+    }
+
+    #[test]
+    fn uncover_d4_read_failure_reason_survives_result_and_differs_from_absence() {
+        let start=chrono::DateTime::parse_from_rfc3339("2026-01-02T14:30:00Z").unwrap().timestamp();
+        let candles=HashMap::from([("AAPL".into(),vec![Candle::new(start,100.,100.,100.,100.,10.)])]);
+        let reason="read symbol-lifecycle.json: Permission denied (os error 13)";
+        let mut req=RunRequest{market:"us".into(),symbols:vec!["AAPL".into()],start_date:"2026-01-02".into(),end_date:"2026-01-03".into(),initial_capital:1000.,..Default::default()};
+        req.membership_evidence=vec![crate::master::PointInTimeMembershipEvidence{symbol:"AAPL".into(),status:"ledger_unavailable".into(),reason:reason.into(),
+            generation:None,requested_start:req.start_date.clone(),requested_end:req.end_date.clone(),source:None,first_observed_date:None,last_observed_date:None,terminal_position_policy:None}];
+        let result=run(&req,&candles,None,None,None,None).unwrap();
+        assert_eq!(result.membership_evidence[0].reason,reason);
+        assert!(result.data_warnings.iter().any(|w|w.contains("구성 이력 읽기 실패") && w.contains(reason) && w.contains("읽지 못한 채 계산")));
+        req.membership_evidence[0].status="unverified".into();
+        let absent=run(&req,&candles,None,None,None,None).unwrap();
+        assert!(absent.data_warnings.iter().all(|w|!w.contains("읽기 실패") && !w.contains(reason)));
+        assert!(absent.data_warnings.iter().any(|w|w.contains("구성에 포함되었는지 확인할 수 없습니다")));
     }
 
 }
